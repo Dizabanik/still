@@ -280,3 +280,42 @@ descriptor storage survives its payload; exhausted generations retire; checking
 cannot itself read freed memory; a stable guard prevents invalidation before any
 mutation, including reentrant calls. Ordinary references permit mutable aliases
 and must never acquire LLVM `noalias` solely from their type.
+
+## Source architecture refactor
+
+Compiler code is organized under `src/driver`, `src/frontend`, `src/backend`,
+and `src/support`, with shared interfaces in `include/still`. The parser is
+split by grammar feature; backend lowering, analysis, type handling, concurrency,
+and managed value operations have dedicated directories. Whole-program setup
+and LLVM optimization/emission are separate. The
+[source architecture](docs/compiler-and-toolchain/source-architecture.md)
+maps the modules and their dependency boundaries.
+
+CMake and Make consume the same explicit `src/sources.list`. Both release and
+debug variants compile each module independently, with token helpers remaining
+inline. `source-layout` checks manifest coverage and stage dependencies in CTest.
+The embedded runtime sources and generated bitcode are unchanged.
+
+Structural validation preserves the bodies of 148 extracted functions and 26
+moved source files; comparisons expand extracted branches back into their
+original callers. Native macOS ARM64 passes all ten CTest suites, including
+1,226 language-test variants. Linux x86-64 passes the same variants and the
+remaining suites. `compare_compilers.py` compares all 1,226 variants on each
+platform against the original compiler: diagnostics, status, LLVM IR, bitcode,
+and object bytes match exactly. Independent runtime and benchmark oracles remain
+separate from this comparison.
+
+`bench_compilers.py` adds interleaved compiler-process measurements over the
+verified tooling corpora. It records raw samples and median/MAD for checking,
+formatting, and full builds, requiring identical outputs before timing.
+An interleaved native run with 15 samples and three warmups per case rebuilt
+the original compiler with the same C toolchain, release flags, and runtime
+headers. Full-build medians changed by 0.2–0.7% over the four corpora, within
+the measured variation. Check/format processes were below 50 ms and noisier;
+these measurements establish no compiler speedup or general performance bound.
+
+The separate struct readiness audit remains at 48 passing and 57 failing
+optimization-level cases. The historical `b5_strings` benchmark also fails on
+both the original and reorganized compiler: its ordinary struct field named
+`len` is rejected as read-only container metadata. This existing struct defect
+is not hidden by the structural validation or classified as a passing benchmark.

@@ -22,8 +22,8 @@ This is not yet a complete foreign-language interface:
 - External declarations reject managed Whisky representations. External calls
   currently receive `nounwind`; arbitrary C++ calls cannot inherit that claim.
 
-Relevant implementation: `src/main.c`, `src/driver_imports.c`,
-`src/codegen/codegen_compile.c`, and `src/codegen/codegen_func.c`.
+Relevant implementation: `src/driver/main.c`, `src/driver/imports.c`,
+`src/backend/program.c`, and `src/backend/lower/functions.c`.
 
 ## Intended experience
 

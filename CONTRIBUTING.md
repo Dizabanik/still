@@ -8,6 +8,8 @@ plans; they are not evidence that a feature already works.
 Follow [CODE_STYLE.md](CODE_STYLE.md) for naming, formatting, memory handling,
 and performance conventions. In particular, the language is Whisky (`wky`),
 while its compiler is `still`; their identifier prefixes have different roles.
+The [source architecture](docs/compiler-and-toolchain/source-architecture.md)
+maps compiler stages, private interfaces, and the shared build source manifest.
 
 ## Development
 

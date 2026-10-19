@@ -13,7 +13,7 @@ compiler distribution. Choose names by what they represent:
 | Compiler executable, build targets, release archives | `still` | `still_debug`, `still-0.1.0-linux-x86_64.tar.gz` |
 | Compiler lifecycle, diagnostics, reports, debug emission | `still_`, `Still` | `still_compile`, `still_diag_error`, `StillCompiler` |
 | Language semantics, lowering, runtime data types | `wky_`, `Wky` | `wky_comptime_eval`, `wky_memory_layout`, `WkyRef` |
-| Compiler controls, diagnostic constants, compiler header guards | `STILL_` | `STILL_NATIVE_CPU`, `STILL_NO_OPT`, `STILL_E_TYPE`, `STILL_CODEGEN_H` |
+| Compiler controls, diagnostic constants, compiler header guards | `STILL_` | `STILL_NATIVE_CPU`, `STILL_NO_OPT`, `STILL_E_TYPE`, `STILL_COMPILER_H` |
 | Runtime controls and language execution policies | `WKY_` | `WKY_MEMORY_METRICS`, `WKY_GENERATION_MAX`, `WKY_COMPTIME_MAX_STEPS` |
 | Generated runtime symbols and LLVM type/attribute/metadata names | `__wky_`, `wky.` | `__wky_mem_address`, `wky.site`, `wky.source` |
 
@@ -113,6 +113,13 @@ self-contained, use include guards, and put private declarations in the relevant
 subsystem rather than expanding the public compiler API.
 
 Split files by responsibility when that makes ownership or invariants clearer.
+Use the stage directories described in
+[the source architecture](docs/compiler-and-toolchain/source-architecture.md).
+Names inside those directories describe their job (`lower/calls.c`,
+`parser/types.c`); do not repeat a subsystem prefix on every filename. Add each
+compiler translation unit to `src/sources.list`, which both build systems read.
+Shared compiler headers use `include/still/`; parser and backend private
+interfaces stay in their subsystem. Include headers, never `.c` files.
 Keep runtime code in `src/runtime/`, executable language contracts in `tests/`,
 and independent benchmark models in `scripts/bench_oracles.py`. Generate runtime
 bitcode headers in the build directory. Build outputs, caches, and measurement

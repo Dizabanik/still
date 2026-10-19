@@ -1,0 +1,446 @@
+#include "internal.h"
+
+static ASTNode *parser_statement_inner(Parser *p, int stmt_line);
+
+ASTNode *parser_block(Parser *p) {
+	int saved_declarations=p->decl_count;
+	parser_consume(p, TOK_LBRACE, "Expected '{'");
+	ASTNode *block = arena_alloc(p->arena, sizeof(ASTNode));
+	block->type = NODE_BLOCK;
+	ASTNode **tail = &block->data.block.stmts;
+	while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+		*tail = parser_statement(p);
+		while (*tail)
+			tail = &(*tail)->next;
+	}
+	parser_consume(p, TOK_RBRACE, "Expected '}'");
+	p->decl_count=saved_declarations;
+	return block;
+}
+
+ASTNode *parser_grind(Parser *p) {
+	parser_consume(p, TOK_LBRACE, "Expected '{' after grind");
+	parser_consume(p, TOK_RETURN, "Grind expects return");
+	ASTNode *val = parser_expr(p);
+	parser_consume(p, TOK_SEMICOLON, ";");
+	parser_consume(p, TOK_RBRACE, "}");
+	if (val->type == NODE_BINARY_OP &&
+		val->data.bin_op.left->type == NODE_LITERAL &&
+		val->data.bin_op.right->type == NODE_LITERAL) {
+		long long l = val->data.bin_op.left->data.literal.i64_val;
+		long long r = val->data.bin_op.right->data.literal.i64_val;
+		long long res = 0;
+		if (val->data.bin_op.op == TOK_STAR)
+			res = l * r;
+		else if (val->data.bin_op.op == TOK_PLUS)
+			res = l + r;
+		else if (val->data.bin_op.op == TOK_MINUS)
+			res = l - r;
+		else if (val->data.bin_op.op == TOK_SLASH)
+			res = r != 0 ? l / r : 0;
+		ASTNode *folded = arena_alloc(p->arena, sizeof(ASTNode));
+		folded->type = NODE_LITERAL;
+		folded->data.literal.i64_val = res;
+		folded->data.literal.i_val = (int)res;
+		folded->data_type = val->data_type;
+		return folded;
+	}
+	return val;
+}
+
+ASTNode *parser_statement(Parser *p) {
+	int saved_declarations=p->decl_count;
+	int stmt_line = p->cur.line;
+	int column=(int)p->cur.posA, length=(int)p->cur.len;
+	ASTNode *result = parser_statement_inner(p, stmt_line);
+	// Stamp every statement with its starting line -- debug locations and
+	// runtime diagnostics read this.
+	if (result && result->line == 0)
+		result->line = stmt_line;
+	if (result && !result->column) { result->column=column; result->span_length=length; }
+	if (result && (result->type==NODE_IF || result->type==NODE_FOR || result->type==NODE_WHILE || result->type==NODE_BATCH))
+		p->decl_count=saved_declarations;
+	return result;
+}
+
+static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
+	(void)stmt_line;
+	if (p->cur.type == TOK_ERROR) {
+		parser_synchronize(p);
+		return NULL;
+	}
+	// A case/default label terminates the enclosing switch body's statement
+	// list -- it belongs to parse_switch, not to whatever statement loop is
+	// running. Returning NULL here lets every body loop stop cleanly.
+	if (p->cur.type == TOK_CASE || p->cur.type == TOK_DEFAULT)
+		return NULL;
+
+	int is_c_style_decl = parser_is_c_style_declaration(p);
+
+	if (p->cur.type == TOK_IDENTIFIER &&
+		(!strcmp(p->cur.text, "stable") || !strcmp(p->cur.text, "try_stable")) &&
+		lexer_peek(p->lexer).type == TOK_LPAREN) {
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = NODE_STABLE;
+		n->data.stable.optional = !strcmp(p->cur.text, "try_stable");
+		n->line = p->cur.line;
+		parser_advance(p);
+		parser_consume(p, TOK_LPAREN, "Expected '(' after stable");
+		n->data.stable.reference = parser_expr(p);
+		parser_consume(p, TOK_RPAREN, "Expected ')' after stable reference");
+		n->data.stable.body = parser_block(p);
+		if (n->data.stable.optional && p->cur.type == TOK_ELSE) {
+			parser_advance(p);
+			n->data.stable.otherwise = parser_block(p);
+		}
+		return n;
+	}
+	if (p->cur.type == TOK_IDENTIFIER &&
+		(!strcmp(p->cur.text, "unchecked") || !strcmp(p->cur.text,"unsafe")) &&
+		lexer_peek(p->lexer).type == TOK_LBRACE) {
+		// unchecked { ... } (IDEAS 2.3): no bounds checks are generated
+		// inside, even in debug builds. Contextual keyword -- user code
+		// can still name a variable `unchecked`.
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = !strcmp(p->cur.text,"unsafe") ? NODE_UNSAFE_BLOCK : NODE_UNCHECKED_BLOCK;
+		int saved_declarations=p->decl_count;
+		parser_advance(p);
+		parser_consume(p, TOK_LBRACE, "Expected '{' after unchecked");
+		n->data.block.stmts = NULL;
+		if (p->cur.type != TOK_RBRACE) {
+			// Reuse parse_block's loop via a synthetic block body.
+			ASTNode *body = arena_alloc(p->arena, sizeof(ASTNode));
+			body->type = NODE_BLOCK;
+			body->data.block.stmts = NULL;
+			ASTNode **tail = &body->data.block.stmts;
+			while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+				*tail = parser_statement(p);
+				while (*tail)
+					tail = &(*tail)->next;
+			}
+			n->data.block.stmts = body;
+		}
+		parser_consume(p, TOK_RBRACE, "Expected '}' to close unchecked");
+		p->decl_count=saved_declarations;
+		return n;
+	}
+	if (p->cur.type == TOK_ASM) {
+		// Statement-level asm: `asm { "..." : "..." }` with no trailing
+		// ';' required (block form, like IDEAS 2.8 shows). The expression
+		// branch in parse_unary still covers asm in value position.
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		parser_advance(p);
+		n->type = NODE_ASM;
+		parser_consume(p, TOK_LBRACE, "Expected '{' after asm");
+		if (p->cur.type != TOK_STRING_LIT)
+			parser_report_error(p, "Expected instruction string");
+		char *tmpl = p->cur.text;
+		parser_advance(p);
+		while (p->cur.type == TOK_STRING_LIT) {
+			size_t len = strlen(tmpl) + strlen(p->cur.text) + 2;
+			char *joined = arena_alloc(p->arena, len);
+			snprintf(joined, len, "%s\n%s", tmpl, p->cur.text);
+			tmpl = joined;
+			parser_advance(p);
+		}
+		char *constraints = NULL;
+		if (p->cur.type == TOK_COLON) {
+			parser_advance(p);
+			if (p->cur.type != TOK_STRING_LIT)
+				parser_report_error(p, "Expected constraint string");
+			constraints = p->cur.text;
+			parser_advance(p);
+		}
+		parser_consume(p, TOK_RBRACE, "Expected '}' to close asm");
+		n->data.asm_block.asm_template = tmpl;
+		n->data.asm_block.constraints = constraints;
+		return n;
+	}
+	if (p->cur.type == TOK_LET) {
+		Lexer temp = *p->lexer;
+		Token t1 = lexer_next(&temp);
+		if (t1.type == TOK_LBRACE) {
+			return parser_destructuring_let(p);
+		}
+		if (t1.type == TOK_LPAREN) {
+			int depth = 1;
+			Token t = lexer_next(&temp);
+			while (t.type != TOK_EOF) {
+				if (t.type == TOK_LPAREN) depth++;
+				else if (t.type == TOK_RPAREN) {
+					depth--;
+					if (depth == 0) {
+						Token after = lexer_next(&temp);
+						if (after.type == TOK_ASSIGN) {
+							return parser_destructuring_let(p);
+						}
+						break;
+					}
+				}
+				t = lexer_next(&temp);
+			}
+		}
+		if (t1.type == TOK_IDENTIFIER) {
+			Token t2 = lexer_next(&temp);
+			if (t2.type == TOK_LBRACE) {
+				return parser_destructuring_let(p);
+			}
+		}
+	}
+	if (p->cur.type == TOK_LET || p->cur.type == TOK_CONST ||
+		p->cur.type == TOK_ORBIT || is_c_style_decl) {
+		return parser_variables_statement(p, stmt_line, is_c_style_decl);
+	}
+	if (p->cur.type == TOK_RETURN) {
+		parser_advance(p);
+		ASTNode *ret = arena_alloc(p->arena, sizeof(ASTNode));
+		ret->type = NODE_RETURN;
+		ret->data.ret_stmt.expr =
+			(p->cur.type == TOK_SEMICOLON) ? NULL : parser_expr(p);
+		parser_consume(p, TOK_SEMICOLON, "Expected ';'");
+		return ret;
+	}
+	if (p->cur.type == TOK_IF) {
+		return parser_if_statement(p);
+	}
+	if (p->cur.type == TOK_WHILE) {
+		return parser_while_statement(p);
+	}
+	if (p->cur.type == TOK_MATCH) {
+		return parser_match(p);
+	}
+	if (p->cur.type == TOK_FOR) {
+		return parser_for_statement(p);
+	}
+	if (p->cur.type == TOK_SWITCH) {
+		return parser_switch_statement(p);
+	}
+	if (p->cur.type == TOK_BREAK) {
+		parser_advance(p);
+		parser_consume(p, TOK_SEMICOLON, "Expected ';' after 'break'");
+		ASTNode *brk = arena_alloc(p->arena, sizeof(ASTNode));
+		brk->type = NODE_BREAK;
+		return brk;
+	}
+	if (p->cur.type == TOK_CONTINUE) {
+		parser_advance(p);
+		parser_consume(p, TOK_SEMICOLON, "Expected ';' after 'continue'");
+		ASTNode *cont = arena_alloc(p->arena, sizeof(ASTNode));
+		cont->type = NODE_CONTINUE;
+		return cont;
+	}
+	if (p->cur.type == TOK_BATCH) {
+		return parser_batch_statement(p);
+	}
+	if (p->cur.type == TOK_DEFER) {
+		parser_advance(p);
+		ASTNode *captures = NULL;
+		ASTNode **cap_tail = &captures;
+		if (p->cur.type == TOK_LPAREN) {
+			parser_advance(p); // eat '('
+			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				char *cname = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected variable name in defer capture list");
+				ASTNode *cnode = arena_alloc(p->arena, sizeof(ASTNode));
+				cnode->type = NODE_VAR_DECL;
+				cnode->data.var_decl.name = cname;
+				*cap_tail = cnode;
+				cap_tail = &cnode->next;
+				if (p->cur.type == TOK_COMMA)
+					parser_advance(p);
+				else
+					break;
+			}
+			parser_consume(p, TOK_RPAREN, "Expected ')' after defer capture list");
+		}
+		ASTNode *defer = arena_alloc(p->arena, sizeof(ASTNode));
+		defer->type = NODE_DEFER;
+		defer->data.defer.captures = captures;
+		defer->data.defer.stmt = parser_statement(p);
+		return defer;
+	}
+	if (p->cur.type == TOK_DROP) {
+		parser_advance(p);
+		ASTNode *drop = arena_alloc(p->arena, sizeof(ASTNode));
+		drop->type = NODE_DROP;
+		drop->data.drop.val = parser_expr(p);
+		parser_consume(p, TOK_SEMICOLON, ";");
+		return drop;
+	}
+	if (p->cur.type == TOK_IDENTIFIER &&
+		strcmp(p->cur.text, "select") == 0 &&
+		lexer_peek(p->lexer).type == TOK_LBRACE) {
+		// select { case v = <- ch: ... ... default: ... } (IDEAS 3).
+		// Polls each channel in order; first ready case runs. With no
+		// ready case and no default, yields (drop{}) and re-polls --
+		// cooperative blocking, zero atomics on the single thread.
+		parser_advance(p); // 'select' (contextual keyword)
+		parser_consume(p, TOK_LBRACE, "{");
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = NODE_SELECT;
+		struct SelectCase *head = NULL, **tail = &head;
+		while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+			if (p->cur.type == TOK_DEFAULT) {
+				parser_advance(p);
+				parser_consume(p, TOK_COLON, ":");
+				n->data.select_stmt.has_default = 1;
+				n->data.select_stmt.default_body =
+					parser_block(p);
+				continue;
+			}
+			int case_is_kw = p->cur.type == TOK_CASE ||
+							 (p->cur.type == TOK_IDENTIFIER &&
+							  strcmp(p->cur.text, "case") == 0);
+			if (!case_is_kw) {
+				parser_report_error(p,
+							 "Expected 'case' or 'default' in select");
+				break;
+			}
+			parser_advance(p); // 'case'
+			char *var_name = NULL;
+			Type *var_t = NULL;
+			if (p->cur.type == TOK_IDENTIFIER &&
+				strcmp(p->cur.text, "default") != 0) {
+				var_name = p->cur.text;
+				parser_advance(p);
+			} else {
+				parser_report_error(p, "Expected variable name in select case");
+			}
+			// `v = <- ch` or `v := <- ch`
+			if (p->cur.type == TOK_COLON_ASSIGN) {
+				parser_advance(p);
+			} else if (p->cur.type == TOK_ASSIGN) {
+				parser_advance(p);
+			} else {
+				parser_report_error(p, "Expected '=' in select case");
+			}
+			parser_consume(p, TOK_RECV, "Expected '<-' in select case");
+			ASTNode *chan_expr = parser_expr(p);
+			parser_consume(p, TOK_COLON, ":");
+			// Bare channel names arrive untyped here (globals are not in
+			// p->decls); resolve against the symbol table so codegen's
+			// chan<T> assertion holds. Same fallback NODE_RECV uses.
+			if (!chan_expr->data_type &&
+				chan_expr->type == NODE_VAR_REF) {
+				for (int di = 0; di < p->decl_count; di++) {
+					if (strcmp(p->decls[di].name,
+							   chan_expr->data.var_ref.name) == 0 &&
+						p->decls[di].node->data_type) {
+						chan_expr->data_type =
+							p->decls[di].node->data_type;
+						break;
+					}
+				}
+			}
+			struct SelectCase *cs =
+				arena_alloc(p->arena, sizeof(struct SelectCase));
+			cs->chan = chan_expr;
+			cs->next = NULL;
+			// Bind the received value as a fresh const-like decl.
+			if (var_name) {
+				Type *ct =
+					chan_expr->data_type ? chan_expr->data_type->inner
+										 : NULL;
+				ASTNode *vd =
+					arena_alloc(p->arena, sizeof(ASTNode));
+				vd->type = NODE_VAR_DECL;
+				vd->data.var_decl.name = var_name;
+				vd->data_type = ct;
+				var_t = ct;
+				cs->var_decl = vd;
+			} else {
+				cs->var_decl = NULL;
+			}
+            int saved_case_decls=p->decl_count;
+            if (cs->var_decl && p->decl_count<1024) {
+                p->decls[p->decl_count].name=var_name;
+                p->decls[p->decl_count++].node=cs->var_decl;
+            }
+            cs->body=parser_block(p);
+            p->decl_count=saved_case_decls;
+			(void)var_t;
+			*tail = cs;
+			tail = &cs->next;
+		}
+		parser_consume(p, TOK_RBRACE, "}");
+		n->data.select_stmt.cases = head;
+		return n;
+	}
+	if (p->cur.type == TOK_FILTER) {
+		parser_advance(p);
+		ASTNode *filt = arena_alloc(p->arena, sizeof(ASTNode));
+		filt->type = NODE_FILTER;
+		filt->data.filter.try_block = parser_block(p);
+		parser_consume(p, TOK_DREGS, "Expected 'dregs'");
+		parser_consume(p, TOK_LPAREN, "(");
+		if (parser_is_c_style_declaration(p))
+			filt->data.filter.err_type = parser_type(p);
+		filt->data.filter.err_var = p->cur.text;
+		parser_consume(p, TOK_IDENTIFIER, "Err var");
+		// Typed payload: `dregs (ParseErr e)`; a bare `(e)` uses i32.
+		if (p->cur.type == TOK_COLON) {
+			parser_report_declaration_style_error(p);
+			return NULL;
+		}
+		parser_consume(p, TOK_RPAREN, ")");
+        int catch_declarations=p->decl_count;
+        ASTNode *error_binding=arena_alloc(p->arena,sizeof(*error_binding));
+        error_binding->type=NODE_VAR_DECL;
+        error_binding->data.var_decl.name=filt->data.filter.err_var;
+        error_binding->data_type=filt->data.filter.err_type;
+        if (!error_binding->data_type) {
+            error_binding->data_type=arena_alloc(p->arena,sizeof(Type));
+            error_binding->data_type->kind=TYPE_I32;
+        }
+        if (p->decl_count==1024) parser_report_error(p,"Too many declarations in handler");
+        else {
+            p->decls[p->decl_count].name=filt->data.filter.err_var;
+            p->decls[p->decl_count++].node=error_binding;
+        }
+		filt->data.filter.catch_block = parser_block(p);
+        p->decl_count=catch_declarations;
+		return filt;
+	}
+	if (p->cur.type == TOK_PRESS) {
+		parser_advance(p);
+		char *name = p->cur.text;
+		parser_consume(p, TOK_IDENTIFIER, "Name");
+		parser_consume(p, TOK_ASSIGN, "=");
+		ASTNode *target = parser_expr(p);
+		parser_consume(p, TOK_SEMICOLON, ";");
+		ASTNode *press = arena_alloc(p->arena, sizeof(ASTNode));
+		press->type = NODE_PRESS;
+		press->data.press.name = name;
+		press->data.press.target = target;
+		return press;
+	}
+	if (p->cur.type == TOK_ALIAS) {
+		parser_advance(p);
+		char *name = p->cur.text;
+		parser_consume(p, TOK_IDENTIFIER, "Alias name");
+		parser_consume(p, TOK_ASSIGN, "=");
+
+		// [FIX] Capture the type!
+		Type *target_type = parser_type(p);
+
+		parser_consume(p, TOK_SEMICOLON, ";");
+		ASTNode *alias = arena_alloc(p->arena, sizeof(ASTNode));
+		alias->type = NODE_ALIAS;
+		alias->data.alias.name = name;
+
+		// [FIX] Store the target type in the node's data_type field
+		alias->data_type = target_type;
+		if (p->alias_count == 128) {
+			parser_report_error(p, "Too many type aliases");
+		} else {
+			p->aliases[p->alias_count].name = name;
+			p->aliases[p->alias_count++].type = target_type;
+		}
+
+		return alias;
+	}
+	if (p->cur.type == TOK_LBRACE)
+		return parser_block(p);
+	ASTNode *expr = parser_expr(p);
+	return parser_expr_stmt_tail(p, expr, 1);
+}

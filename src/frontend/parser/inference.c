@@ -1,0 +1,120 @@
+#include "internal.h"
+
+static int parser_has_type_parameter(Type *type);
+static Type *parser_infer_type_parameter(Type *formal, Type *actual);
+
+Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
+	if (!n) return NULL;
+	if (n->data_type) return n->data_type;
+	if (n->type == NODE_VAR_REF) {
+		ASTNode *decl = parser_find_decl(p, n->data.var_ref.name);
+		if (decl && decl->data_type) return decl->data_type;
+		if (decl && decl->type == NODE_VAR_DECL && decl->data.var_decl.init)
+			return parser_deduce_node_type(p, decl->data.var_decl.init);
+	}
+	if (n->type == NODE_LITERAL) {
+		return n->data_type;
+	}
+	if (n->type==NODE_INDEX || n->type==NODE_DEREF) {
+		Type *object=parser_deduce_node_type(p,n->type==NODE_INDEX ? n->data.index.object : n->data.deref.expr);
+		return object ? object->inner : NULL;
+	}
+	if (n->type == NODE_STRING_LIT) {
+		Type *st = arena_alloc(p->arena, sizeof(Type));
+		st->kind = TYPE_SLICE;
+		Type *ch = arena_alloc(p->arena, sizeof(Type));
+		ch->kind = TYPE_U8;
+		st->inner = ch;
+		return st;
+	}
+	if (n->type == NODE_BINARY_OP) {
+		Type *lt = parser_deduce_node_type(p, n->data.bin_op.left);
+		Type *rt = parser_deduce_node_type(p, n->data.bin_op.right);
+		return parser_unify_types(p,lt,rt);
+	}
+	if (n->type == NODE_CALL) {
+		ASTNode *callee = n->data.call.callee;
+		if (callee && callee->type == NODE_VAR_REF) {
+			const char *name = callee->data.var_ref.name;
+			if (!strcmp(name,"try")) {
+				Type *input=parser_deduce_node_type(p,n->data.call.args);
+				if (input && (input->kind==TYPE_OPTION || input->kind==TYPE_RESULT)) return input->inner;
+			}
+			if (!strcmp(name,"some")) {
+				Type *inner=parser_deduce_node_type(p,n->data.call.args);
+				if (inner) { Type *result=arena_alloc(p->arena,sizeof(*result)); result->kind=TYPE_OPTION; result->inner=inner; return result; }
+			}
+			for (int si = p->fn_sig_count - 1; si >= 0; si--) {
+				if (strcmp(p->fn_sigs[si].name, name) == 0) {
+					return parser_call_return_type(p,si,n->data.call.args);
+				}
+			}
+		}
+	}
+	if (n->type == NODE_MEMBER_ACCESS) {
+		Type *ot = parser_deduce_node_type(p, n->data.member_access.object);
+		if (ot) {
+			while (ot->kind == TYPE_PTR || ot->kind == TYPE_AMP) {
+				if (!ot->inner) break;
+				ot = ot->inner;
+			}
+			if ((ot->kind == TYPE_SLICE || ot->kind == TYPE_ARRAY) &&
+				n->data.member_access.member &&
+				strcmp(n->data.member_access.member, "len") == 0) {
+				Type *t = arena_alloc(p->arena, sizeof(Type));
+				t->kind = TYPE_I64;
+				return t;
+			}
+			if (ot->kind == TYPE_STRUCT && n->data.member_access.member) {
+				return parser_find_field_type(p, ot, n->data.member_access.member);
+			}
+		}
+	}
+	if (n->type == NODE_CAST) {
+		return n->data_type;
+	}
+	if (n->type == NODE_STRUCT_LITERAL) {
+		return n->data_type;
+	}
+	return NULL;
+}
+
+static int parser_has_type_parameter(Type *type) {
+    return type && ((type->kind==TYPE_STRUCT && type->name && !strcmp(type->name,"T")) ||
+        parser_has_type_parameter(type->inner) || parser_has_type_parameter(type->error));
+}
+
+static Type *parser_infer_type_parameter(Type *formal, Type *actual) {
+    if (!formal || !actual) return NULL;
+    if (formal->kind==TYPE_STRUCT && formal->name && !strcmp(formal->name,"T")) return actual;
+    Type *found=parser_infer_type_parameter(formal->inner,actual->inner);
+    return found ? found : parser_infer_type_parameter(formal->error,actual->error);
+}
+
+/* Printing and inferred locals need the same concrete return shape as
+ * specialization. A generic ref<T> parameter infers T from its element,
+ * and named argument order never chooses the wrong inference operand. */
+Type *parser_call_return_type(Parser *p,int signature,ASTNode *arguments) {
+	Type *ret=p->fn_sigs[signature].ret;
+	if (!parser_has_type_parameter(ret))
+		return ret;
+	ASTNode *position=arguments;
+	for (ASTNode *parameter=p->fn_sigs[signature].parameters; parameter; parameter=parameter->next) {
+		ASTNode *argument=NULL;
+		for (ASTNode *a=arguments; a; a=a->next)
+			if (a->has_arg_label && !strcmp(a->arg_label,parameter->data.var_decl.name)) { argument=a; break; }
+		if (!argument) {
+			while (position && position->has_arg_label) position=position->next;
+			argument=position;
+			if (position) position=position->next;
+		}
+		Type *formal=parameter->data_type;
+		Type *actual=parser_deduce_node_type(p,argument);
+		Type *inferred=parser_infer_type_parameter(formal,actual);
+		if (inferred) {
+			char *name="T";
+			return parser_clone_and_subst_type(p->arena,ret,1,&name,&inferred,NULL,NULL);
+		}
+	}
+	return ret;
+}

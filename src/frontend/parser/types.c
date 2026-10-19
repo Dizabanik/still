@@ -1,0 +1,319 @@
+#include "internal.h"
+
+static long parser_array_len(Parser *p);
+static void parser_consume_type_end(Parser *p);
+static int parser_type_is_signed_k(Type *t);
+
+// Array length in `[N]T`: a literal or a const identifier. Const lookup
+// goes through p->decls (registered at declaration time), so a const
+// must be declared before the array that uses it -- like C.
+// Supports both `N` and `Mat4.DIM`.
+static long parser_array_len(Parser *p) {
+	if (p->cur.type == TOK_INT_LIT) {
+		long len = atol(p->cur.text);
+		parser_advance(p);
+		return len;
+	}
+	if (p->cur.type == TOK_IDENTIFIER) {
+		char *id1 = p->cur.text;
+		parser_advance(p);
+		char name_buf[256];
+		if (p->cur.type == TOK_DOT) {
+			parser_advance(p);
+			char *id2 = p->cur.text;
+			parser_consume(p, TOK_IDENTIFIER, "Expected identifier after '.' in array length");
+			snprintf(name_buf, sizeof(name_buf), "%s__%s", id1, id2);
+		} else {
+			snprintf(name_buf, sizeof(name_buf), "%s", id1);
+		}
+		ASTNode *decl = parser_find_decl(p, name_buf);
+		if (decl && decl->type == NODE_VAR_DECL &&
+			decl->data.var_decl.is_const && decl->data.var_decl.init &&
+			decl->data.var_decl.init->type == NODE_LITERAL) {
+			long len = (long)decl->data.var_decl.init->data.literal.i64_val;
+			return len;
+		}
+		parser_report_error(p, "Array length must be a literal or const");
+		return 0;
+	}
+	parser_report_error(p, "Expected array length");
+	return 0;
+}
+
+static void parser_consume_type_end(Parser *p) {
+	// A closing generic delimiter may share a lexer token with the next
+	// delimiter or assignment: owner<ref<T>> and owner<T>=own(...).
+	if (p->cur.type == TOK_SHR || p->cur.type == TOK_REQ) {
+		p->cur.type = p->cur.type == TOK_SHR ? TOK_RANGLE : TOK_ASSIGN;
+		p->cur.text = p->cur.type == TOK_RANGLE ? ">" : "=";
+		p->cur.posA++;
+		return;
+	}
+	parser_consume(p, TOK_RANGLE, "Expected '>' after generic element type");
+}
+
+Type *parser_type(Parser *p) {
+	Type *t = arena_alloc(p->arena, sizeof(Type));
+	TokenType tok = p->cur.type;
+	if (tok==TOK_IDENTIFIER && (!strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result")) &&
+	    lexer_peek(p->lexer).type==TOK_LANGLE) {
+		t->kind=!strcmp(p->cur.text,"option") ? TYPE_OPTION : TYPE_RESULT;
+		parser_advance(p); parser_advance(p);
+		t->inner=parser_type(p);
+		if (t->kind==TYPE_RESULT) { parser_consume(p,TOK_COMMA,"result requires success and error types"); t->error=parser_type(p); }
+		parser_consume_type_end(p);
+		return t;
+	}
+	if (tok == TOK_IDENTIFIER && strcmp(p->cur.text, "arena") == 0) {
+		parser_advance(p);
+		t->kind = TYPE_ARENA;
+		return t;
+	}
+	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }
+	if (tok == TOK_IDENTIFIER &&
+		(!strcmp(p->cur.text, "owner") || !strcmp(p->cur.text, "ref")) &&
+		lexer_peek(p->lexer).type == TOK_LANGLE) {
+		t->kind = !strcmp(p->cur.text, "owner") ? TYPE_OWNER : TYPE_REF;
+		parser_advance(p);
+		parser_advance(p);
+		t->inner = parser_type(p);
+		parser_consume_type_end(p);
+		return t;
+	}
+
+	// Prefix array syntax: [N]T. Empty brackets make a slice []T -- a
+	// ptr+len view, no ownership.
+	if (tok == TOK_LBRACKET) {
+		parser_advance(p);
+		if (p->cur.type == TOK_RBRACKET) {
+			parser_advance(p);
+			Type *elem = parser_type(p);
+			t->kind = TYPE_SLICE;
+			t->inner = elem;
+			return t;
+		}
+		long len = parser_array_len(p);
+		parser_consume(p, TOK_RBRACKET, "Expected ']' after array length");
+		Type *elem = parser_type(p);
+		t->kind = TYPE_ARRAY;
+		t->inner = elem;
+		t->array_len = len;
+		return t;
+	}
+
+	if (tok == TOK_U32)
+		t->kind = TYPE_U32;
+	else if (tok == TOK_I32)
+		t->kind = TYPE_I32;
+	else if (tok == TOK_F16)
+		t->kind = TYPE_F16;
+	else if (tok == TOK_BF16)
+		t->kind = TYPE_BF16;
+	else if (tok == TOK_F32)
+		t->kind = TYPE_F32;
+	else if (tok == TOK_VOID)
+		t->kind = TYPE_VOID;
+	else if (tok == TOK_BOOL)
+		t->kind = TYPE_BOOL;
+	else if (tok == TOK_CHAR)
+		t->kind = TYPE_CHAR;
+	else if (tok == TOK_I8)
+		t->kind = TYPE_I8;
+	else if (tok == TOK_U8)
+		t->kind = TYPE_U8;
+	else if (tok == TOK_I16)
+		t->kind = TYPE_I16;
+	else if (tok == TOK_U16)
+		t->kind = TYPE_U16;
+	else if (tok == TOK_I64)
+		t->kind = TYPE_I64;
+	else if (tok == TOK_U64)
+		t->kind = TYPE_U64;
+	else if (tok == TOK_F64)
+		t->kind = TYPE_F64;
+	else if (tok == TOK_STR) {
+		// `str` is a builtin: a fat {ptr,len} view over UTF-8 bytes
+		// (IDEAS 3) -- same layout as []u8. `.len`/`.data`, content
+		// comparison, concat and indexing are primitives on the view.
+		// Falls through to the shared postfix handling below, so
+		// `str*` (ptr-to-view) also works.
+		Type *ch = arena_alloc(p->arena, sizeof(Type));
+		ch->kind = TYPE_U8;
+		ch->inner = NULL;
+		t->kind = TYPE_SLICE;
+		t->inner = ch;
+	} else if (tok == TOK_IDENTIFIER && strcmp(p->cur.text, "chan") == 0 &&
+			   lexer_peek(p->lexer).type == TOK_LANGLE) {
+		// chan<T>: a buffered channel over T (IDEAS 3). Cooperative
+		// single-thread semantics: blocking ops yield via drop{}.
+		parser_advance(p); // 'chan'
+		parser_advance(p); // '<'
+		Type *elem = parser_type(p);
+		parser_consume_type_end(p);
+		t->kind = TYPE_CHAN;
+		t->inner = elem;
+		return t;
+	} else if (tok == TOK_LPAREN) {
+		parser_advance(p); // eat '('
+		if (p->cur.type == TOK_RPAREN) {
+			parser_advance(p);
+			t->kind = TYPE_VOID;
+			goto handle_type_postfix;
+		}
+		Type *tuple_elems[16];
+		int elem_count = 0;
+		while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+			if (elem_count < 16) {
+				tuple_elems[elem_count++] = parser_type(p);
+			}
+			if (p->cur.type == TOK_COMMA) {
+				parser_advance(p);
+			} else {
+				break;
+			}
+		}
+		parser_consume(p, TOK_RPAREN, "Expected ')' after tuple type");
+		Type *tup = parser_get_or_create_tuple_type(p, tuple_elems, elem_count);
+		*t = *tup;
+		goto handle_type_postfix;
+	} else if (tok == TOK_IDENTIFIER) {
+		char *sname = p->cur.text;
+		int is_gen = 0;
+		for (int gi = 0; gi < p->generic_struct_count; gi++) {
+			if (strcmp(p->generic_structs[gi].name, sname) == 0) {
+				is_gen = 1;
+				break;
+			}
+		}
+		if (is_gen && lexer_peek(p->lexer).type == TOK_LPAREN) {
+			parser_advance(p); // 'Pair'
+			parser_consume(p, TOK_LPAREN, "Expected '(' after generic struct name");
+			Type *concretes[8];
+			int concrete_count = 0;
+			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				if (concrete_count < 8) {
+					concretes[concrete_count++] = parser_type(p);
+				}
+				if (p->cur.type == TOK_COMMA) {
+					parser_advance(p);
+				} else {
+					break;
+				}
+			}
+			parser_consume(p, TOK_RPAREN, "Expected ')' after generic type argument(s)");
+			char *inst_name = parser_instantiate_struct_if_needed(p, sname, concretes, concrete_count);
+			t->kind = TYPE_STRUCT;
+			t->name = inst_name;
+			goto handle_type_postfix;
+		} else if (parser_is_enum_name(p, sname)) {
+			t->kind = TYPE_ENUM;
+			t->name = sname;
+		} else {
+			t->kind = TYPE_STRUCT;
+			t->name = sname;
+			for (int ai = p->alias_count - 1; ai >= 0; --ai)
+				if (!strcmp(p->aliases[ai].name, sname)) { *t = *p->aliases[ai].type; break; }
+		}
+	} else {
+		parser_report_error(p, "Expected type");
+		return t;
+	}
+	parser_advance(p);
+handle_type_postfix:
+	// Postfix [N]: fixed-size array type, e.g. [4]i32 or [16]User*
+	if (p->cur.type == TOK_LBRACKET) {
+		parser_advance(p);
+		long len = parser_array_len(p);
+		parser_consume(p, TOK_RBRACKET, "Expected ']' after array length");
+		Type *arr = arena_alloc(p->arena, sizeof(Type));
+		arr->kind = TYPE_ARRAY;
+		arr->inner = t;
+		arr->array_len = len;
+		t = arr;
+	}
+	TokenType cur_t = p->cur.type;
+	while (cur_t == TOK_STAR || cur_t == TOK_AMP) {
+		parser_advance(p);
+		if (cur_t == TOK_STAR) {
+			Type *ptr = arena_alloc(p->arena, sizeof(Type));
+			ptr->kind = TYPE_PTR;
+			ptr->inner = t;
+			t = ptr;
+		} else {
+			Type *amp = arena_alloc(p->arena, sizeof(Type));
+			amp->kind = TYPE_AMP;
+			amp->inner = t;
+			t = amp;
+		}
+		cur_t = p->cur.type;
+	}
+	return t;
+}
+
+static int parser_type_is_signed_k(Type *t) {
+	if (!t)
+		return 0;
+	switch (t->kind) {
+	case TYPE_I8: case TYPE_I16: case TYPE_I32: case TYPE_I64:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+// Shared singleton for expression-level bool results (comparisons, logical
+// ops). Values are i1 in IR, so a `let f = a < b;` declares an i1 local --
+// no zext to u32, no trunc on use.
+Type *parser_bool_result_type(Parser *p) {
+	static Type *cached;
+	if (!cached) {
+		cached = arena_alloc(p->arena, sizeof(Type));
+		cached->kind = TYPE_BOOL;
+	}
+	return cached;
+}
+
+// Integer promotion at the AST level: pick the type both sides coerce to
+// without loss -- the wider width; signed wins when widths tie. NULL types
+// pass through so untyped operands keep today's i32-default behavior.
+Type *parser_unify_types(Parser *p, Type *a, Type *b) {
+	if (!a)
+		return b;
+	if (!b)
+		return a;
+	int a_int = (a->kind >= TYPE_I8 && a->kind <= TYPE_U64) ||
+				a->kind == TYPE_CHAR || a->kind == TYPE_BOOL;
+	int b_int = (b->kind >= TYPE_I8 && b->kind <= TYPE_U64) ||
+				b->kind == TYPE_CHAR || b->kind == TYPE_BOOL;
+	if (a_int && b_int) {
+		static const int rank[] = {
+			[TYPE_I8] = 1, [TYPE_U8] = 1, [TYPE_CHAR] = 1,
+			[TYPE_I16] = 2, [TYPE_U16] = 2,
+			[TYPE_I32] = 3, [TYPE_U32] = 3,
+			[TYPE_I64] = 4, [TYPE_U64] = 4,
+			[TYPE_BOOL] = 0,
+		};
+		int ra = rank[a->kind];
+		int rb = rank[b->kind];
+		if (ra != rb)
+			return ra > rb ? a : b;
+		return parser_type_is_signed_k(a) ? a : b;
+	}
+	// Mixed FP widths: the result is the wider precision (f16+bf16 meet
+	// at f32, f32+f64 -> f64) -- mirrors the runtime promotion in
+	// codegen's binop path so parse-time and IR-time types agree.
+	int a_fp = (a->kind >= TYPE_F16 && a->kind <= TYPE_F64);
+	int b_fp = (b->kind >= TYPE_F16 && b->kind <= TYPE_F64);
+	if (a_fp && b_fp) {
+		static const int fp_rank[] = {
+			[TYPE_F16] = 1, [TYPE_BF16] = 1, [TYPE_F32] = 2, [TYPE_F64] = 3};
+		return fp_rank[a->kind] >= fp_rank[b->kind] ? a : b;
+	}
+	// Int mixed with FP: usual arithmetic conversions promote the int to
+	// the FP side (`2 * 1.5f32` is 3.0f32), same rule as C.
+	if (a_int && b_fp)
+		return b;
+	if (b_int && a_fp)
+		return a;
+	return a->kind == b->kind ? a : NULL;
+}

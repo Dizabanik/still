@@ -1,0 +1,295 @@
+#include "internal.h"
+
+static ASTNode *parser_unary_inner(Parser *p);
+static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs);
+
+// 2. Implement parse_unary
+ASTNode *parser_unary(Parser *p) {
+	Token start=p->cur;
+	ASTNode *node;
+	node=parser_unary_inner(p);
+	if (node && (start.type==TOK_STAR || start.type==TOK_AMP || start.type==TOK_MINUS ||
+		start.type==TOK_BANG || start.type==TOK_TILDE || start.type==TOK_DOTDOT ||
+		start.type==TOK_DOTDOTEQ || start.type==TOK_RECV)) {
+		node->line=start.line; node->column=(int)start.posA; node->span_length=(int)start.len;
+	}
+	return node;
+}
+
+static ASTNode *parser_unary_inner(Parser *p) {
+	if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ) {
+		int is_inc = (p->cur.type == TOK_DOTDOTEQ);
+		parser_advance(p);
+		ASTNode *rnode = arena_alloc(p->arena, sizeof(ASTNode));
+		rnode->type = NODE_RANGE;
+		rnode->data.range.left = NULL;
+		rnode->data.range.right = parser_unary(p);
+		rnode->data.range.is_inclusive = is_inc;
+		rnode->data_type = rnode->data.range.right ? rnode->data.range.right->data_type : NULL;
+		return rnode;
+	}
+	// Prefix channel receive: `<-ch` yields the next element (IDEAS 3).
+	if (p->cur.type == TOK_RECV) {
+		parser_advance(p);
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = NODE_RECV;
+		n->data.recv.chan = parser_unary(p);
+		Type *ct = n->data.recv.chan->data_type;
+		n->data_type = (ct && ct->inner) ? ct->inner : NULL;
+		return n;
+	}
+	if (p->cur.type == TOK_STAR) {
+		parser_advance(p); // Eat '*'
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = NODE_DEREF;
+		n->data.deref.expr = parser_unary(p); // Recurse for **ptr
+
+		// Type Inference: If expr is T*, this node is T
+		if (n->data.deref.expr->data_type &&
+			(n->data.deref.expr->data_type->kind == TYPE_PTR ||
+			 n->data.deref.expr->data_type->kind == TYPE_OWNER ||
+			 n->data.deref.expr->data_type->kind == TYPE_REF)) {
+			n->data_type = n->data.deref.expr->data_type->inner;
+		}
+		return n;
+	} else if (p->cur.type == TOK_AMP) {
+		parser_advance(p); // Eat '&'
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = NODE_AMP;
+		n->data.deref.expr = parser_unary(p); // Recurse for &&var
+
+		Type *inner = n->data.deref.expr->data_type;
+		if (inner) {
+			Type *ptr = arena_alloc(p->arena, sizeof(Type));
+			ptr->kind = TYPE_PTR;
+			ptr->inner = inner;
+			n->data_type = ptr;
+		}
+		return n;
+	} else if (p->cur.type == TOK_MINUS || p->cur.type == TOK_BANG ||
+			   p->cur.type == TOK_TILDE) {
+		// Unary minus / logical not / bitwise not. Desugared to binary ops
+		// so codegen needs no new node kinds: -x => 0 - x, !x => x == 0,
+		// ~x => x ^ all-ones.
+		int op = p->cur.type;
+		int operator_line = p->cur.line;
+		parser_advance(p);
+		ASTNode *operand = parser_unary(p);
+		if (op == TOK_MINUS && operand->type == NODE_LITERAL && operand->data_type &&
+			(operand->data_type->kind == TYPE_F16 || operand->data_type->kind == TYPE_BF16 ||
+			 operand->data_type->kind == TYPE_F32 || operand->data_type->kind == TYPE_F64)) {
+			operand->data.literal.f_val = -operand->data.literal.f_val;
+			return operand;
+		}
+
+		if (op == TOK_MINUS && operand->type == NODE_LITERAL &&
+			operand->data_type &&
+			(operand->data_type->kind == TYPE_U32 ||
+			 operand->data_type->kind == TYPE_U64) &&
+			operand->data.literal.i64_val > 0) {
+			// Negative int literal: fold to a signed literal directly
+			// instead of `0 - x` (which would keep u32 typing and turn
+			// shifts/comparisons unsigned). u64-typed literals (2147483648
+			// and up) become i64 so -2147483648 keeps its sign.
+			long long neg = -operand->data.literal.i64_val;
+			operand->data.literal.i64_val = neg;
+			operand->data.literal.i_val = (int)neg;
+			operand->data_type = arena_alloc(p->arena, sizeof(Type));
+			operand->data_type->kind =
+				neg < INT32_MIN ? TYPE_I64 : TYPE_I32;
+			return operand;
+		}
+
+		ASTNode *uov = parser_try_unary_op_overload(p, op, operand);
+		if (uov)
+			return uov;
+
+		if (op == TOK_TILDE) {
+			// ~x => x ^ (-1): all-ones of the operand's width. The literal
+			// carries the operand type so the folder handles it at comptime.
+			// -1 stored as i64_val keeps every bit set at any width.
+			// Bare var refs carry no parse-time type: resolve from the decl
+			// table now or `let v = ~x;` infers u32 and truncates.
+			if (!operand->data_type &&
+				operand->type == NODE_VAR_REF) {
+				ASTNode *decl = parser_find_decl(p,
+					operand->data.var_ref.name);
+				if (decl && decl->data_type)
+					operand->data_type = decl->data_type;
+			}
+			ASTNode *ones = arena_alloc(p->arena, sizeof(ASTNode));
+			ones->type = NODE_LITERAL;
+			ones->data.literal.i_val = -1;
+			ones->data.literal.i64_val = -1;
+			ones->data_type = operand->data_type;
+
+			ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+			n->type = NODE_BINARY_OP;
+			n->data.bin_op.op = TOK_CARET;
+			n->line = operator_line;
+			n->data.bin_op.left = operand; // note: operand on the LEFT
+			n->data.bin_op.right = ones;
+			n->data_type = operand->data_type;
+			return n;
+		}
+
+		ASTNode *zero = arena_alloc(p->arena, sizeof(ASTNode));
+		zero->type = NODE_LITERAL;
+		zero->data.literal.i_val = 0;
+		zero->data.literal.i64_val = 0;
+		zero->data_type = operand->data_type;
+
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = NODE_BINARY_OP;
+		n->data.bin_op.op = (op == TOK_MINUS) ? TOK_MINUS : TOK_ISEQ;
+		n->data.bin_op.unary_negation = op == TOK_MINUS;
+		n->line = operator_line;
+		n->data.bin_op.left = zero;
+		n->data.bin_op.right = operand;
+		n->data_type = (op == TOK_MINUS) ? operand->data_type
+										 : parser_bool_result_type(p);
+		return n;
+	}
+	return parser_postfix(p); // Fall through to postfix/primary
+}
+
+static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
+	while (1) {
+		int tok_prec = -1;
+		if (p->cur.type == TOK_ANDAND)
+			tok_prec = 3;
+		if (p->cur.type == TOK_OROR)
+			tok_prec = 2;
+		if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ)
+			tok_prec = 3;
+		if (p->cur.type == TOK_PIPE)
+			tok_prec = 4; // bitwise: | < ^ < & < compare (C convention)
+		if (p->cur.type == TOK_CARET)
+			tok_prec = 6;
+		if (p->cur.type == TOK_AMP)
+			tok_prec = 7;
+		if (p->cur.type == TOK_PLUS || p->cur.type == TOK_MINUS)
+			tok_prec = 10;
+		if (p->cur.type == TOK_SHL || p->cur.type == TOK_SHR)
+			tok_prec = 9; // below +/-, above & (C convention)
+		if (p->cur.type == TOK_STAR || p->cur.type == TOK_SLASH ||
+			p->cur.type == TOK_PERCENT)
+			tok_prec = 20;
+		if (p->cur.type == TOK_LANGLE || p->cur.type == TOK_RANGLE ||
+			p->cur.type == TOK_ISEQ || p->cur.type == TOK_NOTEQ ||
+			p->cur.type == TOK_LEQ || p->cur.type == TOK_REQ)
+			tok_prec = 5;
+		if (p->cur.type == TOK_TILDE_EQ)
+			tok_prec = 2;
+		if (p->cur.type == TOK_RECV && lhs) {
+			// `ch <- v` channel send: the RECV token in operator position
+			// after an expression is the send arrow.
+			parser_advance(p);
+			ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+			n->type = NODE_SEND;
+			n->data.send.chan = lhs;
+			n->data.send.value = parser_expr(p);
+			return n;
+		}
+		if (p->cur.type == TOK_QUESTION)
+			tok_prec = 1; // ternary: lowest, checked below
+		if (tok_prec < expr_prec)
+			return lhs;
+		// Ternary: lowest precedence, right-associative. `a ? b : c ? d
+		// : e` parses as `a ? b : (c ? d : e)` -- the else branch is
+		// itself parsed as a full expression.
+		if (p->cur.type == TOK_QUESTION) {
+			parser_advance(p);
+			ASTNode *then_expr = parser_expr(p);
+			parser_consume(p, TOK_COLON, "Expected ':' in ternary");
+			ASTNode *else_expr = parser_expr(p);
+			ASTNode *ternary = arena_alloc(p->arena, sizeof(ASTNode));
+			ternary->type = NODE_TERNARY;
+			ternary->data.ternary.cond = lhs;
+			ternary->data.ternary.then_expr = then_expr;
+			ternary->data.ternary.else_expr = else_expr;
+			// The ternary's type is its arms' type (they must agree);
+			// without this, `let s = c ? "a" : "b"` inferred u32 and the
+			// {ptr,len} view failed every later coercion.
+			ternary->data_type = then_expr->data_type
+									 ? then_expr->data_type
+									 : else_expr->data_type;
+			lhs = ternary;
+			continue;
+		}
+		int op = p->cur.type;
+		int operator_line = p->cur.line;
+		int operator_column=(int)p->cur.posA,operator_length=(int)p->cur.len;
+		parser_advance(p);
+		// Precedence climbing: parse the RHS with strictly higher
+		// precedence so `a - b - c` groups left and `a || b == c` binds
+		// the comparison into the RHS of ||.
+		ASTNode *rhs = NULL;
+		if (op == TOK_DOTDOT && (p->cur.type == TOK_RBRACKET || p->cur.type == TOK_RPAREN ||
+								 p->cur.type == TOK_SEMICOLON || p->cur.type == TOK_COMMA)) {
+			rhs = NULL;
+		} else {
+			rhs = parser_binop_rhs(p, tok_prec + 1, parser_unary(p));
+		}
+		if (op == TOK_DOTDOT || op == TOK_DOTDOTEQ) {
+			ASTNode *rnode = arena_alloc(p->arena, sizeof(ASTNode));
+			rnode->type = NODE_RANGE;
+			rnode->data.range.left = lhs;
+			rnode->data.range.right = rhs;
+			rnode->data.range.is_inclusive = (op == TOK_DOTDOTEQ);
+			rnode->data_type = lhs ? lhs->data_type : (rhs ? rhs->data_type : NULL);
+			lhs = rnode;
+		} else if (op == TOK_TILDE_EQ) {
+			ASTNode *pour = arena_alloc(p->arena, sizeof(ASTNode));
+			pour->type = NODE_SET_POUR;
+			pour->data.set_pour.target = lhs;
+			pour->data.set_pour.value = rhs;
+			lhs = pour;
+		} else {
+			// Whitelisted operator overloading (IDEAS 1.1): a struct with
+			// the matching self_* method turns the binop into that call.
+			ASTNode *ov = parser_try_op_overload(p, op, lhs, rhs);
+			if (ov) {
+				lhs = ov; // becomes the LHS of any following operator
+				continue;
+			}
+			ASTNode *bin = arena_alloc(p->arena, sizeof(ASTNode));
+			bin->type = NODE_BINARY_OP;
+			bin->line = operator_line;
+			bin->column=operator_column; bin->span_length=operator_length;
+			bin->data.bin_op.op = op;
+			bin->data.bin_op.left = lhs;
+			bin->data.bin_op.right = rhs;
+			switch (op) {
+			case TOK_LANGLE: case TOK_RANGLE: case TOK_LEQ:
+			case TOK_REQ: case TOK_ISEQ: case TOK_NOTEQ:
+			case TOK_ANDAND: case TOK_OROR:
+				bin->data_type = parser_bool_result_type(p);
+				break;
+			default:
+				{
+					Type *base_type=parser_deduce_node_type(p,lhs);
+					if (op==TOK_PLUS && base_type && (base_type->kind==TYPE_OWNER || base_type->kind==TYPE_REF)) {
+						Type *view=arena_alloc(p->arena,sizeof(*view)); *view=*base_type; view->kind=TYPE_REF;
+						bin->data_type=view;
+						break;
+					}
+				}
+				// Arithmetic/bitwise: promote to the wider operand type.
+				// Shifts take their width from the LHS only.
+				if (op == TOK_SHL || op == TOK_SHR)
+					bin->data_type = lhs->data_type;
+				else
+					bin->data_type =
+						parser_unify_types(p, lhs->data_type, rhs->data_type);
+				break;
+			}
+			lhs = bin;
+		}
+	}
+}
+
+ASTNode *parser_expr(Parser *p) {
+	ASTNode *lhs = parser_unary(p); // Changed from parse_postfix(p)
+	return parser_binop_rhs(p, 0, lhs);
+}

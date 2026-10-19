@@ -80,17 +80,17 @@ execute_process(COMMAND ${LLVM_CONFIG_EXECUTABLE} --ldflags --link-shared --libs
 	COMMAND_ERROR_IS_FATAL ANY)
 separate_arguments(LLVM_LIBS NATIVE_COMMAND "${LLVM_LIBS}")
 
-file(GLOB STILL_SRC CONFIGURE_DEPENDS src/*.c)
-file(GLOB STILL_CODEGEN_SRC CONFIGURE_DEPENDS src/codegen/*.c)
+# One explicit manifest is shared with Make; runtimes are not compiler sources.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/sources.list")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/sources.list" STILL_SRC REGEX "^[^#].*\\.c$")
 
 add_executable(still
 	${IO_HEADER}
 	${MEMORY_HEADER}
 	${MEMORY_METRICS_HEADER}
 	${STILL_SRC}
-	${STILL_CODEGEN_SRC}
 	timbr/timbr.c)
-target_include_directories(still PRIVATE ${CMAKE_BINARY_DIR}/generated include timbr src/codegen)
+target_include_directories(still PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
 target_compile_definitions(still PRIVATE STILL_VERSION="${STILL_VERSION}")
 target_compile_options(still PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS}
 	$<$<CONFIG:Release>:-O3>)
@@ -106,9 +106,8 @@ add_executable(still_debug EXCLUDE_FROM_ALL
 	${MEMORY_HEADER}
 	${MEMORY_METRICS_HEADER}
 	${STILL_SRC}
-	${STILL_CODEGEN_SRC}
 	timbr/timbr.c)
-target_include_directories(still_debug PRIVATE ${CMAKE_BINARY_DIR}/generated include timbr src/codegen)
+target_include_directories(still_debug PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
 target_compile_options(still_debug PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS} -g -O0)
 target_compile_definitions(still_debug PRIVATE STILL_DEBUG=1 STILL_VERSION="${STILL_VERSION}")
 target_link_libraries(still_debug PRIVATE ${LLVM_LIBS})
@@ -158,6 +157,8 @@ set_tests_properties(unit PROPERTIES TIMEOUT ${STILL_UNIT_TEST_TIMEOUT})
 add_test(NAME harness
 	COMMAND ${Python3_EXECUTABLE} -m unittest discover
 		-s ${CMAKE_SOURCE_DIR}/scripts/harness_tests -v)
+add_test(NAME source-layout COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_source_layout.py)
 endif()
 
 # Benchmarks build every language from source and verify output before timing.

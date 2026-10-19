@@ -28,7 +28,9 @@
 *.gcda
 *.gcno
 /optimization.json
-/src/codegen/wky_runtime_bc.h
+wky_runtime_bc.h
+wky_memory_bc.h
+wky_memory_metrics_bc.h
 
 # Historical benchmark executables; source triples remain versioned.
 /bench/*_c

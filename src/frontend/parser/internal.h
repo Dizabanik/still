@@ -1,0 +1,128 @@
+#ifndef STILL_PARSER_INTERNAL_H
+#define STILL_PARSER_INTERNAL_H
+
+#include "still/parser.h"
+#include "still/diagnostics.h"
+#include "timbr.h"
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Private parser interface. Only cross-module operations belong here.
+void parser_report_error(Parser *p, const char *fmt, ...);
+void parser_report_declaration_style_error(Parser *p);
+void parser_synchronize(Parser *p);
+int parser_is_likely_cast(Parser *p);
+ASTNode *parser_clone_and_subst_node(Parser *p, ASTNode *src, int param_count,
+                                     char **params, Type **concretes,
+                                     const char *gen_struct, const char *inst_struct);
+int parser_is_enum_name(Parser *p, const char *name);
+EnumVariant *parser_find_enum_variant_in_parser(Parser *p, const char *enum_name, const char *variant_name);
+const char *parser_find_enum_name_by_variant(Parser *p, const char *variant_name);
+Type *parser_type(Parser *p);
+Type *parser_bool_result_type(Parser *p);
+ASTNode *parser_try_unary_op_overload(Parser *p, int op, ASTNode *operand);
+ASTNode *parser_try_op_overload(Parser *p, int op, ASTNode *lhs,
+								ASTNode *rhs);
+Type *parser_unify_types(Parser *p, Type *a, Type *b);
+ASTNode *parser_unary(Parser *p);
+int parser_is_soa_struct_var(Parser *p, const char *name);
+Type *parser_find_field_type(Parser *p, Type *struct_t, const char *field);
+Type *parser_find_struct_type_by_name(Parser *p, const char *name);
+const char *parser_type_to_suffix(Arena *arena, Type *t);
+Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count);
+Type *parser_clone_and_subst_type(Arena *arena, Type *src, int param_count,
+								   char **params, Type **concretes,
+								   const char *gen_struct,
+								   const char *inst_struct);
+char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
+										  Type **concretes, int concrete_count);
+int parser_fn_sig_known(Parser *p, const char *name);
+int parser_promoted_method_lookup(Parser *p, const char *outer,
+								  const char *method, int depth,
+								  char *out_struct, size_t ssz,
+								  char *out_path, size_t psz);
+int parser_peek_is_struct_literal(Parser *p);
+ASTNode *parser_struct_literal(Parser *p);
+ASTNode *parser_primary(Parser *p);
+Type *parser_deduce_node_type(Parser *p, ASTNode *n);
+Type *parser_call_return_type(Parser *p,int signature,ASTNode *arguments);
+void parser_desugar_print_call(Parser *p, ASTNode *call, ASTNode *head, int is_println);
+ASTNode *parser_postfix(Parser *p);
+ASTNode *parser_expr(Parser *p);
+ASTNode *parser_block(Parser *p);
+void parser_register_dependencies(Parser *p, ASTNode *expr,
+								  ASTNode *orbit_node);
+ASTNode *parser_grind(Parser *p);
+ASTNode *parser_destructuring_let(Parser *p);
+int parser_is_c_style_declaration(Parser *p);
+void parser_const_decl(Parser *p, ASTNode ***tail, const char *prefix,
+							 int is_pub);
+ASTNode *parser_statement(Parser *p);
+ASTNode *parser_match(Parser *p);
+ASTNode *parser_var_or_expr_no_semi(Parser *p);
+ASTNode *parser_expr_stmt_tail(Parser *p, ASTNode *expr,
+									 int need_semi);
+void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub);
+void parser_enum(Parser *p, ASTNode ***tail);
+
+// Token and registry helpers stay inline on the parser hot path.
+static inline bool parser_mark_error(Parser *p) {
+	if (p->panic_mode)
+		return false;
+	p->panic_mode = 1;
+	p->had_error = 1;
+	return true;
+}
+
+static inline void parser_advance(Parser *p) {
+	p->prev = p->cur;
+	p->cur = lexer_next(p->lexer);
+	if (p->cur.filename)
+		p->cur_module = p->cur.filename;
+	if (p->cur.type == TOK_ERROR)
+		parser_mark_error(p);
+}
+
+static inline void parser_consume(Parser *p, TokenType t, const char *err) {
+	if (p->cur.type == t)
+		parser_advance(p);
+	else
+		parser_report_error(p, err);
+}
+
+static inline ASTNode *parser_find_decl(Parser *p, const char *name) {
+	for (int i = p->decl_count - 1; i >= 0; i--) {
+		if (strcmp(p->decls[i].name, name) == 0)
+			return p->decls[i].node;
+	}
+	return NULL;
+}
+
+static inline int parser_is_type_token(TokenType t) {
+	return (t >= TOK_VOID && t <= TOK_F64) || t == TOK_IDENTIFIER ||
+		   t == TOK_LBRACKET; // [N]T arrays and []T slices
+}
+
+static inline int parser_is_ident_like(TokenType t) {
+	return t == TOK_IDENTIFIER || t == TOK_SET || t == TOK_DROP ||
+		   t == TOK_PRESS || t == TOK_FILTER || t == TOK_BREW ||
+		   t == TOK_SIP || t == TOK_ALIAS;
+}
+
+ASTNode *parser_variables_statement(Parser *p, int stmt_line, int is_c_style_decl);
+
+ASTNode *parser_if_statement(Parser *p);
+
+ASTNode *parser_while_statement(Parser *p);
+
+ASTNode *parser_for_statement(Parser *p);
+
+ASTNode *parser_switch_statement(Parser *p);
+
+ASTNode *parser_batch_statement(Parser *p);
+
+#endif

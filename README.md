@@ -107,7 +107,8 @@ for workload policies and measurement limits.
 
 | Path | Contents |
 | --- | --- |
-| `src/`, `include/` | Frontend, analysis, LLVM lowering, and compiler driver |
+| `src/frontend/`, `src/backend/` | Parser, semantic checks, and LLVM lowering |
+| `src/driver/`, `src/support/`, `include/still/` | Driver, shared support, and compiler interfaces |
 | `src/runtime/` | Embedded I/O and managed memory runtimes |
 | `timbr/` | Pinned diagnostics library submodule |
 | `tests/` | Executable contracts and future acceptance specifications |
@@ -116,6 +117,8 @@ for workload policies and measurement limits.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers changes and validation.
 [CODE_STYLE.md](CODE_STYLE.md) defines naming and code conventions.
+[Source architecture](docs/compiler-and-toolchain/source-architecture.md) maps
+the compiler modules and their dependency boundaries.
 [.github/REPOSITORY_SETUP.md](.github/REPOSITORY_SETUP.md) documents the required
 GitHub check and the tagged release process.
 

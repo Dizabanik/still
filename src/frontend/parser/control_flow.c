@@ -1,0 +1,280 @@
+#include "internal.h"
+
+
+ASTNode *parser_if_statement(Parser *p) {
+		parser_advance(p);
+		parser_consume(p, TOK_LPAREN, "Expected '(' after 'if'");
+		ASTNode *cond = parser_expr(p);
+		parser_consume(p, TOK_RPAREN, "Expected ')' after condition");
+
+		int branch_declarations=p->decl_count;
+		ASTNode *then_block = parser_statement(p);
+		p->decl_count=branch_declarations;
+		ASTNode *else_block = NULL;
+
+		if (p->cur.type == TOK_ELSE) {
+			parser_advance(p);
+			else_block = parser_statement(p);
+			p->decl_count=branch_declarations;
+		}
+
+		ASTNode *node = arena_alloc(p->arena, sizeof(ASTNode));
+		node->type = NODE_IF;
+		node->data.if_stmt.cond = cond;
+		node->data.if_stmt.then_block = then_block;
+		node->data.if_stmt.else_block = else_block;
+		return node;
+	}
+
+ASTNode *parser_while_statement(Parser *p) {
+		parser_advance(p);
+		parser_consume(p, TOK_LPAREN, "(");
+		ASTNode *cond = parser_expr(p);
+		parser_consume(p, TOK_RPAREN, ")");
+		ASTNode *body = parser_block(p);
+		ASTNode *loop = arena_alloc(p->arena, sizeof(ASTNode));
+		loop->type = NODE_WHILE;
+		loop->data.while_stmt.cond = cond;
+		loop->data.while_stmt.body = body;
+		return loop;
+	}
+
+ASTNode *parser_for_statement(Parser *p) {
+		parser_advance(p);
+		int has_paren = 0;
+		int is_for_in = 0;
+
+		if (p->cur.type == TOK_LPAREN) {
+			Lexer temp = *p->lexer;
+			Token t1 = lexer_next(&temp);
+			if (t1.type == TOK_IN) {
+				has_paren = 1;
+				is_for_in = 1;
+			} else if (t1.type == TOK_IDENTIFIER || t1.type == TOK_LET) {
+				Token t2 = lexer_next(&temp);
+				if (t2.type == TOK_IN) {
+					has_paren = 1;
+					is_for_in = 1;
+				} else if (t2.type == TOK_IDENTIFIER) {
+					Token t3 = lexer_next(&temp);
+					if (t3.type == TOK_IN) {
+						has_paren = 1;
+						is_for_in = 1;
+					}
+				}
+			}
+		} else {
+			is_for_in = 1;
+		}
+
+		if (is_for_in) {
+			if (has_paren)
+				parser_advance(p); // eat '('
+			if (p->cur.type == TOK_LET)
+				parser_advance(p); // optional 'let'
+			char *iter = p->cur.text;
+			parser_consume(p, TOK_IDENTIFIER, "Expected loop variable name");
+			parser_consume(p, TOK_IN, "Expected 'in'");
+			ASTNode *iter_expr = parser_expr(p);
+			if (has_paren)
+				parser_consume(p, TOK_RPAREN, "Expected ')'");
+			ASTNode *body = parser_block(p);
+
+			if (iter_expr && iter_expr->type == NODE_RANGE) {
+				ASTNode *start = iter_expr->data.range.left;
+				ASTNode *end = iter_expr->data.range.right;
+				int is_inc = iter_expr->data.range.is_inclusive;
+
+				if (!start) {
+					start = arena_alloc(p->arena, sizeof(ASTNode));
+					start->type = NODE_LITERAL;
+					start->data.literal.i_val = 0;
+					start->data.literal.i64_val = 0;
+					Type *i64_t = arena_alloc(p->arena, sizeof(Type));
+					i64_t->kind = TYPE_I64;
+					start->data_type = i64_t;
+				}
+
+				Type *idx_type = start->data_type ? start->data_type
+								: (end && end->data_type ? end->data_type : NULL);
+				if (!idx_type) {
+					idx_type = arena_alloc(p->arena, sizeof(Type));
+					idx_type->kind = TYPE_I64;
+				}
+
+				ASTNode *init = arena_alloc(p->arena, sizeof(ASTNode));
+				init->type = NODE_VAR_DECL;
+				init->data.var_decl.name = iter;
+				init->data.var_decl.init = start;
+				init->data.var_decl.is_const = 0;
+				init->data_type = idx_type;
+
+				ASTNode *iter_ref = arena_alloc(p->arena, sizeof(ASTNode));
+				iter_ref->type = NODE_VAR_REF;
+				iter_ref->data.var_ref.name = iter;
+				iter_ref->data_type = idx_type;
+
+				ASTNode *cond = arena_alloc(p->arena, sizeof(ASTNode));
+				cond->type = NODE_BINARY_OP;
+				cond->data.bin_op.op = is_inc ? TOK_LEQ : TOK_LANGLE;
+				cond->data.bin_op.left = iter_ref;
+				cond->data.bin_op.right = end;
+				cond->data_type = parser_bool_result_type(p);
+
+				ASTNode *step_ref = arena_alloc(p->arena, sizeof(ASTNode));
+				step_ref->type = NODE_VAR_REF;
+				step_ref->data.var_ref.name = iter;
+				step_ref->data_type = idx_type;
+
+				ASTNode *one_lit = arena_alloc(p->arena, sizeof(ASTNode));
+				one_lit->type = NODE_LITERAL;
+				one_lit->data.literal.i_val = 1;
+				one_lit->data.literal.i64_val = 1;
+				one_lit->data_type = idx_type;
+
+				ASTNode *add_one = arena_alloc(p->arena, sizeof(ASTNode));
+				add_one->type = NODE_BINARY_OP;
+				add_one->data.bin_op.op = TOK_PLUS;
+				add_one->data.bin_op.left = step_ref;
+				add_one->data.bin_op.right = one_lit;
+				add_one->data_type = idx_type;
+
+				ASTNode *step = arena_alloc(p->arena, sizeof(ASTNode));
+				step->type = NODE_ASSIGN;
+				step->data.assign.target = step_ref;
+				step->data.assign.value = add_one;
+
+				ASTNode *loop = arena_alloc(p->arena, sizeof(ASTNode));
+				loop->type = NODE_FOR;
+				loop->data.for_stmt.init = init;
+				loop->data.for_stmt.cond = cond;
+				loop->data.for_stmt.step = step;
+				loop->data.for_stmt.body = body;
+				return loop;
+			} else {
+				ASTNode *batch = arena_alloc(p->arena, sizeof(ASTNode));
+				batch->type = NODE_BATCH;
+				batch->data.batch.iterator_var = iter;
+				batch->data.batch.collection = iter_expr;
+				batch->data.batch.body = body;
+				return batch;
+			}
+		}
+
+		parser_consume(p, TOK_LPAREN, "(");
+		// for init; cond; step { body } -- any clause may be empty.
+		// Declarations and expression statements consume their own ';' via
+		// parse_statement/parse_expr_stmt_tail; an empty init consumes it
+		// here. After this block p->cur is always just past the first ';'.
+		ASTNode *init = NULL;
+		if (p->cur.type != TOK_SEMICOLON) {
+			init = parser_var_or_expr_no_semi(p);
+		} else
+			parser_consume(p, TOK_SEMICOLON, ";");
+
+		ASTNode *cond = NULL;
+		if (p->cur.type != TOK_SEMICOLON)
+			cond = parser_expr(p);
+		parser_consume(p, TOK_SEMICOLON, "Expected ';' after for condition");
+
+		ASTNode *step = NULL;
+		if (p->cur.type != TOK_RPAREN)
+			step = parser_expr_stmt_tail(p, parser_expr(p), 0);
+		parser_consume(p, TOK_RPAREN, ")");
+
+		ASTNode *body = parser_block(p);
+
+		ASTNode *loop = arena_alloc(p->arena, sizeof(ASTNode));
+		loop->type = NODE_FOR;
+		loop->data.for_stmt.init = init;
+		loop->data.for_stmt.cond = cond;
+		loop->data.for_stmt.step = step;
+		loop->data.for_stmt.body = body;
+		return loop;
+	}
+
+ASTNode *parser_switch_statement(Parser *p) {
+		parser_advance(p);
+		parser_consume(p, TOK_LPAREN, "(");
+		ASTNode *value = parser_expr(p);
+		parser_consume(p, TOK_RPAREN, ")");
+		parser_consume(p, TOK_LBRACE, "Expected '{' after switch value");
+
+		ASTNode *cases_head = NULL;
+		ASTNode **cases_tail = &cases_head;
+
+		int seen_default = 0;
+		while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+			int case_line = p->cur.line; // `case`/`default` keyword line
+			int is_default = 0;
+			ASTNode *case_expr = NULL;
+			if (p->cur.type == TOK_CASE) {
+				parser_advance(p);
+				case_expr = parser_expr(p);
+			} else if (p->cur.type == TOK_DEFAULT) {
+				parser_advance(p);
+				is_default = 1;
+				if (seen_default)
+					parser_report_error(p, "Duplicate 'default' in switch");
+				seen_default = 1;
+			} else {
+				parser_report_error(p,
+							 "Expected 'case' or 'default' inside switch");
+				break;
+			}
+			parser_consume(p, TOK_COLON, "Expected ':' after case label");
+
+			// Body: statements until the next case/default/close. C
+			// fallthrough semantics come free -- consecutive cases just run
+			// into each other because we don't emit anything between them.
+			ASTNode *body_head = NULL;
+			ASTNode **body_tail = &body_head;
+			while (p->cur.type != TOK_CASE && p->cur.type != TOK_DEFAULT &&
+				   p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+				ASTNode *s = parser_statement(p);
+				if (!s)
+					break;
+				*body_tail = s;
+				while (*body_tail)
+					body_tail = &(*body_tail)->next;
+			}
+
+			ASTNode *cs = arena_alloc(p->arena, sizeof(ASTNode));
+			cs->type = NODE_CASE;
+			cs->line = case_line;
+			cs->data.case_stmt.expr = case_expr;
+			// Wrap the statement chain in a NODE_BLOCK: codegen_stmt
+			// dispatches one node at a time, and only NODE_BLOCK iterates.
+			ASTNode *body_block = arena_alloc(p->arena, sizeof(ASTNode));
+			body_block->type = NODE_BLOCK;
+			body_block->data.block.stmts = body_head;
+			cs->data.case_stmt.body = body_block;
+
+			*cases_tail = cs;
+			cases_tail = &cs->next;
+			(void)is_default; // default == NULL expr
+		}
+		parser_consume(p, TOK_RBRACE, "Expected '}' to close switch");
+
+		ASTNode *sw = arena_alloc(p->arena, sizeof(ASTNode));
+		sw->type = NODE_SWITCH;
+		sw->data.switch_stmt.value = value;
+		sw->data.switch_stmt.cases = cases_head;
+		return sw;
+	}
+
+ASTNode *parser_batch_statement(Parser *p) {
+		parser_advance(p);
+		parser_consume(p, TOK_LPAREN, "(");
+		char *iter = p->cur.text;
+		parser_consume(p, TOK_IDENTIFIER, "Expected iterator var");
+		parser_consume(p, TOK_IN, "Expected 'in'");
+		ASTNode *coll = parser_expr(p);
+		parser_consume(p, TOK_RPAREN, ")");
+		ASTNode *batch = arena_alloc(p->arena, sizeof(ASTNode));
+		batch->type = NODE_BATCH;
+		batch->data.batch.iterator_var = iter;
+		batch->data.batch.collection = coll;
+		batch->data.batch.body = parser_block(p);
+		return batch;
+	}
