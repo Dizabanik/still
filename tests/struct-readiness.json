@@ -598,7 +598,7 @@
     {
       "id": "generic-swapped-layout",
       "kind": "run",
-      "source": "struct Pair(A,B){A first;B second;}\nimpl(X,Y) Pair(X,Y) {\n    fn Pair(Y,X) swap(self) { return Pair(Y,X){first:self.second,second:self.first}; }\n}\nfn main() {\n    Pair(i32,str) p={first:7,second:\"wide\"};\n    Pair(str,i32) q=p.swap();\n    println(\"{q.first} {q.second} {sizeof(p)==sizeof(q)}\");\n    return 0;\n}\n",
+      "source": "struct Pair(A,B){A first;B second;}\nimpl(X,Y) Pair(X,Y) {\n    fn Pair(Y,X) swap(self) { return Pair(Y,X){first:self.second,second:self.first}; }\n    fn original(self) Pair(X,Y) { return self; }\n}\nfn main() {\n    Pair(i32,str) p={first:7,second:\"wide\"};\n    Pair(str,i32) q=p.original().swap();\n    println(\"{q.first} {q.second} {sizeof(p)==sizeof(q)}\");\n    return 0;\n}\n",
       "stdout": "wide 7 true\n"
     },
     {

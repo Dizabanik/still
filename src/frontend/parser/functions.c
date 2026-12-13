@@ -75,6 +75,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			lexer_next(&look);
 			int depth = 1;
 			Token token = lexer_next(&look);
+			int starts_receiver = prefix && token.type == TOK_IDENTIFIER && !strcmp(token.text, "self");
 			TokenType previous = TOK_LPAREN;
 			while (token.type != TOK_EOF && token.type != TOK_LBRACE &&
 				token.type != TOK_SEMICOLON && token.type != TOK_ERROR) {
@@ -89,7 +90,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 				previous = token.type;
 				token = lexer_next(&look);
 			}
-			if (!depth && previous != TOK_LPAREN) {
+			if (!depth && previous != TOK_LPAREN && !starts_receiver) {
 				token = lexer_next(&look);
 				while (token.type == TOK_COLON && lexer_peek(&look).type == TOK_COLON) {
 					lexer_next(&look);
