@@ -13,7 +13,7 @@ import tempfile
 from bench_memory import ROOT, digest, invoke
 from bench_process import run_measured
 
-CORPUS_VERSION=2
+CORPUS_VERSION=3
 SEED=42
 
 def corpus(functions,depth=0,managed=False):
@@ -21,7 +21,9 @@ def corpus(functions,depth=0,managed=False):
         'fn i64 input() { str text=std.process.arg_at(1); i64 value=0; '
         'for (i64 i=0;i<text.len;i+=1) { value=value*10+(i64)text[i]-48; } return value; }\n']
     if managed:
-        parts.append('struct Box(T) { T value; }\n')
+        parts.append('struct Box(T) { T value; }\n'
+                     'struct Row(T) { Box(ref<T>) boxed; }\n'
+                     'impl Row(T) { fn T first(self*) { return self.boxed.value[0]; } }\n')
     if depth:
         parts.append('fn T level_0(T x) { return x; }\n')
         for i in range(1,depth+1):
@@ -36,10 +38,10 @@ def corpus(functions,depth=0,managed=False):
     ref<i64> view=ref_of(rows[0]);
     const ref<i64> fixed=view;
     [2]ref<i64> views={{}}; views[0]=view; views[1]=fixed;
-    Box(ref<i64>) boxed={{value:view}};
+    Row(i64) row={{boxed:Box(ref<i64>){{value:view}}}};
     stable(view) {{
         view[0]=x+{i}; view[1]=x*{i+1};
-        return boxed.value[0]+views[1][1];
+        return row.first()+views[1][1];
     }}
 }}
 ''')

@@ -59,8 +59,8 @@ ASTNode *parser_try_unary_op_overload(Parser *p, int op, ASTNode *operand) {
 	if (!method) return NULL;
 	Type *ot = parser_operand_struct_type(p, operand);
 	if (!ot) return NULL;
-	char mangled[256];
-	snprintf(mangled, sizeof(mangled), "%s__%s", ot->name, method);
+	parser_require_impls(p, ot->name);
+	char *mangled = parser_qualified_name(p, ot->name, "__", method);
 	if (!parser_fn_sig_known(p, mangled)) return NULL;
 	ASTNode *call = arena_alloc(p->arena, sizeof(ASTNode));
 	call->type = NODE_CALL;
@@ -103,26 +103,11 @@ ASTNode *parser_try_op_overload(Parser *p, int op, ASTNode *lhs,
 		return NULL;
 	// Both overloaded but different structs: ambiguity is the user's to
 	// resolve by defining exactly one; prefer LHS when both match.
-	char mangled[256];
-	snprintf(mangled, sizeof(mangled), "%s__%s", recv->name, method);
-	if (!parser_fn_sig_known(p, mangled)) {
-		if (op == TOK_PERCENT) {
-			snprintf(mangled, sizeof(mangled), "%s__self_rem", recv->name);
-		}
-		if (!parser_fn_sig_known(p, mangled)) {
-			if (!lt && rt) {
-				snprintf(mangled, sizeof(mangled), "%s__%s", rt->name,
-						 method);
-				if (!parser_fn_sig_known(p, mangled) && op == TOK_PERCENT) {
-					snprintf(mangled, sizeof(mangled), "%s__self_rem", rt->name);
-				}
-				if (!parser_fn_sig_known(p, mangled))
-					return NULL;
-			} else {
-				return NULL;
-			}
-		}
-	}
+    parser_require_impls(p, recv->name);
+    char *mangled = parser_qualified_name(p, recv->name, "__", method);
+    if (!parser_fn_sig_known(p, mangled) && op == TOK_PERCENT)
+        mangled = parser_qualified_name(p, recv->name, "__", "self_rem");
+    if (!parser_fn_sig_known(p, mangled)) return NULL;
 
 	// Build `Struct__method(lhs, rhs)` as an ordinary call node.
 	ASTNode *call = arena_alloc(p->arena, sizeof(ASTNode));

@@ -13,9 +13,11 @@ int wky_types_same(Type *a, Type *b) {
 				return 0;
 			// Structs/chans have no further structure to compare here;
 			// the name is the identity.
-            return a->kind == TYPE_STRUCT || a->kind == TYPE_ALIAS || a->kind == TYPE_ENUM
-					   ? 1
-					   : wky_types_same(a->inner, b->inner);
+            if (a->kind == TYPE_CHAN || a->kind == TYPE_ALIAS) return wky_types_same(a->inner, b->inner);
+            if (a->argument_count != b->argument_count) return 0;
+            for (int i = 0; i < a->argument_count; ++i)
+                if (!wky_types_same(a->arguments[i], b->arguments[i])) return 0;
+            return 1;
 		}
 		if (a->kind == TYPE_ARRAY && a->array_len != b->array_len)
 			return 0;

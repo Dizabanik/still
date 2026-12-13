@@ -2,10 +2,10 @@
 static void error(StillCompiler *c, ASTNode *n, const char *message);
 
 int wky_is_managed(Type *t) {
-    return t && (t->kind == TYPE_OWNER || t->kind == TYPE_REF || t->kind == TYPE_ARENA || t->kind==TYPE_HANDLE);
+    return t && (t->kind == TYPE_OWNER || t->kind == TYPE_REF || t->kind == TYPE_ARENA || t->kind == TYPE_HANDLE || t->kind == TYPE_RESOURCE);
 }
 int wky_is_owner(Type *t) {
-    return t && (t->kind == TYPE_OWNER || t->kind == TYPE_ARENA || t->kind==TYPE_HANDLE);
+    return t && (t->kind == TYPE_OWNER || t->kind == TYPE_ARENA || t->kind == TYPE_HANDLE || t->kind == TYPE_RESOURCE);
 }
 static int contains(StillCompiler *c, Type *t, int owners_only, Type **path, unsigned depth) {
     if (!t) return 0;
@@ -158,7 +158,7 @@ static LLVMValueRef element_size(StillCompiler *c, Type *type) {
 static int managed_element(StillCompiler *c, Type *t, int depth) {
     if (!t || depth>64) return 0;
     t=wky_resolve_type(c,t);
-    if (t->kind==TYPE_OWNER || t->kind==TYPE_REF || t->kind==TYPE_HANDLE ||
+    if (t->kind==TYPE_OWNER || t->kind==TYPE_REF || t->kind==TYPE_HANDLE || t->kind==TYPE_RESOURCE ||
         (t->kind>=TYPE_BOOL && t->kind<=TYPE_F64)) return 1;
     if (t->kind==TYPE_ARRAY) return managed_element(c,t->inner,depth+1);
     if (t->kind==TYPE_CHAN) return managed_element(c,t->inner,depth+1);
@@ -378,7 +378,8 @@ LLVMValueRef wky_memory_take_value(StillCompiler *c, ASTNode *n, LLVMValueRef sl
 }
 void wky_memory_stable(StillCompiler *c, ASTNode *n) {
     ASTNode *reference = n->data.stable.reference;
-    if (reference->type != NODE_VAR_REF || !wky_is_managed(wky_expr_type(c, reference)))
+    Type *type = wky_expr_type(c, reference);
+    if (reference->type != NODE_VAR_REF || !wky_is_managed(type) || type->kind == TYPE_RESOURCE)
         error(c, n, "stable expects a named owner or reference");
     LLVMValueRef value = wky_memory_value(c, reference);
     LLVMValueRef guard = spill(c, value);
@@ -437,7 +438,55 @@ LLVMValueRef wky_memory_binary(StillCompiler *c, ASTNode *n) {
     error(c,n,"managed references support equality and forward offsets within their extent");
     return NULL;
 }
+static LLVMValueRef resource_builtin(StillCompiler *c, ASTNode *n, int adopt) {
+    ASTNode *arg = n->data.call.args;
+    if (!arg || (adopt ? !arg->next || arg->next->next : arg->next != NULL)) {
+        still_error(STILL_E_ARITY, n, "%s expects %u arguments",
+                    adopt ? "adopt_resource" : "resource_address", adopt ? 2 : 1);
+        exit(1);
+    }
+    wky_require_unsafe(c, n, adopt ? "adopting a raw resource" : "accessing a raw resource address");
+    Type *type = wky_expr_type(c, arg);
+    if (!adopt) {
+        if (!type || type->kind != TYPE_RESOURCE) error(c, n, "resource_address requires a resource lvalue");
+        if (arg->type != NODE_VAR_REF && arg->type != NODE_MEMBER_ACCESS &&
+            arg->type != NODE_INDEX && arg->type != NODE_DEREF)
+            error(c, n, "resource_address requires a resource lvalue");
+        LLVMValueRef slot = get_address(c, arg, NULL);
+        if (!slot) error(c, n, "resource_address requires a resource lvalue");
+        return call_runtime(c, n, "__wky_mem_resource_address", ptr(c), &slot, 1);
+    }
+
+    ASTNode *cleanup = arg->next;
+    const char *name = cleanup->type == NODE_VAR_REF ? cleanup->data.var_ref.name : NULL;
+    LLVMValueRef callback = name ? LLVMGetNamedFunction(c->module, name) : NULL;
+    FunctionSignature *signature = callback ? wky_source_signature(c, callback) : NULL;
+    ASTNode *parameter = signature ? signature->declaration->data.func.args : NULL;
+    int valid_callback = signature && !signature->declaration->data.func.is_drip &&
+        !signature->declaration->data.func.has_receiver &&
+        wky_member_visible(signature->declaration, n->module_name) &&
+        signature->return_type && signature->return_type->kind == TYPE_VOID &&
+        parameter && !parameter->next;
+    if (!valid_callback) error(c, cleanup, "resource cleanup must name a visible Whisky function taking one raw pointer and returning void");
+    LLVMValueRef address = codegen_expr(c, arg);
+    // Foreign calls can establish their source type only once lowered.
+    type = wky_expr_type(c, arg);
+    if (!type || type->kind != TYPE_PTR || type->borrowed ||
+        LLVMGetTypeKind(LLVMTypeOf(address)) != LLVMPointerTypeKind ||
+        !wky_types_same(type, wky_resolve_type(c, parameter->data_type))) {
+        error(c, n, "adopt_resource requires a raw pointer and a cleanup function with the same pointer type");
+    }
+    LLVMTypeRef rt = ref_type(c), i32 = LLVMInt32TypeInContext(c->context);
+    LLVMValueRef out = create_entry_block_alloca(c, rt, "adopted_resource");
+    LLVMValueRef args[] = {out, address, callback};
+    LLVMValueRef ok = call_runtime(c, n, "__wky_mem_adopt", i32, args, 3);
+    emit_check_or_trap(c, n, cond_to_bool(c, ok), "resource adoption failed");
+    return LLVMBuildLoad2(c->builder, rt, out, "resource");
+}
+
 LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) {
+    if (!strcmp(name, "adopt_resource")) return resource_builtin(c, n, 1);
+    if (!strcmp(name, "resource_address")) return resource_builtin(c, n, 0);
     const char *names[] = {"own", "try_own", "ref_of", "move", "clone", "try_clone", "release",
         "ref_slice", "mem_len", "allocated", "arena", "arena_new", "try_arena_new", "remove",
         "mem_budget", "mem_metric", "resize", "try_resize", "mem_capacity", "cancel", NULL};
@@ -464,6 +513,9 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         if (strcmp(name,"allocated") && strcmp(name,"move") && strcmp(name,"release"))
             error(c,n,"coroutine handles support move, cancel, release and allocated");
     }
+    if (at && at->kind == TYPE_RESOURCE &&
+        strcmp(name, "allocated") && strcmp(name, "move") && strcmp(name, "release"))
+        error(c, n, "resources support move, release and allocated");
     if (!strcmp(name,"cancel")) error(c,n,"cancel requires a coroutine handle");
     if (a && a->type == NODE_VAR_REF && !at) (void)get_address(c,a,NULL);
     if (!strcmp(name,"resize") || !strcmp(name,"try_resize")) {
@@ -535,7 +587,7 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         if (!strcmp(name,"move"))
             call_runtime(c,n,"__wky_mem_value_take",vi,args,4);
         else {
-            if (wky_value_contains_handle(c,at)) error(c,n,"coroutine handles cannot be cloned; move the owning value instead");
+            if (wky_value_contains_external_owner(c,at)) error(c,n,"coroutine handles cannot be cloned, and neither can resources; move the owning value instead");
             if (wky_value_contains_arena(c,at)) error(c,n,"arenas cannot be cloned; move the owning value instead");
             LLVMValueRef ok=call_runtime(c,n,"__wky_mem_value_clone",i32,args,4);
             if (!strcmp(name,"clone")) emit_check_or_trap(c,n,cond_to_bool(c,ok),"owned value clone failed");
@@ -606,7 +658,7 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
                                element_size(c, at->inner)};
         call_runtime(c,n, "__wky_mem_slice", vi, args, 5);
     } else {
-        if (wky_value_contains_handle(c,at)) error(c,n,"coroutine handles cannot be cloned; move the owning value instead");
+        if (wky_value_contains_external_owner(c,at)) error(c,n,"coroutine handles cannot be cloned, and neither can resources; move the owning value instead");
         if (!managed_element(c, at->inner, 0)) error(c, n, "clone requires supported managed elements");
         LLVMValueRef args[] = {out, in};
         LLVMValueRef ok = call_runtime(c,n, "__wky_mem_clone", i32, args, 2);

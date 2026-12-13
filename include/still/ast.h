@@ -34,7 +34,8 @@ typedef enum {
 	TYPE_REF,
 	TYPE_ARENA,
 	TYPE_OPTION,
-	TYPE_RESULT
+	TYPE_RESULT,
+	TYPE_RESOURCE
 } TypeKind;
 
 typedef struct Type {
@@ -47,6 +48,8 @@ typedef struct Type {
 	struct Type *error; // Error payload of result<T, E>
 	char *name;			// For struct/alias/enum names
 	long array_len;		// For [N]T fixed-size arrays
+	struct Type **arguments; // unresolved arguments of a generic struct application
+	int argument_count;
 } Type;
 
 typedef struct EnumVariant {
@@ -178,6 +181,7 @@ struct ASTNode {
 		struct {
 			char *name;
 			ASTNode *fields;
+			int is_complete; // fields are available to specialization
 			int is_soa; // @soa: fields stored as parallel arrays
 			char *type_param; // e.g. "T" for generic struct Box(T) (points to type_params[0])
 			char *type_params[8];
@@ -195,6 +199,9 @@ struct ASTNode {
 		struct {
 			char *struct_name;
 			ASTNode *methods;
+			void *member_tokens; // retained generic impl input
+			const char *interface_name;
+			const char *requirements[8]; // optional interface per generic parameter
 			char *type_param; // e.g. "T" for generic impl Box(T) (points to type_params[0])
 			char *type_params[8];
 			int type_param_count;
@@ -207,6 +214,7 @@ struct ASTNode {
 			// Struct FIELD default value (`f32 zoom = 1.0;` in a struct
 			// body). NULL for ordinary locals; only fields carry one.
 			ASTNode *field_default;
+			void *default_tokens; // parser input for specializing a generic field default
 		} var_decl;
 		struct {
 			struct ASTNode *target;

@@ -215,6 +215,11 @@ ASTNode *parser_destructuring_let(Parser *p) {
 
 // Inspect only tokens: speculative type parsing can instantiate structs and
 // mutate the declaration table. Stop at statement boundaries on malformed input.
+int parser_peek_projection(Parser *p) {
+	Lexer look = *p->lexer;
+	return lexer_next(&look).type == TOK_COLON && lexer_next(&look).type == TOK_COLON;
+}
+
 static int parser_generic_type_decl_follows(Parser *p, TokenType opening) {
 	Lexer look = *p->lexer;
 	lexer_next(&look); // '<' or '(' after the type name
@@ -235,7 +240,8 @@ static int parser_generic_type_decl_follows(Parser *p, TokenType opening) {
 			// Named struct instances share parse_type's postfix handling.
 			return after.type == TOK_IDENTIFIER ||
 				(opening == TOK_LPAREN &&
-				 (after.type == TOK_STAR || after.type == TOK_AMP || after.type == TOK_LBRACKET));
+				 (after.type == TOK_STAR || after.type == TOK_AMP || after.type == TOK_LBRACKET ||
+				  (after.type == TOK_COLON && lexer_peek(&look).type == TOK_COLON)));
 		}
 	}
 }
@@ -277,6 +283,7 @@ int parser_is_c_style_declaration(Parser *p) {
 	}
 	if (!parser_is_type_token(p->cur.type)) return 0;
 	Token next = lexer_peek(p->lexer);
+	if (next.type == TOK_COLON) return parser_peek_projection(p);
 	if (next.type == TOK_IDENTIFIER || next.type == TOK_STAR) return 1;
 	if (next.type == TOK_AMP) {
 		// A bound value followed by '&' is a bitwise expression, not

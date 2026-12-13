@@ -96,6 +96,43 @@ pointer scans a C string and requires `unsafe`. Source-written calls to private
 are reserved for generated code. Large formatting widths and precisions are
 handled without exceeding the print runtime's buffers.
 
+## External resources
+
+Use `resource` when an external API returns an owned pointer that needs a
+specific cleanup function. Adopt it inside `unsafe`. The callback must be a
+visible Whisky function of the form `fn void cleanup(T* pointer)` and accept
+the exact pointer type being adopted.
+
+```wky
+struct Buffer {
+    resource storage;
+}
+
+unsafe fn void free_bytes(u8* bytes) {
+    stdc.free(bytes);
+}
+
+fn Buffer allocate_buffer(u64 length) {
+    unsafe {
+        u8* bytes = (u8*)stdc.malloc(length);
+        return Buffer{storage:adopt_resource(bytes, free_bytes)};
+    }
+}
+```
+
+Adoption requires a non-null pointer whose cleanup responsibility transfers
+to the resource exactly once. Null input traps. If allocating the descriptor
+fails, Whisky calls the supplied callback before trapping.
+
+Resource fields are released when the containing value leaves scope, is
+replaced, or is explicitly released. A move transfers the cleanup obligation
+and clears the source. Resources and owning aggregates containing them
+cannot be cloned. `allocated(value)` inspects whether the slot is occupied.
+Inside `unsafe`, `resource_address(value)` validates a live resource lvalue
+and yields a raw `u8*`. Use it while the resource is live and keep cleanup
+with its unique owner. Cleanup callbacks may have arbitrary effects, so
+destroying a resource is rejected in a function promised to be `@noalloc`.
+
 ## Options and results
 
 `option<T>` provides `Some(T)` and `None`. `result<T, E>` provides `Ok(T)` and `Err(E)`. Values are constructed using `some(v)`, `none()`, `ok(v)`, and `err(e)`:

@@ -9,8 +9,10 @@ static ASTNode *parser_struct_lookup(void *context, const char *name) {
     return NULL;
 }
 
-static ASTNode *parser_function_lookup(void *context, const char *name) {
-    Parser *p=context;
+static ASTNode *parser_function_lookup(void *context, const char *type, const char *member) {
+    Parser *p = context;
+    parser_require_impls(p, type);
+    char *name = parser_qualified_name(p, type, "__", member);
     for (int i=p->fn_sig_count-1; i>=0; --i)
         if (!strcmp(p->fn_sigs[i].name,name) && p->fn_sigs[i].declaration)
             return p->fn_sigs[i].declaration;

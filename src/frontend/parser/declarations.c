@@ -16,6 +16,16 @@ static void template_layout(Parser *p, Type *type, ASTNode **path, size_t depth,
         template_layout(p,type->inner,path,depth,capacity);
         template_layout(p,type->error,path,depth,capacity);
     } else if (type->kind==TYPE_STRUCT && type->name) {
+        if (depth && !type->argument_count) {
+            ASTNode *owner = path[depth - 1];
+            for (int i = 0; i < owner->data.struct_decl.type_param_count; ++i)
+                if (!strcmp(type->name, owner->data.struct_decl.type_params[i])) return;
+        }
+        if (type->argument_count && !strcmp(type->name, "$$tuple")) {
+            for (int i = 0; i < type->argument_count; ++i)
+                template_layout(p, type->arguments[i], path, depth, capacity);
+            return;
+        }
         ASTNode *node=template_structure(p,type->name);
         if (!node) return; // A symbolic parameter or a type checked during specialization.
         for (size_t i=0; i<depth; ++i)
@@ -28,6 +38,24 @@ static void template_layout(Parser *p, Type *type, ASTNode **path, size_t depth,
         for (ASTNode *field=node->data.struct_decl.fields; field; field=field->next)
             template_layout(p,field->data_type,path,depth,capacity);
     }
+}
+
+static void validate_type_applications(Parser *p, Type *type) {
+    if (!type || p->had_error) return;
+    if (type->argument_count && strcmp(type->name, "$$tuple")) {
+        ASTNode *structure = template_structure(p, type->name);
+        if (!structure || !structure->data.struct_decl.type_param_count) {
+            parser_report_error_code(p, STILL_E_TYPE, "unknown generic struct '%s'", type->name);
+            return;
+        }
+        if (structure->data.struct_decl.type_param_count != type->argument_count) {
+            parser_report_error_code(p, STILL_E_ARITY, "wrong number of type arguments for '%s'", type->name);
+            return;
+        }
+    }
+    for (int i = 0; i < type->argument_count; ++i) validate_type_applications(p, type->arguments[i]);
+    validate_type_applications(p, type->inner);
+    validate_type_applications(p, type->error);
 }
 
 static void unique_parameters(Parser *p, char **names, int count) {
@@ -67,10 +95,12 @@ void parser_validate_declarations(Parser *p, ASTNode *program) {
         for (int j=0; j<p->struct_name_count; ++j)
             if (!strcmp(name,p->struct_names[j]))
                 parser_report_error_code(p,STILL_E_SCOPE,"duplicate type declaration '%s'",name);
-        for (ASTNode *field=node->data.struct_decl.fields; field; field=field->next)
+        for (ASTNode *field=node->data.struct_decl.fields; field; field=field->next) {
+            validate_type_applications(p, field->data_type);
             for (ASTNode *previous=node->data.struct_decl.fields; previous!=field; previous=previous->next)
                 if (!strcmp(field->data.var_decl.name,previous->data.var_decl.name))
                     parser_report_error_code(p,STILL_E_SCOPE,"duplicate field '%s' on generic struct '%s'",field->data.var_decl.name,name);
+        }
         Type type={.kind=TYPE_STRUCT,.name=(char*)name};
         template_layout(p,&type,path,0,capacity);
     }
@@ -81,10 +111,23 @@ void parser_validate_declarations(Parser *p, ASTNode *program) {
         if (!structure || structure->data.struct_decl.type_param_count!=impl->type_param_count) {
             parser_report_error_code(p,STILL_E_ARITY,"generic impl type parameters must match struct '%s'",impl->struct_name); break;
         }
+        for (ASTNode *member = impl->node->data.impl.methods; member; member = member->next) {
+            validate_type_applications(p, member->data_type);
+            if (member->type == NODE_FUNC_DECL) {
+                validate_type_applications(p, member->data.func.ret_type);
+                for (ASTNode *arg = member->data.func.args; arg; arg = arg->next)
+                    validate_type_applications(p, arg->data_type);
+            }
+        }
         for (ASTNode *method=impl->node->data.impl.methods; method; method=method->next)
             for (int j=0; j<=i; ++j) {
                 ParserGenericImpl *other=&p->generic_impls[j];
                 if (strcmp(other->struct_name,impl->struct_name)) continue;
+                int conditional = 0;
+                for (int k = 0; k < impl->type_param_count; ++k)
+                    conditional |= impl->node->data.impl.requirements[k] != NULL ||
+                        other->node->data.impl.requirements[k] != NULL;
+                if (conditional && j != i) continue; // check overlap on concrete instantiation
                 for (ASTNode *previous=other->node->data.impl.methods; previous; previous=previous->next) {
                     if (previous==method) break;
                     int duplicate=method->type==NODE_FUNC_DECL && previous->type==NODE_FUNC_DECL &&

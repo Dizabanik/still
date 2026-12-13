@@ -17,13 +17,22 @@ typedef struct ParserBody {
     Lexer lexer;
     Token current, previous;
     const char *module;
-    ASTNode *origin;
     char **parameters;
     Type **concretes;
-    const char *generic_struct, *instance_struct;
-    int parameter_count, parsing;
+    const char *generic_struct;
+    char *instance_struct;
+    int parameter_count;
 } ParserBody;
+void parser_read_impl_members(Parser *p, char *name, ASTNode ***tail);
+int parser_keyword(Parser *p, const char *word);
+void parser_interface(Parser *p, int is_pub);
+void parser_impl_contract(Parser *p, ASTNode *block);
+int parser_impl_applies(Parser *p, ASTNode *block, Type **arguments);
+Type *parser_associated_type(Parser *p, Type *receiver, const char *member);
+void parser_validate_interfaces(Parser *p);
 void parser_defer_body(Parser *p, ASTNode *function);
+void *parser_save_input(Parser *p);
+ASTNode *parser_read_field_default(Parser *p, void *saved);
 void parser_materialize_body(Parser *p, ASTNode *function);
 void parser_materialize_program(Parser *p, ASTNode *program);
 void parser_validate_declarations(Parser *p, ASTNode *program);
@@ -32,9 +41,12 @@ void parser_report_error_code(Parser *p, int code, const char *fmt, ...);
 void parser_report_declaration_style_error(Parser *p);
 void parser_synchronize(Parser *p);
 int parser_is_likely_cast(Parser *p);
-ASTNode *parser_clone_and_subst_node(Parser *p, ASTNode *src, int param_count,
-                                     char **params, Type **concretes,
-                                     const char *gen_struct, const char *inst_struct);
+Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count);
+int parser_type_parameter_index(Parser *p, const char *name);
+Type *parser_type_binding(Parser *p, const char *name);
+int parser_peek_projection(Parser *p);
+void parser_require_impls(Parser *p, const char *name);
+void parser_replay_impl(Parser *p, ASTNode *template, const char *generic_name, char *instance, Type **arguments);
 int parser_is_enum_name(Parser *p, const char *name);
 EnumVariant *parser_find_enum_variant_in_parser(Parser *p, const char *enum_name, const char *variant_name);
 const char *parser_find_enum_name_by_variant(Parser *p, const char *variant_name);
@@ -48,15 +60,11 @@ ASTNode *parser_unary(Parser *p);
 int parser_is_soa_struct_var(Parser *p, const char *name);
 Type *parser_find_field_type(Parser *p, Type *struct_t, const char *field);
 Type *parser_find_struct_type_by_name(Parser *p, const char *name);
-const char *parser_type_to_suffix(Arena *arena, Type *t);
-char *parser_instantiation_name(Parser *p, const char *name, Type **types, int count);
 Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count);
 Type *parser_clone_and_subst_type(Arena *arena, Type *src, int param_count,
 								   char **params, Type **concretes,
 								   const char *gen_struct,
 								   const char *inst_struct);
-char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
-										  Type **concretes, int concrete_count);
 int parser_fn_sig_known(Parser *p, const char *name);
 WkyMemberPath parser_promoted_method_path(Parser *p, const char *outer, const char *method);
 char *parser_qualified_name(Parser *p, const char *left, const char *separator, const char *right);

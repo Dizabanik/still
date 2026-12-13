@@ -66,6 +66,12 @@ Type *parser_type(Parser *p) {
 		parser_consume_type_end(p);
 		return t;
 	}
+    if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "resource")) {
+        t->kind = TYPE_RESOURCE;
+        parser_advance(p);
+        goto handle_type_postfix;
+    }
+
 	if (tok == TOK_IDENTIFIER && strcmp(p->cur.text, "arena") == 0) {
 		parser_advance(p);
 		t->kind = TYPE_ARENA;
@@ -179,14 +185,8 @@ Type *parser_type(Parser *p) {
 		goto handle_type_postfix;
 	} else if (tok == TOK_IDENTIFIER) {
 		char *sname = p->cur.text;
-		int is_gen = 0;
-		for (int gi = 0; gi < p->generic_struct_count; gi++) {
-			if (strcmp(p->generic_structs[gi].name, sname) == 0) {
-				is_gen = 1;
-				break;
-			}
-		}
-		if (is_gen && lexer_peek(p->lexer).type == TOK_LPAREN) {
+        int parameter = parser_type_parameter_index(p, sname);
+        if (lexer_peek(p->lexer).type == TOK_LPAREN) {
 			parser_advance(p); // 'Pair'
 			parser_consume(p, TOK_LPAREN, "Expected '(' after generic struct name");
 			Type *concretes[8];
@@ -201,11 +201,14 @@ Type *parser_type(Parser *p) {
 				}
 			}
 			parser_consume(p, TOK_RPAREN, "Expected ')' after generic type argument(s)");
-			char *inst_name = parser_instantiate_struct_if_needed(p, sname, concretes, concrete_count);
-			t->kind = TYPE_STRUCT;
-			t->name = inst_name;
-			goto handle_type_postfix;
-		} else if (parser_is_enum_name(p, sname)) {
+            *t = *parser_apply_type(p, sname, concretes, concrete_count);
+            goto handle_type_postfix;
+        } else if (parameter >= 0) {
+            if (p->type_bindings)
+                *t = *p->type_bindings[parameter];
+            else
+                *t = (Type){.kind = TYPE_STRUCT, .name = sname};
+        } else if (parser_is_enum_name(p, sname)) {
 			t->kind = TYPE_ENUM;
 			t->name = sname;
 		} else {
@@ -220,6 +223,15 @@ Type *parser_type(Parser *p) {
 	}
 	parser_advance(p);
 handle_type_postfix:
+    while (p->cur.type == TOK_COLON && lexer_peek(p->lexer).type == TOK_COLON) {
+        parser_advance(p);
+        parser_advance(p);
+        char *member = p->cur.text;
+        parser_consume(p, TOK_IDENTIFIER, "Expected associated type name");
+        Type *projected = parser_associated_type(p, t, member);
+        t = arena_alloc(p->arena, sizeof(*t));
+        *t = *projected;
+    }
 	// Postfix [N]: fixed-size array type, e.g. [4]i32 or [16]User*
 	if (p->cur.type == TOK_LBRACKET) {
 		parser_advance(p);

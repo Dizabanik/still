@@ -245,6 +245,61 @@ fn main() {
 ```
 
 Multiple parameters use `struct Pair(A, B)` and `impl(A, B) Pair(A, B)`.
-Concrete nesting such as `Box(Box(i32))` works. Symbolic nested applications
-inside templates, generic constraints, associated types, and conditional impls
-remain outside the implemented contract; see the readiness audit.
+Fields, field defaults, and method signatures can use nested applications such
+as `Box(T)`, tuples such as `(T, i32)`, and reordered arguments such as
+`Pair(B, A)`. Each concrete application has its own nominal type and layout.
+A symbolic field can refer to a generic struct declared later. Declare the
+template before spelling a concrete application in a declaration.
+
+## Interfaces and conditional impls
+
+Declare required methods in an `interface`. An associated type gives each
+implementation a place to specify a type used by its methods.
+
+```wky
+interface Readable {
+    alias Item;
+    fn Readable::Item read(self*);
+}
+
+struct Counter { i64 count; }
+impl Counter : Readable {
+    alias Item = i64;
+    fn i64 read(self*) { return self.count; }
+}
+
+struct Box(T) { T value; }
+impl Box(T) : Readable where T: Readable {
+    alias Item = T::Item;
+    fn T::Item read(self*) { return self.value.read(); }
+}
+
+fn main() {
+    Box(Counter) box = {value: Counter{count: 42}};
+    Box(Counter)::Item count = box.read();
+    println("{count}");
+    return 0;
+}
+```
+
+`impl Box(T) where T: Readable` can also add ordinary methods when the
+constraint holds. Only a declared conformance satisfies a constraint. Method
+signatures must agree on argument types and labels, receiver shape, and
+return type, and preserve the interface's safety and effect guarantees.
+A concrete type may conform to multiple interfaces. An associated type name
+must resolve unambiguously on the receiver. Within an impl header, declare an
+associated type binding before using it in a method signature. If a function
+signature projects from a concrete conformance, declare that conformance first.
+
+Whisky resolves constraints and dispatch at compile time. Conditional impls
+become available when the compiler needs methods, constants, or interface
+bindings for a concrete type. Identical conformance declarations and overlapping
+applicable impls are errors. There is no priority-based specialization.
+Use `pub interface` and public methods for an interface used across imports.
+
+## Resource ownership
+
+A `resource` field lets a struct own an external pointer and its cleanup
+callback. The struct participates in the same move, replacement, and scope
+cleanup rules as other owning values. See [memory and errors](memory-and-errors.md#external-resources)
+for the unsafe adoption boundary and callback requirements.

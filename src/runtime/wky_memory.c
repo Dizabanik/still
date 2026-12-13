@@ -252,6 +252,11 @@ static WkyDescriptor *whole_owner(const WkyRef *r) {
         fail("operation requires a whole owner");
     return d;
 }
+void *__wky_mem_resource_address(const WkyRef *r) {
+    WkyDescriptor *d = whole_owner(r);
+    if (!d->destroy) fail("operation requires an adopted resource");
+    return d->data;
+}
 void *__wky_mem_write_address(const WkyRef *container, void *slot, uint64_t size) {
     WkyDescriptor *d = validate(container);
     uintptr_t base = (uintptr_t)d->data, address = (uintptr_t)slot;

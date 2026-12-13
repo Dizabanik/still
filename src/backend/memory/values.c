@@ -9,7 +9,7 @@ typedef struct WkyValueLayoutCache {
 static int has_callback(StillCompiler *c, Type *type, Type **path, unsigned depth, int include_arenas) {
     type=wky_resolve_type(c,type);
     if (!type) return 0;
-    if (type->kind==TYPE_HANDLE || (include_arenas && type->kind==TYPE_ARENA)) return 1;
+    if (type->kind==TYPE_HANDLE || type->kind==TYPE_RESOURCE || (include_arenas && type->kind==TYPE_ARENA)) return 1;
     if (type->kind==TYPE_REF || type->kind==TYPE_PTR || type->kind==TYPE_AMP) return 0;
     if (depth==128) return 0;
     for (unsigned i=0; i<depth; ++i)
@@ -29,7 +29,7 @@ static int has_callback(StillCompiler *c, Type *type, Type **path, unsigned dept
     }
     return has_callback(c,type->inner,path,depth+1,include_arenas) || has_callback(c,type->error,path,depth+1,include_arenas);
 }
-int wky_value_contains_handle(StillCompiler *c, Type *type) {
+int wky_value_contains_external_owner(StillCompiler *c, Type *type) {
     Type *path[128]; return has_callback(c,type,path,0,0);
 }
 static int contains_callback(StillCompiler *c, Type *type) {

@@ -225,7 +225,7 @@ LLVMBasicBlockRef wky_coro_cancel_block(StillCompiler *);
 void wky_coro_drop(StillCompiler *, LLVMValueRef);
 LLVMValueRef wky_coro_handle(StillCompiler *c, LLVMValueRef raw);
 LLVMValueRef wky_coro_sip(StillCompiler *c, ASTNode *node);
-int wky_value_contains_handle(StillCompiler *c, Type *type);
+int wky_value_contains_external_owner(StillCompiler *c, Type *type);
 void wky_mark_cleanup_effect(StillCompiler *, LLVMValueRef call, Type *type);
 LLVMValueRef wky_channel_builtin(StillCompiler *, ASTNode *, const char *);
 LLVMValueRef wky_channel_operation(StillCompiler *, ASTNode *);

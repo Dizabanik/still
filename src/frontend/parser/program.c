@@ -74,7 +74,7 @@ ASTNode *parse_program(Parser *p) {
 				Type *arg_type = NULL;
 				char *arg_name = NULL;
 				if (p->cur.type == TOK_IDENTIFIER &&
-					lexer_peek(p->lexer).type == TOK_COLON) {
+					lexer_peek(p->lexer).type == TOK_COLON && !parser_peek_projection(p)) {
 					parser_report_declaration_style_error(p);
 					break;
 				} else if (parser_is_type_token(p->cur.type) || p->cur.type == TOK_LPAREN) {
@@ -199,6 +199,8 @@ parse_soa_struct:;
 					p->generic_struct_count++;
 				}
 			}
+            p->type_parameters = type_params;
+            p->type_parameter_count = type_param_count;
 			parser_consume(p, TOK_LBRACE, "{");
 
 			ASTNode *fields_head = NULL;
@@ -238,8 +240,10 @@ parse_soa_struct:;
 				// The expression must fold at compile time; struct
 				// literals that omit the field use it as the seed.
 				ASTNode *f_default = NULL;
+                void *default_tokens = NULL;
 				if (p->cur.type == TOK_ASSIGN) {
 					parser_advance(p);
+					if (type_param_count) default_tokens = parser_save_input(p);
 					f_default = parser_expr(p);
 				}
 				parser_consume(p, TOK_SEMICOLON, ";");
@@ -249,6 +253,7 @@ parse_soa_struct:;
 				field->data.var_decl.name = f_name;
 				field->data_type = f_type;
 				field->data.var_decl.field_default = f_default;
+                field->data.var_decl.default_tokens = default_tokens;
 				field->is_pub = f_pub;
 				field->module_name = p->cur_module;
 				*fields_tail = field;
@@ -256,6 +261,9 @@ parse_soa_struct:;
 			}
 			parser_consume(p, TOK_RBRACE, "}");
 			st->data.struct_decl.fields = fields_head;
+            st->data.struct_decl.is_complete = 1;
+            p->type_parameters = NULL;
+            p->type_parameter_count = 0;
 			st->data.struct_decl.is_soa = soa_attr;
 			if (soa_attr && PARSER_GROW(p, soa_structs, p->soa_count + 1))
 				p->soa_structs[p->soa_count++] = st->data.struct_decl.name;
@@ -301,6 +309,8 @@ parse_soa_struct:;
 			*tail = s;
 			while (*tail)
 				tail = &(*tail)->next;
+		} else if (parser_keyword(p, "interface")) {
+			parser_interface(p, is_pub);
 		} else if (p->cur.type == TOK_IMPL) {
 			Token impl_token = p->cur;
 			parser_advance(p);
@@ -347,27 +357,37 @@ parse_soa_struct:;
 					if (!matches) parser_report_error_code(p,STILL_E_TYPE,"impl type arguments must match its declared parameters in order");
 				}
 			}
-			char *type_param = (type_param_count > 0) ? type_params[0] : NULL;
-			parser_consume(p, TOK_LBRACE, "{");
-
-			ASTNode *methods_head = NULL;
-			ASTNode **methods_tail = &methods_head;
-
-			while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
-				int item_pub = 0;
-				if (p->cur.type == TOK_PUB) {
-					item_pub = 1;
-					parser_advance(p);
-				}
-				if (p->cur.type == TOK_CONST) {
-					parser_const_decl(p, &methods_tail, sname, item_pub);
-				} else {
-					parser_function(p, &methods_tail, sname, item_pub);
-				}
+			const char *interface_name = NULL;
+			const char *requirements[8] = {0};
+			if (p->cur.type == TOK_COLON) {
+				parser_advance(p);
+				interface_name = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected interface name after ':'");
 			}
-			parser_consume(p, TOK_RBRACE, "}");
-
-			ASTNode *st = arena_alloc(p->arena, sizeof(ASTNode));
+			if (parser_keyword(p, "where")) {
+				parser_advance(p);
+				do {
+					if (p->cur.type == TOK_COMMA) parser_advance(p);
+					const char *parameter = p->cur.text;
+					parser_consume(p, TOK_IDENTIFIER, "Expected constrained type parameter");
+					parser_consume(p, TOK_COLON, "Expected ':' after constrained type parameter");
+					const char *required = p->cur.text;
+					parser_consume(p, TOK_IDENTIFIER, "Expected interface constraint");
+					int i = 0;
+					while (i < type_param_count && strcmp(type_params[i], parameter)) ++i;
+					if (i == type_param_count || requirements[i]) {
+						parser_report_error_code(p, STILL_E_TYPE, "unknown or repeated constraint parameter '%s'", parameter);
+						break;
+					}
+					requirements[i] = required;
+				} while (!p->had_error && p->cur.type == TOK_COMMA);
+			}
+			char *type_param = (type_param_count > 0) ? type_params[0] : NULL;
+			void *member_tokens = type_param_count ? parser_save_input(p) : NULL;
+			ASTNode *st = arena_alloc(p->arena, sizeof(*st));
+			memcpy(st->data.impl.type_params, type_params, type_param_count * sizeof(*type_params));
+			p->type_parameters = st->data.impl.type_params;
+			p->type_parameter_count = type_param_count;
 			st->type = NODE_IMPL_BLOCK;
 			st->line = impl_token.line;
 			st->column = (int)impl_token.posA;
@@ -375,12 +395,20 @@ parse_soa_struct:;
 			st->data.impl.struct_name = sname;
 			st->data.impl.type_param = type_param;
 			st->data.impl.type_param_count = type_param_count;
-			for (int i = 0; i < type_param_count; i++)
-				st->data.impl.type_params[i] = type_params[i];
-			st->data.impl.methods = methods_head;
+			st->data.impl.member_tokens = member_tokens;
+			st->data.impl.interface_name = interface_name;
+			memcpy(st->data.impl.requirements, requirements, sizeof(requirements));
 			st->is_pub = is_pub;
 			st->module_name = p->cur_module;
 
+			ASTNode **methods_tail = &st->data.impl.methods;
+			p->active_impl = st;
+			parser_read_impl_members(p, sname, &methods_tail);
+			p->active_impl = NULL;
+			p->type_parameters = NULL;
+			p->type_parameter_count = 0;
+
+			parser_impl_contract(p, st);
 			if (type_param_count > 0) {
 				if (PARSER_GROW(p, generic_impls, p->generic_impl_count + 1)) {
 					p->generic_impls[p->generic_impl_count].struct_name = sname;
@@ -390,44 +418,6 @@ parse_soa_struct:;
 						p->generic_impls[p->generic_impl_count].type_params[i] = type_params[i];
 					p->generic_impls[p->generic_impl_count].node = st;
 					p->generic_impl_count++;
-				}
-				for (int gi = 0; gi < p->generic_struct_count; gi++) {
-					if (strcmp(p->generic_structs[gi].name, sname) == 0) {
-						int g_num_params = p->generic_structs[gi].type_param_count > 0 ? p->generic_structs[gi].type_param_count : 1;
-						if (g_num_params!=type_param_count) {
-							parser_report_error_code(p,STILL_E_ARITY,"generic impl type parameters must match struct '%s'",sname);
-							break;
-						}
-						for (int inst_i = 0; inst_i < p->generic_structs[gi].inst_count; inst_i++) {
-							Type *conc_multi[8];
-							for (int pi = 0; pi < g_num_params; pi++) {
-								conc_multi[pi] = p->generic_structs[gi].instantiations_multi[inst_i][pi];
-								if (!conc_multi[pi] && pi == 0)
-									conc_multi[pi] = p->generic_structs[gi].instantiations[inst_i];
-							}
-							char *inst_sname=parser_instantiation_name(p,sname,conc_multi,g_num_params);
-
-							ASTNode *inst_methods = NULL;
-							ASTNode **m_tail = &inst_methods;
-							for (ASTNode *m = methods_head; m; m = m->next) {
-								ASTNode *cm = parser_clone_and_subst_node(p, m, type_param_count, type_params, conc_multi, sname, inst_sname);
-								*m_tail = cm;
-								m_tail = &cm->next;
-								parser_register_impl_member(p,cm);
-							}
-							ASTNode *ib = arena_alloc(p->arena, sizeof(ASTNode));
-							ib->type = NODE_IMPL_BLOCK;
-							ib->data.impl.struct_name = arena_strdup(p->arena, inst_sname);
-							ib->data.impl.methods = inst_methods;
-							ib->is_pub = is_pub;
-							ib->module_name = p->cur_module;
-							if (p->prog_tail && *p->prog_tail) {
-								**p->prog_tail = ib;
-								*p->prog_tail = &ib->next;
-							}
-						}
-						break;
-					}
 				}
 				continue;
 			}
@@ -457,6 +447,7 @@ parse_soa_struct:;
 	p->declarations_only = 0;
 	if (!p->had_error) parser_validate_declarations(p,prog);
 	if (!p->had_error) parser_materialize_program(p,prog);
+	if (!p->had_error) parser_validate_interfaces(p);
 	p->prog_tail = NULL;
 	return prog;
 }

@@ -18,7 +18,7 @@ int wky_member_visible(ASTNode *member, const char *module) {
  * declaration still refer to different embedded instances and are ambiguous.
  * Only fields explicitly declared as embedded participate in promotion. */
 WkyMemberPath wky_resolve_member(Arena *arena, void *context,
-    WkyDeclarationLookup struct_lookup, WkyDeclarationLookup function_lookup,
+    WkyDeclarationLookup struct_lookup, WkyMethodLookup function_lookup,
     const char *struct_name, const char *name, int method) {
     WkyMemberPath result = {0};
     ASTNode *structure = struct_lookup(context, struct_name);
@@ -30,10 +30,7 @@ WkyMemberPath wky_resolve_member(Arena *arena, void *context,
         for (MemberSearch *entry = level; entry; entry = entry->next) {
             ASTNode *member = NULL;
             if (method) {
-                size_t size = strlen(entry->structure->data.struct_decl.name) + strlen(name) + 3;
-                char *qualified = arena_alloc(arena, size);
-                snprintf(qualified, size, "%s__%s", entry->structure->data.struct_decl.name, name);
-                member = function_lookup(context, qualified);
+                member = function_lookup(context, entry->structure->data.struct_decl.name, name);
             } else {
                 for (ASTNode *field = entry->structure->data.struct_decl.fields; field; field = field->next)
                     if (!strcmp(field->data.var_decl.name, name)) { member = field; break; }

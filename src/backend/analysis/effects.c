@@ -4,7 +4,7 @@
  * adds no new effect, but every other outgoing edge is still examined. */
 static int noalloc_leaf(const char *name) {
     const char *safe[] = {"free", "memcmp", "memcpy", "memmove", "memset", "strlen",
-        "wky_trap", "__wky_mem_address", "__wky_mem_slice", "__wky_mem_pin",
+        "wky_trap", "__wky_mem_address", "__wky_mem_resource_address", "__wky_mem_slice", "__wky_mem_pin",
         "__wky_mem_try_pin", "__wky_mem_unpin", "__wky_mem_drop", "__wky_mem_remove",
         "__wky_mem_metric", "__wky_mem_budget", "__wky_mem_capacity",
         "__wky_mem_store_owner", "__wky_mem_take", "__wky_mem_write_address",

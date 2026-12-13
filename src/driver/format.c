@@ -47,6 +47,7 @@ char *format_source(char *source,const char *filename,Arena *arena) {
     Output out={.line_start=1};
     size_t cursor=0; int parentheses=0;
     TokenType previous=TOK_EOF;
+    int after_projection=0;
     for (;;) {
         Token token=lexer_next(&lexer);
         size_t start=token.type==TOK_EOF ? lexer.len : token.pos;
@@ -59,7 +60,7 @@ char *format_source(char *source,const char *filename,Arena *arena) {
             token.type!=TOK_ELSE && token.type!=TOK_DREGS) newline(&out);
         int tight=token.type==TOK_COMMA || token.type==TOK_SEMICOLON || token.type==TOK_COLON ||
             token.type==TOK_RPAREN || token.type==TOK_RBRACKET || token.type==TOK_DOT ||
-            previous==TOK_LPAREN || previous==TOK_LBRACKET || previous==TOK_DOT;
+            previous==TOK_LPAREN || previous==TOK_LBRACKET || previous==TOK_DOT || after_projection;
         if (token.type==TOK_LPAREN && previous!=TOK_IF && previous!=TOK_WHILE && previous!=TOK_FOR &&
             previous!=TOK_SWITCH && previous!=TOK_MATCH && previous!=TOK_BATCH && previous!=TOK_DEFER) tight=1;
         if (token.type==TOK_LBRACKET) tight=1;
@@ -69,6 +70,7 @@ char *format_source(char *source,const char *filename,Arena *arena) {
         if (token.type==TOK_RPAREN) --parentheses;
         if (token.type==TOK_LBRACE) { ++out.indent; newline(&out); }
         if ((token.type==TOK_SEMICOLON && !parentheses) || token.type==TOK_ATTRIBUTE) newline(&out);
+        after_projection=previous==TOK_COLON && token.type==TOK_COLON;
         previous=token.type; cursor=lexer.pos;
     }
     newline(&out);

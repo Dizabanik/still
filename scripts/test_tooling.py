@@ -94,6 +94,21 @@ if(x==41){println("yes");}else{println("no");}return 0;}
                 assert executed.returncode == 0 and executed.stdout == expected and not executed.stderr, executed
         print('PASS formatter: representative syntax round trips')
 
+        struct_cases = json.loads((repository / 'tests/struct-readiness.json').read_text())['cases']
+        for case in struct_cases:
+            if case['id'] not in ('conditional-interface-associated-types', 'resource-cleanup-through-structs'):
+                continue
+            source.write_text(case['source'])
+            formatted = run('--format', source).stdout
+            if 'interface' in case['id']:
+                assert b'::Item' in formatted and b':: Item' not in formatted
+            target.write_bytes(formatted)
+            assert run('--format', target).stdout == formatted
+            compiled = run('-O3', target, '-o', root / 'formatted-program')
+            assert not compiled.stderr, compiled
+            executed = invoke([str(root / 'formatted-program')], root)
+            assert executed.returncode == 0 and not executed.stderr and executed.stdout == case['stdout'].encode(), executed
+
         # Explicit types must precede names in every declaration context.
         # Colons used for struct labels and renames remain covered above.
         invalid_declarations = (

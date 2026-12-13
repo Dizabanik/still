@@ -67,43 +67,38 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		}
 	} else if (parser_is_type_token(p->cur.type)) {
 		Token next = lexer_peek(p->lexer);
-		if (p->cur.type == TOK_LBRACKET || next.type == TOK_STAR || next.type == TOK_AMP || next.type == TOK_LANGLE ||
+		if (p->cur.type == TOK_LBRACKET || next.type == TOK_STAR || next.type == TOK_AMP || next.type == TOK_LANGLE || next.type == TOK_COLON ||
 			next.type == TOK_IDENTIFIER || parser_is_ident_like(next.type)) {
 			ret_type = parser_type(p);
 		} else if (next.type == TOK_LPAREN) {
-			int is_gen_struct = 0;
-			for (int gi = 0; gi < p->generic_struct_count; gi++) {
-				if (strcmp(p->generic_structs[gi].name, p->cur.text) == 0) {
-					is_gen_struct = 1;
+			Lexer look = *p->lexer;
+			lexer_next(&look);
+			int depth = 1;
+			Token token = lexer_next(&look);
+			TokenType previous = TOK_LPAREN;
+			while (token.type != TOK_EOF && token.type != TOK_LBRACE &&
+				token.type != TOK_SEMICOLON && token.type != TOK_ERROR) {
+				// A parameter label distinguishes "fn create(T x) Box(T)"
+				// from a type-first return header. Empty lists are parameters.
+				if (depth == 1 && (token.type == TOK_IDENTIFIER || parser_is_ident_like(token.type)) &&
+					(parser_is_type_token(previous) || previous == TOK_STAR || previous == TOK_AMP ||
+					 previous == TOK_RPAREN || previous == TOK_RBRACKET || previous == TOK_RANGLE || previous == TOK_SHR))
 					break;
-				}
+				if (token.type == TOK_LPAREN) ++depth;
+				if (token.type == TOK_RPAREN && --depth == 0) break;
+				previous = token.type;
+				token = lexer_next(&look);
 			}
-			if (is_gen_struct) {
-				Lexer temp = *p->lexer;
-				lexer_next(&temp); // eat '('
-				int depth = 1;
-				int is_gen_ret = 0;
-				Token t = lexer_next(&temp);
-				while (t.type != TOK_EOF) {
-					if (t.type == TOK_LPAREN) depth++;
-					else if (t.type == TOK_RPAREN) {
-						depth--;
-						if (depth == 0) {
-							Token after = lexer_next(&temp);
-							if (after.type == TOK_IDENTIFIER || parser_is_ident_like(after.type)) {
-								Token after2 = lexer_next(&temp);
-								if (after2.type == TOK_LPAREN) {
-									is_gen_ret = 1;
-								}
-							}
-							break;
-						}
-					}
-					t = lexer_next(&temp);
+			if (!depth && previous != TOK_LPAREN) {
+				token = lexer_next(&look);
+				while (token.type == TOK_COLON && lexer_peek(&look).type == TOK_COLON) {
+					lexer_next(&look);
+					lexer_next(&look); // projected type name
+					token = lexer_next(&look);
 				}
-				if (is_gen_ret) {
-					ret_type = parser_type(p);
-				}
+				while (token.type == TOK_STAR || token.type == TOK_AMP) token = lexer_next(&look);
+				if ((token.type == TOK_IDENTIFIER || parser_is_ident_like(token.type)) &&
+					lexer_next(&look).type == TOK_LPAREN) ret_type = parser_type(p);
 			}
 		}
 	}
@@ -164,7 +159,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 				parser_advance(p);
 			}
 		} else if (p->cur.type == TOK_IDENTIFIER &&
-				   lexer_peek(p->lexer).type == TOK_COLON) {
+				   lexer_peek(p->lexer).type == TOK_COLON && !parser_peek_projection(p)) {
 			parser_report_declaration_style_error(p);
 			return;
 		} else if (parser_is_type_token(p->cur.type) || p->cur.type == TOK_LPAREN) {
@@ -221,12 +216,18 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.args = args_head;
 	fn_node->data.func.has_receiver = has_receiver ||
 		(prefix && args_head && !strcmp(args_head->data.var_decl.name,"self"));
-	if (is_drip && args_head && args_head->data_type->borrowed) {
+	if (is_drip && (p->reading_interface || (args_head && args_head->data_type->borrowed))) {
 		parser_report_error(p,"coroutines require a checked ref receiver instead of borrowing self* across suspension");
 		return;
 	}
 	fn_node->is_pub = is_pub;
 	fn_node->module_name = p->cur_module;
+	if (p->reading_interface) {
+		parser_consume(p, TOK_SEMICOLON, "Expected ';' after interface method signature");
+		**tail = fn_node;
+		*tail = &fn_node->next;
+		return;
+	}
 	// Record the signature BEFORE parsing the body so recursive
 	// `let x = name(...)` calls inside infer the declared return type.
 	// Generic templates (return type is a bare `T`) are excluded: their

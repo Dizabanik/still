@@ -11,7 +11,7 @@ python3 scripts/audit_structs.py --still build-cmake/still --json build-cmake/st
 ctest --test-dir build-cmake --output-on-failure
 ```
 
-`tests/struct-readiness.json` contains 91 independent programs, each checked at
+`tests/struct-readiness.json` contains independent programs, each checked at
 O0, O2, and O3 with bounds checking enabled. CTest runs this checklist as
 `structs-and-impls`. Run cases require independently specified output. Invalid
 programs must fail with the requested diagnostic. Crashes, timeouts, unexpected
@@ -33,7 +33,9 @@ zero initialization, pointer stability while growing, cleanup, and overflow.
 | Initialization | Named/positional fields, defaults, and one spread base are supported. Initialization and destructuring respect privacy. A foreign spread can preserve hidden fields but cannot explicitly replace them. |
 | Embedding | Only `Inner;` promotes members. `Inner member;` remains ordinary composition. Direct members win; otherwise minimum depth wins, and equal-depth alternatives require qualification. Privacy is checked along the complete path. |
 | Overloads | Complete receiver and argument types select a method. The selected declaration supplies named parameters, return type, and visibility. Index methods use overload and visibility checks, and compound assignment evaluates its receiver and index once. |
-| Generics | Struct/impl specialization preserves field defaults, visibility, embedding, and associated constants. Multiple parameters and concrete nested instances are covered. Unused templates are checked for duplicate members and finite layout. |
+| Generics | Struct/impl specialization preserves field defaults, visibility, embedding, and associated constants. Symbolic applications in fields and method signatures specialize recursively. Template declarations and concrete value layouts receive separate checks. |
+| Interfaces | Explicit conformance checks signature, effect and associated type requirements. Conditional impls and projections resolve at compile time, with an error on overlapping applicable implementations. |
+| Resources | Affine external resource fields call a typed cleanup callback on scope exit, replacement, release, and typed errors. Moves transfer the obligation. |
 | Receivers | `self` passes a value; ordinary `self*` borrows a live value for the call. Explicit `ref<Point> self` supports `view.change(...)` and associated-call spelling. Const inline storage cannot bind a mutating receiver. |
 | Capacity | Struct fields, declaration/signature/impl registries, template registries and instance lists grow. Stress cases cover 180 structs, 620 signatures, 320 methods, 70 templates and 96 instances. Generated names and embedding paths are not truncated into fixed buffers. |
 
@@ -82,7 +84,7 @@ contract. Its caller establishes the preconditions inside an unsafe context.
 python3 scripts/bench_semantics.py --still build-cmake/still --workload struct_methods --rounds 50000000 --samples 9 --warmups 2 --json build-cmake/struct-methods-benchmark.json
 ```
 
-This compares a generic mutating method over checked storage with an equal-policy
+This compares a mutating method over a nested generic struct in checked storage with an equal-policy
 C implementation using the same descriptor runtime. A closed-form Python model
 checks partial sums and final state independently of both programs. Untimed
 instrumented runs require equal allocation/free/live/peak/check counters and
@@ -93,16 +95,15 @@ result measures the whole process for this workload.
 
 ## Remaining language design and implementation scope
 
-* Symbolic nested generic applications such as `Box(T)` inside another template
-  need further work. Concrete nesting such as `Box(Box(i32))` is supported.
-  Generic impls currently require the parameter list in declaration order.
-* Constraints/interfaces, associated types, conditional impls, and a documented
-  specialization/coherence policy are not implemented.
+* Constraints currently apply to generic impls, with one interface bound per
+  type parameter. Generic impls are instantiated on use. Specialization by
+  priority, interface values with dynamic dispatch, and bounds on free
+  functions remain open.
 * A stable foreign ABI needs alignment and packing controls, aggregate calling
   convention rules, and C/C++ platform tests. The interoperability proposal
   remains deferred.
-* A user-defined constructor and destructor protocol for arbitrary external
-  resources still needs a contract. Managed fields already receive cleanup.
+* Custom cleanup uses an affine `resource` field with a typed callback.
+  General struct-level constructor and destructor hooks remain open.
 * Current explicit parser limits are eight struct type parameters, sixteen
   tuple elements or enum payload fields, and thirty-two destructured bindings.
   Exceeding them produces a diagnostic, never silently discarded entries.

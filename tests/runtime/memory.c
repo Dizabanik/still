@@ -308,7 +308,13 @@ static int resources(const char *test) {
     WkyRef handle={0}, parent={0}, incoming={0};
     void *resource=malloc(8); assert(resource);
     assert(__wky_mem_adopt(&handle,resource,resource_destroy));
+    assert(__wky_mem_resource_address(&handle)==resource);
     WkyRef old_handle=handle;
+    if (!strcmp(test,"resource_stale_address")) {
+        __wky_mem_drop(&handle);
+        __wky_mem_resource_address(&old_handle);
+        return 99;
+    }
     if (!strcmp(test,"resource_pin")) {
         assert(__wky_mem_pin(&handle)==resource);
         __wky_mem_drop(&handle); return 99;

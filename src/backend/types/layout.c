@@ -102,6 +102,7 @@ LLVMTypeRef get_llvm_type(StillCompiler *c, Type *t) {
 	case TYPE_OWNER:
 	case TYPE_REF:
 	case TYPE_HANDLE:
+	case TYPE_RESOURCE:
 	case TYPE_ARENA: {
 		LLVMTypeRef i64 = LLVMInt64TypeInContext(c->context);
 		LLVMTypeRef fields[] = {LLVMPointerTypeInContext(c->context, 0), i64, i64, i64};

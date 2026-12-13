@@ -18,7 +18,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 		// identifier must name a declared struct, so `if (x) { ... }`-style
 		// blocks after bare identifiers never reach here.
 		if (p->cur.type == TOK_LBRACE && expr->type == NODE_VAR_REF) {
-			int names_struct = 0;
+			int names_struct = expr->data_type && expr->data_type->argument_count;
 			ASTNode *st_node = NULL;
 			for (int si = 0; si < p->struct_name_count; si++) {
 				if (strcmp(p->struct_names[si],
@@ -48,7 +48,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				st_t->kind = TYPE_STRUCT;
 				st_t->name = expr->data.var_ref.name;
 				ASTNode *lit = parser_struct_literal(p);
-				lit->data_type = st_t;
+				lit->data_type = expr->data_type && expr->data_type->argument_count ? expr->data_type : st_t;
 				if (st_node && st_node->module_name && p->cur_module &&
 					strcmp(st_node->module_name, p->cur_module) != 0) {
 					for (StructInitItem *it = lit->data.struct_lit.items; it; it = it->next) {
@@ -70,6 +70,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 		}
 		if (p->cur.type == TOK_DOT && expr->type == NODE_VAR_REF) {
 			const char *sname = expr->data.var_ref.name;
+            parser_require_impls(p, sname);
 			Token next_tok = lexer_peek(p->lexer);
 			if (parser_is_enum_name(p, sname) && next_tok.type == TOK_IDENTIFIER) {
 				EnumVariant *ev = parser_find_enum_variant_in_parser(p, sname, next_tok.text);
@@ -344,6 +345,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					ibase = idecl ? idecl->data_type : NULL;
 				}
 				if (ibase && ibase->kind == TYPE_STRUCT && ibase->name) {
+					parser_require_impls(p, ibase->name);
 					char *imethod=parser_qualified_name(p,ibase->name,"__","self_index");
 					ASTNode operand = *expr, key = *idx;
 					operand.next = &key;
@@ -508,6 +510,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 
 			// --- NEW: Rewrite AST for Method Calls ---
 			if (is_method_call && struct_name) {
+                parser_require_impls(p, struct_name);
 				// 1. Mangle the name: "User" + "_" + "add" -> "User_add"
 				// (arena-owned: mangled names live as long as the AST)
 				size_t len = strlen(struct_name) + strlen(method_name) + 4;
@@ -633,7 +636,16 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						Type *t=arena_alloc(p->arena,sizeof(*t)); t->kind=kinds[i]; call->data_type=t; break;
 					}
 				}
-				if (!strcmp(name, "ref_of") || !strcmp(name, "ref_slice") ||
+				if (!strcmp(name, "adopt_resource") || !strcmp(name, "resource_address")) {
+					Type *type = arena_alloc(p->arena, sizeof(*type));
+					type->kind = TYPE_RESOURCE;
+					if (!strcmp(name, "resource_address")) {
+						type->kind = TYPE_PTR;
+						type->inner = arena_alloc(p->arena, sizeof(*type->inner));
+						type->inner->kind = TYPE_U8;
+					}
+					call->data_type = type;
+				} else if (!strcmp(name, "ref_of") || !strcmp(name, "ref_slice") ||
 					!strcmp(name, "move") || !strcmp(name, "clone") || !strcmp(name, "try_clone")) {
 					if (arg) {
 						Type *mt = arena_alloc(p->arena, sizeof(Type));

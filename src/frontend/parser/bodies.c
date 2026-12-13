@@ -1,11 +1,24 @@
 #include "internal.h"
 
 /* Parse declaration headers once, then bodies with every signature available.
- * Generic bodies are cloned only after their template has been materialized. */
+ * Generic impl bodies are parsed with their concrete type bindings. */
+void *parser_save_input(Parser *p) {
+    ParserBody *input = arena_alloc(p->arena, sizeof(*input));
+    input->lexer = *p->lexer;
+    input->current = p->cur;
+    input->previous = p->prev;
+    input->module = p->cur_module;
+    return input;
+}
+
 void parser_defer_body(Parser *p, ASTNode *function) {
-    ParserBody *body=arena_alloc(p->arena,sizeof(*body));
-    body->lexer=*p->lexer; body->current=p->cur; body->previous=p->prev;
-    body->module=p->cur_module; function->data.func.body_tokens=body;
+    ParserBody *body = parser_save_input(p);
+    body->parameters = p->type_parameters;
+    body->concretes = p->type_bindings;
+    body->parameter_count = p->type_parameter_count;
+    body->generic_struct = p->generic_self;
+    body->instance_struct = p->concrete_self;
+    function->data.func.body_tokens = body;
     if (p->cur.type!=TOK_LBRACE) { parser_report_error(p,"Expected '{' before function body"); return; }
     unsigned depth=0;
     do {
@@ -16,40 +29,126 @@ void parser_defer_body(Parser *p, ASTNode *function) {
     if (depth && !p->had_error) parser_report_error(p,"Expected '}' to close function body");
 }
 
-void parser_materialize_body(Parser *p, ASTNode *function) {
-    ParserBody *body=function->data.func.body_tokens;
-    if (function->data.func.body || !body || p->had_error) return;
-    if (body->parsing) { parser_report_error(p,"recursive syntax specialization"); return; }
-    body->parsing=1;
-    if (body->origin) {
-        parser_materialize_body(p,body->origin);
-        function->data.func.body=wky_clone_ast(p->arena,body->origin->data.func.body,
-            body->parameter_count,body->parameters,body->concretes,body->generic_struct,body->instance_struct);
-    } else {
-        Lexer *saved_lexer=p->lexer, lexer=body->lexer;
-        Token current=p->cur, previous=p->prev;
-        const char *module=p->cur_module;
-        int declarations=p->decl_count;
-        p->lexer=&lexer; p->cur=body->current; p->prev=body->previous; p->cur_module=body->module;
-        for (ASTNode *arg=function->data.func.args; arg; arg=arg->next) {
-            PARSER_GROW(p,decls,p->decl_count+1);
-            p->decls[p->decl_count++]=(ParserDeclaration){arg->data.var_decl.name,arg};
-        }
-        function->data.func.body=parser_block(p);
-        p->decl_count=declarations;
-        p->lexer=saved_lexer; p->cur=current; p->prev=previous; p->cur_module=module;
+typedef struct {
+    Lexer *lexer;
+    Token current, previous;
+    const char *module, *generic_self;
+    char *concrete_self;
+    char **parameters;
+    Type **bindings;
+    int count, decl_count;
+} ReplayState;
+
+static ReplayState begin_replay(Parser *p, ParserBody *input, Lexer *lexer) {
+    ReplayState saved = {p->lexer, p->cur, p->prev, p->cur_module, p->generic_self,
+        p->concrete_self, p->type_parameters, p->type_bindings, p->type_parameter_count, p->decl_count};
+    *lexer = input->lexer;
+    p->lexer = lexer;
+    p->cur = input->current;
+    p->prev = input->previous;
+    p->cur_module = input->module;
+    return saved;
+}
+
+static void end_replay(Parser *p, ReplayState saved) {
+    p->lexer = saved.lexer;
+    p->cur = saved.current;
+    p->prev = saved.previous;
+    p->cur_module = saved.module;
+    p->generic_self = saved.generic_self;
+    p->concrete_self = saved.concrete_self;
+    p->type_parameters = saved.parameters;
+    p->type_bindings = saved.bindings;
+    p->type_parameter_count = saved.count;
+    p->decl_count = saved.decl_count;
+}
+
+void parser_read_impl_members(Parser *p, char *name, ASTNode ***tail) {
+    parser_consume(p, TOK_LBRACE, "Expected '{' for impl");
+    while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+        int is_pub = p->cur.type == TOK_PUB;
+        if (is_pub) parser_advance(p);
+        if (p->cur.type == TOK_ALIAS) {
+            parser_advance(p);
+            ASTNode *binding = arena_alloc(p->arena, sizeof(*binding));
+            binding->type = NODE_ALIAS;
+            binding->data.alias.name = p->cur.text;
+            parser_consume(p, TOK_IDENTIFIER, "Expected associated type name");
+            if (!p->reading_interface) {
+                parser_consume(p, TOK_ASSIGN, "Expected '=' after associated type name");
+                binding->data_type = parser_type(p);
+            }
+            parser_consume(p, TOK_SEMICOLON, "Expected ';' after associated type");
+            **tail = binding;
+            *tail = &binding->next;
+        } else if (p->cur.type == TOK_CONST && !p->reading_interface)
+            parser_const_decl(p, tail, name, is_pub);
+        else
+            parser_function(p, tail, name, is_pub);
     }
-    body->parsing=0;
+    parser_consume(p, TOK_RBRACE, "Expected '}' after impl members");
+}
+
+void parser_replay_impl(Parser *p, ASTNode *template, const char *generic_name, char *instance, Type **arguments) {
+    Lexer lexer;
+    ReplayState saved = begin_replay(p, template->data.impl.member_tokens, &lexer);
+    int declaration_pass = p->declarations_only;
+    p->declarations_only = 1;
+    p->generic_self = generic_name;
+    p->concrete_self = instance;
+    p->type_parameters = template->data.impl.type_params;
+    p->type_bindings = arguments;
+    p->type_parameter_count = template->data.impl.type_param_count;
+
+    ASTNode *block = arena_alloc(p->arena, sizeof(*block));
+    *block = *template;
+    block->data.impl.struct_name = instance;
+    block->data.impl.methods = NULL;
+    block->data.impl.type_param_count = 0;
+    ASTNode **tail = &block->data.impl.methods;
+    ASTNode *previous_impl = p->active_impl;
+    p->active_impl = block;
+    parser_read_impl_members(p, instance, &tail);
+    p->active_impl = previous_impl;
+    **p->prog_tail = block;
+    *p->prog_tail = &block->next;
+    parser_impl_contract(p, block);
+
+    p->declarations_only = declaration_pass;
+    end_replay(p, saved);
+}
+
+ASTNode *parser_read_field_default(Parser *p, void *saved_input) {
+    Lexer lexer;
+    ReplayState saved = begin_replay(p, saved_input, &lexer);
+    ASTNode *value = parser_expr(p);
+    end_replay(p, saved);
+    return value;
+}
+
+void parser_materialize_body(Parser *p, ASTNode *function) {
+    ParserBody *body = function->data.func.body_tokens;
+    if (function->data.func.body || !body || p->had_error) return;
+    Lexer lexer;
+    ReplayState saved = begin_replay(p, body, &lexer);
+    p->type_parameters = body->parameters;
+    p->type_bindings = body->concretes;
+    p->type_parameter_count = body->parameter_count;
+    p->generic_self = body->generic_struct;
+    p->concrete_self = body->instance_struct;
+    for (ASTNode *arg = function->data.func.args; arg; arg = arg->next) {
+        PARSER_GROW(p, decls, p->decl_count + 1);
+        p->decls[p->decl_count++] = (ParserDeclaration){arg->data.var_decl.name, arg};
+    }
+    function->data.func.body = parser_block(p);
+    end_replay(p, saved);
 }
 
 void parser_materialize_program(Parser *p, ASTNode *program) {
-    for (int i=0; i<p->generic_impl_count && !p->had_error; ++i)
-        for (ASTNode *method=p->generic_impls[i].node->data.impl.methods; method; method=method->next)
-            if (method->type==NODE_FUNC_DECL) parser_materialize_body(p,method);
-    for (ASTNode *node=program->next; node && !p->had_error; node=node->next) {
-        if (node->type==NODE_FUNC_DECL) parser_materialize_body(p,node);
-        else if (node->type==NODE_IMPL_BLOCK)
-            for (ASTNode *method=node->data.impl.methods; method && !p->had_error; method=method->next)
-                if (method->type==NODE_FUNC_DECL) parser_materialize_body(p,method);
+    for (ASTNode *node = program->next; node && !p->had_error; node = node->next) {
+        if (node->type == NODE_FUNC_DECL) parser_materialize_body(p, node);
+        else if (node->type == NODE_IMPL_BLOCK)
+            for (ASTNode *method = node->data.impl.methods; method && !p->had_error; method = method->next)
+                if (method->type == NODE_FUNC_DECL) parser_materialize_body(p, method);
     }
 }

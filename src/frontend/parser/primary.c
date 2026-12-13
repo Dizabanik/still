@@ -215,19 +215,19 @@ ASTNode *parser_primary(Parser *p) {
 						break;
 				}
 				parser_consume(p, TOK_RPAREN, "Expected ')' after generic type arguments");
-				char *inst_name = parser_instantiate_struct_if_needed(p, id_name, concretes, concrete_count);
+				Type *instance = parser_apply_type(p, id_name, concretes, concrete_count);
 				n->type = NODE_VAR_REF;
-				n->data.var_ref.name = inst_name;
+				n->data.var_ref.name = instance->name;
 				n->line = p->prev.line;
-				Type *st_t = arena_alloc(p->arena, sizeof(Type));
-				st_t->kind = TYPE_STRUCT;
-				st_t->name = inst_name;
-				n->data_type = st_t;
+				n->data_type = instance;
 				return n;
 			}
 		}
 		n->type = NODE_VAR_REF;
 		n->data.var_ref.name = p->cur.text;
+        if (p->concrete_self && !strcmp(n->data.var_ref.name, p->generic_self) &&
+            (next_tok.type == TOK_DOT || next_tok.type == TOK_LBRACE))
+            n->data.var_ref.name = p->concrete_self;
 		ASTNode *bound_decl = parser_find_decl(p, p->cur.text);
 		if (bound_decl && (bound_decl->type == NODE_VAR_DECL || bound_decl->type == NODE_CONST_DECL))
 			n->data_type = bound_decl->data_type;

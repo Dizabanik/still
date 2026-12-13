@@ -9,16 +9,26 @@ typedef struct {
     char *name; Type *ret; ASTNode *parameters; ASTNode *declaration; int nparams;
 } ParserSignature;
 typedef struct {
+    char *name;
+    Type *arguments[8];
+    int impls_seen;
+} ParserStructInstance;
+typedef struct {
     char *name, *type_param, *type_params[8]; int type_param_count;
     ASTNode *node;
-    Type **instantiations;
-    Type *(*instantiations_multi)[8];
-    int inst_count, instantiations_capacity, instantiations_multi_capacity;
+    ParserStructInstance *instances;
+    int inst_count, instances_capacity;
 } ParserGenericStruct;
 typedef struct {
     char *struct_name, *type_param, *type_params[8]; int type_param_count; ASTNode *node;
 } ParserGenericImpl;
 typedef struct { char *name; EnumVariant *variants; int variant_count; ASTNode *node; } ParserEnum;
+typedef struct {
+    char *name;
+    ASTNode *members;
+    const char *module;
+    int is_pub;
+} ParserInterface;
 
 typedef struct Parser {
 	Lexer *lexer;
@@ -55,6 +65,18 @@ typedef struct Parser {
     ParserGenericImpl *generic_impls; int generic_impl_count, generic_impls_capacity;
     ParserEnum *enums; int enum_count, enums_capacity;
     int declarations_only;
+    char **type_parameters;
+    Type **type_bindings;
+    int type_parameter_count;
+    const char *generic_self;
+    char *concrete_self;
+    unsigned specialization_depth, impl_requests;
+    ParserInterface *interfaces;
+    int interface_count, interfaces_capacity;
+    ASTNode **checked_impls;
+    int checked_impl_count, checked_impls_capacity;
+    int reading_interface;
+    ASTNode *active_impl;
 
 	ASTNode ***prog_tail;
 	int uses_print;

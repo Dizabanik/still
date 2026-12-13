@@ -37,6 +37,7 @@ int32_t __wky_mem_alloc(WkyRef *out, uint64_t count, uint64_t size);
 /* Adopt an opaque resource. Its callback releases the external allocation;
  * descriptor lifetime, transfer, pinning and recursive drop remain shared. */
 int32_t __wky_mem_adopt(WkyRef *out, void *resource, void (*destroy)(void *));
+void *__wky_mem_resource_address(const WkyRef *r);
 void __wky_mem_drop(WkyRef *owner);
 void __wky_mem_replace(WkyRef *slot, WkyRef *incoming);
 /* Transfer a whole owner into/out of managed storage. Validate the container
