@@ -2,6 +2,8 @@
 """Exercise C and Whisky record layout in both directions across a native link."""
 import argparse
 import os
+import re
+import sys
 from pathlib import Path
 import tempfile
 
@@ -12,6 +14,17 @@ def run(command, directory):
     result = invoke([str(item) for item in command], directory, 45)
     assert result.returncode == 0 and not result.stderr, (command, result)
     return result.stdout
+
+
+def target_flags(directory):
+    if sys.platform != 'darwin':
+        return []
+    # Match the deployment target encoded in the Whisky object. Apple's
+    # compiler can default to an earlier minor version on the same host.
+    ir = (directory / 'output.ll').read_text()
+    target = re.search(r'^target triple = "([^"]+)"$', ir, re.MULTILINE)
+    assert target, 'Whisky object has no target triple'
+    return ['-target', target.group(1)]
 
 
 RECORDS = """
@@ -87,10 +100,10 @@ int main() {
             output = run([work / 'read'], work)
             assert output == b'42 40 8 1 24\n', output
             run([still, f'-O{opt}', '-c', 'export.wky'], work)
-            run([cc, '-std=c11', '-O2', 'consumer.c', 'output.o', '-lm', '-pthread', '-o', 'consumer'], work)
+            run([cc, *target_flags(work), '-std=c11', '-O2', 'consumer.c', 'output.o', '-lm', '-pthread', '-o', 'consumer'], work)
             assert run([work / 'consumer'], work) == b''
         run([cc, '-x', 'c++', '-std=c++17', '-c', 'consumer.cpp', '-o', 'cpp.o'], work)
-        run([cc, 'cpp.o', 'output.o', '-lm', '-pthread', '-o', 'cpp-consumer'], work)
+        run([cc, *target_flags(work), 'cpp.o', 'output.o', '-lm', '-pthread', '-o', 'cpp-consumer'], work)
         assert run([work / 'cpp-consumer'], work) == b''
         print('C and C++ record layouts passed across native links')
 
