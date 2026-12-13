@@ -1,9 +1,6 @@
 #include "backend/internal.h"
 
-// Debug-info emission (-g). v1 scope: compile unit + file + subprogram
-// metadata and per-statement line locations. That's what makes lldb,
-// Instruments and `sample` show Whisky function names and call lines instead
-// of raw addresses -- the minimum for profiling real programs.
+// Debug-info emission for source functions, line locations and typed storage.
 
 void still_di_init(StillCompiler *c, const char *source_filename) {
 	if (!c->debug_build)
@@ -55,14 +52,85 @@ void still_di_finalize(StillCompiler *c) {
 	LLVMDIBuilderFinalize(c->di_builder);
 }
 
+static LLVMMetadataRef di_type(StillCompiler *c, Type *type);
+
+static LLVMMetadataRef file_metadata(StillCompiler *c, const char *path) {
+    if (!path) return c->di_file;
+    const char *slash = strrchr(path,'/');
+    const char *name = slash ? slash+1 : path;
+    return LLVMDIBuilderCreateFile(c->di_builder,name,strlen(name),
+        slash ? path : ".",slash ? (size_t)(slash-path) : 1);
+}
+
+static LLVMMetadataRef opaque_type(StillCompiler *c, Type *type, LLVMTypeRef llvm) {
+    if (!LLVMTypeIsSized(llvm)) return NULL;
+    const char *name = wky_type_key(c,type);
+    return LLVMDIBuilderCreateBasicType(c->di_builder,name,strlen(name),
+        LLVMSizeOfTypeInBits(c->target_data,llvm),0x07,0);
+}
+
+static LLVMMetadataRef struct_type(StillCompiler *c, LLVMTypeRef llvm) {
+    StructDef *structure = find_struct_def_pub(c,llvm);
+    if (!structure) return NULL;
+    if (structure->debug_type) return structure->debug_type;
+    ASTNode *declaration = structure->declaration;
+    const char *path = c->source_filename;
+    int line;
+    still_diag_location(declaration->line,&path,&line);
+    LLVMMetadataRef file = file_metadata(c,path);
+    const char *name = structure->name;
+    size_t length = strlen(name);
+    uint64_t size = LLVMABISizeOfType(c->target_data,llvm)*8;
+    unsigned alignment = LLVMABIAlignmentOfType(c->target_data,llvm)*8;
+    // DW_TAG_structure_type. A temporary lets pointer members refer back
+    // to the same final type, including across mutually recursive records.
+    LLVMMetadataRef forward = LLVMDIBuilderCreateReplaceableCompositeType(
+        c->di_builder,0x13,name,length,file,file,(unsigned)line,0,size,alignment,
+        LLVMDIFlagZero,name,length);
+    structure->debug_type = forward;
+    unsigned count = (unsigned)structure->field_count;
+    LLVMMetadataRef *fields = arena_alloc(c->arena,(count ? count : 1)*sizeof(*fields));
+    for (unsigned i=0; i<count; ++i) {
+        StructField *field = &structure->fields[i];
+        LLVMMetadataRef type = di_type(c,field->ast_type);
+        if (!type) type = opaque_type(c,field->ast_type,field->type);
+        int field_line = line;
+        const char *field_path = path;
+        if (field->declaration->line > 0) still_diag_location(field->declaration->line,&field_path,&field_line);
+        fields[i] = LLVMDIBuilderCreateMemberType(c->di_builder,forward,field->name,strlen(field->name),
+            file_metadata(c,field_path),(unsigned)field_line,LLVMSizeOfTypeInBits(c->target_data,field->type),
+            LLVMIsPackedStruct(llvm) ? 8 : LLVMABIAlignmentOfType(c->target_data,field->type)*8,
+            LLVMOffsetOfElement(c->target_data,llvm,i)*8,
+            field->declaration->is_pub ? LLVMDIFlagPublic : LLVMDIFlagPrivate,type);
+    }
+    LLVMMetadataRef full = LLVMDIBuilderCreateStructType(c->di_builder,file,name,length,file,(unsigned)line,
+        size,alignment,LLVMDIFlagZero,NULL,fields,count,0,NULL,name,length);
+    structure->debug_type = full;
+    LLVMMetadataReplaceAllUsesWith(forward,full);
+    return full;
+}
+
 // Map a Whisky type to a DWARF type descriptor. Basic ints/floats/pointers
 // cover the common cases; anything else falls back to void so emission
 // never fails.
 static LLVMMetadataRef di_type(StillCompiler *c, Type *t) {
 	if (!c->di_builder)
 		return NULL;
+	t = wky_resolve_type(c,t);
 	if (!t)
 		return NULL;
+    if (t->kind == TYPE_STRUCT && t->name) {
+        LLVMTypeRef llvm = LLVMGetTypeByName(c->module,t->name);
+        return llvm ? struct_type(c,llvm) : NULL;
+    }
+    if (t->kind == TYPE_ARRAY) {
+        LLVMTypeRef llvm = get_llvm_type(c,t);
+        LLVMMetadataRef element = di_type(c,t->inner);
+        if (!element) element = opaque_type(c,t->inner,LLVMGetElementType(llvm));
+        LLVMMetadataRef range = LLVMDIBuilderGetOrCreateSubrange(c->di_builder,0,t->array_len);
+        return LLVMDIBuilderCreateArrayType(c->di_builder,LLVMABISizeOfType(c->target_data,llvm)*8,
+            LLVMABIAlignmentOfType(c->target_data,llvm)*8,element,&range,1);
+    }
 
 	uint64_t size = 0;
 	const char *dn = NULL;
@@ -148,8 +216,9 @@ static LLVMMetadataRef di_type(StillCompiler *c, Type *t) {
 			pointee = LLVMDIBuilderCreateBasicType(
 				c->di_builder, "i8", 2, 8, 0x07 /* DW_ATE_unsigned */, 0);
 		}
-		return LLVMDIBuilderCreatePointerType(
-			c->di_builder, pointee, 64, 64, 0, "", 0);
+        LLVMTypeRef pointer = LLVMPointerTypeInContext(c->context,0);
+		return LLVMDIBuilderCreatePointerType(c->di_builder,pointee,
+            LLVMPointerSize(c->target_data)*8,LLVMABIAlignmentOfType(c->target_data,pointer)*8,0,"",0);
 	}
 
 	return NULL;
@@ -163,15 +232,7 @@ LLVMMetadataRef still_di_subprogram(StillCompiler *c, const char *name,
 	int original;
 	still_diag_location((int)line,&source_file,&original);
 	line=(unsigned)original;
-	const char *slash=source_file ? strrchr(source_file,'/') : NULL;
-	const char *basename=slash ? slash+1 : (source_file ? source_file : "<wky>");
-	const char *directory=".";
-	if (slash) {
-		size_t size=(size_t)(slash-source_file);
-		char *copy=arena_alloc(c->arena,size+1); memcpy(copy,source_file,size); copy[size]=0;
-		directory=copy;
-	}
-	LLVMMetadataRef file=LLVMDIBuilderCreateFile(c->di_builder,basename,strlen(basename),directory,strlen(directory));
+    LLVMMetadataRef file = file_metadata(c,source_file);
 
 	// Subroutine type: return type followed by parameter types (the C API
 	// wants them all in one array, void return included as the first slot).
@@ -235,4 +296,25 @@ void still_di_set_location(StillCompiler *c, int line) {
 	LLVMMetadataRef loc = LLVMDIBuilderCreateDebugLocation(
 		c->context, line, 0, LLVMGetSubprogram(c->current_func), NULL);
 	LLVMSetCurrentDebugLocation2(c->builder, loc);
+}
+
+void still_di_local(StillCompiler *c, ASTNode *declaration, LLVMValueRef slot, unsigned argument) {
+    if (!c->di_builder || !c->current_func || declaration->data.var_decl.is_orbit) return;
+    LLVMMetadataRef scope = LLVMGetSubprogram(c->current_func);
+    if (!scope) return;
+    LLVMMetadataRef type = di_type(c,declaration->data_type);
+    if (!type) return;
+    const char *name = declaration->data.var_decl.name;
+    const char *path = c->source_filename;
+    int line = c->di_line;
+    if (declaration->line > 0) still_diag_location(declaration->line,&path,&line);
+    LLVMMetadataRef file = file_metadata(c,path);
+    LLVMMetadataRef variable = argument ?
+        LLVMDIBuilderCreateParameterVariable(c->di_builder,scope,name,strlen(name),argument,file,
+            (unsigned)line,type,1,LLVMDIFlagZero) :
+        LLVMDIBuilderCreateAutoVariable(c->di_builder,scope,name,strlen(name),file,(unsigned)line,
+            type,1,LLVMDIFlagZero,0);
+    LLVMMetadataRef where = LLVMDIBuilderCreateDebugLocation(c->context,(unsigned)line,0,scope,NULL);
+    LLVMDIBuilderInsertDeclareRecordAtEnd(c->di_builder,slot,variable,
+        LLVMDIBuilderCreateExpression(c->di_builder,NULL,0),where,LLVMGetInsertBlock(c->builder));
 }

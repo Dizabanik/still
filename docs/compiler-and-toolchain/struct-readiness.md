@@ -35,7 +35,7 @@ zero initialization, pointer stability while growing, cleanup, and overflow.
 | Overloads | Complete receiver and argument types select a method. The selected declaration supplies named parameters, return type, and visibility. Index methods use overload and visibility checks, and compound assignment evaluates its receiver and index once. |
 | Generics | Struct/impl specialization preserves field defaults, visibility, embedding, and associated constants. Symbolic applications in fields and method signatures specialize recursively. Template declarations and concrete value layouts receive separate checks. |
 | Interfaces | Explicit conformance checks signatures, effects and associated types. Static dispatch supports multiple bounds, generic functions and strictly more constrained inherent specializations. Owning dynamic interfaces dispatch through checked storage. |
-| Lifecycle | Named constructors, single struct destructors, and external resource callbacks integrate with affine moves, replacement, typed errors, and scope exit. |
+| Lifecycle | Named constructors, single struct destructors, and external resource callbacks integrate with affine moves, replacement, typed errors, scope exit and managed array shrink. |
 | C layout | Natural and packed layouts plus size, alignment and offset queries. Native pointer calls run in both directions in the CTest matrix. |
 | Receivers | `self` passes a value; ordinary `self*` borrows a live value for the call. Explicit `ref<Point> self` supports `view.change(...)` and associated-call spelling. Const inline storage cannot bind a mutating receiver. |
 | Capacity | Struct fields, declaration/signature/impl registries, template registries and instance lists grow. Stress cases cover 180 structs, 620 signatures, 320 methods, 70 templates and 96 instances. Generated names and embedding paths are not truncated into fixed buffers. |
@@ -106,10 +106,9 @@ original checks. The C benchmark uses the same descriptor runtime.
 * The native C ABI covers record pointers, with executable tests in both
   directions. By-value aggregate ABI lowering, automatic C/C++ header import,
   and direct C++ class interoperability remain separate work.
-* Managed arrays and arena elements honor destructors when initialized.
-  Bulk resize of destructor-bearing allocations remains open.
 * Current explicit parser limits are eight struct type parameters, sixteen
   tuple elements or enum payload fields, and thirty-two destructured bindings.
   Exceeding them produces a diagnostic, never silently discarded entries.
-* Composite debug information, separate compilation, and public API/ABI
-  compatibility still need broader coverage before a stability promise.
+* Struct fields, fixed arrays, recursive pointers, locals and parameters have
+  DWARF metadata. Managed representations, enums and broader separate
+  compilation and ABI stability remain open.

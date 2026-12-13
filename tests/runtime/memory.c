@@ -345,13 +345,66 @@ static int resources(const char *test) {
     puts("memory runtime: verified"); return 1;
 }
 
+typedef struct { uint64_t id; WkyRef child; unsigned char live; } LifecycleElement;
+static uint64_t lifecycle_trace;
+
+static void lifecycle_destroy(void *slot) {
+    LifecycleElement *element=slot;
+    assert(!element->live && element->child.descriptor);
+    uint64_t *child=__wky_mem_address(element->child.descriptor,element->child.generation,0,8,0,8);
+    assert(*child==element->id);
+    lifecycle_trace=lifecycle_trace*10+element->id;
+}
+
+static LifecycleElement *lifecycle_element(WkyRef allocation, uint64_t index) {
+    return __wky_mem_address(allocation.descriptor,allocation.generation,0,allocation.extent,index,sizeof(LifecycleElement));
+}
+
+static int lifecycle_resize(const char *test) {
+    if (strcmp(test,"lifecycle_resize")) return 0;
+    static const WkyOwnedField fields[]={{offsetof(LifecycleElement,child),1,sizeof(WkyRef),NULL,0,0}};
+    static const WkyValueLayout layout={sizeof(LifecycleElement),1,fields,lifecycle_destroy,offsetof(LifecycleElement,live)};
+    WkyRef owner, retained;
+    assert(__wky_mem_alloc_values(&owner,3,&layout));
+    for (uint64_t i=0; i<3; ++i) {
+        LifecycleElement *element=lifecycle_element(owner,i);
+        assert(__wky_mem_alloc(&retained,1,8));
+        *(uint64_t *)__wky_mem_address(retained.descriptor,retained.generation,0,8,0,8)=i+1;
+        element->id=i+1;
+        element->live=1;
+        __wky_mem_store_owner(&element->child,&retained,&owner);
+    }
+    retained=lifecycle_element(owner,0)->child;
+    WkyRef original=owner;
+    assert(__wky_mem_resize(&owner,1,sizeof(LifecycleElement)));
+    assert(lifecycle_trace==32 && !__wky_mem_try_pin(&original));
+    assert(*(uint64_t *)__wky_mem_address(retained.descriptor,retained.generation,0,8,0,8)==1);
+    __wky_mem_budget(0);
+    original=owner;
+    assert(!__wky_mem_resize(&owner,6,sizeof(LifecycleElement)));
+    assert(owner.descriptor==original.descriptor && owner.generation==original.generation && lifecycle_trace==32);
+    __wky_mem_budget(UINT64_MAX);
+    // This build uses WKY_GENERATION_MAX=3, so the final shrink retires
+    // the exhausted descriptor. The replacement still owns the live layout.
+    assert(__wky_mem_resize(&owner,6,sizeof(LifecycleElement)));
+    assert(!lifecycle_element(owner,5)->live && lifecycle_element(owner,0)->live);
+    original=owner;
+    assert(__wky_mem_resize(&owner,2,sizeof(LifecycleElement)));
+    assert(owner.descriptor!=original.descriptor && !__wky_mem_try_pin(&original));
+    __wky_mem_drop(&owner);
+    assert(lifecycle_trace==321 && __wky_mem_metric(WKY_MEM_LIVE_BYTES)==0);
+    assert(__wky_mem_metric(WKY_MEM_ALLOCATIONS)==__wky_mem_metric(WKY_MEM_FREES));
+    puts("memory runtime: verified");
+    return 1;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const char *test = argv[1];
     if (nested(test)) return 0;
     if (values(test)) return 0;
     if (tagged_values(test)) return 0;
-    if (resources(test)) return 0;
+    if (resources(test) || lifecycle_resize(test)) return 0;
     WkyRef a, b, r, s;
     assert(__wky_mem_alloc(&a, 4, sizeof(int64_t)));
     r = a;

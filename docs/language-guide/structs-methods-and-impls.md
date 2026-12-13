@@ -366,8 +366,10 @@ impl File {
 
 Fixed arrays, nested structs, tagged payloads, and managed allocations carry
 the lifecycle of their initialized elements. Zeroed managed storage has
-no active hook until a value is stored there. Bulk resize of allocations
-with destructors is currently rejected. Call `release` for early cleanup.
+no active hook until a value is stored there. Shrinking a managed allocation
+runs the removed elements' hooks in reverse index order. Growing preserves
+the retained values and leaves newly added slots inactive.
+Call `release` for early cleanup.
 
 ## C layouts
 

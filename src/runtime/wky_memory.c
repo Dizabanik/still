@@ -242,12 +242,12 @@ static void preflight(WkyDescriptor *root) {
 }
 static void run_value_hooks(void *slot, const WkyValueLayout *layout);
 
-static void descriptor_hooks(WkyDescriptor *d) {
-    if (!d->value_layout) return;
+static void descriptor_hooks(WkyDescriptor *d, uint64_t begin) {
+    if (!d->value_layout || begin == d->bytes) return;
     const WkyValueLayout *layout = d->value_layout;
     Mutation guard;
     mutation_begin(&guard,d->data,d->bytes);
-    for (uint64_t at = d->bytes; at;) {
+    for (uint64_t at = d->bytes; at > begin;) {
         at -= layout->size;
         run_value_hooks((unsigned char *)d->data+at,layout);
     }
@@ -258,7 +258,7 @@ static void dispose_tree(WkyDescriptor *root) {
     for (;;) {
         if (!d->dropping) {
             d->dropping = 1;
-            descriptor_hooks(d);
+            descriptor_hooks(d,0);
         }
         if (d->first) { d = d->first; continue; }
         WkyDescriptor *parent = d->parent;
@@ -307,7 +307,7 @@ void __wky_mem_drop(WkyRef *r) {
     WkyDescriptor *d = whole_owner(r);
     ancestors_unpinned(d->parent);
     preflight(d); /* Check the entire forest before changing any state. */
-    if (!d->destroy && !d->first) {
+    if (!d->destroy && !d->value_layout && !d->first) {
         *r=(WkyRef){0}; dispose(d); return;
     }
     Mutation guard;
@@ -315,6 +315,14 @@ void __wky_mem_drop(WkyRef *r) {
     *r = (WkyRef){0};
     dispose_tree(d);
     mutation_end(&guard);
+}
+void __wky_mem_take_root(WkyRef *out, WkyRef *slot) {
+    mutation_check(slot,sizeof(*slot));
+    mutation_check(out,sizeof(*out));
+    if (out == slot) fail("move requires disjoint slots");
+    if (slot->descriptor && whole_owner(slot)->parent) fail("move requires a root owner");
+    *out = *slot;
+    *slot = (WkyRef){0};
 }
 void __wky_mem_take(WkyRef *out, WkyRef *slot, const WkyRef *container) {
     mutation_check(slot,sizeof(*slot));
@@ -651,8 +659,9 @@ int32_t __wky_mem_value_clone(void *out, void *source, const WkyValueLayout *lay
 int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     mutation_check(r,sizeof(*r));
     WkyDescriptor *d = validate(r);
-    if (d->destroy || d->dropping || d->value_layout)
-        fail("cannot resize an opaque or destroying resource or a value with a destructor");
+    if (d->destroy || d->dropping) fail("cannot resize an opaque or destroying resource");
+    const WkyValueLayout *layout = d->value_layout;
+    if (layout && layout->size != size) fail("resize stride differs from the value layout");
     if (d->arena || d->parent || r->offset || r->extent != d->bytes)
         fail("resize requires a whole, independently owned allocation");
     if (d->pins) fail("invalidation during stable access");
@@ -691,6 +700,7 @@ int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     Mutation guard;
     mutation_begin(&guard,r,sizeof(*r));
     protect_container(d);
+    if (layout && bytes < d->bytes) descriptor_hooks(d,bytes);
     for (WkyDescriptor *child=d->first; child;) {
         WkyDescriptor *next=child->next;
         uint64_t position=(uintptr_t)child->owner_slot-previous_data;
@@ -700,7 +710,7 @@ int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     }
     unprotect_container(d);
     if (replacement) {
-        replacement->destroy=NULL; replacement->dropping=0; replacement->value_layout=NULL;
+        replacement->destroy=NULL; replacement->dropping=0; replacement->value_layout=layout;
         replacement->data = data;
         replacement->bytes = bytes;
         replacement->capacity = capacity;

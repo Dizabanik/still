@@ -61,6 +61,8 @@ typedef struct StructDef {
 	LLVMTypeRef type;
 	StructField *fields;
 	int field_count;
+    ASTNode *declaration;
+    LLVMMetadataRef debug_type;
 	struct StructDef *next;
 } StructDef;
 typedef struct {
@@ -89,8 +91,7 @@ int wky_loop_preserves_storage(StillCompiler *c, ASTNode *condition, ASTNode *bo
 Type *resolve_alias_type(StillCompiler *c, const char *name);
 Type *wky_resolve_type(StillCompiler *c, Type *type);
 Type *wky_concrete_type(StillCompiler *c, Type *type);
-void register_struct(StillCompiler *c, const char *name, LLVMTypeRef type,
-					 ASTNode *fields);
+void register_struct(StillCompiler *c, ASTNode *declaration, LLVMTypeRef type);
 Type *index_base_struct_type(StillCompiler *c, ASTNode *obj);
 int get_field_index(StillCompiler *c, LLVMTypeRef struct_type,
 					const char *field_name);
@@ -173,6 +174,7 @@ LLVMMetadataRef still_di_subprogram(StillCompiler *c, const char *name,
 void still_di_attach_subprogram(StillCompiler *c, const char *name,
 							   ASTNode *fn_node);
 void still_di_set_location(StillCompiler *c, int line);
+void still_di_local(StillCompiler *c, ASTNode *declaration, LLVMValueRef slot, unsigned argument);
 
 void emit_check_or_trap(StillCompiler *c, ASTNode *n, LLVMValueRef ok, const char *message);
 

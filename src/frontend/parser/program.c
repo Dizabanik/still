@@ -225,6 +225,7 @@ parse_soa_struct:;
 					parser_consume(p, TOK_SEMICOLON, ";");
 					ASTNode *emb = arena_alloc(p->arena, sizeof(ASTNode));
 					emb->type = NODE_VAR_DECL;
+                    emb->line = p->prev.line;
                     emb->is_embedded = 1;
 					emb->data.var_decl.name = f_type->name;
 					emb->data_type = f_type;
@@ -235,6 +236,7 @@ parse_soa_struct:;
 					continue;
 				}
 				char *f_name = p->cur.text;
+                int field_line = p->cur.line;
 				if (parser_is_ident_like(p->cur.type))
 					parser_advance(p);
 				else
@@ -253,6 +255,7 @@ parse_soa_struct:;
 
 				ASTNode *field = arena_alloc(p->arena, sizeof(ASTNode));
 				field->type = NODE_VAR_DECL;
+                field->line = field_line;
 				field->data.var_decl.name = f_name;
 				field->data_type = f_type;
 				field->data.var_decl.field_default = f_default;

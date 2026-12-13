@@ -1,0 +1,10 @@
+i32 trace;
+struct Item { i32 value; }
+impl Item { @destroy fn void finish(self*) { trace+=self.value; } }
+fn main() {
+    owner<Item> items=own(2);
+    items[0]=Item{value:7};
+    ref<Item> old=ref_of(items);
+    resize(items,1);
+    return old[0].value;
+}

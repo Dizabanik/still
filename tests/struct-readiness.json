@@ -827,13 +827,13 @@
       "id": "lifecycle-managed-allocation-and-erasure",
       "kind": "run",
       "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn main() {\n    {\n        owner<Cell> cells=own(3);\n        cells[0]=Cell{id:1};\n        cells[1]=Cell{id:2};\n        cells[0]=Cell{id:3};\n        let moved=move(cells[1]);\n        release(moved);\n        cells[2]=Cell{id:4};\n    }\n    {\n        arena body=arena();\n        ref<Cell> cells=arena_new(body,1);\n        cells[0]=Cell{id:5};\n    }\n    {\n        let wrapped=box_interface(Readable,Cell{id:6});\n        println(\"{wrapped.read()}\");\n    }\n    println(\"{trace}\");\n    return 0;\n}\n",
-      "stdout": "6\n1256\n"
+      "stdout": "6\n124356\n"
     },
     {
-      "id": "lifecycle-no-resize",
-      "kind": "reject",
-      "source": "struct Cell{i32 id;} impl Cell{@destroy fn void finish(self*){}} fn main(){owner<Cell> x=own(1);resize(x,2);return 0;}\n",
-      "diagnostic": "allocation with struct destructors cannot be resized"
+      "id": "lifecycle-resize-retains-and-cleans",
+      "kind": "run",
+      "source": "i32 trace;\nstruct Cell { i32 id; }\nimpl Cell { @destroy fn void finish(self*) { trace = trace * 10 + self.id; } }\nfn main() {\n    owner<Cell> cells=own(3);\n    cells[0]=Cell{id:1};\n    cells[1]=Cell{id:2};\n    cells[2]=Cell{id:3};\n    mem_budget(0);\n    bool grown=try_resize(cells,100);\n    println(\"{grown} {trace} {cells[2].id}\");\n    resize(cells,1);\n    println(\"{trace} {cells[0].id}\");\n    mem_budget((u64)1024);\n    resize(cells,4);\n    cells[3]=Cell{id:4};\n    release(cells);\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "stdout": "false 0 3\n32 1\n3241\n"
     },
     {
       "id": "dynamic-interface-unknown-type",

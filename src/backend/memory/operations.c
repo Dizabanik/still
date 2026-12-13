@@ -629,8 +629,6 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
     if (!strcmp(name,"resize") || !strcmp(name,"try_resize")) {
         if (!at || at->kind != TYPE_OWNER || a->type != NODE_VAR_REF || !managed_element(c,at->inner,0))
             error(c,n,"resize requires a named owner of supported managed elements");
-        if (wky_value_contains_lifecycle(c,at->inner))
-            error(c,n,"an allocation with struct destructors cannot be resized");
         LLVMValueRef slot=get_address(c,a,NULL);
         for (StableFrame *f=c->stable_stack; f; f=f->next)
             if (f->slot==slot) error(c,n,"cannot resize a stable binding");
@@ -726,6 +724,12 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
                 LLVMValueRef args[]={out,slot,spill(c,container)};
                 call_runtime(c,n,"__wky_mem_take",vi,args,3);
                 return LLVMBuildLoad2(c->builder,rt,out,"moved_owner");
+            }
+            if (a->type != NODE_VAR_REF || !LLVMIsAAllocaInst(slot)) {
+                LLVMValueRef out = create_entry_block_alloca(c,rt,"moved_owner");
+                LLVMValueRef args[] = {out,slot};
+                call_runtime(c,n,"__wky_mem_take_root",vi,args,2);
+                return wky_memory_load(c,out,"moved_owner");
             }
             LLVMValueRef value = wky_memory_load(c,slot,"moved_owner");
             LLVMBuildStore(c->builder, LLVMConstNull(rt), slot);

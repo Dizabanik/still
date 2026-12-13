@@ -7,7 +7,7 @@ static int noalloc_leaf(const char *name) {
         "wky_trap", "__wky_mem_address", "__wky_mem_resource_address", "__wky_mem_slice", "__wky_mem_pin",
         "__wky_mem_try_pin", "__wky_mem_unpin", "__wky_mem_drop", "__wky_mem_remove",
         "__wky_mem_metric", "__wky_mem_budget", "__wky_mem_capacity", "__wky_mem_probe",
-        "__wky_mem_store_owner", "__wky_mem_take", "__wky_mem_write_address",
+        "__wky_mem_store_owner", "__wky_mem_take", "__wky_mem_take_root", "__wky_mem_write_address",
         "__wky_mem_replace", "__wky_mem_view", "__wky_mem_value_drop",
         "__wky_mem_value_take", "__wky_mem_value_store", "__wky_mem_value_clear", NULL};
     for (unsigned i=0; safe[i]; ++i) if (!strcmp(name,safe[i])) return 1;

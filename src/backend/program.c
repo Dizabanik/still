@@ -346,8 +346,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
             elem_types[field_count++] = LLVMInt8TypeInContext(c->context);
 		LLVMStructSetBody(struct_t, elem_types, field_count, scanner->data.struct_decl.is_packed);
 
-		register_struct(c, scanner->data.struct_decl.name, struct_t,
-						scanner->data.struct_decl.fields);
+		register_struct(c, scanner, struct_t);
 	}
 
 	// Pass 2.5: Emit enum types and constructor functions

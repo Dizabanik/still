@@ -125,6 +125,7 @@ void codegen_stmt(StillCompiler *c, ASTNode *n) {
 		// A declaration becomes visible after its initializer. Shadowing
 		// reads the outer binding; a self-initializer cannot load this alloca.
 		scope_push(c, n->data.var_decl.name, val_ptr, var_type, n);
+        if (c->di_builder) still_di_local(c,n,val_ptr,0);
 		if (wky_contains_managed(c,n->data_type,1) || n->data_type->kind==TYPE_HANDLE) wky_memory_defer_value(c,val_ptr,n->data_type);
 		return;
 	}

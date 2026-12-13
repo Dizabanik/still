@@ -222,6 +222,7 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 			create_entry_block_alloca(c, arg_type, a->data.var_decl.name);
 		LLVMBuildStore(c->builder, p_val, p_alloc);
 		scope_push(c, a->data.var_decl.name, p_alloc, arg_type, a);
+        if (c->di_builder) still_di_local(c,a,p_alloc,(unsigned)arg_idx);
 		if (wky_contains_managed(c,a->data_type,1)) {
 			wky_memory_defer_value(c,p_alloc,a->data_type);
 		}

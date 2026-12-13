@@ -10,6 +10,7 @@ p = argparse.ArgumentParser()
 p.add_argument('binary')
 a = p.parse_args()
 cases = {'valid': None, 'value': None, 'tagged': None, 'resource': None,
+         'lifecycle_resize': None,
          'resource_stale_address': 'stale reference',
          'resource_pin': 'invalidation during stable',
          'resource_clone': 'cannot clone an opaque resource',

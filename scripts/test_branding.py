@@ -60,6 +60,23 @@ fn main(){
         assert functions['wky_answer']['role'] == 'source', functions['wky_answer']
         assert functions['still_answer']['role'] == 'source', functions['still_answer']
 
+        debug_source = project / 'records.wky'
+        debug_source.write_text("""@c_layout @packed struct Wire { u8 code; i64 payload; }
+struct Node { i32 number; Node* next; [2]Wire samples; }
+pub fn i32 read(Node value) { return value.number; }
+fn main() { Node entry={number:42}; return read(entry)==42 ? 0 : 1; }
+""")
+        for opt in (0, 3):
+            run(f'-O{opt}', '-g', '-c', debug_source)
+            result = invoke(['llvm-dwarfdump', '--verify', 'output.o'], work)
+            assert result.returncode == 0 and not result.stderr, result
+            ir = (work / 'output.ll').read_text()
+            assert 'tag: DW_TAG_structure_type, name: "Node"' in ir
+            assert 'tag: DW_TAG_structure_type, name: "Wire"' in ir
+            assert any('name: "payload"' in row and 'offset: 8' in row for row in ir.splitlines())
+            assert 'DILocalVariable(name: "entry"' in ir
+            assert 'DILocalVariable(name: "value", arg: 1' in ir
+
         # Compiler controls must reach optimization, not just the CLI parser.
         run('-O3', '-c', '--optimization-report=disabled.json', source,
             env=environment({'STILL_NO_OPT': '1'}))

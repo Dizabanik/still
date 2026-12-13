@@ -1,0 +1,16 @@
+i32 trace;
+struct Item { i32 value; }
+owner<Item> global;
+impl Item {
+    @destroy fn void finish(self*) {
+        trace+=self.value;
+        owner<Item> stolen=move(global);
+        release(stolen);
+    }
+}
+fn main() {
+    global=own(2);
+    global[1]=Item{value:3};
+    resize(global,1);
+    return 0;
+}

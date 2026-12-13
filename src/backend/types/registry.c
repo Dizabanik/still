@@ -55,10 +55,11 @@ Type *wky_concrete_type(StillCompiler *c, Type *type) {
 // Register a struct by name and LLVMTypeRef. Populates the field table from
 // the AST field list (so callers don't need a separate "fill" pass that can
 // disagree with what `register_struct` already saw).
-void register_struct(StillCompiler *c, const char *name, LLVMTypeRef type,
-					 ASTNode *fields) {
+void register_struct(StillCompiler *c, ASTNode *declaration, LLVMTypeRef type) {
+    ASTNode *fields = declaration->data.struct_decl.fields;
 	StructDef *sd = arena_alloc(c->arena, sizeof(StructDef));
-	sd->name = arena_strdup(c->arena, name);
+	sd->name = declaration->data.struct_decl.name;
+    sd->declaration = declaration;
 	sd->type = type;
 	sd->field_count = 0;
 	sd->next = c->struct_defs;

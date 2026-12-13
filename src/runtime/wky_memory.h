@@ -47,6 +47,7 @@ void __wky_mem_replace(WkyRef *slot, WkyRef *incoming);
 /* Transfer a whole owner into/out of managed storage. Validate the container
  * before reading a slot, including after a callback invalidates its storage. */
 void __wky_mem_store_owner(WkyRef *slot, WkyRef *incoming, const WkyRef *container);
+void __wky_mem_take_root(WkyRef *out, WkyRef *slot);
 void __wky_mem_take(WkyRef *out, WkyRef *slot, const WkyRef *container);
 void *__wky_mem_write_address(const WkyRef *container, void *slot, uint64_t size);
 void __wky_mem_view(WkyRef *out,const WkyRef *container,void *slot,uint64_t size);
