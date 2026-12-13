@@ -79,6 +79,8 @@ static LLVMValueRef resolve_callee(StillCompiler *c, ASTNode *callee, const char
 }
 
 LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
+        if (n->data.call.interface_method) return wky_dynamic_interface_call(c,n);
+        if (n->data.call.interface_methods) return wky_codegen_interface_box(c,n);
 		const char *func_name;
 		LLVMValueRef fn = resolve_callee(c,n->data.call.callee,&func_name);
 		if (n->data.call.compiler_generated && !strcmp(func_name, "__wky_print_view"))
@@ -448,6 +450,9 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 
 		ASTNode *arg_node = n->data.call.args;
 		FunctionSignature *source_signature = wky_source_signature(c, fn);
+        if (source_signature && source_signature->declaration->data.func.is_destructor) {
+            still_error(STILL_E_TYPE,n,"destructors run automatically; use release on the owning value"); exit(1);
+        }
 		if (source_signature && !wky_member_visible(source_signature->declaration,n->module_name)) {
 			still_error(STILL_E_SCOPE,n,"private function or method `%s`",source_signature->declaration->data.func.name); exit(1);
 		}
@@ -493,6 +498,10 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 					int lvalue=arg_node->type==NODE_VAR_REF || arg_node->type==NODE_MEMBER_ACCESS ||
 						arg_node->type==NODE_INDEX || arg_node->type==NODE_DEREF;
 					if (lvalue) {
+                        if (wky_address_alignment(c,arg_node) &&
+                            LLVMABIAlignmentOfType(c->target_data,get_llvm_type(c,actual)) > 1) {
+                            still_error(STILL_E_TYPE,arg_node,"a packed field cannot supply an aligned receiver"); exit(1);
+                        }
 						LLVMValueRef container=NULL;
 						address=wky_memory_lvalue(c,arg_node,NULL,&container);
 						if (!address) address=get_address(c,arg_node,NULL);

@@ -13,7 +13,7 @@ import tempfile
 from bench_memory import ROOT, digest, invoke
 from bench_process import run_measured
 
-CORPUS_VERSION=3
+CORPUS_VERSION=4
 SEED=42
 
 def corpus(functions,depth=0,managed=False):
@@ -59,6 +59,24 @@ def corpus(functions,depth=0,managed=False):
     parts.append('println("{total}"); return 0; }\n')
     return ''.join(parts),f'{checksum}\n'.encode()
 
+def interface_corpus(functions):
+    parts = ['''interface Measure { fn i64 read(self*); }
+struct Value { i64 number; }
+impl Value : Measure { fn i64 read(self*) { return self.number; } }
+struct Box(T) { T value; }
+fn generic(T) i64 read_static(Box(T) item) where T: Measure { return item.value.read(); }
+fn i64 read_dynamic(dyn<Measure> value) { return value.read(); }
+fn main() {
+    i64 total = 0;
+''']
+    for i in range(functions):
+        parts.append(f'    total += read_static(Box(Value){{value:Value{{number:{SEED+i}}}}});\n')
+        parts.append(f'    total += read_dynamic(box_interface(Measure,Value{{number:{i}}}));\n')
+    parts.append('    println("{total}"); return 0; }\n')
+    expected = functions * SEED + functions * (functions - 1)
+    return ''.join(parts), f'{expected}\n'.encode()
+
+
 def artifacts(work):
     return {name:digest(work/name) for name in ('output.bc','output.ll','output.o')}
 def verify_build_output(output,expected_hash,exe):
@@ -87,8 +105,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='still-tool-bench-') as directory:
         root=Path(directory); configurations={}; fixed={}
         for name,count,depth,managed in [('small',12,0,False),('large',256,0,False),
-                ('generic_depth_16',64,16,False),('managed_declarations',64,0,True)]:
-            text,expected=corpus(count,depth,managed)
+                ('generic_depth_16',64,16,False),('managed_declarations',64,0,True),
+                ('interfaces',64,0,False)]:
+            text,expected=interface_corpus(count) if name=='interfaces' else corpus(count,depth,managed)
             source=root/f'{name}.wky'; source.write_text(text)
             work=root/name; work.mkdir()
             before=set(work.iterdir())

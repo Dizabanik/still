@@ -1,0 +1,10 @@
+struct Cell { i32 number; }
+impl Cell { fn i32 read(self*) { return self.number; } }
+fn main() {
+    owner<Cell> cells = own(1);
+    ref<Cell> view = ref_of(cells);
+    release(cells);
+    i32 total = 0;
+    for (i64 i=0; i<1; i+=1) { total += view[i].read(); }
+    return total;
+}

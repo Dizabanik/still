@@ -66,6 +66,17 @@ Type *parser_type(Parser *p) {
 		parser_consume_type_end(p);
 		return t;
 	}
+    if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "dyn") && lexer_peek(p->lexer).type == TOK_LANGLE) {
+        parser_advance(p);
+        parser_advance(p);
+        t->kind = TYPE_INTERFACE_BOX;
+        t->name = p->cur.text;
+        parser_consume(p, TOK_IDENTIFIER, "Expected interface name in dyn type");
+        parser_consume_type_end(p);
+        parser_note_interface_type(p,t->name);
+        goto handle_type_postfix;
+    }
+
     if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "resource")) {
         t->kind = TYPE_RESOURCE;
         parser_advance(p);

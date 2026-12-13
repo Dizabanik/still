@@ -7,7 +7,7 @@ int wky_types_same(Type *a, Type *b) {
 			return 0;
 		if (a->kind==TYPE_RESULT && !wky_types_same(a->error,b->error)) return 0;
         if (a->kind == TYPE_STRUCT || a->kind == TYPE_ALIAS || a->kind == TYPE_ENUM ||
-			a->kind == TYPE_CHAN) {
+			a->kind == TYPE_CHAN || a->kind == TYPE_INTERFACE_BOX) {
 			const char *an = a->name, *bn = b->name;
 			if (an != bn && (!an || !bn || strcmp(an, bn) != 0))
 				return 0;

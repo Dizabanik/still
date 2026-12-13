@@ -13,8 +13,10 @@
 #include <errno.h>
 extern char **environ;
 
-static int link_object(const char *output,int lto,int profile,const char *target) {
-	char *args[12]; int count=0;
+static int link_object(const char *output,int lto,int profile,const char *target,
+                       char **link_inputs,int link_input_count) {
+	char **args=calloc((size_t)link_input_count+12,sizeof(*args));
+    if (!args) { fputs("still: out of memory while linking\n",stderr); return 2; } int count=0;
 	args[count++]="clang"; args[count++]="-pthread";
 #ifdef __APPLE__
 	args[count++]="-target"; args[count++]=(char *)target;
@@ -22,6 +24,14 @@ static int link_object(const char *output,int lto,int profile,const char *target
 	if (lto) args[count++]="-flto";
 	if (profile) args[count++]="-fprofile-instr-generate";
 	args[count++]="output.o";
+    for (int i=0; i<link_input_count; ++i) {
+        if (link_inputs[i][0]=='-') {
+            fputs("still: prefix a link object name beginning with '-' with './'\n",stderr);
+            free(args);
+            return 2;
+        }
+        args[count++]=link_inputs[i];
+    }
 #ifndef __APPLE__
 	// LLVM intrinsics and C math declarations can lower to libm calls,
 	// particularly at O0. Keep the library after the object for ELF linkers.
@@ -47,7 +57,8 @@ static void usage(const char *prog) {
 		   "\n"
 		   "Options:\n"
 		   "  -o <name>    output executable name (default: source stem)\n"
-		   "  -c           compile to output.bc only, don't link\n"
+		   "  -c           emit output.bc and output.o without linking\n"
+           "  --link-object <path>  include a compiled native object\n"
 		   "  --debug/-g   runtime bounds checks (trap on violation)\n"
 		   "  --test       run @test functions instead of main\n"
 		   "  -O0/-O1/-O2/-O3  optimization level passed through (default -O2)\n"
@@ -87,10 +98,14 @@ int main(int argc, char **argv) {
 	int json_diagnostics=0;
 	const char *explain=NULL;
 	int format=0, format_check=0;
+    char *link_inputs[argc];
+    int link_input_count=0;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
 			out_name = argv[++i];
+        } else if (strcmp(argv[i], "--link-object") == 0 && i + 1 < argc) {
+            link_inputs[link_input_count++]=argv[++i];
 		} else if (strcmp(argv[i], "-c") == 0) {
 			link_exe = 0;
 		} else if (strcmp(argv[i], "--debug") == 0 || strcmp(argv[i], "-g") == 0) {
@@ -228,12 +243,12 @@ int main(int argc, char **argv) {
     compiler.memory_metrics = memory_metrics;
     compiler.optimization_report=optimization_report;
     compiler.executable_path=link_exe ? out_name : NULL;
+    compiler.opt_level = opt_level;
 	// Codegen errors only know a line number; the source text lets them
 	// render caret snippets like parser errors do.
 	compiler.source_text = expanded;
 	compiler.source_len = (int)strlen(expanded);
 	still_compile(&compiler, root);
-	compiler.opt_level = opt_level;
 	still_optimize_and_write(&compiler, "output.bc");
 	if (check_only) return 0;
 
@@ -243,7 +258,7 @@ int main(int argc, char **argv) {
 	}
 
 	// Link a native executable via the system C compiler.
-	int rc = link_object(out_name,enable_lto,pgo_gen!=NULL,LLVMGetTarget(compiler.module));
+	int rc = link_object(out_name,enable_lto,pgo_gen!=NULL,LLVMGetTarget(compiler.module),link_inputs,link_input_count);
 	if (rc != 0) {
 		fprintf(stderr, "still: linking failed\n");
 		return 2;

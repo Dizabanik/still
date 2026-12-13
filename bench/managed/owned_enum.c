@@ -2,7 +2,7 @@
 typedef struct { uint64_t tag; union {WkyRef data; uint64_t words[4];} payload; } Value;
 _Static_assert(sizeof(Value)==40,"tagged owner ABI");
 static const WkyOwnedField fields[]={{offsetof(Value,payload),1,sizeof(WkyRef),NULL,0,1}};
-static const WkyValueLayout layout={sizeof(Value),1,fields};
+static const WkyValueLayout layout={sizeof(Value),1,fields,NULL,0};
 static uint64_t consume(Value value,int increment) {
  uint64_t out;
  if(value.tag) out=value.payload.words[2];

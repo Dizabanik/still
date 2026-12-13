@@ -164,6 +164,18 @@ static LLVMValueRef slice_index_addr(StillCompiler *c, ASTNode *n,
 	return addr;
 }
 
+unsigned wky_address_alignment(StillCompiler *c, ASTNode *node) {
+    if (!node) return 0;
+    ASTNode *base = NULL;
+    if (node->type == NODE_MEMBER_ACCESS) {
+        base = node->data.member_access.object;
+        Type *type = wky_expr_type(c,base);
+        if (type && (type->kind == TYPE_PTR || type->kind == TYPE_AMP)) type = type->inner;
+        if (type && type->kind == TYPE_STRUCT && LLVMIsPackedStruct(get_llvm_type(c,type))) return 1;
+    } else if (node->type == NODE_INDEX) base = node->data.index.object;
+    return base ? wky_address_alignment(c,base) : 0;
+}
+
 LLVMValueRef get_address(StillCompiler *c, ASTNode *n, LLVMTypeRef *out_type) {
     if (n->type==NODE_MEMBER_ACCESS) {
         Type *type=wky_expr_type(c,n->data.member_access.object);
@@ -321,6 +333,10 @@ LLVMValueRef get_address(StillCompiler *c, ASTNode *n, LLVMTypeRef *out_type) {
 									n->data.member_access.object,
 									&ignored);
 					LLVMTypeRef elem = get_llvm_type(c, vta->inner);
+                    if (wky_address_alignment(c,n->data.member_access.object) &&
+                        LLVMABIAlignmentOfType(c->target_data,elem) > 1) {
+                        still_error(STILL_E_TYPE,n,"a packed array cannot supply an aligned pointer"); exit(1);
+                    }
 					LLVMTypeRef ptr_t = LLVMPointerType(elem, 0);
 					LLVMValueRef data = LLVMBuildGEP2(
 						c->builder, elem, arr_addr,
@@ -760,6 +776,9 @@ LLVMValueRef value_of_lvalue(StillCompiler *c, ASTNode *n) {
 		}
 		LLVMTypeRef addr_type = NULL;
 		LLVMValueRef addr = get_address(c, n->data.deref.expr, &addr_type);
+        if (wky_address_alignment(c,n->data.deref.expr) && addr_type && LLVMABIAlignmentOfType(c->target_data,addr_type) > 1) {
+            still_error(STILL_E_TYPE,n,"a packed field cannot supply an aligned pointer"); exit(1);
+        }
 		if (!addr) {
 			still_error(STILL_E_ARGS, n, "cannot take address of a non-lvalue");
 			exit(1);
@@ -779,6 +798,8 @@ LLVMValueRef value_of_lvalue(StillCompiler *c, ASTNode *n) {
         exit(1);
     }
     LLVMValueRef val = LLVMBuildLoad2(c->builder, val_type, addr, "load");
+    unsigned alignment = wky_address_alignment(c,n);
+    if (alignment) LLVMSetAlignment(val,alignment);
 	attach_tbaa(c, val, val_type);
 	return val;
 }

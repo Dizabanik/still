@@ -3,9 +3,9 @@
 #include <inttypes.h>
 typedef struct { uint64_t tag; WkyRef buffers[4]; } Bag;
 static const WkyOwnedField buffer_fields[]={{0,4,sizeof(WkyRef),NULL}};
-static const WkyValueLayout buffer_layout={4*sizeof(WkyRef),1,buffer_fields};
+static const WkyValueLayout buffer_layout={4*sizeof(WkyRef),1,buffer_fields,NULL,0};
 static const WkyOwnedField fields[]={{offsetof(Bag,buffers),1,4*sizeof(WkyRef),&buffer_layout}};
-static const WkyValueLayout layout={sizeof(Bag),1,fields};
+static const WkyValueLayout layout={sizeof(Bag),1,fields,NULL,0};
 _Static_assert(sizeof(Bag)==136,"Whisky/C aggregate ABI");
 static uint64_t input(const char *text) {
     char *end;

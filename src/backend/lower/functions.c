@@ -6,7 +6,9 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 	Scope *caller_locals = c->function_locals;
 	c->scope_stack = c->global_scope;
 	c->function_locals = NULL;
-	int saved_unsafe=c->unsafe_depth;
+	LoopMemory *saved_loop_memory = c->loop_memory;
+    c->loop_memory = NULL;
+    int saved_unsafe=c->unsafe_depth;
 	c->unsafe_depth=cur->data.func.is_unsafe;
 	LLVMContextRef ctx = c->context;
     LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx), 0);
@@ -126,6 +128,7 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 	if (cur->data.func.is_unsafe) LLVMAddTargetDependentFunctionAttr(c->current_func,"wky.unsafe","true");
 	if (c->declaration_phase) {
 		c->scope_stack=caller_scope; c->function_locals=caller_locals;
+        c->loop_memory = saved_loop_memory;
 		c->unsafe_depth=saved_unsafe; c->overloads_active=saved_overload_idx;
 		c->current_func=NULL;
 		return;
@@ -307,4 +310,5 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 	c->scope_stack = caller_scope;
 	c->function_locals = caller_locals;
 	c->unsafe_depth=saved_unsafe;
+    c->loop_memory = saved_loop_memory;
 }

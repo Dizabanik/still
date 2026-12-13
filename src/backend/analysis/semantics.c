@@ -239,6 +239,9 @@ LLVMValueRef wky_array_view(StillCompiler *c, ASTNode *node, Type *destination) 
         still_error(STILL_E_TYPE,node,"array view element type must match its storage"); exit(1);
     }
     wky_require_mutable(c,node);
+    if (wky_address_alignment(c,node) && LLVMABIAlignmentOfType(c->target_data,get_llvm_type(c,source->inner)) > 1) {
+        still_error(STILL_E_TYPE,node,"a packed array cannot supply an aligned view"); exit(1);
+    }
     LLVMValueRef container=NULL;
     LLVMTypeRef llvm=get_llvm_type(c,source);
     LLVMValueRef address=wky_memory_lvalue(c,node,NULL,&container);

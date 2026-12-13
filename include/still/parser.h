@@ -22,6 +22,11 @@ typedef struct {
 typedef struct {
     char *struct_name, *type_param, *type_params[8]; int type_param_count; ASTNode *node;
 } ParserGenericImpl;
+typedef struct {
+    ASTNode *template;
+    ASTNode *function;
+    Type **arguments;
+} ParserFunctionInstance;
 typedef struct { char *name; EnumVariant *variants; int variant_count; ASTNode *node; } ParserEnum;
 typedef struct {
     char *name;
@@ -75,9 +80,15 @@ typedef struct Parser {
     int interface_count, interfaces_capacity;
     ASTNode **checked_impls;
     int checked_impl_count, checked_impls_capacity;
+    ASTNode **generic_functions;
+    int generic_function_count, generic_functions_capacity;
+    ParserFunctionInstance *function_instances;
+    int function_instance_count, function_instances_capacity;
+    struct ParserInterfaceTypeUse *interface_type_uses;
     int reading_interface;
     ASTNode *active_impl;
 
+	ASTNode *program;
 	ASTNode ***prog_tail;
 	int uses_print;
 	Type *bool_type;

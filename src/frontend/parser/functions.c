@@ -8,6 +8,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	int attr_noalloc = 0;
 	int attr_nocapture = 0;
 	int attr_unsafe=0;
+    int constructor = 0, destructor = 0;
 	unsigned fp_permissions = 0;
 	while (p->cur.type == TOK_ATTRIBUTE) {
 		if (strcmp(p->cur.text, "test") == 0)
@@ -19,6 +20,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		else if (strcmp(p->cur.text,"nocapture")==0)
 			attr_nocapture=1;
 		else if (!strcmp(p->cur.text,"unsafe")) attr_unsafe=1;
+        else if (!strcmp(p->cur.text,"construct")) constructor=1;
+        else if (!strcmp(p->cur.text,"destroy")) destructor=1;
 		else if (strcmp(p->cur.text, "fp_contract") == 0)
 			fp_permissions |= 1;
 		else if (strcmp(p->cur.text, "fp_reassoc") == 0)
@@ -37,6 +40,29 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		parser_advance(p);
 	if (p->cur.type==TOK_IDENTIFIER && !strcmp(p->cur.text,"unsafe")) { attr_unsafe=1; parser_advance(p); }
 	parser_consume(p, TOK_FN, "Expected 'fn'");
+
+    char **parameters = NULL;
+    int parameter_count = 0;
+    if (!prefix && parser_keyword(p, "generic")) {
+        parser_advance(p);
+        parser_consume(p, TOK_LPAREN, "Expected '(' after generic");
+        parameters = arena_alloc(p->arena, 8 * sizeof(*parameters));
+        do {
+            if (p->cur.type == TOK_COMMA) parser_advance(p);
+            if (parameter_count == 8) {
+                parser_report_error_code(p, STILL_E_ARITY, "generic functions support up to eight type parameters");
+                break;
+            }
+            char *name = p->cur.text;
+            parser_consume(p, TOK_IDENTIFIER, "Expected generic type parameter");
+            for (int i = 0; i < parameter_count; ++i)
+                if (!strcmp(parameters[i], name)) parser_report_error_code(p, STILL_E_SCOPE, "duplicate type parameter '%s'", name);
+            parameters[parameter_count++] = name;
+        } while (!p->had_error && p->cur.type == TOK_COMMA);
+        parser_consume(p, TOK_RPAREN, "Expected ')' after generic parameters");
+        p->type_parameters = parameters;
+        p->type_parameter_count = parameter_count;
+    }
 
 	int is_drip = (p->cur.type == TOK_DRIP);
 	if (is_drip)
@@ -199,6 +225,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		}
 	}
 
+    TypeRequirement *requirements = parameter_count ? parser_type_requirements(p, parameters, parameter_count) : NULL;
+
 	if (!ret_type) { ret_type=arena_alloc(p->arena,sizeof(*ret_type)); ret_type->kind=TYPE_I32; }
 	ASTNode *fn_node = arena_alloc(p->arena, sizeof(ASTNode));
 	fn_node->type = NODE_FUNC_DECL;
@@ -217,6 +245,21 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.args = args_head;
 	fn_node->data.func.has_receiver = has_receiver ||
 		(prefix && args_head && !strcmp(args_head->data.var_decl.name,"self"));
+    if ((constructor || destructor) && (!prefix || p->reading_interface || (constructor && destructor) ||
+        is_drip || attr_is_test || (destructor && (attr_unsafe || is_pure || ret_type->kind != TYPE_VOID ||
+            !args_head || args_head->next || !args_head->data_type->borrowed ||
+            args_head->data_type->kind != TYPE_PTR || !has_receiver)))) {
+        parser_report_error_code(p, STILL_E_TYPE,
+            "lifecycle hooks require a constructor or safe void destructor with only self* in a struct impl");
+        return;
+    }
+    if (constructor && (args_head && fn_node->data.func.has_receiver)) {
+        parser_report_error_code(p, STILL_E_TYPE, "constructor must be an associated function");
+        return;
+    }
+    fn_node->data.func.is_constructor = constructor;
+    fn_node->data.func.is_destructor = destructor;
+
 	if (is_drip && (p->reading_interface || (args_head && args_head->data_type->borrowed))) {
 		parser_report_error(p,"coroutines require a checked ref receiver instead of borrowing self* across suspension");
 		return;
@@ -229,6 +272,22 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		*tail = &fn_node->next;
 		return;
 	}
+    if (parameters) {
+        if (is_drip || attr_is_test) {
+            parser_report_error_code(p, STILL_E_TYPE, "explicit generic functions cannot be coroutine or test entry points");
+            return;
+        }
+        fn_node->data.func.type_params = parameters;
+        fn_node->data.func.type_param_count = parameter_count;
+        fn_node->data.func.requirements = requirements;
+        parser_defer_body(p, fn_node);
+        PARSER_GROW(p, generic_functions, p->generic_function_count + 1);
+        p->generic_functions[p->generic_function_count++] = fn_node;
+        p->type_parameters = NULL;
+        p->type_parameter_count = 0;
+        return;
+    }
+
 	// Record the signature BEFORE parsing the body so recursive
 	// `let x = name(...)` calls inside infer the declared return type.
 	// Generic templates (return type is a bare `T`) are excluded: their

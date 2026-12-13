@@ -294,7 +294,7 @@ signature projects from a concrete conformance, declare that conformance first.
 Whisky resolves constraints and dispatch at compile time. Conditional impls
 become available when the compiler needs methods, constants, or interface
 bindings for a concrete type. Identical conformance declarations and overlapping
-applicable impls are errors. There is no priority-based specialization.
+applicable conformances are errors.
 Use `pub interface` and public methods for an interface used across imports.
 
 ## Resource ownership
@@ -303,3 +303,83 @@ A `resource` field lets a struct own an external pointer and its cleanup
 callback. The struct participates in the same move, replacement, and scope
 cleanup rules as other owning values. See [memory and errors](memory-and-errors.md#external-resources)
 for the unsafe adoption boundary and callback requirements.
+
+## Multiple bounds and specialization
+
+Use `where T: Readable + Named` to require both interfaces. Free functions
+use the same constraints and infer type arguments from their arguments,
+including nested generic structs and tuples.
+
+```wky
+fn generic(T) T::Item read_value(T source) where T: Readable {
+    return source.read();
+}
+```
+
+Add `specialize` before `where` to replace an inherent method when all the
+new bounds hold. The replacing declaration must have a strict superset of
+the original bounds and preserve its signature, labels, visibility, and
+effects. Competing applicable methods with incomparable bounds produce a
+duplicate-signature error.
+
+## Dynamic interface values
+
+`box_interface(Read, value)` consumes a concrete value with the declared
+conformance and returns an owning `dyn<Read>`. Different implementations
+fit in the same variable, array, or struct field. A call through the box
+uses a dispatch table and a checked loan of the payload.
+
+```wky
+interface Read { fn i32 get(self*); }
+struct Cell { i32 number; }
+impl Cell : Read {
+    fn i32 get(self*) { return self.number; }
+}
+fn main() {
+    dyn<Read> reader = box_interface(Read, Cell{number:42});
+    println("{reader.get()}");
+    return 0;
+}
+```
+
+Dynamic interfaces require safe `self*` methods with concrete signatures.
+Each method has a unique name. Associated types and dependent signatures
+remain available in static dispatch. Moving a box transfers its payload.
+Dropping it releases the payload, including any lifecycle hooks.
+
+## Struct lifecycle
+
+`@construct` marks a named associated function that returns its enclosing
+struct. Call it explicitly as `File.open(...)`. A struct may also have one
+`@destroy fn void finish(self*)` method. A destructor-bearing value is
+affine. Its hook runs before its fields are cleaned up on scope exit, early
+typed error, replacement, or release. A move transfers that responsibility.
+
+```wky
+i32 closed;
+struct File { i32 id; }
+impl File {
+    @construct fn File open(i32 id) { return File{id:id}; }
+    @destroy fn void finish(self*) { closed += self.id; }
+}
+```
+
+Fixed arrays, nested structs, tagged payloads, and managed allocations carry
+the lifecycle of their initialized elements. Zeroed managed storage has
+no active hook until a value is stored there. Bulk resize of allocations
+with destructors is currently rejected. Call `release` for early cleanup.
+
+## C layouts
+
+`@c_layout` gives a concrete record the target's natural C layout for its
+supported scalar, array, and record fields. Add `@packed` for byte-packed
+layout. Use `sizeof(Type)`, `alignof(Type)`, and `offsetof(Type, field)`
+to inspect it. Packed-field reads and writes work directly. A field that
+needs stronger alignment cannot be borrowed by address through a packed
+record.
+
+Pass records by pointer across `extern "c"` declarations. `pub` top-level
+functions with C-compatible signatures can be called from C or from C++
+through an `extern "C"` declaration. Use `still -c` to emit an object for
+another build, or `--link-object file.o` to include a native object in a
+Whisky executable.

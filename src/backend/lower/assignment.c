@@ -60,6 +60,8 @@ void wky_codegen_assign(StillCompiler *c, ASTNode *n) {
             ASTNode *value=n->data.assign.value;
             if (value && value->type==NODE_BINARY_OP && value->data.bin_op.left==target) {
                 LLVMValueRef old=LLVMBuildLoad2(c->builder,target_type,target_ptr,"compound_value");
+                unsigned alignment = wky_address_alignment(c,target);
+                if (alignment) LLVMSetAlignment(old,alignment);
                 LLVMValueRef right=codegen_expr(c,value->data.bin_op.right);
                 val=build_binop(c,value,old,right);
             } else val=codegen_expr(c,value);

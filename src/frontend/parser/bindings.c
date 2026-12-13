@@ -294,7 +294,7 @@ int parser_is_c_style_declaration(Parser *p) {
 	if (p->cur.type != TOK_IDENTIFIER) return next.type == TOK_LBRACKET;
 	if (next.type == TOK_LANGLE &&
 		(!strcmp(p->cur.text, "owner") || !strcmp(p->cur.text, "ref") ||
-		 !strcmp(p->cur.text, "chan") || !strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result")))
+		 !strcmp(p->cur.text, "chan") || !strcmp(p->cur.text,"dyn") || !strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result")))
 		return parser_generic_type_decl_follows(p, TOK_LANGLE);
 	if (next.type == TOK_LPAREN) {
 		for (int i = 0; i < p->generic_struct_count; i++)

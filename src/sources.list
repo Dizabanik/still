@@ -24,6 +24,7 @@ src/backend/lower/errors.c
 src/backend/lower/expressions.c
 src/backend/lower/functions.c
 src/backend/lower/indexing.c
+src/backend/lower/interface_calls.c
 src/backend/lower/literals.c
 src/backend/lower/loops.c
 src/backend/lower/match.c
@@ -57,6 +58,7 @@ src/frontend/parser/declarations.c
 src/frontend/parser/enums.c
 src/frontend/parser/expressions.c
 src/frontend/parser/functions.c
+src/frontend/parser/generic_functions.c
 src/frontend/parser/generics.c
 src/frontend/parser/inference.c
 src/frontend/parser/interfaces.c
@@ -68,6 +70,7 @@ src/frontend/parser/postfix.c
 src/frontend/parser/primary.c
 src/frontend/parser/printing.c
 src/frontend/parser/program.c
+src/frontend/parser/specialization.c
 src/frontend/parser/state.c
 src/frontend/parser/statements.c
 src/frontend/parser/storage.c

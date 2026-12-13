@@ -257,7 +257,7 @@ static int pure_runtime_read(LLVMValueRef callee) {
 	if (!LLVMIsAFunction(callee) || LLVMGetStringAttributeAtIndex(callee,
 			LLVMAttributeFunctionIndex,"wky.source",sizeof("wky.source")-1)) return 0;
 	const char *name=LLVMGetValueName(callee);
-	if (!strcmp(name,"__wky_mem_address") || !strcmp(name,"__wky_mem_capacity")) return 1;
+	if (!strcmp(name,"__wky_mem_address") || !strcmp(name,"__wky_mem_capacity") || !strcmp(name,"__wky_mem_probe")) return 1;
 	if (!strcmp(name,"__wky_mem_view") || !strcmp(name,"__wky_mem_slice") || !strcmp(name,"__wky_mem_offset")) return 2;
 	return 0;
 }
@@ -314,7 +314,7 @@ static int ast_carries_address(StillCompiler *c,Type *type,unsigned depth) {
     type=wky_resolve_type(c,type);
     switch (type->kind) {
     case TYPE_PTR: case TYPE_AMP: case TYPE_SLICE: case TYPE_OWNER:
-    case TYPE_REF: case TYPE_ARENA: case TYPE_CHAN: case TYPE_HANDLE: case TYPE_RESOURCE: return 1;
+    case TYPE_REF: case TYPE_ARENA: case TYPE_CHAN: case TYPE_HANDLE: case TYPE_RESOURCE: case TYPE_INTERFACE_BOX: return 1;
     case TYPE_ARRAY: case TYPE_SET: return ast_carries_address(c,type->inner,depth+1);
     case TYPE_STRUCT: {
         StructDef *def=find_struct_def_pub(c,get_llvm_type(c,type));
@@ -363,9 +363,9 @@ static int retention_trace(LLVMValueRef fn, unsigned parameter, int include_retu
 		}
 		const char *runtime[]={"__wky_mem_alloc","__wky_mem_drop","__wky_mem_clone",
 			"__wky_mem_resource_address",
-			"__wky_mem_resize","__wky_mem_capacity","__wky_mem_address","__wky_mem_slice",
+			"__wky_mem_resize","__wky_mem_capacity", "__wky_mem_probe","__wky_mem_address","__wky_mem_slice",
 			"__wky_mem_pin","__wky_mem_try_pin","__wky_mem_unpin","__wky_mem_arena",
-            "__wky_mem_arena_alloc","__wky_mem_remove","__wky_mem_store_owner",
+            "__wky_mem_arena_alloc","__wky_mem_alloc_values","__wky_mem_arena_values","__wky_mem_remove","__wky_mem_store_owner",
             "__wky_mem_take","__wky_mem_write_address","__wky_mem_replace","__wky_mem_view",
             "__wky_mem_value_drop","__wky_mem_value_take","__wky_mem_value_store",
             "__wky_mem_value_clone","__wky_mem_value_clear",

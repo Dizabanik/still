@@ -5,6 +5,7 @@ ASTNode *parse_program(Parser *p) {
 	ASTNode *prog = arena_alloc(p->arena, sizeof(ASTNode));
 	prog->type = NODE_PROGRAM;
 	ASTNode **tail = &prog->next;
+	p->program = prog;
 	p->prog_tail = &tail;
 
 	while (!p->had_error && p->cur.type != TOK_EOF) {
@@ -133,12 +134,14 @@ ASTNode *parse_program(Parser *p) {
 			}
 		} else if (p->cur.type == TOK_STRUCT) {
 parse_soa_struct:;
-			int soa_attr = 0;
+			int soa_attr = 0, c_attr = 0, packed_attr = 0;
 			while (p->cur.type == TOK_ATTRIBUTE) {
 				if (strcmp(p->cur.text, "soa") == 0)
 					soa_attr = 1;
+                else if (!strcmp(p->cur.text,"c_layout")) c_attr = 1;
+                else if (!strcmp(p->cur.text,"packed")) packed_attr = 1;
 				else {
-					parser_report_error(p, "Only @soa is supported on struct declarations");
+					parser_report_error(p, "Only @soa and C layout attributes are supported on struct declarations");
 					return prog;
 				}
 				parser_advance(p);
@@ -265,6 +268,11 @@ parse_soa_struct:;
             p->type_parameters = NULL;
             p->type_parameter_count = 0;
 			st->data.struct_decl.is_soa = soa_attr;
+            st->data.struct_decl.is_c_layout = c_attr;
+            st->data.struct_decl.is_packed = packed_attr;
+            if ((c_attr && (soa_attr || type_param_count)) || (packed_attr && !c_attr))
+                parser_report_error_code(p, STILL_E_TYPE,
+                    "@c_layout requires a concrete non-SoA struct, and @packed requires @c_layout");
 			if (soa_attr && PARSER_GROW(p, soa_structs, p->soa_count + 1))
 				p->soa_structs[p->soa_count++] = st->data.struct_decl.name;
 
@@ -357,31 +365,18 @@ parse_soa_struct:;
 					if (!matches) parser_report_error_code(p,STILL_E_TYPE,"impl type arguments must match its declared parameters in order");
 				}
 			}
+			int specialization = parser_keyword(p, "specialize");
+			if (specialization) parser_advance(p);
 			const char *interface_name = NULL;
-			const char *requirements[8] = {0};
 			if (p->cur.type == TOK_COLON) {
 				parser_advance(p);
 				interface_name = p->cur.text;
 				parser_consume(p, TOK_IDENTIFIER, "Expected interface name after ':'");
 			}
-			if (parser_keyword(p, "where")) {
-				parser_advance(p);
-				do {
-					if (p->cur.type == TOK_COMMA) parser_advance(p);
-					const char *parameter = p->cur.text;
-					parser_consume(p, TOK_IDENTIFIER, "Expected constrained type parameter");
-					parser_consume(p, TOK_COLON, "Expected ':' after constrained type parameter");
-					const char *required = p->cur.text;
-					parser_consume(p, TOK_IDENTIFIER, "Expected interface constraint");
-					int i = 0;
-					while (i < type_param_count && strcmp(type_params[i], parameter)) ++i;
-					if (i == type_param_count || requirements[i]) {
-						parser_report_error_code(p, STILL_E_TYPE, "unknown or repeated constraint parameter '%s'", parameter);
-						break;
-					}
-					requirements[i] = required;
-				} while (!p->had_error && p->cur.type == TOK_COMMA);
-			}
+			TypeRequirement *requirements = parser_type_requirements(p, type_params, type_param_count);
+            if (specialization && (!type_param_count || !requirements || interface_name))
+                parser_report_error_code(p, STILL_E_TYPE,
+                    "specialize requires a constrained generic inherent impl");
 			char *type_param = (type_param_count > 0) ? type_params[0] : NULL;
 			void *member_tokens = type_param_count ? parser_save_input(p) : NULL;
 			ASTNode *st = arena_alloc(p->arena, sizeof(*st));
@@ -397,7 +392,8 @@ parse_soa_struct:;
 			st->data.impl.type_param_count = type_param_count;
 			st->data.impl.member_tokens = member_tokens;
 			st->data.impl.interface_name = interface_name;
-			memcpy(st->data.impl.requirements, requirements, sizeof(requirements));
+            st->data.impl.is_specialization = specialization;
+			st->data.impl.requirements = requirements;
 			st->is_pub = is_pub;
 			st->module_name = p->cur_module;
 
@@ -446,6 +442,7 @@ parse_soa_struct:;
 	}
 	p->declarations_only = 0;
 	if (!p->had_error) parser_validate_declarations(p,prog);
+	if (!p->had_error) parser_validate_generic_functions(p);
 	if (!p->had_error) parser_materialize_program(p,prog);
 	if (!p->had_error) parser_validate_interfaces(p);
 	p->prog_tail = NULL;

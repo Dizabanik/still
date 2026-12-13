@@ -20,6 +20,7 @@ struct WkyDescriptor {
     uint64_t bytes, capacity, pins;
     unsigned arena, dropping;
     void (*destroy)(void *);
+    const WkyValueLayout *value_layout;
     WkyRef *owner_slot;
     WkyDescriptor *parent, *first, *last, *previous, *next, *free_next;
 };
@@ -148,7 +149,7 @@ static int allocate(WkyRef *out, uint64_t count, uint64_t size, unsigned arena) 
     d->capacity = bytes;
     d->pins = 0;
     d->arena = arena;
-    d->dropping=0; d->destroy=NULL;
+    d->dropping=0; d->destroy=NULL; d->value_layout=NULL;
     d->owner_slot = NULL;
     d->parent = d->first = d->last = d->previous = d->next = NULL;
     atomic_store_explicit(&d->thread, current_thread(), memory_order_release);
@@ -162,13 +163,18 @@ static int allocate(WkyRef *out, uint64_t count, uint64_t size, unsigned arena) 
 int32_t __wky_mem_alloc(WkyRef *out, uint64_t count, uint64_t size) {
     return allocate(out, count, size, 0);
 }
+int32_t __wky_mem_alloc_values(WkyRef *out, uint64_t count, const WkyValueLayout *layout) {
+    if (!allocate(out,count,layout->size,0)) return 0;
+    out->descriptor->value_layout = layout;
+    return 1;
+}
 int32_t __wky_mem_adopt(WkyRef *out, void *resource, void (*destroy)(void *)) {
     *out=(WkyRef){0};
     if (!resource || !destroy) return 0;
     WkyDescriptor *d=slot_new();
     if (!d) { destroy(resource); return 0; }
     d->data=resource; d->bytes=d->capacity=d->pins=0;
-    d->arena=d->dropping=0; d->destroy=destroy; d->owner_slot=NULL;
+    d->arena=d->dropping=0; d->destroy=destroy; d->value_layout=NULL; d->owner_slot=NULL;
     d->parent=d->first=d->last=d->previous=d->next=NULL;
     atomic_store_explicit(&d->thread,current_thread(),memory_order_release);
     *out=(WkyRef){d,atomic_load_explicit(&d->generation,memory_order_relaxed),0,0};
@@ -234,10 +240,26 @@ static void preflight(WkyDescriptor *root) {
         d = d->next;
     }
 }
+static void run_value_hooks(void *slot, const WkyValueLayout *layout);
+
+static void descriptor_hooks(WkyDescriptor *d) {
+    if (!d->value_layout) return;
+    const WkyValueLayout *layout = d->value_layout;
+    Mutation guard;
+    mutation_begin(&guard,d->data,d->bytes);
+    for (uint64_t at = d->bytes; at;) {
+        at -= layout->size;
+        run_value_hooks((unsigned char *)d->data+at,layout);
+    }
+    mutation_end(&guard);
+}
 static void dispose_tree(WkyDescriptor *root) {
-    root->dropping=1;
     WkyDescriptor *d = root;
     for (;;) {
+        if (!d->dropping) {
+            d->dropping = 1;
+            descriptor_hooks(d);
+        }
         if (d->first) { d = d->first; continue; }
         WkyDescriptor *parent = d->parent;
         int done = d == root;
@@ -339,7 +361,7 @@ void __wky_mem_store_owner(WkyRef *slot, WkyRef *incoming, const WkyRef *contain
         preflight(old);
     }
     Mutation guard;
-    int callbacks=old && (old->destroy || old->first);
+    int callbacks=old && (old->destroy || old->value_layout || old->first);
     if (callbacks) {
         mutation_begin(&guard,slot,sizeof(*slot));
         protect_container(parent);
@@ -366,7 +388,7 @@ static WkyDescriptor *child_next(WkyDescriptor *d, uint64_t offset, uint64_t ext
     return d;
 }
 static int copy_allocation(WkyRef *out, WkyDescriptor *source, uint64_t offset, uint64_t extent) {
-    if (source->destroy) fail("cannot clone an opaque resource");
+    if (source->destroy || source->value_layout) fail("cannot clone an opaque resource or value with a destructor");
     if (source->arena) fail("cannot clone an arena");
     if (!allocate(out, extent, 1, 0)) return 0;
     memcpy(out->descriptor->data, (unsigned char *)source->data + offset, extent);
@@ -442,7 +464,7 @@ static int value_check(WkyRef *slot, void *context) {
     ValueCheck *check=context;
     if (!slot->descriptor) return 1;
     WkyDescriptor *d=whole_owner(slot);
-    if (d->destroy || d->first) check->callbacks=1;
+    if (d->destroy || d->value_layout || d->first) check->callbacks=1;
     if (d->parent!=check->parent || d->owner_slot!=(check->parent ? slot : NULL))
         fail("unregistered or duplicated owning value");
     /* Root owner_slot is otherwise NULL. Marking it detects duplicate roots
@@ -475,18 +497,63 @@ static int value_dispose(WkyRef *slot, void *context) {
     if (d) dispose_tree(d);
     return 1;
 }
+static int value_has_destructor(const WkyValueLayout *layout) {
+    if (layout->destroy) return 1;
+    for (uint64_t i = 0; i < layout->count; ++i)
+        if (layout->fields[i].layout && value_has_destructor(layout->fields[i].layout)) return 1;
+    return 0;
+}
+
+static void run_value_hooks(void *slot, const WkyValueLayout *layout) {
+    if (layout->destroy && ((unsigned char *)slot)[layout->active_offset]) {
+        ((unsigned char *)slot)[layout->active_offset] = 0;
+        layout->destroy(slot);
+    }
+    for (uint64_t i = layout->count; i-- > 0;) {
+        const WkyOwnedField *field = &layout->fields[i];
+        if (!field->layout) continue;
+        if (field->conditional) {
+            int64_t tag;
+            memcpy(&tag,slot,sizeof(tag));
+            if (tag != field->tag) continue;
+        }
+        for (uint64_t j = field->count; j-- > 0;)
+            run_value_hooks((unsigned char *)slot + field->offset + j * field->stride,field->layout);
+    }
+}
+static void value_destroy(void *slot, const WkyValueLayout *layout) {
+    if (layout->destroy && ((unsigned char *)slot)[layout->active_offset]) {
+        ((unsigned char *)slot)[layout->active_offset] = 0;
+        layout->destroy(slot);
+    }
+    for (uint64_t i = layout->count; i-- > 0;) {
+        const WkyOwnedField *field = &layout->fields[i];
+        if (field->conditional) {
+            int64_t tag;
+            memcpy(&tag,slot,sizeof(tag));
+            if (tag != field->tag) continue;
+        }
+        for (uint64_t j = field->count; j-- > 0;) {
+            void *child = (unsigned char *)slot + field->offset + j * field->stride;
+            if (field->layout) value_destroy(child,field->layout);
+            else value_dispose(child,NULL);
+        }
+    }
+}
 void __wky_mem_value_clear(void *slot, const WkyValueLayout *layout, const WkyRef *container) {
     mutation_check(slot,layout->size);
     ValueCheck check={.parent=value_container(slot,layout,container,1),.mark_roots=1,.dropping=1};
     value_walk(slot,layout,0,value_check,&check);
+    int hooks = value_has_destructor(layout);
     Mutation guard;
-    if (check.callbacks) {
+    if (check.callbacks || hooks) {
         mutation_begin(&guard,slot,layout->size);
         protect_container(check.parent);
     }
-    value_walk(slot,layout,1,value_dispose,NULL);
+    if (hooks) value_destroy(slot,layout);
+    else value_walk(slot,layout,1,value_dispose,NULL);
     memset(slot,0,layout->size);
-    if (check.callbacks) { unprotect_container(check.parent); mutation_end(&guard); }
+    if (check.callbacks || hooks) { unprotect_container(check.parent); mutation_end(&guard); }
 }
 void __wky_mem_value_drop(void *slot, const WkyValueLayout *layout) {
     __wky_mem_value_clear(slot,layout,NULL);
@@ -539,16 +606,18 @@ void __wky_mem_value_store(void *slot, void *incoming, const WkyValueLayout *lay
     value_walk(incoming,layout,0,value_incoming,&next);
     ValueCheck old={.parent=parent,.dropping=1};
     value_walk(slot,layout,0,value_check,&old);
+    int hooks = value_has_destructor(layout);
     Mutation guard;
-    if (old.callbacks) {
+    if (old.callbacks || hooks) {
         mutation_begin(&guard,slot,layout->size);
         protect_container(parent);
     }
-    value_walk(slot,layout,1,value_dispose,NULL);
+    if (hooks) value_destroy(slot,layout);
+    else value_walk(slot,layout,1,value_dispose,NULL);
     memcpy(slot,incoming,layout->size);
     memset(incoming,0,layout->size);
     value_walk(slot,layout,0,value_install,parent);
-    if (old.callbacks) { unprotect_container(parent); mutation_end(&guard); }
+    if (old.callbacks || hooks) { unprotect_container(parent); mutation_end(&guard); }
 }
 static int value_zero(WkyRef *slot, void *context) {
     (void)context;
@@ -582,7 +651,8 @@ int32_t __wky_mem_value_clone(void *out, void *source, const WkyValueLayout *lay
 int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     mutation_check(r,sizeof(*r));
     WkyDescriptor *d = validate(r);
-    if (d->destroy || d->dropping) fail("cannot resize an opaque or destroying resource");
+    if (d->destroy || d->dropping || d->value_layout)
+        fail("cannot resize an opaque or destroying resource or a value with a destructor");
     if (d->arena || d->parent || r->offset || r->extent != d->bytes)
         fail("resize requires a whole, independently owned allocation");
     if (d->pins) fail("invalidation during stable access");
@@ -630,7 +700,7 @@ int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     }
     unprotect_container(d);
     if (replacement) {
-        replacement->destroy=NULL; replacement->dropping=0;
+        replacement->destroy=NULL; replacement->dropping=0; replacement->value_layout=NULL;
         replacement->data = data;
         replacement->bytes = bytes;
         replacement->capacity = capacity;
@@ -660,6 +730,15 @@ int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     return 1;
 }
 uint64_t __wky_mem_capacity(const WkyRef *r) { return validate(r)->capacity; }
+/* A loop can test a descriptor before knowing whether it will be used.
+ * Invalid descriptors must fail only at the eventual checked access. */
+void *__wky_mem_probe(const WkyRef *r) {
+    WkyDescriptor *d = r->descriptor;
+    if (!d || !thread_id || atomic_load_explicit(&d->thread, memory_order_acquire) != thread_id ||
+        atomic_load_explicit(&d->generation, memory_order_acquire) != r->generation) return NULL;
+    if (r->offset > d->bytes || r->extent > d->bytes - r->offset) return NULL;
+    return (unsigned char *)d->data + r->offset;
+}
 __attribute__((always_inline)) void *__wky_mem_address(WkyDescriptor *d, uint64_t generation,
                          uint64_t offset, uint64_t extent, uint64_t index, uint64_t size) {
     COUNT(checks);
@@ -699,6 +778,11 @@ int32_t __wky_mem_arena_alloc(WkyRef *out, const WkyRef *r, uint64_t count, uint
     if (!allocate(out, count, size, 0)) return 0;
     WkyDescriptor *d = out->descriptor;
     attach(d, arena, NULL, 0);
+    return 1;
+}
+int32_t __wky_mem_arena_values(WkyRef *out, const WkyRef *arena, uint64_t count, const WkyValueLayout *layout) {
+    if (!__wky_mem_arena_alloc(out,arena,count,layout->size)) return 0;
+    out->descriptor->value_layout = layout;
     return 1;
 }
 void __wky_mem_remove(WkyRef *r) {

@@ -60,8 +60,16 @@ static void codegen_global_decl(StillCompiler *c, ASTNode *n,
 
 	LLVMValueRef init_const = NULL;
 	int needs_runtime_init = 0;
+    if (!n->data.var_decl.init && wky_struct_destructor(c,n->data_type)) {
+        unsigned count = LLVMCountStructElementTypes(g_type);
+        LLVMValueRef *fields = arena_alloc(c->arena,count * sizeof(*fields));
+        for (unsigned i = 0; i + 1 < count; ++i)
+            fields[i] = LLVMConstNull(LLVMStructGetTypeAtIndex(g_type,i));
+        fields[count-1] = LLVMConstInt(LLVMInt8TypeInContext(c->context),1,0);
+        init_const = LLVMConstNamedStruct(g_type,fields,count);
+    }
 	if (n->data.var_decl.init) {
-		if (!global_init_is_constant(c, n->data.var_decl.init))
+		if (wky_value_contains_lifecycle(c,n->data_type) || !global_init_is_constant(c, n->data.var_decl.init))
 			needs_runtime_init = 1;
 		else
 			init_const = const_eval_global_init(c, n->data.var_decl.init,
@@ -86,7 +94,8 @@ static void codegen_global_decl(StillCompiler *c, ASTNode *n,
 
 	// `const x = ...` at file scope: the value never changes, so say so.
 	// This lets the optimizer fold loads and keep the global in registers.
-	if (n->data.var_decl.is_const && !n->data.var_decl.is_orbit && !needs_runtime_init)
+	if (n->data.var_decl.is_const && !n->data.var_decl.is_orbit && !needs_runtime_init &&
+        !wky_contains_managed(c,n->data_type,1))
 		LLVMSetGlobalConstant(global, 1);
 
 	// Register so function bodies resolve the name to this storage.
@@ -329,11 +338,13 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 
 		LLVMTypeRef *elem_types =
 			arena_alloc(c->arena, sizeof(LLVMTypeRef) *
-									  (field_count > 0 ? field_count : 1));
+									  (field_count + 1));
 		int idx = 0;
 		for (ASTNode *f = scanner->data.struct_decl.fields; f; f = f->next)
 			elem_types[idx++] = get_llvm_type(c, f->data_type);
-		LLVMStructSetBody(struct_t, elem_types, field_count, 0);
+        if (scanner->data.struct_decl.destructor)
+            elem_types[field_count++] = LLVMInt8TypeInContext(c->context);
+		LLVMStructSetBody(struct_t, elem_types, field_count, scanner->data.struct_decl.is_packed);
 
 		register_struct(c, scanner->data.struct_decl.name, struct_t,
 						scanner->data.struct_decl.fields);
@@ -413,6 +424,16 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 					still_error(STILL_E_TYPE, a, "extern parameters cannot expose managed representations");
 					exit(1);
 				}
+            Type *foreign_return = wky_resolve_type(c,cur->data.extern_fn.ret_type);
+            if (foreign_return && (foreign_return->kind == TYPE_STRUCT || foreign_return->kind == TYPE_ARRAY)) {
+                still_error(STILL_E_TYPE,cur,"foreign records must cross the C ABI by pointer"); exit(1);
+            }
+            for (ASTNode *arg = cur->data.extern_fn.args; arg; arg = arg->next) {
+                Type *parameter = wky_resolve_type(c,arg->data_type);
+                if (parameter && (parameter->kind == TYPE_STRUCT || parameter->kind == TYPE_ARRAY)) {
+                    still_error(STILL_E_TYPE,cur,"foreign records must cross the C ABI by pointer"); exit(1);
+                }
+            }
 			// Declare the C symbol with its exact prototype. External
 			// linkage, no body: the linker resolves it from any library
 			// on the link line -- no header translation needed.

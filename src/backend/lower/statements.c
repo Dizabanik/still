@@ -121,6 +121,7 @@ void codegen_stmt(StillCompiler *c, ASTNode *n) {
 		}
 		LLVMValueRef store = LLVMBuildStore(c->builder, init_val, val_ptr);
 		attach_tbaa(c, store, var_type);
+        if (!n->data.var_decl.init) wky_activate_struct(c,val_ptr,n->data_type);
 		// A declaration becomes visible after its initializer. Shadowing
 		// reads the outer binding; a self-initializer cannot load this alloca.
 		scope_push(c, n->data.var_decl.name, val_ptr, var_type, n);

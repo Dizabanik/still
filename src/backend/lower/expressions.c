@@ -49,10 +49,25 @@ static LLVMValueRef codegen_expr_inner(StillCompiler *c, ASTNode *n) {
 		LLVMTypeRef measured = NULL;
 		if (n->data.size_of.type_val)
 			measured = get_llvm_type(c, n->data.size_of.type_val);
-		else if (n->data.size_of.value && n->data.size_of.value->data_type)
-			measured = get_llvm_type(c, n->data.size_of.value->data_type);
+		else if (n->data.size_of.value) {
+            Type *type = wky_expr_type(c,n->data.size_of.value);
+			if (type) measured = get_llvm_type(c,type);
+        }
 
-		if (measured) {
+		if (measured && LLVMTypeIsSized(measured)) {
+            if (n->data.size_of.measure_alignment)
+                return LLVMConstInt(LLVMInt32TypeInContext(c->context),LLVMABIAlignmentOfType(c->target_data,measured),0);
+            if (n->data.size_of.layout_field) {
+                StructDef *structure = find_struct_def_pub(c,measured);
+                if (!structure) {
+                    still_error(STILL_E_TYPE,n,"offsetof requires a named struct"); exit(1);
+                }
+                int index = get_field_index(c,measured,n->data.size_of.layout_field);
+                if (!wky_member_visible(structure->fields[index].declaration,n->module_name)) {
+                    still_error(STILL_E_SCOPE,n,"private field in offsetof"); exit(1);
+                }
+                return LLVMConstInt(LLVMInt32TypeInContext(c->context),LLVMOffsetOfElement(c->target_data,measured,index),0);
+            }
 			LLVMValueRef size = LLVMSizeOf(measured);
 			return LLVMBuildTruncOrBitCast(c->builder, size,
 										   LLVMInt32TypeInContext(c->context),

@@ -167,6 +167,8 @@ set_tests_properties(unit PROPERTIES TIMEOUT ${STILL_UNIT_TEST_TIMEOUT})
 add_test(NAME harness
 	COMMAND ${Python3_EXECUTABLE} -m unittest discover
 		-s ${CMAKE_SOURCE_DIR}/scripts/harness_tests -v)
+add_test(NAME c-struct-layout COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_c_struct_layout.py $<TARGET_FILE:still>)
 add_test(NAME source-layout COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_source_layout.py)
 endif()

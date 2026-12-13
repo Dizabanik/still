@@ -64,6 +64,28 @@ static void duplicate_members(StillCompiler *c, ASTNode *structure) {
             }
 }
 
+static int c_layout_member(LayoutCheck *check, Type *type) {
+    type = wky_resolve_type(check->compiler,type);
+    if (!type) return 0;
+    switch (type->kind) {
+    case TYPE_CHAR: case TYPE_BOOL:
+    case TYPE_I8: case TYPE_U8: case TYPE_I16: case TYPE_U16:
+    case TYPE_I32: case TYPE_U32: case TYPE_I64: case TYPE_U64:
+    case TYPE_F32: case TYPE_F64:
+        return 1;
+    case TYPE_ARRAY:
+        return type->array_len > 0 && c_layout_member(check,type->inner);
+    case TYPE_STRUCT:
+        for (size_t i = 0; i < check->count; ++i)
+            if (check->nodes[i]->type == NODE_STRUCT_DECL && type->name &&
+                !strcmp(type->name,check->nodes[i]->data.struct_decl.name))
+                return check->nodes[i]->data.struct_decl.is_c_layout;
+        return 0;
+    default:
+        return 0;
+    }
+}
+
 void wky_validate_structs(StillCompiler *c, ASTNode *root) {
     size_t count=0;
     for (ASTNode *node=root->next; node; node=node->next)
@@ -83,6 +105,24 @@ void wky_validate_structs(StillCompiler *c, ASTNode *root) {
             if (node->type==NODE_STRUCT_DECL) duplicate_members(c,node);
         }
         if (node->type==NODE_IMPL_BLOCK) {
+            ASTNode *structure = NULL;
+            for (ASTNode *candidate = root->next; candidate; candidate = candidate->next)
+                if (candidate->type == NODE_STRUCT_DECL && !strcmp(candidate->data.struct_decl.name,node->data.impl.struct_name)) {
+                    structure = candidate;
+                    break;
+                }
+            for (ASTNode *method = node->data.impl.methods; structure && method; method = method->next) {
+                if (method->type != NODE_FUNC_DECL) continue;
+                Type receiver = {.kind=TYPE_STRUCT,.name=node->data.impl.struct_name};
+                if (method->data.func.is_constructor && !wky_types_same(wky_resolve_type(c,method->data.func.ret_type),&receiver)) {
+                    still_error(STILL_E_TYPE,method,"constructor must return its enclosing struct"); exit(1);
+                }
+                if (!method->data.func.is_destructor) continue;
+                if (structure->data.struct_decl.destructor) {
+                    still_error(STILL_E_TYPE,method,"a struct may declare only one destructor"); exit(1);
+                }
+                structure->data.struct_decl.destructor = method;
+            }
             for (ASTNode *member=node->data.impl.methods; member; member=member->next) {
                 if (member->type!=NODE_VAR_DECL) continue;
                 for (ASTNode *block=root->next; block; block=block->next) {
@@ -95,6 +135,17 @@ void wky_validate_structs(StillCompiler *c, ASTNode *root) {
                 }
             }
         }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        ASTNode *node = check.nodes[i];
+        if (node->type != NODE_STRUCT_DECL || !node->data.struct_decl.is_c_layout) continue;
+        if (!node->data.struct_decl.fields || node->data.struct_decl.destructor) {
+            still_error(STILL_E_TYPE,node,"@c_layout needs a nonempty record without lifecycle hooks"); exit(1);
+        }
+        for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next)
+            if (!c_layout_member(&check,field->data_type) || field->data.var_decl.field_default || field->is_embedded) {
+                still_error(STILL_E_TYPE,node,"@c_layout fields must be named C scalars, fixed arrays or @c_layout records"); exit(1);
+            }
     }
     for (size_t i=0; i<count; ++i) layout_declaration(&check,i,check.nodes[i]);
 }

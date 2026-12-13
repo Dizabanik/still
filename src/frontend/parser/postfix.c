@@ -509,6 +509,10 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			parser_consume(p, TOK_RPAREN, "Expected ')' after arguments");
 
 			// --- NEW: Rewrite AST for Method Calls ---
+            if (parser_interface_call(p, call, expr, head)) {
+                expr = call;
+                continue;
+            }
 			if (is_method_call && struct_name) {
                 parser_require_impls(p, struct_name);
 				// 1. Mangle the name: "User" + "_" + "add" -> "User_add"
@@ -603,6 +607,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				}
 			}
 
+            parser_specialize_call(p, call);
 			// Stamp the call's type from the callee's declared return
 			// type, so `let x = f()` infers the real type (f32 stays f32)
 			// instead of falling back to u32 and truncating the value.
@@ -616,6 +621,9 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						: NULL;
 				if (nm) {
                     int signature=parser_select_signature(p,nm,call->data.call.args);
+                    if (signature>=0 && p->fn_sigs[signature].declaration &&
+                        p->fn_sigs[signature].declaration->data.func.is_destructor)
+                        parser_report_error_code(p, STILL_E_TYPE, "destructors run automatically; use release on the owning value");
                     if (signature>=0) call->data_type=parser_call_return_type(p,signature,call->data.call.args);
 				}
 			}

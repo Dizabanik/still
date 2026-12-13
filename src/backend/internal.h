@@ -85,6 +85,7 @@ void register_alias(StillCompiler *c, const char *name, Type *target);
 void wky_validate_structs(StillCompiler *c, ASTNode *root);
 void wky_check_field_access(StillCompiler *c, ASTNode *node);
 int wky_preserves_storage(StillCompiler *c, ASTNode *function);
+int wky_loop_preserves_storage(StillCompiler *c, ASTNode *condition, ASTNode *body, ASTNode *step);
 Type *resolve_alias_type(StillCompiler *c, const char *name);
 Type *wky_resolve_type(StillCompiler *c, Type *type);
 Type *wky_concrete_type(StillCompiler *c, Type *type);
@@ -177,16 +178,22 @@ void emit_check_or_trap(StillCompiler *c, ASTNode *n, LLVMValueRef ok, const cha
 
 // Managed memory has one lowering boundary and an opaque runtime descriptor.
 int wky_is_managed(Type *t);
+unsigned wky_address_alignment(StillCompiler *c, ASTNode *node);
 int wky_is_owner(Type *t);
 LLVMValueRef wky_memory_layout(StillCompiler *c, Type *type);
 int wky_value_contains_arena(StillCompiler *c, Type *type);
 int wky_expr_may_invalidate(StillCompiler *c, ASTNode *node);
 void wky_memory_defer_value(StillCompiler *c, LLVMValueRef slot, Type *type);
+int wky_value_contains_lifecycle(StillCompiler *c, Type *type);
+ASTNode *wky_struct_destructor(StillCompiler *c, Type *type);
+void wky_activate_struct(StillCompiler *c, LLVMValueRef slot, Type *type);
 void wky_memory_cleanup_value(StillCompiler *c, LLVMValueRef slot, Type *type);
 void wky_memory_store_value(StillCompiler *c, LLVMValueRef slot, LLVMValueRef value,
                              Type *type, LLVMValueRef container);
 int wky_contains_managed(StillCompiler *c, Type *t, int owners_only);
 Type *wky_expr_type(StillCompiler *c, ASTNode *n);
+LLVMValueRef wky_dynamic_interface_call(StillCompiler *, ASTNode *);
+LLVMValueRef wky_codegen_interface_box(StillCompiler *, ASTNode *);
 LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name);
 LLVMValueRef wky_memory_binary(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,

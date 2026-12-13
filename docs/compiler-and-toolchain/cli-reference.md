@@ -21,6 +21,7 @@ still [options] <source.wky>
 | `--bounds-check` | `<safe\|always\|never>` | `safe` | Array and slice bounds-checking policy |
 | `--emit-hash` | None | Off | Emit SHA-256 hash of the generated module |
 | `--check` | None | Off | Validate syntax and types without linking or writing artifacts |
+| `--link-object <path>` | None | None | Link an existing native object into the executable |
 | `--memory-metrics` | None | Off | Instrument reference validations and stability guards |
 | `--optimization-report` | `[=file]` | `optimization.json` | Write static IR optimization facts |
 | `--diagnostic-format` | `<text\|json>` | `text` | Diagnostic output format |

@@ -123,10 +123,7 @@ void parser_validate_declarations(Parser *p, ASTNode *program) {
             for (int j=0; j<=i; ++j) {
                 ParserGenericImpl *other=&p->generic_impls[j];
                 if (strcmp(other->struct_name,impl->struct_name)) continue;
-                int conditional = 0;
-                for (int k = 0; k < impl->type_param_count; ++k)
-                    conditional |= impl->node->data.impl.requirements[k] != NULL ||
-                        other->node->data.impl.requirements[k] != NULL;
+                int conditional = impl->node->data.impl.requirements || other->node->data.impl.requirements;
                 if (conditional && j != i) continue; // check overlap on concrete instantiation
                 for (ASTNode *previous=other->node->data.impl.methods; previous; previous=previous->next) {
                     if (previous==method) break;

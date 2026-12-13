@@ -738,6 +738,126 @@
       "kind": "run",
       "source": "alias Item = i32; struct Box(Item){Item value;} impl Box(Item){fn Item get(self){return self.value;}} fn main(){Box(str) name={value:\"Whisky\"};Item number=7;println(\"{name.get()} {number}\");return 0;}\n",
       "stdout": "Whisky 7\n"
+    },
+    {
+      "id": "generic-function-multiple-interface-bounds",
+      "kind": "run",
+      "source": "interface Reader { alias Item; fn Reader::Item read(self*); }\ninterface Named { fn i32 id(self); }\nstruct Cell { i64 value; }\nimpl Cell : Reader { alias Item = i64; fn i64 read(self*) { return self.value; } }\nimpl Cell : Named { fn i32 id(self) { return self.value > 0 ? 7 : 0; } }\nstruct Box(T) { T value; }\nfn generic(T) T::Item read_box(Box(T) box) where T: Reader + Named {\n    return box.value.read() + (i64)box.value.id();\n}\nfn generic(A,B) Box(B) take_second(A first, Box(B) second) { if (first == first) { return second; } return second; }\nfn main() {\n    Box(Cell) box={value:Cell{value:35}};\n    let total=read_box(take_second(second:box, first:1));\n    println(\"{total}\");\n    return 0;\n}\n",
+      "stdout": "42\n"
+    },
+    {
+      "id": "generic-function-unsatisfied-bound",
+      "kind": "reject",
+      "source": "interface Readable {} interface Writable {} struct Cell {} impl Cell : Readable {} fn generic(T) i32 f(T value) where T: Readable + Writable {return 1;} fn main(){Cell x={};return f(x);}\n",
+      "diagnostic": "do not satisfy its interface constraints"
+    },
+    {
+      "id": "specialized-inherent-impl",
+      "kind": "run",
+      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box(T) { T value; bool active = true; }\nimpl Box(T) {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box(T) specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box(T) specialize where T: Reader + Fast {\n    fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box(Cell) typed = {};\n    Box(i64) ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
+      "stdout": "3 1\n"
+    },
+    {
+      "id": "incomparable-specializations",
+      "kind": "reject",
+      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box(T) { T value; bool active = true; }\nimpl Box(T) {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box(T) specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box(T) specialize where T: Fast {\n    fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box(Cell) typed = {};\n    Box(i64) ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
+      "diagnostic": "duplicate function signature"
+    },
+    {
+      "id": "specialized-method-visibility",
+      "kind": "reject",
+      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box(T) { T value; bool active = true; }\nimpl Box(T) {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box(T) specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box(T) specialize where T: Reader + Fast {\n    pub fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box(Cell) typed = {};\n    Box(i64) ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
+      "diagnostic": "specialized method must preserve"
+    },
+    {
+      "id": "dynamic-interface-transfer-and-mutation",
+      "kind": "run",
+      "source": "interface Reader { fn i32 read(self*, i32 delta); }\nstruct Cell { i32 number; }\nimpl Cell : Reader { fn i32 read(self*, i32 delta) { self.number += delta; return self.number; } }\nstruct Store { dyn<Reader> value; }\nfn dyn<Reader> make(i32 number) { return box_interface(Reader, Cell{number:number}); }\nfn main() {\n    Store store = { value: make(17) };\n    dyn<Reader> interface_value = move(store.value);\n    i32 a = interface_value.read(delta:2);\n    owner<Store> owned = own(1);\n    owned[0].value = move(interface_value);\n    i32 b=owned[0].value.read(3);\n    println(\"{a} {b} {allocated(interface_value)}\");\n    return 0;\n}\n",
+      "stdout": "19 22 false\n"
+    },
+    {
+      "id": "dynamic-interface-heterogeneous-array",
+      "kind": "run",
+      "source": "interface Readable { fn i32 read(self*); }\nstruct Small { i32 number; }\nimpl Small : Readable { fn i32 read(self*) { return self.number; } }\nstruct Large { [8]i32 numbers; }\nimpl Large : Readable { fn i32 read(self*) { return self.numbers[7]; } }\nfn main() {\n    Large large={numbers:{1,2,3,4,5,6,7,9}};\n    [2]dyn<Readable> items={box_interface(Readable, Small{number:5}),box_interface(Readable, large)};\n    i32 sum=0;\n    for (i64 i=0;i<2;i+=1) { sum+=items[i].read(); }\n    println(\"{sum}\");\n    return 0;\n}\n",
+      "stdout": "14\n"
+    },
+    {
+      "id": "dynamic-interface-reject-nonconformance",
+      "kind": "reject",
+      "source": "interface Readable { fn i32 read(self*); } struct Small {i32 number;} fn main(){let x=box_interface(Readable, Small{number:9});return 0;}\n",
+      "diagnostic": "does not implement 'Readable'"
+    },
+    {
+      "id": "dynamic-interface-reject-dependent-signature",
+      "kind": "reject",
+      "source": "interface Readable { alias Item; fn Readable::Item read(self*); } struct Small {} impl Small : Readable {alias Item=i32;fn i32 read(self*){return 0;}} fn main(){let x=box_interface(Readable, Small{});return 0;}\n",
+      "diagnostic": "requires borrowed self\\* methods"
+    },
+    {
+      "id": "struct-lifecycle-early-error-replace-move",
+      "kind": "run",
+      "source": "i32 trace;\nstruct File { i32 id; }\nimpl File {\n    @construct\n    fn File make(i32 id) { return File{id:id}; }\n    @destroy\n    fn void close(self*) { trace = trace * 10 + self.id; }\n}\nstruct Pair(T) { T first; T second; }\nfn result<i32,i32> fail() {\n    Pair(File) files = {first:File.make(1),second:File.make(2)};\n    println(\"{files.first.id}\");\n    return err(0);\n}\nfn main() {\n    let outcome = fail();\n    i32 code = match outcome { Ok(number)=>number, Err(number)=>number };\n    File file = File.make(3);\n    file = File.make(4);\n    File moved = move(file);\n    release(moved);\n    println(\"{code} {trace}\");\n    return 0;\n}\n",
+      "stdout": "1\n0 2134\n"
+    },
+    {
+      "id": "generic-destructor-without-method-lookup",
+      "kind": "run",
+      "source": "i32 trace;\nstruct Marker(T) { T id; }\nimpl Marker(T) { @destroy fn void finish(self*) { trace += (i32)self.id; } }\nfn main(){\n   { Marker(i64) one={id:19}; println(\"{one.id}\"); }\n   println(\"{trace}\");\n   return 0;\n}\n",
+      "stdout": "19\n19\n"
+    },
+    {
+      "id": "struct-constructor-return-type",
+      "kind": "reject",
+      "source": "struct Cell {} impl Cell{@construct fn i32 make(){return 0;}} fn main(){return 0;}\n",
+      "diagnostic": "constructor must return its enclosing struct"
+    },
+    {
+      "id": "destructor-direct-call",
+      "kind": "reject",
+      "source": "struct Cell{} impl Cell{@destroy fn void cleanup(self*){}} fn main(){Cell cell={};cell.cleanup();return 0;}\n",
+      "diagnostic": "destructors run automatically"
+    },
+    {
+      "id": "destructor-reject-clone",
+      "kind": "reject",
+      "source": "struct Cell{} impl Cell{@destroy fn void cleanup(self*){}} fn main(){Cell cell={};Cell second=clone(cell);return 0;}\n",
+      "diagnostic": "cannot be cloned"
+    },
+    {
+      "id": "lifecycle-managed-allocation-and-erasure",
+      "kind": "run",
+      "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn main() {\n    {\n        owner<Cell> cells=own(3);\n        cells[0]=Cell{id:1};\n        cells[1]=Cell{id:2};\n        cells[0]=Cell{id:3};\n        let moved=move(cells[1]);\n        release(moved);\n        cells[2]=Cell{id:4};\n    }\n    {\n        arena body=arena();\n        ref<Cell> cells=arena_new(body,1);\n        cells[0]=Cell{id:5};\n    }\n    {\n        let wrapped=box_interface(Readable,Cell{id:6});\n        println(\"{wrapped.read()}\");\n    }\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "stdout": "6\n1256\n"
+    },
+    {
+      "id": "lifecycle-no-resize",
+      "kind": "reject",
+      "source": "struct Cell{i32 id;} impl Cell{@destroy fn void finish(self*){}} fn main(){owner<Cell> x=own(1);resize(x,2);return 0;}\n",
+      "diagnostic": "allocation with struct destructors cannot be resized"
+    },
+    {
+      "id": "dynamic-interface-unknown-type",
+      "kind": "reject",
+      "source": "fn main(){dyn<Missing> value;return 0;}\n",
+      "diagnostic": "unknown or private interface 'Missing'"
+    },
+    {
+      "id": "c-layout-reject-checked-storage",
+      "kind": "reject",
+      "source": "@c_layout struct Cell{owner<i32> slot;} fn main(){return 0;}\n",
+      "diagnostic": "fields must be named C scalars"
+    },
+    {
+      "id": "c-layout-reject-unaligned-address",
+      "kind": "reject",
+      "source": "@c_layout @packed struct Cell{u8 tag;u64 number;} fn main(){Cell x={};unsafe{u64* p=&x.number;return (i32)*p;}return 0;}\n",
+      "diagnostic": "packed field cannot supply an aligned pointer"
+    },
+    {
+      "id": "c-layout-reject-by-value-extern",
+      "kind": "reject",
+      "source": "@c_layout struct Cell{i32 n;} extern \"c\" fn Cell get_cell(); fn main(){return 0;}\n",
+      "diagnostic": "foreign records must cross the C ABI by pointer"
     }
   ]
 }

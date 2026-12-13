@@ -39,6 +39,7 @@ typedef struct FilterFrame {
 // Deferred statements (`defer stmt;`): pushed at the defer site, emitted in
 // reverse order when the enclosing function returns.
 typedef struct DeferFrame {
+	LLVMValueRef memory_data; // resolved data pointer for a pin frame
 	LLVMValueRef memory_slot; /* owner drop or stable unpin; never captured by value */
 	int memory_unpin;
 	Type *memory_type; /* aggregate drop layout; NULL for an owner or pin */
@@ -57,6 +58,19 @@ typedef struct StableFrame {
 	LLVMValueRef slot, reference, data;
 	struct StableFrame *next;
 } StableFrame;
+
+typedef struct LoopMemoryCheck {
+    Scope *scope;
+    LLVMValueRef reference, data;
+    struct LoopMemoryCheck *next;
+} LoopMemoryCheck;
+
+typedef struct LoopMemory {
+    LLVMValueRef preheader_branch;
+    Scope *entry_scope;
+    LoopMemoryCheck *checks;
+    struct LoopMemory *parent;
+} LoopMemory;
 
 typedef struct FunctionSignature {
 	LLVMValueRef function;
@@ -81,6 +95,7 @@ typedef struct {
     struct StillOptimizationSite *optimization_sites;
     unsigned optimization_site_count;
 	StableFrame *stable_stack;
+	LoopMemory *loop_memory;
 	struct WkyValueLayoutCache *value_layouts;
 	struct ASTNode *builtin_tagged_types;
 	FunctionSignature *function_signatures;

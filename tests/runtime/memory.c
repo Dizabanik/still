@@ -35,12 +35,12 @@ static void watch(WkyRef root, WkyRef child, WkyRef leaf) {
 typedef struct { int64_t tag; WkyRef owned[3], borrowed; } Value;
 typedef struct { Value item, more[2]; } Pack;
 static const WkyOwnedField value_fields[]={{offsetof(Value,owned),3,sizeof(WkyRef),NULL}};
-static const WkyValueLayout value_layout={sizeof(Value),1,value_fields};
+static const WkyValueLayout value_layout={sizeof(Value),1,value_fields,NULL,0};
 static const WkyOwnedField pack_fields[]={
     {offsetof(Pack,item),1,sizeof(Value),&value_layout},
     {offsetof(Pack,more),2,sizeof(Value),&value_layout}
 };
-static const WkyValueLayout pack_layout={sizeof(Pack),2,pack_fields};
+static const WkyValueLayout pack_layout={sizeof(Pack),2,pack_fields,NULL,0};
 static int values(const char *test) {
     if (strncmp(test,"value",5)) return 0;
     Value source={.tag=17}, copy={0}, incoming={0};
@@ -261,7 +261,7 @@ typedef struct { int64_t tag; WkyRef payload; } Tagged;
 static const WkyOwnedField tagged_fields[]={
     {offsetof(Tagged,payload),1,sizeof(WkyRef),NULL,0,1}
 };
-static const WkyValueLayout tagged_layout={sizeof(Tagged),1,tagged_fields};
+static const WkyValueLayout tagged_layout={sizeof(Tagged),1,tagged_fields,NULL,0};
 static int tagged_values(const char *test) {
     if (strcmp(test,"tagged")) return 0;
     Tagged scalar={.tag=1}, copy={0}, owned={0};

@@ -19,6 +19,24 @@ __attribute__((unused)) __attribute__((unused)) static ASTNode *parser_recv(Pars
 ASTNode *parser_primary(Parser *p) {
 	ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
 	n->line=p->cur.line; n->column=(int)p->cur.posA; n->span_length=(int)p->cur.len;
+    if ((parser_keyword(p,"alignof") || parser_keyword(p,"offsetof")) &&
+        lexer_peek(p->lexer).type == TOK_LPAREN) {
+        n->type = NODE_SIZEOF;
+        n->module_name = p->cur_module;
+        n->data.size_of.measure_alignment = !strcmp(p->cur.text,"alignof");
+        parser_advance(p);
+        parser_advance(p);
+        n->data.size_of.type_val = parser_type(p);
+        if (!n->data.size_of.measure_alignment) {
+            parser_consume(p,TOK_COMMA,"Expected ',' after offsetof type");
+            n->data.size_of.layout_field = p->cur.text;
+            parser_consume(p,TOK_IDENTIFIER,"Expected field name");
+        }
+        parser_consume(p,TOK_RPAREN,"Expected ')' after layout query");
+        n->data_type = arena_alloc(p->arena,sizeof(*n->data_type));
+        n->data_type->kind = TYPE_I32;
+        return n;
+    }
 	if (p->cur.type == TOK_INT_LIT) {
 		n->type = NODE_LITERAL;
 		n->data_type = arena_alloc(p->arena, sizeof(Type));
@@ -120,20 +138,22 @@ ASTNode *parser_primary(Parser *p) {
 		Type *t_val = NULL;
 		ASTNode *ctx = NULL;
 
-		// Check if it's a type or an expression.
-		// An identifier is only treated as a type when it can't be an
-		// expression -- i.e. a primitive type token, or an identifier
-		// directly followed by ')' (e.g. sizeof(Car)) or '*' (pointer).
+		// A declared value wins over the type spelling in sizeof(value).
+		// Anonymous applications can also name a type without evaluating it.
 		if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_IDENTIFIER) {
 			t_val = parser_type(p);
 		} else if (p->cur.type == TOK_IDENTIFIER) {
-			Lexer temp = *p->lexer;
-			Token nxt = lexer_next(&temp);
-			if (nxt.type == TOK_RPAREN || nxt.type == TOK_STAR) {
+			Token next = lexer_peek(p->lexer);
+            ASTNode *binding = parser_find_decl(p,p->cur.text);
+            int bound_value = binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL);
+            int generic_type = 0;
+            if (next.type == TOK_LPAREN)
+                for (int i = 0; i < p->generic_struct_count; ++i)
+                    if (!strcmp(p->generic_structs[i].name,p->cur.text)) { generic_type=1; break; }
+			if (!bound_value && (next.type == TOK_RPAREN || next.type == TOK_STAR || generic_type || parser_peek_projection(p)))
 				t_val = parser_type(p);
-			} else {
+			else
 				ctx = parser_expr(p);
-			}
 		} else {
 			// Expression
 			ctx = parser_expr(p);

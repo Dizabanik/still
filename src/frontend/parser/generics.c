@@ -28,7 +28,7 @@ static char *type_key(Arena *arena, Type *type) {
     return key;
 }
 
-static char *instance_name(Parser *p, const char *name, Type **types, int count) {
+char *parser_instance_name(Parser *p, const char *name, Type **types, int count) {
     const char *keys[16];
     size_t size = strlen(name) + 3;
     for (int i = 0; i < count; ++i) {
@@ -51,7 +51,7 @@ Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count) {
 	}
 	if (p->reading_interface || (p->type_parameter_count && !p->type_bindings))
         return symbolic_application(p, "$$tuple", types, count);
-    char *name = instance_name(p,"$$tuple",types,count);
+    char *name = parser_instance_name(p,"$$tuple",types,count);
 	for (int i = 0; i < p->struct_name_count; i++) {
 		if (strcmp(p->struct_names[i], name) == 0) {
 			Type *t = arena_alloc(p->arena, sizeof(Type));
@@ -146,7 +146,29 @@ static ParserGenericStruct *generic_structure(Parser *p, const char *name) {
     return NULL;
 }
 
-static Type *specialize_field_type(Parser *p, Type *type) {
+Type **parser_type_arguments(Parser *p, Type *type, const char *template, int count) {
+    if (!type || type->kind != TYPE_STRUCT || !type->name) return NULL;
+    if (!strcmp(template, "$$tuple")) {
+        for (int i = 0; i < p->struct_name_count; ++i) {
+            if (strcmp(p->struct_names[i], type->name) || strncmp(type->name, "$$tuple$$", sizeof("$$tuple$$") - 1)) continue;
+            Type **result = arena_alloc(p->arena, sizeof(*result) * count);
+            int found = 0;
+            for (ASTNode *field = p->struct_nodes[i]->data.struct_decl.fields; field; field = field->next) {
+                if (found == count) return NULL;
+                result[found++] = field->data_type;
+            }
+            return found == count ? result : NULL;
+        }
+        return NULL;
+    }
+    ParserGenericStruct *generic = generic_structure(p, template);
+    if (!generic || generic->type_param_count != count) return NULL;
+    for (int i = 0; i < generic->inst_count; ++i)
+        if (!strcmp(generic->instances[i].name, type->name)) return generic->instances[i].arguments;
+    return NULL;
+}
+
+Type *parser_specialize_type(Parser *p, Type *type) {
     if (!type) return NULL;
     if (type->kind == TYPE_STRUCT && type->name && !type->argument_count) {
         Type *binding = parser_type_binding(p, type->name);
@@ -155,12 +177,12 @@ static Type *specialize_field_type(Parser *p, Type *type) {
     if (type->argument_count) {
         Type *arguments[16];
         for (int i = 0; i < type->argument_count; ++i)
-            arguments[i] = specialize_field_type(p, type->arguments[i]);
+            arguments[i] = parser_specialize_type(p, type->arguments[i]);
         if (!strcmp(type->name, "$$tuple"))
             return parser_get_or_create_tuple_type(p, arguments, type->argument_count);
         return parser_apply_type(p, type->name, arguments, type->argument_count);
     }
-    Type *inner = specialize_field_type(p, type->inner), *error = specialize_field_type(p, type->error);
+    Type *inner = parser_specialize_type(p, type->inner), *error = parser_specialize_type(p, type->error);
     if (type->kind == TYPE_ALIAS && type->inner)
         return parser_associated_type(p, inner, type->name);
     if (inner == type->inner && error == type->error) return type;
@@ -206,7 +228,7 @@ Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
             return type;
         }
     }
-    char *key = instance_name(p, name, arguments, count);
+    char *key = parser_instance_name(p, name, arguments, count);
     type->name = key;
 
     if (p->specialization_depth >= 64 || strlen(key) > 16384) {
@@ -250,7 +272,7 @@ Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
         ASTNode *copy = arena_alloc(p->arena, sizeof(*copy));
         *copy = *field;
         copy->next = NULL;
-        copy->data_type = specialize_field_type(p, field->data_type);
+        copy->data_type = parser_specialize_type(p, field->data_type);
         *tail = copy;
         tail = &copy->next;
     }
@@ -277,11 +299,12 @@ void parser_require_impls(Parser *p, const char *name) {
     if (!generic) return;
     int index = 0;
     while (index < generic->inst_count && strcmp(generic->instances[index].name, name)) ++index;
-    if (index == generic->inst_count) return;
+    if (index == generic->inst_count || generic->instances[index].impls_seen == p->generic_impl_count) return;
     if (p->specialization_depth >= 64) {
         parser_report_error_code(p, STILL_E_TYPE, "generic impl specialization exceeds the compiler limit");
         return;
     }
+    int updated = 0;
     ++p->specialization_depth;
     while (generic->instances[index].impls_seen < p->generic_impl_count && !p->had_error) {
         ParserGenericImpl *impl = &p->generic_impls[generic->instances[index].impls_seen++];
@@ -293,12 +316,35 @@ void parser_require_impls(Parser *p, const char *name) {
         // The vector can grow while specializing the signature.
         Type **arguments = arena_alloc(p->arena, sizeof(Type *) * impl->type_param_count);
         memcpy(arguments, generic->instances[index].arguments, sizeof(Type *) * impl->type_param_count);
-        if (!parser_impl_applies(p, impl->node, arguments)) continue;
+        if (!parser_requirements_apply(p, impl->node->data.impl.requirements, arguments)) continue;
         if (++p->impl_requests > 4096) {
             parser_report_error_code(p, STILL_E_TYPE, "generic impl specialization exceeds the compiler limit");
             break;
         }
         parser_replay_impl(p, impl->node, generic->name, (char *)name, arguments);
+        updated = 1;
     }
     --p->specialization_depth;
+    if (updated && !p->had_error)
+        for (int i = 0; i < p->generic_impl_count; ++i)
+            if (p->generic_impls[i].node->data.impl.is_specialization &&
+                !strcmp(p->generic_impls[i].struct_name,generic->name)) {
+                parser_merge_specialization(p,name);
+                break;
+            }
+}
+
+void parser_require_lifecycle(Parser *p, const char *name) {
+    const char *separator = strstr(name,"$$");
+    if (!separator || separator == name) return;
+    size_t length = (size_t)(separator - name);
+    for (int i = 0; i < p->generic_impl_count; ++i) {
+        ParserGenericImpl *impl = &p->generic_impls[i];
+        if (strlen(impl->struct_name) != length || strncmp(impl->struct_name,name,length)) continue;
+        for (ASTNode *member = impl->node->data.impl.methods; member; member = member->next)
+            if (member->type == NODE_FUNC_DECL && member->data.func.is_destructor) {
+                parser_require_impls(p,name);
+                return;
+            }
+    }
 }

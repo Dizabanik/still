@@ -69,6 +69,10 @@ static LLVMValueRef read_index(StillCompiler *c, ASTNode *site, FunctionSignatur
 }
 
 static LLVMValueRef index_address(StillCompiler *c, ASTNode *object, LLVMValueRef *container) {
+    Type *type = index_base_struct_type(c,object);
+    if (wky_address_alignment(c,object) && LLVMABIAlignmentOfType(c->target_data,get_llvm_type(c,type)) > 1) {
+        still_error(STILL_E_TYPE,object,"a packed field cannot supply an aligned index receiver"); exit(1);
+    }
     LLVMValueRef address = wky_memory_lvalue(c, object, NULL, container);
     if (!address) address = get_address(c, object, NULL);
     if (!address) {

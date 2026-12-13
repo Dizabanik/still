@@ -26,6 +26,7 @@ LiteralPlan wky_literal_plan(StillCompiler *c,ASTNode *n,LLVMTypeRef type) {
 		.provided=arena_alloc(c->arena,fields ? fields : 1)};
 	unsigned at=0;
 	StructDef *definition=find_struct_def_pub(c,type);
+    if (definition) fields=(unsigned)definition->field_count;
 	for (StructInitItem *item=n->data.struct_lit.items; item; item=item->next,++at) {
 		if (item->spread_from) {
 			if (plan.spread) { still_error(STILL_E_ARGS,n,"a struct initializer permits one spread base"); exit(1); }
@@ -78,7 +79,11 @@ LLVMValueRef wky_codegen_literal(StillCompiler *c,ASTNode *n) {
 		c->defer_stack=saved_defers;
 		return value;
 	}
+    ASTNode *destructor = wky_struct_destructor(c,actual);
 	LiteralPlan plan=wky_literal_plan(c,n,type);
+    if (destructor && plan.spread) {
+        still_error(STILL_E_TYPE,n,"structs with a destructor cannot use spread initialization"); exit(1);
+    }
 	StructDef *definition=find_struct_def_pub(c,type);
 	if (plan.spread) {
 		wky_literal_context(c,plan.spread->spread_from,actual);
@@ -115,6 +120,10 @@ LLVMValueRef wky_codegen_literal(StillCompiler *c,ASTNode *n) {
 		field=coerce_value(c,field,wky_expr_type(c,item->value),LLVMStructGetTypeAtIndex(type,index),field_type);
 		value=LLVMBuildInsertValue(c->builder,value,field,index,"explicit_field");
 		if (guard) LLVMBuildStore(c->builder,value,guard);
+	}
+	if (destructor) {
+		value = LLVMBuildInsertValue(c->builder,value,LLVMConstInt(LLVMInt8TypeInContext(c->context),1,0),
+		                             LLVMCountStructElementTypes(type)-1,"initialized_struct");
 	}
 	if (guard) LLVMBuildStore(c->builder,LLVMConstNull(type),guard);
 	c->defer_stack=saved_defers;

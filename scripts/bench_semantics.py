@@ -123,9 +123,10 @@ def main():
                 durations = [sample['elapsed_ms'] for sample in record['samples']]
                 median = statistics.median(durations)
                 mad = statistics.median(abs(value - median) for value in durations)
-                record.update(median_ms=median, mad_ms=mad, warnings=[message for condition, message in (
+                mean = statistics.fmean(durations)
+                record.update(mean_ms=mean, median_ms=median, mad_ms=mad, warnings=[message for condition, message in (
                     (median < 50, 'process duration below 50 ms'), (mad / median > .05, 'MAD exceeds 5%')) if condition])
-                print(f'{record["workload"]:14} {record["language"]:3}: {median:.3f} ms, MAD {mad:.3f}')
+                print(f'{record["workload"]:14} {record["language"]:3}: {mean:.3f} ms mean, {median:.3f} ms median, MAD {mad:.3f}')
             result['cases'].append(record)
     a.json.parent.mkdir(parents=True, exist_ok=True)
     a.json.write_text(json.dumps(result, indent=2)+'\n')

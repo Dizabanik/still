@@ -7,7 +7,10 @@ void wky_codegen_while(StillCompiler *c, ASTNode *n) {
 			wky_append_block(c->current_func, "while_body");
 		LLVMBasicBlockRef exit_bb =
 			wky_append_block(c->current_func, "while_exit");
-		LLVMBuildBr(c->builder, cond_bb);
+		LoopMemory memory = {.entry_scope = c->scope_stack, .parent = c->loop_memory};
+		int preserve = wky_loop_preserves_storage(c, n->data.while_stmt.cond, n->data.while_stmt.body, NULL);
+		memory.preheader_branch = LLVMBuildBr(c->builder, cond_bb);
+		c->loop_memory = preserve ? &memory : NULL;
 		LLVMPositionBuilderAtEnd(c->builder, cond_bb);
 		LLVMValueRef cond_val =
 			cond_to_bool(c, codegen_expr(c, n->data.while_stmt.cond));
@@ -24,6 +27,7 @@ void wky_codegen_while(StillCompiler *c, ASTNode *n) {
 		if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(c->builder)))
 			LLVMBuildBr(c->builder, cond_bb);
 		LLVMPositionBuilderAtEnd(c->builder, exit_bb);
+		c->loop_memory = memory.parent;
 		return;
 	}
 
@@ -44,7 +48,11 @@ void wky_codegen_for(StillCompiler *c, ASTNode *n) {
 		LLVMBasicBlockRef exit_bb =
 			wky_append_block(c->current_func, "for_exit");
 
-		LLVMBuildBr(c->builder, cond_bb);
+		LoopMemory memory = {.entry_scope = c->scope_stack, .parent = c->loop_memory};
+		int preserve = wky_loop_preserves_storage(c, n->data.for_stmt.cond,
+			n->data.for_stmt.body, n->data.for_stmt.step);
+		memory.preheader_branch = LLVMBuildBr(c->builder, cond_bb);
+		c->loop_memory = preserve ? &memory : NULL;
 		LLVMPositionBuilderAtEnd(c->builder, cond_bb);
 		if (n->data.for_stmt.cond) {
 			LLVMValueRef cond_val =
@@ -92,6 +100,7 @@ void wky_codegen_for(StillCompiler *c, ASTNode *n) {
 			codegen_stmt(c, n->data.for_stmt.step);
 		LLVMBuildBr(c->builder, cond_bb);
 		LLVMPositionBuilderAtEnd(c->builder, exit_bb);
+		c->loop_memory = memory.parent;
 		for (DeferFrame *d = c->defer_stack; d && d != for_defers; d = d->next)
 			run_defer_frame(c, d);
 		c->defer_stack = for_defers;

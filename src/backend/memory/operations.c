@@ -11,7 +11,7 @@ static int contains(StillCompiler *c, Type *t, int owners_only, Type **path, uns
     if (!t) return 0;
     t = wky_resolve_type(c, t);
     if (t->borrowed && (t->kind==TYPE_PTR || t->kind==TYPE_AMP)) return 0;
-    if (t->kind==TYPE_CHAN) return 1; /* channel owns its ring and queued messages */
+    if (t->kind==TYPE_CHAN || t->kind==TYPE_INTERFACE_BOX) return 1; /* the aggregate owns its separately allocated payload */
     if (owners_only ? wky_is_owner(t) : wky_is_managed(t)) return 1;
     if (t->kind == TYPE_REF) return 0; /* its referent is not embedded */
     for (unsigned i=0; i<depth; ++i)
@@ -25,6 +25,7 @@ static int contains(StillCompiler *c, Type *t, int owners_only, Type **path, uns
     if (t->kind == TYPE_STRUCT && t->name) {
         for (ASTNode *s = c->program_root ? c->program_root->next : NULL; s; s = s->next) {
             if (s->type != NODE_STRUCT_DECL || strcmp(s->data.struct_decl.name, t->name)) continue;
+            if (s->data.struct_decl.destructor) return 1;
             for (ASTNode *f = s->data.struct_decl.fields; f; f = f->next)
                 if (contains(c,f->data_type,owners_only,path,depth+1)) return 1;
         }
@@ -101,7 +102,7 @@ Type *wky_expr_type(StillCompiler *c, ASTNode *n) {
 void wky_check_value_type(StillCompiler *c, ASTNode *n, Type *type) {
     type=wky_resolve_type(c,type);
     if (!wky_is_owner(type) && wky_contains_managed(c,type,1) &&
-        type->kind!=TYPE_STRUCT && type->kind!=TYPE_ARRAY && !wky_is_tagged(type) && type->kind!=TYPE_CHAN) {
+        type->kind!=TYPE_STRUCT && type->kind!=TYPE_ARRAY && !wky_is_tagged(type) && type->kind!=TYPE_CHAN && type->kind!=TYPE_INTERFACE_BOX) {
         error(c,n,"owned values require owner, arena, struct or fixed array types");
     }
 }
@@ -132,7 +133,8 @@ static LLVMValueRef call_runtime(StillCompiler *c, ASTNode *node,const char *nam
         wky_mark_cleanup_effect(c,call,type);
     }
     if (strcmp(name,"__wky_mem_metric") && strcmp(name,"__wky_mem_budget")) {
-        const char *kind=!strcmp(name,"__wky_mem_address") ? "lifetime_and_bounds" :
+        const char *kind=!strcmp(name,"__wky_mem_probe") ? "loop_lifetime_guard" :
+            !strcmp(name,"__wky_mem_address") ? "lifetime_and_bounds" :
             !strcmp(name,"__wky_mem_write_address") ? "lifetime_and_extent" :
             !strcmp(name,"__wky_mem_view") ? "subobject_view" :
             strstr(name,"pin") ? "stability" : strstr(name,"alloc") || !strcmp(name,"__wky_mem_arena") ?
@@ -155,10 +157,19 @@ static LLVMValueRef integer_arg(StillCompiler *c, ASTNode *n) {
 static LLVMValueRef element_size(StillCompiler *c, Type *type) {
     return LLVMSizeOf(get_llvm_type(c, type));
 }
+ASTNode *wky_struct_destructor(StillCompiler *c, Type *type) {
+    type = wky_resolve_type(c,type);
+    if (!type || type->kind != TYPE_STRUCT || !type->name) return NULL;
+    for (ASTNode *node = c->program_root->next; node; node = node->next)
+        if (node->type == NODE_STRUCT_DECL && !strcmp(node->data.struct_decl.name,type->name))
+            return node->data.struct_decl.destructor;
+    return NULL;
+}
+
 static int managed_element(StillCompiler *c, Type *t, int depth) {
     if (!t || depth>64) return 0;
     t=wky_resolve_type(c,t);
-    if (t->kind==TYPE_OWNER || t->kind==TYPE_REF || t->kind==TYPE_HANDLE || t->kind==TYPE_RESOURCE ||
+    if (t->kind==TYPE_OWNER || t->kind==TYPE_REF || t->kind==TYPE_HANDLE || t->kind==TYPE_RESOURCE || t->kind==TYPE_INTERFACE_BOX ||
         (t->kind>=TYPE_BOOL && t->kind<=TYPE_F64)) return 1;
     if (t->kind==TYPE_ARRAY) return managed_element(c,t->inner,depth+1);
     if (t->kind==TYPE_CHAN) return managed_element(c,t->inner,depth+1);
@@ -217,10 +228,36 @@ LLVMValueRef wky_memory_borrow_pin(StillCompiler *c, ASTNode *node, LLVMValueRef
     for (StableFrame *frame=c->stable_stack; frame; frame=frame->next)
         if (frame->reference==reference) return NULL;
     LLVMValueRef guard=spill(c,reference);
-    call_runtime(c,node,"__wky_mem_pin",ptr(c),&guard,1);
+    LLVMValueRef data = call_runtime(c,node,"__wky_mem_pin",ptr(c),&guard,1);
     wky_memory_defer(c,guard,1);
+    c->defer_stack->memory_data = data;
     return guard;
 }
+/* Keep the probe non-trapping for conditional or zero-trip accesses.
+ * Only slots visible before the loop have a dominating descriptor. */
+static LoopMemoryCheck *loop_memory_check(StillCompiler *c, ASTNode *base, Scope *scope) {
+    LoopMemory *loop = c->loop_memory;
+    if (!loop || !scope || !LLVMIsAAllocaInst(scope->val) ||
+        LLVMGetBasicBlockParent(LLVMGetInstructionParent(loop->preheader_branch)) != c->current_func)
+        return NULL;
+    Scope *entry = loop->entry_scope;
+    while (entry && entry != scope) entry = entry->next;
+    if (!entry || !scope->node || scope->node->type != NODE_VAR_DECL || scope->node->data.var_decl.is_orbit)
+        return NULL;
+    for (LoopMemoryCheck *check = loop->checks; check; check = check->next)
+        if (check->scope == scope) return check;
+    LLVMBasicBlockRef block = LLVMGetInsertBlock(c->builder);
+    LLVMPositionBuilderBefore(c->builder, loop->preheader_branch);
+    LoopMemoryCheck *check = arena_alloc(c->arena, sizeof(*check));
+    check->scope = scope;
+    check->reference = wky_memory_load(c, scope->val, "loop_reference");
+    check->data = call_runtime(c, base, "__wky_mem_probe", ptr(c), &scope->val, 1);
+    check->next = loop->checks;
+    loop->checks = check;
+    LLVMPositionBuilderAtEnd(c->builder, block);
+    return check;
+}
+
 LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,
                                   ASTNode *index, LLVMTypeRef *out_type, LLVMValueRef *container) {
     Type *type = wky_expr_type(c, base);
@@ -229,28 +266,47 @@ LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,
     LLVMTypeRef elem = get_llvm_type(c, type->inner);
     if (out_type) *out_type = elem;
     n->data_type = type->inner;
-    LLVMValueRef value = wky_memory_value(c, base);
+    Scope *scope = base->type == NODE_VAR_REF ? scope_find(c, base->data.var_ref.name) : NULL;
+    StableFrame *stable = c->stable_stack;
+    while (stable && (!scope || stable->slot != scope->val)) stable = stable->next;
+    LoopMemoryCheck *check = !stable ? loop_memory_check(c, base, scope) : NULL;
+    LLVMValueRef value = stable ? stable->reference : check ? check->reference : wky_memory_value(c, base);
     if (container) *container=value;
     LLVMValueRef idx = index ? integer_arg(c, index) : constant(c, 0);
     LLVMValueRef size = element_size(c, type->inner);
-    /* An immutable binding within stable has one lifetime validation; callbacks
-     * still cannot free/relocate its storage because the runtime is pinned. */
-    if (base->type == NODE_VAR_REF) {
-        Scope *s = scope_find(c, base->data.var_ref.name);
-        for (StableFrame *f = c->stable_stack; f; f = f->next) {
-            if (f->slot != s->val) continue;
-            if (container) *container=f->reference;
-            LLVMValueRef extent = LLVMBuildExtractValue(c->builder, f->reference, 3, "extent");
-            LLVMValueRef length = LLVMBuildUDiv(c->builder, extent, size, "length");
-            emit_check_or_trap(c, n, LLVMBuildICmp(c->builder, LLVMIntULT, idx, length, "in_bounds"),
-                               "reference index out of bounds");
-            return LLVMBuildGEP2(c->builder, elem, f->data, &idx, 1, "stable_element");
-        }
-    }
     LLVMValueRef args[6];
     for (unsigned i = 0; i < 4; ++i) args[i] = LLVMBuildExtractValue(c->builder, value, i, "ref_part");
-    args[4] = idx; args[5] = size;
-    return call_runtime(c,n, "__wky_mem_address", ptr(c), args, 6);
+    args[4] = idx;
+    args[5] = size;
+    if (!stable && !check) return call_runtime(c,n, "__wky_mem_address", ptr(c), args, 6);
+    if (!LLVMABISizeOfType(c->target_data, elem))
+        return call_runtime(c,n, "__wky_mem_address", ptr(c), args, 6);
+
+    LLVMValueRef length = LLVMBuildUDiv(c->builder, args[3], size, "length");
+    LLVMValueRef in_bounds = LLVMBuildICmp(c->builder, LLVMIntULT, idx, length, "in_bounds");
+    if (stable) {
+        emit_check_or_trap(c, n, in_bounds, "reference index out of bounds");
+        return LLVMBuildGEP2(c->builder, elem, stable->data, &idx, 1, "stable_element");
+    }
+
+    LLVMValueRef valid = LLVMBuildIsNotNull(c->builder, check->data, "loop_reference_live");
+    LLVMBasicBlockRef fast = wky_append_block(c->current_func, "loop_reference_fast");
+    LLVMBasicBlockRef slow = wky_append_block(c->current_func, "loop_reference_slow");
+    LLVMBasicBlockRef done = wky_append_block(c->current_func, "loop_reference_address");
+    LLVMValueRef branch = LLVMBuildCondBr(c->builder, LLVMBuildAnd(c->builder, valid, in_bounds, "loop_access"), fast, slow);
+    set_branch_weights(c, branch, 1024, 1);
+    LLVMPositionBuilderAtEnd(c->builder, fast);
+    LLVMValueRef direct = LLVMBuildGEP2(c->builder, elem, check->data, &idx, 1, "loop_element");
+    LLVMBuildBr(c->builder, done);
+    LLVMPositionBuilderAtEnd(c->builder, slow);
+    LLVMValueRef checked = call_runtime(c, n, "__wky_mem_address", ptr(c), args, 6);
+    LLVMBuildBr(c->builder, done);
+    LLVMPositionBuilderAtEnd(c->builder, done);
+    LLVMValueRef address = LLVMBuildPhi(c->builder, ptr(c), "checked_loop_element");
+    LLVMValueRef addresses[] = {direct, checked};
+    LLVMBasicBlockRef blocks[] = {fast, slow};
+    LLVMAddIncoming(address, addresses, blocks, 2);
+    return address;
 }
 /* Resolve the managed container alongside its slot, evaluating each source
  * expression once. Field/array offsets keep the nearest allocation identity
@@ -438,6 +494,50 @@ LLVMValueRef wky_memory_binary(StillCompiler *c, ASTNode *n) {
     error(c,n,"managed references support equality and forward offsets within their extent");
     return NULL;
 }
+LLVMValueRef wky_codegen_interface_box(StillCompiler *c, ASTNode *call) {
+    ASTNode *arg = call->data.call.args;
+    Type *type = wky_expr_type(c,arg);
+    LLVMTypeRef payload = get_llvm_type(c,type);
+    if (!managed_element(c,type,0)) error(c,call,"interface boxing requires a struct supported in managed storage");
+    int count = call->data.call.interface_method_count;
+    LLVMValueRef *methods = arena_alloc(c->arena,(count ? count : 1) * sizeof(*methods));
+    for (int i = 0; i < count; ++i) {
+        ASTNode *method = call->data.call.interface_methods[i];
+        for (FunctionSignature *sig = c->function_signatures; sig; sig = sig->next)
+            if (sig->declaration == method) { methods[i] = sig->function; break; }
+        if (!methods[i]) error(c,call,"could not resolve dynamic interface method");
+    }
+    LLVMTypeRef table_type = LLVMArrayType(ptr(c),(unsigned)count);
+    LLVMValueRef table = LLVMAddGlobal(c->module,table_type,"__wky_interface_table");
+    LLVMSetInitializer(table,LLVMConstArray(ptr(c),methods,(unsigned)count));
+    LLVMSetLinkage(table,LLVMPrivateLinkage);
+    LLVMSetGlobalConstant(table,1);
+    LLVMSetUnnamedAddress(table,LLVMGlobalUnnamedAddr);
+
+    LLVMValueRef value = codegen_expr(c,arg);
+    LLVMTypeRef rt = ref_type(c), i32 = LLVMInt32TypeInContext(c->context);
+    LLVMValueRef slot = create_entry_block_alloca(c,rt,"boxed_owner");
+    // Reserve one byte even for a zero-sized receiver, so it has a checked address.
+    uint64_t bytes = LLVMABISizeOfType(c->target_data,payload);
+    LLVMValueRef size = constant(c,bytes ? bytes : 1);
+    int hooks = wky_value_contains_lifecycle(c,type);
+    LLVMValueRef args[] = {slot,constant(c,1),hooks ? wky_memory_layout(c,type) : size};
+    LLVMValueRef ok = call_runtime(c,call,hooks ? "__wky_mem_alloc_values" : "__wky_mem_alloc",i32,args,3);
+    emit_check_or_trap(c,call,cond_to_bool(c,ok),"interface allocation failed");
+    LLVMValueRef owner = wky_memory_load(c,slot,"interface_owner");
+    LLVMValueRef address_args[6];
+    for (unsigned i = 0; i < 4; ++i)
+        address_args[i] = LLVMBuildExtractValue(c->builder,owner,i,"box_part");
+    address_args[4] = constant(c,0);
+    address_args[5] = size;
+    LLVMValueRef storage = call_runtime(c,call,"__wky_mem_address",ptr(c),address_args,6);
+    if (wky_contains_managed(c,type,1)) wky_memory_store_value(c,storage,value,type,owner);
+    else LLVMBuildStore(c->builder,value,storage);
+    LLVMValueRef box = LLVMGetUndef(get_llvm_type(c,call->data_type));
+    box = LLVMBuildInsertValue(c->builder,box,owner,0,"box_owner");
+    return LLVMBuildInsertValue(c->builder,box,table,1,"interface_box");
+}
+
 static LLVMValueRef resource_builtin(StillCompiler *c, ASTNode *n, int adopt) {
     ASTNode *arg = n->data.call.args;
     if (!arg || (adopt ? !arg->next || arg->next->next : arg->next != NULL)) {
@@ -513,6 +613,14 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         if (strcmp(name,"allocated") && strcmp(name,"move") && strcmp(name,"release"))
             error(c,n,"coroutine handles support move, cancel, release and allocated");
     }
+    if (at && at->kind == TYPE_INTERFACE_BOX && !strcmp(name, "allocated")) {
+        LLVMValueRef value = LLVMBuildLoad2(c->builder,get_llvm_type(c,at),get_address(c,a,NULL),"interface");
+        LLVMValueRef owner = LLVMBuildExtractValue(c->builder,value,0,"interface_owner");
+        return LLVMBuildIsNotNull(c->builder,LLVMBuildExtractValue(c->builder,owner,0,"descriptor"),"allocated");
+    }
+    if (at && at->kind == TYPE_INTERFACE_BOX &&
+        strcmp(name,"move") && strcmp(name,"release") && strcmp(name,"clone") && strcmp(name,"try_clone"))
+        error(c,n,"operation is unavailable for dynamic interface values");
     if (at && at->kind == TYPE_RESOURCE &&
         strcmp(name, "allocated") && strcmp(name, "move") && strcmp(name, "release"))
         error(c, n, "resources support move, release and allocated");
@@ -521,6 +629,8 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
     if (!strcmp(name,"resize") || !strcmp(name,"try_resize")) {
         if (!at || at->kind != TYPE_OWNER || a->type != NODE_VAR_REF || !managed_element(c,at->inner,0))
             error(c,n,"resize requires a named owner of supported managed elements");
+        if (wky_value_contains_lifecycle(c,at->inner))
+            error(c,n,"an allocation with struct destructors cannot be resized");
         LLVMValueRef slot=get_address(c,a,NULL);
         for (StableFrame *f=c->stable_stack; f; f=f->next)
             if (f->slot==slot) error(c,n,"cannot resize a stable binding");
@@ -559,8 +669,11 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
             args[argc++] = integer_arg(c, child ? a->next : a);
             args[argc++] = element_size(c, t->inner);
         }
+        int hooks = !arena && wky_value_contains_lifecycle(c,t->inner);
+        if (hooks) args[argc-1] = wky_memory_layout(c,t->inner);
         LLVMValueRef ok = call_runtime(c,n, arena ? "__wky_mem_arena" : child ?
-            "__wky_mem_arena_alloc" : "__wky_mem_alloc", i32, args, argc);
+            (hooks ? "__wky_mem_arena_values" : "__wky_mem_arena_alloc") :
+            (hooks ? "__wky_mem_alloc_values" : "__wky_mem_alloc"), i32, args, argc);
         if (strncmp(name, "try_", 4))
             emit_check_or_trap(c, n, cond_to_bool(c, ok), "managed allocation failed");
         return LLVMBuildLoad2(c->builder, rt, out, "allocated_reference");
@@ -587,7 +700,7 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         if (!strcmp(name,"move"))
             call_runtime(c,n,"__wky_mem_value_take",vi,args,4);
         else {
-            if (wky_value_contains_external_owner(c,at)) error(c,n,"coroutine handles cannot be cloned, and neither can resources; move the owning value instead");
+            if (wky_value_contains_external_owner(c,at)) error(c,n,"coroutine handles cannot be cloned; resources and dynamic interfaces also require move");
             if (wky_value_contains_arena(c,at)) error(c,n,"arenas cannot be cloned; move the owning value instead");
             LLVMValueRef ok=call_runtime(c,n,"__wky_mem_value_clone",i32,args,4);
             if (!strcmp(name,"clone")) emit_check_or_trap(c,n,cond_to_bool(c,ok),"owned value clone failed");
@@ -626,6 +739,8 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         at=wky_expr_type(c,a);
         if (!slot || !container || !at || !managed_element(c,at,0))
             error(c,n,"ref_of requires managed storage; stack and raw addresses cannot acquire managed identity");
+        if (wky_address_alignment(c,a) && LLVMABIAlignmentOfType(c->target_data,type) > 1)
+            error(c,n,"a packed field cannot supply an aligned reference");
         Type *borrowed=arena_alloc(c->arena,sizeof(*borrowed));
         borrowed->kind=TYPE_REF;
         borrowed->inner=at->kind==TYPE_ARRAY ? at->inner : at;
@@ -658,7 +773,7 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
                                element_size(c, at->inner)};
         call_runtime(c,n, "__wky_mem_slice", vi, args, 5);
     } else {
-        if (wky_value_contains_external_owner(c,at)) error(c,n,"coroutine handles cannot be cloned, and neither can resources; move the owning value instead");
+        if (wky_value_contains_external_owner(c,at)) error(c,n,"coroutine handles cannot be cloned; resources and dynamic interfaces also require move");
         if (!managed_element(c, at->inner, 0)) error(c, n, "clone requires supported managed elements");
         LLVMValueRef args[] = {out, in};
         LLVMValueRef ok = call_runtime(c,n, "__wky_mem_clone", i32, args, 2);

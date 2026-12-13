@@ -35,7 +35,8 @@ typedef enum {
 	TYPE_ARENA,
 	TYPE_OPTION,
 	TYPE_RESULT,
-	TYPE_RESOURCE
+	TYPE_RESOURCE,
+	TYPE_INTERFACE_BOX
 } TypeKind;
 
 typedef struct Type {
@@ -51,6 +52,12 @@ typedef struct Type {
 	struct Type **arguments; // unresolved arguments of a generic struct application
 	int argument_count;
 } Type;
+
+typedef struct TypeRequirement {
+    const char *interface_name;
+    int parameter;
+    struct TypeRequirement *next;
+} TypeRequirement;
 
 typedef struct EnumVariant {
 	char *name;
@@ -175,13 +182,19 @@ struct ASTNode {
 			int is_nocapture;
 			unsigned fp_permissions; // 1 contraction, 2 reassociation, 4 finite-only
 			void *body_tokens; // declaration pass: saved parser input for lazy generic bodies
+            char **type_params;
+            TypeRequirement *requirements;
+            int type_param_count;
 			int has_receiver;
+			int is_constructor, is_destructor;
 			int storage_effect; // 0 unknown, 1 preserves allocations, 2 may invalidate
 		} func;
 		struct {
 			char *name;
 			ASTNode *fields;
+            ASTNode *destructor;
 			int is_complete; // fields are available to specialization
+			int is_c_layout, is_packed;
 			int is_soa; // @soa: fields stored as parallel arrays
 			char *type_param; // e.g. "T" for generic struct Box(T) (points to type_params[0])
 			char *type_params[8];
@@ -201,7 +214,8 @@ struct ASTNode {
 			ASTNode *methods;
 			void *member_tokens; // retained generic impl input
 			const char *interface_name;
-			const char *requirements[8]; // optional interface per generic parameter
+            int is_specialization;
+			TypeRequirement *requirements;
 			char *type_param; // e.g. "T" for generic impl Box(T) (points to type_params[0])
 			char *type_params[8];
 			int type_param_count;
@@ -234,6 +248,8 @@ struct ASTNode {
 		struct {
 			struct ASTNode *value; // Optional expr
 			struct Type *type_val; // Optional type
+            const char *layout_field;
+            int measure_alignment;
 		} size_of;
 		struct {
 			int i_val;      // legacy small value; i64_val is authoritative
@@ -260,6 +276,9 @@ struct ASTNode {
 			ASTNode *callee;
 			ASTNode *args;
 			int compiler_generated;
+            ASTNode *interface_method;
+            ASTNode **interface_methods;
+            int interface_method_count;
 		} call;
 		struct {
 			ASTNode *items;

@@ -118,6 +118,53 @@ void parser_replay_impl(Parser *p, ASTNode *template, const char *generic_name, 
     end_replay(p, saved);
 }
 
+ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindings) {
+    ParserBody *original = function->data.func.body_tokens;
+    Lexer lexer;
+    ReplayState saved = begin_replay(p, original, &lexer);
+    int parameters = function->data.func.type_param_count;
+    Type **arguments = arena_alloc(p->arena, parameters * sizeof(*arguments));
+    memcpy(arguments, bindings, parameters * sizeof(*arguments));
+    p->type_parameters = function->data.func.type_params;
+    p->type_bindings = arguments;
+    p->type_parameter_count = parameters;
+    p->generic_self = NULL;
+    p->concrete_self = NULL;
+
+    ASTNode *instance = arena_alloc(p->arena, sizeof(*instance));
+    *instance = *function;
+    instance->next = NULL;
+    instance->is_pub = function->is_pub;
+    instance->data.func.name = parser_instance_name(p, function->data.func.name, arguments, parameters);
+    instance->data.func.type_param_count = 0;
+    instance->data.func.ret_type = parser_specialize_type(p, function->data.func.ret_type);
+    instance->data.func.args = NULL;
+    ASTNode **tail = &instance->data.func.args;
+    int count = 0;
+    for (ASTNode *arg = function->data.func.args; arg && !p->had_error; arg = arg->next) {
+        ASTNode *copy = arena_alloc(p->arena, sizeof(*copy));
+        *copy = *arg;
+        copy->next = NULL;
+        copy->data_type = parser_specialize_type(p, arg->data_type);
+        *tail = copy;
+        tail = &copy->next;
+        ++count;
+    }
+    ParserBody *body = arena_alloc(p->arena, sizeof(*body));
+    *body = *original;
+    body->concretes = arguments;
+    instance->data.func.body_tokens = body;
+    PARSER_GROW(p, function_instances, p->function_instance_count + 1);
+    p->function_instances[p->function_instance_count++] = (ParserFunctionInstance){function, instance, arguments};
+    PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1);
+    p->fn_sigs[p->fn_sig_count++] = (ParserSignature){instance->data.func.name, instance->data.func.ret_type,
+        instance->data.func.args, instance, count};
+    **p->prog_tail = instance;
+    *p->prog_tail = &instance->next;
+    end_replay(p, saved);
+    return instance;
+}
+
 ASTNode *parser_read_field_default(Parser *p, void *saved_input) {
     Lexer lexer;
     ReplayState saved = begin_replay(p, saved_input, &lexer);
@@ -146,7 +193,8 @@ void parser_materialize_body(Parser *p, ASTNode *function) {
 
 void parser_materialize_program(Parser *p, ASTNode *program) {
     for (ASTNode *node = program->next; node && !p->had_error; node = node->next) {
-        if (node->type == NODE_FUNC_DECL) parser_materialize_body(p, node);
+        if (node->type == NODE_STRUCT_DECL) parser_require_lifecycle(p, node->data.struct_decl.name);
+        else if (node->type == NODE_FUNC_DECL) parser_materialize_body(p, node);
         else if (node->type == NODE_IMPL_BLOCK)
             for (ASTNode *method = node->data.impl.methods; method && !p->had_error; method = method->next)
                 if (method->type == NODE_FUNC_DECL) parser_materialize_body(p, method);

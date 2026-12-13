@@ -23,6 +23,8 @@ typedef struct {
 struct WkyValueLayout {
     uint64_t size, count;
     const WkyOwnedField *fields;
+    void (*destroy)(void *);
+    uint64_t active_offset;
 };
 void __wky_mem_value_drop(void *slot, const WkyValueLayout *);
 void __wky_mem_value_clear(void *slot, const WkyValueLayout *, const WkyRef *container);
@@ -34,6 +36,8 @@ int32_t __wky_mem_value_clone(void *out, void *source, const WkyValueLayout *,
                               const WkyRef *container);
 
 int32_t __wky_mem_alloc(WkyRef *out, uint64_t count, uint64_t size);
+int32_t __wky_mem_alloc_values(WkyRef *out, uint64_t count, const WkyValueLayout *layout);
+int32_t __wky_mem_arena_values(WkyRef *out, const WkyRef *arena, uint64_t count, const WkyValueLayout *layout);
 /* Adopt an opaque resource. Its callback releases the external allocation;
  * descriptor lifetime, transfer, pinning and recursive drop remain shared. */
 int32_t __wky_mem_adopt(WkyRef *out, void *resource, void (*destroy)(void *));
@@ -49,6 +53,7 @@ void __wky_mem_view(WkyRef *out,const WkyRef *container,void *slot,uint64_t size
 int32_t __wky_mem_clone(WkyRef *out, const WkyRef *source);
 int32_t __wky_mem_resize(WkyRef *owner, uint64_t count, uint64_t size);
 uint64_t __wky_mem_capacity(const WkyRef *ref);
+void *__wky_mem_probe(const WkyRef *ref);
 void *__wky_mem_address(WkyDescriptor *, uint64_t generation,
                          uint64_t offset, uint64_t extent,
                          uint64_t index, uint64_t size);
