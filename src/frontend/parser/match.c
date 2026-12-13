@@ -85,7 +85,7 @@ ASTNode *parser_match(Parser *p) {
 		// Register pattern bindings into parser decls for scope resolution in arm body
 		int saved_decls = p->decl_count;
 		for (ASTNode *b = arm->data.match_arm.bindings; b; b = b->next) {
-			if (p->decl_count < 1024) {
+			if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 				p->decls[p->decl_count].name = b->data.var_decl.name;
 				p->decls[p->decl_count].node = b;
 				p->decl_count++;

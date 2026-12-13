@@ -1,0 +1,21 @@
+struct Cell { i32 value; }
+i32 calls = 0;
+fn void touch() { calls += 1; }
+fn i32 argument() { return 7; }
+impl Cell {
+    fn void set(self*, i32 value) { self.value = value; }
+    fn void callback(self*) { touch(); self.value = 3; }
+}
+fn main() {
+    owner<Cell> cells = own(1);
+    Cell local = {};
+    local.set(1);
+    println("{mem_metric(8)}");
+    cells[0].set(2);
+    println("{mem_metric(8)}");
+    cells[0].callback();
+    println("{mem_metric(8)}");
+    cells[0].set(argument());
+    println("{mem_metric(8)} {cells[0].value} {calls} {local.value}");
+    return 0;
+}

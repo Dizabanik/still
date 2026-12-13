@@ -76,8 +76,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				if (ev) {
 					parser_advance(p); // eat '.'
 					parser_advance(p); // eat variant name
-					char mangled[256];
-					snprintf(mangled, sizeof(mangled), "%s_%s", sname, ev->name);
+					char *mangled=parser_qualified_name(p,sname,"_",ev->name);
 					Type *en_t = arena_alloc(p->arena, sizeof(Type));
 					en_t->kind = TYPE_ENUM;
 					en_t->name = (char *)sname;
@@ -106,17 +105,14 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				}
 			}
 			if (next_tok.type == TOK_IDENTIFIER) {
-				char mangled[256];
-				snprintf(mangled, sizeof(mangled), "%s__%s", sname, next_tok.text);
-				ASTNode *cdecl = parser_find_decl(p, mangled);
+				char *mangled=parser_qualified_name(p,sname,"__",next_tok.text);
+				ASTNode *cdecl = parser_associated_constant(p,mangled);
 				if (cdecl && cdecl->type == NODE_VAR_DECL && cdecl->data.var_decl.is_const) {
 					parser_advance(p); // eat '.'
 					parser_advance(p); // eat identifier
-					if (cdecl->module_name && p->cur_module &&
-						strcmp(cdecl->module_name, p->cur_module) != 0 && !cdecl->is_pub) {
-						parser_report_error(p, "E0006: associated constant '%s' on struct '%s' is private to its module",
+					if (!wky_member_visible(cdecl, p->cur_module))
+						parser_report_error_code(p, STILL_E_SCOPE, "private associated constant '%s' on struct '%s'",
 									 next_tok.text, sname);
-					}
 					ASTNode *cref = arena_alloc(p->arena, sizeof(ASTNode));
 					cref->type = NODE_VAR_REF;
 					cref->data.var_ref.name = arena_strdup(p->arena, mangled);
@@ -188,24 +184,6 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					obj_t = parser_deduce_node_type(p, expr);
 				if (obj_t && obj_t->kind == TYPE_PTR && obj_t->inner)
 					obj_t = obj_t->inner;
-				if (obj_t && obj_t->kind == TYPE_STRUCT && obj_t->name) {
-					for (int si = 0; si < p->struct_name_count; si++) {
-						if (strcmp(p->struct_names[si], obj_t->name) == 0) {
-							for (ASTNode *f = p->struct_nodes[si]->data.struct_decl.fields; f; f = f->next) {
-								if (strcmp(f->data.var_decl.name, member->data.member_access.member) == 0) {
-									member->data_type = f->data_type;
-									if (p->cur.type != TOK_LPAREN && f->module_name && p->cur_module &&
-										strcmp(f->module_name, p->cur_module) != 0 && !f->is_pub) {
-										parser_report_error(p, "E0006: field '%s' on struct '%s' is private to its module",
-													 f->data.var_decl.name, obj_t->name);
-									}
-									break;
-								}
-							}
-							break;
-						}
-					}
-				}
 				if (obj_t && (obj_t->kind == TYPE_SLICE ||
 							  obj_t->kind == TYPE_ARRAY)) {
 					if (strcmp(member->data.member_access.member,
@@ -222,6 +200,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					}
 				}
 			}
+			if (p->cur.type != TOK_LPAREN) member = parser_field_access(p, member);
 			expr = member;
 		} else if (p->cur.type == TOK_ARROW) {
 			parser_advance(p);
@@ -253,24 +232,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				parser_consume(p, TOK_IDENTIFIER, "Expected member name after ->");
 			}
 			member->data.member_access.member = arr_mname;
-			if (deref->data_type && deref->data_type->kind == TYPE_STRUCT && deref->data_type->name) {
-				for (int si = 0; si < p->struct_name_count; si++) {
-					if (strcmp(p->struct_names[si], deref->data_type->name) == 0) {
-						for (ASTNode *f = p->struct_nodes[si]->data.struct_decl.fields; f; f = f->next) {
-							if (strcmp(f->data.var_decl.name, member->data.member_access.member) == 0) {
-								member->data_type = f->data_type;
-								if (p->cur.type != TOK_LPAREN && f->module_name && p->cur_module &&
-									strcmp(f->module_name, p->cur_module) != 0 && !f->is_pub) {
-									parser_report_error(p, "E0006: field '%s' on struct '%s' is private to its module",
-												 f->data.var_decl.name, deref->data_type->name);
-								}
-								break;
-							}
-						}
-						break;
-					}
-				}
-			}
+			if (p->cur.type != TOK_LPAREN) member = parser_field_access(p, member);
 			expr = member;
 		} else if (p->cur.type == TOK_LBRACKET) {
 			parser_advance(p);
@@ -348,6 +310,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			ASTNode *index = arena_alloc(p->arena, sizeof(ASTNode));
 			index->type = NODE_INDEX;
 			index->line = p->cur.line;
+			index->module_name = p->cur_module;
 			index->data.index.object = expr;
 			index->data.index.index = idx;
 			// Element type: peel one array/pointer/slice layer.
@@ -380,17 +343,13 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						parser_find_decl(p, expr->data.var_ref.name);
 					ibase = idecl ? idecl->data_type : NULL;
 				}
-				if (ibase && ibase->kind == TYPE_STRUCT && ibase->name &&
-					strlen(ibase->name) > 1) {
-					char imethod[512];
-					snprintf(imethod, sizeof(imethod), "%s__self_index",
-							 ibase->name);
-					for (int ik = p->fn_sig_count - 1; ik >= 0; ik--) {
-						if (strcmp(p->fn_sigs[ik].name, imethod) == 0) {
-							index->data_type = p->fn_sigs[ik].ret;
-							break;
-						}
-					}
+				if (ibase && ibase->kind == TYPE_STRUCT && ibase->name) {
+					char *imethod=parser_qualified_name(p,ibase->name,"__","self_index");
+					ASTNode operand = *expr, key = *idx;
+					operand.next = &key;
+					key.next = NULL;
+					int signature = parser_select_signature(p, imethod, &operand);
+					if (signature >= 0) index->data_type = p->fn_sigs[signature].ret;
 				}
 			}
 			expr = index;
@@ -423,9 +382,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						}
 					}
 					if (t_is_struct && !parser_find_decl(p, tname)) {
-						char amangled[256];
-						snprintf(amangled, sizeof(amangled), "%s__%s",
-								 tname, method_name);
+						char *amangled=parser_qualified_name(p,tname,"__",method_name);
 						if (parser_fn_sig_known(p, amangled)) {
 							struct_name = arena_strdup(p->arena, tname);
 							is_method_call = 1;
@@ -443,7 +400,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					recv_t = decl ? decl->data_type : NULL;
 					// `c.bump()` where c is Counter*: peel one pointer layer
 					// so pointer receivers resolve like value ones.
-					if (recv_t && recv_t->kind == TYPE_PTR && recv_t->inner)
+					if (recv_t && (recv_t->kind == TYPE_PTR || recv_t->kind == TYPE_AMP || recv_t->kind == TYPE_REF || recv_t->kind == TYPE_OWNER) && recv_t->inner)
 						recv_t = recv_t->inner;
 				} else if (self_obj->type == NODE_MEMBER_ACCESS) {
 					// Walk the chain from the root, following declared
@@ -488,7 +445,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 							recv_t = cur_t;
 						}
 					}
-					if (recv_t && recv_t->kind == TYPE_PTR && recv_t->inner)
+					if (recv_t && (recv_t->kind == TYPE_PTR || recv_t->kind == TYPE_AMP || recv_t->kind == TYPE_REF || recv_t->kind == TYPE_OWNER) && recv_t->inner)
 						recv_t = recv_t->inner;
 				} else if (self_obj->type == NODE_DEREF) {
 					ASTNode *inner = self_obj->data.deref.expr;
@@ -504,7 +461,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				}
 				if (!recv_t) {
 					recv_t = parser_deduce_node_type(p, self_obj);
-					if (recv_t && recv_t->kind == TYPE_PTR && recv_t->inner)
+					if (recv_t && (recv_t->kind == TYPE_PTR || recv_t->kind == TYPE_AMP || recv_t->kind == TYPE_REF || recv_t->kind == TYPE_OWNER) && recv_t->inner)
 						recv_t = recv_t->inner;
 				}
 				if (recv_t && recv_t->kind == TYPE_STRUCT && recv_t->name) {
@@ -516,6 +473,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 
 			ASTNode *call = arena_alloc(p->arena, sizeof(ASTNode));
 			call->type = NODE_CALL;
+			call->module_name=p->cur_module;
 			call->line = p->prev.line;
 
 			// Parse arguments: positional `expr` or named `name: expr`.
@@ -562,34 +520,29 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				new_callee->data.var_ref.name = mangled;
 				call->data.call.callee = new_callee;
 
-				ASTNode *mdecl = parser_find_decl(p, mangled);
-				if (mdecl && mdecl->type == NODE_FUNC_DECL) {
-					if (mdecl->module_name && p->cur_module &&
-						strcmp(mdecl->module_name, p->cur_module) != 0 && !mdecl->is_pub) {
-						parser_report_error(p, "E0006: method '%s' on struct '%s' is private to its module",
-									 method_name, struct_name);
-					}
-				}
 
-				// 3. Receiver binding. Whisky methods declare the receiver
-				// explicitly (`fn u32 add(User a, User b)` called as
-				// `k.add(a, b)` binds k->a). Inject the receiver as the
-				// first argument ONLY when the declared parameter count is
-				// exactly one more than the explicit argument count --
-				// otherwise the explicit arguments already carry it (or
-				// ignore it), and injecting would shift every parameter.
+				// Look at the full overload set when binding a receiver.
+				// Preserve instance-qualified calls with explicitly supplied
+				// parameters (such as `k.add(a, b)`) when no receiver applies.
 				int expl_args = 0;
 				for (ASTNode *a3 = head; a3; a3 = a3->next)
 					expl_args++;
 				int inject_self = 0;
+				int outer_known = 0;
 				if (!is_assoc_call) {
+					int legacy_receiver = 0;
+					int explicit_arguments = 0;
 					for (int si2 = p->fn_sig_count - 1; si2 >= 0; si2--) {
-						if (strcmp(p->fn_sigs[si2].name, mangled) == 0) {
-							inject_self =
-								p->fn_sigs[si2].nparams == expl_args + 1;
-							break;
-						}
+						ParserSignature *signature = &p->fn_sigs[si2];
+						if (strcmp(signature->name, mangled)) continue;
+						outer_known = 1;
+						if (signature->nparams == expl_args) explicit_arguments = 1;
+						if (signature->nparams != expl_args + 1) continue;
+						if (signature->declaration && signature->declaration->data.func.has_receiver)
+							inject_self = 1;
+						else legacy_receiver = 1;
 					}
+					if (!inject_self && !explicit_arguments) inject_self = legacy_receiver;
 				}
 				// Embedding promotion (IDEAS 3): `e.describe()` where
 				// describe lives on an EMBEDDED Person retargets to
@@ -597,49 +550,21 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				// e.Person. Parse-time rewrite -- codegen sees an ordinary
 				// method call, so the emitted code costs exactly what a
 				// hand-written e.Person.describe() would.
-				if (!inject_self && !is_assoc_call) {
-					int outer_known = 0;
-					for (int k = p->fn_sig_count - 1; k >= 0; k--) {
-						if (strcmp(p->fn_sigs[k].name, mangled) == 0) {
-							outer_known = 1;
-							break;
+				if (!is_assoc_call && !outer_known) {
+					WkyMemberPath path = parser_promoted_method_path(p, struct_name, method_name);
+					if (path.matches == 1 && path.depth) {
+						new_callee->data.var_ref.name = path.member->data.func.name;
+						for (unsigned hop = 0; hop < path.depth; ++hop) {
+							ASTNode *member = arena_alloc(p->arena, sizeof(*member));
+							member->type = NODE_MEMBER_ACCESS;
+							member->line = self_obj->line;
+							member->module_name = p->cur_module;
+							member->data.member_access.object = self_obj;
+							member->data.member_access.member = path.fields[hop]->data.var_decl.name;
+							member->data_type = path.fields[hop]->data_type;
+							self_obj = member;
 						}
-					}
-					if (!outer_known && struct_name) {
-						char decl_struct[128], path[256];
-						if (parser_promoted_method_lookup(
-								p, struct_name, method_name, 0,
-								decl_struct, sizeof(decl_struct),
-								path, sizeof(path))) {
-							size_t qlen = strlen(decl_struct) +
-										  strlen(method_name) + 4;
-							char *qmangled =
-								arena_alloc(p->arena, qlen);
-							snprintf(qmangled, qlen, "%s__%s",
-									 decl_struct, method_name);
-							new_callee->data.var_ref.name = qmangled;
-							// Receiver: obj.<path> -- one MEMBER_ACCESS per
-							// hop, innermost last.
-							ASTNode *recv = self_obj;
-							char hop[128];
-							int off = 0;
-							while (sscanf(path + off, "%127[^.]", hop) == 1) {
-								ASTNode *ma = arena_alloc(
-									p->arena, sizeof(ASTNode));
-								ma->type = NODE_MEMBER_ACCESS;
-								ma->data.member_access.object = recv;
-								ma->data.member_access.member =
-									arena_strdup(p->arena, hop);
-								off += strlen(hop);
-								if (path[off] == '.')
-									off++;
-								recv = ma;
-							}
-							self_obj = recv;
-							// Receiver binds to the promoted method's
-							// declared parameter.
-							inject_self = 1;
-						}
+						inject_self = 1;
 					}
 				}
 				if (inject_self) {
@@ -671,16 +596,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					// Standard function call behavior
 					call->data.call.callee = expr;
 					call->data.call.args = head;
-					if (expr->type == NODE_VAR_REF) {
-						const char *fn_name = expr->data.var_ref.name;
-						ASTNode *decl = parser_find_decl(p, fn_name);
-						if (decl && decl->type == NODE_FUNC_DECL) {
-							if (decl->module_name && p->cur_module &&
-								strcmp(decl->module_name, p->cur_module) != 0 && !decl->is_pub) {
-								parser_report_error(p, "E0006: function '%s' is private to its module", fn_name);
-							}
-						}
-					}
+
 				}
 			}
 
@@ -696,12 +612,8 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						? leaf->data.var_ref.name
 						: NULL;
 				if (nm) {
-					for (int si = p->fn_sig_count - 1; si >= 0; si--) {
-						if (strcmp(p->fn_sigs[si].name, nm) == 0) {
-							call->data_type=parser_call_return_type(p,si,call->data.call.args);
-							break;
-						}
-					}
+                    int signature=parser_select_signature(p,nm,call->data.call.args);
+                    if (signature>=0) call->data_type=parser_call_return_type(p,signature,call->data.call.args);
 				}
 			}
 			// The process API returns a sized byte view, including for inferred locals.

@@ -140,6 +140,10 @@ static void semantic_node(StillCompiler *c, ASTNode *n) {
         wky_require_mutable(c,n->data.assign.target);
         semantic_node(c,n->data.assign.target); semantic_node(c,n->data.assign.value); break;
     case NODE_AMP:
+        if (wky_expr_type(c,n->data.deref.expr) && wky_expr_type(c,n->data.deref.expr)->borrowed) {
+            still_error(STILL_E_TYPE,n,"cannot take the address of a borrowed pointer binding");
+            exit(1);
+        }
         wky_require_mutable(c,n->data.deref.expr);
         semantic_node(c,n->data.deref.expr); break;
     case NODE_DEREF: semantic_node(c,n->data.deref.expr); break;
@@ -155,7 +159,9 @@ static void semantic_node(StillCompiler *c, ASTNode *n) {
     case NODE_BINARY_OP: semantic_node(c,n->data.bin_op.left); semantic_node(c,n->data.bin_op.right); break;
     case NODE_TERNARY:
         semantic_node(c,n->data.ternary.cond); semantic_node(c,n->data.ternary.then_expr); semantic_node(c,n->data.ternary.else_expr); break;
-    case NODE_MEMBER_ACCESS: semantic_node(c,n->data.member_access.object); break;
+    case NODE_MEMBER_ACCESS:
+        wky_check_field_access(c,n);
+        semantic_node(c,n->data.member_access.object); break;
     case NODE_INDEX: semantic_node(c,n->data.index.object); semantic_node(c,n->data.index.index); break;
     case NODE_SLICE_INDEX:
         semantic_node(c,n->data.slice_index.object); semantic_node(c,n->data.slice_index.start); semantic_node(c,n->data.slice_index.end); break;

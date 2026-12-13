@@ -26,10 +26,8 @@ unsafe fn i32 main() {
             while (i < clen && CORPUS.data[i] != ' ') { i += 1; }
             u32 wlen = i - start;
             if (wlen > 0) {
-                // word view over the corpus buffer
-                str w;
-                w.data = &CORPUS.data[start];
-                w.len = wlen;
+                // Bounded word view over the corpus buffer.
+                str w = CORPUS[start..i];
                 acc += fnv(w);
                 words += 1;
                 if ((words & 15) == 0 && w == "quick") {

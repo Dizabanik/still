@@ -188,9 +188,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		}
 	}
 	if (p->cur.type == TOK_LET || p->cur.type == TOK_CONST ||
-		p->cur.type == TOK_ORBIT || is_c_style_decl) {
-		return parser_variables_statement(p, stmt_line, is_c_style_decl);
-	}
+		p->cur.type == TOK_ORBIT || is_c_style_decl) { return parser_variables_statement(p, stmt_line, is_c_style_decl); }
 	if (p->cur.type == TOK_RETURN) {
 		parser_advance(p);
 		ASTNode *ret = arena_alloc(p->arena, sizeof(ASTNode));
@@ -200,21 +198,13 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		parser_consume(p, TOK_SEMICOLON, "Expected ';'");
 		return ret;
 	}
-	if (p->cur.type == TOK_IF) {
-		return parser_if_statement(p);
-	}
-	if (p->cur.type == TOK_WHILE) {
-		return parser_while_statement(p);
-	}
+	if (p->cur.type == TOK_IF) { return parser_if_statement(p); }
+	if (p->cur.type == TOK_WHILE) { return parser_while_statement(p); }
 	if (p->cur.type == TOK_MATCH) {
 		return parser_match(p);
 	}
-	if (p->cur.type == TOK_FOR) {
-		return parser_for_statement(p);
-	}
-	if (p->cur.type == TOK_SWITCH) {
-		return parser_switch_statement(p);
-	}
+	if (p->cur.type == TOK_FOR) { return parser_for_statement(p); }
+	if (p->cur.type == TOK_SWITCH) { return parser_switch_statement(p); }
 	if (p->cur.type == TOK_BREAK) {
 		parser_advance(p);
 		parser_consume(p, TOK_SEMICOLON, "Expected ';' after 'break'");
@@ -229,9 +219,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		cont->type = NODE_CONTINUE;
 		return cont;
 	}
-	if (p->cur.type == TOK_BATCH) {
-		return parser_batch_statement(p);
-	}
+	if (p->cur.type == TOK_BATCH) { return parser_batch_statement(p); }
 	if (p->cur.type == TOK_DEFER) {
 		parser_advance(p);
 		ASTNode *captures = NULL;
@@ -352,7 +340,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 				cs->var_decl = NULL;
 			}
             int saved_case_decls=p->decl_count;
-            if (cs->var_decl && p->decl_count<1024) {
+            if (cs->var_decl && PARSER_GROW(p, decls, p->decl_count + 1)) {
                 p->decls[p->decl_count].name=var_name;
                 p->decls[p->decl_count++].node=cs->var_decl;
             }
@@ -392,8 +380,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
             error_binding->data_type=arena_alloc(p->arena,sizeof(Type));
             error_binding->data_type->kind=TYPE_I32;
         }
-        if (p->decl_count==1024) parser_report_error(p,"Too many declarations in handler");
-        else {
+        if (PARSER_GROW(p,decls,p->decl_count+1)) {
             p->decls[p->decl_count].name=filt->data.filter.err_var;
             p->decls[p->decl_count++].node=error_binding;
         }
@@ -430,9 +417,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 
 		// [FIX] Store the target type in the node's data_type field
 		alias->data_type = target_type;
-		if (p->alias_count == 128) {
-			parser_report_error(p, "Too many type aliases");
-		} else {
+		if (PARSER_GROW(p,aliases,p->alias_count+1)) {
 			p->aliases[p->alias_count].name = name;
 			p->aliases[p->alias_count++].type = target_type;
 		}

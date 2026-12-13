@@ -1,0 +1,1 @@
+struct Cell{owner<i32> values;}fn Cell make(){Cell c={values:own(2)};return move(c);}impl Cell{fn i32 count(self*){return (i32)mem_len(self.values);}}fn main(){println("{make().count()}");return 0;}

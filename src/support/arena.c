@@ -1,24 +1,35 @@
 #include "still/arena.h"
-#include "timbr.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
+
+typedef struct ArenaBlock {
+	void *buffer;
+	struct ArenaBlock *next;
+} ArenaBlock;
+
+static void arena_block(Arena *a, size_t size) {
+	ArenaBlock *block = malloc(sizeof(*block));
+	void *buffer = malloc(size);
+	if (!block || !buffer) { perror("Arena malloc failed"); exit(1); }
+	block->buffer = buffer; block->next = a->blocks; a->blocks = block;
+	a->buffer = buffer; a->size = size; a->offset = 0;
+}
 
 void arena_init(Arena *a, size_t size) {
-	a->buffer = malloc(size);
-	if (!a->buffer) {
-		perror("Arena malloc failed");
-		exit(1);
-	}
-	a->size = size;
-	a->offset = 0;
+	memset(a, 0, sizeof(*a));
+	arena_block(a, size ? size : 4096);
 }
 
 void *arena_alloc(Arena *a, size_t size) {
-	size_t padding = (8 - (a->offset % 8)) % 8;
-	if (a->offset + size + padding > a->size) {
-		timbr_fat("Fatal: Arena Out of Memory\n");
-		exit(1);
+	size_t alignment = _Alignof(max_align_t);
+	size_t padding = (alignment - (a->offset % alignment)) % alignment;
+	if (size > SIZE_MAX - alignment) { fputs("still: allocation size overflow\n", stderr); exit(1); }
+	if (padding > a->size - a->offset || size > a->size - a->offset - padding) {
+		size_t capacity = a->size <= SIZE_MAX / 2 ? a->size * 2 : a->size;
+		if (capacity < size + alignment) capacity = size + alignment;
+		arena_block(a, capacity); padding = 0;
 	}
 	a->offset += padding;
 	void *ptr = &a->buffer[a->offset];
@@ -34,4 +45,9 @@ char *arena_strdup(Arena *a, const char *str) {
 	return copy;
 }
 
-void arena_free(Arena *a) { free(a->buffer); }
+void arena_free(Arena *a) {
+	for (ArenaBlock *block = a->blocks, *next; block; block = next) {
+		next = block->next; free(block->buffer); free(block);
+	}
+	memset(a, 0, sizeof(*a));
+}

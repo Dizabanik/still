@@ -3,7 +3,24 @@
 #include "still/ast.h"
 #include "still/lexer.h"
 
+typedef struct { char *name; ASTNode *node; } ParserDeclaration;
+typedef struct { char *name; Type *type; } ParserAlias;
 typedef struct {
+    char *name; Type *ret; ASTNode *parameters; ASTNode *declaration; int nparams;
+} ParserSignature;
+typedef struct {
+    char *name, *type_param, *type_params[8]; int type_param_count;
+    ASTNode *node;
+    Type **instantiations;
+    Type *(*instantiations_multi)[8];
+    int inst_count, instantiations_capacity, instantiations_multi_capacity;
+} ParserGenericStruct;
+typedef struct {
+    char *struct_name, *type_param, *type_params[8]; int type_param_count; ASTNode *node;
+} ParserGenericImpl;
+typedef struct { char *name; EnumVariant *variants; int variant_count; ASTNode *node; } ParserEnum;
+
+typedef struct Parser {
 	Lexer *lexer;
 	Arena *arena;
 	Token cur;
@@ -12,31 +29,15 @@ typedef struct {
 	int panic_mode;
 
 	// Scoped Symbol Tracking for Parsing (Simplified)
-	struct {
-		char *name;
-		ASTNode *node;
-	} decls[1024];
-	int decl_count;
-	struct { char *name; Type *type; } aliases[128];
-	int alias_count;
-
-	// Function signatures seen so far (name -> declared return type +
-	// parameter count). Lets a `let x = f(...)` infer the call's type at
-	// parse time; NULL ret entries (void/unknown) fall back to the old
-	// behavior. nparams drives method-call receiver injection: inject iff
-	// params == explicit args + 1.
-	struct {
-		char *name;
-		Type *ret;
-		ASTNode *parameters;
-		int nparams;
-	} fn_sigs[512];
-	int fn_sig_count;
+    ParserDeclaration *decls; int decl_count, decls_capacity;
+    ParserAlias *aliases; int alias_count, aliases_capacity;
+    ParserSignature *fn_sigs; int fn_sig_count, fn_sigs_capacity;
+    ParserDeclaration *associated_constants; int associated_constant_count, associated_constants_capacity;
 
 	// Names of `@soa` structs (IDEAS 2.7): indexing a value of such a
 	// struct type rewrites member access to per-field array access
 	// (ps[i].x -> ps.x[i]), turning AoS-style code into SoA memory layout.
-	char *soa_structs[64];
+	char **soa_structs; int soa_structs_capacity;
 	int soa_count;
 
 	// Declared struct names: `ParseErr { .code = 1 }` in expression position
@@ -44,44 +45,25 @@ typedef struct {
 	// registry, `{` after an identifier has no way to know it's not a block.
 	// nodes[i] is the NODE_STRUCT_DECL, kept for embedding promotion
 	// (IDEAS 3): method lookup falls back through embedded fields.
-	char *struct_names[128];
-	ASTNode *struct_nodes[128];
+	char **struct_names; int struct_names_capacity;
+	ASTNode **struct_nodes; int struct_nodes_capacity;
 	int struct_name_count;
 
 	const char *cur_module;
 
-	struct {
-		char *name;
-		char *type_param;
-		char *type_params[8];
-		int type_param_count;
-		ASTNode *node;
-		Type *instantiations[32]; // for 1-param compat
-		Type *instantiations_multi[32][8];
-		int inst_count;
-	} generic_structs[32];
-	int generic_struct_count;
-
-	struct {
-		char *struct_name;
-		char *type_param;
-		char *type_params[8];
-		int type_param_count;
-		ASTNode *node;
-	} generic_impls[32];
-	int generic_impl_count;
-
-	struct {
-		char *name;
-		EnumVariant *variants;
-		int variant_count;
-		ASTNode *node;
-	} enums[64];
-	int enum_count;
+    ParserGenericStruct *generic_structs; int generic_struct_count, generic_structs_capacity;
+    ParserGenericImpl *generic_impls; int generic_impl_count, generic_impls_capacity;
+    ParserEnum *enums; int enum_count, enums_capacity;
+    int declarations_only;
 
 	ASTNode ***prog_tail;
 	int uses_print;
+	Type *bool_type;
 } Parser;
+
+int wky_parser_reserve(Parser *p, void **data, int *capacity, int need, size_t element_size);
+#define PARSER_GROW(p, field, need) wky_parser_reserve((p), (void **)&(p)->field, &(p)->field##_capacity, (need), sizeof(*(p)->field))
+#define PARSER_STRUCTS(p) (PARSER_GROW(p, struct_names, (p)->struct_name_count + 1) && PARSER_GROW(p, struct_nodes, (p)->struct_name_count + 1))
 
 void parser_init(Parser *p, Lexer *l, Arena *a);
 ASTNode *parse_program(Parser *p);

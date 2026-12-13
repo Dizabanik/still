@@ -10,9 +10,13 @@ static uint64_t input(const char *text) {
  return n;
 }
 static void report(uint64_t checksum,uint64_t counted) {
- printf("%"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64"\n",
+ printf("%"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64,
  checksum,counted,__wky_mem_metric(0),__wky_mem_metric(1),__wky_mem_metric(2),
  __wky_mem_metric(3),__wky_mem_metric(5),__wky_mem_metric(7),__wky_mem_metric(4));
+#ifdef WKY_BENCH_BORROW_CALLS
+ printf(" %"PRIu64,__wky_mem_metric(8));
+#endif
+ putchar('\n');
 }
 static uint64_t *word(WkyRef value) {
  return __wky_mem_address(value.descriptor,value.generation,value.offset,value.extent,0,8);

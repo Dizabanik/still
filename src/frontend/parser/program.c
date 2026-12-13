@@ -1,6 +1,7 @@
 #include "internal.h"
 
 ASTNode *parse_program(Parser *p) {
+	p->declarations_only = 1;
 	ASTNode *prog = arena_alloc(p->arena, sizeof(ASTNode));
 	prog->type = NODE_PROGRAM;
 	ASTNode **tail = &prog->next;
@@ -120,7 +121,7 @@ ASTNode *parse_program(Parser *p) {
 			tail = &node->next;
 
 			// Register the signature for let-inference too.
-			if (p->fn_sig_count < 512 && ret_type) {
+			if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1) && ret_type) {
 				int np2 = 0;
 				for (ASTNode *a2 = args_head; a2; a2 = a2->next)
 					np2++;
@@ -146,6 +147,8 @@ parse_soa_struct:;
 			parser_consume(p, TOK_STRUCT, "Expected 'struct'");
 			ASTNode *st = arena_alloc(p->arena, sizeof(ASTNode));
 			st->type = NODE_STRUCT_DECL;
+			st->line = p->prev.line;
+			st->declaration_offset = p->prev.pos + 1;
 			st->data.struct_decl.name = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Struct name");
 
@@ -157,9 +160,8 @@ parse_soa_struct:;
 				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
-					if (type_param_count < 8) {
-						type_params[type_param_count++] = tp;
-					}
+					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type parameters"); break; }
+					type_params[type_param_count++] = tp;
 					if (p->cur.type == TOK_COMMA)
 						parser_advance(p);
 					else
@@ -176,11 +178,26 @@ parse_soa_struct:;
 			st->is_pub = is_pub;
 			st->module_name = p->cur_module;
 
-			if (type_param_count == 0 && p->struct_name_count < 128) {
+			if (type_param_count == 0 && PARSER_STRUCTS(p)) {
 				p->struct_names[p->struct_name_count] =
 					st->data.struct_decl.name;
 				p->struct_nodes[p->struct_name_count] = st;
 				p->struct_name_count++;
+			}
+			if (type_param_count > 0) {
+				if (PARSER_GROW(p, generic_structs, p->generic_struct_count + 1)) {
+					p->generic_structs[p->generic_struct_count].name =
+						st->data.struct_decl.name;
+					p->generic_structs[p->generic_struct_count].type_param =
+						type_param;
+					p->generic_structs[p->generic_struct_count].type_param_count =
+						type_param_count;
+					for (int tpi = 0; tpi < type_param_count; tpi++)
+						p->generic_structs[p->generic_struct_count].type_params[tpi] =
+							type_params[tpi];
+					p->generic_structs[p->generic_struct_count].node = st;
+					p->generic_struct_count++;
+				}
 			}
 			parser_consume(p, TOK_LBRACE, "{");
 
@@ -203,6 +220,7 @@ parse_soa_struct:;
 					parser_consume(p, TOK_SEMICOLON, ";");
 					ASTNode *emb = arena_alloc(p->arena, sizeof(ASTNode));
 					emb->type = NODE_VAR_DECL;
+                    emb->is_embedded = 1;
 					emb->data.var_decl.name = f_type->name;
 					emb->data_type = f_type;
 					emb->is_pub = f_pub;
@@ -239,25 +257,10 @@ parse_soa_struct:;
 			parser_consume(p, TOK_RBRACE, "}");
 			st->data.struct_decl.fields = fields_head;
 			st->data.struct_decl.is_soa = soa_attr;
-			if (soa_attr && p->soa_count < 64)
+			if (soa_attr && PARSER_GROW(p, soa_structs, p->soa_count + 1))
 				p->soa_structs[p->soa_count++] = st->data.struct_decl.name;
 
-			if (type_param_count > 0) {
-				if (p->generic_struct_count < 32) {
-					p->generic_structs[p->generic_struct_count].name =
-						st->data.struct_decl.name;
-					p->generic_structs[p->generic_struct_count].type_param =
-						type_param;
-					p->generic_structs[p->generic_struct_count].type_param_count =
-						type_param_count;
-					for (int tpi = 0; tpi < type_param_count; tpi++)
-						p->generic_structs[p->generic_struct_count].type_params[tpi] =
-							type_params[tpi];
-					p->generic_structs[p->generic_struct_count].node = st;
-					p->generic_struct_count++;
-				}
-				continue;
-			}
+            if (type_param_count>0) continue;
 
 			*tail = st;
 			tail = &st->next;
@@ -299,6 +302,7 @@ parse_soa_struct:;
 			while (*tail)
 				tail = &(*tail)->next;
 		} else if (p->cur.type == TOK_IMPL) {
+			Token impl_token = p->cur;
 			parser_advance(p);
 			char *type_params[8];
 			int type_param_count = 0;
@@ -307,9 +311,8 @@ parse_soa_struct:;
 				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
-					if (type_param_count < 8) {
-						type_params[type_param_count++] = tp;
-					}
+					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic impls support up to 8 type parameters"); break; }
+					type_params[type_param_count++] = tp;
 					if (p->cur.type == TOK_COMMA)
 						parser_advance(p);
 					else
@@ -326,8 +329,8 @@ parse_soa_struct:;
 				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
-					if (count2 < 8)
-						params2[count2++] = tp;
+					if (count2 == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic impls support up to 8 type parameters"); break; }
+					params2[count2++] = tp;
 					if (p->cur.type == TOK_COMMA)
 						parser_advance(p);
 					else
@@ -338,6 +341,10 @@ parse_soa_struct:;
 					type_param_count = count2;
 					for (int i = 0; i < count2; i++)
 						type_params[i] = params2[i];
+				} else {
+					int matches=type_param_count==count2;
+					for (int i=0; i<count2 && matches; ++i) matches=!strcmp(type_params[i],params2[i]);
+					if (!matches) parser_report_error_code(p,STILL_E_TYPE,"impl type arguments must match its declared parameters in order");
 				}
 			}
 			char *type_param = (type_param_count > 0) ? type_params[0] : NULL;
@@ -362,6 +369,9 @@ parse_soa_struct:;
 
 			ASTNode *st = arena_alloc(p->arena, sizeof(ASTNode));
 			st->type = NODE_IMPL_BLOCK;
+			st->line = impl_token.line;
+			st->column = (int)impl_token.posA;
+			st->span_length = (int)impl_token.len;
 			st->data.impl.struct_name = sname;
 			st->data.impl.type_param = type_param;
 			st->data.impl.type_param_count = type_param_count;
@@ -372,7 +382,7 @@ parse_soa_struct:;
 			st->module_name = p->cur_module;
 
 			if (type_param_count > 0) {
-				if (p->generic_impl_count < 32) {
+				if (PARSER_GROW(p, generic_impls, p->generic_impl_count + 1)) {
 					p->generic_impls[p->generic_impl_count].struct_name = sname;
 					p->generic_impls[p->generic_impl_count].type_param = type_param;
 					p->generic_impls[p->generic_impl_count].type_param_count = type_param_count;
@@ -384,6 +394,10 @@ parse_soa_struct:;
 				for (int gi = 0; gi < p->generic_struct_count; gi++) {
 					if (strcmp(p->generic_structs[gi].name, sname) == 0) {
 						int g_num_params = p->generic_structs[gi].type_param_count > 0 ? p->generic_structs[gi].type_param_count : 1;
+						if (g_num_params!=type_param_count) {
+							parser_report_error_code(p,STILL_E_ARITY,"generic impl type parameters must match struct '%s'",sname);
+							break;
+						}
 						for (int inst_i = 0; inst_i < p->generic_structs[gi].inst_count; inst_i++) {
 							Type *conc_multi[8];
 							for (int pi = 0; pi < g_num_params; pi++) {
@@ -391,20 +405,7 @@ parse_soa_struct:;
 								if (!conc_multi[pi] && pi == 0)
 									conc_multi[pi] = p->generic_structs[gi].instantiations[inst_i];
 							}
-							char inst_sname[256];
-							if (g_num_params > 1) {
-								char sfx_buf[256];
-								sfx_buf[0] = '\0';
-								for (int pi = 0; pi < g_num_params; pi++) {
-									const char *s = parser_type_to_suffix(p->arena, conc_multi[pi]);
-									if (pi > 0) strcat(sfx_buf, "_");
-									strcat(sfx_buf, s);
-								}
-								snprintf(inst_sname, sizeof(inst_sname), "%s__%s", sname, sfx_buf);
-							} else {
-								const char *sfx = parser_type_to_suffix(p->arena, conc_multi[0]);
-								snprintf(inst_sname, sizeof(inst_sname), "%s__%s", sname, sfx);
-							}
+							char *inst_sname=parser_instantiation_name(p,sname,conc_multi,g_num_params);
 
 							ASTNode *inst_methods = NULL;
 							ASTNode **m_tail = &inst_methods;
@@ -412,23 +413,7 @@ parse_soa_struct:;
 								ASTNode *cm = parser_clone_and_subst_node(p, m, type_param_count, type_params, conc_multi, sname, inst_sname);
 								*m_tail = cm;
 								m_tail = &cm->next;
-								if (cm->type == NODE_FUNC_DECL) {
-									if (p->fn_sig_count < 512 && cm->data.func.ret_type) {
-										int np = 0;
-										for (ASTNode *a = cm->data.func.args; a; a = a->next)
-											np++;
-										p->fn_sigs[p->fn_sig_count].name = cm->data.func.name;
-										p->fn_sigs[p->fn_sig_count].ret = cm->data.func.ret_type;
-										p->fn_sigs[p->fn_sig_count].parameters = cm->data.func.args;
-										p->fn_sigs[p->fn_sig_count].nparams = np;
-										p->fn_sig_count++;
-									}
-									if (p->decl_count < 1024) {
-										p->decls[p->decl_count].name = cm->data.func.name;
-										p->decls[p->decl_count].node = cm;
-										p->decl_count++;
-									}
-								}
+								parser_register_impl_member(p,cm);
 							}
 							ASTNode *ib = arena_alloc(p->arena, sizeof(ASTNode));
 							ib->type = NODE_IMPL_BLOCK;
@@ -469,5 +454,9 @@ parse_soa_struct:;
 			}
 		}
 	}
+	p->declarations_only = 0;
+	if (!p->had_error) parser_validate_declarations(p,prog);
+	if (!p->had_error) parser_materialize_program(p,prog);
+	p->prog_tail = NULL;
 	return prog;
 }

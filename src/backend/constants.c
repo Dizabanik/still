@@ -64,7 +64,7 @@ int global_init_is_constant(StillCompiler *c, ASTNode *n) {
 		}
 		if (!plan.spread) {
 			for (int i=0; sd && i<sd->field_count; ++i)
-				if (!(plan.provided & (UINT64_C(1)<<i)) && !global_init_is_constant(c,sd->fields[i].default_expr)) return 0;
+				if (!plan.provided[i] && !global_init_is_constant(c,sd->fields[i].default_expr)) return 0;
 		}
 		return 1;
 	}
@@ -216,6 +216,10 @@ LLVMValueRef const_eval_global_init(StillCompiler *c, ASTNode *n,
 
 	if (n->line>0) c->source_line=n->line;
 	wky_check_conversion(c, v, n->data_type, dst, dst_ast);
+	if (LLVMGetTypeKind(dst)==LLVMPointerTypeKind && LLVMGetTypeKind(LLVMTypeOf(v))==LLVMIntegerTypeKind) {
+		if (LLVMIsNull(v)) return LLVMConstNull(dst);
+		still_error(STILL_E_TYPE,n,"global raw pointer integer initializers must be zero"); exit(1);
+	}
 	if (is_fp_kind(LLVMGetTypeKind(LLVMTypeOf(v))) && LLVMGetTypeKind(dst) == LLVMIntegerTypeKind) {
 		double value = LLVMConstRealGetDouble(v, &(LLVMBool){0});
 		unsigned long long integer = LLVMGetIntTypeWidth(dst) == 1 ? value != 0.0 :
@@ -350,7 +354,7 @@ static LLVMValueRef const_eval_expr(StillCompiler *c, ASTNode *n,
 		StructDef *sd=find_struct_def_pub(c,s_type);
 		LiteralPlan plan=wky_literal_plan(c,n,s_type);
 		for (unsigned i=0; i<fc; ++i) {
-			fields[i]=sd && !plan.spread && !(plan.provided & (UINT64_C(1)<<i)) && sd->fields[i].default_expr ? const_eval_global_init(c,sd->fields[i].default_expr,
+			fields[i]=sd && !plan.spread && !plan.provided[i] && sd->fields[i].default_expr ? const_eval_global_init(c,sd->fields[i].default_expr,
 				LLVMStructGetTypeAtIndex(s_type,i),sd->fields[i].ast_type) : LLVMConstNull(LLVMStructGetTypeAtIndex(s_type,i));
 			if (!fields[i]) return NULL;
 		}

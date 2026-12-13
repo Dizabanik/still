@@ -68,11 +68,13 @@ static ASTNode *node_copy(Clone *c,ASTNode *source) {
     case NODE_PROGRAM: case NODE_BLOCK: LIST(block.stmts); break;
     case NODE_UNCHECKED_BLOCK: case NODE_UNSAFE_BLOCK: NODE(block.stmts); break;
     case NODE_FUNC_DECL:
+        copy->data.func.storage_effect=0;
         copy->data.func.name=rename_symbol(c,source->data.func.name);
         LIST(func.args); NODE(func.body); TYPE(func.ret_type); break;
     case NODE_STRUCT_DECL: LIST(struct_decl.fields); break;
     case NODE_IMPL_BLOCK: LIST(impl.methods); break;
     case NODE_VAR_DECL: case NODE_CONST_DECL:
+        copy->data.var_decl.name=rename_symbol(c,source->data.var_decl.name);
         NODE(var_decl.init); NODE(var_decl.field_default); break;
     case NODE_ASSIGN: NODE(assign.target); NODE(assign.value); break;
     case NODE_RETURN: NODE(ret_stmt.expr); break;

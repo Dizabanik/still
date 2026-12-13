@@ -1,0 +1,4 @@
+{
+  "kind": "run",
+  "flags": ["--bounds-check=safe", "--memory-metrics"]
+}

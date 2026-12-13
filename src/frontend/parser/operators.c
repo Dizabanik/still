@@ -65,6 +65,7 @@ ASTNode *parser_try_unary_op_overload(Parser *p, int op, ASTNode *operand) {
 	ASTNode *call = arena_alloc(p->arena, sizeof(ASTNode));
 	call->type = NODE_CALL;
 	call->line = operand->line;
+	call->module_name = p->cur_module;
 	ASTNode *callee = arena_alloc(p->arena, sizeof(ASTNode));
 	callee->type = NODE_VAR_REF;
 	callee->data.var_ref.name = arena_strdup(p->arena, mangled);
@@ -127,6 +128,7 @@ ASTNode *parser_try_op_overload(Parser *p, int op, ASTNode *lhs,
 	ASTNode *call = arena_alloc(p->arena, sizeof(ASTNode));
 	call->type = NODE_CALL;
 	call->line = lhs->line;
+	call->module_name = p->cur_module;
 	ASTNode *callee = arena_alloc(p->arena, sizeof(ASTNode));
 	callee->type = NODE_VAR_REF;
 	callee->data.var_ref.name = arena_strdup(p->arena, mangled);

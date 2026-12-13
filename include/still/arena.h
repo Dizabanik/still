@@ -7,6 +7,7 @@ typedef struct {
     uint8_t* buffer;
     size_t size;
     size_t offset;
+    struct ArenaBlock *blocks;
 } Arena;
 
 void arena_init(Arena* a, size_t size);

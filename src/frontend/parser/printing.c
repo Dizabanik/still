@@ -357,15 +357,17 @@ void parser_desugar_print_call(Parser *p, ASTNode *call, ASTNode *head, int is_p
 					if (eslen == 0) {
 						parser_report_error(p, "Empty expression in string interpolation");
 					} else {
-						Parser sub_p = *p;
+						Lexer *original_lexer=p->lexer;
+						Token original_current=p->cur, original_previous=p->prev;
+						const char *original_module=p->cur_module;
 						Lexer sub_lex;
 						lexer_init(&sub_lex, expr_str, p->arena, p->lexer->filename);
 						sub_lex.source_offsets=head->data.str_lit.source_offsets ?
 							head->data.str_lit.source_offsets+start+leading : NULL;
-						sub_p.lexer = &sub_lex;
-						sub_p.cur = lexer_next(&sub_lex);
-						ASTNode *arg_node = parser_expr(&sub_p);
-						if (sub_p.had_error) p->had_error = 1;
+						p->lexer = &sub_lex;
+						p->cur = lexer_next(&sub_lex);
+						ASTNode *arg_node = parser_expr(p);
+						p->lexer=original_lexer; p->cur=original_current; p->prev=original_previous; p->cur_module=original_module;
 
 						parser_append_print_expr(p, call->line, &stmts_head, &stmts_tail, arg_node, spec);
 					}

@@ -92,7 +92,7 @@ LLVMTypeRef get_llvm_type(StillCompiler *c, Type *t) {
 		*t = *resolved;
 	}
     if ((t->kind == TYPE_SLICE ||
-		 t->kind == TYPE_PTR || t->kind == TYPE_AMP) && wky_contains_managed(c, t->inner, 1)) {
+		 t->kind == TYPE_PTR || t->kind == TYPE_AMP) && !t->borrowed && wky_contains_managed(c, t->inner, 1)) {
 		still_diag_error_at(STILL_E_TYPE, c->source_filename, NULL, 0,
 			"owners cannot be embedded in unmanaged storage");
 		exit(1);

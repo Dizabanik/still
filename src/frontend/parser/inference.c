@@ -44,11 +44,8 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 				Type *inner=parser_deduce_node_type(p,n->data.call.args);
 				if (inner) { Type *result=arena_alloc(p->arena,sizeof(*result)); result->kind=TYPE_OPTION; result->inner=inner; return result; }
 			}
-			for (int si = p->fn_sig_count - 1; si >= 0; si--) {
-				if (strcmp(p->fn_sigs[si].name, name) == 0) {
-					return parser_call_return_type(p,si,n->data.call.args);
-				}
-			}
+            int signature=parser_select_signature(p,name,n->data.call.args);
+            if (signature>=0) return parser_call_return_type(p,signature,n->data.call.args);
 		}
 	}
 	if (n->type == NODE_MEMBER_ACCESS) {
@@ -117,4 +114,33 @@ Type *parser_call_return_type(Parser *p,int signature,ASTNode *arguments) {
 		}
 	}
 	return ret;
+}
+
+int parser_select_signature(Parser *p, const char *name, ASTNode *arguments) {
+    int found=-1, candidates=0, best=-1, best_cost=1000000;
+    for (int i=0; i<p->fn_sig_count; ++i) {
+        ParserSignature *signature=&p->fn_sigs[i];
+        if (strcmp(signature->name,name)) continue;
+        found=i; ++candidates;
+        ASTNode *position=arguments;
+        int count=0; for (ASTNode *a=arguments; a; a=a->next) ++count;
+        if (count!=signature->nparams) continue;
+        int cost=0, ok=1;
+        for (ASTNode *formal=signature->parameters; formal && ok; formal=formal->next) {
+            ASTNode *argument=NULL;
+            for (ASTNode *a=arguments; a; a=a->next)
+                if (a->has_arg_label && !strcmp(a->arg_label,formal->data.var_decl.name)) { argument=a; break; }
+            if (!argument) {
+                while (position && position->has_arg_label) position=position->next;
+                argument=position; if (position) position=position->next;
+            }
+            Type *actual=parser_deduce_node_type(p,argument), *expected=formal->data_type;
+            if (wky_types_same(actual,expected)) continue;
+            if (expected && expected->kind==TYPE_PTR && wky_types_same(expected->inner,actual)) { ++cost; continue; }
+            ok=0;
+        }
+        if (ok && cost<best_cost) { best=i; best_cost=cost; }
+        else if (ok && cost==best_cost) best=-1;
+    }
+    return candidates==1 ? found : best;
 }

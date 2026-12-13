@@ -90,6 +90,13 @@ keep a safe interface when it establishes those preconditions internally.
 Prefer the smallest boundary whose assumptions can be reviewed. `unchecked`
 requires an unsafe context and does not disable managed identity checks.
 
+Use `self*` for an ordinary mutating method. It borrows one receiver value for
+the call; its address cannot escape. Routine field mutation needs no unsafe
+annotation. Use `self` for value receivers and `ref<Item> self` for a checked
+reference that may outlive a call or survive suspension. An explicitly unsafe
+pointer receiver has a raw contract. Borrowing does not imply exclusive access
+or justify LLVM `noalias`.
+
 Attributes use `@name`, placed before the declaration. Stack them on separate
 lines or separate them with whitespace: `@noalloc @nocapture pub fn ...`.
 Function attributes are `@test`, `@ignore`, `@unsafe`, `@noalloc`, `@nocapture`,

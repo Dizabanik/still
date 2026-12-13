@@ -26,17 +26,26 @@ static char *source_line_text(Parser *p) {
 	return ret;
 }
 
-void parser_report_error(Parser *p, const char *fmt, ...) {
+static void parser_report_error_v(Parser *p, int code, const char *fmt, va_list args) {
 	if (!parser_mark_error(p))
 		return;
-	va_list args;
-	va_start(args, fmt);
 	char buffer[256];
 	vsnprintf(buffer, sizeof(buffer), fmt, args);
 	char *lT = source_line_text(p);
-	still_diag_error(STILL_E_PARSE, p->lexer->filename, lT, p->cur.line,
+	still_diag_error(code, p->lexer->filename, lT, p->cur.line,
 				p->cur.posA, p->cur.len > 0 ? p->cur.len : 1, "%s", buffer);
 	free(lT);
+}
+void parser_report_error(Parser *p, const char *fmt, ...) {
+	va_list args;
+	va_start(args,fmt);
+	parser_report_error_v(p,STILL_E_PARSE,fmt,args);
+	va_end(args);
+}
+void parser_report_error_code(Parser *p, int code, const char *fmt, ...) {
+	va_list args;
+	va_start(args,fmt);
+	parser_report_error_v(p,code,fmt,args);
 	va_end(args);
 }
 

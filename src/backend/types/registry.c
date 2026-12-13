@@ -1,12 +1,6 @@
 #include "backend/internal.h"
 
 static StructDef *find_struct_def(StillCompiler *c, LLVMTypeRef struct_type);
-static int promoted_one_hop(StillCompiler *c, LLVMTypeRef struct_type,
-							const char *field, int *out_mid,
-							int *out_field);
-static int promoted_deep(StillCompiler *c, LLVMTypeRef struct_type,
-						 const char *field, int *out_mid, int *out_field,
-						 int depth);
 
 // --- Type Registries ---
 // Heads of singly-linked lists; both live on the StillCompiler struct so each
@@ -71,12 +65,15 @@ void register_struct(StillCompiler *c, const char *name, LLVMTypeRef type,
 	c->struct_defs = sd;
 
 	int idx = 0;
-	for (ASTNode *f = fields; f && idx < 64; f = f->next) {
+	for (ASTNode *f = fields; f; f = f->next) ++sd->field_count;
+	sd->fields = arena_alloc(c->arena, sizeof(*sd->fields) * (sd->field_count ? sd->field_count : 1));
+	for (ASTNode *f = fields; f; f = f->next) {
 		sd->fields[idx].name = arena_strdup(c->arena, f->data.var_decl.name);
 		sd->fields[idx].type = get_llvm_type(c, f->data_type);
 		sd->fields[idx].ast_type = wky_concrete_type(c,f->data_type);
 		sd->fields[idx].default_expr =
 			f->data.var_decl.field_default;
+		sd->fields[idx].declaration = f;
 		idx++;
 	}
 	sd->field_count = idx;
@@ -96,65 +93,49 @@ StructDef *find_struct_def_pub(StillCompiler *c, LLVMTypeRef struct_type) {
 	return find_struct_def(c, struct_type);
 }
 
-// Struct-embedding promotion (IDEAS 3): ONE hop. When `field` names no
-// direct field of `struct_type`, find the first direct embedded-struct
-// field whose own surface declares it. *out_mid gets the embedded field's
-// index, *out_field the member's index inside it. Direct fields always win
-// (callers check first); shallowest embedded match wins (Go's depth rule).
-static int promoted_one_hop(StillCompiler *c, LLVMTypeRef struct_type,
-							const char *field, int *out_mid,
-							int *out_field) {
-	StructDef *sd = find_struct_def(c, struct_type);
-	if (!sd)
-		return 0;
-	for (int i = 0; i < sd->field_count; i++) {
-		if (LLVMGetTypeKind(sd->fields[i].type) != LLVMStructTypeKind)
-			continue;
-		StructDef *inner_sd = find_struct_def(c, sd->fields[i].type);
-		if (!inner_sd)
-			continue;
-		for (int j = 0; j < inner_sd->field_count; j++) {
-			if (strcmp(inner_sd->fields[j].name, field) == 0) {
-				*out_mid = i;
-				*out_field = j;
-				return 1;
-			}
-		}
-	}
-	return 0;
+static ASTNode *member_structure(void *context, const char *name) {
+    StillCompiler *c=context;
+    Type query={.kind=TYPE_STRUCT,.name=(char*)name};
+    Type *type=wky_resolve_type(c,&query);
+    if (!type || type->kind!=TYPE_STRUCT || !type->name) return NULL;
+    for (ASTNode *node=c->program_root->next; node; node=node->next)
+        if (node->type==NODE_STRUCT_DECL && !strcmp(node->data.struct_decl.name,type->name)) return node;
+    return NULL;
 }
 
-// One hop at this level: direct surface of any direct embedded struct.
-// Shallowest-first search over the whole embed tree. Returns the FIRST HOP
-// (this level's embedded field index); the access site loops, re-resolving
-// from the new container until the member is direct there.
-static int promoted_deep(StillCompiler *c, LLVMTypeRef struct_type,
-						 const char *field, int *out_mid, int *out_field,
-						 int depth) {
-	if (depth > 16)
-		return 0;
-	if (promoted_one_hop(c, struct_type, field, out_mid, out_field))
-		return 1;
-	StructDef *sd = find_struct_def(c, struct_type);
-	if (!sd)
-		return 0;
-	for (int i = 0; i < sd->field_count; i++) {
-		if (LLVMGetTypeKind(sd->fields[i].type) != LLVMStructTypeKind)
-			continue;
-		int m2, f2;
-		if (promoted_deep(c, sd->fields[i].type, field, &m2, &f2,
-						  depth + 1)) {
-			*out_mid = i;
-			*out_field = -1; // signal: descend, not done
-			return 1;
-		}
-	}
-	return 0;
+int try_promoted_field(StillCompiler *c, LLVMTypeRef type,
+    const char *name, int *out_mid, int *out_field) {
+    StructDef *definition=find_struct_def(c,type);
+    if (!definition) return 0;
+    WkyMemberPath path=wky_resolve_member(c->arena,c,member_structure,NULL,definition->name,name,0);
+    if (path.matches>1) { still_error(STILL_E_MEMBER,NULL,"ambiguous promoted field `%s`",name); exit(1); }
+    if (!path.matches || path.depth<2) return 0;
+    *out_mid=get_field_index(c,type,path.fields[0]->data.var_decl.name);
+    *out_field=path.depth==2 ? get_field_index(c,definition->fields[*out_mid].type,name) : -1;
+    return 1;
 }
 
-int try_promoted_field(StillCompiler *c, LLVMTypeRef struct_type,
-					   const char *field, int *out_mid, int *out_field) {
-	return promoted_deep(c, struct_type, field, out_mid, out_field, 0);
+void wky_check_field_access(StillCompiler *c, ASTNode *node) {
+    Type *type=wky_expr_type(c,node->data.member_access.object);
+    while (type && (type->kind==TYPE_PTR || type->kind==TYPE_AMP)) type=wky_resolve_type(c,type->inner);
+    if (!type || type->kind!=TYPE_STRUCT || !type->name || !member_structure(c,type->name)) return;
+    WkyMemberPath path=wky_resolve_member(c->arena,c,member_structure,NULL,type->name,node->data.member_access.member,0);
+    if (path.matches>1) { still_error(STILL_E_MEMBER,node,"ambiguous promoted field `%s`",node->data.member_access.member); exit(1); }
+    if (!path.matches) { still_error(STILL_E_MEMBER,node,"no field `%s` on struct `%s`",node->data.member_access.member,type->name); exit(1); }
+    ASTNode *object=node->data.member_access.object;
+    for (unsigned i=0; i<path.depth; ++i) {
+        if (!wky_member_visible(path.fields[i],node->module_name)) {
+            still_error(STILL_E_SCOPE,node,"private field `%s`",path.fields[i]->data.var_decl.name); exit(1);
+        }
+        if (i+1<path.depth) {
+            ASTNode *hop=arena_alloc(c->arena,sizeof(*hop)); *hop=*node; hop->next=NULL;
+            hop->data.member_access.object=object;
+            hop->data.member_access.member=path.fields[i]->data.var_decl.name;
+            hop->data_type=path.fields[i]->data_type; object=hop;
+        }
+    }
+    node->data.member_access.object=object;
+    node->data_type=path.member->data_type;
 }
 
 // True when `struct_type` has a direct field named `field`. Promotion never
@@ -193,16 +174,9 @@ const char *sd_field_name(StillCompiler *c, LLVMTypeRef struct_type,
 
 // Resolve the struct type of an indexing base (`g[i]`): the parser stamps
 // data_type on computed bases but leaves plain VAR_REFs to scope lookup.
-Type *index_base_struct_type(StillCompiler *c, ASTNode *obj) {
-	Type *bt = obj->data_type;
-	if (!bt && obj->type == NODE_VAR_REF) {
-		Scope *bs = scope_find(c, obj->data.var_ref.name);
-		if (bs && bs->node)
-			bt = bs->node->data_type;
-	}
-	if (bt && bt->kind == TYPE_STRUCT && bt->name && strlen(bt->name) > 1)
-		return bt;
-	return NULL;
+Type *index_base_struct_type(StillCompiler *c, ASTNode *object) {
+    Type *type = wky_expr_type(c, object);
+    return type && type->kind == TYPE_STRUCT && type->name ? type : NULL;
 }
 
 int get_field_index(StillCompiler *c, LLVMTypeRef struct_type,

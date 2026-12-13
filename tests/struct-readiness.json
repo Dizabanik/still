@@ -1,5 +1,5 @@
 {
-  "description": "Readiness audit, separate from passing regression contracts. Every defect returns FAIL; no expected failures are hidden.",
+  "description": "Struct/impl regression contracts, including the original readiness audit; every defect fails without expected-failure exemptions.",
   "cases": [
     {
       "id": "defaults-spread",
@@ -228,6 +228,366 @@
       "kind": "run",
       "source": "struct Inner{str name;} struct Outer{Inner;}\nfn main(){Outer x={Inner:Inner{name:\"Alice\"}};println(\"{x.name}\");return 0;}\n",
       "stdout": "Alice\n"
+    },
+    {
+      "id": "borrowed-generic-mutation",
+      "kind": "run",
+      "source": "struct Box(T){T value;} impl Box(T){fn void set(self*,T x){self.value=x;}} fn main(){Box(i32) b={value:3};b.set(7);println(\"{b.value}\");return 0;}",
+      "stdout": "7\n"
+    },
+    {
+      "id": "borrowed-receiver-return",
+      "kind": "reject",
+      "source": "struct Cell{i32 value;} impl Cell{fn Cell* leak(self*){return self;}} fn main(){return 0;}",
+      "diagnostic": "E0009.*borrowed receiver"
+    },
+    {
+      "id": "borrowed-receiver-global-escape",
+      "kind": "reject",
+      "source": "struct Cell{i32 value;} Cell* escaped=0; impl Cell{fn void leak(self*){escaped=self;}} fn main(){Cell c={};c.leak();return 0;}",
+      "diagnostic": "E0009.*borrowed receiver"
+    },
+    {
+      "id": "borrowed-receiver-forward-helper",
+      "kind": "run",
+      "source": "struct Cell{i32 value;} impl Cell{fn void set(self*,i32 x){assign(self,x);}} fn void assign(Cell* c,i32 x){unsafe{c->value=x;}} fn main(){Cell c={};c.set(7);println(\"{c.value}\");return 0;}",
+      "stdout": "7\n"
+    },
+    {
+      "id": "borrowed-receiver-nonzero-index",
+      "kind": "reject",
+      "source": "struct Cell{i32 value;} impl Cell{fn i32 bad(self*){return self[1].value;}} fn main(){return 0;}",
+      "diagnostic": "E0003.*unsafe"
+    },
+    {
+      "id": "receiver-evaluated-once",
+      "kind": "run",
+      "source": "struct Cell{i32 value;} i32 calls=0; fn i64 index(){calls+=1;return 0;} impl Cell{fn void set(self*,i32 x){self.value=x;}} fn main(){owner<Cell> cells=own(1);cells[index()].set(7);println(\"{calls} {cells[0].value}\");return 0;}",
+      "stdout": "1 7\n"
+    },
+    {
+      "id": "recursive-generic-pointer",
+      "kind": "run",
+      "source": "struct Link(T){T value;Link(T)* next;} fn main(){unsafe{Link(i32) a={value:7,next:0};Link(i32) b={value:11,next:&a};println(\"{b.next->value} {b.value}\");}return 0;}",
+      "stdout": "7 11\n"
+    },
+    {
+      "id": "recursive-unused-generic-value",
+      "kind": "reject",
+      "source": "struct Bad(T){Bad(T) value;} fn main(){return 0;}",
+      "diagnostic": "recursive|finite"
+    },
+    {
+      "id": "duplicate-unused-generic-field",
+      "kind": "reject",
+      "source": "struct Box(T){T value;T value;} fn main(){return 0;}",
+      "diagnostic": "duplicate"
+    },
+    {
+      "id": "duplicate-unused-generic-method",
+      "kind": "reject",
+      "source": "struct Box(T){T value;} impl Box(T){fn T get(self){return self.value;}fn T get(self){return self.value;}} fn main(){return 0;}",
+      "diagnostic": "duplicate"
+    },
+    {
+      "id": "missing-generic-argument",
+      "kind": "reject",
+      "source": "struct Pair(A,B){A first;B second;}fn main(){Pair(i32) p={};return 0;}",
+      "diagnostic": "E0004.*type arguments"
+    },
+    {
+      "id": "extra-generic-argument",
+      "kind": "reject",
+      "source": "struct Box(T){T value;}fn main(){Box(i32,i64) b={};return 0;}",
+      "diagnostic": "E0004.*type arguments"
+    },
+    {
+      "id": "recursive-zero-array",
+      "kind": "reject",
+      "source": "struct Bad{[0]Bad value;}fn main(){return 0;}",
+      "diagnostic": "recursive|finite"
+    },
+    {
+      "id": "ordinary-len-field",
+      "kind": "run",
+      "source": "struct Window{i32 len;i32 data;}fn main(){Window w={len:7,data:11};w.len+=3;println(\"{w.len} {w.data}\");return 0;}",
+      "stdout": "10 11\n"
+    },
+    {
+      "id": "overload-return-shapes",
+      "kind": "run",
+      "source": "struct Cell{i32 value;}impl Cell{fn i32 pick(self,i32 x){return self.value+x;}fn f64 pick(self,f64 x){return (f64)self.value+x;}}fn main(){Cell c={value:7};println(\"{c.pick(x:3)} {c.pick(x:1.5):.1f}\");return 0;}",
+      "stdout": "10 8.5\n"
+    },
+    {
+      "id": "private-overload-selection",
+      "kind": "run",
+      "source": "import \"lib.wky\";fn main(){Number n={value:7};println(\"{n.pick(3)}\");return 0;}",
+      "stdout": "10\n",
+      "libraries": {
+        "lib.wky": "pub struct Number{pub i32 value;}impl Number{pub fn i32 pick(self,i32 x){return self.value+x;}fn i32 pick(self,f64 x){return self.value+(i32)x+99;}}"
+      }
+    },
+    {
+      "id": "private-field-through-generic",
+      "kind": "reject",
+      "source": "import \"lib.wky\";fn i32 hidden(T x){return x.hidden;}fn main(){println(\"{hidden(create())}\");return 0;}",
+      "diagnostic": "private",
+      "libraries": {
+        "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}pub fn Secret create(){return Secret{hidden:42,shown:7};}"
+      }
+    },
+    {
+      "id": "private-spread-preserves-hidden",
+      "kind": "run",
+      "source": "import \"lib.wky\";fn main(){Secret first=create();Secret second={..first,shown:11};println(\"{first.shown} {second.shown}\");return 0;}",
+      "stdout": "7 11\n",
+      "libraries": {
+        "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}pub fn Secret create(){return Secret{hidden:42,shown:7};}"
+      }
+    },
+    {
+      "id": "generic-ordinary-field-not-embedded",
+      "kind": "reject",
+      "source": "struct Inner{i32 value;}struct Outer{Inner named;}fn i32 read(T x){return x.value;}fn main(){Outer x={named:Inner{value:7}};println(\"{read(x)}\");return 0;}",
+      "diagnostic": "no field"
+    },
+    {
+      "id": "large-overload-signatures",
+      "kind": "run",
+      "source": "struct Cell{i32 value;}impl Cell{fn i32 pick(self,i32 x0, i32 x1, i32 x2, i32 x3, i32 x4, i32 x5, i32 x6, i32 x7, i32 x8, i32 x9, i32 x10, i32 x11, i32 x12, i32 x13, i32 x14, i32 x15, i32 x16, i32 x17, i32 x18, i32 x19){return self.value+x0+x1+x2+x3+x4+x5+x6+x7+x8+x9+x10+x11+x12+x13+x14+x15+x16+x17+x18+x19;}fn i32 pick(self,f64 x0, f64 x1, f64 x2, f64 x3, f64 x4, f64 x5, f64 x6, f64 x7, f64 x8, f64 x9, f64 x10, f64 x11, f64 x12, f64 x13, f64 x14, f64 x15, f64 x16, f64 x17, f64 x18, f64 x19){return self.value+(i32)(x0+x1+x2+x3+x4+x5+x6+x7+x8+x9+x10+x11+x12+x13+x14+x15+x16+x17+x18+x19)+100;}}fn main(){Cell c={value:3};println(\"{c.pick(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)} {c.pick(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0)}\");return 0;}",
+      "stdout": "213 313\n"
+    },
+    {
+      "id": "many-impl-methods",
+      "kind": "run",
+      "source": "struct Cell{i32 value;} impl Cell{fn i32 method0(self){return self.value+0;}fn i32 method1(self){return self.value+1;}fn i32 method2(self){return self.value+2;}fn i32 method3(self){return self.value+3;}fn i32 method4(self){return self.value+4;}fn i32 method5(self){return self.value+5;}fn i32 method6(self){return self.value+6;}fn i32 method7(self){return self.value+7;}fn i32 method8(self){return self.value+8;}fn i32 method9(self){return self.value+9;}fn i32 method10(self){return self.value+10;}fn i32 method11(self){return self.value+11;}fn i32 method12(self){return self.value+12;}fn i32 method13(self){return self.value+13;}fn i32 method14(self){return self.value+14;}fn i32 method15(self){return self.value+15;}fn i32 method16(self){return self.value+16;}fn i32 method17(self){return self.value+17;}fn i32 method18(self){return self.value+18;}fn i32 method19(self){return self.value+19;}fn i32 method20(self){return self.value+20;}fn i32 method21(self){return self.value+21;}fn i32 method22(self){return self.value+22;}fn i32 method23(self){return self.value+23;}fn i32 method24(self){return self.value+24;}fn i32 method25(self){return self.value+25;}fn i32 method26(self){return self.value+26;}fn i32 method27(self){return self.value+27;}fn i32 method28(self){return self.value+28;}fn i32 method29(self){return self.value+29;}fn i32 method30(self){return self.value+30;}fn i32 method31(self){return self.value+31;}fn i32 method32(self){return self.value+32;}fn i32 method33(self){return self.value+33;}fn i32 method34(self){return self.value+34;}fn i32 method35(self){return self.value+35;}fn i32 method36(self){return self.value+36;}fn i32 method37(self){return self.value+37;}fn i32 method38(self){return self.value+38;}fn i32 method39(self){return self.value+39;}fn i32 method40(self){return self.value+40;}fn i32 method41(self){return self.value+41;}fn i32 method42(self){return self.value+42;}fn i32 method43(self){return self.value+43;}fn i32 method44(self){return self.value+44;}fn i32 method45(self){return self.value+45;}fn i32 method46(self){return self.value+46;}fn i32 method47(self){return self.value+47;}fn i32 method48(self){return self.value+48;}fn i32 method49(self){return self.value+49;}fn i32 method50(self){return self.value+50;}fn i32 method51(self){return self.value+51;}fn i32 method52(self){return self.value+52;}fn i32 method53(self){return self.value+53;}fn i32 method54(self){return self.value+54;}fn i32 method55(self){return self.value+55;}fn i32 method56(self){return self.value+56;}fn i32 method57(self){return self.value+57;}fn i32 method58(self){return self.value+58;}fn i32 method59(self){return self.value+59;}fn i32 method60(self){return self.value+60;}fn i32 method61(self){return self.value+61;}fn i32 method62(self){return self.value+62;}fn i32 method63(self){return self.value+63;}fn i32 method64(self){return self.value+64;}fn i32 method65(self){return self.value+65;}fn i32 method66(self){return self.value+66;}fn i32 method67(self){return self.value+67;}fn i32 method68(self){return self.value+68;}fn i32 method69(self){return self.value+69;}fn i32 method70(self){return self.value+70;}fn i32 method71(self){return self.value+71;}fn i32 method72(self){return self.value+72;}fn i32 method73(self){return self.value+73;}fn i32 method74(self){return self.value+74;}fn i32 method75(self){return self.value+75;}fn i32 method76(self){return self.value+76;}fn i32 method77(self){return self.value+77;}fn i32 method78(self){return self.value+78;}fn i32 method79(self){return self.value+79;}fn i32 method80(self){return self.value+80;}fn i32 method81(self){return self.value+81;}fn i32 method82(self){return self.value+82;}fn i32 method83(self){return self.value+83;}fn i32 method84(self){return self.value+84;}fn i32 method85(self){return self.value+85;}fn i32 method86(self){return self.value+86;}fn i32 method87(self){return self.value+87;}fn i32 method88(self){return self.value+88;}fn i32 method89(self){return self.value+89;}fn i32 method90(self){return self.value+90;}fn i32 method91(self){return self.value+91;}fn i32 method92(self){return self.value+92;}fn i32 method93(self){return self.value+93;}fn i32 method94(self){return self.value+94;}fn i32 method95(self){return self.value+95;}fn i32 method96(self){return self.value+96;}fn i32 method97(self){return self.value+97;}fn i32 method98(self){return self.value+98;}fn i32 method99(self){return self.value+99;}fn i32 method100(self){return self.value+100;}fn i32 method101(self){return self.value+101;}fn i32 method102(self){return self.value+102;}fn i32 method103(self){return self.value+103;}fn i32 method104(self){return self.value+104;}fn i32 method105(self){return self.value+105;}fn i32 method106(self){return self.value+106;}fn i32 method107(self){return self.value+107;}fn i32 method108(self){return self.value+108;}fn i32 method109(self){return self.value+109;}fn i32 method110(self){return self.value+110;}fn i32 method111(self){return self.value+111;}fn i32 method112(self){return self.value+112;}fn i32 method113(self){return self.value+113;}fn i32 method114(self){return self.value+114;}fn i32 method115(self){return self.value+115;}fn i32 method116(self){return self.value+116;}fn i32 method117(self){return self.value+117;}fn i32 method118(self){return self.value+118;}fn i32 method119(self){return self.value+119;}fn i32 method120(self){return self.value+120;}fn i32 method121(self){return self.value+121;}fn i32 method122(self){return self.value+122;}fn i32 method123(self){return self.value+123;}fn i32 method124(self){return self.value+124;}fn i32 method125(self){return self.value+125;}fn i32 method126(self){return self.value+126;}fn i32 method127(self){return self.value+127;}fn i32 method128(self){return self.value+128;}fn i32 method129(self){return self.value+129;}fn i32 method130(self){return self.value+130;}fn i32 method131(self){return self.value+131;}fn i32 method132(self){return self.value+132;}fn i32 method133(self){return self.value+133;}fn i32 method134(self){return self.value+134;}fn i32 method135(self){return self.value+135;}fn i32 method136(self){return self.value+136;}fn i32 method137(self){return self.value+137;}fn i32 method138(self){return self.value+138;}fn i32 method139(self){return self.value+139;}fn i32 method140(self){return self.value+140;}fn i32 method141(self){return self.value+141;}fn i32 method142(self){return self.value+142;}fn i32 method143(self){return self.value+143;}fn i32 method144(self){return self.value+144;}fn i32 method145(self){return self.value+145;}fn i32 method146(self){return self.value+146;}fn i32 method147(self){return self.value+147;}fn i32 method148(self){return self.value+148;}fn i32 method149(self){return self.value+149;}fn i32 method150(self){return self.value+150;}fn i32 method151(self){return self.value+151;}fn i32 method152(self){return self.value+152;}fn i32 method153(self){return self.value+153;}fn i32 method154(self){return self.value+154;}fn i32 method155(self){return self.value+155;}fn i32 method156(self){return self.value+156;}fn i32 method157(self){return self.value+157;}fn i32 method158(self){return self.value+158;}fn i32 method159(self){return self.value+159;}fn i32 method160(self){return self.value+160;}fn i32 method161(self){return self.value+161;}fn i32 method162(self){return self.value+162;}fn i32 method163(self){return self.value+163;}fn i32 method164(self){return self.value+164;}fn i32 method165(self){return self.value+165;}fn i32 method166(self){return self.value+166;}fn i32 method167(self){return self.value+167;}fn i32 method168(self){return self.value+168;}fn i32 method169(self){return self.value+169;}fn i32 method170(self){return self.value+170;}fn i32 method171(self){return self.value+171;}fn i32 method172(self){return self.value+172;}fn i32 method173(self){return self.value+173;}fn i32 method174(self){return self.value+174;}fn i32 method175(self){return self.value+175;}fn i32 method176(self){return self.value+176;}fn i32 method177(self){return self.value+177;}fn i32 method178(self){return self.value+178;}fn i32 method179(self){return self.value+179;}fn i32 method180(self){return self.value+180;}fn i32 method181(self){return self.value+181;}fn i32 method182(self){return self.value+182;}fn i32 method183(self){return self.value+183;}fn i32 method184(self){return self.value+184;}fn i32 method185(self){return self.value+185;}fn i32 method186(self){return self.value+186;}fn i32 method187(self){return self.value+187;}fn i32 method188(self){return self.value+188;}fn i32 method189(self){return self.value+189;}fn i32 method190(self){return self.value+190;}fn i32 method191(self){return self.value+191;}fn i32 method192(self){return self.value+192;}fn i32 method193(self){return self.value+193;}fn i32 method194(self){return self.value+194;}fn i32 method195(self){return self.value+195;}fn i32 method196(self){return self.value+196;}fn i32 method197(self){return self.value+197;}fn i32 method198(self){return self.value+198;}fn i32 method199(self){return self.value+199;}fn i32 method200(self){return self.value+200;}fn i32 method201(self){return self.value+201;}fn i32 method202(self){return self.value+202;}fn i32 method203(self){return self.value+203;}fn i32 method204(self){return self.value+204;}fn i32 method205(self){return self.value+205;}fn i32 method206(self){return self.value+206;}fn i32 method207(self){return self.value+207;}fn i32 method208(self){return self.value+208;}fn i32 method209(self){return self.value+209;}fn i32 method210(self){return self.value+210;}fn i32 method211(self){return self.value+211;}fn i32 method212(self){return self.value+212;}fn i32 method213(self){return self.value+213;}fn i32 method214(self){return self.value+214;}fn i32 method215(self){return self.value+215;}fn i32 method216(self){return self.value+216;}fn i32 method217(self){return self.value+217;}fn i32 method218(self){return self.value+218;}fn i32 method219(self){return self.value+219;}fn i32 method220(self){return self.value+220;}fn i32 method221(self){return self.value+221;}fn i32 method222(self){return self.value+222;}fn i32 method223(self){return self.value+223;}fn i32 method224(self){return self.value+224;}fn i32 method225(self){return self.value+225;}fn i32 method226(self){return self.value+226;}fn i32 method227(self){return self.value+227;}fn i32 method228(self){return self.value+228;}fn i32 method229(self){return self.value+229;}fn i32 method230(self){return self.value+230;}fn i32 method231(self){return self.value+231;}fn i32 method232(self){return self.value+232;}fn i32 method233(self){return self.value+233;}fn i32 method234(self){return self.value+234;}fn i32 method235(self){return self.value+235;}fn i32 method236(self){return self.value+236;}fn i32 method237(self){return self.value+237;}fn i32 method238(self){return self.value+238;}fn i32 method239(self){return self.value+239;}fn i32 method240(self){return self.value+240;}fn i32 method241(self){return self.value+241;}fn i32 method242(self){return self.value+242;}fn i32 method243(self){return self.value+243;}fn i32 method244(self){return self.value+244;}fn i32 method245(self){return self.value+245;}fn i32 method246(self){return self.value+246;}fn i32 method247(self){return self.value+247;}fn i32 method248(self){return self.value+248;}fn i32 method249(self){return self.value+249;}fn i32 method250(self){return self.value+250;}fn i32 method251(self){return self.value+251;}fn i32 method252(self){return self.value+252;}fn i32 method253(self){return self.value+253;}fn i32 method254(self){return self.value+254;}fn i32 method255(self){return self.value+255;}fn i32 method256(self){return self.value+256;}fn i32 method257(self){return self.value+257;}fn i32 method258(self){return self.value+258;}fn i32 method259(self){return self.value+259;}fn i32 method260(self){return self.value+260;}fn i32 method261(self){return self.value+261;}fn i32 method262(self){return self.value+262;}fn i32 method263(self){return self.value+263;}fn i32 method264(self){return self.value+264;}fn i32 method265(self){return self.value+265;}fn i32 method266(self){return self.value+266;}fn i32 method267(self){return self.value+267;}fn i32 method268(self){return self.value+268;}fn i32 method269(self){return self.value+269;}fn i32 method270(self){return self.value+270;}fn i32 method271(self){return self.value+271;}fn i32 method272(self){return self.value+272;}fn i32 method273(self){return self.value+273;}fn i32 method274(self){return self.value+274;}fn i32 method275(self){return self.value+275;}fn i32 method276(self){return self.value+276;}fn i32 method277(self){return self.value+277;}fn i32 method278(self){return self.value+278;}fn i32 method279(self){return self.value+279;}fn i32 method280(self){return self.value+280;}fn i32 method281(self){return self.value+281;}fn i32 method282(self){return self.value+282;}fn i32 method283(self){return self.value+283;}fn i32 method284(self){return self.value+284;}fn i32 method285(self){return self.value+285;}fn i32 method286(self){return self.value+286;}fn i32 method287(self){return self.value+287;}fn i32 method288(self){return self.value+288;}fn i32 method289(self){return self.value+289;}fn i32 method290(self){return self.value+290;}fn i32 method291(self){return self.value+291;}fn i32 method292(self){return self.value+292;}fn i32 method293(self){return self.value+293;}fn i32 method294(self){return self.value+294;}fn i32 method295(self){return self.value+295;}fn i32 method296(self){return self.value+296;}fn i32 method297(self){return self.value+297;}fn i32 method298(self){return self.value+298;}fn i32 method299(self){return self.value+299;}fn i32 method300(self){return self.value+300;}fn i32 method301(self){return self.value+301;}fn i32 method302(self){return self.value+302;}fn i32 method303(self){return self.value+303;}fn i32 method304(self){return self.value+304;}fn i32 method305(self){return self.value+305;}fn i32 method306(self){return self.value+306;}fn i32 method307(self){return self.value+307;}fn i32 method308(self){return self.value+308;}fn i32 method309(self){return self.value+309;}fn i32 method310(self){return self.value+310;}fn i32 method311(self){return self.value+311;}fn i32 method312(self){return self.value+312;}fn i32 method313(self){return self.value+313;}fn i32 method314(self){return self.value+314;}fn i32 method315(self){return self.value+315;}fn i32 method316(self){return self.value+316;}fn i32 method317(self){return self.value+317;}fn i32 method318(self){return self.value+318;}fn i32 method319(self){return self.value+319;}} fn main(){Cell cell={value:7};println(\"{cell.method0()} {cell.method319()}\");return 0;}\n",
+      "stdout": "7 326\n"
+    },
+    {
+      "id": "generic-parameter-limit",
+      "kind": "reject",
+      "source": "struct Large(A,B,C,D,E,F,G,H,I){A value;} fn main(){return 0;}\n",
+      "diagnostic": "8 type parameters"
+    },
+    {
+      "id": "generic-argument-limit",
+      "kind": "reject",
+      "source": "struct Box(T){T value;} fn main(){Box(i32,i32,i32,i32,i32,i32,i32,i32,i32) x={};return x.value;}\n",
+      "diagnostic": "8 type arguments"
+    },
+    {
+      "id": "generic-expression-argument-limit",
+      "kind": "reject",
+      "source": "struct Box(T){T value;} fn main(){let x=Box(i32,i32,i32,i32,i32,i32,i32,i32,i32){value:1};return x.value;}\n",
+      "diagnostic": "8 type arguments"
+    },
+    {
+      "id": "generic-duplicate-parameter",
+      "kind": "reject",
+      "source": "struct Box(T,T){T value;} fn main(){return 0;}\n",
+      "diagnostic": "duplicate type parameter"
+    },
+    {
+      "id": "generic-duplicate-renamed-impl",
+      "kind": "reject",
+      "source": "struct Box(T){T value;} impl Box(T){fn T get(self){return self.value;}} impl Box(U){fn U get(self){return self.value;}} fn main(){return 0;}\n",
+      "diagnostic": "duplicate"
+    },
+    {
+      "id": "generic-impl-arity-existing-instance",
+      "kind": "reject",
+      "source": "struct Box(T){T value;} Box(i32) box={value:1}; impl Box(T,U){fn T get(self){return self.value;}} fn main(){return box.value;}\n",
+      "diagnostic": "type parameters must match"
+    },
+    {
+      "id": "generic-impl-reordered-parameters",
+      "kind": "reject",
+      "source": "struct Pair(A,B){A a;B b;} impl(A,B) Pair(B,A){fn A get(self){return self.a;}} fn main(){return 0;}\n",
+      "diagnostic": "must match.*in order"
+    },
+    {
+      "id": "tuple-type-limit",
+      "kind": "reject",
+      "source": "fn main(){(i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32) values;return 0;}\n",
+      "diagnostic": "16 elements"
+    },
+    {
+      "id": "tuple-literal-limit",
+      "kind": "reject",
+      "source": "fn main(){let values=(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16);return 0;}\n",
+      "diagnostic": "16 elements"
+    },
+    {
+      "id": "destructuring-limit",
+      "kind": "reject",
+      "source": "struct Large{i32 field0;i32 field1;i32 field2;i32 field3;i32 field4;i32 field5;i32 field6;i32 field7;i32 field8;i32 field9;i32 field10;i32 field11;i32 field12;i32 field13;i32 field14;i32 field15;i32 field16;i32 field17;i32 field18;i32 field19;i32 field20;i32 field21;i32 field22;i32 field23;i32 field24;i32 field25;i32 field26;i32 field27;i32 field28;i32 field29;i32 field30;i32 field31;i32 field32;} fn main(){Large value={};let {field0,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10,field11,field12,field13,field14,field15,field16,field17,field18,field19,field20,field21,field22,field23,field24,field25,field26,field27,field28,field29,field30,field31,field32}=value;return 0;}\n",
+      "diagnostic": "32 bindings"
+    },
+    {
+      "id": "enum-payload-limit",
+      "kind": "reject",
+      "source": "enum Large{Value(i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32)} fn main(){return 0;}\n",
+      "diagnostic": "16 payload fields"
+    },
+    {
+      "id": "long-generic-instance-symbols",
+      "kind": "run",
+      "source": "struct LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{i32 value;} struct RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{i32 value;}\nstruct GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG(A,B){A first;B second;}\nimpl GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG(A,B){fn i32 total(self){return self.first.value+self.second.value;}}\nfn main(){GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG(LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB) pair={first:LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{value:7},second:RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{value:11}};println(\"{pair.total()}\");return 0;}\n",
+      "stdout": "18\n"
+    },
+    {
+      "id": "long-embedding-member-path",
+      "kind": "run",
+      "source": "struct InnerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{i32 value;} impl InnerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{fn i32 get(self){return self.value;}}\nstruct MiddleBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{InnerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA;} struct Outer{MiddleBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB;}\nfn main(){Outer value={MiddleBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:MiddleBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{InnerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:InnerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{value:7}}};println(\"{value.get()} {value.value}\");return 0;}\n",
+      "stdout": "7 7\n"
+    },
+    {
+      "id": "growing-struct-registry",
+      "kind": "run",
+      "source": "struct Item0{i32 value;}struct Item1{i32 value;}struct Item2{i32 value;}struct Item3{i32 value;}struct Item4{i32 value;}struct Item5{i32 value;}struct Item6{i32 value;}struct Item7{i32 value;}struct Item8{i32 value;}struct Item9{i32 value;}struct Item10{i32 value;}struct Item11{i32 value;}struct Item12{i32 value;}struct Item13{i32 value;}struct Item14{i32 value;}struct Item15{i32 value;}struct Item16{i32 value;}struct Item17{i32 value;}struct Item18{i32 value;}struct Item19{i32 value;}struct Item20{i32 value;}struct Item21{i32 value;}struct Item22{i32 value;}struct Item23{i32 value;}struct Item24{i32 value;}struct Item25{i32 value;}struct Item26{i32 value;}struct Item27{i32 value;}struct Item28{i32 value;}struct Item29{i32 value;}struct Item30{i32 value;}struct Item31{i32 value;}struct Item32{i32 value;}struct Item33{i32 value;}struct Item34{i32 value;}struct Item35{i32 value;}struct Item36{i32 value;}struct Item37{i32 value;}struct Item38{i32 value;}struct Item39{i32 value;}struct Item40{i32 value;}struct Item41{i32 value;}struct Item42{i32 value;}struct Item43{i32 value;}struct Item44{i32 value;}struct Item45{i32 value;}struct Item46{i32 value;}struct Item47{i32 value;}struct Item48{i32 value;}struct Item49{i32 value;}struct Item50{i32 value;}struct Item51{i32 value;}struct Item52{i32 value;}struct Item53{i32 value;}struct Item54{i32 value;}struct Item55{i32 value;}struct Item56{i32 value;}struct Item57{i32 value;}struct Item58{i32 value;}struct Item59{i32 value;}struct Item60{i32 value;}struct Item61{i32 value;}struct Item62{i32 value;}struct Item63{i32 value;}struct Item64{i32 value;}struct Item65{i32 value;}struct Item66{i32 value;}struct Item67{i32 value;}struct Item68{i32 value;}struct Item69{i32 value;}struct Item70{i32 value;}struct Item71{i32 value;}struct Item72{i32 value;}struct Item73{i32 value;}struct Item74{i32 value;}struct Item75{i32 value;}struct Item76{i32 value;}struct Item77{i32 value;}struct Item78{i32 value;}struct Item79{i32 value;}struct Item80{i32 value;}struct Item81{i32 value;}struct Item82{i32 value;}struct Item83{i32 value;}struct Item84{i32 value;}struct Item85{i32 value;}struct Item86{i32 value;}struct Item87{i32 value;}struct Item88{i32 value;}struct Item89{i32 value;}struct Item90{i32 value;}struct Item91{i32 value;}struct Item92{i32 value;}struct Item93{i32 value;}struct Item94{i32 value;}struct Item95{i32 value;}struct Item96{i32 value;}struct Item97{i32 value;}struct Item98{i32 value;}struct Item99{i32 value;}struct Item100{i32 value;}struct Item101{i32 value;}struct Item102{i32 value;}struct Item103{i32 value;}struct Item104{i32 value;}struct Item105{i32 value;}struct Item106{i32 value;}struct Item107{i32 value;}struct Item108{i32 value;}struct Item109{i32 value;}struct Item110{i32 value;}struct Item111{i32 value;}struct Item112{i32 value;}struct Item113{i32 value;}struct Item114{i32 value;}struct Item115{i32 value;}struct Item116{i32 value;}struct Item117{i32 value;}struct Item118{i32 value;}struct Item119{i32 value;}struct Item120{i32 value;}struct Item121{i32 value;}struct Item122{i32 value;}struct Item123{i32 value;}struct Item124{i32 value;}struct Item125{i32 value;}struct Item126{i32 value;}struct Item127{i32 value;}struct Item128{i32 value;}struct Item129{i32 value;}struct Item130{i32 value;}struct Item131{i32 value;}struct Item132{i32 value;}struct Item133{i32 value;}struct Item134{i32 value;}struct Item135{i32 value;}struct Item136{i32 value;}struct Item137{i32 value;}struct Item138{i32 value;}struct Item139{i32 value;}struct Item140{i32 value;}struct Item141{i32 value;}struct Item142{i32 value;}struct Item143{i32 value;}struct Item144{i32 value;}struct Item145{i32 value;}struct Item146{i32 value;}struct Item147{i32 value;}struct Item148{i32 value;}struct Item149{i32 value;}struct Item150{i32 value;}struct Item151{i32 value;}struct Item152{i32 value;}struct Item153{i32 value;}struct Item154{i32 value;}struct Item155{i32 value;}struct Item156{i32 value;}struct Item157{i32 value;}struct Item158{i32 value;}struct Item159{i32 value;}struct Item160{i32 value;}struct Item161{i32 value;}struct Item162{i32 value;}struct Item163{i32 value;}struct Item164{i32 value;}struct Item165{i32 value;}struct Item166{i32 value;}struct Item167{i32 value;}struct Item168{i32 value;}struct Item169{i32 value;}struct Item170{i32 value;}struct Item171{i32 value;}struct Item172{i32 value;}struct Item173{i32 value;}struct Item174{i32 value;}struct Item175{i32 value;}struct Item176{i32 value;}struct Item177{i32 value;}struct Item178{i32 value;}struct Item179{i32 value;}fn main(){Item0 a={value:7};Item179 b={value:11};println(\"{a.value} {b.value}\");return 0;}\n",
+      "stdout": "7 11\n"
+    },
+    {
+      "id": "growing-signature-registry",
+      "kind": "run",
+      "source": "fn i32 func0(i32 value){return value+0;}fn i32 func1(i32 value){return value+1;}fn i32 func2(i32 value){return value+2;}fn i32 func3(i32 value){return value+3;}fn i32 func4(i32 value){return value+4;}fn i32 func5(i32 value){return value+5;}fn i32 func6(i32 value){return value+6;}fn i32 func7(i32 value){return value+7;}fn i32 func8(i32 value){return value+8;}fn i32 func9(i32 value){return value+9;}fn i32 func10(i32 value){return value+10;}fn i32 func11(i32 value){return value+11;}fn i32 func12(i32 value){return value+12;}fn i32 func13(i32 value){return value+13;}fn i32 func14(i32 value){return value+14;}fn i32 func15(i32 value){return value+15;}fn i32 func16(i32 value){return value+16;}fn i32 func17(i32 value){return value+17;}fn i32 func18(i32 value){return value+18;}fn i32 func19(i32 value){return value+19;}fn i32 func20(i32 value){return value+20;}fn i32 func21(i32 value){return value+21;}fn i32 func22(i32 value){return value+22;}fn i32 func23(i32 value){return value+23;}fn i32 func24(i32 value){return value+24;}fn i32 func25(i32 value){return value+25;}fn i32 func26(i32 value){return value+26;}fn i32 func27(i32 value){return value+27;}fn i32 func28(i32 value){return value+28;}fn i32 func29(i32 value){return value+29;}fn i32 func30(i32 value){return value+30;}fn i32 func31(i32 value){return value+31;}fn i32 func32(i32 value){return value+32;}fn i32 func33(i32 value){return value+33;}fn i32 func34(i32 value){return value+34;}fn i32 func35(i32 value){return value+35;}fn i32 func36(i32 value){return value+36;}fn i32 func37(i32 value){return value+37;}fn i32 func38(i32 value){return value+38;}fn i32 func39(i32 value){return value+39;}fn i32 func40(i32 value){return value+40;}fn i32 func41(i32 value){return value+41;}fn i32 func42(i32 value){return value+42;}fn i32 func43(i32 value){return value+43;}fn i32 func44(i32 value){return value+44;}fn i32 func45(i32 value){return value+45;}fn i32 func46(i32 value){return value+46;}fn i32 func47(i32 value){return value+47;}fn i32 func48(i32 value){return value+48;}fn i32 func49(i32 value){return value+49;}fn i32 func50(i32 value){return value+50;}fn i32 func51(i32 value){return value+51;}fn i32 func52(i32 value){return value+52;}fn i32 func53(i32 value){return value+53;}fn i32 func54(i32 value){return value+54;}fn i32 func55(i32 value){return value+55;}fn i32 func56(i32 value){return value+56;}fn i32 func57(i32 value){return value+57;}fn i32 func58(i32 value){return value+58;}fn i32 func59(i32 value){return value+59;}fn i32 func60(i32 value){return value+60;}fn i32 func61(i32 value){return value+61;}fn i32 func62(i32 value){return value+62;}fn i32 func63(i32 value){return value+63;}fn i32 func64(i32 value){return value+64;}fn i32 func65(i32 value){return value+65;}fn i32 func66(i32 value){return value+66;}fn i32 func67(i32 value){return value+67;}fn i32 func68(i32 value){return value+68;}fn i32 func69(i32 value){return value+69;}fn i32 func70(i32 value){return value+70;}fn i32 func71(i32 value){return value+71;}fn i32 func72(i32 value){return value+72;}fn i32 func73(i32 value){return value+73;}fn i32 func74(i32 value){return value+74;}fn i32 func75(i32 value){return value+75;}fn i32 func76(i32 value){return value+76;}fn i32 func77(i32 value){return value+77;}fn i32 func78(i32 value){return value+78;}fn i32 func79(i32 value){return value+79;}fn i32 func80(i32 value){return value+80;}fn i32 func81(i32 value){return value+81;}fn i32 func82(i32 value){return value+82;}fn i32 func83(i32 value){return value+83;}fn i32 func84(i32 value){return value+84;}fn i32 func85(i32 value){return value+85;}fn i32 func86(i32 value){return value+86;}fn i32 func87(i32 value){return value+87;}fn i32 func88(i32 value){return value+88;}fn i32 func89(i32 value){return value+89;}fn i32 func90(i32 value){return value+90;}fn i32 func91(i32 value){return value+91;}fn i32 func92(i32 value){return value+92;}fn i32 func93(i32 value){return value+93;}fn i32 func94(i32 value){return value+94;}fn i32 func95(i32 value){return value+95;}fn i32 func96(i32 value){return value+96;}fn i32 func97(i32 value){return value+97;}fn i32 func98(i32 value){return value+98;}fn i32 func99(i32 value){return value+99;}fn i32 func100(i32 value){return value+100;}fn i32 func101(i32 value){return value+101;}fn i32 func102(i32 value){return value+102;}fn i32 func103(i32 value){return value+103;}fn i32 func104(i32 value){return value+104;}fn i32 func105(i32 value){return value+105;}fn i32 func106(i32 value){return value+106;}fn i32 func107(i32 value){return value+107;}fn i32 func108(i32 value){return value+108;}fn i32 func109(i32 value){return value+109;}fn i32 func110(i32 value){return value+110;}fn i32 func111(i32 value){return value+111;}fn i32 func112(i32 value){return value+112;}fn i32 func113(i32 value){return value+113;}fn i32 func114(i32 value){return value+114;}fn i32 func115(i32 value){return value+115;}fn i32 func116(i32 value){return value+116;}fn i32 func117(i32 value){return value+117;}fn i32 func118(i32 value){return value+118;}fn i32 func119(i32 value){return value+119;}fn i32 func120(i32 value){return value+120;}fn i32 func121(i32 value){return value+121;}fn i32 func122(i32 value){return value+122;}fn i32 func123(i32 value){return value+123;}fn i32 func124(i32 value){return value+124;}fn i32 func125(i32 value){return value+125;}fn i32 func126(i32 value){return value+126;}fn i32 func127(i32 value){return value+127;}fn i32 func128(i32 value){return value+128;}fn i32 func129(i32 value){return value+129;}fn i32 func130(i32 value){return value+130;}fn i32 func131(i32 value){return value+131;}fn i32 func132(i32 value){return value+132;}fn i32 func133(i32 value){return value+133;}fn i32 func134(i32 value){return value+134;}fn i32 func135(i32 value){return value+135;}fn i32 func136(i32 value){return value+136;}fn i32 func137(i32 value){return value+137;}fn i32 func138(i32 value){return value+138;}fn i32 func139(i32 value){return value+139;}fn i32 func140(i32 value){return value+140;}fn i32 func141(i32 value){return value+141;}fn i32 func142(i32 value){return value+142;}fn i32 func143(i32 value){return value+143;}fn i32 func144(i32 value){return value+144;}fn i32 func145(i32 value){return value+145;}fn i32 func146(i32 value){return value+146;}fn i32 func147(i32 value){return value+147;}fn i32 func148(i32 value){return value+148;}fn i32 func149(i32 value){return value+149;}fn i32 func150(i32 value){return value+150;}fn i32 func151(i32 value){return value+151;}fn i32 func152(i32 value){return value+152;}fn i32 func153(i32 value){return value+153;}fn i32 func154(i32 value){return value+154;}fn i32 func155(i32 value){return value+155;}fn i32 func156(i32 value){return value+156;}fn i32 func157(i32 value){return value+157;}fn i32 func158(i32 value){return value+158;}fn i32 func159(i32 value){return value+159;}fn i32 func160(i32 value){return value+160;}fn i32 func161(i32 value){return value+161;}fn i32 func162(i32 value){return value+162;}fn i32 func163(i32 value){return value+163;}fn i32 func164(i32 value){return value+164;}fn i32 func165(i32 value){return value+165;}fn i32 func166(i32 value){return value+166;}fn i32 func167(i32 value){return value+167;}fn i32 func168(i32 value){return value+168;}fn i32 func169(i32 value){return value+169;}fn i32 func170(i32 value){return value+170;}fn i32 func171(i32 value){return value+171;}fn i32 func172(i32 value){return value+172;}fn i32 func173(i32 value){return value+173;}fn i32 func174(i32 value){return value+174;}fn i32 func175(i32 value){return value+175;}fn i32 func176(i32 value){return value+176;}fn i32 func177(i32 value){return value+177;}fn i32 func178(i32 value){return value+178;}fn i32 func179(i32 value){return value+179;}fn i32 func180(i32 value){return value+180;}fn i32 func181(i32 value){return value+181;}fn i32 func182(i32 value){return value+182;}fn i32 func183(i32 value){return value+183;}fn i32 func184(i32 value){return value+184;}fn i32 func185(i32 value){return value+185;}fn i32 func186(i32 value){return value+186;}fn i32 func187(i32 value){return value+187;}fn i32 func188(i32 value){return value+188;}fn i32 func189(i32 value){return value+189;}fn i32 func190(i32 value){return value+190;}fn i32 func191(i32 value){return value+191;}fn i32 func192(i32 value){return value+192;}fn i32 func193(i32 value){return value+193;}fn i32 func194(i32 value){return value+194;}fn i32 func195(i32 value){return value+195;}fn i32 func196(i32 value){return value+196;}fn i32 func197(i32 value){return value+197;}fn i32 func198(i32 value){return value+198;}fn i32 func199(i32 value){return value+199;}fn i32 func200(i32 value){return value+200;}fn i32 func201(i32 value){return value+201;}fn i32 func202(i32 value){return value+202;}fn i32 func203(i32 value){return value+203;}fn i32 func204(i32 value){return value+204;}fn i32 func205(i32 value){return value+205;}fn i32 func206(i32 value){return value+206;}fn i32 func207(i32 value){return value+207;}fn i32 func208(i32 value){return value+208;}fn i32 func209(i32 value){return value+209;}fn i32 func210(i32 value){return value+210;}fn i32 func211(i32 value){return value+211;}fn i32 func212(i32 value){return value+212;}fn i32 func213(i32 value){return value+213;}fn i32 func214(i32 value){return value+214;}fn i32 func215(i32 value){return value+215;}fn i32 func216(i32 value){return value+216;}fn i32 func217(i32 value){return value+217;}fn i32 func218(i32 value){return value+218;}fn i32 func219(i32 value){return value+219;}fn i32 func220(i32 value){return value+220;}fn i32 func221(i32 value){return value+221;}fn i32 func222(i32 value){return value+222;}fn i32 func223(i32 value){return value+223;}fn i32 func224(i32 value){return value+224;}fn i32 func225(i32 value){return value+225;}fn i32 func226(i32 value){return value+226;}fn i32 func227(i32 value){return value+227;}fn i32 func228(i32 value){return value+228;}fn i32 func229(i32 value){return value+229;}fn i32 func230(i32 value){return value+230;}fn i32 func231(i32 value){return value+231;}fn i32 func232(i32 value){return value+232;}fn i32 func233(i32 value){return value+233;}fn i32 func234(i32 value){return value+234;}fn i32 func235(i32 value){return value+235;}fn i32 func236(i32 value){return value+236;}fn i32 func237(i32 value){return value+237;}fn i32 func238(i32 value){return value+238;}fn i32 func239(i32 value){return value+239;}fn i32 func240(i32 value){return value+240;}fn i32 func241(i32 value){return value+241;}fn i32 func242(i32 value){return value+242;}fn i32 func243(i32 value){return value+243;}fn i32 func244(i32 value){return value+244;}fn i32 func245(i32 value){return value+245;}fn i32 func246(i32 value){return value+246;}fn i32 func247(i32 value){return value+247;}fn i32 func248(i32 value){return value+248;}fn i32 func249(i32 value){return value+249;}fn i32 func250(i32 value){return value+250;}fn i32 func251(i32 value){return value+251;}fn i32 func252(i32 value){return value+252;}fn i32 func253(i32 value){return value+253;}fn i32 func254(i32 value){return value+254;}fn i32 func255(i32 value){return value+255;}fn i32 func256(i32 value){return value+256;}fn i32 func257(i32 value){return value+257;}fn i32 func258(i32 value){return value+258;}fn i32 func259(i32 value){return value+259;}fn i32 func260(i32 value){return value+260;}fn i32 func261(i32 value){return value+261;}fn i32 func262(i32 value){return value+262;}fn i32 func263(i32 value){return value+263;}fn i32 func264(i32 value){return value+264;}fn i32 func265(i32 value){return value+265;}fn i32 func266(i32 value){return value+266;}fn i32 func267(i32 value){return value+267;}fn i32 func268(i32 value){return value+268;}fn i32 func269(i32 value){return value+269;}fn i32 func270(i32 value){return value+270;}fn i32 func271(i32 value){return value+271;}fn i32 func272(i32 value){return value+272;}fn i32 func273(i32 value){return value+273;}fn i32 func274(i32 value){return value+274;}fn i32 func275(i32 value){return value+275;}fn i32 func276(i32 value){return value+276;}fn i32 func277(i32 value){return value+277;}fn i32 func278(i32 value){return value+278;}fn i32 func279(i32 value){return value+279;}fn i32 func280(i32 value){return value+280;}fn i32 func281(i32 value){return value+281;}fn i32 func282(i32 value){return value+282;}fn i32 func283(i32 value){return value+283;}fn i32 func284(i32 value){return value+284;}fn i32 func285(i32 value){return value+285;}fn i32 func286(i32 value){return value+286;}fn i32 func287(i32 value){return value+287;}fn i32 func288(i32 value){return value+288;}fn i32 func289(i32 value){return value+289;}fn i32 func290(i32 value){return value+290;}fn i32 func291(i32 value){return value+291;}fn i32 func292(i32 value){return value+292;}fn i32 func293(i32 value){return value+293;}fn i32 func294(i32 value){return value+294;}fn i32 func295(i32 value){return value+295;}fn i32 func296(i32 value){return value+296;}fn i32 func297(i32 value){return value+297;}fn i32 func298(i32 value){return value+298;}fn i32 func299(i32 value){return value+299;}fn i32 func300(i32 value){return value+300;}fn i32 func301(i32 value){return value+301;}fn i32 func302(i32 value){return value+302;}fn i32 func303(i32 value){return value+303;}fn i32 func304(i32 value){return value+304;}fn i32 func305(i32 value){return value+305;}fn i32 func306(i32 value){return value+306;}fn i32 func307(i32 value){return value+307;}fn i32 func308(i32 value){return value+308;}fn i32 func309(i32 value){return value+309;}fn i32 func310(i32 value){return value+310;}fn i32 func311(i32 value){return value+311;}fn i32 func312(i32 value){return value+312;}fn i32 func313(i32 value){return value+313;}fn i32 func314(i32 value){return value+314;}fn i32 func315(i32 value){return value+315;}fn i32 func316(i32 value){return value+316;}fn i32 func317(i32 value){return value+317;}fn i32 func318(i32 value){return value+318;}fn i32 func319(i32 value){return value+319;}fn i32 func320(i32 value){return value+320;}fn i32 func321(i32 value){return value+321;}fn i32 func322(i32 value){return value+322;}fn i32 func323(i32 value){return value+323;}fn i32 func324(i32 value){return value+324;}fn i32 func325(i32 value){return value+325;}fn i32 func326(i32 value){return value+326;}fn i32 func327(i32 value){return value+327;}fn i32 func328(i32 value){return value+328;}fn i32 func329(i32 value){return value+329;}fn i32 func330(i32 value){return value+330;}fn i32 func331(i32 value){return value+331;}fn i32 func332(i32 value){return value+332;}fn i32 func333(i32 value){return value+333;}fn i32 func334(i32 value){return value+334;}fn i32 func335(i32 value){return value+335;}fn i32 func336(i32 value){return value+336;}fn i32 func337(i32 value){return value+337;}fn i32 func338(i32 value){return value+338;}fn i32 func339(i32 value){return value+339;}fn i32 func340(i32 value){return value+340;}fn i32 func341(i32 value){return value+341;}fn i32 func342(i32 value){return value+342;}fn i32 func343(i32 value){return value+343;}fn i32 func344(i32 value){return value+344;}fn i32 func345(i32 value){return value+345;}fn i32 func346(i32 value){return value+346;}fn i32 func347(i32 value){return value+347;}fn i32 func348(i32 value){return value+348;}fn i32 func349(i32 value){return value+349;}fn i32 func350(i32 value){return value+350;}fn i32 func351(i32 value){return value+351;}fn i32 func352(i32 value){return value+352;}fn i32 func353(i32 value){return value+353;}fn i32 func354(i32 value){return value+354;}fn i32 func355(i32 value){return value+355;}fn i32 func356(i32 value){return value+356;}fn i32 func357(i32 value){return value+357;}fn i32 func358(i32 value){return value+358;}fn i32 func359(i32 value){return value+359;}fn i32 func360(i32 value){return value+360;}fn i32 func361(i32 value){return value+361;}fn i32 func362(i32 value){return value+362;}fn i32 func363(i32 value){return value+363;}fn i32 func364(i32 value){return value+364;}fn i32 func365(i32 value){return value+365;}fn i32 func366(i32 value){return value+366;}fn i32 func367(i32 value){return value+367;}fn i32 func368(i32 value){return value+368;}fn i32 func369(i32 value){return value+369;}fn i32 func370(i32 value){return value+370;}fn i32 func371(i32 value){return value+371;}fn i32 func372(i32 value){return value+372;}fn i32 func373(i32 value){return value+373;}fn i32 func374(i32 value){return value+374;}fn i32 func375(i32 value){return value+375;}fn i32 func376(i32 value){return value+376;}fn i32 func377(i32 value){return value+377;}fn i32 func378(i32 value){return value+378;}fn i32 func379(i32 value){return value+379;}fn i32 func380(i32 value){return value+380;}fn i32 func381(i32 value){return value+381;}fn i32 func382(i32 value){return value+382;}fn i32 func383(i32 value){return value+383;}fn i32 func384(i32 value){return value+384;}fn i32 func385(i32 value){return value+385;}fn i32 func386(i32 value){return value+386;}fn i32 func387(i32 value){return value+387;}fn i32 func388(i32 value){return value+388;}fn i32 func389(i32 value){return value+389;}fn i32 func390(i32 value){return value+390;}fn i32 func391(i32 value){return value+391;}fn i32 func392(i32 value){return value+392;}fn i32 func393(i32 value){return value+393;}fn i32 func394(i32 value){return value+394;}fn i32 func395(i32 value){return value+395;}fn i32 func396(i32 value){return value+396;}fn i32 func397(i32 value){return value+397;}fn i32 func398(i32 value){return value+398;}fn i32 func399(i32 value){return value+399;}fn i32 func400(i32 value){return value+400;}fn i32 func401(i32 value){return value+401;}fn i32 func402(i32 value){return value+402;}fn i32 func403(i32 value){return value+403;}fn i32 func404(i32 value){return value+404;}fn i32 func405(i32 value){return value+405;}fn i32 func406(i32 value){return value+406;}fn i32 func407(i32 value){return value+407;}fn i32 func408(i32 value){return value+408;}fn i32 func409(i32 value){return value+409;}fn i32 func410(i32 value){return value+410;}fn i32 func411(i32 value){return value+411;}fn i32 func412(i32 value){return value+412;}fn i32 func413(i32 value){return value+413;}fn i32 func414(i32 value){return value+414;}fn i32 func415(i32 value){return value+415;}fn i32 func416(i32 value){return value+416;}fn i32 func417(i32 value){return value+417;}fn i32 func418(i32 value){return value+418;}fn i32 func419(i32 value){return value+419;}fn i32 func420(i32 value){return value+420;}fn i32 func421(i32 value){return value+421;}fn i32 func422(i32 value){return value+422;}fn i32 func423(i32 value){return value+423;}fn i32 func424(i32 value){return value+424;}fn i32 func425(i32 value){return value+425;}fn i32 func426(i32 value){return value+426;}fn i32 func427(i32 value){return value+427;}fn i32 func428(i32 value){return value+428;}fn i32 func429(i32 value){return value+429;}fn i32 func430(i32 value){return value+430;}fn i32 func431(i32 value){return value+431;}fn i32 func432(i32 value){return value+432;}fn i32 func433(i32 value){return value+433;}fn i32 func434(i32 value){return value+434;}fn i32 func435(i32 value){return value+435;}fn i32 func436(i32 value){return value+436;}fn i32 func437(i32 value){return value+437;}fn i32 func438(i32 value){return value+438;}fn i32 func439(i32 value){return value+439;}fn i32 func440(i32 value){return value+440;}fn i32 func441(i32 value){return value+441;}fn i32 func442(i32 value){return value+442;}fn i32 func443(i32 value){return value+443;}fn i32 func444(i32 value){return value+444;}fn i32 func445(i32 value){return value+445;}fn i32 func446(i32 value){return value+446;}fn i32 func447(i32 value){return value+447;}fn i32 func448(i32 value){return value+448;}fn i32 func449(i32 value){return value+449;}fn i32 func450(i32 value){return value+450;}fn i32 func451(i32 value){return value+451;}fn i32 func452(i32 value){return value+452;}fn i32 func453(i32 value){return value+453;}fn i32 func454(i32 value){return value+454;}fn i32 func455(i32 value){return value+455;}fn i32 func456(i32 value){return value+456;}fn i32 func457(i32 value){return value+457;}fn i32 func458(i32 value){return value+458;}fn i32 func459(i32 value){return value+459;}fn i32 func460(i32 value){return value+460;}fn i32 func461(i32 value){return value+461;}fn i32 func462(i32 value){return value+462;}fn i32 func463(i32 value){return value+463;}fn i32 func464(i32 value){return value+464;}fn i32 func465(i32 value){return value+465;}fn i32 func466(i32 value){return value+466;}fn i32 func467(i32 value){return value+467;}fn i32 func468(i32 value){return value+468;}fn i32 func469(i32 value){return value+469;}fn i32 func470(i32 value){return value+470;}fn i32 func471(i32 value){return value+471;}fn i32 func472(i32 value){return value+472;}fn i32 func473(i32 value){return value+473;}fn i32 func474(i32 value){return value+474;}fn i32 func475(i32 value){return value+475;}fn i32 func476(i32 value){return value+476;}fn i32 func477(i32 value){return value+477;}fn i32 func478(i32 value){return value+478;}fn i32 func479(i32 value){return value+479;}fn i32 func480(i32 value){return value+480;}fn i32 func481(i32 value){return value+481;}fn i32 func482(i32 value){return value+482;}fn i32 func483(i32 value){return value+483;}fn i32 func484(i32 value){return value+484;}fn i32 func485(i32 value){return value+485;}fn i32 func486(i32 value){return value+486;}fn i32 func487(i32 value){return value+487;}fn i32 func488(i32 value){return value+488;}fn i32 func489(i32 value){return value+489;}fn i32 func490(i32 value){return value+490;}fn i32 func491(i32 value){return value+491;}fn i32 func492(i32 value){return value+492;}fn i32 func493(i32 value){return value+493;}fn i32 func494(i32 value){return value+494;}fn i32 func495(i32 value){return value+495;}fn i32 func496(i32 value){return value+496;}fn i32 func497(i32 value){return value+497;}fn i32 func498(i32 value){return value+498;}fn i32 func499(i32 value){return value+499;}fn i32 func500(i32 value){return value+500;}fn i32 func501(i32 value){return value+501;}fn i32 func502(i32 value){return value+502;}fn i32 func503(i32 value){return value+503;}fn i32 func504(i32 value){return value+504;}fn i32 func505(i32 value){return value+505;}fn i32 func506(i32 value){return value+506;}fn i32 func507(i32 value){return value+507;}fn i32 func508(i32 value){return value+508;}fn i32 func509(i32 value){return value+509;}fn i32 func510(i32 value){return value+510;}fn i32 func511(i32 value){return value+511;}fn i32 func512(i32 value){return value+512;}fn i32 func513(i32 value){return value+513;}fn i32 func514(i32 value){return value+514;}fn i32 func515(i32 value){return value+515;}fn i32 func516(i32 value){return value+516;}fn i32 func517(i32 value){return value+517;}fn i32 func518(i32 value){return value+518;}fn i32 func519(i32 value){return value+519;}fn i32 func520(i32 value){return value+520;}fn i32 func521(i32 value){return value+521;}fn i32 func522(i32 value){return value+522;}fn i32 func523(i32 value){return value+523;}fn i32 func524(i32 value){return value+524;}fn i32 func525(i32 value){return value+525;}fn i32 func526(i32 value){return value+526;}fn i32 func527(i32 value){return value+527;}fn i32 func528(i32 value){return value+528;}fn i32 func529(i32 value){return value+529;}fn i32 func530(i32 value){return value+530;}fn i32 func531(i32 value){return value+531;}fn i32 func532(i32 value){return value+532;}fn i32 func533(i32 value){return value+533;}fn i32 func534(i32 value){return value+534;}fn i32 func535(i32 value){return value+535;}fn i32 func536(i32 value){return value+536;}fn i32 func537(i32 value){return value+537;}fn i32 func538(i32 value){return value+538;}fn i32 func539(i32 value){return value+539;}fn i32 func540(i32 value){return value+540;}fn i32 func541(i32 value){return value+541;}fn i32 func542(i32 value){return value+542;}fn i32 func543(i32 value){return value+543;}fn i32 func544(i32 value){return value+544;}fn i32 func545(i32 value){return value+545;}fn i32 func546(i32 value){return value+546;}fn i32 func547(i32 value){return value+547;}fn i32 func548(i32 value){return value+548;}fn i32 func549(i32 value){return value+549;}fn i32 func550(i32 value){return value+550;}fn i32 func551(i32 value){return value+551;}fn i32 func552(i32 value){return value+552;}fn i32 func553(i32 value){return value+553;}fn i32 func554(i32 value){return value+554;}fn i32 func555(i32 value){return value+555;}fn i32 func556(i32 value){return value+556;}fn i32 func557(i32 value){return value+557;}fn i32 func558(i32 value){return value+558;}fn i32 func559(i32 value){return value+559;}fn i32 func560(i32 value){return value+560;}fn i32 func561(i32 value){return value+561;}fn i32 func562(i32 value){return value+562;}fn i32 func563(i32 value){return value+563;}fn i32 func564(i32 value){return value+564;}fn i32 func565(i32 value){return value+565;}fn i32 func566(i32 value){return value+566;}fn i32 func567(i32 value){return value+567;}fn i32 func568(i32 value){return value+568;}fn i32 func569(i32 value){return value+569;}fn i32 func570(i32 value){return value+570;}fn i32 func571(i32 value){return value+571;}fn i32 func572(i32 value){return value+572;}fn i32 func573(i32 value){return value+573;}fn i32 func574(i32 value){return value+574;}fn i32 func575(i32 value){return value+575;}fn i32 func576(i32 value){return value+576;}fn i32 func577(i32 value){return value+577;}fn i32 func578(i32 value){return value+578;}fn i32 func579(i32 value){return value+579;}fn i32 func580(i32 value){return value+580;}fn i32 func581(i32 value){return value+581;}fn i32 func582(i32 value){return value+582;}fn i32 func583(i32 value){return value+583;}fn i32 func584(i32 value){return value+584;}fn i32 func585(i32 value){return value+585;}fn i32 func586(i32 value){return value+586;}fn i32 func587(i32 value){return value+587;}fn i32 func588(i32 value){return value+588;}fn i32 func589(i32 value){return value+589;}fn i32 func590(i32 value){return value+590;}fn i32 func591(i32 value){return value+591;}fn i32 func592(i32 value){return value+592;}fn i32 func593(i32 value){return value+593;}fn i32 func594(i32 value){return value+594;}fn i32 func595(i32 value){return value+595;}fn i32 func596(i32 value){return value+596;}fn i32 func597(i32 value){return value+597;}fn i32 func598(i32 value){return value+598;}fn i32 func599(i32 value){return value+599;}fn i32 func600(i32 value){return value+600;}fn i32 func601(i32 value){return value+601;}fn i32 func602(i32 value){return value+602;}fn i32 func603(i32 value){return value+603;}fn i32 func604(i32 value){return value+604;}fn i32 func605(i32 value){return value+605;}fn i32 func606(i32 value){return value+606;}fn i32 func607(i32 value){return value+607;}fn i32 func608(i32 value){return value+608;}fn i32 func609(i32 value){return value+609;}fn i32 func610(i32 value){return value+610;}fn i32 func611(i32 value){return value+611;}fn i32 func612(i32 value){return value+612;}fn i32 func613(i32 value){return value+613;}fn i32 func614(i32 value){return value+614;}fn i32 func615(i32 value){return value+615;}fn i32 func616(i32 value){return value+616;}fn i32 func617(i32 value){return value+617;}fn i32 func618(i32 value){return value+618;}fn i32 func619(i32 value){return value+619;}fn main(){println(\"{func0(7)} {func619(11)}\");return 0;}\n",
+      "stdout": "7 630\n"
+    },
+    {
+      "id": "growing-generic-template-registry",
+      "kind": "run",
+      "source": "struct Box0(T){T value;}struct Box1(T){T value;}struct Box2(T){T value;}struct Box3(T){T value;}struct Box4(T){T value;}struct Box5(T){T value;}struct Box6(T){T value;}struct Box7(T){T value;}struct Box8(T){T value;}struct Box9(T){T value;}struct Box10(T){T value;}struct Box11(T){T value;}struct Box12(T){T value;}struct Box13(T){T value;}struct Box14(T){T value;}struct Box15(T){T value;}struct Box16(T){T value;}struct Box17(T){T value;}struct Box18(T){T value;}struct Box19(T){T value;}struct Box20(T){T value;}struct Box21(T){T value;}struct Box22(T){T value;}struct Box23(T){T value;}struct Box24(T){T value;}struct Box25(T){T value;}struct Box26(T){T value;}struct Box27(T){T value;}struct Box28(T){T value;}struct Box29(T){T value;}struct Box30(T){T value;}struct Box31(T){T value;}struct Box32(T){T value;}struct Box33(T){T value;}struct Box34(T){T value;}struct Box35(T){T value;}struct Box36(T){T value;}struct Box37(T){T value;}struct Box38(T){T value;}struct Box39(T){T value;}struct Box40(T){T value;}struct Box41(T){T value;}struct Box42(T){T value;}struct Box43(T){T value;}struct Box44(T){T value;}struct Box45(T){T value;}struct Box46(T){T value;}struct Box47(T){T value;}struct Box48(T){T value;}struct Box49(T){T value;}struct Box50(T){T value;}struct Box51(T){T value;}struct Box52(T){T value;}struct Box53(T){T value;}struct Box54(T){T value;}struct Box55(T){T value;}struct Box56(T){T value;}struct Box57(T){T value;}struct Box58(T){T value;}struct Box59(T){T value;}struct Box60(T){T value;}struct Box61(T){T value;}struct Box62(T){T value;}struct Box63(T){T value;}struct Box64(T){T value;}struct Box65(T){T value;}struct Box66(T){T value;}struct Box67(T){T value;}struct Box68(T){T value;}struct Box69(T){T value;}fn main(){Box0(i32) a={value:7};Box69(i32) b={value:11};println(\"{a.value} {b.value}\");return 0;}\n",
+      "stdout": "7 11\n"
+    },
+    {
+      "id": "growing-generic-instance-registry",
+      "kind": "run",
+      "source": "struct Box(T){T value;} struct Batch{Box([1]i32) item1;Box([2]i32) item2;Box([3]i32) item3;Box([4]i32) item4;Box([5]i32) item5;Box([6]i32) item6;Box([7]i32) item7;Box([8]i32) item8;Box([9]i32) item9;Box([10]i32) item10;Box([11]i32) item11;Box([12]i32) item12;Box([13]i32) item13;Box([14]i32) item14;Box([15]i32) item15;Box([16]i32) item16;Box([17]i32) item17;Box([18]i32) item18;Box([19]i32) item19;Box([20]i32) item20;Box([21]i32) item21;Box([22]i32) item22;Box([23]i32) item23;Box([24]i32) item24;Box([25]i32) item25;Box([26]i32) item26;Box([27]i32) item27;Box([28]i32) item28;Box([29]i32) item29;Box([30]i32) item30;Box([31]i32) item31;Box([32]i32) item32;Box([33]i32) item33;Box([34]i32) item34;Box([35]i32) item35;Box([36]i32) item36;Box([37]i32) item37;Box([38]i32) item38;Box([39]i32) item39;Box([40]i32) item40;Box([41]i32) item41;Box([42]i32) item42;Box([43]i32) item43;Box([44]i32) item44;Box([45]i32) item45;Box([46]i32) item46;Box([47]i32) item47;Box([48]i32) item48;Box([49]i32) item49;Box([50]i32) item50;Box([51]i32) item51;Box([52]i32) item52;Box([53]i32) item53;Box([54]i32) item54;Box([55]i32) item55;Box([56]i32) item56;Box([57]i32) item57;Box([58]i32) item58;Box([59]i32) item59;Box([60]i32) item60;Box([61]i32) item61;Box([62]i32) item62;Box([63]i32) item63;Box([64]i32) item64;Box([65]i32) item65;Box([66]i32) item66;Box([67]i32) item67;Box([68]i32) item68;Box([69]i32) item69;Box([70]i32) item70;Box([71]i32) item71;Box([72]i32) item72;Box([73]i32) item73;Box([74]i32) item74;Box([75]i32) item75;Box([76]i32) item76;Box([77]i32) item77;Box([78]i32) item78;Box([79]i32) item79;Box([80]i32) item80;Box([81]i32) item81;Box([82]i32) item82;Box([83]i32) item83;Box([84]i32) item84;Box([85]i32) item85;Box([86]i32) item86;Box([87]i32) item87;Box([88]i32) item88;Box([89]i32) item89;Box([90]i32) item90;Box([91]i32) item91;Box([92]i32) item92;Box([93]i32) item93;Box([94]i32) item94;Box([95]i32) item95;Box([96]i32) item96;} fn main(){Batch values={};values.item1.value[0]=7;values.item96.value[95]=11;println(\"{values.item1.value[0]} {values.item96.value[95]}\");return 0;}\n",
+      "stdout": "7 11\n"
+    },
+    {
+      "id": "generic-associated-constants",
+      "kind": "run",
+      "source": "struct Box(T){T value;} impl Box(T){const SEED=7;fn T get(self){return self.value;}} fn first(){Box(i32) value={value:Box(i32).SEED};return value.get();} fn second(){Box(i32) value={value:Box(i32).SEED+4};return value.get();} fn main(){Box(i64) wide={value:(i64)Box(i64).SEED};println(\"{first()} {second()} {wide.get()}\");return 0;}\n",
+      "stdout": "7 11 7\n"
+    },
+    {
+      "id": "generic-associated-constant-in-method",
+      "kind": "run",
+      "source": "struct Box(T){T value;} impl Box(T){const OFFSET=3;fn T add(self){return self.value+(T)Box.OFFSET;}} fn main(){Box(i32) a={value:7};Box(i64) b={value:(i64)11};println(\"{a.add()} {b.add()}\");return 0;}\n",
+      "stdout": "10 14\n"
+    },
+    {
+      "id": "generic-private-associated-constant",
+      "kind": "reject",
+      "libraries": {
+        "lib.wky": "pub struct Box(T){pub T value;} impl Box(T){const HIDDEN=7;}\n"
+      },
+      "source": "import \"lib.wky\"; fn main(){return Box(i32).HIDDEN;}\n",
+      "diagnostic": "private"
+    },
+    {
+      "id": "generic-impl-before-struct",
+      "kind": "run",
+      "source": "impl Box(T){fn T get(self){return self.value;}} struct Box(T){T value;} Box(i32) global={value:7};fn main(){println(\"{global.get()}\");return 0;}\n",
+      "stdout": "7\n"
+    },
+    {
+      "id": "generic-impl-arity-before-struct",
+      "kind": "reject",
+      "source": "impl Box(T,U){fn U get(self){return (U)1;}} struct Box(T){T value;} Box(i32) global={value:7};fn main(){return global.value;}\n",
+      "diagnostic": "type parameters must match"
+    },
+    {
+      "id": "forward-concrete-impl",
+      "kind": "run",
+      "source": "impl Cell{fn void set(self* target,i32 value){target->value=value;}}\nstruct Cell{i32 value;}\nfn main(){Cell cell={};cell.set(7);println(\"{cell.value}\");return 0;}\n",
+      "stdout": "7\n"
+    },
+    {
+      "id": "unknown-impl-target",
+      "kind": "reject",
+      "source": "impl Missing {fn i32 get(){return 1;}}\nfn main(){return 0;}\n",
+      "diagnostic": "E0003.*impl target.*concrete struct"
+    },
+    {
+      "id": "misplaced-self-parameter",
+      "kind": "reject",
+      "source": "struct Cell{i32 value;} impl Cell{fn i32 get(i32 index,self){return index+self.value;}} fn main(){return 0;}\n",
+      "diagnostic": "receiver must be the first parameter"
+    },
+    {
+      "id": "overload-receiver-arity",
+      "kind": "run",
+      "source": "struct Counter{i32 value;} impl Counter{fn i32 get(self,i32 amount){return self.value+amount;} fn i32 get(self){return self.value;} fn i32 get(i32 a,i32 b){return a-b;}} fn main(){Counter x={value:7};println(\"{x.get()} {x.get(5)} {Counter.get(10,3)}\");return 0;}\n",
+      "stdout": "7 12 7\n"
+    },
+    {
+      "id": "private-index-reader",
+      "kind": "reject",
+      "source": "import \"lib.wky\"; fn main(){Grid grid={};return grid[0];}\n",
+      "libraries": {
+        "lib.wky": "pub struct Grid{pub i32 value;} impl Grid{fn i32 self_index(self,i64 key){return self.value+(i32)key;}}\n"
+      },
+      "diagnostic": "E0006.*private index method"
+    },
+    {
+      "id": "private-index-writer",
+      "kind": "reject",
+      "source": "import \"lib.wky\"; fn main(){Grid grid={};grid[0]=7;return grid.value;}\n",
+      "libraries": {
+        "lib.wky": "pub struct Grid{pub i32 value;} impl Grid{fn void self_index_set(self*,i64 key,i32 value){self.value=value+(i32)key;}}\n"
+      },
+      "diagnostic": "E0006.*private index method"
+    },
+    {
+      "id": "index-getter-overload-return-shapes",
+      "kind": "run",
+      "source": "struct Grid{i32 value;} impl Grid{fn i32 self_index(self,i32 key){return self.value+key;} fn str self_index(self,i64 key){return key==1 && self.value==7 ? \"one\" : \"other\";}} fn main(){Grid grid={value:7};let number=grid[1];let word=grid[(i64)1];println(\"{number} {word}\");return 0;}\n",
+      "stdout": "8 one\n"
+    },
+    {
+      "id": "index-setter-overload",
+      "kind": "run",
+      "source": "struct Grid{i32 value;} impl Grid{fn void self_index_set(self*,i32 key,i32 value){self.value=value+key;} fn void self_index_set(self*,i64 key,i32 value){self.value=value-(i32)key;}} fn main(){Grid grid={};grid[3]=11;println(\"{grid.value}\");grid[(i64)3]=11;println(\"{grid.value}\");return 0;}\n",
+      "stdout": "14\n8\n"
+    },
+    {
+      "id": "borrowed-pointer-reassignment",
+      "kind": "reject",
+      "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*){let pointer=self;unsafe{pointer=(Cell*)0;}return pointer.value;}} fn main(){Cell cell={value:7};return cell.read();}\n",
+      "diagnostic": "E0003.*borrowed pointer must keep"
+    },
+    {
+      "id": "borrowed-pointer-branch",
+      "kind": "reject",
+      "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*,bool choose,Cell* raw){let pointer=choose ? self : raw;return pointer.value;}} fn main(){return 0;}\n",
+      "diagnostic": "E0003.*both branches must borrow"
+    },
+    {
+      "id": "borrowed-pointer-slot-address",
+      "kind": "reject",
+      "source": "struct Cell{i32 value;} fn void clear(Cell** slot){unsafe{*slot=(Cell*)0;}} impl Cell{fn i32 read(self*){clear(&self);return self.value;}} fn main(){return 0;}\n",
+      "diagnostic": "E0003.*address of a borrowed pointer binding"
+    },
+    {
+      "id": "private-operator-overload",
+      "kind": "reject",
+      "libraries": {
+        "lib.wky": "pub struct Number{pub i32 value;} impl Number{fn i32 self_add(Number a,Number b){return a.value+b.value;}}\n"
+      },
+      "source": "import \"lib.wky\"; fn main(){Number a={value:7};return a+a;}\n",
+      "diagnostic": "E0006.*private function or method"
+    },
+    {
+      "id": "private-array-length-constant",
+      "kind": "reject",
+      "libraries": {
+        "lib.wky": "pub struct Size{pub i32 value;} impl Size{const LENGTH=7;}\n"
+      },
+      "source": "import \"lib.wky\"; fn main(){[Size.LENGTH]i32 values;return values[0];}\n",
+      "diagnostic": "E0006.*private associated constant"
     }
   ]
 }

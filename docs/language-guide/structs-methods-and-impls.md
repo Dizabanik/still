@@ -2,9 +2,9 @@
 
 Whisky provides struct declarations for defining data layouts, with methods and associated functions declared in separate `impl` blocks.
 
-The system is still under development. See the
-[readiness audit](../compiler-and-toolchain/struct-readiness.md) for verified
-limitations, including visibility bypasses and ambiguous member lookup.
+See the [readiness audit](../compiler-and-toolchain/struct-readiness.md) for
+executable contracts and remaining language/ABI work. The compiler checks
+visibility, declaration collisions, finite layouts, and ambiguous promotion.
 
 ## Struct declarations and field initialization
 
@@ -39,9 +39,10 @@ Methods are defined inside an `impl StructName` block. The first parameter speci
 
 * `self`: Passed by value. Copyable structs can be copied; owning structs
   require an explicit move. Used for small, read-only instances.
-* `self*`: Passed by raw pointer. Used to mutate the receiver in place or avoid
-  copying large structures. Access requires an unsafe context. Automatic
-  checked receiver binding is not implemented yet.
+* `self*`: Borrows one live value by address for the duration of the call. Used
+  to mutate a receiver in place or avoid a large copy. Ordinary field access
+  needs no unsafe block. The borrowed address cannot escape. An explicitly
+  unsafe method retains a raw pointer contract.
 
 ```wky
 import stdc;
@@ -56,7 +57,6 @@ impl Point {
         return self.x * self.x + self.y * self.y;
     }
 
-    @unsafe
     fn void translate(self*, f64 dx, f64 dy) {
         self.x += dx;
         self.y += dy;
@@ -67,7 +67,7 @@ fn i32 main() {
     let pt = Point { x: 3.0, y: 4.0 };
     println("dist_sq = {pt.distance_squared():.1f}");
 
-    unsafe { pt.translate(2.0, 1.0); }
+    pt.translate(2.0, 1.0);
     println("translated = ({pt.x:.1f}, {pt.y:.1f})");
     return 0;
 }
@@ -79,9 +79,8 @@ dist_sq = 25.0
 translated = (5.0, 5.0)
 ```
 
-An explicit `ref<Point>` parameter permits checked mutation without raw pointer
-operations. Call it as an associated function with the reference as the first
-argument; `view.change(...)` dispatch is not implemented yet:
+An explicit `ref<Point>` receiver permits checked mutation through a bounded
+reference. Both `view.change(...)` and `Point.change(view, ...)` dispatch to it:
 
 ```wky
 struct Point { i32 value; }
@@ -93,11 +92,18 @@ impl Point {
 fn main() {
     owner<Point> points = own(1);
     ref<Point> view = ref_of(points);
-    Point.change(view, 11);
+    view.change(11);
     println("{points[0].value}");
     return 0;
 }
 ```
+
+For a `self*` method on checked storage, use `points[0].translate(...)`. The
+receiver is evaluated once, checked, and protected during potentially
+invalidating calls. A scalar leaf method proven to preserve storage avoids
+pinning. Returning a checked reference to an owned field is permitted; returning
+the borrowed receiver address is not. Use a checked reference for a receiver
+that must survive coroutine suspension.
 
 ## Associated functions and constructors
 
@@ -168,7 +174,6 @@ impl Person {
         return self.age;
     }
 
-    @unsafe
     fn void have_birthday(self*) {
         self.age += 1;
     }
@@ -185,10 +190,10 @@ fn i32 main() {
         badge: 1042,
     };
 
-    println("Name: {emp.Person.name}, Age: {emp.age}, Badge: {emp.badge}");
+    println("Name: {emp.name}, Age: {emp.age}, Badge: {emp.badge}");
     println("Method promotion: age={emp.get_age()}");
 
-    unsafe { emp.have_birthday(); }
+    emp.have_birthday();
     println("After birthday: age={emp.age}");
 
     emp.Person.age = 25;
@@ -201,8 +206,45 @@ fn i32 main() {
 
 Direct fields and methods on the outer struct shadow promoted fields or methods with the same name. Promoted members from the embedded struct remain accessible by qualifying through the embedded type name (for example, `emp.Person.age`).
 
-Ambiguous promotion is currently accepted, and method lookup can choose a deeper
-candidate before a shallower one. Type inference for promoted string fields is
-also incomplete, so the example qualifies `emp.Person.name`. Avoid overlapping
-promoted names and qualify the intended member explicitly until these defects
-are fixed.
+Otherwise the shallowest applicable member wins. Two candidates at the same
+depth are an error; qualify the intended path explicitly. Only an unadorned
+`Person;` promotes members. `Person person;` is an ordinary named field and
+requires `emp.person.age`. Every promoted hop and the final member must be
+visible to the caller.
+
+## Declaration order and overloads
+
+Methods may be declared after their callers, and impl blocks may precede
+their structs. A type can have multiple impl blocks. Duplicate signatures
+are errors. Overloads are selected by the
+complete receiver and argument types, including named arguments. Return type
+alone does not distinguish overloads. Fields, methods, and associated constants
+are private to their source module unless declared `pub`.
+
+Index syntax dispatches to `self_index` for reads and `self_index_set` for
+writes. The setter takes a pointer receiver and returns `void`. For
+`grid[index] += value`, the receiver and index are evaluated once, then the
+compiler calls the getter and setter. A checked receiver stays live during
+potentially invalidating calls, including index and right-hand-side evaluation.
+
+## Generic structs and impls
+
+```wky
+struct Box(T) { T value; }
+impl Box(T) {
+    const LIMIT = 16;
+    fn T get(self) { return self.value; }
+    fn void set(self*, T value) { self.value = value; }
+}
+fn main() {
+    Box(i32) box = {value: 7};
+    box.set(11);
+    println("{box.get()} {Box(i32).LIMIT}");
+    return 0;
+}
+```
+
+Multiple parameters use `struct Pair(A, B)` and `impl(A, B) Pair(A, B)`.
+Concrete nesting such as `Box(Box(i32))` works. Symbolic nested applications
+inside templates, generic constraints, associated types, and conditional impls
+remain outside the implemented contract; see the readiness audit.

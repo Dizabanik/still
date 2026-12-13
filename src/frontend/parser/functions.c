@@ -1,6 +1,7 @@
 #include "internal.h"
 
 void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
+	Token declaration=p->cur;
 	// Attributes directly above `fn` attach to it: @test, @ignore.
 	int attr_is_test = 0;
 	int attr_is_ignored = 0;
@@ -121,31 +122,33 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 
 	ASTNode *args_head = NULL;
 	ASTNode **args_tail = &args_head;
+	int has_receiver = 0;
 	while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
 		Type *arg_type = NULL;
 		char *arg_name = NULL;
 
-		// `self` receiver: bare `self` takes the impl struct by value,
-		// `self*` by pointer. The parameter is materialized under the name
-		// "self" so bodies read like Rust (`self.age`, `self->age`) with
-		// zero ABI difference from an explicit first parameter -- call-site
-		// injection already handles exactly this shape.
+		// The impl header supplies the nominal type of `self`, even when
+		// the struct is declared later. The declaration pass validates it.
 		if (p->cur.type == TOK_IDENTIFIER && prefix &&
 			strcmp(p->cur.text, "self") == 0) {
+			if (args_head) {
+				parser_report_error(p, "the self receiver must be the first parameter");
+				return;
+			}
+			has_receiver = 1;
 			parser_advance(p); // 'self'
 			int by_ptr = (p->cur.type == TOK_STAR);
 			if (by_ptr)
 				parser_advance(p);
-			Type *st = parser_find_struct_type_by_name(p, prefix);
-			if (!st) {
-				parser_report_error(p, "`self` used outside of an impl block");
-				return;
-			}
+			Type *st = arena_alloc(p->arena, sizeof(*st));
+			st->kind = TYPE_STRUCT;
+			st->name = prefix;
 			Type *t;
 			if (by_ptr) {
 				// Pointer receiver: TYPE_PTR -> struct type.
 				t = arena_alloc(p->arena, sizeof(Type));
 				t->kind = TYPE_PTR;
+				t->borrowed = !attr_unsafe;
 				t->name = NULL;
 				t->inner = st;
 			} else {
@@ -174,6 +177,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		}
 
 		ASTNode *arg = arena_alloc(p->arena, sizeof(ASTNode));
+		for (ASTNode *previous=args_head; previous; previous=previous->next)
+			if (!strcmp(previous->data.var_decl.name,arg_name)) {
+				parser_report_error_code(p,STILL_E_SCOPE,"duplicate parameter '%s'",arg_name); return;
+			}
 		arg->type = NODE_VAR_DECL;
 		arg->data.var_decl.name = arg_name;
 		arg->data_type = arg_type;
@@ -196,9 +203,11 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		}
 	}
 
+	if (!ret_type) { ret_type=arena_alloc(p->arena,sizeof(*ret_type)); ret_type->kind=TYPE_I32; }
 	ASTNode *fn_node = arena_alloc(p->arena, sizeof(ASTNode));
 	fn_node->type = NODE_FUNC_DECL;
-	fn_node->line = p->prev.line; // `fn` keyword line, for debug info
+	fn_node->line = declaration.line;
+	fn_node->declaration_offset = declaration.pos + 1;
 	fn_node->data.func.is_pure = is_pure;
 	fn_node->data.func.is_unsafe=attr_unsafe;
 	fn_node->data.func.is_drip = is_drip;
@@ -210,13 +219,19 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.name = func_name;
 	fn_node->data.func.ret_type = ret_type;
 	fn_node->data.func.args = args_head;
+	fn_node->data.func.has_receiver = has_receiver ||
+		(prefix && args_head && !strcmp(args_head->data.var_decl.name,"self"));
+	if (is_drip && args_head && args_head->data_type->borrowed) {
+		parser_report_error(p,"coroutines require a checked ref receiver instead of borrowing self* across suspension");
+		return;
+	}
 	fn_node->is_pub = is_pub;
 	fn_node->module_name = p->cur_module;
 	// Record the signature BEFORE parsing the body so recursive
 	// `let x = name(...)` calls inside infer the declared return type.
 	// Generic templates (return type is a bare `T`) are excluded: their
 	// concrete type only exists per instantiation.
-	if (p->fn_sig_count < 512 && (ret_type || is_drip)) {
+	if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1) && (ret_type || is_drip)) {
 		int np = 0;
 		for (ASTNode *a = args_head; a; a = a->next)
 			np++;
@@ -227,6 +242,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		p->fn_sigs[p->fn_sig_count].ret=handle;
 	}
 	p->fn_sigs[p->fn_sig_count].parameters = args_head;
+	p->fn_sigs[p->fn_sig_count].declaration = fn_node;
 		p->fn_sigs[p->fn_sig_count].nparams = np;
 		p->fn_sig_count++;
 	}
@@ -234,20 +250,21 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	// Register parameters so member/index typing (`argv[0].len`) can see
 	// their declared types.
 	for (ASTNode *a = args_head; a; a = a->next) {
-		if (p->decl_count < 1024) {
+		if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 			p->decls[p->decl_count].name = a->data.var_decl.name;
 			p->decls[p->decl_count].node = a;
 			p->decl_count++;
 		}
 	}
-	if (p->decl_count < 1024) {
+	if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 		p->decls[p->decl_count].name = func_name;
 		p->decls[p->decl_count].node = fn_node;
 		p->decl_count++;
 	}
-	fn_node->data.func.body = parser_block(p);
+	if (p->declarations_only) parser_defer_body(p,fn_node);
+	else fn_node->data.func.body = parser_block(p);
 	p->decl_count=file_declarations;
-	if (p->decl_count<1024) {
+	if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 		p->decls[p->decl_count].name=func_name;
 		p->decls[p->decl_count++].node=fn_node;
 	}

@@ -207,9 +207,8 @@ ASTNode *parser_primary(Parser *p) {
 				Type *concretes[8];
 				int concrete_count = 0;
 				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
-					if (concrete_count < 8) {
-						concretes[concrete_count++] = parser_type(p);
-					}
+					if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
+					concretes[concrete_count++] = parser_type(p);
 					if (p->cur.type == TOK_COMMA)
 						parser_advance(p);
 					else
@@ -288,10 +287,8 @@ ASTNode *parser_primary(Parser *p) {
 					*items_tail = item;
 					items_tail = &item->next;
 
-					if (elem_count < 16) {
-						types[elem_count] = parser_deduce_node_type(p, elem_expr);
-						elem_count++;
-					}
+					if (elem_count == 16) { parser_report_error_code(p,STILL_E_ARITY,"tuple literals support up to 16 elements"); break; }
+					types[elem_count++] = parser_deduce_node_type(p, elem_expr);
 
 					if (p->cur.type == TOK_COMMA)
 						parser_advance(p);

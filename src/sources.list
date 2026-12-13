@@ -3,6 +3,8 @@ src/backend/analysis/effects.c
 src/backend/analysis/ownership.c
 src/backend/analysis/safety.c
 src/backend/analysis/semantics.c
+src/backend/analysis/storage.c
+src/backend/analysis/structures.c
 src/backend/comptime.c
 src/backend/concurrency/channels.c
 src/backend/concurrency/coroutines.c
@@ -47,8 +49,11 @@ src/driver/imports.c
 src/driver/main.c
 src/frontend/ast.c
 src/frontend/lexer.c
+src/frontend/members.c
 src/frontend/parser/bindings.c
+src/frontend/parser/bodies.c
 src/frontend/parser/control_flow.c
+src/frontend/parser/declarations.c
 src/frontend/parser/enums.c
 src/frontend/parser/expressions.c
 src/frontend/parser/functions.c
@@ -64,7 +69,9 @@ src/frontend/parser/printing.c
 src/frontend/parser/program.c
 src/frontend/parser/state.c
 src/frontend/parser/statements.c
+src/frontend/parser/storage.c
 src/frontend/parser/types.c
+src/frontend/types.c
 src/support/arena.c
 src/support/diagnostics.c
 src/support/sha256.c

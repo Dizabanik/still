@@ -10,6 +10,7 @@ int wky_is_owner(Type *t) {
 static int contains(StillCompiler *c, Type *t, int owners_only, Type **path, unsigned depth) {
     if (!t) return 0;
     t = wky_resolve_type(c, t);
+    if (t->borrowed && (t->kind==TYPE_PTR || t->kind==TYPE_AMP)) return 0;
     if (t->kind==TYPE_CHAN) return 1; /* channel owns its ring and queued messages */
     if (owners_only ? wky_is_owner(t) : wky_is_managed(t)) return 1;
     if (t->kind == TYPE_REF) return 0; /* its referent is not embedded */
@@ -177,11 +178,20 @@ static int managed_element(StillCompiler *c, Type *t, int depth) {
     }
     return 0;
 }
+LLVMValueRef wky_memory_load(StillCompiler *c, LLVMValueRef slot, const char *name) {
+    LLVMValueRef value=LLVMBuildLoad2(c->builder,ref_type(c),slot,name);
+    /* A checked descriptor's pointer names process-lived metadata, not the
+     * storage slot containing that descriptor. Source code cannot construct
+     * this representation from raw pointers. Retain this provenance in SSA. */
+    unsigned kind=LLVMGetMDKindIDInContext(c->context,"wky.managed.identity",sizeof("wky.managed.identity")-1);
+    LLVMSetMetadata(value,kind,LLVMMetadataAsValue(c->context,LLVMMDNodeInContext2(c->context,NULL,0)));
+    return value;
+}
 LLVMValueRef wky_memory_value(StillCompiler *c, ASTNode *n) {
     if (!wky_is_managed(wky_expr_type(c, n))) error(c, n, "expected a managed owner or reference");
     if (n->type == NODE_VAR_REF || n->type == NODE_MEMBER_ACCESS || n->type == NODE_INDEX || n->type == NODE_DEREF) {
         LLVMValueRef slot = get_address(c, n, NULL);
-        return LLVMBuildLoad2(c->builder, ref_type(c), slot, "reference");
+        return wky_memory_load(c,slot,"reference");
     }
     if (wky_is_owner(n->data_type))
         error(c, n, "bind the temporary owner before borrowing it");
@@ -202,6 +212,14 @@ void wky_memory_defer(StillCompiler *c, LLVMValueRef slot, int unpin) {
     d->memory_unpin = unpin;
     d->next = c->defer_stack;
     c->defer_stack = d;
+}
+LLVMValueRef wky_memory_borrow_pin(StillCompiler *c, ASTNode *node, LLVMValueRef reference) {
+    for (StableFrame *frame=c->stable_stack; frame; frame=frame->next)
+        if (frame->reference==reference) return NULL;
+    LLVMValueRef guard=spill(c,reference);
+    call_runtime(c,node,"__wky_mem_pin",ptr(c),&guard,1);
+    wky_memory_defer(c,guard,1);
+    return guard;
 }
 LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,
                                   ASTNode *index, LLVMTypeRef *out_type, LLVMValueRef *container) {
@@ -241,7 +259,12 @@ LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,
 int wky_expr_may_invalidate(StillCompiler *c, ASTNode *n) {
     if (!n) return 0;
     switch (n->type) {
-    case NODE_LITERAL: case NODE_STRING_LIT: case NODE_VAR_REF: return 0;
+    case NODE_LITERAL: case NODE_STRING_LIT: return 0;
+    case NODE_VAR_REF: {
+        Scope *scope = scope_find(c, n->data.var_ref.name);
+        return scope && scope->node && scope->node->type == NODE_VAR_DECL &&
+            scope->node->data.var_decl.is_orbit;
+    }
     case NODE_BINARY_OP:
         /* Struct operators may invoke user code even without a NODE_CALL.
          * Only built-in scalar/reference operators have no invalidation. */
@@ -339,7 +362,7 @@ LLVMValueRef wky_memory_take_value(StillCompiler *c, ASTNode *n, LLVMValueRef sl
                                     Type *type, LLVMValueRef container) {
     LLVMTypeRef llvm=get_llvm_type(c,type), vi=LLVMVoidTypeInContext(c->context);
     if (wky_is_owner(type) && !container) {
-        LLVMValueRef value=LLVMBuildLoad2(c->builder,llvm,slot,"moved_owner");
+        LLVMValueRef value=wky_is_managed(type) ? wky_memory_load(c,slot,"moved_owner") : LLVMBuildLoad2(c->builder,llvm,slot,"moved_owner");
         LLVMBuildStore(c->builder,LLVMConstNull(llvm),slot);
         return value;
     }
@@ -539,7 +562,7 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
                 call_runtime(c,n,"__wky_mem_take",vi,args,3);
                 return LLVMBuildLoad2(c->builder,rt,out,"moved_owner");
             }
-            LLVMValueRef value = LLVMBuildLoad2(c->builder,rt,slot,"moved_owner");
+            LLVMValueRef value = wky_memory_load(c,slot,"moved_owner");
             LLVMBuildStore(c->builder, LLVMConstNull(rt), slot);
             return value;
         }

@@ -2,6 +2,7 @@
 #define STILL_PARSER_INTERNAL_H
 
 #include "still/parser.h"
+#include "still/members.h"
 #include "still/diagnostics.h"
 #include "timbr.h"
 #include <errno.h>
@@ -12,7 +13,22 @@
 #include <string.h>
 
 // Private parser interface. Only cross-module operations belong here.
+typedef struct ParserBody {
+    Lexer lexer;
+    Token current, previous;
+    const char *module;
+    ASTNode *origin;
+    char **parameters;
+    Type **concretes;
+    const char *generic_struct, *instance_struct;
+    int parameter_count, parsing;
+} ParserBody;
+void parser_defer_body(Parser *p, ASTNode *function);
+void parser_materialize_body(Parser *p, ASTNode *function);
+void parser_materialize_program(Parser *p, ASTNode *program);
+void parser_validate_declarations(Parser *p, ASTNode *program);
 void parser_report_error(Parser *p, const char *fmt, ...);
+void parser_report_error_code(Parser *p, int code, const char *fmt, ...);
 void parser_report_declaration_style_error(Parser *p);
 void parser_synchronize(Parser *p);
 int parser_is_likely_cast(Parser *p);
@@ -33,6 +49,7 @@ int parser_is_soa_struct_var(Parser *p, const char *name);
 Type *parser_find_field_type(Parser *p, Type *struct_t, const char *field);
 Type *parser_find_struct_type_by_name(Parser *p, const char *name);
 const char *parser_type_to_suffix(Arena *arena, Type *t);
+char *parser_instantiation_name(Parser *p, const char *name, Type **types, int count);
 Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count);
 Type *parser_clone_and_subst_type(Arena *arena, Type *src, int param_count,
 								   char **params, Type **concretes,
@@ -41,14 +58,15 @@ Type *parser_clone_and_subst_type(Arena *arena, Type *src, int param_count,
 char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
 										  Type **concretes, int concrete_count);
 int parser_fn_sig_known(Parser *p, const char *name);
-int parser_promoted_method_lookup(Parser *p, const char *outer,
-								  const char *method, int depth,
-								  char *out_struct, size_t ssz,
-								  char *out_path, size_t psz);
+WkyMemberPath parser_promoted_method_path(Parser *p, const char *outer, const char *method);
+char *parser_qualified_name(Parser *p, const char *left, const char *separator, const char *right);
+void parser_register_impl_member(Parser *p, ASTNode *member);
+ASTNode *parser_associated_constant(Parser *p, const char *name);
 int parser_peek_is_struct_literal(Parser *p);
 ASTNode *parser_struct_literal(Parser *p);
 ASTNode *parser_primary(Parser *p);
 Type *parser_deduce_node_type(Parser *p, ASTNode *n);
+int parser_select_signature(Parser *p, const char *name, ASTNode *arguments);
 Type *parser_call_return_type(Parser *p,int signature,ASTNode *arguments);
 void parser_desugar_print_call(Parser *p, ASTNode *call, ASTNode *head, int is_println);
 ASTNode *parser_postfix(Parser *p);
@@ -124,5 +142,7 @@ ASTNode *parser_for_statement(Parser *p);
 ASTNode *parser_switch_statement(Parser *p);
 
 ASTNode *parser_batch_statement(Parser *p);
+
+ASTNode *parser_field_access(Parser *p, ASTNode *node);
 
 #endif

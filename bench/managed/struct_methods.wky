@@ -1,0 +1,30 @@
+// A generic mutating method over a checked owner. Runtime inputs, observable
+// partial sums and cleanup match struct_methods.c; neither timing uses metrics.
+fn u64 input(i32 arg) {
+    str text = std.process.arg_at(arg);
+    u64 value = 0;
+    for (i64 i = 0; i < text.len; i += 1) { value = value * 10 + (u64)text[i] - 48; }
+    return value;
+}
+struct Counter(T) { T value; }
+impl Counter(T) {
+    fn T add(self*, T amount) {
+        self.value = wrap_add(self.value, amount);
+        return self.value;
+    }
+}
+fn main() {
+    u64 rounds = input(1), seed = input(2), period = input(3);
+    if (rounds > 100000000 || seed > 65535 || period < 1 || period > 256) { return 2; }
+    owner<Counter(u64)> counter = own(1);
+    counter[0].value = seed;
+    u64 checksum = 0;
+    for (u64 i = 0; i < rounds; i += 1) {
+        u64 amount = (seed + i) % period + 1;
+        checksum = wrap_add(checksum, counter[0].add(amount));
+    }
+    u64 final = counter[0].value;
+    release(counter);
+    println("{checksum} {final} {mem_metric(0)} {mem_metric(1)} {mem_metric(2)} {mem_metric(3)} {mem_metric(5)} {mem_metric(7)} {mem_metric(4)} {mem_metric(8)}");
+    return 0;
+}

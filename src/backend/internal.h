@@ -3,6 +3,7 @@
 
 #include "still/arena.h"
 #include "still/ast.h"
+#include "still/members.h"
 #include "still/compiler.h"
 #include "still/diagnostics.h"
 #include "timbr.h"
@@ -48,21 +49,23 @@ static inline LLVMBasicBlockRef wky_append_block(LLVMValueRef fn, const char *na
 
 // --- Struct Registry ---
 // Allocated from the StillCompiler's arena.
-typedef struct StructDef {
-	char *name;
-	LLVMTypeRef type;
-	struct {
+typedef struct StructField {
 		char *name;
 		LLVMTypeRef type;
 		Type *ast_type;
 		ASTNode *default_expr; // field default (`f32 zoom = 1.0;`), or NULL
-	} fields[64];
+		ASTNode *declaration;
+} StructField;
+typedef struct StructDef {
+	char *name;
+	LLVMTypeRef type;
+	StructField *fields;
 	int field_count;
 	struct StructDef *next;
 } StructDef;
 typedef struct {
 	unsigned *indices;
-	uint64_t provided;
+	unsigned char *provided;
 	StructInitItem *spread;
 } LiteralPlan;
 LiteralPlan wky_literal_plan(StillCompiler *c,ASTNode *n,LLVMTypeRef type);
@@ -79,6 +82,9 @@ typedef struct AliasDef {
 
 // --- types/registry.c, types/layout.c, types/overloads.c ---
 void register_alias(StillCompiler *c, const char *name, Type *target);
+void wky_validate_structs(StillCompiler *c, ASTNode *root);
+void wky_check_field_access(StillCompiler *c, ASTNode *node);
+int wky_preserves_storage(StillCompiler *c, ASTNode *function);
 Type *resolve_alias_type(StillCompiler *c, const char *name);
 Type *wky_resolve_type(StillCompiler *c, Type *type);
 Type *wky_concrete_type(StillCompiler *c, Type *type);
@@ -195,7 +201,9 @@ LLVMValueRef wky_memory_take_value(StillCompiler *, ASTNode *, LLVMValueRef slot
                                     Type *, LLVMValueRef container);
 void wky_check_value_type(StillCompiler *c, ASTNode *n, Type *type);
 LLVMValueRef wky_memory_value(StillCompiler *c, ASTNode *n);
+LLVMValueRef wky_memory_load(StillCompiler *c, LLVMValueRef slot, const char *name);
 LLVMValueRef wky_memory_cleanup(StillCompiler *c, LLVMValueRef slot, int unpin);
+LLVMValueRef wky_memory_borrow_pin(StillCompiler *c, ASTNode *node, LLVMValueRef reference);
 void wky_memory_defer(StillCompiler *c, LLVMValueRef slot, int unpin);
 void wky_memory_stable(StillCompiler *c, ASTNode *n);
 void wky_verify_ownership(StillCompiler *c, ASTNode *function);
@@ -266,6 +274,8 @@ int const_eval_i64(StillCompiler *c, ASTNode *n, long long *out);
 // --- lower/expressions.c and lower/calls.c ---
 LLVMValueRef codegen_expr(StillCompiler *c, ASTNode *n);
 LLVMValueRef codegen_index_overload(StillCompiler *c, ASTNode *n);
+int codegen_index_store(StillCompiler *c, ASTNode *assignment);
+FunctionSignature *wky_source_signature(StillCompiler *c, LLVMValueRef function);
 LLVMValueRef build_binop(StillCompiler *c, ASTNode *n, LLVMValueRef l,
 						 LLVMValueRef r);
 
@@ -305,10 +315,7 @@ StillOptimizationSnapshot *still_report_snapshot(StillCompiler *c);
 void still_report_write(StillCompiler *c,StillOptimizationSnapshot *before,const char *pipeline);
 
 // Private lowering boundaries between backend modules.
-LLVMValueRef codegen_index_overload(StillCompiler *c, ASTNode *n);
 LLVMValueRef codegen_print_view(StillCompiler *c, ASTNode *n);
-LLVMValueRef resolve_callee(StillCompiler *c, ASTNode *callee, char *out,
-								   size_t out_size);
 LLVMValueRef codegen_expr(StillCompiler *c,ASTNode *n);
 LLVMValueRef codegen_short_circuit(StillCompiler *c, ASTNode *n);
 LLVMValueRef build_strcmp_call(StillCompiler *c, LLVMValueRef l,

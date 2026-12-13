@@ -115,6 +115,16 @@ set_target_properties(still_debug PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}")
 
 if(BUILD_TESTING)
 
+add_executable(compiler_arena_test tests/compiler/arena.c src/support/arena.c)
+target_include_directories(compiler_arena_test PRIVATE include)
+target_compile_options(compiler_arena_test PRIVATE -UNDEBUG -O2 -fsanitize=address,undefined -fno-omit-frame-pointer)
+target_link_options(compiler_arena_test PRIVATE -fsanitize=address,undefined)
+add_test(NAME compiler-arena COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_compiler_arena.py $<TARGET_FILE:compiler_arena_test>)
+add_test(NAME structs-and-impls COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/audit_structs.py --still $<TARGET_FILE:still>
+    --json ${CMAKE_BINARY_DIR}/struct-results.json)
+
 # Same implementation as embedded bitcode, with a two-bit generation counter
 # to make identity exhaustion executable in CI. ASan/UBSan checks the checker.
 add_executable(memory_runtime_test tests/runtime/memory.c src/runtime/wky_memory.c)

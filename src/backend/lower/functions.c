@@ -35,8 +35,10 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 	// signature IS the ABI. implicit_self_struct only contributes the
 	// `Struct__` mangling prefix.
 	int total_arg_cnt = explicit_arg_cnt;
-	wky_verify_semantics(c,cur);
-	wky_verify_ownership(c,cur);
+	if (!c->declaration_phase) {
+		wky_verify_semantics(c,cur);
+		wky_verify_ownership(c,cur);
+	}
 
 	LLVMTypeRef *param_types =
 		arena_alloc(c->arena, sizeof(LLVMTypeRef) *
@@ -84,12 +86,20 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 		}
 	}
 
-	c->current_func = LLVMAddFunction(c->module, llvm_name, func_t);
+	c->current_func = LLVMGetNamedFunction(c->module,llvm_name);
+	if (!c->current_func) c->current_func = LLVMAddFunction(c->module, llvm_name, func_t);
+	else if (LLVMGlobalGetValueType(c->current_func)!=func_t || LLVMCountBasicBlocks(c->current_func)) {
+		still_error(STILL_E_SCOPE,cur,"duplicate or incompatible function `%s`",llvm_name); exit(1);
+	}
 	// Module-private functions permit interprocedural range propagation and
 	// specialization. Exported functions keep their independently callable ABI.
 	if (!cur->is_pub && !is_user_main)
 		LLVMSetLinkage(c->current_func,LLVMInternalLinkage);
-	FunctionSignature *signature = arena_alloc(c->arena, sizeof(*signature));
+	FunctionSignature *signature=NULL;
+	for (FunctionSignature *s=c->function_signatures; s; s=s->next)
+		if (s->function==c->current_func) { signature=s; break; }
+	if (!signature) {
+	signature = arena_alloc(c->arena, sizeof(*signature));
 	signature->function = c->current_func;
 	signature->declaration = cur;
 	signature->parameters=arena_alloc(c->arena,sizeof(Type*)*(total_arg_cnt ? total_arg_cnt : 1));
@@ -100,6 +110,10 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 	if (cur->data.func.is_drip) { signature->return_type=arena_alloc(c->arena,sizeof(Type)); signature->return_type->kind=TYPE_HANDLE; }
 	signature->next = c->function_signatures;
 	c->function_signatures = signature;
+	}
+	unsigned parameter_index=0;
+	for (ASTNode *a=cur->data.func.args; a; a=a->next)
+		LLVMSetValueName2(LLVMGetParam(c->current_func,parameter_index++),a->data.var_decl.name,strlen(a->data.var_decl.name));
 	char line_buf[32];
 	snprintf(line_buf, sizeof(line_buf), "%d", cur->line);
 	LLVMAddTargetDependentFunctionAttr(c->current_func, "wky.source", line_buf);
@@ -110,6 +124,12 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 	if (cur->data.func.is_nocapture)
 		LLVMAddTargetDependentFunctionAttr(c->current_func,"wky.nocapture","true");
 	if (cur->data.func.is_unsafe) LLVMAddTargetDependentFunctionAttr(c->current_func,"wky.unsafe","true");
+	if (c->declaration_phase) {
+		c->scope_stack=caller_scope; c->function_locals=caller_locals;
+		c->unsafe_depth=saved_unsafe; c->overloads_active=saved_overload_idx;
+		c->current_func=NULL;
+		return;
+	}
 	unsigned saved_fp_permissions = c->fp_permissions;
 	c->fp_permissions = cur->data.func.fp_permissions;
 	c->current_ret_type = ret_t;

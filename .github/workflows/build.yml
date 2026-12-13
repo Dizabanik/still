@@ -86,6 +86,7 @@ jobs:
           path: |
             build-ci/toolchain.txt
             build-ci/unit-results.json
+            build-ci/struct-results.json
             build-ci/*-verification.json
             build-ci/Testing/Temporary/LastTest.log
       - name: Upload release package

@@ -200,8 +200,9 @@ static void emit_enum_constructors(StillCompiler *c, ASTNode *en) {
 	LLVMTypeRef llvm_en_type = get_llvm_type(c, en_type);
 
 	for (EnumVariant *ev = en->data.enum_decl.variants; ev; ev = ev->next) {
-		char mangled[256];
-		snprintf(mangled, sizeof(mangled), "%s_%s", enum_name, ev->name);
+		size_t length = strlen(enum_name) + strlen(ev->name) + 2;
+		char *mangled = arena_alloc(c->arena, length);
+		snprintf(mangled, length, "%s_%s", enum_name, ev->name);
         if (reserved_symbol(mangled) || reserved_symbol(ev->name)) {
             still_error(STILL_E_TYPE,en,"enum constructor name is reserved for compiler runtime symbols");
             exit(1);
@@ -313,6 +314,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 			register_alias(c, scanner->data.alias.name, scanner->data_type);
 	}
 
+	wky_validate_structs(c,root);
 	// Pass 2: Define struct bodies + populate the field table in one go.
 	for (ASTNode *scanner = cur; scanner; scanner = scanner->next) {
 		if (scanner->type != NODE_STRUCT_DECL)
@@ -376,24 +378,31 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 	// mentions `T` (a single-uppercase-letter "struct" type) is generic.
 	// Such fns are registered here and instantiated per call site with a
 	// mangled name -- no IR is emitted for the template itself.
+	unsigned function_count=0;
+	for (ASTNode *g=cur; g; g=g->next) {
+		if (g->type==NODE_FUNC_DECL) ++function_count;
+		if (g->type==NODE_IMPL_BLOCK)
+			for (ASTNode *m=g->data.impl.methods; m; m=m->next) if (m->type==NODE_FUNC_DECL) ++function_count;
+	}
+	c->generic_fns=arena_alloc(c->arena,sizeof(ASTNode*)*(function_count ? function_count : 1));
+	c->test_fns=arena_alloc(c->arena,sizeof(ASTNode*)*(function_count ? function_count : 1));
 	for (ASTNode *g = cur; g; g = g->next) {
-		if (g->type != NODE_FUNC_DECL || c->generic_fn_count >= 64)
+		if (g->type != NODE_FUNC_DECL)
 			continue;
-		Type *sig[32];
-		int sn = 0;
-		if (g->data.func.ret_type && sn < 32)
-			sig[sn++] = g->data.func.ret_type;
-		for (ASTNode *a = g->data.func.args; a && sn < 32; a = a->next)
-			if (a->data_type)
-				sig[sn++] = a->data_type;
-		int is_generic = 0;
-		for (int ti=0; ti<sn && !is_generic; ++ti) is_generic=has_type_parameter(sig[ti]);
+		int is_generic=has_type_parameter(g->data.func.ret_type);
+		for (ASTNode *a=g->data.func.args; a && !is_generic; a=a->next)
+			is_generic=has_type_parameter(a->data_type);
 		if (is_generic)
 			c->generic_fns[c->generic_fn_count++] = g;
 	}
 
+	ASTNode *first_declaration=cur;
+	for (int pass=0; pass<2; ++pass) {
+	c->declaration_phase=pass==0;
+	cur=first_declaration;
 	while (cur) {
 		if (cur->type == NODE_EXTERN_FN) {
+			if (pass) { cur=cur->next; continue; }
 			if (!strncmp(cur->data.extern_fn.name, "__wky_mem_", sizeof("__wky_mem_") - 1) ||
 				wky_contains_managed(c, cur->data.extern_fn.ret_type, 0)) {
 				still_error(STILL_E_TYPE, cur, "extern declarations cannot expose managed representations");
@@ -445,8 +454,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 				cur = cur->next;
 				continue;
 			}
-			if (cur->data.func.is_test &&
-				c->test_fn_count < 256)
+			if (!c->declaration_phase && cur->data.func.is_test)
 				c->test_fns[c->test_fn_count++] = cur;
 			codegen_func_decl(c, cur, NULL);
 		} else if (cur->type == NODE_IMPL_BLOCK) {
@@ -458,6 +466,8 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 		}
 		cur = cur->next;
 	}
+	}
+	c->declaration_phase=0;
 
 	emit_runtime_global_inits(c, pending_inits, &globals_init_fn,
 							  &globals_init_type);

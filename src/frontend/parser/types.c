@@ -17,16 +17,18 @@ static long parser_array_len(Parser *p) {
 	if (p->cur.type == TOK_IDENTIFIER) {
 		char *id1 = p->cur.text;
 		parser_advance(p);
-		char name_buf[256];
+		char *name_buf=id1;
 		if (p->cur.type == TOK_DOT) {
 			parser_advance(p);
 			char *id2 = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Expected identifier after '.' in array length");
-			snprintf(name_buf, sizeof(name_buf), "%s__%s", id1, id2);
-		} else {
-			snprintf(name_buf, sizeof(name_buf), "%s", id1);
+			name_buf=parser_qualified_name(p,id1,"__",id2);
 		}
-		ASTNode *decl = parser_find_decl(p, name_buf);
+		ASTNode *decl = name_buf == id1 ? parser_find_decl(p, name_buf) : parser_associated_constant(p, name_buf);
+		if (name_buf != id1 && !wky_member_visible(decl, p->cur_module)) {
+			parser_report_error_code(p, STILL_E_SCOPE, "private associated constant in array length");
+			return 0;
+		}
 		if (decl && decl->type == NODE_VAR_DECL &&
 			decl->data.var_decl.is_const && decl->data.var_decl.init &&
 			decl->data.var_decl.init->type == NODE_LITERAL) {
@@ -163,9 +165,8 @@ Type *parser_type(Parser *p) {
 		Type *tuple_elems[16];
 		int elem_count = 0;
 		while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
-			if (elem_count < 16) {
-				tuple_elems[elem_count++] = parser_type(p);
-			}
+			if (elem_count == 16) { parser_report_error_code(p,STILL_E_ARITY,"tuple types support up to 16 elements"); break; }
+			tuple_elems[elem_count++] = parser_type(p);
 			if (p->cur.type == TOK_COMMA) {
 				parser_advance(p);
 			} else {
@@ -191,9 +192,8 @@ Type *parser_type(Parser *p) {
 			Type *concretes[8];
 			int concrete_count = 0;
 			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
-				if (concrete_count < 8) {
-					concretes[concrete_count++] = parser_type(p);
-				}
+				if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
+				concretes[concrete_count++] = parser_type(p);
 				if (p->cur.type == TOK_COMMA) {
 					parser_advance(p);
 				} else {
@@ -265,12 +265,11 @@ static int parser_type_is_signed_k(Type *t) {
 // ops). Values are i1 in IR, so a `let f = a < b;` declares an i1 local --
 // no zext to u32, no trunc on use.
 Type *parser_bool_result_type(Parser *p) {
-	static Type *cached;
-	if (!cached) {
-		cached = arena_alloc(p->arena, sizeof(Type));
-		cached->kind = TYPE_BOOL;
+	if (!p->bool_type) {
+		p->bool_type = arena_alloc(p->arena, sizeof(Type));
+		p->bool_type->kind = TYPE_BOOL;
 	}
-	return cached;
+	return p->bool_type;
 }
 
 // Integer promotion at the AST level: pick the type both sides coerce to

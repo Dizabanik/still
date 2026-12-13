@@ -272,8 +272,8 @@ Attributes now use `@name`; the former hash syntax is rejected. C-style raw
 pointer null checks (`!ptr`, `ptr == 0`, and `if (ptr)`) are supported without
 managed metadata. The separate
 [struct/impl readiness audit](docs/compiler-and-toolchain/struct-readiness.md)
-records concrete visibility, collision, method-resolution, and capacity defects;
-the struct system is not claimed production-ready.
+records repaired visibility, collision, method-resolution, and capacity defects,
+alongside the remaining language and ABI work. No stable struct ABI is promised.
 
 Design constraints: reference identity cannot depend on an allocation's address;
 descriptor storage survives its payload; exhausted generations retire; checking
@@ -314,8 +314,47 @@ headers. Full-build medians changed by 0.2–0.7% over the four corpora, within
 the measured variation. Check/format processes were below 50 ms and noisier;
 these measurements establish no compiler speedup or general performance bound.
 
-The separate struct readiness audit remains at 48 passing and 57 failing
-optimization-level cases. The historical `b5_strings` benchmark also fails on
-both the original and reorganized compiler: its ordinary struct field named
-`len` is rejected as read-only container metadata. This existing struct defect
-is not hidden by the structural validation or classified as a passing benchmark.
+At the structural checkpoint, the separate struct audit retained its original
+48 passing and 57 failing optimization-level cases. The historical `b5_strings`
+benchmark also failed on both compilers because it wrote read-only string-view
+metadata. This was an invalid benchmark operation, not an ordinary struct-field
+failure. The subsequent work below repairs the audit defects and constructs
+the benchmark view with a slice while preserving its algorithm.
+
+## Struct and impl correctness
+
+Declarations and function bodies are now separate parser phases; LLVM function
+headers precede body emission. Forward methods, overload selection and return
+inference no longer depend on source order. Shared breadth-first member lookup
+uses explicit embedding, checks every visibility boundary, chooses minimum
+depth and rejects equal-depth ambiguity. Ordinary named fields do not promote.
+Duplicate declarations and non-finite layouts are diagnosed before LLVM layout.
+Generic specialization preserves defaults, embedding, visibility and associated
+constants, including constants used from multiple function bodies.
+
+Ordinary `self*` binds a non-escaping pointer to one live receiver value. Calls
+evaluate the receiver once and clean up borrowed owned temporaries afterward.
+SSA retention checks reject returning, storing or forwarding that address to
+a retaining callee. Checked descriptor identities loaded from owned fields are
+independent of the borrowed storage slot, permitting returned checked views and
+explicitly moved owner fields. Heap receivers are pinned across potentially
+invalidating calls and later arguments; verified scalar leaf bodies avoid that
+pin. Stack receivers need no descriptor. Explicitly unsafe pointer receivers
+retain their raw contract. This introduces no exclusive-alias or `noalias`
+assumption.
+
+Parser registries, overload/method lists, generic instance lists and struct field
+storage grow rather than silently truncate. Arena chunks preserve old pointers
+while growing and provide C maximum alignment. Remaining fixed parser limits
+produce explicit diagnostics. Generated names and promotion paths avoid fixed
+buffers. The checklist grows from 35 to 91 programs (273 O0/O2/O3 cases), with
+nine additional receiver fixtures (27 variants) in the ordinary corpus.
+
+The index lowering shares visibility and overload rules with method calls.
+It evaluates the base and index once for a compound write and protects the
+receiver across callbacks. A borrowed pointer binding cannot accept a raw
+pointer or have its own address taken.
+
+The readiness guide records remaining scope explicitly: symbolic nested generic
+applications, generic constraints and associated types, a stable foreign struct
+ABI, and general user-defined resource protocols are not claimed complete.

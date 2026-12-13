@@ -1,0 +1,19 @@
+struct Grid { i32 value; }
+owner<Grid> storage;
+
+fn i32 next_value() {
+    release(storage);
+    return 9;
+}
+
+impl Grid {
+    fn i32 self_index(self, i64 key) { return self.value + (i32)key; }
+    fn void self_index_set(self*, i64 key, i32 value) { self.value = value - (i32)key; }
+}
+
+fn main() {
+    storage = own(1);
+    storage[0][0] = 7;
+    storage[0][0] += next_value();
+    return 0;
+}

@@ -1,0 +1,26 @@
+#include "still/ast.h"
+#include <string.h>
+
+int wky_types_same(Type *a, Type *b) {
+	while (a && b) {
+		if (a->kind != b->kind)
+			return 0;
+		if (a->kind==TYPE_RESULT && !wky_types_same(a->error,b->error)) return 0;
+        if (a->kind == TYPE_STRUCT || a->kind == TYPE_ALIAS || a->kind == TYPE_ENUM ||
+			a->kind == TYPE_CHAN) {
+			const char *an = a->name, *bn = b->name;
+			if (an != bn && (!an || !bn || strcmp(an, bn) != 0))
+				return 0;
+			// Structs/chans have no further structure to compare here;
+			// the name is the identity.
+            return a->kind == TYPE_STRUCT || a->kind == TYPE_ALIAS || a->kind == TYPE_ENUM
+					   ? 1
+					   : wky_types_same(a->inner, b->inner);
+		}
+		if (a->kind == TYPE_ARRAY && a->array_len != b->array_len)
+			return 0;
+		a = a->inner;
+		b = b->inner;
+	}
+	return a == b; // both NULL ends the walk
+}

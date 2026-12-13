@@ -74,11 +74,10 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 					pname = p->cur.text;
 					parser_advance(p);
 				}
-				if (payload_count < 16) {
-					payload_types[payload_count] = pt;
-					payload_names[payload_count] = pname;
-					payload_count++;
-				}
+				if (payload_count == 16) { parser_report_error_code(p,STILL_E_ARITY,"enum variants support up to 16 payload fields"); break; }
+				payload_types[payload_count] = pt;
+				payload_names[payload_count] = pname;
+				payload_count++;
 				if (p->cur.type == TOK_COMMA)
 					parser_advance(p);
 				else
@@ -109,8 +108,7 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 		}
 		next_value = value + 1;
 
-		char full_name[256];
-		snprintf(full_name, sizeof(full_name), "%s_%s", name, member);
+		char *full_name=parser_qualified_name(p,name,"_",member);
 
 		// Record EnumVariant
 		EnumVariant *ev = arena_alloc(p->arena, sizeof(EnumVariant));
@@ -126,13 +124,13 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 		variant_count++;
 
 		// Register constructor signatures
-		if (p->fn_sig_count < 512) {
+		if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1)) {
 			p->fn_sigs[p->fn_sig_count].name = arena_strdup(p->arena, full_name);
 			p->fn_sigs[p->fn_sig_count].ret = en_t;
 			p->fn_sigs[p->fn_sig_count].nparams = payload_count;
 			p->fn_sig_count++;
 		}
-		if (p->fn_sig_count < 512) {
+		if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1)) {
 			p->fn_sigs[p->fn_sig_count].name = arena_strdup(p->arena, member);
 			p->fn_sigs[p->fn_sig_count].ret = en_t;
 			p->fn_sigs[p->fn_sig_count].nparams = payload_count;
@@ -158,7 +156,7 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 			member_decl->data.var_decl.is_const = 1;
 			member_decl->data_type = i32_t;
 
-			if (p->decl_count < 256) {
+			if (PARSER_GROW(p,decls,p->decl_count+1)) {
 				p->decls[p->decl_count].name = member_decl->data.var_decl.name;
 				p->decls[p->decl_count].node = member_decl;
 				p->decl_count++;
@@ -187,7 +185,7 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	en->data.enum_decl.variants = variants_head;
 	en->data.enum_decl.variant_count = variant_count;
 
-	if (p->enum_count < 64) {
+	if (PARSER_GROW(p, enums, p->enum_count + 1)) {
 		p->enums[p->enum_count].name = name;
 		p->enums[p->enum_count].variants = variants_head;
 		p->enums[p->enum_count].variant_count = variant_count;

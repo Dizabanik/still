@@ -75,6 +75,7 @@ typedef struct {
 	int uses_memory;
 	int memory_metrics;
     int check_only;
+    int declaration_phase;
     const char *optimization_report;
     const char *executable_path;
     struct StillOptimizationSite *optimization_sites;
@@ -101,7 +102,7 @@ typedef struct {
 	Type *generic_param_types[8];
 	int generic_param_count;
 	int generic_instantiating;
-	struct ASTNode *generic_fns[64];
+	struct ASTNode **generic_fns;
 	int generic_fn_count;
 	struct GenericImplMethod {
 		char *struct_name;
@@ -121,7 +122,7 @@ typedef struct {
 	int main_argv_views;
 	Type *main_ret_ast;
 	int uses_print;
-	ASTNode *test_fns[256];
+	ASTNode **test_fns;
 	struct ASTNode *program_root; // for comptime fn lookup
 	int test_fn_count;
 
@@ -157,10 +158,10 @@ typedef struct {
 		ASTNode *decl;  // NODE_FUNC_DECL
 		Type **params;  // declared param types
 		int nparams;
-	} overload_fns[64];
+	} *overload_fns;
 	int overload_fn_count;
 	// Bare names that belong to an overload set (>1 entry), for quick checks.
-	char *overload_names[32];
+	char **overload_names;
 	int overload_name_count;
 	// While emitting a specific overload, its index (for recursive calls).
 	int overloads_active;
@@ -168,7 +169,7 @@ typedef struct {
 	// Every impl method, pre-registered as "Struct__method" before any
 	// function body is emitted -- so operator/index overloads inside a body
 	// can check existence without emission-order luck.
-	char *impl_methods[256];
+	char **impl_methods;
 	int impl_method_count;
 
 	// Arena shared with the parser. Owns all codegen-side heap-ish memory:

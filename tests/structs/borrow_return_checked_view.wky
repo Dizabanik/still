@@ -1,0 +1,1 @@
+struct Cell{owner<i32> values;}impl Cell{fn ref<i32> view(self*){return ref_of(self.values);}}fn main(){Cell c={values:own(2)};ref<i32> result=c.view();println("{mem_len(result)}");return 0;}

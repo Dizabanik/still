@@ -178,6 +178,14 @@ static LLVMValueRef codegen_expr_inner(StillCompiler *c, ASTNode *n) {
 			still_error(STILL_E_TYPE, n, "ternary arms must be scalars of matching type");
 			exit(1);
 		}
+		Type *left = wky_expr_type(c, n->data.ternary.then_expr);
+		Type *right = wky_expr_type(c, n->data.ternary.else_expr);
+		if ((left && left->borrowed) || (right && right->borrowed)) {
+			if (!left || !right || !left->borrowed || !right->borrowed || !wky_types_same(left, right)) {
+				still_error(STILL_E_TYPE, n, "both branches must borrow the same pointee type");
+				exit(1);
+			}
+		}
 		LLVMValueRef phi =
 			LLVMBuildPhi(c->builder, LLVMTypeOf(tv), "tern_val");
 		LLVMAddIncoming(phi, (LLVMValueRef[]){tv, ev},

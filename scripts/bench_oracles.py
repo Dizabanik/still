@@ -60,7 +60,7 @@ def oracle(name, args):
 
 
 def semantics_oracle(workload, rounds, seed, parameter, instrumented):
-    """Closed-form models independent of the result/enum/ring implementations."""
+    """Closed-form models independent of the result/enum/ring/method implementations."""
     total = rounds * seed + rounds * (rounds - 1) // 2
     first = (seed + parameter - 1) // parameter
     last = (seed + rounds - 1) // parameter
@@ -84,6 +84,17 @@ def semantics_oracle(workload, rounds, seed, parameter, instrumented):
         slots = 1 << (parameter - 1).bit_length()
         counted, allocations = rounds, rounds + 1
         peak, cloned, checks = 32 * slots + 8 * min(parameter, rounds), 0, 4 * rounds
+    elif workload == 'struct_methods':
+        # Each increment contributes to every subsequent partial sum. Count
+        # occurrences by residue rather than simulating the measured loop.
+        counted, checksum = seed, rounds * seed
+        for residue in range(parameter):
+            occurrences = (rounds - 1 - residue) // parameter + 1 if residue < rounds else 0
+            increment = (seed + residue) % parameter + 1
+            counted += occurrences * increment
+            checksum += increment * (occurrences * (rounds - residue)
+                                     - parameter * occurrences * (occurrences - 1) // 2)
+        allocations, peak, cloned, checks = 1, 8, 0, rounds + 2
     else:
         raise ValueError(workload)
     return [checksum % 2**64, counted, allocations, allocations, 0, peak, cloned,

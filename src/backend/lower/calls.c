@@ -38,24 +38,13 @@ LLVMValueRef codegen_print_view(StillCompiler *c, ASTNode *n) {
 // Handles plain calls (`foo()`), stdc passthrough (`stdc.printf`),
 // type-qualified calls (`User__add`) and method sugar already mangled by
 // the parser.
-LLVMValueRef resolve_callee(StillCompiler *c, ASTNode *callee, char *out,
-								   size_t out_size) {
-	out[0] = '\0';
+static LLVMValueRef resolve_callee(StillCompiler *c, ASTNode *callee, const char **out) {
+	*out = "";
 	if (callee->type == NODE_VAR_REF) {
-		const char *nm = callee->data.var_ref.name;
-		if (strlen(nm) >= out_size) {
-			still_error(STILL_E_SEMANTIC, callee, "function name `%s` too long", nm);
-			exit(1);
-		}
-		strcpy(out, nm);
+		*out=callee->data.var_ref.name;
 	} else if (callee->type == NODE_MEMBER_ACCESS) {
 		ASTNode *obj = callee->data.member_access.object;
 		const char *member = callee->data.member_access.member;
-		if (strlen(member) >= out_size) {
-			still_error(STILL_E_SEMANTIC, callee,
-				 "method name `%s` too long", member);
-			exit(1);
-		}
 		// std.* / std.*.* functions live in the module under their bare
 		// leaf name (`exit`, `puts`); resolve straight past the namespace.
 		// Walk down through nested member access to find the root; any
@@ -66,35 +55,32 @@ LLVMValueRef resolve_callee(StillCompiler *c, ASTNode *callee, char *out,
 				root = root->data.member_access.object;
 			if (root->type == NODE_VAR_REF &&
 				strcmp(root->data.var_ref.name, "std") == 0) {
-				LLVMValueRef f = LLVMGetNamedFunction(c->module, member);
-				if (f)
-					return f;
 				// Not declared yet: hand back the bare leaf name so the
 				// call site maps it to its exact prototype.
-				strncpy(out, member, out_size - 1);
-				out[out_size - 1] = '\0';
-				return NULL;
+				*out=member;
+				return LLVMGetNamedFunction(c->module,member);
 			}
 		}
 		if (obj->type == NODE_VAR_REF &&
 			strcmp(obj->data.var_ref.name, "stdc") == 0) {
-			strcpy(out, member);
-		} else if (obj->type == NODE_VAR_REF) {
-			snprintf(out, out_size, "%s__%s", obj->data.var_ref.name, member);
+			*out=member;
 		} else {
-			snprintf(out, out_size, "%s__%s", resolve_type_name(c, obj),
-					 member);
+			const char *prefix=obj->type==NODE_VAR_REF ? obj->data.var_ref.name : resolve_type_name(c,obj);
+			if (!prefix) return NULL;
+			size_t length=strlen(prefix)+strlen(member)+3;
+			char *qualified=arena_alloc(c->arena,length);
+			snprintf(qualified,length,"%s__%s",prefix,member);
+			*out=qualified;
 		}
 	} else {
 		return NULL;
 	}
-	return LLVMGetNamedFunction(c->module, out);
+	return LLVMGetNamedFunction(c->module, *out);
 }
 
 LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
-		char func_name[256];
-		LLVMValueRef fn = resolve_callee(c, n->data.call.callee, func_name,
-									 sizeof(func_name));
+		const char *func_name;
+		LLVMValueRef fn = resolve_callee(c,n->data.call.callee,&func_name);
 		if (n->data.call.compiler_generated && !strcmp(func_name, "__wky_print_view"))
 			return codegen_print_view(c, n);
 		if (n->data.call.compiler_generated && !strcmp(func_name, "__wky_print_cstr") &&
@@ -461,9 +447,10 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 			LLVMGetParamTypes(func_type, param_types);
 
 		ASTNode *arg_node = n->data.call.args;
-		FunctionSignature *source_signature = NULL;
-		for (FunctionSignature *s = c->function_signatures; s; s = s->next)
-			if (s->function == fn) { source_signature=s; break; }
+		FunctionSignature *source_signature = wky_source_signature(c, fn);
+		if (source_signature && !wky_member_visible(source_signature->declaration,n->module_name)) {
+			still_error(STILL_E_SCOPE,n,"private function or method `%s`",source_signature->declaration->data.func.name); exit(1);
+		}
 		if (source_signature && source_signature->declaration->data.func.is_unsafe)
 			wky_require_unsafe(c,n,"calling an unsafe function");
 		wky_check_call_safety(c,n,fn);
@@ -479,6 +466,8 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 		Type **parameter_ast=arena_alloc(c->arena,sizeof(*parameter_ast)*(param_count ? param_count : 1));
 		DeferFrame *saved_argument_defers=c->defer_stack;
 		LLVMValueRef *argument_guards=arena_alloc(c->arena,sizeof(*argument_guards)*(arg_count ? arg_count : 1));
+		LLVMValueRef *borrow_pins=arena_alloc(c->arena,sizeof(*borrow_pins)*(arg_count ? arg_count : 1));
+		LLVMValueRef *borrow_temporaries=arena_alloc(c->arena,sizeof(*borrow_temporaries)*(arg_count ? arg_count : 1));
 		for (int i=0; i<param_count; ++i) {
 			parameter_ast[i]=source_signature && source_signature->parameters ? source_signature->parameters[i] : source_parameter ? source_parameter->data_type : NULL;
 			if (source_parameter) source_parameter=source_parameter->next;
@@ -490,6 +479,43 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 			Type *expected_ast = i<param_count ? wky_resolve_type(c,parameter_ast[i]) : NULL;
 			wky_literal_context(c,arg_node,expected_ast);
 			Type *actual = wky_expr_type(c, arg_node);
+			if (expected_ast && expected_ast->kind==TYPE_PTR && expected_ast->borrowed) {
+				actual=wky_resolve_type(c,actual);
+				LLVMValueRef address=NULL;
+				if (actual && (actual->kind==TYPE_PTR || actual->kind==TYPE_AMP)) {
+					if (!wky_types_same(expected_ast->inner,actual->inner)) {
+						still_error(STILL_E_TYPE,arg_node,"borrowed receiver type must match its pointee"); exit(1);
+					}
+					if (!actual->borrowed) wky_require_unsafe(c,arg_node,"borrowing a raw pointer receiver");
+					address=codegen_expr(c,arg_node);
+				} else if (actual && wky_types_same(actual,expected_ast->inner)) {
+					wky_require_mutable(c,arg_node);
+					int lvalue=arg_node->type==NODE_VAR_REF || arg_node->type==NODE_MEMBER_ACCESS ||
+						arg_node->type==NODE_INDEX || arg_node->type==NODE_DEREF;
+					if (lvalue) {
+						LLVMValueRef container=NULL;
+						address=wky_memory_lvalue(c,arg_node,NULL,&container);
+						if (!address) address=get_address(c,arg_node,NULL);
+						if (container) {
+							int pin=!source_signature || !wky_preserves_storage(c,source_signature->declaration);
+							for (int later=evaluation_index+1; later<arg_count && !pin; ++later)
+								pin=wky_expr_may_invalidate(c,evaluation_order[later]);
+							if (pin) borrow_pins[i]=wky_memory_borrow_pin(c,arg_node,container);
+						}
+					}
+					else {
+						LLVMValueRef value=codegen_expr(c,arg_node);
+						address=create_entry_block_alloca(c,LLVMTypeOf(value),"borrowed_receiver");
+						LLVMBuildStore(c->builder,value,address);
+						if (wky_contains_managed(c,actual,1)) {
+							wky_memory_defer_value(c,address,actual); borrow_temporaries[i]=address;
+						}
+					}
+				}
+				if (!address) { still_error(STILL_E_TYPE,arg_node,"method requires a live receiver of its declared type"); exit(1); }
+				llvm_args[i]=address;
+				continue;
+			}
 			if (wky_contains_managed(c, actual, 0) && !expected_ast) {
 				still_error(STILL_E_TYPE, arg_node, "managed values require a typed Whisky parameter");
 				exit(1);
@@ -590,10 +616,10 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 						LLVMTypeRef pointee = NULL;
 						LLVMValueRef addr =
 							get_address(c, arg_node, &pointee);
-						wky_require_mutable(c,arg_node);
 						if (addr && pointee &&
 							LLVMGetTypeKind(pointee) ==
 								LLVMStructTypeKind) {
+							wky_require_mutable(c,arg_node);
 							llvm_args[i] = addr;
 							arg_node = arg_node->next;
 							continue;
@@ -703,6 +729,10 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 										   llvm_args, arg_count, "");
 		for (int i=0; i<arg_count; ++i)
 			if (argument_guards[i]) LLVMBuildStore(c->builder,LLVMConstNull(LLVMTypeOf(llvm_args[i])),argument_guards[i]);
+		for (int i=arg_count-1; i>=0; --i) {
+			if (borrow_pins[i]) wky_memory_cleanup(c,borrow_pins[i],1);
+			if (borrow_temporaries[i]) wky_memory_cleanup_value(c,borrow_temporaries[i],parameter_ast[i]->inner);
+		}
 		c->defer_stack=saved_argument_defers;
 		// Self-recursion in tail position: mark it so the backend emits a
 		// jmp instead of call+ret (no stack growth on tail-recursive loops).

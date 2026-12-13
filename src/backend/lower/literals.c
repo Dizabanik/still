@@ -22,8 +22,10 @@ LiteralPlan wky_literal_plan(StillCompiler *c,ASTNode *n,LLVMTypeRef type) {
 	wky_literal_context(c,n,n->data_type);
 	unsigned count=0,fields=LLVMCountStructElementTypes(type),position=0;
 	for (StructInitItem *item=n->data.struct_lit.items; item; item=item->next) ++count;
-	LiteralPlan plan={.indices=arena_alloc(c->arena,(count ? count : 1)*sizeof(unsigned))};
+	LiteralPlan plan={.indices=arena_alloc(c->arena,(count ? count : 1)*sizeof(unsigned)),
+		.provided=arena_alloc(c->arena,fields ? fields : 1)};
 	unsigned at=0;
+	StructDef *definition=find_struct_def_pub(c,type);
 	for (StructInitItem *item=n->data.struct_lit.items; item; item=item->next,++at) {
 		if (item->spread_from) {
 			if (plan.spread) { still_error(STILL_E_ARGS,n,"a struct initializer permits one spread base"); exit(1); }
@@ -32,13 +34,21 @@ LiteralPlan wky_literal_plan(StillCompiler *c,ASTNode *n,LLVMTypeRef type) {
 		unsigned index;
 		if (item->field_name) index=(unsigned)get_field_index(c,type,item->field_name);
 		else {
-			while (position<fields && position<64 && (plan.provided & (UINT64_C(1)<<position))) ++position;
+			while (position<fields && plan.provided[position]) ++position;
 			index=position++;
 		}
-		if (index>=fields || index>=64) { still_error(STILL_E_ARITY,n,"too many fields in struct initializer"); exit(1); }
-		uint64_t mask=UINT64_C(1)<<index;
-		if (plan.provided & mask) { still_error(STILL_E_ARGS,n,"duplicate field in struct initializer"); exit(1); }
-		plan.provided |= mask; plan.indices[at]=index;
+		if (index>=fields) { still_error(STILL_E_ARITY,n,"too many fields in struct initializer"); exit(1); }
+		if (definition && !wky_member_visible(definition->fields[index].declaration,n->module_name)) {
+			still_error(STILL_E_SCOPE,n,"private field `%s` in struct initializer",definition->fields[index].name); exit(1);
+		}
+		if (plan.provided[index]) { still_error(STILL_E_ARGS,n,"duplicate field in struct initializer"); exit(1); }
+		plan.provided[index]=1; plan.indices[at]=index;
+	}
+	if (definition && !plan.spread) {
+		for (unsigned i=0; i<fields; ++i)
+			if (!wky_member_visible(definition->fields[i].declaration,n->module_name)) {
+				still_error(STILL_E_SCOPE,n,"private field `%s` requires construction in its declaring module",definition->fields[i].name); exit(1);
+			}
 	}
 	return plan;
 }
@@ -78,7 +88,7 @@ LLVMValueRef wky_codegen_literal(StillCompiler *c,ASTNode *n) {
 	} else if (definition) {
 		for (int i=0; i<definition->field_count; ++i) {
 			ASTNode *default_value=definition->fields[i].default_expr;
-			if (!default_value || (plan.provided & (UINT64_C(1)<<i))) continue;
+			if (!default_value || plan.provided[i]) continue;
 			wky_literal_context(c,default_value,definition->fields[i].ast_type);
 			LLVMValueRef field=codegen_expr(c,default_value);
 			field=coerce_value(c,field,wky_expr_type(c,default_value),

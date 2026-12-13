@@ -55,6 +55,7 @@ int parser_peek_is_struct_literal(Parser *p) {
 ASTNode *parser_struct_literal(Parser *p) {
 	ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
 	n->type = NODE_STRUCT_LITERAL;
+	n->module_name = p->cur_module;
 	n->line=p->cur.line; n->column=(int)p->cur.posA; n->span_length=(int)p->cur.len;
 	n->data_type = NULL; // Type is usually inferred from context (assignment)
 

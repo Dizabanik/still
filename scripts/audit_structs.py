@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Audit struct/impl readiness; failures remain visible, independently of CTest.
+"""Exercise struct/impl capabilities and rejection contracts at O0/O2/O3.
 
-This is a readiness checklist, including capabilities and rejection contracts
-that the compiler may not implement yet. It never treats known defects as PASS.
+Every failure remains visible. CTest runs the same checklist, including the
+original readiness defects and additional adversarial regression contracts.
 """
 import argparse
 from collections import Counter

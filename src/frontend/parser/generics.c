@@ -6,7 +6,20 @@ __attribute__((unused)) static char *parser_instantiate_struct_if_needed_single(
 ASTNode *parser_clone_and_subst_node(Parser *p, ASTNode *src, int param_count,
                                      char **params, Type **concretes,
                                      const char *gen_struct, const char *inst_struct) {
-    return wky_clone_ast(p->arena,src,param_count,params,concretes,gen_struct,inst_struct);
+    ASTNode *clone=wky_clone_ast(p->arena,src,param_count,params,concretes,gen_struct,inst_struct);
+    if (src && src->type==NODE_FUNC_DECL && src->data.func.body_tokens && !src->data.func.body) {
+        ParserBody *body=arena_alloc(p->arena,sizeof(*body));
+        body->origin=src; body->parameter_count=param_count;
+        body->parameters=arena_alloc(p->arena,sizeof(char*)*(param_count ? param_count : 1));
+        body->concretes=arena_alloc(p->arena,sizeof(Type*)*(param_count ? param_count : 1));
+        if (param_count) {
+            memcpy(body->parameters,params,sizeof(char*)*param_count);
+            memcpy(body->concretes,concretes,sizeof(Type*)*param_count);
+        }
+        body->generic_struct=gen_struct; body->instance_struct=inst_struct;
+        clone->data.func.body_tokens=body;
+    }
+    return clone;
 }
 
 const char *parser_type_to_suffix(Arena *arena, Type *t) {
@@ -75,19 +88,28 @@ const char *parser_type_to_suffix(Arena *arena, Type *t) {
 	}
 }
 
+char *parser_instantiation_name(Parser *p, const char *name, Type **types, int count) {
+    const char **suffixes=arena_alloc(p->arena,sizeof(*suffixes)*(count ? count : 1));
+    size_t length=strlen(name)+1;
+    for (int i=0; i<count; ++i) {
+        suffixes[i]=types[i] ? parser_type_to_suffix(p->arena,types[i]) : "val";
+        size_t extra=strlen(suffixes[i])+2;
+        if (length>SIZE_MAX-extra) { fputs("still: type name size overflow\n",stderr); exit(1); }
+        length+=extra;
+    }
+    char *result=arena_alloc(p->arena,length), *end=result;
+    end+=sprintf(end,"%s",name);
+    for (int i=0; i<count; ++i) end+=sprintf(end,"%s%s",i ? "_" : "__",suffixes[i]);
+    return result;
+}
+
 Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count) {
 	if (count == 0) {
 		Type *t = arena_alloc(p->arena, sizeof(Type));
 		t->kind = TYPE_VOID;
 		return t;
 	}
-	char buf[512];
-	int off = snprintf(buf, sizeof(buf), "tuple_");
-	for (int i = 0; i < count; i++) {
-		const char *sfx = types[i] ? parser_type_to_suffix(p->arena, types[i]) : "val";
-		off += snprintf(buf + off, sizeof(buf) - off, "_%s", sfx);
-	}
-	char *name = arena_strdup(p->arena, buf);
+	char *name = parser_instantiation_name(p,"tuple",types,count);
 	for (int i = 0; i < p->struct_name_count; i++) {
 		if (strcmp(p->struct_names[i], name) == 0) {
 			Type *t = arena_alloc(p->arena, sizeof(Type));
@@ -119,7 +141,7 @@ Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count) {
 	}
 	st->data.struct_decl.fields = f_head;
 
-	if (p->struct_name_count < 128) {
+	if (PARSER_STRUCTS(p)) {
 		p->struct_names[p->struct_name_count] = name;
 		p->struct_nodes[p->struct_name_count] = st;
 		p->struct_name_count++;
@@ -181,6 +203,7 @@ char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
 
 	int nparams = p->generic_structs[g_idx].type_param_count;
 	if (nparams <= 0) nparams = 1;
+    if (concrete_count!=nparams) { parser_report_error_code(p,STILL_E_ARITY,"generic struct '%s' expects %d type arguments, got %d",gen_name,nparams,concrete_count); return (char*)gen_name; }
 	char **params = p->generic_structs[g_idx].type_params;
 
 	for (int ci = 0; ci < concrete_count; ci++) {
@@ -192,20 +215,14 @@ char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
 		}
 	}
 
-	char buf[512];
-	int offset = snprintf(buf, sizeof(buf), "%s", gen_name);
-	for (int ci = 0; ci < concrete_count; ci++) {
-		const char *sfx = concretes[ci] ? parser_type_to_suffix(p->arena, concretes[ci]) : "val";
-		offset += snprintf(buf + offset, sizeof(buf) - offset, "%s%s", (ci == 0 ? "__" : "_"), sfx);
-	}
-	char *inst_name = arena_strdup(p->arena, buf);
+	char *inst_name = parser_instantiation_name(p,gen_name,concretes,concrete_count);
 
 	for (int i = 0; i < p->struct_name_count; i++) {
 		if (strcmp(p->struct_names[i], inst_name) == 0)
 			return inst_name;
 	}
 
-	if (p->generic_structs[g_idx].inst_count < 32) {
+	if (wky_parser_reserve(p, (void **)&p->generic_structs[g_idx].instantiations, &p->generic_structs[g_idx].instantiations_capacity, p->generic_structs[g_idx].inst_count + 1, sizeof(Type *)) && wky_parser_reserve(p, (void **)&p->generic_structs[g_idx].instantiations_multi, &p->generic_structs[g_idx].instantiations_multi_capacity, p->generic_structs[g_idx].inst_count + 1, sizeof(Type *[8]))) {
 		int ic = p->generic_structs[g_idx].inst_count;
 		p->generic_structs[g_idx].instantiations[ic] = concretes[0];
 		for (int ci = 0; ci < concrete_count && ci < 8; ci++) {
@@ -219,10 +236,11 @@ char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
 	ASTNode **f_tail = &inst_fields;
 	for (ASTNode *f = tmpl->data.struct_decl.fields; f; f = f->next) {
 		ASTNode *cf = arena_alloc(p->arena, sizeof(ASTNode));
-		cf->type = NODE_VAR_DECL;
+		*cf = *f; cf->next = NULL;
 		cf->data.var_decl.name = f->data.var_decl.name;
 		cf->data_type = parser_clone_and_subst_type(p->arena, f->data_type, nparams,
 											 params, concretes, gen_name, inst_name);
+		cf->data.var_decl.field_default = parser_clone_and_subst_node(p, f->data.var_decl.field_default, nparams, params, concretes, gen_name, inst_name);
 		cf->is_pub = f->is_pub;
 		cf->module_name = f->module_name;
 		*f_tail = cf;
@@ -237,7 +255,7 @@ char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
 	st->is_pub = tmpl->is_pub;
 	st->module_name = tmpl->module_name;
 
-	if (p->struct_name_count < 128) {
+	if (PARSER_STRUCTS(p)) {
 		p->struct_names[p->struct_name_count] = inst_name;
 		p->struct_nodes[p->struct_name_count] = st;
 		p->struct_name_count++;
@@ -254,6 +272,10 @@ char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
 		ASTNode *impl_node = p->generic_impls[gi].node;
 		int iparam_count = p->generic_impls[gi].type_param_count;
 		if (iparam_count <= 0) iparam_count = 1;
+		if (iparam_count!=nparams) {
+			parser_report_error_code(p,STILL_E_ARITY,"generic impl type parameters must match struct '%s'",gen_name);
+			return inst_name;
+		}
 		char **iparams = p->generic_impls[gi].type_params;
 
 		ASTNode *inst_methods = NULL;
@@ -264,23 +286,7 @@ char *parser_instantiate_struct_if_needed(Parser *p, const char *gen_name,
 			*m_tail = cm;
 			m_tail = &cm->next;
 
-			if (cm->type == NODE_FUNC_DECL) {
-				if (p->fn_sig_count < 512 && cm->data.func.ret_type) {
-					int np = 0;
-					for (ASTNode *a = cm->data.func.args; a; a = a->next)
-						np++;
-					p->fn_sigs[p->fn_sig_count].name = cm->data.func.name;
-					p->fn_sigs[p->fn_sig_count].ret = cm->data.func.ret_type;
-					p->fn_sigs[p->fn_sig_count].parameters = cm->data.func.args;
-					p->fn_sigs[p->fn_sig_count].nparams = np;
-					p->fn_sig_count++;
-				}
-				if (p->decl_count < 1024) {
-					p->decls[p->decl_count].name = cm->data.func.name;
-					p->decls[p->decl_count].node = cm;
-					p->decl_count++;
-				}
-			}
+			parser_register_impl_member(p,cm);
 		}
 
 		ASTNode *ib = arena_alloc(p->arena, sizeof(ASTNode));

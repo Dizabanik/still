@@ -18,6 +18,17 @@ static int carries_pointer(LLVMTypeRef t) {
 		return 0;
 	}
 }
+static int selected_carries_pointer(LLVMTypeRef type, const unsigned *indices, unsigned count) {
+    for (unsigned i=0; i<count; ++i) {
+        LLVMTypeKind kind=LLVMGetTypeKind(type);
+        if (kind==LLVMStructTypeKind) {
+            if (indices[i]>=LLVMCountStructElementTypes(type)) return 1;
+            type=LLVMStructGetTypeAtIndex(type,indices[i]);
+        } else if (kind==LLVMArrayTypeKind) type=LLVMGetElementType(type);
+        else return 1;
+    }
+    return carries_pointer(type);
+}
 
 static LLVMValueRef storage_root(LLVMValueRef v) {
 	while (LLVMIsAGetElementPtrInst(v) || LLVMIsABitCastInst(v) ||
@@ -142,6 +153,8 @@ static int origin_flow(LLVMValueRef v,LLVMValueRef origin,const unsigned *indice
     }
     if (!origin && LLVMIsAAllocaInst(v)) return 1;
     if (!LLVMIsAInstruction(v)) return 0;
+    if (LLVMGetMetadata(v,LLVMGetMDKindIDInContext(LLVMGetTypeContext(LLVMTypeOf(v)),
+        "wky.managed.identity",sizeof("wky.managed.identity")-1))) return 0;
     /* A same-allocation pointer difference is a scalar element count. The
      * source operation is unsafe; the compiler stamps only this subtraction,
      * never a pointer-to-integer cast that could retain an address. */
@@ -187,7 +200,7 @@ static int origin_flow(LLVMValueRef v,LLVMValueRef origin,const unsigned *indice
 		LLVMValueRef root = storage_root(LLVMGetOperand(v, 0));
 		LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInstructionParent(v));
         if (!LLVMIsAAllocaInst(root))
-            return origin && carries_pointer(LLVMTypeOf(v)) &&
+            return origin && selected_carries_pointer(LLVMTypeOf(v),indices,count) &&
                    parameter_flow(LLVMGetOperand(v,0),origin,path,depth);
         return contents_flow(root,origin,fn,path,depth,origin ? parameter_flow : local_flow);
 	}
@@ -326,6 +339,13 @@ static int address_parameter(StillCompiler *c,LLVMValueRef fn,unsigned index) {
             return ast_carries_address(c,sig->parameters[index],0);
     return carries_pointer(LLVMTypeOf(LLVMGetParam(fn,index)));
 }
+static int borrowed_parameter(StillCompiler *c,LLVMValueRef fn,unsigned index) {
+    LLVMValueRef original=LLVMGetNamedFunction(c->module,LLVMGetValueName(fn));
+    for (FunctionSignature *sig=c->function_signatures; sig; sig=sig->next)
+        if (sig->function==original)
+            return sig->parameters[index] && sig->parameters[index]->borrowed;
+    return 0;
+}
 typedef struct { LLVMValueRef fn; unsigned parameter; } CapturePath;
 static int retention_trace(LLVMValueRef fn, unsigned parameter, int include_return,
 		CapturePath *active, unsigned depth, char *trace, size_t capacity) {
@@ -421,12 +441,14 @@ void wky_verify_safety(StillCompiler *c, LLVMTargetMachineRef machine) {
 		int line = atoi(buf);
 		int pure = LLVMGetStringAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
 												 "wky.pure", sizeof("wky.pure") - 1) != NULL;
-		if (LLVMGetStringAttributeAtIndex(fn,LLVMAttributeFunctionIndex,"wky.nocapture", sizeof("wky.nocapture") - 1)) {
+		{
+			int nocapture=LLVMGetStringAttributeAtIndex(fn,LLVMAttributeFunctionIndex,"wky.nocapture", sizeof("wky.nocapture") - 1)!=NULL;
 			for (unsigned i=0; i<LLVMCountParams(fn); ++i) {
+                if (!nocapture && !borrowed_parameter(c,fn,i)) continue;
                 if (!address_parameter(c,fn,i)) continue;
 				CapturePath active[128]; char trace[2048];
 				if (retention_trace(fn,i,1,active,0,trace,sizeof(trace))) {
-					still_diag_error_at(STILL_E_EFFECT,c->source_filename,NULL,line,"nocapture contract failed: %s",trace); exit(1);
+					still_diag_error_at(STILL_E_EFFECT,c->source_filename,NULL,line,"%s contract failed: %s",nocapture ? "nocapture" : "borrowed receiver",trace); exit(1);
 				}
 			}
 		}

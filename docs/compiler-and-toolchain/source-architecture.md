@@ -13,6 +13,8 @@ src/
   frontend/
     ast.c              AST cloning and type substitution
     lexer.c            Tokenization
+    members.c          Shared visibility-aware embedding search
+    types.c            Nominal and structural type equality
     parser/            Grammar, type deduction, and syntax desugaring
   backend/
     analysis/          Ownership, language semantics, safety, and effect verification
@@ -37,7 +39,11 @@ src/
 
 ## Parser responsibilities
 
-`program.c` handles the top-level declaration walk. Function and enum grammar
+`program.c` handles the top-level declaration walk. `bodies.c` records function
+input during that pass, then parses bodies with all signatures available.
+`declarations.c` checks generic templates even when unused. `storage.c` grows
+parser registries without invalidating their arena-allocated entries.
+Function and enum grammar
 live in `functions.c` and `enums.c`. `types.c` parses types; `inference.c` deduces
 expression types; `generics.c` handles generic struct and tuple specialization.
 `members.c` owns member lookup and promotion.
@@ -66,6 +72,12 @@ The backend uses LLVM and the shared AST; its internal interfaces stay in
 `src/backend/internal.h`. The `analysis/` directory includes checks over both
 ASTs and generated LLVM instructions; it is part of the backend, rather than
 an independent frontend pass.
+
+`analysis/structures.c` validates collisions and finite aggregate layouts before
+LLVM type bodies are created. `analysis/storage.c` computes conservative storage
+effects for borrowed receiver pin elision; `analysis/safety.c` checks that
+borrowed addresses do not escape. Parser and backend member lookup share the
+breadth-first resolver in `frontend/members.c`.
 
 Runtime sources depend on their own C interfaces and the system libraries.
 They must not include compiler headers. Generated runtime bitcode headers belong

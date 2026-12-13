@@ -1,97 +1,110 @@
 # Struct and impl readiness
 
-The current struct/impl system is **not production-ready**. Common examples
-work, but visibility, declaration validation, and method resolution have
-correctness defects. Passing the compiler regression suite does not close
-these gaps.
+The original struct/impl audit exposed 19 failing requirements. Those cases
+now pass and run in CI. The table below describes the contracts the suite
+checks. A stable struct ABI still needs separate design and validation.
 
-## Reproduce the audit
+## Reproduce the checks
 
 ```sh
-python3 scripts/audit_structs.py --still build-cmake/still \
-    --json build-cmake/struct-readiness.json
+python3 scripts/audit_structs.py --still build-cmake/still --json build-cmake/struct-readiness.json
+ctest --test-dir build-cmake --output-on-failure
 ```
 
-The checklist lives in `tests/struct-readiness.json`. It contains 35 independent
-programs, compiled at O0, O2, and O3 with bounds checking enabled. Run cases use
-specified output oracles; rejection cases require a particular diagnostic.
-Compiler crashes, timeouts, acceptance of invalid source, and incorrect output
-all fail. Each compilation has a private working directory.
+`tests/struct-readiness.json` contains 91 independent programs, each checked at
+O0, O2, and O3 with bounds checking enabled. CTest runs this checklist as
+`structs-and-impls`. Run cases require independently specified output. Invalid
+programs must fail with the requested diagnostic. Crashes, timeouts, unexpected
+stderr, and wrong output fail. There are no expected-failure exemptions.
+Reports record compiler and checklist hashes.
 
-The initial native ARM64 audit on 2026-10-06 produced **48 PASS and 57 FAIL**:
-16 capabilities passed at every optimization level, and 19 requirements failed
-at every level. This audit intentionally returns a nonzero exit status while
-defects remain. It is separate from CTest's passing regression contracts and
-has no expected-failure exemptions. Reports record compiler and checklist hashes.
+Additional fixtures under `tests/structs/` exercise reentrant invalidation,
+argument evaluation, owned temporaries, moving owned fields, returning checked
+views, pin counts, and index reads or writes during invalidation. The sanitized
+`compiler-arena` test verifies alignment,
+zero initialization, pointer stability while growing, cleanup, and overflow.
 
-## What passed
+## Implemented contracts
 
-Verified capabilities include field defaults and spread initialization, value
-and explicitly unsafe pointer receivers, associated functions and constants,
-single/multiple/nested generic struct specialization, forward field types,
-recursive pointer types, explicit embedding, nominal type mismatch rejection,
-and const receiver mutation rejection. Direct private field/method access is
-rejected across an imported module.
+| Area | Behavior |
+| --- | --- |
+| Declarations | Function and method signatures precede body analysis and emission. Impl blocks may precede their structs. Duplicate types, fields, parameter names, signatures, and associated constants are errors. |
+| Layout | By-value struct/enum/array/result/option cycles are rejected before LLVM layout. Recursive pointers remain valid. Named structs retain nominal identity. |
+| Initialization | Named/positional fields, defaults, and one spread base are supported. Initialization and destructuring respect privacy. A foreign spread can preserve hidden fields but cannot explicitly replace them. |
+| Embedding | Only `Inner;` promotes members. `Inner member;` remains ordinary composition. Direct members win; otherwise minimum depth wins, and equal-depth alternatives require qualification. Privacy is checked along the complete path. |
+| Overloads | Complete receiver and argument types select a method. The selected declaration supplies named parameters, return type, and visibility. Index methods use overload and visibility checks, and compound assignment evaluates its receiver and index once. |
+| Generics | Struct/impl specialization preserves field defaults, visibility, embedding, and associated constants. Multiple parameters and concrete nested instances are covered. Unused templates are checked for duplicate members and finite layout. |
+| Receivers | `self` passes a value; ordinary `self*` borrows a live value for the call. Explicit `ref<Point> self` supports `view.change(...)` and associated-call spelling. Const inline storage cannot bind a mutating receiver. |
+| Capacity | Struct fields, declaration/signature/impl registries, template registries and instance lists grow. Stress cases cover 180 structs, 620 signatures, 320 methods, 70 templates and 96 instances. Generated names and embedding paths are not truncated into fixed buffers. |
 
-Checked storage can call a value receiver through `items[0].get()`. An explicit
-`ref<Point>` receiver works through `Point.change(view, 11)` and performs checked
-access without an unsafe block.
+The initial 2026-10-06 audit had 48 passing and 57 failing optimization-level
+cases. All original 105 cases now pass; subsequent cases extend that coverage.
 
-## Verified gaps
+## Borrowed `self*`
 
-| Area | Observed behavior | Required behavior |
-| --- | --- | --- |
-| Method overloading | An i32/f64 overload pair prints `11 11` where the independent oracle is `11 22`. | Resolve by the complete receiver/argument signature and call the correct body. |
-| Privacy: initialization | Positional initialization writes a private field from another module. | Apply visibility rules to every initialization form. |
-| Privacy: destructuring | `let {hidden} = create()` extracts a private field across modules. | Apply visibility rules to destructuring. |
-| Privacy: promotion | Promoted private fields and methods are accessible across modules. | Validate every step of a promoted path and the final member. |
-| Duplicate declarations | Duplicate fields, structs, method signatures, and associated constants are accepted. | Diagnose collisions before generating LLVM objects. |
-| Ambiguous embedding | Two equally applicable promoted fields or methods are accepted. | Require explicit qualification or report ambiguity. |
-| Embedding boundaries | A named ordinary struct field also promotes its members. | Distinguish `Inner;` embedding from `Inner member;` composition. |
-| Promotion depth | A deeper method declared through the first embedded branch wins over a shallower one in a later branch. | Resolve by minimum depth, then diagnose equal-depth ambiguity. |
-| Promoted field types | Printing a promoted `str` field fails with an incompatible value type diagnostic; explicit qualification works. | Preserve the declared type through member promotion and inference. |
-| Declaration order | A call before its impl declaration fails with “cannot find function”. | Collect declarations before resolving method calls and inferring returns. |
-| Recursive value layout | `struct Bad { Bad child; }` is accepted when unused. | Reject non-finite by-value layouts with a source diagnostic. |
-| Field capacity | A 65-field struct is accepted, then accessing field 65 reports that it does not exist. | Support the complete layout, or diagnose the limit at the declaration. |
-| Safe mutation ergonomics | Ordinary `self*` field mutation requires an unsafe block. | Provide checked receiver binding for routine safe methods. |
-| Checked receiver dispatch | `view.change(11)` fails for `ref<Point>` although the explicit associated call works. | Integrate checked receiver types into method lookup. |
+```wky
+struct Counter { i32 value; }
+impl Counter {
+    fn void add(self*, i32 amount) { self.value += amount; }
+}
+fn main() {
+    Counter local = {};
+    local.add(7);
+    owner<Counter> items = own(1);
+    items[0].add(11);
+    println("{local.value} {items[0].value}");
+    return 0;
+}
+```
 
-The duplicate declaration probes do not depend on runtime behavior. Acceptance
-alone demonstrates that the collision diagnostics are missing. The recursive
-value probe establishes missing declaration validation; it does not claim that
-every use of a recursive value layout succeeds.
+The receiver expression is evaluated once and bound by address. A temporary
+remains alive for the call and is cleaned up afterward. Borrowed addresses
+cannot escape through a return, a stored pointer, or a retaining callee. This
+contract is verified on generated LLVM instructions, including forwarded calls.
+A borrow addresses one value. Arbitrary pointer indexing still needs an unsafe
+context. Checked references returned from owned fields carry an independent
+descriptor identity. A borrowed pointer binding can hold another borrow of the
+same pointee type. Taking the address of the binding itself is a compile error.
 
-## Additional design and implementation work
+Managed receivers are validated and pinned across calls that may invalidate
+storage, including later argument evaluation. Reentrant release fails before
+freeing the payload. Scalar leaf bodies proven to preserve storage avoid the
+pin. Stack receivers need no descriptor
+or pin. Mutable aliases are allowed and receive no inferred LLVM `noalias`.
+Coroutines must use a checked reference rather than suspend a `self*` borrow.
 
-These points come from reviewing the compiler and are not counted as passing
-or failing executable audit cases:
+An explicitly `@unsafe`/`unsafe fn` pointer receiver retains its raw-pointer
+contract. Its caller establishes the preconditions inside an unsafe context.
 
-* A coherent interface/constraint system for generic APIs is absent. Generic
-  structs specialize, but there is no declared protocol conformance, constrained
-  impl system, associated type system, or documented specialization/coherence
-  policy. These are design choices to settle, not reasons to add inheritance.
-* Layout/export contracts need a defined ABI, explicit alignment/packing rules
-  where needed, and C/C++ aggregate calling-convention validation. Natural LLVM
-  layout and scalar C imports do not establish general struct interoperability.
-* User-defined construction/destruction protocols and their interaction with
-  moves, partial initialization, error propagation, and effects need a defined
-  contract. `new` is currently an ordinary associated function; automatic cleanup
-  supports managed fields but is not a general custom resource protocol.
-* Declaration tables use fixed capacities: 128 struct names, 32 generic struct
-  templates, 32 instantiations per template, 8 type parameters, 512 signatures,
-  and 256 registered impl methods. Several paths silently stop registering
-  entries. Replace these limits with growing tables or explicit diagnostics.
-* Debug info, incremental/separate compilation, and public API compatibility
-  need broader struct-specific coverage before promising a stable language ABI.
+## Performance verification
 
-## Order of work
+```sh
+python3 scripts/bench_semantics.py --still build-cmake/still --workload struct_methods --rounds 50000000 --samples 9 --warmups 2 --json build-cmake/struct-methods-benchmark.json
+```
 
-First build a declaration pass with duplicate, finite-layout, and capacity
-validation. Then route initialization, destructuring, explicit member access,
-and promotion through one visibility-aware resolver. Complete overload and
-checked receiver resolution, independent of declaration order. Finally settle
-generic constraints, layout/resource contracts, and add the corresponding
-cross-platform acceptance and interoperability tests.
+This compares a generic mutating method over checked storage with an equal-policy
+C implementation using the same descriptor runtime. A closed-form Python model
+checks partial sums and final state independently of both programs. Untimed
+instrumented runs require equal allocation/free/live/peak/check counters and
+zero pins for the leaf method. Boundary runs cover O0/O2/O3 and a separate C
+ASan/UBSan build. Timed runs exclude counters and sanitizers and retain raw
+samples, median/MAD, RSS, inputs, toolchain versions, and artifact hashes. The
+result measures the whole process for this workload.
 
-These checks belong in compiler analysis; successful direct method calls and
-field access can retain their current static dispatch and native layouts.
+## Remaining language design and implementation scope
+
+* Symbolic nested generic applications such as `Box(T)` inside another template
+  need further work. Concrete nesting such as `Box(Box(i32))` is supported.
+  Generic impls currently require the parameter list in declaration order.
+* Constraints/interfaces, associated types, conditional impls, and a documented
+  specialization/coherence policy are not implemented.
+* A stable foreign ABI needs alignment and packing controls, aggregate calling
+  convention rules, and C/C++ platform tests. The interoperability proposal
+  remains deferred.
+* A user-defined constructor and destructor protocol for arbitrary external
+  resources still needs a contract. Managed fields already receive cleanup.
+* Current explicit parser limits are eight struct type parameters, sixteen
+  tuple elements or enum payload fields, and thirty-two destructured bindings.
+  Exceeding them produces a diagnostic, never silently discarded entries.
+* Composite debug information, separate compilation, and public API/ABI
+  compatibility still need broader coverage before a stability promise.

@@ -27,6 +27,12 @@ LLVMValueRef coerce_value(StillCompiler *c, LLVMValueRef v, Type *src_ast,
 	LLVMTypeRef src = LLVMTypeOf(v);
 	wky_check_conversion(c, v, src_ast, dst, dst_ast);
     Type *source_type=wky_concrete_type(c,src_ast), *destination_type=wky_concrete_type(c,dst_ast);
+    if (destination_type && destination_type->borrowed &&
+        (!source_type || !source_type->borrowed || !wky_types_same(source_type, destination_type))) {
+        still_diag_error_at(STILL_E_TYPE, c->source_filename, NULL, c->source_line,
+            "a borrowed pointer must keep the same live pointee type");
+        exit(1);
+    }
     if (source_type && source_type->kind==TYPE_VOID && LLVMGetTypeKind(dst)!=LLVMVoidTypeKind) {
         still_diag_error_at(STILL_E_TYPE,c->source_filename,NULL,c->source_line,"a void expression cannot initialize a value"); exit(1);
     }

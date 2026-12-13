@@ -110,7 +110,7 @@ The plan includes per-access checked references versus inferred/explicit stabili
 `bench_semantics.py` builds fresh Whisky/C pairs at O0, O2 and O3, instrumented
 O3 pairs, and separate untimed C ASan/UBSan builds. Five boundary inputs per
 binary include empty work, all failures/scalars, non-power-of-two channel sizes,
-partial batches and ring wraparound. The three workloads are:
+partial batches and ring wraparound. The four workloads are:
 
 - `typed_result`: two function boundaries with `result<u64,u64>` and `try`,
   a runtime failure period, and independent success/error checksum formulas.
@@ -119,6 +119,11 @@ partial batches and ring wraparound. The three workloads are:
 - `owned_channel`: owned buffers cross a FIFO ring under the same batch schedule
   in both languages. Requested capacity stays exact, backing storage rounds up,
   and a position-weighted checksum detects ordering errors.
+- `struct_methods`: a generic `self*` mutator updates checked storage. Partial
+  sums and final state are checked against a closed-form equation independent
+  of the measured loop. The C twin uses the same descriptor ABI and access
+  checks. Instrumented runs require one allocation/free, eight peak payload
+  bytes, `rounds + 2` indexed validations, and zero pins for the leaf method.
 
 The C ownership pairs inline the same runtime and use the same ABI, zero
 initialization, checks, transfer and drop policy. Instrumented runs must match

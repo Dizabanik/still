@@ -1,0 +1,1 @@
+struct Cell{i32 value;} owner<Cell> cells=own(1); impl Cell{fn void change(self*,i32 x){self.value=x;}}fn i32 destroy(){release(cells);return 7;}fn main(){cells[0].change(destroy());return 0;}

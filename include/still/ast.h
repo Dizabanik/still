@@ -39,6 +39,7 @@ typedef enum {
 
 typedef struct Type {
 	TypeKind kind;
+	int borrowed; // compiler-checked, non-escaping pointer to one live value
 	int is_signed; // 1 for signed integer/float (i8/16/32/64, f32/f64),
 				   // 0 for unsigned integer (u8/16/32/64), bool, char, void,
 				   // and any other kind. Conservatively defaults to 0.
@@ -148,6 +149,8 @@ struct ASTNode {
 	char *arg_label;
 	int has_arg_label;
 	int is_pub;
+	int is_embedded;
+	size_t declaration_offset;
 	const char *module_name;
 
 	union {
@@ -168,6 +171,9 @@ struct ASTNode {
 			int is_noalloc;
 			int is_nocapture;
 			unsigned fp_permissions; // 1 contraction, 2 reassociation, 4 finite-only
+			void *body_tokens; // declaration pass: saved parser input for lazy generic bodies
+			int has_receiver;
+			int storage_effect; // 0 unknown, 1 preserves allocations, 2 may invalidate
 		} func;
 		struct {
 			char *name;
@@ -369,6 +375,8 @@ struct ASTNode {
 
 	ASTNode *next;
 };
+
+int wky_types_same(Type *a, Type *b);
 
 /* Clone an AST specialization without mutating its template. Linked child
  * lists and dependency edges preserve shared node identity. Strings are

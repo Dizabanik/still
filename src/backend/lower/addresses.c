@@ -188,7 +188,12 @@ LLVMValueRef get_address(StillCompiler *c, ASTNode *n, LLVMTypeRef *out_type) {
         n->type==NODE_MEMBER_ACCESS ? n->data.member_access.object : NULL;
     Type *base_type=wky_expr_type(c,base);
     if (base_type && (base_type->kind==TYPE_PTR || base_type->kind==TYPE_AMP)) {
-        wky_require_unsafe(c,n,"raw pointer access");
+        int borrowed=base_type->borrowed;
+        if (borrowed && n->type==NODE_INDEX) {
+            long long index=0;
+            borrowed=const_eval_i64(c,n->data.index.index,&index) && index==0;
+        }
+        if (!borrowed) wky_require_unsafe(c,n,"raw pointer access");
 	}
 	switch (n->type) {
 	case NODE_VAR_REF: {

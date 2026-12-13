@@ -1,0 +1,17 @@
+struct Grid { i32 value; }
+owner<Grid> storage;
+
+fn i64 index() {
+    release(storage);
+    return 0;
+}
+
+impl Grid {
+    fn i32 self_index(self*, i64 key) { return self.value + (i32)key; }
+}
+
+fn main() {
+    storage = own(1);
+    storage[0].value = 7;
+    return storage[0][index()];
+}

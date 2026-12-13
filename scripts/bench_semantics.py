@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Typed propagation and owning enum/channel workloads with equal-policy C twins."""
+"""Typed propagation, owning values and borrowed methods with equal-policy C twins."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -17,15 +17,17 @@ from bench_memory import ROOT, digest, invoke
 from bench_oracles import semantics_oracle
 from bench_process import run_measured
 
-WORKLOADS = ('typed_result', 'owned_enum', 'owned_channel')
+WORKLOADS = ('typed_result', 'owned_enum', 'owned_channel', 'struct_methods')
 EDGES = ((0, 0, 1), (1, 0, 1), (1, 7, 3), (17, 31, 3), (257, 65535, 17))
 
 
 def verify(output, workload, args, metrics):
     values = [int(value) for value in output.split()]
     expected = semantics_oracle(workload, *args, metrics)
-    assert len(values) == 9 and values[:8] == expected, (workload, args, metrics, values, expected)
+    assert len(values) == (10 if workload == 'struct_methods' else 9) and values[:8] == expected, (workload, args, metrics, values, expected)
     assert (values[8] > 0) == (values[2] > 0), (workload, args, values)
+    if workload == 'struct_methods':
+        assert values[9] == (0 if metrics else 2**64-1), (workload, args, output)
     return values
 
 
@@ -104,7 +106,7 @@ def main():
                     'binary_sha256': digest(exe), 'binary_file_bytes': exe.stat().st_size,
                     'llvm_size_berkeley': invoke(['llvm-size', '--format=berkeley', exe], work).decode().strip(),
                     'instrumentation': dict(zip(('checksum', 'counted', 'allocations', 'frees', 'live_payload_bytes',
-                                                'peak_payload_bytes', 'cloned_bytes', 'checks', 'descriptor_bytes'), metrics)),
+                                                'peak_payload_bytes', 'cloned_bytes', 'checks', 'descriptor_bytes', 'pins'), metrics)),
                     'samples': []}
             assert records[workload, 'wky']['instrumentation'] == records[workload, 'c']['instrumentation'], ('different runtime policies', workload)
         if not a.verify_only:

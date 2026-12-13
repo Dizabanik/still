@@ -55,11 +55,10 @@ ASTNode *parser_destructuring_let(Parser *p) {
 				parser_report_declaration_style_error(p);
 				return NULL;
 			}
-			if (item_count < 32) {
-				items[item_count].field_name = NULL;
-				items[item_count].var_name = vname;
-				item_count++;
-			}
+			if (item_count == 32) { parser_report_error_code(p,STILL_E_ARITY,"destructuring supports up to 32 bindings"); return NULL; }
+			items[item_count].field_name = NULL;
+			items[item_count].var_name = vname;
+			item_count++;
 			if (p->cur.type == TOK_COMMA)
 				parser_advance(p);
 			else
@@ -82,11 +81,10 @@ ASTNode *parser_destructuring_let(Parser *p) {
 					return NULL;
 				}
 			}
-			if (item_count < 32) {
-				items[item_count].field_name = fname;
-				items[item_count].var_name = vname;
-				item_count++;
-			}
+			if (item_count == 32) { parser_report_error_code(p,STILL_E_ARITY,"destructuring supports up to 32 bindings"); return NULL; }
+			items[item_count].field_name = fname;
+			items[item_count].var_name = vname;
+			item_count++;
 			if (p->cur.type == TOK_COMMA)
 				parser_advance(p);
 			else
@@ -131,7 +129,7 @@ ASTNode *parser_destructuring_let(Parser *p) {
 	tmp_decl->data.var_decl.is_orbit = 0;
 	tmp_decl->data_type = rhs->data_type ? rhs->data_type : st_type;
 
-	if (p->decl_count < 1024) {
+	if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 		p->decls[p->decl_count].name = tmp_var;
 		p->decls[p->decl_count].node = tmp_decl;
 		p->decl_count++;
@@ -176,7 +174,7 @@ ASTNode *parser_destructuring_let(Parser *p) {
 			mem->data.member_access.member = (char *)fld;
 			if (st_type)
 				mem->data_type = parser_find_field_type(p, st_type, fld);
-			val_expr = mem;
+			val_expr = parser_field_access(p, mem);
 		} else {
 			ASTNode *idx = arena_alloc(p->arena, sizeof(ASTNode));
 			idx->type = NODE_LITERAL;
@@ -202,7 +200,7 @@ ASTNode *parser_destructuring_let(Parser *p) {
 		var_node->data.var_decl.is_orbit = 0;
 		var_node->data_type = val_expr->data_type;
 
-		if (p->decl_count < 1024) {
+		if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 			p->decls[p->decl_count].name = items[i].var_name;
 			p->decls[p->decl_count].node = var_node;
 			p->decl_count++;
@@ -353,7 +351,8 @@ void parser_const_decl(Parser *p, ASTNode ***tail, const char *prefix,
 	node->is_pub = is_pub;
 	node->module_name = p->cur_module;
 
-	if (p->decl_count < 1024) {
+	if (prefix) parser_register_impl_member(p,node);
+	else if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 		p->decls[p->decl_count].name = mangled;
 		p->decls[p->decl_count].node = node;
 		p->decl_count++;
@@ -515,7 +514,7 @@ ASTNode *parser_variables_statement(Parser *p, int stmt_line, int is_c_style_dec
             node->data.var_decl.name=name; node->data.var_decl.init=init;
             node->data.var_decl.is_orbit=is_orbit; node->data.var_decl.is_const=is_const;
             node->data_type=type;
-            if (p->decl_count>=1024) { parser_report_error(p,"too many visible declarations"); return NULL; }
+            PARSER_GROW(p,decls,p->decl_count+1);
             p->decls[p->decl_count].name=name; p->decls[p->decl_count++].node=node;
             if (is_orbit) parser_register_dependencies(p,init,node);
             *tail=node; tail=&node->next;

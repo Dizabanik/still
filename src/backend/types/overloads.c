@@ -1,33 +1,9 @@
 #include "backend/internal.h"
 
-static char *overload_mangled_name(StillCompiler *c, const char *bare, ASTNode *args);
-
-// --- Function overloading --------------------------------------------
-
-// Structural type equality for overload resolution: kinds must match,
-// element/inner types recursively.
-int wky_types_same(Type *a, Type *b) {
-	while (a && b) {
-		if (a->kind != b->kind)
-			return 0;
-		if (a->kind==TYPE_RESULT && !wky_types_same(a->error,b->error)) return 0;
-        if (a->kind == TYPE_STRUCT || a->kind == TYPE_ALIAS || a->kind == TYPE_ENUM ||
-			a->kind == TYPE_CHAN) {
-			const char *an = a->name, *bn = b->name;
-			if (an != bn && (!an || !bn || strcmp(an, bn) != 0))
-				return 0;
-			// Structs/chans have no further structure to compare here;
-			// the name is the identity.
-            return a->kind == TYPE_STRUCT || a->kind == TYPE_ALIAS || a->kind == TYPE_ENUM
-					   ? 1
-					   : wky_types_same(a->inner, b->inner);
-		}
-		if (a->kind == TYPE_ARRAY && a->array_len != b->array_len)
-			return 0;
-		a = a->inner;
-		b = b->inner;
-	}
-	return a == b; // both NULL ends the walk
+FunctionSignature *wky_source_signature(StillCompiler *c, LLVMValueRef function) {
+    for (FunctionSignature *signature = c->function_signatures; signature; signature = signature->next)
+        if (signature->function == function) return signature;
+    return NULL;
 }
 
 // Build `bare__t1_t2` from declared param types. Result is arena-owned.
@@ -43,92 +19,85 @@ static char *overload_mangled_name(StillCompiler *c, const char *bare, ASTNode *
 // Pass over all decls: register every NODE_FUNC_DECL whose bare name is
 // declared more than once (with distinct param lists). Called before the
 // emission walk so codegen_func_decl can rename overloads on the way by.
-void collect_overloads(StillCompiler *c, ASTNode *root) {
-	// Count decls per bare name.
-	struct { const char *name; int count; } names[64];
-	int nn = 0;
-	for (ASTNode *g = root; g; g = g->next) {
-		if (g->type != NODE_FUNC_DECL || !g->data.func.name)
-			continue;
-		int found = 0;
-		for (int i = 0; i < nn; i++) {
-			if (strcmp(names[i].name, g->data.func.name) == 0) {
-				names[i].count++;
-				found = 1;
-				break;
-			}
-		}
-		if (!found && nn < 64) {
-			names[nn].name = g->data.func.name;
-			names[nn].count = 1;
-			nn++;
-		}
-	}
-	// Register every fn sharing an overloaded name.
-	for (ASTNode *g = root; g; g = g->next) {
-		if (g->type != NODE_FUNC_DECL || !g->data.func.name)
-			continue;
-		int dup = 0;
-		for (int i = 0; i < nn; i++)
-			if (strcmp(names[i].name, g->data.func.name) == 0 &&
-				names[i].count > 1)
-				dup = 1;
-		if (!dup || c->overload_fn_count >= 64)
-			continue;
-		int np = 0;
-		for (ASTNode *a = g->data.func.args; a; a = a->next)
-			np++;
-		struct OverloadFn *of = &c->overload_fns[c->overload_fn_count];
-		of->bare = g->data.func.name;
-		of->decl = g;
-		of->mangled =
-			overload_mangled_name(c, g->data.func.name, g->data.func.args);
-		of->nparams = np;
-		of->params = arena_alloc(c->arena,
-								 sizeof(Type *) * (np > 0 ? np : 1));
-		int pi2 = 0;
-		for (ASTNode *a = g->data.func.args; a; a = a->next)
-			of->params[pi2++] = a->data_type;
-		c->overload_fn_count++;
-	}
-	// Record which bare names are overloaded for cheap call-site checks.
-	for (int i = 0; i < nn && c->overload_name_count < 32; i++) {
-		if (names[i].count > 1)
-			c->overload_names[c->overload_name_count++] =
-				(char *)names[i].name;
-	}
+static ASTNode **all_functions(StillCompiler *c, ASTNode *root, size_t *count) {
+    size_t total=0;
+    for (ASTNode *n=root; n; n=n->next) {
+        if (n->type==NODE_FUNC_DECL) ++total;
+        if (n->type==NODE_IMPL_BLOCK)
+            for (ASTNode *m=n->data.impl.methods; m; m=m->next)
+                if (m->type==NODE_FUNC_DECL) ++total;
+    }
+    ASTNode **functions=arena_alloc(c->arena,sizeof(*functions)*(total ? total : 1));
+    size_t i=0;
+    for (ASTNode *n=root; n; n=n->next) {
+        if (n->type==NODE_FUNC_DECL) functions[i++]=n;
+        if (n->type==NODE_IMPL_BLOCK)
+            for (ASTNode *m=n->data.impl.methods; m; m=m->next)
+                if (m->type==NODE_FUNC_DECL) functions[i++]=m;
+    }
+    *count=total; return functions;
 }
 
-// Pre-register every impl method as "Struct__method" so bodies can check
-// method existence regardless of emission order (operator overloading,
-// self_index). Also fills the overload registry's needs.
+static int compare_function_names(const void *left, const void *right) {
+    ASTNode *a=*(ASTNode *const*)left, *b=*(ASTNode *const*)right;
+    int names=strcmp(a->data.func.name,b->data.func.name);
+    if (names) return names;
+    return (a->declaration_offset>b->declaration_offset)-(a->declaration_offset<b->declaration_offset);
+}
+
+void collect_overloads(StillCompiler *c, ASTNode *root) {
+    size_t count=0;
+    ASTNode **functions=all_functions(c,root,&count);
+    qsort(functions,count,sizeof(*functions),compare_function_names);
+    c->overload_fns=arena_alloc(c->arena,sizeof(*c->overload_fns)*(count ? count : 1));
+    c->overload_names=arena_alloc(c->arena,sizeof(char*)*(count ? count : 1));
+    for (size_t begin=0; begin<count;) {
+        size_t end=begin+1;
+        while (end<count && !strcmp(functions[begin]->data.func.name,functions[end]->data.func.name)) ++end;
+        if (end-begin<2) { begin=end; continue; }
+        c->overload_names[c->overload_name_count++]=functions[begin]->data.func.name;
+        for (size_t i=begin; i<end; ++i) {
+            ASTNode *function=functions[i];
+            for (size_t j=begin; j<i; ++j) {
+                ASTNode *a=function->data.func.args, *b=functions[j]->data.func.args;
+                while (a && b && wky_types_same(wky_concrete_type(c,a->data_type),wky_concrete_type(c,b->data_type))) { a=a->next; b=b->next; }
+                if (!a && !b) { still_error(STILL_E_SCOPE,function,"duplicate function signature `%s`",function->data.func.name); exit(1); }
+            }
+            struct OverloadFn *entry=&c->overload_fns[c->overload_fn_count++];
+            entry->bare=function->data.func.name; entry->decl=function;
+            entry->mangled=overload_mangled_name(c,entry->bare,function->data.func.args);
+            for (ASTNode *a=function->data.func.args; a; a=a->next) ++entry->nparams;
+            entry->params=arena_alloc(c->arena,sizeof(Type*)*(entry->nparams ? entry->nparams : 1));
+            int index=0;
+            for (ASTNode *a=function->data.func.args; a; a=a->next) entry->params[index++]=wky_concrete_type(c,a->data_type);
+        }
+        begin=end;
+    }
+}
+
 void collect_impl_methods(StillCompiler *c, ASTNode *root) {
-	for (ASTNode *g = root; g; g = g->next) {
-		if (g->type != NODE_IMPL_BLOCK ||
-			c->impl_method_count >= 256)
-			continue;
-		for (ASTNode *m = g->data.impl.methods; m; m = m->next) {
-			if (m->type != NODE_FUNC_DECL || !m->data.func.name)
-				continue;
-			if (c->impl_method_count >= 256)
-				break;
-			// Impl methods are stored under their MANGLED name
-			// (`Grid__self_index_set`) -- the parser prefixes the struct
-			// when it builds the decl, matching how they're emitted.
-			c->impl_methods[c->impl_method_count++] =
-				arena_strdup(c->arena, m->data.func.name);
-		}
-	}
+    size_t count=0;
+    for (ASTNode *node=root; node; node=node->next)
+        if (node->type==NODE_IMPL_BLOCK)
+            for (ASTNode *method=node->data.impl.methods; method; method=method->next)
+                if (method->type==NODE_FUNC_DECL) ++count;
+    c->impl_methods=arena_alloc(c->arena,sizeof(char*)*(count ? count : 1));
+    for (ASTNode *node=root; node; node=node->next)
+        if (node->type==NODE_IMPL_BLOCK)
+            for (ASTNode *method=node->data.impl.methods; method; method=method->next)
+                if (method->type==NODE_FUNC_DECL)
+                    c->impl_methods[c->impl_method_count++]=method->data.func.name;
 }
 
 int impl_has_method(StillCompiler *c, const char *struct_name,
 					const char *method) {
 	if (!struct_name)
 		return 0;
-	char buf[256];
-	snprintf(buf, sizeof(buf), "%s__%s", struct_name, method);
+	size_t length=strlen(struct_name);
 	for (int i = 0; i < c->impl_method_count; i++)
-		if (strcmp(c->impl_methods[i], buf) == 0)
+		if (!strncmp(c->impl_methods[i],struct_name,length) &&
+			c->impl_methods[i][length]=='_' && c->impl_methods[i][length+1]=='_' &&
+			!strcmp(c->impl_methods[i]+length+2,method))
 			return 1;
 	return 0;
 }
@@ -144,45 +113,36 @@ int is_overloaded_name(StillCompiler *c, const char *bare) {
 // Find the overload whose param list matches the given argument types
 // exactly. Returns the mangled symbol or NULL. Ambiguity reports and exits.
 const char *resolve_overload(StillCompiler *c, ASTNode *call,
-							 const char *bare, ASTNode *args) {
-	Type *argt[16];
-	int na = 0;
-	for (ASTNode *a = args; a; a = a->next, na++) {
-		Type *at = a->data_type;
-		if (!at && a->type == NODE_VAR_REF) {
-			Scope *sv = scope_find(c, a->data.var_ref.name);
-			if (sv && sv->node && sv->node->data_type)
-				at = sv->node->data_type;
-		}
-		argt[na] = at;
-	}
-	struct OverloadFn *match = NULL;
-	int matches = 0;
-	for (int i = 0; i < c->overload_fn_count; i++) {
-		struct OverloadFn *of = &c->overload_fns[i];
-		if (strcmp(of->bare, bare) != 0)
-			continue;
-		if (of->nparams != na)
-			continue;
-		int ok = 1;
-		for (int pi = 0; pi < na && ok; pi++) {
-			if (!of->params[pi] || !argt[pi] ||
-				!wky_types_same(of->params[pi], argt[pi]))
-				ok = 0;
-		}
-		if (!ok)
-			continue;
-		match = of;
-		matches++;
-	}
-	if (matches == 1)
-		return match->mangled;
-	if (matches > 1) {
-		still_error(STILL_E_TYPE, call, "ambiguous call to `%s`: %d overloads "
-			  "match these argument types", bare, matches);
-		exit(1);
-	}
-	return NULL;
+    const char *bare, ASTNode *args) {
+    int count=0;
+    for (ASTNode *a=args; a; a=a->next) ++count;
+    struct OverloadFn *match=NULL;
+    int matches=0, best_cost=1000000;
+    for (int i=0; i<c->overload_fn_count; ++i) {
+        struct OverloadFn *entry=&c->overload_fns[i];
+        if (strcmp(entry->bare,bare) || entry->nparams!=count) continue;
+        ASTNode *position=args, *formal=entry->decl->data.func.args;
+        int cost=0, ok=1;
+        for (int j=0; j<count && ok; ++j,formal=formal->next) {
+            ASTNode *argument=NULL;
+            for (ASTNode *a=args; a; a=a->next)
+                if (a->has_arg_label && !strcmp(a->arg_label,formal->data.var_decl.name)) { argument=a; break; }
+            if (!argument) {
+                while (position && position->has_arg_label) position=position->next;
+                argument=position; if (position) position=position->next;
+            }
+            Type *actual=wky_resolve_type(c,wky_expr_type(c,argument));
+            Type *expected=entry->params[j];
+            if (actual && expected && wky_types_same(actual,expected)) continue;
+            if (actual && expected && expected->kind==TYPE_PTR && wky_types_same(actual,expected->inner)) { ++cost; continue; }
+            ok=0;
+        }
+        if (ok && cost<best_cost) { match=entry; best_cost=cost; matches=1; }
+        else if (ok && cost==best_cost) ++matches;
+    }
+    if (matches==1) return match->mangled;
+    if (matches>1) { still_error(STILL_E_TYPE,call,"ambiguous call to `%s`",bare); exit(1); }
+    return NULL;
 }
 
 // Count arguments at a call node (helper for overload diagnostics).
