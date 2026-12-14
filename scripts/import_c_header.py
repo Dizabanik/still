@@ -18,6 +18,7 @@ RESERVED = frozenset("""
 """.split())
 RECORD_KINDS = {"RecordDecl", "CXXRecordDecl"}
 QUALIFIERS = re.compile(r"\b(const|restrict|__restrict|__restrict__)\b")
+STD_INTEGER_ALIASES = re.compile(r"std::(u?int(?:8|16|32|64|_least\d+|_fast\d+|ptr|max)_t|size_t|ptrdiff_t)")
 
 
 def clang_call(command, *args, **kwargs):
@@ -89,7 +90,8 @@ class Header:
                 if record:
                     emitted_name = record.get("name") or name
                     self.records[name] = (record, emitted_name)
-                    self.records[f"struct {name}"] = (record, emitted_name)
+                    if not record.get("name"):
+                        self.records.setdefault(f"struct {name}", (record, emitted_name))
             elif kind == "FunctionDecl" and c_linkage and name:
                 self.functions[name] = node
 
@@ -116,7 +118,8 @@ class Header:
         if spelling in self.scalars:
             return self.scalars[spelling]
         # Standard C++ integer aliases reuse the corresponding C typedefs.
-        alias = spelling[5:] if spelling.startswith("std::") else spelling
+        standard = STD_INTEGER_ALIASES.fullmatch(spelling)
+        alias = standard[1] if standard else spelling
         if alias in self.aliases and alias not in active:
             return self.whisky_type(self.aliases[alias], (*active, alias))
         raise ValueError(f"unsupported C type {spelling!r}")

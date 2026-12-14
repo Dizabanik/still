@@ -36,6 +36,9 @@ struct __attribute__((packed)) Packet { uint8_t tag; Position pos; };
 struct Packet c_packet(struct Packet input, int8_t delta);
 int8_t c_byte(int8_t value);
 struct Bits { unsigned value : 3; };
+typedef struct { int32_t value; } Alias;
+struct Alias { double value; };
+struct Alias c_tagged(struct Alias value);
 """)
     (work / 'packet.hpp').write_text("""
 #include <cstdint>
@@ -59,6 +62,8 @@ extern "C" CppPacket cpp_packet(CppPacket input) { return {input.count + 1, inpu
     imported = run([sys.executable, IMPORTER, 'packet.h', '--function', 'c_packet', '--function', 'c_byte'], work)
     assert imported == run([sys.executable, IMPORTER, 'packet.h', '--function', 'c_packet', '--function', 'c_byte'], work)
     (work / 'c-bindings.wky').write_bytes(imported)
+    tagged = run([sys.executable, IMPORTER, 'packet.h', '--function', 'c_tagged'], work)
+    assert b'pub f64 value;' in tagged and b'c_tagged(Alias value)' in tagged, tagged
     run([sys.executable, IMPORTER, 'packet.hpp', '--function', 'cpp_packet', '-o', 'cpp-bindings.wky'], work)
     for path, option, name, diagnostic in [
             ('packet.h', '--record', 'Bits', b'ordinary layout'),
