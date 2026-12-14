@@ -124,15 +124,19 @@ static void slot_release(WkyDescriptor *d) {
  * thread can reject a reference without racing an owner freeing its payload. */
 static int alive(const WkyRef *r) {
     WkyDescriptor *d = r->descriptor;
-    return d && atomic_load_explicit(&d->thread, memory_order_acquire) == current_thread()
+    // A thread that has never allocated cannot own any live descriptor.
+    return d && thread_id && atomic_load_explicit(&d->thread, memory_order_acquire) == thread_id
         && atomic_load_explicit(&d->generation, memory_order_acquire) == r->generation;
 }
-static WkyDescriptor *validate(const WkyRef *r) {
-    if (!alive(r)) fail("stale reference or foreign thread");
+static WkyDescriptor *validate_extent(const WkyRef *r) {
     WkyDescriptor *d = r->descriptor;
     if (r->offset > d->bytes || r->extent > d->bytes - r->offset)
         fail("invalid reference extent");
     return d;
+}
+static WkyDescriptor *validate(const WkyRef *r) {
+    if (!alive(r)) fail("stale reference or foreign thread");
+    return validate_extent(r);
 }
 static int allocate(WkyRef *out, uint64_t count, uint64_t size, unsigned arena) {
     *out = (WkyRef){0};
@@ -762,19 +766,26 @@ void __wky_mem_slice(WkyRef *out, const WkyRef *r, uint64_t start, uint64_t end,
     if (!size || start > end || end > r->extent / size) fail("reference slice out of bounds");
     *out = (WkyRef){r->descriptor, r->generation, r->offset + start * size, (end-start)*size};
 }
-void *__wky_mem_try_pin(const WkyRef *r) {
-    if (!alive(r)) return NULL;
-    WkyDescriptor *d = validate(r);
+static void *pin_live(const WkyRef *r) {
+    WkyDescriptor *d = validate_extent(r);
     if (d->pins == UINT64_MAX) fail("stable guard count exhausted");
     ++d->pins;
     COUNT(pins);
     return (unsigned char *)d->data + r->offset;
 }
-void *__wky_mem_pin(const WkyRef *r) {
-    void *data = __wky_mem_try_pin(r);
-    if (!data) fail("stale reference or foreign thread");
-    return data;
+void *__wky_mem_try_pin(const WkyRef *r) {
+    return alive(r) ? pin_live(r) : NULL;
 }
+#ifdef __clang__
+__attribute__((always_inline))
+#endif
+void *__wky_mem_pin(const WkyRef *r) {
+    if (!alive(r)) fail("stale reference or foreign thread");
+    return pin_live(r);
+}
+#ifdef __clang__
+__attribute__((always_inline))
+#endif
 void __wky_mem_unpin(const WkyRef *r) {
     WkyDescriptor *d = validate(r);
     if (!d->pins) fail("unbalanced stable guard");

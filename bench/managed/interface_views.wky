@@ -1,0 +1,46 @@
+// Dispatch through two implementations over checked storage. The C twin
+// uses the same descriptor checks and pins and the same observable updates.
+fn u64 input(i32 arg) {
+    str text = std.process.arg_at(arg);
+    u64 value = 0;
+    for (i64 i = 0; i < text.len; i += 1) { value = value * 10 + (u64)text[i] - 48; }
+    return value;
+}
+
+interface Counter {
+    fn u64 add(self*, u64 amount);
+}
+struct Small { u64 value; }
+struct Large { [4]u64 data; }
+impl Small : Counter {
+    fn u64 add(self*, u64 amount) {
+        self.value = wrap_add(self.value, amount);
+        return self.value;
+    }
+}
+impl Large : Counter {
+    fn u64 add(self*, u64 amount) {
+        self.data[3] = wrap_add(self.data[3], 2 * amount);
+        return self.data[3];
+    }
+}
+
+fn main() {
+    u64 rounds = input(1), seed = input(2), period = input(3);
+    if (rounds > 100000000 || seed > 65535 || period < 1 || period > 256) { return 2; }
+    owner<Small> small = own(1);
+    owner<Large> large = own(1);
+    small[0].value = seed;
+    large[0].data[3] = seed;
+    [2]view<Counter> views = {borrow_interface(Counter, small), borrow_interface(Counter, large)};
+    u64 checksum = 0;
+    for (u64 i = 0; i < rounds; i += 1) {
+        u64 amount = (seed + i) % period + 1;
+        checksum = wrap_add(checksum, views[(seed + i) & 1].add(amount));
+    }
+    u64 final = wrap_add(small[0].value, large[0].data[3]);
+    release(large);
+    release(small);
+    println("{checksum} {final} {mem_metric(0)} {mem_metric(1)} {mem_metric(2)} {mem_metric(3)} {mem_metric(5)} {mem_metric(7)} {mem_metric(4)} {mem_metric(8)}");
+    return 0;
+}

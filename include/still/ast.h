@@ -36,7 +36,8 @@ typedef enum {
 	TYPE_OPTION,
 	TYPE_RESULT,
 	TYPE_RESOURCE,
-	TYPE_INTERFACE_BOX
+	TYPE_INTERFACE_BOX,
+	TYPE_INTERFACE_VIEW
 } TypeKind;
 
 typedef struct Type {
@@ -187,6 +188,7 @@ struct ASTNode {
             int type_param_count;
 			int has_receiver;
 			int is_constructor, is_destructor;
+			int is_c_abi;
 			int storage_effect; // 0 unknown, 1 preserves allocations, 2 may invalidate
 		} func;
 		struct {
@@ -367,6 +369,7 @@ struct ASTNode {
 			Type *ret_type;   // declared return type
 			ASTNode *args;    // NODE_VAR_DECL chain: name + data_type
 			int is_variadic;
+			int is_c_abi;
 		} extern_fn;
 		struct {
 			char *asm_template;   // instruction string(s)

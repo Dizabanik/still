@@ -1,0 +1,12 @@
+interface Readable { fn i32 read(self*); }
+struct Cell { i32 value; }
+impl Cell : Readable {
+    fn i32 read(self*) { return self.value; }
+}
+
+fn main() {
+    owner<Cell> cells = own(1);
+    let empty = cells + 1;
+    let unused = borrow_interface(Readable, empty);
+    return 0;
+}

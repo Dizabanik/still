@@ -12,6 +12,7 @@ static int contains(StillCompiler *c, Type *t, int owners_only, Type **path, uns
     t = wky_resolve_type(c, t);
     if (t->borrowed && (t->kind==TYPE_PTR || t->kind==TYPE_AMP)) return 0;
     if (t->kind==TYPE_CHAN || t->kind==TYPE_INTERFACE_BOX) return 1; /* the aggregate owns its separately allocated payload */
+    if (t->kind==TYPE_INTERFACE_VIEW) return !owners_only;
     if (owners_only ? wky_is_owner(t) : wky_is_managed(t)) return 1;
     if (t->kind == TYPE_REF) return 0; /* its referent is not embedded */
     for (unsigned i=0; i<depth; ++i)
@@ -169,7 +170,8 @@ ASTNode *wky_struct_destructor(StillCompiler *c, Type *type) {
 static int managed_element(StillCompiler *c, Type *t, int depth) {
     if (!t || depth>64) return 0;
     t=wky_resolve_type(c,t);
-    if (t->kind==TYPE_OWNER || t->kind==TYPE_REF || t->kind==TYPE_HANDLE || t->kind==TYPE_RESOURCE || t->kind==TYPE_INTERFACE_BOX ||
+    if (t->kind==TYPE_OWNER || t->kind==TYPE_REF || t->kind==TYPE_HANDLE || t->kind==TYPE_RESOURCE ||
+        t->kind==TYPE_INTERFACE_BOX || t->kind==TYPE_INTERFACE_VIEW ||
         (t->kind>=TYPE_BOOL && t->kind<=TYPE_F64)) return 1;
     if (t->kind==TYPE_ARRAY) return managed_element(c,t->inner,depth+1);
     if (t->kind==TYPE_CHAN) return managed_element(c,t->inner,depth+1);
@@ -227,11 +229,13 @@ void wky_memory_defer(StillCompiler *c, LLVMValueRef slot, int unpin) {
 LLVMValueRef wky_memory_borrow_pin(StillCompiler *c, ASTNode *node, LLVMValueRef reference) {
     for (StableFrame *frame=c->stable_stack; frame; frame=frame->next)
         if (frame->reference==reference) return NULL;
-    LLVMValueRef guard=spill(c,reference);
-    LLVMValueRef data = call_runtime(c,node,"__wky_mem_pin",ptr(c),&guard,1);
-    wky_memory_defer(c,guard,1);
+    return wky_memory_pin(c,node,spill(c,reference));
+}
+LLVMValueRef wky_memory_pin(StillCompiler *c, ASTNode *node, LLVMValueRef slot) {
+    LLVMValueRef data = call_runtime(c,node,"__wky_mem_pin",ptr(c),&slot,1);
+    wky_memory_defer(c,slot,1);
     c->defer_stack->memory_data = data;
-    return guard;
+    return slot;
 }
 /* Keep the probe non-trapping for conditional or zero-trip accesses.
  * Only slots visible before the loop have a dominating descriptor. */
@@ -494,11 +498,7 @@ LLVMValueRef wky_memory_binary(StillCompiler *c, ASTNode *n) {
     error(c,n,"managed references support equality and forward offsets within their extent");
     return NULL;
 }
-LLVMValueRef wky_codegen_interface_box(StillCompiler *c, ASTNode *call) {
-    ASTNode *arg = call->data.call.args;
-    Type *type = wky_expr_type(c,arg);
-    LLVMTypeRef payload = get_llvm_type(c,type);
-    if (!managed_element(c,type,0)) error(c,call,"interface boxing requires a struct supported in managed storage");
+static LLVMValueRef interface_table(StillCompiler *c, ASTNode *call) {
     int count = call->data.call.interface_method_count;
     LLVMValueRef *methods = arena_alloc(c->arena,(count ? count : 1) * sizeof(*methods));
     for (int i = 0; i < count; ++i) {
@@ -513,29 +513,54 @@ LLVMValueRef wky_codegen_interface_box(StillCompiler *c, ASTNode *call) {
     LLVMSetLinkage(table,LLVMPrivateLinkage);
     LLVMSetGlobalConstant(table,1);
     LLVMSetUnnamedAddress(table,LLVMGlobalUnnamedAddr);
+    return table;
+}
 
+static LLVMValueRef interface_address(StillCompiler *c, ASTNode *call, LLVMValueRef reference, LLVMValueRef size) {
+    LLVMValueRef args[6];
+    for (unsigned i = 0; i < 4; ++i)
+        args[i] = LLVMBuildExtractValue(c->builder,reference,i,"reference_part");
+    args[4] = constant(c,0);
+    args[5] = size;
+    return call_runtime(c,call,"__wky_mem_address",ptr(c),args,6);
+}
+
+static LLVMValueRef box_interface_receiver(StillCompiler *c, ASTNode *call, ASTNode *arg,
+                                           Type *type, LLVMValueRef size) {
     LLVMValueRef value = codegen_expr(c,arg);
-    LLVMTypeRef rt = ref_type(c), i32 = LLVMInt32TypeInContext(c->context);
-    LLVMValueRef slot = create_entry_block_alloca(c,rt,"boxed_owner");
-    // Reserve one byte even for a zero-sized receiver, so it has a checked address.
-    uint64_t bytes = LLVMABISizeOfType(c->target_data,payload);
-    LLVMValueRef size = constant(c,bytes ? bytes : 1);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(c->context);
+    LLVMValueRef slot = create_entry_block_alloca(c,ref_type(c),"boxed_owner");
     int hooks = wky_value_contains_lifecycle(c,type);
     LLVMValueRef args[] = {slot,constant(c,1),hooks ? wky_memory_layout(c,type) : size};
     LLVMValueRef ok = call_runtime(c,call,hooks ? "__wky_mem_alloc_values" : "__wky_mem_alloc",i32,args,3);
     emit_check_or_trap(c,call,cond_to_bool(c,ok),"interface allocation failed");
     LLVMValueRef owner = wky_memory_load(c,slot,"interface_owner");
-    LLVMValueRef address_args[6];
-    for (unsigned i = 0; i < 4; ++i)
-        address_args[i] = LLVMBuildExtractValue(c->builder,owner,i,"box_part");
-    address_args[4] = constant(c,0);
-    address_args[5] = size;
-    LLVMValueRef storage = call_runtime(c,call,"__wky_mem_address",ptr(c),address_args,6);
+    LLVMValueRef storage = interface_address(c,call,owner,size);
     if (wky_contains_managed(c,type,1)) wky_memory_store_value(c,storage,value,type,owner);
     else LLVMBuildStore(c->builder,value,storage);
-    LLVMValueRef box = LLVMGetUndef(get_llvm_type(c,call->data_type));
-    box = LLVMBuildInsertValue(c->builder,box,owner,0,"box_owner");
-    return LLVMBuildInsertValue(c->builder,box,table,1,"interface_box");
+    return owner;
+}
+
+LLVMValueRef wky_codegen_interface_value(StillCompiler *c, ASTNode *call) {
+    ASTNode *arg = call->data.call.args;
+    int borrowed = call->data_type->kind == TYPE_INTERFACE_VIEW;
+    Type *type = wky_expr_type(c,arg);
+    if (borrowed) type = wky_resolve_type(c,type->inner);
+    if (!managed_element(c,type,0)) error(c,call,"dynamic interfaces require a struct supported in managed storage");
+    // A checked address needs at least one byte, even for an empty boxed struct.
+    uint64_t bytes = LLVMABISizeOfType(c->target_data,get_llvm_type(c,type));
+    LLVMValueRef size = constant(c,bytes ? bytes : 1);
+    LLVMValueRef reference;
+    if (borrowed) {
+        reference = wky_memory_value(c,arg);
+        // An empty or one-past reference cannot supply a self*.
+        interface_address(c,call,reference,size);
+    } else {
+        reference = box_interface_receiver(c,call,arg,type,size);
+    }
+    LLVMValueRef value = LLVMGetUndef(get_llvm_type(c,call->data_type));
+    value = LLVMBuildInsertValue(c->builder,value,reference,0,"interface_reference");
+    return LLVMBuildInsertValue(c->builder,value,interface_table(c,call),1,"interface_value");
 }
 
 static LLVMValueRef resource_builtin(StillCompiler *c, ASTNode *n, int adopt) {

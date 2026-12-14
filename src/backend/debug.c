@@ -290,11 +290,16 @@ void still_di_set_location(StillCompiler *c, int line) {
 	if (line>0) c->source_line=line;
 	if (!c->di_builder || !c->current_func || line <= 0)
 		return;
+	LLVMMetadataRef scope = LLVMGetSubprogram(c->current_func);
+	if (!scope) {
+		LLVMSetCurrentDebugLocation2(c->builder,NULL);
+		return;
+	}
 	const char *file=c->source_filename;
 	still_diag_location(line,&file,&line);
 	c->di_line = line;
 	LLVMMetadataRef loc = LLVMDIBuilderCreateDebugLocation(
-		c->context, line, 0, LLVMGetSubprogram(c->current_func), NULL);
+		c->context, line, 0, scope, NULL);
 	LLVMSetCurrentDebugLocation2(c->builder, loc);
 }
 

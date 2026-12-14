@@ -38,21 +38,25 @@ ASTNode *parse_program(Parser *p) {
 				goto parse_soa_struct;
 		} else if (p->cur.type == TOK_EXTERN) {
 			// extern "c" fn ret name(args...);  -- a C symbol declaration.
-			// No body is parsed or emitted; the linker resolves it. Exact
-			// prototypes matter (a wrong one is UB), so the declared types
-			// flow straight into the LLVM function type.
+			// The linker resolves the symbol. By-value records get an ABI
+			// adapter for the exact prototype declared here.
 			parser_advance(p);
-			char *cc = NULL;
 			if (p->cur.type == TOK_STRING_LIT) {
-				cc = p->cur.text;
+				if (strcmp(p->cur.text,"c")) {
+					parser_report_error(p,"extern supports only the \"c\" ABI");
+					break;
+				}
 				parser_advance(p);
 			}
+			int c_abi = p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text,"c_abi");
+			if (c_abi) parser_advance(p);
 			parser_consume(p, TOK_FN, "Expected 'fn' after extern");
 
 			Type *ret_type = NULL;
 			if (parser_is_type_token(p->cur.type)) {
 				Token next = lexer_peek(p->lexer);
-				if (next.type == TOK_IDENTIFIER)
+				if (next.type == TOK_IDENTIFIER || next.type == TOK_STAR || next.type == TOK_LANGLE ||
+					next.type == TOK_AMP || next.type == TOK_COLON || p->cur.type == TOK_LBRACKET)
 					ret_type = parser_type(p);
 			}
 			char *fn_name = p->cur.text;
@@ -117,7 +121,7 @@ ASTNode *parse_program(Parser *p) {
 			node->data.extern_fn.ret_type = ret_type;
 			node->data.extern_fn.args = args_head;
 			node->data.extern_fn.is_variadic = is_variadic;
-			(void)cc; // v1: only the C ABI exists; kept for future ABIs
+			node->data.extern_fn.is_c_abi = c_abi;
 			*tail = node;
 			tail = &node->next;
 

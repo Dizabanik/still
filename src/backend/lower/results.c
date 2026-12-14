@@ -9,7 +9,8 @@ char *wky_type_key(StillCompiler *c, Type *type) {
     if (!type) return "void";
     char *inner=type->inner ? wky_type_key(c,type->inner) : "";
     char *error=type->error ? wky_type_key(c,type->error) : "";
-    const char *name=(type->kind==TYPE_STRUCT || type->kind==TYPE_ALIAS || type->kind==TYPE_ENUM) && type->name ? type->name : "";
+    const char *name=(type->kind==TYPE_STRUCT || type->kind==TYPE_ALIAS || type->kind==TYPE_ENUM ||
+                      type->kind==TYPE_INTERFACE_BOX || type->kind==TYPE_INTERFACE_VIEW) && type->name ? type->name : "";
     size_t size=strlen(inner)+strlen(error)+strlen(name)+96;
     char *key=arena_alloc(c->arena,size);
     snprintf(key,size,"k%d_n%zu_%s_a%ld_i%zu_%s_e%zu_%s",type->kind,

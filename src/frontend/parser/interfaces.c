@@ -221,8 +221,8 @@ int parser_requirements_include(TypeRequirement *all, TypeRequirement *required)
     return 1;
 }
 
-/* Dynamic calls use an owning type-erased allocation. A table entry can
- * safely share the concrete method ABI only if Self is confined to self*. */
+/* A dynamic table entry can share the concrete method ABI only if Self
+ * is confined to self*. */
 static int uses_interface_self(Type *type, const char *name) {
     if (!type) return 0;
     if (type->kind == TYPE_ALIAS || (type->kind == TYPE_STRUCT && type->name && !strcmp(type->name, name)))
@@ -256,17 +256,17 @@ static ParserInterface *dynamic_interface(Parser *p, const char *name) {
             !method->data.func.args->data_type->borrowed ||
             method->data.func.args->data_type->kind != TYPE_PTR ||
             uses_interface_self(method->data.func.ret_type, name)) {
-            parser_report_error_code(p, STILL_E_TYPE, "dyn<%s> requires borrowed self* methods with concrete signatures", name);
+            parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' requires borrowed self* methods with concrete signatures", name);
             return NULL;
         }
         for (ASTNode *arg = method->data.func.args->next; arg; arg = arg->next)
             if (uses_interface_self(arg->data_type, name) || arg->data_type->borrowed) {
-                parser_report_error_code(p, STILL_E_TYPE, "dyn<%s> requires concrete method parameters", name);
+                parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' requires concrete method parameters", name);
                 return NULL;
             }
         for (ASTNode *prior = interface->members; prior != method; prior = prior->next)
             if (prior->type == NODE_FUNC_DECL && !strcmp(prior->data.func.name, method->data.func.name)) {
-                parser_report_error_code(p, STILL_E_TYPE, "dyn<%s> does not support overloaded methods", name);
+                parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' does not support overloaded methods", name);
                 return NULL;
             }
     }
@@ -274,12 +274,11 @@ static ParserInterface *dynamic_interface(Parser *p, const char *name) {
 }
 
 int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *args) {
-    if (!p->interface_count && !(callee->type == NODE_VAR_REF &&
-        !strcmp(callee->data.var_ref.name,"box_interface"))) return 0;
     if (callee->type == NODE_MEMBER_ACCESS) {
+        if (!p->interface_count) return 0;
         ASTNode *receiver = callee->data.member_access.object;
         Type *type = parser_deduce_node_type(p, receiver);
-        if (!type || type->kind != TYPE_INTERFACE_BOX) return 0;
+        if (!type || (type->kind != TYPE_INTERFACE_BOX && type->kind != TYPE_INTERFACE_VIEW)) return 0;
         ParserInterface *interface = dynamic_interface(p, type->name);
         if (!interface) return 1;
         int index = 0;
@@ -310,17 +309,28 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
         parser_report_error_code(p, STILL_E_MEMBER, "no method '%s' on interface '%s'", callee->data.member_access.member, type->name);
         return 1;
     }
-    if (callee->type != NODE_VAR_REF || strcmp(callee->data.var_ref.name, "box_interface")) return 0;
+    if (callee->type != NODE_VAR_REF) return 0;
+    const char *builtin = callee->data.var_ref.name;
+    int borrowed = !strcmp(builtin, "borrow_interface");
+    if (!borrowed && strcmp(builtin, "box_interface")) return 0;
     if (!args || !args->next || args->next->next || args->type != NODE_VAR_REF) {
-        parser_report_error_code(p, STILL_E_ARITY, "box_interface expects an interface name and a struct value");
+        parser_report_error_code(p, STILL_E_ARITY, "%s expects an interface name and %s", builtin,
+                                 borrowed ? "a checked reference or owner" : "a struct value");
         return 1;
     }
     if (p->type_parameter_count && !p->type_bindings) return 0;
     ParserInterface *interface = dynamic_interface(p, args->data.var_ref.name);
     if (!interface) return 1;
     Type *type = parser_deduce_node_type(p, args->next);
+    if (borrowed) {
+        if (!type || (type->kind != TYPE_REF && type->kind != TYPE_OWNER)) {
+            parser_report_error_code(p, STILL_E_TYPE, "borrow_interface requires ref<T> or owner<T> of a concrete struct");
+            return 1;
+        }
+        type = type->inner;
+    }
     if (!type || type->kind != TYPE_STRUCT || !type->name) {
-        parser_report_error_code(p, STILL_E_TYPE, "box_interface requires a concrete struct");
+        parser_report_error_code(p, STILL_E_TYPE, "%s requires a concrete struct", builtin);
         return 1;
     }
     parser_require_impls(p, type->name);
@@ -357,7 +367,7 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
     call->data.call.interface_methods = methods;
     call->data.call.interface_method_count = count;
     call->data_type = arena_alloc(p->arena, sizeof(Type));
-    *call->data_type = (Type){.kind=TYPE_INTERFACE_BOX,.name=interface->name};
+    *call->data_type = (Type){.kind=borrowed ? TYPE_INTERFACE_VIEW : TYPE_INTERFACE_BOX,.name=interface->name};
     return 1;
 }
 

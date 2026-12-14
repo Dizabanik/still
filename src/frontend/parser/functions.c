@@ -8,7 +8,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	int attr_noalloc = 0;
 	int attr_nocapture = 0;
 	int attr_unsafe=0;
-    int constructor = 0, destructor = 0;
+    int constructor = 0, destructor = 0, c_abi = 0;
 	unsigned fp_permissions = 0;
 	while (p->cur.type == TOK_ATTRIBUTE) {
 		if (strcmp(p->cur.text, "test") == 0)
@@ -22,6 +22,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		else if (!strcmp(p->cur.text,"unsafe")) attr_unsafe=1;
         else if (!strcmp(p->cur.text,"construct")) constructor=1;
         else if (!strcmp(p->cur.text,"destroy")) destructor=1;
+        else if (!strcmp(p->cur.text,"c_abi")) c_abi=1;
 		else if (strcmp(p->cur.text, "fp_contract") == 0)
 			fp_permissions |= 1;
 		else if (strcmp(p->cur.text, "fp_reassoc") == 0)
@@ -259,6 +260,12 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
     }
     fn_node->data.func.is_constructor = constructor;
     fn_node->data.func.is_destructor = destructor;
+    if (c_abi && (!is_pub || prefix || p->reading_interface || parameter_count || is_drip || attr_is_test ||
+        !strcmp(func_name,"main"))) {
+        parser_report_error_code(p, STILL_E_TYPE, "@c_abi requires a public, concrete top-level function other than main");
+        return;
+    }
+    fn_node->data.func.is_c_abi = c_abi;
 
 	if (is_drip && (p->reading_interface || (args_head && args_head->data_type->borrowed))) {
 		parser_report_error(p,"coroutines require a checked ref receiver instead of borrowing self* across suspension");

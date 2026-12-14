@@ -788,6 +788,24 @@
       "diagnostic": "does not implement 'Readable'"
     },
     {
+      "id": "dynamic-view-reject-stack-value",
+      "kind": "reject",
+      "source": "interface Reader { fn i32 get(self*); } struct Cell {i32 value;} impl Cell : Reader {fn i32 get(self*){return self.value;}} fn main(){Cell cell={};let reader=borrow_interface(Reader,cell);return 0;}\n",
+      "diagnostic": "requires ref<T> or owner<T>"
+    },
+    {
+      "id": "dynamic-view-distinct-interface-types",
+      "kind": "reject",
+      "source": "interface Reader {} interface Writer {} struct Cell {i32 value;} impl Cell : Reader {} fn main(){owner<Cell> cell=own(1);view<Writer> view=borrow_interface(Reader,cell);return 0;}\n",
+      "diagnostic": "managed references cannot be cast"
+    },
+    {
+      "id": "dynamic-view-reject-foreign-representation",
+      "kind": "reject",
+      "source": "interface Reader {} extern \"c\" fn void consume(view<Reader> view); fn main(){return 0;}\n",
+      "diagnostic": "extern parameters cannot expose managed representations"
+    },
+    {
       "id": "dynamic-interface-reject-dependent-signature",
       "kind": "reject",
       "source": "interface Readable { alias Item; fn Readable::Item read(self*); } struct Small {} impl Small : Readable {alias Item=i32;fn i32 read(self*){return 0;}} fn main(){let x=box_interface(Readable, Small{});return 0;}\n",
@@ -854,10 +872,46 @@
       "diagnostic": "packed field cannot supply an aligned pointer"
     },
     {
-      "id": "c-layout-reject-by-value-extern",
+      "id": "c-layout-reject-ordinary-record-by-value",
       "kind": "reject",
-      "source": "@c_layout struct Cell{i32 n;} extern \"c\" fn Cell get_cell(); fn main(){return 0;}\n",
-      "diagnostic": "foreign records must cross the C ABI by pointer"
+      "source": "struct Cell{i32 n;} extern \"c\" fn Cell get_cell(); fn main(){return 0;}\n",
+      "diagnostic": "C ABI return type must be.*@c_layout record"
+    },
+    {
+      "id": "c-layout-reject-untyped-by-value-call",
+      "kind": "reject",
+      "source": "@c_layout struct Pair{i32 x;i32 y;} @c_layout struct Other{i64 value;} extern \"c\" fn i32 sum(Pair pair); fn main(){Other other={};unsafe{return sum(other);}}\n",
+      "diagnostic": "incompatible aggregate types"
+    },
+    {
+      "id": "c-layout-reject-variadic-with-record",
+      "kind": "reject",
+      "source": "@c_layout struct Pair {i32 a;i32 b;} extern \"c\" fn i32 sum(Pair pair, ...); fn main(){return 0;}\n",
+      "diagnostic": "variadic C calls with ABI adapters require a fixed-signature wrapper"
+    },
+    {
+      "id": "c-layout-reject-unsafe-call-outside-unsafe",
+      "kind": "reject",
+      "source": "@c_layout struct Pair {i32 a;i32 b;} extern \"c\" fn i32 sum(Pair pair); fn main(){Pair pair={};return sum(pair);}\n",
+      "diagnostic": "calling foreign code requires an unsafe block"
+    },
+    {
+      "id": "c-layout-reject-checked-export",
+      "kind": "reject",
+      "source": "@c_abi pub fn void example(ref<i32> value) {} fn main(){return 0;}\n",
+      "diagnostic": "C ABI parameters must be C scalars"
+    },
+    {
+      "id": "c-layout-reject-symbol-collision",
+      "kind": "reject",
+      "source": "@c_layout struct Pair {i32 a;i32 b;} extern \"c\" fn Pair transform(Pair pair); @c_abi pub fn Pair transform(Pair pair){return pair;} fn main(){return 0;}\n",
+      "diagnostic": "duplicate native function"
+    },
+    {
+      "id": "c-layout-reject-overloaded-export",
+      "kind": "reject",
+      "source": "@c_layout struct Pair {i32 a;i32 b;} @c_abi pub fn Pair transform(Pair pair){return pair;} fn i32 transform(i32 number){return number;} fn main(){return 0;}\n",
+      "diagnostic": "must have a unique native symbol"
     }
   ]
 }

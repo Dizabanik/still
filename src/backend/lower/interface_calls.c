@@ -2,11 +2,6 @@
 
 LLVMValueRef wky_dynamic_interface_call(StillCompiler *c, ASTNode *call) {
     ASTNode *method = call->data.call.interface_method, *receiver = call->data.call.args;
-    wky_require_mutable(c,receiver);
-    if (receiver->type != NODE_VAR_REF && receiver->type != NODE_MEMBER_ACCESS &&
-        receiver->type != NODE_INDEX && receiver->type != NODE_DEREF) {
-        still_error(STILL_E_TYPE,receiver,"bind the dynamic interface before calling a method"); exit(1);
-    }
     unsigned count = 1;
     for (ASTNode *arg = method->data.func.args->next; arg; arg = arg->next) ++count;
     LLVMTypeRef *types = arena_alloc(c->arena,count * sizeof(*types));
@@ -21,15 +16,28 @@ LLVMValueRef wky_dynamic_interface_call(StillCompiler *c, ASTNode *call) {
         types[index++] = get_llvm_type(c,arg->data_type);
     }
 
-    LLVMValueRef slot = get_address(c,receiver,NULL);
-    LLVMValueRef box = LLVMBuildLoad2(c->builder,get_llvm_type(c,wky_expr_type(c,receiver)),slot,"interface");
-    LLVMValueRef owner = LLVMBuildExtractValue(c->builder,box,0,"interface_owner");
+    Type *receiver_type = wky_expr_type(c,receiver);
+    LLVMValueRef interface;
+    if (receiver_type->kind == TYPE_INTERFACE_BOX) {
+        wky_require_mutable(c,receiver);
+        if (receiver->type != NODE_VAR_REF && receiver->type != NODE_MEMBER_ACCESS &&
+            receiver->type != NODE_INDEX && receiver->type != NODE_DEREF) {
+            still_error(STILL_E_TYPE,receiver,"bind the dynamic interface before calling a method"); exit(1);
+        }
+        LLVMValueRef slot = get_address(c,receiver,NULL);
+        interface = LLVMBuildLoad2(c->builder,get_llvm_type(c,receiver_type),slot,"interface");
+    } else {
+        interface = codegen_expr(c,receiver);
+    }
+    LLVMValueRef reference = LLVMBuildExtractValue(c->builder,interface,0,"interface_reference");
     DeferFrame *saved = c->defer_stack;
     // The dynamic target and argument evaluation can reach aliases. Keep
     // the payload alive across both, even if they can release its container.
-    LLVMValueRef guard = wky_memory_borrow_pin(c,call,owner);
+    LLVMValueRef slot = create_entry_block_alloca(c,LLVMTypeOf(reference),"interface_pin");
+    LLVMBuildStore(c->builder,reference,slot);
+    LLVMValueRef guard = wky_memory_pin(c,call,slot);
     values[0] = c->defer_stack->memory_data;
-    LLVMValueRef table = LLVMBuildExtractValue(c->builder,box,1,"interface_table");
+    LLVMValueRef table = LLVMBuildExtractValue(c->builder,interface,1,"interface_table");
     LLVMValueRef offset = LLVMConstInt(LLVMInt64TypeInContext(c->context),call->data.call.interface_method_count,0);
     LLVMValueRef field = LLVMBuildGEP2(c->builder,pointer,table,&offset,1,"interface_method_slot");
     LLVMValueRef target = LLVMBuildLoad2(c->builder,pointer,field,"interface_method");

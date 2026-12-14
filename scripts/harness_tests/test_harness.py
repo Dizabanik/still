@@ -162,14 +162,19 @@ class HarnessTests(unittest.TestCase):
                     owned=sum(x*4+(3 if x%period else 0) for x in data)
                     queued=sum(x*(i%97+7) for i,x in enumerate(data))
                     counter,partial_sum=seed,0
+                    dynamic, dynamic_sum = [seed, seed], 0
                     for x in data:
                         counter+=x%period+1
                         partial_sum+=counter
+                        lane = x % 2
+                        dynamic[lane] += (x % period + 1) * (lane + 1)
+                        dynamic_sum += dynamic[lane]
                     for name,checksum,counted in (
                             ('typed_result',result,len(failures)),
                             ('owned_enum',owned,rounds-len(failures)),
                             ('owned_channel',queued,rounds),
-                            ('struct_methods',partial_sum,counter)):
+                            ('struct_methods',partial_sum,counter),
+                            ('interface_views', dynamic_sum, sum(dynamic))):
                         actual=semantics_oracle(name,rounds,seed,period,True)
                         self.assertEqual(actual[:2],[checksum,counted])
                         self.assertEqual(actual[2],actual[3])

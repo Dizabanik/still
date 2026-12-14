@@ -95,6 +95,18 @@ def semantics_oracle(workload, rounds, seed, parameter, instrumented):
             checksum += increment * (occurrences * (rounds - residue)
                                      - parameter * occurrences * (occurrences - 1) // 2)
         allocations, peak, cloned, checks = 1, 8, 0, rounds + 2
+    elif workload == 'interface_views':
+        counted, checksum = 2 * seed, rounds * seed
+        for lane in range(2):
+            turns = (rounds + 1 - lane) // 2
+            scale = 1 + ((seed + lane) % 2)
+            for residue in range(min(turns, parameter)):
+                occurrences = (turns - 1 - residue) // parameter + 1
+                increment = ((seed + lane + 2 * residue) % parameter + 1) * scale
+                counted += occurrences * increment
+                checksum += increment * (occurrences * (turns - residue)
+                                         - parameter * occurrences * (occurrences - 1) // 2)
+        allocations, peak, cloned, checks = 2, 40, 0, 6
     else:
         raise ValueError(workload)
     return [checksum % 2**64, counted, allocations, allocations, 0, peak, cloned,

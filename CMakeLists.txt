@@ -97,6 +97,7 @@ target_compile_options(still PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS}
 target_link_libraries(still PRIVATE ${LLVM_LIBS})
 set_target_properties(still PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}" INSTALL_RPATH "${LLVM_LIBDIR}")
 install(TARGETS still RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(PROGRAMS scripts/import_c_header.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME still-import-header)
 install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still)
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 

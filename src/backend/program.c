@@ -3,10 +3,9 @@
 #include <llvm-c/Linker.h>
 #include <llvm-c/Error.h>
 #include <wky_runtime_bc.h>
-/* Embedded runtime bitcode uses the compiler's target and SDK metadata. The
- * print runtime may have been generated with an older SDK; its code is linked
- * for this host, so reconcile that descriptive flag before module linking. */
-static void runtime_target(StillCompiler *c,LLVMModuleRef runtime) {
+/* The runtimes and C adapters all use the host ABI. Reconcile descriptive
+ * metadata if one was compiled against a different SDK. */
+void wky_match_linked_module_target(StillCompiler *c,LLVMModuleRef runtime) {
 	LLVMSetTarget(runtime,LLVMGetTarget(c->module));
 	LLVMSetModuleDataLayout(runtime,c->target_data);
 	LLVMMetadataRef sdk=LLVMGetModuleFlag(c->module,"SDK Version",11);
@@ -45,7 +44,7 @@ static void emit_runtime_global_inits(StillCompiler *c,
 // Lower a top-level `let x = ...;` / `[N]i32 arr = {...};` declaration into a
 // module-level global. Constant initializers become LLVM constants (zero
 // runtime cost, folded into every use); anything else gets queued for the
-// synthesized `wky_globals_init` that main() calls first.
+// synthesized `wky_globals_init` called by the entry point or native loader.
 static void codegen_global_decl(StillCompiler *c, ASTNode *n,
                                 PendingGlobalInit **pending) {
     wky_check_value_type(c,n,n->data_type);
@@ -134,6 +133,7 @@ static void emit_runtime_global_inits(StillCompiler *c,
 	*init_fn_type = LLVMFunctionType(LLVMVoidTypeInContext(c->context), NULL,
 									 0, 0);
 	*init_fn = LLVMAddFunction(c->module, "wky_globals_init", *init_fn_type);
+	LLVMSetLinkage(*init_fn,LLVMInternalLinkage);
 	unsigned nw_id = LLVMGetEnumAttributeKindForName("nounwind", 8);
 	LLVMAddAttributeAtIndex(*init_fn, LLVMAttributeFunctionIndex,
 							LLVMCreateEnumAttribute(c->context, nw_id, 0));
@@ -166,6 +166,17 @@ static void emit_runtime_global_inits(StillCompiler *c,
 	c->current_ret_type = saved_ret;
 	c->current_ret_node_type=saved_ret_node;
 	c->defer_stack=saved_defers;
+}
+
+static void register_global_hook(StillCompiler *c, const char *list, LLVMValueRef function) {
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(c->context);
+    LLVMTypeRef pointer = LLVMPointerTypeInContext(c->context,0);
+    LLVMValueRef items[] = {LLVMConstInt(i32,65535,0),function,LLVMConstNull(pointer)};
+    LLVMValueRef entry = LLVMConstStructInContext(c->context,items,3,0);
+    LLVMTypeRef type = LLVMTypeOf(entry);
+    LLVMValueRef global = LLVMAddGlobal(c->module,LLVMArrayType(type,1),list);
+    LLVMSetInitializer(global,LLVMConstArray(type,&entry,1));
+    LLVMSetLinkage(global,LLVMAppendingLinkage);
 }
 
 static void register_enum_constructor(StillCompiler *c, LLVMValueRef fn, ASTNode *en,
@@ -423,19 +434,9 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 					still_error(STILL_E_TYPE, a, "extern parameters cannot expose managed representations");
 					exit(1);
 				}
-            Type *foreign_return = wky_resolve_type(c,cur->data.extern_fn.ret_type);
-            if (foreign_return && (foreign_return->kind == TYPE_STRUCT || foreign_return->kind == TYPE_ARRAY)) {
-                still_error(STILL_E_TYPE,cur,"foreign records must cross the C ABI by pointer"); exit(1);
-            }
-            for (ASTNode *arg = cur->data.extern_fn.args; arg; arg = arg->next) {
-                Type *parameter = wky_resolve_type(c,arg->data_type);
-                if (parameter && (parameter->kind == TYPE_STRUCT || parameter->kind == TYPE_ARRAY)) {
-                    still_error(STILL_E_TYPE,cur,"foreign records must cross the C ABI by pointer"); exit(1);
-                }
-            }
-			// Declare the C symbol with its exact prototype. External
-			// linkage, no body: the linker resolves it from any library
-			// on the link line -- no header translation needed.
+            int c_abi = wky_validate_c_abi(c,cur);
+			// Keep the Whisky signature for call checking. The ABI pass
+			// replaces adapted declarations with their native bridges.
 			LLVMTypeRef ret_t = LLVMInt32TypeInContext(c->context);
 			if (cur->data.extern_fn.ret_type)
 				ret_t = get_llvm_type(c, cur->data.extern_fn.ret_type);
@@ -450,8 +451,21 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 			LLVMTypeRef fn_t =
 				LLVMFunctionType(ret_t, params, (unsigned)argc,
 								 (int)cur->data.extern_fn.is_variadic);
+            LLVMValueRef existing = LLVMGetNamedFunction(c->module,cur->data.extern_fn.name);
+            if (existing && (c_abi || wky_is_c_abi_import(existing))) {
+                still_error(STILL_E_SCOPE,cur,"duplicate native function '%s'",cur->data.extern_fn.name);
+                exit(1);
+            }
 			LLVMValueRef fn =
 				LLVMAddFunction(c->module, cur->data.extern_fn.name, fn_t);
+            if (c_abi) {
+                LLVMAddTargetDependentFunctionAttr(fn,"wky.c_import","true");
+                unsigned index = 0;
+                for (ASTNode *arg = cur->data.extern_fn.args; arg; arg = arg->next) {
+                    const char *name = arg->data.var_decl.name;
+                    LLVMSetValueName2(LLVMGetParam(fn,index++),name,strlen(name));
+                }
+            }
 			// A declared-but-never-called extern costs nothing; marking
 			// nounwind lets the optimizer treat calls as leaf ops.
 			const char *nw = "nounwind";
@@ -465,6 +479,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 			continue;
 		}
 		if (cur->type == NODE_FUNC_DECL) {
+            if (!pass && cur->data.func.is_c_abi) wky_validate_c_abi(c,cur);
 			// Generic fn: registered earlier, instantiated at call sites.
 			int skip_generic = 0;
 			for (int gi3 = 0; gi3 < c->generic_fn_count; gi3++)
@@ -644,7 +659,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 	// arg_count() returns 0).
 	{
 		LLVMValueRef main_fn = LLVMGetNamedFunction(c->module, "main");
-		if (main_fn && LLVMCountParams(main_fn) >= 2) {
+		if (main_fn && LLVMCountBasicBlocks(main_fn) && LLVMCountParams(main_fn) >= 2) {
 			LLVMTypeRef i32_t = LLVMInt32TypeInContext(c->context);
 			LLVMTypeRef i8t =
 				LLVMInt8TypeInContext(c->context);
@@ -686,7 +701,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 	// wky_main wrapper already emitted the call -- it would run twice.)
 	if (globals_init_fn && !wrapper_handled_globals_init) {
 		LLVMValueRef main_fn = LLVMGetNamedFunction(c->module, "main");
-		if (main_fn) {
+		if (main_fn && LLVMCountBasicBlocks(main_fn)) {
 			LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(main_fn);
 			LLVMBuilderRef tmp = LLVMCreateBuilderInContext(c->context);
 			LLVMValueRef first = LLVMGetFirstInstruction(entry);
@@ -697,7 +712,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 			LLVMBuildCall2(tmp, globals_init_type, globals_init_fn, NULL, 0,
 						   "");
 			LLVMDisposeBuilder(tmp);
-		}
+		} else register_global_hook(c,"llvm.global_ctors",globals_init_fn);
 	}
 
 	int owned_globals=0;
@@ -718,7 +733,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 		LLVMBuildRetVoid(c->builder); c->current_func=saved_func;
 		LLVMPositionBuilderAtEnd(c->builder,saved_block);
 		LLVMValueRef entry_fn=LLVMGetNamedFunction(c->module,"main");
-		if (entry_fn) {
+		if (entry_fn && LLVMCountBasicBlocks(entry_fn)) {
 			LLVMTypeRef pointer=LLVMPointerTypeInContext(c->context,0);
 			LLVMTypeRef atexit_type=LLVMFunctionType(LLVMInt32TypeInContext(c->context),&pointer,1,0);
 			LLVMValueRef atexit_fn=LLVMGetNamedFunction(c->module,"atexit");
@@ -727,7 +742,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 			LLVMPositionBuilderBefore(entry_builder,LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(entry_fn)));
 			LLVMBuildCall2(entry_builder,atexit_type,atexit_fn,&cleanup,1,"register_global_cleanup");
 			LLVMDisposeBuilder(entry_builder);
-		}
+		} else register_global_hook(c,"llvm.global_dtors",cleanup);
 	}
 	if (c->uses_memory) {
 		LLVMMemoryBufferRef memory = LLVMCreateMemoryBufferWithMemoryRange(
@@ -739,7 +754,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 				"could not link the managed-memory runtime");
 			exit(1);
 		}
-		runtime_target(c,runtime);
+		wky_match_linked_module_target(c,runtime);
 		if (LLVMLinkModules2(c->module,runtime)) {
 			still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,"could not link the managed-memory runtime");
 			exit(1);
@@ -751,7 +766,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 			(const char *)wky_runtime_bc, wky_runtime_bc_len, "wky_runtime", 0);
 		LLVMModuleRef rt_mod = NULL;
 		if (!LLVMParseBitcodeInContext2(c->context, rt_mem, &rt_mod)) {
-			runtime_target(c,rt_mod);
+			wky_match_linked_module_target(c,rt_mod);
 			LLVMLinkModules2(c->module, rt_mod);
 		}
         LLVMDisposeMemoryBuffer(rt_mem);

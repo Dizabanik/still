@@ -90,6 +90,9 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 
 	c->current_func = LLVMGetNamedFunction(c->module,llvm_name);
 	if (!c->current_func) c->current_func = LLVMAddFunction(c->module, llvm_name, func_t);
+	else if (c->declaration_phase && (cur->data.func.is_c_abi || wky_is_c_abi_import(c->current_func))) {
+		still_error(STILL_E_SCOPE,cur,"duplicate native function '%s'",llvm_name); exit(1);
+	}
 	else if (LLVMGlobalGetValueType(c->current_func)!=func_t || LLVMCountBasicBlocks(c->current_func)) {
 		still_error(STILL_E_SCOPE,cur,"duplicate or incompatible function `%s`",llvm_name); exit(1);
 	}

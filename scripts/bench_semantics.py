@@ -17,17 +17,19 @@ from bench_memory import ROOT, digest, invoke
 from bench_oracles import semantics_oracle
 from bench_process import run_measured
 
-WORKLOADS = ('typed_result', 'owned_enum', 'owned_channel', 'struct_methods')
+WORKLOADS = ('typed_result', 'owned_enum', 'owned_channel', 'struct_methods', 'interface_views')
+BORROW_WORKLOADS = ('struct_methods', 'interface_views')
 EDGES = ((0, 0, 1), (1, 0, 1), (1, 7, 3), (17, 31, 3), (257, 65535, 17))
 
 
 def verify(output, workload, args, metrics):
     values = [int(value) for value in output.split()]
     expected = semantics_oracle(workload, *args, metrics)
-    assert len(values) == (10 if workload == 'struct_methods' else 9) and values[:8] == expected, (workload, args, metrics, values, expected)
+    assert len(values) == (10 if workload in BORROW_WORKLOADS else 9) and values[:8] == expected, (workload, args, metrics, values, expected)
     assert (values[8] > 0) == (values[2] > 0), (workload, args, values)
-    if workload == 'struct_methods':
-        assert values[9] == (0 if metrics else 2**64-1), (workload, args, output)
+    if workload in BORROW_WORKLOADS:
+        pins = args[0] if workload == 'interface_views' else 0
+        assert values[9] == (pins if metrics else 2**64-1), (workload, args, output)
     return values
 
 

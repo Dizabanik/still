@@ -37,6 +37,7 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
 		return;
     }
 
+    wky_emit_c_abi(c);
     StillOptimizationSnapshot *report_before=still_report_snapshot(c);
     // Coroutine transforms must run before the main pipeline so coro-split
 	// lowers the frame before inlining decisions are made. The pass

@@ -347,6 +347,26 @@ Each method has a unique name. Associated types and dependent signatures
 remain available in static dispatch. Moving a box transfers its payload.
 Dropping it releases the payload, including any lifecycle hooks.
 
+`borrow_interface(Read, cells)` produces a copyable `view<Read>` from an
+`owner<Cell>` binding or a `ref<Cell>`. The view addresses the first element
+of the supplied range. Use `ref_slice(cells, start, end)` to select a
+different range. Construction checks that a complete receiver is present
+and uses the original allocation and a static dispatch table.
+
+```wky
+owner<Cell> cells = own(1);
+cells[0].number = 42;
+view<Read> reader = borrow_interface(Read, cells);
+println("{reader.get()}");
+release(cells);
+```
+
+Calling through the view pins the receiver during argument evaluation and
+the method body. A method can update the original struct through `self*`.
+The view can be stored, passed, and returned. Releasing or resizing the
+allocation invalidates its outstanding views, and later calls through
+those views trap.
+
 ## Struct lifecycle
 
 `@construct` marks a named associated function that returns its enclosing
@@ -380,8 +400,39 @@ to inspect it. Packed-field reads and writes work directly. A field that
 needs stronger alignment cannot be borrowed by address through a packed
 record.
 
-Pass records by pointer across `extern "c"` declarations. `pub` top-level
-functions with C-compatible signatures can be called from C or from C++
-through an `extern "C"` declaration. Use `still -c` to emit an object for
-another build, or `--link-object file.o` to include a native object in a
-Whisky executable.
+Pass `@c_layout` records by pointer or by value across fixed-signature
+`extern "c"` declarations. Mark an exported function `@c_abi pub` to
+generate its C entry point. Native imports can be called in an
+`unsafe` block.
+
+```wky
+@c_layout pub struct Point { pub f64 x; pub f64 y; }
+extern "c" fn Point c_translate(Point point, f64 dx);
+
+@c_abi pub fn Point whisky_scale(Point point, f64 scale) {
+    return Point{x: point.x * scale, y: point.y * scale};
+}
+```
+
+Declare `struct Point whisky_scale(struct Point, double)` in C or use
+`extern "C"` in C++. Still uses Clang to lower the native signature and
+includes the adapter in its object and bitcode. Use `still -c` to emit
+an object for another build, or `--link-object file.o` to link a native
+object into a Whisky executable. A scalar-only import can request the
+same ABI lowering with `extern "c" @c_abi fn`.
+
+Generate bindings for selected declarations with the installed
+`still-import-header` tool. From a source checkout, run
+`python3 scripts/import_c_header.py` with the same arguments.
+
+```sh
+still-import-header point.h --function c_translate -o point.wky
+```
+
+Use `import "point.wky";` to load those declarations. The tool follows
+record dependencies and handles C headers and global `extern "C"`
+functions in C++ headers with plain data records. Use `--record` for
+standalone records, `--language c++` for C++ code in a `.h` file, and
+`-I` and `-D` for the include paths and macros used by the native build.
+Bit-fields, custom alignment, variadics, and C++ class APIs need a hand-written
+C wrapper.

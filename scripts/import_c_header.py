@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Generate Whisky bindings for selected C-linkage functions and data records."""
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+RESERVED = frozenset("""
+    fn let const extern asm mut enum pub match pure struct impl orbit brew sip drip drop
+    set batch defer filter dregs press alias grind import sizeof return if else while for
+    break continue switch case default in true false void bool char i8 i16 i32 i64 u8 u16
+    u32 u64 f16 bf16 f32 f64 float double int str main
+""".split())
+RECORD_KINDS = {"RecordDecl", "CXXRecordDecl"}
+QUALIFIERS = re.compile(r"\b(const|restrict|__restrict|__restrict__)\b")
+
+
+def clang_call(command, *args, **kwargs):
+    result = subprocess.run([*command, *args], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=60, **kwargs)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "Clang failed")
+    return result.stdout
+
+
+def symbol_name(name):
+    if not IDENTIFIER.fullmatch(name) or name in RESERVED or name.startswith("__wky_"):
+        raise ValueError(f"{name!r} cannot be used as a Whisky declaration name")
+    return name
+
+
+def scalar_types(macros):
+    sizes = dict(re.findall(r"^#define __SIZEOF_(\w+)__ (\d+)$", macros, re.M))
+    result = {"void": "void", "_Bool": "bool", "bool": "bool", "float": "f32", "double": "f64",
+              "char": "u8" if "#define __CHAR_UNSIGNED__ " in macros else "i8"}
+    for spelling, length in (("char", 1), ("short", int(sizes["SHORT"])),
+                             ("int", int(sizes["INT"])), ("long", int(sizes["LONG"])),
+                             ("long long", int(sizes["LONG_LONG"]))):
+        if length not in (1, 2, 4, 8):
+            continue
+        result[f"signed {spelling}"] = f"i{length * 8}"
+        result[f"unsigned {spelling}"] = f"u{length * 8}"
+        if spelling != "char":
+            result[spelling] = result[f"signed {spelling}"]
+            if spelling != "int":
+                result[f"{spelling} int"] = result[spelling]
+                result[f"unsigned {spelling} int"] = result[f"unsigned {spelling}"]
+                result[f"signed {spelling} int"] = result[spelling]
+    return result
+
+
+def tag_id(node):
+    for child in node.get("inner", []):
+        if child.get("kind") == "RecordType":
+            return child["decl"]["id"]
+        if child.get("kind") in {"ElaboratedType", "TypedefType"}:
+            found = tag_id(child)
+            if found:
+                return found
+    return None
+
+
+class Header:
+    def __init__(self, tree, scalars, cplusplus):
+        self.scalars = scalars
+        self.cplusplus = cplusplus
+        self.records = {}
+        self.aliases = {}
+        self.functions = {}
+        self.rendered = {}
+        self.names = {}
+        declarations = list(self.declarations(tree, not cplusplus))
+        complete = {node["id"]: node for node, _ in declarations
+                    if node["kind"] in RECORD_KINDS and node.get("completeDefinition")}
+        for node, c_linkage in declarations:
+            name = node.get("name")
+            kind = node["kind"]
+            if kind in RECORD_KINDS and node["id"] in complete and name:
+                self.records[f'{node["tagUsed"]} {name}'] = (node, name)
+                self.records.setdefault(name, (node, name))
+            elif kind in {"TypedefDecl", "TypeAliasDecl"} and name:
+                self.aliases[name] = node["type"]["qualType"]
+                record = complete.get(tag_id(node))
+                if record:
+                    emitted_name = record.get("name") or name
+                    self.records[name] = (record, emitted_name)
+                    self.records[f"struct {name}"] = (record, emitted_name)
+            elif kind == "FunctionDecl" and c_linkage and name:
+                self.functions[name] = node
+
+    @staticmethod
+    def declarations(tree, c_linkage):
+        for node in tree.get("inner", []):
+            if node["kind"] == "LinkageSpecDecl":
+                yield from Header.declarations(node, node.get("language") == "C")
+            elif node["kind"] != "NamespaceDecl" and not node.get("isImplicit"):
+                yield node, c_linkage
+
+    def whisky_type(self, spelling, active=()):
+        spelling = " ".join(QUALIFIERS.sub("", spelling).split())
+        dimensions = re.fullmatch(r"(.+?)\s*((?:\[\d+\])+)", spelling)
+        if dimensions:
+            prefix = dimensions[2]
+            if any(not 0 < int(n) <= 2**31 - 1 for n in re.findall(r"\d+", prefix)):
+                raise ValueError(f"unsupported fixed array {spelling!r}")
+            return prefix + self.whisky_type(dimensions[1], active)
+        if spelling.endswith("*"):
+            return self.whisky_type(spelling[:-1].strip(), active) + "*"
+        if spelling in self.records:
+            return self.record(*self.records[spelling])
+        if spelling in self.scalars:
+            return self.scalars[spelling]
+        # Standard C++ integer aliases reuse the corresponding C typedefs.
+        alias = spelling[5:] if spelling.startswith("std::") else spelling
+        if alias in self.aliases and alias not in active:
+            return self.whisky_type(self.aliases[alias], (*active, alias))
+        raise ValueError(f"unsupported C type {spelling!r}")
+
+    def spelled_type(self, node):
+        spelling = node["type"]["qualType"]
+        try:
+            return self.whisky_type(spelling)
+        except ValueError:
+            canonical = node["type"].get("desugaredQualType")
+            if canonical and canonical != spelling and "(" not in spelling:
+                return self.whisky_type(canonical)
+            raise
+
+    def record(self, node, name):
+        identity = node["id"]
+        if identity in self.rendered:
+            return self.rendered[identity][0]
+        if name in self.names and self.names[name] != identity:
+            raise ValueError(f"multiple records map to {name!r}")
+        symbol_name(name)
+        self.names[name] = identity
+        self.rendered[identity] = (name, None)
+        if node["tagUsed"] != "struct" or (node["kind"] == "CXXRecordDecl"
+                                           and not node.get("definitionData", {}).get("isPOD")):
+            raise ValueError(f"{name}: expected a plain C struct or a C++ POD struct")
+        packed = False
+        fields = []
+        for child in node.get("inner", []):
+            kind = child["kind"]
+            if kind == "PackedAttr":
+                packed = True
+            elif kind == "FieldDecl":
+                if not child.get("name") or child.get("isBitfield") or child.get("inner"):
+                    raise ValueError(f"{name}: fields must be named and have ordinary layout")
+                field_type = self.spelled_type(child)
+                if "*" in field_type:
+                    raise ValueError(f"{name}: pointer fields are outside the current @c_layout subset")
+                fields.append(f"    pub {field_type} {symbol_name(child['name'])};")
+            elif not child.get("isImplicit"):
+                raise ValueError(f"{name}: unsupported record declaration {kind}")
+        if not fields:
+            raise ValueError(f"{name}: empty records cannot be imported")
+        attributes = "@c_layout @packed" if packed else "@c_layout"
+        declaration = "\n".join([f"{attributes} pub struct {name} {{", *fields, "}"])
+        self.rendered[identity] = (name, declaration)
+        return name
+
+    def function(self, name):
+        symbol_name(name)
+        if name not in self.functions:
+            raise ValueError(f"no global C-linkage function named {name!r}")
+        node = self.functions[name]
+        if node.get("storageClass") == "static" or node.get("inline") or node.get("variadic"):
+            raise ValueError(f"{name}: expected a fixed-signature external function")
+        if any(child["kind"].endswith("Attr") for child in node.get("inner", [])):
+            raise ValueError(f"{name}: function attributes require a manual binding")
+        signature = node["type"]["qualType"]
+        prototype = re.fullmatch(r"(.+?)\s*\(([^()]*)\)(?: noexcept)?", signature)
+        if not prototype or (not self.cplusplus and not prototype[2]):
+            raise ValueError(f"{name}: expected an explicit C function prototype")
+        result = self.whisky_type(prototype[1])
+        parameters = [child for child in node.get("inner", []) if child["kind"] == "ParmVarDecl"]
+        labels = {p["name"] for p in parameters if p.get("name")}
+        arguments = []
+        for i, parameter in enumerate(parameters):
+            if any(child["kind"].endswith("Attr") for child in parameter.get("inner", [])):
+                raise ValueError(f"{name}: parameter attributes require a manual binding")
+            label = parameter.get("name")
+            if not label or label in RESERVED:
+                label = f"arg{i}"
+                while label in labels:
+                    label += "_"
+                labels.add(label)
+            arguments.append(f"{self.spelled_type(parameter)} {symbol_name(label)}")
+        return f'extern "c" @c_abi fn {result} {name}({", ".join(arguments)});'
+
+    def generate(self, functions, records):
+        for name in records:
+            record = self.records.get(name)
+            if not record:
+                raise ValueError(f"no complete record named {name!r}")
+            self.record(*record)
+        signatures = [self.function(name) for name in dict.fromkeys(functions)]
+        declarations = [declaration for _, declaration in self.rendered.values()]
+        return "\n\n".join(["// Generated by still-import-header.", *declarations, *signatures]) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("header", type=Path)
+    parser.add_argument("-o", "--output", type=Path)
+    parser.add_argument("--function", action="append", default=[], metavar="NAME")
+    parser.add_argument("--record", action="append", default=[], metavar="NAME")
+    parser.add_argument("--language", choices=("c", "c++"))
+    parser.add_argument("--clang", default=shutil.which("clang-21") or "clang")
+    parser.add_argument("-I", action="append", default=[], metavar="DIRECTORY")
+    parser.add_argument("-D", action="append", default=[], metavar="NAME[=VALUE]")
+    args = parser.parse_args()
+    if not (args.function or args.record):
+        parser.error("select at least one --function or --record")
+    language = args.language or ("c++" if args.header.suffix in {".hh", ".hpp", ".hxx"} else "c")
+    command = [args.clang, "-x", language, "-std=c++17" if language == "c++" else "-std=c17"]
+    command += [f"-I{path}" for path in args.I] + [f"-D{macro}" for macro in args.D]
+    try:
+        macros = clang_call(command, "-dM", "-E", "-", input="")
+        tree = json.loads(clang_call(command, "-fsyntax-only", "-Xclang", "-ast-dump=json",
+                                     str(args.header.resolve())))
+        output = Header(tree, scalar_types(macros), language == "c++").generate(args.function, args.record)
+        if args.output:
+            args.output.write_text(output, encoding="utf-8")
+        else:
+            print(output, end="")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"still-import-header: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

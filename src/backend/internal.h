@@ -85,6 +85,11 @@ typedef struct AliasDef {
 // --- types/registry.c, types/layout.c, types/overloads.c ---
 void register_alias(StillCompiler *c, const char *name, Type *target);
 void wky_validate_structs(StillCompiler *c, ASTNode *root);
+int wky_validate_c_abi(StillCompiler *c, ASTNode *node);
+int wky_is_c_abi_import(LLVMValueRef function);
+ASTNode *wky_c_abi_import(StillCompiler *c, LLVMValueRef function);
+void wky_emit_c_abi(StillCompiler *c);
+void wky_match_linked_module_target(StillCompiler *c, LLVMModuleRef module);
 void wky_check_field_access(StillCompiler *c, ASTNode *node);
 int wky_preserves_storage(StillCompiler *c, ASTNode *function);
 int wky_loop_preserves_storage(StillCompiler *c, ASTNode *condition, ASTNode *body, ASTNode *step);
@@ -195,7 +200,7 @@ void wky_memory_store_value(StillCompiler *c, LLVMValueRef slot, LLVMValueRef va
 int wky_contains_managed(StillCompiler *c, Type *t, int owners_only);
 Type *wky_expr_type(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_dynamic_interface_call(StillCompiler *, ASTNode *);
-LLVMValueRef wky_codegen_interface_box(StillCompiler *, ASTNode *);
+LLVMValueRef wky_codegen_interface_value(StillCompiler *, ASTNode *);
 LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name);
 LLVMValueRef wky_memory_binary(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,
@@ -213,6 +218,7 @@ LLVMValueRef wky_memory_value(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_memory_load(StillCompiler *c, LLVMValueRef slot, const char *name);
 LLVMValueRef wky_memory_cleanup(StillCompiler *c, LLVMValueRef slot, int unpin);
 LLVMValueRef wky_memory_borrow_pin(StillCompiler *c, ASTNode *node, LLVMValueRef reference);
+LLVMValueRef wky_memory_pin(StillCompiler *c, ASTNode *node, LLVMValueRef slot);
 void wky_memory_defer(StillCompiler *c, LLVMValueRef slot, int unpin);
 void wky_memory_stable(StillCompiler *c, ASTNode *n);
 void wky_verify_ownership(StillCompiler *c, ASTNode *function);

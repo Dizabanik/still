@@ -34,9 +34,9 @@ zero initialization, pointer stability while growing, cleanup, and overflow.
 | Embedding | Only `Inner;` promotes members. `Inner member;` remains ordinary composition. Direct members win; otherwise minimum depth wins, and equal-depth alternatives require qualification. Privacy is checked along the complete path. |
 | Overloads | Complete receiver and argument types select a method. The selected declaration supplies named parameters, return type, and visibility. Index methods use overload and visibility checks, and compound assignment evaluates its receiver and index once. |
 | Generics | Struct/impl specialization preserves field defaults, visibility, embedding, and associated constants. Symbolic applications in fields and method signatures specialize recursively. Template declarations and concrete value layouts receive separate checks. |
-| Interfaces | Explicit conformance checks signatures, effects and associated types. Static dispatch supports multiple bounds, generic functions and strictly more constrained inherent specializations. Owning dynamic interfaces dispatch through checked storage. |
+| Interfaces | Explicit conformance checks signatures, effects and associated types. Static dispatch supports multiple bounds, generic functions and strictly more constrained inherent specializations. Dynamic dispatch supports owning boxes and copyable views over checked storage. |
 | Lifecycle | Named constructors, single struct destructors, and external resource callbacks integrate with affine moves, replacement, typed errors, scope exit and managed array shrink. |
-| C layout | Natural and packed layouts plus size, alignment and offset queries. Native pointer calls run in both directions in the CTest matrix. |
+| C layout | Natural and packed layouts plus size, alignment and offset queries. Pointer and by-value calls between Whisky and native code, plus generated header bindings, run in the CTest matrix. |
 | Receivers | `self` passes a value; ordinary `self*` borrows a live value for the call. Explicit `ref<Point> self` supports `view.change(...)` and associated-call spelling. Const inline storage cannot bind a mutating receiver. |
 | Capacity | Struct fields, declaration/signature/impl registries, template registries and instance lists grow. Stress cases cover 180 structs, 620 signatures, 320 methods, 70 templates and 96 instances. Generated names and embedding paths are not truncated into fixed buffers. |
 
@@ -98,14 +98,19 @@ to preserve descriptor storage. Invalid or out-of-range accesses take the
 ordinary checked path at the source access. Instrumentation counts the
 original checks. The C benchmark uses the same descriptor runtime.
 
+Use `--workload interface_views` for alternating dispatch through two
+different concrete record types. The C twin uses the same dispatch table
+shape and descriptor runtime. Both perform one pin per call and allocate
+two records at startup. The oracle verifies the two accumulators and the
+sum of their partial results.
+
 ## Remaining language design and implementation scope
 
-* Dynamic interfaces use owning boxes and require concrete, uniquely named
-  `self*` methods. Erasing associated types or borrowing an existing value as
-  a dynamic interface remains open.
-* The native C ABI covers record pointers, with executable tests in both
-  directions. By-value aggregate ABI lowering, automatic C/C++ header import,
-  and direct C++ class interoperability remain separate work.
+* Dynamic interfaces require concrete, uniquely named `self*` methods.
+  Erasing associated types and borrowing stack values as dynamic interfaces
+  remain open.
+* Direct C++ class interoperability and additional native layout features
+  such as unions and bit-fields remain open.
 * Current explicit parser limits are eight struct type parameters, sixteen
   tuple elements or enum payload fields, and thirty-two destructured bindings.
   Exceeding them produces a diagnostic, never silently discarded entries.

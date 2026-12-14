@@ -5,6 +5,7 @@ src/backend/analysis/safety.c
 src/backend/analysis/semantics.c
 src/backend/analysis/storage.c
 src/backend/analysis/structures.c
+src/backend/c_abi.c
 src/backend/comptime.c
 src/backend/concurrency/channels.c
 src/backend/concurrency/coroutines.c

@@ -1,0 +1,50 @@
+interface Counter {
+    fn i32 add(self*, i32 delta);
+}
+
+struct Small { i32 number; }
+impl Small : Counter {
+    fn i32 add(self*, i32 delta) {
+        self.number += delta;
+        return self.number;
+    }
+}
+
+struct Large(T) { [4]T values; }
+impl Large(T) : Counter {
+    fn i32 add(self*, i32 delta) {
+        self.values[3] += (T)delta;
+        return (i32)self.values[3];
+    }
+}
+
+struct Slot { view<Counter> counter; }
+
+fn generic(T) view<Counter> erase(ref<T> value) where T: Counter {
+    return borrow_interface(Counter, value);
+}
+
+fn main() {
+    owner<Small> small = own(2);
+    small[0].number = 31;
+    small[1].number = 7;
+    arena storage = arena();
+    ref<Large(i64)> large = arena_new(storage, 1);
+    large[0].values[3] = 15;
+    owner<Slot> slots = own(2);
+
+    u64 before = mem_metric(0);
+    [2]view<Counter> views = {
+        erase(ref_slice(small, 1, 2)),
+        borrow_interface(Counter, large)
+    };
+    slots[0].counter = views[0];
+    slots[1].counter = views[1];
+    i32 a = slots[0].counter.add(delta: 2);
+    i32 b = slots[1].counter.add(delta: 3);
+    i32 c = borrow_interface(Counter, small).add(4);
+    u64 after = mem_metric(0);
+
+    println("{a} {b} {c} {small[1].number} {large[0].values[3]} {before == after}");
+    return 0;
+}

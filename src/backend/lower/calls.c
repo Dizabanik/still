@@ -80,7 +80,7 @@ static LLVMValueRef resolve_callee(StillCompiler *c, ASTNode *callee, const char
 
 LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
         if (n->data.call.interface_method) return wky_dynamic_interface_call(c,n);
-        if (n->data.call.interface_methods) return wky_codegen_interface_box(c,n);
+        if (n->data.call.interface_methods) return wky_codegen_interface_value(c,n);
 		const char *func_name;
 		LLVMValueRef fn = resolve_callee(c,n->data.call.callee,&func_name);
 		if (n->data.call.compiler_generated && !strcmp(func_name, "__wky_print_view"))
@@ -450,6 +450,7 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 
 		ASTNode *arg_node = n->data.call.args;
 		FunctionSignature *source_signature = wky_source_signature(c, fn);
+        ASTNode *native = wky_c_abi_import(c,fn);
         if (source_signature && source_signature->declaration->data.func.is_destructor) {
             still_error(STILL_E_TYPE,n,"destructors run automatically; use release on the owning value"); exit(1);
         }
@@ -460,14 +461,16 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 			wky_require_unsafe(c,n,"calling an unsafe function");
 		wky_check_call_safety(c,n,fn);
 		int private_runtime = !strncmp(func_name,"__wky_",sizeof("__wky_")-1);
-		if (!n->data.call.compiler_generated && (private_runtime ||
+		if (native) wky_require_unsafe(c,n,"calling foreign code");
+		else if (!n->data.call.compiler_generated && (private_runtime ||
 		    (!LLVMCountBasicBlocks(fn) && !LLVMGetStringAttributeAtIndex(fn,LLVMAttributeFunctionIndex,
 		    "wky.source",sizeof("wky.source")-1)))) {
 			const char *safe[]={"sqrt","sqrtf","sin","sinf","cos","cosf","tan","tanf","exp","expf","log","logf", "log2","log2f","log10","log10f","pow","powf","fabs","fabsf","floor","floorf","ceil","ceilf","round","roundf","fmod","fmodf","abs","labs","llabs",NULL};
 			int allowed=0; for (unsigned i=0; safe[i]; ++i) if (!strcmp(func_name,safe[i])) allowed=1;
 			if (!allowed) wky_require_unsafe(c,n,private_runtime ? "calling a private runtime helper" : "calling foreign code");
 		}
-		ASTNode *source_parameter=source_signature ? source_signature->declaration->data.func.args : NULL;
+		ASTNode *source_parameter=source_signature ? source_signature->declaration->data.func.args :
+            native ? native->data.extern_fn.args : NULL;
 		Type **parameter_ast=arena_alloc(c->arena,sizeof(*parameter_ast)*(param_count ? param_count : 1));
 		DeferFrame *saved_argument_defers=c->defer_stack;
 		LLVMValueRef *argument_guards=arena_alloc(c->arena,sizeof(*argument_guards)*(arg_count ? arg_count : 1));
@@ -581,6 +584,7 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 			// pointer param passes the address of element 0 -- no copy,
 			// no load of the whole array.
 			if (i < param_count &&
+				!native &&
 				LLVMGetTypeKind(param_types[i]) == LLVMPointerTypeKind &&
 				arg_node->type == NODE_VAR_REF) {
 				Scope *sv = scope_find(c, arg_node->data.var_ref.name);
@@ -597,6 +601,10 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 
 			if (i < param_count) {
 				LLVMTypeRef expected = param_types[i];
+				if (native) {
+					llvm_args[i] = coerce_value(c,val,wky_expr_type(c,arg_node),expected,expected_ast);
+					continue;
+				}
 
 				// Pointer parameter + lvalue argument: pass the ADDRESS of
 				// the original storage -- `q.birthday()` with
@@ -754,5 +762,6 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 			n->data_type=source_signature->return_type;
 			return wky_coro_handle(c,call);
 		}
+		if (native && native->data.extern_fn.ret_type) n->data_type = native->data.extern_fn.ret_type;
 		return call;
 	}

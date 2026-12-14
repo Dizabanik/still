@@ -1,0 +1,18 @@
+interface Readable { fn i32 read(self*, i32 extra); }
+struct Cell { i32 value; }
+owner<Cell> cell;
+
+impl Cell : Readable {
+    fn i32 read(self*, i32 extra) { return self.value + extra; }
+}
+
+fn i32 invalidate() {
+    resize(cell, 2);
+    return 1;
+}
+
+fn main() {
+    cell = own(1);
+    view<Readable> reader = borrow_interface(Readable, cell);
+    return reader.read(invalidate());
+}

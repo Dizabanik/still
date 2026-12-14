@@ -99,8 +99,9 @@ LLVMTypeRef get_llvm_type(StillCompiler *c, Type *t) {
 	}
 
 	switch (t->kind) {
+    case TYPE_INTERFACE_VIEW:
     case TYPE_INTERFACE_BOX: {
-        Type descriptor = {.kind = TYPE_OWNER};
+        Type descriptor = {.kind = TYPE_REF};
         LLVMTypeRef fields[] = {get_llvm_type(c,&descriptor), LLVMPointerTypeInContext(c->context,0)};
         return LLVMStructTypeInContext(c->context,fields,2,0);
     }
