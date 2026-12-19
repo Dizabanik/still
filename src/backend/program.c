@@ -872,7 +872,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 			LLVMDisposeBuilder(entry_builder);
 		} else register_global_hook(c,"llvm.global_dtors",cleanup);
 	}
-	if (c->uses_memory) {
+	if (c->uses_memory && !c->runtime_external) {
 		LLVMMemoryBufferRef memory = LLVMCreateMemoryBufferWithMemoryRange(
 			(const char *)(c->memory_metrics ? wky_memory_metrics_bc : wky_memory_bc),
 			c->memory_metrics ? wky_memory_metrics_bc_len : wky_memory_bc_len, "wky_memory", 0);
@@ -889,7 +889,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 		}
 		LLVMDisposeMemoryBuffer(memory);
 	}
-	if (c->uses_print) {
+	if (c->uses_print && !c->runtime_external) {
 		LLVMMemoryBufferRef rt_mem = LLVMCreateMemoryBufferWithMemoryRange(
 			(const char *)wky_runtime_bc, wky_runtime_bc_len, "wky_runtime", 0);
 		LLVMModuleRef rt_mod = NULL;

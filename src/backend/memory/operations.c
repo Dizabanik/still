@@ -731,7 +731,7 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
     if (!strcmp(name, "adopt_resource")) return resource_builtin(c, n, 1);
     if (!strcmp(name, "resource_address")) return resource_builtin(c, n, 0);
     const char *names[] = {"own", "try_own", "ref_of", "move", "clone", "try_clone", "release",
-        "ref_slice", "mem_len", "allocated", "arena", "arena_new", "try_arena_new", "remove",
+        "ref_slice", "mem_len", "allocated", "ref_overlaps", "arena", "arena_new", "try_arena_new", "remove",
         "mem_budget", "mem_metric", "resize", "try_resize", "mem_capacity", "cancel", NULL};
     unsigned which = 0;
     while (names[which] && strcmp(names[which], name)) ++which;
@@ -741,7 +741,8 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
     for (ASTNode *it = a; it; it = it->next) ++count;
     unsigned arity = !strcmp(name, "arena") ? 0 : !strcmp(name, "ref_slice") ? 3 :
         (!strcmp(name, "arena_new") || !strcmp(name, "try_arena_new") ||
-         !strcmp(name, "resize") || !strcmp(name, "try_resize")) ? 2 : 1;
+         !strcmp(name, "resize") || !strcmp(name, "try_resize") ||
+         !strcmp(name, "ref_overlaps")) ? 2 : 1;
     if (count != arity) {
         still_error(STILL_E_ARITY, n, "%s expects %u arguments, got %u", name, arity, count);
         exit(1);
@@ -900,6 +901,38 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         return LLVMBuildLoad2(c->builder,rt,out,"subobject_reference");
     }
     LLVMValueRef value = wky_memory_value(c, a);
+    if (!strcmp(name, "ref_overlaps")) {
+        Type *bt = wky_resolve_type(c, wky_expr_type(c, a->next));
+        if (!bt || (bt->kind != TYPE_OWNER && bt->kind != TYPE_REF))
+            error(c, n, "ref_overlaps requires two owner or ref values");
+        LLVMValueRef other = wky_memory_value(c, a->next);
+        LLVMValueRef ad = LLVMBuildExtractValue(c->builder, value, 0, "a_desc");
+        LLVMValueRef bd = LLVMBuildExtractValue(c->builder, other, 0, "b_desc");
+        LLVMValueRef ag = LLVMBuildExtractValue(c->builder, value, 1, "a_gen");
+        LLVMValueRef bg = LLVMBuildExtractValue(c->builder, other, 1, "b_gen");
+        LLVMValueRef ao = LLVMBuildExtractValue(c->builder, value, 2, "a_off");
+        LLVMValueRef bo = LLVMBuildExtractValue(c->builder, other, 2, "b_off");
+        LLVMValueRef ae = LLVMBuildExtractValue(c->builder, value, 3, "a_ext");
+        LLVMValueRef be = LLVMBuildExtractValue(c->builder, other, 3, "b_ext");
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(c->context);
+        LLVMValueRef zero = LLVMConstInt(i64, 0, 0);
+        LLVMValueRef same_desc = LLVMBuildICmp(c->builder, LLVMIntEQ, ad, bd, "same_desc");
+        LLVMValueRef live_desc = LLVMBuildIsNotNull(c->builder, ad, "nonnull_desc");
+        LLVMValueRef same_gen = LLVMBuildICmp(c->builder, LLVMIntEQ, ag, bg, "same_gen");
+        LLVMValueRef a_nz = LLVMBuildICmp(c->builder, LLVMIntUGT, ae, zero, "a_nonempty");
+        LLVMValueRef b_nz = LLVMBuildICmp(c->builder, LLVMIntUGT, be, zero, "b_nonempty");
+        LLVMValueRef a_lt_b = LLVMBuildICmp(c->builder, LLVMIntULT, ao, bo, "a_lt_b");
+        LLVMValueRef d_ab = LLVMBuildSub(c->builder, bo, ao, "d_ab");
+        LLVMValueRef d_ba = LLVMBuildSub(c->builder, ao, bo, "d_ba");
+        LLVMValueRef ov_ab = LLVMBuildICmp(c->builder, LLVMIntULT, d_ab, ae, "ov_ab");
+        LLVMValueRef ov_ba = LLVMBuildICmp(c->builder, LLVMIntULT, d_ba, be, "ov_ba");
+        LLVMValueRef range_ov = LLVMBuildSelect(c->builder, a_lt_b, ov_ab, ov_ba, "range_ov");
+        LLVMValueRef ok = LLVMBuildAnd(c->builder, live_desc, same_desc, "ov1");
+        ok = LLVMBuildAnd(c->builder, ok, same_gen, "ov2");
+        ok = LLVMBuildAnd(c->builder, ok, a_nz, "ov3");
+        ok = LLVMBuildAnd(c->builder, ok, b_nz, "ov4");
+        return LLVMBuildAnd(c->builder, ok, range_ov, "overlaps");
+    }
     if (!strcmp(name, "allocated"))
         return LLVMBuildIsNotNull(c->builder, LLVMBuildExtractValue(c->builder, value, 0, "descriptor"), "allocated");
     if (!strcmp(name, "ref_of")) {

@@ -676,10 +676,10 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					}
 				} else if (!strcmp(name, "mem_len") || !strcmp(name, "mem_metric") || !strcmp(name,"mem_capacity") ||
 					!strcmp(name,"try_resize") || !strcmp(name,"resize") ||
-					!strcmp(name, "allocated") || !strcmp(name, "arena")) {
+					!strcmp(name, "allocated") || !strcmp(name, "ref_overlaps") || !strcmp(name, "arena")) {
 					Type *mt = arena_alloc(p->arena, sizeof(Type));
 					mt->kind = !strcmp(name, "arena") ? TYPE_ARENA :
-						(!strcmp(name, "allocated") || !strcmp(name,"try_resize")) ? TYPE_BOOL :
+						(!strcmp(name, "allocated") || !strcmp(name,"try_resize") || !strcmp(name, "ref_overlaps")) ? TYPE_BOOL :
 						!strcmp(name,"resize") ? TYPE_I32 : TYPE_U64;
 					call->data_type = mt;
 				}

@@ -49,6 +49,7 @@ src/backend/types/registry.c
 src/driver/format.c
 src/driver/imports.c
 src/driver/main.c
+src/driver/tooling.c
 src/frontend/ast.c
 src/frontend/lexer.c
 src/frontend/members.c

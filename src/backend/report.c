@@ -187,8 +187,11 @@ void still_report_write(StillCompiler *c,StillOptimizationSnapshot *before,const
     check_collision(c,key,&report_stat,exists,c->source_filename);
     for (ASTNode *node=c->program_root; node; node=node->next)
         check_collision(c,key,&report_stat,exists,node->module_name);
-    const char *artifacts[]={"output.bc","output.ll",c->object_path ? c->object_path : "output.o",
-                             c->executable_path,c->c_header_path,c->cpp_header_path};
+    const char *artifacts[]={c->bitcode_path ? c->bitcode_path : (c->isolate_artifacts ? NULL : "output.bc"),
+                             c->ir_path ? c->ir_path : (c->isolate_artifacts ? NULL : "output.ll"),
+                             c->object_path ? c->object_path : (c->isolate_artifacts ? NULL : "output.o"),
+                             c->executable_path,c->c_header_path,c->cpp_header_path,
+                             c->deps_path,c->interface_path};
     for (unsigned i=0; i<sizeof(artifacts)/sizeof(*artifacts); ++i)
         check_collision(c,key,&report_stat,exists,artifacts[i]);
     for (size_t i=0; i<c->native_bitcode_count; ++i)
@@ -236,6 +239,10 @@ void still_report_write(StillCompiler *c,StillOptimizationSnapshot *before,const
         else fputs("null,\"length\":null",out);
         fputs(",\"column_unit\":\"byte\"},\"before\":",out); write_site_facts(out,&s->before);
         fputs(",\"after\":",out); write_site_facts(out,&s->after);
+        fprintf(out,",\"delta\":{\"tagged_instructions\":%d,\"conditional_branches\":%d,\"calls\":%d}",
+            (int)s->after.instructions-(int)s->before.instructions,
+            (int)s->after.branches-(int)s->before.branches,
+            (int)s->after.calls-(int)s->before.calls);
         const char *status=s->omission ? "omitted_during_lowering" :
             s->after.instructions ? "observed_in_final_ir" : "unobserved_in_final_ir";
         const char *reason=s->omission ? s->omission : s->after.branches ?
@@ -252,5 +259,148 @@ void still_report_write(StillCompiler *c,StillOptimizationSnapshot *before,const
     if (failed || rename(temporary,c->optimization_report)) {
         unlink(temporary);
         still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,"writing optimization report failed"); exit(1);
+    }
+}
+
+static const char *interface_type_name(StillCompiler *c, Type *t) {
+    t = wky_resolve_type(c, t);
+    if (!t) return "";
+    switch (t->kind) {
+    case TYPE_VOID: return "void";
+    case TYPE_BOOL: return "bool";
+    case TYPE_CHAR: return "char";
+    case TYPE_I8: return "i8";
+    case TYPE_U8: return "u8";
+    case TYPE_I16: return "i16";
+    case TYPE_U16: return "u16";
+    case TYPE_I32: return "i32";
+    case TYPE_U32: return "u32";
+    case TYPE_I64: return "i64";
+    case TYPE_U64: return "u64";
+    case TYPE_F16: return "f16";
+    case TYPE_BF16: return "bf16";
+    case TYPE_F32: return "f32";
+    case TYPE_F64: return "f64";
+    case TYPE_ARENA: return "arena";
+    case TYPE_STRUCT:
+    case TYPE_ENUM:
+        if (t->name) return t->name;
+        break;
+    default:
+        break;
+    }
+    return wky_type_key(c, t);
+}
+
+void wky_emit_module_interface(StillCompiler *c, ASTNode *root) {
+    if (!c->interface_path) return;
+    size_t tmp_size = strlen(c->interface_path) + sizeof(".XXXXXX");
+    char *tmp = arena_alloc(c->arena, tmp_size);
+    snprintf(tmp, tmp_size, "%s.XXXXXX", c->interface_path);
+    int fd = mkstemp(tmp);
+    FILE *out = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!out) {
+        if (fd >= 0) { close(fd); unlink(tmp); }
+        still_diag_error_at(STILL_E_SEMANTIC, c->source_filename, NULL, 0,
+                            "cannot write module interface '%s': %s", c->interface_path, strerror(errno));
+        exit(1);
+    }
+    fputs("{\n  \"schema_version\":1,\n  \"still_version\":", out);
+    still_diag_json_string(out, STILL_VERSION);
+    fputs(",\n  \"target\":", out);
+    still_diag_json_string(out, LLVMGetTarget(c->module));
+    fputs(",\n  \"module\":", out);
+    still_diag_json_string(out, c->source_filename ? c->source_filename : "");
+    fputs(",\n  \"source_hash\":", out);
+    still_diag_json_string(out, c->source_hash_hex ? c->source_hash_hex : "");
+    fprintf(out, ",\n  \"runtime\":{\"mode\":\"%s\",\"uses_memory\":%s,\"uses_print\":%s},\n  \"dependencies\":[",
+            c->runtime_external ? "external" : "embed",
+            c->uses_memory ? "true" : "false",
+            c->uses_print ? "true" : "false");
+    for (size_t i = 0; i < c->import_dep_count; ++i) {
+        if (i) fputc(',', out);
+        still_diag_json_string(out, c->import_deps[i]);
+    }
+    fputs("],\n  \"public_functions\":[", out);
+    int first = 1;
+    for (ASTNode *node = root ? root->next : NULL; node; node = node->next) {
+        if (node->type != NODE_FUNC_DECL || !node->is_pub || !node->data.func.name) continue;
+        if (!first) fputc(',', out);
+        first = 0;
+        fputs("{\"name\":", out); still_diag_json_string(out, node->data.func.name);
+        fprintf(out, ",\"c_abi\":%s,\"unsafe\":%s,\"ret\":",
+                node->data.func.is_c_abi ? "true" : "false",
+                node->data.func.is_unsafe ? "true" : "false");
+        still_diag_json_string(out, node->data.func.ret_type ? interface_type_name(c, node->data.func.ret_type) : "i32");
+        fputs(",\"params\":[", out);
+        int pfirst = 1;
+        for (ASTNode *p = node->data.func.args; p; p = p->next) {
+            if (!pfirst) fputc(',', out);
+            pfirst = 0;
+            still_diag_json_string(out, p->data_type ? interface_type_name(c, p->data_type) : "");
+        }
+        fputs("]}", out);
+    }
+    fputs("],\n  \"public_structs\":[", out);
+    first = 1;
+    for (ASTNode *node = root ? root->next : NULL; node; node = node->next) {
+        if (node->type != NODE_STRUCT_DECL || !node->is_pub || !node->data.struct_decl.name) continue;
+        if (!first) fputc(',', out);
+        first = 0;
+        fputs("{\"name\":", out); still_diag_json_string(out, node->data.struct_decl.name);
+        fprintf(out, ",\"c_layout\":%s,\"c_union\":%s,\"packed\":%s,\"opaque\":%s,\"align\":%d,\"fields\":[",
+                node->data.struct_decl.is_c_layout ? "true" : "false",
+                node->data.struct_decl.is_c_union ? "true" : "false",
+                node->data.struct_decl.is_packed ? "true" : "false",
+                node->data.struct_decl.is_opaque ? "true" : "false",
+                node->data.struct_decl.align_bytes);
+        int ffirst = 1;
+        for (ASTNode *f = node->data.struct_decl.fields; f; f = f->next) {
+            if (!ffirst) fputc(',', out);
+            ffirst = 0;
+            fputs("{\"name\":", out); still_diag_json_string(out, f->data.var_decl.name ? f->data.var_decl.name : "");
+            fprintf(out, ",\"pub\":%s,\"type\":", f->is_pub ? "true" : "false");
+            still_diag_json_string(out, f->data_type ? interface_type_name(c, f->data_type) : "");
+            fputc('}', out);
+        }
+        fputs("]}", out);
+    }
+    fputs("],\n  \"public_enums\":[", out);
+    first = 1;
+    for (ASTNode *node = root ? root->next : NULL; node; node = node->next) {
+        if (node->type != NODE_ENUM_DECL || !node->data.enum_decl.name) continue;
+        // Include enums declared with `pub`, or check fields/variants.
+        if (!node->is_pub) {
+            // Simple enums may store `is_pub` on the decl; keep check explicit.
+            continue;
+        }
+        if (!first) fputc(',', out);
+        first = 0;
+        fputs("{\"name\":", out); still_diag_json_string(out, node->data.enum_decl.name);
+        fputs(",\"variants\":[", out);
+        int vfirst = 1;
+        if (node->data.enum_decl.variants) {
+            for (EnumVariant *v = node->data.enum_decl.variants; v; v = v->next) {
+                if (!vfirst) fputc(',', out);
+                vfirst = 0;
+                still_diag_json_string(out, v->name ? v->name : "");
+            }
+        } else {
+            for (ASTNode *f = node->data.enum_decl.fields; f; f = f->next) {
+                if (!vfirst) fputc(',', out);
+                vfirst = 0;
+                still_diag_json_string(out, f->data.var_decl.name ? f->data.var_decl.name : "");
+            }
+        }
+        fputs("]}", out);
+    }
+    fputs("]\n}\n", out);
+    int failed = ferror(out) != 0;
+    if (fclose(out) != 0) failed = 1;
+    if (failed || rename(tmp, c->interface_path) != 0) {
+        unlink(tmp);
+        still_diag_error_at(STILL_E_SEMANTIC, c->source_filename, NULL, 0,
+                            "writing module interface '%s' failed", c->interface_path);
+        exit(1);
     }
 }

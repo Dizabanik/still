@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+// Complex arithmetic and zero-allocation shaped matrix multiplication.
+
+extern "c" fn f64 sqrt(f64 x);
+
+@c_layout pub struct Complex64 {
+    pub f64 re;
+    pub f64 im;
+}
+
+@c_layout pub struct Complex32 {
+    pub f32 re;
+    pub f32 im;
+}
+
+pub enum NumErr {
+    InvalidShape,
+    SizeMismatch,
+    AliasOverlap
+}
+
+pub fn Complex64 c64_add(Complex64 a, Complex64 b) {
+    return Complex64{re: a.re + b.re, im: a.im + b.im};
+}
+
+pub fn Complex64 c64_sub(Complex64 a, Complex64 b) {
+    return Complex64{re: a.re - b.re, im: a.im - b.im};
+}
+
+pub fn Complex64 c64_mul(Complex64 a, Complex64 b) {
+    return Complex64{
+        re: a.re * b.re - a.im * b.im,
+        im: a.re * b.im + a.im * b.re
+    };
+}
+
+pub fn Complex64 c64_conj(Complex64 a) {
+    return Complex64{re: a.re, im: -a.im};
+}
+
+pub fn f64 c64_abs(Complex64 a) {
+    f64 ar = a.re < 0.0 ? -a.re : a.re;
+    f64 ai = a.im < 0.0 ? -a.im : a.im;
+    if (ar == 0.0) { return ai; }
+    if (ai == 0.0) { return ar; }
+    if (ar >= ai) {
+        f64 r = ai / ar;
+        unsafe { return ar * sqrt(1.0 + r * r); }
+    }
+    f64 r = ar / ai;
+    unsafe { return ai * sqrt(1.0 + r * r); }
+}
+
+// Smith's scaled division avoids intermediate overflow on large magnitudes.
+pub fn Complex64 c64_div(Complex64 a, Complex64 b) {
+    f64 br = b.re < 0.0 ? -b.re : b.re;
+    f64 bi = b.im < 0.0 ? -b.im : b.im;
+    if (br >= bi) {
+        f64 r = b.im / b.re;
+        f64 denom = b.re + b.im * r;
+        return Complex64{
+            re: (a.re + a.im * r) / denom,
+            im: (a.im - a.re * r) / denom
+        };
+    }
+    f64 r = b.re / b.im;
+    f64 denom = b.im + b.re * r;
+    return Complex64{
+        re: (a.re * r + a.im) / denom,
+        im: (a.im * r - a.re) / denom
+    };
+}
+
+pub fn Complex32 c32_add(Complex32 a, Complex32 b) {
+    return Complex32{re: a.re + b.re, im: a.im + b.im};
+}
+
+pub fn Complex32 c32_sub(Complex32 a, Complex32 b) {
+    return Complex32{re: a.re - b.re, im: a.im - b.im};
+}
+
+pub fn Complex32 c32_mul(Complex32 a, Complex32 b) {
+    return Complex32{
+        re: a.re * b.re - a.im * b.im,
+        im: a.re * b.im + a.im * b.re
+    };
+}
+
+pub fn Complex32 c32_conj(Complex32 a) {
+    return Complex32{re: a.re, im: -a.im};
+}
+
+fn bool check_extent(i64 rows, i64 cols, u64 avail) {
+    if (rows < 0 || cols < 0) { return false; }
+    if (rows == 0 || cols == 0) { return true; }
+    if ((u64)rows > avail / (u64)cols) { return false; }
+    return true;
+}
+
+// Computes C = A * B (row-major) into caller-owned C without allocating.
+// Rejects shape mismatches, undersized buffers, and any overlap between C and A or B.
+// Allows A and B to alias each other (e.g., A * A).
+@noalloc
+pub fn result<i32, NumErr> matmul_into(
+    ref<f64> c, i64 c_rows, i64 c_cols,
+    ref<f64> a, i64 a_rows, i64 a_cols,
+    ref<f64> b, i64 b_rows, i64 b_cols
+) {
+    if (c_rows < 0 || c_cols < 0 || a_rows < 0 || a_cols < 0 || b_rows < 0 || b_cols < 0) {
+        return err(NumErr.InvalidShape);
+    }
+    if (a_cols != b_rows || c_rows != a_rows || c_cols != b_cols) {
+        return err(NumErr.InvalidShape);
+    }
+    if (!check_extent(c_rows, c_cols, mem_len(c))
+        || !check_extent(a_rows, a_cols, mem_len(a))
+        || !check_extent(b_rows, b_cols, mem_len(b))) {
+        return err(NumErr.SizeMismatch);
+    }
+    if (ref_overlaps(c, a) || ref_overlaps(c, b)) {
+        return err(NumErr.AliasOverlap);
+    }
+    stable(c) {
+        stable(a) {
+            stable(b) {
+                i64 total_c = c_rows * c_cols;
+                for (i64 idx = 0; idx < total_c; idx += 1) {
+                    c[idx] = 0.0;
+                }
+                for (i64 i = 0; i < a_rows; i += 1) {
+                    i64 c_row = i * c_cols;
+                    i64 a_row = i * a_cols;
+                    for (i64 k = 0; k < a_cols; k += 1) {
+                        f64 aik = a[a_row + k];
+                        i64 b_row = k * b_cols;
+                        for (i64 j = 0; j < b_cols; j += 1) {
+                            c[c_row + j] += aik * b[b_row + j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ok(0);
+}

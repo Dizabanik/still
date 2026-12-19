@@ -1,9 +1,14 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #include "still/driver.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 #include <ctype.h>
+#include <errno.h>
+#include <unistd.h>
 
 /* Decode internal file markers identically in the lexer and diagnostics.
  * Paths can contain quotes, backslashes, control bytes and UTF-8. */
@@ -81,11 +86,10 @@ char *read_file(const char *path) {
 // file's directory; each file expands at most once (first use wins), so
 // diamond includes are safe and cycles terminate.
 
-#define MAX_IMPORT_FILES 256
-
 typedef struct ImportCtx {
-	char *paths[MAX_IMPORT_FILES]; // canonical-ish keys already expanded
-	int count;
+	char **paths;
+	size_t count;
+	size_t capacity;
 } ImportCtx;
 
 static int is_ident_char(char ch) {
@@ -218,14 +222,19 @@ static void expand_file(ImportCtx *ctx, const char *abs_path, Arena *a,
 	char canonical[PATH_MAX];
 	if (realpath(abs_path,canonical)) abs_path=arena_strdup(a,canonical);
 	// One expansion per file, first use wins.
-	for (int i = 0; i < ctx->count; i++) {
+	for (size_t i = 0; i < ctx->count; i++) {
 		if (strcmp(ctx->paths[i], abs_path) == 0)
 			return;
 	}
-	if (ctx->count >= MAX_IMPORT_FILES) {
-		fprintf(stderr, "still: too many imported files (max %d)\n",
-				MAX_IMPORT_FILES);
-		exit(2);
+	if (ctx->count == ctx->capacity) {
+		size_t next = ctx->capacity ? ctx->capacity * 2 : 64;
+		char **grown = realloc(ctx->paths, next * sizeof(*grown));
+		if (!grown) {
+			fprintf(stderr, "still: out of memory\n");
+			exit(2);
+		}
+		ctx->paths = grown;
+		ctx->capacity = next;
 	}
 	ctx->paths[ctx->count++] = arena_strdup(a, abs_path);
 
@@ -237,13 +246,68 @@ static void expand_file(ImportCtx *ctx, const char *abs_path, Arena *a,
 	free(src);
 }
 
-// Entry: returns fully-expanded source text (malloc'd, NUL-terminated).
-char *expand_imports(const char *entry_path, Arena *a) {
+char *expand_imports_with_deps(const char *entry_path, Arena *a,
+                               char ***out_deps, size_t *out_dep_count) {
 	ImportCtx ctx = {0};
 	size_t cap = 1 << 16, len = 0;
 	char *out = malloc(cap);
+	if (!out) {
+		fprintf(stderr, "still: out of memory\n");
+		exit(2);
+	}
 	out[0] = '\0';
 	expand_file(&ctx, entry_path, a, &out, &len, &cap);
 	out[len] = '\0';
+	if (out_deps && out_dep_count) {
+		char **deps = arena_alloc(a, (ctx.count ? ctx.count : 1) * sizeof(*deps));
+		for (size_t i = 0; i < ctx.count; ++i) deps[i] = ctx.paths[i];
+		*out_deps = deps;
+		*out_dep_count = ctx.count;
+	}
+	free(ctx.paths);
 	return out;
+}
+
+char *expand_imports(const char *entry_path, Arena *a) {
+	return expand_imports_with_deps(entry_path, a, NULL, NULL);
+}
+
+static void write_dep_escaped(FILE *out, const char *path) {
+	for (const char *p = path; *p; ++p) {
+		if (*p == ' ' || *p == '\t' || *p == '#' || *p == '\\') fputc('\\', out);
+		else if (*p == '$') fputc('$', out);
+		fputc(*p, out);
+	}
+}
+
+int emit_depfile(const char *dep_path, const char *target_path,
+                 char **deps, size_t dep_count) {
+	size_t tmp_size = strlen(dep_path) + sizeof(".XXXXXX");
+	char *tmp = malloc(tmp_size);
+	if (!tmp) return -1;
+	snprintf(tmp, tmp_size, "%s.XXXXXX", dep_path);
+	int fd = mkstemp(tmp);
+	FILE *out = fd < 0 ? NULL : fdopen(fd, "w");
+	if (!out) {
+		if (fd >= 0) { close(fd); unlink(tmp); }
+		fprintf(stderr, "still: cannot write depfile '%s': %s\n", dep_path, strerror(errno));
+		free(tmp);
+		return -1;
+	}
+	write_dep_escaped(out, target_path ? target_path : "output.o");
+	fputc(':', out);
+	for (size_t i = 0; i < dep_count; ++i) {
+		fputc(' ', out);
+		write_dep_escaped(out, deps[i]);
+	}
+	fputc('\n', out);
+	int failed = ferror(out) != 0;
+	if (fclose(out) != 0) failed = 1;
+	if (!failed && rename(tmp, dep_path) != 0) failed = 1;
+	if (failed) {
+		unlink(tmp);
+		fprintf(stderr, "still: failed writing depfile '%s'\n", dep_path);
+	}
+	free(tmp);
+	return failed ? -1 : 0;
 }

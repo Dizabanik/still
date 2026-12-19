@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portable paths and bounded file I/O built on Utf8String and ByteBuf.
+import "text.wky";
+
+extern "c" fn void* malloc(u64 size);
+extern "c" fn void free(void* ptr);
+extern "c" fn void* fopen(u8* path, u8* mode);
+extern "c" fn i32 fclose(void* file);
+extern "c" fn u64 fread(void* ptr, u64 size, u64 count, void* file);
+extern "c" fn u64 fwrite(void* ptr, u64 size, u64 count, void* file);
+extern "c" fn i32 fseek(void* file, i64 offset, i32 whence);
+extern "c" fn i64 ftell(void* file);
+
+pub enum FsErr {
+    InvalidPath,
+    EmbeddedNul,
+    IoError,
+    TooLarge,
+    InvalidUtf8
+}
+
+pub fn result<Utf8String, FsErr> path_join(@borrow Utf8String* dir, @borrow Utf8String* leaf) {
+    if (leaf.len == 0) { return err(FsErr.InvalidPath); }
+    for (i64 i = 0; i < dir.len; i += 1) {
+        if (dir.bytes[i] == 0) { return err(FsErr.EmbeddedNul); }
+    }
+    for (i64 i = 0; i < leaf.len; i += 1) {
+        if (leaf.bytes[i] == 0) { return err(FsErr.EmbeddedNul); }
+    }
+    // Absolute leaf replaces base directory.
+    if (leaf.bytes[0] == 47) {
+        owner<u8> copy = try_own((u64)leaf.len);
+        if (!allocated(copy)) { return err(FsErr.IoError); }
+        for (i64 i = 0; i < leaf.len; i += 1) { copy[i] = leaf.bytes[i]; }
+        return ok(Utf8String{bytes: move(copy), len: leaf.len});
+    }
+    i64 base_len = dir.len;
+    while (base_len > 1 && dir.bytes[base_len - 1] == 47) {
+        base_len -= 1;
+    }
+    bool need_sep = base_len > 0 && dir.bytes[base_len - 1] != 47;
+    i64 total = base_len + (need_sep ? 1 : 0) + leaf.len;
+    owner<u8> out = try_own((u64)total);
+    if (!allocated(out)) { return err(FsErr.IoError); }
+    i64 pos = 0;
+    for (i64 i = 0; i < base_len; i += 1) {
+        out[pos] = dir.bytes[i];
+        pos += 1;
+    }
+    if (need_sep) {
+        out[pos] = 47;
+        pos += 1;
+    }
+    for (i64 j = 0; j < leaf.len; j += 1) {
+        out[pos] = leaf.bytes[j];
+        pos += 1;
+    }
+    return ok(Utf8String{bytes: move(out), len: total});
+}
+
+[3]u8 FS_MODE_WB = {119, 98, 0}; // "wb"
+[3]u8 FS_MODE_RB = {114, 98, 0}; // "rb"
+
+pub fn result<i32, FsErr> file_write_bytes(@borrow Utf8String* path, @borrow ByteBuf* data) {
+    ByteBuf cpath = match utf8_to_cstr(path) {
+        Ok(v) => move(v),
+        Err(_) => { return err(FsErr.EmbeddedNul); }
+    };
+    unsafe {
+        u8* raw_path = (u8*)malloc((u64)cpath.len);
+        if (raw_path == 0) { return err(FsErr.IoError); }
+        for (i64 i = 0; i < cpath.len; i += 1) { raw_path[i] = cpath.data[i]; }
+        void* fp = fopen(raw_path, &FS_MODE_WB[0]);
+        free((void*)raw_path);
+        if (fp == 0) { return err(FsErr.IoError); }
+        u64 written = 0;
+        if (data.len > 0) {
+            u8* raw_buf = (u8*)malloc((u64)data.len);
+            if (raw_buf == 0) {
+                fclose(fp);
+                return err(FsErr.IoError);
+            }
+            for (i64 i = 0; i < data.len; i += 1) { raw_buf[i] = data.data[i]; }
+            written = fwrite((void*)raw_buf, 1, (u64)data.len, fp);
+            free((void*)raw_buf);
+        }
+        i32 close_rc = fclose(fp);
+        if (written != (u64)data.len || close_rc != 0) {
+            return err(FsErr.IoError);
+        }
+        return ok(0);
+    }
+}
+
+pub fn result<ByteBuf, FsErr> file_read_bytes(@borrow Utf8String* path, i64 max_bytes) {
+    if (max_bytes < 0) { return err(FsErr.InvalidPath); }
+    ByteBuf cpath = match utf8_to_cstr(path) {
+        Ok(v) => move(v),
+        Err(_) => { return err(FsErr.EmbeddedNul); }
+    };
+    unsafe {
+        u8* raw_path = (u8*)malloc((u64)cpath.len);
+        if (raw_path == 0) { return err(FsErr.IoError); }
+        for (i64 i = 0; i < cpath.len; i += 1) { raw_path[i] = cpath.data[i]; }
+        void* fp = fopen(raw_path, &FS_MODE_RB[0]);
+        free((void*)raw_path);
+        if (fp == 0) { return err(FsErr.IoError); }
+        if (fseek(fp, 0, 2) != 0) {
+            fclose(fp);
+            return err(FsErr.IoError);
+        }
+        i64 sz = ftell(fp);
+        if (sz < 0) {
+            fclose(fp);
+            return err(FsErr.IoError);
+        }
+        if (sz > max_bytes) {
+            fclose(fp);
+            return err(FsErr.TooLarge);
+        }
+        if (fseek(fp, 0, 0) != 0) {
+            fclose(fp);
+            return err(FsErr.IoError);
+        }
+        owner<u8> buf = try_own((u64)sz);
+        if (!allocated(buf)) {
+            fclose(fp);
+            return err(FsErr.IoError);
+        }
+        u64 got = 0;
+        if (sz > 0) {
+            u8* raw_buf = (u8*)malloc((u64)sz);
+            if (raw_buf == 0) {
+                fclose(fp);
+                return err(FsErr.IoError);
+            }
+            got = fread((void*)raw_buf, 1, (u64)sz, fp);
+            if (got == (u64)sz) {
+                for (i64 i = 0; i < sz; i += 1) { buf[i] = raw_buf[i]; }
+            }
+            free((void*)raw_buf);
+        }
+        fclose(fp);
+        if (got != (u64)sz) {
+            return err(FsErr.IoError);
+        }
+        return ok(ByteBuf{data: move(buf), len: sz});
+    }
+}
+
+pub fn result<Utf8String, FsErr> file_read_utf8(@borrow Utf8String* path, i64 max_bytes) {
+    ByteBuf raw = try(file_read_bytes(path, max_bytes));
+    return match utf8_from_buf(ref_of(raw.data), raw.len) {
+        Ok(text) => ok(move(text)),
+        Err(_) => err(FsErr.InvalidUtf8)
+    };
+}

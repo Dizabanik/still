@@ -95,8 +95,17 @@ typedef struct {
     const char *optimization_report;
     const char *executable_path;
     const char *object_path;
+    const char *bitcode_path;
+    const char *ir_path;
+    const char *deps_path;
+    const char *interface_path;
     const char *c_header_path;
     const char *cpp_header_path;
+    int isolate_artifacts;
+    int runtime_external;
+    char **import_deps;
+    size_t import_dep_count;
+    const char *source_hash_hex;
     struct AdaptedCallback *adapted_callbacks;
     const char **native_bitcode;
     size_t native_bitcode_count;

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate Whisky bindings for selected C-linkage functions and data records."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import tempfile
 from cpp_class_bindings import ClassBindings
 
 
-GENERATOR_VERSION = "2"
+GENERATOR_VERSION = "3"
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 RESERVED = frozenset("""
     fn let const extern asm mut enum pub match pure struct impl orbit brew sip drip drop
@@ -47,6 +48,57 @@ def clang_call(command, *args, allow_stderr=False, **kwargs):
     if result.returncode:
         raise ValueError(result.stderr.strip() or "Clang failed")
     return result.stdout if not allow_stderr else (result.stdout, result.stderr)
+
+
+def collect_transitive_headers(command, header_path):
+    """Collect the root header and all transitive includes resolved by Clang."""
+    stdout = clang_call(command, "-M", "-MT", "wky", str(header_path.resolve()))
+    joined = stdout.replace("\\\n", " ")
+    _, sep, rhs = joined.partition(":")
+    if not sep:
+        return [str(header_path.resolve())]
+    deps = []
+    token = []
+    escaped = False
+    for ch in rhs:
+        if escaped:
+            token.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch.isspace():
+            if token:
+                deps.append("".join(token))
+                token = []
+        else:
+            token.append(ch)
+    if token:
+        deps.append("".join(token))
+    resolved = []
+    seen = set()
+    for path_str in [str(header_path.resolve()), *deps]:
+        try:
+            real = str(Path(path_str).resolve())
+        except OSError:
+            real = path_str
+        if real not in seen:
+            seen.add(real)
+            resolved.append(real)
+    return sorted(resolved)
+
+
+def compute_cache_key(meta, transitive_headers):
+    digest = hashlib.sha256()
+    digest.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
+    for path_str in transitive_headers:
+        digest.update(b"\0")
+        digest.update(path_str.encode("utf-8"))
+        digest.update(b"\0")
+        try:
+            digest.update(hashlib.sha256(Path(path_str).read_bytes()).digest())
+        except OSError:
+            digest.update(b"<missing>")
+    return digest.hexdigest()
 
 
 def clang_metadata(command, header_path, language, args):
@@ -802,6 +854,7 @@ def main():
     parser.add_argument("--cpp-member", dest="cpp_members", action="append", default=[], metavar="CLASS::TEMPLATE<ARGS>[=NAME]")
     parser.add_argument("--cpp-function", dest="cpp_functions", action="append", default=[], metavar="QUALIFIED[=NAME]")
     parser.add_argument("--metadata", type=Path, help="write JSON build metadata describing toolchain and options")
+    parser.add_argument("--cache-dir", type=Path, help="cache generated bindings and adapters keyed by transitive includes")
     outputs = parser.add_mutually_exclusive_group()
     outputs.add_argument("--cpp-object", type=Path, help="compile C++ class adapters to this object")
     outputs.add_argument("--cpp-bitcode", type=Path, help="compile C++ class adapters to LLVM bitcode")
@@ -826,6 +879,34 @@ def main():
     command = [args.clang, "-x", language, "-std=c++17" if language == "c++" else "-std=c17"]
     command += [f"-I{path}" for path in args.I] + [f"-D{macro}" for macro in args.D]
     try:
+        cache_entry = None
+        cache_key = None
+        transitive_headers = None
+        meta = None
+        if args.cache_dir or args.metadata:
+            transitive_headers = collect_transitive_headers(command, args.header)
+            meta = clang_metadata(command, args.header, language, args)
+            meta["cpp_members"] = list(args.cpp_members)
+            meta["cpp_functions"] = list(args.cpp_functions)
+            meta["transitive_headers"] = transitive_headers
+            cache_key = compute_cache_key(meta, transitive_headers)
+            meta["cache_key"] = cache_key
+        if args.cache_dir:
+            cache_entry = args.cache_dir.resolve() / cache_key
+            cached_wky = cache_entry / "binding.wky"
+            cached_native = cache_entry / ("native.bc" if args.cpp_bitcode else "native.o")
+            if cached_wky.is_file() and (not native_output or cached_native.is_file()):
+                if native_output:
+                    shutil.copy2(cached_native, native_output)
+                if args.metadata:
+                    meta["cache_hit"] = True
+                    args.metadata.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+                cached_text = cached_wky.read_text(encoding="utf-8")
+                if args.output:
+                    args.output.write_text(cached_text, encoding="utf-8")
+                else:
+                    print(cached_text, end="")
+                return
         selections = []
         requests = {}
         for selection in args.classes:
@@ -891,10 +972,24 @@ def main():
                            *emission, "-c", "-", "-o", str(obj), input=code)
                 obj.replace(native_output)
             output += "\n" + "\n".join(bindings.declarations)
+        if cache_entry:
+            cache_entry.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="still-cache-", dir=cache_entry.parent) as ctmp:
+                staging = Path(ctmp) / "entry"
+                staging.mkdir()
+                (staging / "binding.wky").write_text(output, encoding="utf-8")
+                if native_output:
+                    shutil.copy2(native_output, staging / ("native.bc" if args.cpp_bitcode else "native.o"))
+                if meta is not None:
+                    (staging / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+                try:
+                    if not cache_entry.exists():
+                        staging.rename(cache_entry)
+                except OSError:
+                    # Another parallel build populated the identical content-addressed entry.
+                    pass
         if args.metadata:
-            meta = clang_metadata(command, args.header, language, args)
-            meta["cpp_members"] = list(args.cpp_members)
-            meta["cpp_functions"] = list(args.cpp_functions)
+            meta["cache_hit"] = False
             args.metadata.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         if args.output:
             args.output.write_text(output, encoding="utf-8")

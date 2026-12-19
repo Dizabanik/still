@@ -492,3 +492,68 @@ and managed values at `-O0`, `-O2`, and `-O3`.
 - Integrated `import c` / `import cpp` syntax and general non-trivially-
   relocatable inline stack storage remain deferred pending Section 4 build
   dependency tracking and pinned/move-ctor lowering respectively.
+
+## Section 4 reproducible builds, modules, caching, and tooling
+
+- Added explicit artifact and dependency outputs in `src/driver/main.c`,
+  `src/driver/imports.c`, `src/backend/emission.c`, and `src/backend/report.c`:
+  `--emit-obj`, `--emit-bc`, `--emit-ir`, `--emit-deps` (Make/Ninja depfile
+  with dynamic import list and escaped spaces/`\`/`#`/`$`), and
+  `--emit-interface` (JSON module interface with `still_version`, `target`,
+  `source_hash`, `runtime`, `dependencies`, `public_functions`,
+  `public_structs`, and `public_enums` — fixed `parser_enum` `is_pub`
+  propagation in `src/frontend/parser/program.c` and human-readable primitive
+  type names in interface JSON). Legacy `output.*` defaults remain when no
+  explicit `--emit-*` flag is given; isolated builds use a unique temporary
+  directory when linking without `--emit-obj`.
+- Added `--runtime-mode=<embed|external>` (`src/backend/program.c`), static
+  PIC libraries `libwky_runtime.a` and `libwky_runtime_metrics.a` plus
+  installed `include/whisky/wky_memory.h` (`CMakeLists.txt`), and changed
+  `wky_trap` in `src/backend/lower/traps.c` to `LLVMLinkOnceODRLinkage` so
+  separately compiled Whisky libraries link cleanly without duplicate symbol
+  errors or altering `call void @wky_trap` calling conventions.
+- Added `--cache-dir <dir>` to `scripts/import_c_header.py` keyed on
+  `generator_version` (`3`), compiler/version, target triple, flags, selected
+  declarations, and SHA-256 hashes of every transitive `#include` resolved via
+  Clang `-M -MT wky`.
+- Added `src/driver/tooling.c` (registered in `src/sources.list`) providing
+  `--symbols` and `--definition <[file:]line:col>` JSON output without
+  writing artifacts or linking. Added per-site `delta` counts to
+  `--optimization-report`.
+- Added `docs/compiler-and-toolchain/projects-and-modules.md` and
+  `scripts/test_reproducible_build.py` (CTest `reproducible-build`) covering
+  parallel isolated builds, depfile escaping, module interface JSON, shared
+  runtime allocation identity across two separately compiled Whisky libraries
+  called from C, transitive header cache invalidation, `--symbols`/`--definition`,
+  and `cmake --install` artifact verification.
+
+## Section 5 library APIs, execution contracts, and numerical oracles
+
+- Added pure inline `ref_overlaps(a, b)` builtin in
+  `src/frontend/parser/postfix.c`, `src/backend/analysis/semantics.c`, and
+  `src/backend/memory/operations.c` (overflow-safe byte-extent overlap test on
+  `WkyRef` headers without raw pointer decay or runtime calls).
+- Added portable library modules installed to `share/whisky/std`:
+  - `lib/std/text.wky`: `ByteBuf`, strictly validated RFC 3629 `Utf8String`
+    (rejects lone continuations, overlong encodings, UTF-16 surrogates,
+    `> U+10FFFF`, and truncated sequences), explicit byte vs codepoint
+    indexing, and `utf8_to_cstr` rejecting embedded NUL.
+  - `lib/std/fs.wky`: `path_join`, `file_write_bytes`, `file_read_bytes`, and
+    `file_read_utf8` with explicit `max_bytes` bounds, typed `FsErr` errors,
+    binary embedded-NUL preservation, and temporary C buffers allocated/freed
+    on every exit path (no managed-to-raw decay).
+  - `lib/std/math.wky`: `@c_layout` `Complex64`/`Complex32` (Smith's scaled
+    division and overflow-safe magnitude) and `@noalloc` row-major `i-k-j`
+    `matmul_into` with `stable` pins on `c`, `a`, and `b`, shape checking,
+    overflow-safe `mem_len` checks, and `ref_overlaps` destination overlap
+    rejection (permitting `A * A`). On 128×128 (50 rounds, 5 samples, 1 warmup,
+    checksum `1350.956200`), adding `stable` pins lowered Whisky mean time from
+    `78.43` ms (`75.22` ms median) to `15.30` ms (`15.30` ms median, `0.18` ms
+    MAD) vs C `-O2` `14.46` ms (`14.77` ms median).
+- Documented contracts and OS-thread ownership handoff prerequisites in
+  `docs/stdlib/text-fs-math.md` and `docs/design/concurrency-and-threads.md`.
+- Added `scripts/test_stdlib_section5.py` (CTest `stdlib-section5`) covering
+  UTF-8/C-string validation, binary/UTF-8 file I/O and paths, Python-oracle
+  verification of `matmul_into` and `Complex64` (including `1e200 + 1e200i`
+  and zero heap allocations), and coroutine/channel cancellation cleanup at
+  initial, intermediate, and final suspension points with zero leaks.

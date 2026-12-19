@@ -338,6 +338,7 @@ LLVMMetadataRef still_report_site(StillCompiler *c,ASTNode *node,const char *kin
 void still_report_attach(StillCompiler *c,LLVMValueRef instruction,LLVMMetadataRef site);
 StillOptimizationSnapshot *still_report_snapshot(StillCompiler *c);
 void still_report_write(StillCompiler *c,StillOptimizationSnapshot *before,const char *pipeline);
+void wky_emit_module_interface(StillCompiler *c,ASTNode *root);
 
 // Private lowering boundaries between backend modules.
 LLVMValueRef codegen_print_view(StillCompiler *c, ASTNode *n);

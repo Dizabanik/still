@@ -568,7 +568,7 @@ def verify_section3_extensions(still, adapter_clang, work):
             ("--cpp-bitcode", "--link-bitcode", "ext-bind.bc")):
         run([*importer, native_flag, artifact, "-o", "ext-bindings.wky"], work)
         meta = json.loads((work / "ext-meta.json").read_text())
-        assert meta["generator_version"] == "2"
+        assert meta["generator_version"] == "3"
         assert meta["language"] == "c++" and meta["standard"] == "c++17"
         assert meta["target"] and meta["compiler_version"]
         assert "WHISKY_TEST_DEFINE=1" in meta["defines"]

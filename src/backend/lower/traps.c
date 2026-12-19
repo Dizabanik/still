@@ -26,6 +26,7 @@ LLVMValueRef get_or_declare_trap_fn(StillCompiler *c) {
 										(LLVMTypeRef[]){i8ptr, i8ptr, i32t},
 										3, 0);
 	LLVMValueRef fn = LLVMAddFunction(c->module, "wky_trap", fn_t);
+	LLVMSetLinkage(fn, LLVMLinkOnceODRLinkage);
 	const char *noreturn = "noreturn";
 	LLVMAddAttributeAtIndex(
 		fn, LLVMAttributeFunctionIndex,

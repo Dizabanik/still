@@ -167,14 +167,19 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
     still_report_write(c,report_before,*pipeline ? pipeline : "disabled by STILL_NO_OPT");
     wky_emit_c_header(c);
     wky_emit_cpp_header(c);
+    wky_emit_module_interface(c,c->program_root);
 
-    if (LLVMWriteBitcodeToFile(c->module, filename) != 0) {
+    const char *bc_path = c->bitcode_path ? c->bitcode_path : (c->isolate_artifacts ? NULL : filename);
+    const char *ir_path = c->ir_path ? c->ir_path : (c->isolate_artifacts ? NULL : "output.ll");
+    const char *obj_path = c->object_path ? c->object_path : (c->isolate_artifacts ? NULL : "output.o");
+
+    if (bc_path && LLVMWriteBitcodeToFile(c->module, bc_path) != 0) {
 		still_diag_error_at(STILL_E_SEMANTIC,
 					   c->source_filename ? c->source_filename : "<wky>", NULL,
                        0, "error writing bitcode");
         exit(1);
     }
-	if (LLVMPrintModuleToFile(c->module, "output.ll", &error_msg)) {
+	if (ir_path && LLVMPrintModuleToFile(c->module, ir_path, &error_msg)) {
 		still_diag_error_at(STILL_E_SEMANTIC,
 					   c->source_filename ? c->source_filename : "<wky>", NULL,
 					   0, "writing file failed: %s", error_msg);
@@ -185,8 +190,7 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
 	// Emit the object file directly through the same TargetMachine. This
 	// keeps DWARF sections (clang's .bc pipeline was dropping them) and
 	// gives the driver something to link without recompiling LLVM IR.
-	const char *obj_path = c->object_path ? c->object_path : "output.o";
-	if (LLVMTargetMachineEmitToFile(machine, c->module, obj_path,
+	if (obj_path && LLVMTargetMachineEmitToFile(machine, c->module, obj_path,
 									LLVMObjectFile, &error_msg)) {
 		still_diag_error_at(STILL_E_SEMANTIC,
 					   c->source_filename ? c->source_filename : "<wky>", NULL,
@@ -196,19 +200,28 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
 	}
 
 	if (c->emit_hash) {
-		FILE *f = fopen(filename, "rb");
-		if (f) {
-			fseek(f, 0, SEEK_END);
-			long sz = ftell(f);
-			fseek(f, 0, SEEK_SET);
-			unsigned char *buf = malloc(sz);
-			if (buf && fread(buf, 1, sz, f) == (size_t)sz) {
-				char hash_hex[65];
-				still_sha256_hex(buf, (size_t)sz, hash_hex);
-				printf("hash: %s\n", hash_hex);
+		LLVMMemoryBufferRef buf_ref = bc_path ? NULL : LLVMWriteBitcodeToMemoryBuffer(c->module);
+		if (buf_ref) {
+			char hash_hex[65];
+			still_sha256_hex((const unsigned char *)LLVMGetBufferStart(buf_ref),
+			                 LLVMGetBufferSize(buf_ref), hash_hex);
+			printf("hash: %s\n", hash_hex);
+			LLVMDisposeMemoryBuffer(buf_ref);
+		} else if (bc_path) {
+			FILE *f = fopen(bc_path, "rb");
+			if (f) {
+				fseek(f, 0, SEEK_END);
+				long sz = ftell(f);
+				fseek(f, 0, SEEK_SET);
+				unsigned char *buf = malloc(sz);
+				if (buf && fread(buf, 1, sz, f) == (size_t)sz) {
+					char hash_hex[65];
+					still_sha256_hex(buf, (size_t)sz, hash_hex);
+					printf("hash: %s\n", hash_hex);
+				}
+				free(buf);
+				fclose(f);
 			}
-			free(buf);
-			fclose(f);
 		}
 	}
 

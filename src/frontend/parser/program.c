@@ -327,7 +327,9 @@ parse_soa_struct:;
 			*tail = st;
 			tail = &st->next;
 		} else if (p->cur.type == TOK_ENUM) {
+			ASTNode **enum_slot = tail;
 			parser_enum(p, &tail);
+			for (ASTNode *e = *enum_slot; e; e = e->next) e->is_pub = is_pub;
 		} else if (p->cur.type == TOK_IMPORT) {
 			parser_advance(p);
 			if (p->cur.type == TOK_STRING_LIT) {

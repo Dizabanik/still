@@ -79,7 +79,7 @@ static int orbit_expression(StillCompiler *c, ASTNode *n) {
         ASTNode *callee=n->data.call.callee;
         if (!callee || callee->type!=NODE_VAR_REF) return 0;
         const char *name=callee->data.var_ref.name;
-        int pure=!strcmp(name,"mem_len") || !strcmp(name,"mem_capacity") || !strcmp(name,"allocated") || orbit_pure_call(c,name);
+        int pure=!strcmp(name,"mem_len") || !strcmp(name,"mem_capacity") || !strcmp(name,"allocated") || !strcmp(name,"ref_overlaps") || orbit_pure_call(c,name);
         if (!pure) return 0;
         for (ASTNode *a=n->data.call.args; a; a=a->next) if (!orbit_expression(c,a)) return 0;
         return 1;

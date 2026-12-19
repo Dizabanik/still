@@ -97,10 +97,24 @@ target_compile_options(still PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS}
 target_link_libraries(still PRIVATE ${LLVM_LIBS})
 set_target_properties(still PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}" INSTALL_RPATH "${LLVM_LIBDIR}")
 install(TARGETS still RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+add_library(wky_runtime STATIC src/runtime/wky_memory.c src/runtime/wky_runtime.c)
+target_include_directories(wky_runtime PRIVATE src/runtime)
+set_target_properties(wky_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(wky_runtime PRIVATE -O2)
+target_link_libraries(wky_runtime PUBLIC m)
+add_library(wky_runtime_metrics STATIC src/runtime/wky_memory.c src/runtime/wky_runtime.c)
+target_include_directories(wky_runtime_metrics PRIVATE src/runtime)
+target_compile_definitions(wky_runtime_metrics PRIVATE WKY_MEMORY_METRICS)
+set_target_properties(wky_runtime_metrics PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(wky_runtime_metrics PRIVATE -O2)
+target_link_libraries(wky_runtime_metrics PUBLIC m)
+install(TARGETS wky_runtime wky_runtime_metrics ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES src/runtime/wky_memory.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/whisky)
 install(PROGRAMS scripts/import_c_header.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME still-import-header)
 install(FILES scripts/cpp_class_bindings.py DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still)
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
 
 # Debug variant with runtime checks (bounds traps) -- mirrors `make debug`.
 add_executable(still_debug EXCLUDE_FROM_ALL
@@ -177,6 +191,10 @@ add_test(NAME cpp-classes COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_cpp_classes.py $<TARGET_FILE:still>)
 add_test(NAME source-layout COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_source_layout.py)
+add_test(NAME reproducible-build COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_reproducible_build.py $<TARGET_FILE:still>)
+add_test(NAME stdlib-section5 COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_stdlib_section5.py $<TARGET_FILE:still>)
 endif()
 
 # Benchmarks build every language from source and verify output before timing.
