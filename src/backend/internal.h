@@ -206,6 +206,7 @@ Type *wky_expr_type(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_dynamic_interface_call(StillCompiler *, ASTNode *);
 LLVMValueRef wky_codegen_interface_value(StillCompiler *, ASTNode *);
 void wky_memory_stack_identity(StillCompiler *c);
+void wky_memory_stack_invalidate(StillCompiler *c, ASTNode *target, LLVMValueRef slot, Type *target_type);
 LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name);
 LLVMValueRef wky_memory_binary(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,

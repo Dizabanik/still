@@ -402,6 +402,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
             p->decls[p->decl_count].name=filt->data.filter.err_var;
             p->decls[p->decl_count++].node=error_binding;
         }
+		filt->data.filter.err_binding = error_binding;
 		filt->data.filter.catch_block = parser_block(p);
         p->decl_count=catch_declarations;
 		return filt;

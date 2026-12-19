@@ -918,6 +918,84 @@
       "kind": "reject",
       "source": "@c_layout struct Pair {i32 a;i32 b;} @c_abi pub fn Pair transform(Pair pair){return pair;} fn i32 transform(i32 number){return number;} fn main(){return 0;}\n",
       "diagnostic": "must have a unique native symbol"
+    },
+    {
+      "id": "dynamic-view-stack-subobject-and-array",
+      "kind": "run",
+      "source": "interface Reader { fn i32 bump(self*, i32 d); }\nstruct Inner { i32 value; }\nimpl Inner : Reader { fn i32 bump(self*, i32 d) { self.value += d; return self.value; } }\nstruct Base { Inner embedded; }\nstruct Outer { Base; Inner a; Inner b; [2]Inner items; }\nfn main() {\n    Outer o = { Base: Base{ embedded: Inner{ value: 100 } }, a: Inner{ value: 1 }, b: Inner{ value: 2 }, items: { Inner{ value: 10 }, Inner{ value: 20 } } };\n    u64 before = mem_metric(0);\n    view<Reader> va = borrow_interface(Reader, o.a);\n    view<Reader> _vb = borrow_interface(Reader, o.b);\n    view<Reader> ve = borrow_interface(Reader, o.embedded);\n    i64 idx = 1;\n    view<Reader> vi = borrow_interface(Reader, o.items[idx]);\n    o.a.value = 5;\n    o.b = Inner{ value: 9 };\n    i32 r1 = va.bump(2);\n    i32 r2 = ve.bump(3);\n    i32 r3 = vi.bump(4);\n    u64 after = mem_metric(0);\n    view<Reader> vb2 = borrow_interface(Reader, o.b);\n    i32 r4 = vb2.bump(1);\n    println(\"{r1} {r2} {r3} {r4} {o.a.value} {o.b.value} {o.items[1].value} {before == after}\");\n    return 0;\n}\n",
+      "stdout": "7 103 24 10 7 10 24 true\n"
+    },
+    {
+      "id": "dynamic-view-stack-lifecycle-and-owner",
+      "kind": "run",
+      "source": "i32 trace;\ninterface Counter { fn i32 add(self*, i32 delta); }\nstruct Item { i32 id; owner<i32> data; }\nimpl Item : Counter {\n    fn i32 add(self*, i32 delta) { self.data[0] += delta; return self.data[0]; }\n}\nimpl Item {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nstruct Holder { Item first; Item second; }\nfn Item make_item(i32 id, i32 init) {\n    owner<i32> buf = own(1);\n    buf[0] = init;\n    return Item{ id: id, data: move(buf) };\n}\nfn main() {\n    {\n        Holder h = { first: make_item(1, 10), second: make_item(2, 20) };\n        view<Counter> v1 = borrow_interface(Counter, h.first);\n        view<Counter> v2 = borrow_interface(Counter, h.second);\n        i32 a = v1.add(5);\n        h.first = make_item(3, 30);\n        i32 b = v2.add(7);\n        view<Counter> v1b = borrow_interface(Counter, h.first);\n        i32 c = v1b.add(4);\n        println(\"{a} {b} {c}\");\n    }\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "stdout": "15 27 34\n123\n"
+    },
+    {
+      "id": "dynamic-view-global-and-match-dregs",
+      "kind": "run",
+      "source": "interface Step { fn i32 step(self*, i32 d); }\nstruct Cell { i32 value; }\nimpl Cell : Step { fn i32 step(self*, i32 d) { self.value += d; return self.value; } }\nenum Boxed { One(Cell), None }\nCell global_cell = { value: 4 };\nfn i32 from_match() {\n    Boxed b = Boxed.One(Cell{ value: 10 });\n    i32 out = 0;\n    match b {\n        One(cell) => {\n            view<Step> v = borrow_interface(Step, cell);\n            out = v.step(5);\n        }\n        None => {}\n    }\n    return out;\n}\nfn i32 from_dregs() {\n    i32 out = 0;\n    filter {\n        press err = Cell{ value: 20 };\n    } dregs (Cell caught) {\n        view<Step> v = borrow_interface(Step, caught);\n        out = v.step(6);\n    }\n    return out;\n}\nfn main() {\n    view<Step> gv = borrow_interface(Step, global_cell);\n    i32 a = gv.step(3);\n    global_cell = Cell{ value: 40 };\n    view<Step> gv2 = borrow_interface(Step, global_cell);\n    i32 b = gv2.step(2);\n    println(\"{a} {b} {from_match()} {from_dregs()}\");\n    return 0;\n}\n",
+      "stdout": "7 42 15 26\n"
+    },
+    {
+      "id": "dynamic-view-managed-element-and-subobject",
+      "kind": "run",
+      "source": "interface Reader { fn i32 bump(self*, i32 d); }\nstruct Inner { i32 n; }\nimpl Inner : Reader { fn i32 bump(self*, i32 d) { self.n += d; return self.n; } }\nstruct Outer { Inner head; [2]Inner items; }\nfn main() {\n    owner<Outer> own_out = own(2);\n    own_out[1].head.n = 11;\n    own_out[0].items[1].n = 21;\n    ref<Outer> r = ref_of(own_out);\n    view<Reader> v1 = borrow_interface(Reader, own_out[1].head);\n    view<Reader> v2 = borrow_interface(Reader, r[0].items[1]);\n    i32 a = v1.bump(4);\n    i32 b = v2.bump(5);\n    println(\"{a} {b} {own_out[1].head.n} {own_out[0].items[1].n}\");\n    return 0;\n}\n",
+      "stdout": "15 26 15 26\n"
+    },
+    {
+      "id": "dynamic-view-associated-alias-const-generic",
+      "kind": "run",
+      "source": "i32 trace;\nalias Wide = i64;\nstruct Wrap(T) { T value; }\nstruct Token { i32 id; }\nimpl Token { @destroy fn void drop_tok(self*) { trace = trace * 10 + self.id; } }\ninterface Accum {\n    alias Out;\n    fn Accum::Out push(self*, Accum::Out delta, Token tok);\n    fn Accum::Out push(self*, i32 delta);\n}\nstruct Acc { i64 total; }\nimpl Acc : Accum {\n    alias Out = Wrap(Wide);\n    fn Wrap(Wide) push(self*, Wrap(Wide) delta, Token tok) {\n        self.total += delta.value + (i64)tok.id;\n        return Wrap(Wide){ value: self.total };\n    }\n    fn Wrap(Wide) push(self*, i32 delta) {\n        self.total += (i64)delta;\n        return Wrap(Wide){ value: self.total };\n    }\n}\nfn i64 pick(view<Accum, Wrap(i64)> v, i32 x) { return v.push(x).value; }\nfn i64 pick(i32 x) { return (i64)x; }\nfn generic(T) i64 gen_push(view<Accum, Wrap(T)> v, i32 x) { return (i64)v.push(x).value; }\nfn result<i64, i32> may_fail(bool bad) {\n    if (bad) { return err(7); }\n    return ok((i64)3);\n}\nfn result<i64, i32> try_arg(view<Accum, Wrap(Wide)> v) {\n    let got = v.push(Wrap(Wide){ value: try(may_fail(true)) }, Token{ id: 5 });\n    return ok(got.value);\n}\nfn main() {\n    Acc acc = { total: 10 };\n    const view<Accum, Wrap(Wide)> cv = borrow_interface(Accum, acc);\n    view<Accum, Wrap(Wide)> alias_v = borrow_interface(Accum, acc);\n    i64 a = cv.push(Wrap(Wide){ value: 5 }, Token{ id: 1 }).value;\n    acc.total += 2;\n    i64 b = pick(alias_v, 3);\n    i64 c = gen_push(cv, 4);\n    let failed = try_arg(cv);\n    i32 err_code = match failed { Ok(x) => (i32)x, Err(e) => e };\n    i32 caught = 0;\n    filter {\n        let _ = cv.push(Wrap(Wide){ value: 1 }, Token{ id: 2 });\n        press code = 9;\n    } dregs (i32 code) { caught = code; }\n    println(\"{a} {b} {c} {err_code} {caught} {trace}\");\n    return 0;\n}\n",
+      "stdout": "16 21 25 7 9 12\n"
+    },
+    {
+      "id": "dynamic-view-single-field-wrapper",
+      "kind": "run",
+      "source": "i32 trace;\ninterface Get { fn i32 get(self*); }\ninterface Reset { fn i32 reset(self*, i32 next); }\nstruct Inner { i32 id; }\nimpl Inner : Get { fn i32 get(self*) { return self.id; } }\nimpl Inner { @destroy fn void close(self*) { trace = trace * 10 + self.id; } }\nstruct Wrap { Inner inner; }\nimpl Wrap : Reset {\n    fn i32 reset(self*, i32 next) {\n        self.inner = Inner{ id: next };\n        return self.inner.id;\n    }\n}\nfn main() {\n    {\n        Wrap w = { inner: Inner{ id: 1 } };\n        view<Reset> rw = borrow_interface(Reset, w);\n        i32 after = rw.reset(2);\n        i32 again = rw.reset(3);\n        println(\"{after} {again}\");\n    }\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "stdout": "2 3\n123\n"
+    },
+    {
+      "id": "dynamic-view-reject-raw-pointer",
+      "kind": "reject",
+      "source": "interface Reader { fn i32 get(self*); }\nstruct Inner { i32 n; }\nimpl Inner : Reader { fn i32 get(self*) { return self.n; } }\nstruct Outer { Inner inner; }\nfn main() { Outer o = {}; unsafe { Outer* p = &o; let v = borrow_interface(Reader, p.inner); } return 0; }\n",
+      "diagnostic": "cannot borrow through a raw pointer"
+    },
+    {
+      "id": "dynamic-view-reject-slice-element",
+      "kind": "reject",
+      "source": "interface Reader { fn i32 get(self*); }\nstruct Cell { i32 n; }\nimpl Cell : Reader { fn i32 get(self*) { return self.n; } }\nfn main() { [2]Cell arr = {}; []Cell s = arr[0..2]; let v = borrow_interface(Reader, s[0]); return 0; }\n",
+      "diagnostic": "borrow_interface requires a mutable struct binding"
+    },
+    {
+      "id": "dynamic-view-reject-const-subobject",
+      "kind": "reject",
+      "source": "interface Reader { fn i32 get(self*); }\nstruct Inner { i32 n; }\nimpl Inner : Reader { fn i32 get(self*) { return self.n; } }\nstruct Outer { Inner inner; }\nfn main() { const Outer o = {}; let v = borrow_interface(Reader, o.inner); return 0; }\n",
+      "diagnostic": "borrow_interface requires a mutable struct binding"
+    },
+    {
+      "id": "dynamic-view-reject-packed-subobject",
+      "kind": "reject",
+      "source": "interface Reader { fn i64 get(self*); }\n@c_layout struct Inner { i64 n; }\nimpl Inner : Reader { fn i64 get(self*) { return self.n; } }\n@c_layout @packed struct Outer { u8 tag; Inner inner; }\nfn main() { Outer o = {}; let _v = borrow_interface(Reader, o.inner); return 0; }\n",
+      "diagnostic": "packed field cannot supply an aligned interface view"
+    },
+    {
+      "id": "dynamic-interface-reject-unsafe-method",
+      "kind": "reject",
+      "source": "interface Bad { unsafe fn i32 read(self*); }\nstruct Cell { i32 n; }\nimpl Cell : Bad { unsafe fn i32 read(self*) { return self.n; } }\nfn main() { Cell c = {}; let _v = borrow_interface(Bad, c); return 0; }\n",
+      "diagnostic": "requires safe borrowed self\\* methods"
+    },
+    {
+      "id": "dynamic-interface-reject-drip-method",
+      "kind": "reject",
+      "source": "interface Bad { drip i32 run(self*); }\nfn main() { dyn<Bad> x; return 0; }\n",
+      "diagnostic": "Expected 'fn'|requires safe borrowed self\\* methods"
+    },
+    {
+      "id": "dynamic-box-reject-const-call",
+      "kind": "reject",
+      "source": "interface Reader { fn i32 get(self*); }\nstruct Cell { i32 n; }\nimpl Cell : Reader { fn i32 get(self*) { return self.n; } }\nfn main() { const dyn<Reader> d = box_interface(Reader, Cell{ n: 1 }); println(\"{d.get()}\"); return 0; }\n",
+      "diagnostic": "cannot modify immutable binding"
     }
   ]
 }

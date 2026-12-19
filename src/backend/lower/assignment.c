@@ -82,6 +82,7 @@ void wky_codegen_assign(StillCompiler *c, ASTNode *n) {
             return;
         }
         if (wky_contains_managed(c,target_ast,1)) {
+            if (!container) wky_memory_stack_invalidate(c,target,target_ptr,target_ast);
             wky_memory_store_value(c,target_ptr,val,target_ast,container);
             return;
         }
@@ -90,6 +91,7 @@ void wky_codegen_assign(StillCompiler *c, ASTNode *n) {
         else if (container)
             still_report_site(c,n,"lifetime_and_extent","__wky_mem_write_address",
                              "built-in right-hand side expressions cannot invalidate managed storage");
+        if (!container) wky_memory_stack_invalidate(c,target,target_ptr,target_ast);
         LLVMValueRef store = LLVMBuildStore(c->builder, val, target_ptr);
 		attach_tbaa(c, store, target_type);
 		return;

@@ -332,6 +332,7 @@ struct ASTNode {
 		struct {
 			ASTNode *try_block;
 			char *err_var;
+			ASTNode *err_binding;
 			ASTNode *catch_block;
 			Type *err_type; // payload type (`dregs (ParseErr e)`); NULL = i32
 		} filter;

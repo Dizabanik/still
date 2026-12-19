@@ -1,0 +1,13 @@
+interface Reader { fn i32 get(self*); }
+view<Reader> escaped;
+struct Cell { i32 number; }
+impl Cell : Reader { fn i32 get(self*) { return self.number; } }
+impl Cell { @destroy fn void done(self*) { i32 _ = escaped.get(); } }
+
+fn main() {
+    {
+        Cell value = {number: 7};
+        escaped = borrow_interface(Reader, value);
+    }
+    return 0;
+}

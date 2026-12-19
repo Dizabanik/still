@@ -413,13 +413,135 @@ static int lifecycle_resize(const char *test) {
     return 1;
 }
 
+typedef struct { int64_t a, b, c; } StackBox;
+typedef struct { int64_t id; WkyRef owned; } StackOwned;
+typedef struct { StackOwned inner; } StackWrap;
+static const WkyOwnedField stack_owned_fields[] = {{offsetof(StackOwned, owned), 1, sizeof(WkyRef), NULL}};
+static const WkyValueLayout stack_owned_layout = {sizeof(StackOwned), 1, stack_owned_fields, NULL, 0};
+static const WkyOwnedField stack_wrap_fields[] = {{offsetof(StackWrap, inner), 1, sizeof(StackOwned), &stack_owned_layout}};
+static const WkyValueLayout stack_wrap_layout = {sizeof(StackWrap), 1, stack_wrap_fields, NULL, 0};
+
+static int stack_views(const char *test) {
+    if (strncmp(test, "stack_", 6)) return 0;
+    StackBox box = {1, 2, 3};
+    WkyRef root = {0}, va = {0}, vb = {0}, va2 = {0}, empty = {0};
+    __wky_mem_stack_identity(&root, &box, sizeof(box));
+    WkyRef root_copy = root;
+    __wky_mem_stack_identity(&root, &box, sizeof(box));
+    assert(root.descriptor == root_copy.descriptor && root.generation == root_copy.generation);
+    __wky_mem_stack_subview(&va, &root, &box.a, sizeof(box.a), NULL);
+    __wky_mem_stack_subview(&va2, &root, &box.a, sizeof(box.a), NULL);
+    assert(va.descriptor == va2.descriptor && va.generation == va2.generation);
+    __wky_mem_stack_subview(&vb, &root, &box.b, sizeof(box.b), NULL);
+    assert(va.descriptor != vb.descriptor);
+    __wky_mem_stack_subview(&empty, &root, &box.c, 0, NULL);
+    assert(__wky_mem_try_pin(&empty));
+    __wky_mem_unpin(&empty);
+
+    if (!strcmp(test, "stack_invalidate_pinned")) {
+        __wky_mem_pin(&root_copy);
+        __wky_mem_stack_invalidate(&root);
+        return 99;
+    }
+    if (!strcmp(test, "stack_child_invalidate_pinned")) {
+        __wky_mem_pin(&va);
+        __wky_mem_stack_invalidate(&root);
+        return 99;
+    }
+    if (!strcmp(test, "stack_range_pinned")) {
+        __wky_mem_pin(&va);
+        __wky_mem_stack_invalidate_range(&root, &box.a, sizeof(box.a));
+        return 99;
+    }
+    if (!strcmp(test, "stack_subview_oob")) {
+        __wky_mem_stack_subview(&va2, &root, (unsigned char *)&box + sizeof(box), 1, NULL);
+        return 99;
+    }
+    if (!strcmp(test, "stack_resize")) {
+        __wky_mem_resize(&root, 1, sizeof(box));
+        return 99;
+    }
+    if (!strcmp(test, "stack_clone")) {
+        __wky_mem_clone(&va2, &va);
+        return 99;
+    }
+    if (!strcmp(test, "stack_remove")) {
+        __wky_mem_remove(&va);
+        return 99;
+    }
+
+    if (!strcmp(test, "stack_overlap_pinned")) {
+        StackWrap wrap = {0}, incoming = {0};
+        WkyRef wr = {0}, wi = {0};
+        __wky_mem_stack_identity_layout(&wr, &wrap, sizeof(wrap), &stack_wrap_layout);
+        __wky_mem_stack_subview(&wi, &wr, &wrap.inner, sizeof(wrap.inner), &stack_owned_layout);
+        __wky_mem_pin(&wi);
+        __wky_mem_value_store(&wrap.inner, &incoming.inner, &stack_owned_layout, NULL);
+        return 99;
+    }
+
+    assert(!strcmp(test, "stack_views"));
+    uint64_t allocs = __wky_mem_metric(WKY_MEM_ALLOCATIONS);
+    uint64_t frees = __wky_mem_metric(WKY_MEM_FREES);
+    __wky_mem_stack_invalidate_range(&root, &box.a, sizeof(box.a));
+    assert(!__wky_mem_try_pin(&va));
+    assert(__wky_mem_try_pin(&vb)); __wky_mem_unpin(&vb);
+    assert(__wky_mem_try_pin(&root_copy)); __wky_mem_unpin(&root_copy);
+    __wky_mem_stack_invalidate_range(&root, &box.c, 0);
+    assert(!__wky_mem_try_pin(&empty));
+    __wky_mem_stack_invalidate(&root);
+    assert(!root.descriptor && !__wky_mem_try_pin(&root_copy) && !__wky_mem_try_pin(&vb));
+
+    // Re-create repeatedly to exercise 2-bit generation exhaustion and retirement.
+    WkyRef old = root_copy;
+    for (int i = 0; i < 12; ++i) {
+        __wky_mem_stack_identity(&root, &box, sizeof(box));
+        assert(!__wky_mem_try_pin(&old));
+        old = root;
+        __wky_mem_stack_invalidate(&root);
+        assert(!root.descriptor && !__wky_mem_try_pin(&old));
+    }
+    assert(__wky_mem_metric(WKY_MEM_ALLOCATIONS) == allocs);
+    assert(__wky_mem_metric(WKY_MEM_FREES) == frees);
+
+    // Single-field lifecycle wrapper: replacing inner invalidates inner view
+    // while keeping the enclosing wrapper view alive; replacing wrapper
+    // invalidates both.
+    StackWrap wrap = {0}, incoming = {0};
+    WkyRef wr = {0}, wi = {0}, wr_copy = {0};
+    assert(__wky_mem_alloc(&wrap.inner.owned, 1, 8));
+    __wky_mem_stack_identity_layout(&wr, &wrap, sizeof(wrap), &stack_wrap_layout);
+    wr_copy = wr;
+    __wky_mem_stack_subview(&wi, &wr, &wrap.inner, sizeof(wrap.inner), &stack_owned_layout);
+    __wky_mem_value_store(&wrap.inner, &incoming.inner, &stack_owned_layout, NULL);
+    assert(!__wky_mem_try_pin(&wi));
+    assert(__wky_mem_try_pin(&wr_copy)); __wky_mem_unpin(&wr_copy);
+    __wky_mem_stack_subview(&wi, &wr, &wrap.inner, sizeof(wrap.inner), &stack_owned_layout);
+    assert(__wky_mem_try_pin(&wi)); __wky_mem_unpin(&wi);
+    __wky_mem_value_drop(&wrap, &stack_wrap_layout);
+    assert(!wr.descriptor && !__wky_mem_try_pin(&wr_copy) && !__wky_mem_try_pin(&wi));
+
+    // Indirect value_take invalidates overlapping stack view and resets root slot.
+    assert(__wky_mem_alloc(&wrap.inner.owned, 1, 8));
+    __wky_mem_stack_identity_layout(&wr, &wrap, sizeof(wrap), &stack_wrap_layout);
+    wr_copy = wr;
+    __wky_mem_value_take(&incoming, &wrap, &stack_wrap_layout, NULL);
+    assert(!wr.descriptor && !__wky_mem_try_pin(&wr_copy));
+    __wky_mem_value_drop(&incoming, &stack_wrap_layout);
+
+    assert(__wky_mem_metric(WKY_MEM_LIVE_BYTES) == 0);
+    assert(__wky_mem_metric(WKY_MEM_ALLOCATIONS) == __wky_mem_metric(WKY_MEM_FREES));
+    puts("memory runtime: verified");
+    return 1;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const char *test = argv[1];
     if (nested(test)) return 0;
     if (values(test)) return 0;
     if (tagged_values(test)) return 0;
-    if (resources(test) || lifecycle_resize(test)) return 0;
+    if (resources(test) || lifecycle_resize(test) || stack_views(test)) return 0;
     WkyRef a, b, r, s;
     assert(__wky_mem_alloc(&a, 4, sizeof(int64_t)));
     r = a;

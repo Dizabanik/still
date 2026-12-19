@@ -1,0 +1,14 @@
+interface Mut { fn void run(self*); }
+struct Cell { i32 number; }
+Cell global_cell = {number: 7};
+impl Cell : Mut {
+    fn void run(self*) {
+        global_cell = Cell{number: 11};
+    }
+}
+
+fn main() {
+    view<Mut> v = borrow_interface(Mut, global_cell);
+    v.run();
+    return global_cell.number;
+}

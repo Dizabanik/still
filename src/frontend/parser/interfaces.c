@@ -264,11 +264,12 @@ static ParserInterface *dynamic_interface(Parser *p, const char *name) {
     }
     for (ASTNode *method = interface->members; method; method = method->next) {
         if (method->type == NODE_ALIAS) continue;
-        if (method->type != NODE_FUNC_DECL || !method->data.func.args ||
+        if (method->type != NODE_FUNC_DECL || method->data.func.is_unsafe || method->data.func.is_drip ||
+            !method->data.func.args ||
             !method->data.func.args->data_type->borrowed ||
             method->data.func.args->data_type->kind != TYPE_PTR ||
             uses_interface_self(method->data.func.ret_type, interface)) {
-            parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' requires borrowed self* methods with concrete signatures", name);
+            parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' requires safe borrowed self* methods with concrete signatures", name);
             return NULL;
         }
         for (ASTNode *arg = method->data.func.args->next; arg; arg = arg->next)
@@ -407,14 +408,42 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
         type = type->inner;
     } else if (borrowed) {
         ASTNode *origin = args->next;
-        ASTNode *binding = origin->type == NODE_VAR_REF ? parser_find_decl(p,origin->data.var_ref.name) : NULL;
-        if (!type || type->kind != TYPE_STRUCT || !binding || binding->type != NODE_VAR_DECL ||
-            binding->data.var_decl.is_const || binding->data.var_decl.is_orbit) {
-            parser_report_error_code(p, STILL_E_TYPE,
-                "borrow_interface requires a mutable struct binding, ref<T> or owner<T>");
-            return 1;
+        int managed_root = 0;
+        while (origin && (origin->type == NODE_MEMBER_ACCESS || origin->type == NODE_INDEX)) {
+            ASTNode *base = origin->type == NODE_MEMBER_ACCESS ? origin->data.member_access.object : origin->data.index.object;
+            Type *base_type = parser_deduce_node_type(p, base);
+            if (base_type && (base_type->kind == TYPE_REF || base_type->kind == TYPE_OWNER)) {
+                if (origin->type == NODE_MEMBER_ACCESS) {
+                    parser_report_error_code(p, STILL_E_TYPE,
+                        "borrow_interface requires a mutable struct binding, ref<T>, owner<T>, or subobject thereof");
+                    return 1;
+                }
+                managed_root = 1;
+                break;
+            }
+            if (base_type && (base_type->kind == TYPE_PTR || base_type->kind == TYPE_AMP)) {
+                parser_report_error_code(p, STILL_E_TYPE,
+                    "borrow_interface cannot borrow through a raw pointer; use a mutable struct binding, ref<T>, or owner<T>");
+                return 1;
+            }
+            if (!base_type || (origin->type == NODE_INDEX ? base_type->kind != TYPE_ARRAY : base_type->kind != TYPE_STRUCT)) {
+                parser_report_error_code(p, STILL_E_TYPE,
+                    "borrow_interface requires a mutable struct binding, ref<T>, owner<T>, or subobject thereof");
+                return 1;
+            }
+            origin = base;
         }
-        binding->data.var_decl.needs_stack_identity = 1;
+        if (!managed_root) {
+            ASTNode *binding = origin && origin->type == NODE_VAR_REF ? parser_find_decl(p, origin->data.var_ref.name) : NULL;
+            if (!type || type->kind != TYPE_STRUCT || !binding || binding->type != NODE_VAR_DECL ||
+                binding->data.var_decl.is_const || binding->data.var_decl.is_orbit ||
+                (binding->data_type && binding->data_type->kind != TYPE_STRUCT && binding->data_type->kind != TYPE_ARRAY)) {
+                parser_report_error_code(p, STILL_E_TYPE,
+                    "borrow_interface requires a mutable struct binding, ref<T> or owner<T>");
+                return 1;
+            }
+            binding->data.var_decl.needs_stack_identity = 1;
+        }
     }
     if (!type || type->kind != TYPE_STRUCT || !type->name) {
         parser_report_error_code(p, STILL_E_TYPE, "%s requires a concrete struct", builtin);

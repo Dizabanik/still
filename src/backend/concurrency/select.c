@@ -98,6 +98,7 @@ void wky_codegen_select(StillCompiler *c, ASTNode *n) {
 				if (wky_contains_managed(c,elem_ast,1)) wky_memory_defer_value(c,vptr,elem_ast);
 				scope_push(c, cs->var_decl->data.var_decl.name, vptr,
 						   LLVMTypeOf(val), cs->var_decl);
+				if (cs->var_decl->data.var_decl.needs_stack_identity) wky_memory_stack_identity(c);
 			}
 			codegen_stmt(c, cs->body);
 			if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(c->builder)))

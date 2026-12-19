@@ -342,18 +342,37 @@ fn main() {
 }
 ```
 
-Dynamic interfaces require safe `self*` methods. Overloads select a table slot
-using the argument types and labels. For an interface with associated types,
-list them in declaration order, as in `dyn<Read, i64>`. The constructor
-infers the associated types from the concrete implementation. Moving a box transfers its payload.
-Dropping it releases the payload, including any lifecycle hooks.
+Dynamic interfaces require safe, non-coroutine `self*` methods. Overloads
+select a table slot using the argument types and labels. For an interface
+with associated types, list them in declaration order, as in
+`dyn<Read, i64>`. Associated types may appear in method parameters and
+returns, and type aliases inside dynamic interface arguments resolve to
+their concrete types for equality, overload resolution, and generic
+specialization. The constructor infers the associated types from the
+concrete implementation. Moving a box transfers its payload. Dropping it
+releases the payload, including any lifecycle hooks.
 
-`borrow_interface(Read, cells)` produces a copyable `view<Read>` from an
-`owner<Cell>` binding, a `ref<Cell>`, or a mutable plain local struct
-binding. For managed storage the view addresses the first element
-of the supplied range. Use `ref_slice(cells, start, end)` to select a
-different range. Construction checks that a complete receiver is present
-and uses the original allocation and a static dispatch table.
+`const dyn<Read>` freezes the owned box binding itself and rejects method
+calls. `const view<Read>` freezes only the view binding (like `ref<T>`),
+so calling a `self*` method through a `const view<Read>` may still mutate
+the borrowed referent. Mutable aliases across multiple views or direct
+access to the underlying binding are allowed and carry no inferred LLVM
+`noalias`.
+
+`borrow_interface(Read, target)` produces a copyable `view<Read>` from:
+
+* an `owner<Cell>` binding, a `ref<Cell>`, or a `ref_slice(cells, start, end)`;
+* a managed element or subobject such as `cells[i]` or `cells[i].inner`;
+* a mutable struct binding (local, parameter, global, `match`, `dregs`, or
+  `select` binding), including owner-bearing and lifecycle-bearing structs;
+* a mutable subobject of a struct or fixed-array binding, such as
+  `outer.inner`, promoted embedded fields, or `items[i]`.
+
+`const` inline bindings, `orbit` bindings, rvalue temporaries, slices, raw
+pointers (`T*`, `self*`, `->`), custom index results, and aligned borrows
+of packed fields are rejected. For managed storage the view shares the
+allocation's descriptor and generation, narrowed to the target element or
+subobject range. Construction checks that a complete receiver is present.
 
 ```wky
 owner<Cell> cells = own(1);
@@ -363,14 +382,33 @@ println("{reader.get()}");
 release(cells);
 ```
 
-Calling through the view pins the receiver during argument evaluation and
-the method body. A method can update the original struct through `self*`.
-The view can be stored, passed, and returned. Releasing or resizing the
-allocation invalidates its outstanding views, and later calls through
-those views trap. A stack view uses the original binding and a pooled lifetime
-descriptor. Leaving its declaring scope invalidates copies, including copies
-returned by a function. Stack receivers with owned fields or lifecycle hooks
-require checked managed storage.
+Calling through the view pins the receiver descriptor during argument
+evaluation and the method body. If argument evaluation fails via `try` or
+`press`, already-evaluated owning arguments are cleaned up and the pin is
+released. Releasing or resizing a managed allocation invalidates its
+outstanding views. A stack view uses a pooled root descriptor (and
+deduplicated child descriptors for subobjects) without counting as a heap
+allocation:
+
+* **Invalidates the view**: direct replacement, `move`, or `release` of the
+  root binding (invalidates root and all subobject views); direct
+  replacement, `move`, or `release` of a subobject (invalidates views
+  contained in that subobject while leaving disjoint siblings and enclosing
+  views valid); indirect replacement, `move`, or clear of a lifecycle- or
+  owner-bearing value (including through `self*` or `@borrow`, using layout
+  identity so replacing a single-field wrapper's inner field does not
+  invalidate a view of the wrapper); and leaving the binding's scope
+  (fallthrough, `return`, `break`, `continue`, `press`, `try` failure, or
+  loop reentry), which invalidates all derived views before any destructor
+  runs. Attempting to invalidate a pinned view traps with
+  `invalidation during stable access`.
+* **Keeps the view valid**: mutating scalar or non-replacing fields inside
+  the borrowed struct (directly or through the view or an alias), replacing
+  a disjoint sibling subobject, or copying the view handle.
+
+Any later call through an invalidated view traps with a stale-reference
+error. Ordinary `self*` methods and `@borrow` pointer parameters stay
+unwrapped on the stack with no descriptor allocation.
 
 ## Struct lifecycle
 

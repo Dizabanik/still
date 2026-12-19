@@ -572,6 +572,21 @@ static LLVMValueRef box_interface_receiver(StillCompiler *c, ASTNode *call, ASTN
     return owner;
 }
 
+static ASTNode *stack_lvalue_root(StillCompiler *c, ASTNode *node) {
+    while (node && (node->type == NODE_MEMBER_ACCESS || node->type == NODE_INDEX)) {
+        ASTNode *base = node->type == NODE_MEMBER_ACCESS ? node->data.member_access.object : node->data.index.object;
+        Type *base_type = wky_expr_type(c, base);
+        if (!base_type) return NULL;
+        if (node->type == NODE_INDEX && base_type->kind != TYPE_ARRAY) return NULL;
+        if (node->type == NODE_MEMBER_ACCESS && base_type->kind != TYPE_STRUCT) return NULL;
+        node = base;
+    }
+    if (!node || node->type != NODE_VAR_REF) return NULL;
+    Type *root_type = wky_expr_type(c, node);
+    if (!root_type || (root_type->kind != TYPE_STRUCT && root_type->kind != TYPE_ARRAY)) return NULL;
+    return node;
+}
+
 void wky_memory_stack_identity(StillCompiler *c) {
     Scope *scope = c->scope_stack;
     scope->stack_identity = create_entry_block_alloca(c,ref_type(c),"stack_identity");
@@ -579,26 +594,78 @@ void wky_memory_stack_identity(StillCompiler *c) {
     wky_memory_defer(c,scope->stack_identity,0);
 }
 
+void wky_memory_stack_invalidate(StillCompiler *c, ASTNode *target, LLVMValueRef slot, Type *target_type) {
+    ASTNode *root = stack_lvalue_root(c, target);
+    if (!root) return;
+    Scope *scope = scope_find(c, root->data.var_ref.name);
+    if (!scope || !scope->stack_identity) return;
+    if (target == root) {
+        call_runtime(c, target, "__wky_mem_stack_invalidate", LLVMVoidTypeInContext(c->context), &scope->stack_identity, 1);
+        return;
+    }
+    target_type = wky_resolve_type(c, target_type);
+    if (!target_type || (target_type->kind != TYPE_STRUCT && target_type->kind != TYPE_ARRAY)) return;
+    LLVMValueRef bytes = constant(c, LLVMABISizeOfType(c->target_data, get_llvm_type(c, target_type)));
+    LLVMValueRef args[] = {scope->stack_identity, slot, bytes};
+    call_runtime(c, target, "__wky_mem_stack_invalidate_range", LLVMVoidTypeInContext(c->context), args, 3);
+}
+
 LLVMValueRef wky_codegen_interface_value(StillCompiler *c, ASTNode *call) {
     ASTNode *arg = call->data.call.args;
     int borrowed = call->data_type->kind == TYPE_INTERFACE_VIEW;
     Type *type = wky_expr_type(c,arg);
-    int stack = borrowed && type->kind == TYPE_STRUCT;
-    if (borrowed && !stack) type = wky_resolve_type(c,type->inner);
-    if (!stack && !managed_element(c,type,0)) error(c,call,"dynamic interfaces require a struct supported in managed storage");
+    int direct_managed = borrowed && type && (type->kind == TYPE_REF || type->kind == TYPE_OWNER);
+    LLVMValueRef container = NULL, slot = NULL;
+    LLVMTypeRef llvm_type = NULL;
+    if (borrowed && !direct_managed) {
+        slot = wky_memory_lvalue(c,arg,&llvm_type,&container);
+        type = wky_expr_type(c,arg);
+    } else if (direct_managed) {
+        type = wky_resolve_type(c,type->inner);
+    }
+    int stack = borrowed && !direct_managed && !container;
+    if (!type || type->kind != TYPE_STRUCT)
+        error(c,call,"dynamic interfaces require a concrete struct");
+    if (!stack && !managed_element(c,type,0))
+        error(c,call,"dynamic interfaces require a struct supported in managed storage");
+    llvm_type = get_llvm_type(c,type);
     // A checked address needs at least one byte, even for an empty boxed struct.
-    uint64_t bytes = LLVMABISizeOfType(c->target_data,get_llvm_type(c,type));
+    uint64_t bytes = LLVMABISizeOfType(c->target_data,llvm_type);
     LLVMValueRef size = constant(c,bytes ? bytes : 1);
     LLVMValueRef reference;
     if (stack) {
-        Scope *scope = scope_find(c,arg->data.var_ref.name);
-        if (!scope || !scope->stack_identity)
-            error(c,arg,"borrow_interface requires a local struct binding with lexical storage");
-        if (wky_contains_managed(c,type,1))
-            error(c,arg,"stack interface receivers cannot contain owners or lifecycle hooks");
-        LLVMValueRef args[] = {scope->stack_identity,scope->val,constant(c,bytes)};
-        call_runtime(c,call,"__wky_mem_stack_identity",LLVMVoidTypeInContext(c->context),args,3);
-        reference = wky_memory_load(c,scope->stack_identity,"stack_reference");
+        wky_require_mutable(c,arg);
+        if (wky_address_alignment(c,arg) && LLVMABIAlignmentOfType(c->target_data,llvm_type) > 1)
+            error(c,arg,"a packed field cannot supply an aligned interface view");
+        ASTNode *root = stack_lvalue_root(c,arg);
+        Scope *scope = root ? scope_find(c,root->data.var_ref.name) : NULL;
+        if (!scope || !scope->stack_identity ||
+            (scope->node && scope->node->type == NODE_VAR_DECL &&
+             (scope->node->data.var_decl.is_const || scope->node->data.var_decl.is_orbit)))
+            error(c,arg,"borrow_interface requires a mutable struct binding, ref<T>, owner<T>, or subobject thereof");
+        Type *root_type = wky_expr_type(c,root);
+        LLVMValueRef root_bytes = constant(c,LLVMABISizeOfType(c->target_data,get_llvm_type(c,root_type)));
+        LLVMValueRef root_layout = wky_contains_managed(c,root_type,1) ? wky_memory_layout(c,root_type) : LLVMConstNull(ptr(c));
+        LLVMValueRef storage = arg == root ? scope->val : get_address(c,arg,NULL);
+        LLVMValueRef args[] = {scope->stack_identity,scope->val,root_bytes,root_layout};
+        call_runtime(c,call,"__wky_mem_stack_identity_layout",LLVMVoidTypeInContext(c->context),args,4);
+        if (arg == root) {
+            reference = wky_memory_load(c,scope->stack_identity,"stack_reference");
+        } else {
+            LLVMValueRef sub_layout = wky_contains_managed(c,type,1) ? wky_memory_layout(c,type) : LLVMConstNull(ptr(c));
+            LLVMValueRef out = create_entry_block_alloca(c,ref_type(c),"stack_subview");
+            LLVMValueRef sub_args[] = {out,scope->stack_identity,storage,constant(c,bytes),sub_layout};
+            call_runtime(c,call,"__wky_mem_stack_subview",LLVMVoidTypeInContext(c->context),sub_args,5);
+            reference = wky_memory_load(c,out,"stack_subview_reference");
+        }
+    } else if (borrowed && container) {
+        wky_require_mutable(c,arg);
+        if (wky_address_alignment(c,arg) && LLVMABIAlignmentOfType(c->target_data,llvm_type) > 1)
+            error(c,arg,"a packed field cannot supply an aligned interface view");
+        LLVMValueRef out = create_entry_block_alloca(c,ref_type(c),"interface_subview");
+        LLVMValueRef args[] = {out,spill(c,container),slot,constant(c,bytes)};
+        call_runtime(c,call,"__wky_mem_view",LLVMVoidTypeInContext(c->context),args,4);
+        reference = wky_memory_load(c,out,"interface_subview_reference");
     } else if (borrowed) {
         reference = wky_memory_value(c,arg);
         // An empty or one-past reference cannot supply a self*.
@@ -758,6 +825,7 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         if (!slot || !type) error(c,n,"owned aggregate operations require an lvalue; bind the temporary first");
         LLVMValueRef layout=wky_memory_layout(c,at);
         if (!strcmp(name,"release")) {
+            if (!container) wky_memory_stack_invalidate(c,a,slot,at);
             if (container) {
                 LLVMValueRef args[]={slot,layout,spill(c,container)};
                 return call_runtime(c,n,"__wky_mem_value_clear",vi,args,3);
@@ -768,9 +836,10 @@ LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name) 
         LLVMValueRef out=create_entry_block_alloca(c,type,"owned_value_result");
         LLVMValueRef guard=container ? spill(c,container) : LLVMConstNull(ptr(c));
         LLVMValueRef args[]={out,slot,layout,guard};
-        if (!strcmp(name,"move"))
+        if (!strcmp(name,"move")) {
+            if (!container) wky_memory_stack_invalidate(c,a,slot,at);
             call_runtime(c,n,"__wky_mem_value_take",vi,args,4);
-        else {
+        } else {
             if (wky_value_contains_external_owner(c,at)) error(c,n,"coroutine handles cannot be cloned; resources and dynamic interfaces also require move");
             if (wky_value_contains_arena(c,at)) error(c,n,"arenas cannot be cloned; move the owning value instead");
             LLVMValueRef ok=call_runtime(c,n,"__wky_mem_value_clone",i32,args,4);

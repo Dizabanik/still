@@ -1,0 +1,10 @@
+interface Reader { fn i32 get(self*); }
+struct Cell { i32 number; }
+impl Cell : Reader { fn i32 get(self*) { return self.number; } }
+
+fn main() {
+    Cell value = {number: 7};
+    view<Reader> old = borrow_interface(Reader, value);
+    value = Cell{number: 11};
+    return old.get();
+}

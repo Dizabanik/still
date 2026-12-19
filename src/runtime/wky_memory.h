@@ -42,6 +42,12 @@ int32_t __wky_mem_arena_values(WkyRef *out, const WkyRef *arena, uint64_t count,
  * descriptor lifetime, transfer, pinning and recursive drop remain shared. */
 int32_t __wky_mem_adopt(WkyRef *out, void *resource, void (*destroy)(void *));
 void __wky_mem_stack_identity(WkyRef *out, void *storage, uint64_t bytes);
+void __wky_mem_stack_identity_layout(WkyRef *out, void *storage, uint64_t bytes,
+                                     const WkyValueLayout *layout);
+void __wky_mem_stack_subview(WkyRef *out, WkyRef *root, void *slot, uint64_t bytes,
+                             const WkyValueLayout *layout);
+void __wky_mem_stack_invalidate(WkyRef *root);
+void __wky_mem_stack_invalidate_range(WkyRef *root, void *slot, uint64_t bytes);
 void *__wky_mem_resource_address(const WkyRef *r);
 void __wky_mem_drop(WkyRef *owner);
 void __wky_mem_replace(WkyRef *slot, WkyRef *incoming);

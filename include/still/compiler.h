@@ -155,6 +155,7 @@ typedef struct {
 	LLVMDIBuilderRef di_builder;
 	LLVMMetadataRef di_cu;
 	LLVMMetadataRef di_file;
+	struct DebugTypeEntry *debug_types;
 	// Current source line for instruction locations (updated per statement).
 	int di_line;
 	int source_line; // expanded source line, retained even without debug info

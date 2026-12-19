@@ -1,0 +1,13 @@
+interface Reader { fn i32 get(self*); }
+struct Cell { i32 number; }
+impl Cell : Reader { fn i32 get(self*) { return self.number; } }
+
+fn main() {
+    view<Reader> expired;
+    filter {
+        press err = Cell{number: 7};
+    } dregs (Cell caught) {
+        expired = borrow_interface(Reader, caught);
+    }
+    return expired.get();
+}

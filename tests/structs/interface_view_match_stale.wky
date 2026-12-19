@@ -1,0 +1,16 @@
+interface Reader { fn i32 get(self*); }
+struct Cell { i32 number; }
+impl Cell : Reader { fn i32 get(self*) { return self.number; } }
+enum Boxed { One(Cell), None }
+
+fn main() {
+    Boxed b = Boxed.One(Cell{number: 7});
+    view<Reader> expired;
+    match b {
+        One(cell) => {
+            expired = borrow_interface(Reader, cell);
+        }
+        None => {}
+    }
+    return expired.get();
+}

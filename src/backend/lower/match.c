@@ -160,6 +160,7 @@ void codegen_match(StillCompiler *c, ASTNode *n, LLVMValueRef res_slot, LLVMType
 					wky_memory_defer_value(c,b_slot,b->data_type);
 				}
 				scope_push(c, b->data.var_decl.name, b_slot, param_ts[pi], b);
+				if (b->data.var_decl.needs_stack_identity) wky_memory_stack_identity(c);
 			}
 		}
 

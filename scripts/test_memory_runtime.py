@@ -39,7 +39,16 @@ cases = {'valid': None, 'value': None, 'tagged': None, 'resource': None,
          'slice': 'slice out of bounds', 'pinned': 'invalidation during stable',
          'resize_pinned': 'invalidation during stable', 'resize_stale': 'stale reference',
          'stale': 'stale reference', 'reuse': 'stale reference',
-         'arena_pinned': 'arena invalidation', 'region_pinned': 'arena invalidation'}
+         'arena_pinned': 'arena invalidation', 'region_pinned': 'arena invalidation',
+         'stack_views': None,
+         'stack_invalidate_pinned': 'invalidation during stable',
+         'stack_child_invalidate_pinned': 'invalidation during stable',
+         'stack_range_pinned': 'invalidation during stable',
+         'stack_overlap_pinned': 'invalidation during stable',
+         'stack_subview_oob': 'stack subobject out of bounds',
+         'stack_resize': 'operation unavailable for stack reference',
+         'stack_clone': 'operation unavailable for stack reference',
+         'stack_remove': 'remove requires an arena'}
 for name, message in cases.items():
     result = subprocess.run([a.binary, name], capture_output=True, timeout=20,
                             env={**os.environ, 'ASAN_OPTIONS':

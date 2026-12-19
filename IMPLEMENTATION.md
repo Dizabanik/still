@@ -381,3 +381,48 @@ pointer or have its own address taken.
 The readiness guide records remaining scope explicitly: symbolic nested generic
 applications, generic constraints and associated types, a stable foreign struct
 ABI, and general user-defined resource protocols are not claimed complete.
+
+## Section 1 struct, lifetime, and debug contracts
+
+Stack-backed `view<I>` borrows now cover mutable struct bindings across
+locals, parameters, globals, `match`, `dregs`, and `select` bindings,
+subobjects through `.field` and fixed-array `[i]`, owner-bearing and
+lifecycle-bearing values, and managed `owner<T>`/`ref<T>` elements and
+subobjects (narrowed through `__wky_mem_view`). Pooled root stack descriptors
+and deduplicated byte-range subobject descriptors track exact `(address, size,
+value layout)` identity without incrementing heap allocation metrics:
+
+- Direct whole-binding replacement, `move`, or `release` invalidates the root
+  and all child views (`__wky_mem_stack_invalidate`).
+- Direct subobject replacement, `move`, or `release` invalidates only
+  contained child views while preserving disjoint siblings and enclosing views
+  (`__wky_mem_stack_invalidate_range`).
+- Indirect replacement, `move`, or clear of lifecycle- or owner-bearing values
+  (including through `self*` or `@borrow`) invalidates matching/contained
+  stack views through a thread-local active root list that stays empty when no
+  stack views are live. Root descriptors record their `owner_slot` so
+  invalidation clears the lexical slot, and `value_layout` distinguishes a
+  single-field wrapper from its inner field.
+- Scope exit (fallthrough, `return`, `break`, `continue`, `press`, `try`
+  failure, and loop reentry) drops stack identities LIFO before destructors
+  run. `errors.c` now drains all `dregs`-scoped defers on fallthrough so
+  borrowed `dregs` bindings are invalidated reliably.
+- Dynamic interfaces now reject `unsafe` and `drip` methods.
+  `wky_concrete_type` resolves type arguments (fixing aliases inside dynamic
+  interfaces and callbacks for equality, overloads, and generic
+  specialization), and `resolve_overload` uses `wky_concrete_type`.
+- `struct-readiness.md` documents the public `@c_layout` contract versus
+  evolving ordinary Whisky layouts, and `structs-methods-and-impls.md`
+  documents stack-view identity, invalidation, receiver, `const`, and aliasing
+  rules.
+- `debug.c` now emits cached, cycle-safe DWARF descriptors for enums,
+  `option<T>`, `result<T, E>`, managed references (`owner<T>`, `ref<T>`,
+  `arena`, `handle`, `resource`), slices, dynamic interfaces, channels, sets,
+  callbacks, and destructor active flags (`__wky_active`).
+
+The sanitized `memory-runtime` suite adds stack-view identity, deduplication,
+generation-exhaustion, layout-aware wrapper replacement, indirect move/store,
+and pin/OOB/invalid-op trap cases. `structs-and-impls` grows with 13 new run
+and reject cases, `tests/structs/` adds 12 new trap fixtures covering every
+invalidation and pinning path, and `branding` verifies DWARF validity for enums
+and managed values at `-O0`, `-O2`, and `-O3`.

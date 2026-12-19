@@ -10,7 +10,8 @@ static int noalloc_leaf(const char *name) {
         "__wky_mem_metric", "__wky_mem_budget", "__wky_mem_capacity", "__wky_mem_probe",
         "__wky_mem_store_owner", "__wky_mem_take", "__wky_mem_take_root", "__wky_mem_write_address",
         "__wky_mem_replace", "__wky_mem_view", "__wky_mem_value_drop",
-        "__wky_mem_value_take", "__wky_mem_value_store", "__wky_mem_value_clear", NULL};
+        "__wky_mem_value_take", "__wky_mem_value_store", "__wky_mem_value_clear",
+        "__wky_mem_stack_invalidate", "__wky_mem_stack_invalidate_range", NULL};
     for (unsigned i=0; safe[i]; ++i) if (!strcmp(name,safe[i])) return 1;
     // Memory/arithmetic/lifetime/debug intrinsics do not acquire heap storage.
     return !strncmp(name,"llvm.",5) && strncmp(name,"llvm.coro.",10);

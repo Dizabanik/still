@@ -47,10 +47,13 @@ void wky_codegen_filter(StillCompiler *c, ASTNode *n) {
 		// Bind err_var to the SLOT (scope entries hold addresses; loads
 		// happen at use sites).
 		{
-			ASTNode *bind = arena_alloc(c->arena, sizeof(ASTNode));
-			bind->type = NODE_VAR_DECL;
-			bind->data.var_decl.name = n->data.filter.err_var;
-			bind->data_type = payload;
+			ASTNode *bind = n->data.filter.err_binding;
+			if (!bind) {
+				bind = arena_alloc(c->arena, sizeof(ASTNode));
+				bind->type = NODE_VAR_DECL;
+				bind->data.var_decl.name = n->data.filter.err_var;
+				bind->data_type = payload;
+			}
 			if (!bind->data_type) {
 				bind->data_type =
 					arena_alloc(c->arena, sizeof(Type));
@@ -60,11 +63,14 @@ void wky_codegen_filter(StillCompiler *c, ASTNode *n) {
 					   bind);
 		}
         if (wky_contains_managed(c,payload,1)) wky_memory_defer_value(c,frame.err_slot,payload);
+        if (c->scope_stack->node && c->scope_stack->node->data.var_decl.needs_stack_identity)
+            wky_memory_stack_identity(c);
 		codegen_stmt(c, n->data.filter.catch_block);
 		if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(c->builder))) {
-            if (wky_contains_managed(c,payload,1)) wky_memory_cleanup_value(c,frame.err_slot,payload);
+			for (DeferFrame *d = c->defer_stack; d && d != saved_defers; d = d->next)
+				run_defer_frame(c, d);
 			LLVMBuildBr(c->builder, merge_bb);
-        }
+		}
         c->defer_stack=saved_defers;
         c->scope_stack=catch_scope;
 		LLVMPositionBuilderAtEnd(c->builder, merge_bb);

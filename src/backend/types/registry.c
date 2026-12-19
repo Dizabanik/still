@@ -46,9 +46,22 @@ Type *wky_concrete_type(StillCompiler *c, Type *type) {
 	if (!type) return type;
 	Type *inner=wky_concrete_type(c,type->inner);
 	Type *error=wky_concrete_type(c,type->error);
-	if (inner==type->inner && error==type->error) return type;
+	int args_changed=0;
+	Type **arguments=type->arguments;
+	for (int i=0; i<type->argument_count; ++i) {
+		Type *resolved=wky_concrete_type(c,type->arguments[i]);
+		if (resolved!=type->arguments[i]) {
+			if (!args_changed) {
+				arguments=arena_alloc(c->arena,(size_t)type->argument_count*sizeof(*arguments));
+				memcpy(arguments,type->arguments,(size_t)type->argument_count*sizeof(*arguments));
+				args_changed=1;
+			}
+			arguments[i]=resolved;
+		}
+	}
+	if (inner==type->inner && error==type->error && !args_changed) return type;
 	Type *result=arena_alloc(c->arena,sizeof(*result));
-	*result=*type; result->inner=inner; result->error=error;
+	*result=*type; result->inner=inner; result->error=error; result->arguments=arguments;
 	return result;
 }
 

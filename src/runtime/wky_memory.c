@@ -34,6 +34,8 @@ static _Thread_local uint64_t thread_id;
 static _Thread_local uint64_t budget = UINT64_MAX;
 static _Thread_local uint64_t allocations, frees, live_bytes, peak_bytes, cloned_bytes;
 static _Thread_local uint64_t reallocations, invalidations;
+static _Thread_local WkyDescriptor **stack_roots;
+static _Thread_local size_t stack_root_count, stack_root_cap;
 #ifdef WKY_MEMORY_METRICS
 static _Thread_local uint64_t checks, pins, views;
 #define COUNT(x) (++(x))
@@ -185,8 +187,48 @@ int32_t __wky_mem_adopt(WkyRef *out, void *resource, void (*destroy)(void *)) {
     ++allocations;
     return 1;
 }
-void __wky_mem_stack_identity(WkyRef *out, void *storage, uint64_t bytes) {
-    if (out->descriptor) return;
+static WkyDescriptor *whole_owner(const WkyRef *r);
+static void attach(WkyDescriptor *d, WkyDescriptor *parent, WkyRef *slot, int last);
+static int stack_root_track(WkyDescriptor *d) {
+    if (stack_root_count == stack_root_cap) {
+        size_t next_cap = stack_root_cap ? stack_root_cap * 2 : 8;
+        WkyDescriptor **grown = realloc(stack_roots, next_cap * sizeof(*grown));
+        if (!grown) return 0;
+        stack_roots = grown;
+        stack_root_cap = next_cap;
+    }
+    stack_roots[stack_root_count++] = d;
+    return 1;
+}
+static void stack_root_untrack(WkyDescriptor *d) {
+    for (size_t i = 0; i < stack_root_count; ++i) {
+        if (stack_roots[i] != d) continue;
+        stack_roots[i] = stack_roots[--stack_root_count];
+        if (!stack_root_count) {
+            free(stack_roots);
+            stack_roots = NULL;
+            stack_root_cap = 0;
+        }
+        return;
+    }
+}
+static int stack_range_contains(const void *inner_data, uint64_t inner_bytes,
+                                uintptr_t start, uint64_t size) {
+    uintptr_t cs = (uintptr_t)inner_data;
+    if (cs < start) return 0;
+    uint64_t off = cs - start;
+    return off <= size && inner_bytes <= size - off;
+}
+static int stack_matches_value(const WkyDescriptor *d, uintptr_t start,
+                               uint64_t size, const WkyValueLayout *layout) {
+    if (!stack_range_contains(d->data, d->bytes, start, size)) return 0;
+    if ((uintptr_t)d->data == start && d->bytes == size && d->value_layout &&
+        d->value_layout != layout) return 0;
+    return 1;
+}
+static WkyDescriptor *init_stack_descriptor(void *storage, uint64_t bytes,
+                                            const WkyValueLayout *layout,
+                                            WkyRef *owner_slot) {
     WkyDescriptor *d = slot_new();
     if (!d) fail("could not create stack reference identity");
     d->data = storage;
@@ -195,11 +237,47 @@ void __wky_mem_stack_identity(WkyRef *out, void *storage, uint64_t bytes) {
     d->arena = d->dropping = 0;
     d->stack = 1;
     d->destroy = NULL;
-    d->value_layout = NULL;
-    d->owner_slot = NULL;
+    d->value_layout = layout;
+    d->owner_slot = owner_slot;
     d->parent = d->first = d->last = d->previous = d->next = NULL;
-    atomic_store_explicit(&d->thread,current_thread(),memory_order_release);
-    *out = (WkyRef){d,atomic_load_explicit(&d->generation,memory_order_relaxed),0,bytes};
+    atomic_store_explicit(&d->thread, current_thread(), memory_order_release);
+    return d;
+}
+void __wky_mem_stack_identity_layout(WkyRef *out, void *storage, uint64_t bytes,
+                                     const WkyValueLayout *layout) {
+    if (out->descriptor) {
+        WkyDescriptor *existing = whole_owner(out);
+        if (!existing->stack || existing->parent) fail("operation requires a stack root identity");
+        return;
+    }
+    WkyDescriptor *d = init_stack_descriptor(storage, bytes, layout, out);
+    if (!stack_root_track(d)) {
+        d->data = NULL;
+        d->owner_slot = NULL;
+        slot_release(d);
+        fail("could not track stack reference identity");
+    }
+    *out = (WkyRef){d, atomic_load_explicit(&d->generation, memory_order_relaxed), 0, bytes};
+}
+void __wky_mem_stack_identity(WkyRef *out, void *storage, uint64_t bytes) {
+    __wky_mem_stack_identity_layout(out, storage, bytes, NULL);
+}
+void __wky_mem_stack_subview(WkyRef *out, WkyRef *root, void *slot, uint64_t bytes,
+                             const WkyValueLayout *layout) {
+    WkyDescriptor *r = whole_owner(root);
+    if (!r->stack || r->parent) fail("operation requires a stack root identity");
+    if (!stack_range_contains(slot, bytes, (uintptr_t)r->data, r->bytes))
+        fail("stack subobject out of bounds");
+    for (WkyDescriptor *c = r->first; c; c = c->next) {
+        if (c->data == slot && c->bytes == bytes && c->value_layout == layout) {
+            *out = (WkyRef){c, atomic_load_explicit(&c->generation, memory_order_relaxed), 0, bytes};
+            return;
+        }
+    }
+    COUNT(views);
+    WkyDescriptor *c = init_stack_descriptor(slot, bytes, layout, NULL);
+    attach(c, r, NULL, 0);
+    *out = (WkyRef){c, atomic_load_explicit(&c->generation, memory_order_relaxed), 0, bytes};
 }
 static void detach(WkyDescriptor *d) {
     if (d->previous) d->previous->next = d->next;
@@ -225,16 +303,20 @@ static void attach(WkyDescriptor *d, WkyDescriptor *parent, WkyRef *slot, int la
     }
 }
 static void dispose(WkyDescriptor *d) {
+    unsigned stack = d->stack;
+    if (stack && !d->parent) stack_root_untrack(d);
     if (d->owner_slot) *d->owner_slot = (WkyRef){0};
     detach(d);
     void *data=d->data;
     void (*destroy)(void *)=d->destroy;
-    unsigned stack = d->stack;
     if (!stack) {
         live_bytes -= d->capacity;
         ++frees;
     }
     d->data = NULL;
+    d->destroy = NULL;
+    d->value_layout = NULL;
+    d->stack = 0;
     slot_release(d);
     /* Retire the identity before calling user cleanup: reentrant resource
      * cancellation cannot observe a live descriptor for this resource. */
@@ -281,7 +363,7 @@ static void dispose_tree(WkyDescriptor *root) {
     for (;;) {
         if (!d->dropping) {
             d->dropping = 1;
-            descriptor_hooks(d,0);
+            if (!d->stack) descriptor_hooks(d,0);
         }
         if (d->first) { d = d->first; continue; }
         WkyDescriptor *parent = d->parent;
@@ -289,6 +371,50 @@ static void dispose_tree(WkyDescriptor *root) {
         dispose(d);
         if (done) return;
         d = parent;
+    }
+}
+static void stack_invalidate_overlap(const void *slot, uint64_t size,
+                                     const WkyValueLayout *layout) {
+    if (!stack_root_count) return;
+    uintptr_t start = (uintptr_t)slot;
+    for (size_t i = stack_root_count; i-- > 0;) {
+        WkyDescriptor *r = stack_roots[i];
+        if (stack_matches_value(r, start, size, layout)) preflight(r);
+        else {
+            for (WkyDescriptor *c = r->first; c; c = c->next)
+                if (stack_matches_value(c, start, size, layout)) preflight(c);
+        }
+    }
+    for (size_t i = stack_root_count; i-- > 0;) {
+        WkyDescriptor *r = stack_roots[i];
+        if (stack_matches_value(r, start, size, layout)) dispose_tree(r);
+        else {
+            for (WkyDescriptor *c = r->first; c;) {
+                WkyDescriptor *next = c->next;
+                if (stack_matches_value(c, start, size, layout)) dispose(c);
+                c = next;
+            }
+        }
+    }
+}
+void __wky_mem_stack_invalidate(WkyRef *root) {
+    if (!root->descriptor) return;
+    WkyDescriptor *r = whole_owner(root);
+    if (!r->stack || r->parent) fail("operation requires a stack root identity");
+    preflight(r);
+    dispose_tree(r);
+}
+void __wky_mem_stack_invalidate_range(WkyRef *root, void *slot, uint64_t bytes) {
+    if (!root->descriptor) return;
+    WkyDescriptor *r = whole_owner(root);
+    if (!r->stack || r->parent) fail("operation requires a stack root identity");
+    uintptr_t start = (uintptr_t)slot;
+    for (WkyDescriptor *c = r->first; c; c = c->next)
+        if (stack_range_contains(c->data, c->bytes, start, bytes)) preflight(c);
+    for (WkyDescriptor *c = r->first; c;) {
+        WkyDescriptor *next = c->next;
+        if (stack_range_contains(c->data, c->bytes, start, bytes)) dispose(c);
+        c = next;
     }
 }
 static WkyDescriptor *whole_owner(const WkyRef *r) {
@@ -343,7 +469,11 @@ void __wky_mem_take_root(WkyRef *out, WkyRef *slot) {
     mutation_check(slot,sizeof(*slot));
     mutation_check(out,sizeof(*out));
     if (out == slot) fail("move requires disjoint slots");
-    if (slot->descriptor && whole_owner(slot)->parent) fail("move requires a root owner");
+    if (slot->descriptor) {
+        WkyDescriptor *d = whole_owner(slot);
+        if (d->stack) fail("operation unavailable for stack reference");
+        if (d->parent) fail("move requires a root owner");
+    }
     *out = *slot;
     *slot = (WkyRef){0};
 }
@@ -366,10 +496,15 @@ void __wky_mem_replace(WkyRef *slot, WkyRef *incoming) {
     mutation_check(incoming,sizeof(*incoming));
     if (incoming->descriptor) {
         WkyDescriptor *d=whole_owner(incoming);
+        if (d->stack) fail("operation unavailable for stack reference");
         if (d->parent) fail("owner must be moved before transfer");
         if (incoming->descriptor==slot->descriptor) fail("owner cannot be duplicated");
     }
-    if (slot->descriptor && whole_owner(slot)->parent) fail("replacement requires a root owner");
+    if (slot->descriptor) {
+        WkyDescriptor *old = whole_owner(slot);
+        if (old->stack) fail("operation unavailable for stack reference");
+        if (old->parent) fail("replacement requires a root owner");
+    }
     __wky_mem_drop(slot);
     *slot=*incoming;
     *incoming=(WkyRef){0};
@@ -419,6 +554,7 @@ static WkyDescriptor *child_next(WkyDescriptor *d, uint64_t offset, uint64_t ext
     return d;
 }
 static int copy_allocation(WkyRef *out, WkyDescriptor *source, uint64_t offset, uint64_t extent) {
+    if (source->stack) fail("operation unavailable for stack reference");
     if (source->destroy || source->value_layout) fail("cannot clone an opaque resource or value with a destructor");
     if (source->arena) fail("cannot clone an arena");
     if (!allocate(out, extent, 1, 0)) return 0;
@@ -575,6 +711,7 @@ void __wky_mem_value_clear(void *slot, const WkyValueLayout *layout, const WkyRe
     mutation_check(slot,layout->size);
     ValueCheck check={.parent=value_container(slot,layout,container,1),.mark_roots=1,.dropping=1};
     value_walk(slot,layout,0,value_check,&check);
+    if (!container) stack_invalidate_overlap(slot,layout->size,layout);
     int hooks = value_has_destructor(layout);
     Mutation guard;
     if (check.callbacks || hooks) {
@@ -601,6 +738,7 @@ void __wky_mem_value_take(void *out, void *slot, const WkyValueLayout *layout,
     value_disjoint(out,slot,layout->size);
     ValueCheck check={.parent=value_container(slot,layout,container,1),.mark_roots=1};
     value_walk(slot,layout,0,value_check,&check);
+    if (!container) stack_invalidate_overlap(slot,layout->size,layout);
     value_walk(slot,layout,0,value_detach,NULL);
     memcpy(out,slot,layout->size);
     memset(slot,0,layout->size);
@@ -637,6 +775,7 @@ void __wky_mem_value_store(void *slot, void *incoming, const WkyValueLayout *lay
     value_walk(incoming,layout,0,value_incoming,&next);
     ValueCheck old={.parent=parent,.dropping=1};
     value_walk(slot,layout,0,value_check,&old);
+    if (!container) stack_invalidate_overlap(slot,layout->size,layout);
     int hooks = value_has_destructor(layout);
     Mutation guard;
     if (old.callbacks || hooks) {
@@ -682,6 +821,7 @@ int32_t __wky_mem_value_clone(void *out, void *source, const WkyValueLayout *lay
 int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     mutation_check(r,sizeof(*r));
     WkyDescriptor *d = validate(r);
+    if (d->stack) fail("operation unavailable for stack reference");
     if (d->destroy || d->dropping) fail("cannot resize an opaque or destroying resource");
     const WkyValueLayout *layout = d->value_layout;
     if (layout && layout->size != size) fail("resize stride differs from the value layout");
@@ -843,7 +983,7 @@ int32_t __wky_mem_arena_values(WkyRef *out, const WkyRef *arena, uint64_t count,
 }
 void __wky_mem_remove(WkyRef *r) {
     WkyDescriptor *d = validate(r);
-    if (!d->parent || !d->parent->arena || d->owner_slot) fail("remove requires an arena allocation");
+    if (d->stack || !d->parent || !d->parent->arena || d->owner_slot) fail("remove requires an arena allocation");
     __wky_mem_drop(r);
 }
 void __wky_mem_budget(uint64_t bytes) { budget = bytes; }

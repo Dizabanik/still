@@ -1,0 +1,15 @@
+interface Mut { fn void run(self*); }
+struct Inner { i32 number; }
+struct Outer { Inner a; Inner b; }
+Outer global_outer = {a: Inner{number: 7}, b: Inner{number: 9}};
+impl Inner : Mut {
+    fn void run(self*) {
+        global_outer = Outer{a: Inner{number: 11}, b: Inner{number: 13}};
+    }
+}
+
+fn main() {
+    view<Mut> v = borrow_interface(Mut, global_outer.a);
+    v.run();
+    return global_outer.a.number;
+}

@@ -1,0 +1,12 @@
+interface Reader { fn i32 get(self*); }
+struct Inner { i32 number; }
+impl Inner : Reader { fn i32 get(self*) { return self.number; } }
+struct Outer { Inner a; Inner b; }
+
+fn main() {
+    owner<Outer> items = own(2);
+    items[1].a.number = 7;
+    view<Reader> old = borrow_interface(Reader, items[1].a);
+    resize(items, 4);
+    return old.get();
+}

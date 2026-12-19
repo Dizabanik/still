@@ -108,15 +108,45 @@ sum of their partial results.
 
 ## Remaining language design and implementation scope
 
-* Dynamic interfaces require safe `self*` methods. Callers give associated
-  types in the dynamic type. Stack views cover mutable plain local bindings.
-  Stack borrows of owners, lifecycle values and arbitrary subobjects remain open.
+* Dynamic interfaces require safe, non-coroutine `self*` methods. Callers
+  give associated types in the dynamic type. Stack views cover mutable
+  struct bindings (locals, parameters, globals, `match`, `dregs`, and
+  `select` bindings), subobjects via `.field` and fixed-array `[i]`,
+  and lifecycle- or owner-bearing values, as well as `owner<T>`/`ref<T>`
+  elements and subobjects.
 * C++ class bindings support owning returns and call-scoped reference arguments
   for selected classes. Returned references, class parameters by value,
   C++ virtual overrides in Whisky, native unions, and bit-fields remain open.
 * Current explicit parser limits are eight struct type parameters, sixteen
   tuple elements or enum payload fields, and thirty-two destructured bindings.
   Exceeding them produces a diagnostic, never silently discarded entries.
-* Struct fields, fixed arrays, recursive pointers, locals and parameters have
-  DWARF metadata. Managed representations, enums and broader separate
-  compilation and ABI stability remain open.
+* Structs (including destructor active flags), fixed arrays, recursive
+  pointers, enums, `option<T>`, `result<T, E>`, slices, callbacks,
+  channels, sets, dynamic interfaces, managed descriptors, locals, and
+  parameters have DWARF metadata. Separate compilation and broader ABI
+  stability remain open.
+
+## Layout contract: `@c_layout` vs ordinary Whisky types
+
+Only `@c_layout` records (and `@c_abi` functions) expose a public binary
+layout contract:
+
+* **Guaranteed for `@c_layout`**: declaration field order; target C natural
+  alignment (or 1-byte alignment with `@packed`); `sizeof`, `alignof`, and
+  `offsetof` matching the host C target; allowed fields restricted to named
+  C scalars (`bool`, `char`, `i8..i64`, `u8..u64`, `f32`, `f64`), raw C
+  pointers, supported `callback<...>` pointers, positive-length fixed
+  arrays of `@c_layout` elements, and nested complete `@c_layout` records;
+  no field defaults, embedding, destructors, or managed descriptors. Opaque
+  `@c_layout` forward declarations may only be passed, returned, or stored
+  by pointer.
+* **Not yet part of `@c_layout`**: unions, bit-fields, C enum
+  representations, flexible array members, and nondefault calling conventions.
+* **Ordinary Whisky layouts may evolve**: ordinary structs, tuples, enums,
+  `option<T>`, `result<T, E>`, `[]T` slices, `set`, `chan<T>`, `dyn<I>`,
+  `view<I>`, destructor active bytes, and managed descriptors (`owner<T>`,
+  `ref<T>`, `arena`, `handle`, `resource`) carry no stable foreign ABI. The
+  compiler may reorder fields, change tag widths, or reshape internal
+  metadata across releases. Extern declarations reject managed
+  representations, and DWARF output describes whichever concrete layout the
+  current compiler emits.

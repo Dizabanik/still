@@ -99,6 +99,17 @@ static void codegen_global_decl(StillCompiler *c, ASTNode *n,
 
 	// Register so function bodies resolve the name to this storage.
 	scope_push(c, n->data.var_decl.name, global, g_type, n);
+	if (n->data.var_decl.needs_stack_identity) {
+		Type ref_ast = {.kind = TYPE_REF};
+		LLVMTypeRef ref_ll = get_llvm_type(c, &ref_ast);
+		size_t id_len = strlen(n->data.var_decl.name) + sizeof("__wky_stack_id.");
+		char *id_name = arena_alloc(c->arena, id_len);
+		snprintf(id_name, id_len, "__wky_stack_id.%s", n->data.var_decl.name);
+		LLVMValueRef id = LLVMAddGlobal(c->module, ref_ll, id_name);
+		LLVMSetInitializer(id, LLVMConstNull(ref_ll));
+		LLVMSetLinkage(id, LLVMInternalLinkage);
+		c->scope_stack->stack_identity = id;
+	}
 
 	if (needs_runtime_init) {
 		PendingGlobalInit *p = arena_alloc(c->arena, sizeof(PendingGlobalInit));
@@ -717,8 +728,8 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 
 	int owned_globals=0;
 	for (Scope *s=c->global_scope; s; s=s->next)
-		if (s->node && (wky_contains_managed(c,s->node->data_type,1) ||
-		    (s->node->data_type && s->node->data_type->kind==TYPE_HANDLE))) owned_globals=1;
+		if (s->stack_identity || (s->node && (wky_contains_managed(c,s->node->data_type,1) ||
+		    (s->node->data_type && s->node->data_type->kind==TYPE_HANDLE)))) owned_globals=1;
 	if (owned_globals) {
 		LLVMBasicBlockRef saved_block=LLVMGetInsertBlock(c->builder);
 		LLVMValueRef saved_func=c->current_func;
@@ -726,10 +737,12 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 		LLVMValueRef cleanup=LLVMAddFunction(c->module,"__wky_globals_drop",cleanup_type);
 		LLVMSetLinkage(cleanup,LLVMInternalLinkage); c->current_func=cleanup;
 		LLVMPositionBuilderAtEnd(c->builder,wky_append_block(cleanup,"entry"));
-		for (Scope *s=c->global_scope; s; s=s->next)
+		for (Scope *s=c->global_scope; s; s=s->next) {
+			if (s->stack_identity) wky_memory_cleanup(c,s->stack_identity,0);
 			if (s->node && (wky_contains_managed(c,s->node->data_type,1) ||
 			    (s->node->data_type && s->node->data_type->kind==TYPE_HANDLE)))
 				wky_memory_cleanup_value(c,s->val,s->node->data_type);
+		}
 		LLVMBuildRetVoid(c->builder); c->current_func=saved_func;
 		LLVMPositionBuilderAtEnd(c->builder,saved_block);
 		LLVMValueRef entry_fn=LLVMGetNamedFunction(c->module,"main");

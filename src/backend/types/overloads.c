@@ -131,7 +131,7 @@ const char *resolve_overload(StillCompiler *c, ASTNode *call,
                 while (position && position->has_arg_label) position=position->next;
                 argument=position; if (position) position=position->next;
             }
-            Type *actual=wky_resolve_type(c,wky_expr_type(c,argument));
+            Type *actual=wky_concrete_type(c,wky_expr_type(c,argument));
             Type *expected=entry->params[j];
             if (actual && expected && wky_types_same(actual,expected)) continue;
             if (actual && expected && expected->kind==TYPE_PTR && wky_types_same(actual,expected->inner)) { ++cost; continue; }
