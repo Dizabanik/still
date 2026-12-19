@@ -43,6 +43,7 @@ typedef struct DeferFrame {
 	LLVMValueRef memory_data; // resolved data pointer for a pin frame
 	LLVMValueRef memory_slot; /* owner drop or stable unpin; never captured by value */
 	int memory_unpin;
+	LLVMValueRef pinned_resource; // compiler-owned descriptor from a successful resource pin
 	Type *memory_type; /* aggregate drop layout; NULL for an owner or pin */
 	struct ASTNode *stmt;
 	struct {

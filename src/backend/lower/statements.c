@@ -12,6 +12,7 @@ void wky_scoped_statement(StillCompiler *c, ASTNode *n) {
 void run_defer_frame(StillCompiler *c, DeferFrame *d) {
 	if (d->memory_slot) {
 		if (d->memory_type) wky_memory_cleanup_value(c,d->memory_slot,d->memory_type);
+		else if (d->pinned_resource) wky_memory_unpin_resource(c,d->pinned_resource);
 		else wky_memory_cleanup(c, d->memory_slot, d->memory_unpin);
 		return;
 	}

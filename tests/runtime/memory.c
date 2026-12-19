@@ -316,8 +316,18 @@ static int resources(const char *test) {
         return 99;
     }
     if (!strcmp(test,"resource_pin")) {
-        assert(__wky_mem_pin(&handle)==resource);
+        assert(__wky_mem_pin_resource(&handle)==resource);
         __wky_mem_drop(&handle); return 99;
+    }
+    if (!strcmp(test,"resource_stale_pin")) {
+        __wky_mem_drop(&handle);
+        __wky_mem_pin_resource(&old_handle);
+        return 99;
+    }
+    if (!strcmp(test,"resource_not_adopted")) {
+        assert(__wky_mem_alloc(&parent,0,1));
+        __wky_mem_pin_resource(&parent);
+        return 99;
     }
     if (!strcmp(test,"resource_clone")) { __wky_mem_clone(&incoming,&handle); return 99; }
     if (!strcmp(test,"resource_drop_reentry")) {
@@ -337,6 +347,11 @@ static int resources(const char *test) {
         cleanup_target=&parent; __wky_mem_resize(&parent,0,sizeof(Tagged)); return 99;
     }
     assert(!strcmp(test,"resource"));
+    assert(__wky_mem_pin_resource(&slot->payload)==resource);
+    assert(__wky_mem_pin_resource(&slot->payload)==resource);
+    __wky_mem_unpin_resource(slot->payload.descriptor);
+    assert(__wky_mem_resource_address(&slot->payload)==resource);
+    __wky_mem_unpin_resource(slot->payload.descriptor);
     __wky_mem_value_clear(slot,&tagged_layout,&parent);
     assert(resource_destroys==1 && __wky_mem_try_pin(&old_handle)==NULL);
     __wky_mem_drop(&parent);

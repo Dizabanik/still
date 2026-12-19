@@ -298,6 +298,12 @@ selected classes as owned values and accept references to selected classes
 through pinned resources. Whisky's `@borrow` parameters extend the existing
 receiver escape analysis to named struct arguments.
 
+Pinned native resources validate thread ownership, generation, and resource
+identity once. Still saves the descriptor for cleanup. Its pin count prevents
+retirement until the guard exits, so cleanup can decrement that count directly.
+Nested guards keep independent pins, including when a C++ receiver and argument
+refer to the same object.
+
 ## Source architecture refactor
 
 Compiler code is organized under `src/driver`, `src/frontend`, `src/backend`,

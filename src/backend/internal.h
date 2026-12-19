@@ -222,6 +222,7 @@ void wky_check_value_type(StillCompiler *c, ASTNode *n, Type *type);
 LLVMValueRef wky_memory_value(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_memory_load(StillCompiler *c, LLVMValueRef slot, const char *name);
 LLVMValueRef wky_memory_cleanup(StillCompiler *c, LLVMValueRef slot, int unpin);
+LLVMValueRef wky_memory_unpin_resource(StillCompiler *c, LLVMValueRef descriptor);
 LLVMValueRef wky_memory_borrow_pin(StillCompiler *c, ASTNode *node, LLVMValueRef reference);
 LLVMValueRef wky_memory_pin(StillCompiler *c, ASTNode *node, LLVMValueRef slot);
 void wky_memory_defer(StillCompiler *c, LLVMValueRef slot, int unpin);

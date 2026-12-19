@@ -810,6 +810,22 @@ void __wky_mem_unpin(const WkyRef *r) {
     if (!d->pins) fail("unbalanced stable guard");
     --d->pins;
 }
+__attribute__((always_inline))
+void *__wky_mem_pin_resource(const WkyRef *r) {
+    if (!alive(r)) fail("stale reference or foreign thread");
+    WkyDescriptor *d = r->descriptor;
+    if (r->offset || r->extent || !d->destroy) fail("operation requires an adopted resource");
+    if (d->pins == UINT64_MAX) fail("stable guard count exhausted");
+    ++d->pins;
+    COUNT(pins);
+    return d->data;
+}
+__attribute__((always_inline))
+void __wky_mem_unpin_resource(WkyDescriptor *pinned) {
+    // The compiler saves the identity after a successful pin and never
+    // exposes this guard. A live pin prevents retirement and thread transfer.
+    --pinned->pins;
+}
 int32_t __wky_mem_arena(WkyRef *out) { return allocate(out, 0, 1, 1); }
 int32_t __wky_mem_arena_alloc(WkyRef *out, const WkyRef *r, uint64_t count, uint64_t size) {
     WkyDescriptor *arena = validate(r);

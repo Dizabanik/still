@@ -219,6 +219,9 @@ LLVMValueRef wky_memory_cleanup(StillCompiler *c, LLVMValueRef slot, int unpin) 
     return call_runtime(c,NULL, unpin ? "__wky_mem_unpin" : "__wky_mem_drop",
                  LLVMVoidTypeInContext(c->context), &slot, 1);
 }
+LLVMValueRef wky_memory_unpin_resource(StillCompiler *c, LLVMValueRef descriptor) {
+    return call_runtime(c,NULL,"__wky_mem_unpin_resource",LLVMVoidTypeInContext(c->context),&descriptor,1);
+}
 void wky_memory_defer(StillCompiler *c, LLVMValueRef slot, int unpin) {
     DeferFrame *d = arena_alloc(c->arena, sizeof(*d));
     d->memory_slot = slot;
@@ -452,7 +455,10 @@ void wky_memory_stable(StillCompiler *c, ASTNode *n) {
     LLVMValueRef slot = get_address(c, reference, NULL);
     LLVMValueRef value = wky_memory_load(c, slot, "stable_reference");
     LLVMValueRef guard = spill(c, value);
-    LLVMValueRef data = call_runtime(c,n, n->data.stable.optional ? "__wky_mem_try_pin" : "__wky_mem_pin", ptr(c), &guard, 1);
+    int direct_resource = resource && !n->data.stable.optional && !c->in_coroutine;
+    const char *pin = n->data.stable.optional ? "__wky_mem_try_pin" :
+                      direct_resource ? "__wky_mem_pin_resource" : "__wky_mem_pin";
+    LLVMValueRef data = call_runtime(c,n,pin,ptr(c),&guard,1);
     LLVMBasicBlockRef missing = NULL, done = NULL;
     if (n->data.stable.optional) {
         LLVMBasicBlockRef acquired = wky_append_block(c->current_func, "access_acquired");
@@ -465,6 +471,11 @@ void wky_memory_stable(StillCompiler *c, ASTNode *n) {
     DeferFrame *saved = c->defer_stack;
     c->stable_stack = &frame;
     wky_memory_defer(c, guard, 1);
+    LLVMValueRef descriptor = NULL;
+    if (direct_resource) {
+        descriptor = LLVMBuildExtractValue(c->builder,value,0,"pinned_resource");
+        c->defer_stack->pinned_resource = descriptor;
+    }
     Scope *saved_scope = c->scope_stack;
     if (binding) {
         const char *name = binding->data.var_decl.name;
@@ -474,7 +485,10 @@ void wky_memory_stable(StillCompiler *c, ASTNode *n) {
     }
     codegen_stmt(c, n->data.stable.body);
     c->scope_stack = saved_scope;
-    if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(c->builder))) wky_memory_cleanup(c, guard, 1);
+    if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(c->builder))) {
+        if (descriptor) wky_memory_unpin_resource(c,descriptor);
+        else wky_memory_cleanup(c,guard,1);
+    }
     c->defer_stack = saved;
     c->stable_stack = frame.next;
     if (missing) {

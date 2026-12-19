@@ -64,6 +64,8 @@ void __wky_mem_slice(WkyRef *out, const WkyRef *, uint64_t start,
 void *__wky_mem_pin(const WkyRef *ref);
 void *__wky_mem_try_pin(const WkyRef *ref);
 void __wky_mem_unpin(const WkyRef *ref);
+void *__wky_mem_pin_resource(const WkyRef *ref);
+void __wky_mem_unpin_resource(WkyDescriptor *pinned);
 int32_t __wky_mem_arena(WkyRef *out);
 int32_t __wky_mem_arena_alloc(WkyRef *out, const WkyRef *arena,
                               uint64_t count, uint64_t size);
