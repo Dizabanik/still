@@ -1,0 +1,537 @@
+#ifndef STILL_MIR_H
+#define STILL_MIR_H
+
+#include "still/arena.h"
+#include <stddef.h>
+#include <stdint.h>
+
+/* Canonical version pinned into every Boundary Assurance Record and Merkle
+ * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
+ * rules change. */
+#define WKY_MIR_CHECKER_VERSION 1u
+
+typedef struct MirModule MirModule;
+typedef struct MirFunc MirFunc;
+typedef struct MirBlock MirBlock;
+typedef struct MirType MirType;
+typedef struct MirStruct MirStruct;
+typedef struct MirField MirField;
+typedef struct MirLocal MirLocal;
+typedef struct MirParam MirParam;
+typedef struct MirInst MirInst;
+typedef struct MirPath MirPath;
+typedef struct MirOrigin MirOrigin;
+typedef struct MirOriginSet MirOriginSet;
+typedef struct MirDiagnostic MirDiagnostic;
+typedef struct MirDiagList MirDiagList;
+
+/* --- Access modes & origins --- */
+typedef enum {
+    MIR_MODE_COPY = 0,
+    MIR_MODE_READ = 1,
+    MIR_MODE_MUT  = 2,
+    MIR_MODE_TAKE = 3
+} MirAccessMode;
+
+typedef enum {
+    MIR_ORIGIN_READ = 0,
+    MIR_ORIGIN_MUT  = 1
+} MirOriginAccess;
+
+/* --- Types (LLVM-free, flat canonical representation) --- */
+typedef enum {
+    MIR_TY_VOID = 0,
+    MIR_TY_BOOL,
+    MIR_TY_CHAR,
+    MIR_TY_I8,
+    MIR_TY_I16,
+    MIR_TY_I32,
+    MIR_TY_I64,
+    MIR_TY_U8,
+    MIR_TY_U16,
+    MIR_TY_U32,
+    MIR_TY_U64,
+    MIR_TY_F32,
+    MIR_TY_F64,
+    MIR_TY_MATH_INT,     /* unbounded ghost integer for specs/contracts */
+    MIR_TY_MATH_REAL,    /* unbounded ghost real for specs/contracts */
+    MIR_TY_OWNER,        /* affine/linear single-owner heap buffer/value */
+    MIR_TY_VIEW_REF,     /* borrowed reference to inner (access = READ/MUT) */
+    MIR_TY_VIEW_SLICE,   /* borrowed slice { ptr, len } (access = READ/MUT) */
+    MIR_TY_ARRAY,        /* fixed-size [N]inner */
+    MIR_TY_VEC,          /* owned growable Vec<inner> (origin-polymorphic) */
+    MIR_TY_STRUCT,       /* named struct (may be declared `view struct`) */
+    MIR_TY_ENUM,         /* named tagged union / enum */
+    MIR_TY_OPTION,       /* option<inner> */
+    MIR_TY_RESULT,       /* result<inner, error> */
+    MIR_TY_FAULT,        /* sealed unforgeable Fault<K> */
+    MIR_TY_CALLBACK,     /* function pointer with explicit mode & from deps */
+    MIR_TY_RAW_PTR,      /* unsafe-only raw pointer */
+    MIR_TY_GHOST_SET,    /* ghost mathematical container */
+    MIR_TY_GHOST_MAP     /* ghost mathematical map */
+} MirTypeKind;
+
+typedef struct MirCallbackParam {
+    MirType *type;
+    MirAccessMode mode;
+} MirCallbackParam;
+
+struct MirType {
+    MirTypeKind kind;
+    MirOriginAccess access;     /* for VIEW_REF / VIEW_SLICE */
+    int is_view;                /* 1 if directly or transitively origin-bearing */
+    int is_secret;              /* 1 if Secret<T> tainted */
+    int origin_slot;            /* -1 = default merged origin; >=0 = slot(k) */
+    const char *name;           /* STRUCT / ENUM / FAULT tag name */
+    uint64_t array_len;         /* for MIR_TY_ARRAY */
+    MirType *inner;             /* element / pointee / ok payload */
+    MirType *error;             /* err payload for RESULT */
+    /* For MIR_TY_CALLBACK */
+    MirCallbackParam *cb_params;
+    uint32_t cb_param_count;
+    MirType *cb_ret;
+    uint32_t *cb_ret_from;      /* parameter indices returning origin */
+    uint32_t cb_ret_from_count;
+    /* Canonical structural type ID assigned per module (0 = unassigned) */
+    uint32_t type_id;
+};
+
+struct MirField {
+    const char *name;
+    MirType *type;
+    int origin_slot;            /* -1 = merged into struct origin; >=0 = slot(k) */
+};
+
+struct MirStruct {
+    const char *name;
+    MirField *fields;
+    uint32_t field_count;
+    int is_view;                /* explicitly declared `view struct` or derived */
+    int is_opaque;              /* opaque handle module */
+    int is_c_layout;
+    uint32_t origin_slot_count; /* 0 = single merged origin set */
+    uint32_t struct_id;
+    struct MirStruct *next;
+};
+
+/* --- Symbolic expressions for path disjointness & loop induction --- */
+typedef enum {
+    MIR_SYM_CONST = 0,
+    MIR_SYM_LOCAL,              /* runtime/induction integer local */
+    MIR_SYM_ADD_CONST,          /* lhs + offset (signed 64-bit) */
+    MIR_SYM_MUL_CONST,          /* lhs * factor (non-zero) */
+    MIR_SYM_AFFINE,             /* scale * local + offset */
+    MIR_SYM_UNKNOWN
+} MirSymKind;
+
+typedef struct MirSymExpr {
+    MirSymKind kind;
+    int64_t value;              /* const value or offset */
+    int64_t scale;              /* for MUL_CONST / AFFINE */
+    uint32_t local_id;          /* for LOCAL / AFFINE */
+    const struct MirSymExpr *lhs;
+} MirSymExpr;
+
+/* Projection path rooted at a local variable. */
+typedef enum {
+    MIR_PROJ_FIELD = 0,
+    MIR_PROJ_INDEX = 1,
+    MIR_PROJ_DEREF = 2
+} MirProjKind;
+
+typedef struct MirProj {
+    MirProjKind kind;
+    uint32_t field_index;       /* for MIR_PROJ_FIELD */
+    MirSymExpr index_expr;      /* for MIR_PROJ_INDEX */
+} MirProj;
+
+struct MirPath {
+    uint32_t root_local;        /* index into MirFunc.locals */
+    MirProj *projs;
+    uint32_t proj_count;
+};
+
+/* --- Facts / assumptions for path & index disjointness --- */
+typedef enum {
+    MIR_FACT_NE = 0,            /* a != b */
+    MIR_FACT_LT = 1,            /* a < b */
+    MIR_FACT_LE = 2,            /* a <= b */
+    MIR_FACT_ALL_DISTINCT = 3   /* all_distinct(array_local) */
+} MirFactKind;
+
+typedef struct MirFact {
+    MirFactKind kind;
+    MirSymExpr lhs;
+    MirSymExpr rhs;
+    uint32_t local_id;          /* for MIR_FACT_ALL_DISTINCT */
+    struct MirFact *next;
+} MirFact;
+
+/* --- Monotone origin sets --- */
+struct MirOrigin {
+    uint32_t root_local;
+    MirOriginAccess access;
+    int slot;                   /* target slot on consumer (-1 = merged) */
+    MirPath path;               /* exact/symbolic path on root_local */
+};
+
+struct MirOriginSet {
+    MirOrigin *items;
+    uint32_t count;
+    uint32_t capacity;
+};
+
+/* --- Boundary origin & assurance metadata --- */
+typedef struct MirFromDep {
+    uint32_t param_index;       /* index into MirFunc.params */
+    int ret_slot;               /* -1 = merged return; >=0 = slot(k) */
+} MirFromDep;
+
+typedef struct MirHoldsDep {
+    uint32_t dst_param;         /* mut collection/view parameter receiving origins */
+    uint32_t src_param;         /* owner/borrowed/view parameter supplying origins */
+    int dst_slot;               /* -1 = merged */
+} MirHoldsDep;
+
+typedef struct MirAssurance {
+    int is_boundary;
+    int is_deterministic;
+    int is_total;
+    int is_pure;
+    int is_no_abort;
+    int is_fallible_alloc;
+    int is_strong_fault_rollback;
+    int is_draft;
+    int has_unsafe;
+    int has_unverified_ffi;
+    int is_nondeterministic;
+    int is_abort_on_oom;
+    const char *experiment_expires; /* "YYYY-MM-DD" or NULL */
+    uint64_t space_c1;
+    uint64_t space_c2;
+    uint64_t space_c0;
+    uint32_t effect_mask;       /* bitmask of WKY_EFF_* */
+} MirAssurance;
+
+enum {
+    WKY_TAINT_NONE           = 0u,
+    WKY_TAINT_DRAFT          = 1u << 0,
+    WKY_TAINT_UNVERIFIED_FFI = 1u << 1,
+    WKY_TAINT_UNSAFE         = 1u << 2,
+    WKY_TAINT_ABORT_ON_OOM   = 1u << 3
+};
+
+enum {
+    WKY_EFF_PURE    = 0u,
+    WKY_EFF_ALLOC   = 1u << 0,
+    WKY_EFF_STDOUT  = 1u << 1,
+    WKY_EFF_STDERR  = 1u << 2,
+    WKY_EFF_FS      = 1u << 3,
+    WKY_EFF_NET     = 1u << 4,
+    WKY_EFF_CLOCK   = 1u << 5,
+    WKY_EFF_METRICS = 1u << 6,
+    WKY_EFF_FFI     = 1u << 7
+};
+
+/* --- Instructions --- */
+typedef enum {
+    MIR_OP_NOP = 0,
+    MIR_OP_CONST_INT,
+    MIR_OP_CONST_FLOAT,
+    MIR_OP_CONST_BOOL,
+    MIR_OP_CONST_NULL,
+    MIR_OP_COPY,                /* bitwise copy of copyable value */
+    MIR_OP_MOVE,                /* move whole owner/value from src_path to dst */
+    MIR_OP_FIELD_MOVE,          /* partial move of field src_path to dst */
+    MIR_OP_REINIT,              /* re-initialize moved local or field dst_path */
+    MIR_OP_ALLOC,               /* fallible allocation -> dst (owner/vec) */
+    MIR_OP_FREE,                /* explicit free of owner src_path */
+    MIR_OP_DROP,                /* deterministic drop of owner/view src_path */
+    MIR_OP_LOAN_READ,           /* borrow src_path read-only -> dst */
+    MIR_OP_LOAN_MUT,            /* borrow src_path exclusively -> dst */
+    MIR_OP_END_LOAN,            /* explicit NLL loan end on dst local */
+    MIR_OP_SUBVIEW,             /* project view/slice from src_path -> dst */
+    MIR_OP_ORIGIN_JOIN,         /* merge origin(src) into origin(dst_path) */
+    MIR_OP_VEC_NEW,             /* empty origin-polymorphic Vec -> dst */
+    MIR_OP_VEC_PUSH,            /* push src (may be view!) into mut dst vec */
+    MIR_OP_VEC_POP,             /* pop from mut vec (does NOT shrink origins!) */
+    MIR_OP_LOAD,                /* load value at src_path -> dst */
+    MIR_OP_STORE,               /* store src into dst_path (overwrites!) */
+    MIR_OP_CHECKED_BINOP,       /* checked +, -, *, /, % */
+    MIR_OP_WRAP_BINOP,          /* wrapping +, -, *, bitwise */
+    MIR_OP_CMP,                 /* comparison -> bool */
+    MIR_OP_CAST,                /* numeric cast */
+    MIR_OP_CALL,                /* direct call to callee_name */
+    MIR_OP_CALL_INDIRECT,       /* indirect call through callback local */
+    MIR_OP_SEND,                /* send value across OS thread channel (origin==empty) */
+    MIR_OP_GLOBAL_STORE,        /* store into global (origin==empty) */
+    MIR_OP_LOOP_INDEX,          /* declare fresh induction var in [lo, hi) */
+    MIR_OP_GHOST,               /* ghost computation (erased before LLVM) */
+    MIR_OP_ASSERT,              /* verification condition / contract check */
+    MIR_OP_ASSUME,              /* path-condition / branch assumption */
+    MIR_OP_LINEARIZE,           /* concurrency linearization marker */
+    MIR_OP_FAULT_CREATE,        /* sealed runtime-only Fault<K> constructor */
+    MIR_OP_END_SCOPE            /* lexical scope exit marker -> auto-drop point */
+} MirOpcode;
+
+typedef enum {
+    MIR_BIN_ADD = 0,
+    MIR_BIN_SUB,
+    MIR_BIN_MUL,
+    MIR_BIN_DIV,
+    MIR_BIN_MOD,
+    MIR_BIN_AND,
+    MIR_BIN_OR,
+    MIR_BIN_XOR,
+    MIR_BIN_SHL,
+    MIR_BIN_SHR,
+    MIR_CMP_EQ,
+    MIR_CMP_NE,
+    MIR_CMP_LT,
+    MIR_CMP_LE,
+    MIR_CMP_GT,
+    MIR_CMP_GE
+} MirSubOp;
+
+#define MIR_NO_LOCAL UINT32_MAX
+
+typedef struct MirCallArg {
+    MirPath path;
+    MirAccessMode mode;
+    int is_callback_capture;
+    uint32_t *capture_roots;    /* roots captured by a callback arg */
+    uint32_t capture_root_count;
+} MirCallArg;
+
+struct MirInst {
+    MirOpcode op;
+    MirSubOp sub_op;
+    uint32_t line;
+    uint32_t dst_local;         /* MIR_NO_LOCAL if none */
+    MirPath dst_path;           /* used by REINIT / STORE / VEC_PUSH / ORIGIN_JOIN */
+    MirPath src_path;           /* primary source path */
+    MirPath src2_path;          /* secondary source path (BINOP/CMP/LOOP_INDEX hi) */
+    int64_t int_imm;
+    double float_imm;
+    int is_ghost;
+    int is_static_origin;       /* CONST_NULL / string literal: origin = empty */
+    int has_dst_path;
+    int has_src_path;
+    int has_src2_path;
+    int has_dst_overwrite;      /* 1 when dst_local is fully replaced */
+    MirType *cast_type;
+    const char *callee_name;    /* for MIR_OP_CALL */
+    MirCallArg *args;
+    uint32_t arg_count;
+    MirFact *fact;              /* for MIR_OP_ASSUME */
+};
+
+/* --- Terminators --- */
+typedef enum {
+    MIR_TERM_NONE = 0,
+    MIR_TERM_BR,
+    MIR_TERM_COND_BR,
+    MIR_TERM_RET,
+    MIR_TERM_FAULT_RET,
+    MIR_TERM_UNREACHABLE
+} MirTermKind;
+
+typedef struct MirTerm {
+    MirTermKind kind;
+    uint32_t line;
+    uint32_t cond_local;        /* for COND_BR */
+    uint32_t target;            /* BR / then block */
+    uint32_t else_target;       /* COND_BR else block */
+    int has_ret_path;
+    MirPath ret_path;           /* RET / FAULT_RET */
+    MirFact *then_fact;         /* refined fact on then edge (e.g. i != j) */
+    MirFact *else_fact;         /* refined fact on else edge */
+} MirTerm;
+
+struct MirBlock {
+    uint32_t id;
+    const char *label;
+    MirInst *insts;
+    uint32_t inst_count;
+    uint32_t inst_cap;
+    MirTerm term;
+};
+
+/* --- Locals, params, functions, modules --- */
+struct MirLocal {
+    uint32_t id;
+    const char *name;
+    MirType *type;
+    MirAccessMode param_mode;   /* for params; MIR_MODE_COPY for non-params */
+    int is_param;
+    int is_ghost;
+    int is_temp;
+    int is_global;
+    int decl_line;
+    int origin_slot;            /* -1 = merged */
+};
+
+struct MirParam {
+    uint32_t local_id;
+    const char *name;
+    MirType *type;
+    MirAccessMode mode;
+};
+
+struct MirFunc {
+    const char *name;
+    uint32_t line;
+    int is_pub;
+    int is_extern;
+    int is_unsafe;
+    int is_pure;
+    int is_noalloc;
+    MirAssurance assurance;
+    MirType *ret_type;
+    MirParam *params;
+    uint32_t param_count;
+    MirLocal *locals;
+    uint32_t local_count;
+    uint32_t local_cap;
+    MirBlock *blocks;
+    uint32_t block_count;
+    uint32_t block_cap;
+    /* Explicit boundary origin contracts */
+    MirFromDep *from_deps;
+    uint32_t from_dep_count;
+    int has_explicit_from;
+    MirHoldsDep *holds_deps;
+    uint32_t holds_dep_count;
+    /* Formal contract clauses (canonical raw expressions for SMT/delta-check) */
+    const char *requires_expr;
+    const char *ensures_expr;
+    const char *inv_expr;
+    const char *decreases_expr;
+    /* Per-function inferred/verified facts for diagnostics */
+    struct MirFunc *next;
+};
+
+struct MirModule {
+    Arena *arena;
+    const char *name;
+    const char *package_name;
+    int is_spec_package;
+    int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
+    const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
+    MirStruct *structs;
+    uint32_t struct_count;
+    MirFunc *funcs;
+    uint32_t func_count;
+    uint32_t next_type_id;
+};
+
+/* --- Diagnostics (structured, never calls exit() inside src/mir/) --- */
+typedef enum {
+    MIR_ERR_STRUCTURAL = 1,
+    MIR_ERR_OWNERSHIP,
+    MIR_ERR_EXCLUSIVITY,
+    MIR_ERR_ORIGIN_ESCAPE,
+    MIR_ERR_ORIGIN_LOCK,
+    MIR_ERR_ORIGIN_BOUNDARY,
+    MIR_ERR_DISJOINTNESS,
+    MIR_ERR_REENTRANCY,
+    MIR_ERR_SEND_ORIGIN,
+    MIR_ERR_HYGIENE
+} MirDiagCode;
+
+struct MirDiagnostic {
+    MirDiagCode code;
+    uint32_t line;
+    const char *func_name;
+    const char *message;
+    const char *note;
+    struct MirDiagnostic *next;
+};
+
+struct MirDiagList {
+    Arena *arena;
+    MirDiagnostic *head;
+    MirDiagnostic *tail;
+    uint32_t count;
+};
+
+/* --- Core constructors & helpers (mir_core.c) --- */
+MirModule *mir_module_new(Arena *arena, const char *name);
+MirType *mir_type_prim(MirModule *m, MirTypeKind kind);
+MirType *mir_type_owner(MirModule *m, MirType *inner);
+MirType *mir_type_view_ref(MirModule *m, MirOriginAccess access, MirType *inner);
+MirType *mir_type_view_slice(MirModule *m, MirOriginAccess access, MirType *inner);
+MirType *mir_type_vec(MirModule *m, MirType *inner);
+MirType *mir_type_array(MirModule *m, MirType *inner, uint64_t len);
+MirType *mir_type_option(MirModule *m, MirType *inner);
+MirType *mir_type_result(MirModule *m, MirType *ok, MirType *err);
+MirType *mir_type_fault(MirModule *m, const char *kind_name);
+MirType *mir_type_struct(MirModule *m, const char *name, int is_view);
+MirType *mir_type_callback(MirModule *m, MirCallbackParam *params, uint32_t count,
+                           MirType *ret, uint32_t *ret_from, uint32_t ret_from_count);
+MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view,
+                          MirField *fields, uint32_t field_count);
+MirStruct *mir_find_struct(const MirModule *m, const char *name);
+void mir_compute_struct_view_flags(MirModule *m);
+int mir_type_is_view(const MirModule *m, const MirType *t);
+int mir_type_is_owner(const MirModule *m, const MirType *t);
+int mir_type_is_copy(const MirModule *m, const MirType *t);
+int mir_type_contains_owner(const MirModule *m, const MirType *t);
+int mir_types_equal(const MirType *a, const MirType *b);
+const char *mir_type_kind_name(MirTypeKind kind);
+
+MirFunc *mir_add_func(MirModule *m, const char *name, MirType *ret_type, uint32_t line);
+MirFunc *mir_find_func(const MirModule *m, const char *name);
+uint32_t mir_add_local(MirModule *m, MirFunc *fn, const char *name, MirType *type,
+                       int is_param, MirAccessMode mode, int decl_line);
+uint32_t mir_add_block(MirModule *m, MirFunc *fn, const char *label);
+MirInst *mir_emit(MirModule *m, MirFunc *fn, uint32_t block_id, MirInst inst);
+void mir_set_from_deps(MirModule *m, MirFunc *fn, const MirFromDep *deps, uint32_t count);
+void mir_set_holds_deps(MirModule *m, MirFunc *fn, const MirHoldsDep *deps, uint32_t count);
+
+MirPath mir_path_local(uint32_t local_id);
+MirPath mir_path_field(Arena *arena, MirPath base, uint32_t field_index);
+MirPath mir_path_index(Arena *arena, MirPath base, MirSymExpr idx);
+MirPath mir_path_deref(Arena *arena, MirPath base);
+int mir_path_equal(const MirPath *a, const MirPath *b);
+int mir_path_is_prefix(const MirPath *prefix, const MirPath *full);
+MirPath mir_path_clone(Arena *arena, const MirPath *src);
+
+MirSymExpr mir_sym_const(int64_t v);
+MirSymExpr mir_sym_local(uint32_t local_id);
+MirSymExpr mir_sym_affine(uint32_t local_id, int64_t scale, int64_t offset);
+MirSymExpr mir_sym_unknown(void);
+int mir_sym_equal(const MirSymExpr *a, const MirSymExpr *b);
+
+void mir_origin_set_init(MirOriginSet *s);
+int mir_origin_set_add(Arena *arena, MirOriginSet *s, MirOrigin o);
+int mir_origin_set_union(Arena *arena, MirOriginSet *dst, const MirOriginSet *src);
+int mir_origin_equal(const MirOrigin *a, const MirOrigin *b);
+
+void mir_diag_init(MirDiagList *list, Arena *arena);
+void mir_diag_add(MirDiagList *list, MirDiagCode code, uint32_t line,
+                  const char *func_name, const char *message, const char *note);
+
+/* --- Symbolic disjointness (mir_disjoint.c) --- */
+/* Returns: 1 = proved disjoint, 0 = proved overlapping, -1 = unknown. */
+int mir_sym_prove_ne(const MirSymExpr *a, const MirSymExpr *b, const MirFact *facts);
+int mir_paths_disjoint(const MirPath *a, const MirPath *b, const MirFact *facts);
+int mir_paths_may_overlap(const MirPath *a, const MirPath *b, const MirFact *facts);
+
+/* --- Canonical printing, hashing & taint (mir_print.c, mir_hash.c) --- */
+uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn);
+char *mir_print_module(Arena *arena, const MirModule *m);
+char *mir_print_func(Arena *arena, const MirFunc *fn);
+void mir_hash_func(const MirModule *m, const MirFunc *fn, char out_hex[65]);
+void mir_hash_module(const MirModule *m, char out_hex[65]);
+
+/* --- Verification & drop-elaboration passes --- */
+int mir_check_ownership(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
+int mir_check_origins(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
+int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
+int mir_verify_module(const MirModule *m, MirDiagList *diags);
+/* Run AFTER mir_verify_module: converts live/partial/maybe-moved END_SCOPE
+ * and RET/FAULT_RET exits into deterministic MIR_OP_DROP instructions. */
+void mir_elaborate_drops(MirModule *m);
+
+#endif

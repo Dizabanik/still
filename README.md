@@ -3,22 +3,47 @@
 [![CI](https://github.com/Dizabanik/still/actions/workflows/tests.yml/badge.svg)](https://github.com/Dizabanik/still/actions/workflows/tests.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-Whisky is an experimental systems language. Its compiler, **still**, is written
-in C using LLVM 21. Whisky source files use **`.wky`**. The language combines
-direct control over data and pointers with managed
-owners, bounded references, arenas, and explicit stability scopes.
+Whisky is an experimental low-level systems language built for deterministic
+ownership and anti-gaming formal verification. Its compiler, **still**, is written
+in C using LLVM 21. Whisky source files use **`.wky`**. The language targets
+direct raw-pointer control with zero GC, zero hidden reference counting, zero
+hidden copy-on-write, no Rust-style `<'a>` lifetime generics, and no viral
+region parameters.
 
-The language is under active development. Managed memory and ownership have
-executable regression coverage; the complete safety model is still being
-implemented. Raw operations require `unsafe`; owned aggregates, typed errors,
-coroutines and channels share cleanup and transfer rules. See
-[IMPLEMENTATION.md](IMPLEMENTATION.md) for implemented behavior and remaining work.
+Whisky is mid-turnaround onto a clean-slate architecture centered on a flat,
+typed **`wky_mir`** intermediate representation behind the frontend:
+
+- **Deterministic ownership and origin sets:** single `owner<T>` (exact layout,
+  field-level partial moves, lexical auto-drop, explicit `try_clone()`),
+  second-class `read`/`mut`/`take` parameter modes (`readonly` / `noalias`),
+  and first-class `view` types (including heap-allocated `Vec<TokenView>`) with
+  compiler-inferred monotone origin sets and `from(...)`/`holds(...)`/`slot(k)`
+  boundary contracts—lowered directly to descriptor-free LLVM 21 IR.
+- **Anti-gaming contract enforcement:** `@boundary` functions carry strict
+  default Assurance Tuples (`@deterministic`, `@total`, `@effects(pure)`,
+  `@no_abort`, `@fallible_alloc`, `@strong_fault_rollback`, `@space(c1,c2,c0)`).
+  `--strict-cert` rejects transitive `@draft`, `unsafe`, unverified FFI,
+  `@abort_on_oom`, and expired `@experiment` declarations, while Z3-backed
+  dual-anchor delta checks verify exact bidirectional contract changes in a
+  20-node Primitive Delta DSL and render PR Delta Cards.
+- **Optional project separation:** `wky.toml` manifests are recommended for
+  separating locked `*-spec` and fluid `*-impl` packages, and remain optional
+  so single-file `.wky` builds need no manifest.
+
+The `wky_mir` pipeline, descriptor-free backend, `--strict-cert` hygiene gate,
+and dual-anchor `delta_check` are implemented alongside the existing language
+tests. Day-one genesis uniqueness/stub refutation, sealed `Fault<Oom>`/`Fault<Io>`,
+post-O3 ARM64/x86-64 machine gates, proof certificates, Alive2 translation
+validation, deterministic CI metering, and hardened OS-thread concurrency are
+next. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for current coverage and
+remaining work.
 
 ## Build
 
 Requirements: LLVM/Clang **21**, CMake **3.28+**, a C11 compiler, Python **3.9+**,
-and a POSIX host. CI covers Ubuntu 24.04 x86-64 and macOS 15 ARM64.
-Rust is required only for the comparison benchmarks.
+and a POSIX host. CI covers Ubuntu 24.04 x86-64 and macOS 15 ARM64. **Z3** is
+required for dual-anchor contract delta checks (`--anchor-base` /
+`--anchor-release`). Rust is required only for the comparison benchmarks.
 
 ```sh
 git clone --recurse-submodules https://github.com/Dizabanik/still.git still
@@ -75,6 +100,9 @@ See [ownership and typed errors](docs/language-guide/memory-and-errors.md) for
 ./build-cmake/still examples/hello.wky -o build-cmake/hello
 ./build-cmake/hello             # prints 42
 ./build-cmake/still --check examples/hello.wky
+./build-cmake/still --check-mir path/to/file.wky
+./build-cmake/still --build-mir path/to/file.wky -o build-cmake/out
+./build-cmake/still --strict-cert --anchor-base base.wky --delta-file change.wdelta path/to/file.wky
 ./build-cmake/still --help
 ```
 
@@ -107,11 +135,13 @@ for workload policies and measurement limits.
 
 | Path | Contents |
 | --- | --- |
-| `src/frontend/`, `src/backend/` | Parser, semantic checks, and LLVM lowering |
-| `src/driver/`, `src/support/`, `include/still/` | Driver, shared support, and compiler interfaces |
-| `src/runtime/` | Embedded I/O and managed memory runtimes |
+| `src/frontend/`, `src/backend/` | Parser, semantic checks, and LLVM lowering (including `mir_to_llvm.c`) |
+| `src/mir/` | Flat typed `wky_mir`, ownership, origin sets, auto-drop, hygiene, and hashing |
+| `src/verify/` | Z3-backed dual-anchor exact delta checker and PR Delta Card renderer |
+| `src/driver/`, `src/support/`, `include/still/` | Driver, optional `wky.toml` loader, shared support, and compiler interfaces |
+| `src/runtime/` | Embedded I/O and legacy debug/FFI managed memory runtimes |
 | `timbr/` | Pinned diagnostics library submodule |
-| `tests/` | Executable contracts and future acceptance specifications |
+| `tests/` | Executable contracts, `tests/mir/` verifier tests, and future acceptance specs |
 | `bench/`, `scripts/` | Matched workloads, independent oracles, and tooling |
 | `.github/` | Linux/macOS CI, verified releases, and contribution templates |
 

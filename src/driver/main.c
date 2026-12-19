@@ -4,14 +4,20 @@
 #include "still/arena.h"
 #include "still/compiler.h"
 #include "still/diagnostics.h"
+#include "still/delta_check.h"
 #include "still/driver.h"
 #include "still/lexer.h"
+#include "still/mir.h"
+#include "still/mir_build.h"
+#include "still/mir_to_llvm.h"
+#include "still/package.h"
 #include "still/parser.h"
 #include "support/sha256.h"
 #include <timbr.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -116,6 +122,81 @@ static int canonical_path(const char *path, char result[PATH_MAX]) {
     return length >= 0 && length < PATH_MAX;
 }
 
+static char *resolve_manifest_rel(Arena *arena, const char *manifest_path, const char *rel) {
+	if (rel[0] == '/') return arena_strdup(arena, rel);
+	const char *slash = strrchr(manifest_path, '/');
+	if (!slash) return arena_strdup(arena, rel);
+	size_t dlen = (slash == manifest_path) ? 1 : (size_t)(slash - manifest_path);
+	size_t rlen = strlen(rel);
+	char *out = arena_alloc(arena, dlen + rlen + 2);
+	memcpy(out, manifest_path, dlen);
+	out[dlen] = '/';
+	memcpy(out + dlen + 1, rel, rlen + 1);
+	return out;
+}
+
+static int verify_spec_package_for_impl(Arena *a, const char *impl_manifest,
+                                        const WkyPackage *impl_pkg,
+                                        char spec_hash_out[65]) {
+	char *spec_manifest = resolve_manifest_rel(a, impl_manifest, impl_pkg->spec_path);
+	WkyPackage spec_pkg;
+	char err[256] = "";
+	if (!wky_package_load(a, spec_manifest, &spec_pkg, err, sizeof(err))) {
+		fprintf(stderr, "still: invalid spec manifest '%s': %s\n", spec_manifest, err);
+		return 0;
+	}
+	if (spec_pkg.kind != WKY_PKG_SPEC) {
+		fprintf(stderr, "still: package.spec '%s' must have kind = \"spec\"\n", spec_manifest);
+		return 0;
+	}
+	char *spec_entry = resolve_manifest_rel(a, spec_manifest, spec_pkg.entry);
+	char *spec_src = expand_imports(spec_entry, a);
+	Lexer slex;
+	lexer_init(&slex, spec_src, a, arena_strdup(a, spec_entry));
+	Parser sp;
+	parser_init(&sp, &slex, a);
+	ASTNode *sroot = parse_program(&sp);
+	if (sp.had_error || slex.had_error) {
+		free(spec_src);
+		return 0;
+	}
+	MirDiagList sdiags;
+	mir_diag_init(&sdiags, a);
+	MirModule *smir = mir_build_from_ast(a, spec_entry, sroot, &sdiags);
+	smir->package_name = spec_pkg.name;
+	smir->is_spec_package = 1;
+	int ok = mir_verify_module(smir, &sdiags);
+	if (!ok) {
+		for (MirDiagnostic *d = sdiags.head; d; d = d->next)
+			fprintf(stderr, "SPEC MIR error [%d] in %s (line %u): %s\n",
+			        (int)d->code, d->func_name, d->line, d->message);
+		free(spec_src);
+		return 0;
+	}
+	mir_hash_module(smir, spec_hash_out);
+	free(spec_src);
+	return 1;
+}
+
+static MirModule *load_and_build_mir(Arena *a, const char *path, int strict_cert,
+                                     const char *today_iso, MirDiagList *diags) {
+	char *src = expand_imports(path, a);
+	Lexer lex;
+	lexer_init(&lex, src, a, arena_strdup(a, path));
+	Parser p;
+	parser_init(&p, &lex, a);
+	ASTNode *root = parse_program(&p);
+	if (p.had_error || lex.had_error) {
+		free(src);
+		return NULL;
+	}
+	MirModule *m = mir_build_from_ast(a, path, root, diags);
+	m->strict_cert = strict_cert;
+	m->today_iso = today_iso;
+	free(src);
+	return m;
+}
+
 static int same_file(const char *left, const char *right) {
     if (!strcmp(left,right)) return 1;
     struct stat a, b;
@@ -149,6 +230,18 @@ static void usage(const char *prog) {
            "  --emit-ir <path>           write LLVM IR to <path> (isolates artifacts)\n"
            "  --emit-deps <path>         write Make/Ninja depfile for transitive imports\n"
            "  --emit-interface <path>    write JSON module interface summary\n"
+           "  --emit-mir                 print canonical wky_mir + SHA-256 hash to stdout\n"
+           "  --check-mir                build and verify wky_mir ownership/origins/hygiene\n"
+           "  --emit-mir-ir <path>       verify wky_mir and emit descriptor-free LLVM IR\n"
+           "  --emit-mir-obj <path>      verify wky_mir and emit native object via mir_to_llvm\n"
+           "  --build-mir                verify wky_mir, lower via mir_to_llvm, and link -o <exe>\n"
+           "  --manifest <wky.toml>      optional project manifest (recommended for *-spec/*-impl projects)\n"
+           "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
+           "  --anchor-base <file.wky>   verify exact contract delta against merge-base anchor (uses Z3)\n"
+           "  --anchor-release <file.wky> verify exact contract delta against release-epoch anchor (uses Z3)\n"
+           "  --delta-file <file.wdelta> ephemeral Primitive Delta DSL spec for breaking contract changes\n"
+           "  --today <YYYY-MM-DD>       override date used to check @experiment(expires = ...)\n"
+           "  --validate-package <toml>  validate a wky.toml manifest and print its SHA-256 hash\n"
            "  --runtime-mode=<embed|external>  embed runtime bitcode (default) or reference external libwky_runtime\n"
            "  --symbols                  print JSON symbol inventory without writing artifacts\n"
            "  --definition <[file:]line:col>  lookup symbol declaration as JSON\n"
@@ -183,6 +276,18 @@ int main(int argc, char **argv) {
 	const char *emit_ir = NULL;
 	const char *emit_deps = NULL;
 	const char *emit_interface = NULL;
+	int emit_mir = 0;
+	int check_mir = 0;
+	const char *emit_mir_ir = NULL;
+	const char *emit_mir_obj = NULL;
+	int build_mir = 0;
+	const char *manifest_path = NULL;
+	int strict_cert = 0;
+	const char *anchor_base = NULL;
+	const char *anchor_release = NULL;
+	const char *delta_file = NULL;
+	const char *today_override = NULL;
+	const char *validate_package = NULL;
 	int runtime_external = 0;
 	int list_symbols = 0;
 	const char *definition_spec = NULL;
@@ -240,6 +345,30 @@ int main(int argc, char **argv) {
             emit_deps=argv[++i];
         } else if (strcmp(argv[i], "--emit-interface") == 0 && i + 1 < argc) {
             emit_interface=argv[++i];
+        } else if (strcmp(argv[i], "--emit-mir") == 0) {
+            emit_mir = 1;
+        } else if (strcmp(argv[i], "--check-mir") == 0) {
+            check_mir = 1;
+        } else if (strcmp(argv[i], "--emit-mir-ir") == 0 && i + 1 < argc) {
+            emit_mir_ir = argv[++i];
+        } else if (strcmp(argv[i], "--emit-mir-obj") == 0 && i + 1 < argc) {
+            emit_mir_obj = argv[++i];
+        } else if (strcmp(argv[i], "--build-mir") == 0) {
+            build_mir = 1;
+        } else if (strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) {
+            manifest_path = argv[++i];
+        } else if (strcmp(argv[i], "--strict-cert") == 0) {
+            strict_cert = 1;
+        } else if (strcmp(argv[i], "--anchor-base") == 0 && i + 1 < argc) {
+            anchor_base = argv[++i];
+        } else if (strcmp(argv[i], "--anchor-release") == 0 && i + 1 < argc) {
+            anchor_release = argv[++i];
+        } else if (strcmp(argv[i], "--delta-file") == 0 && i + 1 < argc) {
+            delta_file = argv[++i];
+        } else if (strcmp(argv[i], "--today") == 0 && i + 1 < argc) {
+            today_override = argv[++i];
+        } else if (strcmp(argv[i], "--validate-package") == 0 && i + 1 < argc) {
+            validate_package = argv[++i];
         } else if (strncmp(argv[i], "--runtime-mode=", 15) == 0) {
             const char *rm = argv[i] + 15;
             if (!strcmp(rm, "embed")) runtime_external = 0;
@@ -323,7 +452,23 @@ int main(int argc, char **argv) {
 
 	still_diag_set_json(json_diagnostics);
 	if (explain) return still_diag_explain(explain);
-    if (!src_path) {
+	if (validate_package) {
+		Arena pkg_arena;
+		arena_init(&pkg_arena, 16384);
+		WkyPackage pkg;
+		char err[256] = "";
+		int ok = wky_package_load(&pkg_arena, validate_package, &pkg, err, sizeof(err));
+		if (!ok) {
+			fprintf(stderr, "still: invalid package manifest '%s': %s\n", validate_package, err);
+			arena_free(&pkg_arena);
+			return 1;
+		}
+		printf("{\"name\":\"%s\",\"version\":\"%s\",\"entry\":\"%s\",\"hash\":\"%s\",\"deps\":%zu}\n",
+		       pkg.name, pkg.version, pkg.entry, pkg.manifest_hash_hex, pkg.dep_count);
+		arena_free(&pkg_arena);
+		return 0;
+	}
+    if (!src_path && !manifest_path) {
 		usage(argv[0]);
 		return 2;
     }
@@ -367,6 +512,36 @@ int main(int argc, char **argv) {
 
     Arena a;
     arena_init(&a, 1024 * 1024 * 10);
+    /* Optional wky.toml support: single-file builds work with zero manifest.
+     * Directory input `<dir>/` auto-detects `<dir>/wky.toml`. */
+    WkyPackage active_pkg;
+    int has_active_pkg = 0;
+    char spec_mir_hash[65] = "";
+    if (!manifest_path && src_path) {
+        struct stat st;
+        if (!stat(src_path, &st) && S_ISDIR(st.st_mode)) {
+            size_t len = strlen(src_path) + sizeof("/wky.toml");
+            char *cand = arena_alloc(&a, len);
+            snprintf(cand, len, "%s/wky.toml", src_path);
+            manifest_path = cand;
+        }
+    }
+    if (manifest_path) {
+        char perr[256] = "";
+        if (!wky_package_load(&a, manifest_path, &active_pkg, perr, sizeof(perr))) {
+            fprintf(stderr, "still: invalid package manifest '%s': %s\n", manifest_path, perr);
+            arena_free(&a);
+            return 1;
+        }
+        has_active_pkg = 1;
+        if (active_pkg.kind == WKY_PKG_IMPL) {
+            if (!verify_spec_package_for_impl(&a, manifest_path, &active_pkg, spec_mir_hash)) {
+                arena_free(&a);
+                return 1;
+            }
+        }
+        src_path = resolve_manifest_rel(&a, manifest_path, active_pkg.entry);
+    }
     if (!out_name && link_exe) {
         const char *stem_end=strrchr(src_path,'.');
         size_t length=stem_end ? (size_t)(stem_end-src_path) : strlen(src_path);
@@ -408,6 +583,129 @@ int main(int argc, char **argv) {
 		free(expanded);
 		arena_free(&a);
 		return rc;
+	}
+	if (emit_mir || check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
+	    strict_cert || anchor_base || anchor_release) {
+		char today_buf[16];
+		const char *today_iso = today_override;
+		if (!today_iso) {
+			time_t now = time(NULL);
+			struct tm tmv;
+			gmtime_r(&now, &tmv);
+			snprintf(today_buf, sizeof(today_buf), "%04d-%02d-%02d",
+			         tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+			today_iso = today_buf;
+		}
+		MirDiagList diags;
+		mir_diag_init(&diags, &a);
+		MirModule *mir = mir_build_from_ast(&a, src_path, root, &diags);
+		mir->strict_cert = strict_cert;
+		mir->today_iso = today_iso;
+		if (has_active_pkg) {
+			mir->package_name = active_pkg.name;
+			mir->is_spec_package = (active_pkg.kind == WKY_PKG_SPEC);
+		}
+		int need_verify = check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
+		                  strict_cert || anchor_base || anchor_release;
+		int ok = need_verify ? mir_verify_module(mir, &diags) : 1;
+		if (emit_mir) {
+			char hash[65];
+			mir_hash_module(mir, hash);
+			fputs(mir_print_module(&a, mir), stdout);
+			printf("// wky_mir_sha256: %s\n", hash);
+			if (spec_mir_hash[0]) printf("// wky_spec_mir_sha256: %s\n", spec_mir_hash);
+		}
+		if (need_verify && !ok) {
+			for (MirDiagnostic *d = diags.head; d; d = d->next) {
+				fprintf(stderr, "MIR error [%d] in %s (line %u): %s\n",
+				        (int)d->code, d->func_name, d->line, d->message);
+				if (d->note) fprintf(stderr, "  note: %s\n", d->note);
+			}
+			free(expanded);
+			arena_free(&a);
+			return 1;
+		}
+		if (anchor_base || anchor_release) {
+			WkyDeltaSpec dspec;
+			const WkyDeltaSpec *dptr = NULL;
+			char derr[1024] = "";
+			if (delta_file) {
+				if (!wky_delta_parse_file(&a, delta_file, &dspec, derr, sizeof(derr))) {
+					fprintf(stderr, "still: invalid delta file '%s': %s\n", delta_file, derr);
+					free(expanded);
+					arena_free(&a);
+					return 1;
+				}
+				dptr = &dspec;
+			}
+			const char *anchors[2] = { anchor_base, anchor_release };
+			const char *labels[2] = { "merge-base", "release-epoch" };
+			for (int ai = 0; ai < 2; ++ai) {
+				if (!anchors[ai]) continue;
+				MirDiagList adiags;
+				mir_diag_init(&adiags, &a);
+				MirModule *amod = load_and_build_mir(&a, anchors[ai], 0, today_iso, &adiags);
+				if (!amod) {
+					fprintf(stderr, "still: failed to parse anchor '%s'\n", anchors[ai]);
+					free(expanded);
+					arena_free(&a);
+					return 1;
+				}
+				WkyDeltaStatus ds = wky_delta_verify_anchor(&a, labels[ai], amod, mir, dptr,
+				                                            stdout, derr, sizeof(derr));
+				if (ds != WKY_DELTA_OK) {
+					fprintf(stderr, "still: delta check FAILED (%d): %s\n", (int)ds, derr);
+					free(expanded);
+					arena_free(&a);
+					return 1;
+				}
+			}
+		}
+		if (emit_mir_ir || emit_mir_obj || build_mir) {
+			mir_elaborate_drops(mir);
+			char err[512] = "";
+			LLVMContextRef lctx = LLVMContextCreate();
+			LLVMModuleRef lmod = wky_mir_to_llvm(mir, lctx, NULL, err, sizeof(err));
+			if (!lmod) {
+				fprintf(stderr, "still: mir_to_llvm failed: %s\n", err);
+				LLVMContextDispose(lctx);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			char tmp_obj_buf[PATH_MAX] = "";
+			const char *obj_out = emit_mir_obj;
+			if (build_mir && !obj_out) {
+				const char *tmp_base = getenv("TMPDIR");
+				if (!tmp_base || !*tmp_base) tmp_base = "/tmp";
+				snprintf(tmp_obj_buf, sizeof(tmp_obj_buf), "%s/still-mir-%ld.o", tmp_base, (long)getpid());
+				obj_out = tmp_obj_buf;
+			}
+			if (!wky_mir_optimize_and_emit(lmod, opt_level, emit_mir_ir, obj_out, err, sizeof(err))) {
+				fprintf(stderr, "still: mir emit failed: %s\n", err);
+				LLVMDisposeModule(lmod);
+				LLVMContextDispose(lctx);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			int rc = 0;
+			if (build_mir) {
+				rc = link_object(obj_out, out_name ? out_name : "a.out",
+				                 enable_lto, 0, LLVMGetTarget(lmod),
+				                 link_inputs, link_input_count, link_flags, link_flag_count,
+				                 link_cxx, shared);
+				if (tmp_obj_buf[0]) unlink(tmp_obj_buf);
+			}
+			LLVMDisposeModule(lmod);
+			LLVMContextDispose(lctx);
+			free(expanded);
+			arena_free(&a);
+			return rc;
+		}
+		free(expanded);
+		arena_free(&a);
+		return 0;
 	}
     const char *final_object = emit_obj ? emit_obj : (!link_exe && out_name ? out_name : (isolate_artifacts ? NULL : "output.o"));
     if (!check_only && (c_header || cpp_header || out_name || isolate_artifacts)) {

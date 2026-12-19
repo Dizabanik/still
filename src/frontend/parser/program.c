@@ -41,6 +41,7 @@ ASTNode *parse_program(Parser *p) {
 					}
 				}
 				if (nt.type == TOK_PUB) nt = lexer_next(&la);
+				if (nt.type == TOK_IDENTIFIER && !strcmp(nt.text, "view")) nt = lexer_next(&la);
 				attributed_struct = nt.type == TOK_STRUCT;
 			}
 			if (!attributed_struct)
@@ -148,9 +149,11 @@ ASTNode *parse_program(Parser *p) {
 				p->fn_sigs[p->fn_sig_count].nparams = np2;
 				p->fn_sig_count++;
 			}
-		} else if (p->cur.type == TOK_STRUCT) {
+		} else if (p->cur.type == TOK_STRUCT ||
+		           (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "view") &&
+		            lexer_peek(p->lexer).type == TOK_STRUCT)) {
 parse_soa_struct:;
-			int soa_attr = 0, c_attr = 0, packed_attr = 0, union_attr = 0, align_bytes = 0;
+			int soa_attr = 0, c_attr = 0, packed_attr = 0, union_attr = 0, align_bytes = 0, is_view_struct = 0;
 			while (p->cur.type == TOK_ATTRIBUTE) {
 				if (strcmp(p->cur.text, "soa") == 0)
 					soa_attr = 1;
@@ -177,12 +180,18 @@ parse_soa_struct:;
 				parser_advance(p);
 			}
 			if (p->cur.type == TOK_PUB) { is_pub = 1; parser_advance(p); }
+			if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "view") &&
+			    lexer_peek(p->lexer).type == TOK_STRUCT) {
+				is_view_struct = 1;
+				parser_advance(p);
+			}
 			parser_consume(p, TOK_STRUCT, "Expected 'struct'");
 			ASTNode *st = arena_alloc(p->arena, sizeof(ASTNode));
 			st->type = NODE_STRUCT_DECL;
 			st->line = p->prev.line;
 			st->declaration_offset = p->prev.pos + 1;
 			st->data.struct_decl.name = p->cur.text;
+			st->data.struct_decl.is_view = is_view_struct;
 			parser_consume(p, TOK_IDENTIFIER, "Struct name");
 
 			char *type_param = NULL;
@@ -293,6 +302,20 @@ parse_soa_struct:;
 					if (type_param_count) default_tokens = parser_save_input(p);
 					f_default = parser_expr(p);
 				}
+				int origin_slot_set = 0, origin_slot = 0;
+				if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "slot") &&
+				    lexer_peek(p->lexer).type == TOK_LPAREN) {
+					parser_advance(p);
+					parser_advance(p);
+					if (p->cur.type != TOK_INT_LIT || strtoll(p->cur.text, NULL, 0) < 0) {
+						parser_report_error_code(p, STILL_E_TYPE, "slot(k) requires a non-negative integer index");
+						return prog;
+					}
+					origin_slot_set = 1;
+					origin_slot = (int)strtoll(p->cur.text, NULL, 0);
+					parser_advance(p);
+					parser_consume(p, TOK_RPAREN, "Expected ')' after slot index");
+				}
 				parser_consume(p, TOK_SEMICOLON, ";");
 
 				ASTNode *field = arena_alloc(p->arena, sizeof(ASTNode));
@@ -302,6 +325,8 @@ parse_soa_struct:;
 				field->data_type = f_type;
 				field->data.var_decl.field_default = f_default;
                 field->data.var_decl.default_tokens = default_tokens;
+				field->data.var_decl.origin_slot_set = origin_slot_set;
+				field->data.var_decl.origin_slot = origin_slot;
 				field->is_pub = f_pub;
 				field->module_name = p->cur_module;
 				*fields_tail = field;

@@ -157,6 +157,31 @@ target_compile_options(print_runtime_test PRIVATE -UNDEBUG -O2 -fsanitize=addres
 target_link_options(print_runtime_test PRIVATE -fsanitize=address,undefined)
 add_test(NAME print-runtime COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_print_runtime.py $<TARGET_FILE:print_runtime_test>)
+
+add_executable(mir_core_test
+    tests/mir/test_mir.c
+    src/mir/mir_core.c
+    src/mir/mir_disjoint.c
+    src/mir/mir_drop.c
+    src/mir/mir_hash.c
+    src/mir/mir_origins.c
+    src/mir/mir_ownership.c
+    src/mir/mir_print.c
+    src/mir/mir_verify.c
+    src/driver/package.c
+    src/driver/imports.c
+    src/support/arena.c
+    src/support/sha256.c)
+target_include_directories(mir_core_test PRIVATE include src)
+target_compile_options(mir_core_test PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
+target_link_options(mir_core_test PRIVATE -fsanitize=address,undefined)
+add_test(NAME mir-core COMMAND mir_core_test)
+add_test(NAME mir-frontend COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_mir_frontend.py $<TARGET_FILE:still>)
+add_test(NAME mir-codegen COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_mir_codegen.py $<TARGET_FILE:still>)
+add_test(NAME anti-gaming COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_anti_gaming.py $<TARGET_FILE:still>)
 add_test(NAME check-mode COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_check_mode.py $<TARGET_FILE:still>)
 add_test(NAME tooling COMMAND ${Python3_EXECUTABLE}

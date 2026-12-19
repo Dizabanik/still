@@ -1,0 +1,597 @@
+#include "still/mir.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+MirModule *mir_module_new(Arena *arena, const char *name) {
+    MirModule *m = arena_alloc(arena, sizeof(*m));
+    memset(m, 0, sizeof(*m));
+    m->arena = arena;
+    m->name = name ? arena_strdup(arena, name) : "unnamed";
+    m->next_type_id = 1;
+    return m;
+}
+
+static MirType *alloc_type(MirModule *m, MirTypeKind kind) {
+    MirType *t = arena_alloc(m->arena, sizeof(*t));
+    memset(t, 0, sizeof(*t));
+    t->kind = kind;
+    t->origin_slot = -1;
+    t->type_id = m->next_type_id++;
+    return t;
+}
+
+MirType *mir_type_prim(MirModule *m, MirTypeKind kind) {
+    return alloc_type(m, kind);
+}
+
+MirType *mir_type_owner(MirModule *m, MirType *inner) {
+    MirType *t = alloc_type(m, MIR_TY_OWNER);
+    t->inner = inner;
+    t->is_view = inner ? inner->is_view : 0;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_view_ref(MirModule *m, MirOriginAccess access, MirType *inner) {
+    MirType *t = alloc_type(m, MIR_TY_VIEW_REF);
+    t->access = access;
+    t->inner = inner;
+    t->is_view = 1;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_view_slice(MirModule *m, MirOriginAccess access, MirType *inner) {
+    MirType *t = alloc_type(m, MIR_TY_VIEW_SLICE);
+    t->access = access;
+    t->inner = inner;
+    t->is_view = 1;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_vec(MirModule *m, MirType *inner) {
+    MirType *t = alloc_type(m, MIR_TY_VEC);
+    t->inner = inner;
+    t->is_view = inner ? inner->is_view : 0;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_array(MirModule *m, MirType *inner, uint64_t len) {
+    MirType *t = alloc_type(m, MIR_TY_ARRAY);
+    t->inner = inner;
+    t->array_len = len;
+    t->is_view = inner ? inner->is_view : 0;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_option(MirModule *m, MirType *inner) {
+    MirType *t = alloc_type(m, MIR_TY_OPTION);
+    t->inner = inner;
+    t->is_view = inner ? inner->is_view : 0;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_result(MirModule *m, MirType *ok, MirType *err) {
+    MirType *t = alloc_type(m, MIR_TY_RESULT);
+    t->inner = ok;
+    t->error = err;
+    t->is_view = (ok && ok->is_view) || (err && err->is_view);
+    t->is_secret = (ok && ok->is_secret) || (err && err->is_secret);
+    return t;
+}
+
+MirType *mir_type_fault(MirModule *m, const char *kind_name) {
+    MirType *t = alloc_type(m, MIR_TY_FAULT);
+    t->name = kind_name ? arena_strdup(m->arena, kind_name) : "Unknown";
+    return t;
+}
+
+MirType *mir_type_struct(MirModule *m, const char *name, int is_view) {
+    MirType *t = alloc_type(m, MIR_TY_STRUCT);
+    t->name = name ? arena_strdup(m->arena, name) : "anon";
+    t->is_view = is_view ? 1 : 0;
+    return t;
+}
+
+MirType *mir_type_callback(MirModule *m, MirCallbackParam *params, uint32_t count,
+                           MirType *ret, uint32_t *ret_from, uint32_t ret_from_count) {
+    MirType *t = alloc_type(m, MIR_TY_CALLBACK);
+    if (count) {
+        t->cb_params = arena_alloc(m->arena, sizeof(*params) * count);
+        memcpy(t->cb_params, params, sizeof(*params) * count);
+        t->cb_param_count = count;
+    }
+    t->cb_ret = ret;
+    if (ret_from_count) {
+        t->cb_ret_from = arena_alloc(m->arena, sizeof(*ret_from) * ret_from_count);
+        memcpy(t->cb_ret_from, ret_from, sizeof(*ret_from) * ret_from_count);
+        t->cb_ret_from_count = ret_from_count;
+    }
+    return t;
+}
+
+MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view,
+                          MirField *fields, uint32_t field_count) {
+    MirStruct *s = arena_alloc(m->arena, sizeof(*s));
+    memset(s, 0, sizeof(*s));
+    s->name = name ? arena_strdup(m->arena, name) : "anon";
+    s->is_view = is_view ? 1 : 0;
+    s->struct_id = ++m->struct_count;
+    if (field_count) {
+        s->fields = arena_alloc(m->arena, sizeof(*fields) * field_count);
+        for (uint32_t i = 0; i < field_count; ++i) {
+            s->fields[i].name = fields[i].name ? arena_strdup(m->arena, fields[i].name) : "";
+            s->fields[i].type = fields[i].type;
+            s->fields[i].origin_slot = fields[i].origin_slot;
+            if (fields[i].origin_slot >= 0 &&
+                (uint32_t)(fields[i].origin_slot + 1) > s->origin_slot_count) {
+                s->origin_slot_count = (uint32_t)(fields[i].origin_slot + 1);
+            }
+        }
+        s->field_count = field_count;
+    }
+    s->next = m->structs;
+    m->structs = s;
+    mir_compute_struct_view_flags(m);
+    return s;
+}
+
+MirStruct *mir_find_struct(const MirModule *m, const char *name) {
+    if (!m || !name) return NULL;
+    for (MirStruct *s = m->structs; s; s = s->next) {
+        if (!strcmp(s->name, name)) return s;
+    }
+    return NULL;
+}
+
+static int type_is_view_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    if (t->is_view) return 1;
+    switch (t->kind) {
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+        return 1;
+    case MIR_TY_OWNER:
+    case MIR_TY_VEC:
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_is_view_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_is_view_depth(m, t->inner, depth + 1) ||
+               type_is_view_depth(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        return s ? s->is_view : 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+void mir_compute_struct_view_flags(MirModule *m) {
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (MirStruct *s = m->structs; s; s = s->next) {
+            if (s->is_view) continue;
+            for (uint32_t i = 0; i < s->field_count; ++i) {
+                if (type_is_view_depth(m, s->fields[i].type, 0)) {
+                    s->is_view = 1;
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+int mir_type_is_view(const MirModule *m, const MirType *t) {
+    return type_is_view_depth(m, t, 0);
+}
+
+int mir_type_is_owner(const MirModule *m, const MirType *t) {
+    (void)m;
+    return t && (t->kind == MIR_TY_OWNER || t->kind == MIR_TY_VEC || t->kind == MIR_TY_FAULT);
+}
+
+static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_OWNER:
+    case MIR_TY_VEC:
+    case MIR_TY_FAULT:
+        return 1;
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+        /* Exclusive mut refs are affine/non-copyable even though they do not own heap memory. */
+        return 0;
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_contains_owner_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_contains_owner_depth(m, t->inner, depth + 1) ||
+               type_contains_owner_depth(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        if (!s) return 0;
+        for (uint32_t i = 0; i < s->field_count; ++i) {
+            if (type_contains_owner_depth(m, s->fields[i].type, depth + 1)) return 1;
+        }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+int mir_type_contains_owner(const MirModule *m, const MirType *t) {
+    return type_contains_owner_depth(m, t, 0);
+}
+
+static int type_is_copy_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_OWNER:
+    case MIR_TY_VEC:
+    case MIR_TY_FAULT:
+        return 0;
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+        /* Shared read views copy freely (preserving OriginSet); exclusive mut views are affine. */
+        return t->access == MIR_ORIGIN_READ;
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_is_copy_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_is_copy_depth(m, t->inner, depth + 1) &&
+               type_is_copy_depth(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        if (!s || s->is_opaque) return 0;
+        for (uint32_t i = 0; i < s->field_count; ++i) {
+            if (!type_is_copy_depth(m, s->fields[i].type, depth + 1)) return 0;
+        }
+        return 1;
+    }
+    case MIR_TY_ENUM:
+        return 1;
+    default:
+        return 1;
+    }
+}
+
+int mir_type_is_copy(const MirModule *m, const MirType *t) {
+    return type_is_copy_depth(m, t, 0);
+}
+
+int mir_types_equal(const MirType *a, const MirType *b) {
+    if (a == b) return 1;
+    if (!a || !b || a->kind != b->kind) return 0;
+    if (a->is_secret != b->is_secret) return 0;
+    switch (a->kind) {
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+        return a->access == b->access && mir_types_equal(a->inner, b->inner);
+    case MIR_TY_OWNER:
+    case MIR_TY_VEC:
+    case MIR_TY_OPTION:
+        return mir_types_equal(a->inner, b->inner);
+    case MIR_TY_ARRAY:
+        return a->array_len == b->array_len && mir_types_equal(a->inner, b->inner);
+    case MIR_TY_RESULT:
+        return mir_types_equal(a->inner, b->inner) && mir_types_equal(a->error, b->error);
+    case MIR_TY_STRUCT:
+    case MIR_TY_ENUM:
+    case MIR_TY_FAULT:
+        return a->name && b->name && !strcmp(a->name, b->name);
+    case MIR_TY_CALLBACK:
+        if (a->cb_param_count != b->cb_param_count ||
+            a->cb_ret_from_count != b->cb_ret_from_count ||
+            !mir_types_equal(a->cb_ret, b->cb_ret)) return 0;
+        for (uint32_t i = 0; i < a->cb_param_count; ++i) {
+            if (a->cb_params[i].mode != b->cb_params[i].mode ||
+                !mir_types_equal(a->cb_params[i].type, b->cb_params[i].type)) return 0;
+        }
+        for (uint32_t i = 0; i < a->cb_ret_from_count; ++i) {
+            if (a->cb_ret_from[i] != b->cb_ret_from[i]) return 0;
+        }
+        return 1;
+    default:
+        return 1;
+    }
+}
+
+const char *mir_type_kind_name(MirTypeKind kind) {
+    switch (kind) {
+    case MIR_TY_VOID: return "void";
+    case MIR_TY_BOOL: return "bool";
+    case MIR_TY_CHAR: return "char";
+    case MIR_TY_I8: return "i8";
+    case MIR_TY_I16: return "i16";
+    case MIR_TY_I32: return "i32";
+    case MIR_TY_I64: return "i64";
+    case MIR_TY_U8: return "u8";
+    case MIR_TY_U16: return "u16";
+    case MIR_TY_U32: return "u32";
+    case MIR_TY_U64: return "u64";
+    case MIR_TY_F32: return "f32";
+    case MIR_TY_F64: return "f64";
+    case MIR_TY_MATH_INT: return "Int";
+    case MIR_TY_MATH_REAL: return "Real";
+    case MIR_TY_OWNER: return "owner";
+    case MIR_TY_VIEW_REF: return "view_ref";
+    case MIR_TY_VIEW_SLICE: return "view_slice";
+    case MIR_TY_ARRAY: return "array";
+    case MIR_TY_VEC: return "Vec";
+    case MIR_TY_STRUCT: return "struct";
+    case MIR_TY_ENUM: return "enum";
+    case MIR_TY_OPTION: return "option";
+    case MIR_TY_RESULT: return "result";
+    case MIR_TY_FAULT: return "Fault";
+    case MIR_TY_CALLBACK: return "callback";
+    case MIR_TY_RAW_PTR: return "raw_ptr";
+    case MIR_TY_GHOST_SET: return "Set";
+    case MIR_TY_GHOST_MAP: return "Map";
+    }
+    return "unknown";
+}
+
+MirFunc *mir_add_func(MirModule *m, const char *name, MirType *ret_type, uint32_t line) {
+    MirFunc *fn = arena_alloc(m->arena, sizeof(*fn));
+    memset(fn, 0, sizeof(*fn));
+    fn->name = name ? arena_strdup(m->arena, name) : "anon_fn";
+    fn->ret_type = ret_type ? ret_type : mir_type_prim(m, MIR_TY_VOID);
+    fn->line = line;
+    fn->next = m->funcs;
+    m->funcs = fn;
+    m->func_count++;
+    return fn;
+}
+
+MirFunc *mir_find_func(const MirModule *m, const char *name) {
+    if (!m || !name) return NULL;
+    for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
+        if (!strcmp(fn->name, name)) return fn;
+    }
+    return NULL;
+}
+
+uint32_t mir_add_local(MirModule *m, MirFunc *fn, const char *name, MirType *type,
+                       int is_param, MirAccessMode mode, int decl_line) {
+    if (fn->local_count == fn->local_cap) {
+        uint32_t next_cap = fn->local_cap ? fn->local_cap * 2 : 16;
+        MirLocal *grown = arena_alloc(m->arena, sizeof(*grown) * next_cap);
+        if (fn->local_count) memcpy(grown, fn->locals, sizeof(*grown) * fn->local_count);
+        fn->locals = grown;
+        fn->local_cap = next_cap;
+    }
+    uint32_t id = fn->local_count++;
+    MirLocal *l = &fn->locals[id];
+    memset(l, 0, sizeof(*l));
+    l->id = id;
+    l->name = name ? arena_strdup(m->arena, name) : "_tmp";
+    l->type = type;
+    l->param_mode = is_param ? mode : MIR_MODE_COPY;
+    l->is_param = is_param ? 1 : 0;
+    l->decl_line = decl_line;
+    l->origin_slot = type ? type->origin_slot : -1;
+    if (is_param) {
+        MirParam *params = arena_alloc(m->arena, sizeof(*params) * (fn->param_count + 1));
+        if (fn->param_count) memcpy(params, fn->params, sizeof(*params) * fn->param_count);
+        params[fn->param_count].local_id = id;
+        params[fn->param_count].name = l->name;
+        params[fn->param_count].type = type;
+        params[fn->param_count].mode = mode;
+        fn->params = params;
+        fn->param_count++;
+    }
+    return id;
+}
+
+uint32_t mir_add_block(MirModule *m, MirFunc *fn, const char *label) {
+    if (fn->block_count == fn->block_cap) {
+        uint32_t next_cap = fn->block_cap ? fn->block_cap * 2 : 8;
+        MirBlock *grown = arena_alloc(m->arena, sizeof(*grown) * next_cap);
+        if (fn->block_count) memcpy(grown, fn->blocks, sizeof(*grown) * fn->block_count);
+        fn->blocks = grown;
+        fn->block_cap = next_cap;
+    }
+    uint32_t id = fn->block_count++;
+    MirBlock *b = &fn->blocks[id];
+    memset(b, 0, sizeof(*b));
+    b->id = id;
+    b->label = label ? arena_strdup(m->arena, label) : "bb";
+    return id;
+}
+
+MirInst *mir_emit(MirModule *m, MirFunc *fn, uint32_t block_id, MirInst inst) {
+    MirBlock *b = &fn->blocks[block_id];
+    if (b->inst_count == b->inst_cap) {
+        uint32_t next_cap = b->inst_cap ? b->inst_cap * 2 : 16;
+        MirInst *grown = arena_alloc(m->arena, sizeof(*grown) * next_cap);
+        if (b->inst_count) memcpy(grown, b->insts, sizeof(*grown) * b->inst_count);
+        b->insts = grown;
+        b->inst_cap = next_cap;
+    }
+    MirInst *slot = &b->insts[b->inst_count++];
+    *slot = inst;
+    return slot;
+}
+
+void mir_set_from_deps(MirModule *m, MirFunc *fn, const MirFromDep *deps, uint32_t count) {
+    fn->has_explicit_from = 1;
+    fn->from_dep_count = count;
+    if (count) {
+        fn->from_deps = arena_alloc(m->arena, sizeof(*deps) * count);
+        memcpy(fn->from_deps, deps, sizeof(*deps) * count);
+    } else {
+        fn->from_deps = NULL;
+    }
+}
+
+void mir_set_holds_deps(MirModule *m, MirFunc *fn, const MirHoldsDep *deps, uint32_t count) {
+    fn->holds_dep_count = count;
+    if (count) {
+        fn->holds_deps = arena_alloc(m->arena, sizeof(*deps) * count);
+        memcpy(fn->holds_deps, deps, sizeof(*deps) * count);
+    } else {
+        fn->holds_deps = NULL;
+    }
+}
+
+MirSymExpr mir_sym_const(int64_t v) {
+    return (MirSymExpr){ .kind = MIR_SYM_CONST, .value = v };
+}
+
+MirSymExpr mir_sym_local(uint32_t local_id) {
+    return (MirSymExpr){ .kind = MIR_SYM_LOCAL, .local_id = local_id, .scale = 1 };
+}
+
+MirSymExpr mir_sym_affine(uint32_t local_id, int64_t scale, int64_t offset) {
+    if (scale == 0) return mir_sym_const(offset);
+    return (MirSymExpr){ .kind = MIR_SYM_AFFINE, .local_id = local_id, .scale = scale, .value = offset };
+}
+
+MirSymExpr mir_sym_unknown(void) {
+    return (MirSymExpr){ .kind = MIR_SYM_UNKNOWN };
+}
+
+int mir_sym_equal(const MirSymExpr *a, const MirSymExpr *b) {
+    if (a->kind != b->kind) return 0;
+    switch (a->kind) {
+    case MIR_SYM_CONST:
+        return a->value == b->value;
+    case MIR_SYM_LOCAL:
+        return a->local_id == b->local_id;
+    case MIR_SYM_AFFINE:
+        return a->local_id == b->local_id && a->scale == b->scale && a->value == b->value;
+    case MIR_SYM_ADD_CONST:
+        return a->value == b->value && a->lhs && b->lhs && mir_sym_equal(a->lhs, b->lhs);
+    case MIR_SYM_MUL_CONST:
+        return a->scale == b->scale && a->lhs && b->lhs && mir_sym_equal(a->lhs, b->lhs);
+    case MIR_SYM_UNKNOWN:
+        return 0;
+    }
+    return 0;
+}
+
+MirPath mir_path_local(uint32_t local_id) {
+    return (MirPath){ .root_local = local_id, .projs = NULL, .proj_count = 0 };
+}
+
+static MirPath path_append(Arena *arena, MirPath base, MirProj proj) {
+    MirProj *projs = arena_alloc(arena, sizeof(*projs) * (base.proj_count + 1));
+    if (base.proj_count) memcpy(projs, base.projs, sizeof(*projs) * base.proj_count);
+    projs[base.proj_count] = proj;
+    return (MirPath){ .root_local = base.root_local, .projs = projs, .proj_count = base.proj_count + 1 };
+}
+
+MirPath mir_path_field(Arena *arena, MirPath base, uint32_t field_index) {
+    return path_append(arena, base, (MirProj){ .kind = MIR_PROJ_FIELD, .field_index = field_index });
+}
+
+MirPath mir_path_index(Arena *arena, MirPath base, MirSymExpr idx) {
+    return path_append(arena, base, (MirProj){ .kind = MIR_PROJ_INDEX, .index_expr = idx });
+}
+
+MirPath mir_path_deref(Arena *arena, MirPath base) {
+    return path_append(arena, base, (MirProj){ .kind = MIR_PROJ_DEREF });
+}
+
+static int proj_equal(const MirProj *a, const MirProj *b) {
+    if (a->kind != b->kind) return 0;
+    switch (a->kind) {
+    case MIR_PROJ_FIELD: return a->field_index == b->field_index;
+    case MIR_PROJ_INDEX: return mir_sym_equal(&a->index_expr, &b->index_expr);
+    case MIR_PROJ_DEREF: return 1;
+    }
+    return 0;
+}
+
+int mir_path_equal(const MirPath *a, const MirPath *b) {
+    if (a->root_local != b->root_local || a->proj_count != b->proj_count) return 0;
+    for (uint32_t i = 0; i < a->proj_count; ++i) {
+        if (!proj_equal(&a->projs[i], &b->projs[i])) return 0;
+    }
+    return 1;
+}
+
+int mir_path_is_prefix(const MirPath *prefix, const MirPath *full) {
+    if (prefix->root_local != full->root_local || prefix->proj_count > full->proj_count) return 0;
+    for (uint32_t i = 0; i < prefix->proj_count; ++i) {
+        if (!proj_equal(&prefix->projs[i], &full->projs[i])) return 0;
+    }
+    return 1;
+}
+
+MirPath mir_path_clone(Arena *arena, const MirPath *src) {
+    if (!src->proj_count) return mir_path_local(src->root_local);
+    MirProj *projs = arena_alloc(arena, sizeof(*projs) * src->proj_count);
+    memcpy(projs, src->projs, sizeof(*projs) * src->proj_count);
+    return (MirPath){ .root_local = src->root_local, .projs = projs, .proj_count = src->proj_count };
+}
+
+void mir_origin_set_init(MirOriginSet *s) {
+    s->items = NULL;
+    s->count = 0;
+    s->capacity = 0;
+}
+
+int mir_origin_equal(const MirOrigin *a, const MirOrigin *b) {
+    return a->root_local == b->root_local &&
+           a->access == b->access &&
+           a->slot == b->slot &&
+           mir_path_equal(&a->path, &b->path);
+}
+
+int mir_origin_set_add(Arena *arena, MirOriginSet *s, MirOrigin o) {
+    for (uint32_t i = 0; i < s->count; ++i) {
+        if (mir_origin_equal(&s->items[i], &o)) return 0;
+    }
+    if (s->count == s->capacity) {
+        uint32_t next = s->capacity ? s->capacity * 2 : 4;
+        MirOrigin *grown = arena_alloc(arena, sizeof(*grown) * next);
+        if (s->count) memcpy(grown, s->items, sizeof(*grown) * s->count);
+        s->items = grown;
+        s->capacity = next;
+    }
+    o.path = mir_path_clone(arena, &o.path);
+    s->items[s->count++] = o;
+    return 1;
+}
+
+int mir_origin_set_union(Arena *arena, MirOriginSet *dst, const MirOriginSet *src) {
+    int changed = 0;
+    for (uint32_t i = 0; i < src->count; ++i) {
+        changed |= mir_origin_set_add(arena, dst, src->items[i]);
+    }
+    return changed;
+}
+
+void mir_diag_init(MirDiagList *list, Arena *arena) {
+    list->arena = arena;
+    list->head = NULL;
+    list->tail = NULL;
+    list->count = 0;
+}
+
+void mir_diag_add(MirDiagList *list, MirDiagCode code, uint32_t line,
+                  const char *func_name, const char *message, const char *note) {
+    if (!list) return;
+    MirDiagnostic *d = arena_alloc(list->arena, sizeof(*d));
+    d->code = code;
+    d->line = line;
+    d->func_name = func_name ? arena_strdup(list->arena, func_name) : "";
+    d->message = message ? arena_strdup(list->arena, message) : "";
+    d->note = note ? arena_strdup(list->arena, note) : NULL;
+    d->next = NULL;
+    if (list->tail) list->tail->next = d;
+    else list->head = d;
+    list->tail = d;
+    list->count++;
+}

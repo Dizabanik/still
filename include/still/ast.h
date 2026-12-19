@@ -38,12 +38,16 @@ typedef enum {
 	TYPE_RESOURCE,
 	TYPE_INTERFACE_BOX,
 	TYPE_INTERFACE_VIEW,
-	TYPE_CALLBACK
+	TYPE_CALLBACK,
+	TYPE_VEC
 } TypeKind;
 
 typedef struct Type {
 	TypeKind kind;
 	int borrowed; // compiler-checked, non-escaping pointer to one live value
+	int origin_access; // 0 = unspecified, 1 = read, 2 = mut
+	int origin_slot_set; // 1 when origin_slot explicitly specifies slot(k)
+	int origin_slot;   // >= 0 when origin_slot_set == 1
 	int is_signed; // 1 for signed integer/float (i8/16/32/64, f32/f64),
 				   // 0 for unsigned integer (u8/16/32/64), bool, char, void,
 				   // and any other kind. Conservatively defaults to 0.
@@ -60,6 +64,17 @@ typedef struct TypeRequirement {
     int parameter;
     struct TypeRequirement *next;
 } TypeRequirement;
+
+typedef struct AstFromDep {
+	int param_index;
+	int ret_slot; /* -1 = merged */
+} AstFromDep;
+
+typedef struct AstHoldsDep {
+	int dst_param;
+	int src_param;
+	int dst_slot; /* -1 = merged */
+} AstHoldsDep;
 
 typedef struct EnumVariant {
 	char *name;
@@ -191,6 +206,31 @@ struct ASTNode {
 			int is_constructor, is_destructor;
 			int is_c_abi;
 			int storage_effect; // 0 unknown, 1 preserves allocations, 2 may invalidate
+			AstFromDep *from_deps;
+			int from_dep_count;
+			int has_explicit_from;
+			AstHoldsDep *holds_deps;
+			int holds_dep_count;
+			/* Phase 1: @boundary Assurance Tuple & formal contract clauses */
+			int is_boundary;
+			int is_draft;
+			int is_total;
+			int is_partial;
+			int is_deterministic;
+			int is_nondeterministic;
+			int is_no_abort;
+			int is_fallible_alloc;
+			int is_abort_on_oom;
+			int is_strong_fault_rollback;
+			int has_space_bounds;
+			unsigned long long space_c1, space_c2, space_c0;
+			int has_explicit_effects;
+			unsigned effect_mask;
+			const char *experiment_expires; /* "YYYY-MM-DD" or NULL */
+			const char *requires_expr;
+			const char *ensures_expr;
+			const char *inv_expr;
+			const char *decreases_expr;
 		} func;
 		struct {
 			char *name;
@@ -198,6 +238,7 @@ struct ASTNode {
             ASTNode *destructor;
 			int is_complete; // fields are available to specialization
 			int is_c_layout, is_packed, is_opaque, is_c_union;
+			int is_view; // `view struct`: origin-bearing view aggregate
 			int align_bytes;
 			int is_soa; // @soa: fields stored as parallel arrays
 			char *type_param; // e.g. "T" for generic struct Box(T) (points to type_params[0])
@@ -230,6 +271,9 @@ struct ASTNode {
 			int is_orbit;
 			int is_const;
 			int needs_stack_identity;
+			int access_mode;   // 0 = default, 1 = read, 2 = mut, 3 = take
+			int origin_slot_set;
+			int origin_slot;   // >= 0 when origin_slot_set is 1
 			// Struct FIELD default value (`f32 zoom = 1.0;` in a struct
 			// body). NULL for ordinary locals; only fields carry one.
 			ASTNode *field_default;

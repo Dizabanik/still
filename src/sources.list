@@ -40,6 +40,7 @@ src/backend/lower/traps.c
 src/backend/memory/operations.c
 src/backend/memory/values.c
 src/backend/metadata.c
+src/backend/mir_to_llvm.c
 src/backend/program.c
 src/backend/report.c
 src/backend/scope.c
@@ -49,6 +50,7 @@ src/backend/types/registry.c
 src/driver/format.c
 src/driver/imports.c
 src/driver/main.c
+src/driver/package.c
 src/driver/tooling.c
 src/frontend/ast.c
 src/frontend/lexer.c
@@ -78,6 +80,16 @@ src/frontend/parser/statements.c
 src/frontend/parser/storage.c
 src/frontend/parser/types.c
 src/frontend/types.c
+src/mir/mir_build.c
+src/mir/mir_core.c
+src/mir/mir_disjoint.c
+src/mir/mir_drop.c
+src/mir/mir_hash.c
+src/mir/mir_origins.c
+src/mir/mir_ownership.c
+src/mir/mir_print.c
+src/mir/mir_verify.c
 src/support/arena.c
 src/support/diagnostics.c
 src/support/sha256.c
+src/verify/delta_check.c

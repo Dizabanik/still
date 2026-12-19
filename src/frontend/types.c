@@ -5,6 +5,9 @@ int wky_types_same(Type *a, Type *b) {
 	while (a && b) {
 		if (a->kind != b->kind)
 			return 0;
+		if ((a->kind == TYPE_REF || a->kind == TYPE_SLICE) &&
+		    a->origin_access != b->origin_access)
+			return 0;
 		if (a->kind==TYPE_RESULT && !wky_types_same(a->error,b->error)) return 0;
         if (a->kind == TYPE_CALLBACK) {
             if (a->argument_count != b->argument_count) return 0;

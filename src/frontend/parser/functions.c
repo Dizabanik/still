@@ -1,5 +1,91 @@
 #include "internal.h"
 
+/* Capture raw balanced text inside `@attr(...)` straight from the lexer buffer
+ * so SMT/delta-check parses the exact source contract expression. */
+static char *parser_capture_attr_expr(Parser *p) {
+	if (p->cur.type != TOK_LPAREN) {
+		parser_report_error(p, "Expected '(' after attribute name");
+		return NULL;
+	}
+	size_t start = p->lexer->pos;
+	int depth = 1;
+	size_t end = start;
+	const char *src = p->lexer->src;
+	size_t len = p->lexer->len;
+	while (depth > 0 && p->lexer->pos < len) {
+		char ch = src[p->lexer->pos++];
+		if (ch == '\n') { p->lexer->line++; p->lexer->posL = p->lexer->pos; }
+		else if (ch == '"') {
+			while (p->lexer->pos < len && src[p->lexer->pos] != '"') {
+				if (src[p->lexer->pos] == '\\' && p->lexer->pos + 1 < len) p->lexer->pos++;
+				p->lexer->pos++;
+			}
+			if (p->lexer->pos < len) p->lexer->pos++;
+		} else if (ch == '(') depth++;
+		else if (ch == ')') {
+			depth--;
+			if (depth == 0) { end = p->lexer->pos - 1; break; }
+		}
+	}
+	if (depth != 0) {
+		parser_report_error(p, "Unterminated '(' in attribute");
+		return NULL;
+	}
+	p->lexer->posA = p->lexer->pos;
+	while (start < end && (src[start] == ' ' || src[start] == '\t' || src[start] == '\n' || src[start] == '\r')) start++;
+	while (end > start && (src[end - 1] == ' ' || src[end - 1] == '\t' || src[end - 1] == '\n' || src[end - 1] == '\r')) end--;
+	size_t n = end - start;
+	char *out = arena_alloc(p->arena, n + 1);
+	if (n) memcpy(out, src + start, n);
+	out[n] = '\0';
+	/* Advance past the raw body + closing ')' so p->cur is the next token. */
+	parser_advance(p);
+	return out;
+}
+
+static unsigned parse_effects_mask(const char *raw) {
+	unsigned mask = 0;
+	if (!raw || !*raw) return 0;
+	const char *s = raw;
+	while (*s) {
+		while (*s == ' ' || *s == '\t' || *s == ',') s++;
+		const char *start = s;
+		while (*s && *s != ' ' && *s != '\t' && *s != ',') s++;
+		size_t n = (size_t)(s - start);
+		if (n == 4 && !strncmp(start, "pure", 4)) mask |= 0u;
+		else if (n == 5 && !strncmp(start, "alloc", 5)) mask |= 1u << 0;
+		else if (n == 6 && !strncmp(start, "stdout", 6)) mask |= 1u << 1;
+		else if (n == 6 && !strncmp(start, "stderr", 6)) mask |= 1u << 2;
+		else if (n == 2 && !strncmp(start, "fs", 2)) mask |= 1u << 3;
+		else if (n == 3 && !strncmp(start, "net", 3)) mask |= 1u << 4;
+		else if (n == 5 && !strncmp(start, "clock", 5)) mask |= 1u << 5;
+		else if (n == 7 && !strncmp(start, "metrics", 7)) mask |= 1u << 6;
+		else if (n == 3 && !strncmp(start, "ffi", 3)) mask |= 1u << 7;
+	}
+	return mask;
+}
+
+static int parse_space_triple(const char *raw, unsigned long long *c1,
+                              unsigned long long *c2, unsigned long long *c0) {
+	if (!raw) return 0;
+	return sscanf(raw, "%llu , %llu , %llu", c1, c2, c0) == 3;
+}
+
+static const char *parse_experiment_expires(Arena *arena, const char *raw) {
+	if (!raw) return NULL;
+	const char *eq = strchr(raw, '=');
+	const char *q1 = eq ? strchr(eq, '"') : strchr(raw, '"');
+	if (!q1) return NULL;
+	q1++;
+	const char *q2 = strchr(q1, '"');
+	if (!q2 || (size_t)(q2 - q1) != 10) return NULL;
+	if (q1[4] != '-' || q1[7] != '-') return NULL;
+	char *out = arena_alloc(arena, 11);
+	memcpy(out, q1, 10);
+	out[10] = '\0';
+	return out;
+}
+
 void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	Token declaration=p->cur;
 	// Attributes directly above `fn` attach to it: @test, @ignore.
@@ -10,6 +96,14 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	int attr_unsafe=0;
     int constructor = 0, destructor = 0, c_abi = 0;
 	unsigned fp_permissions = 0;
+	int attr_boundary = 0, attr_draft = 0, attr_total = 0, attr_partial = 0;
+	int attr_det = 0, attr_nondet = 0, attr_no_abort = 0;
+	int attr_fallible_alloc = 0, attr_abort_on_oom = 0, attr_strong_rb = 0;
+	int attr_has_space = 0, attr_has_effects = 0;
+	unsigned attr_effect_mask = 0;
+	unsigned long long attr_c1 = 0, attr_c2 = 0, attr_c0 = 0;
+	const char *attr_expires = NULL, *attr_req = NULL, *attr_ens = NULL;
+	const char *attr_inv = NULL, *attr_dec = NULL;
 	while (p->cur.type == TOK_ATTRIBUTE) {
 		if (strcmp(p->cur.text, "test") == 0)
 			attr_is_test = 1;
@@ -23,6 +117,49 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
         else if (!strcmp(p->cur.text,"construct")) constructor=1;
         else if (!strcmp(p->cur.text,"destroy")) destructor=1;
         else if (!strcmp(p->cur.text,"c_abi")) c_abi=1;
+		else if (!strcmp(p->cur.text,"boundary")) attr_boundary=1;
+		else if (!strcmp(p->cur.text,"draft")) attr_draft=1;
+		else if (!strcmp(p->cur.text,"total")) attr_total=1;
+		else if (!strcmp(p->cur.text,"partial")) attr_partial=1;
+		else if (!strcmp(p->cur.text,"deterministic")) attr_det=1;
+		else if (!strcmp(p->cur.text,"nondeterministic")) attr_nondet=1;
+		else if (!strcmp(p->cur.text,"no_abort")) attr_no_abort=1;
+		else if (!strcmp(p->cur.text,"fallible_alloc")) attr_fallible_alloc=1;
+		else if (!strcmp(p->cur.text,"abort_on_oom")) attr_abort_on_oom=1;
+		else if (!strcmp(p->cur.text,"strong_fault_rollback")) attr_strong_rb=1;
+		else if (!strcmp(p->cur.text,"requires")) {
+			parser_advance(p); attr_req = parser_capture_attr_expr(p); continue;
+		} else if (!strcmp(p->cur.text,"ensures")) {
+			parser_advance(p); attr_ens = parser_capture_attr_expr(p); continue;
+		} else if (!strcmp(p->cur.text,"inv")) {
+			parser_advance(p); attr_inv = parser_capture_attr_expr(p); continue;
+		} else if (!strcmp(p->cur.text,"decreases")) {
+			parser_advance(p); attr_dec = parser_capture_attr_expr(p); continue;
+		} else if (!strcmp(p->cur.text,"effects")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			attr_has_effects = 1;
+			attr_effect_mask = parse_effects_mask(raw);
+			continue;
+		} else if (!strcmp(p->cur.text,"space")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			if (!parse_space_triple(raw, &attr_c1, &attr_c2, &attr_c0)) {
+				parser_report_error_code(p, STILL_E_TYPE, "@space requires (c1, c2, c0) integers");
+				return;
+			}
+			attr_has_space = 1;
+			continue;
+		} else if (!strcmp(p->cur.text,"experiment")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			attr_expires = parse_experiment_expires(p->arena, raw);
+			if (!attr_expires) {
+				parser_report_error_code(p, STILL_E_TYPE, "@experiment requires expires = \"YYYY-MM-DD\"");
+				return;
+			}
+			continue;
+		}
 		else if (strcmp(p->cur.text, "fp_contract") == 0)
 			fp_permissions |= 1;
 		else if (strcmp(p->cur.text, "fp_reassoc") == 0)
@@ -146,11 +283,33 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	ASTNode *args_head = NULL;
 	ASTNode **args_tail = &args_head;
 	int has_receiver = 0;
+	typedef struct { const char *dst; const char *src; int slot; } PendingHolds;
+	PendingHolds pending_holds[32];
+	int pending_holds_count = 0;
 	while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
 		Type *arg_type = NULL;
 		char *arg_name = NULL;
 		int borrowed = p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text,"borrow");
 		if (borrowed) parser_advance(p);
+		int access_mode = 0;
+		if (p->cur.type == TOK_MUT ||
+		    (p->cur.type == TOK_IDENTIFIER &&
+		     (!strcmp(p->cur.text, "read") || !strcmp(p->cur.text, "take")))) {
+			Lexer la = *p->lexer;
+			Token t1 = lexer_next(&la);
+			if (parser_is_type_token(t1.type) || t1.type == TOK_LPAREN) {
+				Token t2 = lexer_next(&la);
+				int looks_like_type = (t1.type != TOK_IDENTIFIER) ||
+					(t2.type == TOK_IDENTIFIER || t2.type == TOK_LANGLE ||
+					 t2.type == TOK_LBRACKET || t2.type == TOK_STAR ||
+					 t2.type == TOK_AMP || t2.type == TOK_LPAREN);
+				if (looks_like_type) {
+					access_mode = (p->cur.type == TOK_MUT) ? 2 :
+					              (!strcmp(p->cur.text, "read") ? 1 : 3);
+					parser_advance(p);
+				}
+			}
+		}
 
 		// The impl header supplies the nominal type of `self`, even when
 		// the struct is declared later. The declaration pass validates it.
@@ -216,9 +375,43 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			}
 		arg->type = NODE_VAR_DECL;
 		arg->data.var_decl.name = arg_name;
+		arg->data.var_decl.access_mode = access_mode;
+		if (access_mode == 1 && (arg_type->kind == TYPE_REF || arg_type->kind == TYPE_SLICE) &&
+		    !arg_type->origin_access) arg_type->origin_access = 1;
+		if (access_mode == 2 && (arg_type->kind == TYPE_REF || arg_type->kind == TYPE_SLICE) &&
+		    !arg_type->origin_access) arg_type->origin_access = 2;
 		arg->data_type = arg_type;
 		*args_tail = arg;
 		args_tail = &arg->next;
+		/* Optional parameter-inline `holds(src1, src2)` (e.g., `mut Vec<TokenView> out holds(src)`). */
+		if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "holds") &&
+		    lexer_peek(p->lexer).type == TOK_LPAREN) {
+			parser_advance(p);
+			parser_advance(p);
+			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				char *src_name = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected source parameter name in holds(...)");
+				int slot = -1;
+				if (p->cur.type == TOK_COLON && lexer_peek(p->lexer).type == TOK_IDENTIFIER) {
+					parser_advance(p);
+					if (!strcmp(p->cur.text, "slot")) {
+						parser_advance(p);
+						parser_consume(p, TOK_LPAREN, "Expected '(' after slot");
+						slot = (int)strtoll(p->cur.text, NULL, 0);
+						parser_consume(p, TOK_INT_LIT, "Expected slot index");
+						parser_consume(p, TOK_RPAREN, "Expected ')' after slot index");
+					}
+				}
+				if (pending_holds_count >= 32) {
+					parser_report_error_code(p, STILL_E_ARITY, "function supports at most 32 holds(...) entries");
+					return;
+				}
+				pending_holds[pending_holds_count++] = (PendingHolds){ arg_name, src_name, slot };
+				if (p->cur.type == TOK_COMMA) parser_advance(p);
+				else break;
+			}
+			parser_consume(p, TOK_RPAREN, "Expected ')' after holds(...)");
+		}
 		if (p->cur.type == TOK_COMMA)
 			parser_advance(p);
 	}
@@ -232,7 +425,78 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (p->cur.type == TOK_LPAREN) {
 			ret_type = parser_type(p);
 		} else if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_LBRACE && p->cur.type != TOK_SEMICOLON) {
-			ret_type = parser_type(p);
+			Token next = lexer_peek(p->lexer);
+			int is_origin_clause = p->cur.type == TOK_IDENTIFIER &&
+				(!strcmp(p->cur.text, "from") || !strcmp(p->cur.text, "holds")) &&
+				next.type == TOK_LPAREN;
+			if (!is_origin_clause)
+				ret_type = parser_type(p);
+		}
+	}
+
+	/* Optional boundary origin clauses: `from(a, b:slot(0))` and `holds(dst <- src)`. */
+	typedef struct { const char *name; int slot; } PendingFrom;
+	PendingFrom pending_from[32];
+	int pending_from_count = 0;
+	int has_explicit_from = 0;
+	while (!p->had_error && p->cur.type == TOK_IDENTIFIER &&
+	       (!strcmp(p->cur.text, "from") || !strcmp(p->cur.text, "holds")) &&
+	       lexer_peek(p->lexer).type == TOK_LPAREN) {
+		int is_from = !strcmp(p->cur.text, "from");
+		parser_advance(p);
+		parser_advance(p);
+		if (is_from) {
+			has_explicit_from = 1;
+			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				char *pname = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected parameter name in from(...)");
+				int slot = -1;
+				if (p->cur.type == TOK_COLON && lexer_peek(p->lexer).type == TOK_IDENTIFIER) {
+					parser_advance(p);
+					if (!strcmp(p->cur.text, "slot")) {
+						parser_advance(p);
+						parser_consume(p, TOK_LPAREN, "Expected '(' after slot");
+						slot = (int)strtoll(p->cur.text, NULL, 0);
+						parser_consume(p, TOK_INT_LIT, "Expected slot index");
+						parser_consume(p, TOK_RPAREN, "Expected ')' after slot index");
+					}
+				}
+				if (pending_from_count >= 32) {
+					parser_report_error_code(p, STILL_E_ARITY, "function supports at most 32 from(...) entries");
+					return;
+				}
+				pending_from[pending_from_count++] = (PendingFrom){ pname, slot };
+				if (p->cur.type == TOK_COMMA) parser_advance(p);
+				else break;
+			}
+			parser_consume(p, TOK_RPAREN, "Expected ')' after from(...)");
+		} else {
+			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				char *dst_name = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected destination parameter name in holds(...)");
+				parser_consume(p, TOK_RECV, "Expected '<-' in holds(dst <- src)");
+				char *src_name = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected source parameter name in holds(...)");
+				int slot = -1;
+				if (p->cur.type == TOK_COLON && lexer_peek(p->lexer).type == TOK_IDENTIFIER) {
+					parser_advance(p);
+					if (!strcmp(p->cur.text, "slot")) {
+						parser_advance(p);
+						parser_consume(p, TOK_LPAREN, "Expected '(' after slot");
+						slot = (int)strtoll(p->cur.text, NULL, 0);
+						parser_consume(p, TOK_INT_LIT, "Expected slot index");
+						parser_consume(p, TOK_RPAREN, "Expected ')' after slot index");
+					}
+				}
+				if (pending_holds_count >= 32) {
+					parser_report_error_code(p, STILL_E_ARITY, "function supports at most 32 holds(...) entries");
+					return;
+				}
+				pending_holds[pending_holds_count++] = (PendingHolds){ dst_name, src_name, slot };
+				if (p->cur.type == TOK_COMMA) parser_advance(p);
+				else break;
+			}
+			parser_consume(p, TOK_RPAREN, "Expected ')' after holds(...)");
 		}
 	}
 
@@ -251,9 +515,61 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_noalloc = attr_noalloc;
 	fn_node->data.func.is_nocapture = attr_nocapture;
 	fn_node->data.func.fp_permissions = fp_permissions;
+	fn_node->data.func.is_boundary = attr_boundary;
+	fn_node->data.func.is_draft = attr_draft;
+	fn_node->data.func.is_total = attr_total;
+	fn_node->data.func.is_partial = attr_partial;
+	fn_node->data.func.is_deterministic = attr_det;
+	fn_node->data.func.is_nondeterministic = attr_nondet;
+	fn_node->data.func.is_no_abort = attr_no_abort;
+	fn_node->data.func.is_fallible_alloc = attr_fallible_alloc;
+	fn_node->data.func.is_abort_on_oom = attr_abort_on_oom;
+	fn_node->data.func.is_strong_fault_rollback = attr_strong_rb;
+	fn_node->data.func.has_space_bounds = attr_has_space;
+	fn_node->data.func.space_c1 = attr_c1;
+	fn_node->data.func.space_c2 = attr_c2;
+	fn_node->data.func.space_c0 = attr_c0;
+	fn_node->data.func.has_explicit_effects = attr_has_effects;
+	fn_node->data.func.effect_mask = attr_effect_mask;
+	fn_node->data.func.experiment_expires = attr_expires;
+	fn_node->data.func.requires_expr = attr_req;
+	fn_node->data.func.ensures_expr = attr_ens;
+	fn_node->data.func.inv_expr = attr_inv;
+	fn_node->data.func.decreases_expr = attr_dec;
 	fn_node->data.func.name = func_name;
 	fn_node->data.func.ret_type = ret_type;
 	fn_node->data.func.args = args_head;
+	fn_node->data.func.has_explicit_from = has_explicit_from;
+	if (pending_from_count) {
+		fn_node->data.func.from_deps = arena_alloc(p->arena, sizeof(AstFromDep) * (size_t)pending_from_count);
+		for (int fi = 0; fi < pending_from_count; ++fi) {
+			int found = -1, pi = 0;
+			for (ASTNode *a = args_head; a; a = a->next, ++pi)
+				if (!strcmp(a->data.var_decl.name, pending_from[fi].name)) { found = pi; break; }
+			if (found < 0) {
+				parser_report_error_code(p, STILL_E_SCOPE, "unknown parameter '%s' in from(...)", pending_from[fi].name);
+				return;
+			}
+			fn_node->data.func.from_deps[fi] = (AstFromDep){ found, pending_from[fi].slot };
+		}
+		fn_node->data.func.from_dep_count = pending_from_count;
+	}
+	if (pending_holds_count) {
+		fn_node->data.func.holds_deps = arena_alloc(p->arena, sizeof(AstHoldsDep) * (size_t)pending_holds_count);
+		for (int hi = 0; hi < pending_holds_count; ++hi) {
+			int dst_i = -1, src_i = -1, pi = 0;
+			for (ASTNode *a = args_head; a; a = a->next, ++pi) {
+				if (!strcmp(a->data.var_decl.name, pending_holds[hi].dst)) dst_i = pi;
+				if (!strcmp(a->data.var_decl.name, pending_holds[hi].src)) src_i = pi;
+			}
+			if (dst_i < 0 || src_i < 0) {
+				parser_report_error_code(p, STILL_E_SCOPE, "unknown parameter in holds(...)");
+				return;
+			}
+			fn_node->data.func.holds_deps[hi] = (AstHoldsDep){ dst_i, src_i, pending_holds[hi].slot };
+		}
+		fn_node->data.func.holds_dep_count = pending_holds_count;
+	}
 	fn_node->data.func.has_receiver = has_receiver ||
 		(prefix && args_head && !strcmp(args_head->data.var_decl.name,"self"));
     if ((constructor || destructor) && (!prefix || p->reading_interface || (constructor && destructor) ||

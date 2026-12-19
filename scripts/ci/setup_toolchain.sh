@@ -11,7 +11,7 @@ case "${RUNNER_OS:-}" in
   Linux)
     # The workflow pins Ubuntu 24.04 rather than silently changing apt suites.
     run_root apt-get update
-    run_root apt-get install -y --no-install-recommends ca-certificates curl gnupg cmake ninja-build python3
+    run_root apt-get install -y --no-install-recommends ca-certificates curl gnupg cmake ninja-build python3 z3
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     curl --fail --silent --show-error --location --retry 3 \
@@ -25,7 +25,7 @@ case "${RUNNER_OS:-}" in
     llvm_bin=/usr/lib/llvm-21/bin
     ;;
   macOS)
-    brew install cmake ninja llvm@21
+    brew install cmake ninja llvm@21 z3
     llvm_bin="$(brew --prefix llvm@21)/bin"
     ;;
   *)
@@ -43,3 +43,4 @@ FileCheck --version
 rustc --version
 python3 --version
 cmake --version
+z3 --version

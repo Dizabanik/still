@@ -56,6 +56,20 @@ static void parser_consume_type_end(Parser *p) {
 
 Type *parser_type(Parser *p) {
 	Type *t = arena_alloc(p->arena, sizeof(Type));
+	t->origin_slot = -1;
+	t->origin_slot_set = 0;
+	/* Contextual `read` / `mut` qualifier on view slices and refs: `read []u8`,
+	 * `mut []u8`, `read ref<T>`, `mut ref<T>`, `read str`. */
+	int view_access = 0;
+	if ((p->cur.type == TOK_MUT ||
+	     (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "read")))) {
+		Token nx = lexer_peek(p->lexer);
+		if (nx.type == TOK_LBRACKET || nx.type == TOK_STR ||
+		    (nx.type == TOK_IDENTIFIER && !strcmp(nx.text, "ref"))) {
+			view_access = (p->cur.type == TOK_MUT) ? 2 : 1;
+			parser_advance(p);
+		}
+	}
 	TokenType tok = p->cur.type;
     if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text,"callback") && lexer_peek(p->lexer).type == TOK_LANGLE) {
         t->kind = TYPE_CALLBACK;
@@ -124,10 +138,20 @@ Type *parser_type(Parser *p) {
 		return t;
 	}
 	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "Vec") &&
+	    lexer_peek(p->lexer).type == TOK_LANGLE) {
+		t->kind = TYPE_VEC;
+		parser_advance(p);
+		parser_advance(p);
+		t->inner = parser_type(p);
+		parser_consume_type_end(p);
+		return t;
+	}
 	if (tok == TOK_IDENTIFIER &&
 		(!strcmp(p->cur.text, "owner") || !strcmp(p->cur.text, "ref")) &&
 		lexer_peek(p->lexer).type == TOK_LANGLE) {
 		t->kind = !strcmp(p->cur.text, "owner") ? TYPE_OWNER : TYPE_REF;
+		t->origin_access = (t->kind == TYPE_REF) ? view_access : 0;
 		parser_advance(p);
 		parser_advance(p);
 		t->inner = parser_type(p);
@@ -143,6 +167,7 @@ Type *parser_type(Parser *p) {
 			parser_advance(p);
 			Type *elem = parser_type(p);
 			t->kind = TYPE_SLICE;
+			t->origin_access = view_access;
 			t->inner = elem;
 			return t;
 		}
@@ -195,6 +220,7 @@ Type *parser_type(Parser *p) {
 		ch->kind = TYPE_U8;
 		ch->inner = NULL;
 		t->kind = TYPE_SLICE;
+		t->origin_access = view_access;
 		t->inner = ch;
 	} else if (tok == TOK_IDENTIFIER && strcmp(p->cur.text, "chan") == 0 &&
 			   lexer_peek(p->lexer).type == TOK_LANGLE) {

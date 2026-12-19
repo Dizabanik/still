@@ -1,0 +1,378 @@
+#include "still/mir.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    Arena *arena;
+    char *buf;
+    size_t len;
+    size_t cap;
+} Buf;
+
+static void buf_init(Buf *b, Arena *arena) {
+    b->arena = arena;
+    b->cap = 1024;
+    b->len = 0;
+    b->buf = arena_alloc(arena, b->cap);
+    b->buf[0] = '\0';
+}
+
+static void buf_grow(Buf *b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) return;
+    size_t next = b->cap * 2;
+    while (next < b->len + extra + 1) next *= 2;
+    char *grown = arena_alloc(b->arena, next);
+    memcpy(grown, b->buf, b->len + 1);
+    b->buf = grown;
+    b->cap = next;
+}
+
+static void buf_printf(Buf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int needed = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (needed < 0) {
+        va_end(ap2);
+        return;
+    }
+    buf_grow(b, (size_t)needed);
+    vsnprintf(b->buf + b->len, (size_t)needed + 1, fmt, ap2);
+    va_end(ap2);
+    b->len += (size_t)needed;
+}
+
+static const char *mode_name(MirAccessMode mode) {
+    switch (mode) {
+    case MIR_MODE_COPY: return "copy";
+    case MIR_MODE_READ: return "read";
+    case MIR_MODE_MUT:  return "mut";
+    case MIR_MODE_TAKE: return "take";
+    }
+    return "?";
+}
+
+static const char *access_name(MirOriginAccess a) {
+    return a == MIR_ORIGIN_MUT ? "mut" : "read";
+}
+
+static const char *subop_name(MirSubOp op) {
+    switch (op) {
+    case MIR_BIN_ADD: return "add";
+    case MIR_BIN_SUB: return "sub";
+    case MIR_BIN_MUL: return "mul";
+    case MIR_BIN_DIV: return "div";
+    case MIR_BIN_MOD: return "mod";
+    case MIR_BIN_AND: return "and";
+    case MIR_BIN_OR:  return "or";
+    case MIR_BIN_XOR: return "xor";
+    case MIR_BIN_SHL: return "shl";
+    case MIR_BIN_SHR: return "shr";
+    case MIR_CMP_EQ:  return "eq";
+    case MIR_CMP_NE:  return "ne";
+    case MIR_CMP_LT:  return "lt";
+    case MIR_CMP_LE:  return "le";
+    case MIR_CMP_GT:  return "gt";
+    case MIR_CMP_GE:  return "ge";
+    }
+    return "?";
+}
+
+static const char *opcode_name(MirOpcode op) {
+    switch (op) {
+    case MIR_OP_NOP:           return "nop";
+    case MIR_OP_CONST_INT:     return "const_int";
+    case MIR_OP_CONST_FLOAT:   return "const_float";
+    case MIR_OP_CONST_BOOL:    return "const_bool";
+    case MIR_OP_CONST_NULL:    return "const_null";
+    case MIR_OP_COPY:          return "copy";
+    case MIR_OP_MOVE:          return "move";
+    case MIR_OP_FIELD_MOVE:    return "field_move";
+    case MIR_OP_REINIT:        return "reinit";
+    case MIR_OP_ALLOC:         return "alloc";
+    case MIR_OP_FREE:          return "free";
+    case MIR_OP_DROP:          return "drop";
+    case MIR_OP_LOAN_READ:     return "loan_read";
+    case MIR_OP_LOAN_MUT:      return "loan_mut";
+    case MIR_OP_END_LOAN:      return "end_loan";
+    case MIR_OP_SUBVIEW:       return "subview";
+    case MIR_OP_ORIGIN_JOIN:   return "origin_join";
+    case MIR_OP_VEC_NEW:       return "vec_new";
+    case MIR_OP_VEC_PUSH:      return "vec_push";
+    case MIR_OP_VEC_POP:       return "vec_pop";
+    case MIR_OP_LOAD:          return "load";
+    case MIR_OP_STORE:         return "store";
+    case MIR_OP_CHECKED_BINOP: return "checked_binop";
+    case MIR_OP_WRAP_BINOP:    return "wrap_binop";
+    case MIR_OP_CMP:           return "cmp";
+    case MIR_OP_CAST:          return "cast";
+    case MIR_OP_CALL:          return "call";
+    case MIR_OP_CALL_INDIRECT: return "call_indirect";
+    case MIR_OP_SEND:          return "send";
+    case MIR_OP_GLOBAL_STORE:  return "global_store";
+    case MIR_OP_LOOP_INDEX:    return "loop_index";
+    case MIR_OP_GHOST:         return "ghost";
+    case MIR_OP_ASSERT:        return "assert";
+    case MIR_OP_ASSUME:        return "assume";
+    case MIR_OP_LINEARIZE:     return "linearize";
+    case MIR_OP_FAULT_CREATE:  return "fault_create";
+    case MIR_OP_END_SCOPE:     return "end_scope";
+    }
+    return "?";
+}
+
+static void print_type(Buf *b, const MirType *t) {
+    if (!t) { buf_printf(b, "<null>"); return; }
+    if (t->is_secret) buf_printf(b, "Secret<");
+    switch (t->kind) {
+    case MIR_TY_OWNER:
+        buf_printf(b, "owner<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_VIEW_REF:
+        buf_printf(b, "%s ref<", access_name(t->access)); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_VIEW_SLICE:
+        buf_printf(b, "%s slice<", access_name(t->access)); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_VEC:
+        buf_printf(b, "Vec<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_ARRAY:
+        buf_printf(b, "[%llu]", (unsigned long long)t->array_len); print_type(b, t->inner); break;
+    case MIR_TY_OPTION:
+        buf_printf(b, "option<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_RESULT:
+        buf_printf(b, "result<"); print_type(b, t->inner); buf_printf(b, ", ");
+        print_type(b, t->error); buf_printf(b, ">"); break;
+    case MIR_TY_FAULT:
+        buf_printf(b, "Fault<%s>", t->name ? t->name : "?"); break;
+    case MIR_TY_STRUCT:
+    case MIR_TY_ENUM:
+        buf_printf(b, "%s", t->name ? t->name : "?"); break;
+    case MIR_TY_CALLBACK:
+        buf_printf(b, "callback(");
+        for (uint32_t i = 0; i < t->cb_param_count; ++i) {
+            if (i) buf_printf(b, ", ");
+            buf_printf(b, "%s ", mode_name(t->cb_params[i].mode));
+            print_type(b, t->cb_params[i].type);
+        }
+        buf_printf(b, ") -> ");
+        print_type(b, t->cb_ret);
+        if (t->cb_ret_from_count) {
+            buf_printf(b, " from(");
+            for (uint32_t i = 0; i < t->cb_ret_from_count; ++i) {
+                if (i) buf_printf(b, ",");
+                buf_printf(b, "%u", t->cb_ret_from[i]);
+            }
+            buf_printf(b, ")");
+        }
+        break;
+    default:
+        buf_printf(b, "%s", mir_type_kind_name(t->kind));
+        break;
+    }
+    if (t->is_secret) buf_printf(b, ">");
+    if (t->origin_slot >= 0) buf_printf(b, " slot(%d)", t->origin_slot);
+}
+
+static void print_sym(Buf *b, const MirSymExpr *e) {
+    if (!e) { buf_printf(b, "?"); return; }
+    switch (e->kind) {
+    case MIR_SYM_CONST:
+        buf_printf(b, "%lld", (long long)e->value); break;
+    case MIR_SYM_LOCAL:
+        buf_printf(b, "_%u", e->local_id); break;
+    case MIR_SYM_AFFINE:
+        buf_printf(b, "(%lld*_%u+%lld)", (long long)e->scale, e->local_id, (long long)e->value); break;
+    case MIR_SYM_ADD_CONST:
+        buf_printf(b, "("); print_sym(b, e->lhs); buf_printf(b, "+%lld)", (long long)e->value); break;
+    case MIR_SYM_MUL_CONST:
+        buf_printf(b, "("); print_sym(b, e->lhs); buf_printf(b, "*%lld)", (long long)e->scale); break;
+    case MIR_SYM_UNKNOWN:
+        buf_printf(b, "?"); break;
+    }
+}
+
+static void print_path(Buf *b, const MirPath *p) {
+    buf_printf(b, "_%u", p->root_local);
+    for (uint32_t i = 0; i < p->proj_count; ++i) {
+        const MirProj *pr = &p->projs[i];
+        if (pr->kind == MIR_PROJ_FIELD) buf_printf(b, ".f%u", pr->field_index);
+        else if (pr->kind == MIR_PROJ_INDEX) {
+            buf_printf(b, "["); print_sym(b, &pr->index_expr); buf_printf(b, "]");
+        } else buf_printf(b, ".*");
+    }
+}
+
+static void print_fact(Buf *b, const MirFact *f) {
+    for (; f; f = f->next) {
+        if (f->kind == MIR_FACT_ALL_DISTINCT) {
+            buf_printf(b, "all_distinct(_%u)", f->local_id);
+        } else {
+            const char *op = f->kind == MIR_FACT_NE ? "!=" : (f->kind == MIR_FACT_LT ? "<" : "<=");
+            print_sym(b, &f->lhs); buf_printf(b, " %s ", op); print_sym(b, &f->rhs);
+        }
+        if (f->next) buf_printf(b, " && ");
+    }
+}
+
+static void print_struct(Buf *b, const MirStruct *s) {
+    buf_printf(b, "%sstruct %s", s->is_view ? "view " : "", s->name);
+    if (s->is_opaque) buf_printf(b, " [opaque]");
+    if (s->is_c_layout) buf_printf(b, " [c_layout]");
+    buf_printf(b, " {\n");
+    for (uint32_t i = 0; i < s->field_count; ++i) {
+        buf_printf(b, "  f%u %s: ", i, s->fields[i].name);
+        print_type(b, s->fields[i].type);
+        if (s->fields[i].origin_slot >= 0) buf_printf(b, " slot(%d)", s->fields[i].origin_slot);
+        buf_printf(b, ";\n");
+    }
+    buf_printf(b, "}\n");
+}
+
+static void print_func_into(Buf *b, const MirFunc *fn) {
+    buf_printf(b, "%sfn %s(", fn->is_pub ? "pub " : "", fn->name);
+    for (uint32_t i = 0; i < fn->param_count; ++i) {
+        if (i) buf_printf(b, ", ");
+        buf_printf(b, "%s %s: ", mode_name(fn->params[i].mode), fn->params[i].name);
+        print_type(b, fn->params[i].type);
+    }
+    buf_printf(b, ") -> ");
+    print_type(b, fn->ret_type);
+    if (fn->has_explicit_from) {
+        buf_printf(b, " from(");
+        for (uint32_t i = 0; i < fn->from_dep_count; ++i) {
+            if (i) buf_printf(b, ", ");
+            buf_printf(b, "%u", fn->from_deps[i].param_index);
+            if (fn->from_deps[i].ret_slot >= 0) buf_printf(b, ":slot%d", fn->from_deps[i].ret_slot);
+        }
+        buf_printf(b, ")");
+    }
+    for (uint32_t i = 0; i < fn->holds_dep_count; ++i) {
+        buf_printf(b, " holds(%u<-%u", fn->holds_deps[i].dst_param, fn->holds_deps[i].src_param);
+        if (fn->holds_deps[i].dst_slot >= 0) buf_printf(b, ":slot%d", fn->holds_deps[i].dst_slot);
+        buf_printf(b, ")");
+    }
+    const MirAssurance *a = &fn->assurance;
+    buf_printf(b, " @assurance(b=%d,det=%d,tot=%d,pure=%d,noab=%d,falloc=%d,rb=%d,draft=%d,unsafe=%d,ffi=%d,nondet=%d,aoom=%d,c1=%llu,c2=%llu,c0=%llu,eff=0x%x",
+               a->is_boundary, a->is_deterministic, a->is_total, a->is_pure,
+               a->is_no_abort, a->is_fallible_alloc, a->is_strong_fault_rollback,
+               a->is_draft, a->has_unsafe, a->has_unverified_ffi,
+               a->is_nondeterministic, a->is_abort_on_oom,
+               (unsigned long long)a->space_c1, (unsigned long long)a->space_c2,
+               (unsigned long long)a->space_c0, a->effect_mask);
+    if (a->experiment_expires) buf_printf(b, ",exp=%s", a->experiment_expires);
+    buf_printf(b, ") {\n");
+    if (fn->requires_expr)  buf_printf(b, "  @requires(%s);\n", fn->requires_expr);
+    if (fn->ensures_expr)   buf_printf(b, "  @ensures(%s);\n", fn->ensures_expr);
+    if (fn->inv_expr)       buf_printf(b, "  @inv(%s);\n", fn->inv_expr);
+    if (fn->decreases_expr) buf_printf(b, "  @decreases(%s);\n", fn->decreases_expr);
+    for (uint32_t i = 0; i < fn->local_count; ++i) {
+        const MirLocal *l = &fn->locals[i];
+        buf_printf(b, "  local _%u (%s): ", l->id, l->name);
+        print_type(b, l->type);
+        if (l->is_param) buf_printf(b, " [param:%s]", mode_name(l->param_mode));
+        if (l->is_ghost) buf_printf(b, " [ghost]");
+        if (l->is_global) buf_printf(b, " [global]");
+        buf_printf(b, ";\n");
+    }
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        buf_printf(b, "  bb%u(%s):\n", blk->id, blk->label);
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            buf_printf(b, "    ");
+            if (in->dst_local != MIR_NO_LOCAL) buf_printf(b, "_%u = ", in->dst_local);
+            buf_printf(b, "%s", opcode_name(in->op));
+            if (in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP || in->op == MIR_OP_CMP)
+                buf_printf(b, ".%s", subop_name(in->sub_op));
+            if (in->op == MIR_OP_CALL) buf_printf(b, " %s", in->callee_name ? in->callee_name : "?");
+            if (in->has_dst_path) { buf_printf(b, " dst="); print_path(b, &in->dst_path); }
+            if (in->has_src_path) { buf_printf(b, " src="); print_path(b, &in->src_path); }
+            if (in->has_src2_path) { buf_printf(b, " src2="); print_path(b, &in->src2_path); }
+            if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL)
+                buf_printf(b, " imm=%lld", (long long)in->int_imm);
+            if (in->op == MIR_OP_CONST_FLOAT)
+                buf_printf(b, " fimm=%.17g", in->float_imm);
+            if (in->is_static_origin) buf_printf(b, " [static]");
+            if (in->is_ghost) buf_printf(b, " [ghost]");
+            if (in->has_dst_overwrite) buf_printf(b, " [overwrite]");
+            if (in->arg_count) {
+                buf_printf(b, "(");
+                for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                    if (ai) buf_printf(b, ", ");
+                    buf_printf(b, "%s ", mode_name(in->args[ai].mode));
+                    print_path(b, &in->args[ai].path);
+                    if (in->args[ai].capture_root_count) {
+                        buf_printf(b, "{cap:");
+                        for (uint32_t ci = 0; ci < in->args[ai].capture_root_count; ++ci) {
+                            if (ci) buf_printf(b, ",");
+                            buf_printf(b, "_%u", in->args[ai].capture_roots[ci]);
+                        }
+                        buf_printf(b, "}");
+                    }
+                }
+                buf_printf(b, ")");
+            }
+            if (in->fact) { buf_printf(b, " fact("); print_fact(b, in->fact); buf_printf(b, ")"); }
+            buf_printf(b, ";\n");
+        }
+        const MirTerm *t = &blk->term;
+        switch (t->kind) {
+        case MIR_TERM_BR:
+            buf_printf(b, "    br bb%u;\n", t->target); break;
+        case MIR_TERM_COND_BR:
+            buf_printf(b, "    cond_br _%u ? bb%u : bb%u", t->cond_local, t->target, t->else_target);
+            if (t->then_fact) { buf_printf(b, " then("); print_fact(b, t->then_fact); buf_printf(b, ")"); }
+            if (t->else_fact) { buf_printf(b, " else("); print_fact(b, t->else_fact); buf_printf(b, ")"); }
+            buf_printf(b, ";\n"); break;
+        case MIR_TERM_RET:
+            buf_printf(b, "    ret");
+            if (t->has_ret_path) { buf_printf(b, " "); print_path(b, &t->ret_path); }
+            buf_printf(b, ";\n"); break;
+        case MIR_TERM_FAULT_RET:
+            buf_printf(b, "    fault_ret");
+            if (t->has_ret_path) { buf_printf(b, " "); print_path(b, &t->ret_path); }
+            buf_printf(b, ";\n"); break;
+        case MIR_TERM_UNREACHABLE:
+            buf_printf(b, "    unreachable;\n"); break;
+        case MIR_TERM_NONE:
+            buf_printf(b, "    <missing_term>;\n"); break;
+        }
+    }
+    buf_printf(b, "}\n");
+}
+
+char *mir_print_func(Arena *arena, const MirFunc *fn) {
+    Buf b;
+    buf_init(&b, arena);
+    print_func_into(&b, fn);
+    return b.buf;
+}
+
+char *mir_print_module(Arena *arena, const MirModule *m) {
+    Buf b;
+    buf_init(&b, arena);
+    buf_printf(&b, "wky_mir v%u module %s pkg=%s spec=%d\n",
+               WKY_MIR_CHECKER_VERSION,
+               m->name ? m->name : "?",
+               m->package_name ? m->package_name : "",
+               m->is_spec_package);
+    /* Print structs in deterministic reverse-insert (declaration) order. */
+    uint32_t sc = 0;
+    for (MirStruct *s = m->structs; s; s = s->next) sc++;
+    if (sc) {
+        MirStruct **arr = arena_alloc(arena, sizeof(*arr) * sc);
+        uint32_t idx = sc;
+        for (MirStruct *s = m->structs; s; s = s->next) arr[--idx] = s;
+        for (uint32_t i = 0; i < sc; ++i) print_struct(&b, arr[i]);
+    }
+    uint32_t fc = 0;
+    for (MirFunc *fn = m->funcs; fn; fn = fn->next) fc++;
+    if (fc) {
+        MirFunc **arr = arena_alloc(arena, sizeof(*arr) * fc);
+        uint32_t idx = fc;
+        for (MirFunc *fn = m->funcs; fn; fn = fn->next) arr[--idx] = fn;
+        for (uint32_t i = 0; i < fc; ++i) print_func_into(&b, arr[i]);
+    }
+    return b.buf;
+}
