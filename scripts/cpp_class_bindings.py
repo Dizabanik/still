@@ -31,9 +31,35 @@ def public_members(record):
             yield node
 
 
+def specialized_classes(tree, requests):
+    """Resolve the actual record chosen by Clang for each synthetic alias."""
+    if not requests:
+        return
+    records = {}
+    aliases = {}
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        kind = node.get("kind")
+        if kind in {"ClassTemplateSpecializationDecl", "CXXRecordDecl"} and node.get("completeDefinition"):
+            records[node["id"]] = node
+        if kind == "TypeAliasDecl" and node.get("name") in requests:
+            aliases[node["name"]] = node
+        pending.extend(node.get("inner", []))
+    for key, qualified in requests.items():
+        pending = list(aliases.get(key, {}).get("inner", []))
+        while pending:
+            node = pending.pop()
+            if node.get("kind") == "RecordType" and node.get("decl", {}).get("id") in records:
+                yield qualified, records[node["decl"]["id"]]
+                break
+            pending.extend(node.get("inner", []))
+
+
 class ClassBindings:
-    def __init__(self, tree, header, symbol_name, errors):
+    def __init__(self, tree, header, symbol_name, errors, template_requests):
         self.classes = dict(qualified_classes(tree))
+        self.classes.update(specialized_classes(tree,template_requests))
         self.header = header
         self.symbol_name = symbol_name
         self.native = []
@@ -74,7 +100,7 @@ class ClassBindings:
 
     def add_class(self, qualified, alias):
         self.symbol_name(alias)
-        if qualified not in self.classes or not self.safe_qualified(qualified):
+        if qualified not in self.classes:
             raise ValueError(f"no complete C++ class named {qualified!r}")
         if alias in self.bound_names or alias in self.header.names or alias in self.header.functions:
             raise ValueError(f"duplicate Whisky class name {alias!r}")
@@ -168,9 +194,9 @@ class ClassBindings:
                 pointer = f"{result} (*)({parameters})"
                 call = f"target({values})"
             else:
-                pointer = f"{result} ({owner}::*)({parameters})" + (" const" if is_const else "")
-                call = f"(static_cast<{owner} *>(raw)->*target)({values})"
-            setup = f"auto target = static_cast<{pointer}>(&{owner}::{name});\n    "
+                pointer = f"{result} (Class::*)({parameters})" + (" const" if is_const else "")
+                call = f"(static_cast<Class *>(raw)->*target)({values})"
+            setup = f"using Class = {owner};\n    auto target = static_cast<{pointer}>(&Class::{name});\n    "
         if carrier:
             success = f"{call}; return {{0}};" if abi_result == "void" else f"return {{0, {call}}};"
             failure = "" if abi_result == "void" else ", {}"

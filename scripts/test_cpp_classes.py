@@ -31,6 +31,13 @@ public:
 private:
     void secret();
 };
+template <typename Scalar>
+class Box {
+    Scalar value;
+public:
+    explicit Box(Scalar input) noexcept : value(input) {}
+    Scalar get() const noexcept { return value; }
+};
 }
 """
 
@@ -162,6 +169,20 @@ fn main() {
             run([still, f"-O{opt}", "errors.wky", "--link-c++", "--link-object", "fallible.o",
                  "--link-object", "counter.o", "-o", "errors"], work)
             assert run([work / "errors"], work) == b"15 1 2\n2 0\n"
+        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Box<int>=IntBox",
+             "--class", "metrics::Box<double>=DoubleBox", "--cpp-object", "boxes.o",
+             "-o", "boxes.wky"], work)
+        (work / "templates.wky").write_text("""
+import "boxes.wky";
+fn main() {
+    IntBox integer = IntBox.create(42);
+    DoubleBox real = DoubleBox.create(2.5);
+    return integer.get() == 42 && real.get() == 2.5 ? 0 : 1;
+}
+""")
+        run([still, "-O3", "templates.wky", "--link-c++", "--link-object", "boxes.o",
+             "-o", "templates"], work)
+        assert run([work / "templates"], work) == b""
         print("C++ construction, overloaded methods, virtual dispatch, move and destruction passed")
 
 

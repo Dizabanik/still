@@ -38,6 +38,9 @@ instance methods with scalar signatures. Overloads match the Whisky argument
 types. Clang chooses the corresponding exact C++ method and handles virtual
 dispatch. Use `--class metrics::Counter=AppCounter` to give the binding a
 different Whisky name. The generated source lists omitted member signatures.
+Select a concrete class template instance with
+`--class 'metrics::Box<int>=IntBox'`. Clang resolves and instantiates the
+specialization, and the same scalar signature rules apply to its members.
 
 The default exception policy terminates at the C++ boundary. Use
 `--cpp-errors result` to make constructors and methods return
@@ -50,7 +53,7 @@ Use `--cpp-bitcode counter-bindings.bc` and
 LLVM optimization passes. Use matching LLVM/Clang 21 bitcode.
 
 The examples and sequence below describe the planned expansion, including inline
-header imports, stack-resident native objects and templates.
+header imports, stack-resident native objects and more general template APIs.
 
 ## Intended experience
 

@@ -239,17 +239,34 @@ def main():
     command = [args.clang, "-x", language, "-std=c++17" if language == "c++" else "-std=c17"]
     command += [f"-I{path}" for path in args.I] + [f"-D{macro}" for macro in args.D]
     try:
+        selections = []
+        requests = {}
+        type_spelling = re.compile(r"[A-Za-z_][A-Za-z_0-9: \t<>,*&+-]*")
+        for selection in args.classes:
+            qualified, separator, alias = selection.partition("=")
+            qualified = qualified.strip().removeprefix("::")
+            if not type_spelling.fullmatch(qualified):
+                raise ValueError(f"invalid C++ class selection {qualified!r}")
+            if "<" in qualified:
+                if not separator:
+                    raise ValueError("a C++ template instance needs an explicit Whisky name")
+                requests[f"wky_native_class_selection_{len(requests)}"] = qualified
+            selections.append((qualified,alias if separator else qualified.split("::")[-1]))
         macros = clang_call(command, "-dM", "-E", "-", input="")
-        tree = json.loads(clang_call(command, "-fsyntax-only", "-Xclang", "-ast-dump=json",
-                                     str(args.header.resolve())))
+        ast_flags = ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
+        if requests:
+            inspect = "\n".join(f"using {key} = ::{name};\nstatic_assert(sizeof({key}) > 0);"
+                                for key, name in requests.items())
+            dump = clang_call(command,*ast_flags,"-include",str(args.header.resolve()),"-",input=inspect)
+        else:
+            dump = clang_call(command,*ast_flags,str(args.header.resolve()))
+        tree = json.loads(dump)
         header = Header(tree, scalar_types(macros), language == "c++")
         output = header.generate(args.function, args.record)
         if args.classes:
-            bindings = ClassBindings(tree, header, symbol_name, args.cpp_errors)
-            for selection in args.classes:
-                qualified, separator, alias = selection.partition("=")
-                qualified = qualified.removeprefix("::")
-                bindings.add_class(qualified, alias if separator else qualified.split("::")[-1])
+            bindings = ClassBindings(tree, header, symbol_name, args.cpp_errors, requests)
+            for qualified, alias in selections:
+                bindings.add_class(qualified,alias)
             # Use the same forced include, flags, and language as the AST
             # extraction. The wrappers see the real class definitions.
             with tempfile.TemporaryDirectory(prefix="still-cpp-", dir=native_output.resolve().parent) as tmp:
