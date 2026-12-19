@@ -92,4 +92,6 @@ src/mir/mir_verify.c
 src/support/arena.c
 src/support/diagnostics.c
 src/support/sha256.c
+src/verify/contract_check.c
 src/verify/delta_check.c
+src/verify/delta_expr.c

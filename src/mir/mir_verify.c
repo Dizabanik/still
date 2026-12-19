@@ -75,6 +75,40 @@ uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn) {
     return t;
 }
 
+static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+    if (!fn || !taint_visited_add(visited, fn)) return 0;
+    uint32_t e = (fn->is_extern || fn->assurance.has_explicit_effects || fn->assurance.is_boundary)
+                     ? fn->assurance.effect_mask
+                     : 0u;
+    if (!m) return e;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)
+                e |= WKY_EFF_ALLOC;
+            else if (in->op == MIR_OP_SEND || in->op == MIR_OP_GLOBAL_STORE)
+                e |= WKY_EFF_FFI;
+            else if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                if (callee) e |= effect_dfs(m, callee, visited);
+            }
+        }
+    }
+    return e;
+}
+
+uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn) {
+    TaintVisited visited;
+    visited.items = visited.inline_buf;
+    visited.count = 0;
+    visited.cap = 256;
+    visited.heap_owned = 0;
+    uint32_t e = effect_dfs(m, fn, &visited);
+    if (visited.heap_owned) free(visited.items);
+    return e;
+}
+
 static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     /* --strict-cert anti-gaming & expiration checks (transitive over call graph!). */
@@ -112,6 +146,19 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         if (fn->assurance.is_boundary && fn->assurance.has_unsafe) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                          "@boundary cannot be marked unsafe under --strict-cert", NULL);
+        }
+    }
+    /* Transitive @effects check: @boundary cannot call helpers with undeclared effects. */
+    if (fn->assurance.is_boundary) {
+        uint32_t teff = mir_func_effect_mask(m, fn);
+        uint32_t undecl = teff & ~fn->assurance.effect_mask;
+        if (undecl != 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "@boundary declares @effects(0x%x) but transitively performs undeclared effects (0x%x)",
+                     fn->assurance.effect_mask, teff);
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
+                         "declare the required effects on @boundary or remove the effectful call");
         }
     }
     for (uint32_t i = 0; i < fn->from_dep_count; ++i) {

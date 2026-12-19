@@ -1,0 +1,770 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#include "still/delta_expr.h"
+#include <ctype.h>
+#include <errno.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out) {
+    if (!ty) return 0;
+    if (ty->kind == MIR_TY_BOOL) {
+        *out = (DxSort){ .kind = DX_SORT_BOOL };
+        return 1;
+    }
+    if (ty->kind == MIR_TY_MATH_INT) {
+        *out = (DxSort){ .kind = DX_SORT_INT };
+        return 1;
+    }
+    uint32_t width = 0;
+    int is_signed = 0;
+    switch (ty->kind) {
+    case MIR_TY_I8:   width = 8;  is_signed = 1; break;
+    case MIR_TY_I16:  width = 16; is_signed = 1; break;
+    case MIR_TY_I32:  width = 32; is_signed = 1; break;
+    case MIR_TY_I64:  width = 64; is_signed = 1; break;
+    case MIR_TY_U8:   width = 8;  is_signed = 0; break;
+    case MIR_TY_U16:  width = 16; is_signed = 0; break;
+    case MIR_TY_U32:  width = 32; is_signed = 0; break;
+    case MIR_TY_U64:  width = 64; is_signed = 0; break;
+    case MIR_TY_CHAR: width = 32; is_signed = 0; break;
+    default:
+        /* Struct/opaque/slice/ref values may be used through field projections (x.len). */
+        if (ty->kind == MIR_TY_STRUCT || ty->kind == MIR_TY_VIEW_REF ||
+            ty->kind == MIR_TY_VIEW_SLICE || ty->kind == MIR_TY_VEC ||
+            ty->kind == MIR_TY_OWNER || ty->kind == MIR_TY_ARRAY) {
+            *out = force_math_int
+                       ? (DxSort){ .kind = DX_SORT_INT }
+                       : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+            return 1;
+        }
+        return 0;
+    }
+    if (force_math_int) {
+        *out = (DxSort){ .kind = DX_SORT_INT };
+        return 1;
+    }
+    *out = (DxSort){ .kind = DX_SORT_BV, .width = width, .is_signed = is_signed };
+    return 1;
+}
+
+int dx_sorts_equal(DxSort a, DxSort b) {
+    return a.kind == b.kind && a.width == b.width && a.is_signed == b.is_signed;
+}
+
+void dx_emit_sort(FILE *f, DxSort s) {
+    if (s.kind == DX_SORT_BOOL) {
+        fputs("Bool", f);
+    } else if (s.kind == DX_SORT_INT) {
+        fputs("Int", f);
+    } else {
+        fprintf(f, "(_ BitVec %u)", s.width ? s.width : 64u);
+    }
+}
+
+typedef struct {
+    Arena *arena;
+    const MirModule *mod;
+    const char *p;
+    uint32_t nodes;
+    const DxVar *vars;
+    uint32_t var_count;
+    int force_math_int;
+    char err[256];
+    int failed;
+} DxParser;
+
+static void dx_fail(DxParser *dp, const char *msg) {
+    if (!dp->failed) {
+        dp->failed = 1;
+        snprintf(dp->err, sizeof(dp->err), "%s", msg);
+    }
+}
+
+static void dx_skip_ws(DxParser *dp) {
+    while (*dp->p && isspace((unsigned char)*dp->p)) dp->p++;
+}
+
+static int dx_match(DxParser *dp, const char *tok) {
+    dx_skip_ws(dp);
+    size_t n = strlen(tok);
+    if (!strncmp(dp->p, tok, n)) {
+        if (n == 1 && (tok[0] == '&' || tok[0] == '|' || tok[0] == '<' ||
+                       tok[0] == '>' || tok[0] == '=' || tok[0] == '!')) {
+            char nx = dp->p[1];
+            if ((tok[0] == '&' && nx == '&') || (tok[0] == '|' && nx == '|') ||
+                (tok[0] == '<' && (nx == '=' || nx == '<')) ||
+                (tok[0] == '>' && (nx == '=' || nx == '>')) ||
+                ((tok[0] == '=' || tok[0] == '!') && nx == '='))
+                return 0;
+        }
+        dp->p += n;
+        return 1;
+    }
+    return 0;
+}
+
+static DxNode *dx_new(DxParser *dp, DxKind k) {
+    dp->nodes++;
+    DxNode *n = arena_alloc(dp->arena, sizeof(*n));
+    memset(n, 0, sizeof(*n));
+    n->kind = k;
+    return n;
+}
+
+static const DxVar *find_var(const DxParser *dp, const char *name) {
+    for (uint32_t i = 0; i < dp->var_count; ++i) {
+        if (!strcmp(dp->vars[i].name, name)) return &dp->vars[i];
+    }
+    return NULL;
+}
+
+static const MirType *resolve_field_type(const MirModule *mod, const MirType *base,
+                                         const char *field) {
+    if (!mod || !base || !field) return NULL;
+    if (base->kind == MIR_TY_VIEW_REF || base->kind == MIR_TY_OWNER) base = base->inner;
+    if (!base) return NULL;
+    if ((base->kind == MIR_TY_VIEW_SLICE || base->kind == MIR_TY_VEC) &&
+        !strcmp(field, "len")) {
+        return mir_type_prim((MirModule *)mod, MIR_TY_U64);
+    }
+    if (base->kind != MIR_TY_STRUCT) return NULL;
+    const MirStruct *st = mir_find_struct(mod, base->name);
+    if (!st) return NULL;
+    for (uint32_t i = 0; i < st->field_count; ++i) {
+        if (!strcmp(st->fields[i].name, field)) return st->fields[i].type;
+    }
+    return NULL;
+}
+
+static DxNode *dx_parse_or(DxParser *dp);
+
+static DxNode *dx_parse_primary(DxParser *dp) {
+    dx_skip_ws(dp);
+    if (dp->failed) return NULL;
+    if (*dp->p == '(') {
+        dp->p++;
+        DxNode *e = dx_parse_or(dp);
+        dx_skip_ws(dp);
+        if (*dp->p != ')') { dx_fail(dp, "expected ')'"); return NULL; }
+        dp->p++;
+        return e;
+    }
+    if (isdigit((unsigned char)*dp->p)) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long long v = strtoull(dp->p, &end, 0);
+        if (end == dp->p || errno == ERANGE) {
+            dx_fail(dp, "invalid integer literal");
+            return NULL;
+        }
+        dp->p = end;
+        DxNode *n = dx_new(dp, DX_INT);
+        n->uval = v;
+        n->sort = (DxSort){ .kind = DX_SORT_LIT_INT };
+        return n;
+    }
+    if (isalpha((unsigned char)*dp->p) || *dp->p == '_') {
+        const char *start = dp->p;
+        while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
+        size_t len = (size_t)(dp->p - start);
+        char *ident = arena_alloc(dp->arena, len + 1);
+        memcpy(ident, start, len);
+        ident[len] = '\0';
+        dx_skip_ws(dp);
+        if (*dp->p == '(') {
+            dx_fail(dp, "calls to helpers, P_old, or P_new are forbidden in the Primitive Delta DSL");
+            return NULL;
+        }
+        if (!strcmp(ident, "true") || !strcmp(ident, "false")) {
+            DxNode *n = dx_new(dp, DX_BOOL);
+            n->uval = (!strcmp(ident, "true")) ? 1 : 0;
+            n->sort = (DxSort){ .kind = DX_SORT_BOOL };
+            return n;
+        }
+        const DxVar *dv = find_var(dp, ident);
+        if (!dv) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "identifier '%s' is not a parameter of this boundary", ident);
+            dx_fail(dp, msg);
+            return NULL;
+        }
+        DxNode *n = dx_new(dp, DX_VAR);
+        n->name = ident;
+        n->sort = dv->sort;
+        n->mir_type = dv->mir_type;
+        char flat[256];
+        snprintf(flat, sizeof(flat), "%s", ident);
+        while (dx_match(dp, ".")) {
+            dx_skip_ws(dp);
+            const char *fs = dp->p;
+            while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
+            size_t fl = (size_t)(dp->p - fs);
+            if (!fl) { dx_fail(dp, "expected field name after '.'"); return NULL; }
+            char *fn = arena_alloc(dp->arena, fl + 1);
+            memcpy(fn, fs, fl);
+            fn[fl] = '\0';
+            size_t cur_len = strlen(flat);
+            if (cur_len + 2 + fl < sizeof(flat))
+                snprintf(flat + cur_len, sizeof(flat) - cur_len, "__%s", fn);
+            const MirType *ft = resolve_field_type(dp->mod, n->mir_type, fn);
+            DxNode *proj = dx_new(dp, DX_FIELD);
+            proj->lhs = n;
+            proj->field = fn;
+            proj->flat_sym = arena_strdup(dp->arena, flat);
+            proj->mir_type = ft;
+            if (ft && dx_sort_from_mir_type(ft, dp->force_math_int, &proj->sort)) {
+                /* exact field sort */
+            } else {
+                proj->sort = dp->force_math_int
+                                 ? (DxSort){ .kind = DX_SORT_INT }
+                                 : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+            }
+            n = proj;
+        }
+        return n;
+    }
+    dx_fail(dp, "unexpected token in contract/delta expression");
+    return NULL;
+}
+
+static DxNode *dx_parse_unary(DxParser *dp) {
+    if (dx_match(dp, "!")) {
+        DxNode *n = dx_new(dp, DX_UNOP); n->op = DOP_NOT; n->lhs = dx_parse_unary(dp); return n;
+    }
+    if (dx_match(dp, "~")) {
+        DxNode *n = dx_new(dp, DX_UNOP); n->op = DOP_BNOT; n->lhs = dx_parse_unary(dp); return n;
+    }
+    if (dx_match(dp, "-")) {
+        DxNode *n = dx_new(dp, DX_UNOP); n->op = DOP_NEG; n->lhs = dx_parse_unary(dp); return n;
+    }
+    return dx_parse_primary(dp);
+}
+
+static DxNode *dx_parse_mul(DxParser *dp) {
+    DxNode *l = dx_parse_unary(dp);
+    for (;;) {
+        DxOp op;
+        if (dx_match(dp, "*")) op = DOP_MUL;
+        else if (dx_match(dp, "/")) op = DOP_DIV;
+        else if (dx_match(dp, "%")) op = DOP_MOD;
+        else break;
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_unary(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_add(DxParser *dp) {
+    DxNode *l = dx_parse_mul(dp);
+    for (;;) {
+        DxOp op;
+        if (dx_match(dp, "+")) op = DOP_ADD;
+        else if (dx_match(dp, "-")) op = DOP_SUB;
+        else break;
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_mul(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_shift(DxParser *dp) {
+    DxNode *l = dx_parse_add(dp);
+    for (;;) {
+        DxOp op;
+        if (dx_match(dp, "<<")) op = DOP_SHL;
+        else if (dx_match(dp, ">>")) op = DOP_SHR;
+        else break;
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_add(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_band(DxParser *dp) {
+    DxNode *l = dx_parse_shift(dp);
+    while (dx_match(dp, "&")) {
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_BAND; n->lhs = l; n->rhs = dx_parse_shift(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_bxor(DxParser *dp) {
+    DxNode *l = dx_parse_band(dp);
+    while (dx_match(dp, "^")) {
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_BXOR; n->lhs = l; n->rhs = dx_parse_band(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_bor(DxParser *dp) {
+    DxNode *l = dx_parse_bxor(dp);
+    while (dx_match(dp, "|")) {
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_BOR; n->lhs = l; n->rhs = dx_parse_bxor(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_cmp(DxParser *dp) {
+    DxNode *l = dx_parse_bor(dp);
+    for (;;) {
+        DxOp op;
+        if (dx_match(dp, "==")) op = DOP_EQ;
+        else if (dx_match(dp, "!=")) op = DOP_NE;
+        else if (dx_match(dp, "<=")) op = DOP_LE;
+        else if (dx_match(dp, ">=")) op = DOP_GE;
+        else if (dx_match(dp, "<")) op = DOP_LT;
+        else if (dx_match(dp, ">")) op = DOP_GT;
+        else break;
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_bor(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_and(DxParser *dp) {
+    DxNode *l = dx_parse_cmp(dp);
+    while (dx_match(dp, "&&")) {
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_AND; n->lhs = l; n->rhs = dx_parse_cmp(dp); l = n;
+    }
+    return l;
+}
+
+static DxNode *dx_parse_or(DxParser *dp) {
+    DxNode *l = dx_parse_and(dp);
+    while (dx_match(dp, "||")) {
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_OR; n->lhs = l; n->rhs = dx_parse_and(dp); l = n;
+    }
+    return l;
+}
+
+static int unify_int_sorts(DxSort a, DxSort b, int force_math_int, DxSort *out,
+                           char *err, size_t err_cap) {
+    if (a.kind == DX_SORT_BOOL || b.kind == DX_SORT_BOOL) {
+        snprintf(err, err_cap, "cannot mix Bool with integer operand");
+        return 0;
+    }
+    if (a.kind == DX_SORT_LIT_INT && b.kind == DX_SORT_LIT_INT) {
+        *out = force_math_int
+                   ? (DxSort){ .kind = DX_SORT_INT }
+                   : (DxSort){ .kind = DX_SORT_LIT_INT };
+        return 1;
+    }
+    if (a.kind == DX_SORT_LIT_INT) { *out = b; return 1; }
+    if (b.kind == DX_SORT_LIT_INT) { *out = a; return 1; }
+    if (a.kind == DX_SORT_INT && b.kind == DX_SORT_INT) { *out = a; return 1; }
+    if (a.kind != DX_SORT_BV || b.kind != DX_SORT_BV) {
+        snprintf(err, err_cap, "cannot mix Int and BitVec operands");
+        return 0;
+    }
+    if (a.width == b.width) {
+        if (a.is_signed != b.is_signed) {
+            snprintf(err, err_cap, "cannot mix signed and unsigned %u-bit operands", a.width);
+            return 0;
+        }
+        *out = a;
+        return 1;
+    }
+    /* Lossless widening only. */
+    DxSort narrow = a.width < b.width ? a : b;
+    DxSort wide = a.width < b.width ? b : a;
+    if (narrow.is_signed && !wide.is_signed) {
+        snprintf(err, err_cap, "cannot implicitly widen signed %u-bit to unsigned %u-bit",
+                 narrow.width, wide.width);
+        return 0;
+    }
+    *out = wide;
+    return 1;
+}
+
+static void resolve_lit_sort(DxNode *n, DxSort target) {
+    if (!n) return;
+    if (n->kind == DX_INT && n->sort.kind == DX_SORT_LIT_INT) {
+        n->sort = target;
+    } else if (n->kind == DX_UNOP && (n->op == DOP_NEG || n->op == DOP_BNOT) &&
+               n->sort.kind == DX_SORT_LIT_INT) {
+        n->sort = target;
+        resolve_lit_sort(n->lhs, target);
+    } else if (n->kind == DX_BINOP && n->sort.kind == DX_SORT_LIT_INT &&
+               !(n->op == DOP_OR || n->op == DOP_AND || (n->op >= DOP_EQ && n->op <= DOP_GE))) {
+        n->sort = target;
+        resolve_lit_sort(n->lhs, target);
+        resolve_lit_sort(n->rhs, target);
+    }
+}
+
+static int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
+    if (!n) return 0;
+    switch (n->kind) {
+    case DX_BOOL:
+    case DX_INT:
+    case DX_VAR:
+    case DX_FIELD:
+        return 1;
+    case DX_UNOP:
+        if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
+        if (n->op == DOP_NOT) {
+            if (n->lhs->sort.kind != DX_SORT_BOOL) {
+                snprintf(err, err_cap, "'!' requires a Bool operand");
+                return 0;
+            }
+            n->sort = (DxSort){ .kind = DX_SORT_BOOL };
+            return 1;
+        }
+        if (n->lhs->sort.kind == DX_SORT_BOOL) {
+            snprintf(err, err_cap, "unary arithmetic/bitwise op requires integer operand");
+            return 0;
+        }
+        if (n->op == DOP_BNOT && n->lhs->sort.kind == DX_SORT_INT) {
+            snprintf(err, err_cap, "bitwise '~' is not supported on unbounded Int");
+            return 0;
+        }
+        n->sort = n->lhs->sort;
+        return 1;
+    case DX_BINOP:
+        if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
+        if (!dx_typecheck(n->rhs, force_math_int, err, err_cap)) return 0;
+        if (n->op == DOP_AND || n->op == DOP_OR) {
+            if (n->lhs->sort.kind != DX_SORT_BOOL || n->rhs->sort.kind != DX_SORT_BOOL) {
+                snprintf(err, err_cap, "'&&'/'||' require Bool operands");
+                return 0;
+            }
+            n->sort = (DxSort){ .kind = DX_SORT_BOOL };
+            return 1;
+        }
+        if (n->op == DOP_EQ || n->op == DOP_NE) {
+            if (n->lhs->sort.kind == DX_SORT_BOOL && n->rhs->sort.kind == DX_SORT_BOOL) {
+                n->sort = (DxSort){ .kind = DX_SORT_BOOL };
+                return 1;
+            }
+            DxSort common;
+            if (!unify_int_sorts(n->lhs->sort, n->rhs->sort, force_math_int, &common, err, err_cap))
+                return 0;
+            if (common.kind == DX_SORT_LIT_INT)
+                common = force_math_int
+                             ? (DxSort){ .kind = DX_SORT_INT }
+                             : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+            resolve_lit_sort(n->lhs, common);
+            resolve_lit_sort(n->rhs, common);
+            n->sort = (DxSort){ .kind = DX_SORT_BOOL };
+            return 1;
+        }
+        if (n->op >= DOP_LT && n->op <= DOP_GE) {
+            DxSort common;
+            if (!unify_int_sorts(n->lhs->sort, n->rhs->sort, force_math_int, &common, err, err_cap))
+                return 0;
+            if (common.kind == DX_SORT_LIT_INT)
+                common = force_math_int
+                             ? (DxSort){ .kind = DX_SORT_INT }
+                             : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+            resolve_lit_sort(n->lhs, common);
+            resolve_lit_sort(n->rhs, common);
+            n->sort = (DxSort){ .kind = DX_SORT_BOOL };
+            return 1;
+        }
+        if ((n->op >= DOP_BOR && n->op <= DOP_SHR) &&
+            (n->lhs->sort.kind == DX_SORT_INT || n->rhs->sort.kind == DX_SORT_INT)) {
+            snprintf(err, err_cap, "bitwise/shift operators are not supported on unbounded Int");
+            return 0;
+        }
+        {
+            DxSort common;
+            if (!unify_int_sorts(n->lhs->sort, n->rhs->sort, force_math_int, &common, err, err_cap))
+                return 0;
+            if (common.kind != DX_SORT_LIT_INT) {
+                resolve_lit_sort(n->lhs, common);
+                resolve_lit_sort(n->rhs, common);
+            }
+            n->sort = common;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int dx_parse_and_check(Arena *arena, const MirModule *mod, const char *expr,
+                       const DxVar *vars, uint32_t var_count,
+                       int force_math_int, int enforce_cap, int require_bool,
+                       DxNode **out, uint32_t *node_count_out,
+                       int *escalated_out, char *err_buf, size_t err_cap) {
+    if (escalated_out) *escalated_out = 0;
+    if (node_count_out) *node_count_out = 0;
+    DxParser dp = {
+        .arena = arena, .mod = mod, .p = expr,
+        .vars = vars, .var_count = var_count,
+        .force_math_int = force_math_int
+    };
+    DxNode *n = dx_parse_or(&dp);
+    dx_skip_ws(&dp);
+    if (!dp.failed && *dp.p != '\0') dx_fail(&dp, "trailing tokens in expression");
+    if (dp.failed) {
+        snprintf(err_buf, err_cap, "%s", dp.err);
+        return 0;
+    }
+    if (!dx_typecheck(n, force_math_int, err_buf, err_cap)) return 0;
+    if (require_bool && n->sort.kind != DX_SORT_BOOL) {
+        snprintf(err_buf, err_cap, "contract/delta expression must be boolean");
+        return 0;
+    }
+    if (node_count_out) *node_count_out = dp.nodes;
+    if (enforce_cap && dp.nodes > WKY_DELTA_MAX_NODES) {
+        if (escalated_out) *escalated_out = 1;
+        snprintf(err_buf, err_cap,
+                 "FULL_SPEC_REWRITE_AUDIT: delta expression uses %u nodes (cap is %u)",
+                 dp.nodes, WKY_DELTA_MAX_NODES);
+        return 0;
+    }
+    *out = n;
+    return 1;
+}
+
+void dx_collect_fields(Arena *arena, const DxNode *n,
+                       DxVar *out_vars, uint32_t *count, uint32_t max) {
+    if (!n) return;
+    if (n->kind == DX_FIELD && n->flat_sym) {
+        for (uint32_t i = 0; i < *count; ++i)
+            if (!strcmp(out_vars[i].name, n->flat_sym)) return;
+        if (*count < max) {
+            out_vars[*count] = (DxVar){
+                .name = arena_strdup(arena, n->flat_sym),
+                .sort = n->sort,
+                .mir_type = n->mir_type
+            };
+            (*count)++;
+        }
+        return;
+    }
+    dx_collect_fields(arena, n->lhs, out_vars, count, max);
+    dx_collect_fields(arena, n->rhs, out_vars, count, max);
+}
+
+static const DxNode *find_subst(const char *name, const DxSubst *substs, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!strcmp(substs[i].name, name)) return substs[i].expr;
+    }
+    return NULL;
+}
+
+static DxSort effective_sort(const DxNode *n) {
+    if (n->sort.kind == DX_SORT_LIT_INT)
+        return (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+    return n->sort;
+}
+
+void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
+                    const DxSubst *substs, uint32_t subst_count) {
+    if (!n) { fputs("false", f); return; }
+    DxSort src = effective_sort(n);
+    if (n->sort.kind == DX_SORT_LIT_INT) {
+        if (target.kind == DX_SORT_INT) {
+            fprintf(f, "%llu", (unsigned long long)n->uval);
+        } else if (target.kind == DX_SORT_BV) {
+            if (n->kind == DX_INT) {
+                fprintf(f, "(_ bv%llu %u)", (unsigned long long)n->uval, target.width);
+            } else {
+                DxNode tmp = *n;
+                tmp.sort = target;
+                dx_emit_smt(f, &tmp, var_prefix, substs, subst_count);
+            }
+        } else {
+            dx_emit_smt(f, n, var_prefix, substs, subst_count);
+        }
+        return;
+    }
+    if (target.kind == DX_SORT_BV && src.kind == DX_SORT_BV && target.width > src.width) {
+        uint32_t diff = target.width - src.width;
+        fprintf(f, "((_ %s %u) ", src.is_signed ? "sign_extend" : "zero_extend", diff);
+        dx_emit_smt(f, n, var_prefix, substs, subst_count);
+        fputc(')', f);
+        return;
+    }
+    dx_emit_smt(f, n, var_prefix, substs, subst_count);
+}
+
+void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
+                 const DxSubst *substs, uint32_t subst_count) {
+    if (!n) { fputs("false", f); return; }
+    const char *pfx = var_prefix ? var_prefix : "v_";
+    switch (n->kind) {
+    case DX_BOOL:
+        fputs(n->uval ? "true" : "false", f);
+        break;
+    case DX_INT: {
+        DxSort s = effective_sort(n);
+        if (s.kind == DX_SORT_INT)
+            fprintf(f, "%llu", (unsigned long long)n->uval);
+        else
+            fprintf(f, "(_ bv%llu %u)", (unsigned long long)n->uval, s.width);
+        break;
+    }
+    case DX_VAR: {
+        if (n->is_raw_smt) {
+            fputs(n->name, f);
+            break;
+        }
+        const DxNode *sub = find_subst(n->name, substs, subst_count);
+        if (sub) {
+            dx_emit_smt_as(f, sub, effective_sort(n), var_prefix, NULL, 0);
+        } else {
+            fprintf(f, "%s%s", pfx, n->name);
+        }
+        break;
+    }
+    case DX_FIELD:
+        fprintf(f, "%s%s", pfx, n->flat_sym ? n->flat_sym : "field");
+        break;
+    case DX_UNOP: {
+        DxSort s = effective_sort(n);
+        if (n->op == DOP_NOT) {
+            fputs("(not ", f);
+            dx_emit_smt(f, n->lhs, var_prefix, substs, subst_count);
+            fputc(')', f);
+        } else if (n->op == DOP_BNOT) {
+            fputs("(bvnot ", f);
+            dx_emit_smt_as(f, n->lhs, s, var_prefix, substs, subst_count);
+            fputc(')', f);
+        } else {
+            fputs(s.kind == DX_SORT_INT ? "(- " : "(bvneg ", f);
+            dx_emit_smt_as(f, n->lhs, s, var_prefix, substs, subst_count);
+            fputc(')', f);
+        }
+        break;
+    }
+    case DX_BINOP: {
+        if (n->op == DOP_OR || n->op == DOP_AND) {
+            fprintf(f, "(%s ", n->op == DOP_OR ? "or" : "and");
+            dx_emit_smt(f, n->lhs, var_prefix, substs, subst_count);
+            fputc(' ', f);
+            dx_emit_smt(f, n->rhs, var_prefix, substs, subst_count);
+            fputc(')', f);
+            break;
+        }
+        if ((n->op == DOP_EQ || n->op == DOP_NE) &&
+            n->lhs->sort.kind == DX_SORT_BOOL && n->rhs->sort.kind == DX_SORT_BOOL) {
+            fprintf(f, "(%s ", n->op == DOP_EQ ? "=" : "distinct");
+            dx_emit_smt(f, n->lhs, var_prefix, substs, subst_count);
+            fputc(' ', f);
+            dx_emit_smt(f, n->rhs, var_prefix, substs, subst_count);
+            fputc(')', f);
+            break;
+        }
+        DxSort ls = effective_sort(n->lhs), rs = effective_sort(n->rhs);
+        DxSort cs = effective_sort(n);
+        if (n->op >= DOP_EQ && n->op <= DOP_GE) {
+            if (n->lhs->sort.kind == DX_SORT_LIT_INT) cs = rs;
+            else if (n->rhs->sort.kind == DX_SORT_LIT_INT) cs = ls;
+            else if (ls.kind == DX_SORT_BV && rs.kind == DX_SORT_BV)
+                cs = ls.width >= rs.width ? ls : rs;
+            else cs = ls;
+        }
+        int is_int = (cs.kind == DX_SORT_INT);
+        int is_sgn = (cs.kind == DX_SORT_BV && cs.is_signed);
+        const char *op = "=";
+        switch (n->op) {
+        case DOP_EQ:   op = "="; break;
+        case DOP_NE:   op = "distinct"; break;
+        case DOP_LT:   op = is_int ? "<"   : (is_sgn ? "bvslt" : "bvult"); break;
+        case DOP_LE:   op = is_int ? "<="  : (is_sgn ? "bvsle" : "bvule"); break;
+        case DOP_GT:   op = is_int ? ">"   : (is_sgn ? "bvsgt" : "bvugt"); break;
+        case DOP_GE:   op = is_int ? ">="  : (is_sgn ? "bvsge" : "bvuge"); break;
+        case DOP_BOR:  op = "bvor"; break;
+        case DOP_BXOR: op = "bvxor"; break;
+        case DOP_BAND: op = "bvand"; break;
+        case DOP_SHL:  op = "bvshl"; break;
+        case DOP_SHR:  op = is_sgn ? "bvashr" : "bvlshr"; break;
+        case DOP_ADD:  op = is_int ? "+"   : "bvadd"; break;
+        case DOP_SUB:  op = is_int ? "-"   : "bvsub"; break;
+        case DOP_MUL:  op = is_int ? "*"   : "bvmul"; break;
+        case DOP_DIV:  op = is_int ? "div" : (is_sgn ? "bvsdiv" : "bvudiv"); break;
+        case DOP_MOD:  op = is_int ? "mod" : (is_sgn ? "bvsrem" : "bvurem"); break;
+        default: break;
+        }
+        fprintf(f, "(%s ", op);
+        dx_emit_smt_as(f, n->lhs, cs, var_prefix, substs, subst_count);
+        fputc(' ', f);
+        dx_emit_smt_as(f, n->rhs, cs, var_prefix, substs, subst_count);
+        fputc(')', f);
+        break;
+    }
+    }
+}
+
+WkyZ3Status wky_z3_check_smt(const char *smt_source,
+                             char *counterexample, size_t ce_cap,
+                             char *err_buf, size_t err_cap) {
+    char smt_path[] = "/tmp/wky_smt_XXXXXX";
+    int fd = mkstemp(smt_path);
+    if (fd < 0) {
+        snprintf(err_buf, err_cap, "cannot create temp SMT file: %s", strerror(errno));
+        return WKY_Z3_ERROR;
+    }
+    size_t slen = strlen(smt_source);
+    size_t written = 0;
+    while (written < slen) {
+        ssize_t w = write(fd, smt_source + written, slen - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(smt_path);
+            snprintf(err_buf, err_cap, "failed writing SMT query: %s", strerror(errno));
+            return WKY_Z3_ERROR;
+        }
+        written += (size_t)w;
+    }
+    close(fd);
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        unlink(smt_path);
+        snprintf(err_buf, err_cap, "pipe failed: %s", strerror(errno));
+        return WKY_Z3_ERROR;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+    char *argv[] = { "z3", "-T:10", "-smt2", smt_path, NULL };
+    pid_t pid;
+    int sr = posix_spawnp(&pid, "z3", &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pipefd[1]);
+    if (sr != 0) {
+        close(pipefd[0]);
+        unlink(smt_path);
+        snprintf(err_buf, err_cap, "failed to launch z3 SMT solver: %s (fail-closed)", strerror(sr));
+        return WKY_Z3_ERROR;
+    }
+    char out[4096];
+    size_t total = 0;
+    ssize_t n;
+    while (total + 1 < sizeof(out) && (n = read(pipefd[0], out + total, sizeof(out) - 1 - total)) > 0)
+        total += (size_t)n;
+    out[total] = '\0';
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    unlink(smt_path);
+
+    if (!strncmp(out, "unsat", 5) &&
+        (out[5] == '\n' || out[5] == '\r' || out[5] == '\0' || out[5] == ' '))
+        return WKY_Z3_UNSAT;
+    if (!strncmp(out, "sat", 3) &&
+        (out[3] == '\n' || out[3] == '\r' || out[3] == '\0' || out[3] == ' ')) {
+        if (counterexample && ce_cap) {
+            size_t j = 0;
+            for (size_t i = 0; i < total && j + 1 < ce_cap; ++i) {
+                char ch = (out[i] == '\n' || out[i] == '\r') ? ' ' : out[i];
+                if (ch == ' ' && j > 0 && counterexample[j - 1] == ' ') continue;
+                counterexample[j++] = ch;
+            }
+            counterexample[j] = '\0';
+        }
+        return WKY_Z3_SAT;
+    }
+    snprintf(err_buf, err_cap, "z3 did not return unsat/sat (fail-closed): %.200s", out);
+    return WKY_Z3_ERROR;
+}

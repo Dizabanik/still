@@ -225,7 +225,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode == 0 and "ret > x" in r.stdout, f"{r.stdout}\n{r.stderr}"
 
-        # 10. Parameter rename rejected
+        # 10. Parameter rename rejected without embed/project
         r = run_still(
             ["--anchor-base", "old.wky", "new.wky"],
             tmp,
@@ -236,7 +236,249 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode != 0 and "renamed" in r.stderr, r.stderr
 
-    print("PASS: anti-gaming (RingBuffer Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, param rename)")
+        # 11. Typed signed i32 delta & body contract verification (--verify-contracts)
+        # 11a. Signed i32 negative counterexample proves signed BV semantics (not unsigned!)
+        r = run_still(
+            ["--anchor-base", "old.wky", "--delta-file", "d.wdelta", "new.wky"],
+            tmp,
+            {
+                "old.wky": "@boundary\n@requires(x >= 0)\n@ensures(ret >= 0)\npub fn id_s(i32 x) -> i32 { return x; }\n",
+                "new.wky": "@boundary\n@requires(x >= -1)\n@ensures(ret >= -1)\npub fn id_s(i32 x) -> i32 { return x; }\n",
+                "d.wdelta": "function: id_s;\nrelax_outputs: |x, ret| x >= 0 && ret == -1;\n",
+            },
+        )
+        assert r.returncode == 0 and "ret == -1" in r.stdout, f"signed delta failed:\n{r.stdout}\n{r.stderr}"
+
+        # 11b. RingBuffer body: bad `return idx;` violates @ensures(ret < cap); fixed `idx & (cap - 1)` passes!
+        r = run_still(["--verify-contracts", "bad_rb.wky"], tmp, {"bad_rb.wky": old_rb})
+        assert r.returncode != 0 and "postcondition @ensures(ret < cap)" in r.stderr, r.stderr
+
+        r = run_still(["--verify-contracts", "good_rb.wky"], tmp, {"good_rb.wky": new_rb})
+        assert r.returncode == 0, f"good RingBuffer body failed:\n{r.stderr}"
+
+        # 11c. Signed i32 overflow caught under @no_abort; guarded version passes
+        r = run_still(
+            ["--verify-contracts", "ov.wky"], tmp,
+            {"ov.wky": "@boundary\npub fn inc(i32 x) -> i32 { return x + 1; }\n"},
+        )
+        assert r.returncode != 0 and "signed ADD may overflow" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "ov_ok.wky"], tmp,
+            {"ov_ok.wky": "@boundary\n@requires(x < 2147483647)\npub fn inc(i32 x) -> i32 { return x + 1; }\n"},
+        )
+        assert r.returncode == 0, r.stderr
+
+        # 11d. Signed INT_MIN / -1 UB caught even when y != 0; guarded version passes
+        r = run_still(
+            ["--verify-contracts", "sdiv.wky"], tmp,
+            {"sdiv.wky": "@boundary\n@requires(y != 0)\npub fn sd(i32 x, i32 y) -> i32 { return x / y; }\n"},
+        )
+        assert r.returncode != 0 and "INT_MIN / -1" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "sdiv_ok.wky"], tmp,
+            {"sdiv_ok.wky": "@boundary\n@requires(y != 0 && !(x == -2147483648 && y == -1))\npub fn sd(i32 x, i32 y) -> i32 { return x / y; }\n"},
+        )
+        assert r.returncode == 0, r.stderr
+
+        # 11e. Unsigned div-by-zero & shift >= bit width caught under @no_abort
+        r = run_still(
+            ["--verify-contracts", "div0.wky"], tmp,
+            {"div0.wky": "@boundary\npub fn d(u64 a, u64 b) -> u64 { return a / b; }\n"},
+        )
+        assert r.returncode != 0 and "division/modulo by zero" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "shl.wky"], tmp,
+            {"shl.wky": "@boundary\npub fn sh(u64 a, u64 s) -> u64 { return a << s; }\n"},
+        )
+        assert r.returncode != 0 and "shift count >= bit width" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "shl_ok.wky"], tmp,
+            {"shl_ok.wky": "@boundary\n@requires(s < 64)\npub fn sh(u64 a, u64 s) -> u64 { return a << s; }\n"},
+        )
+        assert r.returncode == 0, r.stderr
+
+        # 11f. Branching + short-circuit && + modular callee @requires/@ensures
+        r = run_still(
+            ["--verify-contracts", "max.wky"], tmp,
+            {
+                "max.wky": (
+                    "@boundary\n"
+                    "@ensures((ret == a || ret == b) && ret >= a && ret >= b)\n"
+                    "pub fn umax(u64 a, u64 b) -> u64 {\n"
+                    "    if (a >= b) { return a; }\n"
+                    "    return b;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode == 0, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "logic.wky"], tmp,
+            {
+                "logic.wky": (
+                    "@boundary\n"
+                    "@ensures(ret == 0 || (a > 0 && b > 0))\n"
+                    "pub fn both_pos(u64 a, u64 b) -> u64 {\n"
+                    "    if (a > 0 && b > 0) { return 1; }\n"
+                    "    return 0;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode == 0, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "caller_bad.wky"], tmp,
+            {
+                "caller_bad.wky": (
+                    "@boundary\n@requires(d != 0)\n@ensures(ret == n / d)\n"
+                    "pub fn sdiv(u64 n, u64 d) -> u64 { return n / d; }\n"
+                    "@boundary\n"
+                    "pub fn bad(u64 n, u64 d) -> u64 { return sdiv(n, d); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "callee 'sdiv' @requires(d != 0)" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "caller_ok.wky"], tmp,
+            {
+                "caller_ok.wky": (
+                    "@boundary\n@requires(d != 0)\n@ensures(ret == n / d)\n"
+                    "pub fn sdiv(u64 n, u64 d) -> u64 { return n / d; }\n"
+                    "@boundary\n@ensures(d == 0 || ret == n / d)\n"
+                    "pub fn ok(u64 n, u64 d) -> u64 {\n"
+                    "    if (d != 0) { return sdiv(n, d); }\n"
+                    "    return 0;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode == 0, r.stderr
+
+        # 11g. Loop inside @boundary fails closed (does not falsely report verified)
+        r = run_still(
+            ["--verify-contracts", "loop.wky"], tmp,
+            {
+                "loop.wky": (
+                    "@boundary\npub fn spin(u64 n) -> u64 {\n"
+                    "    while (n > 0) { n = n - 1; }\n"
+                    "    return n;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "loop detected" in r.stderr, r.stderr
+
+        # 12. embed / project API-refactor refinement + injectivity + logic: int
+        old_api = "@boundary\n@requires(cap > 0)\n@ensures(ret == cap)\npub fn get_cap(u64 cap) -> u64 { return cap; }\n"
+        new_api = "@boundary\n@requires(size > 0)\n@ensures(ret == size + 1)\npub fn get_cap(u64 size) -> u64 { return size + 1; }\n"
+
+        # 12a. Non-injective embed rejected (cap * 2 wraps mod 2^64!)
+        r = run_still(
+            ["--anchor-base", "old.wky", "--delta-file", "d.wdelta", "new.wky"],
+            tmp,
+            {
+                "old.wky": old_api,
+                "new.wky": new_api,
+                "d.wdelta": "function: get_cap;\nembed: size = cap * 2;\nproject: ret - 1;\n",
+            },
+        )
+        assert r.returncode != 0 and "NOT injective" in r.stderr, r.stderr
+
+        # 12b. Valid injective embed + exact project renders verbatim on Delta Card!
+        r = run_still(
+            ["--anchor-base", "old.wky", "--delta-file", "d.wdelta", "new.wky"],
+            tmp,
+            {
+                "old.wky": old_api,
+                "new.wky": new_api,
+                "d.wdelta": "function: get_cap;\nembed: size = cap;\nproject: ret - 1;\n",
+            },
+        )
+        assert r.returncode == 0, f"embed+project failed:\n{r.stderr}"
+        assert "size = cap" in r.stdout and "ret - 1" in r.stdout, r.stdout
+
+        # 12c. Same `size = cap * 2` under `logic: int;` IS injective on unbounded Int!
+        r = run_still(
+            ["--anchor-base", "old.wky", "--delta-file", "d.wdelta", "new.wky"],
+            tmp,
+            {
+                "old.wky": "@boundary\n@requires(cap > 0)\n@ensures(ret == cap)\npub fn dbl(u64 cap) -> u64 { return cap; }\n",
+                "new.wky": "@boundary\n@requires(size > 0)\n@ensures(ret == size)\npub fn dbl(u64 size) -> u64 { return size; }\n",
+                "d.wdelta": "function: dbl;\nlogic: int;\nembed: size = cap * 2;\nproject: ret / 2;\n",
+            },
+        )
+        assert r.returncode == 0, f"logic: int embed failed:\n{r.stderr}"
+
+        # 12d. Simultaneous rename (embed) + breaking drop_inputs
+        r = run_still(
+            ["--anchor-base", "old.wky", "--delta-file", "d.wdelta", "new.wky"],
+            tmp,
+            {
+                "old.wky": "@boundary\n@requires(true)\npub fn g(u64 cap) -> u64 { return cap; }\n",
+                "new.wky": "@boundary\n@requires(size > 0)\npub fn g(u64 size) -> u64 { return size; }\n",
+                "d.wdelta": "function: g;\nembed: size = cap;\ndrop_inputs: |cap| cap == 0;\n",
+            },
+        )
+        assert r.returncode == 0 and "cap == 0" in r.stdout and "size = cap" in r.stdout, f"{r.stdout}\n{r.stderr}"
+
+        # 13. Transitive @effects widening caught (pure @boundary calling @effects(fs) or own() helper)
+        r = run_still(
+            ["--check-mir", "eff.wky"], tmp,
+            {
+                "eff.wky": (
+                    "@effects(fs)\nfn helper(u64 x) -> u64 { return x; }\n"
+                    "@boundary\npub fn f(u64 x) -> u64 { return helper(x); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "undeclared effects" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "eff_alloc.wky"], tmp,
+            {
+                "eff_alloc.wky": (
+                    "fn alloc_h() -> owner<u8> { return own(4); }\n"
+                    "@boundary\npub fn f() -> owner<u8> { return alloc_h(); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "undeclared effects" in r.stderr, r.stderr
+
+        # 14. Signed/unsigned same-width mixing rejected in delta DSL
+        r = run_still(
+            ["--anchor-base", "old.wky", "new.wky"],
+            tmp,
+            {
+                "old.wky": "@boundary\n@requires(a < b)\npub fn mix(i32 a, u32 b) -> i32 { return a; }\n",
+                "new.wky": "@boundary\n@requires(a <= b)\npub fn mix(i32 a, u32 b) -> i32 { return a; }\n",
+            },
+        )
+        assert r.returncode != 0 and "cannot mix signed and unsigned" in r.stderr, r.stderr
+
+        # 15. Fail-closed callee @requires when call passes unmodeled field/array expression
+        r = run_still(
+            ["--verify-contracts", "unmod_call.wky"],
+            tmp,
+            {
+                "unmod_call.wky": (
+                    "struct Box { u64 v; }\n"
+                    "@boundary\n@requires(x > 0)\n"
+                    "pub fn need_pos(u64 x) -> u64 { return x; }\n"
+                    "@boundary\n"
+                    "pub fn caller(Box b) -> u64 { return need_pos(b.v); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "callee 'need_pos' @requires(x > 0)" in r.stderr, r.stderr
+
+    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed)")
 
 
 if __name__ == "__main__":

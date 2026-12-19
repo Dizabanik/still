@@ -206,6 +206,7 @@ typedef struct MirAssurance {
     int has_unverified_ffi;
     int is_nondeterministic;
     int is_abort_on_oom;
+    int has_explicit_effects;
     const char *experiment_expires; /* "YYYY-MM-DD" or NULL */
     uint64_t space_c1;
     uint64_t space_c2;
@@ -520,6 +521,7 @@ int mir_paths_may_overlap(const MirPath *a, const MirPath *b, const MirFact *fac
 
 /* --- Canonical printing, hashing & taint (mir_print.c, mir_hash.c) --- */
 uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn);
+uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn);
 char *mir_print_module(Arena *arena, const MirModule *m);
 char *mir_print_func(Arena *arena, const MirFunc *fn);
 void mir_hash_func(const MirModule *m, const MirFunc *fn, char out_hex[65]);

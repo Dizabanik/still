@@ -1,0 +1,112 @@
+#ifndef STILL_DELTA_EXPR_H
+#define STILL_DELTA_EXPR_H
+
+#include "still/arena.h"
+#include "still/mir.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#define WKY_DELTA_MAX_NODES 20u
+
+typedef enum {
+    DX_SORT_UNKNOWN = 0,
+    DX_SORT_BOOL,
+    DX_SORT_BV,
+    DX_SORT_INT,
+    DX_SORT_LIT_INT
+} DxSortKind;
+
+typedef struct {
+    DxSortKind kind;
+    uint32_t width;   /* for DX_SORT_BV: 8, 16, 32, 64 */
+    int is_signed;    /* for DX_SORT_BV: 1 signed, 0 unsigned */
+} DxSort;
+
+typedef enum {
+    DX_BOOL = 0,
+    DX_INT,
+    DX_VAR,
+    DX_FIELD,
+    DX_UNOP,
+    DX_BINOP
+} DxKind;
+
+typedef enum {
+    DOP_NOT = 0, DOP_BNOT, DOP_NEG,
+    DOP_OR, DOP_AND,
+    DOP_EQ, DOP_NE, DOP_LT, DOP_LE, DOP_GT, DOP_GE,
+    DOP_BOR, DOP_BXOR, DOP_BAND,
+    DOP_SHL, DOP_SHR,
+    DOP_ADD, DOP_SUB, DOP_MUL, DOP_DIV, DOP_MOD
+} DxOp;
+
+typedef struct DxNode {
+    DxKind kind;
+    DxOp op;
+    uint64_t uval;
+    const char *name;
+    const char *field;
+    const char *flat_sym; /* for DX_FIELD: a__b */
+    int is_raw_smt;       /* emit `name` verbatim without var_prefix (for SSA subs) */
+    struct DxNode *lhs;
+    struct DxNode *rhs;
+    DxSort sort;
+    const MirType *mir_type;
+} DxNode;
+
+typedef struct {
+    const char *name;
+    const char *smt_name; /* optional override (e.g. "v_cap_a") */
+    DxSort sort;
+    const MirType *mir_type;
+} DxVar;
+
+typedef struct {
+    const char *name;
+    const DxNode *expr;
+} DxSubst;
+
+typedef enum {
+    WKY_Z3_UNSAT = 0,
+    WKY_Z3_SAT = 1,
+    WKY_Z3_ERROR = 2
+} WkyZ3Status;
+
+/* Derive exact SMT sort from a MirType. Returns 0 if unsupported in contract DSL. */
+int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out);
+
+/* Emit SMT-LIB2 sort syntax (e.g. "Bool", "(_ BitVec 32)", "Int"). */
+void dx_emit_sort(FILE *f, DxSort s);
+
+/* Parse and typecheck a contract/delta expression against `vars`.
+ * Rejects calls to helpers/P_old/P_new. Enforces WKY_DELTA_MAX_NODES if `enforce_cap`.
+ * Returns 1 on success, 0 on error (setting `*escalated_out = 1` if node cap exceeded). */
+int dx_parse_and_check(Arena *arena, const MirModule *mod, const char *expr,
+                       const DxVar *vars, uint32_t var_count,
+                       int force_math_int, int enforce_cap, int require_bool,
+                       DxNode **out, uint32_t *node_count_out,
+                       int *escalated_out, char *err_buf, size_t err_cap);
+
+/* Collect flattened field symbols referenced inside `n` into `out_vars` (deduplicated). */
+void dx_collect_fields(Arena *arena, const DxNode *n,
+                       DxVar *out_vars, uint32_t *count, uint32_t max);
+
+/* Emit SMT-LIB2 expression for `n`. Applies optional `substs` (matched by `DX_VAR.name`)
+ * and optional `var_prefix` (default "v_"). */
+void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
+                 const DxSubst *substs, uint32_t subst_count);
+
+/* Emit `n` coerced to `target` sort (handles BV width widening and literal coercion). */
+void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
+                    const DxSubst *substs, uint32_t subst_count);
+
+/* Launch Z3 (`z3 -T:10 -smt2`) on `smt_source`. Fail-closed on error/unknown/timeout. */
+WkyZ3Status wky_z3_check_smt(const char *smt_source,
+                             char *counterexample, size_t ce_cap,
+                             char *err_buf, size_t err_cap);
+
+/* Check structural equality of two DxSort values. */
+int dx_sorts_equal(DxSort a, DxSort b);
+
+#endif

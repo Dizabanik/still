@@ -4,478 +4,9 @@
 #include "still/delta_check.h"
 #include "still/driver.h"
 #include <ctype.h>
-#include <errno.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-extern char **environ;
-
-/* --- Strict 20-node Primitive Delta DSL AST --- */
-typedef enum {
-    DX_BOOL = 0,
-    DX_INT,
-    DX_VAR,
-    DX_FIELD,
-    DX_UNOP,
-    DX_BINOP
-} DxKind;
-
-typedef enum {
-    DOP_NOT = 0, DOP_BNOT, DOP_NEG,
-    DOP_OR, DOP_AND,
-    DOP_EQ, DOP_NE, DOP_LT, DOP_LE, DOP_GT, DOP_GE,
-    DOP_BOR, DOP_BXOR, DOP_BAND,
-    DOP_SHL, DOP_SHR,
-    DOP_ADD, DOP_SUB, DOP_MUL, DOP_DIV, DOP_MOD
-} DxOp;
-
-typedef struct DxNode {
-    DxKind kind;
-    DxOp op;
-    uint64_t uval;
-    const char *name;
-    const char *field;
-    struct DxNode *lhs;
-    struct DxNode *rhs;
-} DxNode;
-
-typedef struct {
-    Arena *arena;
-    const char *p;
-    uint32_t nodes;
-    const char *const *allowed_vars;
-    uint32_t allowed_count;
-    int allow_ret;
-    int is_bool_ctx;
-    char err[256];
-    int failed;
-} DxParser;
-
-static void dx_fail(DxParser *dp, const char *msg) {
-    if (!dp->failed) {
-        dp->failed = 1;
-        snprintf(dp->err, sizeof(dp->err), "%s", msg);
-    }
-}
-
-static void dx_skip_ws(DxParser *dp) {
-    while (*dp->p && isspace((unsigned char)*dp->p)) dp->p++;
-}
-
-static int dx_match(DxParser *dp, const char *tok) {
-    dx_skip_ws(dp);
-    size_t n = strlen(tok);
-    if (!strncmp(dp->p, tok, n)) {
-        if (n == 1 && (tok[0] == '&' || tok[0] == '|' || tok[0] == '<' || tok[0] == '>' || tok[0] == '=' || tok[0] == '!')) {
-            char nx = dp->p[1];
-            if ((tok[0] == '&' && nx == '&') || (tok[0] == '|' && nx == '|') ||
-                (tok[0] == '<' && (nx == '=' || nx == '<')) ||
-                (tok[0] == '>' && (nx == '=' || nx == '>')) ||
-                ((tok[0] == '=' || tok[0] == '!') && nx == '='))
-                return 0;
-        }
-        dp->p += n;
-        return 1;
-    }
-    return 0;
-}
-
-static DxNode *dx_new(DxParser *dp, DxKind k) {
-    dp->nodes++;
-    DxNode *n = arena_alloc(dp->arena, sizeof(*n));
-    memset(n, 0, sizeof(*n));
-    n->kind = k;
-    return n;
-}
-
-static int var_allowed(const DxParser *dp, const char *name) {
-    if (dp->allow_ret && !strcmp(name, "ret")) return 1;
-    for (uint32_t i = 0; i < dp->allowed_count; ++i) {
-        if (!strcmp(dp->allowed_vars[i], name)) return 1;
-    }
-    return 0;
-}
-
-static DxNode *dx_parse_or(DxParser *dp);
-
-static DxNode *dx_parse_primary(DxParser *dp) {
-    dx_skip_ws(dp);
-    if (dp->failed) return NULL;
-    if (*dp->p == '(') {
-        dp->p++;
-        DxNode *e = dx_parse_or(dp);
-        dx_skip_ws(dp);
-        if (*dp->p != ')') { dx_fail(dp, "expected ')'"); return NULL; }
-        dp->p++;
-        return e;
-    }
-    if (isdigit((unsigned char)*dp->p)) {
-        char *end = NULL;
-        unsigned long long v = strtoull(dp->p, &end, 0);
-        if (end == dp->p) { dx_fail(dp, "invalid integer literal"); return NULL; }
-        dp->p = end;
-        DxNode *n = dx_new(dp, DX_INT);
-        n->uval = v;
-        return n;
-    }
-    if (isalpha((unsigned char)*dp->p) || *dp->p == '_') {
-        const char *start = dp->p;
-        while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
-        size_t len = (size_t)(dp->p - start);
-        char *ident = arena_alloc(dp->arena, len + 1);
-        memcpy(ident, start, len);
-        ident[len] = '\0';
-        dx_skip_ws(dp);
-        if (*dp->p == '(') {
-            dx_fail(dp, "calls to helpers, P_old, or P_new are forbidden in the Primitive Delta DSL");
-            return NULL;
-        }
-        if (!strcmp(ident, "true") || !strcmp(ident, "false")) {
-            DxNode *n = dx_new(dp, DX_BOOL);
-            n->uval = (!strcmp(ident, "true")) ? 1 : 0;
-            return n;
-        }
-        if (!var_allowed(dp, ident)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "identifier '%s' is not a parameter of this boundary", ident);
-            dx_fail(dp, msg);
-            return NULL;
-        }
-        DxNode *n = dx_new(dp, DX_VAR);
-        n->name = ident;
-        while (dx_match(dp, ".")) {
-            dx_skip_ws(dp);
-            const char *fs = dp->p;
-            while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
-            size_t fl = (size_t)(dp->p - fs);
-            if (!fl) { dx_fail(dp, "expected field name after '.'"); return NULL; }
-            char *fn = arena_alloc(dp->arena, fl + 1);
-            memcpy(fn, fs, fl);
-            fn[fl] = '\0';
-            DxNode *proj = dx_new(dp, DX_FIELD);
-            proj->lhs = n;
-            proj->field = fn;
-            n = proj;
-        }
-        return n;
-    }
-    dx_fail(dp, "unexpected token in contract/delta expression");
-    return NULL;
-}
-
-static DxNode *dx_parse_unary(DxParser *dp) {
-    if (dx_match(dp, "!")) {
-        DxNode *n = dx_new(dp, DX_UNOP); n->op = DOP_NOT; n->lhs = dx_parse_unary(dp); return n;
-    }
-    if (dx_match(dp, "~")) {
-        DxNode *n = dx_new(dp, DX_UNOP); n->op = DOP_BNOT; n->lhs = dx_parse_unary(dp); return n;
-    }
-    if (dx_match(dp, "-")) {
-        DxNode *n = dx_new(dp, DX_UNOP); n->op = DOP_NEG; n->lhs = dx_parse_unary(dp); return n;
-    }
-    return dx_parse_primary(dp);
-}
-
-static DxNode *dx_parse_mul(DxParser *dp) {
-    DxNode *l = dx_parse_unary(dp);
-    for (;;) {
-        DxOp op;
-        if (dx_match(dp, "*")) op = DOP_MUL;
-        else if (dx_match(dp, "/")) op = DOP_DIV;
-        else if (dx_match(dp, "%")) op = DOP_MOD;
-        else break;
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_unary(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_add(DxParser *dp) {
-    DxNode *l = dx_parse_mul(dp);
-    for (;;) {
-        DxOp op;
-        if (dx_match(dp, "+")) op = DOP_ADD;
-        else if (dx_match(dp, "-")) op = DOP_SUB;
-        else break;
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_mul(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_shift(DxParser *dp) {
-    DxNode *l = dx_parse_add(dp);
-    for (;;) {
-        DxOp op;
-        if (dx_match(dp, "<<")) op = DOP_SHL;
-        else if (dx_match(dp, ">>")) op = DOP_SHR;
-        else break;
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_add(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_band(DxParser *dp) {
-    DxNode *l = dx_parse_shift(dp);
-    while (dx_match(dp, "&")) {
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_BAND; n->lhs = l; n->rhs = dx_parse_shift(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_bxor(DxParser *dp) {
-    DxNode *l = dx_parse_band(dp);
-    while (dx_match(dp, "^")) {
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_BXOR; n->lhs = l; n->rhs = dx_parse_band(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_bor(DxParser *dp) {
-    DxNode *l = dx_parse_bxor(dp);
-    while (dx_match(dp, "|")) {
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_BOR; n->lhs = l; n->rhs = dx_parse_bxor(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_cmp(DxParser *dp) {
-    DxNode *l = dx_parse_bor(dp);
-    for (;;) {
-        DxOp op;
-        if (dx_match(dp, "==")) op = DOP_EQ;
-        else if (dx_match(dp, "!=")) op = DOP_NE;
-        else if (dx_match(dp, "<=")) op = DOP_LE;
-        else if (dx_match(dp, ">=")) op = DOP_GE;
-        else if (dx_match(dp, "<")) op = DOP_LT;
-        else if (dx_match(dp, ">")) op = DOP_GT;
-        else break;
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_bor(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_and(DxParser *dp) {
-    DxNode *l = dx_parse_cmp(dp);
-    while (dx_match(dp, "&&")) {
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_AND; n->lhs = l; n->rhs = dx_parse_cmp(dp); l = n;
-    }
-    return l;
-}
-
-static DxNode *dx_parse_or(DxParser *dp) {
-    DxNode *l = dx_parse_and(dp);
-    while (dx_match(dp, "||")) {
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_OR; n->lhs = l; n->rhs = dx_parse_and(dp); l = n;
-    }
-    return l;
-}
-
-static int dx_is_bool_expr(const DxNode *n) {
-    if (!n) return 0;
-    if (n->kind == DX_BOOL) return 1;
-    if (n->kind == DX_UNOP && n->op == DOP_NOT) return 1;
-    if (n->kind == DX_BINOP) {
-        return n->op == DOP_OR || n->op == DOP_AND ||
-               (n->op >= DOP_EQ && n->op <= DOP_GE);
-    }
-    return 0;
-}
-
-static void emit_smt_expr(FILE *f, const DxNode *n) {
-    if (!n) { fputs("false", f); return; }
-    switch (n->kind) {
-    case DX_BOOL:
-        fputs(n->uval ? "true" : "false", f);
-        break;
-    case DX_INT:
-        fprintf(f, "(_ bv%llu 64)", (unsigned long long)n->uval);
-        break;
-    case DX_VAR:
-        fprintf(f, "v_%s", n->name);
-        break;
-    case DX_FIELD:
-        fprintf(f, "v_");
-        {
-            /* Flatten a.b into deterministic symbol name v_a__b */
-            const DxNode *cur = n;
-            const char *parts[16];
-            int pc = 0;
-            while (cur->kind == DX_FIELD && pc < 16) { parts[pc++] = cur->field; cur = cur->lhs; }
-            if (cur->kind == DX_VAR) fputs(cur->name, f);
-            for (int i = pc - 1; i >= 0; --i) fprintf(f, "__%s", parts[i]);
-        }
-        break;
-    case DX_UNOP:
-        if (n->op == DOP_NOT) { fputs("(not ", f); emit_smt_expr(f, n->lhs); fputc(')', f); }
-        else if (n->op == DOP_BNOT) { fputs("(bvnot ", f); emit_smt_expr(f, n->lhs); fputc(')', f); }
-        else { fputs("(bvneg ", f); emit_smt_expr(f, n->lhs); fputc(')', f); }
-        break;
-    case DX_BINOP: {
-        const char *op = NULL;
-        switch (n->op) {
-        case DOP_OR:   op = "or"; break;
-        case DOP_AND:  op = "and"; break;
-        case DOP_EQ:   op = "="; break;
-        case DOP_NE:   op = "distinct"; break;
-        case DOP_LT:   op = "bvult"; break;
-        case DOP_LE:   op = "bvule"; break;
-        case DOP_GT:   op = "bvugt"; break;
-        case DOP_GE:   op = "bvuge"; break;
-        case DOP_BOR:  op = "bvor"; break;
-        case DOP_BXOR: op = "bvxor"; break;
-        case DOP_BAND: op = "bvand"; break;
-        case DOP_SHL:  op = "bvshl"; break;
-        case DOP_SHR:  op = "bvlshr"; break;
-        case DOP_ADD:  op = "bvadd"; break;
-        case DOP_SUB:  op = "bvsub"; break;
-        case DOP_MUL:  op = "bvmul"; break;
-        case DOP_DIV:  op = "bvudiv"; break;
-        case DOP_MOD:  op = "bvurem"; break;
-        default:       op = "="; break;
-        }
-        fprintf(f, "(%s ", op);
-        emit_smt_expr(f, n->lhs);
-        fputc(' ', f);
-        emit_smt_expr(f, n->rhs);
-        fputc(')', f);
-        break;
-    }
-    }
-}
-
-static void collect_field_syms(Arena *arena, const DxNode *n,
-                               const char **syms, uint32_t *count, uint32_t max) {
-    if (!n) return;
-    if (n->kind == DX_FIELD) {
-        char buf[256];
-        size_t pos = 0;
-        const DxNode *cur = n;
-        const char *parts[16];
-        int pc = 0;
-        while (cur->kind == DX_FIELD && pc < 16) { parts[pc++] = cur->field; cur = cur->lhs; }
-        if (cur->kind == DX_VAR) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%s", cur->name);
-        for (int i = pc - 1; i >= 0 && pos + 2 < sizeof(buf); --i)
-            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "__%s", parts[i]);
-        for (uint32_t i = 0; i < *count; ++i)
-            if (!strcmp(syms[i], buf)) return;
-        if (*count < max) syms[(*count)++] = arena_strdup(arena, buf);
-        return;
-    }
-    collect_field_syms(arena, n->lhs, syms, count, max);
-    collect_field_syms(arena, n->rhs, syms, count, max);
-}
-
-static WkyDeltaStatus run_z3_equiv(Arena *arena,
-                                   const char *const *param_names, uint32_t param_count,
-                                   int allow_ret,
-                                   const DxNode *expected_lhs_a, const DxNode *expected_lhs_b,
-                                   const DxNode *expected_lhs_c, const DxNode *expected_lhs_d,
-                                   int is_relax,
-                                   const DxNode *delta_node,
-                                   char *counterexample, size_t ce_cap,
-                                   char *err_buf, size_t err_cap) {
-    char smt_path[] = "/tmp/wky_delta_XXXXXX";
-    int fd = mkstemp(smt_path);
-    if (fd < 0) {
-        snprintf(err_buf, err_cap, "cannot create temp SMT file: %s", strerror(errno));
-        return WKY_DELTA_SOLVER_ERROR;
-    }
-    FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(smt_path); return WKY_DELTA_SOLVER_ERROR; }
-
-    fputs("(set-logic QF_BV)\n", f);
-    for (uint32_t i = 0; i < param_count; ++i)
-        fprintf(f, "(declare-const v_%s (_ BitVec 64))\n", param_names[i]);
-    if (allow_ret)
-        fputs("(declare-const v_ret (_ BitVec 64))\n", f);
-    const char *fsyms[64];
-    uint32_t fcount = 0;
-    collect_field_syms(arena, expected_lhs_a, fsyms, &fcount, 64);
-    collect_field_syms(arena, expected_lhs_b, fsyms, &fcount, 64);
-    collect_field_syms(arena, expected_lhs_c, fsyms, &fcount, 64);
-    collect_field_syms(arena, expected_lhs_d, fsyms, &fcount, 64);
-    collect_field_syms(arena, delta_node, fsyms, &fcount, 64);
-    for (uint32_t i = 0; i < fcount; ++i)
-        fprintf(f, "(declare-const v_%s (_ BitVec 64))\n", fsyms[i]);
-
-    fputs("(define-fun actual_delta () Bool ", f);
-    if (!is_relax) {
-        /* P_old && !P_new */
-        fputs("(and ", f);
-        emit_smt_expr(f, expected_lhs_a);
-        fputs(" (not ", f);
-        emit_smt_expr(f, expected_lhs_b);
-        fputs("))", f);
-    } else {
-        /* P_old && P_new && Q_new && !Q_old */
-        fputs("(and ", f);
-        emit_smt_expr(f, expected_lhs_a);
-        fputc(' ', f);
-        emit_smt_expr(f, expected_lhs_b);
-        fputc(' ', f);
-        emit_smt_expr(f, expected_lhs_c);
-        fputs(" (not ", f);
-        emit_smt_expr(f, expected_lhs_d);
-        fputs("))", f);
-    }
-    fputs(")\n(define-fun claimed_delta () Bool ", f);
-    emit_smt_expr(f, delta_node);
-    fputs(")\n(assert (not (= claimed_delta actual_delta)))\n(check-sat)\n(get-model)\n", f);
-    fclose(f);
-
-    int pipefd[2];
-    if (pipe(pipefd) != 0) { unlink(smt_path); return WKY_DELTA_SOLVER_ERROR; }
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
-    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
-    char *argv[] = { "z3", "-T:10", "-smt2", smt_path, NULL };
-    pid_t pid;
-    int sr = posix_spawnp(&pid, "z3", &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(pipefd[1]);
-    if (sr != 0) {
-        close(pipefd[0]);
-        unlink(smt_path);
-        snprintf(err_buf, err_cap, "failed to launch z3 SMT solver: %s (fail-closed)", strerror(sr));
-        return WKY_DELTA_SOLVER_ERROR;
-    }
-    char out[4096];
-    size_t total = 0;
-    ssize_t n;
-    while (total + 1 < sizeof(out) && (n = read(pipefd[0], out + total, sizeof(out) - 1 - total)) > 0)
-        total += (size_t)n;
-    out[total] = '\0';
-    close(pipefd[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    unlink(smt_path);
-
-    if (!strncmp(out, "unsat", 5) &&
-        (out[5] == '\n' || out[5] == '\r' || out[5] == '\0' || out[5] == ' '))
-        return WKY_DELTA_OK;
-    if (!strncmp(out, "sat", 3) &&
-        (out[3] == '\n' || out[3] == '\r' || out[3] == '\0' || out[3] == ' ')) {
-        if (counterexample && ce_cap) {
-            /* Compact single-line model summary for diagnostic output. */
-            size_t j = 0;
-            for (size_t i = 0; i < total && j + 1 < ce_cap; ++i) {
-                char ch = out[i] == '\n' ? ' ' : out[i];
-                if (ch == ' ' && j > 0 && counterexample[j - 1] == ' ') continue;
-                counterexample[j++] = ch;
-            }
-            counterexample[j] = '\0';
-        }
-        return WKY_DELTA_REJECTED;
-    }
-    snprintf(err_buf, err_cap, "z3 did not return unsat/sat (fail-closed): %.200s", out);
-    return WKY_DELTA_SOLVER_ERROR;
-}
 
 static char *trim_ws(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
@@ -516,6 +47,57 @@ static int parse_lambda_or_expr(Arena *arena, char *raw,
     return 1;
 }
 
+static int parse_embed_list(Arena *arena, char *raw, WkyDeltaSpec *out,
+                            char *err_buf, size_t err_cap) {
+    raw = trim_ws(raw);
+    size_t elen = strlen(raw);
+    if (elen && raw[elen - 1] == ';') raw[--elen] = '\0';
+    char *cur = raw;
+    while (*cur) {
+        char *comma = strchr(cur, ',');
+        if (comma) *comma = '\0';
+        char *item = trim_ws(cur);
+        if (!*item) {
+            snprintf(err_buf, err_cap, "empty entry in embed clause");
+            return 0;
+        }
+        char *eq = strchr(item, '=');
+        if (!eq || eq[1] == '=') {
+            snprintf(err_buf, err_cap, "expected 'new_param = expr' in embed clause");
+            return 0;
+        }
+        *eq = '\0';
+        char *nm = trim_ws(item);
+        char *ex = trim_ws(eq + 1);
+        if (!*nm || !*ex) {
+            snprintf(err_buf, err_cap, "malformed 'new_param = expr' in embed clause");
+            return 0;
+        }
+        for (size_t k = 0; nm[k]; ++k) {
+            if (!isalnum((unsigned char)nm[k]) && nm[k] != '_') {
+                snprintf(err_buf, err_cap, "invalid parameter name '%s' in embed clause", nm);
+                return 0;
+            }
+        }
+        for (uint32_t k = 0; k < out->embed_count; ++k) {
+            if (!strcmp(out->embed_names[k], nm)) {
+                snprintf(err_buf, err_cap, "duplicate embed mapping for '%s'", nm);
+                return 0;
+            }
+        }
+        if (out->embed_count >= 16) {
+            snprintf(err_buf, err_cap, "too many embed mappings (max 16)");
+            return 0;
+        }
+        out->embed_names[out->embed_count] = arena_strdup(arena, nm);
+        out->embed_exprs[out->embed_count] = arena_strdup(arena, ex);
+        out->embed_count++;
+        if (!comma) break;
+        cur = comma + 1;
+    }
+    return out->embed_count > 0;
+}
+
 int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
                          char *err_buf, size_t err_cap) {
     memset(out, 0, sizeof(*out));
@@ -527,8 +109,8 @@ int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
         char *nl = strchr(cursor, '\n');
         if (nl) { *nl = '\0'; cursor = nl + 1; }
         else cursor += strlen(cursor);
-        char *hash = strstr(line, "//");
-        if (hash) *hash = '\0';
+        char *comment = strstr(line, "//");
+        if (comment) *comment = '\0';
         line = trim_ws(line);
         if (!*line) continue;
         char *colon = strchr(line, ':');
@@ -543,6 +125,16 @@ int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
             size_t n = strlen(val);
             if (n && val[n - 1] == ';') val[--n] = '\0';
             out->func_name = arena_strdup(arena, trim_ws(val));
+        } else if (!strcmp(key, "logic")) {
+            size_t n = strlen(val);
+            if (n && val[n - 1] == ';') val[--n] = '\0';
+            char *lv = trim_ws(val);
+            if (!strcmp(lv, "int")) out->use_math_int = 1;
+            else if (!strcmp(lv, "bv")) out->use_math_int = 0;
+            else {
+                snprintf(err_buf, err_cap, "unknown logic '%s' (expected 'bv' or 'int')", lv);
+                ok = 0;
+            }
         } else if (!strcmp(key, "drop_inputs")) {
             if (!parse_lambda_or_expr(arena, val, out->drop_params, &out->drop_param_count, &out->drop_expr)) {
                 snprintf(err_buf, err_cap, "malformed drop_inputs clause");
@@ -553,6 +145,15 @@ int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
                 snprintf(err_buf, err_cap, "malformed relax_outputs clause");
                 ok = 0;
             }
+        } else if (!strcmp(key, "embed")) {
+            if (!parse_embed_list(arena, val, out, err_buf, err_cap)) ok = 0;
+        } else if (!strcmp(key, "project")) {
+            const char *dummy_params[16];
+            uint32_t dummy_cnt = 0;
+            if (!parse_lambda_or_expr(arena, val, dummy_params, &dummy_cnt, &out->project_expr)) {
+                snprintf(err_buf, err_cap, "malformed project clause");
+                ok = 0;
+            }
         } else {
             snprintf(err_buf, err_cap, "unknown delta key '%s'", key);
             ok = 0;
@@ -560,40 +161,6 @@ int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
     }
     free(text);
     return ok;
-}
-
-static DxNode *parse_checked_expr(Arena *arena, const char *expr,
-                                  const char *const *vars, uint32_t vcount,
-                                  int allow_ret, int enforce_cap,
-                                  WkyDeltaStatus *status_out,
-                                  char *err_buf, size_t err_cap) {
-    DxParser dp = {
-        .arena = arena, .p = expr,
-        .allowed_vars = vars, .allowed_count = vcount,
-        .allow_ret = allow_ret
-    };
-    DxNode *n = dx_parse_or(&dp);
-    dx_skip_ws(&dp);
-    if (!dp.failed && *dp.p != '\0') dx_fail(&dp, "trailing tokens in expression");
-    if (dp.failed) {
-        snprintf(err_buf, err_cap, "%s", dp.err);
-        *status_out = WKY_DELTA_REJECTED;
-        return NULL;
-    }
-    if (!dx_is_bool_expr(n)) {
-        snprintf(err_buf, err_cap, "contract/delta expression must be boolean");
-        *status_out = WKY_DELTA_REJECTED;
-        return NULL;
-    }
-    if (enforce_cap && dp.nodes > WKY_DELTA_MAX_NODES) {
-        snprintf(err_buf, err_cap,
-                 "FULL_SPEC_REWRITE_AUDIT: delta expression uses %u nodes (cap is %u)",
-                 dp.nodes, WKY_DELTA_MAX_NODES);
-        *status_out = WKY_DELTA_ESCALATE_AUDIT;
-        return NULL;
-    }
-    *status_out = WKY_DELTA_OK;
-    return n;
 }
 
 static int from_deps_equal(const MirFunc *a, const MirFunc *b) {
@@ -635,6 +202,10 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
     if (oa->is_pure && !na->is_pure) ADD_ISSUE("dropped @effects(pure); ");
     if ((na->effect_mask & ~oa->effect_mask) != 0)
         ADD_ISSUE("widened @effects (0x%x -> 0x%x); ", oa->effect_mask, na->effect_mask);
+    uint32_t oeff = mir_func_effect_mask(old_m, old_f);
+    uint32_t neff = mir_func_effect_mask(new_m, new_f);
+    if ((neff & ~oeff) != 0)
+        ADD_ISSUE("widened transitive @effects (0x%x -> 0x%x); ", oeff, neff);
     if (!oa->is_draft && na->is_draft) ADD_ISSUE("added @draft; ");
     if (!oa->is_abort_on_oom && na->is_abort_on_oom) ADD_ISSUE("added @abort_on_oom; ");
     if (na->space_c1 > oa->space_c1 || na->space_c2 > oa->space_c2 || na->space_c0 > oa->space_c0)
@@ -651,7 +222,126 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
     #undef ADD_ISSUE
 }
 
+static void emit_var_decls(FILE *f, const DxVar *vars, uint32_t count, const char *pfx) {
+    for (uint32_t i = 0; i < count; ++i) {
+        fprintf(f, "(declare-const %s%s ", pfx, vars[i].name);
+        dx_emit_sort(f, vars[i].sort);
+        fputs(")\n", f);
+    }
+}
+
+static WkyDeltaStatus check_embed_injective(Arena *arena,
+                                            int use_math_int,
+                                            const DxVar *old_vars, uint32_t old_pc,
+                                            const DxNode *p_old,
+                                            const DxSubst *embed_substs, uint32_t new_pc,
+                                            const DxVar *new_vars,
+                                            const DxVar *fvars, uint32_t fcount,
+                                            const char *anchor_label, const char *fn_name,
+                                            char *err_buf, size_t err_cap) {
+    char *smt = NULL;
+    size_t smt_sz = 0;
+    FILE *f = open_memstream(&smt, &smt_sz);
+    if (!f) {
+        snprintf(err_buf, err_cap, "open_memstream failed");
+        return WKY_DELTA_SOLVER_ERROR;
+    }
+    fprintf(f, "(set-logic %s)\n", use_math_int ? "QF_NIA" : "QF_BV");
+    emit_var_decls(f, old_vars, old_pc, "a_");
+    emit_var_decls(f, old_vars, old_pc, "b_");
+    emit_var_decls(f, fvars, fcount, "a_");
+    emit_var_decls(f, fvars, fcount, "b_");
+
+    fputs("(assert ", f); dx_emit_smt(f, p_old, "a_", NULL, 0); fputs(")\n", f);
+    fputs("(assert ", f); dx_emit_smt(f, p_old, "b_", NULL, 0); fputs(")\n", f);
+    for (uint32_t j = 0; j < new_pc; ++j) {
+        fputs("(assert (= ", f);
+        dx_emit_smt_as(f, embed_substs[j].expr, new_vars[j].sort, "a_", NULL, 0);
+        fputc(' ', f);
+        dx_emit_smt_as(f, embed_substs[j].expr, new_vars[j].sort, "b_", NULL, 0);
+        fputs("))\n", f);
+    }
+    fputs("(assert (not (and", f);
+    for (uint32_t i = 0; i < old_pc; ++i) {
+        fprintf(f, " (= a_%s b_%s)", old_vars[i].name, old_vars[i].name);
+    }
+    if (old_pc == 0) fputs(" true", f);
+    fputs(")))\n(check-sat)\n(get-model)\n", f);
+    fclose(f);
+
+    char ce[512] = "";
+    WkyZ3Status zs = wky_z3_check_smt(smt, ce, sizeof(ce), err_buf, err_cap);
+    free(smt);
+    if (zs == WKY_Z3_UNSAT) return WKY_DELTA_OK;
+    if (zs == WKY_Z3_SAT) {
+        snprintf(err_buf, err_cap,
+                 "[%s] %s: embed refinement is NOT injective on P_old (counterexample: %s)",
+                 anchor_label, fn_name, ce);
+        return WKY_DELTA_REJECTED;
+    }
+    return WKY_DELTA_SOLVER_ERROR;
+}
+
+static WkyDeltaStatus check_equiv(int use_math_int,
+                                  const DxVar *old_vars, uint32_t old_pc,
+                                  int include_ret, DxSort ret_new_sort,
+                                  const DxVar *fvars, uint32_t fcount,
+                                  const DxNode *p_old, const DxNode *p_new,
+                                  const DxNode *q_new, const DxNode *q_old,
+                                  const DxSubst *embed_substs, uint32_t embed_cnt,
+                                  const DxSubst *proj_subst,
+                                  int is_relax,
+                                  const DxNode *delta_node,
+                                  char *ce, size_t ce_cap,
+                                  char *err_buf, size_t err_cap) {
+    char *smt = NULL;
+    size_t smt_sz = 0;
+    FILE *f = open_memstream(&smt, &smt_sz);
+    if (!f) {
+        snprintf(err_buf, err_cap, "open_memstream failed");
+        return WKY_DELTA_SOLVER_ERROR;
+    }
+    fprintf(f, "(set-logic %s)\n", use_math_int ? "QF_NIA" : "QF_BV");
+    emit_var_decls(f, old_vars, old_pc, "v_");
+    if (include_ret) {
+        fputs("(declare-const v_ret ", f);
+        dx_emit_sort(f, ret_new_sort);
+        fputs(")\n", f);
+    }
+    emit_var_decls(f, fvars, fcount, "v_");
+
+    fputs("(define-fun actual_delta () Bool ", f);
+    if (!is_relax) {
+        fputs("(and ", f);
+        dx_emit_smt(f, p_old, "v_", NULL, 0);
+        fputs(" (not ", f);
+        dx_emit_smt(f, p_new, "v_", embed_substs, embed_cnt);
+        fputs("))", f);
+    } else {
+        fputs("(and ", f);
+        dx_emit_smt(f, p_old, "v_", NULL, 0);
+        fputc(' ', f);
+        dx_emit_smt(f, p_new, "v_", embed_substs, embed_cnt);
+        fputc(' ', f);
+        dx_emit_smt(f, q_new, "v_", embed_substs, embed_cnt);
+        fputs(" (not ", f);
+        dx_emit_smt(f, q_old, "v_", proj_subst, proj_subst ? 1u : 0u);
+        fputs("))", f);
+    }
+    fputs(")\n(define-fun claimed_delta () Bool ", f);
+    dx_emit_smt(f, delta_node, "v_", NULL, 0);
+    fputs(")\n(assert (not (= claimed_delta actual_delta)))\n(check-sat)\n(get-model)\n", f);
+    fclose(f);
+
+    WkyZ3Status zs = wky_z3_check_smt(smt, ce, ce_cap, err_buf, err_cap);
+    free(smt);
+    if (zs == WKY_Z3_UNSAT) return WKY_DELTA_OK;
+    if (zs == WKY_Z3_SAT) return WKY_DELTA_REJECTED;
+    return WKY_DELTA_SOLVER_ERROR;
+}
+
 static void print_delta_card(FILE *out, const char *anchor_label, const MirFunc *fn,
+                             const WkyDeltaSpec *delta_opt,
                              const char *drop_text, const char *relax_text,
                              const char *assurance_issues, int weakened) {
     if (!out) return;
@@ -661,6 +351,18 @@ static void print_delta_card(FILE *out, const char *anchor_label, const MirFunc 
     fprintf(out, "║ Function:   %-56s ║\n", fn->name);
     fprintf(out, "║ Anchor:     %-56s ║\n", anchor_label);
     fprintf(out, "║                                                                      ║\n");
+    if (delta_opt && delta_opt->embed_count > 0) {
+        fprintf(out, "║ [i] API REFINEMENT (embed, proved injective on P_old):               ║\n");
+        for (uint32_t i = 0; i < delta_opt->embed_count; ++i) {
+            char line[128];
+            snprintf(line, sizeof(line), "%s = %s", delta_opt->embed_names[i], delta_opt->embed_exprs[i]);
+            fprintf(out, "║     %-64s ║\n", line);
+        }
+    }
+    if (delta_opt && delta_opt->project_expr) {
+        fprintf(out, "║ [i] OUTPUT PROJECTION (project):                                     ║\n");
+        fprintf(out, "║     %-64s ║\n", delta_opt->project_expr);
+    }
     if (drop_text && strcmp(drop_text, "false") != 0)
         fprintf(out, "║ [!] BREAKING SPEC DELTA (drop_inputs):                               ║\n"
                      "║     %-64s ║\n", drop_text);
@@ -682,6 +384,27 @@ static void print_delta_card(FILE *out, const char *anchor_label, const MirFunc 
     fprintf(out, "╚══════════════════════════════════════════════════════════════════════╝\n");
 }
 
+static int build_param_vars(const MirFunc *fn, int use_math_int,
+                            DxVar out_vars[16], uint32_t *out_pc,
+                            char *err_buf, size_t err_cap) {
+    uint32_t pc = fn->param_count < 16 ? fn->param_count : 16;
+    for (uint32_t i = 0; i < pc; ++i) {
+        DxSort s;
+        if (!dx_sort_from_mir_type(fn->params[i].type, use_math_int, &s)) {
+            snprintf(err_buf, err_cap, "%s: unsupported parameter type for '%s' in delta check",
+                     fn->name, fn->params[i].name);
+            return 0;
+        }
+        out_vars[i] = (DxVar){
+            .name = fn->params[i].name,
+            .sort = s,
+            .mir_type = fn->params[i].type
+        };
+    }
+    *out_pc = pc;
+    return 1;
+}
+
 WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        const char *anchor_label,
                                        const MirModule *anchor_mod,
@@ -689,7 +412,6 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        const WkyDeltaSpec *delta,
                                        FILE *card_out,
                                        char *err_buf, size_t err_cap) {
-    WkyDeltaStatus overall = WKY_DELTA_OK;
     for (const MirFunc *old_f = anchor_mod->funcs; old_f; old_f = old_f->next) {
         if (!old_f->is_pub && !old_f->assurance.is_boundary) continue;
         const MirFunc *new_f = mir_find_func(new_mod, old_f->name);
@@ -700,60 +422,218 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         char oh[65], nh[65];
         mir_hash_func(anchor_mod, old_f, oh);
         mir_hash_func(new_mod, new_f, nh);
-        if (!strcmp(oh, nh)) continue; /* 0 ms untouched boundary fast path */
+        if (!strcmp(oh, nh)) continue; /* 0 ms untouched boundary fast path (includes transitive taint!) */
 
-        /* 1. Check Assurance Tuple & origin contract weakening. */
         char issues[512] = "";
         int weakened = 0;
         check_assurance_diff(anchor_mod, old_f, new_mod, new_f, issues, sizeof(issues), &weakened);
 
-        /* 2. Check parameter list match (API refactor requires embed/project). */
-        if (old_f->param_count != new_f->param_count) {
-            snprintf(err_buf, err_cap,
-                     "[%s] %s: parameter count changed (%u -> %u); API refactors require embed/project refinement",
-                     anchor_label, old_f->name, old_f->param_count, new_f->param_count);
+        int matches_delta = delta && (!delta->func_name || !strcmp(delta->func_name, old_f->name));
+        const WkyDeltaSpec *fd = matches_delta ? delta : NULL;
+        int use_math_int = (fd && fd->use_math_int) ? 1 : 0;
+
+        /* Build typed variable environments for old and new boundaries. */
+        DxVar old_vars[17], new_vars[17];
+        uint32_t old_pc = 0, new_pc = 0;
+        if (!build_param_vars(old_f, use_math_int, old_vars, &old_pc, err_buf, err_cap) ||
+            !build_param_vars(new_f, use_math_int, new_vars, &new_pc, err_buf, err_cap)) {
             return WKY_DELTA_REJECTED;
         }
-        const char *pnames[16];
-        uint32_t pc = old_f->param_count < 16 ? old_f->param_count : 16;
-        for (uint32_t i = 0; i < pc; ++i) {
-            pnames[i] = old_f->params[i].name;
-            if (strcmp(old_f->params[i].name, new_f->params[i].name) != 0) {
-                snprintf(err_buf, err_cap,
-                         "[%s] %s: parameter %u renamed (%s -> %s); API refactors require embed/project refinement",
-                         anchor_label, old_f->name, i, old_f->params[i].name, new_f->params[i].name);
-                return WKY_DELTA_REJECTED;
+
+        int has_embed = fd && fd->embed_count > 0;
+        int sig_changed = (old_pc != new_pc);
+        if (!sig_changed) {
+            for (uint32_t i = 0; i < old_pc; ++i) {
+                if (strcmp(old_vars[i].name, new_vars[i].name) != 0 ||
+                    !dx_sorts_equal(old_vars[i].sort, new_vars[i].sort)) {
+                    sig_changed = 1;
+                    break;
+                }
             }
         }
+        if (sig_changed && !has_embed) {
+            if (old_pc != new_pc) {
+                snprintf(err_buf, err_cap,
+                         "[%s] %s: parameter count changed (%u -> %u); API refactors require embed/project refinement",
+                         anchor_label, old_f->name, old_pc, new_pc);
+            } else {
+                for (uint32_t i = 0; i < old_pc; ++i) {
+                    if (strcmp(old_vars[i].name, new_vars[i].name) != 0) {
+                        snprintf(err_buf, err_cap,
+                                 "[%s] %s: parameter %u renamed (%s -> %s); API refactors require embed/project refinement",
+                                 anchor_label, old_f->name, i, old_vars[i].name, new_vars[i].name);
+                        break;
+                    }
+                    if (!dx_sorts_equal(old_vars[i].sort, new_vars[i].sort)) {
+                        snprintf(err_buf, err_cap,
+                                 "[%s] %s: parameter '%s' type changed; API refactors require embed/project refinement",
+                                 anchor_label, old_f->name, old_vars[i].name);
+                        break;
+                    }
+                }
+            }
+            return WKY_DELTA_REJECTED;
+        }
+
+        DxSort old_ret_s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        DxSort new_ret_s = old_ret_s;
+        if (old_f->ret_type && old_f->ret_type->kind != MIR_TY_VOID)
+            dx_sort_from_mir_type(old_f->ret_type, use_math_int, &old_ret_s);
+        if (new_f->ret_type && new_f->ret_type->kind != MIR_TY_VOID)
+            dx_sort_from_mir_type(new_f->ret_type, use_math_int, &new_ret_s);
+
+        int has_project = fd && fd->project_expr != NULL;
+        if (!dx_sorts_equal(old_ret_s, new_ret_s) && !has_project) {
+            snprintf(err_buf, err_cap,
+                     "[%s] %s: return type changed; API refactors require project refinement",
+                     anchor_label, old_f->name);
+            return WKY_DELTA_REJECTED;
+        }
+
+        /* Parse embed mappings (if supplied). */
+        DxSubst embed_substs[16];
+        uint32_t embed_cnt = 0;
+        if (has_embed) {
+            for (uint32_t j = 0; j < new_pc; ++j) {
+                const char *expr_s = NULL;
+                for (uint32_t k = 0; k < fd->embed_count; ++k) {
+                    if (!strcmp(fd->embed_names[k], new_vars[j].name)) {
+                        expr_s = fd->embed_exprs[k];
+                        break;
+                    }
+                }
+                if (!expr_s) {
+                    snprintf(err_buf, err_cap,
+                             "[%s] %s: embed clause missing mapping for new parameter '%s'",
+                             anchor_label, old_f->name, new_vars[j].name);
+                    return WKY_DELTA_REJECTED;
+                }
+                int esc = 0;
+                DxNode *en = NULL;
+                if (!dx_parse_and_check(arena, anchor_mod, expr_s, old_vars, old_pc,
+                                        use_math_int, 1, 0, &en, NULL, &esc, err_buf, err_cap)) {
+                    return esc ? WKY_DELTA_ESCALATE_AUDIT : WKY_DELTA_REJECTED;
+                }
+                if (en->sort.kind != DX_SORT_LIT_INT) {
+                    if (new_vars[j].sort.kind == DX_SORT_BOOL && en->sort.kind != DX_SORT_BOOL) {
+                        snprintf(err_buf, err_cap,
+                                 "[%s] %s: embed expression for '%s' must be Bool",
+                                 anchor_label, old_f->name, new_vars[j].name);
+                        return WKY_DELTA_REJECTED;
+                    }
+                    if (new_vars[j].sort.kind == DX_SORT_BV &&
+                        (en->sort.kind != DX_SORT_BV || en->sort.width > new_vars[j].sort.width)) {
+                        snprintf(err_buf, err_cap,
+                                 "[%s] %s: embed expression for '%s' has incompatible type/width",
+                                 anchor_label, old_f->name, new_vars[j].name);
+                        return WKY_DELTA_REJECTED;
+                    }
+                    if (new_vars[j].sort.kind == DX_SORT_INT && en->sort.kind != DX_SORT_INT) {
+                        snprintf(err_buf, err_cap,
+                                 "[%s] %s: embed expression for '%s' must be Int",
+                                 anchor_label, old_f->name, new_vars[j].name);
+                        return WKY_DELTA_REJECTED;
+                    }
+                } else if (new_vars[j].sort.kind == DX_SORT_BOOL) {
+                    snprintf(err_buf, err_cap,
+                             "[%s] %s: integer literal cannot embed into Bool parameter '%s'",
+                             anchor_label, old_f->name, new_vars[j].name);
+                    return WKY_DELTA_REJECTED;
+                }
+                embed_substs[embed_cnt++] = (DxSubst){ .name = new_vars[j].name, .expr = en };
+            }
+            /* Reject extraneous embed names that do not exist in new_f. */
+            for (uint32_t k = 0; k < fd->embed_count; ++k) {
+                int found = 0;
+                for (uint32_t j = 0; j < new_pc; ++j)
+                    if (!strcmp(fd->embed_names[k], new_vars[j].name)) { found = 1; break; }
+                if (!found) {
+                    snprintf(err_buf, err_cap,
+                             "[%s] %s: embed clause references unknown parameter '%s'",
+                             anchor_label, old_f->name, fd->embed_names[k]);
+                    return WKY_DELTA_REJECTED;
+                }
+            }
+        }
+
+        /* Add `ret` for postcondition/relax_outputs/project environments. */
+        DxVar old_qvars[17], new_qvars[17], ret_only_vars[1];
+        memcpy(old_qvars, old_vars, sizeof(DxVar) * old_pc);
+        old_qvars[old_pc] = (DxVar){ .name = "ret", .sort = old_ret_s, .mir_type = old_f->ret_type };
+        memcpy(new_qvars, new_vars, sizeof(DxVar) * new_pc);
+        new_qvars[new_pc] = (DxVar){ .name = "ret", .sort = new_ret_s, .mir_type = new_f->ret_type };
+        ret_only_vars[0] = (DxVar){ .name = "ret", .sort = new_ret_s, .mir_type = new_f->ret_type };
+
+        DxVar delta_qvars[17];
+        memcpy(delta_qvars, old_vars, sizeof(DxVar) * old_pc);
+        delta_qvars[old_pc] = (DxVar){ .name = "ret", .sort = new_ret_s, .mir_type = new_f->ret_type };
 
         const char *p_old_s = old_f->requires_expr ? old_f->requires_expr : "true";
         const char *p_new_s = new_f->requires_expr ? new_f->requires_expr : "true";
         const char *q_old_s = old_f->ensures_expr ? old_f->ensures_expr : "true";
         const char *q_new_s = new_f->ensures_expr ? new_f->ensures_expr : "true";
+        const char *drop_s = (fd && fd->drop_expr) ? fd->drop_expr : "false";
+        const char *relax_s = (fd && fd->relax_expr) ? fd->relax_expr : "false";
 
-        int matches_delta = delta && (!delta->func_name || !strcmp(delta->func_name, old_f->name));
-        const char *drop_s = (matches_delta && delta->drop_expr) ? delta->drop_expr : "false";
-        const char *relax_s = (matches_delta && delta->relax_expr) ? delta->relax_expr : "false";
+        int esc = 0;
+        DxNode *p_old = NULL, *p_new = NULL, *q_old = NULL, *q_new = NULL;
+        DxNode *d_drop = NULL, *d_relax = NULL, *proj_node = NULL;
+        if (!dx_parse_and_check(arena, anchor_mod, p_old_s, old_vars, old_pc, use_math_int, 0, 1, &p_old, NULL, &esc, err_buf, err_cap) ||
+            !dx_parse_and_check(arena, new_mod, p_new_s, new_vars, new_pc, use_math_int, 0, 1, &p_new, NULL, &esc, err_buf, err_cap) ||
+            !dx_parse_and_check(arena, anchor_mod, q_old_s, old_qvars, old_pc + 1, use_math_int, 0, 1, &q_old, NULL, &esc, err_buf, err_cap) ||
+            !dx_parse_and_check(arena, new_mod, q_new_s, new_qvars, new_pc + 1, use_math_int, 0, 1, &q_new, NULL, &esc, err_buf, err_cap)) {
+            return WKY_DELTA_REJECTED;
+        }
+        if (has_project) {
+            if (!dx_parse_and_check(arena, new_mod, fd->project_expr, ret_only_vars, 1,
+                                    use_math_int, 1, 0, &proj_node, NULL, &esc, err_buf, err_cap))
+                return esc ? WKY_DELTA_ESCALATE_AUDIT : WKY_DELTA_REJECTED;
+            if (proj_node->sort.kind != DX_SORT_LIT_INT) {
+                if ((old_ret_s.kind == DX_SORT_BOOL) != (proj_node->sort.kind == DX_SORT_BOOL) ||
+                    (old_ret_s.kind == DX_SORT_INT) != (proj_node->sort.kind == DX_SORT_INT) ||
+                    (old_ret_s.kind == DX_SORT_BV && proj_node->sort.kind == DX_SORT_BV &&
+                     proj_node->sort.width > old_ret_s.width)) {
+                    snprintf(err_buf, err_cap,
+                             "[%s] %s: project expression has incompatible type/width for old return type",
+                             anchor_label, old_f->name);
+                    return WKY_DELTA_REJECTED;
+                }
+            }
+        }
+        if (!dx_parse_and_check(arena, anchor_mod, drop_s, old_vars, old_pc,
+                                use_math_int, 1, 1, &d_drop, NULL, &esc, err_buf, err_cap))
+            return esc ? WKY_DELTA_ESCALATE_AUDIT : WKY_DELTA_REJECTED;
+        if (!dx_parse_and_check(arena, anchor_mod, relax_s, delta_qvars, old_pc + 1,
+                                use_math_int, 1, 1, &d_relax, NULL, &esc, err_buf, err_cap))
+            return esc ? WKY_DELTA_ESCALATE_AUDIT : WKY_DELTA_REJECTED;
 
-        WkyDeltaStatus st = WKY_DELTA_OK;
-        DxNode *p_old = parse_checked_expr(arena, p_old_s, pnames, pc, 0, 0, &st, err_buf, err_cap);
-        if (!p_old) return st;
-        DxNode *p_new = parse_checked_expr(arena, p_new_s, pnames, pc, 0, 0, &st, err_buf, err_cap);
-        if (!p_new) return st;
-        DxNode *q_old = parse_checked_expr(arena, q_old_s, pnames, pc, 1, 0, &st, err_buf, err_cap);
-        if (!q_old) return st;
-        DxNode *q_new = parse_checked_expr(arena, q_new_s, pnames, pc, 1, 0, &st, err_buf, err_cap);
-        if (!q_new) return st;
+        /* Collect flattened field symbols across all participating expressions. */
+        DxVar fvars[64];
+        uint32_t fcount = 0;
+        dx_collect_fields(arena, p_old, fvars, &fcount, 64);
+        dx_collect_fields(arena, p_new, fvars, &fcount, 64);
+        dx_collect_fields(arena, q_old, fvars, &fcount, 64);
+        dx_collect_fields(arena, q_new, fvars, &fcount, 64);
+        dx_collect_fields(arena, d_drop, fvars, &fcount, 64);
+        dx_collect_fields(arena, d_relax, fvars, &fcount, 64);
+        dx_collect_fields(arena, proj_node, fvars, &fcount, 64);
+        for (uint32_t j = 0; j < embed_cnt; ++j)
+            dx_collect_fields(arena, embed_substs[j].expr, fvars, &fcount, 64);
 
-        /* Strictly enforce 20-node cap + zero-indirection on delta DSL! */
-        DxNode *d_drop = parse_checked_expr(arena, drop_s, pnames, pc, 0, 1, &st, err_buf, err_cap);
-        if (!d_drop) return st;
-        DxNode *d_relax = parse_checked_expr(arena, relax_s, pnames, pc, 1, 1, &st, err_buf, err_cap);
-        if (!d_relax) return st;
+        if (has_embed) {
+            WkyDeltaStatus ist = check_embed_injective(
+                arena, use_math_int, old_vars, old_pc, p_old,
+                embed_substs, new_pc, new_vars, fvars, fcount,
+                anchor_label, old_f->name, err_buf, err_cap);
+            if (ist != WKY_DELTA_OK) return ist;
+        }
 
+        DxSubst proj_subst = { .name = "ret", .expr = proj_node };
         char ce[512] = "";
-        st = run_z3_equiv(arena, pnames, pc, 0, p_old, p_new, NULL, NULL, 0, d_drop,
-                          ce, sizeof(ce), err_buf, err_cap);
+        WkyDeltaStatus st = check_equiv(
+            use_math_int, old_vars, old_pc, 0, new_ret_s, fvars, fcount,
+            p_old, p_new, NULL, NULL, embed_substs, embed_cnt, NULL,
+            0, d_drop, ce, sizeof(ce), err_buf, err_cap);
         if (st != WKY_DELTA_OK) {
             if (st == WKY_DELTA_REJECTED)
                 snprintf(err_buf, err_cap,
@@ -762,8 +642,11 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
             return st;
         }
         ce[0] = '\0';
-        st = run_z3_equiv(arena, pnames, pc, 1, p_old, p_new, q_new, q_old, 1, d_relax,
-                          ce, sizeof(ce), err_buf, err_cap);
+        st = check_equiv(
+            use_math_int, old_vars, old_pc, 1, new_ret_s, fvars, fcount,
+            p_old, p_new, q_new, q_old, embed_substs, embed_cnt,
+            has_project ? &proj_subst : NULL,
+            1, d_relax, ce, sizeof(ce), err_buf, err_cap);
         if (st != WKY_DELTA_OK) {
             if (st == WKY_DELTA_REJECTED)
                 snprintf(err_buf, err_cap,
@@ -772,14 +655,15 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
             return st;
         }
 
-        int has_breaking_spec = strcmp(drop_s, "false") != 0 || strcmp(relax_s, "false") != 0;
+        int has_breaking_spec = strcmp(drop_s, "false") != 0 || strcmp(relax_s, "false") != 0 ||
+                                has_embed || has_project;
         if (has_breaking_spec || weakened) {
-            print_delta_card(card_out, anchor_label, new_f, drop_s, relax_s, issues, weakened);
+            print_delta_card(card_out, anchor_label, new_f, fd, drop_s, relax_s, issues, weakened);
         }
         if (weakened) {
             snprintf(err_buf, err_cap, "[%s] %s: %s", anchor_label, new_f->name, issues);
             return WKY_DELTA_REJECTED;
         }
     }
-    return overall;
+    return WKY_DELTA_OK;
 }

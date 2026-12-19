@@ -4,6 +4,7 @@
 #include "still/arena.h"
 #include "still/compiler.h"
 #include "still/diagnostics.h"
+#include "still/contract_check.h"
 #include "still/delta_check.h"
 #include "still/driver.h"
 #include "still/lexer.h"
@@ -237,6 +238,7 @@ static void usage(const char *prog) {
            "  --build-mir                verify wky_mir, lower via mir_to_llvm, and link -o <exe>\n"
            "  --manifest <wky.toml>      optional project manifest (recommended for *-spec/*-impl projects)\n"
            "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
+           "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
            "  --anchor-base <file.wky>   verify exact contract delta against merge-base anchor (uses Z3)\n"
            "  --anchor-release <file.wky> verify exact contract delta against release-epoch anchor (uses Z3)\n"
            "  --delta-file <file.wdelta> ephemeral Primitive Delta DSL spec for breaking contract changes\n"
@@ -283,6 +285,7 @@ int main(int argc, char **argv) {
 	int build_mir = 0;
 	const char *manifest_path = NULL;
 	int strict_cert = 0;
+	int verify_contracts = 0;
 	const char *anchor_base = NULL;
 	const char *anchor_release = NULL;
 	const char *delta_file = NULL;
@@ -359,6 +362,8 @@ int main(int argc, char **argv) {
             manifest_path = argv[++i];
         } else if (strcmp(argv[i], "--strict-cert") == 0) {
             strict_cert = 1;
+        } else if (strcmp(argv[i], "--verify-contracts") == 0) {
+            verify_contracts = 1;
         } else if (strcmp(argv[i], "--anchor-base") == 0 && i + 1 < argc) {
             anchor_base = argv[++i];
         } else if (strcmp(argv[i], "--anchor-release") == 0 && i + 1 < argc) {
@@ -585,7 +590,7 @@ int main(int argc, char **argv) {
 		return rc;
 	}
 	if (emit_mir || check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
-	    strict_cert || anchor_base || anchor_release) {
+	    strict_cert || verify_contracts || anchor_base || anchor_release) {
 		char today_buf[16];
 		const char *today_iso = today_override;
 		if (!today_iso) {
@@ -606,7 +611,7 @@ int main(int argc, char **argv) {
 			mir->is_spec_package = (active_pkg.kind == WKY_PKG_SPEC);
 		}
 		int need_verify = check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
-		                  strict_cert || anchor_base || anchor_release;
+		                  strict_cert || verify_contracts || anchor_base || anchor_release;
 		int ok = need_verify ? mir_verify_module(mir, &diags) : 1;
 		if (emit_mir) {
 			char hash[65];
@@ -624,6 +629,16 @@ int main(int argc, char **argv) {
 			free(expanded);
 			arena_free(&a);
 			return 1;
+		}
+		if (verify_contracts || strict_cert) {
+			char cerr[1024] = "";
+			WkyContractStatus cs = wky_verify_module_contracts(&a, mir, verify_contracts, cerr, sizeof(cerr));
+			if (cs != WKY_CONTRACT_OK) {
+				fprintf(stderr, "still: contract verification FAILED (%d): %s\n", (int)cs, cerr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
 		}
 		if (anchor_base || anchor_release) {
 			WkyDeltaSpec dspec;

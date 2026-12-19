@@ -2,11 +2,10 @@
 #define STILL_DELTA_CHECK_H
 
 #include "still/arena.h"
+#include "still/delta_expr.h"
 #include "still/mir.h"
 #include <stddef.h>
 #include <stdio.h>
-
-#define WKY_DELTA_MAX_NODES 20u
 
 typedef enum {
     WKY_DELTA_OK = 0,
@@ -23,6 +22,13 @@ typedef struct WkyDeltaSpec {
     const char *relax_params[16];
     uint32_t relax_param_count;
     const char *relax_expr;
+    /* Data refinement for API refactors: embed: new_p = expr_over_old, ... */
+    const char *embed_names[16];
+    const char *embed_exprs[16];
+    uint32_t embed_count;
+    /* Return projection: project: old_ret_expr_over_new_ret */
+    const char *project_expr;
+    int use_math_int;
 } WkyDeltaSpec;
 
 /* Parse an ephemeral `.wdelta` sidecar file. Returns 1 on success, 0 on error. */
@@ -31,8 +37,8 @@ int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
 
 /* Verify `new_mod` against `anchor_mod` (labeled `anchor_label`, e.g.
  * "merge-base" or "release-epoch"), using optional `delta` for breaking
- * contract changes. Writes the rendered PR Delta Card (when changes exist)
- * to `card_out` (stdout if non-NULL). */
+ * contract changes and API-refactor `embed`/`project` refinement.
+ * Writes the rendered PR Delta Card (when changes exist) to `card_out`. */
 WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        const char *anchor_label,
                                        const MirModule *anchor_mod,

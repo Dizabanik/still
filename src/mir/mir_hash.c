@@ -7,12 +7,13 @@ void mir_hash_func(const MirModule *m, const MirFunc *fn, char out_hex[65]) {
     Arena tmp;
     arena_init(&tmp, 16384);
     uint32_t taint = mir_func_taint_mask(m, fn);
+    uint32_t eff = mir_func_effect_mask(m, fn);
     char header[256];
-    snprintf(header, sizeof(header), "wky_mir_fn v%u pkg=%s spec=%d taint=0x%x\n",
+    snprintf(header, sizeof(header), "wky_mir_fn v%u pkg=%s spec=%d taint=0x%x eff=0x%x\n",
              WKY_MIR_CHECKER_VERSION,
              m && m->package_name ? m->package_name : "",
              m ? m->is_spec_package : 0,
-             taint);
+             taint, eff);
     char *body = mir_print_func(&tmp, fn);
     size_t hlen = strlen(header), blen = strlen(body);
     char *buf = arena_alloc(&tmp, hlen + blen + 1);

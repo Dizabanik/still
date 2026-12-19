@@ -423,10 +423,49 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         return dst;
     }
     case NODE_BINARY_OP: {
+        int op = n->data.bin_op.op;
+        if (op == TOK_ANDAND || op == TOK_OROR) {
+            MirType *bool_ty = mir_type_prim(ctx->mod, MIR_TY_BOOL);
+            uint32_t dst = new_temp(ctx, bool_ty, line);
+            uint32_t lhs = lower_expr(ctx, n->data.bin_op.left);
+            uint32_t rhs_bb = mir_add_block(ctx->mod, ctx->fn, op == TOK_ANDAND ? "and_rhs" : "or_rhs");
+            uint32_t short_bb = mir_add_block(ctx->mod, ctx->fn, op == TOK_ANDAND ? "and_false" : "or_true");
+            uint32_t merge_bb = mir_add_block(ctx->mod, ctx->fn, "logic_merge");
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                .kind = MIR_TERM_COND_BR, .line = line,
+                .cond_local = lhs != MIR_NO_LOCAL ? lhs : 0,
+                .target = (op == TOK_ANDAND) ? rhs_bb : short_bb,
+                .else_target = (op == TOK_ANDAND) ? short_bb : rhs_bb
+            };
+            ctx->cur_bb = short_bb;
+            uint32_t cval = new_temp(ctx, bool_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_BOOL, .line = line, .dst_local = cval,
+                .int_imm = (op == TOK_OROR) ? 1 : 0
+            });
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_local(dst),
+                .has_src_path = 1, .src_path = mir_path_local(cval), .has_dst_overwrite = 1
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+            ctx->cur_bb = rhs_bb;
+            uint32_t rhs = lower_expr(ctx, n->data.bin_op.right);
+            if (rhs != MIR_NO_LOCAL) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_dst_path = 1, .dst_path = mir_path_local(dst),
+                    .has_src_path = 1, .src_path = mir_path_local(rhs), .has_dst_overwrite = 1
+                });
+            }
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+            ctx->cur_bb = merge_bb;
+            return dst;
+        }
         uint32_t l = lower_expr(ctx, n->data.bin_op.left);
         uint32_t r = lower_expr(ctx, n->data.bin_op.right);
         int is_cmp = 0, is_wrap = 0;
-        MirSubOp sub = (MirSubOp)tok_to_subop(n->data.bin_op.op, &is_cmp, &is_wrap);
+        MirSubOp sub = (MirSubOp)tok_to_subop(op, &is_cmp, &is_wrap);
         MirType *res_ty = is_cmp ? mir_type_prim(ctx->mod, MIR_TY_BOOL) : ty;
         uint32_t dst = new_temp(ctx, res_ty, line);
         MirInst in = {
@@ -1013,6 +1052,7 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
         fn->assurance.is_abort_on_oom = node->data.func.is_abort_on_oom;
         fn->assurance.is_strong_fault_rollback = 1;
         if (node->data.func.has_explicit_effects) {
+            fn->assurance.has_explicit_effects = 1;
             fn->assurance.effect_mask = node->data.func.effect_mask;
             fn->assurance.is_pure = (node->data.func.effect_mask == WKY_EFF_PURE);
         } else {
@@ -1037,6 +1077,7 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
         fn->assurance.is_fallible_alloc = node->data.func.is_fallible_alloc;
         fn->assurance.is_abort_on_oom = node->data.func.is_abort_on_oom;
         fn->assurance.is_strong_fault_rollback = node->data.func.is_strong_fault_rollback;
+        fn->assurance.has_explicit_effects = node->data.func.has_explicit_effects;
         fn->assurance.effect_mask = node->data.func.has_explicit_effects
             ? node->data.func.effect_mask
             : (node->data.func.is_pure ? WKY_EFF_PURE : WKY_EFF_ALLOC);
