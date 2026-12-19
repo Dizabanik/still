@@ -53,6 +53,12 @@ Use `--cpp-bitcode counter-bindings.bc` and
 `--link-bitcode counter-bindings.bc` to make the adapters available to Still's
 LLVM optimization passes. Use matching LLVM/Clang 21 bitcode.
 
+Measure the class boundary with `python3 scripts/bench_cpp.py`. The two Whisky
+builds and the native C++ build call the same separately compiled method and
+create the same C++ object. Whisky also validates and pins the resource. The
+runner checks a closed-form result, interleaves whole-process samples, and can
+write raw timings and artifact hashes with `--json`.
+
 The examples and sequence below describe the planned expansion, including inline
 header imports, stack-resident native objects and more general template APIs.
 
