@@ -171,6 +171,8 @@ add_test(NAME harness
 		-s ${CMAKE_SOURCE_DIR}/scripts/harness_tests -v)
 add_test(NAME c-struct-layout COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_c_struct_layout.py $<TARGET_FILE:still>)
+add_test(NAME c-callbacks COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_c_callbacks.py $<TARGET_FILE:still>)
 add_test(NAME cpp-classes COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_cpp_classes.py $<TARGET_FILE:still>)
 add_test(NAME source-layout COMMAND ${Python3_EXECUTABLE}

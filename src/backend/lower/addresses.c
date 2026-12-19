@@ -199,6 +199,10 @@ LLVMValueRef get_address(StillCompiler *c, ASTNode *n, LLVMTypeRef *out_type) {
     ASTNode *base=n->type==NODE_INDEX ? n->data.index.object : n->type==NODE_DEREF ? n->data.deref.expr :
         n->type==NODE_MEMBER_ACCESS ? n->data.member_access.object : NULL;
     Type *base_type=wky_expr_type(c,base);
+    if (base_type && base_type->kind == TYPE_CALLBACK) {
+        still_error(STILL_E_TYPE,n,"a callback cannot be dereferenced, indexed or used as a record");
+        exit(1);
+    }
     if (base_type && (base_type->kind==TYPE_PTR || base_type->kind==TYPE_AMP)) {
         int borrowed=base_type->borrowed;
         if (borrowed && n->type==NODE_INDEX) {
@@ -763,6 +767,8 @@ LLVMValueRef value_of_lvalue(StillCompiler *c, ASTNode *n) {
 		exit(1);
 	}
 	if (n->type == NODE_AMP) {
+        LLVMValueRef callback = wky_c_callback_address(c,n);
+        if (callback) return callback;
 		wky_require_mutable(c,n->data.deref.expr);
 		ASTNode *base = n->data.deref.expr;
 		while (base && (base->type == NODE_INDEX || base->type == NODE_DEREF || base->type == NODE_MEMBER_ACCESS)) {

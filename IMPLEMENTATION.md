@@ -281,6 +281,23 @@ cannot itself read freed memory; a stable guard prevents invalidation before any
 mutation, including reentrant calls. Ordinary references permit mutable aliases
 and must never acquire LLVM `noalias` solely from their type.
 
+## Native callback ABI
+
+Whisky can pass and receive typed C function pointers using
+`callback<Return, Args...>`. A callback may point to a public `@c_abi`
+function. Still emits direct indirect calls with matching signatures and a
+null check, and applies its stack address escape rules to callback arguments.
+The Clang header importer and export generator preserve callback prototypes
+and C record fields. The `c-callbacks` CTest group exercises native linking
+in both directions with C and C++ consumers. The callback benchmark
+compares loops dispatching the same separately compiled target.
+
+Opaque C records retain their native tag and can cross the boundary by pointer.
+Still rejects value operations that need their layout. C++ bindings can return
+selected classes as owned values and accept references to selected classes
+through pinned resources. Whisky's `@borrow` parameters extend the existing
+receiver escape analysis to named struct arguments.
+
 ## Source architecture refactor
 
 Compiler code is organized under `src/driver`, `src/frontend`, `src/backend`,

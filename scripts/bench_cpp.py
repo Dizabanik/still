@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--warmups", type=int, default=2)
+    parser.add_argument("--class-exchange", action="store_true",
+                        help="include an owned class return and a reference argument")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
@@ -48,14 +50,15 @@ def main():
     inputs = [str(args.rounds), str(args.seed)]
     with tempfile.TemporaryDirectory(prefix="still-bench-cpp-") as directory:
         work = Path(directory)
-        source = work / "cpp_counter.wky"
+        source = work / ("cpp_counter_exchange.wky" if args.class_exchange else "cpp_counter.wky")
         shutil.copyfile(SOURCES / source.name, source)
         (work / "implementation.cpp").write_text('#define WKY_BENCH_IMPLEMENTATION\n#include "cpp_counter.hpp"\n')
         run([args.clang, "-std=c++17", "-O3", "-c", "-I", SOURCES, "implementation.cpp", "-o", "native.o"], work)
         run([sys.executable, IMPORTER, SOURCES / "cpp_counter.hpp", "--clang", args.clang,
              "--class", "bench::Counter", "--cpp-bitcode", "binding.bc", "-o", "counter-bindings.wky"], work)
         run([args.clang, "-x", "ir", "-O3", "-c", "binding.bc", "-o", "binding.o"], work)
-        run([args.clang, "-std=c++17", "-O3", SOURCES / "cpp_counter.cpp", "native.o",
+        cxx_flags = ["-DWKY_BENCH_CLASS_EXCHANGE"] if args.class_exchange else []
+        run([args.clang, "-std=c++17", "-O3", *cxx_flags, SOURCES / "cpp_counter.cpp", "native.o",
              "-l" + ("c++" if sys.platform == "darwin" else "stdc++"), "-o", "cpp"], work)
         binaries = {"whisky_object": work / "whisky-object",
                     "whisky_bitcode": work / "whisky-bitcode", "cpp": work / "cpp"}
@@ -67,7 +70,8 @@ def main():
             expected = oracle(rounds, seed)
             for binary in binaries.values():
                 assert run([binary, str(rounds), str(seed)], work) == expected
-        report = {"rounds": args.rounds, "seed": args.seed, "platform": platform.platform(),
+        report = {"rounds": args.rounds, "seed": args.seed, "class_exchange": args.class_exchange,
+                  "platform": platform.platform(),
                   "clang": run([args.clang, "--version"], work).decode().splitlines()[0],
                   "still": run([still, "--version"], work).decode().strip(),
                   "sha256": {name: digest(path) for name, path in {
@@ -76,7 +80,7 @@ def main():
                       "binding_bitcode": work / "binding.bc", "native_object": work / "native.o",
                       **binaries}.items()},
                   "warmups": args.warmups, "cases": {name: [] for name in binaries},
-                  "native_work": "Same separately compiled C++ method and heap object. "
+                  "native_work": "Same separately compiled C++ method and native heap allocation pattern. "
                                  "Whisky includes resource validation, pinning and adapter calls."}
         rng = random.Random(253)
         if not args.verify_only:

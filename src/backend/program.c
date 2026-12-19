@@ -337,7 +337,7 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 	wky_validate_structs(c,root);
 	// Pass 2: Define struct bodies + populate the field table in one go.
 	for (ASTNode *scanner = cur; scanner; scanner = scanner->next) {
-		if (scanner->type != NODE_STRUCT_DECL)
+		if (scanner->type != NODE_STRUCT_DECL || scanner->data.struct_decl.is_opaque)
 			continue;
 		LLVMTypeRef struct_t =
 			LLVMGetTypeByName(c->module, scanner->data.struct_decl.name);

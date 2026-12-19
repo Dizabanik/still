@@ -34,3 +34,7 @@ python3 scripts/bench_semantics.py --still "$still" --rounds 2048 --result-round
   --verify-only --json "$build_dir/semantics-verification.json"
 python3 scripts/bench_cpp.py --still "$still" --rounds 2048 \
   --verify-only --json "$build_dir/cpp-classes-verification.json"
+python3 scripts/bench_cpp.py --still "$still" --rounds 2048 --class-exchange \
+  --verify-only --json "$build_dir/cpp-class-exchange-verification.json"
+python3 scripts/bench_callback.py --still "$still" --rounds 2048 \
+  --verify-only --json "$build_dir/c-callbacks-verification.json"

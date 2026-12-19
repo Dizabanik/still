@@ -36,7 +36,7 @@ zero initialization, pointer stability while growing, cleanup, and overflow.
 | Generics | Struct/impl specialization preserves field defaults, visibility, embedding, and associated constants. Symbolic applications in fields and method signatures specialize recursively. Template declarations and concrete value layouts receive separate checks. |
 | Interfaces | Explicit conformance checks signatures, effects and associated types. Static dispatch supports multiple bounds, generic functions and strictly more constrained inherent specializations. Dynamic dispatch supports owning boxes and copyable views over checked storage. |
 | Lifecycle | Named constructors, single struct destructors, and external resource callbacks integrate with affine moves, replacement, typed errors, scope exit and managed array shrink. |
-| C layout | Natural and packed layouts plus size, alignment and offset queries. Pointer and by-value calls between Whisky and native code, plus generated header bindings, run in the CTest matrix. |
+| C layout | Natural and packed layouts, opaque C handles, typed callbacks, and size, alignment and offset queries. CTest exercises pointer and by-value calls between Whisky and native code, including generated headers and bindings. |
 | Receivers | `self` passes a value; ordinary `self*` borrows a live value for the call. Explicit `ref<Point> self` supports `view.change(...)` and associated-call spelling. Const inline storage cannot bind a mutating receiver. |
 | Capacity | Struct fields, declaration/signature/impl registries, template registries and instance lists grow. Stress cases cover 180 structs, 620 signatures, 320 methods, 70 templates and 96 instances. Generated names and embedding paths are not truncated into fixed buffers. |
 
@@ -76,8 +76,10 @@ pin. Stack receivers need no descriptor
 or pin. Mutable aliases are allowed and receive no inferred LLVM `noalias`.
 Coroutines must use a checked reference rather than suspend a `self*` borrow.
 
-An explicitly `@unsafe`/`unsafe fn` pointer receiver retains its raw-pointer
-contract. Its caller establishes the preconditions inside an unsafe context.
+An `unsafe fn` can preserve the borrowed receiver contract with
+`@borrow self*`. Use `@borrow Counter* other` to apply the same rules to a
+named parameter. A plain `self*` on an `unsafe fn` uses the raw-pointer
+contract.
 
 ## Performance verification
 
@@ -109,9 +111,9 @@ sum of their partial results.
 * Dynamic interfaces require safe `self*` methods. Callers give associated
   types in the dynamic type. Stack views cover mutable plain local bindings.
   Stack borrows of owners, lifecycle values and arbitrary subobjects remain open.
-* C++ class bindings support owning heap values and scalar method signatures.
-  Native unions, bit-fields, C callback types, and C++ value and reference
-  signatures across the boundary remain open.
+* C++ class bindings support owning returns and call-scoped reference arguments
+  for selected classes. Returned references, class parameters by value,
+  C++ virtual overrides in Whisky, native unions, and bit-fields remain open.
 * Current explicit parser limits are eight struct type parameters, sixteen
   tuple elements or enum payload fields, and thirty-two destructured bindings.
   Exceeding them produces a diagnostic, never silently discarded entries.

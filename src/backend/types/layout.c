@@ -99,6 +99,13 @@ LLVMTypeRef get_llvm_type(StillCompiler *c, Type *t) {
 	}
 
 	switch (t->kind) {
+    case TYPE_CALLBACK:
+        if (!wky_validate_c_callback(c,t)) {
+            still_diag_error_at(STILL_E_TYPE,c->source_filename,NULL,c->source_line,
+                               "callback signatures require C pointers or 32/64-bit C scalars");
+            exit(1);
+        }
+        return LLVMPointerTypeInContext(c->context,0);
     case TYPE_INTERFACE_VIEW:
     case TYPE_INTERFACE_BOX: {
         Type descriptor = {.kind = TYPE_REF};
@@ -153,12 +160,10 @@ LLVMTypeRef get_llvm_type(StillCompiler *c, Type *t) {
 		return LLVMDoubleTypeInContext(c->context);
 
 	case TYPE_PTR: {
-		// Resolve inner so `Car*` becomes `%Car*` (named struct ptr), not i8*.
-		// The O3 pipeline keeps named pointer types so struct-aware
-		// alias analysis still works.
-		LLVMTypeRef inner = get_llvm_type(c, t->inner);
 		t->is_signed = 0;
-		return LLVMPointerType(inner, 0);
+		// LLVM pointers are opaque. Preserve the source pointee for operations
+		// that require a complete layout, such as a load or pointer arithmetic.
+		return LLVMPointerTypeInContext(c->context,0);
 	}
 
 	case TYPE_AMP: {
@@ -241,6 +246,16 @@ LLVMTypeRef get_llvm_type(StillCompiler *c, Type *t) {
 
 		// Already-declared struct in the module -> reuse.
 		LLVMTypeRef struct_t = LLVMGetTypeByName(c->module, t->name);
+		if (struct_t && LLVMIsOpaqueStruct(struct_t)) {
+			for (ASTNode *node = c->program_root->next; node; node = node->next) {
+				if (node->type == NODE_STRUCT_DECL && node->data.struct_decl.is_opaque &&
+				    !strcmp(node->data.struct_decl.name,t->name)) {
+					still_diag_error_at(STILL_E_TYPE,c->source_filename,NULL,c->source_line,
+					                   "opaque C struct '%s' requires a pointer",t->name);
+					exit(1);
+				}
+			}
+		}
 		if (struct_t)
 			return struct_t;
 

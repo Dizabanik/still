@@ -513,6 +513,15 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                 expr = call;
                 continue;
             }
+            Type *callee_type = parser_deduce_node_type(p,expr);
+            if (callee_type && callee_type->kind == TYPE_CALLBACK) {
+                expr->data_type = callee_type;
+                call->data.call.callee = expr;
+                call->data.call.args = head;
+                call->data_type = callee_type->inner;
+                expr = call;
+                continue;
+            }
 			if (is_method_call && struct_name) {
                 parser_require_impls(p, struct_name);
 				// 1. Mangle the name: "User" + "_" + "add" -> "User_add"

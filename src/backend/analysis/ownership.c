@@ -132,6 +132,11 @@ static void expression(Analysis *a, ASTNode *n, Binding **env) {
     case NODE_VAR_REF: require_live(a,n,named(*env,n->data.var_ref.name)); break;
     case NODE_CALL: {
         ASTNode *callee=n->data.call.callee, *arg=n->data.call.args;
+        if (callee && callee->data_type && callee->data_type->kind == TYPE_CALLBACK) {
+            expression(a,callee,env);
+            for (; arg; arg=arg->next) expression(a,arg,env);
+            break;
+        }
         const char *name=callee && callee->type==NODE_VAR_REF ? callee->data.var_ref.name : "";
         // Inspecting the nullable owner slot is legal after a move.
         if (!strcmp(name,"allocated") && arg && arg->type==NODE_VAR_REF && !arg->next) break;

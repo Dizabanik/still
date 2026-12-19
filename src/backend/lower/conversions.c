@@ -27,6 +27,15 @@ LLVMValueRef coerce_value(StillCompiler *c, LLVMValueRef v, Type *src_ast,
 	LLVMTypeRef src = LLVMTypeOf(v);
 	wky_check_conversion(c, v, src_ast, dst, dst_ast);
     Type *source_type=wky_concrete_type(c,src_ast), *destination_type=wky_concrete_type(c,dst_ast);
+    if ((source_type && source_type->kind == TYPE_CALLBACK) ||
+        (destination_type && destination_type->kind == TYPE_CALLBACK)) {
+        if (wky_types_same(source_type,destination_type)) return v;
+        if (destination_type && destination_type->kind == TYPE_CALLBACK && LLVMIsAConstantInt(v) && LLVMIsNull(v))
+            return LLVMConstNull(dst);
+        still_diag_error_at(STILL_E_TYPE,c->source_filename,NULL,c->source_line,
+                           "callback values require matching signatures or a null constant");
+        exit(1);
+    }
     if (destination_type && destination_type->borrowed &&
         (!source_type || !source_type->borrowed || !wky_types_same(source_type, destination_type))) {
         still_diag_error_at(STILL_E_TYPE, c->source_filename, NULL, c->source_line,

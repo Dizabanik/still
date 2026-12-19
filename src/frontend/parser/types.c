@@ -57,6 +57,27 @@ static void parser_consume_type_end(Parser *p) {
 Type *parser_type(Parser *p) {
 	Type *t = arena_alloc(p->arena, sizeof(Type));
 	TokenType tok = p->cur.type;
+    if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text,"callback") && lexer_peek(p->lexer).type == TOK_LANGLE) {
+        t->kind = TYPE_CALLBACK;
+        parser_advance(p);
+        parser_advance(p);
+        t->inner = parser_type(p);
+        Type *arguments[16];
+        while (!p->had_error && p->cur.type == TOK_COMMA) {
+            parser_advance(p);
+            if (t->argument_count == 16) {
+                parser_report_error_code(p,STILL_E_ARITY,"callback types support up to sixteen parameters");
+                return t;
+            }
+            arguments[t->argument_count++] = parser_type(p);
+        }
+        if (t->argument_count) {
+            t->arguments = arena_alloc(p->arena,t->argument_count * sizeof(*t->arguments));
+            memcpy(t->arguments,arguments,t->argument_count * sizeof(*t->arguments));
+        }
+        parser_consume_type_end(p);
+        goto handle_type_postfix;
+    }
 	if (tok==TOK_IDENTIFIER && (!strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result")) &&
 	    lexer_peek(p->lexer).type==TOK_LANGLE) {
 		t->kind=!strcmp(p->cur.text,"option") ? TYPE_OPTION : TYPE_RESULT;

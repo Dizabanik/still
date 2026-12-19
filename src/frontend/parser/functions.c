@@ -149,6 +149,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
 		Type *arg_type = NULL;
 		char *arg_name = NULL;
+		int borrowed = p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text,"borrow");
+		if (borrowed) parser_advance(p);
 
 		// The impl header supplies the nominal type of `self`, even when
 		// the struct is declared later. The declaration pass validates it.
@@ -171,7 +173,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 				// Pointer receiver: TYPE_PTR -> struct type.
 				t = arena_alloc(p->arena, sizeof(Type));
 				t->kind = TYPE_PTR;
-				t->borrowed = !attr_unsafe;
+				t->borrowed = borrowed || !attr_unsafe;
 				t->name = NULL;
 				t->inner = st;
 			} else {
@@ -197,6 +199,14 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else {
 			parser_report_error(p, "Expected 'Type name' parameter");
 			return;
+		}
+		if (borrowed) {
+			if (arg_type->kind != TYPE_PTR || !arg_type->inner || arg_type->inner->kind != TYPE_STRUCT ||
+			    is_drip || c_abi) {
+				parser_report_error_code(p,STILL_E_TYPE,"@borrow requires a struct pointer in a Whisky function");
+				return;
+			}
+			arg_type->borrowed = 1;
 		}
 
 		ASTNode *arg = arena_alloc(p->arena, sizeof(ASTNode));

@@ -12,6 +12,7 @@ typedef struct CRecord {
     ASTNode *decl;
     unsigned id;
     struct CRecord *next;
+    int writing;
 } CRecord;
 
 typedef struct CAdapter {
@@ -22,11 +23,18 @@ typedef struct CAdapter {
     struct CAdapter *next;
 } CAdapter;
 
+typedef struct CCallback {
+    Type *type;
+    uint64_t id;
+    struct CCallback *next;
+} CCallback;
+
 typedef struct {
     StillCompiler *compiler;
     FILE *source;
     CRecord *records;
     unsigned record_count;
+    CCallback *callbacks;
     int public_header;
 } COutput;
 
@@ -91,9 +99,103 @@ static const char *header_scalar(TypeKind kind) {
 static int native_type(StillCompiler *c, Type *type, int allow_void) {
     type = wky_resolve_type(c,type);
     if (!type || type->borrowed) return 0;
-    if (type->kind == TYPE_PTR) return native_type(c,type->inner,1);
-    if (type->kind == TYPE_STRUCT) return record_decl(c,type) != NULL;
+    if (type->kind == TYPE_PTR) {
+        Type *pointee = wky_resolve_type(c,type->inner);
+        return pointee && (pointee->kind == TYPE_STRUCT ? record_decl(c,pointee) != NULL :
+                           native_type(c,pointee,1));
+    }
+    if (type->kind == TYPE_STRUCT) {
+        ASTNode *record = record_decl(c,type);
+        return record && !record->data.struct_decl.is_opaque;
+    }
+    if (type->kind == TYPE_CALLBACK) return wky_validate_c_callback(c,type);
     return scalar(type->kind) && (allow_void || type->kind != TYPE_VOID);
+}
+
+static int callback_value(StillCompiler *c, Type *type, int allow_void) {
+    type = wky_resolve_type(c,type);
+    if (!type || type->borrowed) return 0;
+    switch (type->kind) {
+    case TYPE_VOID: return allow_void;
+    case TYPE_I32: case TYPE_U32: case TYPE_I64: case TYPE_U64:
+    case TYPE_F32: case TYPE_F64: return 1;
+    case TYPE_PTR: return native_type(c,type,0);
+    default: return 0;
+    }
+}
+
+int wky_validate_c_callback(StillCompiler *c, Type *type) {
+    if (type->argument_count > 16 || !callback_value(c,type->inner,1)) return 0;
+    for (int i = 0; i < type->argument_count; ++i)
+        if (!callback_value(c,type->arguments[i],0)) return 0;
+    return 1;
+}
+
+static LLVMTypeRef callback_function_type(StillCompiler *c, Type *type, LLVMTypeRef *parameters) {
+    for (int i = 0; i < type->argument_count; ++i)
+        parameters[i] = get_llvm_type(c,type->arguments[i]);
+    return LLVMFunctionType(get_llvm_type(c,type->inner),parameters,type->argument_count,0);
+}
+
+LLVMValueRef wky_c_callback_address(StillCompiler *c, ASTNode *node) {
+    ASTNode *binding = node->data.deref.expr;
+    if (binding->type != NODE_VAR_REF) return NULL;
+    const char *name = binding->data.var_ref.name;
+    if (scope_find(c,name)) return NULL;
+    LLVMValueRef body = LLVMGetNamedFunction(c->module,name);
+    FunctionSignature *signature = body ? wky_source_signature(c,body) : NULL;
+    if (!signature) return NULL;
+    if (!signature->declaration->data.func.is_c_abi ||
+        !wky_member_visible(signature->declaration,node->module_name)) {
+        still_error(STILL_E_TYPE,node,"taking a native callback address requires a visible @c_abi function");
+        exit(1);
+    }
+    Type *type = arena_alloc(c->arena,sizeof(*type));
+    *type = (Type){.kind=TYPE_CALLBACK,.inner=signature->return_type,
+                   .arguments=signature->parameters,.argument_count=(int)LLVMCountParams(body)};
+    get_llvm_type(c,type);
+    node->data_type = type;
+    size_t length = strlen(name) + sizeof("__wky_callback_");
+    char *symbol = arena_alloc(c->arena,length);
+    snprintf(symbol,length,"__wky_callback_%s",name);
+    LLVMValueRef entry = LLVMGetNamedFunction(c->module,symbol);
+    if (!entry) {
+        entry = LLVMAddFunction(c->module,symbol,LLVMGlobalGetValueType(body));
+        LLVMAddTargetDependentFunctionAttr(entry,"wky.callback",name);
+    }
+    return entry;
+}
+
+LLVMValueRef wky_c_callback_call(StillCompiler *c, ASTNode *node, Type *type) {
+    wky_require_unsafe(c,node,"calling a native callback");
+    if (!wky_validate_c_callback(c,type)) {
+        still_error(STILL_E_TYPE,node,"callback signatures require C pointers or 32/64-bit C scalars");
+        exit(1);
+    }
+    LLVMValueRef target = codegen_expr(c,node->data.call.callee);
+    emit_check_or_trap(c,node,LLVMBuildIsNotNull(c->builder,target,"callback_present"),"null callback");
+    size_t count = type->argument_count ? (size_t)type->argument_count : 1;
+    LLVMTypeRef *parameters = arena_alloc(c->arena,count * sizeof(*parameters));
+    LLVMValueRef *values = arena_alloc(c->arena,count * sizeof(*values));
+    LLVMTypeRef fn = callback_function_type(c,type,parameters);
+    int index = 0;
+    for (ASTNode *arg = node->data.call.args; arg; arg = arg->next) {
+        if (index == type->argument_count || arg->has_arg_label) {
+            still_error(STILL_E_ARGS,node,"a callback requires %d positional arguments",type->argument_count);
+            exit(1);
+        }
+        Type *expected = type->arguments[index];
+        wky_literal_context(c,arg,expected);
+        LLVMValueRef value = codegen_expr(c,arg);
+        values[index] = coerce_value(c,value,wky_expr_type(c,arg),parameters[index],expected);
+        ++index;
+    }
+    if (index != type->argument_count) {
+        still_error(STILL_E_ARITY,node,"a callback requires %d arguments",type->argument_count);
+        exit(1);
+    }
+    node->data_type = type->inner;
+    return LLVMBuildCall2(c->builder,fn,target,values,index,"");
 }
 
 static int aggregate(StillCompiler *c, Type *type) {
@@ -106,7 +208,11 @@ int wky_validate_c_abi(StillCompiler *c, ASTNode *node) {
     Type *result = native_return(node);
     ASTNode *args = native_args(node);
     int by_value = aggregate(c,result);
-    for (ASTNode *arg = args; arg; arg = arg->next) by_value |= aggregate(c,arg->data_type);
+    by_value |= wky_resolve_type(c,result)->kind == TYPE_CALLBACK;
+    for (ASTNode *arg = args; arg; arg = arg->next) {
+        Type *type = wky_resolve_type(c,arg->data_type);
+        by_value |= aggregate(c,type) || type->kind == TYPE_CALLBACK;
+    }
     if (imported && !by_value && !node->data.extern_fn.is_c_abi) return 0;
     if (!imported) {
         for (int i = 0; i < c->overload_name_count; ++i) {
@@ -121,12 +227,12 @@ int wky_validate_c_abi(StillCompiler *c, ASTNode *node) {
         exit(1);
     }
     if (!native_type(c,result,1)) {
-        still_error(STILL_E_TYPE,node,"C ABI return type must be void, a C scalar, a C pointer or an @c_layout record");
+        still_error(STILL_E_TYPE,node,"C ABI return type must be void, a C scalar, a C pointer, a callback or an @c_layout record");
         exit(1);
     }
     for (ASTNode *arg = args; arg; arg = arg->next) {
         if (!native_type(c,arg->data_type,0)) {
-            still_error(STILL_E_TYPE,node,"C ABI parameters must be C scalars, C pointers or @c_layout records");
+            still_error(STILL_E_TYPE,node,"C ABI parameters must be C scalars, C pointers, callbacks or @c_layout records");
             exit(1);
         }
     }
@@ -147,6 +253,9 @@ ASTNode *wky_c_abi_import(StillCompiler *c, LLVMValueRef function) {
 }
 
 static CRecord *write_record(COutput *out, ASTNode *node);
+static CRecord *reserve_record(COutput *out, ASTNode *node);
+static void prepare_type(COutput *out, Type *type);
+static CCallback *write_callback(COutput *out, Type *type);
 
 static void write_type(COutput *out, Type *type) {
     type = wky_resolve_type(out->compiler,type);
@@ -154,9 +263,12 @@ static void write_type(COutput *out, Type *type) {
         write_type(out,type->inner);
         fputc('*',out->source);
     } else if (type->kind == TYPE_STRUCT) {
-        CRecord *record = write_record(out,record_decl(out->compiler,type));
+        CRecord *record = reserve_record(out,record_decl(out->compiler,type));
         if (out->public_header) fprintf(out->source,"struct %s",record->decl->data.struct_decl.name);
         else fprintf(out->source,"struct wky_record_%u",record->id);
+    } else if (type->kind == TYPE_CALLBACK) {
+        CCallback *callback = write_callback(out,type);
+        fprintf(out->source,"still_callback_%016" PRIx64,callback->id);
     } else {
         fputs(out->public_header ? header_scalar(type->kind) : scalar(type->kind),out->source);
     }
@@ -168,20 +280,39 @@ static Type *array_base(StillCompiler *c, Type *type) {
     return type;
 }
 
-static CRecord *write_record(COutput *out, ASTNode *node) {
+static CRecord *reserve_record(COutput *out, ASTNode *node) {
     for (CRecord *record = out->records; record; record = record->next)
         if (record->decl == node) return record;
     StillCompiler *c = out->compiler;
     CRecord *record = arena_alloc(c->arena,sizeof(*record));
-    *record = (CRecord){node,out->record_count++,out->records};
+    *record = (CRecord){.decl=node,.id=out->record_count++,.next=out->records};
     out->records = record;
     if (out->public_header) fprintf(out->source,"struct %s;\n",node->data.struct_decl.name);
+    else fprintf(out->source,"struct wky_record_%u;\n",record->id);
+    return record;
+}
+
+static void prepare_referenced_type(COutput *out, Type *type) {
+    StillCompiler *c = out->compiler;
+    type = wky_resolve_type(c,type);
+    while (type->kind == TYPE_PTR) type = wky_resolve_type(c,type->inner);
+    ASTNode *record = record_decl(c,type);
+    if (record) reserve_record(out,record);
+    if (type->kind == TYPE_CALLBACK) write_callback(out,type);
+}
+
+static CRecord *write_record(COutput *out, ASTNode *node) {
+    StillCompiler *c = out->compiler;
+    CRecord *record = reserve_record(out,node);
+    if (record->writing) return record;
+    record->writing = 1;
+    if (node->data.struct_decl.is_opaque) return record;
     for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next) {
         Type *base = array_base(c,field->data_type);
-        if (out->public_header)
-            while (base->kind == TYPE_PTR) base = wky_resolve_type(c,base->inner);
         ASTNode *dependency = record_decl(c,base);
         if (dependency) write_record(out,dependency);
+        if (base->kind == TYPE_CALLBACK || (base->kind == TYPE_PTR && out->public_header))
+            prepare_referenced_type(out,base);
     }
     const char *packing = node->data.struct_decl.is_packed ? "__attribute__((packed)) " : "";
     if (out->public_header) fprintf(out->source,"struct %s%s {\n",packing,node->data.struct_decl.name);
@@ -217,6 +348,30 @@ static void prepare_type(COutput *out, Type *type) {
     while (type->kind == TYPE_PTR) type = wky_resolve_type(out->compiler,type->inner);
     ASTNode *record = record_decl(out->compiler,type);
     if (record) write_record(out,record);
+    if (type->kind == TYPE_CALLBACK) write_callback(out,type);
+}
+
+static CCallback *write_callback(COutput *out, Type *type) {
+    const unsigned char *key = (const unsigned char *)wky_type_key(out->compiler,type);
+    // Independent generated headers must agree on the name for a signature.
+    uint64_t id = UINT64_C(14695981039346656037);
+    for (; *key; ++key) id = (id ^ *key) * UINT64_C(1099511628211);
+    for (CCallback *entry = out->callbacks; entry; entry = entry->next)
+        if (entry->id == id && wky_types_same(entry->type,type)) return entry;
+    CCallback *entry = arena_alloc(out->compiler->arena,sizeof(*entry));
+    *entry = (CCallback){type,id,out->callbacks};
+    out->callbacks = entry;
+    prepare_referenced_type(out,type->inner);
+    for (int i = 0; i < type->argument_count; ++i) prepare_referenced_type(out,type->arguments[i]);
+    fputs("typedef ",out->source);
+    write_type(out,type->inner);
+    fprintf(out->source," (*still_callback_%016" PRIx64 ")(",entry->id);
+    for (int i = 0; i < type->argument_count; ++i) {
+        if (i) fputs(", ",out->source);
+        write_type(out,type->arguments[i]);
+    }
+    fputs(type->argument_count ? ");\n" : "void);\n",out->source);
+    return entry;
 }
 
 static int c_identifier(const char *text) {
@@ -264,6 +419,14 @@ void wky_emit_c_header(StillCompiler *c) {
             write_type(&out,arg->data_type);
         }
         fputs(i ? ");\n" : "void);\n",source);
+    }
+    // Pointer dependencies only need forward declarations at their first use.
+    // Finish them here so a pointer edge cannot reorder by-value fields.
+    for (;;) {
+        CRecord *record = out.records;
+        while (record && record->writing) record = record->next;
+        if (!record) break;
+        write_record(&out,record->decl);
     }
     fputs("\n#ifdef __cplusplus\n}\n#endif\n",source);
     for (CRecord *record = out.records; record; record = record->next) {
@@ -514,6 +677,33 @@ void wky_emit_c_abi(StillCompiler *c) {
     fclose(out.source);
     wky_match_linked_module_target(c,module);
     if (LLVMLinkModules2(c->module,module)) abi_error(c,"could not link native adapters");
+    for (LLVMValueRef pending = LLVMGetFirstFunction(c->module); pending;) {
+        LLVMValueRef next = LLVMGetNextFunction(pending);
+        LLVMAttributeRef attribute = LLVMGetStringAttributeAtIndex(pending,LLVMAttributeFunctionIndex,
+                                                                  "wky.callback",12);
+        if (attribute) {
+            unsigned length;
+            const char *name = LLVMGetStringAttributeValue(attribute,&length);
+            char *native = arena_alloc(c->arena,(size_t)length+3);
+            memcpy(native+2,name,length);
+            native[length+2] = '\0';
+            native[0] = '\1';
+#ifdef __APPLE__
+            native[1] = '_';
+            LLVMValueRef entry = LLVMGetNamedFunction(c->module,native);
+#else
+            native[1] = '\1';
+            LLVMValueRef entry = LLVMGetNamedFunction(c->module,native+2);
+            if (!entry) entry = LLVMGetNamedFunction(c->module,native+1);
+#endif
+            if (!entry || !LLVMCountBasicBlocks(entry) ||
+                LLVMGlobalGetValueType(entry) != LLVMGlobalGetValueType(pending))
+                abi_error(c,"callback does not match the generated native entry");
+            LLVMReplaceAllUsesWith(pending,entry);
+            LLVMDeleteFunction(pending);
+        }
+        pending = next;
+    }
     for (CAdapter *adapter = adapters; adapter; adapter = adapter->next) {
         LLVMValueRef transport = LLVMGetNamedFunction(c->module,adapter->transport);
         if (transport && LLVMCountBasicBlocks(transport)) {

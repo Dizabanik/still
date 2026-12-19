@@ -207,6 +207,18 @@ parse_soa_struct:;
 					p->generic_struct_count++;
 				}
 			}
+            st->data.struct_decl.is_c_layout = c_attr;
+            if (p->cur.type == TOK_SEMICOLON) {
+                if (!c_attr || packed_attr || soa_attr || type_param_count) {
+                    parser_report_error_code(p,STILL_E_TYPE,"an opaque struct requires @c_layout and a concrete name");
+                    return prog;
+                }
+                parser_advance(p);
+                st->data.struct_decl.is_opaque = 1;
+                *tail = st;
+                tail = &st->next;
+                continue;
+            }
             p->type_parameters = type_params;
             p->type_parameter_count = type_param_count;
 			parser_consume(p, TOK_LBRACE, "{");
@@ -276,7 +288,6 @@ parse_soa_struct:;
             p->type_parameters = NULL;
             p->type_parameter_count = 0;
 			st->data.struct_decl.is_soa = soa_attr;
-            st->data.struct_decl.is_c_layout = c_attr;
             st->data.struct_decl.is_packed = packed_attr;
             if ((c_attr && (soa_attr || type_param_count)) || (packed_attr && !c_attr))
                 parser_report_error_code(p, STILL_E_TYPE,

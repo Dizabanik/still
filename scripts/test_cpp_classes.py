@@ -42,6 +42,25 @@ public:
     explicit Box(Scalar input) noexcept : value(input) {}
     Scalar get() const noexcept { return value; }
 };
+class Token {
+    int number;
+public:
+    explicit Token(int value) noexcept : number(value) {}
+    Token(const Token&) = delete;
+    Token(Token&&) = delete;
+    ~Token() noexcept;
+    int get() const noexcept { return number; }
+    static int destroyed() noexcept;
+    static Token make(int value);
+    Token next(int delta) const;
+    int total(const Token& other) const noexcept;
+    void transfer(Token& other) noexcept;
+    static int same(const Token& left, const Token& right) noexcept;
+};
+class Factory {
+public:
+    Token token(int value) const;
+};
 }
 """
 
@@ -73,6 +92,22 @@ int Counter::checked(int value) const {
     if (value == 2) throw value;
     return total();
 }
+using metrics::Token;
+static int tokens_destroyed;
+Token::~Token() noexcept { ++tokens_destroyed; }
+int Token::destroyed() noexcept { return tokens_destroyed; }
+Token Token::make(int value) {
+    if (value < 0) throw value;
+    return Token(value);
+}
+Token Token::next(int delta) const { return Token(number + delta); }
+int Token::total(const Token& other) const noexcept { return number + other.number; }
+void Token::transfer(Token& other) noexcept {
+    other.number += number;
+    number = 0;
+}
+int Token::same(const Token& left, const Token& right) noexcept { return &left == &right; }
+Token metrics::Factory::token(int value) const { return Token::make(value); }
 """
 
 PROGRAM = """
@@ -187,6 +222,81 @@ fn main() {
         run([still, "-O3", "templates.wky", "--link-c++", "--link-object", "boxes.o",
              "-o", "templates"], work)
         assert run([work / "templates"], work) == b""
+        (work / "owned.wky").write_text("""
+import "owned-bindings.wky";
+fn main() {
+    Factory factory = Factory.create();
+    {
+        Ticket blue = factory.token(21);
+        Ticket other = blue.next(21);
+        Ticket plain = Ticket.make(11);
+        if (blue.get() != 21 || other.get() != 42 || plain.get() != 11
+            || Ticket.destroyed() != 0) { return 1; }
+        unsafe {
+            if (plain.total(blue) != 32 || Ticket.same(blue, blue) != 1
+                || Ticket.same(blue, other) != 0) { return 3; }
+            other.transfer(plain);
+        }
+        if (other.get() != 0 || plain.get() != 53) { return 4; }
+    }
+    return Ticket.destroyed() == 3 ? 0 : 2;
+}
+""")
+        for native_flag, link_flag, artifact in (
+                ("--cpp-object", "--link-object", "owned.o"),
+                ("--cpp-bitcode", "--link-bitcode", "owned.bc")):
+            run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Factory",
+                 "--class", "metrics::Token=Ticket", native_flag, artifact, "-o", "owned-bindings.wky"], work)
+            run([still, "-O3", "owned.wky", "--link-c++", link_flag, artifact,
+                 "--link-object", "counter.o", "-o", "owned"], work)
+            assert not run([work / "owned"], work)
+        (work / "rejected-borrow.wky").write_text("""
+import "owned-bindings.wky";
+fn main() {
+    Ticket token = Ticket.create(10);
+    return token.total(token);
+}
+""")
+        unsafe_call = invoke([str(still), "--check", "rejected-borrow.wky"], work)
+        assert unsafe_call.returncode == 1 and b"unsafe" in unsafe_call.stderr, unsafe_call
+        (work / "wrong-borrow.wky").write_text("""
+import "owned-bindings.wky";
+fn main() {
+    Ticket token = Ticket.create(10);
+    Factory factory = Factory.create();
+    unsafe { return token.total(factory); }
+}
+""")
+        wrong_borrow = invoke([str(still), "--check", "wrong-borrow.wky"], work)
+        assert wrong_borrow.returncode == 1 and b"declared type" in wrong_borrow.stderr, wrong_borrow
+        (work / "leaked-borrow.wky").write_text("""
+struct Counter { i32 number; }
+fn Counter* leak(@borrow Counter* value) { return value; }
+fn main() { return 0; }
+""")
+        leaked = invoke([str(still), "--check", "leaked-borrow.wky"], work)
+        assert leaked.returncode == 1 and b"borrowed receiver or parameter contract failed" in leaked.stderr, leaked
+        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Token=Ticket", "--cpp-errors", "result",
+             "--cpp-object", "owned.o", "-o", "owned-bindings.wky"], work)
+        (work / "owned-errors.wky").write_text("""
+import "owned-bindings.wky";
+fn result<i32, i32> operate() {
+    Ticket token = try(Ticket.make(8));
+    Ticket second = try(token.next(4));
+    unsafe { return second.total(token); }
+}
+fn main() {
+    i32 good = match operate() { Ok(value) => value, Err(code) => -code };
+    i32 bad = match Ticket.make(-1) {
+        Ok(item) => { release(item); return 99; },
+        Err(code) => code
+    };
+    return good == 20 && bad == 2 ? 0 : 1;
+}
+""")
+        run([still, "-O2", "owned-errors.wky", "--link-c++", "--link-object", "owned.o",
+             "--link-object", "counter.o", "-o", "owned-errors"], work)
+        assert not run([work / "owned-errors"], work)
         print("C++ construction, overloaded methods, virtual dispatch, move and destruction passed")
 
 

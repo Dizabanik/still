@@ -15,6 +15,28 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 	if (n->type == NODE_LITERAL) {
 		return n->data_type;
 	}
+    if (n->type == NODE_TERNARY) {
+        Type *left = parser_deduce_node_type(p,n->data.ternary.then_expr);
+        Type *right = parser_deduce_node_type(p,n->data.ternary.else_expr);
+        if (left && left->kind == TYPE_CALLBACK && wky_types_same(left,right)) return left;
+    }
+    if (n->type == NODE_AMP && n->data.deref.expr && n->data.deref.expr->type == NODE_VAR_REF) {
+        const char *name = n->data.deref.expr->data.var_ref.name;
+        ASTNode *function = parser_find_decl(p,name);
+        if (function && function->type == NODE_FUNC_DECL && function->data.func.is_c_abi) {
+            Type *callback = arena_alloc(p->arena,sizeof(*callback));
+            callback->kind = TYPE_CALLBACK;
+            callback->inner = function->data.func.ret_type;
+            for (ASTNode *arg = function->data.func.args; arg; arg = arg->next)
+                ++callback->argument_count;
+            if (callback->argument_count)
+                callback->arguments = arena_alloc(p->arena,callback->argument_count * sizeof(*callback->arguments));
+            int index = 0;
+            for (ASTNode *arg = function->data.func.args; arg; arg = arg->next)
+                callback->arguments[index++] = arg->data_type;
+            return n->data_type = callback;
+        }
+    }
 	if (n->type==NODE_INDEX || n->type==NODE_DEREF) {
 		Type *object=parser_deduce_node_type(p,n->type==NODE_INDEX ? n->data.index.object : n->data.deref.expr);
 		return object ? object->inner : NULL;

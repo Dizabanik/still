@@ -9,6 +9,46 @@ global C-linkage functions from C++ headers. Use `--emit-c-header` to emit a
 header for exports. The driver supports `-c -o`, `--shared -o`,
 `--static-library -o`, and `--link-object`.
 
+Use `@c_layout pub struct Context;` for a native record whose definition is
+private to the library. You can pass, return, and store a `Context*`. Layout
+queries, pointer arithmetic and operations that access a `Context` value
+require a complete definition. The importer recognizes C forward declarations
+and their typedefs, and generated C headers preserve the forward declaration.
+
+### C function pointers
+
+`callback<R, A, B>` is a native function pointer returning `R` and taking
+`A` and `B`. Use `callback<R>` for a function with no arguments.
+
+```wky
+extern "c" fn i32 run_job(callback<i32, i32> function, i32 input);
+
+@c_abi pub fn i32 increment(i32 input) {
+    return input + 1;
+}
+
+fn main() {
+    callback<i32, i32> function = &increment;
+    unsafe {
+        return run_job(function, 41) == function(41) ? 0 : 1;
+    }
+}
+```
+
+Callbacks can appear in arguments, returns, and C-layout record fields.
+The header importer recognizes fixed C function-pointer types, and exported
+headers include the corresponding typedefs. A callback invocation requires
+`unsafe` and traps on null before the native call. Foreign calls can retain
+pointer arguments, so Still rejects passing an address backed by a local
+Whisky stack slot through a callback. Callback signatures currently support
+C pointers and 32- or 64-bit integers and floats, plus `void` for returns.
+Variadic signatures, narrow scalar values, and records by value require a
+fixed-signature adapter.
+
+`scripts/bench_callback.py` compares Whisky and C loops calling the same
+separately compiled callback at `-O3`. Both runs are checked against a
+closed-form result. The timed Whisky variant includes the null-check contract.
+
 ### C++ classes
 
 Select a fully qualified class from its C++ header. The importer generates a
@@ -33,15 +73,28 @@ fn main() {
 
 The class value owns one native heap object. `move` transfers that ownership,
 and scope exit or `release` invokes the C++ destructor exactly once. The
-supported surface includes public constructors, static methods, and ordinary
-instance methods with scalar signatures. Overloads match the Whisky argument
-types. Clang chooses the corresponding exact C++ method and handles virtual
-dispatch and calls unambiguous methods inherited through public bases.
+supported surface includes public constructors, static methods, and instance
+methods. Overloads match the Whisky argument types. Clang chooses the
+corresponding C++ method and handles virtual dispatch and calls unambiguous
+methods inherited through public bases.
 Use `--class metrics::Counter=AppCounter` to give the binding a
 different Whisky name. The generated source lists omitted member signatures.
 Select a concrete class template instance with
 `--class 'metrics::Box<int>=IntBox'`. Clang resolves and instantiates the
 specialization, and the same scalar signature rules apply to its members.
+
+When a method returns a selected class by value, Whisky receives a new owning
+value. The native adapter constructs the result directly into its heap
+allocation using C++17 copy elision. A parameter declared as `T&` or
+`const T&` can accept a Whisky variable of the selected class. The adapter
+pins that object's resource for the call. Call these methods inside
+`unsafe`, where the caller must ensure the C++ method does not retain the
+reference beyond the object's lifetime. Returned C++ references still require
+an explicit wrapper with a lifetime contract.
+
+The generated signatures use `@borrow T* value` to accept a struct variable by
+address. Still verifies that the address of the Whisky struct itself cannot
+escape. The native resource lives separately from that struct.
 
 The default exception policy terminates at the C++ boundary. Use
 `--cpp-errors result` to make constructors and methods return
@@ -57,7 +110,8 @@ Measure the class boundary with `python3 scripts/bench_cpp.py`. The two Whisky
 builds and the native C++ build call the same separately compiled method and
 create the same C++ object. Whisky also validates and pins the resource. The
 runner checks a closed-form result, interleaves whole-process samples, and can
-write raw timings and artifact hashes with `--json`.
+write raw timings and artifact hashes with `--json`. Use `--class-exchange`
+to benchmark a class returned by value and passed by reference on each call.
 
 The examples and sequence below describe the planned expansion, including inline
 header imports, stack-resident native objects and more general template APIs.

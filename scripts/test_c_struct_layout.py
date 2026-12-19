@@ -117,6 +117,67 @@ extern "c" fn Bundle external_bundle(Bundle value);
     assert before == sorted(path.name for path in work.iterdir())
 
 
+def verify_opaque_record(still, cc, work):
+    (work / "handle.h").write_text("""
+typedef struct Context Context;
+Context *get_context(void);
+int get_value(Context *context);
+struct Envelope { Context *context; };
+struct Envelope pass_envelope(struct Envelope value);
+""")
+    (work / "handle.c").write_text("""
+#include "handle.h"
+struct Context { int value; };
+static struct Context context = { 42 };
+Context *get_context(void) { return &context; }
+int get_value(Context *input) { return input->value; }
+struct Envelope pass_envelope(struct Envelope value) { return value; }
+""")
+    run([cc, "-std=c11", "-O2", "-c", "handle.c", "-o", "handle.o"], work)
+    bindings = run([sys.executable, IMPORTER, "handle.h", "--function", "get_context",
+                    "--function", "get_value", "--function", "pass_envelope"], work)
+    assert b"@c_layout pub struct Context;" in bindings and b"Context* context;" in bindings, bindings
+    (work / "handle.wky").write_bytes(bindings)
+    (work / "opaque.wky").write_text("""
+import "handle.wky";
+fn main() {
+    unsafe {
+        Context* handle = get_context();
+        let wrapped = pass_envelope(Envelope{context:handle});
+        return handle != 0 && wrapped.context == handle && get_value(wrapped.context) == 42 ? 0 : 1;
+    }
+}
+""")
+    for level in (0, 3):
+        run([still, f"-O{level}", "opaque.wky", "--link-object", "handle.o", "-o", "opaque"], work)
+        assert not run([work / "opaque"], work)
+    for body in ("Context value;", "let size = sizeof(Context);",
+                 "unsafe { Context* ptr = (Context*)0; let x = *ptr; }",
+                 "unsafe { Context* ptr = (Context*)0; let x = ptr + 1; }",
+                 "unsafe { Context* ptr = (Context*)0; let x = ptr[0]; }"):
+        (work / "bad-handle.wky").write_text(f'@c_layout struct Context; fn main() {{ {body} return 0; }}')
+        rejected = invoke([str(still), "--check", "bad-handle.wky"], work, 45)
+        assert rejected.returncode == 1 and b"opaque C struct 'Context' requires a pointer" in rejected.stderr, rejected
+    (work / "opaque-export.wky").write_text("""
+@c_layout pub struct Context;
+@c_abi pub fn Context* wky_identity(Context* input) { return input; }
+""")
+    run([still, "-c", "opaque-export.wky", "--emit-c-header", "opaque.h", "-o", "opaque.o"], work)
+    generated = (work / "opaque.h").read_bytes()
+    assert b"struct Context;" in generated and b"struct Context {" not in generated, generated
+    (work / "opaque-consumer.c").write_text("""
+#include "handle.h"
+#include "opaque.h"
+int main(void) {
+    struct Context *handle = get_context();
+    return get_value(wky_identity(handle)) == 42 ? 0 : 1;
+}
+""")
+    run([cc, *target_flags(work), "-Wall", "-Wextra", "-Werror", "opaque-consumer.c",
+         "handle.o", "opaque.o", "-o", "opaque-consumer"], work)
+    assert not run([work / "opaque-consumer"], work)
+
+
 RECORDS = """
 @c_layout pub struct Plain { pub u8 tag; pub u64 value; }
 @c_layout @packed pub struct Packed { pub u8 tag; pub u64 value; }
@@ -280,6 +341,7 @@ fn main() { unsafe { return whisky_state().value == 32 ? 0 : 1; } }
         run([cc, *target_flags(work), 'cpp.o', 'output.o', '-lm', '-pthread', '-o', 'cpp-consumer'], work)
         assert run([work / 'cpp-consumer'], work) == b''
         verify_header_import(still, cc, work)
+        verify_opaque_record(still, cc, work)
         verify_check_mode(still, work)
         print('C and C++ record layouts passed across native links')
 

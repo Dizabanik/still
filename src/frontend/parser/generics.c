@@ -188,9 +188,10 @@ Type *parser_specialize_type(Parser *p, Type *type) {
         Type *arguments[16];
         for (int i = 0; i < type->argument_count; ++i)
             arguments[i] = parser_specialize_type(p, type->arguments[i]);
-        if (type->kind == TYPE_INTERFACE_BOX || type->kind == TYPE_INTERFACE_VIEW) {
+        if (type->kind == TYPE_INTERFACE_BOX || type->kind == TYPE_INTERFACE_VIEW || type->kind == TYPE_CALLBACK) {
             Type *copy = arena_alloc(p->arena,sizeof(*copy));
             *copy = *type;
+            copy->inner = parser_specialize_type(p,type->inner);
             copy->arguments = arena_alloc(p->arena,type->argument_count * sizeof(*copy->arguments));
             memcpy(copy->arguments,arguments,type->argument_count * sizeof(*copy->arguments));
             return copy;

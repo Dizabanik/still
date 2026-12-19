@@ -37,7 +37,8 @@ typedef enum {
 	TYPE_RESULT,
 	TYPE_RESOURCE,
 	TYPE_INTERFACE_BOX,
-	TYPE_INTERFACE_VIEW
+	TYPE_INTERFACE_VIEW,
+	TYPE_CALLBACK
 } TypeKind;
 
 typedef struct Type {
@@ -196,7 +197,7 @@ struct ASTNode {
 			ASTNode *fields;
             ASTNode *destructor;
 			int is_complete; // fields are available to specialization
-			int is_c_layout, is_packed;
+			int is_c_layout, is_packed, is_opaque;
 			int is_soa; // @soa: fields stored as parallel arrays
 			char *type_param; // e.g. "T" for generic struct Box(T) (points to type_params[0])
 			char *type_params[8];

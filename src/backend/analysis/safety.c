@@ -313,7 +313,7 @@ static int ast_carries_address(StillCompiler *c,Type *type,unsigned depth) {
     if (depth>=64) return 1;
     type=wky_resolve_type(c,type);
     switch (type->kind) {
-    case TYPE_PTR: case TYPE_AMP: case TYPE_SLICE: case TYPE_OWNER:
+    case TYPE_PTR: case TYPE_AMP: case TYPE_CALLBACK: case TYPE_SLICE: case TYPE_OWNER:
     case TYPE_REF: case TYPE_ARENA: case TYPE_CHAN: case TYPE_HANDLE: case TYPE_RESOURCE:
     case TYPE_INTERFACE_BOX: case TYPE_INTERFACE_VIEW: return 1;
     case TYPE_ARRAY: case TYPE_SET: return ast_carries_address(c,type->inner,depth+1);
@@ -455,7 +455,7 @@ void wky_verify_safety(StillCompiler *c, LLVMTargetMachineRef machine) {
                 if (!address_parameter(c,fn,i)) continue;
 				CapturePath active[128]; char trace[2048];
 				if (retention_trace(fn,i,1,active,0,trace,sizeof(trace))) {
-					still_diag_error_at(STILL_E_EFFECT,c->source_filename,NULL,line,"%s contract failed: %s",nocapture ? "nocapture" : "borrowed receiver",trace); exit(1);
+					still_diag_error_at(STILL_E_EFFECT,c->source_filename,NULL,line,"%s contract failed: %s",nocapture ? "nocapture" : "borrowed receiver or parameter",trace); exit(1);
 				}
 			}
 		}

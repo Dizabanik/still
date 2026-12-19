@@ -149,6 +149,11 @@ static void semantic_node(StillCompiler *c, ASTNode *n) {
     case NODE_DEREF: semantic_node(c,n->data.deref.expr); break;
     case NODE_CALL: {
         ASTNode *callee=n->data.call.callee, *arg=n->data.call.args;
+        if (callee && callee->data_type && callee->data_type->kind == TYPE_CALLBACK) {
+            semantic_node(c,callee);
+            semantic_list(c,arg);
+            break;
+        }
         if (callee && callee->type==NODE_VAR_REF && arg) {
             const char *name=callee->data.var_ref.name;
             if (!strcmp(name,"move") || !strcmp(name,"release") || !strcmp(name,"cancel") ||

@@ -22,6 +22,9 @@ RESERVED = frozenset("""
 RECORD_KINDS = {"RecordDecl", "CXXRecordDecl"}
 QUALIFIERS = re.compile(r"\b(const|restrict|__restrict|__restrict__)\b")
 STD_INTEGER_ALIASES = re.compile(r"std::(u?int(?:8|16|32|64|_least\d+|_fast\d+|ptr|max)_t|size_t|ptrdiff_t)")
+CALLBACK = re.compile(r"([^()]+?)\s*\(\s*\*\s*\)\s*\(([^()]*)\)")
+RETURNS_CALLBACK = re.compile(r"([^()]+?)\s*\(\s*\*\s*\((.*)\)\s*\)\s*\(([^()]*)\)")
+CALLBACK_SCALARS = {"i32", "u32", "i64", "u64", "f32", "f64"}
 
 
 def clang_call(command, *args, **kwargs):
@@ -84,8 +87,14 @@ class Header:
         for node, c_linkage in declarations:
             name = node.get("name")
             kind = node["kind"]
-            if kind in RECORD_KINDS and node["id"] in complete and name:
-                self.records[f'{node["tagUsed"]} {name}'] = (node, name)
+            if kind in RECORD_KINDS and name:
+                tag = f'{node["tagUsed"]} {name}'
+                if node["id"] in complete:
+                    self.records[tag] = (node, name)
+                elif node.get("tagUsed") == "struct":
+                    self.records.setdefault(tag, (node, name))
+                else:
+                    continue
                 self.records.setdefault(name, (node, name))
             elif kind in {"TypedefDecl", "TypeAliasDecl"} and name:
                 self.aliases[name] = node["type"]["qualType"]
@@ -106,8 +115,23 @@ class Header:
             elif node["kind"] != "NamespaceDecl" and not node.get("isImplicit"):
                 yield node, c_linkage
 
-    def whisky_type(self, spelling, active=()):
+    def whisky_type(self, spelling, active=(), indirect=False):
         spelling = " ".join(QUALIFIERS.sub("", spelling).split())
+        callback = CALLBACK.fullmatch(spelling)
+        if callback:
+            result = self.whisky_type(callback[1], active)
+            parameters = callback[2].strip()
+            if not parameters and not self.cplusplus:
+                raise ValueError(f"{spelling!r}: expected a callback prototype")
+            args = [] if parameters in {"", "void"} else [
+                self.whisky_type(parameter, active) for parameter in parameters.split(",")
+            ]
+            for value in [result, *args]:
+                if value not in CALLBACK_SCALARS and not value.endswith("*") and value != "void":
+                    raise ValueError(f"{spelling!r}: callback requires C pointers or 32/64-bit C scalars")
+            if len(args) > 16 or "void" in args:
+                raise ValueError(f"{spelling!r}: unsupported callback parameters")
+            return f"callback<{', '.join([result, *args])}>"
         dimensions = re.fullmatch(r"(.+?)\s*((?:\[\d+\])+)", spelling)
         if dimensions:
             prefix = dimensions[2]
@@ -115,16 +139,20 @@ class Header:
                 raise ValueError(f"unsupported fixed array {spelling!r}")
             return prefix + self.whisky_type(dimensions[1], active)
         if spelling.endswith("*"):
-            return self.whisky_type(spelling[:-1].strip(), active) + "*"
+            return self.whisky_type(spelling[:-1].strip(), active, indirect=True) + "*"
         if spelling in self.records:
-            return self.record(*self.records[spelling])
+            record, name = self.records[spelling]
+            canonical = self.records.get(f'{record["tagUsed"]} {record.get("name")}', (record, name))
+            if not canonical[0].get("completeDefinition") and not indirect:
+                raise ValueError(f"{name}: opaque C struct requires a pointer")
+            return self.record(*canonical)
         if spelling in self.scalars:
             return self.scalars[spelling]
         # Standard C++ integer aliases reuse the corresponding C typedefs.
         standard = STD_INTEGER_ALIASES.fullmatch(spelling)
         alias = standard[1] if standard else spelling
         if alias in self.aliases and alias not in active:
-            return self.whisky_type(self.aliases[alias], (*active, alias))
+            return self.whisky_type(self.aliases[alias], (*active, alias), indirect)
         raise ValueError(f"unsupported C type {spelling!r}")
 
     def spelled_type(self, node):
@@ -146,6 +174,9 @@ class Header:
         symbol_name(name)
         self.names[name] = identity
         self.rendered[identity] = (name, None)
+        if not node.get("completeDefinition") and node["tagUsed"] == "struct":
+            self.rendered[identity] = (name, f"@c_layout pub struct {name};")
+            return name
         if node["tagUsed"] != "struct" or (node["kind"] == "CXXRecordDecl"
                                            and not node.get("definitionData", {}).get("isPOD")):
             raise ValueError(f"{name}: expected a plain C struct or a C++ POD struct")
@@ -179,10 +210,20 @@ class Header:
         if any(child["kind"].endswith("Attr") for child in node.get("inner", [])):
             raise ValueError(f"{name}: function attributes require a manual binding")
         signature = node["type"]["qualType"]
-        prototype = re.fullmatch(r"(.+?)\s*\(([^()]*)\)(?: noexcept)?", signature)
-        if not prototype or (not self.cplusplus and not prototype[2]):
+        # Clang supplies each parameter as a separate ParmVarDecl. Its display
+        # spelling can contain nested declarators for function pointer parameters.
+        returned_callback = RETURNS_CALLBACK.fullmatch(signature)
+        if returned_callback:
+            result = self.whisky_type(f"{returned_callback[1]} (*)({returned_callback[3]})")
+            formals = returned_callback[2]
+        else:
+            prototype = re.fullmatch(r"([^()]+?)\s*\((.*)\)(?: noexcept)?", signature)
+            if not prototype:
+                raise ValueError(f"{name}: expected an explicit C function prototype")
+            result = self.whisky_type(prototype[1])
+            formals = prototype[2]
+        if not self.cplusplus and not formals:
             raise ValueError(f"{name}: expected an explicit C function prototype")
-        result = self.whisky_type(prototype[1])
         parameters = [child for child in node.get("inner", []) if child["kind"] == "ParmVarDecl"]
         labels = {p["name"] for p in parameters if p.get("name")}
         arguments = []
@@ -202,8 +243,11 @@ class Header:
         for name in records:
             record = self.records.get(name)
             if not record:
-                raise ValueError(f"no complete record named {name!r}")
-            self.record(*record)
+                if name in self.aliases:
+                    self.whisky_type(name, indirect=True)
+                    continue
+                raise ValueError(f"no record named {name!r}")
+            self.whisky_type(name, indirect=True)
         signatures = [self.function(name) for name in dict.fromkeys(functions)]
         declarations = [declaration for _, declaration in self.rendered.values()]
         return "\n\n".join(["// Generated by still-import-header.", *declarations, *signatures]) + "\n"
@@ -264,7 +308,9 @@ def main():
         header = Header(tree, scalar_types(macros), language == "c++")
         output = header.generate(args.function, args.record)
         if args.classes:
-            bindings = ClassBindings(tree, header, symbol_name, args.cpp_errors, requests)
+            if len({qualified for qualified, _ in selections}) != len(selections):
+                raise ValueError("select each C++ class type once")
+            bindings = ClassBindings(tree, header, symbol_name, args.cpp_errors, requests, selections)
             for qualified, alias in selections:
                 bindings.add_class(qualified,alias)
             # Use the same forced include, flags, and language as the AST

@@ -42,7 +42,7 @@ static void template_layout(Parser *p, Type *type, ASTNode **path, size_t depth,
 
 static void validate_type_applications(Parser *p, Type *type) {
     if (!type || p->had_error) return;
-    if (type->argument_count && strcmp(type->name, "$$tuple")) {
+    if (type->kind == TYPE_STRUCT && type->argument_count && strcmp(type->name, "$$tuple")) {
         ASTNode *structure = template_structure(p, type->name);
         if (!structure || !structure->data.struct_decl.type_param_count) {
             parser_report_error_code(p, STILL_E_TYPE, "unknown generic struct '%s'", type->name);
@@ -140,10 +140,10 @@ void parser_validate_declarations(Parser *p, ASTNode *program) {
         if (block->type != NODE_IMPL_BLOCK) continue;
         const char *name = block->data.impl.struct_name;
         ASTNode *structure = template_structure(p, name);
-        if (!structure || structure->data.struct_decl.type_param_count) {
+        if (!structure || structure->data.struct_decl.type_param_count || structure->data.struct_decl.is_opaque) {
             p->had_error = 1;
             still_diag_error_node(STILL_E_TYPE, p->lexer->filename, block,
-                "impl target '%s' must name a concrete struct", name);
+                "impl target '%s' must name a concrete struct with a definition", name);
         }
     }
 }

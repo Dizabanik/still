@@ -44,6 +44,10 @@ static void layout_type(LayoutCheck *check, Type *type, ASTNode *site) {
         if (!type->name) return;
         for (size_t i=0; i<check->count; ++i)
             if (!strcmp(type->name,declaration_name(check->nodes[i]))) {
+                if (check->nodes[i]->type == NODE_STRUCT_DECL && check->nodes[i]->data.struct_decl.is_opaque) {
+                    still_error(STILL_E_TYPE,site,"opaque C struct '%s' requires a pointer",type->name);
+                    exit(1);
+                }
                 layout_declaration(check,i,site); return;
             }
         still_error(STILL_E_TYPE,site,"unknown value type `%s` in aggregate layout",type->name); exit(1);
@@ -64,7 +68,7 @@ static void duplicate_members(StillCompiler *c, ASTNode *structure) {
             }
 }
 
-static int c_layout_member(LayoutCheck *check, Type *type) {
+static int c_layout_member(LayoutCheck *check, Type *type, int indirect) {
     type = wky_resolve_type(check->compiler,type);
     if (!type) return 0;
     switch (type->kind) {
@@ -74,17 +78,20 @@ static int c_layout_member(LayoutCheck *check, Type *type) {
     case TYPE_F32: case TYPE_F64:
         return 1;
     case TYPE_ARRAY:
-        return type->array_len > 0 && c_layout_member(check,type->inner);
+        return type->array_len > 0 && c_layout_member(check,type->inner,0);
     case TYPE_PTR: {
         Type *pointee = wky_resolve_type(check->compiler,type->inner);
         return !type->borrowed && pointee &&
-            (pointee->kind == TYPE_VOID || (pointee->kind != TYPE_ARRAY && c_layout_member(check,pointee)));
+            (pointee->kind == TYPE_VOID || (pointee->kind != TYPE_ARRAY && c_layout_member(check,pointee,1)));
     }
+    case TYPE_CALLBACK:
+        return wky_validate_c_callback(check->compiler,type);
     case TYPE_STRUCT:
         for (size_t i = 0; i < check->count; ++i)
             if (check->nodes[i]->type == NODE_STRUCT_DECL && type->name &&
                 !strcmp(type->name,check->nodes[i]->data.struct_decl.name))
-                return check->nodes[i]->data.struct_decl.is_c_layout;
+                return check->nodes[i]->data.struct_decl.is_c_layout &&
+                    (indirect || !check->nodes[i]->data.struct_decl.is_opaque);
         return 0;
     default:
         return 0;
@@ -143,13 +150,14 @@ void wky_validate_structs(StillCompiler *c, ASTNode *root) {
     }
     for (size_t i = 0; i < count; ++i) {
         ASTNode *node = check.nodes[i];
-        if (node->type != NODE_STRUCT_DECL || !node->data.struct_decl.is_c_layout) continue;
+        if (node->type != NODE_STRUCT_DECL || !node->data.struct_decl.is_c_layout ||
+            node->data.struct_decl.is_opaque) continue;
         if (!node->data.struct_decl.fields || node->data.struct_decl.destructor) {
             still_error(STILL_E_TYPE,node,"@c_layout needs a nonempty record without lifecycle hooks"); exit(1);
         }
         for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next)
-            if (!c_layout_member(&check,field->data_type) || field->data.var_decl.field_default || field->is_embedded) {
-                still_error(STILL_E_TYPE,node,"@c_layout fields must be named C scalars, raw C pointers, fixed arrays or @c_layout records");
+            if (!c_layout_member(&check,field->data_type,0) || field->data.var_decl.field_default || field->is_embedded) {
+                still_error(STILL_E_TYPE,node,"@c_layout fields must be named C scalars, raw C pointers, callbacks, fixed arrays or @c_layout records");
                 exit(1);
             }
     }

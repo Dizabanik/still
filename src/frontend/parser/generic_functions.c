@@ -17,6 +17,9 @@ static int infer_types(Parser *p, ASTNode *function, Type *formal, Type *actual,
         if (formal->kind == TYPE_INTERFACE_BOX || formal->kind == TYPE_INTERFACE_VIEW) {
             if (actual && formal->kind == actual->kind && !strcmp(formal->name,actual->name) &&
                 formal->argument_count == actual->argument_count) arguments = actual->arguments;
+        } else if (formal->kind == TYPE_CALLBACK) {
+            if (actual && actual->kind == TYPE_CALLBACK && formal->argument_count == actual->argument_count)
+                arguments = actual->arguments;
         } else {
             arguments = parser_type_arguments(p, actual, formal->name, formal->argument_count);
         }

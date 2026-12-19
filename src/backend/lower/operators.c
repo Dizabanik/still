@@ -85,6 +85,7 @@ LLVMValueRef build_binop(StillCompiler *c, ASTNode *n, LLVMValueRef l,
     if (!string_relation && (LLVMGetTypeKind(l_ty)==LLVMPointerTypeKind || LLVMGetTypeKind(r_ty)==LLVMPointerTypeKind)) {
         Type *left=wky_expr_type(c,n->data.bin_op.left), *right=wky_expr_type(c,n->data.bin_op.right);
         int lp=LLVMGetTypeKind(l_ty)==LLVMPointerTypeKind, rp=LLVMGetTypeKind(r_ty)==LLVMPointerTypeKind;
+        int callback = (left && left->kind == TYPE_CALLBACK) || (right && right->kind == TYPE_CALLBACK);
         // C-style null constants also cover !pointer, which the parser lowers
         // to 0 == pointer. Never reinterpret an arbitrary integer as a pointer.
         if (op==TOK_ISEQ || op==TOK_NOTEQ) {
@@ -94,8 +95,17 @@ LLVMValueRef build_binop(StillCompiler *c, ASTNode *n, LLVMValueRef l,
                 l=LLVMConstNull(r_ty); lp=1;
             }
         }
+        if (callback && (op==TOK_ISEQ || op==TOK_NOTEQ) && lp && rp &&
+            !LLVMIsNull(l) && !LLVMIsNull(r) && !wky_types_same(left,right)) {
+            still_error(STILL_E_TYPE,n,"callback equality requires matching signatures");
+            exit(1);
+        }
         if (lp && rp && (op==TOK_ISEQ || op==TOK_NOTEQ))
             return LLVMBuildICmp(c->builder,op==TOK_ISEQ ? LLVMIntEQ : LLVMIntNE,l,r,"pointer_equal");
+        if (callback) {
+            still_error(STILL_E_TYPE,n,"callback pointers support only equality and null tests");
+            exit(1);
+        }
         wky_require_unsafe(c,n,"raw pointer arithmetic");
         if (op==TOK_PLUS && !lp && rp) { LLVMValueRef tmp=l; l=r; r=tmp; left=right; lp=1; rp=0; }
         if (lp && !rp && (op==TOK_PLUS || op==TOK_MINUS) && LLVMGetTypeKind(LLVMTypeOf(r))==LLVMIntegerTypeKind) {

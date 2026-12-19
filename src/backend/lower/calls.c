@@ -81,6 +81,8 @@ static LLVMValueRef resolve_callee(StillCompiler *c, ASTNode *callee, const char
 LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
         if (n->data.call.interface_method) return wky_dynamic_interface_call(c,n);
         if (n->data.call.interface_methods) return wky_codegen_interface_value(c,n);
+        Type *callee_type = n->data.call.callee->data_type;
+        if (callee_type && callee_type->kind == TYPE_CALLBACK) return wky_c_callback_call(c,n,callee_type);
 		const char *func_name;
 		LLVMValueRef fn = resolve_callee(c,n->data.call.callee,&func_name);
 		if (n->data.call.compiler_generated && !strcmp(func_name, "__wky_print_view"))
@@ -492,10 +494,13 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 				LLVMValueRef address=NULL;
 				if (actual && (actual->kind==TYPE_PTR || actual->kind==TYPE_AMP)) {
 					if (!wky_types_same(expected_ast->inner,actual->inner)) {
-						still_error(STILL_E_TYPE,arg_node,"borrowed receiver type must match its pointee"); exit(1);
+						still_error(STILL_E_TYPE,arg_node,"borrowed argument type must match its pointee"); exit(1);
 					}
-					if (!actual->borrowed) wky_require_unsafe(c,arg_node,"borrowing a raw pointer receiver");
+					if (!actual->borrowed) wky_require_unsafe(c,arg_node,"borrowing a raw pointer");
 					address=codegen_expr(c,arg_node);
+					if (!actual->borrowed)
+						emit_check_or_trap(c,arg_node,LLVMBuildIsNotNull(c->builder,address,"borrow_present"),
+						                   "cannot borrow a null pointer");
 				} else if (actual && wky_types_same(actual,expected_ast->inner)) {
 					wky_require_mutable(c,arg_node);
 					int lvalue=arg_node->type==NODE_VAR_REF || arg_node->type==NODE_MEMBER_ACCESS ||
@@ -524,7 +529,7 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 						}
 					}
 				}
-				if (!address) { still_error(STILL_E_TYPE,arg_node,"method requires a live receiver of its declared type"); exit(1); }
+				if (!address) { still_error(STILL_E_TYPE,arg_node,"borrow requires a live argument of its declared type"); exit(1); }
 				llvm_args[i]=address;
 				continue;
 			}
@@ -585,6 +590,7 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 			// no load of the whole array.
 			if (i < param_count &&
 				!native &&
+				(!expected_ast || expected_ast->kind != TYPE_CALLBACK) &&
 				LLVMGetTypeKind(param_types[i]) == LLVMPointerTypeKind &&
 				arg_node->type == NODE_VAR_REF) {
 				Scope *sv = scope_find(c, arg_node->data.var_ref.name);
@@ -611,7 +617,8 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 				// `fn void birthday(P* p)` must mutate q itself. Loading
 				// the struct value first and spilling to a temporary would
 				// silently redirect every store into the temp.
-				if (LLVMGetTypeKind(expected) == LLVMPointerTypeKind &&
+				if ((!expected_ast || expected_ast->kind != TYPE_CALLBACK) &&
+					LLVMGetTypeKind(expected) == LLVMPointerTypeKind &&
 					arg_node->type != NODE_LITERAL) {
 					int is_lvalue = arg_node->type == NODE_VAR_REF ||
 									arg_node->type == NODE_MEMBER_ACCESS ||
@@ -653,7 +660,8 @@ LLVMValueRef wky_codegen_call(StillCompiler *c, ASTNode *n) {
 					arg_node->data_type =
 						(svp && svp->node) ? svp->node->data_type : NULL;
 				}
-				if (LLVMGetTypeKind(expected) == LLVMPointerTypeKind &&
+				if ((!expected_ast || expected_ast->kind != TYPE_CALLBACK) &&
+					LLVMGetTypeKind(expected) == LLVMPointerTypeKind &&
 					LLVMGetTypeKind(LLVMTypeOf(val)) ==
 						LLVMStructTypeKind &&
 					arg_node->data_type &&

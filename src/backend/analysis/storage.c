@@ -80,6 +80,7 @@ static int stable_node(StillCompiler *c, ASTNode *node, int allow_calls) {
     case NODE_CALL: {
         ASTNode *callee=node->data.call.callee;
         if (!callee || callee->type!=NODE_VAR_REF) return 0;
+        if (callee->data_type && callee->data_type->kind==TYPE_CALLBACK) return 0;
         const char *name=callee->data.var_ref.name;
         /* These names always lower to compiler intrinsics before ordinary
          * function lookup; no user callback can hide behind one of them. */
