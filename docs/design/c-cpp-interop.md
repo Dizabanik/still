@@ -36,7 +36,8 @@ and scope exit or `release` invokes the C++ destructor exactly once. The
 supported surface includes public constructors, static methods, and ordinary
 instance methods with scalar signatures. Overloads match the Whisky argument
 types. Clang chooses the corresponding exact C++ method and handles virtual
-dispatch. Use `--class metrics::Counter=AppCounter` to give the binding a
+dispatch and calls unambiguous methods inherited through public bases.
+Use `--class metrics::Counter=AppCounter` to give the binding a
 different Whisky name. The generated source lists omitted member signatures.
 Select a concrete class template instance with
 `--class 'metrics::Box<int>=IntBox'`. Clang resolves and instantiates the

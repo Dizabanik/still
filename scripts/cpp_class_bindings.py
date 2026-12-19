@@ -19,7 +19,7 @@ def qualified_classes(tree, scope=()):
         if node["kind"] == "NamespaceDecl":
             yield from qualified_classes(node, path)
         elif node["kind"] == "CXXRecordDecl" and node.get("completeDefinition"):
-            yield "::".join(path), node
+            yield "::".join(path), (node, "::" + "::".join(path))
 
 
 def public_members(record):
@@ -51,7 +51,7 @@ def specialized_classes(tree, requests):
         while pending:
             node = pending.pop()
             if node.get("kind") == "RecordType" and node.get("decl", {}).get("id") in records:
-                yield qualified, records[node["decl"]["id"]]
+                yield qualified, (records[node["decl"]["id"]], "::" + qualified)
                 break
             pending.extend(node.get("inner", []))
 
@@ -105,7 +105,7 @@ class ClassBindings:
         if alias in self.bound_names or alias in self.header.names or alias in self.header.functions:
             raise ValueError(f"duplicate Whisky class name {alias!r}")
         self.bound_names.add(alias)
-        record = self.classes[qualified]
+        record, native_type = self.classes[qualified]
         if record.get("definitionData", {}).get("isAbstract"):
             raise ValueError(f"{qualified}: an abstract class cannot be constructed")
         members = list(public_members(record))
@@ -113,7 +113,6 @@ class ClassBindings:
                        if item["kind"] == "CXXDestructorDecl" and not item.get("isImplicit")]
         if destructors and (destructors[0] not in members or destructors[0].get("explicitlyDeleted")):
             raise ValueError(f"{qualified}: destructor must be public and available")
-        native_type = "::" + qualified
         prefix = "wky_cpp_" + hashlib.sha256(f"{qualified}={alias}:{self.errors}".encode()).hexdigest()[:16]
         destroy = prefix + "_destroy"
         self.native.append(f'extern "C" void {destroy}(void *raw) noexcept {{\n'
@@ -124,7 +123,7 @@ class ClassBindings:
         constructors = 0
         if record.get("definitionData", {}).get("defaultCtor", {}).get("needsImplicit"):
             members.insert(0, {"kind": "CXXConstructorDecl", "type": {"qualType": "void ()"}})
-        for node in members:
+        for node, declaring_type in self.bindable_members(record,native_type,members):
             kind = node["kind"]
             if kind not in {"CXXMethodDecl", "CXXConstructorDecl"} or node.get("explicitlyDeleted"):
                 continue
@@ -158,7 +157,7 @@ class ClassBindings:
             ffi_args = ffi_parameters if static else ["void* raw", *ffi_parameters]
             carrier = self.result_carrier(prefix,native_result,ffi_result) if self.errors == "result" else None
             declarations.append(f'extern "c" fn {carrier or ffi_result} {symbol}({", ".join(ffi_args)});')
-            self.native.append(self.adapter(symbol, native_type, name, constructor, static,
+            self.native.append(self.adapter(symbol, native_type, declaring_type, name, constructor, static,
                                             is_const, cxx_result, native_result, native_args, args, arguments,
                                             carrier))
             methods.append(self.method(alias, name, constructor, static, symbol, destroy,
@@ -169,6 +168,33 @@ class ClassBindings:
             f"unsafe fn void {destroy}_resource(void* raw) {{ {destroy}(raw); }}",
             f"pub struct {alias} {{ resource native_object; }}",
             f"impl {alias} {{", *methods, "}", ""]))
+
+    def bindable_members(self, record, native_type, public):
+        hide = {node["name"] for node in record.get("inner", [])
+                if node.get("name") and not node.get("isImplicit")}
+        for member in public:
+            yield member, native_type
+        inherited = {}
+        namespace = native_type.rsplit("::",1)[0].removeprefix("::")
+        for base in record.get("bases", []):
+            if base.get("access") != "public":
+                continue
+            name = base["type"].get("desugaredQualType",base["type"]["qualType"]).removeprefix("::")
+            entry = self.classes.get(name) or self.classes.get(f"{namespace}::{name}")
+            if not entry:
+                continue
+            declaration, base_type = entry
+            for member, origin in self.bindable_members(declaration,base_type,list(public_members(declaration))):
+                if member["kind"] != "CXXMethodDecl" or member["name"] in hide:
+                    continue
+                inherited.setdefault(member["name"], []).append((member,origin,base_type))
+        for methods in inherited.values():
+            # C++ lookup across distinct direct bases can be ambiguous even
+            # when signatures differ. Let explicit using declarations or a
+            # derived forwarding method expose those names.
+            if len({base for _, _, base in methods}) == 1:
+                for member, origin, _ in methods:
+                    yield member, origin
 
     def result_carrier(self, prefix, native, wky):
         digest = hashlib.sha256(native.encode()).hexdigest()[:12]
@@ -182,7 +208,7 @@ class ClassBindings:
         return name
 
     @staticmethod
-    def adapter(symbol, owner, name, constructor, static, is_const, result, abi_result, formals, args, values, carrier):
+    def adapter(symbol, owner, declaring_type, name, constructor, static, is_const, result, abi_result, formals, args, values, carrier):
         prototype = f'extern "C" {carrier or abi_result} {symbol}({", ".join(formals)}) noexcept'
         setup = ""
         if constructor:
@@ -195,8 +221,8 @@ class ClassBindings:
                 call = f"target({values})"
             else:
                 pointer = f"{result} (Class::*)({parameters})" + (" const" if is_const else "")
-                call = f"(static_cast<Class *>(raw)->*target)({values})"
-            setup = f"using Class = {owner};\n    auto target = static_cast<{pointer}>(&Class::{name});\n    "
+                call = f"(static_cast<{owner} *>(raw)->*target)({values})"
+            setup = f"using Class = {declaring_type};\n    auto target = static_cast<{pointer}>(&Class::{name});\n    "
         if carrier:
             success = f"{call}; return {{0}};" if abi_result == "void" else f"return {{0, {call}}};"
             failure = "" if abi_result == "void" else ", {}"

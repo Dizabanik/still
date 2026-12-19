@@ -14,7 +14,11 @@ HEADER = """
 #pragma once
 #include <vector>
 namespace metrics {
-class Counter {
+class Statistics {
+public:
+    int multiplier() const noexcept { return 3; }
+};
+class Counter : public virtual Statistics {
     std::vector<int> values;
 public:
     explicit Counter(int initial);
@@ -88,7 +92,7 @@ fn main() {
         println("{next.total()} {Counter.destroyed()}");
     }
     Counter final = Counter.create(11);
-    println("{final.total()} {Counter.destroyed()} {final.repeat((i8)-12)} {final.nonempty()}");
+    println("{final.total()} {Counter.destroyed()} {final.repeat((i8)-12)} {final.nonempty()} {final.multiplier()}");
     return 0;
 }
 """
@@ -110,12 +114,12 @@ def main():
         for opt in (0, 2, 3):
             run([still, f"-O{opt}", "main.wky", "--link-c++", "--link-object", "bindings.o",
                  "--link-object", "counter.o", "-o", "counter"], work)
-            assert run([work / "counter"], work) == b"19\n19 0\n11 1 -12 true\n"
+            assert run([work / "counter"], work) == b"19\n19 0\n11 1 -12 true 3\n"
         run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Counter",
              "--cpp-bitcode", "bindings.bc", "-o", "metrics.wky"], work)
         run([still, "-O3", "main.wky", "--link-c++", "--link-bitcode", "bindings.bc",
              "--link-object", "counter.o", "-o", "bitcode-counter"], work)
-        assert run([work / "bitcode-counter"], work) == b"19\n19 0\n11 1 -12 true\n"
+        assert run([work / "bitcode-counter"], work) == b"19\n19 0\n11 1 -12 true 3\n"
         (work / "wrong.c").write_text("int mismatch(int input) { return input; }")
         (work / "wrong.wky").write_text("""
 extern "c" fn f64 mismatch(f64 input);
