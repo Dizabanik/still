@@ -84,6 +84,7 @@ class ClassBindings:
         self.native = []
         self.declarations = []
         self.bound_names = set()
+        self.produced_names = set()
         self.selected = dict(selections)
         self.errors = errors
         self.result_types = set()
@@ -169,7 +170,6 @@ class ClassBindings:
         declarations = [f'extern "c" fn void {destroy}(void* raw);']
         methods = []
         seen = set()
-        constructors = 0
         if record.get("definitionData", {}).get("defaultCtor", {}).get("needsImplicit"):
             members.insert(0, {"kind": "CXXConstructorDecl", "type": {"qualType": "void ()"}})
         for node, declaring_type in self.bindable_members(record,native_type,members):
@@ -193,12 +193,13 @@ class ClassBindings:
             if key in seen:
                 raise ValueError(f"{qualified}::{name}: overloads share a Whisky signature")
             seen.add(key)
-            constructors += constructor
             symbol = f"{prefix}_{len(seen)}"
             cxx_result, wky_result = result
             native_result, ffi_result = ("void*", "void*") if constructor or owned else PROMOTED.get(
                 wky_result, (cxx_result, wky_result))
             managed_result = (alias, destroy) if constructor else owned[1:] if owned else None
+            if managed_result:
+                self.produced_names.add(managed_result[0])
             transport = [arg.transport() for arg in args]
             cxx_args = [f"{native} a{i}" for i, (native, _) in enumerate(transport)]
             ffi_parameters = [f"{ffi} a{i}" for i, (_, ffi) in enumerate(transport)]
@@ -212,12 +213,15 @@ class ClassBindings:
                                             carrier, owned is not None))
             methods.append(self.method(name, constructor, static, symbol, managed_result,
                                        wky_result, ffi_result, args, carrier))
-        if not constructors:
-            raise ValueError(f"{qualified}: no supported public constructor")
         self.declarations.append("\n".join([*declarations, "",
             f"unsafe fn void {destroy}_resource(void* raw) {{ {destroy}(raw); }}",
             f"pub struct {alias} {{ resource native_object; }}",
             f"impl {alias} {{", *methods, "}", ""]))
+
+    def validate_producers(self):
+        for qualified, alias in self.selected.items():
+            if alias not in self.produced_names:
+                raise ValueError(f"{qualified}: no supported public constructor or class-producing method")
 
     def bindable_members(self, record, native_type, public):
         hide = {node["name"] for node in record.get("inner", [])

@@ -57,9 +57,19 @@ public:
     void transfer(Token& other) noexcept;
     static int same(const Token& left, const Token& right) noexcept;
 };
+class Stamp {
+    explicit Stamp(int value) noexcept : number(value) {}
+    int number;
+    friend class Factory;
+public:
+    Stamp(const Stamp&) = delete;
+    Stamp(Stamp&&) = delete;
+    int get() const noexcept { return number; }
+};
 class Factory {
 public:
     Token token(int value) const;
+    Stamp stamp(int value) const noexcept;
 };
 }
 """
@@ -108,6 +118,7 @@ void Token::transfer(Token& other) noexcept {
 }
 int Token::same(const Token& left, const Token& right) noexcept { return &left == &right; }
 Token metrics::Factory::token(int value) const { return Token::make(value); }
+metrics::Stamp metrics::Factory::stamp(int value) const noexcept { return Stamp(value); }
 """
 
 PROGRAM = """
@@ -135,22 +146,25 @@ fn main() {
 
 def main():
     still = Path(sys.argv[1]).resolve()
-    cxx = os.environ.get("CXX") or shutil.which("clang++") or "c++"
+    # Clang and Apple Clang can differ on the C++ ABI even when their
+    # marketing versions agree, e.g. for immovable small class returns.
+    adapter_clang = shutil.which("clang-21") or shutil.which("clang++") or "clang"
+    importer = [sys.executable, IMPORTER, "counter.hpp", "--clang", adapter_clang]
     with tempfile.TemporaryDirectory(prefix="still-cpp-classes-") as directory:
         work = Path(directory)
         (work / "counter.hpp").write_text(HEADER)
         (work / "counter.cpp").write_text(IMPLEMENTATION)
         (work / "main.wky").write_text(PROGRAM)
-        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Counter",
+        run([*importer, "--class", "metrics::Counter",
              "--cpp-object", "bindings.o", "-o", "metrics.wky"], work)
         assert b"secret(" not in (work / "metrics.wky").read_bytes()
-        run([cxx, "-std=c++17", "-O2", "-c", "counter.cpp", "-o", "counter.o"], work)
+        run([adapter_clang, "-x", "c++", "-std=c++17", "-O2", "-c", "counter.cpp", "-o", "counter.o"], work)
         run([still, "--check", "main.wky"], work)
         for opt in (0, 2, 3):
             run([still, f"-O{opt}", "main.wky", "--link-c++", "--link-object", "bindings.o",
                  "--link-object", "counter.o", "-o", "counter"], work)
             assert run([work / "counter"], work) == b"19\n19 0\n11 1 -12 true 3\n"
-        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Counter",
+        run([*importer, "--class", "metrics::Counter",
              "--cpp-bitcode", "bindings.bc", "-o", "metrics.wky"], work)
         run([still, "-O3", "main.wky", "--link-c++", "--link-bitcode", "bindings.bc",
              "--link-object", "counter.o", "-o", "bitcode-counter"], work)
@@ -160,8 +174,7 @@ def main():
 extern "c" fn f64 mismatch(f64 input);
 fn main() { unsafe { return (i32)mismatch(1.0); } }
 """)
-        clang = shutil.which("clang-21") or "clang"
-        run([clang, "-emit-llvm", "-c", "wrong.c", "-o", "wrong.bc"], work)
+        run([adapter_clang, "-emit-llvm", "-c", "wrong.c", "-o", "wrong.bc"], work)
         mismatch = invoke([str(still), "wrong.wky", "--link-bitcode", "wrong.bc"], work)
         assert mismatch.returncode == 1 and b"disagrees with the declaration" in mismatch.stderr, mismatch
         (work / "bad.wky").write_text("""
@@ -184,7 +197,7 @@ fn main() {
 """)
         private = invoke([str(still), "--check", "readonly.wky"], work)
         assert private.returncode == 1 and b"private" in private.stderr, private
-        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Counter",
+        run([*importer, "--class", "metrics::Counter",
              "--cpp-errors", "result", "--cpp-object", "fallible.o", "-o", "fallible.wky"], work)
         (work / "errors.wky").write_text("""
 import "fallible.wky";
@@ -208,7 +221,7 @@ fn main() {
             run([still, f"-O{opt}", "errors.wky", "--link-c++", "--link-object", "fallible.o",
                  "--link-object", "counter.o", "-o", "errors"], work)
             assert run([work / "errors"], work) == b"15 1 2\n2 0\n"
-        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Box<int>=IntBox",
+        run([*importer, "--class", "metrics::Box<int>=IntBox",
              "--class", "metrics::Box<double>=DoubleBox", "--cpp-object", "boxes.o",
              "-o", "boxes.wky"], work)
         (work / "templates.wky").write_text("""
@@ -226,6 +239,8 @@ fn main() {
 import "owned-bindings.wky";
 fn main() {
     Factory factory = Factory.create();
+    Stamp stamp = factory.stamp(10);
+    if (stamp.get() != 10) { return 5; }
     {
         Ticket blue = factory.token(21);
         Ticket other = blue.next(21);
@@ -245,11 +260,17 @@ fn main() {
         for native_flag, link_flag, artifact in (
                 ("--cpp-object", "--link-object", "owned.o"),
                 ("--cpp-bitcode", "--link-bitcode", "owned.bc")):
-            run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Factory",
-                 "--class", "metrics::Token=Ticket", native_flag, artifact, "-o", "owned-bindings.wky"], work)
+            run([*importer, "--class", "metrics::Factory",
+                 "--class", "metrics::Token=Ticket", "--class", "metrics::Stamp",
+                 native_flag, artifact, "-o", "owned-bindings.wky"], work)
+            assert b"pub fn Stamp create(" not in (work / "owned-bindings.wky").read_bytes()
             run([still, "-O3", "owned.wky", "--link-c++", link_flag, artifact,
                  "--link-object", "counter.o", "-o", "owned"], work)
             assert not run([work / "owned"], work)
+        no_factory = invoke([*map(str, importer), "--class", "metrics::Stamp",
+                             "--cpp-object", "stamp.o", "-o", "stamp.wky"], work)
+        assert no_factory.returncode == 1 and b"no supported public constructor or class-producing method" in no_factory.stderr
+        assert not (work / "stamp.o").exists() and not (work / "stamp.wky").exists()
         (work / "rejected-borrow.wky").write_text("""
 import "owned-bindings.wky";
 fn main() {
@@ -276,7 +297,7 @@ fn main() { return 0; }
 """)
         leaked = invoke([str(still), "--check", "leaked-borrow.wky"], work)
         assert leaked.returncode == 1 and b"borrowed receiver or parameter contract failed" in leaked.stderr, leaked
-        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Token=Ticket", "--cpp-errors", "result",
+        run([*importer, "--class", "metrics::Token=Ticket", "--cpp-errors", "result",
              "--cpp-object", "owned.o", "-o", "owned-bindings.wky"], work)
         (work / "owned-errors.wky").write_text("""
 import "owned-bindings.wky";

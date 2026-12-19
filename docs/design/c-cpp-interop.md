@@ -85,8 +85,9 @@ specialization, and the same scalar signature rules apply to its members.
 
 When a method returns a selected class by value, Whisky receives a new owning
 value. The native adapter constructs the result directly into its heap
-allocation using C++17 copy elision. A parameter declared as `T&` or
-`const T&` can accept a Whisky variable of the selected class. The adapter
+allocation using C++17 copy elision. Classes with private constructors can be
+bound through a selected factory that returns them by value. A parameter
+declared as `T&` or `const T&` can accept a Whisky variable of the selected class. The adapter
 pins that object's resource for the call. Call these methods inside
 `unsafe`, where the caller must ensure the C++ method does not retain the
 reference beyond the object's lifetime. Returned C++ references still require
@@ -99,8 +100,10 @@ escape. The native resource lives separately from that struct.
 The default exception policy terminates at the C++ boundary. Use
 `--cpp-errors result` to make constructors and methods return
 `result<T, i32>`. Error code `1` denotes `std::bad_alloc` and `2` denotes
-another C++ exception. Destruction retains the terminating policy. Compile any
-separately built C++ implementation with matching headers and C++ ABI settings.
+another C++ exception. Destruction retains the terminating policy. Use
+`--clang` to select the same Clang toolchain that built the C++ library, with
+matching headers and ABI settings. Apple Clang and upstream Clang can use
+different calling conventions for the same class return.
 
 Use `--cpp-bitcode counter-bindings.bc` and
 `--link-bitcode counter-bindings.bc` to make the adapters available to Still's

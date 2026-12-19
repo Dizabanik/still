@@ -313,6 +313,7 @@ def main():
             bindings = ClassBindings(tree, header, symbol_name, args.cpp_errors, requests, selections)
             for qualified, alias in selections:
                 bindings.add_class(qualified,alias)
+            bindings.validate_producers()
             # Use the same forced include, flags, and language as the AST
             # extraction. The wrappers see the real class definitions.
             with tempfile.TemporaryDirectory(prefix="still-cpp-", dir=native_output.resolve().parent) as tmp:
