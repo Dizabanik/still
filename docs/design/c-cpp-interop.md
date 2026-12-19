@@ -112,6 +112,7 @@ create the same C++ object. Whisky also validates and pins the resource. The
 runner checks a closed-form result, interleaves whole-process samples, and can
 write raw timings and artifact hashes with `--json`. Use `--class-exchange`
 to benchmark a class returned by value and passed by reference on each call.
+An untimed build verifies that every call pins both native objects.
 
 The examples and sequence below describe the planned expansion, including inline
 header imports, stack-resident native objects and more general template APIs.

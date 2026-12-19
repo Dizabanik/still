@@ -20,6 +20,11 @@ fn main() {
             checksum = wrap_add(checksum, counter.add_from(mask, i));
         }
     }
+    if (std.process.arg_count() > 3) {
+        // The value() accessor below adds one pin. Sample before that call.
+        u64 loop_pins = mem_metric(8);
+        println("{loop_pins}");
+    }
     u64 final = counter.value();
     release(counter);
     release(mask);

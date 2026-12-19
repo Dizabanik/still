@@ -70,6 +70,19 @@ def main():
             expected = oracle(rounds, seed)
             for binary in binaries.values():
                 assert run([binary, str(rounds), str(seed)], work) == expected
+
+        verified_pins = None
+        if args.class_exchange:
+            instrumented = work / "whisky-metrics"
+            run([still, "-O3", "--memory-metrics", source, "--link-c++", "--link-bitcode", "binding.bc",
+                 "--link-object", "native.o", "-o", instrumented], work)
+            verified_pins = []
+            for measured_rounds in (0, 1, 41):
+                pins = 2 * measured_rounds
+                assert run([instrumented, str(measured_rounds), "3", "pins"], work) == (
+                    f"{pins}\n".encode() + oracle(measured_rounds, 3))
+                verified_pins.append({"rounds": measured_rounds, "resource_pins": pins})
+
         report = {"rounds": args.rounds, "seed": args.seed, "class_exchange": args.class_exchange,
                   "platform": platform.platform(),
                   "clang": run([args.clang, "--version"], work).decode().splitlines()[0],
@@ -80,6 +93,7 @@ def main():
                       "binding_bitcode": work / "binding.bc", "native_object": work / "native.o",
                       **binaries}.items()},
                   "warmups": args.warmups, "cases": {name: [] for name in binaries},
+                  "instrumented_pin_counts": verified_pins,
                   "native_work": "Same separately compiled C++ method and native heap allocation pattern. "
                                  "Whisky includes resource validation, pinning and adapter calls."}
         rng = random.Random(253)
