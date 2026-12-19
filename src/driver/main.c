@@ -142,6 +142,7 @@ static void usage(const char *prog) {
            "  --shared -o <path>          build a shared library\n"
            "  --static-library -o <path>  archive the generated object\n"
            "  --emit-c-header <path>     write C/C++ prototypes for @c_abi exports\n"
+           "  --emit-cpp-header <path>   write a C++17 facade header for @c_abi exports\n"
 		   "  --debug/-g   runtime bounds checks (trap on violation)\n"
 		   "  --test       run @test functions instead of main\n"
 		   "  -O0/-O1/-O2/-O3  optimization level passed through (default -O2)\n"
@@ -167,6 +168,7 @@ int main(int argc, char **argv) {
 	const char *src_path = NULL;
 	const char *out_name = NULL;
 	const char *c_header = NULL;
+	const char *cpp_header = NULL;
 	int opt_level = 2;
 	int link_exe = 1;
 	int debug_build = 0;
@@ -209,6 +211,8 @@ int main(int argc, char **argv) {
             archive=1;
         } else if (strcmp(argv[i], "--emit-c-header") == 0 && i + 1 < argc) {
             c_header=argv[++i];
+        } else if (strcmp(argv[i], "--emit-cpp-header") == 0 && i + 1 < argc) {
+            cpp_header=argv[++i];
 		} else if (strcmp(argv[i], "-c") == 0) {
 			link_exe = 0;
 		} else if (strcmp(argv[i], "--debug") == 0 || strcmp(argv[i], "-g") == 0) {
@@ -302,6 +306,10 @@ int main(int argc, char **argv) {
     }
     if (c_header && (check_only || format || !*c_header)) {
         fprintf(stderr,"still: --emit-c-header requires an output path and code generation\n");
+        return 2;
+    }
+    if (cpp_header && (check_only || format || !*cpp_header)) {
+        fprintf(stderr,"still: --emit-cpp-header requires an output path and code generation\n");
         return 2;
     }
 
@@ -399,6 +407,7 @@ int main(int argc, char **argv) {
     compiler.executable_path=link_exe ? out_name : NULL;
     compiler.object_path=link_exe ? NULL : out_name;
     compiler.c_header_path=c_header;
+    compiler.cpp_header_path=cpp_header;
     compiler.native_bitcode=native_bitcode;
     compiler.native_bitcode_count=native_bitcode_count;
     compiler.opt_level = opt_level;

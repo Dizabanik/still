@@ -318,7 +318,438 @@ fn main() {
         run([still, "-O2", "owned-errors.wky", "--link-c++", "--link-object", "owned.o",
              "--link-object", "counter.o", "-o", "owned-errors"], work)
         assert not run([work / "owned-errors"], work)
+        verify_section3_extensions(still, adapter_clang, work)
         print("C++ construction, overloaded methods, virtual dispatch, move and destruction passed")
+
+
+EXT_HEADER = """
+#pragma once
+#include <cstdint>
+
+namespace ext {
+struct Counts {
+    int ctors;
+    int copies;
+    int moves;
+    int dtors;
+};
+
+class Child {
+    int value;
+public:
+    explicit Child(int v) noexcept : value(v) {}
+    Child(const Child&) = delete;
+    Child(Child&&) = delete;
+    ~Child() noexcept;
+    int get() const noexcept { return value; }
+    void assign(int v) noexcept { value = v; }
+    static int destroyed() noexcept;
+};
+
+class Owner {
+    Child *slot;
+public:
+    explicit Owner(int initial);
+    Owner(const Owner&) = delete;
+    Owner(Owner&&) = delete;
+    ~Owner() noexcept;
+    Child& child_mut() noexcept;
+    const Child& child_const() const noexcept;
+    Child& item() noexcept;
+    const Child& item() const noexcept;
+    void reallocate(int next_value);
+    static Child& pick(Child& a, Child& b, bool first) noexcept;
+};
+
+class MoveArg {
+    int value;
+public:
+    explicit MoveArg(int v) noexcept;
+    MoveArg(const MoveArg&) = delete;
+    MoveArg(MoveArg&& other) noexcept;
+    ~MoveArg() noexcept;
+    int get() const noexcept { return value; }
+    static int live_ctors() noexcept;
+    static int live_copies() noexcept;
+    static int live_moves() noexcept;
+    static int live_dtors() noexcept;
+    static void reset_counts() noexcept;
+};
+
+class CopyArg {
+    int value;
+    bool throw_on_copy;
+public:
+    explicit CopyArg(int v, bool fail_copy) noexcept;
+    CopyArg(const CopyArg& other);
+    ~CopyArg() noexcept;
+    int get() const noexcept { return value; }
+    static int live_ctors() noexcept;
+    static int live_copies() noexcept;
+    static int live_moves() noexcept;
+    static int live_dtors() noexcept;
+    static void reset_counts() noexcept;
+};
+
+class PrivCopy {
+    int value;
+    PrivCopy(const PrivCopy& o) noexcept : value(o.value) {}
+public:
+    explicit PrivCopy(int v) noexcept : value(v) {}
+    int get() const noexcept { return value; }
+};
+
+class Sink {
+public:
+    Sink() noexcept = default;
+    int consume_move(MoveArg arg) const noexcept;
+    int consume_copy(CopyArg arg) const;
+    int reject_immovable(Child arg) const noexcept;
+    int reject_priv(PrivCopy arg) const noexcept;
+};
+
+class Adder {
+    int base;
+public:
+    explicit Adder(int b) noexcept : base(b) {}
+    template <typename T>
+    T add(T delta) const noexcept { return static_cast<T>(base) + delta; }
+};
+
+int compute(int x) noexcept;
+int compute(double x) noexcept;
+template <typename T>
+T triple(T x) noexcept { return x * static_cast<T>(3); }
+
+class Observer {
+public:
+    virtual ~Observer() = default;
+    virtual int on_value(int v) = 0;
+};
+
+class WhiskyObserver : public Observer {
+    int (*cb)(int, void *);
+    void *ctx;
+    bool active;
+public:
+    WhiskyObserver(int (*callback)(int, void *), void *context) noexcept
+        : cb(callback), ctx(context), active(callback != nullptr) {}
+    ~WhiskyObserver() noexcept override;
+    int on_value(int v) override;
+    void unregister() noexcept;
+    int invoke_via_base(int v) noexcept;
+    static int destroyed() noexcept;
+};
+
+Child& pick_free(Child& a, Child& b, bool first) noexcept;
+}
+
+extern "C" int ext_dispatch_virtual(void *observer_ptr, int value);
+extern "C" void ext_unregister_observer(void *observer_ptr);
+extern "C" void *ext_make_observer(int (*cb)(int, void *), void *ctx);
+extern "C" void ext_destroy_observer(void *observer_ptr);
+"""
+
+EXT_IMPL = """
+#include "ext.hpp"
+#include <stdexcept>
+
+namespace ext {
+static int child_dtors = 0;
+Child::~Child() noexcept { ++child_dtors; }
+int Child::destroyed() noexcept { return child_dtors; }
+
+Owner::Owner(int initial) : slot(new Child(initial)) {}
+Owner::~Owner() noexcept { delete slot; }
+Child& Owner::child_mut() noexcept { return *slot; }
+const Child& Owner::child_const() const noexcept { return *slot; }
+Child& Owner::item() noexcept { return *slot; }
+const Child& Owner::item() const noexcept { return *slot; }
+void Owner::reallocate(int next_value) {
+    delete slot;
+    slot = new Child(next_value);
+}
+Child& Owner::pick(Child& a, Child& b, bool first) noexcept { return first ? a : b; }
+Child& pick_free(Child& a, Child& b, bool first) noexcept { return first ? a : b; }
+
+static Counts move_counts{};
+MoveArg::MoveArg(int v) noexcept : value(v) { ++move_counts.ctors; }
+MoveArg::MoveArg(MoveArg&& other) noexcept : value(other.value) {
+    other.value = -1;
+    ++move_counts.moves;
+}
+MoveArg::~MoveArg() noexcept { ++move_counts.dtors; }
+int MoveArg::live_ctors() noexcept { return move_counts.ctors; }
+int MoveArg::live_copies() noexcept { return move_counts.copies; }
+int MoveArg::live_moves() noexcept { return move_counts.moves; }
+int MoveArg::live_dtors() noexcept { return move_counts.dtors; }
+void MoveArg::reset_counts() noexcept { move_counts = {}; }
+
+static Counts copy_counts{};
+CopyArg::CopyArg(int v, bool fail_copy) noexcept : value(v), throw_on_copy(fail_copy) {
+    ++copy_counts.ctors;
+}
+CopyArg::CopyArg(const CopyArg& other) : value(other.value), throw_on_copy(other.throw_on_copy) {
+    if (other.throw_on_copy) throw std::runtime_error("copy failed");
+    ++copy_counts.copies;
+}
+CopyArg::~CopyArg() noexcept { ++copy_counts.dtors; }
+int CopyArg::live_ctors() noexcept { return copy_counts.ctors; }
+int CopyArg::live_copies() noexcept { return copy_counts.copies; }
+int CopyArg::live_moves() noexcept { return copy_counts.moves; }
+int CopyArg::live_dtors() noexcept { return copy_counts.dtors; }
+void CopyArg::reset_counts() noexcept { copy_counts = {}; }
+
+int Sink::consume_move(MoveArg arg) const noexcept { return arg.get() + 1; }
+int Sink::consume_copy(CopyArg arg) const {
+    if (arg.get() < 0) throw std::runtime_error("negative copy arg");
+    return arg.get() * 2;
+}
+int Sink::reject_immovable(Child arg) const noexcept { return arg.get(); }
+int Sink::reject_priv(PrivCopy arg) const noexcept { return arg.get(); }
+
+int compute(int x) noexcept { return x + 10; }
+int compute(double x) noexcept { return static_cast<int>(x * 4.0); }
+
+static int observer_dtors = 0;
+WhiskyObserver::~WhiskyObserver() noexcept { ++observer_dtors; }
+int WhiskyObserver::on_value(int v) {
+    if (!active || !cb) return -999;
+    return cb(v, ctx);
+}
+void WhiskyObserver::unregister() noexcept { active = false; cb = nullptr; ctx = nullptr; }
+int WhiskyObserver::invoke_via_base(int v) noexcept {
+    Observer *base = this;
+    return base->on_value(v);
+}
+int WhiskyObserver::destroyed() noexcept { return observer_dtors; }
+}
+
+extern "C" int ext_dispatch_virtual(void *observer_ptr, int value) {
+    ext::Observer *base = static_cast<ext::WhiskyObserver *>(observer_ptr);
+    return base->on_value(value);
+}
+extern "C" void ext_unregister_observer(void *observer_ptr) {
+    static_cast<ext::WhiskyObserver *>(observer_ptr)->unregister();
+}
+extern "C" void *ext_make_observer(int (*cb)(int, void *), void *ctx) {
+    return new ext::WhiskyObserver(cb, ctx);
+}
+extern "C" void ext_destroy_observer(void *observer_ptr) {
+    delete static_cast<ext::WhiskyObserver *>(observer_ptr);
+}
+"""
+
+
+def verify_section3_extensions(still, adapter_clang, work):
+    import json
+    (work / "ext.hpp").write_text(EXT_HEADER)
+    (work / "ext.cpp").write_text(EXT_IMPL)
+    run([adapter_clang, "-x", "c++", "-std=c++17", "-O2", "-c", "ext.cpp", "-o", "ext.o"], work)
+    importer = [
+        sys.executable, IMPORTER, "ext.hpp", "--clang", adapter_clang,
+        "-D", "WHISKY_TEST_DEFINE=1",
+        "--class", "ext::Child",
+        "--class", "ext::Owner",
+        "--class", "ext::MoveArg",
+        "--class", "ext::CopyArg",
+        "--class", "ext::PrivCopy",
+        "--class", "ext::Sink",
+        "--class", "ext::Adder",
+        "--cpp-member", "ext::Adder::add<int>=add_int",
+        "--cpp-member", "ext::Adder::add<double>=add_double",
+        "--cpp-function", "ext::compute",
+        "--cpp-function", "ext::triple<int>=triple_int",
+        "--cpp-function", "ext::pick_free",
+        "--metadata", "ext-meta.json",
+    ]
+    for native_flag, link_flag, artifact in (
+            ("--cpp-object", "--link-object", "ext-bind.o"),
+            ("--cpp-bitcode", "--link-bitcode", "ext-bind.bc")):
+        run([*importer, native_flag, artifact, "-o", "ext-bindings.wky"], work)
+        meta = json.loads((work / "ext-meta.json").read_text())
+        assert meta["generator_version"] == "2"
+        assert meta["language"] == "c++" and meta["standard"] == "c++17"
+        assert meta["target"] and meta["compiler_version"]
+        assert "WHISKY_TEST_DEFINE=1" in meta["defines"]
+        assert "ext::Adder::add<int>=add_int" in meta["cpp_members"]
+        assert "ext::compute" in meta["cpp_functions"]
+        text = (work / "ext-bindings.wky").read_text()
+        # Deleted/private copy & move operations must remain preserved.
+        assert "Omitted ext::Sink::reject_immovable" in text, text
+        assert "Omitted ext::Sink::reject_priv" in text, text
+        assert "pub fn MoveArg copy(" not in text, text
+        assert "pub fn PrivCopy copy(" not in text, text
+        assert "pub fn CopyArg copy(" in text, text
+        # Const ref wrapper must expose get() and must NOT expose set().
+        cref_section = text.split("pub struct ConstChildRef", 1)[1].split("pub struct ", 1)[0]
+        assert "fn i32 get(" in cref_section and "assign(" not in cref_section, cref_section
+
+        (work / "ext-main.wky").write_text("""
+import "ext-bindings.wky";
+
+extern "c" fn void* ext_make_observer(callback<i32, i32, void*> cb, void* ctx);
+extern "c" fn i32 ext_dispatch_virtual(void* obs, i32 val);
+extern "c" fn void ext_unregister_observer(void* obs);
+extern "c" fn void ext_destroy_observer(void* obs);
+
+@c_abi pub unsafe fn i32 whisky_override_cb(i32 v, void* ctx) {
+    i32* acc = (i32*)ctx;
+    *acc += v;
+    return *acc;
+}
+i32 g_obs_acc = 10;
+
+fn main() {
+    // 1. Mutable and const reference returns + mutation.
+    Owner owner = Owner.create(10);
+    ChildRef mr = owner.child_mut();
+    if (mr.get() != 10) { return 1; }
+    mr.assign(42);
+    ConstChildRef cr1 = owner.child_const();
+    ConstChildRef cr2 = owner.item_const();
+    if (cr1.get() != 42 || cr2.get() != 42) { return 2; }
+
+    // 2. Argument-tied reference return stays valid for the live argument.
+    Child a = Child.create(100);
+    {
+        Child b = Child.create(200);
+        unsafe {
+            ChildRef picked_a = Owner.pick(a, b, true);
+            ChildRef picked_free = pick_free(a, b, true);
+            picked_a.assign(111);
+            if (picked_free.get() != 111) { return 3; }
+        }
+    }
+
+    // 3. By-value move-only transfer and exact ctor/copy/move/dtor counts.
+    MoveArg.reset_counts();
+    {
+        Sink sink = Sink.create();
+        MoveArg m = MoveArg.create(41);
+        if (sink.consume_move(move(m)) != 42) { return 4; }
+    }
+    if (MoveArg.live_ctors() != 1 || MoveArg.live_copies() != 0
+        || MoveArg.live_moves() != 1 || MoveArg.live_dtors() != 2) { return 5; }
+
+    // 4. By-value copy-only transfer + explicit copy().
+    CopyArg.reset_counts();
+    {
+        Sink sink = Sink.create();
+        CopyArg c = CopyArg.create(21, false);
+        CopyArg c2 = c.copy();
+        if (sink.consume_copy(move(c2)) != 42 || c.get() != 21) { return 6; }
+    }
+    if (CopyArg.live_ctors() != 1 || CopyArg.live_copies() != 2
+        || CopyArg.live_moves() != 0 || CopyArg.live_dtors() != 3) { return 7; }
+
+    // 5. Free functions, overloads, and concrete template members.
+    Adder adder = Adder.create(5);
+    if (adder.add_int(7) != 12 || adder.add_double(2.5) != 7.5) { return 8; }
+    if (compute(4) != 14 || compute(2.5) != 10 || triple_int(9) != 27) { return 9; }
+
+    // 6. Focused virtual override proof invoking Whisky from C++ virtual dispatch.
+    unsafe {
+        void* obs = ext_make_observer(&whisky_override_cb, (void*)&g_obs_acc);
+        if (ext_dispatch_virtual(obs, 5) != 15) { return 10; }
+        if (ext_dispatch_virtual(obs, 7) != 22) { return 11; }
+        ext_unregister_observer(obs);
+        if (ext_dispatch_virtual(obs, 99) != -999 || g_obs_acc != 22) { return 12; }
+        ext_destroy_observer(obs);
+    }
+    return 0;
+}
+""")
+        run([still, "-O2", "ext-main.wky", "--link-c++", link_flag, artifact,
+             "--link-object", "ext.o", "-o", "ext-main"], work)
+        assert not run([work / "ext-main"], work), artifact
+
+    # Negative check: calling mutating method on ConstChildRef fails at compile time.
+    (work / "ext-const-bad.wky").write_text("""
+import "ext-bindings.wky";
+fn main() {
+    Owner o = Owner.create(1);
+    ConstChildRef r = o.child_const();
+    r.assign(2);
+    return 0;
+}
+""")
+    bad_const = invoke([str(still), "--check", "ext-const-bad.wky"], work)
+    assert bad_const.returncode == 1, bad_const
+
+    # Invalidation traps: destruction, owner replacement, native mutating reallocate, and arg-tied stale ref.
+    traps = [
+        ("destruction", """
+import "ext-bindings.wky";
+fn ChildRef make_stale() { Owner o = Owner.create(5); return o.child_mut(); }
+fn main() { ChildRef r = make_stale(); return r.get(); }
+""", b"stale"),
+        ("replacement", """
+import "ext-bindings.wky";
+fn main() {
+    Owner o = Owner.create(5);
+    ChildRef r = o.child_mut();
+    o = Owner.create(9);
+    return r.get();
+}
+""", b"stale"),
+        ("mutation", """
+import "ext-bindings.wky";
+fn main() {
+    Owner o = Owner.create(5);
+    ConstChildRef r = o.child_const();
+    o.reallocate(99);
+    return r.get();
+}
+""", b"stale"),
+        ("arg_destroyed", """
+import "ext-bindings.wky";
+fn ChildRef pick_stale(Child a) {
+    Child b = Child.create(20);
+    unsafe { return Owner.pick(a, b, false); }
+}
+fn main() {
+    Child a = Child.create(10);
+    ChildRef r = pick_stale(move(a));
+    return r.get();
+}
+""", b"stale"),
+    ]
+    for label, src, diag in traps:
+        (work / f"trap-{label}.wky").write_text(src)
+        run([still, "-O2", f"trap-{label}.wky", "--link-c++", "--link-object", "ext-bind.o",
+             "--link-object", "ext.o", "-o", f"trap-{label}"], work)
+        trapped = invoke([str(work / f"trap-{label}")], work)
+        assert trapped.returncode != 0 and diag in trapped.stderr, (label, trapped)
+
+    # Exception cleanup during copy-ctor throw and callee throw under --cpp-errors result.
+    run([*importer, "--cpp-errors", "result", "--cpp-object", "ext-err.o", "-o", "ext-err.wky"], work)
+    (work / "ext-err-main.wky").write_text("""
+import "ext-err.wky";
+fn result<i32, i32> run_err() {
+    Sink sink = try(Sink.create());
+    CopyArg bad_copy = try(CopyArg.create(5, true));
+    i32 s1 = match bad_copy.copy() { Ok(v) => { release(v); return err(99); }, Err(code) => code };
+    CopyArg neg_arg = try(CopyArg.create(-3, false));
+    i32 s2 = match sink.consume_copy(move(neg_arg)) { Ok(v) => v, Err(code) => code };
+    return ok(s1 == 2 && s2 == 2 ? 0 : 1);
+}
+fn main() {
+    let _reset = CopyArg.reset_counts();
+    i32 rc = match run_err() { Ok(v) => v, Err(e) => e };
+    if (rc != 0) { return 1; }
+    // 2 ctors (bad_copy, neg_arg) + 1 copy (neg_arg moved into consume_copy then copied by C++).
+    // bad_copy.copy() threw inside C++ copy ctor; both owned husks must still be destroyed!
+    i32 ctors = match CopyArg.live_ctors() { Ok(v) => v, Err(_) => -1 };
+    i32 copies = match CopyArg.live_copies() { Ok(v) => v, Err(_) => -1 };
+    i32 dtors = match CopyArg.live_dtors() { Ok(v) => v, Err(_) => -1 };
+    if (ctors != 2 || copies != 1 || dtors != 3) { return 2; }
+    return 0;
+}
+""")
+    run([still, "-O2", "ext-err-main.wky", "--link-c++", "--link-object", "ext-err.o",
+         "--link-object", "ext.o", "-o", "ext-err-main"], work)
+    assert not run([work / "ext-err-main"], work)
 
 
 if __name__ == "__main__":

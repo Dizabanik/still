@@ -55,6 +55,7 @@ typedef struct StructField {
 		Type *ast_type;
 		ASTNode *default_expr; // field default (`f32 zoom = 1.0;`), or NULL
 		ASTNode *declaration;
+		unsigned llvm_index;
 } StructField;
 typedef struct StructDef {
 	char *name;
@@ -90,6 +91,8 @@ int wky_is_c_abi_import(LLVMValueRef function);
 ASTNode *wky_c_abi_import(StillCompiler *c, LLVMValueRef function);
 void wky_emit_c_abi(StillCompiler *c);
 void wky_emit_c_header(StillCompiler *c);
+void wky_emit_cpp_header(StillCompiler *c);
+unsigned wky_struct_alignment(StillCompiler *c, StructDef *structure);
 int wky_validate_c_callback(StillCompiler *c, Type *type);
 LLVMValueRef wky_c_callback_address(StillCompiler *c, ASTNode *node);
 LLVMValueRef wky_c_callback_call(StillCompiler *c, ASTNode *node, Type *type);
@@ -100,7 +103,7 @@ int wky_loop_preserves_storage(StillCompiler *c, ASTNode *condition, ASTNode *bo
 Type *resolve_alias_type(StillCompiler *c, const char *name);
 Type *wky_resolve_type(StillCompiler *c, Type *type);
 Type *wky_concrete_type(StillCompiler *c, Type *type);
-void register_struct(StillCompiler *c, ASTNode *declaration, LLVMTypeRef type);
+void register_struct(StillCompiler *c, ASTNode *declaration, LLVMTypeRef type, const unsigned *llvm_indices);
 Type *index_base_struct_type(StillCompiler *c, ASTNode *obj);
 int get_field_index(StillCompiler *c, LLVMTypeRef struct_type,
 					const char *field_name);

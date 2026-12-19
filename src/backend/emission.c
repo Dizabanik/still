@@ -166,6 +166,7 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
     LLVMDisposePassBuilderOptions(opts);
     still_report_write(c,report_before,*pipeline ? pipeline : "disabled by STILL_NO_OPT");
     wky_emit_c_header(c);
+    wky_emit_cpp_header(c);
 
     if (LLVMWriteBitcodeToFile(c->module, filename) != 0) {
 		still_diag_error_at(STILL_E_SEMANTIC,

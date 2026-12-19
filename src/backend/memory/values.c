@@ -104,7 +104,7 @@ LLVMValueRef wky_memory_layout(StillCompiler *c, Type *type) {
         Type channel_buffer={.kind=TYPE_OWNER,.inner=type->inner};
         Type *child=variant ? variant->payload_types[payload_index] : structure ? structure->fields[i].ast_type :
             (type->kind==TYPE_CHAN || type->kind==TYPE_INTERFACE_BOX) ? &channel_buffer : type->inner;
-        uint64_t offset=structure ? LLVMOffsetOfElement(c->target_data,value_type,i) : 0;
+        uint64_t offset=structure ? LLVMOffsetOfElement(c->target_data,value_type,structure->fields[i].llvm_index) : 0;
         if (variant) {
             LLVMTypeRef payload_types[16];
             for (int j=0; j<variant->payload_count; ++j) payload_types[j]=get_llvm_type(c,variant->payload_types[j]);

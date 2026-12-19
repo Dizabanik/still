@@ -68,7 +68,7 @@ Type *wky_concrete_type(StillCompiler *c, Type *type) {
 // Register a struct by name and LLVMTypeRef. Populates the field table from
 // the AST field list (so callers don't need a separate "fill" pass that can
 // disagree with what `register_struct` already saw).
-void register_struct(StillCompiler *c, ASTNode *declaration, LLVMTypeRef type) {
+void register_struct(StillCompiler *c, ASTNode *declaration, LLVMTypeRef type, const unsigned *llvm_indices) {
     ASTNode *fields = declaration->data.struct_decl.fields;
 	StructDef *sd = arena_alloc(c->arena, sizeof(StructDef));
 	sd->name = declaration->data.struct_decl.name;
@@ -88,6 +88,7 @@ void register_struct(StillCompiler *c, ASTNode *declaration, LLVMTypeRef type) {
 		sd->fields[idx].default_expr =
 			f->data.var_decl.field_default;
 		sd->fields[idx].declaration = f;
+		sd->fields[idx].llvm_index = llvm_indices ? llvm_indices[idx] : (unsigned)idx;
 		idx++;
 	}
 	sd->field_count = idx;

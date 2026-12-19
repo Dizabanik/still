@@ -28,7 +28,18 @@ ASTNode *parse_program(Parser *p) {
 			if (p->cur.type == TOK_ATTRIBUTE) {
 				Lexer la = *p->lexer;
 				Token nt = lexer_next(&la);
-				while (nt.type == TOK_ATTRIBUTE) nt = lexer_next(&la);
+				while (nt.type == TOK_ATTRIBUTE) {
+					nt = lexer_next(&la);
+					if (nt.type == TOK_LPAREN) {
+						int depth = 1;
+						nt = lexer_next(&la);
+						while (depth > 0 && nt.type != TOK_EOF) {
+							if (nt.type == TOK_LPAREN) ++depth;
+							else if (nt.type == TOK_RPAREN) --depth;
+							nt = lexer_next(&la);
+						}
+					}
+				}
 				if (nt.type == TOK_PUB) nt = lexer_next(&la);
 				attributed_struct = nt.type == TOK_STRUCT;
 			}
@@ -139,12 +150,26 @@ ASTNode *parse_program(Parser *p) {
 			}
 		} else if (p->cur.type == TOK_STRUCT) {
 parse_soa_struct:;
-			int soa_attr = 0, c_attr = 0, packed_attr = 0;
+			int soa_attr = 0, c_attr = 0, packed_attr = 0, union_attr = 0, align_bytes = 0;
 			while (p->cur.type == TOK_ATTRIBUTE) {
 				if (strcmp(p->cur.text, "soa") == 0)
 					soa_attr = 1;
                 else if (!strcmp(p->cur.text,"c_layout")) c_attr = 1;
                 else if (!strcmp(p->cur.text,"packed")) packed_attr = 1;
+                else if (!strcmp(p->cur.text,"c_union")) union_attr = 1;
+                else if (!strcmp(p->cur.text,"align")) {
+                    parser_advance(p);
+                    parser_consume(p, TOK_LPAREN, "Expected '(' after @align");
+                    long long val = (p->cur.type == TOK_INT_LIT) ? strtoll(p->cur.text, NULL, 0) : -1;
+                    if (p->cur.type != TOK_INT_LIT || val < 1 || val > 4096 || (val & (val - 1)) != 0) {
+                        parser_report_error_code(p, STILL_E_TYPE, "@align requires a power-of-two byte alignment between 1 and 4096");
+                        return prog;
+                    }
+                    align_bytes = (int)val;
+                    parser_advance(p);
+                    parser_consume(p, TOK_RPAREN, "Expected ')' after @align value");
+                    continue;
+                }
 				else {
 					parser_report_error(p, "Only @soa and C layout attributes are supported on struct declarations");
 					return prog;
@@ -209,7 +234,7 @@ parse_soa_struct:;
 			}
             st->data.struct_decl.is_c_layout = c_attr;
             if (p->cur.type == TOK_SEMICOLON) {
-                if (!c_attr || packed_attr || soa_attr || type_param_count) {
+                if (!c_attr || packed_attr || union_attr || align_bytes || soa_attr || type_param_count) {
                     parser_report_error_code(p,STILL_E_TYPE,"an opaque struct requires @c_layout and a concrete name");
                     return prog;
                 }
@@ -289,9 +314,11 @@ parse_soa_struct:;
             p->type_parameter_count = 0;
 			st->data.struct_decl.is_soa = soa_attr;
             st->data.struct_decl.is_packed = packed_attr;
-            if ((c_attr && (soa_attr || type_param_count)) || (packed_attr && !c_attr))
+            st->data.struct_decl.is_c_union = union_attr;
+            st->data.struct_decl.align_bytes = align_bytes;
+            if ((c_attr && (soa_attr || type_param_count)) || ((packed_attr || union_attr || align_bytes) && !c_attr))
                 parser_report_error_code(p, STILL_E_TYPE,
-                    "@c_layout requires a concrete non-SoA struct, and @packed requires @c_layout");
+                    "@c_layout requires a concrete non-SoA struct, and @packed, @c_union and @align require @c_layout");
 			if (soa_attr && PARSER_GROW(p, soa_structs, p->soa_count + 1))
 				p->soa_structs[p->soa_count++] = st->data.struct_decl.name;
 

@@ -102,7 +102,7 @@ LLVMTypeRef get_llvm_type(StillCompiler *c, Type *t) {
     case TYPE_CALLBACK:
         if (!wky_validate_c_callback(c,t)) {
             still_diag_error_at(STILL_E_TYPE,c->source_filename,NULL,c->source_line,
-                               "callback signatures require C pointers or 32/64-bit C scalars");
+                               "callback signatures require C scalars, C pointers, callbacks or complete @c_layout records");
             exit(1);
         }
         return LLVMPointerTypeInContext(c->context,0);

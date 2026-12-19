@@ -96,6 +96,8 @@ typedef struct {
     const char *executable_path;
     const char *object_path;
     const char *c_header_path;
+    const char *cpp_header_path;
+    struct AdaptedCallback *adapted_callbacks;
     const char **native_bitcode;
     size_t native_bitcode_count;
     struct StillOptimizationSite *optimization_sites;

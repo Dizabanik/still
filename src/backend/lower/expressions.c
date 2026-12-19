@@ -55,8 +55,14 @@ static LLVMValueRef codegen_expr_inner(StillCompiler *c, ASTNode *n) {
         }
 
 		if (measured && LLVMTypeIsSized(measured)) {
-            if (n->data.size_of.measure_alignment)
-                return LLVMConstInt(LLVMInt32TypeInContext(c->context),LLVMABIAlignmentOfType(c->target_data,measured),0);
+            if (n->data.size_of.measure_alignment) {
+                unsigned align = LLVMABIAlignmentOfType(c->target_data, measured);
+                if (LLVMGetTypeKind(measured) == LLVMStructTypeKind) {
+                    StructDef *structure = find_struct_def_pub(c, measured);
+                    if (structure) align = wky_struct_alignment(c, structure);
+                }
+                return LLVMConstInt(LLVMInt32TypeInContext(c->context), align, 0);
+            }
             if (n->data.size_of.layout_field) {
                 StructDef *structure = find_struct_def_pub(c,measured);
                 if (!structure) {
@@ -66,7 +72,9 @@ static LLVMValueRef codegen_expr_inner(StillCompiler *c, ASTNode *n) {
                 if (!wky_member_visible(structure->fields[index].declaration,n->module_name)) {
                     still_error(STILL_E_SCOPE,n,"private field in offsetof"); exit(1);
                 }
-                return LLVMConstInt(LLVMInt32TypeInContext(c->context),LLVMOffsetOfElement(c->target_data,measured,index),0);
+                uint64_t offset = structure->declaration->data.struct_decl.is_c_union ? 0 :
+                    LLVMOffsetOfElement(c->target_data,measured,structure->fields[index].llvm_index);
+                return LLVMConstInt(LLVMInt32TypeInContext(c->context),offset,0);
             }
 			LLVMValueRef size = LLVMSizeOf(measured);
 			return LLVMBuildTruncOrBitCast(c->builder, size,

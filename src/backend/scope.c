@@ -58,7 +58,16 @@ LLVMValueRef create_entry_block_alloca(StillCompiler *c, LLVMTypeRef type,
 	else
 		LLVMPositionBuilderAtEnd(c->builder, entry_block);
 	LLVMValueRef alloca_instr = LLVMBuildAlloca(c->builder, type, name);
-	LLVMSetAlignment(alloca_instr, 16);
+	unsigned align = 16;
+	LLVMTypeRef base_type = type;
+	while (LLVMGetTypeKind(base_type) == LLVMArrayTypeKind)
+		base_type = LLVMGetElementType(base_type);
+	if (LLVMGetTypeKind(base_type) == LLVMStructTypeKind) {
+		StructDef *sd = find_struct_def_pub(c, base_type);
+		if (sd && sd->declaration->data.struct_decl.align_bytes > 16)
+			align = (unsigned)sd->declaration->data.struct_decl.align_bytes;
+	}
+	LLVMSetAlignment(alloca_instr, align);
 	LLVMPositionBuilderAtEnd(c->builder, current_block);
 	return alloca_instr;
 }

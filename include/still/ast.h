@@ -197,7 +197,8 @@ struct ASTNode {
 			ASTNode *fields;
             ASTNode *destructor;
 			int is_complete; // fields are available to specialization
-			int is_c_layout, is_packed, is_opaque;
+			int is_c_layout, is_packed, is_opaque, is_c_union;
+			int align_bytes;
 			int is_soa; // @soa: fields stored as parallel arrays
 			char *type_param; // e.g. "T" for generic struct Box(T) (points to type_params[0])
 			char *type_params[8];

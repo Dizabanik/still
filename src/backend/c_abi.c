@@ -29,6 +29,16 @@ typedef struct CCallback {
     struct CCallback *next;
 } CCallback;
 
+typedef struct AdaptedCallback {
+    Type *type;
+    uint64_t id;
+    const char *helper;
+    const char *trampoline;
+    LLVMValueRef tramp_fn;
+    LLVMTypeRef tramp_type;
+    struct AdaptedCallback *next;
+} AdaptedCallback;
+
 typedef struct {
     StillCompiler *compiler;
     FILE *source;
@@ -36,6 +46,7 @@ typedef struct {
     unsigned record_count;
     CCallback *callbacks;
     int public_header;
+    int cpp_facade;
 } COutput;
 
 static Type default_return = {.kind=TYPE_I32};
@@ -112,7 +123,18 @@ static int native_type(StillCompiler *c, Type *type, int allow_void) {
     return scalar(type->kind) && (allow_void || type->kind != TYPE_VOID);
 }
 
-static int callback_value(StillCompiler *c, Type *type, int allow_void) {
+static LLVMValueRef read_slot(LLVMBuilderRef builder, LLVMTypeRef type, LLVMValueRef slot);
+static LLVMTypeRef slot_type(LLVMTypeRef type);
+static void write_slot(LLVMBuilderRef builder, LLVMValueRef value, LLVMValueRef slot);
+
+static uint64_t callback_id(StillCompiler *c, Type *type) {
+    const unsigned char *key = (const unsigned char *)wky_type_key(c, type);
+    uint64_t id = UINT64_C(14695981039346656037);
+    for (; *key; ++key) id = (id ^ *key) * UINT64_C(1099511628211);
+    return id;
+}
+
+static int callback_direct_value(StillCompiler *c, Type *type, int allow_void) {
     type = wky_resolve_type(c,type);
     if (!type || type->borrowed) return 0;
     switch (type->kind) {
@@ -122,6 +144,32 @@ static int callback_value(StillCompiler *c, Type *type, int allow_void) {
     case TYPE_PTR: return native_type(c,type,0);
     default: return 0;
     }
+}
+
+static int callback_value(StillCompiler *c, Type *type, int allow_void) {
+    return native_type(c,type,allow_void);
+}
+
+static int callback_needs_adapter(StillCompiler *c, Type *type) {
+    if (!callback_direct_value(c, type->inner, 1)) return 1;
+    for (int i = 0; i < type->argument_count; ++i)
+        if (!callback_direct_value(c, type->arguments[i], 0)) return 1;
+    return 0;
+}
+
+static AdaptedCallback *register_adapted_callback(StillCompiler *c, Type *type) {
+    uint64_t id = callback_id(c, type);
+    for (AdaptedCallback *entry = c->adapted_callbacks; entry; entry = entry->next)
+        if (entry->id == id && wky_types_same(entry->type, type)) return entry;
+    char helper_name[48];
+    char tramp_name[48];
+    snprintf(helper_name, sizeof(helper_name), "__wky_c_cb_call_%016" PRIx64, id);
+    snprintf(tramp_name, sizeof(tramp_name), "__wky_c_cb_tramp_%016" PRIx64, id);
+    AdaptedCallback *entry = arena_alloc(c->arena, sizeof(*entry));
+    *entry = (AdaptedCallback){type, id, arena_strdup(c->arena, helper_name),
+                               arena_strdup(c->arena, tramp_name), NULL, NULL, c->adapted_callbacks};
+    c->adapted_callbacks = entry;
+    return entry;
 }
 
 int wky_validate_c_callback(StillCompiler *c, Type *type) {
@@ -162,6 +210,8 @@ LLVMValueRef wky_c_callback_address(StillCompiler *c, ASTNode *node) {
     if (!entry) {
         entry = LLVMAddFunction(c->module,symbol,LLVMGlobalGetValueType(body));
         LLVMAddTargetDependentFunctionAttr(entry,"wky.callback",name);
+        if (callback_needs_adapter(c,type))
+            LLVMAddTargetDependentFunctionAttr(entry,"wky.callback.adapted","true");
     }
     return entry;
 }
@@ -169,7 +219,7 @@ LLVMValueRef wky_c_callback_address(StillCompiler *c, ASTNode *node) {
 LLVMValueRef wky_c_callback_call(StillCompiler *c, ASTNode *node, Type *type) {
     wky_require_unsafe(c,node,"calling a native callback");
     if (!wky_validate_c_callback(c,type)) {
-        still_error(STILL_E_TYPE,node,"callback signatures require C pointers or 32/64-bit C scalars");
+        still_error(STILL_E_TYPE,node,"callback signatures require C scalars, C pointers, callbacks or complete @c_layout records");
         exit(1);
     }
     LLVMValueRef target = codegen_expr(c,node->data.call.callee);
@@ -195,7 +245,27 @@ LLVMValueRef wky_c_callback_call(StillCompiler *c, ASTNode *node, Type *type) {
         exit(1);
     }
     node->data_type = type->inner;
-    return LLVMBuildCall2(c->builder,fn,target,values,index,"");
+    if (!callback_needs_adapter(c, type))
+        return LLVMBuildCall2(c->builder,fn,target,values,index,"");
+
+    AdaptedCallback *entry = register_adapted_callback(c, type);
+    LLVMTypeRef ret_ll = get_llvm_type(c, type->inner);
+    unsigned returns_value = LLVMGetTypeKind(ret_ll) != LLVMVoidTypeKind;
+    unsigned arg_count = (unsigned)type->argument_count;
+    LLVMTypeRef pointer = LLVMPointerTypeInContext(c->context, 0);
+    if (!entry->tramp_fn) {
+        LLVMTypeRef *tramp_params = arena_alloc(c->arena, (1u + arg_count) * sizeof(*tramp_params));
+        tramp_params[0] = pointer;
+        for (unsigned i = 0; i < arg_count; ++i) tramp_params[1u + i] = parameters[i];
+        entry->tramp_type = LLVMFunctionType(ret_ll, tramp_params, 1u + arg_count, 0);
+        entry->tramp_fn = LLVMAddFunction(c->module, entry->trampoline, entry->tramp_type);
+    }
+    LLVMValueRef *tramp_args = arena_alloc(c->arena, (1u + arg_count) * sizeof(*tramp_args));
+    tramp_args[0] = target;
+    for (unsigned i = 0; i < arg_count; ++i) tramp_args[1u + i] = values[i];
+    LLVMValueRef call = LLVMBuildCall2(c->builder, entry->tramp_type, entry->tramp_fn,
+                                       tramp_args, 1u + arg_count, "");
+    return returns_value ? call : LLVMConstNull(LLVMInt32TypeInContext(c->context));
 }
 
 static int aggregate(StillCompiler *c, Type *type) {
@@ -257,6 +327,10 @@ static CRecord *reserve_record(COutput *out, ASTNode *node);
 static void prepare_type(COutput *out, Type *type);
 static CCallback *write_callback(COutput *out, Type *type);
 
+static const char *record_keyword(ASTNode *node) {
+    return node->data.struct_decl.is_c_union ? "union" : "struct";
+}
+
 static void write_type(COutput *out, Type *type) {
     type = wky_resolve_type(out->compiler,type);
     if (type->kind == TYPE_PTR) {
@@ -264,8 +338,10 @@ static void write_type(COutput *out, Type *type) {
         fputc('*',out->source);
     } else if (type->kind == TYPE_STRUCT) {
         CRecord *record = reserve_record(out,record_decl(out->compiler,type));
-        if (out->public_header) fprintf(out->source,"struct %s",record->decl->data.struct_decl.name);
-        else fprintf(out->source,"struct wky_record_%u",record->id);
+        const char *kw = record_keyword(record->decl);
+        if (out->cpp_facade) fprintf(out->source,"::%s",record->decl->data.struct_decl.name);
+        else if (out->public_header) fprintf(out->source,"%s %s",kw,record->decl->data.struct_decl.name);
+        else fprintf(out->source,"%s wky_record_%u",kw,record->id);
     } else if (type->kind == TYPE_CALLBACK) {
         CCallback *callback = write_callback(out,type);
         fprintf(out->source,"still_callback_%016" PRIx64,callback->id);
@@ -287,8 +363,9 @@ static CRecord *reserve_record(COutput *out, ASTNode *node) {
     CRecord *record = arena_alloc(c->arena,sizeof(*record));
     *record = (CRecord){.decl=node,.id=out->record_count++,.next=out->records};
     out->records = record;
-    if (out->public_header) fprintf(out->source,"struct %s;\n",node->data.struct_decl.name);
-    else fprintf(out->source,"struct wky_record_%u;\n",record->id);
+    const char *kw = record_keyword(node);
+    if (out->public_header) fprintf(out->source,"%s %s;\n",kw,node->data.struct_decl.name);
+    else fprintf(out->source,"%s wky_record_%u;\n",kw,record->id);
     return record;
 }
 
@@ -314,9 +391,13 @@ static CRecord *write_record(COutput *out, ASTNode *node) {
         if (base->kind == TYPE_CALLBACK || (base->kind == TYPE_PTR && out->public_header))
             prepare_referenced_type(out,base);
     }
+    const char *kw = record_keyword(node);
     const char *packing = node->data.struct_decl.is_packed ? "__attribute__((packed)) " : "";
-    if (out->public_header) fprintf(out->source,"struct %s%s {\n",packing,node->data.struct_decl.name);
-    else fprintf(out->source,"struct %swky_record_%u {\n",packing,record->id);
+    char align_attr[48] = "";
+    if (node->data.struct_decl.align_bytes > 0)
+        snprintf(align_attr,sizeof(align_attr),"__attribute__((aligned(%d))) ",node->data.struct_decl.align_bytes);
+    if (out->public_header) fprintf(out->source,"%s %s%s%s {\n",kw,packing,align_attr,node->data.struct_decl.name);
+    else fprintf(out->source,"%s %s%swky_record_%u {\n",kw,packing,align_attr,record->id);
     unsigned index = 0;
     for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next, ++index) {
         Type *base = array_base(c,field->data_type);
@@ -333,13 +414,18 @@ static CRecord *write_record(COutput *out, ASTNode *node) {
     fputs("};\n",out->source);
     if (out->public_header) return record;
     LLVMTypeRef layout = LLVMGetTypeByName(c->module,node->data.struct_decl.name);
-    fprintf(out->source,"_Static_assert(sizeof(struct wky_record_%u)==%" PRIu64
-        " && _Alignof(struct wky_record_%u)==%u,\"record layout mismatch\");\n",
-        record->id,(uint64_t)LLVMABISizeOfType(c->target_data,layout),
-        record->id,LLVMABIAlignmentOfType(c->target_data,layout));
-    for (unsigned i = 0; i < index; ++i)
-        fprintf(out->source,"_Static_assert(__builtin_offsetof(struct wky_record_%u,f%u)==%" PRIu64
-            ",\"record offset mismatch\");\n",record->id,i,(uint64_t)LLVMOffsetOfElement(c->target_data,layout,i));
+    StructDef *sd = find_struct_def_pub(c,layout);
+    unsigned expected_align = sd ? wky_struct_alignment(c,sd) : LLVMABIAlignmentOfType(c->target_data,layout);
+    fprintf(out->source,"_Static_assert(sizeof(%s wky_record_%u)==%" PRIu64
+        " && _Alignof(%s wky_record_%u)==%u,\"record layout mismatch\");\n",
+        kw,record->id,(uint64_t)LLVMABISizeOfType(c->target_data,layout),
+        kw,record->id,expected_align);
+    for (unsigned i = 0; i < index; ++i) {
+        unsigned elem_index = sd ? sd->fields[i].llvm_index : i;
+        fprintf(out->source,"_Static_assert(__builtin_offsetof(%s wky_record_%u,f%u)==%" PRIu64
+            ",\"record offset mismatch\");\n",kw,record->id,i,
+            node->data.struct_decl.is_c_union ? UINT64_C(0) : (uint64_t)LLVMOffsetOfElement(c->target_data,layout,elem_index));
+    }
     return record;
 }
 
@@ -352,10 +438,7 @@ static void prepare_type(COutput *out, Type *type) {
 }
 
 static CCallback *write_callback(COutput *out, Type *type) {
-    const unsigned char *key = (const unsigned char *)wky_type_key(out->compiler,type);
-    // Independent generated headers must agree on the name for a signature.
-    uint64_t id = UINT64_C(14695981039346656037);
-    for (; *key; ++key) id = (id ^ *key) * UINT64_C(1099511628211);
+    uint64_t id = callback_id(out->compiler,type);
     for (CCallback *entry = out->callbacks; entry; entry = entry->next)
         if (entry->id == id && wky_types_same(entry->type,type)) return entry;
     CCallback *entry = arena_alloc(out->compiler->arena,sizeof(*entry));
@@ -394,11 +477,10 @@ static int c_identifier(const char *text) {
     return 1;
 }
 
-void wky_emit_c_header(StillCompiler *c) {
-    if (!c->c_header_path) return;
+static void emit_header_file(StillCompiler *c, const char *path, int cpp_facade) {
     FILE *source = tmpfile();
     if (!source) {
-        still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,"could not prepare C header");
+        still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,"could not prepare header");
         exit(1);
     }
     COutput out = {.source=source,.compiler=c,.public_header=1};
@@ -429,6 +511,35 @@ void wky_emit_c_header(StillCompiler *c) {
         write_record(&out,record->decl);
     }
     fputs("\n#ifdef __cplusplus\n}\n#endif\n",source);
+    if (cpp_facade) {
+        out.cpp_facade = 1;
+        fputs("\n#ifdef __cplusplus\nnamespace wky {\n",source);
+        for (CRecord *record = out.records; record; record = record->next) {
+            const char *rname = record->decl->data.struct_decl.name;
+            fprintf(source,"using %s = ::%s;\n",rname,rname);
+        }
+        for (ASTNode *node = c->program_root->next; node; node = node->next) {
+            if (node->type != NODE_FUNC_DECL || !node->data.func.is_c_abi) continue;
+            Type *ret = native_return(node);
+            int returns_value = wky_resolve_type(c,ret)->kind != TYPE_VOID;
+            fputs("inline ",source);
+            write_type(&out,ret);
+            fprintf(source," %s(",native_name(node));
+            unsigned i = 0;
+            for (ASTNode *arg = native_args(node); arg; arg = arg->next, ++i) {
+                if (i) fputs(", ",source);
+                write_type(&out,arg->data_type);
+                fprintf(source," a%u",i);
+            }
+            fprintf(source,") noexcept { %s::%s(",returns_value ? "return " : "",native_name(node));
+            for (unsigned j = 0; j < i; ++j) {
+                if (j) fputs(", ",source);
+                fprintf(source,"a%u",j);
+            }
+            fputs("); }\n",source);
+        }
+        fputs("}\n#endif\n",source);
+    }
     for (CRecord *record = out.records; record; record = record->next) {
         ASTNode *node = record->decl;
         if (!c_identifier(node->data.struct_decl.name)) {
@@ -444,9 +555,9 @@ void wky_emit_c_header(StillCompiler *c) {
             }
         }
     }
-    size_t path_size = strlen(c->c_header_path) + sizeof(".XXXXXX");
+    size_t path_size = strlen(path) + sizeof(".XXXXXX");
     char *temporary = arena_alloc(c->arena,path_size);
-    snprintf(temporary,path_size,"%s.XXXXXX",c->c_header_path);
+    snprintf(temporary,path_size,"%s.XXXXXX",path);
     int fd = mkstemp(temporary);
     FILE *target = fd < 0 ? NULL : fdopen(fd,"w");
     int failed = !target || fseek(source,0,SEEK_SET);
@@ -460,12 +571,20 @@ void wky_emit_c_header(StillCompiler *c) {
     fclose(source);
     if (target) failed |= fclose(target) != 0;
     else if (fd >= 0) close(fd);
-    if (failed || rename(temporary,c->c_header_path)) {
+    if (failed || rename(temporary,path)) {
         if (fd >= 0) unlink(temporary);
         still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,
-                           "could not write C header '%s'",c->c_header_path);
+                           "could not write header '%s'",path);
         exit(1);
     }
+}
+
+void wky_emit_c_header(StillCompiler *c) {
+    if (c->c_header_path) emit_header_file(c, c->c_header_path, 0);
+}
+
+void wky_emit_cpp_header(StillCompiler *c) {
+    if (c->cpp_header_path) emit_header_file(c, c->cpp_header_path, 1);
 }
 
 static void native_prototype(COutput *out, CAdapter *adapter) {
@@ -556,6 +675,18 @@ static void write_slot(LLVMBuilderRef builder, LLVMValueRef value, LLVMValueRef 
     LLVMBuildStore(builder,value,slot);
 }
 
+static void align_abi_alloca(StillCompiler *c, LLVMValueRef slot, LLVMTypeRef type) {
+    unsigned align = 16;
+    LLVMTypeRef base = type;
+    while (LLVMGetTypeKind(base) == LLVMArrayTypeKind) base = LLVMGetElementType(base);
+    if (LLVMGetTypeKind(base) == LLVMStructTypeKind) {
+        StructDef *sd = find_struct_def_pub(c, base);
+        if (sd && sd->declaration->data.struct_decl.align_bytes > 16)
+            align = (unsigned)sd->declaration->data.struct_decl.align_bytes;
+    }
+    LLVMSetAlignment(slot, align);
+}
+
 static void lower_adapter(StillCompiler *c, CAdapter *adapter) {
     LLVMValueRef whisky = adapter->whisky;
     LLVMTypeRef type = LLVMGlobalGetValueType(whisky);
@@ -574,10 +705,14 @@ static void lower_adapter(StillCompiler *c, CAdapter *adapter) {
     LLVMSetValueName2(whisky,"__wky_c_body",sizeof("__wky_c_body") - 1);
     if (adapter->decl->type == NODE_EXTERN_FN) {
         LLVMPositionBuilderAtEnd(builder,wky_append_block(whisky,"entry"));
-        if (returns_value) args[0] = LLVMBuildAlloca(builder,slot_type(result),"result");
+        if (returns_value) {
+            args[0] = LLVMBuildAlloca(builder,slot_type(result),"result");
+            align_abi_alloca(c,args[0],result);
+        }
         for (unsigned i = 0; i < count; ++i) {
             LLVMValueRef value = LLVMGetParam(whisky,i);
             args[i+returns_value] = LLVMBuildAlloca(builder,slot_type(LLVMTypeOf(value)),"argument");
+            align_abi_alloca(c,args[i+returns_value],LLVMTypeOf(value));
             write_slot(builder,value,args[i+returns_value]);
         }
         LLVMBuildCall2(builder,transport_type,transport,args,slots,"");
@@ -643,6 +778,31 @@ static LLVMModuleRef compile_adapters(COutput *out) {
     return module;
 }
 
+static void write_adapted_callback(COutput *out, AdaptedCallback *entry) {
+    FILE *file = out->source;
+    Type *type = entry->type;
+    CCallback *cb = write_callback(out, type);
+    int returns_value = wky_resolve_type(out->compiler, type->inner)->kind != TYPE_VOID;
+    fprintf(file, "__attribute__((visibility(\"hidden\"))) void %s(void *fn", entry->helper);
+    if (returns_value) fputs(", void *result", file);
+    for (int i = 0; i < type->argument_count; ++i)
+        fprintf(file, ", const void *p%d", i);
+    fputs(") {\n    ", file);
+    if (returns_value) {
+        fputs("*(", file);
+        write_type(out, type->inner);
+        fputs(" *)result = ", file);
+    }
+    fprintf(file, "((still_callback_%016" PRIx64 ")fn)(", cb->id);
+    for (int i = 0; i < type->argument_count; ++i) {
+        if (i) fputs(", ", file);
+        fputs("*(", file);
+        write_type(out, type->arguments[i]);
+        fprintf(file, " const *)p%d", i);
+    }
+    fputs(");\n}\n", file);
+}
+
 void wky_emit_c_abi(StillCompiler *c) {
     CAdapter *adapters = NULL, **tail = &adapters;
     unsigned count = 0;
@@ -665,7 +825,7 @@ void wky_emit_c_abi(StillCompiler *c) {
         *tail = adapter;
         tail = &adapter->next;
     }
-    if (!adapters) return;
+    if (!adapters && !c->adapted_callbacks) return;
     COutput out = {.compiler=c,.source=tmpfile()};
     if (!out.source) abi_error(c,"could not create temporary source");
     fputs("#define WKY_STRING_INNER(x) #x\n#define WKY_STRING(x) WKY_STRING_INNER(x)\n",out.source);
@@ -673,6 +833,8 @@ void wky_emit_c_abi(StillCompiler *c) {
         write_adapter(&out,adapter);
         lower_adapter(c,adapter);
     }
+    for (AdaptedCallback *entry = c->adapted_callbacks; entry; entry = entry->next)
+        write_adapted_callback(&out, entry);
     LLVMModuleRef module = compile_adapters(&out);
     fclose(out.source);
     wky_match_linked_module_target(c,module);
@@ -684,6 +846,9 @@ void wky_emit_c_abi(StillCompiler *c) {
         if (attribute) {
             unsigned length;
             const char *name = LLVMGetStringAttributeValue(attribute,&length);
+            int adapted = LLVMGetStringAttributeAtIndex(pending,LLVMAttributeFunctionIndex,
+                                                        "wky.callback.adapted",
+                                                        sizeof("wky.callback.adapted")-1) != NULL;
             char *native = arena_alloc(c->arena,(size_t)length+3);
             memcpy(native+2,name,length);
             native[length+2] = '\0';
@@ -697,7 +862,7 @@ void wky_emit_c_abi(StillCompiler *c) {
             if (!entry) entry = LLVMGetNamedFunction(c->module,native+1);
 #endif
             if (!entry || !LLVMCountBasicBlocks(entry) ||
-                LLVMGlobalGetValueType(entry) != LLVMGlobalGetValueType(pending))
+                (!adapted && LLVMGlobalGetValueType(entry) != LLVMGlobalGetValueType(pending)))
                 abi_error(c,"callback does not match the generated native entry");
             LLVMReplaceAllUsesWith(pending,entry);
             LLVMDeleteFunction(pending);
@@ -709,6 +874,46 @@ void wky_emit_c_abi(StillCompiler *c) {
         if (transport && LLVMCountBasicBlocks(transport)) {
             LLVMSetVisibility(transport,LLVMDefaultVisibility);
             LLVMSetLinkage(transport,LLVMInternalLinkage);
+        }
+    }
+    for (AdaptedCallback *entry = c->adapted_callbacks; entry; entry = entry->next) {
+        LLVMValueRef helper = LLVMGetNamedFunction(c->module, entry->helper);
+        if (helper && LLVMCountBasicBlocks(helper)) {
+            LLVMSetVisibility(helper, LLVMDefaultVisibility);
+            LLVMSetLinkage(helper, LLVMInternalLinkage);
+        }
+        if (entry->tramp_fn && helper && LLVMCountBasicBlocks(helper)) {
+            LLVMTypeRef ret_ll = LLVMGetReturnType(entry->tramp_type);
+            unsigned returns_value = LLVMGetTypeKind(ret_ll) != LLVMVoidTypeKind;
+            unsigned arg_count = (unsigned)entry->type->argument_count;
+            unsigned slots = 1u + returns_value + arg_count;
+            LLVMTypeRef pointer = LLVMPointerTypeInContext(c->context, 0);
+            LLVMTypeRef *slot_params = arena_alloc(c->arena, slots * sizeof(*slot_params));
+            LLVMValueRef *slot_args = arena_alloc(c->arena, slots * sizeof(*slot_args));
+            for (unsigned i = 0; i < slots; ++i) slot_params[i] = pointer;
+            LLVMTypeRef helper_type = LLVMFunctionType(LLVMVoidTypeInContext(c->context), slot_params, slots, 0);
+            LLVMBuilderRef builder = LLVMCreateBuilderInContext(c->context);
+            LLVMPositionBuilderAtEnd(builder, wky_append_block(entry->tramp_fn, "entry"));
+            slot_args[0] = LLVMGetParam(entry->tramp_fn, 0);
+            LLVMValueRef result_slot = NULL;
+            if (returns_value) {
+                result_slot = LLVMBuildAlloca(builder, slot_type(ret_ll), "cb_result");
+                align_abi_alloca(c, result_slot, ret_ll);
+                slot_args[1] = result_slot;
+            }
+            for (unsigned i = 0; i < arg_count; ++i) {
+                LLVMValueRef val = LLVMGetParam(entry->tramp_fn, 1u + i);
+                LLVMTypeRef vty = LLVMTypeOf(val);
+                LLVMValueRef arg_slot = LLVMBuildAlloca(builder, slot_type(vty), "cb_arg");
+                align_abi_alloca(c, arg_slot, vty);
+                write_slot(builder, val, arg_slot);
+                slot_args[1u + returns_value + i] = arg_slot;
+            }
+            LLVMBuildCall2(builder, helper_type, helper, slot_args, slots, "");
+            if (returns_value) LLVMBuildRet(builder, read_slot(builder, ret_ll, result_slot));
+            else LLVMBuildRetVoid(builder);
+            LLVMDisposeBuilder(builder);
+            LLVMSetLinkage(entry->tramp_fn, LLVMInternalLinkage);
         }
     }
 }

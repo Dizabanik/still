@@ -455,18 +455,28 @@ LLVMValueRef get_address(StillCompiler *c, ASTNode *n, LLVMTypeRef *out_type) {
 									n->data.member_access.member,
 									&mid_idx, &inner_idx))
 				break;
+			StructDef *mid_sd = find_struct_def_pub(c, struct_t);
+			unsigned mid_llvm = mid_sd ? mid_sd->fields[mid_idx].llvm_index : (unsigned)mid_idx;
 			LLVMValueRef mid_addr = LLVMBuildStructGEP2(
-				c->builder, struct_t, ptr, mid_idx, "emb_base");
+				c->builder, struct_t, ptr, mid_llvm, "emb_base");
 			ptr = mid_addr;
 			struct_t = LLVMStructGetTypeAtIndex(
-				struct_t, (unsigned)mid_idx);
+				struct_t, mid_llvm);
 			hops++;
 			if (hops > 16)
 				break; // embedding cycles cannot exist in finite types
 		}
+		StructDef *maybe_union = find_struct_def_pub(c, struct_t);
+		if (maybe_union && maybe_union->declaration->data.struct_decl.is_c_union) {
+			wky_require_unsafe(c, n, "accessing a C union member");
+			if (out_type)
+				*out_type = get_field_type(c, struct_t, n->data.member_access.member);
+			return ptr;
+		}
 		int idx = get_field_index(c, struct_t, n->data.member_access.member);
+		unsigned llvm_idx = maybe_union ? maybe_union->fields[idx].llvm_index : (unsigned)idx;
 		LLVMValueRef field_addr =
-			LLVMBuildStructGEP2(c->builder, struct_t, ptr, idx, "fld_addr");
+			LLVMBuildStructGEP2(c->builder, struct_t, ptr, llvm_idx, "fld_addr");
 		if (out_type)
 			*out_type =
 				get_field_type(c, struct_t, n->data.member_access.member);

@@ -364,15 +364,16 @@ static LLVMMetadataRef struct_type(StillCompiler *c, LLVMTypeRef llvm) {
     const char *name = structure->name;
     size_t length = strlen(name);
     uint64_t size = LLVMABISizeOfType(c->target_data,llvm)*8;
-    unsigned alignment = LLVMABIAlignmentOfType(c->target_data,llvm)*8;
-    // DW_TAG_structure_type. A temporary lets pointer members refer back
-    // to the same final type, including across mutually recursive records.
+    unsigned alignment = wky_struct_alignment(c,structure)*8;
+    int is_union = declaration->data.struct_decl.is_c_union;
+    // DW_TAG_union_type (0x17) or DW_TAG_structure_type (0x13). A temporary
+    // lets pointer members refer back to the same final type.
     LLVMMetadataRef forward = LLVMDIBuilderCreateReplaceableCompositeType(
-        c->di_builder,0x13,name,length,file,file,(unsigned)line,0,size,alignment,
+        c->di_builder,is_union ? 0x17 : 0x13,name,length,file,file,(unsigned)line,0,size,alignment,
         LLVMDIFlagZero,name,length);
     structure->debug_type = forward;
     unsigned count = (unsigned)structure->field_count;
-    unsigned has_active = declaration->data.struct_decl.destructor &&
+    unsigned has_active = !is_union && declaration->data.struct_decl.destructor &&
         LLVMCountStructElementTypes(llvm) == count + 1;
     unsigned total = count + has_active;
     LLVMMetadataRef *fields = arena_alloc(c->arena,(total ? total : 1)*sizeof(*fields));
@@ -386,7 +387,7 @@ static LLVMMetadataRef struct_type(StillCompiler *c, LLVMTypeRef llvm) {
         fields[i] = LLVMDIBuilderCreateMemberType(c->di_builder,forward,field->name,strlen(field->name),
             file_metadata(c,field_path),(unsigned)field_line,LLVMSizeOfTypeInBits(c->target_data,field->type),
             LLVMIsPackedStruct(llvm) ? 8 : LLVMABIAlignmentOfType(c->target_data,field->type)*8,
-            LLVMOffsetOfElement(c->target_data,llvm,i)*8,
+            is_union ? 0 : LLVMOffsetOfElement(c->target_data,llvm,field->llvm_index)*8,
             field->declaration->is_pub ? LLVMDIFlagPublic : LLVMDIFlagPrivate,type);
     }
     if (has_active) {
@@ -394,8 +395,11 @@ static LLVMMetadataRef struct_type(StillCompiler *c, LLVMTypeRef llvm) {
         fields[count] = di_member(c, forward, "__wky_active", file, (unsigned)line, llvm, count,
             active_di, LLVMDIFlagArtificial | LLVMDIFlagPrivate);
     }
-    LLVMMetadataRef full = LLVMDIBuilderCreateStructType(c->di_builder,file,name,length,file,(unsigned)line,
-        size,alignment,LLVMDIFlagZero,NULL,fields,total,0,NULL,name,length);
+    LLVMMetadataRef full = is_union ?
+        LLVMDIBuilderCreateUnionType(c->di_builder,file,name,length,file,(unsigned)line,
+            size,alignment,LLVMDIFlagZero,fields,total,0,name,length) :
+        LLVMDIBuilderCreateStructType(c->di_builder,file,name,length,file,(unsigned)line,
+            size,alignment,LLVMDIFlagZero,NULL,fields,total,0,NULL,name,length);
     structure->debug_type = full;
     LLVMMetadataReplaceAllUsesWith(forward,full);
     return full;

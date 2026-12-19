@@ -85,6 +85,28 @@ LLVMValueRef wky_codegen_literal(StillCompiler *c,ASTNode *n) {
         still_error(STILL_E_TYPE,n,"structs with a destructor cannot use spread initialization"); exit(1);
     }
 	StructDef *definition=find_struct_def_pub(c,type);
+	if (definition && definition->declaration->data.struct_decl.is_c_union) {
+		if (plan.spread) { still_error(STILL_E_TYPE,n,"C union initializers do not support spread syntax"); exit(1); }
+		unsigned provided_count=0;
+		for (StructInitItem *item=n->data.struct_lit.items; item; item=item->next) ++provided_count;
+		if (provided_count>1) { still_error(STILL_E_ARGS,n,"C union initializer may specify at most one member"); exit(1); }
+		if (provided_count==1) {
+			StructInitItem *item=n->data.struct_lit.items;
+			unsigned index=plan.indices[0];
+			Type *field_type=definition->fields[index].ast_type;
+			wky_literal_context(c,item->value,field_type);
+			LLVMValueRef field=codegen_expr(c,item->value);
+			field=coerce_value(c,field,wky_expr_type(c,item->value),
+				definition->fields[index].type,field_type);
+			LLVMValueRef slot=create_entry_block_alloca(c,type,"union_init");
+			LLVMBuildStore(c->builder,value,slot);
+			LLVMBuildStore(c->builder,field,slot);
+			value=LLVMBuildLoad2(c->builder,type,slot,"union_value");
+		}
+		if (guard) LLVMBuildStore(c->builder,LLVMConstNull(type),guard);
+		c->defer_stack=saved_defers;
+		return value;
+	}
 	if (plan.spread) {
 		wky_literal_context(c,plan.spread->spread_from,actual);
 		value=codegen_expr(c,plan.spread->spread_from);
@@ -98,7 +120,8 @@ LLVMValueRef wky_codegen_literal(StillCompiler *c,ASTNode *n) {
 			LLVMValueRef field=codegen_expr(c,default_value);
 			field=coerce_value(c,field,wky_expr_type(c,default_value),
 				definition->fields[i].type,definition->fields[i].ast_type);
-			value=LLVMBuildInsertValue(c->builder,value,field,(unsigned)i,"default_field");
+			unsigned elem_i = definition->fields[i].llvm_index;
+			value=LLVMBuildInsertValue(c->builder,value,field,elem_i,"default_field");
 			if (guard) LLVMBuildStore(c->builder,value,guard);
 		}
 	}
@@ -106,10 +129,11 @@ LLVMValueRef wky_codegen_literal(StillCompiler *c,ASTNode *n) {
 	for (StructInitItem *item=n->data.struct_lit.items; item; item=item->next,++at) {
 		if (item->spread_from) continue;
 		unsigned index=plan.indices[at];
+		unsigned llvm_index=definition ? definition->fields[index].llvm_index : index;
 		Type *field_type=definition ? definition->fields[index].ast_type : NULL;
         if (plan.spread && wky_contains_managed(c,field_type,1)) {
-            LLVMValueRef previous=LLVMBuildExtractValue(c->builder,value,index,"replaced_field");
-			value=LLVMBuildInsertValue(c->builder,value,LLVMConstNull(LLVMTypeOf(previous)),index,"field_removed");
+            LLVMValueRef previous=LLVMBuildExtractValue(c->builder,value,llvm_index,"replaced_field");
+			value=LLVMBuildInsertValue(c->builder,value,LLVMConstNull(LLVMTypeOf(previous)),llvm_index,"field_removed");
 			if (guard) LLVMBuildStore(c->builder,value,guard);
             LLVMValueRef slot=create_entry_block_alloca(c,LLVMTypeOf(previous),"replaced_field");
             LLVMBuildStore(c->builder,previous,slot);
@@ -117,8 +141,8 @@ LLVMValueRef wky_codegen_literal(StillCompiler *c,ASTNode *n) {
         }
 		wky_literal_context(c,item->value,field_type);
 		LLVMValueRef field=codegen_expr(c,item->value);
-		field=coerce_value(c,field,wky_expr_type(c,item->value),LLVMStructGetTypeAtIndex(type,index),field_type);
-		value=LLVMBuildInsertValue(c->builder,value,field,index,"explicit_field");
+		field=coerce_value(c,field,wky_expr_type(c,item->value),LLVMStructGetTypeAtIndex(type,llvm_index),field_type);
+		value=LLVMBuildInsertValue(c->builder,value,field,llvm_index,"explicit_field");
 		if (guard) LLVMBuildStore(c->builder,value,guard);
 	}
 	if (destructor) {

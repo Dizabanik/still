@@ -3,17 +3,46 @@
 ## What exists today
 
 Whisky uses `extern "c"` for C imports and `@c_abi pub` for exports. Clang
-lowers supported fixed signatures, including plain records, to the native ABI.
-`still-import-header` generates selected C declarations and bindings for
-global C-linkage functions from C++ headers. Use `--emit-c-header` to emit a
-header for exports. The driver supports `-c -o`, `--shared -o`,
-`--static-library -o`, and `--link-object`.
+lowers supported fixed signatures, including plain structs, unions, and
+aligned/packed records, to the native ABI.
+`still-import-header` generates selected C declarations (functions, records,
+and enums) and bindings for global C-linkage functions from C++ headers. Use
+`--emit-c-header` to emit a C/C++-compatible header for exports, and
+`--emit-cpp-header` to add a `namespace wky` C++17 convenience facade. The
+driver supports `-c -o`, `--shared -o`, `--static-library -o`, and
+`--link-object`.
 
 Use `@c_layout pub struct Context;` for a native record whose definition is
 private to the library. You can pass, return, and store a `Context*`. Layout
 queries, pointer arithmetic and operations that access a `Context` value
 require a complete definition. The importer recognizes C forward declarations
 and their typedefs, and generated C headers preserve the forward declaration.
+
+### Unions, bit-fields, enums, and aligned records
+
+- **Unions (`@c_layout @c_union`)**: Imported from C unions using Clang's
+  target size and alignment. Member access and generated `get_<m>`/`set_<m>`
+  accessors require `unsafe` because active-member tracking is not enforced;
+  safe untagged union access is rejected. `offsetof(U, m)` is `0`.
+  Generated C/C++ headers emit the real `union` declaration so Clang lowers
+  by-value register classification accurately.
+- **Bit-fields**: Structs containing bit-fields (or field-level `aligned(N)`)
+  are imported using Clang's target layout (`-fdump-record-layouts-simple`) as
+  byte-array storage with exact size and `@align(A)`. Generated safe getters
+  and setters perform endian-aware masked reads and writes with sign extension
+  for signed fields and preserve neighboring bits across byte boundaries.
+  Non-scalar ordinary fields in the same struct expose `unsafe` accessors.
+- **Enums (`--enum NAME`)**: Named C/C++ enums and typedef'd anonymous enums
+  are imported as `pub alias Name = <int>;` plus `pub const Name CONST = val;`,
+  using Clang's fixed underlying type or target size/signedness probe.
+- **Packed and aligned records (`@packed`, `@align(N)`)**: `@align(N)` enforces
+  power-of-two alignment (`1..4096`) on locals, globals, ABI adapter allocas,
+  and nested `@c_layout` structs (inserting explicit LLVM padding when a field
+  requires alignment exceeding LLVM's natural ABI alignment).
+- **Rejections**: Flexible array members, opaque C unions, nondefault calling
+  conventions (e.g., `preserve_most`, `stdcall`, `fastcall`, `regparm`,
+  `swiftcall`), and variadic callbacks are rejected by the importer until
+  explicit contracts cover them.
 
 ### C function pointers
 
@@ -40,10 +69,39 @@ The header importer recognizes fixed C function-pointer types, and exported
 headers include the corresponding typedefs. A callback invocation requires
 `unsafe` and traps on null before the native call. Foreign calls can retain
 pointer arguments, so Still rejects passing an address backed by a local
-Whisky stack slot through a callback. Callback signatures currently support
-C pointers and 32- or 64-bit integers and floats, plus `void` for returns.
-Variadic signatures, narrow scalar values, and records by value require a
-fixed-signature adapter.
+Whisky stack slot through a callback. Callback signatures support `void` (returns only), all C scalars (`bool`,
+`char`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`),
+C pointers, nested callbacks, and complete `@c_layout` structs and unions by
+value. `void`, 32/64-bit scalars, and C pointers take the direct zero-adapter
+call path. Narrow scalars, nested callbacks, and `@c_layout` records by value
+route through a compiler-internal Clang-lowered adapter and typed trampoline so
+calling conventions, extension attributes, and escape checks match the native
+ABI.
+
+**Separate contracts not covered by plain `callback<...>`:**
+- **Variadic callbacks**: `callback<...>` requires a fixed arity (`<= 16`).
+  Variadic C function pointers require a fixed-signature C shim wrapper.
+- **Asynchronously retained callbacks**: A registered callback and its context
+  pointer may outlive the registration call. The caller must keep the context
+  storage alive (e.g., global, heap `owner`/`resource`, or pinned stable
+  storage), guarantee thread compatibility, and call an explicit unregister
+  function before destroying or reclaiming the context.
+
+### Buffers and callback-context ownership
+
+Foreign raw pointers remain `unsafe` because headers do not encode ownership,
+bounds, nullability, retention, or allocator identity:
+- **Ownership & matching deallocation**: Memory returned by C (`malloc` or a
+  library allocator) must be released by the matching C deallocator (wrapped via
+  `adopt_resource` so scope exit and error returns free exactly once), never by
+  Whisky's allocator.
+- **Extent & nullability**: Carry explicit length alongside the data pointer
+  (e.g., `{ uint8_t *data; size_t len; }`), treat `len == 0` with `data == NULL`
+  as empty, and validate `data != NULL` whenever `len > 0` before indexing or
+  passing to native code.
+- **Retention**: Assume an unregistered foreign API may retain any raw pointer
+  passed to it; Still therefore rejects local Whisky stack addresses passed
+  through callbacks (including adapted callback trampolines).
 
 `scripts/bench_callback.py` compares Whisky and C loops calling the same
 separately compiled callback at `-O3`. Both runs are checked against a
@@ -96,6 +154,50 @@ an explicit wrapper with a lifetime contract.
 The generated signatures use `@borrow T* value` to accept a struct variable by
 address. Still verifies that the address of the Whisky struct itself cannot
 escape. The native resource lives separately from that struct.
+
+### Returned references, by-value parameters, free functions, and overrides
+
+- **Returned references (`T&` / `const T&`)**: Selected classes that own or
+  supply returned references carry a private heap `owner<u64> ref_epoch`
+  (initialized to `1`). Returned `<Alias>Ref` (mutable) and
+  `Const<Alias>Ref` (const-only methods) store a private raw pointer, a
+  checked `ref<u64>` to the owning object's epoch, and the captured epoch
+  value. Destroying or move-replacing the owner invalidates the checked
+  `ref<u64>` (trapping in the memory runtime); calling any non-const method on
+  the owner increments `ref_epoch` (trapping prior subobject references with
+  `"Whisky: trap: stale C++ reference"`). Const methods do not bump the epoch.
+  Static and free functions returning a reference match the returned address
+  against reference arguments via `std::addressof` and attach the matching
+  argument's epoch (trapping if untracked).
+- **Class parameters by value**: Selected classes accepted by value require an
+  explicit `move(x)` ownership transfer in Whisky. Clang `std::is_move_constructible_v`
+  and `std::is_copy_constructible_v` probes determine exact C++17 accessibility
+  and deletedness: move-constructible types invoke `std::move(*raw)`, copy-only
+  types invoke `*raw`, and immovable types omit by-value signatures with a
+  comment. Publicly copy-constructible classes also expose `copy(self*)`.
+  Moved-from/copied-from husks are destroyed on wrapper exit even if a C++
+  constructor or method throws; exceptions remain inside the native adapters.
+- **Free functions, overload sets, and concrete template members**:
+  `--cpp-function QUALIFIED[=NAME]` binds non-`extern "C"` C++ free functions
+  and overload sets (including concrete template functions such as
+  `ns::triple<int>=triple_int`). `--cpp-member CLASS::METHOD<ARGS>=NAME`
+  instantiates and binds concrete member function templates via Clang.
+- **Build metadata (`--metadata PATH`)**: Writes JSON recording the generator
+  version, compiler path and version, target triple, language, standard,
+  header path, include directories, defines, `--cpp-errors` policy, and
+  selected classes/members/functions.
+- **C++ facades and virtual overrides**: `--emit-cpp-header` emits a C++17
+  `namespace wky` facade wrapping `@c_abi` exports as `inline ... noexcept`
+  functions and `using` aliases for exported `@c_layout` records. Virtual
+  overrides from C++ into Whisky use an explicit C++ subclass shim holding a
+  `@c_abi` callback and context pointer with an explicit `unregister()` guard
+  to prevent dangling callbacks after Whisky state ends.
+- **Stack storage and integrated imports**: Arbitrary non-trivially-relocatable
+  C++ classes remain heap-owned through `resource` because Whisky moves
+  structs bitwise rather than running C++ move constructors; inline native
+  stack storage requires pinned immovable locals or trivially relocatable
+  lowering. Integrated `import c` / `import cpp` syntax depends on Section 4
+  build dependency tracking and cache invalidation.
 
 The default exception policy terminates at the C++ boundary. Use
 `--cpp-errors result` to make constructors and methods return

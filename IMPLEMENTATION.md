@@ -426,3 +426,69 @@ and pin/OOB/invalid-op trap cases. `structs-and-impls` grows with 13 new run
 and reject cases, `tests/structs/` adds 12 new trap fixtures covering every
 invalidation and pinning path, and `branding` verifies DWARF validity for enums
 and managed values at `-O0`, `-O2`, and `-O3`.
+
+## Section 2 C boundary contracts
+
+- Added `@c_union` and `@align(N)` (power-of-two `1..4096`) on `@c_layout`
+  structs across parser, AST, struct lowering (including explicit padding for
+  over-aligned nested fields via `StructField.llvm_index`), stack/global/ABI
+  adapter alignment, `alignof`/`offsetof`, DWARF (`DW_TAG_union_type` and
+  alignment), and C/C++ header emission (`--emit-c-header` and
+  `--emit-cpp-header`).
+- Enforced `unsafe` on `@c_union` member access and zero-initialized union
+  literals (at most one initializer, no spread syntax). Rejected flexible array
+  members, opaque C unions, nondefault calling conventions, and variadic
+  callbacks in `scripts/import_c_header.py`.
+- Extended `scripts/import_c_header.py` to query Clang target layouts
+  (`-fdump-record-layouts-simple`) and enum representations for C unions,
+  signed/unsigned bit-fields (endian-aware byte-storage accessors preserving
+  adjacent bits, plus non-scalar/field-aligned struct members), and enums
+  (`--enum`, named, and typedef'd anonymous).
+- Extended `callback<R, Args...>` to narrow scalars (`bool`, `char`, `i8`, `u8`,
+  `i16`, `u16`), nested callbacks, and complete `@c_layout` structs and unions
+  by value using compiler-internal Clang-lowered helpers and typed trampolines
+  (`__wky_c_cb_tramp_*` / `__wky_c_cb_call_*`) so safety escape checks see
+  only user arguments and direct 32/64-bit/pointer callbacks remain zero-adapter.
+- Updated `docs/design/c-cpp-interop.md` with union/bit-field/enum/aligned
+  rules, narrow-scalar/record callbacks, separate contracts for variadic and
+  retained callbacks, and buffer + callback-context ownership, extent,
+  nullability, retention, and matching-deallocation contracts.
+- Expanded `scripts/test_c_struct_layout.py` and `scripts/test_c_callbacks.py`
+  to cover enums, unions, bit-fields, packed/aligned/nested-aligned records,
+  `--emit-cpp-header` C++17 consumers, flexible-array/calling-convention/variadic
+  rejections, narrow-scalar and record/union callbacks at `-O0`/`-O2`/`-O3`,
+  length-carrying buffer round trips with matching C deallocation, and
+  callback-with-context plus explicit unregister.
+
+## Section 3 bidirectional C++ classes
+
+- Added returned reference bindings (`T&` / `const T&`) tied to a receiver or
+  argument via a private heap `owner<u64> ref_epoch` on participating classes
+  and `<Alias>Ref` / `Const<Alias>Ref` wrappers storing a private `u64 addr`,
+  checked `ref<u64> origin`, and captured epoch value (pinned with
+  `stable(origin)` across native calls). Destruction and owner replacement trap
+  through the checked `ref<u64>`; non-const owner methods bump `ref_epoch` to
+  trap stale subobject references; const methods preserve sibling references;
+  `Const<Alias>Ref` exposes only `const` methods; static/free ref returns match
+  arguments via `std::addressof`.
+- Added class parameters by value using Clang `std::is_copy_constructible_v`
+  and `std::is_move_constructible_v` probes: explicit `move(x)` transfers in
+  Whisky, `std::move(*raw)` for move-constructible types, `*raw` for copy-only
+  types, explicit `copy(self*)` only when publicly copy-constructible, omitted
+  signatures preserving deleted/private operations, and husk cleanup on C++
+  exceptions (exceptions remain inside native adapters).
+- Added `--cpp-function` (free functions, overload sets, and concrete template
+  functions), `--cpp-member` (concrete template member functions), and
+  `--metadata` JSON build metadata recording generator version, compiler,
+  version, target triple, language, standard, headers, include dirs, defines,
+  error policy, and selections.
+- Extended `scripts/test_cpp_classes.py` across both `--cpp-object` and
+  `--cpp-bitcode` paths for const vs mutable ref returns, destruction/replacement/
+  mutation/arg-tied invalidation traps, exact ctor/copy/move/dtor counts,
+  deleted/private operations, exception cleanup, overloads, concrete template
+  members, build metadata, and a virtual override proof invoking a `@c_abi`
+  Whisky callback with context pointer and explicit unregister from C++ virtual
+  dispatch.
+- Integrated `import c` / `import cpp` syntax and general non-trivially-
+  relocatable inline stack storage remain deferred pending Section 4 build
+  dependency tracking and pinned/move-ctor lowering respectively.

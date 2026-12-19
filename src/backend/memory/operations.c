@@ -394,14 +394,17 @@ LLVMValueRef wky_memory_lvalue(StillCompiler *c, ASTNode *n, LLVMTypeRef *out_ty
     for (unsigned depth=0; depth<16 && !has_direct_field(c,type,name); ++depth) {
         int middle,field;
         if (!try_promoted_field(c,type,name,&middle,&field)) break;
-        address=LLVMBuildStructGEP2(c->builder,type,address,middle,"managed_embedded");
-        type=LLVMStructGetTypeAtIndex(type,(unsigned)middle);
+        StructDef *mid_sd=find_struct_def_pub(c,type);
+        unsigned mid_llvm=mid_sd ? mid_sd->fields[middle].llvm_index : (unsigned)middle;
+        address=LLVMBuildStructGEP2(c->builder,type,address,mid_llvm,"managed_embedded");
+        type=LLVMStructGetTypeAtIndex(type,mid_llvm);
     }
     int index=get_field_index(c,type,name);
     StructDef *sd=find_struct_def_pub(c,type);
+    unsigned llvm_index=sd ? sd->fields[index].llvm_index : (unsigned)index;
     if (sd) n->data_type=sd->fields[index].ast_type;
     if (out_type) *out_type=get_field_type(c,type,name);
-    return LLVMBuildStructGEP2(c->builder,type,address,index,"managed_field");
+    return LLVMBuildStructGEP2(c->builder,type,address,llvm_index,"managed_field");
 }
 LLVMValueRef wky_memory_write_address(StillCompiler *c, LLVMValueRef slot,
                                       LLVMTypeRef type, LLVMValueRef container) {

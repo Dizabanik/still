@@ -188,7 +188,7 @@ void still_report_write(StillCompiler *c,StillOptimizationSnapshot *before,const
     for (ASTNode *node=c->program_root; node; node=node->next)
         check_collision(c,key,&report_stat,exists,node->module_name);
     const char *artifacts[]={"output.bc","output.ll",c->object_path ? c->object_path : "output.o",
-                             c->executable_path,c->c_header_path};
+                             c->executable_path,c->c_header_path,c->cpp_header_path};
     for (unsigned i=0; i<sizeof(artifacts)/sizeof(*artifacts); ++i)
         check_collision(c,key,&report_stat,exists,artifacts[i]);
     for (size_t i=0; i<c->native_bitcode_count; ++i)

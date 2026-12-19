@@ -45,6 +45,35 @@ static void emit_runtime_global_inits(StillCompiler *c,
 // module-level global. Constant initializers become LLVM constants (zero
 // runtime cost, folded into every use); anything else gets queued for the
 // synthesized `wky_globals_init` called by the entry point or native loader.
+static int type_needs_runtime_global_init(StillCompiler *c, LLVMTypeRef type) {
+	while (LLVMGetTypeKind(type) == LLVMArrayTypeKind)
+		type = LLVMGetElementType(type);
+	if (LLVMGetTypeKind(type) != LLVMStructTypeKind)
+		return 0;
+	StructDef *sd = find_struct_def_pub(c, type);
+	if (!sd)
+		return 0;
+	if (sd->declaration->data.struct_decl.is_c_union)
+		return 1;
+	for (int i = 0; i < sd->field_count; ++i) {
+		if (sd->fields[i].llvm_index != (unsigned)i ||
+			type_needs_runtime_global_init(c, sd->fields[i].type))
+			return 1;
+	}
+	return 0;
+}
+
+static unsigned type_explicit_align(StillCompiler *c, LLVMTypeRef type) {
+	while (LLVMGetTypeKind(type) == LLVMArrayTypeKind)
+		type = LLVMGetElementType(type);
+	if (LLVMGetTypeKind(type) == LLVMStructTypeKind) {
+		StructDef *sd = find_struct_def_pub(c, type);
+		if (sd && sd->declaration->data.struct_decl.align_bytes > 16)
+			return (unsigned)sd->declaration->data.struct_decl.align_bytes;
+	}
+	return 16;
+}
+
 static void codegen_global_decl(StillCompiler *c, ASTNode *n,
                                 PendingGlobalInit **pending) {
     wky_check_value_type(c,n,n->data_type);
@@ -68,7 +97,7 @@ static void codegen_global_decl(StillCompiler *c, ASTNode *n,
         init_const = LLVMConstNamedStruct(g_type,fields,count);
     }
 	if (n->data.var_decl.init) {
-		if (wky_value_contains_lifecycle(c,n->data_type) || !global_init_is_constant(c, n->data.var_decl.init))
+		if (type_needs_runtime_global_init(c, g_type) || wky_value_contains_lifecycle(c,n->data_type) || !global_init_is_constant(c, n->data.var_decl.init))
 			needs_runtime_init = 1;
 		else
 			init_const = const_eval_global_init(c, n->data.var_decl.init,
@@ -89,7 +118,7 @@ static void codegen_global_decl(StillCompiler *c, ASTNode *n,
 	// costs real time at first touch for huge arrays; internal ones get
 	// proper .zerofill __DATA,__bss, same as static C.
 	LLVMSetLinkage(global, LLVMInternalLinkage);
-	LLVMSetAlignment(global, 16);
+	LLVMSetAlignment(global, type_explicit_align(c, g_type));
 
 	// `const x = ...` at file scope: the value never changes, so say so.
 	// This lets the optimizer fold loads and keep the global in registers.
@@ -177,6 +206,111 @@ static void emit_runtime_global_inits(StillCompiler *c,
 	c->current_ret_type = saved_ret;
 	c->current_ret_node_type=saved_ret_node;
 	c->defer_stack=saved_defers;
+}
+
+unsigned wky_struct_alignment(StillCompiler *c, StructDef *structure) {
+    unsigned align = LLVMABIAlignmentOfType(c->target_data, structure->type);
+    unsigned explicit_align = (unsigned)structure->declaration->data.struct_decl.align_bytes;
+    return explicit_align > align ? explicit_align : align;
+}
+
+static unsigned field_alignment(StillCompiler *c, ASTNode *root, Type *ft, LLVMTypeRef ll, int packed) {
+    if (packed) return 1u;
+    unsigned align = LLVMABIAlignmentOfType(c->target_data, ll);
+    ft = wky_resolve_type(c, ft);
+    while (ft && ft->kind == TYPE_ARRAY) ft = wky_resolve_type(c, ft->inner);
+    if (ft && ft->kind == TYPE_STRUCT && ft->name) {
+        for (ASTNode *dep = root->next; dep; dep = dep->next)
+            if (dep->type == NODE_STRUCT_DECL && !strcmp(dep->data.struct_decl.name, ft->name) &&
+                (unsigned)dep->data.struct_decl.align_bytes > align)
+                align = (unsigned)dep->data.struct_decl.align_bytes;
+    }
+    return align;
+}
+
+static void emit_struct_body(StillCompiler *c, ASTNode *root, ASTNode *scanner) {
+    if (scanner->type != NODE_STRUCT_DECL || scanner->data.struct_decl.is_opaque)
+        return;
+    LLVMTypeRef struct_t = LLVMGetTypeByName(c->module, scanner->data.struct_decl.name);
+    if (!struct_t || !LLVMIsOpaqueStruct(struct_t)) return;
+    int field_count = 0;
+    for (ASTNode *f = scanner->data.struct_decl.fields; f; f = f->next) field_count++;
+    LLVMTypeRef *field_types = arena_alloc(c->arena, sizeof(LLVMTypeRef) * (field_count ? field_count : 1));
+    unsigned *llvm_indices = NULL;
+    int idx = 0;
+    for (ASTNode *f = scanner->data.struct_decl.fields; f; f = f->next) {
+        Type *ft = wky_resolve_type(c, f->data_type);
+        while (ft && ft->kind == TYPE_ARRAY) ft = wky_resolve_type(c, ft->inner);
+        if (ft && ft->kind == TYPE_STRUCT && ft->name) {
+            for (ASTNode *dep = root->next; dep; dep = dep->next)
+                if (dep->type == NODE_STRUCT_DECL && !strcmp(dep->data.struct_decl.name, ft->name))
+                    emit_struct_body(c, root, dep);
+        }
+        field_types[idx++] = get_llvm_type(c, f->data_type);
+    }
+    int is_packed = scanner->data.struct_decl.is_packed;
+    int align_bytes = scanner->data.struct_decl.align_bytes;
+    if (scanner->data.struct_decl.is_c_union) {
+        uint64_t max_size = 0;
+        unsigned max_align = 1u;
+        int fi = 0;
+        llvm_indices = arena_alloc(c->arena, sizeof(unsigned) * (field_count ? field_count : 1));
+        for (ASTNode *f = scanner->data.struct_decl.fields; f; f = f->next, ++fi) {
+            uint64_t fs = LLVMABISizeOfType(c->target_data, field_types[fi]);
+            unsigned fa = field_alignment(c, root, f->data_type, field_types[fi], is_packed);
+            if (fs > max_size) max_size = fs;
+            if (fa > max_align) max_align = fa;
+            llvm_indices[fi] = 0;
+        }
+        if (align_bytes > (int)max_align) max_align = (unsigned)align_bytes;
+        uint64_t total = max_size ? ((max_size + max_align - 1) / max_align) * max_align : 0;
+        unsigned unit = max_align >= 8 ? 8u : max_align >= 4 ? 4u : max_align >= 2 ? 2u : 1u;
+        LLVMTypeRef unit_ty = LLVMIntTypeInContext(c->context, unit * 8u);
+        LLVMTypeRef backing = LLVMArrayType(unit_ty, (unsigned)(total / unit));
+        LLVMStructSetBody(struct_t, &backing, 1, is_packed);
+        if (max_align > LLVMABIAlignmentOfType(c->target_data, struct_t))
+            scanner->data.struct_decl.align_bytes = (int)max_align;
+    } else {
+        LLVMTypeRef *elem_types = arena_alloc(c->arena, sizeof(LLVMTypeRef) * ((size_t)field_count * 2u + 2u));
+        llvm_indices = arena_alloc(c->arena, sizeof(unsigned) * (field_count ? field_count : 1));
+        unsigned max_align = 1u;
+        int llvm_count = 0;
+        uint64_t offset = 0;
+        int fi = 0;
+        for (ASTNode *f = scanner->data.struct_decl.fields; f; f = f->next, ++fi) {
+            LLVMTypeRef ft_ll = field_types[fi];
+            unsigned fa = field_alignment(c, root, f->data_type, ft_ll, is_packed);
+            unsigned ll_align = is_packed ? 1u : LLVMABIAlignmentOfType(c->target_data, ft_ll);
+            uint64_t aligned_off = fa > 1u ? ((offset + fa - 1u) / fa) * fa : offset;
+            uint64_t ll_off = ll_align > 1u ? ((offset + ll_align - 1u) / ll_align) * ll_align : offset;
+            if (!is_packed && aligned_off > ll_off) {
+                elem_types[llvm_count++] = LLVMArrayType(LLVMInt8TypeInContext(c->context),
+                                                         (unsigned)(aligned_off - offset));
+                offset = aligned_off;
+            } else {
+                offset = ll_off;
+            }
+            llvm_indices[fi] = (unsigned)llvm_count;
+            elem_types[llvm_count++] = ft_ll;
+            offset += LLVMABISizeOfType(c->target_data, ft_ll);
+            if (fa > max_align) max_align = fa;
+        }
+        if (align_bytes > (int)max_align) max_align = (unsigned)align_bytes;
+        if (scanner->data.struct_decl.destructor)
+            elem_types[llvm_count++] = LLVMInt8TypeInContext(c->context);
+        if (max_align > 1u && !scanner->data.struct_decl.destructor) {
+            LLVMTypeRef probe = LLVMStructTypeInContext(c->context, elem_types, (unsigned)llvm_count, is_packed);
+            uint64_t natural = LLVMABISizeOfType(c->target_data, probe);
+            uint64_t rem = natural % (uint64_t)max_align;
+            if (rem != 0)
+                elem_types[llvm_count++] = LLVMArrayType(LLVMInt8TypeInContext(c->context),
+                                                         (unsigned)((uint64_t)max_align - rem));
+        }
+        LLVMStructSetBody(struct_t, elem_types, (unsigned)llvm_count, is_packed);
+        if (max_align > LLVMABIAlignmentOfType(c->target_data, struct_t))
+            scanner->data.struct_decl.align_bytes = (int)max_align;
+    }
+    register_struct(c, scanner, struct_t, llvm_indices);
 }
 
 static void register_global_hook(StillCompiler *c, const char *list, LLVMValueRef function) {
@@ -348,27 +482,8 @@ void still_compile(StillCompiler *c, ASTNode *root) {
 	wky_validate_structs(c,root);
 	// Pass 2: Define struct bodies + populate the field table in one go.
 	for (ASTNode *scanner = cur; scanner; scanner = scanner->next) {
-		if (scanner->type != NODE_STRUCT_DECL || scanner->data.struct_decl.is_opaque)
-			continue;
-		LLVMTypeRef struct_t =
-			LLVMGetTypeByName(c->module, scanner->data.struct_decl.name);
-
-		int field_count = 0;
-		for (ASTNode *f = scanner->data.struct_decl.fields; f; f = f->next) {
-			field_count++;
-		}
-
-		LLVMTypeRef *elem_types =
-			arena_alloc(c->arena, sizeof(LLVMTypeRef) *
-									  (field_count + 1));
-		int idx = 0;
-		for (ASTNode *f = scanner->data.struct_decl.fields; f; f = f->next)
-			elem_types[idx++] = get_llvm_type(c, f->data_type);
-        if (scanner->data.struct_decl.destructor)
-            elem_types[field_count++] = LLVMInt8TypeInContext(c->context);
-		LLVMStructSetBody(struct_t, elem_types, field_count, scanner->data.struct_decl.is_packed);
-
-		register_struct(c, scanner, struct_t);
+		if (scanner->type == NODE_STRUCT_DECL)
+			emit_struct_body(c, root, scanner);
 	}
 
 	// Pass 2.5: Emit enum types and constructor functions
