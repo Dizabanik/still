@@ -89,6 +89,7 @@ int wky_validate_c_abi(StillCompiler *c, ASTNode *node);
 int wky_is_c_abi_import(LLVMValueRef function);
 ASTNode *wky_c_abi_import(StillCompiler *c, LLVMValueRef function);
 void wky_emit_c_abi(StillCompiler *c);
+void wky_emit_c_header(StillCompiler *c);
 void wky_match_linked_module_target(StillCompiler *c, LLVMModuleRef module);
 void wky_check_field_access(StillCompiler *c, ASTNode *node);
 int wky_preserves_storage(StillCompiler *c, ASTNode *function);
@@ -201,6 +202,7 @@ int wky_contains_managed(StillCompiler *c, Type *t, int owners_only);
 Type *wky_expr_type(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_dynamic_interface_call(StillCompiler *, ASTNode *);
 LLVMValueRef wky_codegen_interface_value(StillCompiler *, ASTNode *);
+void wky_memory_stack_identity(StillCompiler *c);
 LLVMValueRef wky_memory_builtin(StillCompiler *c, ASTNode *n, const char *name);
 LLVMValueRef wky_memory_binary(StillCompiler *c, ASTNode *n);
 LLVMValueRef wky_memory_address(StillCompiler *c, ASTNode *n, ASTNode *base,

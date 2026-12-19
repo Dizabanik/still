@@ -12,8 +12,8 @@ still [options] <source.wky>
 
 | Flag | Argument | Default | Description |
 |:---|:---|:---|:---|
-| `-o` | `<name>` | Source stem | Output executable filename |
-| `-c` | None | Off | Compile to bitcode (`output.bc`) without linking |
+| `-o` | `<name>` | Source stem or `output.o` with `-c` | Output executable, object, or library filename |
+| `-c` | None | Off | Emit bitcode, IR, and a native object without linking |
 | `-O0`, `-O1`, `-O2`, `-O3` | None | `-O2` | Optimization level passed to the LLVM pass manager |
 | `--lto` | None | Off | Enable link-time optimization |
 | `--pgo-gen` | `[=file]` | `default.profraw` | Instrument binary for profile generation |
@@ -22,6 +22,12 @@ still [options] <source.wky>
 | `--emit-hash` | None | Off | Emit SHA-256 hash of the generated module |
 | `--check` | None | Off | Validate syntax and types without linking or writing artifacts |
 | `--link-object <path>` | None | None | Link an existing native object into the executable |
+| `--link-bitcode <path>` | None | None | Merge native LLVM bitcode before optimization |
+| `--link-c++` | None | Off | Use the C++ driver and link its standard library |
+| `-L`, `-l` | Directory or name | None | Add a native library directory or library |
+| `--shared` | `-o <path>` | Off | Build a native shared library |
+| `--static-library` | `-o <path>` | Off | Package the native object as an archive |
+| `--emit-c-header` | `<path>` | Off | Generate a C/C++ header for `@c_abi` exports |
 | `--memory-metrics` | None | Off | Instrument reference validations and stability guards |
 | `--optimization-report` | `[=file]` | `optimization.json` | Write static IR optimization facts |
 | `--diagnostic-format` | `<text\|json>` | `text` | Diagnostic output format |
@@ -40,7 +46,8 @@ still [options] <source.wky>
 Sets the output binary path. If omitted, the executable defaults to the base name of the input source file (for example, `app.wky` compiles to `./app`).
 
 ### `-c`
-Emits an LLVM bitcode file (`output.bc`) and stops before invoking the system linker.
+Emits `output.bc`, `output.ll`, and a native object, then skips the system
+linker. Use `-o` to choose the object's path.
 
 ### `-O0` to `-O3`
 Configures the LLVM PassBuilder optimization pipeline:

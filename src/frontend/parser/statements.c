@@ -87,8 +87,26 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		parser_advance(p);
 		parser_consume(p, TOK_LPAREN, "Expected '(' after stable");
 		n->data.stable.reference = parser_expr(p);
+		int declarations = p->decl_count;
+		if (p->cur.type == TOK_COMMA) {
+			parser_advance(p);
+			ASTNode *binding = arena_alloc(p->arena,sizeof(*binding));
+			binding->type = NODE_VAR_DECL;
+			binding->line = p->cur.line;
+			binding->data.var_decl.name = p->cur.text;
+			binding->data.var_decl.is_const = 1;
+			binding->data_type = arena_alloc(p->arena,sizeof(Type));
+			binding->data_type->kind = TYPE_PTR;
+			binding->data_type->inner = arena_alloc(p->arena,sizeof(Type));
+			binding->data_type->inner->kind = TYPE_VOID;
+			parser_consume(p,TOK_IDENTIFIER,"Expected a name for the pinned resource address");
+			n->data.stable.binding = binding;
+			PARSER_GROW(p,decls,p->decl_count+1);
+			p->decls[p->decl_count++] = (ParserDeclaration){binding->data.var_decl.name,binding};
+		}
 		parser_consume(p, TOK_RPAREN, "Expected ')' after stable reference");
 		n->data.stable.body = parser_block(p);
+		p->decl_count = declarations;
 		if (n->data.stable.optional && p->cur.type == TOK_ELSE) {
 			parser_advance(p);
 			n->data.stable.otherwise = parser_block(p);

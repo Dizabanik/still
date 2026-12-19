@@ -127,6 +127,7 @@ void codegen_stmt(StillCompiler *c, ASTNode *n) {
 		scope_push(c, n->data.var_decl.name, val_ptr, var_type, n);
         if (c->di_builder) still_di_local(c,n,val_ptr,0);
 		if (wky_contains_managed(c,n->data_type,1) || n->data_type->kind==TYPE_HANDLE) wky_memory_defer_value(c,val_ptr,n->data_type);
+        if (n->data.var_decl.needs_stack_identity) wky_memory_stack_identity(c);
 		return;
 	}
 

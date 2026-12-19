@@ -73,8 +73,21 @@ Type *parser_type(Parser *p) {
         parser_advance(p);
         t->name = p->cur.text;
         parser_consume(p, TOK_IDENTIFIER, "Expected name in dynamic interface type");
+        if (p->cur.type == TOK_COMMA) {
+            Type *arguments[16];
+            do {
+                parser_advance(p);
+                if (t->argument_count == 16) {
+                    parser_report_error_code(p,STILL_E_ARITY,"dynamic interfaces support up to 16 associated types");
+                    return t;
+                }
+                arguments[t->argument_count++] = parser_type(p);
+            } while (!p->had_error && p->cur.type == TOK_COMMA);
+            t->arguments = arena_alloc(p->arena,t->argument_count * sizeof(*t->arguments));
+            memcpy(t->arguments,arguments,t->argument_count * sizeof(*t->arguments));
+        }
         parser_consume_type_end(p);
-        parser_note_interface_type(p,t->name);
+        parser_note_interface_type(p,t);
         goto handle_type_postfix;
     }
 

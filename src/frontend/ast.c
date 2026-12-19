@@ -29,6 +29,11 @@ static Type *type_copy(Clone *c,Type *source,int substitute) {
         copy->name=(char *)c->instance_struct;
     copy->inner=type_copy(c,source->inner,substitute);
     copy->error=type_copy(c,source->error,substitute);
+    if (source->argument_count) {
+        copy->arguments = arena_alloc(c->arena,source->argument_count * sizeof(*copy->arguments));
+        for (int i = 0; i < source->argument_count; ++i)
+            copy->arguments[i] = type_copy(c,source->arguments[i],substitute);
+    }
     return copy;
 }
 static char *rename_symbol(Clone *c,char *name) {
@@ -101,7 +106,7 @@ static ASTNode *node_copy(Clone *c,ASTNode *source) {
     case NODE_ALIAS: TYPE(alias.target_type); break;
     case NODE_EXTERN_FN: LIST(extern_fn.args); TYPE(extern_fn.ret_type); break;
     case NODE_ASM: LIST(asm_block.outputs); break;
-    case NODE_STABLE: NODE(stable.reference); NODE(stable.body); NODE(stable.otherwise); break;
+    case NODE_STABLE: NODE(stable.reference); NODE(stable.body); NODE(stable.otherwise); NODE(stable.binding); break;
     case NODE_SEND: NODE(send.chan); NODE(send.value); break;
     case NODE_RECV: NODE(recv.chan); break;
     case NODE_SELECT: {

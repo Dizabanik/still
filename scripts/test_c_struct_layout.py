@@ -39,6 +39,8 @@ struct Bits { unsigned value : 3; };
 typedef struct { int32_t value; } Alias;
 struct Alias { double value; };
 struct Alias c_tagged(struct Alias value);
+struct Link { struct Link *next; int32_t value; };
+struct Link c_link(struct Link input);
 """)
     (work / 'packet.hpp').write_text("""
 #include <cstdint>
@@ -54,13 +56,20 @@ struct Packet c_packet(struct Packet input, int8_t delta) {
     return input;
 }
 int8_t c_byte(int8_t value) { return value - 1; }
+static struct Link leaf = {0, 29};
+struct Link c_link(struct Link input) {
+    input.next = &leaf;
+    return input;
+}
 """)
     (work / 'packet.cpp').write_text("""
 #include "packet.hpp"
 extern "C" CppPacket cpp_packet(CppPacket input) { return {input.count + 1, input.scale * 2}; }
 """)
-    imported = run([sys.executable, IMPORTER, 'packet.h', '--function', 'c_packet', '--function', 'c_byte'], work)
-    assert imported == run([sys.executable, IMPORTER, 'packet.h', '--function', 'c_packet', '--function', 'c_byte'], work)
+    generate = [sys.executable, IMPORTER, 'packet.h', '--function', 'c_packet', '--function', 'c_byte',
+                '--function', 'c_link']
+    imported = run(generate, work)
+    assert imported == run(generate, work)
     (work / 'c-bindings.wky').write_bytes(imported)
     tagged = run([sys.executable, IMPORTER, 'packet.h', '--function', 'c_tagged'], work)
     assert b'pub f64 value;' in tagged and b'c_tagged(Alias value)' in tagged, tagged
@@ -81,8 +90,10 @@ fn main() {
     unsafe {
         let changed = c_packet(original, -5);
         let cpp = cpp_packet(CppPacket{count:17,scale:3.5});
+        Link link = c_link(Link{value:17});
         if (changed.tag != 7 || changed.pos.x != 5 || changed.pos.lanes[1][2] != 37
             || sizeof(Packet) != 29 || original.pos.x != 10
+            || link.value != 17 || link.next.value != 29
             || cpp.count != 18 || cpp.scale != 7.0 || c_byte(-5) != -6) { return 1; }
     }
     return 0;
@@ -233,6 +244,34 @@ int main() {
             run([still, f'-O{opt}', '-g', '-c', 'export.wky'], work)
             run([cc, *target_flags(work), '-std=c11', '-O2', 'consumer.c', 'output.o', '-lm', '-pthread', '-o', 'consumer'], work)
             assert run([work / 'consumer'], work) == b''
+        run([still, '-O3', '-c', '-o', 'records.o', '--emit-c-header', 'records.h', 'export.wky'], work)
+        assert (work / 'records.o').is_file()
+        (work / 'generated.c').write_text("""
+#include "records.h"
+int main(void) {
+    struct Floats value = {2,3,4};
+    return whisky_floats(value, 3).z == 12 ? 0 : 1;
+}
+""")
+        run([cc, *target_flags(work), '-std=c11', 'generated.c', 'records.o', '-lm', '-pthread', '-o', 'generated'], work)
+        assert run([work / 'generated'], work) == b''
+        run([cc, *target_flags(work), '-x', 'c++', '-std=c++17', '-c', 'generated.c', '-o', 'generated.o'], work)
+        run([cc, *target_flags(work), 'generated.o', 'records.o', '-lm', '-pthread', '-o', 'generated-cpp'], work)
+        assert run([work / 'generated-cpp'], work) == b''
+        run([still, '-O3', '--static-library', '-o', 'librecords.a', 'export.wky'], work)
+        run([cc, *target_flags(work), 'consumer.c', 'librecords.a', '-lm', '-pthread', '-o', 'archive-user'], work)
+        assert run([work / 'archive-user'], work) == b''
+        (work / 'archive.wky').write_text("""
+@c_layout struct Plain { u8 tag; u64 value; }
+extern "c" fn Plain whisky_state();
+fn main() { unsafe { return whisky_state().value == 32 ? 0 : 1; } }
+""")
+        run([still, 'archive.wky', '-L', '.', '-lrecords', '-o', 'whisky-archive-user'], work)
+        assert run([work / 'whisky-archive-user'], work) == b''
+        library = 'librecords.dylib' if sys.platform == 'darwin' else 'librecords.so'
+        run([still, '-O3', '--shared', '-o', str(work / library), 'export.wky'], work)
+        run([cc, *target_flags(work), 'consumer.c', str(work / library), '-lm', '-pthread', '-o', 'shared-user'], work)
+        assert run([work / 'shared-user'], work) == b''
         run([still, '-O0', '--emit-hash', '-c', 'export.wky'], work)
         first_bitcode = (work / 'output.bc').read_bytes()
         run([still, '-O0', '--emit-hash', '-c', 'export.wky'], work)

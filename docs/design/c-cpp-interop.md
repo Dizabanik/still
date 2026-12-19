@@ -1,29 +1,56 @@
-# C and C++ interoperability proposal
-
-Status: proposal for review, not an implemented feature. The syntax and command
-lines below describe the intended interface. This proposal does not change
-Whisky's type-first declarations or make foreign code memory-safe.
+# C and C++ interoperability
 
 ## What exists today
 
-Whisky can declare and call external C symbols with declarations such as
-`extern "c" fn f64 sqrt(f64 value);`. `stdc` also declares selected C library
-functions. The driver links a single generated object with Clang.
+Whisky uses `extern "c"` for C imports and `@c_abi pub` for exports. Clang
+lowers supported fixed signatures, including plain records, to the native ABI.
+`still-import-header` generates selected C declarations and bindings for
+global C-linkage functions from C++ headers. Use `--emit-c-header` to emit a
+header for exports. The driver supports `-c -o`, `--shared -o`,
+`--static-library -o`, and `--link-object`.
 
-This is not yet a complete foreign-language interface:
+### C++ classes
 
-- Headers are not imported. Signatures must be declared manually or supplied by
-  the built-in library surface.
-- The driver has no general library/object inputs, include-path configuration,
-  C++ link mode, generated headers, or library packaging. Its current `-c` writes
-  fixed-name LLVM artifacts rather than behaving like a conventional C compiler.
-- LLVM types are constructed directly. That alone does not prove correct C
-  aggregate calling conventions on every supported target.
-- External declarations reject managed Whisky representations. External calls
-  currently receive `nounwind`; arbitrary C++ calls cannot inherit that claim.
+Select a fully qualified class from its C++ header. The importer generates a
+Whisky binding and an object compiled by Clang against the real C++ definition.
 
-Relevant implementation: `src/driver/main.c`, `src/driver/imports.c`,
-`src/backend/program.c`, and `src/backend/lower/functions.c`.
+```sh
+still-import-header counter.hpp --class metrics::Counter \
+  --cpp-object counter-bindings.o -o counter.wky
+still --link-c++ --link-object counter-bindings.o --link-object counter.o app.wky
+```
+
+```wky
+import "counter.wky";
+
+fn main() {
+    Counter counter = Counter.create(12);
+    counter.add(5);
+    println("{counter.total()}");
+    return 0;
+}
+```
+
+The class value owns one native heap object. `move` transfers that ownership,
+and scope exit or `release` invokes the C++ destructor exactly once. The
+supported surface includes public constructors, static methods, and ordinary
+instance methods with scalar signatures. Overloads match the Whisky argument
+types. Clang chooses the corresponding exact C++ method and handles virtual
+dispatch. Use `--class metrics::Counter=AppCounter` to give the binding a
+different Whisky name. The generated source lists omitted member signatures.
+
+The default exception policy terminates at the C++ boundary. Use
+`--cpp-errors result` to make constructors and methods return
+`result<T, i32>`. Error code `1` denotes `std::bad_alloc` and `2` denotes
+another C++ exception. Destruction retains the terminating policy. Compile any
+separately built C++ implementation with matching headers and C++ ABI settings.
+
+Use `--cpp-bitcode counter-bindings.bc` and
+`--link-bitcode counter-bindings.bc` to make the adapters available to Still's
+LLVM optimization passes. Use matching LLVM/Clang 21 bitcode.
+
+The examples and sequence below describe the planned expansion, including inline
+header imports, stack-resident native objects and templates.
 
 ## Intended experience
 

@@ -75,6 +75,11 @@ static int c_layout_member(LayoutCheck *check, Type *type) {
         return 1;
     case TYPE_ARRAY:
         return type->array_len > 0 && c_layout_member(check,type->inner);
+    case TYPE_PTR: {
+        Type *pointee = wky_resolve_type(check->compiler,type->inner);
+        return !type->borrowed && pointee &&
+            (pointee->kind == TYPE_VOID || (pointee->kind != TYPE_ARRAY && c_layout_member(check,pointee)));
+    }
     case TYPE_STRUCT:
         for (size_t i = 0; i < check->count; ++i)
             if (check->nodes[i]->type == NODE_STRUCT_DECL && type->name &&
@@ -144,7 +149,8 @@ void wky_validate_structs(StillCompiler *c, ASTNode *root) {
         }
         for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next)
             if (!c_layout_member(&check,field->data_type) || field->data.var_decl.field_default || field->is_embedded) {
-                still_error(STILL_E_TYPE,node,"@c_layout fields must be named C scalars, fixed arrays or @c_layout records"); exit(1);
+                still_error(STILL_E_TYPE,node,"@c_layout fields must be named C scalars, raw C pointers, fixed arrays or @c_layout records");
+                exit(1);
             }
     }
     for (size_t i=0; i<count; ++i) layout_declaration(&check,i,check.nodes[i]);

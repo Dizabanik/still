@@ -106,11 +106,12 @@ sum of their partial results.
 
 ## Remaining language design and implementation scope
 
-* Dynamic interfaces require concrete, uniquely named `self*` methods.
-  Erasing associated types and borrowing stack values as dynamic interfaces
-  remain open.
-* Direct C++ class interoperability and additional native layout features
-  such as unions and bit-fields remain open.
+* Dynamic interfaces require safe `self*` methods. Callers give associated
+  types in the dynamic type. Stack views cover mutable plain local bindings.
+  Stack borrows of owners, lifecycle values and arbitrary subobjects remain open.
+* C++ class bindings support owning heap values and scalar method signatures.
+  Native unions, bit-fields, C callback types, and C++ value and reference
+  signatures across the boundary remain open.
 * Current explicit parser limits are eight struct type parameters, sixteen
   tuple elements or enum payload fields, and thirty-two destructured bindings.
   Exceeding them produces a diagnostic, never silently discarded entries.

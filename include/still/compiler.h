@@ -18,6 +18,7 @@ typedef struct Scope {
 	char *name;
 	LLVMValueRef val;
 	LLVMTypeRef type;
+	LLVMValueRef stack_identity;
 	struct ASTNode *node;
 	struct Scope *orbit_scope; // lexical environment captured by a derived binding
 	int used; // set by scope_find; drives the unused-variable warning
@@ -92,6 +93,10 @@ typedef struct {
     int declaration_phase;
     const char *optimization_report;
     const char *executable_path;
+    const char *object_path;
+    const char *c_header_path;
+    const char **native_bitcode;
+    size_t native_bitcode_count;
     struct StillOptimizationSite *optimization_sites;
     unsigned optimization_site_count;
 	StableFrame *stable_stack;

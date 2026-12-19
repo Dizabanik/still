@@ -367,6 +367,7 @@ static int retention_trace(LLVMValueRef fn, unsigned parameter, int include_retu
 			"__wky_mem_resize","__wky_mem_capacity", "__wky_mem_probe","__wky_mem_address","__wky_mem_slice",
 			"__wky_mem_pin","__wky_mem_try_pin","__wky_mem_unpin","__wky_mem_arena",
             "__wky_mem_arena_alloc","__wky_mem_alloc_values","__wky_mem_arena_values","__wky_mem_remove","__wky_mem_store_owner",
+            "__wky_mem_stack_identity",
             "__wky_mem_take", "__wky_mem_take_root","__wky_mem_write_address","__wky_mem_replace","__wky_mem_view",
             "__wky_mem_value_drop","__wky_mem_value_take","__wky_mem_value_store",
             "__wky_mem_value_clone","__wky_mem_value_clear",

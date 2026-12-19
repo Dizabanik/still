@@ -18,7 +18,7 @@ struct WkyDescriptor {
     _Atomic uint64_t generation;
     void *data;
     uint64_t bytes, capacity, pins;
-    unsigned arena, dropping;
+    unsigned char arena, dropping, stack;
     void (*destroy)(void *);
     const WkyValueLayout *value_layout;
     WkyRef *owner_slot;
@@ -153,7 +153,7 @@ static int allocate(WkyRef *out, uint64_t count, uint64_t size, unsigned arena) 
     d->capacity = bytes;
     d->pins = 0;
     d->arena = arena;
-    d->dropping=0; d->destroy=NULL; d->value_layout=NULL;
+    d->dropping=0; d->stack=0; d->destroy=NULL; d->value_layout=NULL;
     d->owner_slot = NULL;
     d->parent = d->first = d->last = d->previous = d->next = NULL;
     atomic_store_explicit(&d->thread, current_thread(), memory_order_release);
@@ -178,12 +178,28 @@ int32_t __wky_mem_adopt(WkyRef *out, void *resource, void (*destroy)(void *)) {
     WkyDescriptor *d=slot_new();
     if (!d) { destroy(resource); return 0; }
     d->data=resource; d->bytes=d->capacity=d->pins=0;
-    d->arena=d->dropping=0; d->destroy=destroy; d->value_layout=NULL; d->owner_slot=NULL;
+    d->arena=d->dropping=d->stack=0; d->destroy=destroy; d->value_layout=NULL; d->owner_slot=NULL;
     d->parent=d->first=d->last=d->previous=d->next=NULL;
     atomic_store_explicit(&d->thread,current_thread(),memory_order_release);
     *out=(WkyRef){d,atomic_load_explicit(&d->generation,memory_order_relaxed),0,0};
     ++allocations;
     return 1;
+}
+void __wky_mem_stack_identity(WkyRef *out, void *storage, uint64_t bytes) {
+    if (out->descriptor) return;
+    WkyDescriptor *d = slot_new();
+    if (!d) fail("could not create stack reference identity");
+    d->data = storage;
+    d->bytes = bytes;
+    d->capacity = d->pins = 0;
+    d->arena = d->dropping = 0;
+    d->stack = 1;
+    d->destroy = NULL;
+    d->value_layout = NULL;
+    d->owner_slot = NULL;
+    d->parent = d->first = d->last = d->previous = d->next = NULL;
+    atomic_store_explicit(&d->thread,current_thread(),memory_order_release);
+    *out = (WkyRef){d,atomic_load_explicit(&d->generation,memory_order_relaxed),0,bytes};
 }
 static void detach(WkyDescriptor *d) {
     if (d->previous) d->previous->next = d->next;
@@ -213,14 +229,17 @@ static void dispose(WkyDescriptor *d) {
     detach(d);
     void *data=d->data;
     void (*destroy)(void *)=d->destroy;
-    live_bytes -= d->capacity;
-    ++frees;
+    unsigned stack = d->stack;
+    if (!stack) {
+        live_bytes -= d->capacity;
+        ++frees;
+    }
     d->data = NULL;
     slot_release(d);
     /* Retire the identity before calling user cleanup: reentrant resource
      * cancellation cannot observe a live descriptor for this resource. */
     if (destroy) destroy(data);
-    else free(data);
+    else if (!stack) free(data);
 }
 static void ancestors_unpinned(WkyDescriptor *d) {
     for (; d; d = d->parent) {
@@ -714,7 +733,7 @@ int32_t __wky_mem_resize(WkyRef *r, uint64_t count, uint64_t size) {
     }
     unprotect_container(d);
     if (replacement) {
-        replacement->destroy=NULL; replacement->dropping=0; replacement->value_layout=layout;
+        replacement->destroy=NULL; replacement->dropping=0; replacement->stack=0; replacement->value_layout=layout;
         replacement->data = data;
         replacement->bytes = bytes;
         replacement->capacity = capacity;

@@ -165,7 +165,7 @@ struct ASTNode {
 	const char *module_name;
 
 	union {
-		struct { ASTNode *reference, *body, *otherwise; int optional; } stable;
+		struct { ASTNode *reference, *body, *otherwise, *binding; int optional; } stable;
 		struct {
 			ASTNode *stmts;
 		} block;
@@ -227,6 +227,7 @@ struct ASTNode {
 			ASTNode *init;
 			int is_orbit;
 			int is_const;
+			int needs_stack_identity;
 			// Struct FIELD default value (`f32 zoom = 1.0;` in a struct
 			// body). NULL for ordinary locals; only fields carry one.
 			ASTNode *field_default;

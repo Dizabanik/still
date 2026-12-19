@@ -788,10 +788,16 @@
       "diagnostic": "does not implement 'Readable'"
     },
     {
-      "id": "dynamic-view-reject-stack-value",
+      "id": "dynamic-view-stack-value",
+      "kind": "run",
+      "source": "interface Reader { fn i32 get(self*); } struct Cell {i32 value;} impl Cell : Reader {fn i32 get(self*){return self.value;}} fn main(){Cell cell={value:7};view<Reader> reader=borrow_interface(Reader,cell);println(\"{reader.get()}\");return 0;}\n",
+      "stdout": "7\n"
+    },
+    {
+      "id": "dynamic-view-reject-immutable-stack-value",
       "kind": "reject",
-      "source": "interface Reader { fn i32 get(self*); } struct Cell {i32 value;} impl Cell : Reader {fn i32 get(self*){return self.value;}} fn main(){Cell cell={};let reader=borrow_interface(Reader,cell);return 0;}\n",
-      "diagnostic": "requires ref<T> or owner<T>"
+      "source": "interface Reader { fn i32 get(self*); } struct Cell {i32 value;} impl Cell : Reader {fn i32 get(self*){return self.value;}} fn main(){const Cell cell={};let reader=borrow_interface(Reader,cell);return 0;}\n",
+      "diagnostic": "requires a mutable struct binding"
     },
     {
       "id": "dynamic-view-distinct-interface-types",
@@ -806,10 +812,10 @@
       "diagnostic": "extern parameters cannot expose managed representations"
     },
     {
-      "id": "dynamic-interface-reject-dependent-signature",
+      "id": "dynamic-interface-reject-unbound-associated-type",
       "kind": "reject",
-      "source": "interface Readable { alias Item; fn Readable::Item read(self*); } struct Small {} impl Small : Readable {alias Item=i32;fn i32 read(self*){return 0;}} fn main(){let x=box_interface(Readable, Small{});return 0;}\n",
-      "diagnostic": "requires borrowed self\\* methods"
+      "source": "interface Readable { alias Item; fn Readable::Item read(self*); } fn main(){dyn<Readable> unbound;return 0;}\n",
+      "diagnostic": "requires 1 associated type arguments"
     },
     {
       "id": "struct-lifecycle-early-error-replace-move",

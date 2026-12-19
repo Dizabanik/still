@@ -117,6 +117,7 @@ ASTNode *parse_program(Parser *p) {
 
 			ASTNode *node = arena_alloc(p->arena, sizeof(ASTNode));
 			node->type = NODE_EXTERN_FN;
+			node->module_name = p->cur_module;
 			node->data.extern_fn.name = fn_name;
 			node->data.extern_fn.ret_type = ret_type;
 			node->data.extern_fn.args = args_head;

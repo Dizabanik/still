@@ -182,6 +182,13 @@ static Type *resolve_requirement(Parser *p, ParserInterface *interface, ASTNode 
         Type *arguments[16];
         for (int i = 0; i < type->argument_count; ++i)
             arguments[i] = resolve_requirement(p, interface, block, type->arguments[i]);
+        if (type->kind == TYPE_INTERFACE_BOX || type->kind == TYPE_INTERFACE_VIEW) {
+            Type *copy = arena_alloc(p->arena,sizeof(*copy));
+            *copy = *type;
+            copy->arguments = arena_alloc(p->arena,type->argument_count * sizeof(*copy->arguments));
+            memcpy(copy->arguments,arguments,type->argument_count * sizeof(*copy->arguments));
+            return copy;
+        }
         if (!strcmp(type->name, "$$tuple"))
             return parser_get_or_create_tuple_type(p, arguments, type->argument_count);
         return parser_apply_type(p, type->name, arguments, type->argument_count);
@@ -223,25 +230,28 @@ int parser_requirements_include(TypeRequirement *all, TypeRequirement *required)
 
 /* A dynamic table entry can share the concrete method ABI only if Self
  * is confined to self*. */
-static int uses_interface_self(Type *type, const char *name) {
+static int uses_interface_self(Type *type, ParserInterface *interface) {
     if (!type) return 0;
-    if (type->kind == TYPE_ALIAS || (type->kind == TYPE_STRUCT && type->name && !strcmp(type->name, name)))
-        return 1;
+    if (type->kind == TYPE_ALIAS && type->inner)
+        return !type->inner->name || strcmp(type->inner->name,interface->name) ||
+               !associated_member(interface->members,type->name);
+    if (type->kind == TYPE_STRUCT && type->name && !strcmp(type->name,interface->name)) return 1;
     for (int i = 0; i < type->argument_count; ++i)
-        if (uses_interface_self(type->arguments[i], name)) return 1;
-    return uses_interface_self(type->inner, name) || uses_interface_self(type->error, name);
+        if (uses_interface_self(type->arguments[i], interface)) return 1;
+    return uses_interface_self(type->inner,interface) || uses_interface_self(type->error,interface);
 }
 
 typedef struct ParserInterfaceTypeUse {
-    const char *name, *module;
+    Type *type;
+    const char *module;
     struct ParserInterfaceTypeUse *next;
 } ParserInterfaceTypeUse;
 
-void parser_note_interface_type(Parser *p, const char *name) {
+void parser_note_interface_type(Parser *p, Type *type) {
     for (ParserInterfaceTypeUse *use = p->interface_type_uses; use; use = use->next)
-        if (!strcmp(use->name,name) && use->module==p->cur_module) return;
+        if (use->module==p->cur_module && wky_types_same(use->type,type)) return;
     ParserInterfaceTypeUse *use = arena_alloc(p->arena,sizeof(*use));
-    *use = (ParserInterfaceTypeUse){name,p->cur_module,p->interface_type_uses};
+    *use = (ParserInterfaceTypeUse){type,p->cur_module,p->interface_type_uses};
     p->interface_type_uses = use;
 }
 
@@ -252,25 +262,75 @@ static ParserInterface *dynamic_interface(Parser *p, const char *name) {
         return NULL;
     }
     for (ASTNode *method = interface->members; method; method = method->next) {
+        if (method->type == NODE_ALIAS) continue;
         if (method->type != NODE_FUNC_DECL || !method->data.func.args ||
             !method->data.func.args->data_type->borrowed ||
             method->data.func.args->data_type->kind != TYPE_PTR ||
-            uses_interface_self(method->data.func.ret_type, name)) {
+            uses_interface_self(method->data.func.ret_type, interface)) {
             parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' requires borrowed self* methods with concrete signatures", name);
             return NULL;
         }
         for (ASTNode *arg = method->data.func.args->next; arg; arg = arg->next)
-            if (uses_interface_self(arg->data_type, name) || arg->data_type->borrowed) {
+            if (uses_interface_self(arg->data_type, interface) || arg->data_type->borrowed) {
                 parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' requires concrete method parameters", name);
-                return NULL;
-            }
-        for (ASTNode *prior = interface->members; prior != method; prior = prior->next)
-            if (prior->type == NODE_FUNC_DECL && !strcmp(prior->data.func.name, method->data.func.name)) {
-                parser_report_error_code(p, STILL_E_TYPE, "dynamic interface '%s' does not support overloaded methods", name);
                 return NULL;
             }
     }
     return interface;
+}
+
+static int dynamic_bindings(Parser *p, ParserInterface *interface, Type *type, ASTNode *block) {
+    if (p->had_error) return 0;
+    int count = 0;
+    for (ASTNode *member = interface->members; member; member = member->next)
+        if (member->type == NODE_ALIAS) ++count;
+    if (type->argument_count != count) {
+        parser_report_error_code(p,STILL_E_TYPE,"dynamic interface '%s' requires %d associated type arguments",
+                                 interface->name,count);
+        return 0;
+    }
+    block->data.impl.struct_name = (char *)interface->name;
+    ASTNode **tail = &block->data.impl.methods;
+    int i = 0;
+    for (ASTNode *member = interface->members; member; member = member->next) {
+        if (member->type != NODE_ALIAS) continue;
+        ASTNode *binding = arena_alloc(p->arena,sizeof(*binding));
+        *binding = *member;
+        binding->next = NULL;
+        binding->data_type = type->arguments[i++];
+        *tail = binding;
+        tail = &binding->next;
+    }
+    return 1;
+}
+
+static int dynamic_arguments_match(Parser *p, ParserInterface *interface, ASTNode *bindings,
+                                   ASTNode *parameters, ASTNode *arguments) {
+    ASTNode *positional = arguments;
+    for (ASTNode *parameter = parameters; parameter; parameter = parameter->next) {
+        ASTNode *argument = NULL;
+        for (ASTNode *labelled = arguments; labelled; labelled = labelled->next) {
+            if (!labelled->has_arg_label || strcmp(labelled->arg_label,parameter->data.var_decl.name)) continue;
+            if (argument) return 0;
+            argument = labelled;
+        }
+        if (!argument) {
+            while (positional && positional->has_arg_label) positional = positional->next;
+            argument = positional;
+            if (positional) positional = positional->next;
+        }
+        if (!argument || !wky_types_same(parser_deduce_node_type(p,argument),
+            resolve_requirement(p,interface,bindings,parameter->data_type))) return 0;
+    }
+    while (positional && positional->has_arg_label) positional = positional->next;
+    if (positional) return 0;
+    for (ASTNode *argument = arguments; argument; argument = argument->next) {
+        if (!argument->has_arg_label) continue;
+        ASTNode *parameter = parameters;
+        while (parameter && strcmp(argument->arg_label,parameter->data.var_decl.name)) parameter = parameter->next;
+        if (!parameter) return 0;
+    }
+    return 1;
 }
 
 int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *args) {
@@ -281,32 +341,52 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
         if (!type || (type->kind != TYPE_INTERFACE_BOX && type->kind != TYPE_INTERFACE_VIEW)) return 0;
         ParserInterface *interface = dynamic_interface(p, type->name);
         if (!interface) return 1;
-        int index = 0;
-        for (ASTNode *method = interface->members; method; method = method->next, ++index) {
+        ASTNode bindings = {0};
+        if (!dynamic_bindings(p,interface,type,&bindings)) return 1;
+        ASTNode *only = NULL, *match = NULL;
+        int index = 0, candidates = 0, matches = 0, only_slot = 0, match_slot = 0;
+        for (ASTNode *method = interface->members; method; method = method->next) {
+            if (method->type != NODE_FUNC_DECL) continue;
+            int slot = index++;
             const char *name = method->data.func.name + strlen(interface->name) + 2;
             if (strcmp(name, callee->data.member_access.member)) continue;
+            only = method;
+            only_slot = slot;
+            ++candidates;
+            if (dynamic_arguments_match(p,interface,&bindings,method->data.func.args->next,args)) {
+                match = method;
+                match_slot = slot;
+                ++matches;
+            }
+        }
+        if (candidates == 1 || matches == 1) {
+            ASTNode *method = candidates == 1 ? only : match;
             call->data.call.callee = callee;
             call->data.call.args = receiver;
             receiver->next = args;
             ASTNode *signature = arena_alloc(p->arena,sizeof(*signature));
             *signature = *method;
-            signature->data.func.ret_type = parser_specialize_type(p,method->data.func.ret_type);
+            signature->data.func.ret_type = resolve_requirement(p,interface,&bindings,method->data.func.ret_type);
             signature->data.func.args = NULL;
             ASTNode **tail = &signature->data.func.args;
             for (ASTNode *arg = method->data.func.args; arg; arg = arg->next) {
                 ASTNode *copy = arena_alloc(p->arena,sizeof(*copy));
                 *copy = *arg;
                 copy->next = NULL;
-                copy->data_type = parser_specialize_type(p,arg->data_type);
+                copy->data_type = resolve_requirement(p,interface,&bindings,arg->data_type);
                 *tail = copy;
                 tail = &copy->next;
             }
             call->data.call.interface_method = signature;
-            call->data.call.interface_method_count = index;
+            call->data.call.interface_method_count = candidates == 1 ? only_slot : match_slot;
             call->data_type = signature->data.func.ret_type;
             return 1;
         }
-        parser_report_error_code(p, STILL_E_MEMBER, "no method '%s' on interface '%s'", callee->data.member_access.member, type->name);
+        if (candidates)
+            parser_report_error_code(p, STILL_E_ARGS, "%s dynamic overload of '%s' on interface '%s'",
+                matches ? "ambiguous" : "no matching",callee->data.member_access.member,type->name);
+        else
+            parser_report_error_code(p, STILL_E_MEMBER, "no method '%s' on interface '%s'", callee->data.member_access.member, type->name);
         return 1;
     }
     if (callee->type != NODE_VAR_REF) return 0;
@@ -315,19 +395,25 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
     if (!borrowed && strcmp(builtin, "box_interface")) return 0;
     if (!args || !args->next || args->next->next || args->type != NODE_VAR_REF) {
         parser_report_error_code(p, STILL_E_ARITY, "%s expects an interface name and %s", builtin,
-                                 borrowed ? "a checked reference or owner" : "a struct value");
+                                 borrowed ? "a struct binding, checked reference or owner" : "a struct value");
         return 1;
     }
     if (p->type_parameter_count && !p->type_bindings) return 0;
     ParserInterface *interface = dynamic_interface(p, args->data.var_ref.name);
     if (!interface) return 1;
     Type *type = parser_deduce_node_type(p, args->next);
-    if (borrowed) {
-        if (!type || (type->kind != TYPE_REF && type->kind != TYPE_OWNER)) {
-            parser_report_error_code(p, STILL_E_TYPE, "borrow_interface requires ref<T> or owner<T> of a concrete struct");
+    if (borrowed && type && (type->kind == TYPE_REF || type->kind == TYPE_OWNER)) {
+        type = type->inner;
+    } else if (borrowed) {
+        ASTNode *origin = args->next;
+        ASTNode *binding = origin->type == NODE_VAR_REF ? parser_find_decl(p,origin->data.var_ref.name) : NULL;
+        if (!type || type->kind != TYPE_STRUCT || !binding || binding->type != NODE_VAR_DECL ||
+            binding->data.var_decl.is_const || binding->data.var_decl.is_orbit) {
+            parser_report_error_code(p, STILL_E_TYPE,
+                "borrow_interface requires a mutable struct binding, ref<T> or owner<T>");
             return 1;
         }
-        type = type->inner;
+        binding->data.var_decl.needs_stack_identity = 1;
     }
     if (!type || type->kind != TYPE_STRUCT || !type->name) {
         parser_report_error_code(p, STILL_E_TYPE, "%s requires a concrete struct", builtin);
@@ -347,11 +433,15 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
         parser_report_error_code(p, STILL_E_TYPE, "'%s' does not implement '%s'", type->name, interface->name);
         return 1;
     }
-    int count = 0;
-    for (ASTNode *method = interface->members; method; method = method->next) ++count;
+    int count = 0, associations = 0;
+    for (ASTNode *member = interface->members; member; member = member->next) {
+        if (member->type == NODE_FUNC_DECL) ++count;
+        else if (member->type == NODE_ALIAS) ++associations;
+    }
     ASTNode **methods = arena_alloc(p->arena, sizeof(*methods) * (count ? count : 1));
     int slot = 0;
-    for (ASTNode *method = interface->members; method && !p->had_error; method = method->next, ++slot) {
+    for (ASTNode *method = interface->members; method && !p->had_error; method = method->next) {
+        if (method->type != NODE_FUNC_DECL) continue;
         const char *name = method->data.func.name + strlen(interface->name) + 2;
         const char *qualified = parser_qualified_name(p, type->name, "__", name);
         for (ASTNode *provided = block->data.impl.methods; provided; provided = provided->next)
@@ -361,6 +451,7 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
                 break;
             }
         if (!methods[slot]) parser_report_error_code(p, STILL_E_TYPE, "impl of '%s' requires one matching method '%s'", interface->name, name);
+        ++slot;
     }
     call->data.call.callee = callee;
     call->data.call.args = args->next;
@@ -368,6 +459,18 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
     call->data.call.interface_method_count = count;
     call->data_type = arena_alloc(p->arena, sizeof(Type));
     *call->data_type = (Type){.kind=borrowed ? TYPE_INTERFACE_VIEW : TYPE_INTERFACE_BOX,.name=interface->name};
+    if (associations) {
+        call->data_type->arguments = arena_alloc(p->arena,associations * sizeof(Type *));
+        for (ASTNode *member = interface->members; member; member = member->next) {
+            if (member->type != NODE_ALIAS) continue;
+            ASTNode *binding = associated_member(block->data.impl.methods,member->data.alias.name);
+            if (!binding) {
+                parser_report_error_code(p,STILL_E_TYPE,"missing associated type '%s'",member->data.alias.name);
+                return 1;
+            }
+            call->data_type->arguments[call->data_type->argument_count++] = binding->data_type;
+        }
+    }
     return 1;
 }
 
@@ -381,7 +484,9 @@ void parser_validate_interfaces(Parser *p) {
     const char *module = p->cur_module;
     for (ParserInterfaceTypeUse *use = p->interface_type_uses; use && !p->had_error; use = use->next) {
         p->cur_module = use->module;
-        dynamic_interface(p,use->name);
+        ParserInterface *interface = dynamic_interface(p,use->type->name);
+        ASTNode bindings = {0};
+        if (interface) dynamic_bindings(p,interface,use->type,&bindings);
     }
     p->cur_module = module;
     for (int i = 0; i < p->generic_impl_count && !p->had_error; ++i) {

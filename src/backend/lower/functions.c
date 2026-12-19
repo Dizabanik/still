@@ -229,6 +229,7 @@ void codegen_func_decl(StillCompiler *c, ASTNode *cur,
 		if (wky_contains_managed(c,a->data_type,1)) {
 			wky_memory_defer_value(c,p_alloc,a->data_type);
 		}
+        if (a->data.var_decl.needs_stack_identity) wky_memory_stack_identity(c);
 	}
 
 	if (cur->data.func.is_drip) {

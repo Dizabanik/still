@@ -1,0 +1,27 @@
+interface Reader {
+    alias Item;
+    fn Reader::Item get(self*, i32 offset);
+    fn Reader::Item get(self*, f64 offset);
+}
+struct Data { i64 value; }
+impl Data : Reader {
+    alias Item = i64;
+    fn i64 get(self*, i32 offset) { return self.value + (i64)offset; }
+    fn i64 get(self*, f64 offset) { return self.value + (i64)(2.0 * offset); }
+}
+
+fn i64 read(view<Reader, i64> reader) {
+    return reader.get(offset: 2) + reader.get(3.0);
+}
+
+fn generic(T) T generic_read(view<Reader, T> reader) {
+    return reader.get(4);
+}
+
+fn main() {
+    Data data = {value: 20};
+    view<Reader, i64> reader = borrow_interface(Reader, data);
+    dyn<Reader, i64> boxed = box_interface(Reader, Data{value:4});
+    println("{read(reader)} {boxed.get(6)} {generic_read(reader)}");
+    return 0;
+}

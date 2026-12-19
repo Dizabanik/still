@@ -41,7 +41,7 @@ char *parser_instance_name(Parser *p, const char *name, Type **types, int count)
 
 Type *parser_associated_type(Parser *p, Type *receiver, const char *member);
 void parser_validate_interfaces(Parser *p);
-void parser_note_interface_type(Parser *p, const char *name);
+void parser_note_interface_type(Parser *p, Type *type);
 void parser_defer_body(Parser *p, ASTNode *function);
 void *parser_save_input(Parser *p);
 ASTNode *parser_read_field_default(Parser *p, void *saved);

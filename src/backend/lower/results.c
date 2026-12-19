@@ -12,10 +12,20 @@ char *wky_type_key(StillCompiler *c, Type *type) {
     const char *name=(type->kind==TYPE_STRUCT || type->kind==TYPE_ALIAS || type->kind==TYPE_ENUM ||
                       type->kind==TYPE_INTERFACE_BOX || type->kind==TYPE_INTERFACE_VIEW) && type->name ? type->name : "";
     size_t size=strlen(inner)+strlen(error)+strlen(name)+96;
+    char **arguments = NULL;
+    if (type->argument_count) {
+        arguments = arena_alloc(c->arena,type->argument_count * sizeof(*arguments));
+        for (int i = 0; i < type->argument_count; ++i) {
+            arguments[i] = wky_type_key(c,type->arguments[i]);
+            size += strlen(arguments[i]) + 32;
+        }
+    }
     char *key=arena_alloc(c->arena,size);
-    snprintf(key,size,"k%d_n%zu_%s_a%ld_i%zu_%s_e%zu_%s",type->kind,
+    char *tail = key + sprintf(key,"k%d_n%zu_%s_a%ld_i%zu_%s_e%zu_%s",type->kind,
         strlen(name),name,type->array_len,
         strlen(inner),inner,strlen(error),error);
+    for (int i = 0; i < type->argument_count; ++i)
+        tail += sprintf(tail,"_t%zu_%s",strlen(arguments[i]),arguments[i]);
     return key;
 }
 

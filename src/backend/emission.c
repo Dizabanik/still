@@ -1,6 +1,78 @@
 #include "backend/internal.h"
 #include "support/sha256.h"
 #include <llvm-c/Error.h>
+#include <llvm-c/BitReader.h>
+#include <llvm-c/Linker.h>
+
+static void link_native_bitcode(StillCompiler *c) {
+    for (size_t i = 0; i < c->native_bitcode_count; ++i) {
+        const char *path = c->native_bitcode[i];
+        LLVMMemoryBufferRef bytes = NULL;
+        LLVMModuleRef module = NULL;
+        char *error = NULL;
+        if (LLVMCreateMemoryBufferWithContentsOfFile(path,&bytes,&error)) {
+            still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,
+                               "cannot read native bitcode '%s': %s",path,error);
+            LLVMDisposeMessage(error);
+            exit(1);
+        }
+        LLVMBool invalid = LLVMParseBitcodeInContext2(c->context,bytes,&module);
+        LLVMDisposeMemoryBuffer(bytes);
+        if (invalid) {
+            still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,
+                               "cannot parse native bitcode '%s'",path);
+            exit(1);
+        }
+        char *actual = LLVMNormalizeTargetTriple(LLVMGetTarget(module));
+        char *expected = LLVMNormalizeTargetTriple(LLVMGetTarget(c->module));
+        int same_target = !strcmp(actual,expected);
+        const char *actual_os = strstr(actual,"-apple-macosx");
+        const char *expected_os = strstr(expected,"-apple-macosx");
+        // macOS bitcode built for an older deployment target can run on the
+        // selected host. Match the triple after checking architecture and OS.
+        if (!same_target && actual_os && expected_os && actual_os-actual == expected_os-expected &&
+            !memcmp(actual,expected,(size_t)(actual_os-actual))) {
+            unsigned from[3]={0}, to[3]={0};
+            sscanf(actual_os+sizeof("-apple-macosx")-1,"%u.%u.%u",&from[0],&from[1],&from[2]);
+            sscanf(expected_os+sizeof("-apple-macosx")-1,"%u.%u.%u",&to[0],&to[1],&to[2]);
+            same_target = from[0] && (from[0]<to[0] || (from[0]==to[0] &&
+                (from[1]<to[1] || (from[1]==to[1] && from[2]<=to[2]))));
+        }
+        if (!same_target) {
+            still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,
+                               "native bitcode '%s' targets '%s'; expected '%s'",path,actual,expected);
+            exit(1);
+        }
+        LLVMDisposeMessage(actual);
+        LLVMDisposeMessage(expected);
+        const char *layout = LLVMGetDataLayoutStr(module);
+        if (!*layout || LLVMPointerSize(LLVMGetModuleDataLayout(module)) != LLVMPointerSize(c->target_data) ||
+            LLVMByteOrder(LLVMGetModuleDataLayout(module)) != LLVMByteOrder(c->target_data)) {
+            still_diag_error_at(STILL_E_TYPE,c->source_filename,NULL,0,
+                               "native bitcode '%s' has an incompatible data layout",path);
+            exit(1);
+        }
+        wky_match_linked_module_target(c,module);
+        // Check every definition of a previously declared entry before LLVM
+        // can reconcile two incompatible prototypes with opaque pointers.
+        for (LLVMValueRef function = LLVMGetFirstFunction(module); function; function = LLVMGetNextFunction(function)) {
+            if (!LLVMCountBasicBlocks(function)) continue;
+            LLVMValueRef prior = LLVMGetNamedFunction(c->module,LLVMGetValueName(function));
+            if (prior && !LLVMCountBasicBlocks(prior) &&
+                (LLVMGlobalGetValueType(prior) != LLVMGlobalGetValueType(function) ||
+                 LLVMGetFunctionCallConv(prior) != LLVMGetFunctionCallConv(function))) {
+                still_diag_error_at(STILL_E_TYPE,c->source_filename,NULL,0,
+                    "native bitcode '%s' disagrees with the declaration of '%s'",path,LLVMGetValueName(function));
+                exit(1);
+            }
+        }
+        if (LLVMLinkModules2(c->module,module)) {
+            still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,
+                               "cannot link native bitcode '%s'",path);
+            exit(1);
+        }
+    }
+}
 
 void still_optimize_and_write(StillCompiler *c, const char *filename) {
 	still_di_finalize(c); // Finish metadata before verification or optimization.
@@ -38,6 +110,7 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
     }
 
     wky_emit_c_abi(c);
+    link_native_bitcode(c);
     StillOptimizationSnapshot *report_before=still_report_snapshot(c);
     // Coroutine transforms must run before the main pipeline so coro-split
 	// lowers the frame before inlining decisions are made. The pass
@@ -92,6 +165,7 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
 	}
     LLVMDisposePassBuilderOptions(opts);
     still_report_write(c,report_before,*pipeline ? pipeline : "disabled by STILL_NO_OPT");
+    wky_emit_c_header(c);
 
     if (LLVMWriteBitcodeToFile(c->module, filename) != 0) {
 		still_diag_error_at(STILL_E_SEMANTIC,
@@ -110,7 +184,7 @@ void still_optimize_and_write(StillCompiler *c, const char *filename) {
 	// Emit the object file directly through the same TargetMachine. This
 	// keeps DWARF sections (clang's .bc pipeline was dropping them) and
 	// gives the driver something to link without recompiling LLVM IR.
-	const char *obj_path = "output.o";
+	const char *obj_path = c->object_path ? c->object_path : "output.o";
 	if (LLVMTargetMachineEmitToFile(machine, c->module, obj_path,
 									LLVMObjectFile, &error_msg)) {
 		still_diag_error_at(STILL_E_SEMANTIC,

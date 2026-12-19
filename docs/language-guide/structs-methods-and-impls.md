@@ -342,13 +342,15 @@ fn main() {
 }
 ```
 
-Dynamic interfaces require safe `self*` methods with concrete signatures.
-Each method has a unique name. Associated types and dependent signatures
-remain available in static dispatch. Moving a box transfers its payload.
+Dynamic interfaces require safe `self*` methods. Overloads select a table slot
+using the argument types and labels. For an interface with associated types,
+list them in declaration order, as in `dyn<Read, i64>`. The constructor
+infers the associated types from the concrete implementation. Moving a box transfers its payload.
 Dropping it releases the payload, including any lifecycle hooks.
 
 `borrow_interface(Read, cells)` produces a copyable `view<Read>` from an
-`owner<Cell>` binding or a `ref<Cell>`. The view addresses the first element
+`owner<Cell>` binding, a `ref<Cell>`, or a mutable plain local struct
+binding. For managed storage the view addresses the first element
 of the supplied range. Use `ref_slice(cells, start, end)` to select a
 different range. Construction checks that a complete receiver is present
 and uses the original allocation and a static dispatch table.
@@ -365,7 +367,10 @@ Calling through the view pins the receiver during argument evaluation and
 the method body. A method can update the original struct through `self*`.
 The view can be stored, passed, and returned. Releasing or resizing the
 allocation invalidates its outstanding views, and later calls through
-those views trap.
+those views trap. A stack view uses the original binding and a pooled lifetime
+descriptor. Leaving its declaring scope invalidates copies, including copies
+returned by a function. Stack receivers with owned fields or lifecycle hooks
+require checked managed storage.
 
 ## Struct lifecycle
 
@@ -394,7 +399,7 @@ Call `release` for early cleanup.
 ## C layouts
 
 `@c_layout` gives a concrete record the target's natural C layout for its
-supported scalar, array, and record fields. Add `@packed` for byte-packed
+supported scalar, raw pointer, array, and record fields. Add `@packed` for byte-packed
 layout. Use `sizeof(Type)`, `alignof(Type)`, and `offsetof(Type, field)`
 to inspect it. Packed-field reads and writes work directly. A field that
 needs stronger alignment cannot be borrowed by address through a packed
@@ -414,11 +419,12 @@ extern "c" fn Point c_translate(Point point, f64 dx);
 }
 ```
 
-Declare `struct Point whisky_scale(struct Point, double)` in C or use
-`extern "C"` in C++. Still uses Clang to lower the native signature and
+Use `--emit-c-header point.h` to generate declarations for `@c_abi` exports.
+The header works from C and C++. Still uses Clang to lower the native signature and
 includes the adapter in its object and bitcode. Use `still -c` to emit
 an object for another build, or `--link-object file.o` to link a native
-object into a Whisky executable. A scalar-only import can request the
+object into a Whisky executable. `--shared -o` builds a shared library and
+`--static-library -o` builds a static archive. A scalar-only import can request the
 same ABI lowering with `extern "c" @c_abi fn`.
 
 Generate bindings for selected declarations with the installed
@@ -434,5 +440,6 @@ record dependencies and handles C headers and global `extern "C"`
 functions in C++ headers with plain data records. Use `--record` for
 standalone records, `--language c++` for C++ code in a `.h` file, and
 `-I` and `-D` for the include paths and macros used by the native build.
-Bit-fields, custom alignment, variadics, and C++ class APIs need a hand-written
-C wrapper.
+Bit-fields, custom alignment and variadic adapter calls require a handwritten
+C wrapper. See [C++ class bindings](../design/c-cpp-interop.md#c-classes) for
+constructor and method imports.

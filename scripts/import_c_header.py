@@ -7,6 +7,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
+
+from cpp_class_bindings import ClassBindings
 
 
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
@@ -156,8 +159,6 @@ class Header:
                 if not child.get("name") or child.get("isBitfield") or child.get("inner"):
                     raise ValueError(f"{name}: fields must be named and have ordinary layout")
                 field_type = self.spelled_type(child)
-                if "*" in field_type:
-                    raise ValueError(f"{name}: pointer fields are outside the current @c_layout subset")
                 fields.append(f"    pub {field_type} {symbol_name(child['name'])};")
             elif not child.get("isImplicit"):
                 raise ValueError(f"{name}: unsupported record declaration {kind}")
@@ -214,21 +215,51 @@ def main():
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("--function", action="append", default=[], metavar="NAME")
     parser.add_argument("--record", action="append", default=[], metavar="NAME")
+    parser.add_argument("--class", dest="classes", action="append", default=[], metavar="QUALIFIED[=NAME]")
+    outputs = parser.add_mutually_exclusive_group()
+    outputs.add_argument("--cpp-object", type=Path, help="compile C++ class adapters to this object")
+    outputs.add_argument("--cpp-bitcode", type=Path, help="compile C++ class adapters to LLVM bitcode")
+    parser.add_argument("--cpp-errors", choices=("terminate", "result"), default="terminate")
     parser.add_argument("--language", choices=("c", "c++"))
     parser.add_argument("--clang", default=shutil.which("clang-21") or "clang")
     parser.add_argument("-I", action="append", default=[], metavar="DIRECTORY")
     parser.add_argument("-D", action="append", default=[], metavar="NAME[=VALUE]")
     args = parser.parse_args()
-    if not (args.function or args.record):
-        parser.error("select at least one --function or --record")
-    language = args.language or ("c++" if args.header.suffix in {".hh", ".hpp", ".hxx"} else "c")
+    if not (args.function or args.record or args.classes):
+        parser.error("select at least one --function, --record or --class")
+    language = args.language or ("c++" if args.classes or args.header.suffix in {".hh", ".hpp", ".hxx"} else "c")
+    native_output = args.cpp_object or args.cpp_bitcode
+    if args.classes and (language != "c++" or not native_output):
+        parser.error("--class requires C++ mode and --cpp-object or --cpp-bitcode")
+    if native_output and not args.classes:
+        parser.error("C++ adapter output requires --class")
+    paths = [path.resolve() for path in (args.header, args.output, native_output) if path]
+    if len(set(paths)) != len(paths):
+        parser.error("input, binding and object paths must be different")
     command = [args.clang, "-x", language, "-std=c++17" if language == "c++" else "-std=c17"]
     command += [f"-I{path}" for path in args.I] + [f"-D{macro}" for macro in args.D]
     try:
         macros = clang_call(command, "-dM", "-E", "-", input="")
         tree = json.loads(clang_call(command, "-fsyntax-only", "-Xclang", "-ast-dump=json",
                                      str(args.header.resolve())))
-        output = Header(tree, scalar_types(macros), language == "c++").generate(args.function, args.record)
+        header = Header(tree, scalar_types(macros), language == "c++")
+        output = header.generate(args.function, args.record)
+        if args.classes:
+            bindings = ClassBindings(tree, header, symbol_name, args.cpp_errors)
+            for selection in args.classes:
+                qualified, separator, alias = selection.partition("=")
+                qualified = qualified.removeprefix("::")
+                bindings.add_class(qualified, alias if separator else qualified.split("::")[-1])
+            # Use the same forced include, flags, and language as the AST
+            # extraction. The wrappers see the real class definitions.
+            with tempfile.TemporaryDirectory(prefix="still-cpp-", dir=native_output.resolve().parent) as tmp:
+                obj = Path(tmp) / "classes"
+                code = "\n\n".join(bindings.native) + "\n"
+                emission = ["-emit-llvm"] if args.cpp_bitcode else []
+                clang_call(command, "-include", str(args.header.resolve()), "-O3", "-fPIC",
+                           *emission,"-c", "-", "-o", str(obj), input=code)
+                obj.replace(native_output)
+            output += "\n" + "\n".join(bindings.declarations)
         if args.output:
             args.output.write_text(output, encoding="utf-8")
         else:

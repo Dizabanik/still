@@ -41,6 +41,7 @@ int32_t __wky_mem_arena_values(WkyRef *out, const WkyRef *arena, uint64_t count,
 /* Adopt an opaque resource. Its callback releases the external allocation;
  * descriptor lifetime, transfer, pinning and recursive drop remain shared. */
 int32_t __wky_mem_adopt(WkyRef *out, void *resource, void (*destroy)(void *));
+void __wky_mem_stack_identity(WkyRef *out, void *storage, uint64_t bytes);
 void *__wky_mem_resource_address(const WkyRef *r);
 void __wky_mem_drop(WkyRef *owner);
 void __wky_mem_replace(WkyRef *slot, WkyRef *incoming);

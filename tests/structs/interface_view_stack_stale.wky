@@ -1,0 +1,19 @@
+interface Reader { fn i32 get(self*); }
+struct Cell { i32 number; }
+impl Cell : Reader {
+    fn i32 get(self*) { return self.number; }
+}
+
+fn main() {
+    view<Reader> expired;
+    for (i32 iteration = 0; iteration < 2; iteration += 1) {
+        Cell value = {number: iteration + 7};
+        view<Reader> current = borrow_interface(Reader, value);
+        if (iteration == 1) {
+            return current.get() + expired.get();
+        }
+        expired = current;
+        continue;
+    }
+    return 0;
+}

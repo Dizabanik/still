@@ -7,6 +7,7 @@ LLVMValueRef wky_dynamic_interface_call(StillCompiler *c, ASTNode *call) {
     LLVMTypeRef *types = arena_alloc(c->arena,count * sizeof(*types));
     LLVMValueRef *values = arena_alloc(c->arena,count * sizeof(*values));
     LLVMValueRef *received = arena_alloc(c->arena,count * sizeof(*received));
+    unsigned char *labelled = arena_alloc(c->arena,count);
     ASTNode **parameters = arena_alloc(c->arena,count * sizeof(*parameters));
     LLVMTypeRef pointer = LLVMPointerTypeInContext(c->context,0);
     types[0] = pointer;
@@ -42,6 +43,10 @@ LLVMValueRef wky_dynamic_interface_call(StillCompiler *c, ASTNode *call) {
     LLVMValueRef field = LLVMBuildGEP2(c->builder,pointer,table,&offset,1,"interface_method_slot");
     LLVMValueRef target = LLVMBuildLoad2(c->builder,pointer,field,"interface_method");
 
+    for (ASTNode *arg = receiver->next; arg; arg = arg->next)
+        if (arg->has_arg_label)
+            for (unsigned i = 1; i < count; ++i)
+                if (!strcmp(parameters[i]->data.var_decl.name,arg->arg_label)) labelled[i] = 1;
     unsigned position = 1, provided = 1;
     for (ASTNode *arg = receiver->next; arg; arg = arg->next) {
         unsigned i = count;
@@ -49,7 +54,7 @@ LLVMValueRef wky_dynamic_interface_call(StillCompiler *c, ASTNode *call) {
             for (unsigned j = 1; j < count; ++j)
                 if (!strcmp(parameters[j]->data.var_decl.name,arg->arg_label)) { i = j; break; }
         } else {
-            while (position < count && values[position]) ++position;
+            while (position < count && (values[position] || labelled[position])) ++position;
             i = position++;
         }
         if (i >= count || values[i]) {

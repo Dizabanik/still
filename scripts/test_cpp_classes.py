@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Verify generated class bindings against a C++ library with a real object model."""
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+from test_c_struct_layout import IMPORTER, run
+from test_support import invoke
+
+
+HEADER = """
+#pragma once
+#include <vector>
+namespace metrics {
+class Counter {
+    std::vector<int> values;
+public:
+    explicit Counter(int initial);
+    Counter(int first, int second);
+    Counter(const Counter&) = delete;
+    virtual ~Counter() noexcept;
+    virtual int total() const noexcept;
+    void add(int amount);
+    int add(double amount);
+    signed char repeat(signed char value) const noexcept;
+    bool nonempty() const noexcept;
+    int checked(int value) const;
+    static int destroyed() noexcept;
+private:
+    void secret();
+};
+}
+"""
+
+IMPLEMENTATION = """
+#include "counter.hpp"
+#include <new>
+static int finished;
+using metrics::Counter;
+Counter::Counter(int initial) : values{initial} {
+    if (initial < 0) throw initial;
+}
+Counter::Counter(int first, int second) : values{first, second} {}
+Counter::~Counter() noexcept { ++finished; }
+int Counter::total() const noexcept {
+    int sum = 0;
+    for (int value : values) sum += value;
+    return sum;
+}
+void Counter::add(int amount) { values.push_back(amount); }
+int Counter::add(double amount) {
+    values.push_back(static_cast<int>(amount * 2));
+    return total();
+}
+int Counter::destroyed() noexcept { return finished; }
+signed char Counter::repeat(signed char value) const noexcept { return value; }
+bool Counter::nonempty() const noexcept { return !values.empty(); }
+int Counter::checked(int value) const {
+    if (value == 1) throw std::bad_alloc();
+    if (value == 2) throw value;
+    return total();
+}
+"""
+
+PROGRAM = """
+import "metrics.wky";
+
+fn Counter make() {
+    Counter counter = Counter.create(3, 5);
+    counter.add(7);
+    println("{counter.add(2.0)}");
+    return move(counter);
+}
+
+fn main() {
+    {
+        Counter first = make();
+        Counter next = move(first);
+        println("{next.total()} {Counter.destroyed()}");
+    }
+    Counter final = Counter.create(11);
+    println("{final.total()} {Counter.destroyed()} {final.repeat((i8)-12)} {final.nonempty()}");
+    return 0;
+}
+"""
+
+
+def main():
+    still = Path(sys.argv[1]).resolve()
+    cxx = os.environ.get("CXX") or shutil.which("clang++") or "c++"
+    with tempfile.TemporaryDirectory(prefix="still-cpp-classes-") as directory:
+        work = Path(directory)
+        (work / "counter.hpp").write_text(HEADER)
+        (work / "counter.cpp").write_text(IMPLEMENTATION)
+        (work / "main.wky").write_text(PROGRAM)
+        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Counter",
+             "--cpp-object", "bindings.o", "-o", "metrics.wky"], work)
+        assert b"secret(" not in (work / "metrics.wky").read_bytes()
+        run([cxx, "-std=c++17", "-O2", "-c", "counter.cpp", "-o", "counter.o"], work)
+        run([still, "--check", "main.wky"], work)
+        for opt in (0, 2, 3):
+            run([still, f"-O{opt}", "main.wky", "--link-c++", "--link-object", "bindings.o",
+                 "--link-object", "counter.o", "-o", "counter"], work)
+            assert run([work / "counter"], work) == b"19\n19 0\n11 1 -12 true\n"
+        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Counter",
+             "--cpp-bitcode", "bindings.bc", "-o", "metrics.wky"], work)
+        run([still, "-O3", "main.wky", "--link-c++", "--link-bitcode", "bindings.bc",
+             "--link-object", "counter.o", "-o", "bitcode-counter"], work)
+        assert run([work / "bitcode-counter"], work) == b"19\n19 0\n11 1 -12 true\n"
+        (work / "wrong.c").write_text("int mismatch(int input) { return input; }")
+        (work / "wrong.wky").write_text("""
+extern "c" fn f64 mismatch(f64 input);
+fn main() { unsafe { return (i32)mismatch(1.0); } }
+""")
+        clang = shutil.which("clang-21") or "clang"
+        run([clang, "-emit-llvm", "-c", "wrong.c", "-o", "wrong.bc"], work)
+        mismatch = invoke([str(still), "wrong.wky", "--link-bitcode", "wrong.bc"], work)
+        assert mismatch.returncode == 1 and b"disagrees with the declaration" in mismatch.stderr, mismatch
+        (work / "bad.wky").write_text("""
+import "metrics.wky";
+fn main() {
+    Counter first = Counter.create(2);
+    Counter copy = first;
+    return copy.total();
+}
+""")
+        result = invoke([str(still), "--check", "bad.wky"], work)
+        assert result.returncode == 1 and b"owner" in result.stderr, result
+        (work / "readonly.wky").write_text("""
+import "metrics.wky";
+fn main() {
+    Counter value = Counter.create(2);
+    release(value.native_object);
+    return 0;
+}
+""")
+        private = invoke([str(still), "--check", "readonly.wky"], work)
+        assert private.returncode == 1 and b"private" in private.stderr, private
+        run([sys.executable, IMPORTER, "counter.hpp", "--class", "metrics::Counter",
+             "--cpp-errors", "result", "--cpp-object", "fallible.o", "-o", "fallible.wky"], work)
+        (work / "errors.wky").write_text("""
+import "fallible.wky";
+fn result<i32, i32> operate() {
+    Counter counter = try(Counter.create(13));
+    try(counter.add(2));
+    i32 good = try(counter.checked(0));
+    i32 alloc = match counter.checked(1) { Ok(value) => value, Err(code) => code };
+    i32 other = match counter.checked(2) { Ok(value) => value, Err(code) => code };
+    println("{good} {alloc} {other}");
+    return ok(0);
+}
+fn main() {
+    i32 failed = match Counter.create(-1) { Ok(item) => { release(item); return 99; }, Err(code) => code };
+    i32 code = match operate() { Ok(value) => value, Err(error) => error };
+    println("{failed} {code}");
+    return 0;
+}
+""")
+        for opt in (0, 3):
+            run([still, f"-O{opt}", "errors.wky", "--link-c++", "--link-object", "fallible.o",
+                 "--link-object", "counter.o", "-o", "errors"], work)
+            assert run([work / "errors"], work) == b"15 1 2\n2 0\n"
+        print("C++ construction, overloaded methods, virtual dispatch, move and destruction passed")
+
+
+if __name__ == "__main__":
+    main()

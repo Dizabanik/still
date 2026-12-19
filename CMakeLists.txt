@@ -98,6 +98,7 @@ target_link_libraries(still PRIVATE ${LLVM_LIBS})
 set_target_properties(still PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}" INSTALL_RPATH "${LLVM_LIBDIR}")
 install(TARGETS still RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(PROGRAMS scripts/import_c_header.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME still-import-header)
+install(FILES scripts/cpp_class_bindings.py DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still)
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
@@ -170,6 +171,8 @@ add_test(NAME harness
 		-s ${CMAKE_SOURCE_DIR}/scripts/harness_tests -v)
 add_test(NAME c-struct-layout COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_c_struct_layout.py $<TARGET_FILE:still>)
+add_test(NAME cpp-classes COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_cpp_classes.py $<TARGET_FILE:still>)
 add_test(NAME source-layout COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_source_layout.py)
 endif()

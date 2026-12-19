@@ -183,8 +183,15 @@ static void semantic_node(StillCompiler *c, ASTNode *n) {
     case NODE_RETURN: semantic_node(c,n->data.ret_stmt.expr); break;
     case NODE_PRESS: semantic_node(c,n->data.press.target); break;
     case NODE_DEFER: semantic_scope(c,n->data.defer.stmt); break;
-    case NODE_STABLE:
-        semantic_node(c,n->data.stable.reference); semantic_scope(c,n->data.stable.body); semantic_scope(c,n->data.stable.otherwise); break;
+    case NODE_STABLE: {
+        Scope *saved=c->scope_stack;
+        semantic_node(c,n->data.stable.reference);
+        if (n->data.stable.binding) semantic_binding(c,n->data.stable.binding);
+        semantic_scope(c,n->data.stable.body);
+        c->scope_stack=saved;
+        semantic_scope(c,n->data.stable.otherwise);
+        break;
+    }
     case NODE_MATCH:
         semantic_node(c,n->data.match_stmt.target);
         for (ASTNode *arm=n->data.match_stmt.arms; arm; arm=arm->next) {

@@ -439,9 +439,18 @@ LLVMValueRef wky_memory_take_value(StillCompiler *c, ASTNode *n, LLVMValueRef sl
 void wky_memory_stable(StillCompiler *c, ASTNode *n) {
     ASTNode *reference = n->data.stable.reference;
     Type *type = wky_expr_type(c, reference);
-    if (reference->type != NODE_VAR_REF || !wky_is_managed(type) || type->kind == TYPE_RESOURCE)
-        error(c, n, "stable expects a named owner or reference");
-    LLVMValueRef value = wky_memory_value(c, reference);
+    int resource = type && type->kind == TYPE_RESOURCE;
+    int lvalue = reference->type == NODE_VAR_REF || reference->type == NODE_MEMBER_ACCESS ||
+                 reference->type == NODE_INDEX || reference->type == NODE_DEREF;
+    if (!wky_is_managed(type) || (reference->type != NODE_VAR_REF && !(resource && lvalue)))
+        error(c, n, "stable expects a named owner or reference, or a resource lvalue");
+    ASTNode *binding = n->data.stable.binding;
+    if (binding) {
+        if (!resource) error(c,n,"a pinned raw address binding requires a resource");
+        wky_require_unsafe(c,n,"binding a pinned raw resource address");
+    }
+    LLVMValueRef slot = get_address(c, reference, NULL);
+    LLVMValueRef value = wky_memory_load(c, slot, "stable_reference");
     LLVMValueRef guard = spill(c, value);
     LLVMValueRef data = call_runtime(c,n, n->data.stable.optional ? "__wky_mem_try_pin" : "__wky_mem_pin", ptr(c), &guard, 1);
     LLVMBasicBlockRef missing = NULL, done = NULL;
@@ -452,11 +461,19 @@ void wky_memory_stable(StillCompiler *c, ASTNode *n) {
         LLVMBuildCondBr(c->builder, LLVMBuildIsNotNull(c->builder, data, "acquired"), acquired, missing);
         LLVMPositionBuilderAtEnd(c->builder, acquired);
     }
-    StableFrame frame = {get_address(c, reference, NULL), value, data, c->stable_stack};
+    StableFrame frame = {slot, value, data, c->stable_stack};
     DeferFrame *saved = c->defer_stack;
     c->stable_stack = &frame;
     wky_memory_defer(c, guard, 1);
+    Scope *saved_scope = c->scope_stack;
+    if (binding) {
+        const char *name = binding->data.var_decl.name;
+        LLVMValueRef address = create_entry_block_alloca(c,ptr(c),name);
+        LLVMBuildStore(c->builder,data,address);
+        scope_push(c,name,address,ptr(c),binding);
+    }
     codegen_stmt(c, n->data.stable.body);
+    c->scope_stack = saved_scope;
     if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(c->builder))) wky_memory_cleanup(c, guard, 1);
     c->defer_stack = saved;
     c->stable_stack = frame.next;
@@ -541,17 +558,34 @@ static LLVMValueRef box_interface_receiver(StillCompiler *c, ASTNode *call, ASTN
     return owner;
 }
 
+void wky_memory_stack_identity(StillCompiler *c) {
+    Scope *scope = c->scope_stack;
+    scope->stack_identity = create_entry_block_alloca(c,ref_type(c),"stack_identity");
+    LLVMBuildStore(c->builder,LLVMConstNull(ref_type(c)),scope->stack_identity);
+    wky_memory_defer(c,scope->stack_identity,0);
+}
+
 LLVMValueRef wky_codegen_interface_value(StillCompiler *c, ASTNode *call) {
     ASTNode *arg = call->data.call.args;
     int borrowed = call->data_type->kind == TYPE_INTERFACE_VIEW;
     Type *type = wky_expr_type(c,arg);
-    if (borrowed) type = wky_resolve_type(c,type->inner);
-    if (!managed_element(c,type,0)) error(c,call,"dynamic interfaces require a struct supported in managed storage");
+    int stack = borrowed && type->kind == TYPE_STRUCT;
+    if (borrowed && !stack) type = wky_resolve_type(c,type->inner);
+    if (!stack && !managed_element(c,type,0)) error(c,call,"dynamic interfaces require a struct supported in managed storage");
     // A checked address needs at least one byte, even for an empty boxed struct.
     uint64_t bytes = LLVMABISizeOfType(c->target_data,get_llvm_type(c,type));
     LLVMValueRef size = constant(c,bytes ? bytes : 1);
     LLVMValueRef reference;
-    if (borrowed) {
+    if (stack) {
+        Scope *scope = scope_find(c,arg->data.var_ref.name);
+        if (!scope || !scope->stack_identity)
+            error(c,arg,"borrow_interface requires a local struct binding with lexical storage");
+        if (wky_contains_managed(c,type,1))
+            error(c,arg,"stack interface receivers cannot contain owners or lifecycle hooks");
+        LLVMValueRef args[] = {scope->stack_identity,scope->val,constant(c,bytes)};
+        call_runtime(c,call,"__wky_mem_stack_identity",LLVMVoidTypeInContext(c->context),args,3);
+        reference = wky_memory_load(c,scope->stack_identity,"stack_reference");
+    } else if (borrowed) {
         reference = wky_memory_value(c,arg);
         // An empty or one-past reference cannot supply a self*.
         interface_address(c,call,reference,size);

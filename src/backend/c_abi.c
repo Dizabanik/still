@@ -27,6 +27,7 @@ typedef struct {
     FILE *source;
     CRecord *records;
     unsigned record_count;
+    int public_header;
 } COutput;
 
 static Type default_return = {.kind=TYPE_I32};
@@ -69,6 +70,21 @@ static const char *scalar(TypeKind kind) {
     case TYPE_F32: return "float";
     case TYPE_F64: return "double";
     default: return NULL;
+    }
+}
+
+static const char *header_scalar(TypeKind kind) {
+    switch (kind) {
+    case TYPE_BOOL: return "bool";
+    case TYPE_I8: return "int8_t";
+    case TYPE_U8: return "uint8_t";
+    case TYPE_I16: return "int16_t";
+    case TYPE_U16: return "uint16_t";
+    case TYPE_I32: return "int32_t";
+    case TYPE_U32: return "uint32_t";
+    case TYPE_I64: return "int64_t";
+    case TYPE_U64: return "uint64_t";
+    default: return scalar(kind);
     }
 }
 
@@ -139,9 +155,10 @@ static void write_type(COutput *out, Type *type) {
         fputc('*',out->source);
     } else if (type->kind == TYPE_STRUCT) {
         CRecord *record = write_record(out,record_decl(out->compiler,type));
-        fprintf(out->source,"struct wky_record_%u",record->id);
+        if (out->public_header) fprintf(out->source,"struct %s",record->decl->data.struct_decl.name);
+        else fprintf(out->source,"struct wky_record_%u",record->id);
     } else {
-        fputs(scalar(type->kind),out->source);
+        fputs(out->public_header ? header_scalar(type->kind) : scalar(type->kind),out->source);
     }
 }
 
@@ -158,22 +175,32 @@ static CRecord *write_record(COutput *out, ASTNode *node) {
     CRecord *record = arena_alloc(c->arena,sizeof(*record));
     *record = (CRecord){node,out->record_count++,out->records};
     out->records = record;
+    if (out->public_header) fprintf(out->source,"struct %s;\n",node->data.struct_decl.name);
     for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next) {
-        ASTNode *dependency = record_decl(c,array_base(c,field->data_type));
+        Type *base = array_base(c,field->data_type);
+        if (out->public_header)
+            while (base->kind == TYPE_PTR) base = wky_resolve_type(c,base->inner);
+        ASTNode *dependency = record_decl(c,base);
         if (dependency) write_record(out,dependency);
     }
-    fprintf(out->source,"struct %swky_record_%u {\n",
-        node->data.struct_decl.is_packed ? "__attribute__((packed)) " : "",record->id);
+    const char *packing = node->data.struct_decl.is_packed ? "__attribute__((packed)) " : "";
+    if (out->public_header) fprintf(out->source,"struct %s%s {\n",packing,node->data.struct_decl.name);
+    else fprintf(out->source,"struct %swky_record_%u {\n",packing,record->id);
     unsigned index = 0;
     for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next, ++index) {
-        write_type(out,array_base(c,field->data_type));
-        fprintf(out->source," f%u",index);
+        Type *base = array_base(c,field->data_type);
+        // The adapter passes the pointer field through without dereferencing it.
+        if (base->kind == TYPE_PTR && !out->public_header) fputs("void *",out->source);
+        else write_type(out,base);
+        if (out->public_header) fprintf(out->source," %s",field->data.var_decl.name);
+        else fprintf(out->source," f%u",index);
         Type *type = wky_resolve_type(c,field->data_type);
         for (; type->kind == TYPE_ARRAY; type = wky_resolve_type(c,type->inner))
             fprintf(out->source,"[%ld]",type->array_len);
         fputs(";\n",out->source);
     }
     fputs("};\n",out->source);
+    if (out->public_header) return record;
     LLVMTypeRef layout = LLVMGetTypeByName(c->module,node->data.struct_decl.name);
     fprintf(out->source,"_Static_assert(sizeof(struct wky_record_%u)==%" PRIu64
         " && _Alignof(struct wky_record_%u)==%u,\"record layout mismatch\");\n",
@@ -190,6 +217,92 @@ static void prepare_type(COutput *out, Type *type) {
     while (type->kind == TYPE_PTR) type = wky_resolve_type(out->compiler,type->inner);
     ASTNode *record = record_decl(out->compiler,type);
     if (record) write_record(out,record);
+}
+
+static int c_identifier(const char *text) {
+    static const char *reserved[] = {
+        "alignas","alignof","asm","auto","bool","break","case","catch","char","class","const","constexpr",
+        "continue","default","delete","do","double","else","enum","explicit","extern","false","float","for",
+        "friend","goto","if","inline","int","long","namespace","new","noexcept","nullptr","operator",
+        "private","protected","public","register","requires","restrict","return","short","signed","sizeof",
+        "static","struct","switch","template","this","throw","true","try","typedef","typename","union",
+        "unsigned","using","virtual","void","volatile","while","_Alignas","_Alignof","_Atomic","_Bool","_Complex",
+        "and","and_eq","bitand","bitor","compl","concept","consteval","constinit","co_await","co_return",
+        "co_yield","decltype","dynamic_cast","const_cast","reinterpret_cast","static_cast","export","typeid",
+        "char8_t","char16_t","char32_t","wchar_t","mutable","not","not_eq","or","or_eq","static_assert",
+        "thread_local","xor","xor_eq",
+        NULL
+    };
+    if (strspn(text,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") == 0 ||
+        text[strspn(text,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")]) return 0;
+    for (unsigned i = 0; reserved[i]; ++i) if (!strcmp(text,reserved[i])) return 0;
+    return 1;
+}
+
+void wky_emit_c_header(StillCompiler *c) {
+    if (!c->c_header_path) return;
+    FILE *source = tmpfile();
+    if (!source) {
+        still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,"could not prepare C header");
+        exit(1);
+    }
+    COutput out = {.source=source,.compiler=c,.public_header=1};
+    fputs("#pragma once\n#include <stdbool.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n",source);
+    for (ASTNode *node = c->program_root->next; node; node = node->next) {
+        if (node->type != NODE_FUNC_DECL || !node->data.func.is_c_abi) continue;
+        if (!c_identifier(native_name(node))) {
+            still_error(STILL_E_TYPE,node,"export name '%s' is unavailable in a C/C++ header",native_name(node));
+            exit(1);
+        }
+        prepare_type(&out,native_return(node));
+        for (ASTNode *arg = native_args(node); arg; arg = arg->next) prepare_type(&out,arg->data_type);
+        write_type(&out,native_return(node));
+        fprintf(source," %s(",native_name(node));
+        unsigned i = 0;
+        for (ASTNode *arg = native_args(node); arg; arg = arg->next, ++i) {
+            if (i) fputs(", ",source);
+            write_type(&out,arg->data_type);
+        }
+        fputs(i ? ");\n" : "void);\n",source);
+    }
+    fputs("\n#ifdef __cplusplus\n}\n#endif\n",source);
+    for (CRecord *record = out.records; record; record = record->next) {
+        ASTNode *node = record->decl;
+        if (!c_identifier(node->data.struct_decl.name)) {
+            still_error(STILL_E_TYPE,node,"record name '%s' is unavailable in a C/C++ header",
+                        node->data.struct_decl.name);
+            exit(1);
+        }
+        for (ASTNode *field = node->data.struct_decl.fields; field; field = field->next) {
+            if (!c_identifier(field->data.var_decl.name)) {
+                still_error(STILL_E_TYPE,field,"field name '%s' is unavailable in a C/C++ header",
+                            field->data.var_decl.name);
+                exit(1);
+            }
+        }
+    }
+    size_t path_size = strlen(c->c_header_path) + sizeof(".XXXXXX");
+    char *temporary = arena_alloc(c->arena,path_size);
+    snprintf(temporary,path_size,"%s.XXXXXX",c->c_header_path);
+    int fd = mkstemp(temporary);
+    FILE *target = fd < 0 ? NULL : fdopen(fd,"w");
+    int failed = !target || fseek(source,0,SEEK_SET);
+    if (!failed) {
+        char buffer[4096];
+        size_t bytes;
+        while ((bytes=fread(buffer,1,sizeof(buffer),source)) != 0)
+            if (fwrite(buffer,1,bytes,target) != bytes) { failed=1; break; }
+        failed |= ferror(source) != 0;
+    }
+    fclose(source);
+    if (target) failed |= fclose(target) != 0;
+    else if (fd >= 0) close(fd);
+    if (failed || rename(temporary,c->c_header_path)) {
+        if (fd >= 0) unlink(temporary);
+        still_diag_error_at(STILL_E_SEMANTIC,c->source_filename,NULL,0,
+                           "could not write C header '%s'",c->c_header_path);
+        exit(1);
+    }
 }
 
 static void native_prototype(COutput *out, CAdapter *adapter) {

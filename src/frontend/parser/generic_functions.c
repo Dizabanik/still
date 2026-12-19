@@ -13,7 +13,13 @@ static int infer_types(Parser *p, ASTNode *function, Type *formal, Type *actual,
     }
     if (formal->kind == TYPE_ALIAS) return 1; // projections constrain types after inference
     if (formal->argument_count) {
-        Type **arguments = parser_type_arguments(p, actual, formal->name, formal->argument_count);
+        Type **arguments = NULL;
+        if (formal->kind == TYPE_INTERFACE_BOX || formal->kind == TYPE_INTERFACE_VIEW) {
+            if (actual && formal->kind == actual->kind && !strcmp(formal->name,actual->name) &&
+                formal->argument_count == actual->argument_count) arguments = actual->arguments;
+        } else {
+            arguments = parser_type_arguments(p, actual, formal->name, formal->argument_count);
+        }
         if (!arguments) return 0;
         for (int i = 0; i < formal->argument_count; ++i)
             if (!infer_types(p, function, formal->arguments[i], arguments[i], bindings)) return 0;

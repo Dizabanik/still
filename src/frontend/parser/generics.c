@@ -22,9 +22,19 @@ static char *type_key(Arena *arena, Type *type) {
     const char *inner = type_key(arena, type->inner);
     const char *error = type_key(arena, type->error);
     size_t size = strlen(name) + strlen(inner) + strlen(error) + 96;
+    const char **arguments = NULL;
+    if (type->argument_count) {
+        arguments = arena_alloc(arena,type->argument_count * sizeof(*arguments));
+        for (int i = 0; i < type->argument_count; ++i) {
+            arguments[i] = type_key(arena,type->arguments[i]);
+            size += strlen(arguments[i]) + 32;
+        }
+    }
     char *key = arena_alloc(arena, size);
-    snprintf(key, size, "%d_%zu_%s_%ld_%zu_%s_%s", type->kind, strlen(name), name,
-             type->array_len, strlen(inner), inner, error);
+    char *tail = key + sprintf(key,"%d_%zu_%s_%ld_%zu_%s_%s",type->kind,strlen(name),name,
+                               type->array_len,strlen(inner),inner,error);
+    for (int i = 0; i < type->argument_count; ++i)
+        tail += sprintf(tail,"_t%zu_%s",strlen(arguments[i]),arguments[i]);
     return key;
 }
 
@@ -178,6 +188,13 @@ Type *parser_specialize_type(Parser *p, Type *type) {
         Type *arguments[16];
         for (int i = 0; i < type->argument_count; ++i)
             arguments[i] = parser_specialize_type(p, type->arguments[i]);
+        if (type->kind == TYPE_INTERFACE_BOX || type->kind == TYPE_INTERFACE_VIEW) {
+            Type *copy = arena_alloc(p->arena,sizeof(*copy));
+            *copy = *type;
+            copy->arguments = arena_alloc(p->arena,type->argument_count * sizeof(*copy->arguments));
+            memcpy(copy->arguments,arguments,type->argument_count * sizeof(*copy->arguments));
+            return copy;
+        }
         if (!strcmp(type->name, "$$tuple"))
             return parser_get_or_create_tuple_type(p, arguments, type->argument_count);
         return parser_apply_type(p, type->name, arguments, type->argument_count);
