@@ -38,6 +38,8 @@ typedef struct {
     uint32_t vec_zero_mask;
     uint32_t avx_def_mask;   /* x86-64 ymm0..15 / zmm0..31 upper lanes (>128-bit) */
     uint32_t avx_zero_mask;  /* cleared by VEX/EVEX full-width zero or vzeroupper/vzeroall */
+    uint8_t kreg_def_mask;   /* x86-64 AVX-512 opmask registers k0..k7 */
+    uint8_t kreg_zero_mask;  /* cleared only by unmasked kxor{b,w,d,q} %kN, %kN, %kD */
     uint32_t gpr_def_mask;
     uint32_t gpr_zero_mask;
 } AsmInsn;
@@ -524,6 +526,20 @@ static int parse_x86_vec_reg(const char *tok, int *width_out, int *masked_out) {
     return -1;
 }
 
+static int parse_x86_kreg(const char *tok, int *masked_out) {
+    if (masked_out) *masked_out = 0;
+    if (!tok || tok[0] != '%' || tolower((unsigned char)tok[1]) != 'k') return -1;
+    if (tok[2] < '0' || tok[2] > '7') return -1;
+    int id = tok[2] - '0';
+    if (tok[3] == '{') {
+        if (masked_out) *masked_out = 1;
+        return id;
+    }
+    if (tok[3] == '\0' || tok[3] == ',' || isspace((unsigned char)tok[3]))
+        return id;
+    return -1;
+}
+
 static const char *last_operand_top(const char *ops) {
     int paren = 0;
     const char *last = ops;
@@ -621,6 +637,30 @@ static void classify_x86_regs_and_stack(const char *mnem, const char *ops, AsmIn
         }
         ai->vec_def_mask = bit;
         if (vw > 128) ai->avx_def_mask = bit;
+        return;
+    }
+
+    /* AVX-512 opmask registers (`dst` is `%k0`..`%k7`, e.g. from vpcmp, vptestm, kmov).
+     * Note: `vzeroupper` and `vzeroall` do NOT clear k0..k7! Only unmasked `kxor{b,w,d,q} %kS, %kS, %kD`
+     * (which zero-extends to all 64 bits of %kD) scrubs an opmask register. */
+    int kmasked = 0;
+    int kd = parse_x86_kreg(dst, &kmasked);
+    if (kd >= 0) {
+        uint8_t kbit = (uint8_t)(1u << (unsigned)kd);
+        if (!kmasked && (!strcmp(mnem, "kxorb") || !strcmp(mnem, "kxorw") ||
+                         !strcmp(mnem, "kxord") || !strcmp(mnem, "kxorq"))) {
+            int sm1 = 0, sm2 = 0;
+            int s1 = parse_x86_kreg(src, &sm1);
+            const char *c1 = strchr(src, ',');
+            if (c1 && !sm1) {
+                c1++; while (*c1 && isspace((unsigned char)*c1)) c1++;
+                if (s1 >= 0 && parse_x86_kreg(c1, &sm2) == s1 && !sm2) {
+                    ai->kreg_zero_mask = kbit;
+                    return;
+                }
+            }
+        }
+        ai->kreg_def_mask = kbit;
         return;
     }
 
@@ -1035,6 +1075,8 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     uint32_t *dv_out = arena_alloc(arena, sizeof(*dv_out) * bc);
     uint32_t *da_in = arena_alloc(arena, sizeof(*da_in) * bc);
     uint32_t *da_out = arena_alloc(arena, sizeof(*da_out) * bc);
+    uint8_t *dk_in = arena_alloc(arena, sizeof(*dk_in) * bc);
+    uint8_t *dk_out = arena_alloc(arena, sizeof(*dk_out) * bc);
     uint32_t *dg_in = arena_alloc(arena, sizeof(*dg_in) * bc);
     uint32_t *dg_out = arena_alloc(arena, sizeof(*dg_out) * bc);
     memset(reach, 0, sizeof(*reach) * bc);
@@ -1046,6 +1088,8 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     memset(dv_out, 0, sizeof(*dv_out) * bc);
     memset(da_in, 0, sizeof(*da_in) * bc);
     memset(da_out, 0, sizeof(*da_out) * bc);
+    memset(dk_in, 0, sizeof(*dk_in) * bc);
+    memset(dk_out, 0, sizeof(*dk_out) * bc);
     memset(dg_in, 0, sizeof(*dg_in) * bc);
     memset(dg_out, 0, sizeof(*dg_out) * bc);
     reach[0] = 1;
@@ -1059,6 +1103,7 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             uint64_t ds = ds_in[b];
             uint32_t dv = dv_in[b];
             uint32_t da = da_in[b];
+            uint8_t dk = dk_in[b];
             uint32_t dg = dg_in[b];
             for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
                 const AsmInsn *in = &af->insns[i];
@@ -1074,27 +1119,29 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                 dv |= in->vec_def_mask;
                 da &= ~in->avx_zero_mask;
                 da |= in->avx_def_mask;
+                dk = (uint8_t)((dk & (uint8_t)~in->kreg_zero_mask) | in->kreg_def_mask);
                 dg &= ~in->gpr_zero_mask;
                 dg |= in->gpr_def_mask;
             }
-            lf_out[b] = lf; ds_out[b] = ds; dv_out[b] = dv; da_out[b] = da; dg_out[b] = dg;
+            lf_out[b] = lf; ds_out[b] = ds; dv_out[b] = dv; da_out[b] = da; dk_out[b] = dk; dg_out[b] = dg;
             int32_t succs[2] = { succ0[b], succ1[b] };
             for (int si = 0; si < 2; ++si) {
                 int32_t t = succs[si];
                 if (t < 0) continue;
                 if (!reach[t]) {
                     reach[t] = 1;
-                    lf_in[t] = lf; ds_in[t] = ds; dv_in[t] = dv; da_in[t] = da; dg_in[t] = dg;
+                    lf_in[t] = lf; ds_in[t] = ds; dv_in[t] = dv; da_in[t] = da; dk_in[t] = dk; dg_in[t] = dg;
                     changed = 1;
                 } else {
                     int nlf = lf < lf_in[t] ? lf : lf_in[t];
                     uint64_t nds = ds_in[t] | ds;
                     uint32_t ndv = dv_in[t] | dv;
                     uint32_t nda = da_in[t] | da;
+                    uint8_t ndk = (uint8_t)(dk_in[t] | dk);
                     uint32_t ndg = dg_in[t] | dg;
                     if (nlf != lf_in[t] || nds != ds_in[t] || ndv != dv_in[t] ||
-                        nda != da_in[t] || ndg != dg_in[t]) {
-                        lf_in[t] = nlf; ds_in[t] = nds; dv_in[t] = ndv; da_in[t] = nda; dg_in[t] = ndg;
+                        nda != da_in[t] || ndk != dk_in[t] || ndg != dg_in[t]) {
+                        lf_in[t] = nlf; ds_in[t] = nds; dv_in[t] = ndv; da_in[t] = nda; dk_in[t] = ndk; dg_in[t] = ndg;
                         changed = 1;
                     }
                 }
@@ -1108,6 +1155,7 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
         uint64_t ds = ds_in[b];
         uint32_t dv = dv_in[b];
         uint32_t da = da_in[b];
+        uint8_t dk = dk_in[b];
         uint32_t dg = dg_in[b];
         for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
             const AsmInsn *in = &af->insns[i];
@@ -1129,6 +1177,7 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             dv |= in->vec_def_mask;
             da &= ~in->avx_zero_mask;
             da |= in->avx_def_mask;
+            dk = (uint8_t)((dk & (uint8_t)~in->kreg_zero_mask) | in->kreg_def_mask);
             dg &= ~in->gpr_zero_mask;
             dg |= in->gpr_def_mask;
 
@@ -1149,6 +1198,12 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                     snprintf(err_buf, err_cap,
                              "asm-gate: @secret x86-64 function '%s' returns with unscrubbed AVX/AVX-512 upper lane mask 0x%x (requires full-width VEX/EVEX zero or vzeroupper)",
                              af->name, da);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (dk != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret x86-64 function '%s' returns with unscrubbed AVX-512 opmask register mask 0x%x (k0-k7; requires kxor* zeroing)",
+                             af->name, (unsigned)dk);
                     return WKY_ASM_CT_VIOLATION;
                 }
                 if (check_scrub && (dg & gpr_check_mask) != 0) {

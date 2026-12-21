@@ -116,7 +116,7 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
         snprintf(err_buf, err_cap, "open_memstream failed in spec_binder");
         return WKY_BIND_ABI_MISMATCH;
     }
-    fprintf(df, "wky_spec_bind v%u\n", WKY_MIR_CHECKER_VERSION);
+    fprintf(df, "wky_spec_bind v%u cpc=%s\n", WKY_MIR_CHECKER_VERSION, WKY_CPC_TREE_SHA256);
 
     /* 1. Value-ABI & opaque-module `(Inv_M, View_M)` simulation checks on structs. */
     for (const MirStruct *ss = spec_mod->structs; ss; ss = ss->next) {

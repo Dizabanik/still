@@ -248,6 +248,34 @@ def test_alethe_carcara():
             ], env=env)
             assert re_bad.returncode != 0 and "incomplete" in re_bad.stderr, (re_bad.returncode, re_bad.stderr)
 
+            # 5b. Cpc.eo + transitive include tree SHA-256 pin verification (anti-rule-tampering):
+            cpc_copy = td / "cpc_copy"
+            shutil.copytree(CPC_SIG_CAND.parent, cpc_copy)
+            cpc_copy_root = cpc_copy / "Cpc.eo"
+            env_copy = dict(env)
+            env_copy["WKY_ETHOS_CPC_SIG"] = str(cpc_copy_root)
+            # Clean copy passes --strict-cert!
+            run([STILL, "--strict-cert", str(td / "bv_overflow.wky")], env=env_copy, check=True)
+            # Tamper 1 byte in Cpc.eo -> --strict-cert MUST fail closed before invoking ethos!
+            orig_root = cpc_copy_root.read_bytes()
+            cpc_copy_root.write_bytes(orig_root + b"\n; tampered\n")
+            rt1 = run([STILL, "--strict-cert", str(td / "bv_overflow.wky")], env=env_copy)
+            assert rt1.returncode != 0 and "TAMPERED" in rt1.stderr, (rt1.returncode, rt1.stderr)
+            cpc_copy_root.write_bytes(orig_root)
+            # Tamper 1 byte in a TRANSITIVELY included rule file (rules/BitVectors.eo) while leaving Cpc.eo untouched!
+            bv_rule = cpc_copy / "rules" / "BitVectors.eo"
+            orig_bv = bv_rule.read_bytes()
+            bv_rule.write_bytes(orig_bv + b"\n; tampered rule\n")
+            rt2 = run([STILL, "--strict-cert", str(td / "bv_overflow.wky")], env=env_copy)
+            assert rt2.returncode != 0 and "TAMPERED" in rt2.stderr, (rt2.returncode, rt2.stderr)
+            # Also verify --qed-leaf rejects tampered transitive CPC include tree!
+            rt3 = run([STILL, "--qed-leaf", "--qed-tier", "L0", "--qed-cpc-sig", str(cpc_copy_root)], env=env_copy)
+            assert rt3.returncode != 0 and "TAMPERED" in rt3.stderr, (rt3.returncode, rt3.stderr)
+            # Restore rules/BitVectors.eo -> --qed-leaf passes with cpc_tree digest reported!
+            bv_rule.write_bytes(orig_bv)
+            rq_ok = run([STILL, "--qed-leaf", "--qed-tier", "L0", "--qed-cpc-sig", str(cpc_copy_root)], env=env_copy, check=True)
+            assert "cpc_tree=1ec032a5f706e5a1" in rq_ok.stdout, rq_ok.stdout
+
             # 6. Keep live Carcara Alethe check (valid + holey exit-0 reject)
             uf_smt = td / "uf.smt2"
             uf_prf = td / "uf.alethe"
@@ -567,6 +595,7 @@ pub fn id_signed(i32 x) -> i32 {
         r1 = run([STILL, "--emit-lean-challenge", str(ch1), "--only-lean-shards", str(sf)], check=True)
         run([STILL, "--emit-lean-challenge", str(ch2), "--only-lean-shards", str(sf)], check=True)
         assert ch1.read_text() == ch2.read_text(), "Challenge.lean export is non-deterministic"
+        assert "CheckerVersionID: 3 cpc_tree=1ec032a5f706e5a1" in ch1.read_text(), ch1.read_text()
         m = re.search(r"lean-challenge: ([0-9a-f]{64})", r1.stdout)
         assert m, r1.stdout
         digest = m.group(1)

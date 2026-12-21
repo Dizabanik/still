@@ -3,8 +3,11 @@
 #endif
 #include "still/alethe_carcara.h"
 #include "still/driver.h"
+#include "still/mir.h"
+#include "support/sha256.h"
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -528,7 +531,7 @@ WkyAletheStatus wky_cvc5_prove_and_check(Arena *arena,
     return st;
 }
 
-static int find_cpc_sig_path(const char *explicit_path, char *out_buf, size_t out_cap) {
+int wky_cpc_find_sig_path(const char *explicit_path, char *out_buf, size_t out_cap) {
     if (explicit_path && *explicit_path) {
         if (access(explicit_path, R_OK) == 0) {
             snprintf(out_buf, out_cap, "%s", explicit_path);
@@ -569,6 +572,255 @@ static int find_cpc_sig_path(const char *explicit_path, char *out_buf, size_t ou
     return 0;
 }
 
+typedef struct {
+    char *real_path;
+    char *rel_path;
+    char sha256[65];
+} CpcFileEntry;
+
+typedef struct {
+    CpcFileEntry items[256];
+    size_t count;
+    char root_dir[PATH_MAX];
+    size_t root_dir_len;
+} CpcWalkState;
+
+static int cpc_hash_file(const char *path, char out_hex[65], char **text_out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = sz ? fread(buf, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    if (sz && got != (size_t)sz) { free(buf); return 0; }
+    buf[sz] = '\0';
+    still_sha256_hex((const unsigned char *)buf, (size_t)sz, out_hex);
+    if (text_out) *text_out = buf;
+    else free(buf);
+    return 1;
+}
+
+static int cpc_walk_file(CpcWalkState *st, const char *path, char *err_buf, size_t err_cap) {
+    char real_p[PATH_MAX];
+    if (!realpath(path, real_p)) {
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: unreadable include '%s'", path);
+        return 0;
+    }
+    if (strncmp(real_p, st->root_dir, st->root_dir_len) != 0 ||
+        real_p[st->root_dir_len] != '/') {
+        snprintf(err_buf, err_cap,
+                 "CPC signature pin FAILED: include '%s' escapes signature root '%s'",
+                 real_p, st->root_dir);
+        return 0;
+    }
+    for (size_t i = 0; i < st->count; ++i) {
+        if (!strcmp(st->items[i].real_path, real_p)) return 1;
+    }
+    if (st->count >= 256) {
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: too many transitive includes (>256)");
+        return 0;
+    }
+    char sha[65];
+    char *text = NULL;
+    if (!cpc_hash_file(real_p, sha, &text)) {
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: could not read '%s'", real_p);
+        return 0;
+    }
+    CpcFileEntry *e = &st->items[st->count++];
+    e->real_path = strdup(real_p);
+    e->rel_path = strdup(real_p + st->root_dir_len + 1);
+    memcpy(e->sha256, sha, 65);
+    if (!e->real_path || !e->rel_path) {
+        free(text);
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: out of memory");
+        return 0;
+    }
+
+    char cur_dir[PATH_MAX];
+    snprintf(cur_dir, sizeof(cur_dir), "%s", real_p);
+    char *sl = strrchr(cur_dir, '/');
+    if (sl) *sl = '\0';
+
+    /* Scan Eunoia `(include "<rel>")` directives while skipping `;` comments and unrelated strings. */
+    const char *p = text;
+    while (*p) {
+        if (*p == ';') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p += 2;
+                else p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+        if (*p == '(') {
+            const char *q = p + 1;
+            skip_ws_cmt(&q);
+            if (!strncmp(q, "include", 7) &&
+                (isspace((unsigned char)q[7]) || q[7] == ';' || q[7] == '"')) {
+                q += 7;
+                skip_ws_cmt(&q);
+                if (*q == '"') {
+                    q++;
+                    char inc[PATH_MAX];
+                    size_t il = 0;
+                    while (*q && *q != '"') {
+                        if (*q == '\\' && q[1]) q++;
+                        if (il + 1 < sizeof(inc)) inc[il++] = *q;
+                        q++;
+                    }
+                    inc[il] = '\0';
+                    if (*q == '"') q++;
+                    skip_ws_cmt(&q);
+                    if (*q == ')' && il > 0) {
+                        char child[PATH_MAX * 2];
+                        if (inc[0] == '/')
+                            snprintf(child, sizeof(child), "%s", inc);
+                        else
+                            snprintf(child, sizeof(child), "%s/%s", cur_dir, inc);
+                        if (!cpc_walk_file(st, child, err_buf, err_cap)) {
+                            free(text);
+                            return 0;
+                        }
+                        p = q + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        p++;
+    }
+    free(text);
+    return 1;
+}
+
+static int cpc_entry_cmp(const void *a, const void *b) {
+    const CpcFileEntry *ea = (const CpcFileEntry *)a;
+    const CpcFileEntry *eb = (const CpcFileEntry *)b;
+    return strcmp(ea->rel_path, eb->rel_path);
+}
+
+static int check_lockfile_cpc_pin(const char *root_hex, const char *tree_hex,
+                                  char *err_buf, size_t err_cap) {
+    const char *lp = getenv("WKY_TOOLS_LOCK");
+    if (!lp || !*lp) lp = "scripts/verify_tools.lock";
+    if (access(lp, R_OK) != 0) return 1;
+    FILE *f = fopen(lp, "r");
+    if (!f) return 1;
+    char line[512];
+    int ok = 1;
+    while (fgets(line, sizeof(line), f)) {
+        const char *k1 = strstr(line, "cpc_sig_sha256");
+        const char *k2 = strstr(line, "cpc_tree_sha256");
+        if (k1 || k2) {
+            const char *q1 = strchr(k1 ? k1 : k2, '"');
+            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+            if (q1 && q2 && (size_t)(q2 - q1 - 1) == 64) {
+                char pinned[65];
+                memcpy(pinned, q1 + 1, 64);
+                pinned[64] = '\0';
+                const char *actual = k1 ? root_hex : tree_hex;
+                if (strcmp(pinned, actual) != 0) {
+                    snprintf(err_buf, err_cap,
+                             "CPC signature pin FAILED: %s in '%s' does not match runtime digest (lock=%.16s..., actual=%.16s...)",
+                             k1 ? "cpc_sig_sha256" : "cpc_tree_sha256",
+                             lp, pinned, actual);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+int wky_cpc_verify_sig_pin(const char *cpc_sig_path,
+                           char root_hex_out[65],
+                           char tree_hex_out[65],
+                           char *err_buf, size_t err_cap) {
+    if (!cpc_sig_path || !*cpc_sig_path) {
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: empty Cpc.eo path");
+        return 0;
+    }
+    char root_real[PATH_MAX];
+    if (!realpath(cpc_sig_path, root_real)) {
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: cannot resolve '%s'", cpc_sig_path);
+        return 0;
+    }
+    CpcWalkState st;
+    memset(&st, 0, sizeof(st));
+    snprintf(st.root_dir, sizeof(st.root_dir), "%s", root_real);
+    char *sl = strrchr(st.root_dir, '/');
+    if (!sl) {
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: malformed path '%s'", root_real);
+        return 0;
+    }
+    *sl = '\0';
+    st.root_dir_len = strlen(st.root_dir);
+
+    int ok = cpc_walk_file(&st, root_real, err_buf, err_cap);
+    if (!ok) {
+        for (size_t i = 0; i < st.count; ++i) {
+            free(st.items[i].real_path);
+            free(st.items[i].rel_path);
+        }
+        return 0;
+    }
+
+    char root_hex[65];
+    memcpy(root_hex, st.items[0].sha256, 65);
+    qsort(st.items, st.count, sizeof(st.items[0]), cpc_entry_cmp);
+
+    char *manifest = NULL;
+    size_t msz = 0;
+    FILE *mf = open_memstream(&manifest, &msz);
+    if (!mf) {
+        for (size_t i = 0; i < st.count; ++i) {
+            free(st.items[i].real_path);
+            free(st.items[i].rel_path);
+        }
+        snprintf(err_buf, err_cap, "CPC signature pin FAILED: open_memstream error");
+        return 0;
+    }
+    for (size_t i = 0; i < st.count; ++i) {
+        fprintf(mf, "%s:%s\n", st.items[i].rel_path, st.items[i].sha256);
+        free(st.items[i].real_path);
+        free(st.items[i].rel_path);
+    }
+    fclose(mf);
+
+    char tree_hex[65];
+    still_sha256_hex((const unsigned char *)manifest, msz, tree_hex);
+    free(manifest);
+
+    if (root_hex_out) memcpy(root_hex_out, root_hex, 65);
+    if (tree_hex_out) memcpy(tree_hex_out, tree_hex, 65);
+
+    if (strcmp(root_hex, WKY_CPC_SIG_SHA256) != 0) {
+        snprintf(err_buf, err_cap,
+                 "CPC signature Cpc.eo digest TAMPERED (expected %.16s..., got %.16s...)",
+                 WKY_CPC_SIG_SHA256, root_hex);
+        return 0;
+    }
+    if (strcmp(tree_hex, WKY_CPC_TREE_SHA256) != 0) {
+        snprintf(err_buf, err_cap,
+                 "CPC signature transitive include tree TAMPERED (expected %.16s..., got %.16s...)",
+                 WKY_CPC_TREE_SHA256, tree_hex);
+        return 0;
+    }
+    if (!check_lockfile_cpc_pin(root_hex, tree_hex, err_buf, err_cap))
+        return 0;
+    return 1;
+}
+
 WkyAletheStatus wky_ethos_verify_cpc(const char *smt_problem_path,
                                      const char *proof_path,
                                      const char *cpc_sig_path,
@@ -591,11 +843,16 @@ WkyAletheStatus wky_ethos_verify_cpc(const char *smt_problem_path,
         return WKY_ALETHE_OK;
     }
     char sig_buf[1280];
-    if (!find_cpc_sig_path(cpc_sig_path, sig_buf, sizeof(sig_buf))) {
+    if (!wky_cpc_find_sig_path(cpc_sig_path, sig_buf, sizeof(sig_buf))) {
         if (report_out) *report_out = rep;
         snprintf(err_buf, err_cap,
                  "CPC signature Cpc.eo not found (set WKY_ETHOS_CPC_SIG or install third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo)");
         return WKY_ALETHE_TOOL_MISSING;
+    }
+    /* Verify cryptographic pin of Cpc.eo + all transitively included .eo files BEFORE invoking ethos. */
+    if (!wky_cpc_verify_sig_pin(sig_buf, NULL, NULL, err_buf, err_cap)) {
+        if (report_out) *report_out = rep;
+        return WKY_ALETHE_CARCARA_REJECTED;
     }
     char inc_arg[1344], ref_arg[1344];
     snprintf(inc_arg, sizeof(inc_arg), "--include=%s", sig_buf);

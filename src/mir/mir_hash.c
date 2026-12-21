@@ -20,8 +20,9 @@ void mir_hash_func(const MirModule *m, const MirFunc *fn, char out_hex[65]) {
     }
     char header[512];
     snprintf(header, sizeof(header),
-             "wky_mir_fn v%u pkg=%s spec=%d taint=0x%x eff=0x%x lsize=%s\n",
+             "wky_mir_fn v%u cpc=%s pkg=%s spec=%d taint=0x%x eff=0x%x lsize=%s\n",
              WKY_MIR_CHECKER_VERSION,
+             WKY_CPC_TREE_SHA256,
              m && m->package_name ? m->package_name : "",
              m ? m->is_spec_package : 0,
              taint, eff, lsize_hash);

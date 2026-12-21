@@ -871,6 +871,58 @@ static void test_asm_gate_x86_and_arm64(void) {
                 "   6: 30 c0              xor %al, %al\n"
                 "   8: c3                 retq\n";
             assert(wky_asm_gate_check_text(&a, x86_partial_al_bad, WKY_ASM_ARCH_X86_64, vm3, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            /* AVX-512 opmask registers k0..k7: vpcmp* / kmov* dirty k1/k3/k7;
+             * vzeroupper does NOT clear k-regs; only unmasked kxor{b,w,d,q} %kN, %kN, %kN scrubs them! */
+            const char *avx512_k1_dirty =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 62 f3 f5 48 1f c8 00 vpcmpq $0, %zmm0, %zmm1, %k1\n"
+                "   a: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_k1_dirty, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+            assert(strstr(err, "opmask") != NULL);
+
+            const char *avx512_k1_vzu_bad =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 62 f3 f5 48 1f c8 00 vpcmpq $0, %zmm0, %zmm1, %k1\n"
+                "   a: c5 f8 77           vzeroupper\n"
+                "   d: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_k1_vzu_bad, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            const char *avx512_k3_kmov_bad =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: c4 e1 fb 92 d8     kmovq %rax, %k3\n"
+                "   8: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_k3_kmov_bad, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            const char *avx512_k1_masked_zero_bad =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 62 f3 f5 48 1f c8 00 vpcmpq $0, %zmm0, %zmm1, %k1\n"
+                "   a: c5 f4 47 c9        kxorw %k1, %k1, %k1{%k2}\n"
+                "   e: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_k1_masked_zero_bad, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            const char *avx512_k1_ok =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 62 f3 f5 48 1f c8 00 vpcmpq $0, %zmm0, %zmm1, %k1\n"
+                "   a: c5 f4 47 c9        kxorw %k1, %k1, %k1\n"
+                "   e: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_k1_ok, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_OK);
+
+            /* Early exit branch skipping kxorq %k7 -> REJECT across CFG */
+            const char *avx512_k7_early_ret_bad =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: c4 e1 fb 92 f8     kmovq %rax, %k7\n"
+                "   8: 74 06              je 10 <f+0x10>\n"
+                "   a: c4 e1 c4 47 ff     kxorq %k7, %k7, %k7\n"
+                "   f: c3                 retq\n"
+                "  10: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_k7_early_ret_bad, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
         }
     }
 

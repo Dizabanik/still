@@ -48,3 +48,6 @@ local_bin = "third_party/ethos/bin/ethos"
 cpc_sig = "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo"
 cpc_sig_repo = "https://github.com/cvc5/cvc5.git"
 cpc_sig_tag = "cvc5-1.5.0"
+cpc_sig_sha256 = "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
+cpc_tree_sha256 = "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
+cpc_tree_files = 35

@@ -574,6 +574,9 @@ static void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc
         const char *triple = LLVMGetTarget(cg->mod);
         if (triple && (!strncmp(triple, "arm64", 5) || !strncmp(triple, "aarch64", 7)))
             LLVMAddTargetDependentFunctionAttr(ll_fn, "target-features", "+dit");
+        else if (triple && (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5)))
+            LLVMAddTargetDependentFunctionAttr(ll_fn, "target-features",
+                                               "-avx512f,-avx512bw,-avx512cd,-avx512dq,-avx512vl");
     }
 }
 

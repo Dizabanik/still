@@ -155,7 +155,8 @@ int wky_emit_lean_challenge(Arena *arena,
         return 0;
     }
     fprintf(mf, "namespace Whisky.Challenge\n");
-    fprintf(mf, "/-- CheckerVersionID: %u -/\n\n", WKY_MIR_CHECKER_VERSION);
+    fprintf(mf, "/-- CheckerVersionID: %u cpc_tree=%s -/\n\n",
+            WKY_MIR_CHECKER_VERSION, WKY_CPC_TREE_SHA256);
 
     uint32_t emitted = 0;
     for (const MirFunc *fn = spec_mod->funcs; fn; fn = fn->next) {

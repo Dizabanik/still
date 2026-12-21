@@ -46,8 +46,20 @@ WkyAletheStatus wky_cvc5_prove_and_check(Arena *arena,
                                          WkyAletheReport *report_out,
                                          char *err_buf, size_t err_cap);
 
+/* Resolve Cpc.eo signature path (explicit -> WKY_ETHOS_CPC_SIG -> ethos dir -> defaults). */
+int wky_cpc_find_sig_path(const char *explicit_path, char *out_buf, size_t out_cap);
+
+/* Cryptographically verify Cpc.eo AND its entire transitive `(include "...")` closure
+ * against WKY_CPC_SIG_SHA256 / WKY_CPC_TREE_SHA256 (and scripts/verify_tools.lock if present).
+ * Returns 1 on exact match, 0 (fail-closed) on any tamper, escape, or missing include. */
+int wky_cpc_verify_sig_pin(const char *cpc_sig_path,
+                           char root_hex_out[65],
+                           char tree_hex_out[65],
+                           char *err_buf, size_t err_cap);
+
 /* Verify a CPC (Eunoia) proof file against an SMT-LIB2 reference problem using Ethos:
  *   `ethos --include=<Cpc.eo> --reference=<prob.smt2> --require-proof-of-false <proof.cpc>`
+ * Verifies Cpc.eo + transitive closure SHA-256 pin before invoking ethos.
  * Accepts ONLY clean `correct` output; fails closed on `incomplete`/trust/error/missing binary. */
 WkyAletheStatus wky_ethos_verify_cpc(const char *smt_problem_path,
                                      const char *proof_path,

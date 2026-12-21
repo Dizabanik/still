@@ -274,6 +274,7 @@ static void usage(const char *prog) {
            "  --qed-search-path <dirs>   colon-separated LEAN_PATH for .olean audit & checkers\n"
            "  --qed-env-audit <script>   path to wky_lean_env_audit.lean\n"
            "  --qed-pins <file>          SHA-256 pin manifest for workspace integrity\n"
+           "  --qed-cpc-sig <Cpc.eo>     explicit Cpc.eo signature pinned by QED_LEAF\n"
            "  --qed-axioms <file>        print-axioms allowlist report file\n"
            "  --qed-tier <L0|L1|L2>      verification tier for --qed-leaf (default L1)\n"
            "  --require-external-checkers fail closed if external checkers (con-leche/con-ron/con-agua/lake) are missing\n"
@@ -351,6 +352,7 @@ int main(int argc, char **argv) {
 	const char *qed_search_path = NULL;
 	const char *qed_env_audit = NULL;
 	const char *qed_pins = NULL;
+	const char *qed_cpc_sig = NULL;
 	const char *qed_axioms = NULL;
 	WkyCheckTier qed_tier = WKY_TIER_L1;
 	int require_external_checkers = 0;
@@ -488,6 +490,8 @@ int main(int argc, char **argv) {
             qed_env_audit = argv[++i];
         } else if (strcmp(argv[i], "--qed-pins") == 0 && i + 1 < argc) {
             qed_pins = argv[++i];
+        } else if (strcmp(argv[i], "--qed-cpc-sig") == 0 && i + 1 < argc) {
+            qed_cpc_sig = argv[++i];
         } else if (strcmp(argv[i], "--qed-axioms") == 0 && i + 1 < argc) {
             qed_axioms = argv[++i];
         } else if (strcmp(argv[i], "--qed-tier") == 0 && i + 1 < argc) {
@@ -671,6 +675,7 @@ int main(int argc, char **argv) {
 			.lean_search_path = qed_search_path,
 			.env_audit_script = qed_env_audit,
 			.pins_path = qed_pins,
+			.cpc_sig_path = qed_cpc_sig ? qed_cpc_sig : cpc_sig_path,
 			.axioms_json_path = qed_axioms,
 			.tier = qed_tier,
 			.require_external_checkers = require_external_checkers
@@ -683,9 +688,10 @@ int main(int argc, char **argv) {
 			arena_free(&q_arena);
 			return 1;
 		}
-		printf("qed-leaf: PASS (tier=L%d, pins=%u, challenge=%.16s, env_audit=%d, con_leche=%d, con_ron=%d, con_agua=%d, lake=%d)\n",
+		printf("qed-leaf: PASS (tier=L%d, pins=%u, challenge=%.16s, cpc_tree=%.16s, env_audit=%d, con_leche=%d, con_ron=%d, con_agua=%d, lake=%d)\n",
 		       (int)qed_tier, rep.pins_checked,
 		       rep.challenge_sha256[0] ? rep.challenge_sha256 : "none",
+		       rep.cpc_tree_sha256[0] ? rep.cpc_tree_sha256 : "none",
 		       rep.env_audit_status,
 		       rep.con_leche_status, rep.con_ron_status,
 		       rep.con_agua_status, rep.lake_paranoid_status);

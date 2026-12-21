@@ -370,8 +370,9 @@ char *mir_print_func(Arena *arena, const MirFunc *fn) {
 char *mir_print_module(Arena *arena, const MirModule *m) {
     Buf b;
     buf_init(&b, arena);
-    buf_printf(&b, "wky_mir v%u module %s pkg=%s spec=%d\n",
+    buf_printf(&b, "wky_mir v%u cpc=%s module %s pkg=%s spec=%d\n",
                WKY_MIR_CHECKER_VERSION,
+               WKY_CPC_TREE_SHA256,
                m->name ? m->name : "?",
                m->package_name ? m->package_name : "",
                m->is_spec_package);

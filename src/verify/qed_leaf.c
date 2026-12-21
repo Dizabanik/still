@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "still/qed_leaf.h"
+#include "still/alethe_carcara.h"
 #include "still/driver.h"
 #include "support/sha256.h"
 #include <ctype.h>
@@ -249,6 +250,30 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
         if (!verify_pins_file(cfg->pins_path, &rep.pins_checked, err_buf, err_cap)) {
             if (report_out) *report_out = rep;
             return WKY_QED_PIN_TAMPERED;
+        }
+    }
+    /* 1b. Pre-run Cpc.eo + transitive signature tree SHA-256 integrity check. */
+    {
+        char sig_buf[1280];
+        if (cfg->cpc_sig_path) {
+            if (!wky_cpc_find_sig_path(cfg->cpc_sig_path, sig_buf, sizeof(sig_buf))) {
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF pin integrity FAILED: missing Cpc.eo at '%s'",
+                         cfg->cpc_sig_path);
+                if (report_out) *report_out = rep;
+                return WKY_QED_PIN_TAMPERED;
+            }
+            if (!wky_cpc_verify_sig_pin(sig_buf, NULL, rep.cpc_tree_sha256, err_buf, err_cap)) {
+                if (report_out) *report_out = rep;
+                return WKY_QED_PIN_TAMPERED;
+            }
+            rep.pins_checked++;
+        } else if (wky_cpc_find_sig_path(NULL, sig_buf, sizeof(sig_buf))) {
+            if (!wky_cpc_verify_sig_pin(sig_buf, NULL, rep.cpc_tree_sha256, err_buf, err_cap)) {
+                if (report_out) *report_out = rep;
+                return WKY_QED_PIN_TAMPERED;
+            }
+            rep.pins_checked++;
         }
     }
 

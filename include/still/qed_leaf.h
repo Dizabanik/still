@@ -29,6 +29,7 @@ typedef struct {
     const char *lean_search_path; /* colon-separated LEAN_PATH for .olean audit & checkers */
     const char *env_audit_script; /* path to scripts/wky_lean_env_audit.lean */
     const char *pins_path;        /* optional SHA-256 pins file for workspace integrity */
+    const char *cpc_sig_path;     /* optional Cpc.eo path to pin-verify (auto-checked if present) */
     const char *axioms_json_path; /* optional Lean print-axioms report */
     WkyCheckTier tier;
     int require_external_checkers;
@@ -36,6 +37,7 @@ typedef struct {
 
 typedef struct {
     char challenge_sha256[65];
+    char cpc_tree_sha256[65];
     uint32_t logical_violations;
     uint32_t compiled_violations;
     uint32_t pins_checked;
