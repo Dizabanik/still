@@ -755,6 +755,123 @@ static void test_asm_gate_x86_and_arm64(void) {
             "  17: c3                 retq\n"
             "  18: c3                 retq\n";
         assert(wky_asm_gate_check_text(&a, x86_dirty_stk, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+        /* Phase 3.5: void-returning @secret functions must also scrub x0 (ARM64) and rax (x86-64). */
+        {
+            MirModule *vm = mir_module_new(&a, "void_sec");
+            MirFunc *vf = mir_add_func(vm, "wipe", mir_type_prim(vm, MIR_TY_VOID), 1);
+            vf->assurance.is_secret = 1;
+            vf->assurance.is_boundary = 1;
+
+            const char *arm_void_dirty_x0 =
+                "0 <_wipe>:\n"
+                "   0: d503415f msr DIT, #0x1\n"
+                "   4: d5033fdf isb\n"
+                "   8: 8b010000 add x0, x0, x1\n"
+                "   c: d65f03c0 ret\n";
+            assert(wky_asm_gate_check_text(&a, arm_void_dirty_x0, WKY_ASM_ARCH_ARM64, vm, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+            const char *arm_void_clean_x0 =
+                "0 <_wipe>:\n"
+                "   0: d503415f msr DIT, #0x1\n"
+                "   4: d5033fdf isb\n"
+                "   8: 8b010000 add x0, x0, x1\n"
+                "   c: aa1f03e0 mov x0, xzr\n"
+                "  10: d65f03c0 ret\n";
+            assert(wky_asm_gate_check_text(&a, arm_void_clean_x0, WKY_ASM_ARCH_ARM64, vm, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_OK);
+
+            const char *x86_void_dirty_rax =
+                "0 <wipe>:\n"
+                "   0: 0f ae e8     lfence\n"
+                "   3: 48 89 f8     movq %rdi, %rax\n"
+                "   6: c3           retq\n";
+            assert(wky_asm_gate_check_text(&a, x86_void_dirty_rax, WKY_ASM_ARCH_X86_64, vm, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+            const char *x86_void_clean_rax =
+                "0 <wipe>:\n"
+                "   0: 0f ae e8     lfence\n"
+                "   3: 48 89 f8     movq %rdi, %rax\n"
+                "   6: 48 31 c0     xorq %rax, %rax\n"
+                "   9: c3           retq\n";
+            assert(wky_asm_gate_check_text(&a, x86_void_clean_rax, WKY_ASM_ARCH_X86_64, vm, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_OK);
+        }
+
+        /* Phase 3.5: x86-64 AVX/AVX-512 upper lane (ymm0..15 / zmm0..31) & vzeroupper tracking. */
+        {
+            /* Legacy SSE pxor %xmm0 leaves upper ymm0 lane dirty -> REJECT */
+            const char *avx_legacy_only =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: c5 f5 d4 c0        vpaddq %ymm0, %ymm1, %ymm0\n"
+                "   7: 66 0f ef c0        pxor %xmm0, %xmm0\n"
+                "   b: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx_legacy_only, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            /* vzeroupper alone leaves lower xmm0 dirty -> REJECT */
+            const char *avx_vzu_only =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: c5 f5 d4 c0        vpaddq %ymm0, %ymm1, %ymm0\n"
+                "   7: c5 f8 77           vzeroupper\n"
+                "   a: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx_vzu_only, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            /* Full-width VEX vpxor + vzeroupper -> PASS */
+            const char *avx_vpxor_ok =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: c5 f5 d4 c0        vpaddq %ymm0, %ymm1, %ymm0\n"
+                "   7: c5 fd ef c0        vpxor %ymm0, %ymm0, %ymm0\n"
+                "   b: c5 f8 77           vzeroupper\n"
+                "   e: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx_vpxor_ok, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_OK);
+
+            /* Legacy pxor + vzeroupper clears both lower & upper lanes of ymm0 -> PASS */
+            const char *avx_sse_plus_vzu_ok =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: c5 f5 d4 c0        vpaddq %ymm0, %ymm1, %ymm0\n"
+                "   7: 66 0f ef c0        pxor %xmm0, %xmm0\n"
+                "   b: c5 f8 77           vzeroupper\n"
+                "   e: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx_sse_plus_vzu_ok, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_OK);
+
+            /* zmm20 is NOT cleared by vzeroupper -> REJECT; EVEX vpxorq %zmm20 clears it -> PASS */
+            const char *avx512_zmm20_bad =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 62 e1 fd 48 d4 e0  vpaddq %zmm0, %zmm0, %zmm20\n"
+                "   9: c5 f8 77           vzeroupper\n"
+                "   c: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_zmm20_bad, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            const char *avx512_zmm20_ok =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 62 e1 fd 48 d4 e0  vpaddq %zmm0, %zmm0, %zmm20\n"
+                "   9: 62 a1 dd 40 ef e4  vpxorq %zmm20, %zmm20, %zmm20\n"
+                "   f: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_zmm20_ok, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_OK);
+
+            /* AVX-512 merge-masked vpxord {%k1} does NOT guarantee full scrubbing -> REJECT */
+            const char *avx512_masked_bad =
+                "0 <f>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 62 f1 fd 48 d4 c0  vpaddq %zmm0, %zmm0, %zmm0{%k1}\n"
+                "   9: 62 f1 fd 49 ef c0  vpxorq %zmm0, %zmm0, %zmm0{%k1}\n"
+                "   f: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, avx512_masked_bad, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+            /* Partial 8-bit `xor %al, %al` does NOT scrub upper 56 bits of %rax on void @secret -> REJECT */
+            MirModule *vm3 = mir_module_new(&a, "void_part");
+            MirFunc *vf3 = mir_add_func(vm3, "wipe_part", mir_type_prim(vm3, MIR_TY_VOID), 1);
+            vf3->assurance.is_secret = 1;
+            const char *x86_partial_al_bad =
+                "0 <wipe_part>:\n"
+                "   0: 0f ae e8           lfence\n"
+                "   3: 48 89 f8           movq %rdi, %rax\n"
+                "   6: 30 c0              xor %al, %al\n"
+                "   8: c3                 retq\n";
+            assert(wky_asm_gate_check_text(&a, x86_partial_al_bad, WKY_ASM_ARCH_X86_64, vm3, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+        }
     }
 
     /* Part 2: bounded recursion with @decreases + @max_depth passes stack check */

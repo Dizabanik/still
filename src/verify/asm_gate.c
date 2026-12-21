@@ -36,6 +36,8 @@ typedef struct {
     uint64_t slot_key2;
     uint32_t vec_def_mask;
     uint32_t vec_zero_mask;
+    uint32_t avx_def_mask;   /* x86-64 ymm0..15 / zmm0..31 upper lanes (>128-bit) */
+    uint32_t avx_zero_mask;  /* cleared by VEX/EVEX full-width zero or vzeroupper/vzeroall */
     uint32_t gpr_def_mask;
     uint32_t gpr_zero_mask;
 } AsmInsn;
@@ -389,8 +391,8 @@ static int parse_arm64_caller_gpr(const char *tok) {
     if (!isdigit((unsigned char)tok[1])) return -1;
     char *end = NULL;
     long n = strtol(tok + 1, &end, 10);
-    /* Non-return caller-saved GPRs on ARM64: x1..x17 / w1..w17 (x0 is return reg, x18 platform). */
-    if (n < 1 || n > 17) return -1;
+    /* Caller-saved GPRs on ARM64: x0..x17 / w0..w17 (x0 checked only on void-returning @secret fns; x18 platform). */
+    if (n < 0 || n > 17) return -1;
     if (*end == '\0' || *end == ',' || *end == ' ' || *end == '\t' || *end == ']')
         return (int)n;
     return -1;
@@ -418,16 +420,16 @@ static void classify_arm64_gpr(const char *mnem, const char *ops,
     while (*p && isspace((unsigned char)*p)) p++;
     int dst = parse_arm64_caller_gpr(p);
     if (!strcmp(mnem, "ldp")) {
-        if (dst >= 1) *def_mask |= (1u << (unsigned)dst);
+        if (dst >= 0) *def_mask |= (1u << (unsigned)dst);
         const char *c1 = strchr(p, ',');
         if (c1) {
             c1++; while (*c1 && isspace((unsigned char)*c1)) c1++;
             int dst2 = parse_arm64_caller_gpr(c1);
-            if (dst2 >= 1) *def_mask |= (1u << (unsigned)dst2);
+            if (dst2 >= 0) *def_mask |= (1u << (unsigned)dst2);
         }
         return;
     }
-    if (dst < 1) return;
+    if (dst < 0) return;
     uint32_t bit = 1u << (unsigned)dst;
     const char *c1 = strchr(p, ',');
     if (c1) {
@@ -464,7 +466,8 @@ static void classify_arm64_gpr(const char *mnem, const char *ops,
 }
 
 /* --- x86-64 AT&T syntax classifiers (for DOITM + all-exit-path CFG parity) --- */
-static int parse_x86_caller_gpr(const char *tok) {
+static int parse_x86_caller_gpr(const char *tok, int *width_out) {
+    if (width_out) *width_out = 0;
     if (!tok || tok[0] != '%') return -1;
     char reg[16];
     size_t i = 0;
@@ -473,18 +476,32 @@ static int parse_x86_caller_gpr(const char *tok) {
         reg[i++] = (char)tolower((unsigned char)*p++);
     reg[i] = '\0';
     if (*p != '\0' && *p != ',' && !isspace((unsigned char)*p)) return -1;
-    if (!strcmp(reg, "rcx") || !strcmp(reg, "ecx") || !strcmp(reg, "cx") || !strcmp(reg, "cl")) return 0;
-    if (!strcmp(reg, "rdx") || !strcmp(reg, "edx") || !strcmp(reg, "dx") || !strcmp(reg, "dl")) return 1;
-    if (!strcmp(reg, "rsi") || !strcmp(reg, "esi") || !strcmp(reg, "si") || !strcmp(reg, "sil")) return 2;
-    if (!strcmp(reg, "rdi") || !strcmp(reg, "edi") || !strcmp(reg, "di") || !strcmp(reg, "dil")) return 3;
-    if (!strcmp(reg, "r8")  || !strcmp(reg, "r8d") || !strcmp(reg, "r8w") || !strcmp(reg, "r8b")) return 4;
-    if (!strcmp(reg, "r9")  || !strcmp(reg, "r9d") || !strcmp(reg, "r9w") || !strcmp(reg, "r9b")) return 5;
-    if (!strcmp(reg, "r10") || !strcmp(reg, "r10d") || !strcmp(reg, "r10w") || !strcmp(reg, "r10b")) return 6;
-    if (!strcmp(reg, "r11") || !strcmp(reg, "r11d") || !strcmp(reg, "r11w") || !strcmp(reg, "r11b")) return 7;
+    /* Caller-saved GPRs on x86-64 SysV: bit 0 = rax (checked on void-returning @secret fns),
+     * bits 1..8 = rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+     * Track bit-width so partial 8/16-bit writes (e.g. `xor %al, %al`) never count as full 64-bit scrubbing! */
+    static const struct { const char *name; int id; int width; } tbl[] = {
+        {"rax",0,64}, {"eax",0,32}, {"ax",0,16},  {"al",0,8},  {"ah",0,8},
+        {"rcx",1,64}, {"ecx",1,32}, {"cx",1,16},  {"cl",1,8},  {"ch",1,8},
+        {"rdx",2,64}, {"edx",2,32}, {"dx",2,16},  {"dl",2,8},  {"dh",2,8},
+        {"rsi",3,64}, {"esi",3,32}, {"si",3,16},  {"sil",3,8},
+        {"rdi",4,64}, {"edi",4,32}, {"di",4,16},  {"dil",4,8},
+        {"r8",5,64},  {"r8d",5,32}, {"r8w",5,16}, {"r8b",5,8},
+        {"r9",6,64},  {"r9d",6,32}, {"r9w",6,16}, {"r9b",6,8},
+        {"r10",7,64}, {"r10d",7,32},{"r10w",7,16},{"r10b",7,8},
+        {"r11",8,64}, {"r11d",8,32},{"r11w",8,16},{"r11b",8,8},
+    };
+    for (size_t k = 0; k < sizeof(tbl) / sizeof(tbl[0]); ++k) {
+        if (!strcmp(reg, tbl[k].name)) {
+            if (width_out) *width_out = tbl[k].width;
+            return tbl[k].id;
+        }
+    }
     return -1;
 }
 
-static int parse_x86_xmm_reg(const char *tok) {
+static int parse_x86_vec_reg(const char *tok, int *width_out, int *masked_out) {
+    if (width_out) *width_out = 0;
+    if (masked_out) *masked_out = 0;
     if (!tok || tok[0] != '%') return -1;
     char pfx = (char)tolower((unsigned char)tok[1]);
     if ((pfx != 'x' && pfx != 'y' && pfx != 'z') ||
@@ -494,7 +511,16 @@ static int parse_x86_xmm_reg(const char *tok) {
     char *end = NULL;
     long n = strtol(tok + 4, &end, 10);
     if (n < 0 || n > 31) return -1;
-    if (*end == '\0' || *end == ',' || isspace((unsigned char)*end)) return (int)n;
+    if (*end == '{') {
+        /* AVX-512 opmask `{kN}` / `{kN}{z}`: track as dirty, never as guaranteed unmasked zeroing. */
+        if (width_out) *width_out = (pfx == 'z') ? 512 : (pfx == 'y' ? 256 : 128);
+        if (masked_out) *masked_out = 1;
+        return (int)n;
+    }
+    if (*end == '\0' || *end == ',' || isspace((unsigned char)*end)) {
+        if (width_out) *width_out = (pfx == 'z') ? 512 : (pfx == 'y' ? 256 : 128);
+        return (int)n;
+    }
     return -1;
 }
 
@@ -530,6 +556,17 @@ static int parse_x86_stack_slot(const char *op, uint64_t *key_out) {
 }
 
 static void classify_x86_regs_and_stack(const char *mnem, const char *ops, AsmInsn *ai) {
+    if (!strcmp(mnem, "vzeroupper")) {
+        /* Clears upper lanes (>128-bit) of ymm0..15 / zmm0..15 only (NOT xmm0..15 lower 128 bits, NOT zmm16..31). */
+        ai->avx_zero_mask = 0xFFFFu;
+        return;
+    }
+    if (!strcmp(mnem, "vzeroall")) {
+        /* Zeroes full width of ymm0..15 (lower 128 bits + upper lanes of regs 0..15). */
+        ai->vec_zero_mask = 0xFFFFu;
+        ai->avx_zero_mask = 0xFFFFu;
+        return;
+    }
     if (!strcmp(mnem, "cmp") || !strcmp(mnem, "cmpl") || !strcmp(mnem, "cmpq") ||
         !strcmp(mnem, "test") || !strcmp(mnem, "testl") || !strcmp(mnem, "testq") ||
         !strcmp(mnem, "push") || !strcmp(mnem, "pushq") || !strcmp(mnem, "pop") ||
@@ -558,32 +595,45 @@ static void classify_x86_regs_and_stack(const char *mnem, const char *ops, AsmIn
         return;
     }
 
-    /* XMM/YMM/ZMM vector registers (`dst` is `%xmmN`). */
-    int xd = parse_x86_xmm_reg(dst);
+    /* XMM/YMM/ZMM vector registers (`dst` is `%xmmN` / `%ymmN` / `%zmmN`). */
+    int vw = 0, dst_masked = 0;
+    int xd = parse_x86_vec_reg(dst, &vw, &dst_masked);
     if (xd >= 0) {
         uint32_t bit = 1u << (unsigned)xd;
-        if (!strcmp(mnem, "pxor") || !strcmp(mnem, "xorps") || !strcmp(mnem, "xorpd")) {
-            if (parse_x86_xmm_reg(src) == xd) { ai->vec_zero_mask = bit; return; }
-        } else if (!strcmp(mnem, "vpxor") || !strcmp(mnem, "vxorps") || !strcmp(mnem, "vxorpd")) {
-            int s1 = parse_x86_xmm_reg(src);
+        if (!dst_masked && (!strcmp(mnem, "pxor") || !strcmp(mnem, "xorps") || !strcmp(mnem, "xorpd"))) {
+            /* Legacy SSE xor zeroes bits 0..127 ONLY; upper YMM/ZMM lanes remain dirty! */
+            int sw = 0, sm = 0;
+            if (parse_x86_vec_reg(src, &sw, &sm) == xd && !sm) { ai->vec_zero_mask = bit; return; }
+        } else if (!dst_masked && (!strcmp(mnem, "vpxor") || !strcmp(mnem, "vpxord") || !strcmp(mnem, "vpxorq") ||
+                   !strcmp(mnem, "vxorps") || !strcmp(mnem, "vxorpd"))) {
+            /* Unmasked VEX/EVEX xor with identical operands zero-extends across full 512-bit register width. */
+            int sw1 = 0, sw2 = 0, sm1 = 0, sm2 = 0;
+            int s1 = parse_x86_vec_reg(src, &sw1, &sm1);
             const char *c1 = strchr(src, ',');
-            if (c1) {
+            if (c1 && !sm1) {
                 c1++; while (*c1 && isspace((unsigned char)*c1)) c1++;
-                if (s1 >= 0 && parse_x86_xmm_reg(c1) == s1) { ai->vec_zero_mask = bit; return; }
+                if (s1 >= 0 && parse_x86_vec_reg(c1, &sw2, &sm2) == s1 && !sm2 && sw1 == sw2) {
+                    ai->vec_zero_mask = bit;
+                    ai->avx_zero_mask = bit;
+                    return;
+                }
             }
         }
         ai->vec_def_mask = bit;
+        if (vw > 128) ai->avx_def_mask = bit;
         return;
     }
 
-    /* Non-return caller-saved GPRs (`rcx, rdx, rsi, rdi, r8..r11`). */
-    int gd = parse_x86_caller_gpr(dst);
+    /* Caller-saved GPRs (`rax, rcx, rdx, rsi, rdi, r8..r11`); only 32/64-bit zeroing scrubs all 64 bits! */
+    int gw = 0;
+    int gd = parse_x86_caller_gpr(dst, &gw);
     if (gd >= 0) {
         uint32_t bit = 1u << (unsigned)gd;
-        if (!strcmp(mnem, "xor") || !strcmp(mnem, "xorl") || !strcmp(mnem, "xorq") ||
-            !strcmp(mnem, "sub") || !strcmp(mnem, "subl") || !strcmp(mnem, "subq")) {
-            if (parse_x86_caller_gpr(src) == gd) { ai->gpr_zero_mask = bit; return; }
-        } else if (!strcmp(mnem, "mov") || !strcmp(mnem, "movl") || !strcmp(mnem, "movq")) {
+        if (gw >= 32 && (!strcmp(mnem, "xor") || !strcmp(mnem, "xorl") || !strcmp(mnem, "xorq") ||
+            !strcmp(mnem, "sub") || !strcmp(mnem, "subl") || !strcmp(mnem, "subq"))) {
+            int sw = 0;
+            if (parse_x86_caller_gpr(src, &sw) == gd && sw == gw) { ai->gpr_zero_mask = bit; return; }
+        } else if (gw >= 32 && (!strcmp(mnem, "mov") || !strcmp(mnem, "movl") || !strcmp(mnem, "movq"))) {
             if (src[0] == '$' && isdigit((unsigned char)src[1]) && strtoull(src + 1, NULL, 0) == 0ULL) {
                 ai->gpr_zero_mask = bit;
                 return;
@@ -641,10 +691,11 @@ static int slot_index_of(uint64_t *table, uint32_t *count, uint64_t key) {
 
 /* CFG-based ARM64 DIT ordering/dominance + tail-call ban + all-exit-path stack, NEON & GPR scrubbing. */
 static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
-                                        int check_dit, int check_scrub,
+                                        int check_dit, int check_scrub, int is_void_ret,
                                         char *err_buf, size_t err_cap) {
     uint32_t n = af->insn_count;
     if (n == 0) return WKY_ASM_OK;
+    const uint32_t gpr_check_mask = is_void_ret ? 0x3FFFFu : 0x3FFFEu; /* x0..x17 for void, x1..x17 otherwise */
 
     /* 1. Identify basic block leaders. */
     unsigned char *is_leader = arena_alloc(arena, n);
@@ -829,7 +880,7 @@ static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                 continue;
             }
             if (in->is_dit_clear) {
-                if (check_dit && (ds != 0 || dv != 0 || dg != 0)) {
+                if (check_dit && (ds != 0 || dv != 0 || (dg & gpr_check_mask) != 0)) {
                     snprintf(err_buf, err_cap,
                              "asm-gate: '%s' clears DIT (`msr DIT, #0`) before scrubbing completes",
                              af->name);
@@ -871,10 +922,10 @@ static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                              af->name, dv);
                     return WKY_ASM_CT_VIOLATION;
                 }
-                if (check_scrub && dg != 0) {
+                if (check_scrub && (dg & gpr_check_mask) != 0) {
                     snprintf(err_buf, err_cap,
                              "asm-gate: @secret function '%s' returns with unscrubbed caller-saved GPR mask 0x%x",
-                             af->name, dg);
+                             af->name, dg & gpr_check_mask);
                     return WKY_ASM_CT_VIOLATION;
                 }
                 if (check_scrub && ds != 0) {
@@ -887,7 +938,7 @@ static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
             }
             if (check_dit) {
                 if (in->is_prologue && d == 0 && !c) continue;
-                if (in->is_epilogue && c && ds == 0 && dv == 0 && dg == 0) continue;
+                if (in->is_epilogue && c && ds == 0 && dv == 0 && (dg & gpr_check_mask) == 0) continue;
                 if (d != 2) {
                     const char *why = c ? "DIT cleared before secret ops/scrubbing finished" :
                                       (d == 1 ? "`msr DIT, #1` missing dominating `isb` barrier" :
@@ -903,12 +954,13 @@ static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
 }
 
 /* CFG-based x86-64 DOITM parity: dominating `lfence` (under --check-dit), tail-call ban,
- * and all-exit-path stack, XMM0..15 & caller-saved GPR scrubbing. */
+ * and all-exit-path stack, XMM/YMM/ZMM (including upper-lane AVX/vzeroupper) & caller-saved GPR scrubbing. */
 static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
-                                      int check_dit, int check_scrub,
+                                      int check_dit, int check_scrub, int is_void_ret,
                                       char *err_buf, size_t err_cap) {
     uint32_t n = af->insn_count;
     if (n == 0) return WKY_ASM_OK;
+    const uint32_t gpr_check_mask = is_void_ret ? 0x1FFu : 0x1FEu; /* rax..r11 for void, rcx..r11 otherwise */
 
     unsigned char *is_leader = arena_alloc(arena, n);
     memset(is_leader, 0, n);
@@ -981,6 +1033,8 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     uint64_t *ds_out = arena_alloc(arena, sizeof(*ds_out) * bc);
     uint32_t *dv_in = arena_alloc(arena, sizeof(*dv_in) * bc);
     uint32_t *dv_out = arena_alloc(arena, sizeof(*dv_out) * bc);
+    uint32_t *da_in = arena_alloc(arena, sizeof(*da_in) * bc);
+    uint32_t *da_out = arena_alloc(arena, sizeof(*da_out) * bc);
     uint32_t *dg_in = arena_alloc(arena, sizeof(*dg_in) * bc);
     uint32_t *dg_out = arena_alloc(arena, sizeof(*dg_out) * bc);
     memset(reach, 0, sizeof(*reach) * bc);
@@ -990,6 +1044,8 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     memset(ds_out, 0, sizeof(*ds_out) * bc);
     memset(dv_in, 0, sizeof(*dv_in) * bc);
     memset(dv_out, 0, sizeof(*dv_out) * bc);
+    memset(da_in, 0, sizeof(*da_in) * bc);
+    memset(da_out, 0, sizeof(*da_out) * bc);
     memset(dg_in, 0, sizeof(*dg_in) * bc);
     memset(dg_out, 0, sizeof(*dg_out) * bc);
     reach[0] = 1;
@@ -1002,6 +1058,7 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             int lf = lf_in[b];
             uint64_t ds = ds_in[b];
             uint32_t dv = dv_in[b];
+            uint32_t da = da_in[b];
             uint32_t dg = dg_in[b];
             for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
                 const AsmInsn *in = &af->insns[i];
@@ -1015,25 +1072,29 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                 }
                 dv &= ~in->vec_zero_mask;
                 dv |= in->vec_def_mask;
+                da &= ~in->avx_zero_mask;
+                da |= in->avx_def_mask;
                 dg &= ~in->gpr_zero_mask;
                 dg |= in->gpr_def_mask;
             }
-            lf_out[b] = lf; ds_out[b] = ds; dv_out[b] = dv; dg_out[b] = dg;
+            lf_out[b] = lf; ds_out[b] = ds; dv_out[b] = dv; da_out[b] = da; dg_out[b] = dg;
             int32_t succs[2] = { succ0[b], succ1[b] };
             for (int si = 0; si < 2; ++si) {
                 int32_t t = succs[si];
                 if (t < 0) continue;
                 if (!reach[t]) {
                     reach[t] = 1;
-                    lf_in[t] = lf; ds_in[t] = ds; dv_in[t] = dv; dg_in[t] = dg;
+                    lf_in[t] = lf; ds_in[t] = ds; dv_in[t] = dv; da_in[t] = da; dg_in[t] = dg;
                     changed = 1;
                 } else {
                     int nlf = lf < lf_in[t] ? lf : lf_in[t];
                     uint64_t nds = ds_in[t] | ds;
                     uint32_t ndv = dv_in[t] | dv;
+                    uint32_t nda = da_in[t] | da;
                     uint32_t ndg = dg_in[t] | dg;
-                    if (nlf != lf_in[t] || nds != ds_in[t] || ndv != dv_in[t] || ndg != dg_in[t]) {
-                        lf_in[t] = nlf; ds_in[t] = nds; dv_in[t] = ndv; dg_in[t] = ndg;
+                    if (nlf != lf_in[t] || nds != ds_in[t] || ndv != dv_in[t] ||
+                        nda != da_in[t] || ndg != dg_in[t]) {
+                        lf_in[t] = nlf; ds_in[t] = nds; dv_in[t] = ndv; da_in[t] = nda; dg_in[t] = ndg;
                         changed = 1;
                     }
                 }
@@ -1046,6 +1107,7 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
         int lf = lf_in[b];
         uint64_t ds = ds_in[b];
         uint32_t dv = dv_in[b];
+        uint32_t da = da_in[b];
         uint32_t dg = dg_in[b];
         for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
             const AsmInsn *in = &af->insns[i];
@@ -1065,6 +1127,8 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             }
             dv &= ~in->vec_zero_mask;
             dv |= in->vec_def_mask;
+            da &= ~in->avx_zero_mask;
+            da |= in->avx_def_mask;
             dg &= ~in->gpr_zero_mask;
             dg |= in->gpr_def_mask;
 
@@ -1081,10 +1145,16 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                              af->name, dv);
                     return WKY_ASM_CT_VIOLATION;
                 }
-                if (check_scrub && dg != 0) {
+                if (da != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret x86-64 function '%s' returns with unscrubbed AVX/AVX-512 upper lane mask 0x%x (requires full-width VEX/EVEX zero or vzeroupper)",
+                             af->name, da);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (check_scrub && (dg & gpr_check_mask) != 0) {
                     snprintf(err_buf, err_cap,
                              "asm-gate: @secret x86-64 function '%s' returns with unscrubbed caller-saved GPR mask 0x%x",
-                             af->name, dg);
+                             af->name, dg & gpr_check_mask);
                     return WKY_ASM_CT_VIOLATION;
                 }
                 if (check_scrub && ds != 0) {
@@ -1514,13 +1584,15 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
         if (must_check_ct && arch == WKY_ASM_ARCH_ARM64) {
             int check_dit = (check_ct_all & 2) != 0;
             int check_scrub = (mir ? (mf && mf->assurance.is_secret) : check_dit);
-            WkyAsmStatus cgs = verify_arm64_ct_cfg(arena, af, check_dit, check_scrub,
+            int is_void_ret = (mir && mf && (!mf->ret_type || mf->ret_type->kind == MIR_TY_VOID));
+            WkyAsmStatus cgs = verify_arm64_ct_cfg(arena, af, check_dit, check_scrub, is_void_ret,
                                                    err_buf, err_cap);
             if (cgs != WKY_ASM_OK) return cgs;
         } else if (must_check_ct && arch == WKY_ASM_ARCH_X86_64) {
             int check_dit = (check_ct_all & 2) != 0;
             int check_scrub = (mir ? (mf && mf->assurance.is_secret) : check_dit);
-            WkyAsmStatus cgs = verify_x86_ct_cfg(arena, af, check_dit, check_scrub,
+            int is_void_ret = (mir && mf && (!mf->ret_type || mf->ret_type->kind == MIR_TY_VOID));
+            WkyAsmStatus cgs = verify_x86_ct_cfg(arena, af, check_dit, check_scrub, is_void_ret,
                                                  err_buf, err_cap);
             if (cgs != WKY_ASM_OK) return cgs;
         }

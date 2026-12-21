@@ -112,7 +112,7 @@ static int is_forbidden_alethe_rule(const char *rule) {
            !strncmp(rule, "cvc5_trust", 10);
 }
 
-static int tool_on_path(const char *name) {
+static int find_tool_on_path(const char *name, char *out_buf, size_t out_cap) {
     const char *path = getenv("PATH");
     if (!path || !name) return 0;
     char *dup = strdup(path);
@@ -121,11 +121,19 @@ static int tool_on_path(const char *name) {
     while (tok) {
         char full[1024];
         snprintf(full, sizeof(full), "%s/%s", tok, name);
-        if (access(full, X_OK) == 0) { free(dup); return 1; }
+        if (access(full, X_OK) == 0) {
+            if (out_buf && out_cap) snprintf(out_buf, out_cap, "%s", full);
+            free(dup);
+            return 1;
+        }
         tok = strtok(NULL, ":");
     }
     free(dup);
     return 0;
+}
+
+static int tool_on_path(const char *name) {
+    return find_tool_on_path(name, NULL, 0);
 }
 
 static int run_cmd_capture(char *const argv[], char *out, size_t out_cap, int *exit_code) {
@@ -385,7 +393,12 @@ WkyAletheStatus wky_alethe_verify_proof(Arena *arena,
         }
         const char *st = cout;
         while (*st && isspace((unsigned char)*st)) st++;
-        int is_valid = (!strncmp(st, "valid", 5) && (st[5] == '\0' || isspace((unsigned char)st[5])));
+        int is_valid = 0;
+        if (!strncmp(st, "valid", 5)) {
+            const char *rest = st + 5;
+            while (*rest && isspace((unsigned char)*rest)) rest++;
+            is_valid = (*rest == '\0');
+        }
         if (!is_valid || strstr(cout, "holey") || strstr(cout, "invalid")) {
             if (report_out) *report_out = rep;
             snprintf(err_buf, err_cap,
@@ -510,6 +523,207 @@ WkyAletheStatus wky_cvc5_prove_and_check(Arena *arena,
     WkyAletheStatus st = wky_alethe_verify_proof(arena, prob_path, proof_path, prf_body,
                                                  require_external, report_out, err_buf, err_cap);
     free(out);
+    unlink(prob_path);
+    unlink(proof_path);
+    return st;
+}
+
+static int find_cpc_sig_path(const char *explicit_path, char *out_buf, size_t out_cap) {
+    if (explicit_path && *explicit_path) {
+        if (access(explicit_path, R_OK) == 0) {
+            snprintf(out_buf, out_cap, "%s", explicit_path);
+            return 1;
+        }
+        return 0;
+    }
+    const char *env_p = getenv("WKY_ETHOS_CPC_SIG");
+    if (env_p && *env_p && access(env_p, R_OK) == 0) {
+        snprintf(out_buf, out_cap, "%s", env_p);
+        return 1;
+    }
+    /* Resolve relative to ethos binary location on PATH (works from any cwd!). */
+    char ethos_bin[1024];
+    if (find_tool_on_path("ethos", ethos_bin, sizeof(ethos_bin))) {
+        char *sl = strrchr(ethos_bin, '/');
+        if (sl) {
+            *sl = '\0';
+            char cand[1280];
+            snprintf(cand, sizeof(cand), "%s/../cvc5-cpc/proofs/eo/cpc/Cpc.eo", ethos_bin);
+            if (access(cand, R_OK) == 0) { snprintf(out_buf, out_cap, "%s", cand); return 1; }
+            snprintf(cand, sizeof(cand), "%s/cpc/Cpc.eo", ethos_bin);
+            if (access(cand, R_OK) == 0) { snprintf(out_buf, out_cap, "%s", cand); return 1; }
+        }
+    }
+    static const char *const defaults[] = {
+        "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo",
+        "/usr/local/share/cvc5/proofs/eo/cpc/Cpc.eo",
+        "/opt/homebrew/share/cvc5/proofs/eo/cpc/Cpc.eo",
+        NULL
+    };
+    for (int i = 0; defaults[i]; ++i) {
+        if (access(defaults[i], R_OK) == 0) {
+            snprintf(out_buf, out_cap, "%s", defaults[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+WkyAletheStatus wky_ethos_verify_cpc(const char *smt_problem_path,
+                                     const char *proof_path,
+                                     const char *cpc_sig_path,
+                                     int require_ethos,
+                                     WkyAletheReport *report_out,
+                                     char *err_buf, size_t err_cap) {
+    WkyAletheReport rep;
+    memset(&rep, 0, sizeof(rep));
+    if (!smt_problem_path || !proof_path) {
+        snprintf(err_buf, err_cap, "CPC verification requires both SMT reference and proof paths");
+        return WKY_ALETHE_MALFORMED;
+    }
+    if (!tool_on_path("ethos")) {
+        if (report_out) *report_out = rep;
+        if (require_ethos) {
+            snprintf(err_buf, err_cap,
+                     "ethos binary not found on PATH (required for certified CPC proof checking; fail-closed)");
+            return WKY_ALETHE_TOOL_MISSING;
+        }
+        return WKY_ALETHE_OK;
+    }
+    char sig_buf[1280];
+    if (!find_cpc_sig_path(cpc_sig_path, sig_buf, sizeof(sig_buf))) {
+        if (report_out) *report_out = rep;
+        snprintf(err_buf, err_cap,
+                 "CPC signature Cpc.eo not found (set WKY_ETHOS_CPC_SIG or install third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo)");
+        return WKY_ALETHE_TOOL_MISSING;
+    }
+    char inc_arg[1344], ref_arg[1344];
+    snprintf(inc_arg, sizeof(inc_arg), "--include=%s", sig_buf);
+    snprintf(ref_arg, sizeof(ref_arg), "--reference=%s", smt_problem_path);
+    char *argv[] = {
+        "ethos", inc_arg, ref_arg, "--require-proof-of-false",
+        (char *)proof_path, NULL
+    };
+    char *cout = NULL;
+    int rc = -1;
+    rep.carcara_invoked = 1;
+    if (!run_cmd_capture_dyn(argv, &cout, &rc) || !cout) {
+        if (report_out) *report_out = rep;
+        snprintf(err_buf, err_cap, "failed invoking ethos");
+        return WKY_ALETHE_CARCARA_REJECTED;
+    }
+    const char *st = cout;
+    while (*st && isspace((unsigned char)*st)) st++;
+    int is_correct = 0;
+    if (rc == 0 && !strncmp(st, "correct", 7)) {
+        const char *rest = st + 7;
+        while (*rest && isspace((unsigned char)*rest)) rest++;
+        is_correct = (*rest == '\0');
+    }
+    int is_incomplete = (strstr(cout, "incomplete") != NULL);
+    if (!is_correct || is_incomplete) {
+        if (is_incomplete) rep.trust_count = 1;
+        if (report_out) *report_out = rep;
+        snprintf(err_buf, err_cap,
+                 "ethos CPC check REJECTED proof (rc=%d, must be exact 'correct'): %.240s",
+                 rc, cout);
+        free(cout);
+        return is_incomplete ? WKY_ALETHE_TRUST_FORBIDDEN : WKY_ALETHE_CARCARA_REJECTED;
+    }
+    free(cout);
+    rep.carcara_passed = 1;
+    if (report_out) *report_out = rep;
+    return WKY_ALETHE_OK;
+}
+
+WkyAletheStatus wky_cvc5_cpc_prove_and_check(Arena *arena,
+                                             const char *smt_source,
+                                             const char *cpc_sig_path,
+                                             int require_external,
+                                             WkyAletheReport *report_out,
+                                             char *err_buf, size_t err_cap) {
+    (void)arena;
+    if (!tool_on_path("cvc5")) {
+        snprintf(err_buf, err_cap,
+                 "cvc5 binary not found on PATH (required for certified CPC proof generation; fail-closed)");
+        return WKY_ALETHE_TOOL_MISSING;
+    }
+    if (require_external && !tool_on_path("ethos")) {
+        snprintf(err_buf, err_cap,
+                 "ethos binary not found on PATH (required for certified CPC proof checking; fail-closed)");
+        return WKY_ALETHE_TOOL_MISSING;
+    }
+    char prob_path[] = "/tmp/wky_cpc_prob_XXXXXX";
+    char proof_base[] = "/tmp/wky_cpc_prf_XXXXXX";
+    int fd1 = mkstemp(prob_path);
+    int fd2 = mkstemp(proof_base);
+    if (fd1 < 0 || fd2 < 0) {
+        if (fd1 >= 0) { close(fd1); unlink(prob_path); }
+        if (fd2 >= 0) { close(fd2); unlink(proof_base); }
+        snprintf(err_buf, err_cap, "failed creating temp files for cvc5 CPC");
+        return WKY_ALETHE_MALFORMED;
+    }
+    close(fd2);
+    unlink(proof_base);
+    /* Ethos forbids `.eo` extension on proofs; use `.cpc`. */
+    char proof_path[128];
+    snprintf(proof_path, sizeof(proof_path), "%s.cpc", proof_base);
+
+    FILE *pf = fdopen(fd1, "w");
+    if (!pf) {
+        close(fd1); unlink(prob_path);
+        return WKY_ALETHE_MALFORMED;
+    }
+    fputs(smt_source, pf);
+    fclose(pf);
+
+    char *out = NULL;
+    int rc = -1;
+    char *argv[] = {
+        "cvc5", "--produce-proofs", "--dump-proofs",
+        "--proof-format-mode=cpc", "--proof-granularity=dsl-rewrite",
+        "--proof-print-reference", prob_path, NULL
+    };
+    int ran = run_cmd_capture_dyn(argv, &out, &rc);
+    if (!ran || !out) {
+        unlink(prob_path);
+        snprintf(err_buf, err_cap, "failed executing cvc5 (CPC mode)");
+        return WKY_ALETHE_CARCARA_REJECTED;
+    }
+    if (rc == 0 && !strncmp(out, "sat", 3) && (out[3] == '\0' || isspace((unsigned char)out[3]))) {
+        free(out);
+        unlink(prob_path);
+        return WKY_ALETHE_SAT;
+    }
+    if (rc != 0 || strncmp(out, "unsat", 5) != 0) {
+        snprintf(err_buf, err_cap, "cvc5 CPC did not prove unsat (rc=%d): %.240s", rc, out);
+        free(out);
+        unlink(prob_path);
+        return WKY_ALETHE_CARCARA_REJECTED;
+    }
+    /* Strip leading `unsat\n` and cvc5's outer `(` ... `)` wrapper around CPC commands. */
+    const char *body = strchr(out, '\n');
+    body = body ? (body + 1) : (out + 5);
+    while (*body && isspace((unsigned char)*body)) body++;
+    size_t blen = strlen(body);
+    while (blen > 0 && isspace((unsigned char)body[blen - 1])) blen--;
+    if (blen >= 2 && body[0] == '(' && body[blen - 1] == ')') {
+        body++;
+        blen -= 2;
+    }
+    FILE *wf = fopen(proof_path, "w");
+    if (!wf) {
+        free(out);
+        unlink(prob_path);
+        return WKY_ALETHE_MALFORMED;
+    }
+    if (blen) fwrite(body, 1, blen, wf);
+    fputc('\n', wf);
+    fclose(wf);
+    free(out);
+
+    WkyAletheStatus st = wky_ethos_verify_cpc(prob_path, proof_path, cpc_sig_path,
+                                              require_external, report_out, err_buf, err_cap);
     unlink(prob_path);
     unlink(proof_path);
     return st;

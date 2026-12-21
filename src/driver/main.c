@@ -262,6 +262,10 @@ static void usage(const char *prog) {
            "  --check-alethe <proof>     strict zero-TRUST Alethe proof check (+ Carcara if installed)\n"
            "  --alethe-problem <smt2>    SMT-LIB2 problem file passed to Carcara\n"
            "  --require-carcara          fail closed if carcara binary is not on PATH\n"
+           "  --check-cpc <proof.cpc>    verify CPC proof via Ethos 0.3.0 (rejects incomplete/trust)\n"
+           "  --cpc-problem <smt2>       SMT-LIB2 reference problem passed to Ethos\n"
+           "  --cpc-sig <Cpc.eo>         explicit CPC Eunoia signature file for Ethos\n"
+           "  --require-ethos            fail closed if ethos binary or Cpc.eo is unavailable\n"
            "  --qed-leaf                 run QED_LEAF dual-ledger & multi-runtime release gate\n"
            "  --qed-challenge <file>     locked Challenge.lean file for --qed-leaf\n"
            "  --qed-candidate <file>     candidate Lean proof file for --qed-leaf\n"
@@ -335,6 +339,10 @@ int main(int argc, char **argv) {
 	const char *check_alethe_path = NULL;
 	const char *alethe_problem_path = NULL;
 	int require_carcara = 0;
+	const char *check_cpc_path = NULL;
+	const char *cpc_problem_path = NULL;
+	const char *cpc_sig_path = NULL;
+	int require_ethos = 0;
 	int qed_leaf = 0;
 	const char *qed_challenge = NULL;
 	const char *qed_candidate = NULL;
@@ -456,6 +464,14 @@ int main(int argc, char **argv) {
             alethe_problem_path = argv[++i];
         } else if (strcmp(argv[i], "--require-carcara") == 0) {
             require_carcara = 1;
+        } else if (strcmp(argv[i], "--check-cpc") == 0 && i + 1 < argc) {
+            check_cpc_path = argv[++i];
+        } else if (strcmp(argv[i], "--cpc-problem") == 0 && i + 1 < argc) {
+            cpc_problem_path = argv[++i];
+        } else if (strcmp(argv[i], "--cpc-sig") == 0 && i + 1 < argc) {
+            cpc_sig_path = argv[++i];
+        } else if (strcmp(argv[i], "--require-ethos") == 0) {
+            require_ethos = 1;
         } else if (strcmp(argv[i], "--qed-leaf") == 0) {
             qed_leaf = 1;
         } else if (strcmp(argv[i], "--qed-challenge") == 0 && i + 1 < argc) {
@@ -629,6 +645,19 @@ int main(int argc, char **argv) {
 		       rep.step_count, rep.assume_count, rep.trust_count,
 		       rep.carcara_passed ? "pass" : (rep.carcara_invoked ? "fail" : "unavailable"));
 		arena_free(&al_arena);
+		return 0;
+	}
+	if (check_cpc_path) {
+		WkyAletheReport rep;
+		char cerr[1024] = "";
+		WkyAletheStatus st = wky_ethos_verify_cpc(cpc_problem_path, check_cpc_path,
+		                                          cpc_sig_path, require_ethos,
+		                                          &rep, cerr, sizeof(cerr));
+		if (st != WKY_ALETHE_OK) {
+			fprintf(stderr, "still: cpc check FAILED (%d): %s\n", (int)st, cerr);
+			return 1;
+		}
+		printf("cpc: PASS (ethos=%s)\n", rep.carcara_passed ? "correct" : "unavailable");
 		return 0;
 	}
 	if (qed_leaf) {

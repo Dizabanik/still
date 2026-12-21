@@ -38,3 +38,13 @@ tag = "v21.0"
 commit = "913e1556032ee70a9ebf147b5a0c7e10086b7490"
 llvm_version = "21.1.5"
 local_bin = "third_party/alive2/build/alive-tv"
+
+[ethos]
+repo = "https://github.com/cvc5/ethos.git"
+tag = "ethos-0.3.0"
+commit = "74756fb0c4a8be42e0867c4fb718c012172d5507"
+release_url_macos_arm64 = "https://github.com/cvc5/ethos/releases/download/ethos-0.3.0/ethos-macOS-arm64.zip"
+local_bin = "third_party/ethos/bin/ethos"
+cpc_sig = "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo"
+cpc_sig_repo = "https://github.com/cvc5/cvc5.git"
+cpc_sig_tag = "cvc5-1.5.0"

@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "still/delta_check.h"
+#include "still/alethe_carcara.h"
 #include "still/driver.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -277,6 +278,7 @@ static int dx_is_nonlinear_int(const DxNode *n) {
 }
 
 static WkyDeltaStatus check_embed_injective(Arena *arena,
+                                            int strict_cert,
                                             int use_math_int,
                                             const DxVar *old_vars, uint32_t old_pc,
                                             const DxNode *p_old,
@@ -311,18 +313,39 @@ static WkyDeltaStatus check_embed_injective(Arena *arena,
         dx_emit_smt_as(f, embed_substs[j].expr, new_vars[j].sort, "b_", NULL, 0);
         fputs("))\n", f);
     }
-    fputs("(assert (not (and", f);
-    for (uint32_t i = 0; i < old_pc; ++i) {
-        fprintf(f, " (= a_%s b_%s)", old_vars[i].name, old_vars[i].name);
+    if (old_pc == 0) {
+        fputs("(assert (not true))\n(check-sat)\n", f);
+    } else if (old_pc == 1) {
+        fprintf(f, "(assert (not (= a_%s b_%s)))\n(check-sat)\n",
+                old_vars[0].name, old_vars[0].name);
+    } else {
+        fputs("(assert (not (and", f);
+        for (uint32_t i = 0; i < old_pc; ++i) {
+            fprintf(f, " (= a_%s b_%s)", old_vars[i].name, old_vars[i].name);
+        }
+        fputs(")))\n(check-sat)\n", f);
     }
-    if (old_pc == 0) fputs(" true", f);
-    fputs(")))\n(check-sat)\n(get-model)\n", f);
     fclose(f);
 
+    if (strict_cert) {
+        WkyAletheReport arep;
+        char aerr[512] = "";
+        WkyAletheStatus ast = wky_cvc5_cpc_prove_and_check(arena, smt, NULL, 1, &arep, aerr, sizeof(aerr));
+        if (ast == WKY_ALETHE_OK) { free(smt); return WKY_DELTA_OK; }
+        if (ast != WKY_ALETHE_SAT) {
+            free(smt);
+            snprintf(err_buf, err_cap, "[%s] %s: --strict-cert CPC->Ethos embed injectivity failed: %s",
+                     anchor_label, fn_name, aerr);
+            return WKY_DELTA_SOLVER_ERROR;
+        }
+    }
     char ce[512] = "";
-    WkyZ3Status zs = wky_z3_check_smt(smt, ce, sizeof(ce), err_buf, err_cap);
+    char *smt_m = arena_alloc(arena, smt_sz + 16);
+    memcpy(smt_m, smt, smt_sz);
+    memcpy(smt_m + smt_sz, "(get-model)\n", 13);
     free(smt);
-    if (zs == WKY_Z3_UNSAT) return WKY_DELTA_OK;
+    WkyZ3Status zs = wky_z3_check_smt(smt_m, ce, sizeof(ce), err_buf, err_cap);
+    if (zs == WKY_Z3_UNSAT) return strict_cert ? WKY_DELTA_SOLVER_ERROR : WKY_DELTA_OK;
     if (zs == WKY_Z3_SAT) {
         snprintf(err_buf, err_cap,
                  "[%s] %s: embed refinement is NOT injective on P_old (counterexample: %s)",
@@ -332,7 +355,9 @@ static WkyDeltaStatus check_embed_injective(Arena *arena,
     return WKY_DELTA_SOLVER_ERROR;
 }
 
-static WkyDeltaStatus check_equiv(int use_math_int,
+static WkyDeltaStatus check_equiv(Arena *arena,
+                                  int strict_cert,
+                                  int use_math_int,
                                   const DxVar *old_vars, uint32_t old_pc,
                                   int include_ret, DxSort ret_new_sort,
                                   const DxVar *fvars, uint32_t fcount,
@@ -384,23 +409,41 @@ static WkyDeltaStatus check_equiv(int use_math_int,
     }
     fputs(")\n(define-fun claimed_delta () Bool ", f);
     dx_emit_smt(f, delta_node, "v_", NULL, 0);
-    fputs(")\n(assert (not (= claimed_delta actual_delta)))\n(check-sat)\n(get-model)\n", f);
+    fputs(")\n(assert (not (= claimed_delta actual_delta)))\n(check-sat)\n", f);
     fclose(f);
 
-    WkyZ3Status zs = wky_z3_check_smt(smt, ce, ce_cap, err_buf, err_cap);
+    if (strict_cert) {
+        WkyAletheReport arep;
+        char aerr[512] = "";
+        WkyAletheStatus ast = wky_cvc5_cpc_prove_and_check(arena, smt, NULL, 1, &arep, aerr, sizeof(aerr));
+        if (ast == WKY_ALETHE_OK) { free(smt); return WKY_DELTA_OK; }
+        if (ast != WKY_ALETHE_SAT) {
+            free(smt);
+            snprintf(err_buf, err_cap, "--strict-cert CPC->Ethos delta equivalence check failed: %s", aerr);
+            return WKY_DELTA_SOLVER_ERROR;
+        }
+    }
+    char *smt_m = arena_alloc(arena, smt_sz + 16);
+    memcpy(smt_m, smt, smt_sz);
+    memcpy(smt_m + smt_sz, "(get-model)\n", 13);
     free(smt);
-    if (zs == WKY_Z3_UNSAT) return WKY_DELTA_OK;
+    WkyZ3Status zs = wky_z3_check_smt(smt_m, ce, ce_cap, err_buf, err_cap);
+    if (zs == WKY_Z3_UNSAT) return strict_cert ? WKY_DELTA_SOLVER_ERROR : WKY_DELTA_OK;
     if (zs == WKY_Z3_SAT) return WKY_DELTA_REJECTED;
     return WKY_DELTA_SOLVER_ERROR;
 }
 
 static void print_delta_card(FILE *out, const char *anchor_label, const MirFunc *fn,
+                             int strict_cert,
                              const WkyDeltaSpec *delta_opt,
                              const char *drop_text, const char *relax_text,
                              const char *assurance_issues, int weakened) {
     if (!out) return;
     fprintf(out, "╔══════════════════════════════════════════════════════════════════════╗\n");
-    fprintf(out, "║ WHISKY BOUNDARY DELTA CARD  (Proved Exact by Z3 SMT)                 ║\n");
+    if (strict_cert)
+        fprintf(out, "║ WHISKY BOUNDARY DELTA CARD  (Proved Exact by cvc5 CPC + Ethos)       ║\n");
+    else
+        fprintf(out, "║ WHISKY BOUNDARY DELTA CARD  (Proved Exact by Z3 SMT)                 ║\n");
     fprintf(out, "╠══════════════════════════════════════════════════════════════════════╣\n");
     fprintf(out, "║ Function:   %-56s ║\n", fn->name);
     fprintf(out, "║ Anchor:     %-56s ║\n", anchor_label);
@@ -682,7 +725,7 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
 
         if (has_embed) {
             WkyDeltaStatus ist = check_embed_injective(
-                arena, use_math_int, old_vars, old_pc, p_old,
+                arena, new_mod->strict_cert, use_math_int, old_vars, old_pc, p_old,
                 embed_substs, new_pc, new_vars, fvars, fcount,
                 anchor_label, old_f->name, err_buf, err_cap);
             if (ist != WKY_DELTA_OK) return ist;
@@ -691,7 +734,7 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         DxSubst proj_subst = { .name = "ret", .expr = proj_node };
         char ce[512] = "";
         WkyDeltaStatus st = check_equiv(
-            use_math_int, old_vars, old_pc, 0, new_ret_s, fvars, fcount,
+            arena, new_mod->strict_cert, use_math_int, old_vars, old_pc, 0, new_ret_s, fvars, fcount,
             p_old, p_new, NULL, NULL, embed_substs, embed_cnt, NULL,
             0, d_drop, ce, sizeof(ce), err_buf, err_cap);
         if (st != WKY_DELTA_OK) {
@@ -703,7 +746,7 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         }
         ce[0] = '\0';
         st = check_equiv(
-            use_math_int, old_vars, old_pc, 1, new_ret_s, fvars, fcount,
+            arena, new_mod->strict_cert, use_math_int, old_vars, old_pc, 1, new_ret_s, fvars, fcount,
             p_old, p_new, q_new, q_old, embed_substs, embed_cnt,
             has_project ? &proj_subst : NULL,
             1, d_relax, ce, sizeof(ce), err_buf, err_cap);
@@ -718,7 +761,7 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         int has_breaking_spec = strcmp(drop_s, "false") != 0 || strcmp(relax_s, "false") != 0 ||
                                 has_embed || has_project;
         if (has_breaking_spec || weakened) {
-            print_delta_card(card_out, anchor_label, new_f, fd, drop_s, relax_s, issues, weakened);
+            print_delta_card(card_out, anchor_label, new_f, new_mod->strict_cert, fd, drop_s, relax_s, issues, weakened);
         }
         if (weakened) {
             snprintf(err_buf, err_cap, "[%s] %s: %s", anchor_label, new_f->name, issues);

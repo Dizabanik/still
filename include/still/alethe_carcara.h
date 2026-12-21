@@ -46,4 +46,25 @@ WkyAletheStatus wky_cvc5_prove_and_check(Arena *arena,
                                          WkyAletheReport *report_out,
                                          char *err_buf, size_t err_cap);
 
+/* Verify a CPC (Eunoia) proof file against an SMT-LIB2 reference problem using Ethos:
+ *   `ethos --include=<Cpc.eo> --reference=<prob.smt2> --require-proof-of-false <proof.cpc>`
+ * Accepts ONLY clean `correct` output; fails closed on `incomplete`/trust/error/missing binary. */
+WkyAletheStatus wky_ethos_verify_cpc(const char *smt_problem_path,
+                                     const char *proof_path,
+                                     const char *cpc_sig_path,
+                                     int require_ethos,
+                                     WkyAletheReport *report_out,
+                                     char *err_buf, size_t err_cap);
+
+/* Produce a CPC proof via cvc5 (`--proof-format-mode=cpc --proof-granularity=dsl-rewrite
+ * --proof-print-reference`) and certify it end-to-end with Ethos 0.3.0.
+ * Handles full bit-vector (`QF_UFBV`/`QF_BV`) and LIA/EUF obligations without Z3 fallback.
+ * Returns WKY_ALETHE_SAT if cvc5 reports `sat`; fails closed on `incomplete`/trust/missing tools. */
+WkyAletheStatus wky_cvc5_cpc_prove_and_check(Arena *arena,
+                                             const char *smt_source,
+                                             const char *cpc_sig_path,
+                                             int require_external,
+                                             WkyAletheReport *report_out,
+                                             char *err_buf, size_t err_cap);
+
 #endif

@@ -163,15 +163,15 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
     }
 
     if (strict_cert) {
-        /* Under --strict-cert, require certified zero-TRUST Alethe proof via cvc5 -> carcara
-         * (no silent fallback to uncertified Z3!). */
+        /* Under --strict-cert, require certified CPC proof via cvc5 1.5.0 -> Ethos 0.3.0
+         * (covers QF_UFBV bit-vectors, LIA, and EUF with zero silent Z3 fallback!). */
         WkyAletheReport arep;
         char aerr[512] = "";
-        WkyAletheStatus ast = wky_cvc5_prove_and_check(arena, smt, 1, &arep, aerr, sizeof(aerr));
+        WkyAletheStatus ast = wky_cvc5_cpc_prove_and_check(arena, smt, NULL, 1, &arep, aerr, sizeof(aerr));
         free(smt);
         if (ast == WKY_ALETHE_OK) return WKY_CONTRACT_OK;
         if (ast != WKY_ALETHE_SAT) {
-            snprintf(err_buf, err_cap, "%s: --strict-cert certified cvc5->carcara check failed: %s",
+            snprintf(err_buf, err_cap, "%s: --strict-cert certified cvc5 CPC->Ethos check failed: %s",
                      func_name, aerr);
             return WKY_CONTRACT_SOLVER_ERROR;
         }

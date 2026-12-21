@@ -36,6 +36,8 @@ AUDIT_SCRIPT = str(ROOT / "scripts" / "wky_lean_env_audit.lean")
 # Discover local cloned/installed tool binaries (when present under third_party/ or ~/.elan/bin).
 CVC5_CAND = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
 CARCARA_CAND = ROOT / "third_party/carcara/target/release/carcara"
+ETHOS_CAND = ROOT / "third_party/ethos/bin/ethos"
+CPC_SIG_CAND = ROOT / "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo"
 CON_LECHE_CAND = ROOT / "third_party/con-leche/.lake/build/bin/con-leche"
 CON_RON_CAND = ROOT / "third_party/con-ron/target/release/con-ron"
 ALIVE_CAND = ROOT / "third_party/alive2/build/alive-tv"
@@ -45,12 +47,14 @@ ELAN_BIN = Path.home() / ".elan" / "bin"
 def tool_env(extra_dirs=()):
     env = os.environ.copy()
     dirs = [str(p) for p in extra_dirs if p and Path(p).exists()]
-    for cand in (CARCARA_CAND.parent, CVC5_CAND.parent, CON_LECHE_CAND.parent,
-                 CON_RON_CAND.parent, ALIVE_CAND.parent, ELAN_BIN):
+    for cand in (CARCARA_CAND.parent, CVC5_CAND.parent, ETHOS_CAND.parent,
+                 CON_LECHE_CAND.parent, CON_RON_CAND.parent, ALIVE_CAND.parent, ELAN_BIN):
         if cand.exists():
             dirs.append(str(cand))
     if dirs:
         env["PATH"] = ":".join(dirs + [env.get("PATH", "")])
+    if CPC_SIG_CAND.exists():
+        env["WKY_ETHOS_CPC_SIG"] = str(CPC_SIG_CAND)
     return env
 
 
@@ -153,48 +157,121 @@ def test_alethe_carcara():
         ], env=holey_env)
         assert rh.returncode != 0 and "valid" in rh.stderr, f"should reject holey status: {rh.stderr}"
 
-        # Live end-to-end: direct `still --strict-cert` -> cvc5 1.5.0 -> alethe_carcara -> carcara v1.2.0!
+        # Live end-to-end: direct `still --strict-cert` -> cvc5 1.5.0 CPC -> Ethos 0.3.0
+        # (bit-vector overflow, bitwise mask, bit-vector spec_delta, fail-closed, incomplete CPC)
+        # + live Carcara Alethe check & holey rejection!
         env = tool_env()
-        if CVC5_CAND.exists() and CARCARA_CAND.exists():
-            wky = td / "vc_bool.wky"
-            wky_bad = td / "vc_bool_bad.wky"
-            wky.write_text(
-                "@boundary\n"
-                "@requires(a == b)\n"
-                "@ensures(ret == a)\n"
-                "pub fn eq_prop(bool a, bool b) -> bool {\n"
-                "    return b;\n"
-                "}\n"
-            )
-            wky_bad.write_text(
-                "@boundary\n"
-                "@requires(a == b)\n"
-                "@ensures(ret == a)\n"
-                "pub fn eq_prop_bad(bool a, bool b) -> bool {\n"
-                "    return !b;\n"
-                "}\n"
-            )
-            # 1. Direct --strict-cert runs cvc5 -> carcara inside contract_check.c (no WKY_DUMP_VC_SMT!)
-            run([STILL, "--strict-cert", str(wky)], env=env, check=True)
-            # 2. --strict-cert MUST fail closed when cvc5/carcara are missing from PATH!
-            rfc = run([STILL, "--strict-cert", str(wky)], env=bare_env)
+        if CVC5_CAND.exists() and ETHOS_CAND.exists() and CARCARA_CAND.exists():
+            t0_bv = time.monotonic()
+            write_files(td, {
+                "vc_bool.wky": (
+                    "@boundary\n@requires(a == b)\n@ensures(ret == a)\n"
+                    "pub fn eq_prop(bool a, bool b) -> bool { return b; }\n"
+                ),
+                "vc_bool_bad.wky": (
+                    "@boundary\n@requires(a == b)\n@ensures(ret == a)\n"
+                    "pub fn eq_prop_bad(bool a, bool b) -> bool { return !b; }\n"
+                ),
+                "bv_overflow.wky": (
+                    "@boundary\n@requires(x < 2147483647)\n@ensures(ret == x + 1)\n"
+                    "pub fn inc_bv(i32 x) -> i32 { return x + 1; }\n"
+                ),
+                "bv_mask.wky": (
+                    "@boundary\n@requires(cap > 0 && (cap & (cap - 1)) == 0)\n@ensures(ret < cap)\n"
+                    "pub fn mask_idx(u64 idx, u64 cap) -> u64 { return idx & (cap - 1); }\n"
+                ),
+                "delta_old.wky": (
+                    "@boundary\n@requires(true)\n@ensures(ret == cap)\n"
+                    "pub fn next_cap(u64 cap) -> u64 { return cap; }\n"
+                ),
+                "delta_new.wky": (
+                    "@boundary\n@requires(cap > 0 && (cap & (cap - 1)) == 0)\n@ensures(ret == cap)\n"
+                    "pub fn next_cap(u64 cap) -> u64 { return cap; }\n"
+                ),
+                "delta_exact.wdelta": (
+                    "function: next_cap;\n"
+                    "drop_inputs: |cap| cap == 0 || (cap & (cap - 1)) != 0;\n"
+                    "relax_outputs: |cap, ret| false;\n"
+                ),
+                "delta_trojan.wdelta": (
+                    "function: next_cap;\n"
+                    "drop_inputs: |cap| cap == 0;\n"
+                    "relax_outputs: |cap, ret| false;\n"
+                ),
+            })
+            # 1. Direct --strict-cert on bool + 32-bit overflow + 64-bit bitwise mask (zero Z3 fallback!)
+            run([STILL, "--strict-cert", str(td / "vc_bool.wky")], env=env, check=True)
+            run([STILL, "--strict-cert", str(td / "bv_overflow.wky")], env=env, check=True)
+            run([STILL, "--strict-cert", str(td / "bv_mask.wky")], env=env, check=True)
+            # 2. Bit-vector spec_delta equivalence certified by cvc5 CPC + Ethos 0.3.0
+            rdel = run([
+                STILL, "--strict-cert",
+                "--anchor-base", str(td / "delta_old.wky"),
+                "--delta-file", str(td / "delta_exact.wdelta"),
+                str(td / "delta_new.wky"),
+            ], env=env, check=True)
+            assert "cvc5 CPC + Ethos" in rdel.stdout, rdel.stdout
+            # Trojan Horse bit-vector delta must still be rejected with counterexample!
+            rtroj = run([
+                STILL, "--strict-cert",
+                "--anchor-base", str(td / "delta_old.wky"),
+                "--delta-file", str(td / "delta_trojan.wdelta"),
+                str(td / "delta_new.wky"),
+            ], env=env)
+            assert rtroj.returncode != 0 and "counterexample" in rtroj.stderr, (rtroj.returncode, rtroj.stderr)
+            dt_bv = time.monotonic() - t0_bv
+
+            # 3. --strict-cert MUST fail closed when cvc5 or ethos is missing from PATH!
+            rfc = run([STILL, "--strict-cert", str(td / "bv_overflow.wky")], env=bare_env)
             assert rfc.returncode != 0 and "cvc5" in rfc.stderr, (rfc.returncode, rfc.stderr)
-            # 3. Violated contract under --strict-cert still reports counterexample!
-            rvb = run([STILL, "--strict-cert", str(wky_bad)], env=env)
+            no_ethos_env = os.environ.copy()
+            no_ethos_env["PATH"] = f"{CVC5_CAND.parent}:/usr/bin:/bin"
+            rfe = run([STILL, "--strict-cert", str(td / "bv_overflow.wky")], env=no_ethos_env)
+            assert rfe.returncode != 0 and "ethos" in rfe.stderr, (rfe.returncode, rfe.stderr)
+            # 4. Violated contract under --strict-cert still reports counterexample!
+            rvb = run([STILL, "--strict-cert", str(td / "vc_bool_bad.wky")], env=env)
             assert rvb.returncode != 0 and "counterexample" in rvb.stderr, (rvb.returncode, rvb.stderr)
 
-            # 4. Also confirm real carcara returns exit 0 with stdout "holey" on `:rule hole` and still rejects it.
-            hole_smt = td / "hole.smt2"
+            # 5. Negative CPC test: Ethos returns exit 0 + "incomplete" on `:rule trust`; still MUST reject!
+            inc_smt = td / "inc_trust.smt2"
+            inc_cpc = td / "inc_trust.cpc"
+            inc_smt.write_text("(set-logic QF_BV)\n(declare-const x (_ BitVec 32))\n(assert (not (= x x)))\n(check-sat)\n")
+            inc_cpc.write_text("(step @p1 false :rule trust :args (false))\n")
+            raw_ethos = run([
+                str(ETHOS_CAND), f"--include={CPC_SIG_CAND}",
+                f"--reference={inc_smt}", "--require-proof-of-false", str(inc_cpc),
+            ], env=env)
+            assert raw_ethos.returncode == 0 and "incomplete" in raw_ethos.stdout, (raw_ethos.returncode, raw_ethos.stdout)
+            re_bad = run([
+                STILL, "--check-cpc", str(inc_cpc),
+                "--cpc-problem", str(inc_smt), "--require-ethos",
+            ], env=env)
+            assert re_bad.returncode != 0 and "incomplete" in re_bad.stderr, (re_bad.returncode, re_bad.stderr)
+
+            # 6. Keep live Carcara Alethe check (valid + holey exit-0 reject)
+            uf_smt = td / "uf.smt2"
+            uf_prf = td / "uf.alethe"
+            uf_smt.write_text("(set-logic QF_UF)\n(declare-const p Bool)\n(assert (and p (not p)))\n(check-sat)\n")
+            uc = run([
+                str(CVC5_CAND), "--produce-proofs", "--dump-proofs",
+                "--proof-format-mode=alethe", "--proof-granularity=dsl-rewrite",
+                "--proof-alethe-res-pivots", str(uf_smt),
+            ], env=env, check=True)
+            ul = uc.stdout.splitlines()
+            assert ul and ul[0].strip() == "unsat", uc.stdout
+            uf_prf.write_text("\n".join(ul[1:]) + "\n")
+            ru = run([STILL, "--check-alethe", str(uf_prf), "--alethe-problem", str(uf_smt), "--require-carcara"], env=env, check=True)
+            assert "carcara=pass" in ru.stdout, ru.stdout
+
             hole_prf = td / "hole.alethe"
-            hole_smt.write_text("(set-logic QF_UF)\n(declare-const p Bool)\n(assert (and p (not p)))\n(check-sat)\n")
             hole_prf.write_text("(assume a0 (and p (not p)))\n(step t1 (cl) :rule hole :args (\"trust\") :premises (a0))\n")
-            raw_car = run([str(CARCARA_CAND), "check", "--strict-parsing", str(hole_prf), str(hole_smt)], env=env)
+            raw_car = run([str(CARCARA_CAND), "check", "--strict-parsing", str(hole_prf), str(uf_smt)], env=env)
             assert raw_car.returncode == 0 and "holey" in raw_car.stdout, (raw_car.returncode, raw_car.stdout)
-            rj = run([STILL, "--check-alethe", str(hole_prf), "--alethe-problem", str(hole_smt), "--require-carcara"], env=env)
+            rj = run([STILL, "--check-alethe", str(hole_prf), "--alethe-problem", str(uf_smt), "--require-carcara"], env=env)
             assert rj.returncode != 0, rj.stdout
-            print("  [ok] alethe_carcara + direct --strict-cert (.wky -> cvc5 -> carcara=valid, fail-closed, holey reject)")
+            print(f"  [ok] cvc5 CPC + Ethos 0.3.0 --strict-cert (BV overflow, mask, spec_delta, incomplete reject in {dt_bv:.2f}s) + Carcara Alethe")
         else:
-            print("  [ok] alethe_carcara zero-TRUST, hole/lia_generic/oracle, anchors, holey shim (cvc5/carcara absent)")
+            print("  [ok] alethe_carcara zero-TRUST, hole/lia_generic/oracle, anchors, holey shim (cvc5/ethos/carcara absent)")
 
 
 def test_spec_binder_and_c_shells():
@@ -818,14 +895,18 @@ def test_asm_gate_dit_and_scrub():
             else:
                 assert r.returncode != 0, f"{label} should fail --check-dit: {r.stdout}"
 
-        # Live @secret Whisky function: passes --asm-gate --check-dit AND returns right value at -O0 & -O3!
+        # Live @secret Whisky functions (scalar AND void-return): pass --asm-gate --check-dit at -O0 & -O3!
         sec_wky = td / "sec.wky"
-        sec_wky.write_text("@secret\n@boundary\npub fn xor_key(u64 a, u64 b) -> u64 {\n    u64 t = a ^ b;\n    return t;\n}\n")
+        sec_wky.write_text(
+            "@secret\n@boundary\npub fn xor_key(u64 a, u64 b) -> u64 {\n    u64 t = a ^ b;\n    return t;\n}\n"
+            "@secret\n@boundary\npub fn wipe_void(u64 a, u64 b) -> void {\n    u64 t = a ^ b;\n}\n"
+        )
         sec_drv = td / "sec_drv.c"
         sec_drv.write_text(
             "#include <assert.h>\n#include <stdint.h>\n"
             "extern uint64_t xor_key(uint64_t a, uint64_t b);\n"
-            "int main(void) { assert(xor_key(0x1234ULL, 0x00FFULL) == 0x12CBULL); return 0; }\n"
+            "extern void wipe_void(uint64_t a, uint64_t b);\n"
+            "int main(void) { assert(xor_key(0x1234ULL, 0x00FFULL) == 0x12CBULL); wipe_void(1, 2); return 0; }\n"
         )
         for opt in ["-O0", "-O3"]:
             ofile = td / f"sec_{opt[1:]}.o"
