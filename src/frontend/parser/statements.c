@@ -238,6 +238,49 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		return cont;
 	}
 	if (p->cur.type == TOK_BATCH) { return parser_batch_statement(p); }
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "errdefer") &&
+	    (lexer_peek(p->lexer).type == TOK_LBRACE || lexer_peek(p->lexer).type == TOK_IDENTIFIER ||
+	     lexer_peek(p->lexer).type == TOK_RETURN)) {
+		parser_advance(p);
+		ASTNode *ed = arena_alloc(p->arena, sizeof(ASTNode));
+		ed->type = NODE_ERRDEFER;
+		ed->line = stmt_line;
+		ed->data.errdefer.stmt = parser_statement(p);
+		return ed;
+	}
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "with") &&
+	    lexer_peek(p->lexer).type == TOK_LPAREN) {
+		parser_advance(p); // 'with'
+		parser_consume(p, TOK_LPAREN, "Expected '(' after 'with'");
+		parser_consume(p, TOK_MUT, "Expected 'mut' in scoped projection `with (mut expr as name)`");
+		ASTNode *proj_expr = parser_expr(p);
+		if (!(p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "as"))) {
+			parser_report_error(p, "Expected 'as' in `with (mut expr as name)`");
+			return NULL;
+		}
+		parser_advance(p); // 'as'
+		char *bname = p->cur.text;
+		parser_consume(p, TOK_IDENTIFIER, "Expected binding name after 'as'");
+		parser_consume(p, TOK_RPAREN, "Expected ')' after `with (mut expr as name)`");
+		int saved_decls = p->decl_count;
+		ASTNode *bind = arena_alloc(p->arena, sizeof(ASTNode));
+		bind->type = NODE_VAR_DECL;
+		bind->line = stmt_line;
+		bind->data.var_decl.name = bname;
+		Type *bt = proj_expr->data_type ? proj_expr->data_type : parser_deduce_node_type(p, proj_expr);
+		bind->data_type = bt;
+		PARSER_GROW(p, decls, p->decl_count + 1);
+		p->decls[p->decl_count++] = (ParserDeclaration){ bname, bind };
+		ASTNode *body = parser_block(p);
+		p->decl_count = saved_decls;
+		ASTNode *wn = arena_alloc(p->arena, sizeof(ASTNode));
+		wn->type = NODE_WITH_MUT;
+		wn->line = stmt_line;
+		wn->data.with_mut.expr = proj_expr;
+		wn->data.with_mut.name = bname;
+		wn->data.with_mut.body = body;
+		return wn;
+	}
 	if (p->cur.type == TOK_DEFER) {
 		parser_advance(p);
 		ASTNode *captures = NULL;

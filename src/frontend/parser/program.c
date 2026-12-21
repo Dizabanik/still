@@ -28,6 +28,16 @@ ASTNode *parse_program(Parser *p) {
 			if (p->cur.type == TOK_ATTRIBUTE) {
 				Lexer la = *p->lexer;
 				Token nt = lexer_next(&la);
+				/* Skip balanced (...) arguments belonging to p->cur's attribute too. */
+				if (nt.type == TOK_LPAREN) {
+					int depth = 1;
+					nt = lexer_next(&la);
+					while (depth > 0 && nt.type != TOK_EOF) {
+						if (nt.type == TOK_LPAREN) ++depth;
+						else if (nt.type == TOK_RPAREN) --depth;
+						nt = lexer_next(&la);
+					}
+				}
 				while (nt.type == TOK_ATTRIBUTE) {
 					nt = lexer_next(&la);
 					if (nt.type == TOK_LPAREN) {
@@ -41,7 +51,9 @@ ASTNode *parse_program(Parser *p) {
 					}
 				}
 				if (nt.type == TOK_PUB) nt = lexer_next(&la);
-				if (nt.type == TOK_IDENTIFIER && !strcmp(nt.text, "view")) nt = lexer_next(&la);
+				if (nt.type == TOK_IDENTIFIER &&
+				    (!strcmp(nt.text, "view") || !strcmp(nt.text, "unique") || !strcmp(nt.text, "resource")))
+					nt = lexer_next(&la);
 				attributed_struct = nt.type == TOK_STRUCT;
 			}
 			if (!attributed_struct)
@@ -150,16 +162,43 @@ ASTNode *parse_program(Parser *p) {
 				p->fn_sig_count++;
 			}
 		} else if (p->cur.type == TOK_STRUCT ||
-		           (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "view") &&
+		           (p->cur.type == TOK_IDENTIFIER &&
+		            (!strcmp(p->cur.text, "view") || !strcmp(p->cur.text, "unique") || !strcmp(p->cur.text, "resource")) &&
 		            lexer_peek(p->lexer).type == TOK_STRUCT)) {
 parse_soa_struct:;
-			int soa_attr = 0, c_attr = 0, packed_attr = 0, union_attr = 0, align_bytes = 0, is_view_struct = 0;
+			int soa_attr = 0, c_attr = 0, packed_attr = 0, union_attr = 0, align_bytes = 0;
+			int is_view_struct = 0, is_unique_struct = 0;
+			const char *struct_inv_expr = NULL;
 			while (p->cur.type == TOK_ATTRIBUTE) {
 				if (strcmp(p->cur.text, "soa") == 0)
 					soa_attr = 1;
                 else if (!strcmp(p->cur.text,"c_layout")) c_attr = 1;
                 else if (!strcmp(p->cur.text,"packed")) packed_attr = 1;
                 else if (!strcmp(p->cur.text,"c_union")) union_attr = 1;
+                else if (!strcmp(p->cur.text,"inv")) {
+                    parser_advance(p);
+                    if (p->cur.type != TOK_LPAREN) {
+                        parser_report_error(p, "Expected '(' after @inv");
+                        return prog;
+                    }
+                    size_t s = p->lexer->pos, e = s;
+                    int d = 1;
+                    while (d > 0 && p->lexer->pos < p->lexer->len) {
+                        char ch = p->lexer->src[p->lexer->pos++];
+                        if (ch == '\n') { p->lexer->line++; p->lexer->posL = p->lexer->pos; }
+                        else if (ch == '(') d++;
+                        else if (ch == ')') { d--; if (!d) { e = p->lexer->pos - 1; break; } }
+                    }
+                    p->lexer->posA = p->lexer->pos;
+                    while (s < e && (p->lexer->src[s] == ' ' || p->lexer->src[s] == '\t')) s++;
+                    while (e > s && (p->lexer->src[e - 1] == ' ' || p->lexer->src[e - 1] == '\t')) e--;
+                    char *inv = arena_alloc(p->arena, e - s + 1);
+                    if (e > s) memcpy(inv, p->lexer->src + s, e - s);
+                    inv[e - s] = '\0';
+                    struct_inv_expr = inv;
+                    parser_advance(p);
+                    continue;
+                }
                 else if (!strcmp(p->cur.text,"align")) {
                     parser_advance(p);
                     parser_consume(p, TOK_LPAREN, "Expected '(' after @align");
@@ -174,16 +213,17 @@ parse_soa_struct:;
                     continue;
                 }
 				else {
-					parser_report_error(p, "Only @soa and C layout attributes are supported on struct declarations");
+					parser_report_error(p, "Only @soa, @inv, and C layout attributes are supported on struct declarations");
 					return prog;
 				}
 				parser_advance(p);
 			}
 			if (p->cur.type == TOK_PUB) { is_pub = 1; parser_advance(p); }
-			if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "view") &&
-			    lexer_peek(p->lexer).type == TOK_STRUCT) {
-				is_view_struct = 1;
-				parser_advance(p);
+			if (p->cur.type == TOK_IDENTIFIER && lexer_peek(p->lexer).type == TOK_STRUCT) {
+				if (!strcmp(p->cur.text, "view")) { is_view_struct = 1; parser_advance(p); }
+				else if (!strcmp(p->cur.text, "unique") || !strcmp(p->cur.text, "resource")) {
+					is_unique_struct = 1; parser_advance(p);
+				}
 			}
 			parser_consume(p, TOK_STRUCT, "Expected 'struct'");
 			ASTNode *st = arena_alloc(p->arena, sizeof(ASTNode));
@@ -192,6 +232,8 @@ parse_soa_struct:;
 			st->declaration_offset = p->prev.pos + 1;
 			st->data.struct_decl.name = p->cur.text;
 			st->data.struct_decl.is_view = is_view_struct;
+			st->data.struct_decl.is_unique = is_unique_struct;
+			st->data.struct_decl.inv_expr = struct_inv_expr;
 			parser_consume(p, TOK_IDENTIFIER, "Struct name");
 
 			char *type_param = NULL;
@@ -302,19 +344,19 @@ parse_soa_struct:;
 					if (type_param_count) default_tokens = parser_save_input(p);
 					f_default = parser_expr(p);
 				}
-				int origin_slot_set = 0, origin_slot = 0;
+				// Read-only view law: forbid `mut` fields inside `view struct`!
+				if (is_view_struct && f_type &&
+				    (f_type->kind == TYPE_REF || f_type->kind == TYPE_SLICE) &&
+				    f_type->origin_access == 2) {
+					parser_report_error_code(p, STILL_E_TYPE,
+						"view struct fields are strictly read-only; 'mut' fields are forbidden");
+					return prog;
+				}
 				if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "slot") &&
 				    lexer_peek(p->lexer).type == TOK_LPAREN) {
-					parser_advance(p);
-					parser_advance(p);
-					if (p->cur.type != TOK_INT_LIT || strtoll(p->cur.text, NULL, 0) < 0) {
-						parser_report_error_code(p, STILL_E_TYPE, "slot(k) requires a non-negative integer index");
-						return prog;
-					}
-					origin_slot_set = 1;
-					origin_slot = (int)strtoll(p->cur.text, NULL, 0);
-					parser_advance(p);
-					parser_consume(p, TOK_RPAREN, "Expected ')' after slot index");
+					parser_report_error_code(p, STILL_E_TYPE,
+						"per-field slot(k) annotations were removed; views use simple merged read-only origins");
+					return prog;
 				}
 				parser_consume(p, TOK_SEMICOLON, ";");
 
@@ -325,8 +367,6 @@ parse_soa_struct:;
 				field->data_type = f_type;
 				field->data.var_decl.field_default = f_default;
                 field->data.var_decl.default_tokens = default_tokens;
-				field->data.var_decl.origin_slot_set = origin_slot_set;
-				field->data.var_decl.origin_slot = origin_slot;
 				field->is_pub = f_pub;
 				field->module_name = p->cur_module;
 				*fields_tail = field;

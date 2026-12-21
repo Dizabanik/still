@@ -56,21 +56,36 @@ static void parser_consume_type_end(Parser *p) {
 
 Type *parser_type(Parser *p) {
 	Type *t = arena_alloc(p->arena, sizeof(Type));
-	t->origin_slot = -1;
-	t->origin_slot_set = 0;
-	/* Contextual `read` / `mut` qualifier on view slices and refs: `read []u8`,
-	 * `mut []u8`, `read ref<T>`, `mut ref<T>`, `read str`. */
+	/* Silent-read default: reject explicit `read` type qualifier; keep `mut`
+	 * strictly for non-view mutable borrows (`mut []T`, `mut ref<T>`). */
 	int view_access = 0;
-	if ((p->cur.type == TOK_MUT ||
-	     (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "read")))) {
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "read")) {
 		Token nx = lexer_peek(p->lexer);
 		if (nx.type == TOK_LBRACKET || nx.type == TOK_STR ||
 		    (nx.type == TOK_IDENTIFIER && !strcmp(nx.text, "ref"))) {
-			view_access = (p->cur.type == TOK_MUT) ? 2 : 1;
+			parser_report_error_code(p, STILL_E_TYPE,
+				"immutable read-only is now the silent default; remove the 'read' keyword");
+			return t;
+		}
+	}
+	if (p->cur.type == TOK_MUT) {
+		Token nx = lexer_peek(p->lexer);
+		if (nx.type == TOK_LBRACKET || nx.type == TOK_STR ||
+		    (nx.type == TOK_IDENTIFIER && !strcmp(nx.text, "ref"))) {
+			view_access = 2;
 			parser_advance(p);
 		}
 	}
 	TokenType tok = p->cur.type;
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "Secret") &&
+	    lexer_peek(p->lexer).type == TOK_LANGLE) {
+		parser_advance(p);
+		parser_advance(p);
+		t = parser_type(p);
+		t->is_secret = 1;
+		parser_consume_type_end(p);
+		return t;
+	}
     if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text,"callback") && lexer_peek(p->lexer).type == TOK_LANGLE) {
         t->kind = TYPE_CALLBACK;
         parser_advance(p);
@@ -138,9 +153,14 @@ Type *parser_type(Parser *p) {
 		return t;
 	}
 	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }
-	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "Vec") &&
+	if (tok == TOK_IDENTIFIER &&
+	    (!strcmp(p->cur.text, "Vec") || !strcmp(p->cur.text, "Heap") ||
+	     !strcmp(p->cur.text, "Shared") || !strcmp(p->cur.text, "AtomicShared")) &&
 	    lexer_peek(p->lexer).type == TOK_LANGLE) {
-		t->kind = TYPE_VEC;
+		t->kind = !strcmp(p->cur.text, "Vec") ? TYPE_VEC :
+		          !strcmp(p->cur.text, "Heap") ? TYPE_HEAP :
+		          !strcmp(p->cur.text, "Shared") ? TYPE_SHARED :
+		          TYPE_ATOMIC_SHARED;
 		parser_advance(p);
 		parser_advance(p);
 		t->inner = parser_type(p);

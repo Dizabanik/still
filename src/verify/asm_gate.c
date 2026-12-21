@@ -1,0 +1,1663 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#include "still/asm_gate.h"
+#include <ctype.h>
+#include <errno.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+typedef struct {
+    uint64_t addr;
+    char *mnem;
+    char *ops;
+    int is_uncond_br;
+    int is_cond_br;
+    int is_tail_call;
+    int is_ret;
+    int is_dit_set1;
+    int is_dit_clear;
+    int is_isb;
+    int is_lfence;
+    int is_prologue;
+    int is_epilogue;
+    int has_br_target;
+    uint64_t br_target;
+    int is_stack_write;
+    int is_stack_zero;
+    uint64_t slot_key1;
+    int has_slot2;
+    uint64_t slot_key2;
+    uint32_t vec_def_mask;
+    uint32_t vec_zero_mask;
+    uint32_t gpr_def_mask;
+    uint32_t gpr_zero_mask;
+} AsmInsn;
+
+typedef struct {
+    const char *name;      /* normalized (leading '_' stripped on Mach-O) */
+    const char *raw_name;
+    uint64_t frame_bytes;
+    const char **callees;
+    uint32_t callee_count;
+    uint32_t callee_cap;
+    AsmInsn *insns;
+    uint32_t insn_count;
+    uint32_t insn_cap;
+    int has_trap;
+    const char *trap_detail;
+    int has_dyn_alloca;
+    int has_indirect;
+    int has_ct_viol;
+    const char *ct_detail;
+    int has_dit_enable;
+    int has_stack_zero;
+} AsmFunc;
+
+static const char *norm_sym(const char *s) {
+    return (s && s[0] == '_' && s[1] != '_') ? s + 1 : s;
+}
+
+static char *trim_s(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+    return s;
+}
+
+static int is_trap_callee(const char *sym) {
+    const char *n = norm_sym(sym);
+    if (!n) return 0;
+    return !strcmp(n, "abort") || !strcmp(n, "wky_trap") ||
+           !strcmp(n, "__builtin_trap") || !strcmp(n, "__stack_chk_fail") ||
+           !strcmp(n, "___stack_chk_fail") || !strcmp(n, "exit") ||
+           !strcmp(n, "_exit");
+}
+
+/* Compiler-synthesized helper calls that break constant-time or require auditing. */
+static int is_ct_unsafe_helper(const char *sym) {
+    const char *n = norm_sym(sym);
+    if (!n) return 0;
+    return !strcmp(n, "memcpy") || !strcmp(n, "memmove") || !strcmp(n, "memset") ||
+           !strcmp(n, "__divti3") || !strcmp(n, "__udivti3") ||
+           !strcmp(n, "__divdi3") || !strcmp(n, "__udivdi3") ||
+           !strcmp(n, "__modti3") || !strcmp(n, "__umodti3") ||
+           !strncmp(n, "__aeabi_idiv", 12) || !strncmp(n, "__aeabi_uidiv", 13);
+}
+
+static int is_stack_probe_helper(const char *sym) {
+    const char *n = norm_sym(sym);
+    if (!n) return 0;
+    return !strcmp(n, "__chkstk") || !strcmp(n, "___chkstk_darwin") ||
+           !strcmp(n, "__probe_stack");
+}
+
+static int parse_imm_val(const char *s, uint64_t *out) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '#' || *s == '$') s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    if (!isdigit((unsigned char)*s)) return 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (end == s) return 0;
+    (void)neg;
+    *out = v;
+    return 1;
+}
+
+static const char *extract_branch_target(Arena *arena, const char *ops, int *is_intra_offset) {
+    if (is_intra_offset) *is_intra_offset = 0;
+    const char *lt = strchr(ops, '<');
+    const char *gt = lt ? strchr(lt + 1, '>') : NULL;
+    if (lt && gt && gt > lt + 1) {
+        size_t len = (size_t)(gt - lt - 1);
+        char *nm = arena_alloc(arena, len + 1);
+        memcpy(nm, lt + 1, len);
+        nm[len] = '\0';
+        char *plus = strchr(nm, '+');
+        if (plus) {
+            if (is_intra_offset) *is_intra_offset = 1;
+            *plus = '\0';
+        }
+        return arena_strdup(arena, norm_sym(nm));
+    }
+    /* Fallback: trailing symbol token (e.g. `bl _abort`). */
+    const char *end = ops + strlen(ops);
+    while (end > ops && isspace((unsigned char)end[-1])) end--;
+    const char *start = end;
+    while (start > ops && (isalnum((unsigned char)start[-1]) || start[-1] == '_' || start[-1] == '.'))
+        start--;
+    if (end > start && !isdigit((unsigned char)*start)) {
+        size_t len = (size_t)(end - start);
+        char *nm = arena_alloc(arena, len + 1);
+        memcpy(nm, start, len);
+        nm[len] = '\0';
+        return arena_strdup(arena, norm_sym(nm));
+    }
+    return NULL;
+}
+
+static void add_callee(Arena *arena, AsmFunc *fn, const char *callee) {
+    if (!callee || !*callee) return;
+    for (uint32_t i = 0; i < fn->callee_count; ++i)
+        if (!strcmp(fn->callees[i], callee)) return;
+    if (fn->callee_count == fn->callee_cap) {
+        uint32_t nc = fn->callee_cap ? fn->callee_cap * 2 : 8;
+        const char **arr = arena_alloc(arena, sizeof(*arr) * nc);
+        if (fn->callee_count) memcpy(arr, fn->callees, sizeof(*arr) * fn->callee_count);
+        fn->callees = arr;
+        fn->callee_cap = nc;
+    }
+    fn->callees[fn->callee_count++] = callee;
+}
+
+typedef struct {
+    uint64_t addr;
+    const char *name;
+    int is_global;
+} SymMap;
+
+static int parse_symtab_line(Arena *arena, const char *line, SymMap *out) {
+    /* e.g. `0000000000000000 g     F __TEXT,__text _mask`
+     * or   `0000000000000000 g     F .text  0000000000000015 mask` */
+    if (!isxdigit((unsigned char)line[0])) return 0;
+    char *end = NULL;
+    unsigned long long addr = strtoull(line, &end, 16);
+    if (end == line || (*end != ' ' && *end != '\t')) return 0;
+    if (!strstr(end, " F ")) return 0;
+    int is_global = (strstr(end, " g ") != NULL);
+    /* Last whitespace-delimited token is the symbol name. */
+    const char *p = line + strlen(line);
+    while (p > line && isspace((unsigned char)p[-1])) p--;
+    const char *s = p;
+    while (s > line && !isspace((unsigned char)s[-1])) s--;
+    if (p <= s) return 0;
+    size_t len = (size_t)(p - s);
+    char *nm = arena_alloc(arena, len + 1);
+    memcpy(nm, s, len);
+    nm[len] = '\0';
+    if (!strncmp(nm, "ltmp", 4) && isdigit((unsigned char)nm[4])) return 0;
+    out->addr = addr;
+    out->name = nm;
+    out->is_global = is_global;
+    return 1;
+}
+
+static const char *lookup_sym_addr(const SymMap *syms, uint32_t count, uint64_t addr) {
+    const char *best = NULL;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (syms[i].addr != addr) continue;
+        if (syms[i].is_global) return syms[i].name;
+        if (!best) best = syms[i].name;
+    }
+    return best;
+}
+
+static const char *parse_reloc_target(Arena *arena, const char *line) {
+    if (!strstr(line, "RELOC_BRANCH") && !strstr(line, "R_X86_64_PLT32") &&
+        !strstr(line, "R_X86_64_PC32") && !strstr(line, "R_AARCH64_CALL26") &&
+        !strstr(line, "R_AARCH64_JUMP26"))
+        return NULL;
+    const char *p = line + strlen(line);
+    while (p > line && isspace((unsigned char)p[-1])) p--;
+    const char *s = p;
+    while (s > line && !isspace((unsigned char)s[-1])) s--;
+    if (p <= s) return NULL;
+    size_t len = (size_t)(p - s);
+    char *nm = arena_alloc(arena, len + 1);
+    memcpy(nm, s, len);
+    nm[len] = '\0';
+    char *add = strpbrk(nm, "+-");
+    if (add) *add = '\0';
+    return *nm ? arena_strdup(arena, norm_sym(nm)) : NULL;
+}
+
+static int parse_sym_header(const char *line, uint64_t *addr_out, char *out, size_t cap) {
+    /* Matches llvm-objdump headers: `0000000000000000 <_foo>:` or `<_foo>:` */
+    const char *lt = strchr(line, '<');
+    const char *gt = lt ? strchr(lt + 1, '>') : NULL;
+    if (!lt || !gt || gt[1] != ':') return 0;
+    if (addr_out) {
+        *addr_out = 0;
+        const char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (isxdigit((unsigned char)*p)) *addr_out = strtoull(p, NULL, 16);
+    }
+    size_t len = (size_t)(gt - lt - 1);
+    if (!len || len + 1 >= cap) return 0;
+    memcpy(out, lt + 1, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static WkyAsmArch detect_arch(const char *text, WkyAsmArch hint) {
+    if (hint != WKY_ASM_ARCH_UNKNOWN) return hint;
+    if (strstr(text, "arm64") || strstr(text, "aarch64")) return WKY_ASM_ARCH_ARM64;
+    if (strstr(text, "x86-64") || strstr(text, "x86_64") || strstr(text, "%rsp") || strstr(text, "%rbp"))
+        return WKY_ASM_ARCH_X86_64;
+    if (strstr(text, "sp, sp") || strstr(text, "\tret\n") || strstr(text, " stp\t") || strstr(text, " bl\t"))
+        return WKY_ASM_ARCH_ARM64;
+    return WKY_ASM_ARCH_UNKNOWN;
+}
+
+static int parse_insn_line_ex(char *line, uint64_t *addr_out,
+                              char **mnem_out, char **ops_out) {
+    if (addr_out) *addr_out = 0;
+    line = trim_s(line);
+    if (!*line) return 0;
+    /* Skip address prefix up to ':' if present. */
+    char *colon = strchr(line, ':');
+    if (!colon) return 0;
+    if (addr_out && isxdigit((unsigned char)*line))
+        *addr_out = strtoull(line, NULL, 16);
+    char *p = colon + 1;
+    while (*p && isspace((unsigned char)*p)) p++;
+    /* Skip raw hex encoding bytes (e.g. "a9be7bfd" or "48 83 ec 20"). */
+    while (*p) {
+        char *s = p;
+        while (*p && isxdigit((unsigned char)*p)) p++;
+        size_t len = (size_t)(p - s);
+        if ((len == 2 || len == 8 || len == 4) && (*p == ' ' || *p == '\t')) {
+            while (*p && isspace((unsigned char)*p)) p++;
+            /* Keep skipping only if next token is also 2-hex-digit byte or tabs follow */
+            if (len == 8) break;
+            continue;
+        }
+        p = s;
+        break;
+    }
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p || !isalpha((unsigned char)*p)) return 0;
+    char *m = p;
+    while (*p && !isspace((unsigned char)*p)) p++;
+    if (*p) *p++ = '\0';
+    while (*p && isspace((unsigned char)*p)) p++;
+    /* Strip trailing comments (`//` or `;` or `# `). */
+    char *c1 = strstr(p, "//");
+    if (c1) *c1 = '\0';
+    char *c2 = strchr(p, ';');
+    if (c2) *c2 = '\0';
+    *mnem_out = m;
+    *ops_out = trim_s(p);
+    return 1;
+}
+
+static int parse_arm64_stack_slots(const char *mnem, const char *ops,
+                                   uint64_t *k1, int *has2, uint64_t *k2) {
+    *has2 = 0;
+    const char *b = strstr(ops, "[sp");
+    uint64_t base_tag = 0;
+    if (!b) {
+        b = strstr(ops, "[x29");
+        if (!b) return 0;
+        base_tag = (1ULL << 63);
+    }
+    int64_t off = 0;
+    const char *comma = strchr(b, ',');
+    const char *rb = strchr(b, ']');
+    if (comma && rb && comma < rb) {
+        const char *q = comma + 1;
+        while (*q && (*q == ' ' || *q == '\t' || *q == '#')) q++;
+        off = strtoll(q, NULL, 0);
+    }
+    /* Encode signed offset biased by 2^31 so negative [x29, #-8] never collides. */
+    uint64_t enc = base_tag | (uint64_t)((int64_t)off + (1LL << 31));
+    *k1 = enc;
+    if (!strcmp(mnem, "stp")) {
+        int step = (ops[0] == 'w') ? 4 : ((ops[0] == 'q') ? 16 : 8);
+        *has2 = 1;
+        *k2 = base_tag | (uint64_t)((int64_t)(off + step) + (1LL << 31));
+    }
+    return 1;
+}
+
+static int is_arm64_frame_record_pair(const char *ops) {
+    return strstr(ops, "x29, x30") != NULL;
+}
+
+static int parse_vec_reg_num(const char *tok) {
+    if (!tok || !*tok) return -1;
+    char c = (char)tolower((unsigned char)tok[0]);
+    if (c != 'v' && c != 'q' && c != 'd' && c != 's' && c != 'h' && c != 'b') return -1;
+    if (!isdigit((unsigned char)tok[1])) return -1;
+    char *end = NULL;
+    long n = strtol(tok + 1, &end, 10);
+    if (n < 0 || n > 31) return -1;
+    if (*end == '\0' || *end == '.' || *end == ',' || *end == ' ' || *end == '\t' || *end == ']')
+        return (int)n;
+    return -1;
+}
+
+static void classify_arm64_vec(const char *mnem, const char *ops,
+                               uint32_t *def_mask, uint32_t *zero_mask) {
+    *def_mask = 0;
+    *zero_mask = 0;
+    /* Only consider instructions whose first operand is a vector/FP register. */
+    if (!strcmp(mnem, "str") || !strcmp(mnem, "stp") || !strcmp(mnem, "stur") ||
+        !strcmp(mnem, "cmp") || !strcmp(mnem, "fcmp") || !strcmp(mnem, "fcmpe") ||
+        !strcmp(mnem, "st1") || !strcmp(mnem, "st2"))
+        return;
+    const char *p = ops;
+    while (*p && isspace((unsigned char)*p)) p++;
+    int dst = parse_vec_reg_num(p);
+    if (dst < 0) return;
+    uint32_t bit = 1u << (unsigned)dst;
+    /* Detect guaranteed zeroing patterns for NEON/FP registers.
+     * Note: llvm-objdump emits `movi.2d v0, #0000000000000000` on Mach-O ARM64. */
+    if (!strcmp(mnem, "movi") || !strncmp(mnem, "movi.", 5)) {
+        const char *c = strchr(p, ',');
+        if (c) {
+            c++;
+            while (*c && (*c == ' ' || *c == '\t' || *c == '#')) c++;
+            char *end = NULL;
+            unsigned long long v = strtoull(c, &end, 0);
+            if (end > c && v == 0ULL) {
+                *zero_mask = bit;
+                return;
+            }
+        }
+    } else if (!strcmp(mnem, "eor") || !strncmp(mnem, "eor.", 4)) {
+        const char *c1 = strchr(p, ',');
+        const char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+        if (c1 && c2) {
+            const char *s1 = c1 + 1; while (*s1 && isspace((unsigned char)*s1)) s1++;
+            const char *s2 = c2 + 1; while (*s2 && isspace((unsigned char)*s2)) s2++;
+            if (parse_vec_reg_num(s1) == dst && parse_vec_reg_num(s2) == dst) {
+                *zero_mask = bit;
+                return;
+            }
+        }
+    } else if ((!strcmp(mnem, "fmov") || !strcmp(mnem, "dup")) &&
+               (strstr(p, "xzr") || strstr(p, "wzr"))) {
+        *zero_mask = bit;
+        return;
+    }
+    *def_mask = bit;
+}
+
+static int parse_arm64_caller_gpr(const char *tok) {
+    if (!tok || !*tok) return -1;
+    char c = (char)tolower((unsigned char)tok[0]);
+    if (c != 'x' && c != 'w') return -1;
+    if (!isdigit((unsigned char)tok[1])) return -1;
+    char *end = NULL;
+    long n = strtol(tok + 1, &end, 10);
+    /* Non-return caller-saved GPRs on ARM64: x1..x17 / w1..w17 (x0 is return reg, x18 platform). */
+    if (n < 1 || n > 17) return -1;
+    if (*end == '\0' || *end == ',' || *end == ' ' || *end == '\t' || *end == ']')
+        return (int)n;
+    return -1;
+}
+
+static int is_arm64_zero_reg(const char *tok) {
+    return (!strncmp(tok, "xzr", 3) || !strncmp(tok, "wzr", 3)) &&
+           (tok[3] == '\0' || tok[3] == ',' || isspace((unsigned char)tok[3]));
+}
+
+static void classify_arm64_gpr(const char *mnem, const char *ops,
+                               uint32_t *def_mask, uint32_t *zero_mask) {
+    *def_mask = 0;
+    *zero_mask = 0;
+    if (!strcmp(mnem, "str") || !strcmp(mnem, "stp") || !strcmp(mnem, "stur") ||
+        !strcmp(mnem, "strb") || !strcmp(mnem, "strh") || !strcmp(mnem, "stlr") ||
+        !strcmp(mnem, "cmp") || !strcmp(mnem, "cmn") || !strcmp(mnem, "tst") ||
+        !strcmp(mnem, "cbz") || !strcmp(mnem, "cbnz") || !strcmp(mnem, "tbz") ||
+        !strcmp(mnem, "tbnz") || !strcmp(mnem, "b") || !strncmp(mnem, "b.", 2) ||
+        !strcmp(mnem, "bl") || !strcmp(mnem, "blr") || !strcmp(mnem, "br") ||
+        !strcmp(mnem, "braa") || !strcmp(mnem, "brab") || !strcmp(mnem, "msr") ||
+        !strcmp(mnem, "ret") || !strcmp(mnem, "prfm"))
+        return;
+    const char *p = ops;
+    while (*p && isspace((unsigned char)*p)) p++;
+    int dst = parse_arm64_caller_gpr(p);
+    if (!strcmp(mnem, "ldp")) {
+        if (dst >= 1) *def_mask |= (1u << (unsigned)dst);
+        const char *c1 = strchr(p, ',');
+        if (c1) {
+            c1++; while (*c1 && isspace((unsigned char)*c1)) c1++;
+            int dst2 = parse_arm64_caller_gpr(c1);
+            if (dst2 >= 1) *def_mask |= (1u << (unsigned)dst2);
+        }
+        return;
+    }
+    if (dst < 1) return;
+    uint32_t bit = 1u << (unsigned)dst;
+    const char *c1 = strchr(p, ',');
+    if (c1) {
+        const char *s1 = c1 + 1;
+        while (*s1 && isspace((unsigned char)*s1)) s1++;
+        if (!strcmp(mnem, "mov") || !strcmp(mnem, "movz")) {
+            if (is_arm64_zero_reg(s1)) { *zero_mask = bit; return; }
+            if (*s1 == '#') {
+                char *end = NULL;
+                unsigned long long v = strtoull(s1 + 1, &end, 0);
+                if (end > s1 + 1 && v == 0ULL) { *zero_mask = bit; return; }
+            }
+        } else if (!strcmp(mnem, "eor") || !strcmp(mnem, "sub")) {
+            const char *c2 = strchr(s1, ',');
+            if (c2) {
+                const char *s2 = c2 + 1; while (*s2 && isspace((unsigned char)*s2)) s2++;
+                if (parse_arm64_caller_gpr(s1) == dst && parse_arm64_caller_gpr(s2) == dst) {
+                    *zero_mask = bit;
+                    return;
+                }
+            }
+        } else if (!strcmp(mnem, "orr")) {
+            const char *c2 = strchr(s1, ',');
+            if (c2) {
+                const char *s2 = c2 + 1; while (*s2 && isspace((unsigned char)*s2)) s2++;
+                if (is_arm64_zero_reg(s1) && is_arm64_zero_reg(s2)) {
+                    *zero_mask = bit;
+                    return;
+                }
+            }
+        }
+    }
+    *def_mask = bit;
+}
+
+/* --- x86-64 AT&T syntax classifiers (for DOITM + all-exit-path CFG parity) --- */
+static int parse_x86_caller_gpr(const char *tok) {
+    if (!tok || tok[0] != '%') return -1;
+    char reg[16];
+    size_t i = 0;
+    const char *p = tok + 1;
+    while (*p && isalnum((unsigned char)*p) && i + 1 < sizeof(reg))
+        reg[i++] = (char)tolower((unsigned char)*p++);
+    reg[i] = '\0';
+    if (*p != '\0' && *p != ',' && !isspace((unsigned char)*p)) return -1;
+    if (!strcmp(reg, "rcx") || !strcmp(reg, "ecx") || !strcmp(reg, "cx") || !strcmp(reg, "cl")) return 0;
+    if (!strcmp(reg, "rdx") || !strcmp(reg, "edx") || !strcmp(reg, "dx") || !strcmp(reg, "dl")) return 1;
+    if (!strcmp(reg, "rsi") || !strcmp(reg, "esi") || !strcmp(reg, "si") || !strcmp(reg, "sil")) return 2;
+    if (!strcmp(reg, "rdi") || !strcmp(reg, "edi") || !strcmp(reg, "di") || !strcmp(reg, "dil")) return 3;
+    if (!strcmp(reg, "r8")  || !strcmp(reg, "r8d") || !strcmp(reg, "r8w") || !strcmp(reg, "r8b")) return 4;
+    if (!strcmp(reg, "r9")  || !strcmp(reg, "r9d") || !strcmp(reg, "r9w") || !strcmp(reg, "r9b")) return 5;
+    if (!strcmp(reg, "r10") || !strcmp(reg, "r10d") || !strcmp(reg, "r10w") || !strcmp(reg, "r10b")) return 6;
+    if (!strcmp(reg, "r11") || !strcmp(reg, "r11d") || !strcmp(reg, "r11w") || !strcmp(reg, "r11b")) return 7;
+    return -1;
+}
+
+static int parse_x86_xmm_reg(const char *tok) {
+    if (!tok || tok[0] != '%') return -1;
+    char pfx = (char)tolower((unsigned char)tok[1]);
+    if ((pfx != 'x' && pfx != 'y' && pfx != 'z') ||
+        tolower((unsigned char)tok[2]) != 'm' || tolower((unsigned char)tok[3]) != 'm')
+        return -1;
+    if (!isdigit((unsigned char)tok[4])) return -1;
+    char *end = NULL;
+    long n = strtol(tok + 4, &end, 10);
+    if (n < 0 || n > 31) return -1;
+    if (*end == '\0' || *end == ',' || isspace((unsigned char)*end)) return (int)n;
+    return -1;
+}
+
+static const char *last_operand_top(const char *ops) {
+    int paren = 0;
+    const char *last = ops;
+    for (const char *p = ops; *p; ++p) {
+        if (*p == '(') paren++;
+        else if (*p == ')' && paren > 0) paren--;
+        else if (*p == ',' && paren == 0) last = p + 1;
+    }
+    while (*last && isspace((unsigned char)*last)) last++;
+    return last;
+}
+
+static int parse_x86_stack_slot(const char *op, uint64_t *key_out) {
+    const char *lp = strchr(op, '(');
+    if (!lp) return 0;
+    uint64_t base_tag = 0;
+    if (strstr(lp, "%rbp")) base_tag = (1ULL << 63);
+    else if (!strstr(lp, "%rsp")) return 0;
+    int64_t off = 0;
+    if (lp > op) {
+        char buf[32];
+        size_t len = (size_t)(lp - op);
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        memcpy(buf, op, len);
+        buf[len] = '\0';
+        off = strtoll(buf, NULL, 0);
+    }
+    *key_out = base_tag | (uint64_t)(off + (1LL << 31));
+    return 1;
+}
+
+static void classify_x86_regs_and_stack(const char *mnem, const char *ops, AsmInsn *ai) {
+    if (!strcmp(mnem, "cmp") || !strcmp(mnem, "cmpl") || !strcmp(mnem, "cmpq") ||
+        !strcmp(mnem, "test") || !strcmp(mnem, "testl") || !strcmp(mnem, "testq") ||
+        !strcmp(mnem, "push") || !strcmp(mnem, "pushq") || !strcmp(mnem, "pop") ||
+        !strcmp(mnem, "popq") || !strcmp(mnem, "call") || !strcmp(mnem, "callq") ||
+        !strcmp(mnem, "jmp") || !strcmp(mnem, "jmpq") || mnem[0] == 'j' ||
+        !strcmp(mnem, "ret") || !strcmp(mnem, "retq") || !strcmp(mnem, "lfence"))
+        return;
+
+    const char *dst = last_operand_top(ops);
+    const char *src = ops;
+    while (*src && isspace((unsigned char)*src)) src++;
+
+    /* Stack slot writes / zeroes in AT&T syntax (`dst` is `off(%rbp|%rsp)`). */
+    if (strchr(dst, '(')) {
+        uint64_t sk = 0;
+        if (parse_x86_stack_slot(dst, &sk)) {
+            ai->slot_key1 = sk;
+            int is_zero_imm = (src[0] == '$' && strtoull(src + 1, NULL, 0) == 0ULL &&
+                               isdigit((unsigned char)src[1]));
+            if ((!strncmp(mnem, "mov", 3)) && is_zero_imm) {
+                ai->is_stack_zero = 1;
+            } else {
+                ai->is_stack_write = 1;
+            }
+        }
+        return;
+    }
+
+    /* XMM/YMM/ZMM vector registers (`dst` is `%xmmN`). */
+    int xd = parse_x86_xmm_reg(dst);
+    if (xd >= 0) {
+        uint32_t bit = 1u << (unsigned)xd;
+        if (!strcmp(mnem, "pxor") || !strcmp(mnem, "xorps") || !strcmp(mnem, "xorpd")) {
+            if (parse_x86_xmm_reg(src) == xd) { ai->vec_zero_mask = bit; return; }
+        } else if (!strcmp(mnem, "vpxor") || !strcmp(mnem, "vxorps") || !strcmp(mnem, "vxorpd")) {
+            int s1 = parse_x86_xmm_reg(src);
+            const char *c1 = strchr(src, ',');
+            if (c1) {
+                c1++; while (*c1 && isspace((unsigned char)*c1)) c1++;
+                if (s1 >= 0 && parse_x86_xmm_reg(c1) == s1) { ai->vec_zero_mask = bit; return; }
+            }
+        }
+        ai->vec_def_mask = bit;
+        return;
+    }
+
+    /* Non-return caller-saved GPRs (`rcx, rdx, rsi, rdi, r8..r11`). */
+    int gd = parse_x86_caller_gpr(dst);
+    if (gd >= 0) {
+        uint32_t bit = 1u << (unsigned)gd;
+        if (!strcmp(mnem, "xor") || !strcmp(mnem, "xorl") || !strcmp(mnem, "xorq") ||
+            !strcmp(mnem, "sub") || !strcmp(mnem, "subl") || !strcmp(mnem, "subq")) {
+            if (parse_x86_caller_gpr(src) == gd) { ai->gpr_zero_mask = bit; return; }
+        } else if (!strcmp(mnem, "mov") || !strcmp(mnem, "movl") || !strcmp(mnem, "movq")) {
+            if (src[0] == '$' && isdigit((unsigned char)src[1]) && strtoull(src + 1, NULL, 0) == 0ULL) {
+                ai->gpr_zero_mask = bit;
+                return;
+            }
+        }
+        ai->gpr_def_mask = bit;
+    }
+}
+
+static int parse_hex_branch_addr(const char *ops, uint64_t *addr_out) {
+    /* Matches `0x1c`, `1c <foo+0x1c>`, etc. (last hex token before `<` or end). */
+    const char *lt = strchr(ops, '<');
+    const char *end = lt ? lt : (ops + strlen(ops));
+    while (end > ops && isspace((unsigned char)end[-1])) end--;
+    const char *s = end;
+    while (s > ops && !isspace((unsigned char)s[-1]) && s[-1] != ',') s--;
+    if (end <= s) return 0;
+    if (s + 2 < end && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    if (!isxdigit((unsigned char)*s)) return 0;
+    char buf[32];
+    size_t len = (size_t)(end - s);
+    if (len >= sizeof(buf)) return 0;
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+    for (size_t i = 0; i < len; ++i)
+        if (!isxdigit((unsigned char)buf[i])) return 0;
+    *addr_out = strtoull(buf, NULL, 16);
+    return 1;
+}
+
+static void add_func_insn(Arena *arena, AsmFunc *fn, const AsmInsn *in) {
+    if (fn->insn_count == fn->insn_cap) {
+        uint32_t nc = fn->insn_cap ? fn->insn_cap * 2 : 32;
+        AsmInsn *arr = arena_alloc(arena, sizeof(*arr) * nc);
+        if (fn->insn_count) memcpy(arr, fn->insns, sizeof(*arr) * fn->insn_count);
+        fn->insns = arr;
+        fn->insn_cap = nc;
+    }
+    fn->insns[fn->insn_count++] = *in;
+}
+
+static int find_insn_by_addr(const AsmFunc *fn, uint64_t addr) {
+    for (uint32_t i = 0; i < fn->insn_count; ++i)
+        if (fn->insns[i].addr == addr) return (int)i;
+    return -1;
+}
+
+static int slot_index_of(uint64_t *table, uint32_t *count, uint64_t key) {
+    for (uint32_t i = 0; i < *count; ++i)
+        if (table[i] == key) return (int)i;
+    if (*count >= 64) return -1;
+    table[*count] = key;
+    return (int)((*count)++);
+}
+
+/* CFG-based ARM64 DIT ordering/dominance + tail-call ban + all-exit-path stack, NEON & GPR scrubbing. */
+static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
+                                        int check_dit, int check_scrub,
+                                        char *err_buf, size_t err_cap) {
+    uint32_t n = af->insn_count;
+    if (n == 0) return WKY_ASM_OK;
+
+    /* 1. Identify basic block leaders. */
+    unsigned char *is_leader = arena_alloc(arena, n);
+    memset(is_leader, 0, n);
+    is_leader[0] = 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const AsmInsn *in = &af->insns[i];
+        if (in->is_cond_br || in->is_uncond_br || in->is_ret || in->is_tail_call) {
+            if (i + 1 < n) is_leader[i + 1] = 1;
+            if ((in->is_cond_br || in->is_uncond_br) && in->has_br_target) {
+                int tgt = find_insn_by_addr(af, in->br_target);
+                if (tgt >= 0) is_leader[tgt] = 1;
+            }
+        }
+    }
+    uint32_t *bb_of = arena_alloc(arena, sizeof(*bb_of) * n);
+    uint32_t *bb_start = arena_alloc(arena, sizeof(*bb_start) * n);
+    uint32_t *bb_end = arena_alloc(arena, sizeof(*bb_end) * n);
+    uint32_t bc = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (is_leader[i]) {
+            if (bc > 0) bb_end[bc - 1] = i;
+            bb_start[bc++] = i;
+        }
+        bb_of[i] = bc - 1;
+    }
+    bb_end[bc - 1] = n;
+
+    /* Map distinct stack slots (up to 64); fail closed on overflow. */
+    uint64_t slot_keys[64];
+    uint32_t slot_cnt = 0;
+    int slot_overflow = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const AsmInsn *in = &af->insns[i];
+        if (in->is_stack_write || in->is_stack_zero) {
+            if (slot_index_of(slot_keys, &slot_cnt, in->slot_key1) < 0) slot_overflow = 1;
+            if (in->has_slot2 && slot_index_of(slot_keys, &slot_cnt, in->slot_key2) < 0) slot_overflow = 1;
+        }
+    }
+    if (check_scrub && slot_overflow) {
+        snprintf(err_buf, err_cap,
+                 "asm-gate: @secret function '%s' exceeds 64 tracked stack slots (fail-closed)", af->name);
+        return WKY_ASM_CT_VIOLATION;
+    }
+
+    /* 2. Build successor lists (max 2 successors per basic block). */
+    int32_t *succ0 = arena_alloc(arena, sizeof(*succ0) * bc);
+    int32_t *succ1 = arena_alloc(arena, sizeof(*succ1) * bc);
+    for (uint32_t b = 0; b < bc; ++b) {
+        succ0[b] = -1; succ1[b] = -1;
+        const AsmInsn *last = &af->insns[bb_end[b] - 1];
+        if (last->is_ret || last->is_tail_call) {
+            continue;
+        } else if (last->is_uncond_br) {
+            if (last->has_br_target) {
+                int tgt = find_insn_by_addr(af, last->br_target);
+                if (tgt >= 0) succ0[b] = (int32_t)bb_of[tgt];
+            }
+        } else if (last->is_cond_br) {
+            if (b + 1 < bc) succ0[b] = (int32_t)(b + 1);
+            if (last->has_br_target) {
+                int tgt = find_insn_by_addr(af, last->br_target);
+                if (tgt >= 0) succ1[b] = (int32_t)bb_of[tgt];
+            }
+        } else {
+            if (b + 1 < bc) succ0[b] = (int32_t)(b + 1);
+        }
+    }
+
+    /* 3. Forward dataflow:
+     *    - dit_in/out:  0 = OFF, 1 = WAIT_ISB, 2 = ACTIVE (must-join = min)
+     *    - clear_in/out: whether `msr DIT, #0` already happened (may-join = max)
+     *    - dirty_slots: may-be-unscrubbed stack slots (union)
+     *    - dirty_vecs:  may-be-unscrubbed v0..v31 registers (union)
+     *    - dirty_gprs:  may-be-unscrubbed caller-saved non-return GPRs x1..x17 (union) */
+    int *reach = arena_alloc(arena, sizeof(*reach) * bc);
+    int *dit_in = arena_alloc(arena, sizeof(*dit_in) * bc);
+    int *dit_out = arena_alloc(arena, sizeof(*dit_out) * bc);
+    int *clr_in = arena_alloc(arena, sizeof(*clr_in) * bc);
+    int *clr_out = arena_alloc(arena, sizeof(*clr_out) * bc);
+    uint64_t *ds_in = arena_alloc(arena, sizeof(*ds_in) * bc);
+    uint64_t *ds_out = arena_alloc(arena, sizeof(*ds_out) * bc);
+    uint32_t *dv_in = arena_alloc(arena, sizeof(*dv_in) * bc);
+    uint32_t *dv_out = arena_alloc(arena, sizeof(*dv_out) * bc);
+    uint32_t *dg_in = arena_alloc(arena, sizeof(*dg_in) * bc);
+    uint32_t *dg_out = arena_alloc(arena, sizeof(*dg_out) * bc);
+    memset(reach, 0, sizeof(*reach) * bc);
+    memset(dit_in, 0, sizeof(*dit_in) * bc);
+    memset(dit_out, 0, sizeof(*dit_out) * bc);
+    memset(clr_in, 0, sizeof(*clr_in) * bc);
+    memset(clr_out, 0, sizeof(*clr_out) * bc);
+    memset(ds_in, 0, sizeof(*ds_in) * bc);
+    memset(ds_out, 0, sizeof(*ds_out) * bc);
+    memset(dv_in, 0, sizeof(*dv_in) * bc);
+    memset(dv_out, 0, sizeof(*dv_out) * bc);
+    memset(dg_in, 0, sizeof(*dg_in) * bc);
+    memset(dg_out, 0, sizeof(*dg_out) * bc);
+    reach[0] = 1;
+
+    int changed = 1;
+    for (uint32_t iter = 0; iter < bc * 8 + 16 && changed; ++iter) {
+        changed = 0;
+        for (uint32_t b = 0; b < bc; ++b) {
+            if (!reach[b]) continue;
+            int d = dit_in[b];
+            int c = clr_in[b];
+            uint64_t ds = ds_in[b];
+            uint32_t dv = dv_in[b];
+            uint32_t dg = dg_in[b];
+            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                const AsmInsn *in = &af->insns[i];
+                if (in->is_dit_set1) { if (d == 0) d = 1; }
+                else if (in->is_isb) { if (d == 1) d = 2; }
+                else if (in->is_dit_clear) { d = 0; c = 1; }
+                if (in->is_stack_zero) {
+                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                    if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
+                    if (in->has_slot2) {
+                        int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
+                        if (s2 >= 0) ds &= ~(1ULL << (unsigned)s2);
+                    }
+                } else if (in->is_stack_write) {
+                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                    if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
+                    if (in->has_slot2) {
+                        int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
+                        if (s2 >= 0) ds |= (1ULL << (unsigned)s2);
+                    }
+                }
+                dv &= ~in->vec_zero_mask;
+                dv |= in->vec_def_mask;
+                dg &= ~in->gpr_zero_mask;
+                dg |= in->gpr_def_mask;
+            }
+            dit_out[b] = d; clr_out[b] = c; ds_out[b] = ds; dv_out[b] = dv; dg_out[b] = dg;
+            int32_t succs[2] = { succ0[b], succ1[b] };
+            for (int si = 0; si < 2; ++si) {
+                int32_t t = succs[si];
+                if (t < 0) continue;
+                if (!reach[t]) {
+                    reach[t] = 1;
+                    dit_in[t] = d; clr_in[t] = c; ds_in[t] = ds; dv_in[t] = dv; dg_in[t] = dg;
+                    changed = 1;
+                } else {
+                    int nd = d < dit_in[t] ? d : dit_in[t];
+                    int nc = clr_in[t] | c;
+                    uint64_t nds = ds_in[t] | ds;
+                    uint32_t ndv = dv_in[t] | dv;
+                    uint32_t ndg = dg_in[t] | dg;
+                    if (nd != dit_in[t] || nc != clr_in[t] || nds != ds_in[t] ||
+                        ndv != dv_in[t] || ndg != dg_in[t]) {
+                        dit_in[t] = nd; clr_in[t] = nc; ds_in[t] = nds; dv_in[t] = ndv; dg_in[t] = ndg;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 4. Check every reachable instruction, forbid tail calls, and verify every `ret` exit path. */
+    for (uint32_t b = 0; b < bc; ++b) {
+        if (!reach[b]) continue;
+        int d = dit_in[b];
+        int c = clr_in[b];
+        uint64_t ds = ds_in[b];
+        uint32_t dv = dv_in[b];
+        uint32_t dg = dg_in[b];
+        for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+            const AsmInsn *in = &af->insns[i];
+            if (in->is_tail_call) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret function '%s' performs tail-call jump '%s %s' (forbidden: bypasses exit scrubbing)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (in->is_dit_set1) {
+                if (d == 0) d = 1;
+                continue;
+            }
+            if (in->is_isb) {
+                if (d == 1) d = 2;
+                continue;
+            }
+            if (in->is_dit_clear) {
+                if (check_dit && (ds != 0 || dv != 0 || dg != 0)) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: '%s' clears DIT (`msr DIT, #0`) before scrubbing completes",
+                             af->name);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                d = 0; c = 1;
+                continue;
+            }
+            if (in->is_stack_zero) {
+                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
+                if (in->has_slot2) {
+                    int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
+                    if (s2 >= 0) ds &= ~(1ULL << (unsigned)s2);
+                }
+            } else if (in->is_stack_write) {
+                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
+                if (in->has_slot2) {
+                    int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
+                    if (s2 >= 0) ds |= (1ULL << (unsigned)s2);
+                }
+            }
+            dv &= ~in->vec_zero_mask;
+            dv |= in->vec_def_mask;
+            dg &= ~in->gpr_zero_mask;
+            dg |= in->gpr_def_mask;
+
+            if (in->is_ret) {
+                if (check_dit && !c && d != 2) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: '%s' returns without active ARM64 DIT (`msr DIT, #1` followed by `isb`)",
+                             af->name);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (dv != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret function '%s' returns with unscrubbed NEON/vector register mask 0x%x",
+                             af->name, dv);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (check_scrub && dg != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret function '%s' returns with unscrubbed caller-saved GPR mask 0x%x",
+                             af->name, dg);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (check_scrub && ds != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret function '%s' has exit path leaving %u stack slot(s) unscrubbed before ret",
+                             af->name, (unsigned)__builtin_popcountll(ds));
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                continue;
+            }
+            if (check_dit) {
+                if (in->is_prologue && d == 0 && !c) continue;
+                if (in->is_epilogue && c && ds == 0 && dv == 0 && dg == 0) continue;
+                if (d != 2) {
+                    const char *why = c ? "DIT cleared before secret ops/scrubbing finished" :
+                                      (d == 1 ? "`msr DIT, #1` missing dominating `isb` barrier" :
+                                                "instruction executes before dominating `msr DIT, #1; isb`");
+                    snprintf(err_buf, err_cap, "asm-gate: '%s' violates ARM64 DIT at '%s': %s",
+                             af->name, in->mnem, why);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+            }
+        }
+    }
+    return WKY_ASM_OK;
+}
+
+/* CFG-based x86-64 DOITM parity: dominating `lfence` (under --check-dit), tail-call ban,
+ * and all-exit-path stack, XMM0..15 & caller-saved GPR scrubbing. */
+static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
+                                      int check_dit, int check_scrub,
+                                      char *err_buf, size_t err_cap) {
+    uint32_t n = af->insn_count;
+    if (n == 0) return WKY_ASM_OK;
+
+    unsigned char *is_leader = arena_alloc(arena, n);
+    memset(is_leader, 0, n);
+    is_leader[0] = 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const AsmInsn *in = &af->insns[i];
+        if (in->is_cond_br || in->is_uncond_br || in->is_ret || in->is_tail_call) {
+            if (i + 1 < n) is_leader[i + 1] = 1;
+            if ((in->is_cond_br || in->is_uncond_br) && in->has_br_target) {
+                int tgt = find_insn_by_addr(af, in->br_target);
+                if (tgt >= 0) is_leader[tgt] = 1;
+            }
+        }
+    }
+    uint32_t *bb_of = arena_alloc(arena, sizeof(*bb_of) * n);
+    uint32_t *bb_start = arena_alloc(arena, sizeof(*bb_start) * n);
+    uint32_t *bb_end = arena_alloc(arena, sizeof(*bb_end) * n);
+    uint32_t bc = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (is_leader[i]) {
+            if (bc > 0) bb_end[bc - 1] = i;
+            bb_start[bc++] = i;
+        }
+        bb_of[i] = bc - 1;
+    }
+    bb_end[bc - 1] = n;
+
+    uint64_t slot_keys[64];
+    uint32_t slot_cnt = 0;
+    int slot_overflow = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const AsmInsn *in = &af->insns[i];
+        if (in->is_stack_write || in->is_stack_zero) {
+            if (slot_index_of(slot_keys, &slot_cnt, in->slot_key1) < 0) slot_overflow = 1;
+        }
+    }
+    if (check_scrub && slot_overflow) {
+        snprintf(err_buf, err_cap,
+                 "asm-gate: @secret x86-64 function '%s' exceeds 64 tracked stack slots (fail-closed)", af->name);
+        return WKY_ASM_CT_VIOLATION;
+    }
+
+    int32_t *succ0 = arena_alloc(arena, sizeof(*succ0) * bc);
+    int32_t *succ1 = arena_alloc(arena, sizeof(*succ1) * bc);
+    for (uint32_t b = 0; b < bc; ++b) {
+        succ0[b] = -1; succ1[b] = -1;
+        const AsmInsn *last = &af->insns[bb_end[b] - 1];
+        if (last->is_ret || last->is_tail_call) {
+            continue;
+        } else if (last->is_uncond_br) {
+            if (last->has_br_target) {
+                int tgt = find_insn_by_addr(af, last->br_target);
+                if (tgt >= 0) succ0[b] = (int32_t)bb_of[tgt];
+            }
+        } else if (last->is_cond_br) {
+            if (b + 1 < bc) succ0[b] = (int32_t)(b + 1);
+            if (last->has_br_target) {
+                int tgt = find_insn_by_addr(af, last->br_target);
+                if (tgt >= 0) succ1[b] = (int32_t)bb_of[tgt];
+            }
+        } else {
+            if (b + 1 < bc) succ0[b] = (int32_t)(b + 1);
+        }
+    }
+
+    int *reach = arena_alloc(arena, sizeof(*reach) * bc);
+    int *lf_in = arena_alloc(arena, sizeof(*lf_in) * bc);
+    int *lf_out = arena_alloc(arena, sizeof(*lf_out) * bc);
+    uint64_t *ds_in = arena_alloc(arena, sizeof(*ds_in) * bc);
+    uint64_t *ds_out = arena_alloc(arena, sizeof(*ds_out) * bc);
+    uint32_t *dv_in = arena_alloc(arena, sizeof(*dv_in) * bc);
+    uint32_t *dv_out = arena_alloc(arena, sizeof(*dv_out) * bc);
+    uint32_t *dg_in = arena_alloc(arena, sizeof(*dg_in) * bc);
+    uint32_t *dg_out = arena_alloc(arena, sizeof(*dg_out) * bc);
+    memset(reach, 0, sizeof(*reach) * bc);
+    memset(lf_in, 0, sizeof(*lf_in) * bc);
+    memset(lf_out, 0, sizeof(*lf_out) * bc);
+    memset(ds_in, 0, sizeof(*ds_in) * bc);
+    memset(ds_out, 0, sizeof(*ds_out) * bc);
+    memset(dv_in, 0, sizeof(*dv_in) * bc);
+    memset(dv_out, 0, sizeof(*dv_out) * bc);
+    memset(dg_in, 0, sizeof(*dg_in) * bc);
+    memset(dg_out, 0, sizeof(*dg_out) * bc);
+    reach[0] = 1;
+
+    int changed = 1;
+    for (uint32_t iter = 0; iter < bc * 8 + 16 && changed; ++iter) {
+        changed = 0;
+        for (uint32_t b = 0; b < bc; ++b) {
+            if (!reach[b]) continue;
+            int lf = lf_in[b];
+            uint64_t ds = ds_in[b];
+            uint32_t dv = dv_in[b];
+            uint32_t dg = dg_in[b];
+            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                const AsmInsn *in = &af->insns[i];
+                if (in->is_lfence) lf = 1;
+                if (in->is_stack_zero) {
+                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                    if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
+                } else if (in->is_stack_write) {
+                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                    if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
+                }
+                dv &= ~in->vec_zero_mask;
+                dv |= in->vec_def_mask;
+                dg &= ~in->gpr_zero_mask;
+                dg |= in->gpr_def_mask;
+            }
+            lf_out[b] = lf; ds_out[b] = ds; dv_out[b] = dv; dg_out[b] = dg;
+            int32_t succs[2] = { succ0[b], succ1[b] };
+            for (int si = 0; si < 2; ++si) {
+                int32_t t = succs[si];
+                if (t < 0) continue;
+                if (!reach[t]) {
+                    reach[t] = 1;
+                    lf_in[t] = lf; ds_in[t] = ds; dv_in[t] = dv; dg_in[t] = dg;
+                    changed = 1;
+                } else {
+                    int nlf = lf < lf_in[t] ? lf : lf_in[t];
+                    uint64_t nds = ds_in[t] | ds;
+                    uint32_t ndv = dv_in[t] | dv;
+                    uint32_t ndg = dg_in[t] | dg;
+                    if (nlf != lf_in[t] || nds != ds_in[t] || ndv != dv_in[t] || ndg != dg_in[t]) {
+                        lf_in[t] = nlf; ds_in[t] = nds; dv_in[t] = ndv; dg_in[t] = ndg;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t b = 0; b < bc; ++b) {
+        if (!reach[b]) continue;
+        int lf = lf_in[b];
+        uint64_t ds = ds_in[b];
+        uint32_t dv = dv_in[b];
+        uint32_t dg = dg_in[b];
+        for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+            const AsmInsn *in = &af->insns[i];
+            if (in->is_tail_call) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret x86-64 function '%s' performs tail-call jump '%s %s' (forbidden: bypasses exit scrubbing)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (in->is_lfence) { lf = 1; continue; }
+            if (in->is_stack_zero) {
+                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
+            } else if (in->is_stack_write) {
+                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
+                if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
+            }
+            dv &= ~in->vec_zero_mask;
+            dv |= in->vec_def_mask;
+            dg &= ~in->gpr_zero_mask;
+            dg |= in->gpr_def_mask;
+
+            if (in->is_ret) {
+                if (check_dit && !lf) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: x86-64 function '%s' returns without dominating DOITM speculation barrier (`lfence`)",
+                             af->name);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (dv != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret x86-64 function '%s' returns with unscrubbed XMM/vector register mask 0x%x",
+                             af->name, dv);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (check_scrub && dg != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret x86-64 function '%s' returns with unscrubbed caller-saved GPR mask 0x%x",
+                             af->name, dg);
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                if (check_scrub && ds != 0) {
+                    snprintf(err_buf, err_cap,
+                             "asm-gate: @secret x86-64 function '%s' has exit path leaving %u stack slot(s) unscrubbed before ret",
+                             af->name, (unsigned)__builtin_popcountll(ds));
+                    return WKY_ASM_CT_VIOLATION;
+                }
+                continue;
+            }
+            if (check_dit && !in->is_prologue && !lf) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: x86-64 function '%s' executes '%s' before dominating `lfence` barrier",
+                         af->name, in->mnem);
+                return WKY_ASM_CT_VIOLATION;
+            }
+        }
+    }
+    return WKY_ASM_OK;
+}
+
+static AsmFunc *find_asm_func(AsmFunc *funcs, uint32_t count, const char *name) {
+    const char *n = norm_sym(name);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!strcmp(funcs[i].name, n)) return &funcs[i];
+    }
+    return NULL;
+}
+
+static AsmFunc *find_trap_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
+                              unsigned char *vis) {
+    uint32_t idx = (uint32_t)(cur - funcs);
+    if (vis[idx]) return NULL;
+    vis[idx] = 1;
+    if (cur->has_trap) return cur;
+    for (uint32_t i = 0; i < cur->callee_count; ++i) {
+        AsmFunc *c = find_asm_func(funcs, count, cur->callees[i]);
+        if (!c) continue;
+        AsmFunc *hit = find_trap_dfs(funcs, count, c, vis);
+        if (hit) return hit;
+    }
+    return NULL;
+}
+
+static WkyAsmStatus calc_stack_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
+                                   const MirModule *mir,
+                                   unsigned char *vis, uint64_t *memo,
+                                   uint64_t *out_bytes,
+                                   char *err_buf, size_t err_cap) {
+    uint32_t idx = (uint32_t)(cur - funcs);
+    if (vis[idx] == 2) { *out_bytes = memo[idx]; return WKY_ASM_OK; }
+    if (vis[idx] == 1) {
+        const MirFunc *mf = mir ? mir_find_func(mir, cur->name) : NULL;
+        if (mf && mf->decreases_expr && mf->assurance.max_depth > 0) {
+            /* Bounded recursion tied to `@decreases` + `@max_depth(K)`:
+             * caller already accounts for its own frame once, so the back-edge
+             * contributes the remaining (max_depth - 1) frames. */
+            *out_bytes = cur->frame_bytes * (mf->assurance.max_depth - 1u);
+            return WKY_ASM_OK;
+        }
+        snprintf(err_buf, err_cap,
+                 "unbounded recursion cycle through '%s' (requires @decreases + @max_depth)", cur->name);
+        return WKY_ASM_RECURSION;
+    }
+    if (cur->has_dyn_alloca) {
+        snprintf(err_buf, err_cap, "'%s' performs dynamic stack allocation (alloca/VLA) forbidden under @no_abort", cur->name);
+        return WKY_ASM_DYNAMIC_ALLOCA;
+    }
+    if (cur->has_indirect) {
+        snprintf(err_buf, err_cap, "'%s' performs indirect call without static stack ceiling", cur->name);
+        return WKY_ASM_INDIRECT_CALL;
+    }
+    vis[idx] = 1;
+    uint64_t max_sub = 0;
+    for (uint32_t i = 0; i < cur->callee_count; ++i) {
+        AsmFunc *c = find_asm_func(funcs, count, cur->callees[i]);
+        if (!c) continue;
+        uint64_t sub = 0;
+        WkyAsmStatus st = calc_stack_dfs(funcs, count, c, mir, vis, memo, &sub, err_buf, err_cap);
+        if (st != WKY_ASM_OK) return st;
+        if (sub > max_sub) max_sub = sub;
+    }
+    vis[idx] = 2;
+    memo[idx] = cur->frame_bytes + max_sub;
+    *out_bytes = memo[idx];
+    return WKY_ASM_OK;
+}
+
+WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
+                                     const char *disasm_text,
+                                     WkyAsmArch arch_hint,
+                                     const MirModule *mir,
+                                     uint64_t default_max_stack,
+                                     int check_ct_all,
+                                     WkyAsmReport *report_out,
+                                     char *err_buf, size_t err_cap) {
+    if (report_out) memset(report_out, 0, sizeof(*report_out));
+    if (!disasm_text || !*disasm_text) {
+        snprintf(err_buf, err_cap, "empty disassembly output");
+        return WKY_ASM_TOOL_ERROR;
+    }
+    WkyAsmArch arch = detect_arch(disasm_text, arch_hint);
+    if (arch == WKY_ASM_ARCH_UNKNOWN) {
+        snprintf(err_buf, err_cap, "could not detect target architecture (ARM64/x86-64) from disassembly");
+        return WKY_ASM_TOOL_ERROR;
+    }
+    if (report_out) report_out->arch = arch;
+
+    AsmFunc *funcs = NULL;
+    uint32_t fc = 0, fcap = 0;
+    AsmFunc *cur = NULL;
+    SymMap *symtab = NULL;
+    uint32_t sym_cnt = 0, sym_cap = 0;
+    int in_symtab = 0;
+
+    char *copy = arena_strdup(arena, disasm_text);
+    char *cursor = copy;
+    while (*cursor) {
+        char *line = cursor;
+        char *nl = strchr(cursor, '\n');
+        if (nl) { *nl = '\0'; cursor = nl + 1; }
+        else cursor += strlen(cursor);
+
+        if (!strncmp(line, "SYMBOL TABLE:", 13)) { in_symtab = 1; continue; }
+        if (!strncmp(line, "Disassembly of section", 22)) { in_symtab = 0; continue; }
+        if (in_symtab) {
+            SymMap sm;
+            if (parse_symtab_line(arena, line, &sm)) {
+                if (sym_cnt == sym_cap) {
+                    uint32_t nc = sym_cap ? sym_cap * 2 : 16;
+                    SymMap *ns = arena_alloc(arena, sizeof(*ns) * nc);
+                    if (sym_cnt) memcpy(ns, symtab, sizeof(*ns) * sym_cnt);
+                    symtab = ns;
+                    sym_cap = nc;
+                }
+                symtab[sym_cnt++] = sm;
+            }
+            continue;
+        }
+
+        char sym_buf[256];
+        uint64_t hdr_addr = 0;
+        if (parse_sym_header(line, &hdr_addr, sym_buf, sizeof(sym_buf))) {
+            const char *resolved = (!strncmp(sym_buf, "ltmp", 4) && isdigit((unsigned char)sym_buf[4]))
+                                       ? lookup_sym_addr(symtab, sym_cnt, hdr_addr)
+                                       : NULL;
+            const char *use_name = resolved ? resolved : sym_buf;
+            if (fc == fcap) {
+                uint32_t nc = fcap ? fcap * 2 : 16;
+                AsmFunc *nf = arena_alloc(arena, sizeof(*nf) * nc);
+                if (fc) memcpy(nf, funcs, sizeof(*nf) * fc);
+                funcs = nf;
+                fcap = nc;
+            }
+            cur = &funcs[fc++];
+            memset(cur, 0, sizeof(*cur));
+            cur->raw_name = arena_strdup(arena, use_name);
+            cur->name = arena_strdup(arena, norm_sym(use_name));
+            continue;
+        }
+        if (!cur) continue;
+        /* Check relocation lines emitted by `llvm-objdump -d -r` (essential on Mach-O/ELF!). */
+        const char *rtgt = parse_reloc_target(arena, line);
+        if (rtgt) {
+            /* If the immediately preceding instruction was an unconditional branch (`b` on ARM64
+             * or `jmp`/`jmpq` on x86-64) targeting an external symbol, flag it as a tail call! */
+            if (cur->insn_count > 0 && strcmp(rtgt, cur->name) != 0) {
+                AsmInsn *prev = &cur->insns[cur->insn_count - 1];
+                if (!strcmp(prev->mnem, "b") || !strcmp(prev->mnem, "jmp") || !strcmp(prev->mnem, "jmpq")) {
+                    prev->is_tail_call = 1;
+                    prev->is_uncond_br = 0;
+                }
+            }
+            if (is_trap_callee(rtgt)) {
+                cur->has_trap = 1;
+                cur->trap_detail = rtgt;
+            } else if (is_ct_unsafe_helper(rtgt)) {
+                cur->has_ct_viol = 1;
+                cur->ct_detail = rtgt;
+                add_callee(arena, cur, rtgt);
+            } else if (is_stack_probe_helper(rtgt)) {
+                /* Track probe helpers explicitly (allowed for static frames, audited in CT). */
+                add_callee(arena, cur, rtgt);
+            } else if (strcmp(rtgt, cur->name) != 0) {
+                add_callee(arena, cur, rtgt);
+            }
+            continue;
+        }
+        uint64_t insn_addr = 0;
+        char *mnem = NULL, *ops = NULL;
+        if (!parse_insn_line_ex(line, &insn_addr, &mnem, &ops)) continue;
+
+        /* Normalize mnemonic to lowercase for safe matching. */
+        for (char *q = mnem; *q; ++q) *q = (char)tolower((unsigned char)*q);
+
+        if (arch == WKY_ASM_ARCH_ARM64) {
+            AsmInsn ai;
+            memset(&ai, 0, sizeof(ai));
+            ai.addr = insn_addr;
+            ai.mnem = mnem;
+            ai.ops = ops;
+            if (!strcmp(mnem, "msr") && (strstr(ops, "dit") || strstr(ops, "DIT"))) {
+                if (strstr(ops, "#1") || strstr(ops, "#0x1")) {
+                    ai.is_dit_set1 = 1;
+                    cur->has_dit_enable = 1;
+                } else if (strstr(ops, "#0") || strstr(ops, "#0x0")) {
+                    ai.is_dit_clear = 1;
+                }
+            } else if (!strcmp(mnem, "isb")) {
+                ai.is_isb = 1;
+            } else if (!strcmp(mnem, "ret") || !strcmp(mnem, "retaa") || !strcmp(mnem, "retab")) {
+                ai.is_ret = 1;
+            } else if (!strcmp(mnem, "br") || !strcmp(mnem, "braa") || !strcmp(mnem, "brab") ||
+                       !strcmp(mnem, "braaz") || !strcmp(mnem, "brabz")) {
+                ai.is_tail_call = 1;
+                cur->has_indirect = 1;
+            } else if (!strcmp(mnem, "b") || !strncmp(mnem, "b.", 2) ||
+                       !strcmp(mnem, "cbz") || !strcmp(mnem, "cbnz") ||
+                       !strcmp(mnem, "tbz") || !strcmp(mnem, "tbnz")) {
+                int intra = 0;
+                const char *tgt = extract_branch_target(arena, ops, &intra);
+                int is_cond = strcmp(mnem, "b") != 0;
+                if (is_cond) {
+                    ai.is_cond_br = 1;
+                } else if (!intra && tgt && strcmp(tgt, cur->name) != 0) {
+                    ai.is_tail_call = 1;
+                } else {
+                    ai.is_uncond_br = 1;
+                }
+                uint64_t baddr = 0;
+                if (parse_hex_branch_addr(ops, &baddr)) {
+                    ai.has_br_target = 1;
+                    ai.br_target = baddr;
+                }
+            }
+            if ((!strcmp(mnem, "sub") && !strncmp(ops, "sp,", 3)) ||
+                (!strcmp(mnem, "stp") && is_arm64_frame_record_pair(ops)) ||
+                (!strcmp(mnem, "mov") && !strcmp(ops, "x29, sp")) ||
+                (!strcmp(mnem, "add") && !strncmp(ops, "x29, sp,", 8))) {
+                ai.is_prologue = 1;
+            }
+            if ((!strcmp(mnem, "add") && !strncmp(ops, "sp,", 3)) ||
+                (!strcmp(mnem, "ldp") && is_arm64_frame_record_pair(ops))) {
+                ai.is_epilogue = 1;
+            }
+            if (!strcmp(mnem, "str") || !strcmp(mnem, "stp") || !strcmp(mnem, "stur")) {
+                if (!is_arm64_frame_record_pair(ops) &&
+                    parse_arm64_stack_slots(mnem, ops, &ai.slot_key1, &ai.has_slot2, &ai.slot_key2)) {
+                    if (strstr(ops, "xzr") || strstr(ops, "wzr")) {
+                        ai.is_stack_zero = 1;
+                        cur->has_stack_zero = 1;
+                    } else {
+                        ai.is_stack_write = 1;
+                    }
+                }
+            }
+            classify_arm64_vec(mnem, ops, &ai.vec_def_mask, &ai.vec_zero_mask);
+            classify_arm64_gpr(mnem, ops, &ai.gpr_def_mask, &ai.gpr_zero_mask);
+            add_func_insn(arena, cur, &ai);
+
+            if (!strcmp(mnem, "brk") || !strcmp(mnem, "udf") || !strcmp(mnem, "hlt")) {
+                cur->has_trap = 1;
+                cur->trap_detail = arena_strdup(arena, mnem);
+            } else if (!strcmp(mnem, "sdiv") || !strcmp(mnem, "udiv")) {
+                cur->has_ct_viol = 1;
+                cur->ct_detail = arena_strdup(arena, mnem);
+            } else if (!strcmp(mnem, "blr") || !strcmp(mnem, "blraa") || !strcmp(mnem, "blrab")) {
+                cur->has_indirect = 1;
+            } else if (!strcmp(mnem, "bl") || !strcmp(mnem, "b")) {
+                int intra = 0;
+                const char *tgt = extract_branch_target(arena, ops, &intra);
+                if (tgt) {
+                    if (is_trap_callee(tgt)) {
+                        cur->has_trap = 1;
+                        cur->trap_detail = tgt;
+                    } else if (is_ct_unsafe_helper(tgt)) {
+                        cur->has_ct_viol = 1;
+                        cur->ct_detail = tgt;
+                        add_callee(arena, cur, tgt);
+                    } else if (!strcmp(mnem, "bl") && !intra) {
+                        add_callee(arena, cur, tgt);
+                    } else if (!strcmp(mnem, "b") && !intra && strcmp(tgt, cur->name) != 0) {
+                        add_callee(arena, cur, tgt);
+                    }
+                }
+            } else if (!strcmp(mnem, "sub") && !strncmp(ops, "sp,", 3)) {
+                const char *c1 = strchr(ops, ',');
+                const char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+                if (c2) {
+                    uint64_t imm = 0;
+                    if (parse_imm_val(c2 + 1, &imm)) cur->frame_bytes += imm;
+                    else if (!strstr(c2 + 1, "sp")) cur->has_dyn_alloca = 1;
+                }
+            } else if ((!strcmp(mnem, "stp") || !strcmp(mnem, "str")) && strstr(ops, "[sp, #-")) {
+                const char *pos = strstr(ops, "[sp, #-");
+                uint64_t imm = 0;
+                if (parse_imm_val(pos + 7, &imm)) cur->frame_bytes += imm;
+            }
+        } else { /* WKY_ASM_ARCH_X86_64 */
+            AsmInsn ai;
+            memset(&ai, 0, sizeof(ai));
+            ai.addr = insn_addr;
+            ai.mnem = mnem;
+            ai.ops = ops;
+            if (!strcmp(mnem, "lfence")) {
+                ai.is_lfence = 1;
+            } else if (!strcmp(mnem, "ret") || !strcmp(mnem, "retq")) {
+                ai.is_ret = 1;
+            } else if (!strcmp(mnem, "jmp") || !strcmp(mnem, "jmpq")) {
+                if (ops[0] == '*') {
+                    ai.is_tail_call = 1;
+                } else {
+                    int intra = 0;
+                    const char *tgt = extract_branch_target(arena, ops, &intra);
+                    if (!intra && tgt && strcmp(tgt, cur->name) != 0) ai.is_tail_call = 1;
+                    else ai.is_uncond_br = 1;
+                    uint64_t baddr = 0;
+                    if (parse_hex_branch_addr(ops, &baddr)) {
+                        ai.has_br_target = 1;
+                        ai.br_target = baddr;
+                    }
+                }
+            } else if (mnem[0] == 'j') {
+                ai.is_cond_br = 1;
+                uint64_t baddr = 0;
+                if (parse_hex_branch_addr(ops, &baddr)) {
+                    ai.has_br_target = 1;
+                    ai.br_target = baddr;
+                }
+            }
+            if (!strcmp(mnem, "push") || !strcmp(mnem, "pushq") || !strcmp(mnem, "endbr64") ||
+                ((!strcmp(mnem, "sub") || !strcmp(mnem, "subq")) && strstr(ops, "%rsp")) ||
+                ((!strcmp(mnem, "mov") || !strcmp(mnem, "movq")) && !strcmp(ops, "%rsp, %rbp"))) {
+                ai.is_prologue = 1;
+            }
+            if (!strcmp(mnem, "pop") || !strcmp(mnem, "popq") || !strcmp(mnem, "leave") || !strcmp(mnem, "leaveq") ||
+                ((!strcmp(mnem, "add") || !strcmp(mnem, "addq")) && strstr(ops, "%rsp"))) {
+                ai.is_epilogue = 1;
+            }
+            classify_x86_regs_and_stack(mnem, ops, &ai);
+            if (ai.is_stack_zero) cur->has_stack_zero = 1;
+            add_func_insn(arena, cur, &ai);
+
+            if (!strcmp(mnem, "ud2") || !strcmp(mnem, "ud1") ||
+                !strcmp(mnem, "int3") || !strcmp(mnem, "hlt")) {
+                cur->has_trap = 1;
+                cur->trap_detail = arena_strdup(arena, mnem);
+            } else if (!strcmp(mnem, "div") || !strcmp(mnem, "idiv") ||
+                       !strcmp(mnem, "divq") || !strcmp(mnem, "idivq") ||
+                       !strcmp(mnem, "divl") || !strcmp(mnem, "idivl")) {
+                cur->has_ct_viol = 1;
+                cur->ct_detail = arena_strdup(arena, mnem);
+            } else if (!strcmp(mnem, "rep") && (strstr(ops, "movsb") || strstr(ops, "stosb"))) {
+                cur->has_ct_viol = 1;
+                cur->ct_detail = "rep movsb/stosb";
+            } else if (!strcmp(mnem, "call") || !strcmp(mnem, "callq") || !strcmp(mnem, "jmp") || !strcmp(mnem, "jmpq")) {
+                if (ops[0] == '*') {
+                    cur->has_indirect = 1;
+                } else {
+                    int intra = 0;
+                    const char *tgt = extract_branch_target(arena, ops, &intra);
+                    if (tgt) {
+                        if (is_trap_callee(tgt)) {
+                            cur->has_trap = 1;
+                            cur->trap_detail = tgt;
+                        } else if (is_ct_unsafe_helper(tgt)) {
+                            cur->has_ct_viol = 1;
+                            cur->ct_detail = tgt;
+                            add_callee(arena, cur, tgt);
+                        } else if (!strncmp(mnem, "call", 4) && !intra) {
+                            add_callee(arena, cur, tgt);
+                        } else if (!intra && strcmp(tgt, cur->name) != 0) {
+                            add_callee(arena, cur, tgt);
+                        }
+                    }
+                }
+            } else if ((!strcmp(mnem, "sub") || !strcmp(mnem, "subq")) && strstr(ops, "%rsp")) {
+                if (ops[0] == '$') {
+                    uint64_t imm = 0;
+                    if (parse_imm_val(ops, &imm)) cur->frame_bytes += imm;
+                } else {
+                    cur->has_dyn_alloca = 1;
+                }
+            } else if (!strcmp(mnem, "push") || !strcmp(mnem, "pushq")) {
+                cur->frame_bytes += 8;
+            }
+        }
+    }
+
+    if (fc == 0) {
+        snprintf(err_buf, err_cap, "no function symbols found in disassembly");
+        return WKY_ASM_TOOL_ERROR;
+    }
+
+    unsigned char *vis = arena_alloc(arena, fc);
+    uint64_t *memo = arena_alloc(arena, sizeof(*memo) * fc);
+    memset(vis, 0, fc);
+    memset(memo, 0, sizeof(*memo) * fc);
+
+    uint64_t max_stack_seen = 0;
+    const char *worst_fn = NULL;
+    uint32_t checked = 0;
+
+    for (uint32_t i = 0; i < fc; ++i) {
+        AsmFunc *af = &funcs[i];
+        const MirFunc *mf = mir ? mir_find_func(mir, af->name) : NULL;
+        int must_check_trap = mir ? (mf && (mf->assurance.is_boundary || mf->assurance.is_no_abort)) : 1;
+        int must_check_ct = check_ct_all || (mf && mf->assurance.is_secret);
+        uint64_t limit = (mf && mf->assurance.max_stack_bytes) ? mf->assurance.max_stack_bytes : default_max_stack;
+        if (!limit) limit = 65536u;
+
+        if (!must_check_trap && !must_check_ct) continue;
+        checked++;
+
+        if (must_check_trap && af->has_trap) {
+            snprintf(err_buf, err_cap,
+                     "asm-gate: '%s' contains reachable trap '%s' post-O3 (forbidden under @no_abort)",
+                     af->name, af->trap_detail ? af->trap_detail : "trap");
+            return WKY_ASM_TRAP_FOUND;
+        }
+        if (must_check_ct && af->has_ct_viol) {
+            snprintf(err_buf, err_cap,
+                     "asm-gate: @secret function '%s' uses variable-latency instruction '%s' post-O3",
+                     af->name, af->ct_detail ? af->ct_detail : "ct");
+            return WKY_ASM_CT_VIOLATION;
+        }
+        if (must_check_ct && arch == WKY_ASM_ARCH_ARM64) {
+            int check_dit = (check_ct_all & 2) != 0;
+            int check_scrub = (mir ? (mf && mf->assurance.is_secret) : check_dit);
+            WkyAsmStatus cgs = verify_arm64_ct_cfg(arena, af, check_dit, check_scrub,
+                                                   err_buf, err_cap);
+            if (cgs != WKY_ASM_OK) return cgs;
+        } else if (must_check_ct && arch == WKY_ASM_ARCH_X86_64) {
+            int check_dit = (check_ct_all & 2) != 0;
+            int check_scrub = (mir ? (mf && mf->assurance.is_secret) : check_dit);
+            WkyAsmStatus cgs = verify_x86_ct_cfg(arena, af, check_dit, check_scrub,
+                                                 err_buf, err_cap);
+            if (cgs != WKY_ASM_OK) return cgs;
+        }
+        if (must_check_trap) {
+            /* Propagate trap absence transitively across the full direct call graph. */
+            unsigned char *tvis = arena_alloc(arena, fc);
+            memset(tvis, 0, fc);
+            AsmFunc *trap_hit = find_trap_dfs(funcs, fc, af, tvis);
+            if (trap_hit) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: '%s' transitively reaches '%s' containing trap '%s' post-O3",
+                         af->name, trap_hit->name, trap_hit->trap_detail ? trap_hit->trap_detail : "trap");
+                return WKY_ASM_TRAP_FOUND;
+            }
+            uint64_t total_stack = 0;
+            WkyAsmStatus ss = calc_stack_dfs(funcs, fc, af, mir, vis, memo, &total_stack, err_buf, err_cap);
+            if (ss != WKY_ASM_OK) return ss;
+            if (total_stack > max_stack_seen) {
+                max_stack_seen = total_stack;
+                worst_fn = af->name;
+            }
+            if (total_stack > limit) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: '%s' worst-case post-O3 stack %llu bytes exceeds budget %llu bytes",
+                         af->name, (unsigned long long)total_stack, (unsigned long long)limit);
+                return WKY_ASM_STACK_EXCEEDED;
+            }
+        }
+    }
+
+    /* Fail-closed if MIR declares @boundary/@no_abort/@secret symbols that vanished from object. */
+    if (mir && checked == 0) {
+        for (const MirFunc *mf = mir->funcs; mf; mf = mf->next) {
+            if (!mf->is_extern &&
+                (mf->assurance.is_boundary || mf->assurance.is_no_abort || mf->assurance.is_secret)) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: required function '%s' not found in post-O3 object (fail-closed)",
+                         mf->name);
+                return WKY_ASM_TOOL_ERROR;
+            }
+        }
+    }
+    if (report_out) {
+        report_out->funcs_checked = checked;
+        report_out->worst_stack_bytes = max_stack_seen;
+        report_out->worst_func = worst_fn;
+    }
+    return WKY_ASM_OK;
+}
+
+static const char *find_objdump(void) {
+    static const char *const cands[] = {
+        "/opt/homebrew/opt/llvm@21/bin/llvm-objdump",
+        "/usr/lib/llvm-21/bin/llvm-objdump",
+        "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+        "llvm-objdump",
+        "objdump",
+        NULL
+    };
+    const char *path_env = getenv("PATH");
+    for (int i = 0; cands[i]; ++i) {
+        if (strchr(cands[i], '/')) {
+            if (access(cands[i], X_OK) == 0) return cands[i];
+        } else if (path_env) {
+            char *pdup = strdup(path_env);
+            if (!pdup) continue;
+            char *tok = strtok(pdup, ":");
+            while (tok) {
+                char full[1024];
+                snprintf(full, sizeof(full), "%s/%s", tok, cands[i]);
+                if (access(full, X_OK) == 0) { free(pdup); return cands[i]; }
+                tok = strtok(NULL, ":");
+            }
+            free(pdup);
+        }
+    }
+    return NULL;
+}
+
+WkyAsmStatus wky_asm_gate_check_file(Arena *arena,
+                                     const char *obj_path,
+                                     const MirModule *mir,
+                                     uint64_t default_max_stack,
+                                     int check_ct_all,
+                                     WkyAsmReport *report_out,
+                                     char *err_buf, size_t err_cap) {
+    const char *tool = find_objdump();
+    if (!tool) {
+        snprintf(err_buf, err_cap, "no llvm-objdump/objdump found on host (fail-closed)");
+        return WKY_ASM_TOOL_ERROR;
+    }
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        snprintf(err_buf, err_cap, "pipe failed: %s", strerror(errno));
+        return WKY_ASM_TOOL_ERROR;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+    char *argv[] = { (char *)tool, "-d", "-r", "-t", (char *)obj_path, NULL };
+    pid_t pid;
+    int sr = posix_spawnp(&pid, tool, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pipefd[1]);
+    if (sr != 0) {
+        close(pipefd[0]);
+        snprintf(err_buf, err_cap, "failed to run '%s': %s", tool, strerror(sr));
+        return WKY_ASM_TOOL_ERROR;
+    }
+    size_t cap = 65536, total = 0;
+    char *buf = malloc(cap);
+    if (!buf) { close(pipefd[0]); return WKY_ASM_TOOL_ERROR; }
+    ssize_t n;
+    while ((n = read(pipefd[0], buf + total, cap - 1 - total)) > 0) {
+        total += (size_t)n;
+        if (total + 1 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); close(pipefd[0]); return WKY_ASM_TOOL_ERROR; }
+            buf = nb;
+        }
+    }
+    buf[total] = '\0';
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        snprintf(err_buf, err_cap, "'%s -d %s' failed: %.200s", tool, obj_path, buf);
+        free(buf);
+        return WKY_ASM_TOOL_ERROR;
+    }
+    WkyAsmStatus rs = wky_asm_gate_check_text(arena, buf, WKY_ASM_ARCH_UNKNOWN,
+                                              mir, default_max_stack, check_ct_all,
+                                              report_out, err_buf, err_cap);
+    free(buf);
+    return rs;
+}

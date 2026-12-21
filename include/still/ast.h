@@ -39,15 +39,17 @@ typedef enum {
 	TYPE_INTERFACE_BOX,
 	TYPE_INTERFACE_VIEW,
 	TYPE_CALLBACK,
-	TYPE_VEC
+	TYPE_VEC,
+	TYPE_HEAP,
+	TYPE_SHARED,
+	TYPE_ATOMIC_SHARED
 } TypeKind;
 
 typedef struct Type {
 	TypeKind kind;
 	int borrowed; // compiler-checked, non-escaping pointer to one live value
-	int origin_access; // 0 = unspecified, 1 = read, 2 = mut
-	int origin_slot_set; // 1 when origin_slot explicitly specifies slot(k)
-	int origin_slot;   // >= 0 when origin_slot_set == 1
+	int origin_access; // 0 = unspecified (silent read-only), 2 = mut
+	int is_secret;     // 1 when wrapped in Secret<T>
 	int is_signed; // 1 for signed integer/float (i8/16/32/64, f32/f64),
 				   // 0 for unsigned integer (u8/16/32/64), bool, char, void,
 				   // and any other kind. Conservatively defaults to 0.
@@ -67,13 +69,11 @@ typedef struct TypeRequirement {
 
 typedef struct AstFromDep {
 	int param_index;
-	int ret_slot; /* -1 = merged */
 } AstFromDep;
 
 typedef struct AstHoldsDep {
 	int dst_param;
 	int src_param;
-	int dst_slot; /* -1 = merged */
 } AstHoldsDep;
 
 typedef struct EnumVariant {
@@ -152,7 +152,9 @@ typedef enum {
 	// --- Internal / Lowering ---
 	NODE_STRUCT_LITERAL,
 	NODE_DEREF,
-	NODE_AMP
+	NODE_AMP,
+	NODE_ERRDEFER,
+	NODE_WITH_MUT
 } NodeType;
 
 typedef struct ASTNode ASTNode;
@@ -170,11 +172,11 @@ struct ASTNode {
 	int line; // source line, stamped by the parser where it matters
 	int column, span_length;
 			  // (diagnostics: traps, runtime errors)
-	// Call-site named-argument label (`f(x: 1)`). Lives OUTSIDE the data
-	// union on purpose: var_decl.name aliases literal.i_val/str_lit.s_val,
-	// so reusing it would corrupt the argument expression it labels.
+	// Call-site named-argument label (`f(x: 1)`) and access mode (`mut`/`take`/`out`).
+	// Live OUTSIDE the data union to avoid aliasing var_decl/literal fields.
 	char *arg_label;
 	int has_arg_label;
+	int arg_mode; // 0 = silent read/copy, 2 = mut, 3 = take, 4 = out
 	int is_pub;
 	int is_embedded;
 	size_t declaration_offset;
@@ -231,6 +233,15 @@ struct ASTNode {
 			const char *ensures_expr;
 			const char *inv_expr;
 			const char *decreases_expr;
+			/* Phase 2: Genesis uniqueness, CT secret, and post-O3 stack ceiling */
+			const char *unique_mod_expr;
+			int is_secret;
+			unsigned long long max_stack_bytes;
+			int is_lemma;
+			int fuel;
+			unsigned long long max_depth;
+			const char *logical_size_fn;
+			const char *proof_shard;
 		} func;
 		struct {
 			char *name;
@@ -238,7 +249,9 @@ struct ASTNode {
             ASTNode *destructor;
 			int is_complete; // fields are available to specialization
 			int is_c_layout, is_packed, is_opaque, is_c_union;
-			int is_view; // `view struct`: origin-bearing view aggregate
+			int is_view; // `view struct`: strictly read-only origin-bearing aggregate
+			int is_unique; // `unique struct` / `resource struct`: move-only deterministic ownership
+			const char *inv_expr; // optional `@inv(...)` refined-type invariant
 			int align_bytes;
 			int is_soa; // @soa: fields stored as parallel arrays
 			char *type_param; // e.g. "T" for generic struct Box(T) (points to type_params[0])
@@ -271,9 +284,7 @@ struct ASTNode {
 			int is_orbit;
 			int is_const;
 			int needs_stack_identity;
-			int access_mode;   // 0 = default, 1 = read, 2 = mut, 3 = take
-			int origin_slot_set;
-			int origin_slot;   // >= 0 when origin_slot_set is 1
+			int access_mode;   // 0 = silent read/copy, 2 = mut, 3 = take, 4 = out
 			// Struct FIELD default value (`f32 zoom = 1.0;` in a struct
 			// body). NULL for ordinary locals; only fields carry one.
 			ASTNode *field_default;
@@ -449,6 +460,14 @@ struct ASTNode {
 			ASTNode *end;
 			int is_inclusive;
 		} slice_index;
+		struct {
+			ASTNode *stmt;
+		} errdefer;
+		struct {
+			ASTNode *expr;
+			char *name;
+			ASTNode *body;
+		} with_mut;
 	} data;
 
 	ASTNode *next;

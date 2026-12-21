@@ -4,15 +4,22 @@
 #include "still/arena.h"
 #include "still/compiler.h"
 #include "still/diagnostics.h"
+#include "still/alethe_carcara.h"
+#include "still/asm_gate.h"
 #include "still/contract_check.h"
 #include "still/delta_check.h"
+#include "still/genesis_check.h"
+#include "still/lean_export.h"
 #include "still/driver.h"
 #include "still/lexer.h"
 #include "still/mir.h"
 #include "still/mir_build.h"
+#include "still/mir_interp.h"
 #include "still/mir_to_llvm.h"
 #include "still/package.h"
 #include "still/parser.h"
+#include "still/qed_leaf.h"
+#include "still/spec_binder.h"
 #include "support/sha256.h"
 #include <timbr.h>
 #include <stdio.h>
@@ -239,6 +246,33 @@ static void usage(const char *prog) {
            "  --manifest <wky.toml>      optional project manifest (recommended for *-spec/*-impl projects)\n"
            "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
            "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
+           "  --check-genesis            verify day-one spec strength (uniqueness, OkEq, stubs, domain projection)\n"
+           "  --genesis-file <file.wgen> Genesis domain/error/refined-type projection sidecar\n"
+           "  --asm-gate                 verify post-O3 machine code (traps, stack budget, @secret CT)\n"
+           "  --asm-gate-obj <path.o>    run post-O3 asm-gate standalone on an existing object file\n"
+           "  --max-stack-bytes <N>      default post-O3 stack budget for asm-gate (default 65536)\n"
+           "  --check-ct                 enforce constant-time instruction scan across all checked symbols\n"
+           "  --check-dit                enforce ARM64 hardware DIT (`msr DIT, #1`) on checked symbols\n"
+           "  --spec-bind <spec.wky>     bind locked *-spec module onto untrusted flat wky_mir\n"
+           "  --emit-c-shells <out.c>    emit hardened extern \"C\" entrypoint wrapper shells\n"
+           "  --emit-lean-challenge <f>  emit digest-locked Lean 4 Challenge.lean from spec boundaries\n"
+           "  --only-lean-shards         restrict Challenge.lean export to @proof_shard(lean) functions\n"
+           "  --interp-func <name>       evaluate a function in the deterministic wky_mir interpreter\n"
+           "  --interp-args <csv>        comma-separated integer arguments for --interp-func\n"
+           "  --check-alethe <proof>     strict zero-TRUST Alethe proof check (+ Carcara if installed)\n"
+           "  --alethe-problem <smt2>    SMT-LIB2 problem file passed to Carcara\n"
+           "  --require-carcara          fail closed if carcara binary is not on PATH\n"
+           "  --qed-leaf                 run QED_LEAF dual-ledger & multi-runtime release gate\n"
+           "  --qed-challenge <file>     locked Challenge.lean file for --qed-leaf\n"
+           "  --qed-candidate <file>     candidate Lean proof file for --qed-leaf\n"
+           "  --qed-challenge-module <m> Lean .olean module name for con-leche/con-ron --compare\n"
+           "  --qed-candidate-module <m> Lean .olean module name for post-elaboration env audit\n"
+           "  --qed-search-path <dirs>   colon-separated LEAN_PATH for .olean audit & checkers\n"
+           "  --qed-env-audit <script>   path to wky_lean_env_audit.lean\n"
+           "  --qed-pins <file>          SHA-256 pin manifest for workspace integrity\n"
+           "  --qed-axioms <file>        print-axioms allowlist report file\n"
+           "  --qed-tier <L0|L1|L2>      verification tier for --qed-leaf (default L1)\n"
+           "  --require-external-checkers fail closed if external checkers (con-leche/con-ron/con-agua/lake) are missing\n"
            "  --anchor-base <file.wky>   verify exact contract delta against merge-base anchor (uses Z3)\n"
            "  --anchor-release <file.wky> verify exact contract delta against release-epoch anchor (uses Z3)\n"
            "  --delta-file <file.wdelta> ephemeral Primitive Delta DSL spec for breaking contract changes\n"
@@ -286,6 +320,32 @@ int main(int argc, char **argv) {
 	const char *manifest_path = NULL;
 	int strict_cert = 0;
 	int verify_contracts = 0;
+	int check_genesis = 0;
+	const char *genesis_file = NULL;
+	int asm_gate = 0;
+	const char *asm_gate_obj = NULL;
+	uint64_t max_stack_bytes = 65536u;
+	int check_ct = 0;
+	const char *spec_bind_path = NULL;
+	const char *emit_c_shells = NULL;
+	const char *emit_lean_challenge = NULL;
+	int only_lean_shards = 0;
+	const char *interp_func = NULL;
+	const char *interp_args = NULL;
+	const char *check_alethe_path = NULL;
+	const char *alethe_problem_path = NULL;
+	int require_carcara = 0;
+	int qed_leaf = 0;
+	const char *qed_challenge = NULL;
+	const char *qed_candidate = NULL;
+	const char *qed_challenge_mod = NULL;
+	const char *qed_candidate_mod = NULL;
+	const char *qed_search_path = NULL;
+	const char *qed_env_audit = NULL;
+	const char *qed_pins = NULL;
+	const char *qed_axioms = NULL;
+	WkyCheckTier qed_tier = WKY_TIER_L1;
+	int require_external_checkers = 0;
 	const char *anchor_base = NULL;
 	const char *anchor_release = NULL;
 	const char *delta_file = NULL;
@@ -364,6 +424,64 @@ int main(int argc, char **argv) {
             strict_cert = 1;
         } else if (strcmp(argv[i], "--verify-contracts") == 0) {
             verify_contracts = 1;
+        } else if (strcmp(argv[i], "--check-genesis") == 0) {
+            check_genesis = 1;
+        } else if (strcmp(argv[i], "--genesis-file") == 0 && i + 1 < argc) {
+            genesis_file = argv[++i];
+        } else if (strcmp(argv[i], "--asm-gate") == 0) {
+            asm_gate = 1;
+        } else if (strcmp(argv[i], "--asm-gate-obj") == 0 && i + 1 < argc) {
+            asm_gate_obj = argv[++i];
+        } else if (strcmp(argv[i], "--max-stack-bytes") == 0 && i + 1 < argc) {
+            max_stack_bytes = strtoull(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--check-ct") == 0) {
+            check_ct |= 1;
+        } else if (strcmp(argv[i], "--check-dit") == 0) {
+            check_ct |= 3;
+        } else if (strcmp(argv[i], "--spec-bind") == 0 && i + 1 < argc) {
+            spec_bind_path = argv[++i];
+        } else if (strcmp(argv[i], "--emit-c-shells") == 0 && i + 1 < argc) {
+            emit_c_shells = argv[++i];
+        } else if (strcmp(argv[i], "--emit-lean-challenge") == 0 && i + 1 < argc) {
+            emit_lean_challenge = argv[++i];
+        } else if (strcmp(argv[i], "--only-lean-shards") == 0) {
+            only_lean_shards = 1;
+        } else if (strcmp(argv[i], "--interp-func") == 0 && i + 1 < argc) {
+            interp_func = argv[++i];
+        } else if (strcmp(argv[i], "--interp-args") == 0 && i + 1 < argc) {
+            interp_args = argv[++i];
+        } else if (strcmp(argv[i], "--check-alethe") == 0 && i + 1 < argc) {
+            check_alethe_path = argv[++i];
+        } else if (strcmp(argv[i], "--alethe-problem") == 0 && i + 1 < argc) {
+            alethe_problem_path = argv[++i];
+        } else if (strcmp(argv[i], "--require-carcara") == 0) {
+            require_carcara = 1;
+        } else if (strcmp(argv[i], "--qed-leaf") == 0) {
+            qed_leaf = 1;
+        } else if (strcmp(argv[i], "--qed-challenge") == 0 && i + 1 < argc) {
+            qed_challenge = argv[++i];
+        } else if (strcmp(argv[i], "--qed-candidate") == 0 && i + 1 < argc) {
+            qed_candidate = argv[++i];
+        } else if (strcmp(argv[i], "--qed-challenge-module") == 0 && i + 1 < argc) {
+            qed_challenge_mod = argv[++i];
+        } else if (strcmp(argv[i], "--qed-candidate-module") == 0 && i + 1 < argc) {
+            qed_candidate_mod = argv[++i];
+        } else if (strcmp(argv[i], "--qed-search-path") == 0 && i + 1 < argc) {
+            qed_search_path = argv[++i];
+        } else if (strcmp(argv[i], "--qed-env-audit") == 0 && i + 1 < argc) {
+            qed_env_audit = argv[++i];
+        } else if (strcmp(argv[i], "--qed-pins") == 0 && i + 1 < argc) {
+            qed_pins = argv[++i];
+        } else if (strcmp(argv[i], "--qed-axioms") == 0 && i + 1 < argc) {
+            qed_axioms = argv[++i];
+        } else if (strcmp(argv[i], "--qed-tier") == 0 && i + 1 < argc) {
+            const char *t = argv[++i];
+            if (!strcmp(t, "L0")) qed_tier = WKY_TIER_L0;
+            else if (!strcmp(t, "L1")) qed_tier = WKY_TIER_L1;
+            else if (!strcmp(t, "L2")) qed_tier = WKY_TIER_L2;
+            else { fprintf(stderr, "still: --qed-tier expects L0, L1, or L2\n"); return 2; }
+        } else if (strcmp(argv[i], "--require-external-checkers") == 0) {
+            require_external_checkers = 1;
         } else if (strcmp(argv[i], "--anchor-base") == 0 && i + 1 < argc) {
             anchor_base = argv[++i];
         } else if (strcmp(argv[i], "--anchor-release") == 0 && i + 1 < argc) {
@@ -471,6 +589,78 @@ int main(int argc, char **argv) {
 		printf("{\"name\":\"%s\",\"version\":\"%s\",\"entry\":\"%s\",\"hash\":\"%s\",\"deps\":%zu}\n",
 		       pkg.name, pkg.version, pkg.entry, pkg.manifest_hash_hex, pkg.dep_count);
 		arena_free(&pkg_arena);
+		return 0;
+	}
+	if (asm_gate_obj) {
+		Arena ag_arena;
+		arena_init(&ag_arena, 65536);
+		WkyAsmReport rep;
+		char aerr[1024] = "";
+		WkyAsmStatus st = wky_asm_gate_check_file(&ag_arena, asm_gate_obj, NULL,
+		                                          max_stack_bytes, check_ct, &rep,
+		                                          aerr, sizeof(aerr));
+		if (st != WKY_ASM_OK) {
+			fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)st, aerr);
+			arena_free(&ag_arena);
+			return 1;
+		}
+		printf("asm-gate: PASS (%s, %u funcs, worst_stack=%llu bytes%s%s)\n",
+		       rep.arch == WKY_ASM_ARCH_ARM64 ? "arm64" : "x86-64",
+		       rep.funcs_checked, (unsigned long long)rep.worst_stack_bytes,
+		       rep.worst_func ? " at " : "", rep.worst_func ? rep.worst_func : "");
+		arena_free(&ag_arena);
+		return 0;
+	}
+	if (check_alethe_path) {
+		Arena al_arena;
+		arena_init(&al_arena, 65536);
+		WkyAletheReport rep;
+		char aerr[1024] = "";
+		WkyAletheStatus st = wky_alethe_verify_proof(&al_arena, alethe_problem_path,
+		                                             check_alethe_path, NULL,
+		                                             require_carcara, &rep,
+		                                             aerr, sizeof(aerr));
+		if (st != WKY_ALETHE_OK) {
+			fprintf(stderr, "still: alethe check FAILED (%d): %s\n", (int)st, aerr);
+			arena_free(&al_arena);
+			return 1;
+		}
+		printf("alethe: PASS (steps=%u, assumes=%u, trust=%u, carcara=%s)\n",
+		       rep.step_count, rep.assume_count, rep.trust_count,
+		       rep.carcara_passed ? "pass" : (rep.carcara_invoked ? "fail" : "unavailable"));
+		arena_free(&al_arena);
+		return 0;
+	}
+	if (qed_leaf) {
+		Arena q_arena;
+		arena_init(&q_arena, 65536);
+		WkyQedConfig cfg = {
+			.challenge_path = qed_challenge,
+			.candidate_path = qed_candidate,
+			.challenge_module = qed_challenge_mod,
+			.candidate_module = qed_candidate_mod,
+			.lean_search_path = qed_search_path,
+			.env_audit_script = qed_env_audit,
+			.pins_path = qed_pins,
+			.axioms_json_path = qed_axioms,
+			.tier = qed_tier,
+			.require_external_checkers = require_external_checkers
+		};
+		WkyQedReport rep;
+		char qerr[1024] = "";
+		WkyQedStatus st = wky_qed_leaf_run(&q_arena, &cfg, &rep, qerr, sizeof(qerr));
+		if (st != WKY_QED_OK) {
+			fprintf(stderr, "still: qed-leaf FAILED (%d): %s\n", (int)st, qerr);
+			arena_free(&q_arena);
+			return 1;
+		}
+		printf("qed-leaf: PASS (tier=L%d, pins=%u, challenge=%.16s, env_audit=%d, con_leche=%d, con_ron=%d, con_agua=%d, lake=%d)\n",
+		       (int)qed_tier, rep.pins_checked,
+		       rep.challenge_sha256[0] ? rep.challenge_sha256 : "none",
+		       rep.env_audit_status,
+		       rep.con_leche_status, rep.con_ron_status,
+		       rep.con_agua_status, rep.lake_paranoid_status);
+		arena_free(&q_arena);
 		return 0;
 	}
     if (!src_path && !manifest_path) {
@@ -590,7 +780,9 @@ int main(int argc, char **argv) {
 		return rc;
 	}
 	if (emit_mir || check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
-	    strict_cert || verify_contracts || anchor_base || anchor_release) {
+	    strict_cert || verify_contracts || check_genesis || genesis_file ||
+	    asm_gate || anchor_base || anchor_release ||
+	    spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func) {
 		char today_buf[16];
 		const char *today_iso = today_override;
 		if (!today_iso) {
@@ -611,7 +803,9 @@ int main(int argc, char **argv) {
 			mir->is_spec_package = (active_pkg.kind == WKY_PKG_SPEC);
 		}
 		int need_verify = check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
-		                  strict_cert || verify_contracts || anchor_base || anchor_release;
+		                  strict_cert || verify_contracts || check_genesis || genesis_file ||
+		                  asm_gate || anchor_base || anchor_release ||
+		                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 		int ok = need_verify ? mir_verify_module(mir, &diags) : 1;
 		if (emit_mir) {
 			char hash[65];
@@ -629,6 +823,27 @@ int main(int argc, char **argv) {
 			free(expanded);
 			arena_free(&a);
 			return 1;
+		}
+		if (check_genesis || genesis_file) {
+			WkyGenesisSpec gspec;
+			const WkyGenesisSpec *gptr = NULL;
+			char gerr[1024] = "";
+			if (genesis_file) {
+				if (!wky_genesis_parse_file(&a, genesis_file, &gspec, gerr, sizeof(gerr))) {
+					fprintf(stderr, "still: invalid genesis file '%s': %s\n", genesis_file, gerr);
+					free(expanded);
+					arena_free(&a);
+					return 1;
+				}
+				gptr = &gspec;
+			}
+			WkyGenesisStatus gs = wky_genesis_verify_module(&a, mir, gptr, stdout, gerr, sizeof(gerr));
+			if (gs != WKY_GENESIS_OK) {
+				fprintf(stderr, "still: genesis check FAILED (%d): %s\n", (int)gs, gerr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
 		}
 		if (verify_contracts || strict_cert) {
 			char cerr[1024] = "";
@@ -676,6 +891,76 @@ int main(int argc, char **argv) {
 				}
 			}
 		}
+		if (spec_bind_path) {
+			MirDiagList sdiags;
+			mir_diag_init(&sdiags, &a);
+			MirModule *smod = load_and_build_mir(&a, spec_bind_path, 0, today_iso, &sdiags);
+			if (!smod) {
+				fprintf(stderr, "still: failed to parse spec '%s'\n", spec_bind_path);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			WkyBindReport brep;
+			char berr[1024] = "";
+			WkyBindStatus bs = wky_spec_bind_modules(&a, smod, mir, &brep, berr, sizeof(berr));
+			if (bs != WKY_BIND_OK) {
+				fprintf(stderr, "still: spec-bind FAILED (%d): %s\n", (int)bs, berr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			printf("spec-bind: PASS (funcs=%u, abi_structs=%u, opaque=%u, abi_digest=%s)\n",
+			       brep.bound_funcs, brep.abi_structs_checked,
+			       brep.opaque_modules_checked, brep.abi_digest_hex);
+		}
+		if (emit_c_shells) {
+			char serr[512] = "";
+			if (!wky_emit_c_entrypoint_shells(mir, emit_c_shells, serr, sizeof(serr))) {
+				fprintf(stderr, "still: emit-c-shells FAILED: %s\n", serr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+		}
+		if (emit_lean_challenge) {
+			char digest[65] = "", lerr[1024] = "";
+			if (!wky_emit_lean_challenge(&a, mir, only_lean_shards, emit_lean_challenge,
+			                             digest, lerr, sizeof(lerr))) {
+				fprintf(stderr, "still: emit-lean-challenge FAILED: %s\n", lerr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			printf("lean-challenge: %s\n", digest);
+		}
+		if (interp_func) {
+			uint64_t iargs[16];
+			uint32_t iargc = 0;
+			if (interp_args && *interp_args) {
+				char *dup = arena_strdup(&a, interp_args);
+				char *tok = strtok(dup, ",");
+				while (tok && iargc < 16) {
+					while (*tok == ' ' || *tok == '\t') tok++;
+					iargs[iargc++] = (*tok == '-')
+						? (uint64_t)strtoll(tok, NULL, 0)
+						: (uint64_t)strtoull(tok, NULL, 0);
+					tok = strtok(NULL, ",");
+				}
+			}
+			uint64_t rval = 0;
+			char ierr[512] = "";
+			WkyInterpStatus ist = mir_interp_call(mir, interp_func, iargs, iargc, 1000000u,
+			                                      &rval, ierr, sizeof(ierr));
+			if (ist != WKY_INTERP_OK) {
+				fprintf(stderr, "interp: TRAP %d%s%s\n", (int)ist,
+				        ierr[0] ? ": " : "", ierr);
+				free(expanded);
+				arena_free(&a);
+				return 10 + (int)ist;
+			}
+			printf("interp: %llu\n", (unsigned long long)rval);
+		}
 		if (emit_mir_ir || emit_mir_obj || build_mir) {
 			mir_elaborate_drops(mir);
 			char err[512] = "";
@@ -703,6 +988,22 @@ int main(int argc, char **argv) {
 				free(expanded);
 				arena_free(&a);
 				return 1;
+			}
+			if ((asm_gate || strict_cert) && obj_out) {
+				WkyAsmReport rep;
+				char aerr[1024] = "";
+				WkyAsmStatus ast = wky_asm_gate_check_file(&a, obj_out, mir,
+				                                           max_stack_bytes, check_ct, &rep,
+				                                           aerr, sizeof(aerr));
+				if (ast != WKY_ASM_OK) {
+					fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)ast, aerr);
+					if (tmp_obj_buf[0]) unlink(tmp_obj_buf);
+					LLVMDisposeModule(lmod);
+					LLVMContextDispose(lctx);
+					free(expanded);
+					arena_free(&a);
+					return 1;
+				}
 			}
 			int rc = 0;
 			if (build_mir) {

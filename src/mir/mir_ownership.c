@@ -327,6 +327,23 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_LOAN_MUT:
         case MIR_OP_SUBVIEW:
         case MIR_OP_LOAD:
+            if (in->has_src_path && emit_diags) {
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+                /* Immutable Shared<T> / AtomicShared<T> forbid mut loans! */
+                if (in->op == MIR_OP_LOAN_MUT &&
+                    mir_type_is_shared(m, local_type(fn, in->src_path.root_local))) {
+                    mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                                 "Shared<T>/AtomicShared<T> is strictly immutable; cannot borrow as `mut`",
+                                 "use read-only access or an explicit synchronized wrapper");
+                }
+            }
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_MUT_PAIR:
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
             if (in->dst_local != MIR_NO_LOCAL) {
@@ -344,6 +361,12 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 }
             }
             if (in->has_dst_path) {
+                if (emit_diags && in->dst_path.proj_count > 0 &&
+                    mir_type_is_shared(m, local_type(fn, in->dst_path.root_local))) {
+                    mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                                 "Shared<T>/AtomicShared<T> is strictly immutable; cannot mutate through it",
+                                 NULL);
+                }
                 mark_live(env, &in->dst_path);
             }
             break;
@@ -416,13 +439,21 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             if (emit_diags) {
                 for (uint32_t i = 0; i < in->arg_count; ++i) {
                     const MirCallArg *ai = &in->args[i];
-                    check_require_live(fn, env, &ai->path, in->line, diags);
+                    /* `out` arguments may start uninitialized (caller-allocated slot). */
+                    if (ai->mode != MIR_MODE_OUT)
+                        check_require_live(fn, env, &ai->path, in->line, diags);
+                    if ((ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_OUT) &&
+                        mir_type_is_shared(m, local_type(fn, ai->path.root_local))) {
+                        mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                                     "Shared<T>/AtomicShared<T> is strictly immutable; cannot pass as `mut`/`out`",
+                                     NULL);
+                    }
                     for (uint32_t j = 0; j < in->arg_count; ++j) {
                         if (i == j) continue;
                         const MirCallArg *aj = &in->args[j];
-                        if ((ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_TAKE) &&
+                        if ((ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_TAKE || ai->mode == MIR_MODE_OUT) &&
                             mir_paths_may_overlap(&ai->path, &aj->path, env->facts)) {
-                            if (i < j || (aj->mode != MIR_MODE_MUT && aj->mode != MIR_MODE_TAKE)) {
+                            if (i < j || (aj->mode != MIR_MODE_MUT && aj->mode != MIR_MODE_TAKE && aj->mode != MIR_MODE_OUT)) {
                                 char msg[256];
                                 snprintf(msg, sizeof(msg),
                                          "overlapping arguments in call to `%s` violate exclusivity",
@@ -450,6 +481,8 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             for (uint32_t i = 0; i < in->arg_count; ++i) {
                 if (in->args[i].mode == MIR_MODE_TAKE && !path_type_is_copy(m, fn, &in->args[i].path)) {
                     mark_moved(arena, env, &in->args[i].path);
+                } else if (in->args[i].mode == MIR_MODE_OUT) {
+                    mark_live(env, &in->args[i].path);
                 }
             }
             if (in->dst_local != MIR_NO_LOCAL) {
@@ -473,6 +506,22 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
 
     if (emit_diags) {
         const MirTerm *t = &blk->term;
+        if (t->kind == MIR_TERM_RET) {
+            /* Definite initialization of every `out` parameter on normal returns! */
+            for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+                if (fn->params[pi].mode != MIR_MODE_OUT) continue;
+                MirPath op = mir_path_local(fn->params[pi].local_id);
+                const char *reason = NULL;
+                if (!path_is_live(env, &op, env->facts, &reason)) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "`out` parameter `%s` is not definitely initialized on normal return (%s)",
+                             fn->params[pi].name, reason);
+                    mir_diag_add(diags, MIR_ERR_OWNERSHIP, t->line, fn->name, msg,
+                                 "assign to every `out` parameter before returning normally (or return an error/Fault)");
+                }
+            }
+        }
         if ((t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) && t->has_ret_path) {
             check_require_live(fn, env, &t->ret_path, t->line, diags);
         } else if (t->kind == MIR_TERM_COND_BR && t->cond_local < fn->local_count) {
@@ -493,14 +542,15 @@ int mir_check_ownership(const MirModule *m, const MirFunc *fn, MirDiagList *diag
     unsigned char *reached = arena_alloc(&work, bc);
     memset(reached, 0, bc);
 
-    /* Entry environment: parameters start LIVE, non-params start UNINIT. */
+    /* Entry environment: non-`out` parameters start LIVE; `out` params & locals start UNINIT. */
     OwnEnv entry;
     entry.local_count = fn->local_count;
     entry.facts = NULL;
     entry.slots = arena_alloc(&work, sizeof(*entry.slots) * (fn->local_count ? fn->local_count : 1));
     memset(entry.slots, 0, sizeof(*entry.slots) * (fn->local_count ? fn->local_count : 1));
     for (uint32_t i = 0; i < fn->local_count; ++i) {
-        if (fn->locals[i].is_param || fn->locals[i].is_global) {
+        if ((fn->locals[i].is_param && fn->locals[i].param_mode != MIR_MODE_OUT) ||
+            fn->locals[i].is_global) {
             entry.slots[i].state = ST_LIVE;
         }
     }

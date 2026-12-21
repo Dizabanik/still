@@ -131,6 +131,8 @@ set_target_properties(still_debug PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}")
 
 if(BUILD_TESTING)
 
+# On macOS, Homebrew LLVM 21.1.5's ASan runtime hangs (SIGALRM/exit 142);
+# Apple /usr/bin/clang (default CMAKE_C_COMPILER=/usr/bin/cc) works cleanly.
 add_executable(compiler_arena_test tests/compiler/arena.c src/support/arena.c)
 target_include_directories(compiler_arena_test PRIVATE include)
 target_compile_options(compiler_arena_test PRIVATE -UNDEBUG -O2 -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -168,6 +170,8 @@ add_executable(mir_core_test
     src/mir/mir_ownership.c
     src/mir/mir_print.c
     src/mir/mir_verify.c
+    src/verify/asm_gate.c
+    src/verify/holdout.c
     src/driver/package.c
     src/driver/imports.c
     src/support/arena.c
@@ -182,6 +186,12 @@ add_test(NAME mir-codegen COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_mir_codegen.py $<TARGET_FILE:still>)
 add_test(NAME anti-gaming COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_anti_gaming.py $<TARGET_FILE:still>)
+add_test(NAME phase2-gates COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase2.py $<TARGET_FILE:still>)
+add_test(NAME part1-adversarial COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_part1_adversarial.py $<TARGET_FILE:still>)
+add_test(NAME phase3-stack COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase3.py $<TARGET_FILE:still>)
 add_test(NAME check-mode COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_check_mode.py $<TARGET_FILE:still>)
 add_test(NAME tooling COMMAND ${Python3_EXECUTABLE}

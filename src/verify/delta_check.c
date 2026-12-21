@@ -167,8 +167,7 @@ static int from_deps_equal(const MirFunc *a, const MirFunc *b) {
     if (a->has_explicit_from != b->has_explicit_from ||
         a->from_dep_count != b->from_dep_count) return 0;
     for (uint32_t i = 0; i < a->from_dep_count; ++i) {
-        if (a->from_deps[i].param_index != b->from_deps[i].param_index ||
-            a->from_deps[i].ret_slot != b->from_deps[i].ret_slot) return 0;
+        if (a->from_deps[i].param_index != b->from_deps[i].param_index) return 0;
     }
     return 1;
 }
@@ -177,8 +176,7 @@ static int holds_deps_equal(const MirFunc *a, const MirFunc *b) {
     if (a->holds_dep_count != b->holds_dep_count) return 0;
     for (uint32_t i = 0; i < a->holds_dep_count; ++i) {
         if (a->holds_deps[i].dst_param != b->holds_deps[i].dst_param ||
-            a->holds_deps[i].src_param != b->holds_deps[i].src_param ||
-            a->holds_deps[i].dst_slot != b->holds_deps[i].dst_slot) return 0;
+            a->holds_deps[i].src_param != b->holds_deps[i].src_param) return 0;
     }
     return 1;
 }
@@ -208,6 +206,35 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
         ADD_ISSUE("widened transitive @effects (0x%x -> 0x%x); ", oeff, neff);
     if (!oa->is_draft && na->is_draft) ADD_ISSUE("added @draft; ");
     if (!oa->is_abort_on_oom && na->is_abort_on_oom) ADD_ISSUE("added @abort_on_oom; ");
+    if (oa->is_secret && !na->is_secret) ADD_ISSUE("dropped @secret; ");
+    if (oa->max_stack_bytes > 0 && (na->max_stack_bytes == 0 || na->max_stack_bytes > oa->max_stack_bytes))
+        ADD_ISSUE("loosened @max_stack (%llu -> %llu); ",
+                  oa->max_stack_bytes, na->max_stack_bytes);
+    if (oa->max_depth > 0 && (na->max_depth == 0 || na->max_depth > oa->max_depth))
+        ADD_ISSUE("loosened @max_depth (%llu -> %llu); ", oa->max_depth, na->max_depth);
+    if (oa->logical_size_fn && (!na->logical_size_fn || strcmp(oa->logical_size_fn, na->logical_size_fn) != 0)) {
+        ADD_ISSUE("changed @logical_size definition; ");
+    } else if (oa->logical_size_fn && na->logical_size_fn) {
+        const MirFunc *olf = mir_find_func(old_m, oa->logical_size_fn);
+        const MirFunc *nlf = mir_find_func(new_m, na->logical_size_fn);
+        if (!olf || !nlf) {
+            ADD_ISSUE("missing @logical_size helper '%s'; ", oa->logical_size_fn);
+        } else {
+            char olh[65], nlh[65];
+            mir_hash_func(old_m, olf, olh);
+            mir_hash_func(new_m, nlf, nlh);
+            if (strcmp(olh, nlh) != 0)
+                ADD_ISSUE("modified @logical_size body '%s'; ", oa->logical_size_fn);
+        }
+    }
+    /* Refined struct @inv(...) tightening/change detection (anti-newtype-laundering). */
+    for (const MirStruct *ns = new_m->structs; ns; ns = ns->next) {
+        if (!ns->inv_expr) continue;
+        const MirStruct *os = mir_find_struct(old_m, ns->name);
+        if (!os) ADD_ISSUE("added refined struct '%s' @inv(%s); ", ns->name, ns->inv_expr);
+        else if (!os->inv_expr || strcmp(os->inv_expr, ns->inv_expr) != 0)
+            ADD_ISSUE("changed struct '%s' @inv(%s); ", ns->name, ns->inv_expr);
+    }
     if (na->space_c1 > oa->space_c1 || na->space_c2 > oa->space_c2 || na->space_c0 > oa->space_c0)
         ADD_ISSUE("loosened @space (%llu,%llu,%llu -> %llu,%llu,%llu); ",
                   (unsigned long long)oa->space_c1, (unsigned long long)oa->space_c2, (unsigned long long)oa->space_c0,
@@ -230,6 +257,25 @@ static void emit_var_decls(FILE *f, const DxVar *vars, uint32_t count, const cha
     }
 }
 
+static int dx_has_div_by_var(const DxNode *n) {
+    if (!n) return 0;
+    if (n->kind == DX_BINOP && (n->op == DOP_DIV || n->op == DOP_MOD)) {
+        if (!n->rhs || n->rhs->kind != DX_INT || n->rhs->uval == 0) return 1;
+    }
+    return dx_has_div_by_var(n->lhs) || dx_has_div_by_var(n->rhs);
+}
+
+static int dx_is_nonlinear_int(const DxNode *n) {
+    if (!n) return 0;
+    if (n->kind == DX_BINOP && (n->op == DOP_MUL || n->op == DOP_DIV || n->op == DOP_MOD)) {
+        int l_lit = (n->lhs && n->lhs->kind == DX_INT);
+        int r_lit = (n->rhs && n->rhs->kind == DX_INT);
+        if (n->op == DOP_MUL && !l_lit && !r_lit) return 1;
+        if ((n->op == DOP_DIV || n->op == DOP_MOD) && !r_lit) return 1;
+    }
+    return dx_is_nonlinear_int(n->lhs) || dx_is_nonlinear_int(n->rhs);
+}
+
 static WkyDeltaStatus check_embed_injective(Arena *arena,
                                             int use_math_int,
                                             const DxVar *old_vars, uint32_t old_pc,
@@ -246,7 +292,11 @@ static WkyDeltaStatus check_embed_injective(Arena *arena,
         snprintf(err_buf, err_cap, "open_memstream failed");
         return WKY_DELTA_SOLVER_ERROR;
     }
-    fprintf(f, "(set-logic %s)\n", use_math_int ? "QF_NIA" : "QF_BV");
+    int nonlinear = 0;
+    for (uint32_t j = 0; j < new_pc; ++j)
+        if (dx_is_nonlinear_int(embed_substs[j].expr)) nonlinear = 1;
+    fprintf(f, "(set-logic %s)\n",
+            use_math_int ? (nonlinear ? "QF_NIA" : "QF_LIA") : "QF_BV");
     emit_var_decls(f, old_vars, old_pc, "a_");
     emit_var_decls(f, old_vars, old_pc, "b_");
     emit_var_decls(f, fvars, fcount, "a_");
@@ -301,7 +351,11 @@ static WkyDeltaStatus check_equiv(int use_math_int,
         snprintf(err_buf, err_cap, "open_memstream failed");
         return WKY_DELTA_SOLVER_ERROR;
     }
-    fprintf(f, "(set-logic %s)\n", use_math_int ? "QF_NIA" : "QF_BV");
+    int nonlinear = dx_is_nonlinear_int(p_old) || dx_is_nonlinear_int(p_new) ||
+                    dx_is_nonlinear_int(q_old) || dx_is_nonlinear_int(q_new) ||
+                    dx_is_nonlinear_int(delta_node);
+    fprintf(f, "(set-logic %s)\n",
+            use_math_int ? (nonlinear ? "QF_NIA" : "QF_LIA") : "QF_BV");
     emit_var_decls(f, old_vars, old_pc, "v_");
     if (include_ret) {
         fputs("(declare-const v_ret ", f);
@@ -513,6 +567,12 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                 if (!dx_parse_and_check(arena, anchor_mod, expr_s, old_vars, old_pc,
                                         use_math_int, 1, 0, &en, NULL, &esc, err_buf, err_cap)) {
                     return esc ? WKY_DELTA_ESCALATE_AUDIT : WKY_DELTA_REJECTED;
+                }
+                if (dx_has_div_by_var(en)) {
+                    snprintf(err_buf, err_cap,
+                             "[%s] %s: embed expression for '%s' is not provably total (division by variable or zero)",
+                             anchor_label, old_f->name, new_vars[j].name);
+                    return WKY_DELTA_REJECTED;
                 }
                 if (en->sort.kind != DX_SORT_LIT_INT) {
                     if (new_vars[j].sort.kind == DX_SORT_BOOL && en->sort.kind != DX_SORT_BOOL) {

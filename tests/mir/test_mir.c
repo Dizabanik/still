@@ -1,6 +1,8 @@
 #ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
 #endif
+#include "still/asm_gate.h"
+#include "still/holdout.h"
 #include "still/mir.h"
 #include "still/package.h"
 #include <assert.h>
@@ -52,14 +54,22 @@ static void test_transitive_types(void) {
     MirType *fault = mir_type_fault(m, "Oom");
 
     /* Reverse declaration order: Outer before Inner. */
-    MirField outer_fields[] = { { "items", mir_type_vec(m, mir_type_struct(m, "Inner", 0)), -1 } };
-    MirStruct *outer = mir_add_struct(m, "Outer", 0, outer_fields, 1);
+    MirField outer_fields[] = { { "items", mir_type_vec(m, mir_type_struct(m, "Inner", 0)) } };
+    MirStruct *outer = mir_add_struct(m, "Outer", 0, 0, outer_fields, 1);
     assert(!outer->is_view);
 
-    MirField inner_fields[] = { { "text", read_slice, -1 } };
-    MirStruct *inner = mir_add_struct(m, "Inner", 0, inner_fields, 1);
+    MirField inner_fields[] = { { "text", read_slice } };
+    MirStruct *inner = mir_add_struct(m, "Inner", 0, 0, inner_fields, 1);
     assert(inner->is_view);
     assert(outer->is_view); /* propagated transitively! */
+    assert(outer->is_unique); /* Vec makes Outer unique transitively! */
+
+    /* Declaration-level unique struct (scalar field only -> move-only, no heap drop!) */
+    MirField fd_fields[] = { { "fd", i32 } };
+    MirStruct *fd_s = mir_add_struct(m, "Fd", 0, 1, fd_fields, 1);
+    assert(fd_s->is_unique);
+    assert(!mir_type_is_copy(m, mir_type_struct(m, "Fd", 0)));
+    assert(!mir_type_has_heap_drop(m, mir_type_struct(m, "Fd", 0)));
 
     assert(mir_type_is_copy(m, read_slice));
     assert(!mir_type_is_copy(m, mut_slice));
@@ -103,8 +113,8 @@ static void test_ownership_and_partial_moves(void) {
     MirModule *m = mir_module_new(&a, "own");
     MirType *i32 = mir_type_prim(m, MIR_TY_I32);
     MirType *own = mir_type_owner(m, i32);
-    MirField fields[] = { { "a", own, -1 }, { "b", own, -1 } };
-    mir_add_struct(m, "Pair", 0, fields, 2);
+    MirField fields[] = { { "a", own }, { "b", own } };
+    mir_add_struct(m, "Pair", 0, 1, fields, 2);
     MirType *pair_ty = mir_type_struct(m, "Pair", 0);
 
     /* 1. Double move rejected */
@@ -279,7 +289,7 @@ static void test_origins_vec_views_and_boundaries(void) {
                                             .has_dst_path = 1, .dst_path = mir_path_local(out),
                                             .has_src_path = 1, .src_path = mir_path_local(ev) });
         collect->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_RET };
-        MirHoldsDep hd = { .dst_param = 1, .src_param = 0, .dst_slot = -1 };
+        MirHoldsDep hd = { .dst_param = 1, .src_param = 0 };
         mir_set_holds_deps(m, collect, &hd, 1);
         assert_ok(m, collect, "collect_decl");
     }
@@ -396,7 +406,7 @@ static void test_origins_vec_views_and_boundaries(void) {
         uint32_t bb = mir_add_block(m, fn, "entry");
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_SUBVIEW, .dst_local = v, .has_src_path = 1, .src_path = mir_path_local(b1) });
         fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_RET, .has_ret_path = 1, .ret_path = mir_path_local(v) };
-        MirFromDep d0 = { .param_index = 0, .ret_slot = -1 };
+        MirFromDep d0 = { .param_index = 0 };
         mir_set_from_deps(m, fn, &d0, 1);
         assert_err(m, fn, MIR_ERR_ORIGIN_BOUNDARY, "multi_wrong_from_bad");
     }
@@ -423,8 +433,8 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* Regression: loading a scalar field from a mut view must NOT inherit its borrow origin. */
     {
-        MirField sfields[] = { { "len", i32, -1 } };
-        mir_add_struct(m, "BufHeader", 0, sfields, 1);
+        MirField sfields[] = { { "len", i32 } };
+        mir_add_struct(m, "BufHeader", 0, 0, sfields, 1);
         MirType *hdr_mut = mir_type_view_ref(m, MIR_ORIGIN_MUT, mir_type_struct(m, "BufHeader", 0));
         MirFunc *fn = mir_add_func(m, "scalar_load_no_borrow_ok", i32, 1);
         uint32_t s = mir_add_local(m, fn, "s", hdr_mut, 1, MIR_MODE_MUT, 1);
@@ -450,117 +460,49 @@ static void test_origins_vec_views_and_boundaries(void) {
         assert_ok(m, fn, "mut_param_self_access_ok");
     }
 
-    /* 6. Per-field slot(0)/slot(1) lets caller extract slot(0) and drop source of slot(1) */
+    /* 6. Two-slot origin back-propagation catches UAF through dead `mut` borrow! */
     {
-        MirField pfields[] = {
-            { "first", rslice, 0 },
-            { "second", rslice, 1 }
-        };
-        mir_add_struct(m, "PairView", 1, pfields, 2);
-        MirType *pv_ty = mir_type_struct(m, "PairView", 1);
-        MirFunc *fn = mir_add_func(m, "slot_narrow_ok", i32, 1);
-        uint32_t a1 = mir_add_local(m, fn, "a1", own_u8, 1, MIR_MODE_TAKE, 1);
-        uint32_t b1 = mir_add_local(m, fn, "b1", own_u8, 1, MIR_MODE_TAKE, 1);
-        uint32_t pair = mir_add_local(m, fn, "pair", pv_ty, 0, MIR_MODE_COPY, 2);
-        uint32_t va = mir_add_local(m, fn, "va", rslice, 0, MIR_MODE_COPY, 3);
-        uint32_t vb = mir_add_local(m, fn, "vb", rslice, 0, MIR_MODE_COPY, 4);
-        uint32_t x = mir_add_local(m, fn, "x", rslice, 0, MIR_MODE_COPY, 5);
+        MirFunc *fn = mir_add_func(m, "two_slot_uaf_caught", i32, 1);
+        uint32_t outer = mir_add_local(m, fn, "outer", vec_r, 0, MIR_MODE_COPY, 1);
+        uint32_t local_buf = mir_add_local(m, fn, "local_buf", own_u8, 0, MIR_MODE_COPY, 2);
+        uint32_t view_l = mir_add_local(m, fn, "v", rslice, 0, MIR_MODE_COPY, 3);
+        uint32_t r = mir_add_local(m, fn, "r", mir_type_view_ref(m, MIR_ORIGIN_MUT, vec_r), 0, MIR_MODE_MUT, 4);
+        uint32_t popped = mir_add_local(m, fn, "popped", rslice, 0, MIR_MODE_COPY, 7);
         uint32_t bb = mir_add_block(m, fn, "entry");
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_CONST_NULL, .dst_local = pair, .is_static_origin = 1 });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_SUBVIEW, .dst_local = va, .has_src_path = 1, .src_path = mir_path_local(a1) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_STORE, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1,
-                                       .dst_path = mir_path_field(&a, mir_path_local(pair), 0),
-                                       .has_src_path = 1, .src_path = mir_path_local(va) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_SUBVIEW, .dst_local = vb, .has_src_path = 1, .src_path = mir_path_local(b1) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_STORE, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1,
-                                       .dst_path = mir_path_field(&a, mir_path_local(pair), 1),
-                                       .has_src_path = 1, .src_path = mir_path_local(vb) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAD, .dst_local = x, .has_src_path = 1,
-                                       .src_path = mir_path_field(&a, mir_path_local(pair), 0) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_DROP, .line = 6, .dst_local = MIR_NO_LOCAL, .has_src_path = 1, .src_path = mir_path_local(b1) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_SEND, .line = 7, .dst_local = MIR_NO_LOCAL, .has_src_path = 1, .src_path = mir_path_local(x) });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_NEW, .dst_local = outer });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_ALLOC, .dst_local = local_buf, .int_imm = 8 });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_SUBVIEW, .dst_local = view_l, .has_src_path = 1, .src_path = mir_path_local(local_buf) });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAN_MUT, .dst_local = r, .has_src_path = 1, .src_path = mir_path_local(outer), .is_scoped_suspend = 1 });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_PUSH, .line = 5, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1, .dst_path = mir_path_local(r), .has_src_path = 1, .src_path = mir_path_local(view_l) });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_END_SCOPE, .line = 6, .dst_local = r });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_END_SCOPE, .line = 6, .dst_local = local_buf });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_POP, .line = 7, .dst_local = popped, .has_src_path = 1, .src_path = mir_path_local(outer) });
         fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_RET };
-        /* Only MIR_ERR_SEND_ORIGIN should fire (NO MIR_ERR_ORIGIN_LOCK on b1!). */
-        MirDiagList diags;
-        mir_diag_init(&diags, m->arena);
-        int ok = mir_verify_func(m, fn, &diags);
-        assert(!ok && has_diag(&diags, MIR_ERR_SEND_ORIGIN) && !has_diag(&diags, MIR_ERR_ORIGIN_LOCK));
+        assert_err(m, fn, MIR_ERR_ORIGIN_LOCK, "two_slot_uaf_caught");
     }
 
-    /* 7. Vec<mut Elem>: loop-injective OK, duplicate push site in same loop BAD, const in loop BAD */
+    /* 7. Scoped `mut` reborrow suspension rejects outer access inside `with` scope */
     {
-        MirFunc *fn = mir_add_func(m, "vec_mut_loop_ok", i32, 1);
-        uint32_t buf = mir_add_local(m, fn, "buf", mir_type_vec(m, u8), 1, MIR_MODE_MUT, 1);
-        uint32_t out = mir_add_local(m, fn, "out", vec_m, 0, MIR_MODE_COPY, 2);
-        uint32_t idx = mir_add_local(m, fn, "i", i32, 0, MIR_MODE_COPY, 3);
-        uint32_t cond = mir_add_local(m, fn, "c", mir_type_prim(m, MIR_TY_BOOL), 1, MIR_MODE_COPY, 1);
-        uint32_t el = mir_add_local(m, fn, "el", mslice, 0, MIR_MODE_COPY, 4);
-        uint32_t b0 = mir_add_block(m, fn, "entry");
-        uint32_t bh = mir_add_block(m, fn, "hdr");
-        uint32_t bb = mir_add_block(m, fn, "body");
-        uint32_t be = mir_add_block(m, fn, "exit");
-        mir_emit(m, fn, b0, (MirInst){ .op = MIR_OP_VEC_NEW, .dst_local = out });
-        mir_emit(m, fn, b0, (MirInst){ .op = MIR_OP_LOOP_INDEX, .dst_local = idx });
-        fn->blocks[b0].term = (MirTerm){ .kind = MIR_TERM_BR, .target = bh };
-        fn->blocks[bh].term = (MirTerm){ .kind = MIR_TERM_COND_BR, .cond_local = cond, .target = bb, .else_target = be };
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAN_MUT, .dst_local = el, .has_src_path = 1,
-                                       .src_path = mir_path_index(&a, mir_path_local(buf), mir_sym_local(idx)) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_PUSH, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1,
-                                       .dst_path = mir_path_local(out), .has_src_path = 1, .src_path = mir_path_local(el) });
-        fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_BR, .target = bh };
-        fn->blocks[be].term = (MirTerm){ .kind = MIR_TERM_RET };
-        assert_ok(m, fn, "vec_mut_loop_ok");
+        MirFunc *fn = mir_add_func(m, "scoped_suspend_bad", i32, 1);
+        uint32_t x = mir_add_local(m, fn, "x", i32, 1, MIR_MODE_MUT, 1);
+        uint32_t inner = mir_add_local(m, fn, "inner", i32, 0, MIR_MODE_MUT, 2);
+        uint32_t tmp = mir_add_local(m, fn, "tmp", i32, 0, MIR_MODE_COPY, 3);
+        uint32_t bb = mir_add_block(m, fn, "entry");
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAN_MUT, .dst_local = inner, .has_src_path = 1, .src_path = mir_path_local(x), .is_scoped_suspend = 1 });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAD, .line = 3, .dst_local = tmp, .has_src_path = 1, .src_path = mir_path_local(x) });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_END_SCOPE, .dst_local = inner });
+        fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_RET, .has_ret_path = 1, .ret_path = mir_path_local(tmp) };
+        assert_err(m, fn, MIR_ERR_EXCLUSIVITY, "scoped_suspend_bad");
     }
 
+    /* 8. Vec<mut Elem> rejected unconditionally under read-only view law */
     {
-        MirFunc *fn = mir_add_func(m, "vec_mut_loop_dup_site_bad", i32, 1);
-        uint32_t buf = mir_add_local(m, fn, "buf", mir_type_vec(m, u8), 1, MIR_MODE_MUT, 1);
-        uint32_t out = mir_add_local(m, fn, "out", vec_m, 0, MIR_MODE_COPY, 2);
-        uint32_t idx = mir_add_local(m, fn, "i", i32, 0, MIR_MODE_COPY, 3);
-        uint32_t cond = mir_add_local(m, fn, "c", mir_type_prim(m, MIR_TY_BOOL), 1, MIR_MODE_COPY, 1);
-        uint32_t el1 = mir_add_local(m, fn, "el1", mslice, 0, MIR_MODE_COPY, 4);
-        uint32_t el2 = mir_add_local(m, fn, "el2", mslice, 0, MIR_MODE_COPY, 5);
-        uint32_t b0 = mir_add_block(m, fn, "entry");
-        uint32_t bh = mir_add_block(m, fn, "hdr");
-        uint32_t bb = mir_add_block(m, fn, "body");
-        uint32_t be = mir_add_block(m, fn, "exit");
-        mir_emit(m, fn, b0, (MirInst){ .op = MIR_OP_VEC_NEW, .dst_local = out });
-        mir_emit(m, fn, b0, (MirInst){ .op = MIR_OP_LOOP_INDEX, .dst_local = idx });
-        fn->blocks[b0].term = (MirTerm){ .kind = MIR_TERM_BR, .target = bh };
-        fn->blocks[bh].term = (MirTerm){ .kind = MIR_TERM_COND_BR, .cond_local = cond, .target = bb, .else_target = be };
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAN_MUT, .dst_local = el1, .has_src_path = 1,
-                                       .src_path = mir_path_index(&a, mir_path_local(buf), mir_sym_local(idx)) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_PUSH, .line = 4, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1,
-                                       .dst_path = mir_path_local(out), .has_src_path = 1, .src_path = mir_path_local(el1) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAN_MUT, .dst_local = el2, .has_src_path = 1,
-                                       .src_path = mir_path_index(&a, mir_path_local(buf), mir_sym_local(idx)) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_PUSH, .line = 5, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1,
-                                       .dst_path = mir_path_local(out), .has_src_path = 1, .src_path = mir_path_local(el2) });
-        fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_BR, .target = bh };
-        fn->blocks[be].term = (MirTerm){ .kind = MIR_TERM_RET };
-        assert_err(m, fn, MIR_ERR_DISJOINTNESS, "vec_mut_loop_dup_site_bad");
-    }
-
-    {
-        MirFunc *fn = mir_add_func(m, "vec_mut_const_loop_bad", i32, 1);
-        uint32_t buf = mir_add_local(m, fn, "buf", mir_type_vec(m, u8), 1, MIR_MODE_MUT, 1);
-        uint32_t out = mir_add_local(m, fn, "out", vec_m, 0, MIR_MODE_COPY, 2);
-        uint32_t cond = mir_add_local(m, fn, "c", mir_type_prim(m, MIR_TY_BOOL), 1, MIR_MODE_COPY, 1);
-        uint32_t el = mir_add_local(m, fn, "el", mslice, 0, MIR_MODE_COPY, 3);
-        uint32_t b0 = mir_add_block(m, fn, "entry");
-        uint32_t bh = mir_add_block(m, fn, "hdr");
-        uint32_t bb = mir_add_block(m, fn, "body");
-        uint32_t be = mir_add_block(m, fn, "exit");
-        mir_emit(m, fn, b0, (MirInst){ .op = MIR_OP_VEC_NEW, .dst_local = out });
-        fn->blocks[b0].term = (MirTerm){ .kind = MIR_TERM_BR, .target = bh };
-        fn->blocks[bh].term = (MirTerm){ .kind = MIR_TERM_COND_BR, .cond_local = cond, .target = bb, .else_target = be };
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAN_MUT, .dst_local = el, .has_src_path = 1,
-                                       .src_path = mir_path_index(&a, mir_path_local(buf), mir_sym_const(0)) });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_PUSH, .line = 3, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1,
-                                       .dst_path = mir_path_local(out), .has_src_path = 1, .src_path = mir_path_local(el) });
-        fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_BR, .target = bh };
-        fn->blocks[be].term = (MirTerm){ .kind = MIR_TERM_RET };
-        assert_err(m, fn, MIR_ERR_DISJOINTNESS, "vec_mut_const_loop_bad");
+        MirFunc *fn = mir_add_func(m, "vec_mut_forbidden", i32, 1);
+        uint32_t out = mir_add_local(m, fn, "out", vec_m, 0, MIR_MODE_COPY, 1);
+        uint32_t bb = mir_add_block(m, fn, "entry");
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_NEW, .dst_local = out });
+        fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_RET };
+        assert_err(m, fn, MIR_ERR_ORIGIN_BOUNDARY, "vec_mut_forbidden");
     }
 
     arena_free(&a);
@@ -607,7 +549,7 @@ static void test_hygiene_and_hashing(void) {
         mir_add_local(m, fn, "b", rslice, 1, MIR_MODE_READ, 1);
         uint32_t bb = mir_add_block(m, fn, "entry");
         fn->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_RET, .has_ret_path = 1, .ret_path = mir_path_local(0) };
-        MirFromDep d0[1] = { { 0, -1 } };
+        MirFromDep d0[1] = { { 0 } };
         mir_set_from_deps(m, fn, d0, 1);
         fn->assurance.space_c0 = 64;
         char h1[65], h2[65], h3[65], h4[65];
@@ -615,7 +557,7 @@ static void test_hygiene_and_hashing(void) {
         mir_hash_func(m, fn, h2);
         assert(!strcmp(h1, h2)); /* deterministic */
 
-        MirFromDep d01[2] = { { 0, -1 }, { 1, -1 } };
+        MirFromDep d01[2] = { { 0 }, { 1 } };
         mir_set_from_deps(m, fn, d01, 2);
         mir_hash_func(m, fn, h3);
         assert(strcmp(h1, h3) != 0); /* widening from() changes hash */
@@ -696,6 +638,163 @@ static void test_package_manifests(void) {
     arena_free(&a);
 }
 
+static void test_asm_gate_x86_and_arm64(void) {
+    Arena a;
+    arena_init(&a, 32768);
+    WkyAsmReport rep;
+    char err[512] = "";
+
+    /* x86-64 clean leaf + call chain = 16 + 40 = 56 bytes */
+    const char *x86_ok =
+        "file format elf64-x86-64\n"
+        "0000000000000000 <entry>:\n"
+        "   0: 55               pushq %rbp\n"
+        "   1: 48 83 ec 20      subq $0x20, %rsp\n"
+        "   5: e8 00 00 00 00   callq 0x0 <leaf>\n"
+        "   a: c3               retq\n"
+        "0000000000000010 <leaf>:\n"
+        "  10: 48 83 ec 10      subq $0x10, %rsp\n"
+        "  14: c3               retq\n";
+    assert(wky_asm_gate_check_text(&a, x86_ok, WKY_ASM_ARCH_X86_64, NULL, 64, 1, &rep, err, sizeof(err)) == WKY_ASM_OK);
+    assert(rep.worst_stack_bytes == 56);
+    assert(wky_asm_gate_check_text(&a, x86_ok, WKY_ASM_ARCH_X86_64, NULL, 32, 0, &rep, err, sizeof(err)) == WKY_ASM_STACK_EXCEEDED);
+
+    /* x86-64 transitive 2-hop trap: entry -> mid -> leaf(ud2) */
+    const char *x86_trap =
+        "0000000000000000 <entry>:\n"
+        "   0: e8 00 00 00 00 callq 0x0 <mid>\n"
+        "   5: c3             retq\n"
+        "0000000000000010 <mid>:\n"
+        "  10: e8 00 00 00 00 callq 0x0 <leaf>\n"
+        "  15: c3             retq\n"
+        "0000000000000020 <leaf>:\n"
+        "  20: 0f 0b          ud2\n";
+    assert(wky_asm_gate_check_text(&a, x86_trap, WKY_ASM_ARCH_X86_64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_TRAP_FOUND);
+
+    /* x86-64 dynamic alloca, indirect call, recursion, CT violations */
+    assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: 48 29 c4 subq %rax, %rsp\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_DYNAMIC_ALLOCA);
+    assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: ff d0 callq *%rax\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_INDIRECT_CALL);
+    assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: e8 00 callq 0 <f>\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_RECURSION);
+    assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: 48 f7 f9 idivq %rcx\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 1, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+    assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: f3 a4 rep movsb\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 1, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+    /* ARM64 brk, sdiv, blr, dynamic sub sp, stp pre-index stack calc */
+    const char *arm_ok =
+        "0000000000000000 <_entry>:\n"
+        "   0: a9be7bfd stp x29, x30, [sp, #-32]!\n"
+        "   4: d10103ff sub sp, sp, #0x40\n"
+        "   8: d65f03c0 ret\n";
+    assert(wky_asm_gate_check_text(&a, arm_ok, WKY_ASM_ARCH_ARM64, NULL, 128, 1, &rep, err, sizeof(err)) == WKY_ASM_OK);
+    assert(rep.worst_stack_bytes == 96);
+    assert(wky_asm_gate_check_text(&a, "0 <_f>:\n 0: d4200020 brk #0x1\n", WKY_ASM_ARCH_ARM64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_TRAP_FOUND);
+    assert(wky_asm_gate_check_text(&a, "0 <_f>:\n 0: 9ac10c00 sdiv x0, x0, x1\n", WKY_ASM_ARCH_ARM64, NULL, 65536, 1, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+    assert(wky_asm_gate_check_text(&a, "0 <_f>:\n 0: d63f0100 blr x8\n", WKY_ASM_ARCH_ARM64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_INDIRECT_CALL);
+    assert(wky_asm_gate_check_text(&a, "0 <_f>:\n 0: cb2863ff sub sp, sp, x8\n", WKY_ASM_ARCH_ARM64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_DYNAMIC_ALLOCA);
+
+    /* Part 2: compiler-synthesized CT-unsafe helper calls (memcpy, memset, __udivti3) */
+    assert(wky_asm_gate_check_text(&a, "0 <_f>:\n 0: 94000000 bl _memcpy\n", WKY_ASM_ARCH_ARM64, NULL, 65536, 1, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+    assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: e8 00 callq 0 <__udivti3>\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 1, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+    /* Phase 3: x86-64 DOITM CFG parity (lfence dominance, tail-call ban, stack/XMM/GPR scrubbing) */
+    {
+        const char *x86_ct_ok =
+            "file format elf64-x86-64\n"
+            "0000000000000000 <sec_x86>:\n"
+            "   0: 55                 pushq %rbp\n"
+            "   1: 48 89 e5           movq %rsp, %rbp\n"
+            "   4: 48 83 ec 10        subq $0x10, %rsp\n"
+            "   8: 0f ae e8           lfence\n"
+            "   b: 48 89 7d f8        movq %rdi, -8(%rbp)\n"
+            "   f: 48 8b 4d f8        movq -8(%rbp), %rcx\n"
+            "  13: 66 48 0f 6e c1     movq %rcx, %xmm0\n"
+            "  18: 48 89 c8           movq %rcx, %rax\n"
+            "  1b: 66 0f ef c0        pxor %xmm0, %xmm0\n"
+            "  1f: 48 31 c9           xorq %rcx, %rcx\n"
+            "  22: 48 c7 45 f8 00     movq $0, -8(%rbp)\n"
+            "  27: c9                 leaveq\n"
+            "  28: c3                 retq\n";
+        assert(wky_asm_gate_check_text(&a, x86_ct_ok, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_OK);
+
+        /* Missing lfence */
+        const char *x86_no_lfence =
+            "0 <f>:\n 0: 48 89 f8 movq %rdi, %rax\n 3: c3 retq\n";
+        assert(wky_asm_gate_check_text(&a, x86_no_lfence, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+        /* External tail-call jump bypasses scrubbing */
+        const char *x86_tail =
+            "0 <f>:\n 0: 0f ae e8 lfence\n 3: e9 00 00 00 00 jmpq 0 <helper>\n";
+        assert(wky_asm_gate_check_text(&a, x86_tail, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+        /* Unscrubbed caller-saved GPR %rcx */
+        const char *x86_dirty_gpr =
+            "0 <f>:\n 0: 0f ae e8 lfence\n 3: 48 89 f9 movq %rdi, %rcx\n 6: 48 89 c8 movq %rcx, %rax\n 9: c3 retq\n";
+        assert(wky_asm_gate_check_text(&a, x86_dirty_gpr, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+        /* Early-return branch skips XMM0 scrub */
+        const char *x86_dirty_xmm =
+            "0 <f>:\n"
+            "   0: 0f ae e8           lfence\n"
+            "   3: 66 48 0f 6e c7     movq %rdi, %xmm0\n"
+            "   8: 48 85 f6           testq %rsi, %rsi\n"
+            "   b: 74 05              je 0x12\n"
+            "   d: 66 0f ef c0        pxor %xmm0, %xmm0\n"
+            "  11: c3                 retq\n"
+            "  12: c3                 retq\n";
+        assert(wky_asm_gate_check_text(&a, x86_dirty_xmm, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+
+        /* Early-return branch skips stack scrub */
+        const char *x86_dirty_stk =
+            "0 <f>:\n"
+            "   0: 55                 pushq %rbp\n"
+            "   1: 48 89 e5           movq %rsp, %rbp\n"
+            "   4: 0f ae e8           lfence\n"
+            "   7: 48 89 7d f8        movq %rdi, -8(%rbp)\n"
+            "   b: 48 85 f6           testq %rsi, %rsi\n"
+            "   e: 74 08              je 0x18\n"
+            "  10: 48 c7 45 f8 00     movq $0, -8(%rbp)\n"
+            "  17: c3                 retq\n"
+            "  18: c3                 retq\n";
+        assert(wky_asm_gate_check_text(&a, x86_dirty_stk, WKY_ASM_ARCH_X86_64, NULL, 65536, 3, &rep, err, sizeof(err)) == WKY_ASM_CT_VIOLATION);
+    }
+
+    /* Part 2: bounded recursion with @decreases + @max_depth passes stack check */
+    {
+        MirModule *rm = mir_module_new(&a, "rec");
+        MirFunc *rf = mir_add_func(rm, "fact", mir_type_prim(rm, MIR_TY_U64), 1);
+        rf->assurance.is_boundary = 1;
+        rf->decreases_expr = "n";
+        rf->assurance.max_depth = 8;
+        const char *rec_asm =
+            "0000000000000000 <_fact>:\n"
+            "   0: a9be7bfd stp x29, x30, [sp, #-32]!\n"
+            "   4: 94000000 bl 0 <_fact>\n"
+            "   8: d65f03c0 ret\n";
+        assert(wky_asm_gate_check_text(&a, rec_asm, WKY_ASM_ARCH_ARM64, rm, 512, 0, &rep, err, sizeof(err)) == WKY_ASM_OK);
+        assert(rep.worst_stack_bytes == 256); /* 32 * 8 */
+        assert(wky_asm_gate_check_text(&a, rec_asm, WKY_ASM_ARCH_ARM64, rm, 128, 0, &rep, err, sizeof(err)) == WKY_ASM_STACK_EXCEEDED);
+    }
+
+    arena_free(&a);
+}
+
+static void test_holdout_rolling_window(void) {
+    char state_path[] = "/tmp/wky_holdout_XXXXXX";
+    int fd = mkstemp(state_path); assert(fd >= 0); close(fd);
+    unlink(state_path); /* start fresh */
+    WkyHoldoutDecision d;
+    char err[256] = "";
+    assert(wky_holdout_check_and_record(state_path, "repoA", "ringbuf::next", 1000, 3600, 3, &d, err, sizeof(err)) == WKY_HOLDOUT_ALLOW && d.attempts_in_window == 1);
+    assert(wky_holdout_check_and_record(state_path, "repoA", "ringbuf::next", 1100, 3600, 3, &d, err, sizeof(err)) == WKY_HOLDOUT_ALLOW && d.attempts_in_window == 2);
+    assert(wky_holdout_check_and_record(state_path, "repoA", "ringbuf::next", 1200, 3600, 3, &d, err, sizeof(err)) == WKY_HOLDOUT_ALLOW && d.attempts_in_window == 3);
+    /* 4th attempt inside rolling window denied AND corpus rotated! */
+    assert(wky_holdout_check_and_record(state_path, "repoA", "ringbuf::next", 1300, 3600, 3, &d, err, sizeof(err)) == WKY_HOLDOUT_RATE_LIMITED && d.rotated == 1 && d.corpus_epoch == 1);
+    /* Independent boundary is unaffected */
+    assert(wky_holdout_check_and_record(state_path, "repoA", "other::fn", 1300, 3600, 3, &d, err, sizeof(err)) == WKY_HOLDOUT_ALLOW && d.attempts_in_window == 1);
+    /* Window expiry resets attempts and rotates corpus epoch */
+    assert(wky_holdout_check_and_record(state_path, "repoA", "ringbuf::next", 5000, 3600, 3, &d, err, sizeof(err)) == WKY_HOLDOUT_ALLOW && d.attempts_in_window == 1 && d.corpus_epoch == 2);
+    unlink(state_path);
+}
+
 int main(void) {
     test_transitive_types();
     test_disjoint_solver();
@@ -703,6 +802,8 @@ int main(void) {
     test_origins_vec_views_and_boundaries();
     test_hygiene_and_hashing();
     test_package_manifests();
-    puts("PASS: mir-core (types, disjoint, ownership, partial-moves, exclusivity, reentrancy, origin-sets, slots, transitive-holds, vec-mut, hygiene, hash, packages)");
+    test_asm_gate_x86_and_arm64();
+    test_holdout_rolling_window();
+    puts("PASS: mir-core (unique-struct, two-slot origins, scoped-suspend, no-vec-mut, asm-gate helpers+bounded-rec, holdout window)");
     return 0;
 }

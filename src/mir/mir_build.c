@@ -11,6 +11,12 @@ typedef struct LocalBind {
     struct LocalBind *next;
 } LocalBind;
 
+typedef struct ErrDeferEntry {
+    ASTNode *stmt;
+    uint32_t scope_depth;
+    struct ErrDeferEntry *next;
+} ErrDeferEntry;
+
 typedef struct {
     Arena *arena;
     MirModule *mod;
@@ -22,7 +28,9 @@ typedef struct {
     uint32_t scope_depth;
     int has_loop;
     int in_unsafe;
+    int in_errdefer;
     LocalBind *binds;
+    ErrDeferEntry *errdefers;
     MirDiagList *diags;
     uint32_t temp_seq;
 } BuildCtx;
@@ -47,6 +55,9 @@ static MirType *lower_type(MirModule *m, const Type *t) {
     case TYPE_F32:    res = mir_type_prim(m, MIR_TY_F32); break;
     case TYPE_F64:    res = mir_type_prim(m, MIR_TY_F64); break;
     case TYPE_OWNER:  res = mir_type_owner(m, lower_type(m, t->inner)); break;
+    case TYPE_HEAP:   res = mir_type_heap(m, lower_type(m, t->inner)); break;
+    case TYPE_SHARED: res = mir_type_shared(m, lower_type(m, t->inner), 0); break;
+    case TYPE_ATOMIC_SHARED: res = mir_type_shared(m, lower_type(m, t->inner), 1); break;
     case TYPE_VEC:    res = mir_type_vec(m, lower_type(m, t->inner)); break;
     case TYPE_REF:
         res = mir_type_view_ref(m, t->origin_access == 2 ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
@@ -93,7 +104,7 @@ static MirType *lower_type(MirModule *m, const Type *t) {
         res = mir_type_prim(m, MIR_TY_I64);
         break;
     }
-    if (res && t->origin_slot_set && t->origin_slot >= 0) res->origin_slot = t->origin_slot;
+    if (res && t->is_secret) res->is_secret = 1;
     return res;
 }
 
@@ -120,11 +131,28 @@ static void emit_scope_drops_down_to(BuildCtx *ctx, uint32_t min_depth, uint32_t
         if (id >= ctx->fn->local_count) continue;
         const MirLocal *l = &ctx->fn->locals[id];
         if (l->is_param || l->is_global || l->is_ghost) continue;
-        if (!mir_type_contains_owner(ctx->mod, l->type)) continue;
+        /* Emit END_SCOPE for heap-owning locals, views, and scoped `mut` borrows
+         * (so origin locks and suspended outer `mut` bindings are released). */
+        if (!mir_type_has_heap_drop(ctx->mod, l->type) &&
+            !mir_type_is_unique(ctx->mod, l->type) &&
+            !mir_type_is_view(ctx->mod, l->type))
+            continue;
         mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
             .op = MIR_OP_END_SCOPE, .line = line, .dst_local = id
         });
     }
+}
+
+static void lower_stmt(BuildCtx *ctx, ASTNode *n);
+
+static void emit_errdefers_lifo(BuildCtx *ctx) {
+    if (ctx->in_errdefer || !ctx->errdefers) return;
+    ctx->in_errdefer = 1;
+    for (ErrDeferEntry *e = ctx->errdefers; e; e = e->next) {
+        lower_stmt(ctx, e->stmt);
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind != MIR_TERM_NONE) break;
+    }
+    ctx->in_errdefer = 0;
 }
 
 static uint32_t new_temp(BuildCtx *ctx, MirType *type, uint32_t line) {
@@ -607,7 +635,9 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 return dst;
             }
         }
-        if (cname && (!strcmp(cname, "own") || !strcmp(cname, "try_own"))) {
+        if (cname && (!strcmp(cname, "own") || !strcmp(cname, "try_own") ||
+                      !strcmp(cname, "heap") || !strcmp(cname, "try_heap") ||
+                      !strcmp(cname, "shared") || !strcmp(cname, "atomic_shared"))) {
             uint32_t dst = new_temp(ctx, ty, line);
             MirInst alloc = { .op = MIR_OP_ALLOC, .line = line, .dst_local = dst,
                               .int_imm = 1, .callee_name = arena_strdup(ctx->arena, cname) };
@@ -635,11 +665,15 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 uint32_t tmp = lower_expr(ctx, a);
                 args[ai].path = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
             }
-            if (target_fn && ai < target_fn->param_count) {
+            if (a->arg_mode == 2) args[ai].mode = MIR_MODE_MUT;
+            else if (a->arg_mode == 3) args[ai].mode = MIR_MODE_TAKE;
+            else if (a->arg_mode == 4) args[ai].mode = MIR_MODE_OUT;
+            else if (target_fn && ai < target_fn->param_count) {
                 args[ai].mode = target_fn->params[ai].mode;
             } else if (a->data_type && a->data_type->borrowed) {
                 args[ai].mode = MIR_MODE_MUT;
-            } else if (a->data_type && a->data_type->kind == TYPE_OWNER) {
+            } else if (a->data_type &&
+                       (a->data_type->kind == TYPE_OWNER || a->data_type->kind == TYPE_HEAP)) {
                 args[ai].mode = MIR_MODE_TAKE;
             } else if (a->data_type && (a->data_type->kind == TYPE_REF || a->data_type->kind == TYPE_SLICE)) {
                 args[ai].mode = (a->data_type->origin_access == 2) ? MIR_MODE_MUT : MIR_MODE_READ;
@@ -681,6 +715,7 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
     switch (n->type) {
     case NODE_BLOCK: {
         LocalBind *saved = ctx->binds;
+        ErrDeferEntry *saved_ed = ctx->errdefers;
         uint32_t depth = ++ctx->scope_depth;
         for (ASTNode *s = n->data.block.stmts; s; s = s->next) {
             lower_stmt(ctx, s);
@@ -690,6 +725,93 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
             emit_scope_drops_down_to(ctx, depth, line);
         ctx->scope_depth--;
         ctx->binds = saved;
+        ctx->errdefers = saved_ed;
+        break;
+    }
+    case NODE_ERRDEFER: {
+        ErrDeferEntry *e = arena_alloc(ctx->arena, sizeof(*e));
+        e->stmt = n->data.errdefer.stmt;
+        e->scope_depth = ctx->scope_depth;
+        e->next = ctx->errdefers;
+        ctx->errdefers = e;
+        break;
+    }
+    case NODE_WITH_MUT: {
+        LocalBind *saved = ctx->binds;
+        ErrDeferEntry *saved_ed = ctx->errdefers;
+        uint32_t depth = ++ctx->scope_depth;
+        ASTNode *pe = n->data.with_mut.expr;
+        int is_pair = 0;
+        ASTNode *pair_arr = NULL, *pair_i = NULL, *pair_j = NULL;
+        if (pe && pe->type == NODE_CALL && pe->data.call.callee) {
+            if (pe->data.call.callee->type == NODE_MEMBER_ACCESS &&
+                pe->data.call.callee->data.member_access.member &&
+                !strcmp(pe->data.call.callee->data.member_access.member, "pair") &&
+                pe->data.call.args && pe->data.call.args->next) {
+                is_pair = 1;
+                pair_arr = pe->data.call.callee->data.member_access.object;
+                pair_i = pe->data.call.args;
+                pair_j = pe->data.call.args->next;
+            } else if (pe->data.call.callee->type == NODE_VAR_REF &&
+                       pe->data.call.callee->data.var_ref.name &&
+                       pe->data.call.args && pe->data.call.args->next &&
+                       pe->data.call.args->next->next) {
+                const char *mn = pe->data.call.callee->data.var_ref.name;
+                size_t ml = strlen(mn);
+                if (ml >= 5 && !strcmp(mn + ml - 5, "_pair")) {
+                    is_pair = 1;
+                    pair_arr = pe->data.call.args;
+                    pair_i = pe->data.call.args->next;
+                    pair_j = pe->data.call.args->next->next;
+                }
+            }
+        }
+        if (is_pair) {
+            ASTNode *arr_arg = pair_arr;
+            ASTNode *i_arg = pair_i;
+            ASTNode *j_arg = pair_j;
+            MirPath ap;
+            if (!lower_path(ctx, arr_arg, &ap)) {
+                uint32_t ao = lower_expr(ctx, arr_arg);
+                ap = mir_path_local(ao != MIR_NO_LOCAL ? ao : 0);
+            }
+            uint32_t il = lower_expr(ctx, i_arg);
+            uint32_t jl = lower_expr(ctx, j_arg);
+            MirType *elem_ty = ap.root_local < ctx->fn->local_count && ctx->fn->locals[ap.root_local].type
+                                   ? ctx->fn->locals[ap.root_local].type->inner
+                                   : mir_type_prim(ctx->mod, MIR_TY_I32);
+            MirType *bt = mir_type_view_ref(ctx->mod, MIR_ORIGIN_MUT, elem_ty ? elem_ty : mir_type_prim(ctx->mod, MIR_TY_I32));
+            uint32_t bid = mir_add_local(ctx->mod, ctx->fn, n->data.with_mut.name, bt, 0, MIR_MODE_MUT, (int)line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_MUT_PAIR, .line = line, .dst_local = bid,
+                .has_src_path = 1, .src_path = ap,
+                .has_src2_path = (il != MIR_NO_LOCAL), .src2_path = mir_path_local(il != MIR_NO_LOCAL ? il : 0),
+                .int_imm = (int64_t)(jl != MIR_NO_LOCAL ? jl : 0),
+                .is_scoped_suspend = 1
+            });
+            bind_local(ctx, n->data.with_mut.name, bid);
+        } else {
+            MirPath mp;
+            if (!lower_path(ctx, pe, &mp)) {
+                uint32_t obj = lower_expr(ctx, pe);
+                mp = mir_path_local(obj != MIR_NO_LOCAL ? obj : 0);
+            }
+            MirType *mt = mir_path_type(ctx, &mp);
+            if (!mt) mt = mir_type_prim(ctx->mod, MIR_TY_I32);
+            uint32_t bid = mir_add_local(ctx->mod, ctx->fn, n->data.with_mut.name, mt, 0, MIR_MODE_MUT, (int)line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = bid,
+                .has_src_path = 1, .src_path = mp,
+                .is_scoped_suspend = 1
+            });
+            bind_local(ctx, n->data.with_mut.name, bid);
+        }
+        lower_stmt(ctx, n->data.with_mut.body);
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+            emit_scope_drops_down_to(ctx, depth, line);
+        ctx->scope_depth--;
+        ctx->binds = saved;
+        ctx->errdefers = saved_ed;
         break;
     }
     case NODE_VAR_DECL: {
@@ -729,10 +851,19 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
         break;
     }
     case NODE_RETURN: {
-        MirTerm t = { .kind = MIR_TERM_RET, .line = line };
+        int is_err_ret = 0;
+        if (n->data.ret_stmt.expr && n->data.ret_stmt.expr->type == NODE_CALL &&
+            n->data.ret_stmt.expr->data.call.callee &&
+            n->data.ret_stmt.expr->data.call.callee->type == NODE_VAR_REF) {
+            const char *rn = n->data.ret_stmt.expr->data.call.callee->data.var_ref.name;
+            if (rn && (!strcmp(rn, "Err") || !strcmp(rn, "fault") || !strcmp(rn, "Fault")))
+                is_err_ret = 1;
+        }
+        if (is_err_ret) emit_errdefers_lifo(ctx);
+        MirTerm t = { .kind = is_err_ret ? MIR_TERM_FAULT_RET : MIR_TERM_RET, .line = line };
         if (n->data.ret_stmt.expr) {
             MirPath rp;
-            if (lower_path(ctx, n->data.ret_stmt.expr, &rp) && rp.proj_count > 0 &&
+            if (!is_err_ret && lower_path(ctx, n->data.ret_stmt.expr, &rp) && rp.proj_count > 0 &&
                 mir_type_contains_owner(ctx->mod, mir_path_type(ctx, &rp))) {
                 t.has_ret_path = 1;
                 t.ret_path = rp;
@@ -1011,9 +1142,9 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
 }
 
 static MirAccessMode param_access_mode(MirModule *m, const ASTNode *arg, const MirType *pt) {
-    if (arg->data.var_decl.access_mode == 1) return MIR_MODE_READ;
     if (arg->data.var_decl.access_mode == 2) return MIR_MODE_MUT;
     if (arg->data.var_decl.access_mode == 3) return MIR_MODE_TAKE;
+    if (arg->data.var_decl.access_mode == 4) return MIR_MODE_OUT;
     if (arg->data_type && arg->data_type->borrowed) return MIR_MODE_MUT;
     if (mir_type_contains_owner(m, pt)) return MIR_MODE_TAKE;
     if (mir_type_is_view(m, pt)) return (pt->access == MIR_ORIGIN_MUT) ? MIR_MODE_MUT : MIR_MODE_READ;
@@ -1041,6 +1172,17 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
         ? arena_strdup(arena, node->data.func.inv_expr) : NULL;
     fn->decreases_expr = node->data.func.decreases_expr
         ? arena_strdup(arena, node->data.func.decreases_expr) : NULL;
+    fn->unique_mod_expr = node->data.func.unique_mod_expr
+        ? arena_strdup(arena, node->data.func.unique_mod_expr) : NULL;
+    fn->assurance.is_secret = node->data.func.is_secret;
+    fn->assurance.is_lemma = node->data.func.is_lemma;
+    fn->assurance.fuel = node->data.func.fuel;
+    fn->assurance.max_depth = node->data.func.max_depth;
+    fn->assurance.max_stack_bytes = node->data.func.max_stack_bytes;
+    fn->assurance.logical_size_fn = node->data.func.logical_size_fn
+        ? arena_strdup(arena, node->data.func.logical_size_fn) : NULL;
+    fn->assurance.proof_shard = node->data.func.proof_shard
+        ? arena_strdup(arena, node->data.func.proof_shard) : NULL;
     if (node->data.func.is_boundary) {
         /* Zero-boilerplate strict defaults on `@boundary`. */
         fn->assurance.is_boundary = 1;
@@ -1098,7 +1240,6 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
         MirFromDep *deps = cnt ? arena_alloc(arena, sizeof(*deps) * cnt) : NULL;
         for (uint32_t i = 0; i < cnt; ++i) {
             deps[i].param_index = (uint32_t)node->data.func.from_deps[i].param_index;
-            deps[i].ret_slot = node->data.func.from_deps[i].ret_slot;
         }
         mir_set_from_deps(m, fn, deps, cnt);
     }
@@ -1108,7 +1249,6 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
         for (uint32_t i = 0; i < cnt; ++i) {
             deps[i].dst_param = (uint32_t)node->data.func.holds_deps[i].dst_param;
             deps[i].src_param = (uint32_t)node->data.func.holds_deps[i].src_param;
-            deps[i].dst_slot = node->data.func.holds_deps[i].dst_slot;
         }
         mir_set_holds_deps(m, fn, deps, cnt);
     }
@@ -1130,7 +1270,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                               ASTNode *root, MirDiagList *diags) {
     MirModule *m = mir_module_new(arena, module_name);
     if (!root) return m;
-    /* Pass 1: register structs (including `view struct` and field `slot(k)`). */
+    /* Pass 1: register structs (`view struct`, `unique struct`, `@inv`). */
     for (ASTNode *n = root->next; n; n = n->next) {
         if (n->type != NODE_STRUCT_DECL) continue;
         uint32_t fc = 0;
@@ -1140,14 +1280,17 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
         for (ASTNode *f = n->data.struct_decl.fields; f; f = f->next, ++i) {
             fields[i].name = f->data.var_decl.name;
             fields[i].type = lower_type(m, f->data_type);
-            fields[i].origin_slot = f->data.var_decl.origin_slot_set ? f->data.var_decl.origin_slot : -1;
         }
         MirStruct *s = mir_add_struct(m, n->data.struct_decl.name,
-                                      n->data.struct_decl.is_view, fields, fc);
+                                      n->data.struct_decl.is_view,
+                                      n->data.struct_decl.is_unique,
+                                      fields, fc);
         s->is_opaque = n->data.struct_decl.is_opaque;
         s->is_c_layout = n->data.struct_decl.is_c_layout;
+        s->inv_expr = n->data.struct_decl.inv_expr
+            ? arena_strdup(arena, n->data.struct_decl.inv_expr) : NULL;
     }
-    mir_compute_struct_view_flags(m);
+    mir_compute_struct_flags(m);
 
     /* Pass 2: pre-register all extern and user function signatures so forward
      * calls resolve exact access modes, `from(...)`, and `holds(...)`. */

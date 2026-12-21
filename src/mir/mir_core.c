@@ -16,7 +16,6 @@ static MirType *alloc_type(MirModule *m, MirTypeKind kind) {
     MirType *t = arena_alloc(m->arena, sizeof(*t));
     memset(t, 0, sizeof(*t));
     t->kind = kind;
-    t->origin_slot = -1;
     t->type_id = m->next_type_id++;
     return t;
 }
@@ -27,6 +26,22 @@ MirType *mir_type_prim(MirModule *m, MirTypeKind kind) {
 
 MirType *mir_type_owner(MirModule *m, MirType *inner) {
     MirType *t = alloc_type(m, MIR_TY_OWNER);
+    t->inner = inner;
+    t->is_view = inner ? inner->is_view : 0;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_heap(MirModule *m, MirType *inner) {
+    MirType *t = alloc_type(m, MIR_TY_HEAP);
+    t->inner = inner;
+    t->is_view = inner ? inner->is_view : 0;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_shared(MirModule *m, MirType *inner, int is_atomic) {
+    MirType *t = alloc_type(m, is_atomic ? MIR_TY_ATOMIC_SHARED : MIR_TY_SHARED);
     t->inner = inner;
     t->is_view = inner ? inner->is_view : 0;
     t->is_secret = inner ? inner->is_secret : 0;
@@ -115,29 +130,25 @@ MirType *mir_type_callback(MirModule *m, MirCallbackParam *params, uint32_t coun
     return t;
 }
 
-MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view,
+MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view, int is_unique,
                           MirField *fields, uint32_t field_count) {
     MirStruct *s = arena_alloc(m->arena, sizeof(*s));
     memset(s, 0, sizeof(*s));
     s->name = name ? arena_strdup(m->arena, name) : "anon";
     s->is_view = is_view ? 1 : 0;
+    s->is_unique = is_unique ? 1 : 0;
     s->struct_id = ++m->struct_count;
     if (field_count) {
         s->fields = arena_alloc(m->arena, sizeof(*fields) * field_count);
         for (uint32_t i = 0; i < field_count; ++i) {
             s->fields[i].name = fields[i].name ? arena_strdup(m->arena, fields[i].name) : "";
             s->fields[i].type = fields[i].type;
-            s->fields[i].origin_slot = fields[i].origin_slot;
-            if (fields[i].origin_slot >= 0 &&
-                (uint32_t)(fields[i].origin_slot + 1) > s->origin_slot_count) {
-                s->origin_slot_count = (uint32_t)(fields[i].origin_slot + 1);
-            }
         }
         s->field_count = field_count;
     }
     s->next = m->structs;
     m->structs = s;
-    mir_compute_struct_view_flags(m);
+    mir_compute_struct_flags(m);
     return s;
 }
 
@@ -157,6 +168,9 @@ static int type_is_view_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_VIEW_SLICE:
         return 1;
     case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VEC:
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -173,17 +187,42 @@ static int type_is_view_depth(const MirModule *m, const MirType *t, uint32_t dep
     }
 }
 
-void mir_compute_struct_view_flags(MirModule *m) {
+static int type_is_unique_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_VEC:
+    case MIR_TY_FAULT:
+        return 1;
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_is_unique_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_is_unique_depth(m, t->inner, depth + 1) ||
+               type_is_unique_depth(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        return s ? s->is_unique : 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+void mir_compute_struct_flags(MirModule *m) {
     int changed = 1;
     while (changed) {
         changed = 0;
         for (MirStruct *s = m->structs; s; s = s->next) {
-            if (s->is_view) continue;
             for (uint32_t i = 0; i < s->field_count; ++i) {
-                if (type_is_view_depth(m, s->fields[i].type, 0)) {
+                if (!s->is_view && type_is_view_depth(m, s->fields[i].type, 0)) {
                     s->is_view = 1;
                     changed = 1;
-                    break;
+                }
+                if (!s->is_unique && type_is_unique_depth(m, s->fields[i].type, 0)) {
+                    s->is_unique = 1;
+                    changed = 1;
                 }
             }
         }
@@ -196,19 +235,61 @@ int mir_type_is_view(const MirModule *m, const MirType *t) {
 
 int mir_type_is_owner(const MirModule *m, const MirType *t) {
     (void)m;
-    return t && (t->kind == MIR_TY_OWNER || t->kind == MIR_TY_VEC || t->kind == MIR_TY_FAULT);
+    return t && (t->kind == MIR_TY_OWNER || t->kind == MIR_TY_HEAP ||
+                 t->kind == MIR_TY_VEC || t->kind == MIR_TY_FAULT);
+}
+
+int mir_type_is_unique(const MirModule *m, const MirType *t) {
+    return type_is_unique_depth(m, t, 0);
+}
+
+int mir_type_is_shared(const MirModule *m, const MirType *t) {
+    return t && (t->kind == MIR_TY_SHARED || t->kind == MIR_TY_ATOMIC_SHARED);
+}
+
+static int type_has_heap_drop_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_VEC:
+        return 1;
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_has_heap_drop_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_has_heap_drop_depth(m, t->inner, depth + 1) ||
+               type_has_heap_drop_depth(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        if (!s) return 0;
+        for (uint32_t i = 0; i < s->field_count; ++i)
+            if (type_has_heap_drop_depth(m, s->fields[i].type, depth + 1)) return 1;
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+int mir_type_has_heap_drop(const MirModule *m, const MirType *t) {
+    return type_has_heap_drop_depth(m, t, 0);
 }
 
 static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint32_t depth) {
     if (!t || depth > 64) return 0;
     switch (t->kind) {
     case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VEC:
     case MIR_TY_FAULT:
         return 1;
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
-        /* Exclusive mut refs are affine/non-copyable even though they do not own heap memory. */
         return 0;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -219,6 +300,7 @@ static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint3
     case MIR_TY_STRUCT: {
         MirStruct *s = mir_find_struct(m, t->name);
         if (!s) return 0;
+        if (s->is_unique) return 1;
         for (uint32_t i = 0; i < s->field_count; ++i) {
             if (type_contains_owner_depth(m, s->fields[i].type, depth + 1)) return 1;
         }
@@ -237,12 +319,14 @@ static int type_is_copy_depth(const MirModule *m, const MirType *t, uint32_t dep
     if (!t || depth > 64) return 0;
     switch (t->kind) {
     case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VEC:
     case MIR_TY_FAULT:
         return 0;
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
-        /* Shared read views copy freely (preserving OriginSet); exclusive mut views are affine. */
         return t->access == MIR_ORIGIN_READ;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -252,7 +336,7 @@ static int type_is_copy_depth(const MirModule *m, const MirType *t, uint32_t dep
                type_is_copy_depth(m, t->error, depth + 1);
     case MIR_TY_STRUCT: {
         MirStruct *s = mir_find_struct(m, t->name);
-        if (!s || s->is_opaque) return 0;
+        if (!s || s->is_opaque || s->is_unique) return 0;
         for (uint32_t i = 0; i < s->field_count; ++i) {
             if (!type_is_copy_depth(m, s->fields[i].type, depth + 1)) return 0;
         }
@@ -278,6 +362,9 @@ int mir_types_equal(const MirType *a, const MirType *b) {
     case MIR_TY_VIEW_SLICE:
         return a->access == b->access && mir_types_equal(a->inner, b->inner);
     case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VEC:
     case MIR_TY_OPTION:
         return mir_types_equal(a->inner, b->inner);
@@ -324,6 +411,9 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_MATH_INT: return "Int";
     case MIR_TY_MATH_REAL: return "Real";
     case MIR_TY_OWNER: return "owner";
+    case MIR_TY_HEAP: return "Heap";
+    case MIR_TY_SHARED: return "Shared";
+    case MIR_TY_ATOMIC_SHARED: return "AtomicShared";
     case MIR_TY_VIEW_REF: return "view_ref";
     case MIR_TY_VIEW_SLICE: return "view_slice";
     case MIR_TY_ARRAY: return "array";
@@ -379,7 +469,6 @@ uint32_t mir_add_local(MirModule *m, MirFunc *fn, const char *name, MirType *typ
     l->param_mode = is_param ? mode : MIR_MODE_COPY;
     l->is_param = is_param ? 1 : 0;
     l->decl_line = decl_line;
-    l->origin_slot = type ? type->origin_slot : -1;
     if (is_param) {
         MirParam *params = arena_alloc(m->arena, sizeof(*params) * (fn->param_count + 1));
         if (fn->param_count) memcpy(params, fn->params, sizeof(*params) * fn->param_count);
@@ -545,7 +634,6 @@ void mir_origin_set_init(MirOriginSet *s) {
 int mir_origin_equal(const MirOrigin *a, const MirOrigin *b) {
     return a->root_local == b->root_local &&
            a->access == b->access &&
-           a->slot == b->slot &&
            mir_path_equal(&a->path, &b->path);
 }
 

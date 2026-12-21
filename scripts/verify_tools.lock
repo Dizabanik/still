@@ -1,0 +1,40 @@
+# Whisky Phase 3 External Verification Toolchain Lockfile
+# Subrepos live untracked under third_party/ (gitignored except third_party/timbr.LICENSE).
+# Re-populate locally by cloning each repo at the exact commit/tag below.
+
+[lean]
+toolchain = "leanprover/lean4:v4.37.0"
+installer = "elan-init"
+
+[cvc5]
+version = "1.5.0"
+tag = "cvc5-1.5.0"
+release_url_macos_arm64 = "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-macOS-arm64-static.zip"
+local_path = "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+
+[carcara]
+repo = "https://github.com/ufmg-smite/carcara.git"
+version = "1.2.0"
+commit = "f15c332127b242f57966f59deb97904c6d40271c"
+rust_toolchain = "1.95.0"
+local_bin = "third_party/carcara/target/release/carcara"
+
+[con-leche]
+repo = "https://github.com/leanprover/con-leche.git"
+commit = "2605918cd2ebcb897eb357b29d3a3b7f8298a31e"
+lean_toolchain = "leanprover/lean4:v4.37.0"
+local_bin = "third_party/con-leche/.lake/build/bin/con-leche"
+
+[con-ron]
+repo = "https://github.com/leanprover/con-ron.git"
+version = "0.1.0"
+commit = "204009c7a601a060ccbbfb5c823013f36bf48591"
+rust_toolchain = "1.95.0"
+local_bin = "third_party/con-ron/target/release/con-ron"
+
+[alive2]
+repo = "https://github.com/AliveToolkit/alive2.git"
+tag = "v21.0"
+commit = "913e1556032ee70a9ebf147b5a0c7e10086b7490"
+llvm_version = "21.1.5"
+local_bin = "third_party/alive2/build/alive-tv"

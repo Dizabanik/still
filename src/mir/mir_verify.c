@@ -109,6 +109,49 @@ uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn) {
     return e;
 }
 
+static int type_has_mut_view(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 32) return 0;
+    if ((t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE) &&
+        t->access == MIR_ORIGIN_MUT)
+        return 1;
+    if (t->kind == MIR_TY_VEC || t->kind == MIR_TY_ARRAY || t->kind == MIR_TY_OPTION ||
+        t->kind == MIR_TY_HEAP || t->kind == MIR_TY_OWNER ||
+        t->kind == MIR_TY_SHARED || t->kind == MIR_TY_ATOMIC_SHARED)
+        return type_has_mut_view(m, t->inner, depth + 1);
+    if (t->kind == MIR_TY_RESULT)
+        return type_has_mut_view(m, t->inner, depth + 1) ||
+               type_has_mut_view(m, t->error, depth + 1);
+    return 0;
+}
+
+static int type_has_secret(const MirType *t, uint32_t depth) {
+    if (!t || depth > 32) return 0;
+    if (t->is_secret) return 1;
+    return type_has_secret(t->inner, depth + 1) || type_has_secret(t->error, depth + 1);
+}
+
+static int check_struct_laws(const MirModule *m, MirDiagList *diags) {
+    uint32_t before = diags ? diags->count : 0;
+    for (const MirStruct *s = m->structs; s; s = s->next) {
+        for (uint32_t i = 0; i < s->field_count; ++i) {
+            const MirType *ft = s->fields[i].type;
+            /* Read-only view law: forbid mut borrows stored inside `view struct`s. */
+            if (s->is_view && type_has_mut_view(m, ft, 0)) {
+                mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, 0, s->name,
+                             "view struct cannot contain `mut` borrowed fields (views are strictly read-only)",
+                             "store immutable slices/refs or indices instead");
+            }
+            /* Secret ABI segregation: forbid mixing Secret<T> inside public / @c_layout structs. */
+            if (s->is_c_layout && type_has_secret(ft, 0)) {
+                mir_diag_add(diags, MIR_ERR_HYGIENE, 0, s->name,
+                             "Secret<T> fields cannot be mixed into @c_layout public ABI structs",
+                             "segregate secret state into a dedicated private struct");
+            }
+        }
+    }
+    return (diags ? diags->count : 0) == before;
+}
+
 static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     /* --strict-cert anti-gaming & expiration checks (transitive over call graph!). */
@@ -183,12 +226,21 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         return 0;
     }
     for (uint32_t i = 0; i < fn->local_count; ++i) {
-        if (!fn->locals[i].type) {
+        const MirType *lt = fn->locals[i].type;
+        if (!lt) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, (uint32_t)fn->locals[i].decl_line, fn->name,
                          "local has NULL type", NULL);
-        } else if (!fn->is_unsafe && fn->locals[i].type->kind == MIR_TY_RAW_PTR) {
+        } else if (!fn->is_unsafe && lt->kind == MIR_TY_RAW_PTR) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, (uint32_t)fn->locals[i].decl_line, fn->name,
                          "raw pointer type is forbidden outside `unsafe` functions", NULL);
+        } else if (lt->kind == MIR_TY_VEC && type_has_mut_view(m, lt->inner, 0)) {
+            mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, (uint32_t)fn->locals[i].decl_line, fn->name,
+                         "Vec<mut Elem> is forbidden; `view` containers are strictly read-only",
+                         "store indices or use `with (mut v[i] as e)` / `v.pair(i, j)`");
+        } else if (lt->kind == MIR_TY_HEAP && lt->inner && !mir_type_is_copy(m, lt->inner)) {
+            mir_diag_add(diags, MIR_ERR_OWNERSHIP, (uint32_t)fn->locals[i].decl_line, fn->name,
+                         "Heap<T> is strictly for boxing plain copyable values; use `unique struct` for owned aggregates",
+                         NULL);
         }
     }
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
@@ -282,7 +334,7 @@ int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
 }
 
 int mir_verify_module(const MirModule *m, MirDiagList *diags) {
-    int ok = 1;
+    int ok = check_struct_laws(m, diags);
     for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
         if (!mir_verify_func(m, fn, diags)) ok = 0;
     }

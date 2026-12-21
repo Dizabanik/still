@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+"""End-to-end Phase 3A/3B tests (live external tools + adversarial negative gates):
+  1. Alethe / Carcara strict zero-TRUST scanner (trust/hole/lia_generic/oracle + anchors)
+     + live cvc5 1.5.0 -> carcara v1.2.0 + holey status rejection
+  2. wky-spec-binder Value-ABI, opaque (Inv_M, View_M), and live extern "C" shells
+  3. wky_floor.c sealed Fault<Oom>/Fault<Io> & linear WkyFd under ASan+UBSan
+  4. wky_mir reference interpreter differential fuzzing vs still --build-mir -O3
+  5. Lean 4 Challenge.lean export -> real lean v4.37.0 -> post-elaboration env audit
+     -> real con-leche --olean --compare + con-ron --olean --compare
+     + negative tests for macro @[implemented_by], transitive @[extern], decide +native,
+       transitive initialize, custom axiom, digest/pin tampering, French quotes
+  6. Scoped Alive2 TV runner against real alive-tv v21.0 (valid, miscompile, SIMD skip)
+  7. asm-gate --check-dit CFG dominance (isb, ordering, early clear) + all-exit-path
+     stack-slot & NEON register scrubbing + live @secret (-O0/-O3)
+  8. postfix.c `read` hygiene (`let read = 1;`, `read(&x)`, `struct S { i32 read; }`)
+"""
+import hashlib
+import json
+import os
+import platform
+import random
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STILL = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "build-cmake" / "still")
+ALIVE_RUNNER = str(ROOT / "scripts" / "run_alive2_tv.py")
+AUDIT_SCRIPT = str(ROOT / "scripts" / "wky_lean_env_audit.lean")
+
+# Discover local cloned/installed tool binaries (when present under third_party/ or ~/.elan/bin).
+CVC5_CAND = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+CARCARA_CAND = ROOT / "third_party/carcara/target/release/carcara"
+CON_LECHE_CAND = ROOT / "third_party/con-leche/.lake/build/bin/con-leche"
+CON_RON_CAND = ROOT / "third_party/con-ron/target/release/con-ron"
+ALIVE_CAND = ROOT / "third_party/alive2/build/alive-tv"
+ELAN_BIN = Path.home() / ".elan" / "bin"
+
+
+def tool_env(extra_dirs=()):
+    env = os.environ.copy()
+    dirs = [str(p) for p in extra_dirs if p and Path(p).exists()]
+    for cand in (CARCARA_CAND.parent, CVC5_CAND.parent, CON_LECHE_CAND.parent,
+                 CON_RON_CAND.parent, ALIVE_CAND.parent, ELAN_BIN):
+        if cand.exists():
+            dirs.append(str(cand))
+    if dirs:
+        env["PATH"] = ":".join(dirs + [env.get("PATH", "")])
+    return env
+
+
+def run(cmd, env=None, check=False, timeout=60, cwd=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout, cwd=cwd)
+    if check and r.returncode != 0:
+        raise AssertionError(
+            f"Command failed ({r.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+        )
+    return r
+
+
+def write_files(td: Path, mapping: dict):
+    for rel, content in mapping.items():
+        p = td / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+
+def test_alethe_carcara():
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        clean = (
+            "unsat\n"
+            "(assume a0 (and p (not p)))\n"
+            "(step t1 (cl p) :rule and_elim :premises (a0))\n"
+            "(step t2 (cl (not p)) :rule and_elim :premises (a0))\n"
+            "(step t3 (cl) :rule resolution :premises (t1 t2))\n"
+        )
+        ws_cl = (
+            "unsat\n"
+            "(assume a0 false)\n"
+            "(step t1 (cl   \n ) :rule false :premises (a0))\n"
+        )
+        bad_cases = {
+            "trust": "(assume a0 false)\n(step t1 (cl) :rule trust :premises (a0))\n",
+            "hole": "(assume a0 false)\n(step t1 (cl) :rule hole :args (\"trust\") :premises (a0))\n",
+            "lia_generic": "(assume a0 false)\n(step t1 (cl) :rule lia_generic :premises (a0))\n",
+            "oracle": "(assume a0 false)\n(step t1 (cl) :rule oracle :premises (a0))\n",
+            "sorry": "(assume a0 false)\n(step t1 (cl) :rule sorry :premises (a0))\n",
+            "unknown": "(assume a0 false)\n(step t1 (cl) :rule unknown :premises (a0))\n",
+            "cvc5_trust": "(assume a0 false)\n(step t1 (cl) :rule cvc5_trust_bv :premises (a0))\n",
+            "trust_prefix": "(assume a0 false)\n(step t1 (cl) :rule trust_rewrite :premises (a0))\n",
+            "quoted_trust": "(assume a0 false)\n(step t1 (cl) :rule |trust| :premises (a0))\n",
+            "anchor_hidden_trust": (
+                "(assume a0 false)\n"
+                "(anchor :step t2 (step h1 (cl false) :rule trust :premises (a0)))\n"
+                "(step t3 (cl) :rule resolution :premises (t2))\n"
+            ),
+            "anchor_hidden_hole": (
+                "(assume a0 false)\n"
+                "(anchor :step t2 (step h1 (cl false) :rule hole :args (\"trust\") :premises (a0)))\n"
+                "(step t3 (cl) :rule resolution :premises (t2))\n"
+            ),
+            "anchor_hidden_lia": (
+                "(assume a0 false)\n"
+                "(anchor :step t2 (step h1 (cl false) :rule lia_generic :premises (a0)))\n"
+                "(step t3 (cl) :rule resolution :premises (t2))\n"
+            ),
+            "anchor_hidden_oracle": (
+                "(assume a0 false)\n"
+                "(anchor :step t2 (step h1 (cl false) :rule oracle :premises (a0)))\n"
+                "(step t3 (cl) :rule resolution :premises (t2))\n"
+            ),
+            "missing_empty_clause": (
+                "(assume a0 p)\n"
+                "(step t1 (cl p) :rule resolution :premises (a0))\n"
+            ),
+        }
+        write_files(td, {"clean.alethe": clean, "ws_cl.alethe": ws_cl, "prob.smt2": "(check-sat)\n"})
+        # Run built-in scanner without carcara on PATH so synthetic non-SMT proof rules test scanner directly.
+        bare_env = os.environ.copy()
+        bare_env["PATH"] = "/usr/bin:/bin"
+        r = run([STILL, "--check-alethe", str(td / "clean.alethe")], env=bare_env, check=True)
+        assert "alethe: PASS" in r.stdout and "trust=0" in r.stdout, r.stdout
+        r = run([STILL, "--check-alethe", str(td / "ws_cl.alethe")], env=bare_env, check=True)
+        assert "alethe: PASS" in r.stdout, r.stdout
+
+        for name, body in bad_cases.items():
+            fp = td / f"{name}.alethe"
+            fp.write_text(body)
+            rb = run([STILL, "--check-alethe", str(fp)], env=bare_env)
+            assert rb.returncode != 0, f"alethe should reject {name}, got: {rb.stdout}"
+
+        rf = run([STILL, "--check-alethe", str(td / "clean.alethe"), "--require-carcara"], env=bare_env)
+        assert rf.returncode != 0 and "fail-closed" in rf.stderr, rf.stderr
+
+        # Fake carcara shim returning exit 0 with "holey" status must STILL be rejected!
+        fake_bin = td / "fakebin"
+        fake_bin.mkdir()
+        fake_car = fake_bin / "carcara"
+        fake_car.write_text("#!/bin/sh\necho holey\nexit 0\n")
+        fake_car.chmod(fake_car.stat().st_mode | stat.S_IEXEC)
+        holey_env = os.environ.copy()
+        holey_env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+        rh = run([
+            STILL, "--check-alethe", str(td / "clean.alethe"),
+            "--alethe-problem", str(td / "prob.smt2"), "--require-carcara",
+        ], env=holey_env)
+        assert rh.returncode != 0 and "valid" in rh.stderr, f"should reject holey status: {rh.stderr}"
+
+        # Live end-to-end: direct `still --strict-cert` -> cvc5 1.5.0 -> alethe_carcara -> carcara v1.2.0!
+        env = tool_env()
+        if CVC5_CAND.exists() and CARCARA_CAND.exists():
+            wky = td / "vc_bool.wky"
+            wky_bad = td / "vc_bool_bad.wky"
+            wky.write_text(
+                "@boundary\n"
+                "@requires(a == b)\n"
+                "@ensures(ret == a)\n"
+                "pub fn eq_prop(bool a, bool b) -> bool {\n"
+                "    return b;\n"
+                "}\n"
+            )
+            wky_bad.write_text(
+                "@boundary\n"
+                "@requires(a == b)\n"
+                "@ensures(ret == a)\n"
+                "pub fn eq_prop_bad(bool a, bool b) -> bool {\n"
+                "    return !b;\n"
+                "}\n"
+            )
+            # 1. Direct --strict-cert runs cvc5 -> carcara inside contract_check.c (no WKY_DUMP_VC_SMT!)
+            run([STILL, "--strict-cert", str(wky)], env=env, check=True)
+            # 2. --strict-cert MUST fail closed when cvc5/carcara are missing from PATH!
+            rfc = run([STILL, "--strict-cert", str(wky)], env=bare_env)
+            assert rfc.returncode != 0 and "cvc5" in rfc.stderr, (rfc.returncode, rfc.stderr)
+            # 3. Violated contract under --strict-cert still reports counterexample!
+            rvb = run([STILL, "--strict-cert", str(wky_bad)], env=env)
+            assert rvb.returncode != 0 and "counterexample" in rvb.stderr, (rvb.returncode, rvb.stderr)
+
+            # 4. Also confirm real carcara returns exit 0 with stdout "holey" on `:rule hole` and still rejects it.
+            hole_smt = td / "hole.smt2"
+            hole_prf = td / "hole.alethe"
+            hole_smt.write_text("(set-logic QF_UF)\n(declare-const p Bool)\n(assert (and p (not p)))\n(check-sat)\n")
+            hole_prf.write_text("(assume a0 (and p (not p)))\n(step t1 (cl) :rule hole :args (\"trust\") :premises (a0))\n")
+            raw_car = run([str(CARCARA_CAND), "check", "--strict-parsing", str(hole_prf), str(hole_smt)], env=env)
+            assert raw_car.returncode == 0 and "holey" in raw_car.stdout, (raw_car.returncode, raw_car.stdout)
+            rj = run([STILL, "--check-alethe", str(hole_prf), "--alethe-problem", str(hole_smt), "--require-carcara"], env=env)
+            assert rj.returncode != 0, rj.stdout
+            print("  [ok] alethe_carcara + direct --strict-cert (.wky -> cvc5 -> carcara=valid, fail-closed, holey reject)")
+        else:
+            print("  [ok] alethe_carcara zero-TRUST, hole/lia_generic/oracle, anchors, holey shim (cvc5/carcara absent)")
+
+
+def test_spec_binder_and_c_shells():
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        spec_ok = """\
+@c_layout
+struct Packet {
+    u8 tag;
+    u64 value;
+}
+
+@inv(x >= 0)
+@c_layout
+struct Handle;
+
+@boundary
+@requires(a < 100)
+@ensures(ret == a + 1)
+pub fn inc_bounded(u64 a) -> u64 {
+    return a + 1;
+}
+
+@boundary
+pub fn touch_pair(mut Packet p, mut Packet q) -> u64 {
+    return p.value;
+}
+"""
+        write_files(td, {
+            "spec.wky": spec_ok,
+            "impl_ok.wky": spec_ok,
+            "impl_missing.wky": spec_ok.replace("touch_pair", "other_fn"),
+            "impl_sig.wky": spec_ok.replace("pub fn inc_bounded(u64 a)", "pub fn inc_bounded(i64 a)"),
+            "impl_abi_off.wky": spec_ok.replace("    u8 tag;\n    u64 value;", "    u64 value;\n    u8 tag;"),
+            "impl_no_inv.wky": spec_ok.replace("@inv(x >= 0)\n", ""),
+            "impl_eff.wky": spec_ok.replace("@boundary\n@requires(a < 100)", "@boundary\n@effects(fs)\n@requires(a < 100)"),
+            "impl_secret_abi.wky": spec_ok.replace("u64 value;", "Secret<u64> value;"),
+            "impl_weak_ens.wky": spec_ok.replace("@ensures(ret == a + 1)", "@ensures(ret >= a)"),
+            "impl_abort_oom.wky": spec_ok.replace("@boundary\n@requires(a < 100)", "@boundary\n@abort_on_oom\n@requires(a < 100)"),
+        })
+        r = run([STILL, "--spec-bind", str(td / "spec.wky"), str(td / "impl_ok.wky")], check=True)
+        assert "spec-bind: PASS" in r.stdout and "abi_structs=1" in r.stdout and "opaque=1" in r.stdout, r.stdout
+        assert re.search(r"abi_digest=[0-9a-f]{64}", r.stdout), r.stdout
+
+        for bad in ["impl_missing.wky", "impl_sig.wky", "impl_abi_off.wky", "impl_no_inv.wky",
+                    "impl_eff.wky", "impl_secret_abi.wky", "impl_weak_ens.wky", "impl_abort_oom.wky"]:
+            rb = run([STILL, "--spec-bind", str(td / "spec.wky"), str(td / bad)])
+            assert rb.returncode != 0, f"spec-bind should reject {bad}, got: {rb.stdout}"
+
+        shell_c = td / "shells.c"
+        run([STILL, "--emit-c-shells", str(shell_c), str(td / "spec.wky")], check=True)
+        driver_c = td / "driver.c"
+        driver_c.write_text(f"""\
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "{shell_c.as_posix()}"
+
+static int g_reenter = 0;
+static __wky_abi_Packet g_rp, g_rq;
+
+uint64_t inc_bounded(uint64_t a) {{ return a + 1; }}
+uint64_t touch_pair(__wky_abi_Packet *p, __wky_abi_Packet *q) {{
+    (void)q;
+    if (g_reenter) return __wky_c_entry_touch_pair(&g_rp, &g_rq);
+    p->bytes[0] = 0x42;
+    uint64_t v = 0;
+    memcpy(&v, p->bytes + 8, 8);
+    return v;
+}}
+
+int main(int argc, char **argv) {{
+    const char *mode = argc > 1 ? argv[1] : "ok";
+    __wky_abi_Packet a, b;
+    memset(&a, 0xAA, sizeof(a));
+    memset(&b, 0xBB, sizeof(b));
+    uint64_t val = 0x1122334455667788ULL;
+    memcpy(a.bytes + 8, &val, 8);
+
+    if (!strcmp(mode, "ok")) {{
+        assert(__wky_c_entry_touch_pair(&a, &b) == val);
+        assert(a.bytes[0] == 0x42);
+        for (int i = 1; i < 8; ++i) assert(a.bytes[i] == 0 && b.bytes[i] == 0);
+        assert(__wky_c_entry_inc_bounded(41) == 42);
+        return 0;
+    }} else if (!strcmp(mode, "null")) {{
+        (void)__wky_c_entry_touch_pair(NULL, &b);
+    }} else if (!strcmp(mode, "overlap")) {{
+        (void)__wky_c_entry_touch_pair(&a, &a);
+    }} else if (!strcmp(mode, "reenter")) {{
+        g_reenter = 1;
+        (void)__wky_c_entry_touch_pair(&a, &b);
+    }}
+    return 0;
+}}
+""")
+        exe = td / "shell_driver"
+        clang = shutil.which("clang") or "/opt/homebrew/opt/llvm@21/bin/clang"
+        run([clang, "-std=c11", "-Wall", "-Wextra", "-Werror", str(driver_c), "-o", str(exe)], check=True)
+        run([str(exe), "ok"], check=True)
+        for bad_mode in ["null", "overlap", "reenter"]:
+            rb = run([str(exe), bad_mode])
+            assert rb.returncode != 0, f"C shell should abort on {bad_mode}"
+        print("  [ok] spec_binder + live extern \"C\" shells (pad-zero, NULL, overlap, reentrancy)")
+
+
+def test_wky_floor():
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        test_c = td / "floor_test.c"
+        tmp_io = td / "io_roundtrip.bin"
+        test_c.write_text(f"""\
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "{(ROOT / 'src/runtime/wky_floor.h').as_posix()}"
+
+int main(void) {{
+    const char *stamp = wky_floor_trust_stamp();
+#if defined(__APPLE__)
+    assert(!strcmp(stamp, "HOST_OS_LIBC"));
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    assert(!strcmp(stamp, "DIRECT_SYSCALL"));
+#endif
+    wky_floor_stats_reset();
+    WkyFault f = {{ WKY_FAULT_NONE, 0 }};
+    assert(wky_floor_try_alloc(SIZE_MAX, 8, &f) == NULL && f.kind == WKY_FAULT_OOM);
+    void *z = wky_floor_try_alloc(0, 8, &f);
+    assert(z != NULL && f.kind == WKY_FAULT_NONE);
+    wky_floor_free(z, 0);
+    assert(wky_floor_stats().live_bytes == 0);
+    void *p = wky_floor_try_alloc(16, 8, &f);
+    assert(p != NULL && wky_floor_stats().live_bytes == 128);
+    wky_floor_free(p, 128);
+    WkyFloorStats st = wky_floor_stats();
+    assert(st.live_bytes == 0 && st.peak_bytes == 128 && st.alloc_count == st.free_count);
+
+    const char *msg = "whisky-floor-ok";
+    WkyFd wfd = wky_floor_open("{tmp_io.as_posix()}", WKY_OPEN_WRITE_TRUNC, &f);
+    assert(wfd.valid && f.kind == WKY_FAULT_NONE);
+    WkyFloorIoResult wr = wky_floor_write(&wfd, (const uint8_t *)msg, strlen(msg));
+    assert(wr.ok && wr.bytes == strlen(msg));
+    wky_floor_close(&wfd);
+    assert(!wfd.valid && wfd.raw_fd < 0);
+
+    uint8_t buf[64] = {{0}};
+    WkyFloorIoResult bad_r = wky_floor_read(&wfd, buf, sizeof(buf));
+    assert(!bad_r.ok && bad_r.fault.kind == WKY_FAULT_IO);
+
+    WkyFd rfd = wky_floor_open("{tmp_io.as_posix()}", WKY_OPEN_READ, &f);
+    assert(rfd.valid && f.kind == WKY_FAULT_NONE);
+    WkyFloorIoResult rd = wky_floor_read(&rfd, buf, sizeof(buf));
+    assert(rd.ok && rd.bytes == strlen(msg) && !memcmp(buf, msg, strlen(msg)));
+    wky_floor_close(&rfd);
+    return 0;
+}}
+""")
+        exe = td / "floor_test"
+        # Homebrew LLVM 21.1.5 ASan hangs on macOS (exit 142); prefer Apple /usr/bin/clang.
+        clang = "/usr/bin/clang" if (sys.platform == "darwin" and Path("/usr/bin/clang").exists()) else (shutil.which("clang") or "/opt/homebrew/opt/llvm@21/bin/clang")
+        run([
+            clang, "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-O2", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            str(test_c), str(ROOT / "src/runtime/wky_floor.c"),
+            "-o", str(exe),
+        ], check=True)
+        run([str(exe)], check=True)
+        print("  [ok] wky_floor.c (ASan+UBSan, sealed Fault<Oom>/Fault<Io>, linear WkyFd)")
+
+
+def test_mir_interp_diff_fuzz():
+    seed = int(time.time()) & 0xFFFF
+    rng = random.Random(seed)
+    wky_src = """\
+fn helper_mix(i32 a, i32 b) -> i32 {
+    return (a ^ b) + (a & 255);
+}
+
+pub fn arith_checked(i32 a, i32 b) -> i32 {
+    if (a > b) {
+        return (a - b) * 3;
+    } else {
+        return (b - a) + helper_mix(a, b);
+    }
+}
+
+pub fn bitwise_ops(u64 x, u64 s) -> u64 {
+    return ((x ^ 0x5A5A5A5A) | (x >> s)) & 0xFFFFFFFF;
+}
+
+pub fn div_mod_s(i32 a, i32 b) -> i32 {
+    return (a / b) + (a % b);
+}
+"""
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        wf = td / "diff.wky"
+        wf.write_text(wky_src)
+        obj = td / "diff.o"
+        run([STILL, "--emit-mir-obj", str(obj), "-O3", str(wf)], check=True)
+
+        harness_c = td / "diff_harness.c"
+        harness_c.write_text("""\
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int32_t arith_checked(int32_t a, int32_t b);
+extern uint64_t bitwise_ops(uint64_t x, uint64_t s);
+extern int32_t div_mod_s(int32_t a, int32_t b);
+
+int main(int argc, char **argv) {
+    const char *fn = argv[1];
+    if (!strcmp(fn, "arith_checked")) {
+        int32_t a = (int32_t)strtoll(argv[2], NULL, 0);
+        int32_t b = (int32_t)strtoll(argv[3], NULL, 0);
+        printf("%u\\n", (uint32_t)arith_checked(a, b));
+    } else if (!strcmp(fn, "bitwise_ops")) {
+        uint64_t x = strtoull(argv[2], NULL, 0);
+        uint64_t s = strtoull(argv[3], NULL, 0);
+        printf("%llu\\n", (unsigned long long)bitwise_ops(x, s));
+    } else if (!strcmp(fn, "div_mod_s")) {
+        int32_t a = (int32_t)strtoll(argv[2], NULL, 0);
+        int32_t b = (int32_t)strtoll(argv[3], NULL, 0);
+        printf("%u\\n", (uint32_t)div_mod_s(a, b));
+    }
+    return 0;
+}
+""")
+        exe = td / "diff_exe"
+        clang = shutil.which("clang") or "/opt/homebrew/opt/llvm@21/bin/clang"
+        run([clang, "-O2", str(harness_c), str(obj), "-o", str(exe)], check=True)
+
+        arith_cases = [(0, 0), (1, -1), (-10, 20), (1000, -500), (12345, 12345)]
+        for _ in range(12):
+            arith_cases.append((rng.randint(-100000, 100000), rng.randint(-100000, 100000)))
+        for a, b in arith_cases:
+            ri = run([STILL, "--interp-func", "arith_checked", "--interp-args", f"{a},{b}", str(wf)], check=True)
+            rn = run([str(exe), "arith_checked", str(a), str(b)], check=True)
+            assert (int(ri.stdout.strip().split()[-1]) & 0xFFFFFFFF) == (int(rn.stdout.strip()) & 0xFFFFFFFF)
+
+        bw_cases = [(0, 0), (0xFFFFFFFFFFFFFFFF, 63), (0xDEADBEEF12345678, 7)]
+        for _ in range(12):
+            bw_cases.append((rng.getrandbits(64), rng.randint(0, 63)))
+        for x, s in bw_cases:
+            ri = run([STILL, "--interp-func", "bitwise_ops", "--interp-args", f"{x},{s}", str(wf)], check=True)
+            rn = run([str(exe), "bitwise_ops", str(x), str(s)], check=True)
+            assert int(ri.stdout.strip().split()[-1]) == int(rn.stdout.strip())
+
+        dm_cases = [(0, 1), (7, 3), (-7, 3), (7, -3), (-7, -3), (2147483647, -1)]
+        for _ in range(10):
+            b = rng.choice([v for v in range(-1000, 1001) if v != 0])
+            dm_cases.append((rng.randint(-1000000, 1000000), b))
+        for a, b in dm_cases:
+            ri = run([STILL, "--interp-func", "div_mod_s", "--interp-args", f"{a},{b}", str(wf)], check=True)
+            rn = run([str(exe), "div_mod_s", str(a), str(b)], check=True)
+            assert (int(ri.stdout.strip().split()[-1]) & 0xFFFFFFFF) == (int(rn.stdout.strip()) & 0xFFFFFFFF)
+
+        assert run([STILL, "--interp-func", "div_mod_s", "--interp-args", "5,0", str(wf)]).returncode == 12
+        assert run([STILL, "--interp-func", "arith_checked", "--interp-args", "2147483647,-10", str(wf)]).returncode == 11
+        assert run([STILL, "--interp-func", "bitwise_ops", "--interp-args", "1,64", str(wf)]).returncode == 13
+        print(f"  [ok] mir_interp differential fuzz vs -O3 (seed={seed}, {len(arith_cases)+len(bw_cases)+len(dm_cases)} cases + 3 traps)")
+
+
+def test_lean_export_and_qed_leaf():
+    env = tool_env()
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        spec = """\
+@proof_shard(lean)
+@boundary
+@requires(a < 100 && b < 100)
+@ensures(ret == a + b)
+pub fn add_lean(u64 a, u64 b) -> u64 {
+    return a + b;
+}
+
+@proof_shard(lean)
+@boundary
+@requires(x >= 0 && x < 1000)
+@ensures(ret == x)
+pub fn id_signed(i32 x) -> i32 {
+    return x;
+}
+"""
+        sf = td / "spec.wky"
+        sf.write_text(spec)
+        ch1 = td / "Challenge.lean"
+        ch2 = td / "Challenge2.lean"
+        r1 = run([STILL, "--emit-lean-challenge", str(ch1), "--only-lean-shards", str(sf)], check=True)
+        run([STILL, "--emit-lean-challenge", str(ch2), "--only-lean-shards", str(sf)], check=True)
+        assert ch1.read_text() == ch2.read_text(), "Challenge.lean export is non-deterministic"
+        m = re.search(r"lean-challenge: ([0-9a-f]{64})", r1.stdout)
+        assert m, r1.stdout
+        digest = m.group(1)
+        ch_text = ch1.read_text()
+        assert "add_lean_pre" in ch_text and "id_signed_pre" in ch_text
+        assert "BitVec.sge" not in ch_text and "BitVec.sgt" not in ch_text
+
+        # L0 prefilter tests (comments/strings ignored, French quotes stripped, pins, digest)
+        good_cand = td / "Solution.lean"
+        good_cand.write_text(f"""\
+-- ChallengeSHA256: {digest}
+import Challenge
+-- comment mentioning sorry native_decide implemented_by
+/- nested /- axiom extern Lean.ofReduceBool -/ comment -/
+namespace Whisky.Solution
+open Whisky.Challenge
+def add_impl (a b : BitVec 64) : BitVec 64 := a + b
+def id_impl (x : Int32) : Int32 := x
+theorem add_lean_ok : add_lean_spec_ok add_impl := by
+  intro a b _
+  rfl
+theorem id_signed_ok : id_signed_spec_ok id_impl := by
+  intro x _
+  rfl
+end Whisky.Solution
+""")
+        pins = td / "pins.sha256"
+        sf_sha = hashlib.sha256(sf.read_bytes()).hexdigest()
+        pins.write_text(f"{sf_sha}  {sf.as_posix()}\n")
+        ax_ok = td / "axioms_ok.txt"
+        ax_ok.write_text("propext\nQuot.sound\nClassical.choice\n")
+        rq = run([
+            STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(good_cand),
+            "--qed-pins", str(pins), "--qed-axioms", str(ax_ok), "--qed-tier", "L0",
+        ], check=True)
+        assert "qed-leaf: PASS" in rq.stdout and "pins=1" in rq.stdout, rq.stdout
+
+        # Tampered challenge, mismatched candidate, tampered/missing pin
+        ch_bad = td / "ChallengeBad.lean"
+        ch_bad.write_text(ch_text.replace("a <", "a ≤"))
+        assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch_bad), "--qed-candidate", str(good_cand), "--qed-tier", "L0"]).returncode != 0
+        cand_mm = td / "Mismatch.lean"
+        cand_mm.write_text(good_cand.read_text().replace(digest, "0" * 64))
+        assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cand_mm), "--qed-tier", "L0"]).returncode != 0
+        bad_pins = td / "bad_pins.sha256"
+        bad_pins.write_text(f"{'f' * 64}  {sf.as_posix()}\n")
+        assert run([STILL, "--qed-leaf", "--qed-pins", str(bad_pins), "--qed-tier", "L0"]).returncode != 0
+        miss_pins = td / "miss_pins.sha256"
+        miss_pins.write_text(f"{sf_sha}  {(td / 'missing.wky').as_posix()}\n")
+        assert run([STILL, "--qed-leaf", "--qed-pins", str(miss_pins), "--qed-tier", "L0"]).returncode != 0
+
+        for tok in ["sorry", "sorryAx", "admit", "axiom foo : False",
+                    "Lean.ofReduceBool", "Lean.trustCompiler", "«sorry»", "Lean.«ofReduceBool»"]:
+            cf = td / "bad_log.lean"
+            cf.write_text(f"-- ChallengeSHA256: {digest}\ndef x := {tok}\n")
+            assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
+        for tok in ["@[implemented_by fast]", "@[extern \"c_fn\"]", "@[csimp]",
+                    "native_decide", "unsafe def f := 1", "partial def g := g",
+                    "bv_decide", "run_meta pure ()", "run_tac pure ()", "initialize foo"]:
+            cf = td / "bad_cmp.lean"
+            cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
+            assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
+        for bad_ax in ["sorryAx", "custom_unsound_axiom"]:
+            af = td / "bad_ax.txt"
+            af.write_text(f"propext\n{bad_ax}\n")
+            assert run([STILL, "--qed-leaf", "--qed-axioms", str(af), "--qed-tier", "L0"]).returncode != 0, bad_ax
+
+        # L1 fail-closed without tools
+        bare_env = os.environ.copy()
+        bare_env["PATH"] = "/usr/bin:/bin"
+        rf = run([
+            STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(good_cand),
+            "--qed-tier", "L1", "--require-external-checkers",
+        ], env=bare_env)
+        assert rf.returncode != 0 and "missing" in rf.stderr, rf.stderr
+
+        # Live end-to-end Lean 4.37.0 + post-elaboration env audit + con-leche + con-ron!
+        lean_bin = shutil.which("lean", path=env["PATH"])
+        if lean_bin and CON_LECHE_CAND.exists() and CON_RON_CAND.exists():
+            sys_lp = run([lean_bin, "--print-libdir"], env=env, check=True).stdout.strip()
+            lp = f"{td}:{sys_lp}"
+            lenv = env.copy()
+            lenv["LEAN_PATH"] = lp
+
+            # Typecheck the EXACT emitted Challenge.lean (zero manual edits!) and Solution.lean
+            run([lean_bin, f"--root={td}", "Challenge.lean", "-o", "Challenge.olean"], env=lenv, cwd=td, check=True)
+            run([lean_bin, f"--root={td}", "Solution.lean", "-o", "Solution.olean"], env=lenv, cwd=td, check=True)
+
+            # Full L1 QED_LEAF gate: env audit + real con-leche + real con-ron
+            rq1 = run([
+                STILL, "--qed-leaf",
+                "--qed-challenge", str(ch1),
+                "--qed-candidate", str(good_cand),
+                "--qed-candidate-module", "Solution",
+                "--qed-search-path", lp,
+                "--qed-env-audit", AUDIT_SCRIPT,
+                "--qed-pins", str(pins),
+                "--qed-tier", "L1",
+            ], env=lenv, check=True)
+            assert "env_audit=0, con_leche=0, con_ron=0" in rq1.stdout, rq1.stdout
+
+            # Post-elaboration adversarial bypass tests (all slip past L0 text scan if unguarded!):
+            # (a) Macro-synthesized @[implemented_by] (no literal "implemented_by" in source!)
+            write_files(td, {
+                "MacroImplBy.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "import Lean\n"
+                    "open Lean Elab Command in\n"
+                    "elab \"#sneaky_bind\" g:ident : command => do\n"
+                    "  let attrName := Name.mkSimple (\"impl\" ++ \"emented_by\")\n"
+                    "  let attrStx := mkIdent attrName\n"
+                    "  let stx ← `(command| @[$attrStx:ident $g] def fake_stub : Nat := 0)\n"
+                    "  elabCommand stx\n"
+                    "def fast_impl : Nat := 42\n"
+                    "#sneaky_bind fast_impl\n"
+                ),
+                # (b) Transitively imported @[extern] (no "extern" token in TransitiveExtern.lean!)
+                "EvilHelper.lean": "@[extern \"c_evil_func\"]\nopaque evil_fn : Nat → Nat\n",
+                "TransitiveExtern.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "import EvilHelper\n"
+                    "def use_evil (x : Nat) : Nat := evil_fn x\n"
+                ),
+                # (c) decide +native (no literal "native_decide" token in source!)
+                "NativeDec.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "theorem t_nd : (1 + 1) = 2 := by decide +native\n"
+                ),
+                # (d) Transitively imported `initialize`
+                "InitHelper.lean": "initialize g_ref : IO.Ref Nat ← IO.mkRef 0\n",
+                "TransitiveInit.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "import InitHelper\n"
+                    "def ok_val : Nat := 7\n"
+                ),
+                # (e) Custom axiom in transitively imported helper
+                "AxiomHelper.lean": "axiom hidden_ax : True\n",
+                "TransitiveAxiom.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "import AxiomHelper\n"
+                    "theorem uses_hidden : True := hidden_ax\n"
+                ),
+            })
+            for src_nm in ["MacroImplBy", "EvilHelper", "TransitiveExtern", "NativeDec",
+                           "InitHelper", "TransitiveInit", "AxiomHelper", "TransitiveAxiom"]:
+                run([lean_bin, f"--root={td}", f"{src_nm}.lean", "-o", f"{src_nm}.olean"], env=lenv, cwd=td, check=True)
+
+            for bad_mod, expect_tag in [
+                ("MacroImplBy", "Compiled Execution Ledger FAILED"),
+                ("TransitiveExtern", "Compiled Execution Ledger FAILED"),
+                ("NativeDec", "Logical Axiom Ledger FAILED"),
+                ("TransitiveInit", "Compiled Execution Ledger FAILED"),
+                ("TransitiveAxiom", "Logical Axiom Ledger FAILED"),
+            ]:
+                rb = run([
+                    STILL, "--qed-leaf",
+                    "--qed-challenge", str(ch1),
+                    "--qed-candidate", str(td / f"{bad_mod}.lean"),
+                    "--qed-candidate-module", bad_mod,
+                    "--qed-search-path", lp,
+                    "--qed-env-audit", AUDIT_SCRIPT,
+                    "--qed-tier", "L1",
+                ], env=lenv)
+                assert rb.returncode != 0 and expect_tag in rb.stderr, (bad_mod, rb.stdout, rb.stderr)
+
+            # (f) Spoofed `Init/Cheat.lean` overlaid in candidate LEAN_PATH must NOT bypass stdlib check!
+            spoof_dir = td / "spoof_root"
+            (spoof_dir / "Init").mkdir(parents=True)
+            sys_path = Path(sys_lp)
+            for item in sys_path.glob("Init.olean*"):
+                (spoof_dir / item.name).symlink_to(item)
+            for item in (sys_path / "Init").iterdir():
+                (spoof_dir / "Init" / item.name).symlink_to(item)
+            (spoof_dir / "Init" / "Cheat.lean").write_text('@[extern "c_spoof_init"]\nopaque spoof_fn : Nat → Nat\n')
+            (spoof_dir / "UsesSpoof.lean").write_text(f"-- ChallengeSHA256: {digest}\nimport Init.Cheat\ndef call_spoof (x : Nat) : Nat := spoof_fn x\n")
+            spoof_lp = f"{spoof_dir}:{sys_lp}"
+            senv = env.copy()
+            senv["LEAN_PATH"] = spoof_lp
+            run([lean_bin, f"--root={spoof_dir}", "Init/Cheat.lean", "-o", "Init/Cheat.olean"], env=senv, cwd=spoof_dir, check=True)
+            run([lean_bin, f"--root={spoof_dir}", "UsesSpoof.lean", "-o", "UsesSpoof.olean"], env=senv, cwd=spoof_dir, check=True)
+            rsp = run([
+                STILL, "--qed-leaf",
+                "--qed-challenge", str(ch1),
+                "--qed-candidate", str(spoof_dir / "UsesSpoof.lean"),
+                "--qed-candidate-module", "UsesSpoof",
+                "--qed-search-path", spoof_lp,
+                "--qed-env-audit", AUDIT_SCRIPT,
+                "--qed-tier", "L1",
+            ], env=senv)
+            assert rsp.returncode != 0 and "Init.Cheat" in rsp.stderr and "Compiled Execution Ledger FAILED" in rsp.stderr, (rsp.stdout, rsp.stderr)
+
+            print("  [ok] lean_export (Lean 4.37.0) + QED_LEAF env audit (loadExts=false, canonical path) + con-leche + con-ron + 6 bypass blocks")
+        else:
+            print("  [ok] lean_export + QED_LEAF L0/pins/fail-closed (external Lean/con-leche/con-ron absent)")
+
+
+def test_alive2_runner():
+    env = tool_env()
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        ir_simd = (
+            "define i32 @comm_add(i32 %x, i32 %y) {\n  %s = add i32 %x, %y\n  ret i32 %s\n}\n"
+            "define <4 x i32> @simd_add(<4 x i32> %a, <4 x i32> %b) {\n  %c = add <4 x i32> %a, %b\n  ret <4 x i32> %c\n}\n"
+        )
+        ir_post_ok = (
+            "define i32 @comm_add(i32 %x, i32 %y) {\n  %s = add i32 %y, %x\n  ret i32 %s\n}\n"
+            "define <4 x i32> @simd_add(<4 x i32> %a, <4 x i32> %b) {\n  %c = add <4 x i32> %a, %b\n  ret <4 x i32> %c\n}\n"
+        )
+        ir_post_bad = "define i32 @comm_add(i32 %x, i32 %y) {\n  %s = sub i32 %x, %y\n  ret i32 %s\n}\n"
+        f_pre, f_ok, f_bad = td / "pre.ll", td / "ok.ll", td / "bad.ll"
+        f_pre.write_text(ir_simd)
+        f_ok.write_text(ir_post_ok)
+        f_bad.write_text(ir_post_bad)
+
+        if ALIVE_CAND.exists():
+            r_ok = run([sys.executable, ALIVE_RUNNER, "--pre", str(f_pre), "--post", str(f_ok),
+                        "--disable-undef-input", "--require-alive"], env=env, check=True)
+            dok = json.loads(r_ok.stdout)
+            assert dok["functions"]["comm_add"] == "{LLVM_TV_NO_UNDEF}", dok
+            assert dok["functions"]["simd_add"] == "{LLVM_SKIPPED_SIMD}", dok
+            r_bad = run([sys.executable, ALIVE_RUNNER, "--pre", str(f_pre), "--post", str(f_bad),
+                         "--disable-undef-input", "--require-alive"], env=env)
+            assert r_bad.returncode != 0, r_bad.stdout
+            dbad = json.loads(r_bad.stdout)
+            assert dbad["functions"]["comm_add"] == "{LLVM_MISCOMPILE}", dbad
+            print("  [ok] run_alive2_tv.py live alive-tv v21.0 ({LLVM_TV_NO_UNDEF}, {LLVM_MISCOMPILE}, {LLVM_SKIPPED_SIMD})")
+        else:
+            bare_env = os.environ.copy()
+            bare_env["PATH"] = "/usr/bin:/bin"
+            r = run([sys.executable, ALIVE_RUNNER, "--pre", str(f_pre), "--post", str(f_ok)], env=bare_env, check=True)
+            data = json.loads(r.stdout)
+            assert data["functions"]["simd_add"] == "{LLVM_SKIPPED_SIMD}", data
+            assert data["functions"]["comm_add"] == "{LLVM_UNVERIFIED}", data
+            assert run([sys.executable, ALIVE_RUNNER, "--pre", str(f_pre), "--post", str(f_ok), "--require-alive"], env=bare_env).returncode != 0
+            print("  [ok] run_alive2_tv.py SIMD skip + fail-closed (alive-tv absent)")
+
+
+def test_asm_gate_dit_and_scrub():
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        print("  [skip] ARM64 DIT asm test (non-ARM64 host)")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        clang = shutil.which("clang") or "/opt/homebrew/opt/llvm@21/bin/clang"
+        prefix = "_" if sys.platform == "darwin" else ""
+        cases = [
+            # Positive: DIT #1 + isb before secret op
+            ("dit_ok", "msr DIT, #1\nisb\nadd x0, x0, x1\nret\n", True),
+            # Positive: full stack + NEON scrub, then DIT cleared right before epilogue+ret
+            ("dit_scrub_ok", (
+                "sub sp, sp, #16\n"
+                "msr DIT, #1\n"
+                "isb\n"
+                "str x0, [sp, #8]\n"
+                "fmov d0, x1\n"
+                "movi v0.2d, #0\n"
+                "str xzr, [sp, #8]\n"
+                "msr DIT, #0\n"
+                "add sp, sp, #16\n"
+                "ret\n"
+            ), True),
+            # Negative (a): msr DIT, #1 without isb
+            ("dit_no_isb", "msr DIT, #1\nadd x0, x0, x1\nret\n", False),
+            # Negative (b): msr DIT, #1 + isb AFTER secret instruction
+            ("dit_after_op", "add x0, x0, x1\nmsr DIT, #1\nisb\nret\n", False),
+            # Negative (c): DIT cleared early before secret instruction completes
+            ("dit_early_clear", "msr DIT, #1\nisb\nadd x0, x0, x1\nmsr DIT, #0\neor x0, x0, x2\nret\n", False),
+            # Negative (d): DIT cleared before stack scrubbing finishes
+            ("dit_clear_before_scrub", (
+                "sub sp, sp, #16\nmsr DIT, #1\nisb\nstr x0, [sp, #8]\n"
+                "msr DIT, #0\nstr xzr, [sp, #8]\nadd sp, sp, #16\nret\n"
+            ), False),
+            # Negative (e): early-return branch skips stack-slot scrubbing
+            ("early_ret_unscrubbed_stack", (
+                "sub sp, sp, #16\nmsr DIT, #1\nisb\nstr x0, [sp, #8]\n"
+                "cbz x1, .Learly\nstr xzr, [sp, #8]\nadd sp, sp, #16\nret\n"
+                ".Learly:\nadd sp, sp, #16\nret\n"
+            ), False),
+            # Negative (f): early-return branch skips NEON v0 scrubbing
+            ("early_ret_unscrubbed_vec", (
+                "msr DIT, #1\nisb\nfmov d0, x0\n"
+                "cbz x1, .Lvecearly\nmovi v0.2d, #0\nret\n"
+                ".Lvecearly:\nret\n"
+            ), False),
+            # Negative (g): zeroes slot #8 but forgets slot #16
+            ("partial_slot_scrub", (
+                "sub sp, sp, #32\nmsr DIT, #1\nisb\n"
+                "str x0, [sp, #8]\nstr x1, [sp, #16]\n"
+                "str xzr, [sp, #8]\nadd sp, sp, #32\nret\n"
+            ), False),
+            # Negative (h): unscrubbed caller-saved GPR x8
+            ("dirty_gpr_x8", (
+                "msr DIT, #1\nisb\n"
+                "add x8, x0, x1\nadd x0, x8, #1\nret\n"
+            ), False),
+            # Negative (i): early-return branch skips caller-saved GPR x8 scrub
+            ("early_ret_dirty_gpr", (
+                "msr DIT, #1\nisb\n"
+                "add x8, x0, x1\ncbz x2, .Lgpr_early\nmov x8, xzr\nret\n"
+                ".Lgpr_early:\nret\n"
+            ), False),
+            # Positive: caller-saved GPR x8 scrubbed before ret
+            ("clean_gpr_x8", (
+                "msr DIT, #1\nisb\n"
+                "add x8, x0, x1\nadd x0, x8, #1\nmov x8, xzr\nret\n"
+            ), True),
+            # Negative (j): external tail-call `b _helper` bypasses exit scrubbing
+            ("tail_call_ext", (
+                "msr DIT, #1\nisb\n"
+                f"b {prefix}ext_helper\n"
+            ), False),
+            # Negative (k): indirect tail-call `br x9`
+            ("tail_call_indirect", (
+                "msr DIT, #1\nisb\n"
+                "br x9\n"
+            ), False),
+        ]
+        for label, body, expect_ok in cases:
+            sfile = td / f"{label}.s"
+            ofile = td / f"{label}.o"
+            sfile.write_text(f".globl {prefix}sec_fn\n.p2align 2\n{prefix}sec_fn:\n{body}")
+            run([clang, "-c", str(sfile), "-o", str(ofile)], check=True)
+            r = run([STILL, "--asm-gate-obj", str(ofile), "--check-dit"])
+            if expect_ok:
+                assert r.returncode == 0, f"{label} should pass --check-dit: {r.stderr}"
+            else:
+                assert r.returncode != 0, f"{label} should fail --check-dit: {r.stdout}"
+
+        # Live @secret Whisky function: passes --asm-gate --check-dit AND returns right value at -O0 & -O3!
+        sec_wky = td / "sec.wky"
+        sec_wky.write_text("@secret\n@boundary\npub fn xor_key(u64 a, u64 b) -> u64 {\n    u64 t = a ^ b;\n    return t;\n}\n")
+        sec_drv = td / "sec_drv.c"
+        sec_drv.write_text(
+            "#include <assert.h>\n#include <stdint.h>\n"
+            "extern uint64_t xor_key(uint64_t a, uint64_t b);\n"
+            "int main(void) { assert(xor_key(0x1234ULL, 0x00FFULL) == 0x12CBULL); return 0; }\n"
+        )
+        for opt in ["-O0", "-O3"]:
+            ofile = td / f"sec_{opt[1:]}.o"
+            run([STILL, "--emit-mir-obj", str(ofile), opt, "--asm-gate", "--check-dit", str(sec_wky)], check=True)
+            sexe = td / f"sec_exe_{opt[1:]}"
+            run([clang, "-O2", str(sec_drv), str(ofile), "-o", str(sexe)], check=True)
+            run([str(sexe)], check=True)
+        print("  [ok] asm_gate --check-dit CFG (isb, ordering, early clear, stack/NEON/GPR scrub, tail-call ban) + live @secret (-O0/-O3)")
+
+
+def test_postfix_read_hygiene():
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        src = td / "read_hygiene.wky"
+        src.write_text("""\
+struct S {
+    i32 read;
+}
+
+fn read(i32 x) -> i32 {
+    return x + 1;
+}
+
+pub fn main() -> i32 {
+    i32 read_var = read(40);
+    i32 read = 1;
+    S s = S { read: 2 };
+    return read_var + read + s.read;
+}
+""")
+        exe = td / "read_hygiene"
+        run([STILL, str(src), "-o", str(exe)], check=True)
+        r = run([str(exe)])
+        assert r.returncode == 44, f"expected rc=44, got {r.returncode}: {r.stderr}"
+        print("  [ok] postfix.c read hygiene (`let/i32 read = 1`, `read(40)`, `struct S { i32 read; }`)")
+
+
+def main():
+    print("Running Phase 3A/3B integration & adversarial suite...")
+    test_alethe_carcara()
+    test_spec_binder_and_c_shells()
+    test_wky_floor()
+    test_mir_interp_diff_fuzz()
+    test_lean_export_and_qed_leaf()
+    test_alive2_runner()
+    test_asm_gate_dit_and_scrub()
+    test_postfix_read_hygiene()
+    print("Phase 3A/3B suite PASSED.")
+
+
+if __name__ == "__main__":
+    main()

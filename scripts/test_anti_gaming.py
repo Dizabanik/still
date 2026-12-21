@@ -168,8 +168,8 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ["--anchor-base", "old.wky", "new.wky"],
             tmp,
             {
-                "old.wky": "pub fn pick(read []u8 a, read []u8 b) -> read []u8 from(a) { return a; }\n",
-                "new.wky": "pub fn pick(read []u8 a, read []u8 b) -> read []u8 from(a, b) { return a; }\n",
+                "old.wky": "pub fn pick([]u8 a, []u8 b) -> []u8 from(a) { return a; }\n",
+                "new.wky": "pub fn pick([]u8 a, []u8 b) -> []u8 from(a, b) { return a; }\n",
             },
         )
         assert r.returncode != 0 and "changed from(...)" in r.stderr, r.stderr

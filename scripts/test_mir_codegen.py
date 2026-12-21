@@ -83,7 +83,7 @@ pub fn swap_elem(mut i32 a, mut i32 b) -> void {
     a = b;
     b = tmp;
 }
-pub fn read_two(read ref<i32> x, read ref<i32> y) -> i32 {
+pub fn read_two(ref<i32> x, ref<i32> y) -> i32 {
     return *x + *y;
 }
 """
@@ -379,7 +379,7 @@ pub fn main() -> i32 { return alloc_n(0 - 1); }
 
         # Break spec with escaping local view -> impl build must fail!
         (spec_dir / "src" / "spec.wky").write_text(
-            'pub fn bad() -> read []u8 { owner<u8> t = own(4); read []u8 v = read_view(t); return v; }\n'
+            'pub fn bad() -> []u8 { Heap<u8> t = heap(4); []u8 v = read_view(t); return v; }\n'
         )
         exe2 = root / "calc2"
         r2 = subprocess.run(

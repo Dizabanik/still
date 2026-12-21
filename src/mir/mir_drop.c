@@ -23,7 +23,7 @@ static int needs_drop(const MirModule *m, const MirFunc *fn, uint32_t id) {
     const MirLocal *l = &fn->locals[id];
     if (l->is_ghost || l->is_global) return 0;
     if (l->is_param && l->param_mode != MIR_MODE_TAKE) return 0;
-    return mir_type_contains_owner(m, l->type);
+    return mir_type_has_heap_drop(m, l->type);
 }
 
 static DropState join_state(DropState a, DropState b) {
@@ -240,7 +240,7 @@ static void elaborate_func(MirModule *m, MirFunc *fn) {
                             grown[tmp_id].name = "_ret_fld";
                             grown[tmp_id].type = (MirType *)ft;
                             grown[tmp_id].is_temp = 1;
-                            grown[tmp_id].origin_slot = -1;
+                            grown[tmp_id].decl_line = (int)blk->term.line;
                             fn->locals = grown;
                             fn->local_count = tmp_id + 1;
                             fn->local_cap = tmp_id + 1;

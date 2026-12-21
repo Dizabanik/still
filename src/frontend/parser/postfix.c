@@ -485,6 +485,26 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			ASTNode **tail = &head;
 			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
 				ASTNode *arg = NULL;
+				int call_arg_mode = 0;
+				if (p->cur.type == TOK_MUT ||
+				    (p->cur.type == TOK_IDENTIFIER &&
+				     (!strcmp(p->cur.text, "take") || !strcmp(p->cur.text, "out") ||
+				      !strcmp(p->cur.text, "read")))) {
+					Token nx = lexer_peek(p->lexer);
+					int is_read_kw = (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "read"));
+					int mode_follows = nx.type == TOK_IDENTIFIER || nx.type == TOK_STAR ||
+					                   nx.type == TOK_AMP || (!is_read_kw && nx.type == TOK_LPAREN);
+					if (mode_follows) {
+						if (is_read_kw) {
+							parser_report_error_code(p, STILL_E_TYPE,
+								"immutable read-only is now the silent default; remove 'read' at call site");
+							return expr;
+						}
+						call_arg_mode = (p->cur.type == TOK_MUT) ? 2 :
+						                (!strcmp(p->cur.text, "take") ? 3 : 4);
+						parser_advance(p);
+					}
+				}
 				if (p->cur.type == TOK_IDENTIFIER &&
 					lexer_peek(p->lexer).type == TOK_COLON) {
 					char *label = p->cur.text;
@@ -498,6 +518,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				} else {
 					arg = parser_expr(p);
 				}
+				if (arg && call_arg_mode) arg->arg_mode = call_arg_mode;
 				*tail = arg;
 				if (arg) {
 					tail = &(*tail)->next;

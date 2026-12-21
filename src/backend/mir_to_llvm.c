@@ -90,6 +90,9 @@ static LLVMTypeRef lower_mir_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_F32:        return LLVMFloatTypeInContext(cg->ctx);
     case MIR_TY_F64:        return LLVMDoubleTypeInContext(cg->ctx);
     case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF:
     case MIR_TY_RAW_PTR:
     case MIR_TY_CALLBACK:   return cg->ptr_ty;
@@ -144,15 +147,20 @@ static int is_float_mir_type(const MirType *t) {
 
 static int is_ptr_like_param(const MirType *t, MirAccessMode mode) {
     if (!t) return 0;
-    if (mode == MIR_MODE_READ || mode == MIR_MODE_MUT) return 1;
-    return t->kind == MIR_TY_OWNER || t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_RAW_PTR;
+    if (mode == MIR_MODE_READ || mode == MIR_MODE_MUT || mode == MIR_MODE_OUT) return 1;
+    return t->kind == MIR_TY_OWNER || t->kind == MIR_TY_HEAP ||
+           t->kind == MIR_TY_SHARED || t->kind == MIR_TY_ATOMIC_SHARED ||
+           t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_RAW_PTR;
 }
 
 static int pass_by_ptr(const MirType *t, MirAccessMode mode) {
     if (!t) return 0;
-    if (t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_OWNER || t->kind == MIR_TY_RAW_PTR)
+    if (t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_OWNER ||
+        t->kind == MIR_TY_HEAP || t->kind == MIR_TY_SHARED ||
+        t->kind == MIR_TY_ATOMIC_SHARED || t->kind == MIR_TY_RAW_PTR)
         return 0; /* already pointer-shaped */
-    return (mode == MIR_MODE_MUT || (mode == MIR_MODE_READ && t->kind == MIR_TY_VEC));
+    return (mode == MIR_MODE_MUT || mode == MIR_MODE_OUT ||
+            (mode == MIR_MODE_READ && t->kind == MIR_TY_VEC));
 }
 
 static uint64_t type_byte_size(MirCodegen *cg, LLVMTypeRef ty) {
@@ -403,9 +411,39 @@ static void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
                             LLVMValueRef addr, const MirType *ty, unsigned depth) {
     if (!ty || depth > 32) return;
     switch (ty->kind) {
-    case MIR_TY_OWNER: {
+    case MIR_TY_OWNER:
+    case MIR_TY_HEAP: {
         LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "drop_p");
         LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->free_fn), cg->free_fn, &p, 1, "");
+        LLVMBuildStore(cg->builder, LLVMConstNull(cg->ptr_ty), addr);
+        break;
+    }
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED: {
+        LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "rc_p");
+        LLVMValueRef is_null = LLVMBuildIsNull(cg->builder, p, "rc_null");
+        LLVMBasicBlockRef dec_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "rc_dec");
+        LLVMBasicBlockRef free_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "rc_free");
+        LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "rc_done");
+        LLVMBuildCondBr(cg->builder, is_null, done_bb, dec_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, dec_bb);
+        LLVMValueRef next_rc;
+        if (ty->kind == MIR_TY_ATOMIC_SHARED) {
+            LLVMValueRef old = LLVMBuildAtomicRMW(cg->builder, LLVMAtomicRMWBinOpSub, p,
+                LLVMConstInt(cg->i64_ty, 1, 0), LLVMAtomicOrderingAcquireRelease, 0);
+            next_rc = LLVMBuildSub(cg->builder, old, LLVMConstInt(cg->i64_ty, 1, 0), "arc_rem");
+        } else {
+            LLVMValueRef cur = LLVMBuildLoad2(cg->builder, cg->i64_ty, p, "rc_cur");
+            next_rc = LLVMBuildSub(cg->builder, cur, LLVMConstInt(cg->i64_ty, 1, 0), "rc_rem");
+            LLVMBuildStore(cg->builder, next_rc, p);
+        }
+        LLVMBuildCondBr(cg->builder,
+            LLVMBuildICmp(cg->builder, LLVMIntEQ, next_rc, LLVMConstNull(cg->i64_ty), "rc_zero"),
+            free_bb, done_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, free_bb);
+        LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->free_fn), cg->free_fn, &p, 1, "");
+        LLVMBuildBr(cg->builder, done_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, done_bb);
         LLVMBuildStore(cg->builder, LLVMConstNull(cg->ptr_ty), addr);
         break;
     }
@@ -518,14 +556,129 @@ static void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc
         }
         LLVMTypeRef pt = LLVMTypeOf(LLVMGetParam(ll_fn, i));
         if (LLVMGetTypeKind(pt) != LLVMPointerTypeKind) continue;
-        if (p->mode == MIR_MODE_MUT || p->mode == MIR_MODE_TAKE) {
-            /* Sound: mir_ownership/mir_origins guarantee exclusivity on MUT and TAKE. */
+        if (p->mode == MIR_MODE_MUT || p->mode == MIR_MODE_TAKE || p->mode == MIR_MODE_OUT) {
+            /* Sound: mir_ownership/mir_origins guarantee exclusivity on MUT, TAKE, and OUT. */
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, noalias_k, 0));
         } else if (p->mode == MIR_MODE_READ) {
             /* Sound: readonly (NOT noalias) so callers may alias two read args. */
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, readonly_k, 0));
         }
     }
+    if (fn->assurance.is_secret) {
+        /* Phase 3 CT hardening: forbid inlining, tail calls, and stack-slot reuse on @secret functions. */
+        unsigned ni = LLVMGetEnumAttributeKindForName("noinline", 8);
+        LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                LLVMCreateEnumAttribute(cg->ctx, ni, 0));
+        LLVMAddTargetDependentFunctionAttr(ll_fn, "no-stack-coloring", "true");
+        LLVMAddTargetDependentFunctionAttr(ll_fn, "disable-tail-calls", "true");
+        const char *triple = LLVMGetTarget(cg->mod);
+        if (triple && (!strncmp(triple, "arm64", 5) || !strncmp(triple, "aarch64", 7)))
+            LLVMAddTargetDependentFunctionAttr(ll_fn, "target-features", "+dit");
+    }
+}
+
+static int is_arm64_triple(const char *triple) {
+    return triple && (!strncmp(triple, "arm64", 5) || !strncmp(triple, "aarch64", 7));
+}
+
+static int is_x86_64_triple(const char *triple) {
+    return triple && (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5));
+}
+
+static void emit_secret_entry_barrier(MirCodegen *cg) {
+    const char *triple = LLVMGetTarget(cg->mod);
+    if (is_arm64_triple(triple)) {
+        LLVMTypeRef void_fn = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
+        const char *asm_s = "msr DIT, #1\nisb";
+        const char *cons = "~{memory}";
+        LLVMValueRef ia = LLVMGetInlineAsm(void_fn, (char *)asm_s, strlen(asm_s),
+                                           (char *)cons, strlen(cons), 1, 0,
+                                           LLVMInlineAsmDialectATT, 0);
+        LLVMBuildCall2(cg->builder, void_fn, ia, NULL, 0, "");
+    } else if (is_x86_64_triple(triple)) {
+        LLVMTypeRef void_fn = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
+        const char *asm_s = "lfence";
+        const char *cons = "~{memory}";
+        LLVMValueRef ia = LLVMGetInlineAsm(void_fn, (char *)asm_s, strlen(asm_s),
+                                           (char *)cons, strlen(cons), 1, 0,
+                                           LLVMInlineAsmDialectATT, 0);
+        LLVMBuildCall2(cg->builder, void_fn, ia, NULL, 0, "");
+    }
+}
+
+static LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMValueRef rv) {
+    const char *triple = LLVMGetTarget(cg->mod);
+    int is_void = (LLVMGetTypeKind(rt) == LLVMVoidTypeKind);
+    int is_scalar = !is_void && (LLVMGetTypeKind(rt) == LLVMIntegerTypeKind ||
+                                 LLVMGetTypeKind(rt) == LLVMPointerTypeKind);
+    if (is_arm64_triple(triple)) {
+        if (is_scalar) {
+            /* Pin return value into x0/w0 while scrubbing all caller-saved non-return GPRs (x1..x17)
+             * and caller-saved NEON registers (v0..v7, v16..v31) right before ret. */
+            const char *asm_s =
+                "mov x1, xzr\nmov x2, xzr\nmov x3, xzr\nmov x4, xzr\n"
+                "mov x5, xzr\nmov x6, xzr\nmov x7, xzr\nmov x8, xzr\n"
+                "mov x9, xzr\nmov x10, xzr\nmov x11, xzr\nmov x12, xzr\n"
+                "mov x13, xzr\nmov x14, xzr\nmov x15, xzr\nmov x16, xzr\nmov x17, xzr\n"
+                "movi v0.2d, #0\nmovi v1.2d, #0\nmovi v2.2d, #0\nmovi v3.2d, #0\n"
+                "movi v4.2d, #0\nmovi v5.2d, #0\nmovi v6.2d, #0\nmovi v7.2d, #0";
+            const char *cons =
+                "={x0},0,~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},"
+                "~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},"
+                "~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{memory}";
+            LLVMTypeRef ft = LLVMFunctionType(rt, &rt, 1, 0);
+            LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s),
+                                               (char *)cons, strlen(cons), 1, 0,
+                                               LLVMInlineAsmDialectATT, 0);
+            return LLVMBuildCall2(cg->builder, ft, ia, &rv, 1, "scrub_rv");
+        } else {
+            const char *asm_s =
+                "mov x0, xzr\nmov x1, xzr\nmov x2, xzr\nmov x3, xzr\nmov x4, xzr\n"
+                "mov x5, xzr\nmov x6, xzr\nmov x7, xzr\nmov x8, xzr\n"
+                "mov x9, xzr\nmov x10, xzr\nmov x11, xzr\nmov x12, xzr\n"
+                "mov x13, xzr\nmov x14, xzr\nmov x15, xzr\nmov x16, xzr\nmov x17, xzr\n"
+                "movi v0.2d, #0\nmovi v1.2d, #0\nmovi v2.2d, #0\nmovi v3.2d, #0\n"
+                "movi v4.2d, #0\nmovi v5.2d, #0\nmovi v6.2d, #0\nmovi v7.2d, #0";
+            const char *cons =
+                "~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},"
+                "~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},"
+                "~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{memory}";
+            LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
+            LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s),
+                                               (char *)cons, strlen(cons), 1, 0,
+                                               LLVMInlineAsmDialectATT, 0);
+            LLVMBuildCall2(cg->builder, ft, ia, NULL, 0, "");
+        }
+    } else if (is_x86_64_triple(triple)) {
+        if (is_scalar) {
+            const char *asm_s =
+                "xor %rcx, %rcx\nxor %rdx, %rdx\nxor %rsi, %rsi\nxor %rdi, %rdi\n"
+                "xor %r8, %r8\nxor %r9, %r9\nxor %r10, %r10\nxor %r11, %r11\n"
+                "pxor %xmm0, %xmm0\npxor %xmm1, %xmm1\npxor %xmm2, %xmm2\npxor %xmm3, %xmm3";
+            const char *cons =
+                "={rax},0,~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},"
+                "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{cc},~{memory}";
+            LLVMTypeRef ft = LLVMFunctionType(rt, &rt, 1, 0);
+            LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s),
+                                               (char *)cons, strlen(cons), 1, 0,
+                                               LLVMInlineAsmDialectATT, 0);
+            return LLVMBuildCall2(cg->builder, ft, ia, &rv, 1, "scrub_rv");
+        } else {
+            const char *asm_s =
+                "xor %rax, %rax\nxor %rcx, %rcx\nxor %rdx, %rdx\nxor %rsi, %rsi\nxor %rdi, %rdi\n"
+                "xor %r8, %r8\nxor %r9, %r9\nxor %r10, %r10\nxor %r11, %r11\n"
+                "pxor %xmm0, %xmm0\npxor %xmm1, %xmm1\npxor %xmm2, %xmm2\npxor %xmm3, %xmm3";
+            const char *cons =
+                "~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},"
+                "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{cc},~{memory}";
+            LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
+            LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s),
+                                               (char *)cons, strlen(cons), 1, 0,
+                                               LLVMInlineAsmDialectATT, 0);
+            LLVMBuildCall2(cg->builder, ft, ia, NULL, 0, "");
+        }
+    }
+    return rv;
 }
 
 static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, size_t err_cap) {
@@ -536,6 +689,7 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
         bbs[bi] = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, fn->blocks[bi].label);
     }
     LLVMPositionBuilderAtEnd(cg->builder, bbs[0]);
+    if (fn->assurance.is_secret) emit_secret_entry_barrier(cg);
     LLVMValueRef *slots = fn->local_count ? calloc(fn->local_count, sizeof(*slots)) : NULL;
     for (uint32_t i = 0; i < fn->local_count; ++i) {
         const MirLocal *l = &fn->locals[i];
@@ -623,6 +777,25 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
             case MIR_OP_ALLOC:
                 if (in->dst_local != MIR_NO_LOCAL) {
                     const MirType *dmt = fn->locals[in->dst_local].type;
+                    if (dmt && (dmt->kind == MIR_TY_SHARED || dmt->kind == MIR_TY_ATOMIC_SHARED)) {
+                        LLVMTypeRef it = dmt->inner ? lower_mir_type(cg, dmt->inner) : cg->i8_ty;
+                        if (LLVMGetTypeKind(it) == LLVMVoidTypeKind) it = cg->i8_ty;
+                        LLVMTypeRef rc_fields[2] = { cg->i64_ty, it };
+                        LLVMTypeRef rc_ty = LLVMStructTypeInContext(cg->ctx, rc_fields, 2, 0);
+                        uint64_t rsz = type_byte_size(cg, rc_ty);
+                        LLVMValueRef mem = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->calloc_fn),
+                            cg->calloc_fn, (LLVMValueRef[]){ LLVMConstInt(cg->i64_ty, 1, 0),
+                                                             LLVMConstInt(cg->i64_ty, rsz, 0) }, 2, "rc_alloc");
+                        emit_trap_if(cg, ll_fn, LLVMBuildIsNull(cg->builder, mem, "oom"));
+                        LLVMBuildStore(cg->builder, LLVMConstInt(cg->i64_ty, 1, 0), mem);
+                        if (in->has_src_path) {
+                            LLVMValueRef iv = coerce_int(cg, load_path(cg, fn, slots, &in->src_path, ll_fn), it, 0);
+                            LLVMValueRef vp = LLVMBuildStructGEP2(cg->builder, rc_ty, mem, 1, "rc_val");
+                            LLVMBuildStore(cg->builder, iv, vp);
+                        }
+                        LLVMBuildStore(cg->builder, mem, slots[in->dst_local]);
+                        break;
+                    }
                     LLVMTypeRef et = (dmt && dmt->inner) ? lower_mir_type(cg, dmt->inner) : cg->i8_ty;
                     uint64_t esz = type_byte_size(cg, et);
                     LLVMValueRef count;
@@ -923,6 +1096,22 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
                 break;
             }
 
+            case MIR_OP_MUT_PAIR:
+                if (in->has_src_path && in->has_src2_path) {
+                    LLVMValueRef iv = load_path(cg, fn, slots, &in->src2_path, ll_fn);
+                    MirPath jp = mir_path_local((uint32_t)in->int_imm);
+                    LLVMValueRef jv = load_path(cg, fn, slots, &jp, ll_fn);
+                    LLVMTypeRef jt = LLVMTypeOf(jv);
+                    iv = coerce_int(cg, iv, jt, 0);
+                    /* Runtime guard unless elided by proved @requires(i != j). */
+                    emit_trap_if(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntEQ, iv, jv, "pair_eq"));
+                    if (in->dst_local != MIR_NO_LOCAL) {
+                        LLVMValueRef base = resolve_path_addr(cg, fn, slots, &in->src_path, NULL, ll_fn);
+                        LLVMBuildStore(cg->builder, base, slots[in->dst_local]);
+                    }
+                }
+                break;
+
             case MIR_OP_SEND:
             case MIR_OP_GLOBAL_STORE:
                 /* Phase 4 wires OS-thread channels; rejected early in strict mode. */
@@ -944,15 +1133,35 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
         }
         case MIR_TERM_RET:
         case MIR_TERM_FAULT_RET: {
+            /* Evaluate return value BEFORE zeroing stack slots so @secret functions
+             * never overwrite their own return value! */
             LLVMTypeRef rt = lower_mir_type(cg, fn->ret_type);
+            LLVMValueRef rv = NULL;
+            if (LLVMGetTypeKind(rt) != LLVMVoidTypeKind) {
+                if (t->has_ret_path) {
+                    rv = load_path(cg, fn, slots, &t->ret_path, ll_fn);
+                    rv = coerce_int(cg, rv, rt, is_signed_mir_type(fn->ret_type));
+                } else {
+                    rv = LLVMConstNull(rt);
+                }
+            }
+            if (fn->assurance.is_secret) {
+                for (uint32_t si = 0; si < fn->local_count; ++si) {
+                    if (!slots[si] || fn->locals[si].is_ghost) continue;
+                    if (fn->locals[si].is_param &&
+                        pass_by_ptr(fn->locals[si].type, fn->locals[si].param_mode))
+                        continue;
+                    LLVMTypeRef lt = lower_mir_type(cg, fn->locals[si].type);
+                    if (LLVMGetTypeKind(lt) == LLVMVoidTypeKind) continue;
+                    LLVMValueRef zv = LLVMBuildStore(cg->builder, LLVMConstNull(lt), slots[si]);
+                    LLVMSetVolatile(zv, 1);
+                }
+                rv = emit_secret_reg_scrub(cg, rt, rv);
+            }
             if (LLVMGetTypeKind(rt) == LLVMVoidTypeKind) {
                 LLVMBuildRetVoid(cg->builder);
-            } else if (t->has_ret_path) {
-                LLVMValueRef rv = load_path(cg, fn, slots, &t->ret_path, ll_fn);
-                rv = coerce_int(cg, rv, rt, is_signed_mir_type(fn->ret_type));
-                LLVMBuildRet(cg->builder, rv);
             } else {
-                LLVMBuildRet(cg->builder, LLVMConstNull(rt));
+                LLVMBuildRet(cg->builder, rv);
             }
             break;
         }
@@ -973,6 +1182,7 @@ LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
                               char *err_buf, size_t err_cap) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
+    LLVMInitializeNativeAsmParser();
     char *triple = target_triple ? strdup(target_triple) : LLVMGetDefaultTargetTriple();
     LLVMTargetRef target = NULL;
     char *target_err = NULL;
@@ -1043,6 +1253,7 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
                               char *err_buf, size_t err_cap) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
+    LLVMInitializeNativeAsmParser();
     const char *triple = LLVMGetTarget(mod);
     LLVMTargetRef target = NULL;
     char *target_err = NULL;

@@ -70,4 +70,8 @@ Thumbs.db
 .env.*
 !.env.example
 
+# Cloned external verification tool subrepos (pinned in scripts/verify_tools.lock).
+/third_party/*
+!/third_party/timbr.LICENSE
+
 # Do not ignore *.out: tests/*.wky.out are byte-exact output fixtures.

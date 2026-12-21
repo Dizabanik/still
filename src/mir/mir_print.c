@@ -51,6 +51,7 @@ static const char *mode_name(MirAccessMode mode) {
     case MIR_MODE_READ: return "read";
     case MIR_MODE_MUT:  return "mut";
     case MIR_MODE_TAKE: return "take";
+    case MIR_MODE_OUT:  return "out";
     }
     return "?";
 }
@@ -120,6 +121,7 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_LINEARIZE:     return "linearize";
     case MIR_OP_FAULT_CREATE:  return "fault_create";
     case MIR_OP_END_SCOPE:     return "end_scope";
+    case MIR_OP_MUT_PAIR:      return "mut_pair";
     }
     return "?";
 }
@@ -130,6 +132,12 @@ static void print_type(Buf *b, const MirType *t) {
     switch (t->kind) {
     case MIR_TY_OWNER:
         buf_printf(b, "owner<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_HEAP:
+        buf_printf(b, "Heap<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_SHARED:
+        buf_printf(b, "Shared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_ATOMIC_SHARED:
+        buf_printf(b, "AtomicShared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VIEW_REF:
         buf_printf(b, "%s ref<", access_name(t->access)); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VIEW_SLICE:
@@ -171,7 +179,6 @@ static void print_type(Buf *b, const MirType *t) {
         break;
     }
     if (t->is_secret) buf_printf(b, ">");
-    if (t->origin_slot >= 0) buf_printf(b, " slot(%d)", t->origin_slot);
 }
 
 static void print_sym(Buf *b, const MirSymExpr *e) {
@@ -216,15 +223,18 @@ static void print_fact(Buf *b, const MirFact *f) {
 }
 
 static void print_struct(Buf *b, const MirStruct *s) {
-    buf_printf(b, "%sstruct %s", s->is_view ? "view " : "", s->name);
+    buf_printf(b, "%s%sstruct %s",
+               s->is_unique ? "unique " : "",
+               s->is_view ? "view " : "",
+               s->name);
     if (s->is_opaque) buf_printf(b, " [opaque]");
     if (s->is_c_layout) buf_printf(b, " [c_layout]");
+    if (s->inv_expr) buf_printf(b, " @inv(%s)", s->inv_expr);
     buf_printf(b, " {\n");
     for (uint32_t i = 0; i < s->field_count; ++i) {
-        buf_printf(b, "  f%u %s: ", i, s->fields[i].name);
+        buf_printf(b, "  f%u ", i);
         print_type(b, s->fields[i].type);
-        if (s->fields[i].origin_slot >= 0) buf_printf(b, " slot(%d)", s->fields[i].origin_slot);
-        buf_printf(b, ";\n");
+        buf_printf(b, " %s;\n", s->fields[i].name);
     }
     buf_printf(b, "}\n");
 }
@@ -233,8 +243,11 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
     buf_printf(b, "%sfn %s(", fn->is_pub ? "pub " : "", fn->name);
     for (uint32_t i = 0; i < fn->param_count; ++i) {
         if (i) buf_printf(b, ", ");
-        buf_printf(b, "%s %s: ", mode_name(fn->params[i].mode), fn->params[i].name);
+        if (fn->params[i].mode == MIR_MODE_MUT) buf_printf(b, "mut ");
+        else if (fn->params[i].mode == MIR_MODE_TAKE) buf_printf(b, "take ");
+        else if (fn->params[i].mode == MIR_MODE_OUT) buf_printf(b, "out ");
         print_type(b, fn->params[i].type);
+        buf_printf(b, " %s", fn->params[i].name);
     }
     buf_printf(b, ") -> ");
     print_type(b, fn->ret_type);
@@ -243,14 +256,11 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
         for (uint32_t i = 0; i < fn->from_dep_count; ++i) {
             if (i) buf_printf(b, ", ");
             buf_printf(b, "%u", fn->from_deps[i].param_index);
-            if (fn->from_deps[i].ret_slot >= 0) buf_printf(b, ":slot%d", fn->from_deps[i].ret_slot);
         }
         buf_printf(b, ")");
     }
     for (uint32_t i = 0; i < fn->holds_dep_count; ++i) {
-        buf_printf(b, " holds(%u<-%u", fn->holds_deps[i].dst_param, fn->holds_deps[i].src_param);
-        if (fn->holds_deps[i].dst_slot >= 0) buf_printf(b, ":slot%d", fn->holds_deps[i].dst_slot);
-        buf_printf(b, ")");
+        buf_printf(b, " holds(%u<-%u)", fn->holds_deps[i].dst_param, fn->holds_deps[i].src_param);
     }
     const MirAssurance *a = &fn->assurance;
     buf_printf(b, " @assurance(b=%d,det=%d,tot=%d,pure=%d,noab=%d,falloc=%d,rb=%d,draft=%d,unsafe=%d,ffi=%d,nondet=%d,aoom=%d,c1=%llu,c2=%llu,c0=%llu,eff=0x%x",
@@ -260,12 +270,20 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
                a->is_nondeterministic, a->is_abort_on_oom,
                (unsigned long long)a->space_c1, (unsigned long long)a->space_c2,
                (unsigned long long)a->space_c0, a->effect_mask);
+    if (a->is_secret) buf_printf(b, ",secret=1");
+    if (a->is_lemma) buf_printf(b, ",lemma=1");
+    if (a->fuel) buf_printf(b, ",fuel=%d", a->fuel);
+    if (a->max_depth) buf_printf(b, ",maxdepth=%llu", a->max_depth);
+    if (a->max_stack_bytes) buf_printf(b, ",maxstack=%llu", a->max_stack_bytes);
+    if (a->logical_size_fn) buf_printf(b, ",lsize=%s", a->logical_size_fn);
+    if (a->proof_shard) buf_printf(b, ",pshard=%s", a->proof_shard);
     if (a->experiment_expires) buf_printf(b, ",exp=%s", a->experiment_expires);
     buf_printf(b, ") {\n");
-    if (fn->requires_expr)  buf_printf(b, "  @requires(%s);\n", fn->requires_expr);
-    if (fn->ensures_expr)   buf_printf(b, "  @ensures(%s);\n", fn->ensures_expr);
-    if (fn->inv_expr)       buf_printf(b, "  @inv(%s);\n", fn->inv_expr);
-    if (fn->decreases_expr) buf_printf(b, "  @decreases(%s);\n", fn->decreases_expr);
+    if (fn->requires_expr)   buf_printf(b, "  @requires(%s);\n", fn->requires_expr);
+    if (fn->ensures_expr)    buf_printf(b, "  @ensures(%s);\n", fn->ensures_expr);
+    if (fn->inv_expr)        buf_printf(b, "  @inv(%s);\n", fn->inv_expr);
+    if (fn->decreases_expr)  buf_printf(b, "  @decreases(%s);\n", fn->decreases_expr);
+    if (fn->unique_mod_expr) buf_printf(b, "  @unique_mod(%s);\n", fn->unique_mod_expr);
     for (uint32_t i = 0; i < fn->local_count; ++i) {
         const MirLocal *l = &fn->locals[i];
         buf_printf(b, "  local _%u (%s): ", l->id, l->name);

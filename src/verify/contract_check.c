@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "still/contract_check.h"
+#include "still/alethe_carcara.h"
 #include "still/delta_expr.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -128,12 +129,14 @@ static char *dx_to_smt_str(Arena *arena, const DxNode *n,
     return res;
 }
 
-static WkyContractStatus run_obligations_z3(const char *decls_and_defs,
+static WkyContractStatus run_obligations_z3(Arena *arena,
+                                            int strict_cert,
+                                            const char *decls_and_defs,
                                             const Obligation *obs, uint32_t ob_count,
                                             const char *func_name,
                                             char *err_buf, size_t err_cap) {
     if (ob_count == 0) return WKY_CONTRACT_OK;
-    /* Fast path: check all obligations simultaneously in a single Z3 call. */
+    /* Fast path: check all obligations simultaneously in a single query. */
     char *smt = NULL;
     size_t sz = 0;
     FILE *f = open_memstream(&smt, &sz);
@@ -142,17 +145,43 @@ static WkyContractStatus run_obligations_z3(const char *decls_and_defs,
         return WKY_CONTRACT_SOLVER_ERROR;
     }
     fputs(decls_and_defs, f);
-    fputs("(assert (or", f);
-    for (uint32_t i = 0; i < ob_count; ++i) {
-        fprintf(f, " (and %s (not %s))", obs[i].pc, obs[i].cond);
+    if (ob_count == 1) {
+        fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n", obs[0].pc, obs[0].cond);
+    } else {
+        fputs("(assert (or", f);
+        for (uint32_t i = 0; i < ob_count; ++i) {
+            fprintf(f, " (and %s (not %s))", obs[i].pc, obs[i].cond);
+        }
+        fputs("))\n(check-sat)\n", f);
     }
-    fputs("))\n(check-sat)\n", f);
     fclose(f);
 
-    WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, err_buf, err_cap);
-    free(smt);
-    if (zs == WKY_Z3_UNSAT) return WKY_CONTRACT_OK;
-    if (zs == WKY_Z3_ERROR) return WKY_CONTRACT_SOLVER_ERROR;
+    const char *dump_vc = getenv("WKY_DUMP_VC_SMT");
+    if (dump_vc && *dump_vc) {
+        FILE *df = fopen(dump_vc, "w");
+        if (df) { fputs(smt, df); fclose(df); }
+    }
+
+    if (strict_cert) {
+        /* Under --strict-cert, require certified zero-TRUST Alethe proof via cvc5 -> carcara
+         * (no silent fallback to uncertified Z3!). */
+        WkyAletheReport arep;
+        char aerr[512] = "";
+        WkyAletheStatus ast = wky_cvc5_prove_and_check(arena, smt, 1, &arep, aerr, sizeof(aerr));
+        free(smt);
+        if (ast == WKY_ALETHE_OK) return WKY_CONTRACT_OK;
+        if (ast != WKY_ALETHE_SAT) {
+            snprintf(err_buf, err_cap, "%s: --strict-cert certified cvc5->carcara check failed: %s",
+                     func_name, aerr);
+            return WKY_CONTRACT_SOLVER_ERROR;
+        }
+        /* ast == WKY_ALETHE_SAT: fall through to pinpoint exact failing obligation + counterexample. */
+    } else {
+        WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, err_buf, err_cap);
+        free(smt);
+        if (zs == WKY_Z3_UNSAT) return WKY_CONTRACT_OK;
+        if (zs == WKY_Z3_ERROR) return WKY_CONTRACT_SOLVER_ERROR;
+    }
 
     /* At least one obligation failed: pinpoint the exact failing obligation + model. */
     for (uint32_t i = 0; i < ob_count; ++i) {
@@ -167,7 +196,7 @@ static WkyContractStatus run_obligations_z3(const char *decls_and_defs,
                 obs[i].pc, obs[i].cond);
         fclose(f);
         char ce[512] = "";
-        zs = wky_z3_check_smt(smt, ce, sizeof(ce), err_buf, err_cap);
+        WkyZ3Status zs = wky_z3_check_smt(smt, ce, sizeof(ce), err_buf, err_cap);
         free(smt);
         if (zs == WKY_Z3_ERROR) return WKY_CONTRACT_SOLVER_ERROR;
         if (zs == WKY_Z3_SAT) {
@@ -655,7 +684,8 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                         (ds.kind == DX_SORT_BV || ds.kind == DX_SORT_BOOL)) {
                         const char *rsym = NULL;
                         if (args_ok && callee && callee->assurance.is_pure &&
-                            callee->assurance.is_deterministic && !callee->ensures_expr && c_pc > 0) {
+                            callee->assurance.is_deterministic &&
+                            callee->assurance.fuel == 0 && !callee->ensures_expr && c_pc > 0) {
                             /* Declare pure deterministic UF once. */
                             int seen = 0;
                             for (uint32_t ui = 0; ui < uf_count; ++ui)
@@ -716,6 +746,30 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                 }
                 break;
             }
+
+            case MIR_OP_MUT_PAIR:
+                if (check_no_abort && in->has_src2_path) {
+                    MirPath jp = mir_path_local((uint32_t)in->int_imm);
+                    SymVal iv = in->src2_path.root_local < lc ? state[in->src2_path.root_local] : (SymVal){0};
+                    SymVal jv = jp.root_local < lc ? state[jp.root_local] : (SymVal){0};
+                    if (!iv.valid || !jv.valid) {
+                        PUSH_OB(pc_sym, "false", in->line,
+                                "arr.pair(i, j) indices are unmodeled; cannot prove i != j under @no_abort");
+                    } else {
+                        const char *js = coerce_sym_bv(arena, jv, iv.sort);
+                        if (!js) {
+                            PUSH_OB(pc_sym, "false", in->line,
+                                    "arr.pair(i, j) index sort mismatch under @no_abort");
+                        } else {
+                            PUSH_OB(pc_sym, fmt_arena(arena, "(distinct %s %s)", iv.sym, js),
+                                    in->line, "arr.pair(i, j) may alias (must prove i != j under @no_abort)");
+                        }
+                    }
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    state[in->dst_local].valid = 0;
+                }
+                break;
 
             default:
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
@@ -813,7 +867,8 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
     }
     fclose(df);
 
-    WkyContractStatus st = run_obligations_z3(decls, obs, ob_cnt, fn->name, err_buf, err_cap);
+    WkyContractStatus st = run_obligations_z3(arena, mod->strict_cert, decls, obs, ob_cnt,
+                                              fn->name, err_buf, err_cap);
     free(decls);
     free(obs);
     #undef PUSH_OB
