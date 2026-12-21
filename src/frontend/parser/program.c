@@ -381,9 +381,9 @@ parse_soa_struct:;
             st->data.struct_decl.is_packed = packed_attr;
             st->data.struct_decl.is_c_union = union_attr;
             st->data.struct_decl.align_bytes = align_bytes;
-            if ((c_attr && (soa_attr || type_param_count)) || ((packed_attr || union_attr || align_bytes) && !c_attr))
+            if ((c_attr && (soa_attr || type_param_count)) || ((packed_attr || union_attr) && !c_attr))
                 parser_report_error_code(p, STILL_E_TYPE,
-                    "@c_layout requires a concrete non-SoA struct, and @packed, @c_union and @align require @c_layout");
+                    "@c_layout requires a concrete non-SoA struct, and @packed/@c_union require @c_layout");
 			if (soa_attr && PARSER_GROW(p, soa_structs, p->soa_count + 1))
 				p->soa_structs[p->soa_count++] = st->data.struct_decl.name;
 

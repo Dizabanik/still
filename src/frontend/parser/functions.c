@@ -61,8 +61,29 @@ static unsigned parse_effects_mask(const char *raw) {
 		else if (n == 5 && !strncmp(start, "clock", 5)) mask |= 1u << 5;
 		else if (n == 7 && !strncmp(start, "metrics", 7)) mask |= 1u << 6;
 		else if (n == 3 && !strncmp(start, "ffi", 3)) mask |= 1u << 7;
+		else if ((n == 4 && !strncmp(start, "sync", 4)) ||
+		         (n == 11 && !strncmp(start, "concurrency", 11))) mask |= 1u << 8;
 	}
 	return mask;
+}
+
+static int parse_progress_attr(const char *raw, int *cls_out, unsigned long long *shards_out) {
+	*cls_out = 0;
+	*shards_out = 0;
+	if (!raw || !*raw) return 0;
+	if (!strcmp(raw, "wait_free")) { *cls_out = 1; return 1; }
+	if (!strcmp(raw, "lock_free")) { *cls_out = 2; return 1; }
+	if (!strncmp(raw, "sharded", 7)) {
+		const char *lp = strchr(raw + 7, '(');
+		const char *rp = lp ? strchr(lp + 1, ')') : NULL;
+		if (!lp || !rp) return 0;
+		unsigned long long k = 0;
+		if (sscanf(lp + 1, "%llu", &k) != 1 || k < 2 || k > 4096) return 0;
+		*cls_out = 3;
+		*shards_out = k;
+		return 1;
+	}
+	return 0;
 }
 
 static int parse_space_triple(const char *raw, unsigned long long *c1,
@@ -107,6 +128,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	const char *attr_lsize = NULL, *attr_proof_shard = NULL;
 	int attr_secret = 0, attr_lemma = 0, attr_fuel = 0;
 	unsigned long long attr_max_stack = 0, attr_max_depth = 0;
+	int attr_has_lock_level = 0, attr_progress_class = 0;
+	unsigned attr_lock_level = 0;
+	unsigned long long attr_progress_shards = 0;
+	const char *attr_linearizable = NULL, *attr_shard_struct = NULL;
 	while (p->cur.type == TOK_ATTRIBUTE) {
 		if (strcmp(p->cur.text, "test") == 0)
 			attr_is_test = 1;
@@ -165,6 +190,42 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(p->cur.text,"proof_shard")) {
 			parser_advance(p);
 			attr_proof_shard = parser_capture_attr_expr(p);
+			continue;
+		} else if (!strcmp(p->cur.text,"lock_level")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			unsigned lvl = 0;
+			if (!raw || sscanf(raw, "%u", &lvl) != 1 || lvl < 1 || lvl > 64) {
+				parser_report_error_code(p, STILL_E_TYPE, "@lock_level requires an integer between 1 and 64");
+				return;
+			}
+			attr_has_lock_level = 1;
+			attr_lock_level = lvl;
+			continue;
+		} else if (!strcmp(p->cur.text,"linearizable")) {
+			parser_advance(p);
+			attr_linearizable = parser_capture_attr_expr(p);
+			if (!attr_linearizable || !*attr_linearizable) {
+				parser_report_error_code(p, STILL_E_TYPE, "@linearizable requires an abstract state name");
+				return;
+			}
+			continue;
+		} else if (!strcmp(p->cur.text,"progress")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			if (!parse_progress_attr(raw, &attr_progress_class, &attr_progress_shards)) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@progress requires wait_free, lock_free, or sharded(K) with 2 <= K <= 4096");
+				return;
+			}
+			continue;
+		} else if (!strcmp(p->cur.text,"shard_struct")) {
+			parser_advance(p);
+			attr_shard_struct = parser_capture_attr_expr(p);
+			if (!attr_shard_struct || !*attr_shard_struct) {
+				parser_report_error_code(p, STILL_E_TYPE, "@shard_struct requires a struct name");
+				return;
+			}
 			continue;
 		} else if (!strcmp(p->cur.text,"max_stack")) {
 			parser_advance(p);
@@ -553,6 +614,12 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.max_depth = attr_max_depth;
 	fn_node->data.func.logical_size_fn = attr_lsize;
 	fn_node->data.func.proof_shard = attr_proof_shard;
+	fn_node->data.func.has_lock_level = attr_has_lock_level;
+	fn_node->data.func.lock_level = attr_lock_level;
+	fn_node->data.func.linearizable_state = attr_linearizable;
+	fn_node->data.func.progress_class = attr_progress_class;
+	fn_node->data.func.progress_shards = attr_progress_shards;
+	fn_node->data.func.shard_struct_name = attr_shard_struct;
 	fn_node->data.func.name = func_name;
 	fn_node->data.func.ret_type = ret_type;
 	fn_node->data.func.args = args_head;

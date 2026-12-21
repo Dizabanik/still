@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 3u
+#define WKY_MIR_CHECKER_VERSION 4u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -116,6 +116,7 @@ struct MirStruct {
     const char *inv_expr;       /* optional `@inv(...)` refined-type invariant */
     int is_opaque;              /* opaque handle module */
     int is_c_layout;
+    uint32_t align_bytes;       /* explicit @align(N) requirement (0 = natural) */
     uint32_t struct_id;
     struct MirStruct *next;
 };
@@ -196,6 +197,21 @@ typedef struct MirHoldsDep {
     uint32_t src_param;         /* owner/borrowed/view parameter supplying origins */
 } MirHoldsDep;
 
+typedef enum {
+    WKY_PROG_NONE      = 0,
+    WKY_PROG_WAIT_FREE = 1,
+    WKY_PROG_LOCK_FREE = 2,
+    WKY_PROG_SHARDED   = 3
+} WkyProgressClass;
+
+typedef enum {
+    WKY_ORD_RELAXED = 0,
+    WKY_ORD_ACQUIRE = 1,
+    WKY_ORD_RELEASE = 2,
+    WKY_ORD_ACQ_REL = 3,
+    WKY_ORD_SEQ_CST = 4
+} WkyMemOrder;
+
 typedef struct MirAssurance {
     int is_boundary;
     int is_deterministic;
@@ -222,6 +238,13 @@ typedef struct MirAssurance {
     uint64_t space_c2;
     uint64_t space_c0;
     uint32_t effect_mask;       /* bitmask of WKY_EFF_* */
+    /* Phase 4: OS-thread concurrency assurance */
+    int has_lock_level;
+    uint32_t lock_level;
+    const char *linearizable_state;
+    WkyProgressClass progress_class;
+    uint64_t progress_shards;
+    const char *shard_struct_name;
 } MirAssurance;
 
 enum {
@@ -241,7 +264,8 @@ enum {
     WKY_EFF_NET     = 1u << 4,
     WKY_EFF_CLOCK   = 1u << 5,
     WKY_EFF_METRICS = 1u << 6,
-    WKY_EFF_FFI     = 1u << 7
+    WKY_EFF_FFI     = 1u << 7,
+    WKY_EFF_SYNC    = 1u << 8
 };
 
 /* --- Instructions --- */
@@ -283,7 +307,12 @@ typedef enum {
     MIR_OP_LINEARIZE,           /* concurrency linearization marker */
     MIR_OP_FAULT_CREATE,        /* sealed runtime-only Fault<K> constructor */
     MIR_OP_END_SCOPE,           /* lexical scope exit marker -> auto-drop / resume suspended loan */
-    MIR_OP_MUT_PAIR             /* scoped disjoint pair projection arr.pair(i, j) */
+    MIR_OP_MUT_PAIR,            /* scoped disjoint pair projection arr.pair(i, j) */
+    MIR_OP_LOCK_ACQUIRE,        /* acquire lock at lock_level (optional shard index in src_path) */
+    MIR_OP_LOCK_RELEASE,        /* release lock at lock_level (optional shard index in src_path) */
+    MIR_OP_ATOMIC_LOAD,         /* atomic load from src_path with mem_order -> dst_local */
+    MIR_OP_ATOMIC_STORE,        /* atomic store src_path into dst_path with mem_order */
+    MIR_OP_ATOMIC_CAS           /* atomic CAS on dst_path (expected=src_path, desired=src2_path) -> bool dst_local */
 } MirOpcode;
 
 typedef enum {
@@ -332,6 +361,8 @@ struct MirInst {
     int has_src2_path;
     int has_dst_overwrite;      /* 1 when dst_local is fully replaced */
     int is_scoped_suspend;      /* 1 when LOAN_MUT suspends src_path root for `with` block */
+    uint32_t lock_level;        /* for LOCK_ACQUIRE / LOCK_RELEASE (1..64) */
+    WkyMemOrder mem_order;      /* for ATOMIC_LOAD / ATOMIC_STORE / ATOMIC_CAS */
     MirType *cast_type;
     const char *callee_name;    /* for MIR_OP_CALL */
     MirCallArg *args;
@@ -430,6 +461,7 @@ struct MirModule {
     const char *package_name;
     int is_spec_package;
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
+    int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
     const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
     MirStruct *structs;
     uint32_t struct_count;
@@ -449,7 +481,8 @@ typedef enum {
     MIR_ERR_DISJOINTNESS,
     MIR_ERR_REENTRANCY,
     MIR_ERR_SEND_ORIGIN,
-    MIR_ERR_HYGIENE
+    MIR_ERR_HYGIENE,
+    MIR_ERR_CONCURRENCY
 } MirDiagCode;
 
 struct MirDiagnostic {
@@ -493,6 +526,7 @@ int mir_type_is_owner(const MirModule *m, const MirType *t);
 int mir_type_is_unique(const MirModule *m, const MirType *t);
 int mir_type_has_heap_drop(const MirModule *m, const MirType *t);
 int mir_type_is_shared(const MirModule *m, const MirType *t);
+int mir_type_is_send(const MirModule *m, const MirType *t);
 int mir_type_is_copy(const MirModule *m, const MirType *t);
 int mir_type_contains_owner(const MirModule *m, const MirType *t);
 int mir_types_equal(const MirType *a, const MirType *b);

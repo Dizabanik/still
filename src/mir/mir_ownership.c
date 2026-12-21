@@ -495,6 +495,38 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             if (in->fact) env->facts = facts_append(arena, env->facts, in->fact);
             break;
 
+        case MIR_OP_LOCK_ACQUIRE:
+        case MIR_OP_LOCK_RELEASE:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            break;
+
+        case MIR_OP_ATOMIC_LOAD:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_ATOMIC_STORE:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->has_dst_path) mark_live(env, &in->dst_path);
+            break;
+
+        case MIR_OP_ATOMIC_CAS:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->has_src2_path && emit_diags)
+                check_require_live(fn, env, &in->src2_path, in->line, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
         case MIR_OP_END_LOAN:
         case MIR_OP_END_SCOPE:
         case MIR_OP_GHOST:

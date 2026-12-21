@@ -353,6 +353,46 @@ int mir_type_is_copy(const MirModule *m, const MirType *t) {
     return type_is_copy_depth(m, t, 0);
 }
 
+/* Phase 4 Send law: a value may cross OS threads iff it contains NO borrowed views
+ * (checked statically on types AND dynamically via origin==empty), NO single-threaded
+ * non-atomic `Shared<T>`, and NO raw pointers. `AtomicShared<T>` is sendable iff `T` is. */
+static int type_is_send_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_SHARED:
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+    case MIR_TY_RAW_PTR:
+    case MIR_TY_CALLBACK:
+        return 0;
+    case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_HEAP:
+    case MIR_TY_OWNER:
+    case MIR_TY_VEC:
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_is_send_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_is_send_depth(m, t->inner, depth + 1) &&
+               type_is_send_depth(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        if (!s) return 1;
+        if (s->is_view || s->is_opaque) return 0;
+        for (uint32_t i = 0; i < s->field_count; ++i) {
+            if (!type_is_send_depth(m, s->fields[i].type, depth + 1)) return 0;
+        }
+        return 1;
+    }
+    default:
+        return 1;
+    }
+}
+
+int mir_type_is_send(const MirModule *m, const MirType *t) {
+    return type_is_send_depth(m, t, 0);
+}
+
 int mir_types_equal(const MirType *a, const MirType *b) {
     if (a == b) return 1;
     if (!a || !b || a->kind != b->kind) return 0;

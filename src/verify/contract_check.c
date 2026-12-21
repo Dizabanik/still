@@ -398,6 +398,11 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
             case MIR_OP_ASSERT:
             case MIR_OP_ASSUME:
             case MIR_OP_LINEARIZE:
+            case MIR_OP_LOCK_ACQUIRE:
+            case MIR_OP_LOCK_RELEASE:
+            case MIR_OP_ATOMIC_LOAD:
+            case MIR_OP_ATOMIC_STORE:
+            case MIR_OP_ATOMIC_CAS:
             case MIR_OP_FREE:
             case MIR_OP_DROP:
                 break;

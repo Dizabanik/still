@@ -87,8 +87,38 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
             case MIR_OP_ASSERT:
             case MIR_OP_ASSUME:
             case MIR_OP_LINEARIZE:
+            case MIR_OP_LOCK_ACQUIRE:
+            case MIR_OP_LOCK_RELEASE:
             case MIR_OP_FREE:
             case MIR_OP_DROP:
+                break;
+
+            case MIR_OP_ATOMIC_LOAD:
+                if (in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
+                    uint32_t w = type_bits(fn->locals[in->dst_local].type);
+                    locals[in->dst_local] = mask_bits(locals[in->src_path.root_local], w);
+                }
+                break;
+
+            case MIR_OP_ATOMIC_STORE:
+                if (in->has_dst_path && in->has_src_path) {
+                    uint32_t dl = in->dst_path.root_local;
+                    uint32_t w = type_bits(fn->locals[dl].type);
+                    locals[dl] = mask_bits(locals[in->src_path.root_local], w);
+                }
+                break;
+
+            case MIR_OP_ATOMIC_CAS:
+                if (in->has_dst_path && in->has_src_path && in->has_src2_path) {
+                    uint32_t dl = in->dst_path.root_local;
+                    uint32_t w = type_bits(fn->locals[dl].type);
+                    uint64_t cur = mask_bits(locals[dl], w);
+                    uint64_t exp = mask_bits(locals[in->src_path.root_local], w);
+                    uint64_t des = mask_bits(locals[in->src2_path.root_local], w);
+                    int ok = (cur == exp);
+                    if (ok) locals[dl] = des;
+                    if (in->dst_local != MIR_NO_LOCAL) locals[in->dst_local] = ok ? 1u : 0u;
+                }
                 break;
 
             case MIR_OP_CONST_INT:

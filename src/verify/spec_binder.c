@@ -139,6 +139,13 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
             fprintf(df, "opaque %s inv=%s\n", ss->name, is->inv_expr);
             continue;
         }
+        if (ss->align_bytes && is->align_bytes < ss->align_bytes) {
+            fclose(df); free(digest_buf);
+            snprintf(err_buf, err_cap,
+                     "spec-binder: struct '%s' @align(%u) downgraded to %u (cache-line false-sharing violation)",
+                     ss->name, ss->align_bytes, is->align_bytes);
+            return WKY_BIND_ABI_MISMATCH;
+        }
         if (ss->is_c_layout || is->is_c_layout) {
             if (!ss->is_c_layout || !is->is_c_layout) {
                 fclose(df); free(digest_buf);
@@ -272,7 +279,16 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
             (ia->effect_mask & ~sa->effect_mask) != 0 ||
             ia->space_c1 > sa->space_c1 || ia->space_c2 > sa->space_c2 || ia->space_c0 > sa->space_c0 ||
             (sa->max_depth && (!ia->max_depth || ia->max_depth > sa->max_depth)) ||
-            (sa->max_stack_bytes && (!ia->max_stack_bytes || ia->max_stack_bytes > sa->max_stack_bytes))) {
+            (sa->max_stack_bytes && (!ia->max_stack_bytes || ia->max_stack_bytes > sa->max_stack_bytes)) ||
+            (sa->has_lock_level && (!ia->has_lock_level || ia->lock_level > sa->lock_level)) ||
+            !str_eq_opt(sa->linearizable_state, ia->linearizable_state) ||
+            (sa->progress_class == WKY_PROG_WAIT_FREE && ia->progress_class != WKY_PROG_WAIT_FREE) ||
+            (sa->progress_class == WKY_PROG_LOCK_FREE &&
+             ia->progress_class != WKY_PROG_WAIT_FREE && ia->progress_class != WKY_PROG_LOCK_FREE) ||
+            (sa->progress_class == WKY_PROG_SHARDED &&
+             (ia->progress_class == WKY_PROG_NONE ||
+              (ia->progress_class == WKY_PROG_SHARDED && ia->progress_shards < sa->progress_shards))) ||
+            !str_eq_opt(sa->shard_struct_name, ia->shard_struct_name)) {
             fclose(df); free(digest_buf);
             snprintf(err_buf, err_cap,
                      "spec-binder: Assurance Tuple or contract mismatch on '%s'", sf->name);

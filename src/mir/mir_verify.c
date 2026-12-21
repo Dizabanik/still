@@ -87,7 +87,11 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)
                 e |= WKY_EFF_ALLOC;
-            else if (in->op == MIR_OP_SEND || in->op == MIR_OP_GLOBAL_STORE)
+            else if (in->op == MIR_OP_SEND || in->op == MIR_OP_LOCK_ACQUIRE ||
+                     in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_ATOMIC_LOAD ||
+                     in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)
+                e |= WKY_EFF_SYNC;
+            else if (in->op == MIR_OP_GLOBAL_STORE)
                 e |= WKY_EFF_FFI;
             else if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
@@ -276,11 +280,15 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                              "Fault<K> cannot be forged outside the trusted runtime micro-shim", NULL);
             }
-            /* Hygiene: @effects(pure) cannot perform sends or global stores. */
+            /* Hygiene: @effects(pure) cannot perform sends, locks, atomics, or global stores. */
             if (fn->assurance.is_pure &&
-                (in->op == MIR_OP_SEND || in->op == MIR_OP_GLOBAL_STORE)) {
+                (in->op == MIR_OP_SEND || in->op == MIR_OP_GLOBAL_STORE ||
+                 in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
+                 in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
+                 in->op == MIR_OP_ATOMIC_CAS)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
-                             "`@pure` function cannot perform thread sends or global writes", NULL);
+                             "`@pure` function cannot perform thread sends, locks, atomics, or global writes",
+                             "declare @effects(sync) on concurrent boundaries");
             }
             /* Hygiene: @fallible_alloc rejects trapping `own(n)` (require `try_own`). */
             if (fn->assurance.is_fallible_alloc && in->op == MIR_OP_ALLOC &&

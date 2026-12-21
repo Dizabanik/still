@@ -4,14 +4,15 @@
 #include "wky_floor.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-static uint64_t g_live_bytes = 0;
-static uint64_t g_peak_bytes = 0;
-static uint64_t g_alloc_count = 0;
-static uint64_t g_free_count = 0;
+static _Atomic uint64_t g_live_bytes = 0;
+static _Atomic uint64_t g_peak_bytes = 0;
+static _Atomic uint64_t g_alloc_count = 0;
+static _Atomic uint64_t g_free_count = 0;
 
 static WkyFault make_fault(WkyFaultKind kind, int32_t err) {
     WkyFault f;
@@ -46,35 +47,43 @@ void *wky_floor_try_alloc(size_t count, size_t elem_size, WkyFault *fault_out) {
         if (fault_out) *fault_out = make_fault(WKY_FAULT_OOM, ENOMEM);
         return NULL;
     }
-    g_alloc_count++;
-    g_live_bytes += total;
-    if (g_live_bytes > g_peak_bytes) g_peak_bytes = g_live_bytes;
+    atomic_fetch_add_explicit(&g_alloc_count, 1u, memory_order_relaxed);
+    uint64_t live = atomic_fetch_add_explicit(&g_live_bytes, (uint64_t)total, memory_order_relaxed) + (uint64_t)total;
+    uint64_t peak = atomic_load_explicit(&g_peak_bytes, memory_order_relaxed);
+    while (live > peak &&
+           !atomic_compare_exchange_weak_explicit(&g_peak_bytes, &peak, live,
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
     if (fault_out) *fault_out = make_fault(WKY_FAULT_NONE, 0);
     return p;
 }
 
 void wky_floor_free(void *ptr, size_t total_bytes) {
     if (!ptr) return;
-    g_free_count++;
-    if (g_live_bytes >= total_bytes) g_live_bytes -= total_bytes;
-    else g_live_bytes = 0;
+    atomic_fetch_add_explicit(&g_free_count, 1u, memory_order_relaxed);
+    uint64_t cur = atomic_load_explicit(&g_live_bytes, memory_order_relaxed);
+    for (;;) {
+        uint64_t next = (cur >= (uint64_t)total_bytes) ? (cur - (uint64_t)total_bytes) : 0u;
+        if (atomic_compare_exchange_weak_explicit(&g_live_bytes, &cur, next,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            break;
+    }
     free(ptr);
 }
 
 WkyFloorStats wky_floor_stats(void) {
     WkyFloorStats s;
-    s.live_bytes = g_live_bytes;
-    s.peak_bytes = g_peak_bytes;
-    s.alloc_count = g_alloc_count;
-    s.free_count = g_free_count;
+    s.live_bytes = atomic_load_explicit(&g_live_bytes, memory_order_acquire);
+    s.peak_bytes = atomic_load_explicit(&g_peak_bytes, memory_order_acquire);
+    s.alloc_count = atomic_load_explicit(&g_alloc_count, memory_order_acquire);
+    s.free_count = atomic_load_explicit(&g_free_count, memory_order_acquire);
     return s;
 }
 
 void wky_floor_stats_reset(void) {
-    g_live_bytes = 0;
-    g_peak_bytes = 0;
-    g_alloc_count = 0;
-    g_free_count = 0;
+    atomic_store_explicit(&g_live_bytes, 0u, memory_order_release);
+    atomic_store_explicit(&g_peak_bytes, 0u, memory_order_release);
+    atomic_store_explicit(&g_alloc_count, 0u, memory_order_release);
+    atomic_store_explicit(&g_free_count, 0u, memory_order_release);
 }
 
 #if defined(__linux__) && defined(__x86_64__)

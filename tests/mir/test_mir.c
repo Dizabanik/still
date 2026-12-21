@@ -2,7 +2,9 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "still/asm_gate.h"
+#include "still/concurrency_check.h"
 #include "still/holdout.h"
+#include "still/mesi_meter.h"
 #include "still/mir.h"
 #include "still/package.h"
 #include <assert.h>
@@ -964,6 +966,64 @@ static void test_holdout_rolling_window(void) {
     unlink(state_path);
 }
 
+static void test_phase4_concurrency_mir_core(void) {
+    Arena a;
+    arena_init(&a, 65536);
+    MirModule *m = mir_module_new(&a, "conc_core");
+    /* 1. mir_type_is_send: Shared<u64> non-Send, AtomicShared<u64> Send, struct with Shared non-Send */
+    MirType *u64_t = mir_type_prim(m, MIR_TY_U64);
+    MirType *sh_t = mir_type_shared(m, u64_t, 0);
+    MirType *ash_t = mir_type_shared(m, u64_t, 1);
+    MirType *vw_t = mir_type_view_slice(m, MIR_ORIGIN_READ, u64_t);
+    assert(mir_type_is_send(m, u64_t) == 1);
+    assert(mir_type_is_send(m, ash_t) == 1);
+    assert(mir_type_is_send(m, sh_t) == 0);
+    assert(mir_type_is_send(m, vw_t) == 0);
+    assert(mir_type_is_send(m, mir_type_shared(m, sh_t, 1)) == 0); /* AtomicShared<Shared<u64>> non-Send! */
+
+    /* 2. Direct MIR lock inversion caught by wky_concurrency_verify_module */
+    MirFunc *f = mir_add_func(m, "bad_inv", u64_t, 1);
+    f->assurance.effect_mask = WKY_EFF_SYNC;
+    uint32_t bb = mir_add_block(m, f, "entry");
+    mir_emit(m, f, bb, (MirInst){ .op = MIR_OP_LOCK_ACQUIRE, .line = 2, .dst_local = MIR_NO_LOCAL, .lock_level = 2 });
+    mir_emit(m, f, bb, (MirInst){ .op = MIR_OP_LOCK_ACQUIRE, .line = 3, .dst_local = MIR_NO_LOCAL, .lock_level = 1 });
+    mir_emit(m, f, bb, (MirInst){ .op = MIR_OP_LOCK_RELEASE, .line = 4, .dst_local = MIR_NO_LOCAL, .lock_level = 1 });
+    mir_emit(m, f, bb, (MirInst){ .op = MIR_OP_LOCK_RELEASE, .line = 5, .dst_local = MIR_NO_LOCAL, .lock_level = 2 });
+    f->blocks[bb].term = (MirTerm){ .kind = MIR_TERM_RET, .line = 6 };
+    WkyConcReport crep;
+    char err[256] = "";
+    assert(wky_concurrency_verify_module(&a, m, &crep, err, sizeof(err)) == WKY_CONC_DEADLOCK_ORDER);
+
+    /* 3. Direct 4-core MESI simulation determinism check under ASan+UBSan */
+    MirModule *mm = mir_module_new(&a, "mesi_core");
+    MirField sf[1] = {{ "w", u64_t }};
+    MirStruct *st = mir_add_struct(mm, "AlignedSlot", 0, 1, sf, 1);
+    st->align_bytes = 64;
+    MirFunc *mf = mir_add_func(mm, "sh_op", u64_t, 1);
+    mf->assurance.progress_class = WKY_PROG_SHARDED;
+    mf->assurance.progress_shards = 16;
+    mf->assurance.shard_struct_name = "AlignedSlot";
+    uint32_t p_key = mir_add_local(mm, mf, "key", u64_t, 1, MIR_MODE_COPY, 1);
+    uint32_t c15 = mir_add_local(mm, mf, "c15", u64_t, 0, MIR_MODE_COPY, 1);
+    uint32_t s = mir_add_local(mm, mf, "s", u64_t, 0, MIR_MODE_COPY, 1);
+    uint32_t b0 = mir_add_block(mm, mf, "entry");
+    mir_emit(mm, mf, b0, (MirInst){ .op = MIR_OP_CONST_INT, .dst_local = c15, .int_imm = 15 });
+    mir_emit(mm, mf, b0, (MirInst){ .op = MIR_OP_WRAP_BINOP, .sub_op = MIR_BIN_AND, .dst_local = s,
+        .has_src_path = 1, .src_path = mir_path_local(p_key),
+        .has_src2_path = 1, .src2_path = mir_path_local(c15) });
+    mir_emit(mm, mf, b0, (MirInst){ .op = MIR_OP_LOCK_ACQUIRE, .dst_local = MIR_NO_LOCAL, .lock_level = 1,
+        .has_src_path = 1, .src_path = mir_path_local(s) });
+    mir_emit(mm, mf, b0, (MirInst){ .op = MIR_OP_LOCK_RELEASE, .dst_local = MIR_NO_LOCAL, .lock_level = 1,
+        .has_src_path = 1, .src_path = mir_path_local(s) });
+    mf->blocks[b0].term = (MirTerm){ .kind = MIR_TERM_RET, .has_ret_path = 1, .ret_path = mir_path_local(s) };
+    WkyMesiConfig mc = { .cores = 4, .ops_per_core = 128, .seed = 777, .min_scaling = 2.5, .max_skew = 2.0, .enforce_false_sharing = 1 };
+    WkyMesiReport mr1, mr2;
+    assert(wky_mesi_meter_func(mm, "sh_op", &mc, &mr1, err, sizeof(err)) == WKY_MESI_OK);
+    assert(wky_mesi_meter_func(mm, "sh_op", &mc, &mr2, err, sizeof(err)) == WKY_MESI_OK);
+    assert(mr1.cycles_multi == mr2.cycles_multi && mr1.false_sharing_events == 0 && mr1.scaling_efficiency >= 2.5);
+    arena_free(&a);
+}
+
 int main(void) {
     test_transitive_types();
     test_disjoint_solver();
@@ -973,6 +1033,7 @@ int main(void) {
     test_package_manifests();
     test_asm_gate_x86_and_arm64();
     test_holdout_rolling_window();
-    puts("PASS: mir-core (unique-struct, two-slot origins, scoped-suspend, no-vec-mut, asm-gate helpers+bounded-rec, holdout window)");
+    test_phase4_concurrency_mir_core();
+    puts("PASS: mir-core (unique-struct, two-slot origins, scoped-suspend, no-vec-mut, asm-gate, holdout, phase4-concurrency)");
     return 0;
 }

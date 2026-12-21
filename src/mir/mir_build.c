@@ -635,6 +635,116 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 return dst;
             }
         }
+        if (cname && (!strcmp(cname, "lock_acquire") || !strcmp(cname, "lock_release")) &&
+            n->data.call.args) {
+            int is_acq = !strcmp(cname, "lock_acquire");
+            uint32_t lvl = 1;
+            if (n->data.call.args->type == NODE_LITERAL)
+                lvl = (uint32_t)n->data.call.args->data.literal.i64_val;
+            MirInst in = {
+                .op = is_acq ? MIR_OP_LOCK_ACQUIRE : MIR_OP_LOCK_RELEASE,
+                .line = line, .dst_local = MIR_NO_LOCAL, .lock_level = lvl
+            };
+            if (n->data.call.args->next) {
+                uint32_t sh = lower_expr(ctx, n->data.call.args->next);
+                if (sh != MIR_NO_LOCAL) {
+                    in.has_src_path = 1;
+                    in.src_path = mir_path_local(sh);
+                }
+            }
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, in);
+            return MIR_NO_LOCAL;
+        }
+        if (cname && (!strcmp(cname, "atomic_load_relaxed") ||
+                      !strcmp(cname, "atomic_load_acq") ||
+                      !strcmp(cname, "atomic_load_seqcst")) &&
+            n->data.call.args && !n->data.call.args->next) {
+            WkyMemOrder ord = !strcmp(cname, "atomic_load_relaxed") ? WKY_ORD_RELAXED :
+                              (!strcmp(cname, "atomic_load_acq") ? WKY_ORD_ACQUIRE : WKY_ORD_SEQ_CST);
+            MirPath lp;
+            if (!lower_path(ctx, n->data.call.args, &lp)) {
+                uint32_t tmp = lower_expr(ctx, n->data.call.args);
+                lp = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
+            }
+            MirType *lt = (lp.root_local < ctx->fn->local_count && ctx->fn->locals[lp.root_local].type)
+                              ? ctx->fn->locals[lp.root_local].type : ty;
+            uint32_t dst = new_temp(ctx, lt, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_ATOMIC_LOAD, .line = line, .dst_local = dst,
+                .has_src_path = 1, .src_path = lp, .mem_order = ord
+            });
+            return dst;
+        }
+        if (cname && (!strcmp(cname, "atomic_store_relaxed") ||
+                      !strcmp(cname, "atomic_store_rel") ||
+                      !strcmp(cname, "atomic_store_seqcst")) &&
+            n->data.call.args && n->data.call.args->next && !n->data.call.args->next->next) {
+            WkyMemOrder ord = !strcmp(cname, "atomic_store_relaxed") ? WKY_ORD_RELAXED :
+                              (!strcmp(cname, "atomic_store_rel") ? WKY_ORD_RELEASE : WKY_ORD_SEQ_CST);
+            MirPath lp;
+            if (!lower_path(ctx, n->data.call.args, &lp)) {
+                uint32_t tmp = lower_expr(ctx, n->data.call.args);
+                lp = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
+            }
+            uint32_t val = lower_expr(ctx, n->data.call.args->next);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_ATOMIC_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = lp,
+                .has_src_path = (val != MIR_NO_LOCAL),
+                .src_path = mir_path_local(val != MIR_NO_LOCAL ? val : 0),
+                .mem_order = ord
+            });
+            return MIR_NO_LOCAL;
+        }
+        if (cname && (!strcmp(cname, "atomic_cas_relaxed") ||
+                      !strcmp(cname, "atomic_cas_acqrel") ||
+                      !strcmp(cname, "atomic_cas_seqcst")) &&
+            n->data.call.args && n->data.call.args->next && n->data.call.args->next->next &&
+            !n->data.call.args->next->next->next) {
+            WkyMemOrder ord = !strcmp(cname, "atomic_cas_relaxed") ? WKY_ORD_RELAXED :
+                              (!strcmp(cname, "atomic_cas_acqrel") ? WKY_ORD_ACQ_REL : WKY_ORD_SEQ_CST);
+            MirPath lp;
+            if (!lower_path(ctx, n->data.call.args, &lp)) {
+                uint32_t tmp = lower_expr(ctx, n->data.call.args);
+                lp = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
+            }
+            uint32_t exp_l = lower_expr(ctx, n->data.call.args->next);
+            uint32_t des_l = lower_expr(ctx, n->data.call.args->next->next);
+            uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_ATOMIC_CAS, .line = line, .dst_local = dst,
+                .has_dst_path = 1, .dst_path = lp,
+                .has_src_path = (exp_l != MIR_NO_LOCAL),
+                .src_path = mir_path_local(exp_l != MIR_NO_LOCAL ? exp_l : 0),
+                .has_src2_path = (des_l != MIR_NO_LOCAL),
+                .src2_path = mir_path_local(des_l != MIR_NO_LOCAL ? des_l : 0),
+                .mem_order = ord
+            });
+            return dst;
+        }
+        if (cname && !strcmp(cname, "linearize")) {
+            const char *step_nm = NULL;
+            if (n->data.call.args && n->data.call.args->type == NODE_VAR_REF)
+                step_nm = arena_strdup(ctx->arena, n->data.call.args->data.var_ref.name);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LINEARIZE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .callee_name = step_nm
+            });
+            return MIR_NO_LOCAL;
+        }
+        if (cname && !strcmp(cname, "thread_send") &&
+            n->data.call.args && !n->data.call.args->next) {
+            MirPath sp;
+            if (!lower_path(ctx, n->data.call.args, &sp)) {
+                uint32_t tmp = lower_expr(ctx, n->data.call.args);
+                sp = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
+            }
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_SEND, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_src_path = 1, .src_path = sp
+            });
+            return MIR_NO_LOCAL;
+        }
         if (cname && (!strcmp(cname, "own") || !strcmp(cname, "try_own") ||
                       !strcmp(cname, "heap") || !strcmp(cname, "try_heap") ||
                       !strcmp(cname, "shared") || !strcmp(cname, "atomic_shared"))) {
@@ -1183,10 +1293,19 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
         ? arena_strdup(arena, node->data.func.logical_size_fn) : NULL;
     fn->assurance.proof_shard = node->data.func.proof_shard
         ? arena_strdup(arena, node->data.func.proof_shard) : NULL;
+    fn->assurance.has_lock_level = node->data.func.has_lock_level;
+    fn->assurance.lock_level = node->data.func.lock_level;
+    fn->assurance.linearizable_state = node->data.func.linearizable_state
+        ? arena_strdup(arena, node->data.func.linearizable_state) : NULL;
+    fn->assurance.progress_class = (WkyProgressClass)node->data.func.progress_class;
+    fn->assurance.progress_shards = node->data.func.progress_shards;
+    fn->assurance.shard_struct_name = node->data.func.shard_struct_name
+        ? arena_strdup(arena, node->data.func.shard_struct_name) : NULL;
     if (node->data.func.is_boundary) {
         /* Zero-boilerplate strict defaults on `@boundary`. */
         fn->assurance.is_boundary = 1;
-        fn->assurance.is_deterministic = !node->data.func.is_nondeterministic;
+        fn->assurance.is_deterministic = !node->data.func.is_nondeterministic &&
+                                         !node->data.func.linearizable_state;
         fn->assurance.is_nondeterministic = node->data.func.is_nondeterministic;
         fn->assurance.is_total = !node->data.func.is_partial;
         fn->assurance.is_no_abort = 1;
@@ -1287,6 +1406,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                                       fields, fc);
         s->is_opaque = n->data.struct_decl.is_opaque;
         s->is_c_layout = n->data.struct_decl.is_c_layout;
+        s->align_bytes = (uint32_t)n->data.struct_decl.align_bytes;
         s->inv_expr = n->data.struct_decl.inv_expr
             ? arena_strdup(arena, n->data.struct_decl.inv_expr) : NULL;
     }

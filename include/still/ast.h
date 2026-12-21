@@ -242,6 +242,13 @@ struct ASTNode {
 			unsigned long long max_depth;
 			const char *logical_size_fn;
 			const char *proof_shard;
+			/* Phase 4: Hardened OS-thread concurrency */
+			int has_lock_level;
+			unsigned lock_level;
+			const char *linearizable_state;
+			int progress_class;       /* 0=none, 1=wait_free, 2=lock_free, 3=sharded */
+			unsigned long long progress_shards;
+			const char *shard_struct_name;
 		} func;
 		struct {
 			char *name;

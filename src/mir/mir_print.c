@@ -122,6 +122,32 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_FAULT_CREATE:  return "fault_create";
     case MIR_OP_END_SCOPE:     return "end_scope";
     case MIR_OP_MUT_PAIR:      return "mut_pair";
+    case MIR_OP_LOCK_ACQUIRE:  return "lock_acquire";
+    case MIR_OP_LOCK_RELEASE:  return "lock_release";
+    case MIR_OP_ATOMIC_LOAD:   return "atomic_load";
+    case MIR_OP_ATOMIC_STORE:  return "atomic_store";
+    case MIR_OP_ATOMIC_CAS:    return "atomic_cas";
+    }
+    return "?";
+}
+
+static const char *mem_order_name(WkyMemOrder o) {
+    switch (o) {
+    case WKY_ORD_RELAXED: return "relaxed";
+    case WKY_ORD_ACQUIRE: return "acquire";
+    case WKY_ORD_RELEASE: return "release";
+    case WKY_ORD_ACQ_REL: return "acq_rel";
+    case WKY_ORD_SEQ_CST: return "seq_cst";
+    }
+    return "?";
+}
+
+static const char *progress_name(WkyProgressClass p) {
+    switch (p) {
+    case WKY_PROG_NONE:      return "none";
+    case WKY_PROG_WAIT_FREE: return "wait_free";
+    case WKY_PROG_LOCK_FREE: return "lock_free";
+    case WKY_PROG_SHARDED:   return "sharded";
     }
     return "?";
 }
@@ -229,6 +255,7 @@ static void print_struct(Buf *b, const MirStruct *s) {
                s->name);
     if (s->is_opaque) buf_printf(b, " [opaque]");
     if (s->is_c_layout) buf_printf(b, " [c_layout]");
+    if (s->align_bytes) buf_printf(b, " @align(%u)", s->align_bytes);
     if (s->inv_expr) buf_printf(b, " @inv(%s)", s->inv_expr);
     buf_printf(b, " {\n");
     for (uint32_t i = 0; i < s->field_count; ++i) {
@@ -277,6 +304,14 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
     if (a->max_stack_bytes) buf_printf(b, ",maxstack=%llu", a->max_stack_bytes);
     if (a->logical_size_fn) buf_printf(b, ",lsize=%s", a->logical_size_fn);
     if (a->proof_shard) buf_printf(b, ",pshard=%s", a->proof_shard);
+    if (a->has_lock_level) buf_printf(b, ",locklvl=%u", a->lock_level);
+    if (a->linearizable_state) buf_printf(b, ",lin=%s", a->linearizable_state);
+    if (a->progress_class != WKY_PROG_NONE) {
+        buf_printf(b, ",prog=%s", progress_name(a->progress_class));
+        if (a->progress_class == WKY_PROG_SHARDED)
+            buf_printf(b, "(%llu)", (unsigned long long)a->progress_shards);
+    }
+    if (a->shard_struct_name) buf_printf(b, ",sstruct=%s", a->shard_struct_name);
     if (a->experiment_expires) buf_printf(b, ",exp=%s", a->experiment_expires);
     buf_printf(b, ") {\n");
     if (fn->requires_expr)   buf_printf(b, "  @requires(%s);\n", fn->requires_expr);
@@ -309,6 +344,10 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
             if (in->has_src2_path) { buf_printf(b, " src2="); print_path(b, &in->src2_path); }
             if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL)
                 buf_printf(b, " imm=%lld", (long long)in->int_imm);
+            if (in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE)
+                buf_printf(b, " lvl=%u", in->lock_level);
+            if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)
+                buf_printf(b, " ord=%s", mem_order_name(in->mem_order));
             if (in->op == MIR_OP_CONST_FLOAT)
                 buf_printf(b, " fimm=%.17g", in->float_imm);
             if (in->is_static_origin) buf_printf(b, " [static]");

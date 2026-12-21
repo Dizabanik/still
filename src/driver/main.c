@@ -6,10 +6,12 @@
 #include "still/diagnostics.h"
 #include "still/alethe_carcara.h"
 #include "still/asm_gate.h"
+#include "still/concurrency_check.h"
 #include "still/contract_check.h"
 #include "still/delta_check.h"
 #include "still/genesis_check.h"
 #include "still/lean_export.h"
+#include "still/mesi_meter.h"
 #include "still/driver.h"
 #include "still/lexer.h"
 #include "still/mir.h"
@@ -278,6 +280,15 @@ static void usage(const char *prog) {
            "  --qed-axioms <file>        print-axioms allowlist report file\n"
            "  --qed-tier <L0|L1|L2>      verification tier for --qed-leaf (default L1)\n"
            "  --require-external-checkers fail closed if external checkers (con-leche/con-ron/con-agua/lake) are missing\n"
+           "  --check-concurrency        run Phase 4 deadlock, linearizable, lock-free & sharded SMT verification\n"
+           "  --sanitize-thread          attach LLVM sanitize_thread attribute to MIR-emitted functions for TSan\n"
+           "  --meter-mesi <func>        run deterministic 4-core MESI cache-coherence & contention gate\n"
+           "  --mesi-cores <N>           core count for --meter-mesi (default 4)\n"
+           "  --mesi-ops <N>             operations per core for --meter-mesi (default 256)\n"
+           "  --mesi-seed <N>            PRNG seed for --meter-mesi (0%%-jitter for fixed seed)\n"
+           "  --mesi-min-scaling <F>     minimum scaling efficiency required by --meter-mesi\n"
+           "  --mesi-max-skew <F>        maximum shard skew ratio permitted by --meter-mesi\n"
+           "  --mesi-no-false-sharing    reject any cross-core false-sharing events in --meter-mesi\n"
            "  --anchor-base <file.wky>   verify exact contract delta against merge-base anchor (uses Z3)\n"
            "  --anchor-release <file.wky> verify exact contract delta against release-epoch anchor (uses Z3)\n"
            "  --delta-file <file.wdelta> ephemeral Primitive Delta DSL spec for breaking contract changes\n"
@@ -356,6 +367,10 @@ int main(int argc, char **argv) {
 	const char *qed_axioms = NULL;
 	WkyCheckTier qed_tier = WKY_TIER_L1;
 	int require_external_checkers = 0;
+	int check_concurrency = 0;
+	int sanitize_thread = 0;
+	const char *meter_mesi_func = NULL;
+	WkyMesiConfig mesi_cfg = { .cores = 4, .ops_per_core = 256, .seed = 0x574B59344D455349ULL };
 	const char *anchor_base = NULL;
 	const char *anchor_release = NULL;
 	const char *delta_file = NULL;
@@ -502,6 +517,25 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "still: --qed-tier expects L0, L1, or L2\n"); return 2; }
         } else if (strcmp(argv[i], "--require-external-checkers") == 0) {
             require_external_checkers = 1;
+        } else if (strcmp(argv[i], "--check-concurrency") == 0) {
+            check_concurrency = 1;
+        } else if (strcmp(argv[i], "--sanitize-thread") == 0) {
+            sanitize_thread = 1;
+        } else if (strcmp(argv[i], "--meter-mesi") == 0 && i + 1 < argc) {
+            meter_mesi_func = argv[++i];
+        } else if (strcmp(argv[i], "--mesi-cores") == 0 && i + 1 < argc) {
+            mesi_cfg.cores = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--mesi-ops") == 0 && i + 1 < argc) {
+            mesi_cfg.ops_per_core = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--mesi-seed") == 0 && i + 1 < argc) {
+            mesi_cfg.seed = strtoull(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--mesi-min-scaling") == 0 && i + 1 < argc) {
+            mesi_cfg.min_scaling = strtod(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--mesi-max-skew") == 0 && i + 1 < argc) {
+            mesi_cfg.max_skew = strtod(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--mesi-no-false-sharing") == 0) {
+            mesi_cfg.enforce_false_sharing = 1;
+            mesi_cfg.max_false_sharing = 0;
         } else if (strcmp(argv[i], "--anchor-base") == 0 && i + 1 < argc) {
             anchor_base = argv[++i];
         } else if (strcmp(argv[i], "--anchor-release") == 0 && i + 1 < argc) {
@@ -816,7 +850,7 @@ int main(int argc, char **argv) {
 	}
 	if (emit_mir || check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
 	    strict_cert || verify_contracts || check_genesis || genesis_file ||
-	    asm_gate || anchor_base || anchor_release ||
+	    asm_gate || anchor_base || anchor_release || check_concurrency || meter_mesi_func ||
 	    spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func) {
 		char today_buf[16];
 		const char *today_iso = today_override;
@@ -832,6 +866,7 @@ int main(int argc, char **argv) {
 		mir_diag_init(&diags, &a);
 		MirModule *mir = mir_build_from_ast(&a, src_path, root, &diags);
 		mir->strict_cert = strict_cert;
+		mir->sanitize_thread = sanitize_thread;
 		mir->today_iso = today_iso;
 		if (has_active_pkg) {
 			mir->package_name = active_pkg.name;
@@ -839,7 +874,7 @@ int main(int argc, char **argv) {
 		}
 		int need_verify = check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
 		                  strict_cert || verify_contracts || check_genesis || genesis_file ||
-		                  asm_gate || anchor_base || anchor_release ||
+		                  asm_gate || anchor_base || anchor_release || check_concurrency ||
 		                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 		int ok = need_verify ? mir_verify_module(mir, &diags) : 1;
 		if (emit_mir) {
@@ -858,6 +893,43 @@ int main(int argc, char **argv) {
 			free(expanded);
 			arena_free(&a);
 			return 1;
+		}
+		if (need_verify) {
+			WkyConcReport crep;
+			char conc_err[1024] = "";
+			WkyConcStatus cst = wky_concurrency_verify_module(&a, mir, &crep, conc_err, sizeof(conc_err));
+			if (cst != WKY_CONC_OK) {
+				fprintf(stderr, "still: concurrency check FAILED (%d): %s\n", (int)cst, conc_err);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			if (check_concurrency) {
+				printf("concurrency: PASS (funcs=%u, lock_ops=%u, linearizable=%u, sharded=%u, lock_free=%u, wait_free=%u, cpc_ethos=%d)\n",
+				       crep.funcs_checked, crep.lock_ops_checked,
+				       crep.linearizable_funcs_checked, crep.sharded_funcs_certified,
+				       crep.lock_free_funcs_checked, crep.wait_free_funcs_checked,
+				       crep.cpc_ethos_certified);
+			}
+		}
+		if (meter_mesi_func) {
+			WkyMesiReport mrep;
+			char merr[1024] = "";
+			WkyMesiStatus mst = wky_mesi_meter_func(mir, meter_mesi_func, &mesi_cfg, &mrep, merr, sizeof(merr));
+			if (mst != WKY_MESI_OK) {
+				fprintf(stderr, "still: mesi-meter FAILED (%d): %s\n", (int)mst, merr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			printf("mesi-meter: PASS (%s, cores=%u, ops=%llu, stride=%uB, scaling=%.2fx, invalidations=%llu, false_sharing=%llu, stalls=%llu, shards=%llu, skew=%.2fx)\n",
+			       meter_mesi_func, mrep.cores, (unsigned long long)mrep.total_ops,
+			       mrep.effective_lock_stride, mrep.scaling_efficiency,
+			       (unsigned long long)mrep.mesi_invalidations,
+			       (unsigned long long)mrep.false_sharing_events,
+			       (unsigned long long)mrep.lock_contention_stalls,
+			       (unsigned long long)mrep.distinct_shards_hit,
+			       mrep.shard_skew_ratio);
 		}
 		if (check_genesis || genesis_file) {
 			WkyGenesisSpec gspec;

@@ -95,11 +95,13 @@ src/support/diagnostics.c
 src/support/sha256.c
 src/verify/alethe_carcara.c
 src/verify/asm_gate.c
+src/verify/concurrency_check.c
 src/verify/contract_check.c
 src/verify/delta_check.c
 src/verify/delta_expr.c
 src/verify/genesis_check.c
 src/verify/holdout.c
 src/verify/lean_export.c
+src/verify/mesi_meter.c
 src/verify/qed_leaf.c
 src/verify/spec_binder.c

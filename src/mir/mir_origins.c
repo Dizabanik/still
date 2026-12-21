@@ -575,6 +575,14 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                                      : "cannot store a `view` value with non-empty origins into a global",
                                  "globals and OS-thread channels require fully owned or POD values (origin == empty)");
                 }
+                if (in->op == MIR_OP_SEND && in->src_path.root_local < fn->local_count) {
+                    const MirType *st = fn->locals[in->src_path.root_local].type;
+                    if (st && !mir_type_is_send(m, st)) {
+                        mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
+                                     "cannot send non-thread-safe type (contains Shared<T>, view, or raw pointer) across OS threads",
+                                     "use AtomicShared<T>, unique struct, or owned POD values for cross-thread sends");
+                    }
+                }
             }
             break;
 
@@ -705,6 +713,19 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
         case MIR_OP_WRAP_BINOP:
         case MIR_OP_CMP:
         case MIR_OP_CAST:
+            if (in->dst_local != MIR_NO_LOCAL) {
+                mir_origin_set_init(&env->ref_origin[in->dst_local]);
+                mir_origin_set_init(&env->elem_origin[in->dst_local]);
+            }
+            break;
+
+        case MIR_OP_LOCK_ACQUIRE:
+        case MIR_OP_LOCK_RELEASE:
+        case MIR_OP_ATOMIC_STORE:
+            break;
+
+        case MIR_OP_ATOMIC_LOAD:
+        case MIR_OP_ATOMIC_CAS:
             if (in->dst_local != MIR_NO_LOCAL) {
                 mir_origin_set_init(&env->ref_origin[in->dst_local]);
                 mir_origin_set_init(&env->elem_origin[in->dst_local]);

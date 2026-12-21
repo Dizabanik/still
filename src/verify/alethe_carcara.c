@@ -491,7 +491,7 @@ WkyAletheStatus wky_cvc5_prove_and_check(Arena *arena,
     char *out = NULL;
     int rc = -1;
     char *argv[] = {
-        "cvc5", "--produce-proofs", "--dump-proofs",
+        "cvc5", "--tlimit=15000", "--produce-proofs", "--dump-proofs",
         "--proof-format-mode=alethe", "--proof-granularity=dsl-rewrite",
         "--proof-alethe-res-pivots", prob_path, NULL
     };
@@ -934,10 +934,19 @@ WkyAletheStatus wky_cvc5_cpc_prove_and_check(Arena *arena,
     fputs(smt_source, pf);
     fclose(pf);
 
+    unsigned tlimit_ms = 15000u;
+    const char *tl_env = getenv("WKY_CVC5_TLIMIT_MS");
+    if (tl_env && *tl_env) {
+        unsigned long v = strtoul(tl_env, NULL, 10);
+        if (v >= 10 && v <= 120000) tlimit_ms = (unsigned)v;
+    }
+    char tlimit_arg[32];
+    snprintf(tlimit_arg, sizeof(tlimit_arg), "--tlimit=%u", tlimit_ms);
+
     char *out = NULL;
     int rc = -1;
     char *argv[] = {
-        "cvc5", "--produce-proofs", "--dump-proofs",
+        "cvc5", tlimit_arg, "--produce-proofs", "--dump-proofs",
         "--proof-format-mode=cpc", "--proof-granularity=dsl-rewrite",
         "--proof-print-reference", prob_path, NULL
     };
@@ -953,7 +962,13 @@ WkyAletheStatus wky_cvc5_cpc_prove_and_check(Arena *arena,
         return WKY_ALETHE_SAT;
     }
     if (rc != 0 || strncmp(out, "unsat", 5) != 0) {
-        snprintf(err_buf, err_cap, "cvc5 CPC did not prove unsat (rc=%d): %.240s", rc, out);
+        if (strstr(out, "timeout") || strstr(out, "unknown") || rc < 0) {
+            snprintf(err_buf, err_cap,
+                     "cvc5 CPC timed out (--tlimit=%u ms) under --strict-cert (fail-closed; simplify wide BV div/mul or route via @proof_shard(lean)): %.180s",
+                     tlimit_ms, out);
+        } else {
+            snprintf(err_buf, err_cap, "cvc5 CPC did not prove unsat (rc=%d): %.240s", rc, out);
+        }
         free(out);
         unlink(prob_path);
         return WKY_ALETHE_CARCARA_REJECTED;

@@ -23,6 +23,9 @@ typedef struct {
     LLVMValueRef calloc_fn;
     LLVMValueRef realloc_fn;
     LLVMValueRef free_fn;
+    LLVMValueRef lock_acq_fn;
+    LLVMValueRef lock_rel_fn;
+    LLVMValueRef send_u64_fn;
 } MirCodegen;
 
 static void set_err(char *err_buf, size_t err_cap, const char *msg) {
@@ -195,6 +198,50 @@ static void declare_runtime_helpers(MirCodegen *cg) {
         LLVMTypeRef ps[1] = { cg->ptr_ty };
         LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), ps, 1, 0);
         cg->free_fn = LLVMAddFunction(cg->mod, "free", ft);
+    }
+}
+
+static LLVMValueRef get_rt_lock_fn(MirCodegen *cg, int is_acq) {
+    LLVMValueRef *slot = is_acq ? &cg->lock_acq_fn : &cg->lock_rel_fn;
+    if (*slot) return *slot;
+    const char *nm = is_acq ? "wky_rt_lock_acquire" : "wky_rt_lock_release";
+    *slot = LLVMGetNamedFunction(cg->mod, nm);
+    if (!*slot) {
+        LLVMTypeRef ps[3] = { cg->i32_ty, cg->i64_ty, cg->i32_ty };
+        LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), ps, 3, 0);
+        *slot = LLVMAddFunction(cg->mod, nm, ft);
+    }
+    return *slot;
+}
+
+static LLVMValueRef get_rt_send_u64_fn(MirCodegen *cg) {
+    if (cg->send_u64_fn) return cg->send_u64_fn;
+    cg->send_u64_fn = LLVMGetNamedFunction(cg->mod, "wky_rt_send_u64");
+    if (!cg->send_u64_fn) {
+        LLVMTypeRef ps[1] = { cg->i64_ty };
+        LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), ps, 1, 0);
+        cg->send_u64_fn = LLVMAddFunction(cg->mod, "wky_rt_send_u64", ft);
+    }
+    return cg->send_u64_fn;
+}
+
+static LLVMAtomicOrdering map_llvm_atomic_order(WkyMemOrder o) {
+    switch (o) {
+    case WKY_ORD_RELAXED: return LLVMAtomicOrderingMonotonic;
+    case WKY_ORD_ACQUIRE: return LLVMAtomicOrderingAcquire;
+    case WKY_ORD_RELEASE: return LLVMAtomicOrderingRelease;
+    case WKY_ORD_ACQ_REL: return LLVMAtomicOrderingAcquireRelease;
+    case WKY_ORD_SEQ_CST: return LLVMAtomicOrderingSequentiallyConsistent;
+    }
+    return LLVMAtomicOrderingSequentiallyConsistent;
+}
+
+static LLVMAtomicOrdering map_llvm_cmpxchg_fail_order(WkyMemOrder o) {
+    switch (o) {
+    case WKY_ORD_SEQ_CST: return LLVMAtomicOrderingSequentiallyConsistent;
+    case WKY_ORD_ACQ_REL:
+    case WKY_ORD_ACQUIRE: return LLVMAtomicOrderingAcquire;
+    default:              return LLVMAtomicOrderingMonotonic;
     }
 }
 
@@ -542,9 +589,17 @@ static void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc
     unsigned nw = LLVMGetEnumAttributeKindForName("nounwind", 8);
     LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
                             LLVMCreateEnumAttribute(cg->ctx, nw, 0));
+    if (cg->mir->sanitize_thread) {
+        unsigned tsan_k = LLVMGetEnumAttributeKindForName("sanitize_thread", 15);
+        if (tsan_k) {
+            LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                    LLVMCreateEnumAttribute(cg->ctx, tsan_k, 0));
+        }
+    }
     unsigned noalias_k = LLVMGetEnumAttributeKindForName("noalias", 7);
     unsigned readonly_k = LLVMGetEnumAttributeKindForName("readonly", 8);
     unsigned noundef_k = LLVMGetEnumAttributeKindForName("noundef", 7);
+    int is_sync_fn = (fn->assurance.effect_mask & WKY_EFF_SYNC) != 0;
     for (uint32_t i = 0; i < fn->param_count; ++i) {
         unsigned idx = i + 1;
         const MirParam *p = &fn->params[i];
@@ -556,8 +611,8 @@ static void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc
         }
         LLVMTypeRef pt = LLVMTypeOf(LLVMGetParam(ll_fn, i));
         if (LLVMGetTypeKind(pt) != LLVMPointerTypeKind) continue;
-        if (p->mode == MIR_MODE_MUT || p->mode == MIR_MODE_TAKE || p->mode == MIR_MODE_OUT) {
-            /* Sound: mir_ownership/mir_origins guarantee exclusivity on MUT, TAKE, and OUT. */
+        if ((p->mode == MIR_MODE_MUT || p->mode == MIR_MODE_TAKE || p->mode == MIR_MODE_OUT) && !is_sync_fn) {
+            /* Sound: mir_ownership/mir_origins guarantee exclusivity on sequential MUT, TAKE, and OUT. */
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, noalias_k, 0));
         } else if (p->mode == MIR_MODE_READ) {
             /* Sound: readonly (NOT noalias) so callers may alias two read args. */
@@ -1115,10 +1170,91 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
                 }
                 break;
 
-            case MIR_OP_SEND:
+            case MIR_OP_LOCK_ACQUIRE:
+            case MIR_OP_LOCK_RELEASE: {
+                LLVMValueRef rfn = get_rt_lock_fn(cg, in->op == MIR_OP_LOCK_ACQUIRE);
+                LLVMValueRef lvl_v = LLVMConstInt(cg->i32_ty, in->lock_level, 0);
+                LLVMValueRef sh_v = LLVMConstNull(cg->i64_ty);
+                LLVMValueRef is_sh = LLVMConstInt(cg->i32_ty, in->has_src_path ? 1u : 0u, 0);
+                if (in->has_src_path) {
+                    sh_v = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                    sh_v = coerce_int(cg, sh_v, cg->i64_ty, 0);
+                }
+                LLVMValueRef args[3] = { lvl_v, sh_v, is_sh };
+                LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(rfn), rfn, args, 3, "");
+                break;
+            }
+
+            case MIR_OP_ATOMIC_LOAD:
+                if (in->has_src_path && in->dst_local != MIR_NO_LOCAL) {
+                    const MirType *sty = NULL;
+                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &sty, ll_fn);
+                    LLVMTypeRef lt = lower_mir_type(cg, sty ? sty : fn->locals[in->dst_local].type);
+                    if (LLVMGetTypeKind(lt) == LLVMVoidTypeKind) lt = cg->i64_ty;
+                    LLVMValueRef ld = LLVMBuildLoad2(cg->builder, lt, addr, "at_ld");
+                    LLVMSetOrdering(ld, map_llvm_atomic_order(in->mem_order));
+                    LLVMSetAlignment(ld, (unsigned)type_byte_size(cg, lt));
+                    LLVMTypeRef dt = lower_mir_type(cg, fn->locals[in->dst_local].type);
+                    ld = coerce_int(cg, ld, dt, is_signed_mir_type(sty));
+                    LLVMBuildStore(cg->builder, ld, slots[in->dst_local]);
+                }
+                break;
+
+            case MIR_OP_ATOMIC_STORE:
+                if (in->has_dst_path && in->has_src_path) {
+                    const MirType *dty = NULL;
+                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->dst_path, &dty, ll_fn);
+                    LLVMTypeRef dt = lower_mir_type(cg, dty);
+                    if (LLVMGetTypeKind(dt) == LLVMVoidTypeKind) dt = cg->i64_ty;
+                    LLVMValueRef val = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                    val = coerce_int(cg, val, dt, is_signed_mir_type(dty));
+                    LLVMValueRef st = LLVMBuildStore(cg->builder, val, addr);
+                    LLVMSetOrdering(st, map_llvm_atomic_order(in->mem_order));
+                    LLVMSetAlignment(st, (unsigned)type_byte_size(cg, dt));
+                }
+                break;
+
+            case MIR_OP_ATOMIC_CAS:
+                if (in->has_dst_path && in->has_src_path && in->has_src2_path) {
+                    const MirType *dty = NULL;
+                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->dst_path, &dty, ll_fn);
+                    LLVMTypeRef dt = lower_mir_type(cg, dty);
+                    if (LLVMGetTypeKind(dt) == LLVMVoidTypeKind) dt = cg->i64_ty;
+                    LLVMValueRef exp = coerce_int(cg, load_path(cg, fn, slots, &in->src_path, ll_fn),
+                                                  dt, is_signed_mir_type(dty));
+                    LLVMValueRef des = coerce_int(cg, load_path(cg, fn, slots, &in->src2_path, ll_fn),
+                                                  dt, is_signed_mir_type(dty));
+                    LLVMValueRef pair = LLVMBuildAtomicCmpXchg(
+                        cg->builder, addr, exp, des,
+                        map_llvm_atomic_order(in->mem_order),
+                        map_llvm_cmpxchg_fail_order(in->mem_order), 0);
+                    LLVMSetAlignment(pair, (unsigned)type_byte_size(cg, dt));
+                    if (in->dst_local != MIR_NO_LOCAL) {
+                        LLVMValueRef ok = LLVMBuildExtractValue(cg->builder, pair, 1, "cas_ok");
+                        LLVMBuildStore(cg->builder, ok, slots[in->dst_local]);
+                    }
+                }
+                break;
+
+            case MIR_OP_SEND: {
+                LLVMValueRef sfn = get_rt_send_u64_fn(cg);
+                LLVMValueRef sv = LLVMConstNull(cg->i64_ty);
+                if (in->has_src_path) {
+                    sv = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                    LLVMTypeKind k = LLVMGetTypeKind(LLVMTypeOf(sv));
+                    if (k == LLVMIntegerTypeKind)
+                        sv = coerce_int(cg, sv, cg->i64_ty, 0);
+                    else if (k == LLVMPointerTypeKind)
+                        sv = LLVMBuildPtrToInt(cg->builder, sv, cg->i64_ty, "send_p2i");
+                    else
+                        sv = LLVMConstNull(cg->i64_ty);
+                }
+                LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(sfn), sfn, &sv, 1, "");
+                break;
+            }
+
             case MIR_OP_GLOBAL_STORE:
-                /* Phase 4 wires OS-thread channels; rejected early in strict mode. */
-                set_err(err_buf, err_cap, "mir_to_llvm does not yet emit send/global_store");
+                set_err(err_buf, err_cap, "mir_to_llvm does not yet emit global_store");
                 free(bbs); free(slots);
                 return 0;
             }

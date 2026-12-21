@@ -247,6 +247,35 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
     if ((nt & ~ot) & WKY_TAINT_ABORT_ON_OOM) ADD_ISSUE("introduced transitive @abort_on_oom; ");
     if (!from_deps_equal(old_f, new_f)) ADD_ISSUE("changed from(...) origin contract; ");
     if (!holds_deps_equal(old_f, new_f)) ADD_ISSUE("changed holds(...) origin contract; ");
+    /* Phase 4: Concurrency assurance weakening detection */
+    if (oa->has_lock_level && (!na->has_lock_level || na->lock_level > oa->lock_level))
+        ADD_ISSUE("raised/dropped @lock_level (%u -> %u); ",
+                  oa->lock_level, na->has_lock_level ? na->lock_level : 0u);
+    if (oa->linearizable_state &&
+        (!na->linearizable_state || strcmp(oa->linearizable_state, na->linearizable_state) != 0))
+        ADD_ISSUE("dropped/changed @linearizable(%s); ", oa->linearizable_state);
+    if (oa->progress_class == WKY_PROG_WAIT_FREE && na->progress_class != WKY_PROG_WAIT_FREE)
+        ADD_ISSUE("downgraded @progress(wait_free); ");
+    else if (oa->progress_class == WKY_PROG_LOCK_FREE &&
+             na->progress_class != WKY_PROG_WAIT_FREE && na->progress_class != WKY_PROG_LOCK_FREE)
+        ADD_ISSUE("downgraded @progress(lock_free); ");
+    else if (oa->progress_class == WKY_PROG_SHARDED) {
+        if (na->progress_class == WKY_PROG_NONE)
+            ADD_ISSUE("dropped @progress(sharded(%llu)); ", (unsigned long long)oa->progress_shards);
+        else if (na->progress_class == WKY_PROG_SHARDED && na->progress_shards < oa->progress_shards)
+            ADD_ISSUE("reduced @progress(sharded) (%llu -> %llu); ",
+                      (unsigned long long)oa->progress_shards, (unsigned long long)na->progress_shards);
+    }
+    if (oa->shard_struct_name &&
+        (!na->shard_struct_name || strcmp(oa->shard_struct_name, na->shard_struct_name) != 0))
+        ADD_ISSUE("changed/dropped @shard_struct(%s); ", oa->shard_struct_name);
+    for (const MirStruct *os = old_m->structs; os; os = os->next) {
+        if (os->align_bytes == 0) continue;
+        const MirStruct *ns = mir_find_struct(new_m, os->name);
+        if (!ns || ns->align_bytes < os->align_bytes)
+            ADD_ISSUE("loosened struct '%s' @align (%u -> %u); ",
+                      os->name, os->align_bytes, ns ? ns->align_bytes : 0u);
+    }
     #undef ADD_ISSUE
 }
 

@@ -35,6 +35,7 @@ void mir_hash_func(const MirModule *m, const MirFunc *fn, char out_hex[65]) {
     if (m) {
         for (const MirStruct *s = m->structs; s; s = s->next) {
             if (s->inv_expr) inv_len += strlen(s->name) + strlen(s->inv_expr) + 16;
+            if (s->align_bytes) inv_len += strlen(s->name) + 32;
         }
     }
     char *buf = arena_alloc(&tmp, hlen + blen + inv_len + 1);
@@ -42,9 +43,14 @@ void mir_hash_func(const MirModule *m, const MirFunc *fn, char out_hex[65]) {
     size_t pos = hlen;
     if (m && inv_len) {
         for (const MirStruct *s = m->structs; s; s = s->next) {
-            if (!s->inv_expr) continue;
-            pos += (size_t)snprintf(buf + pos, inv_len + 1 - (pos - hlen),
-                                    "struct %s @inv(%s)\n", s->name, s->inv_expr);
+            if (s->inv_expr) {
+                pos += (size_t)snprintf(buf + pos, inv_len + 1 - (pos - hlen),
+                                        "struct %s @inv(%s)\n", s->name, s->inv_expr);
+            }
+            if (s->align_bytes) {
+                pos += (size_t)snprintf(buf + pos, inv_len + 1 - (pos - hlen),
+                                        "struct %s @align(%u)\n", s->name, s->align_bytes);
+            }
         }
     }
     memcpy(buf + pos, body, blen + 1);
