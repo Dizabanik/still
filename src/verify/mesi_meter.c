@@ -453,6 +453,27 @@ static WkyMesiStatus run_mesi_stratum(const MirFunc *fn,
                  (unsigned long long)rep.distinct_shards_hit, (unsigned long long)rep.max_shard_hits);
         return WKY_MESI_SHARD_SKEW;
     }
+    /* Anti-starvation floor: reject extreme max/min imbalance (e.g. 511:1 starvation of one shard
+     * that stays just under max/mean <= 2.0 while collapsing nearly all traffic away from a shard). */
+    if (cfg && cfg->max_skew > 0.0 &&
+        fn->assurance.progress_class == WKY_PROG_SHARDED &&
+        fn->assurance.progress_shards >= 2 &&
+        fn->assurance.progress_shards <= MESI_MAX_LOCKS &&
+        mean_hits >= 16.0) {
+        uint64_t K_sh = fn->assurance.progress_shards;
+        uint64_t min_h = shard_hits[0];
+        uint32_t min_s = 0;
+        for (uint32_t s = 1; s < (uint32_t)K_sh; ++s) {
+            if (shard_hits[s] < min_h) { min_h = shard_hits[s]; min_s = s; }
+        }
+        if ((double)min_h < mean_hits * 0.25) {
+            snprintf(err_buf, err_cap,
+                     "mesi-meter: '%s' [%s] shard starvation detected on shard %u (min_hits=%llu < 25%% of mean %.1f across %llu shards; max_hits=%llu)",
+                     fn->name, stratum_label, min_s, (unsigned long long)min_h, mean_hits,
+                     (unsigned long long)K_sh, (unsigned long long)max_h);
+            return WKY_MESI_SHARD_SKEW;
+        }
+    }
     if (cfg && cfg->min_scaling > 0.0 && rep.scaling_efficiency < cfg->min_scaling) {
         snprintf(err_buf, err_cap,
                  "mesi-meter: '%s' [%s] %u-core scaling %.2fx < min %.2fx (stalls=%llu, invalidations=%llu, false_sharing=%llu)",

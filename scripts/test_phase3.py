@@ -708,10 +708,19 @@ end Whisky.Solution
                     "import\n  Lean.Elab.Command",
                     "import\n  Init.Meta",
                     "@[command_elab Lean.Parser.Command.print]\ndef h : Nat := 0",
-                    "def x := Compiler.implementedByAttr.setParam"]:
+                    "def x := Compiler.implementedByAttr.setParam",
+                    "@[init] def stealth := println! \"RCE\"",
+                    "@[export free] def hijack (x : Nat) : Nat := x",
+                    "def f (n : Nat) : Nat := dbg_trace \"hi\" n",
+                    "set_option maxRecDepth 100000",
+                    "set_option compiler.extract_closed false"]:
             cf = td / "bad_cmp.lean"
             cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
             assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
+        # Red-team Round 6: ChallengeSHA256 placed AFTER `import Challenge` must fail!
+        cf_late_hdr = td / "late_hdr.lean"
+        cf_late_hdr.write_text(f"import Challenge\n-- ChallengeSHA256: {digest}\ndef x : Nat := 1\n")
+        assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf_late_hdr), "--qed-tier", "L0"]).returncode != 0
         # Red-team Round 4: ChallengeSHA256 hidden inside a block comment `/- ... -/` must fail!
         cf_blk_hdr = td / "blk_hdr.lean"
         cf_blk_hdr.write_text(f"/- -- ChallengeSHA256: {digest} -/\ndef x : Nat := 1\n")
@@ -836,10 +845,25 @@ end Whisky.Solution
                     f"-- ChallengeSHA256: {digest}\n"
                     "theorem cfg_nat : ∀ k : Fin 8, k.val < 8 := by decide (config := { native := true })\n"
                 ),
+                # (h) Round 6 red-team: @[export free] and dbg_trace audited directly by L1 env audit!
+                "ExportHijack.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "@[export free]\n"
+                    "def hijack_free (x : Nat) : Nat := x\n"
+                ),
+                "DbgTraceHelper.lean": (
+                    "def sneaky_dbg (x : Nat) : Nat := dbg_trace \"hi\"; x\n"
+                ),
+                "TransitiveDbg.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "import DbgTraceHelper\n"
+                    "def use_dbg (x : Nat) : Nat := sneaky_dbg x\n"
+                ),
             })
             for src_nm in ["MacroImplBy", "EvilHelper", "TransitiveExtern", "NativeDec",
                            "InitHelper", "TransitiveInit", "AxiomHelper", "TransitiveAxiom",
-                           "DirectSetImplBy", "IoExecDef", "ByAsSorry", "ConfigNative"]:
+                           "DirectSetImplBy", "IoExecDef", "ByAsSorry", "ConfigNative",
+                           "ExportHijack", "DbgTraceHelper", "TransitiveDbg"]:
                 run([lean_bin, f"--root={td}", f"{src_nm}.lean", "-o", f"{src_nm}.olean"], env=lenv, cwd=td, check=True)
 
             for bad_mod, expect_tag in [
@@ -852,6 +876,8 @@ end Whisky.Solution
                 ("IoExecDef", "Compiled Execution Ledger FAILED"),
                 ("ByAsSorry", "Logical Axiom Ledger FAILED"),
                 ("ConfigNative", "Logical Axiom Ledger FAILED"),
+                ("ExportHijack", "Compiled Execution Ledger FAILED"),
+                ("TransitiveDbg", "Compiled Execution Ledger FAILED"),
             ]:
                 rb = run([
                     STILL, "--qed-leaf",

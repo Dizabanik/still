@@ -991,6 +991,96 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
             return WKY_CONC_LOCK_FREE_VIOLATION;
         }
 
+        /* (a2) Pre-loop entry reachability check: reject dead/skipped CAS loops where
+         *      the loop header immediately exits on entry (e.g. `bool done = true; while (!done)`). */
+        {
+            unsigned char *has_c = arena_alloc(arena, lc ? lc : 1);
+            int64_t *val_c = arena_alloc(arena, sizeof(*val_c) * (lc ? lc : 1));
+            memset(has_c, 0, lc ? lc : 1);
+            memset(val_c, 0, sizeof(*val_c) * (lc ? lc : 1));
+            /* Forward evaluate pre-loop blocks from entry (0) to hdr along straight-line / single-entry prefix. */
+            unsigned char *pre_vis = arena_alloc(arena, bc);
+            memset(pre_vis, 0, bc);
+            uint32_t cur = 0;
+            for (uint32_t step = 0; step < bc && cur < bc && !pre_vis[cur]; ++step) {
+                pre_vis[cur] = 1;
+                for (uint32_t ii = 0; ii < fn->blocks[cur].inst_count; ++ii) {
+                    const MirInst *in = &fn->blocks[cur].insts[ii];
+                    if ((in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL) && in->dst_local < lc) {
+                        has_c[in->dst_local] = 1;
+                        val_c[in->dst_local] = in->int_imm;
+                    } else if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_LOAD ||
+                                in->op == MIR_OP_CAST) && in->dst_local < lc && in->has_src_path &&
+                               in->src_path.root_local < lc && in->src_path.proj_count == 0) {
+                        has_c[in->dst_local] = has_c[in->src_path.root_local];
+                        val_c[in->dst_local] = val_c[in->src_path.root_local];
+                    } else if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
+                               in->has_dst_path && in->dst_path.proj_count == 0 &&
+                               in->dst_path.root_local < lc && in->has_src_path &&
+                               in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
+                        has_c[in->dst_path.root_local] = has_c[in->src_path.root_local];
+                        val_c[in->dst_path.root_local] = val_c[in->src_path.root_local];
+                    } else if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
+                               in->dst_local < lc &&
+                               in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < lc &&
+                               in->has_src2_path && in->src2_path.proj_count == 0 && in->src2_path.root_local < lc &&
+                               has_c[in->src_path.root_local] && has_c[in->src2_path.root_local]) {
+                        int64_t a = val_c[in->src_path.root_local], b2 = val_c[in->src2_path.root_local];
+                        int64_t r = 0; int ok_b = 1;
+                        switch (in->sub_op) {
+                        case MIR_BIN_ADD: r = (int64_t)((uint64_t)a + (uint64_t)b2); break;
+                        case MIR_BIN_SUB: r = (int64_t)((uint64_t)a - (uint64_t)b2); break;
+                        case MIR_BIN_AND: r = a & b2; break;
+                        case MIR_BIN_OR:  r = a | b2; break;
+                        case MIR_BIN_XOR: r = a ^ b2; break;
+                        default: ok_b = 0; break;
+                        }
+                        has_c[in->dst_local] = (unsigned char)ok_b;
+                        val_c[in->dst_local] = r;
+                    } else if (in->op == MIR_OP_CMP && in->dst_local < lc &&
+                               in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < lc &&
+                               in->has_src2_path && in->src2_path.proj_count == 0 && in->src2_path.root_local < lc &&
+                               has_c[in->src_path.root_local] && has_c[in->src2_path.root_local]) {
+                        int64_t a = val_c[in->src_path.root_local], b2 = val_c[in->src2_path.root_local];
+                        int64_t r = 0;
+                        switch (in->sub_op) {
+                        case MIR_CMP_EQ: r = (a == b2); break;
+                        case MIR_CMP_NE: r = (a != b2); break;
+                        case MIR_CMP_LT: r = (a < b2); break;
+                        case MIR_CMP_LE: r = (a <= b2); break;
+                        case MIR_CMP_GT: r = (a > b2); break;
+                        case MIR_CMP_GE: r = (a >= b2); break;
+                        default: break;
+                        }
+                        has_c[in->dst_local] = 1;
+                        val_c[in->dst_local] = r;
+                    } else if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                        has_c[in->dst_local] = 0;
+                    }
+                }
+                const MirTerm *t = &fn->blocks[cur].term;
+                if (cur == hdr) {
+                    if (t->kind == MIR_TERM_COND_BR && t->cond_local < lc && has_c[t->cond_local]) {
+                        uint32_t taken = val_c[t->cond_local] ? t->target : t->else_target;
+                        if (taken < bc && !in_loop[taken]) {
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: @progress(lock_free) '%s' CAS loop is dead/skipped on entry (e.g. `bool done = true;` zero-atomic bypass rejected)",
+                                     fn->name);
+                            return WKY_CONC_LOCK_FREE_VIOLATION;
+                        }
+                    }
+                    break;
+                }
+                if (t->kind == MIR_TERM_BR && t->target < bc) {
+                    cur = t->target;
+                } else if (t->kind == MIR_TERM_COND_BR && t->cond_local < lc && has_c[t->cond_local]) {
+                    cur = val_c[t->cond_local] ? t->target : t->else_target;
+                } else {
+                    break;
+                }
+            }
+        }
+
         /* (b) Forward must-execute-CAS dataflow across in_loop: EVERY back-edge -> hdr must execute CAS! */
         unsigned char *cd_reach = arena_alloc(arena, bc);
         unsigned char *cd_in = arena_alloc(arena, bc);

@@ -768,6 +768,10 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         }
         if (cname && !strcmp(cname, "thread_send") &&
             n->data.call.args && !n->data.call.args->next) {
+            if (n->data.call.args->arg_mode == 2 || n->data.call.args->arg_mode == 4) {
+                mir_record_build_error(ctx->mod, MIR_ERR_SEND_ORIGIN, line, ctx->fn->name,
+                                       "thread_send(...) transfers a value across threads and forbids `mut`/`out` borrow mode");
+            }
             MirPath sp;
             if (!lower_path(ctx, n->data.call.args, &sp)) {
                 uint32_t tmp = lower_expr(ctx, n->data.call.args);

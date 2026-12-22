@@ -124,10 +124,10 @@ static int contains_forbidden_import(const char *text) {
 }
 
 /* Detect `set_option debug.*`, `set_option warningAsError`, `set_option maxHeartbeats`,
- * or `set_option linter.*` after comment/string/guillemet stripping. */
+ * `set_option maxRecDepth`, `set_option compiler.*`, or `set_option linter.*`. */
 static int contains_forbidden_option(const char *text) {
     static const char *const bad_opts[] = {
-        "debug.", "warningAsError", "maxHeartbeats", "linter.", NULL
+        "debug.", "warningAsError", "maxHeartbeats", "maxRecDepth", "compiler.", "linter.", NULL
     };
     const char *p = text;
     while ((p = strstr(p, "set_option")) != NULL) {
@@ -165,13 +165,37 @@ static int contains_challenge_namespace_shadow(const char *text) {
     return 0;
 }
 
+/* Detect `@[init ...]` / `@[builtin_init ...]` / `@[export ...]` attributes in cleaned Lean source. */
+static int contains_forbidden_attr(const char *text) {
+    const char *p = text;
+    while ((p = strstr(p, "@[")) != NULL) {
+        const char *q = p + 2;
+        const char *close = strchr(q, ']');
+        if (!close) close = q + strlen(q);
+        for (const char *s = q; s < close; ) {
+            while (s < close && !is_ident_ch((unsigned char)*s)) s++;
+            const char *tok = s;
+            while (s < close && is_ident_ch((unsigned char)*s)) s++;
+            size_t tl = (size_t)(s - tok);
+            if ((tl == 4 && strncmp(tok, "init", 4) == 0) ||
+                (tl == 12 && strncmp(tok, "builtin_init", 12) == 0) ||
+                (tl == 6 && strncmp(tok, "export", 6) == 0)) {
+                return 1;
+            }
+        }
+        p += 2;
+    }
+    return 0;
+}
+
 /* Scan raw Lean source for standalone `-- ChallengeSHA256: <64-hex>` line comments outside
- * block comments (`/- ... -/`). Rejects block-comment-hidden headers, mismatches, and duplicates. */
+ * block comments (`/- ... -/`) and BEFORE any non-comment code line. */
 static int scan_challenge_sha256_headers(const char *raw, const char *expected_hex,
                                          int *lock_count_out, int *mismatch_out,
-                                         int *hidden_in_block_out) {
-    int lock_count = 0, mismatch = 0, hidden = 0;
+                                         int *hidden_in_block_out, int *after_code_out) {
+    int lock_count = 0, mismatch = 0, hidden = 0, after_code = 0;
     int block_depth = 0;
+    int saw_code = 0;
     const char *p = raw;
     while (*p) {
         const char *line = p;
@@ -188,6 +212,7 @@ static int scan_challenge_sha256_headers(const char *raw, const char *expected_h
                 s += 2;
                 while (s < end && (*s == ' ' || *s == '\t')) s++;
                 if (s + 16 <= end && strncmp(s, "ChallengeSHA256:", 16) == 0) {
+                    if (saw_code) after_code = 1;
                     const char *h = s + 16;
                     while (h < end && (*h == ' ' || *h == '\t')) h++;
                     if (h + 64 <= end && strncmp(h, expected_hex, 64) == 0) {
@@ -206,15 +231,21 @@ static int scan_challenge_sha256_headers(const char *raw, const char *expected_h
             }
         }
 
-        /* Advance block-comment state across the line and detect any non-standalone mentions. */
+        /* Advance block-comment state across the line and detect non-comment code / hidden mentions. */
         if (!standalone_ok) {
+            int line_in_line_comment = 0;
             for (const char *c = line; c < end; ) {
-                if (c + 1 < end && c[0] == '/' && c[1] == '-') {
+                if (block_depth == 0 && !line_in_line_comment && c + 1 < end && c[0] == '-' && c[1] == '-') {
+                    line_in_line_comment = 1;
+                    c += 2;
+                    continue;
+                }
+                if (!line_in_line_comment && c + 1 < end && c[0] == '/' && c[1] == '-') {
                     block_depth++;
                     c += 2;
                     continue;
                 }
-                if (block_depth > 0 && c + 1 < end && c[0] == '-' && c[1] == '/') {
+                if (!line_in_line_comment && block_depth > 0 && c + 1 < end && c[0] == '-' && c[1] == '/') {
                     block_depth--;
                     c += 2;
                     continue;
@@ -225,6 +256,9 @@ static int scan_challenge_sha256_headers(const char *raw, const char *expected_h
                     c += 16;
                     continue;
                 }
+                if (block_depth == 0 && !line_in_line_comment && !isspace((unsigned char)*c)) {
+                    saw_code = 1;
+                }
                 c++;
             }
         }
@@ -233,6 +267,7 @@ static int scan_challenge_sha256_headers(const char *raw, const char *expected_h
     *lock_count_out = lock_count;
     *mismatch_out = mismatch;
     *hidden_in_block_out = hidden;
+    *after_code_out = after_code;
     return 1;
 }
 
@@ -464,12 +499,20 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             /* Enforce mandatory, UNIQUE standalone `-- ChallengeSHA256: <64-hex>` line comment
              * outside `/- ... -/` block comments! Rejects block-comment-hidden, missing,
              * mismatched, or duplicate headers. */
-            int lock_count = 0, mismatch = 0, hidden = 0;
-            scan_challenge_sha256_headers(raw, rep.challenge_sha256, &lock_count, &mismatch, &hidden);
+            int lock_count = 0, mismatch = 0, hidden = 0, after_code = 0;
+            scan_challenge_sha256_headers(raw, rep.challenge_sha256,
+                                          &lock_count, &mismatch, &hidden, &after_code);
             if (hidden) {
                 free(raw);
                 snprintf(err_buf, err_cap,
                          "QED_LEAF: ChallengeSHA256 header cannot be placed inside a `/- ... -/` block comment (use a standalone `-- ChallengeSHA256: <hex>` line)");
+                if (report_out) *report_out = rep;
+                return WKY_QED_DIGEST_MISMATCH;
+            }
+            if (after_code) {
+                free(raw);
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF: ChallengeSHA256 header must appear at top of file before any Lean code/imports");
                 if (report_out) *report_out = rep;
                 return WKY_QED_DIGEST_MISMATCH;
             }
@@ -533,7 +576,8 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
         static const char *const bad_compiled[] = {
             "implemented_by", "extern", "csimp", "native_decide",
             "unsafe", "partial", "bv_decide", "run_meta",
-            "run_tac", "initialize", "addDecl", "runParserCategory", NULL
+            "run_tac", "initialize", "builtin_init", "addDecl", "runParserCategory",
+            "dbg_trace", "dbgTrace", "dbgTraceVal", "dbgTraceIfShared", NULL
         };
         for (int i = 0; bad_compiled[i]; ++i) {
             if (contains_word(clean, bad_compiled[i])) {
@@ -576,6 +620,29 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 free(clean);
                 if (report_out) *report_out = rep;
                 return WKY_QED_LOGICAL_AXIOM_VIOLATION;
+            }
+            if (contains_forbidden_attr(clean)) {
+                rep.compiled_violations++;
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF Compiled Execution Ledger REJECTED forbidden attribute (`@[init]`/`@[builtin_init]`/`@[export]`) in '%s'",
+                         cfg->candidate_path);
+                free(clean);
+                if (report_out) *report_out = rep;
+                return WKY_QED_COMPILED_EXEC_VIOLATION;
+            }
+            static const char *const bad_l0_bangs[] = {
+                "println!", "print!", "eprintln!", "eprint!", "panic!", "unreachable!", NULL
+            };
+            for (int i = 0; bad_l0_bangs[i]; ++i) {
+                if (strstr(clean, bad_l0_bangs[i]) != NULL) {
+                    rep.compiled_violations++;
+                    snprintf(err_buf, err_cap,
+                             "QED_LEAF Compiled Execution Ledger REJECTED '%s' in '%s'",
+                             bad_l0_bangs[i], cfg->candidate_path);
+                    free(clean);
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_COMPILED_EXEC_VIOLATION;
+                }
             }
             if (contains_forbidden_import(clean)) {
                 rep.compiled_violations++;

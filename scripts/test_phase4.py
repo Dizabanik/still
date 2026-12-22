@@ -983,13 +983,57 @@ pub fn cheat(mut u64 seq) -> u64 {
     return res;
 }
 """),
+            ("round6_dead_cas_loop_done_true", "CAS loop is dead/skipped on entry", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 res = 0;
+    bool done = true;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        res = old + 1;
+        done = atomic_cas_acqrel(seq, old, res);
+    }
+    linearize(s);
+    return res;
+}
+"""),
+            ("round6_thread_send_mut_borrow", "forbids `mut`/`out` borrow mode", """\
+@boundary @effects(sync)
+pub fn cheat(u64 ev) -> void {
+    u64 x = 0;
+    thread_send(mut x);
+}
+"""),
         ]
         for name, expected, src in cheats:
             p = td / f"{name}.wky"
             p.write_text(src)
             r = run([STILL, "--check-concurrency", str(p)])
             assert r.returncode != 0 and expected in r.stderr, (name, r.returncode, r.stderr)
-        print(f"  [ok] @progress(wait_free/lock_free) anti-spinlock & weak-memory ordering ({len(cheats)} cheats rejected)")
+        # Round 6 MESI starvation floor: 511:1 starvation of shard 1 stays under max/mean <= 2.0
+        # but must be caught by the minimum-shard starvation floor!
+        starve_p = td / "round6_shard_starve.wky"
+        starve_p.write_text("""\
+@align(64) unique struct S { u64 lock_word; u64 bal; }
+@boundary @effects(sync) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
+pub fn put(u64 id, mut u64 b, u64 d) -> u64 {
+    u64 s = id & 15;
+    if (s == 1 && (id & 4095) != 0) { s = 0; }
+    lock_acquire(1, s);
+    b = b + d;
+    u64 snap = b;
+    lock_release(1, s);
+    return snap;
+}
+""")
+        rs = run([
+            STILL, "--meter-mesi", "put",
+            "--mesi-cores", "4", "--mesi-ops", "256", "--mesi-seed", "1337",
+            "--mesi-min-scaling", "2.5", "--mesi-max-skew", "2.0", "--mesi-no-false-sharing",
+            str(starve_p),
+        ])
+        assert rs.returncode != 0 and "shard starvation detected" in rs.stderr, (rs.returncode, rs.stderr)
+        print(f"  [ok] @progress(wait_free/lock_free) anti-spinlock, dead-CAS, starvation & weak-memory ordering ({len(cheats) + 1} cheats rejected)")
 
 
 def test_delta_and_spec_binder_concurrency():

@@ -66,6 +66,8 @@ private def checkCompiledExec (env : Environment) (name : Name) : List String :=
     errs := errs.concat s!"implemented_by:{name}->{tgt}"
   if isExtern env name || (getExternAttrData? env name).isSome then
     errs := errs.concat s!"extern:{name}"
+  if let some expSym := getExportNameFor? env name then
+    errs := errs.concat s!"export:{name}->{expSym}"
   if isIOUnitInitFn env name || isIOUnitRegularInitFn env name ||
      isIOUnitBuiltinInitFn env name || (getInitFnNameFor? env name).isSome ||
      (getBuiltinInitFnNameFor? env name).isSome then
@@ -78,6 +80,9 @@ private def checkCompiledExec (env : Environment) (name : Name) : List String :=
     for dep in ci.getUsedConstantsAsSet do
       if dep.getRoot == `IO || dep.getRoot == `System then
         errs := errs.concat s!"forbidden_io:{name}->{dep}"
+      if dep == ``dbgTrace || dep == ``dbgTraceVal || dep == ``dbgTraceIfShared ||
+         dep.toString.startsWith "dbgTrace" then
+        errs := errs.concat s!"forbidden_dbg:{name}->{dep}"
   let csimpState := Compiler.CSimp.ext.getState env
   if csimpState.map.contains name then
     errs := errs.concat s!"csimp:{name}"
