@@ -169,9 +169,13 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
     unsigned char *reach = arena_alloc(arena, bc);
     uint64_t *in_mask = arena_alloc(arena, sizeof(*in_mask) * bc);
     uint32_t (*in_shard)[64] = arena_alloc(arena, sizeof(*in_shard) * bc);
+    uint32_t (*in_lk_line)[64] = arena_alloc(arena, sizeof(*in_lk_line) * bc);
+    uint32_t (*in_lk_col)[64] = arena_alloc(arena, sizeof(*in_lk_col) * bc);
     unsigned char *in_lin = arena_alloc(arena, bc);
     memset(reach, 0, bc);
     memset(in_mask, 0, sizeof(*in_mask) * bc);
+    memset(in_lk_line, 0, sizeof(*in_lk_line) * bc);
+    memset(in_lk_col, 0, sizeof(*in_lk_col) * bc);
     for (uint32_t b = 0; b < bc; ++b)
         for (uint32_t k = 0; k < 64; ++k) in_shard[b][k] = MIR_NO_LOCAL;
     memset(in_lin, 0, bc);
@@ -183,8 +187,10 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
         for (uint32_t bi = 0; bi < bc; ++bi) {
             if (!reach[bi]) continue;
             uint64_t mask = in_mask[bi];
-            uint32_t sh_loc[64];
+            uint32_t sh_loc[64], lk_line[64], lk_col[64];
             memcpy(sh_loc, in_shard[bi], sizeof(sh_loc));
+            memcpy(lk_line, in_lk_line[bi], sizeof(lk_line));
+            memcpy(lk_col, in_lk_col[bi], sizeof(lk_col));
             unsigned char lin = in_lin[bi];
             const MirBlock *blk = &fn->blocks[bi];
             for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
@@ -241,12 +247,20 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                     uint64_t bit = 1ULL << (lvl - 1);
                     uint32_t max_h = max_level_in_mask(mask);
                     if (mask & bit) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        rep->sec_line = lk_line[lvl - 1]; rep->sec_col = lk_col[lvl - 1];
+                        rep->sec_msg = "lock first acquired here";
+                        rep->err_hint = "release the lock before re-acquiring or use a strictly higher lock level";
                         snprintf(err_buf, err_cap,
                                  "concurrency: '%s' (line %u) re-acquires already-held lock level %u (self-deadlock)",
                                  fn->name, in->line, lvl);
                         return WKY_CONC_DEADLOCK_ORDER;
                     }
                     if (max_h > 0 && lvl <= max_h) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        rep->sec_line = lk_line[max_h - 1]; rep->sec_col = lk_col[max_h - 1];
+                        rep->sec_msg = "higher lock level acquired here";
+                        rep->err_hint = "acquire locks in strictly ascending level order (lower level first)";
                         snprintf(err_buf, err_cap,
                                  "concurrency: '%s' (line %u) acquires lock level %u while holding higher level %u (deadlock inversion)",
                                  fn->name, in->line, lvl, max_h);
@@ -254,10 +268,14 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                     }
                     mask |= bit;
                     sh_loc[lvl - 1] = in->has_src_path ? in->src_path.root_local : MIR_NO_LOCAL;
+                    lk_line[lvl - 1] = in->line;
+                    lk_col[lvl - 1] = in->col;
                 } else if (in->op == MIR_OP_LOCK_RELEASE) {
                     uint32_t lvl = in->lock_level;
                     uint64_t bit = 1ULL << (lvl - 1);
                     if (!(mask & bit)) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        rep->err_hint = "pair every lock_release(L) with a dominating lock_acquire(L)";
                         snprintf(err_buf, err_cap,
                                  "concurrency: '%s' (line %u) releases lock level %u which is not held",
                                  fn->name, in->line, lvl);
@@ -265,6 +283,10 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                     }
                     uint32_t rel_sh = in->has_src_path ? in->src_path.root_local : MIR_NO_LOCAL;
                     if (sh_loc[lvl - 1] != rel_sh) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        rep->sec_line = lk_line[lvl - 1]; rep->sec_col = lk_col[lvl - 1];
+                        rep->sec_msg = "shard lock acquired here";
+                        rep->err_hint = "release the exact same shard index local that was acquired";
                         snprintf(err_buf, err_cap,
                                  "concurrency: '%s' (line %u) releases lock level %u with mismatched shard local (acquired _%u, released _%u)",
                                  fn->name, in->line, lvl, sh_loc[lvl - 1], rel_sh);
@@ -272,6 +294,8 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                     }
                     mask &= ~bit;
                     sh_loc[lvl - 1] = MIR_NO_LOCAL;
+                    lk_line[lvl - 1] = 0;
+                    lk_col[lvl - 1] = 0;
                     lin = 1; /* Lock fast path: balanced lock acquire->release auto-discharges linearization! */
                 } else if (in->op == MIR_OP_LINEARIZE) {
                     lin = 1;
@@ -328,6 +352,8 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                         reach[dst] = 1;
                         in_mask[dst] = mask;
                         memcpy(in_shard[dst], sh_loc, sizeof(sh_loc));
+                        memcpy(in_lk_line[dst], lk_line, sizeof(lk_line));
+                        memcpy(in_lk_col[dst], lk_col, sizeof(lk_col));
                         in_lin[dst] = lin;
                         changed = 1;
                     } else {
@@ -2016,6 +2042,41 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
     return WKY_CONC_OK;
 }
 
+static void enrich_conc_error(const MirModule *mod, const MirFunc *fn,
+                              WkyConcReport *rep, char *err_buf, size_t err_cap) {
+    if (!err_buf || !err_cap) return;
+    const char *file = (mod && mod->source_file) ? mod->source_file
+                     : (mod && mod->name ? mod->name : "<wky>");
+    uint32_t ln = rep->err_line;
+    if (!ln) {
+        const char *lp = strstr(err_buf, "(line ");
+        if (lp) ln = (uint32_t)strtoul(lp + 6, NULL, 10);
+    }
+    if (!ln && fn) ln = fn->line;
+    uint32_t cl = rep->err_col ? rep->err_col : (fn && fn->col ? fn->col : 1u);
+    rep->err_file = file;
+    rep->err_line = ln;
+    rep->err_col = cl;
+    rep->err_func = fn ? fn->name : "";
+
+    char orig[1024];
+    snprintf(orig, sizeof(orig), "%s", err_buf);
+    size_t pos = 0;
+    if (ln > 0)
+        pos += (size_t)snprintf(err_buf + pos, err_cap - pos, "%s:%u:%u: %s", file, ln, cl, orig);
+    else
+        pos += (size_t)snprintf(err_buf + pos, err_cap - pos, "%s: %s", file, orig);
+    if (rep->sec_line > 0 && pos + 32 < err_cap) {
+        pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
+                                "\n  note: %s at %s:%u:%u",
+                                rep->sec_msg ? rep->sec_msg : "conflicting lock site",
+                                file, rep->sec_line, rep->sec_col ? rep->sec_col : 1u);
+    }
+    if (rep->err_hint && pos + 16 < err_cap) {
+        (void)snprintf(err_buf + pos, err_cap - pos, "\n  hint: %s", rep->err_hint);
+    }
+}
+
 WkyConcStatus wky_concurrency_verify_module(Arena *arena,
                                             const MirModule *mod,
                                             WkyConcReport *report_out,
@@ -2039,6 +2100,7 @@ WkyConcStatus wky_concurrency_verify_module(Arena *arena,
     for (uint32_t i = 0; i < fn_count; ++i) {
         WkyConcStatus st = compute_lock_summary_dfs(mod, sums, fn_count, &sums[i], err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            enrich_conc_error(mod, sums[i].fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }
@@ -2049,16 +2111,19 @@ WkyConcStatus wky_concurrency_verify_module(Arena *arena,
         rep.funcs_checked++;
         WkyConcStatus st = check_func_locks_and_lin(arena, fn, sums, fn_count, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }
         st = check_lock_and_wait_free(arena, mod, fn, sums, fn_count, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }
         st = check_sharded_func(arena, mod, fn, sums, fn_count, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }

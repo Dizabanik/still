@@ -266,7 +266,7 @@ static void print_struct(Buf *b, const MirStruct *s) {
     buf_printf(b, "}\n");
 }
 
-static void print_func_into(Buf *b, const MirFunc *fn) {
+static void print_func_sig_into(Buf *b, const MirFunc *fn) {
     buf_printf(b, "%sfn %s(", fn->is_pub ? "pub " : "", fn->name);
     for (uint32_t i = 0; i < fn->param_count; ++i) {
         if (i) buf_printf(b, ", ");
@@ -317,12 +317,18 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
     if (a->is_asm_verified && a->asm_verified_arch)
         buf_printf(b, ",asmv=%s:%s", a->asm_verified_arch, a->asm_verified_hex ? a->asm_verified_hex : "");
     if (a->experiment_expires) buf_printf(b, ",exp=%s", a->experiment_expires);
-    buf_printf(b, ") {\n");
-    if (fn->requires_expr)   buf_printf(b, "  @requires(%s);\n", fn->requires_expr);
-    if (fn->ensures_expr)    buf_printf(b, "  @ensures(%s);\n", fn->ensures_expr);
-    if (fn->inv_expr)        buf_printf(b, "  @inv(%s);\n", fn->inv_expr);
-    if (fn->decreases_expr)  buf_printf(b, "  @decreases(%s);\n", fn->decreases_expr);
-    if (fn->unique_mod_expr) buf_printf(b, "  @unique_mod(%s);\n", fn->unique_mod_expr);
+    buf_printf(b, ")");
+    if (fn->requires_expr)   buf_printf(b, "\n  @requires(%s);", fn->requires_expr);
+    if (fn->ensures_expr)    buf_printf(b, "\n  @ensures(%s);", fn->ensures_expr);
+    if (fn->inv_expr)        buf_printf(b, "\n  @inv(%s);", fn->inv_expr);
+    if (fn->decreases_expr)  buf_printf(b, "\n  @decreases(%s);", fn->decreases_expr);
+    if (fn->unique_mod_expr) buf_printf(b, "\n  @unique_mod(%s);", fn->unique_mod_expr);
+    buf_printf(b, "\n");
+}
+
+static void print_func_into(Buf *b, const MirFunc *fn) {
+    print_func_sig_into(b, fn);
+    buf_printf(b, "{\n");
     for (uint32_t i = 0; i < fn->local_count; ++i) {
         const MirLocal *l = &fn->locals[i];
         buf_printf(b, "  local _%u (%s): ", l->id, l->name);
@@ -407,6 +413,20 @@ char *mir_print_func(Arena *arena, const MirFunc *fn) {
     Buf b;
     buf_init(&b, arena);
     print_func_into(&b, fn);
+    return b.buf;
+}
+
+char *mir_print_func_sig(Arena *arena, const MirFunc *fn) {
+    Buf b;
+    buf_init(&b, arena);
+    print_func_sig_into(&b, fn);
+    return b.buf;
+}
+
+char *mir_print_struct(Arena *arena, const MirStruct *s) {
+    Buf b;
+    buf_init(&b, arena);
+    print_struct(&b, s);
     return b.buf;
 }
 

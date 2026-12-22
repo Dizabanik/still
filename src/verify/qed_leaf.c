@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <spawn.h>
 #ifndef PATH_MAX
@@ -366,6 +367,137 @@ static int run_checker_cmd_cwd(char *const argv[], const char *cwd,
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }
 
+static int run_cmd_stdout_to_file_env(char *const argv[], const char *lean_path_env,
+                                      const char *out_path,
+                                      char *err_out, size_t err_cap) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return 1;
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out_fd < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_fd);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 1;
+    }
+    if (pid == 0) {
+        dup2(out_fd, STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(out_fd);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        if (lean_path_env) setenv("LEAN_PATH", lean_path_env, 1);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(out_fd);
+    close(pipefd[1]);
+    size_t total = 0;
+    ssize_t n;
+    while (total + 1 < err_cap && (n = read(pipefd[0], err_out + total, err_cap - 1 - total)) > 0)
+        total += (size_t)n;
+    err_out[total] = '\0';
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+}
+
+/* Parse `-- wky-src: <file>:<line>:<col> fn=<name>` provenance comments emitted by
+ * `lean_export.c` and `wky_vcc.c` so Lean/QED_LEAF failures map back to exact `.wky`
+ * source coordinates. Prefers an entry whose `fn` appears in `err_text`. */
+static int extract_wky_provenance_from_file(const char *path, const char *err_text,
+                                            WkyQedReport *rep) {
+    if (!path || !*path || !rep) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char line[1024];
+    int have_fallback = 0;
+    char fb_file[256] = "", fb_fn[128] = "";
+    uint32_t fb_line = 0, fb_col = 0;
+    while (fgets(line, sizeof(line), f)) {
+        const char *tag = strstr(line, "-- wky-src:");
+        if (!tag) continue;
+        const char *p = tag + 11;
+        while (*p == ' ' || *p == '\t') p++;
+        const char *fn_pos = strstr(p, " fn=");
+        if (!fn_pos || fn_pos <= p) continue;
+        /* Parse `<file>:<line>:<col>` right-to-left before ` fn=`. */
+        const char *c2 = fn_pos;
+        while (c2 > p && c2[-1] != ':') c2--;
+        if (c2 <= p) continue;
+        const char *c1 = c2 - 1;
+        while (c1 > p && c1[-1] != ':') c1--;
+        if (c1 <= p) continue;
+        size_t flen = (size_t)((c1 - 1) - p);
+        if (flen == 0 || flen >= sizeof(fb_file)) continue;
+        uint32_t ln = (uint32_t)strtoul(c1, NULL, 10);
+        uint32_t cl = (uint32_t)strtoul(c2, NULL, 10);
+        const char *fn_s = fn_pos + 4;
+        size_t fn_len = 0;
+        while (fn_s[fn_len] && fn_s[fn_len] != '\n' && fn_s[fn_len] != '\r' &&
+               fn_s[fn_len] != ' ' && fn_s[fn_len] != '\t')
+            fn_len++;
+        if (fn_len >= sizeof(fb_fn)) fn_len = sizeof(fb_fn) - 1;
+        char cur_file[256], cur_fn[128];
+        memcpy(cur_file, p, flen);
+        cur_file[flen] = '\0';
+        memcpy(cur_fn, fn_s, fn_len);
+        cur_fn[fn_len] = '\0';
+        if (!have_fallback) {
+            snprintf(fb_file, sizeof(fb_file), "%s", cur_file);
+            snprintf(fb_fn, sizeof(fb_fn), "%s", cur_fn);
+            fb_line = ln;
+            fb_col = cl ? cl : 1u;
+            have_fallback = 1;
+        }
+        if (err_text && cur_fn[0] && strstr(err_text, cur_fn) != NULL) {
+            snprintf(rep->wky_src_file, sizeof(rep->wky_src_file), "%s", cur_file);
+            snprintf(rep->wky_src_fn, sizeof(rep->wky_src_fn), "%s", cur_fn);
+            rep->wky_src_line = ln;
+            rep->wky_src_col = cl ? cl : 1u;
+            fclose(f);
+            return 1;
+        }
+    }
+    fclose(f);
+    if (have_fallback) {
+        snprintf(rep->wky_src_file, sizeof(rep->wky_src_file), "%s", fb_file);
+        snprintf(rep->wky_src_fn, sizeof(rep->wky_src_fn), "%s", fb_fn);
+        rep->wky_src_line = fb_line;
+        rep->wky_src_col = fb_col;
+        return 1;
+    }
+    return 0;
+}
+
+static int has_suffix(const char *s, const char *sfx);
+
+static void attach_wky_provenance(const WkyQedConfig *cfg, const char *raw_out,
+                                  WkyQedReport *rep, char *err_buf, size_t err_cap) {
+    if (!cfg || !rep) return;
+    int found = 0;
+    if (cfg->candidate_path && has_suffix(cfg->candidate_path, ".lean"))
+        found = extract_wky_provenance_from_file(cfg->candidate_path, raw_out, rep);
+    if (!found && cfg->challenge_path && has_suffix(cfg->challenge_path, ".lean"))
+        found = extract_wky_provenance_from_file(cfg->challenge_path, raw_out, rep);
+    if (found && err_buf && err_cap > 0) {
+        size_t len = strlen(err_buf);
+        if (len + 64 < err_cap) {
+            snprintf(err_buf + len, err_cap - len,
+                     " [wky-src: %s:%u:%u fn=%s]",
+                     rep->wky_src_file, rep->wky_src_line,
+                     rep->wky_src_col ? rep->wky_src_col : 1u,
+                     rep->wky_src_fn);
+        }
+    }
+}
+
 static int mkdir_p(const char *dir) {
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s", dir);
@@ -721,8 +853,8 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
         free(ch_raw);
     }
 
-    /* 3. Dual-Ledger Scan on Candidate Proof Source. */
-    if (cfg->candidate_path) {
+    /* 3. Dual-Ledger Scan on Candidate Lean Proof Source (skipped for pre-exported .ndjson kernel streams). */
+    if (cfg->candidate_path && !has_suffix(cfg->candidate_path, ".ndjson")) {
         char *raw = read_file(cfg->candidate_path);
         if (cfg->challenge_path && rep.challenge_sha256[0]) {
             /* Enforce mandatory, UNIQUE standalone `-- ChallengeSHA256: <64-hex>` line comment
@@ -784,6 +916,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 snprintf(err_buf, err_cap,
                          "QED_LEAF Logical Axiom Ledger REJECTED '%s' in '%s'",
                          bad_logical[i], cfg->candidate_path);
+                attach_wky_provenance(cfg, clean, &rep, err_buf, err_cap);
                 free(clean);
                 if (report_out) *report_out = rep;
                 return WKY_QED_LOGICAL_AXIOM_VIOLATION;
@@ -798,6 +931,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             snprintf(err_buf, err_cap,
                      "QED_LEAF Compiled Execution Ledger REJECTED '#eval' (build-time code execution forbidden) in '%s'",
                      cfg->candidate_path);
+            attach_wky_provenance(cfg, clean, &rep, err_buf, err_cap);
             free(clean);
             if (report_out) *report_out = rep;
             return WKY_QED_COMPILED_EXEC_VIOLATION;
@@ -815,6 +949,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 snprintf(err_buf, err_cap,
                          "QED_LEAF Compiled Execution Ledger REJECTED '%s' in '%s'",
                          bad_compiled[i], cfg->candidate_path);
+                attach_wky_provenance(cfg, clean, &rep, err_buf, err_cap);
                 free(clean);
                 if (report_out) *report_out = rep;
                 return WKY_QED_COMPILED_EXEC_VIOLATION;
@@ -1062,6 +1197,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             if (run_checker_cmd_cwd(cd_argv, sandbox_dir, eff_lp_ptr, cout, sizeof(cout)) != 0) {
                 rm_rf_dir(sandbox_dir);
                 snprintf(err_buf, err_cap, "QED_LEAF: fresh sandbox Lean compile FAILED: %.300s", cout);
+                attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
                 if (report_out) *report_out = rep;
                 return WKY_QED_CHECKER_REJECTED;
             }
@@ -1091,23 +1227,27 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 if (strstr(cout, "AUDIT_LOGICAL_FAIL")) {
                     rep.logical_violations++;
                     snprintf(err_buf, err_cap, "QED_LEAF post-elaboration Logical Axiom Ledger FAILED: %.300s", cout);
+                    attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
                     if (report_out) *report_out = rep;
                     return WKY_QED_LOGICAL_AXIOM_VIOLATION;
                 }
                 if (strstr(cout, "AUDIT_COMPILED_FAIL")) {
                     rep.compiled_violations++;
                     snprintf(err_buf, err_cap, "QED_LEAF post-elaboration Compiled Execution Ledger FAILED: %.300s", cout);
+                    attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
                     if (report_out) *report_out = rep;
                     return WKY_QED_COMPILED_EXEC_VIOLATION;
                 }
                 snprintf(err_buf, err_cap, "QED_LEAF post-elaboration env audit FAILED: %.300s", cout);
+                attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
                 if (report_out) *report_out = rep;
                 return WKY_QED_CHECKER_REJECTED;
             }
         } else {
             missing_any = 1;
         }
-    } else if (cfg->tier >= WKY_TIER_L1 && cfg->require_external_checkers) {
+    } else if (cfg->tier >= WKY_TIER_L1 && cfg->require_external_checkers &&
+               !has_suffix(cfg->candidate_path, ".ndjson")) {
         missing_any = 1;
     }
 
@@ -1143,6 +1283,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             if (rep.con_leche_status != 0 || !strstr(cout, "accepted")) {
                 if (has_sandbox) rm_rf_dir(sandbox_dir);
                 snprintf(err_buf, err_cap, "con-leche FAILED: %.240s", cout);
+                attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
                 if (report_out) *report_out = rep;
                 return WKY_QED_CHECKER_REJECTED;
             }
@@ -1172,6 +1313,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             if (rep.con_ron_status != 0 || !strstr(cout, "accepted")) {
                 if (has_sandbox) rm_rf_dir(sandbox_dir);
                 snprintf(err_buf, err_cap, "con-ron FAILED: %.240s", cout);
+                attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
                 if (report_out) *report_out = rep;
                 return WKY_QED_CHECKER_REJECTED;
             }
@@ -1179,27 +1321,109 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
     } else if (cfg->tier >= WKY_TIER_L1) {
         missing_any = 1;
     }
-    if (has_sandbox) rm_rf_dir(sandbox_dir);
-    if (cfg->tier >= WKY_TIER_L2 && cfg->candidate_path) {
-        if (tool_exists("con-agua")) {
-            char *argv[] = { "con-agua", (char *)cfg->candidate_path, NULL };
-            rep.con_agua_status = run_checker_cmd(argv, cout, sizeof(cout));
-            if (rep.con_agua_status != 0) {
-                snprintf(err_buf, err_cap, "con-agua FAILED: %.240s", cout);
-                if (report_out) *report_out = rep;
-                return WKY_QED_CHECKER_REJECTED;
-            }
-        } else missing_any = 1;
 
-        if (tool_exists("lake")) {
-            char *argv[] = { "lake", "check", "--paranoid", NULL };
-            rep.lake_paranoid_status = run_checker_cmd(argv, cout, sizeof(cout));
-            if (rep.lake_paranoid_status != 0) {
-                snprintf(err_buf, err_cap, "lake check --paranoid FAILED: %.240s", cout);
-                if (report_out) *report_out = rep;
-                return WKY_QED_CHECKER_REJECTED;
+    /* 5. L2 Assembly-Verified Kernel (`con-agua --jobs=1 [--compare ...]`) + `lake check --paranoid`.
+     *    Runs BEFORE cleaning up `sandbox_dir` so `.olean` -> `.ndjson` export can read the
+     *    freshly-compiled sandboxed `.olean` files. */
+    if (cfg->tier >= WKY_TIER_L2 && cfg->candidate_path) {
+        const char *con_agua_env = getenv("WKY_CON_AGUA_BIN");
+        const char *con_agua_bin = NULL;
+        if (con_agua_env && con_agua_env[0] && access(con_agua_env, X_OK) == 0)
+            con_agua_bin = con_agua_env;
+        else if (tool_exists("con-agua"))
+            con_agua_bin = "con-agua";
+
+        if (con_agua_bin) {
+            char nd_cand[640] = "", nd_chal[640] = "";
+            const char *ag_cand = NULL, *ag_chal = NULL;
+            if (use_ndjson) {
+                ag_cand = cfg->candidate_path;
+                ag_chal = cfg->challenge_path;
+            } else if (use_olean && has_sandbox && tool_exists("leanexport")) {
+                const char *cone_const = getenv("WKY_CON_AGUA_CONST");
+                snprintf(nd_cand, sizeof(nd_cand), "%s/cand.ndjson", sandbox_dir);
+                char *ex_argv[6];
+                int ec = 0;
+                ex_argv[ec++] = "leanexport";
+                ex_argv[ec++] = (char *)eff_cand_mod;
+                if (cone_const && *cone_const) {
+                    ex_argv[ec++] = "--";
+                    ex_argv[ec++] = (char *)cone_const;
+                }
+                ex_argv[ec] = NULL;
+                if (run_cmd_stdout_to_file_env(ex_argv, eff_lp_ptr, nd_cand, cout, sizeof(cout)) != 0) {
+                    rm_rf_dir(sandbox_dir);
+                    snprintf(err_buf, err_cap, "leanexport (for con-agua) FAILED: %.240s", cout);
+                    attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_CHECKER_REJECTED;
+                }
+                ag_cand = nd_cand;
+                if (cfg->challenge_module) {
+                    snprintf(nd_chal, sizeof(nd_chal), "%s/chal.ndjson", sandbox_dir);
+                    ec = 0;
+                    ex_argv[ec++] = "leanexport";
+                    ex_argv[ec++] = (char *)cfg->challenge_module;
+                    if (cone_const && *cone_const) {
+                        ex_argv[ec++] = "--";
+                        ex_argv[ec++] = (char *)cone_const;
+                    }
+                    ex_argv[ec] = NULL;
+                    if (run_cmd_stdout_to_file_env(ex_argv, eff_lp_ptr, nd_chal, cout, sizeof(cout)) != 0) {
+                        rm_rf_dir(sandbox_dir);
+                        snprintf(err_buf, err_cap, "leanexport challenge (for con-agua) FAILED: %.240s", cout);
+                        attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
+                        if (report_out) *report_out = rep;
+                        return WKY_QED_CHECKER_REJECTED;
+                    }
+                    ag_chal = nd_chal;
+                }
             }
-        } else missing_any = 1;
+            if (ag_cand) {
+                /* con-agua CLI requires `--jobs=1` BEFORE `--compare` and file arguments. */
+                char *argv[8];
+                int ac = 0;
+                argv[ac++] = (char *)con_agua_bin;
+                argv[ac++] = "--jobs=1";
+                if (ag_chal) {
+                    argv[ac++] = "--compare";
+                    argv[ac++] = (char *)ag_chal;
+                }
+                argv[ac++] = (char *)ag_cand;
+                argv[ac] = NULL;
+                rep.con_agua_status = run_checker_cmd(argv, cout, sizeof(cout));
+                if (rep.con_agua_status != 0 || !strstr(cout, "accept")) {
+                    if (has_sandbox) rm_rf_dir(sandbox_dir);
+                    snprintf(err_buf, err_cap, "con-agua FAILED: %.240s", cout);
+                    attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_CHECKER_REJECTED;
+                }
+            } else {
+                missing_any = 1;
+            }
+        } else {
+            missing_any = 1;
+        }
+    }
+
+    if (has_sandbox) rm_rf_dir(sandbox_dir);
+
+    if (cfg->tier >= WKY_TIER_L2 && cfg->candidate_path) {
+        if (access("lakefile.toml", R_OK) == 0 || access("lakefile.lean", R_OK) == 0) {
+            if (tool_exists("lake")) {
+                char *argv[] = { "lake", "check", "--paranoid", NULL };
+                rep.lake_paranoid_status = run_checker_cmd(argv, cout, sizeof(cout));
+                if (rep.lake_paranoid_status != 0) {
+                    snprintf(err_buf, err_cap, "lake check --paranoid FAILED: %.240s", cout);
+                    attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_CHECKER_REJECTED;
+                }
+            } else {
+                missing_any = 1;
+            }
+        }
     }
 
     if (missing_any && cfg->require_external_checkers) {

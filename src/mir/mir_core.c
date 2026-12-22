@@ -509,6 +509,7 @@ uint32_t mir_add_local(MirModule *m, MirFunc *fn, const char *name, MirType *typ
     l->param_mode = is_param ? mode : MIR_MODE_COPY;
     l->is_param = is_param ? 1 : 0;
     l->decl_line = decl_line;
+    l->decl_col = (int)m->cur_build_col;
     if (is_param) {
         MirParam *params = arena_alloc(m->arena, sizeof(*params) * (fn->param_count + 1));
         if (fn->param_count) memcpy(params, fn->params, sizeof(*params) * fn->param_count);
@@ -547,6 +548,7 @@ MirInst *mir_emit(MirModule *m, MirFunc *fn, uint32_t block_id, MirInst inst) {
         b->insts = grown;
         b->inst_cap = next_cap;
     }
+    if (!inst.col && m) inst.col = m->cur_build_col;
     MirInst *slot = &b->insts[b->inst_count++];
     *slot = inst;
     return slot;
@@ -708,12 +710,20 @@ void mir_diag_init(MirDiagList *list, Arena *arena) {
     list->count = 0;
 }
 
-void mir_diag_add(MirDiagList *list, MirDiagCode code, uint32_t line,
-                  const char *func_name, const char *message, const char *note) {
+void mir_diag_add_span(MirDiagList *list, MirDiagCode code,
+                       uint32_t line, uint32_t col,
+                       uint32_t secondary_line, uint32_t secondary_col,
+                       const char *secondary_msg,
+                       const char *func_name, const char *message, const char *note) {
     if (!list) return;
     MirDiagnostic *d = arena_alloc(list->arena, sizeof(*d));
+    memset(d, 0, sizeof(*d));
     d->code = code;
     d->line = line;
+    d->col = col;
+    d->secondary_line = secondary_line;
+    d->secondary_col = secondary_col;
+    d->secondary_msg = secondary_msg ? arena_strdup(list->arena, secondary_msg) : NULL;
     d->func_name = func_name ? arena_strdup(list->arena, func_name) : "";
     d->message = message ? arena_strdup(list->arena, message) : "";
     d->note = note ? arena_strdup(list->arena, note) : NULL;
@@ -722,4 +732,9 @@ void mir_diag_add(MirDiagList *list, MirDiagCode code, uint32_t line,
     else list->head = d;
     list->tail = d;
     list->count++;
+}
+
+void mir_diag_add(MirDiagList *list, MirDiagCode code, uint32_t line,
+                  const char *func_name, const char *message, const char *note) {
+    mir_diag_add_span(list, code, line, 0, 0, 0, NULL, func_name, message, note);
 }

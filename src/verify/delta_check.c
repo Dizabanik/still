@@ -772,6 +772,9 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         }
 
         DxSubst proj_subst = { .name = "ret", .expr = proj_node };
+        const char *fsrc = new_mod->source_file ? new_mod->source_file : "<wky>";
+        uint32_t fln = new_f->line;
+        uint32_t fcl = new_f->col ? new_f->col : 1u;
         char ce[512] = "";
         WkyDeltaStatus st = check_equiv(
             arena, new_mod->strict_cert, use_math_int, old_vars, old_pc, 0, new_ret_s, fvars, fcount,
@@ -780,8 +783,8 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         if (st != WKY_DELTA_OK) {
             if (st == WKY_DELTA_REJECTED)
                 snprintf(err_buf, err_cap,
-                         "[%s] %s: drop_inputs delta is NOT bidirectionally exact (counterexample: %s)",
-                         anchor_label, old_f->name, ce);
+                         "%s:%u:%u: [%s] %s: drop_inputs delta is NOT bidirectionally exact (old @requires(%s) vs new @requires(%s), counterexample: %s)\n  hint: preserve the original @requires domain or declare the exact dropped inputs via `drop_inputs: ...;` in a .wdelta file",
+                         fsrc, fln, fcl, anchor_label, old_f->name, p_old_s, p_new_s, ce);
             return st;
         }
         ce[0] = '\0';
@@ -793,8 +796,8 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         if (st != WKY_DELTA_OK) {
             if (st == WKY_DELTA_REJECTED)
                 snprintf(err_buf, err_cap,
-                         "[%s] %s: relax_outputs delta is NOT bidirectionally exact (counterexample: %s)",
-                         anchor_label, old_f->name, ce);
+                         "%s:%u:%u: [%s] %s: relax_outputs delta is NOT bidirectionally exact (old @ensures(%s) vs new @ensures(%s), counterexample: %s)\n  hint: preserve the original @ensures postcondition or declare the exact relaxation via `relax_outputs: ...;` in a .wdelta file",
+                         fsrc, fln, fcl, anchor_label, old_f->name, q_old_s, q_new_s, ce);
             return st;
         }
 
@@ -804,7 +807,9 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
             print_delta_card(card_out, anchor_label, new_f, new_mod->strict_cert, fd, drop_s, relax_s, issues, weakened);
         }
         if (weakened) {
-            snprintf(err_buf, err_cap, "[%s] %s: %s", anchor_label, new_f->name, issues);
+            snprintf(err_buf, err_cap,
+                     "%s:%u:%u: [%s] %s: %s\n  hint: boundary Assurance Tuple attributes cannot be weakened without an approved release-epoch update",
+                     fsrc, fln, fcl, anchor_label, new_f->name, issues);
             return WKY_DELTA_REJECTED;
         }
     }

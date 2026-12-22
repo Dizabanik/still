@@ -28,6 +28,12 @@ typedef struct WkyAsmReport {
     uint32_t funcs_checked;
     uint64_t worst_stack_bytes;
     const char *worst_func;
+    /* Populated on violation for exact .wky file:line:col + JSON diagnostics. */
+    const char *err_file;
+    uint32_t err_line;
+    uint32_t err_col;
+    const char *err_func;
+    const char *err_hint;
 } WkyAsmReport;
 
 /* Check disassembled object text directly (supports ARM64 & x86-64).

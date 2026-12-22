@@ -202,6 +202,12 @@ add_test(NAME phase5-vcc COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase5_vcc.py $<TARGET_FILE:still>)
 add_test(NAME vcc-isa-lockstep COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_vcc_isa_lockstep.py $<TARGET_FILE:still>)
+add_test(NAME trap-elision COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_trap_elision.py $<TARGET_FILE:still>)
+add_test(NAME latency-gate COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_latency_gate.py $<TARGET_FILE:still>)
+add_test(NAME diagnostics COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_diagnostics.py $<TARGET_FILE:still>)
 add_test(NAME check-mode COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_check_mode.py $<TARGET_FILE:still>)
 add_test(NAME tooling COMMAND ${Python3_EXECUTABLE}

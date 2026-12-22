@@ -352,10 +352,17 @@ typedef struct MirCallArg {
     uint32_t capture_root_count;
 } MirCallArg;
 
+/* Per-instruction proof flags (set ONLY by contract_check.c when discharged). */
+enum {
+    MIR_INSN_PROVED_TRAP_FREE = 1u << 0
+};
+
 struct MirInst {
     MirOpcode op;
     MirSubOp sub_op;
     uint32_t line;
+    uint32_t col;               /* 1-based source column (0 if unavailable) */
+    uint32_t proof_flags;       /* MIR_INSN_PROVED_TRAP_FREE — NEVER set under --draft or unverified builds */
     uint32_t dst_local;         /* MIR_NO_LOCAL if none */
     MirPath dst_path;           /* used by REINIT / STORE / VEC_PUSH / ORIGIN_JOIN */
     MirPath src_path;           /* primary source path */
@@ -391,6 +398,7 @@ typedef enum {
 typedef struct MirTerm {
     MirTermKind kind;
     uint32_t line;
+    uint32_t col;
     uint32_t cond_local;        /* for COND_BR */
     uint32_t target;            /* BR / then block */
     uint32_t else_target;       /* COND_BR else block */
@@ -420,6 +428,7 @@ struct MirLocal {
     int is_temp;
     int is_global;
     int decl_line;
+    int decl_col;
 };
 
 struct MirParam {
@@ -432,6 +441,7 @@ struct MirParam {
 struct MirFunc {
     const char *name;
     uint32_t line;
+    uint32_t col;
     int is_pub;
     int is_extern;
     int is_unsafe;
@@ -488,10 +498,14 @@ typedef struct MirGlobal {
 struct MirModule {
     Arena *arena;
     const char *name;
+    const char *source_file;    /* primary .wky source path for diagnostics & Lean provenance */
     const char *package_name;
     int is_spec_package;
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
+    int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
+    int contracts_verified;     /* 1 ONLY after wky_verify_module_contracts returns WKY_CONTRACT_OK */
     int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
+    uint32_t cur_build_col;     /* transient parser column while lowering AST -> MIR */
     const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
     MirGlobal *globals;
     uint32_t global_count;
@@ -510,8 +524,13 @@ struct MirModule {
 struct MirDiagnostic {
     MirDiagCode code;
     uint32_t line;
+    uint32_t col;
+    uint32_t secondary_line;
+    uint32_t secondary_col;
+    const char *file;
     const char *func_name;
     const char *message;
+    const char *secondary_msg;
     const char *note;
     struct MirDiagnostic *next;
 };
@@ -585,6 +604,11 @@ int mir_origin_equal(const MirOrigin *a, const MirOrigin *b);
 void mir_diag_init(MirDiagList *list, Arena *arena);
 void mir_diag_add(MirDiagList *list, MirDiagCode code, uint32_t line,
                   const char *func_name, const char *message, const char *note);
+void mir_diag_add_span(MirDiagList *list, MirDiagCode code,
+                       uint32_t line, uint32_t col,
+                       uint32_t secondary_line, uint32_t secondary_col,
+                       const char *secondary_msg,
+                       const char *func_name, const char *message, const char *note);
 
 /* --- Symbolic disjointness (mir_disjoint.c) --- */
 /* Returns: 1 = proved disjoint, 0 = proved overlapping, -1 = unknown. */
@@ -597,6 +621,8 @@ uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn);
 uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn);
 char *mir_print_module(Arena *arena, const MirModule *m);
 char *mir_print_func(Arena *arena, const MirFunc *fn);
+char *mir_print_func_sig(Arena *arena, const MirFunc *fn);
+char *mir_print_struct(Arena *arena, const MirStruct *s);
 void mir_hash_func(const MirModule *m, const MirFunc *fn, char out_hex[65]);
 void mir_hash_module(const MirModule *m, char out_hex[65]);
 

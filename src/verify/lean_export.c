@@ -189,6 +189,10 @@ int wky_emit_lean_challenge(Arena *arena,
         }
 
         char tbuf[64];
+        /* Emit .wky source provenance comment for Lean failure diagnostics. */
+        fprintf(mf, "-- wky-src: %s:%u:%u fn=%s\n",
+                spec_mod->source_file ? spec_mod->source_file : "<wky>",
+                fn->line, fn->col ? fn->col : 1u, fn->name);
         /* Emit opaque spec predicate signatures (enforces Challenge/Solution split). */
         fprintf(mf, "def %s_pre", fn->name);
         for (uint32_t i = 0; i < pc; ++i)

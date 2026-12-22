@@ -171,6 +171,7 @@ static int verify_spec_package_for_impl(Arena *a, const char *impl_manifest,
 		free(spec_src);
 		return 0;
 	}
+	still_diag_set_source(spec_src, (int)strlen(spec_src));
 	MirDiagList sdiags;
 	mir_diag_init(&sdiags, a);
 	MirModule *smir = mir_build_from_ast(a, spec_entry, sroot, &sdiags);
@@ -189,9 +190,91 @@ static int verify_spec_package_for_impl(Arena *a, const char *impl_manifest,
 	return 1;
 }
 
+static void emit_verify_diag_json(const char *category, const char *file,
+                                  uint32_t line, uint32_t col,
+                                  const char *func_name, const char *message,
+                                  const char *counterexample, const char *hint,
+                                  const char *sec_file, uint32_t sec_line, uint32_t sec_col,
+                                  const char *sec_msg) {
+	FILE *out = stderr;
+	fputs("{\"type\":\"diagnostic\",\"level\":\"error\",\"category\":", out);
+	still_diag_json_string(out, category ? category : "verify");
+	fputs(",\"func\":", out);
+	still_diag_json_string(out, func_name ? func_name : "");
+	fputs(",\"message\":", out);
+	still_diag_json_string(out, message ? message : "");
+	fputs(",\"location\":{\"file\":", out);
+	still_diag_json_string(out, file ? file : "<wky>");
+	fprintf(out, ",\"line\":%u,\"col\":%u}", line, col ? col : 1u);
+	if (sec_line > 0) {
+		fputs(",\"secondary\":{\"file\":", out);
+		still_diag_json_string(out, sec_file ? sec_file : (file ? file : "<wky>"));
+		fprintf(out, ",\"line\":%u,\"col\":%u,\"message\":", sec_line, sec_col ? sec_col : 1u);
+		still_diag_json_string(out, sec_msg ? sec_msg : "");
+		fputc('}', out);
+	}
+	if (counterexample && *counterexample) {
+		fputs(",\"counterexample\":", out);
+		still_diag_json_string(out, counterexample);
+	}
+	if (hint && *hint) {
+		fputs(",\"hint\":", out);
+		still_diag_json_string(out, hint);
+	}
+	fputs("}\n", out);
+}
+
+static void print_source_line_snippet(FILE *out, const char *file_path,
+                                      uint32_t line, uint32_t col) {
+	if (!file_path || line == 0) return;
+	FILE *f = fopen(file_path, "rb");
+	if (!f) return;
+	char buf[512];
+	uint32_t cur = 0;
+	while (fgets(buf, sizeof(buf), f)) {
+		cur++;
+		if (cur == line) {
+			size_t len = strlen(buf);
+			while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+			if (len > 120) len = 120;
+			fprintf(out, "  %4u | %.*s\n", line, (int)len, buf);
+			if (col > 0 && col <= len + 1) {
+				fprintf(out, "       | ");
+				for (uint32_t i = 1; i < col; ++i)
+					fputc(buf[i - 1] == '\t' ? '\t' : ' ', out);
+				fputs("^\n", out);
+			}
+			break;
+		}
+	}
+	fclose(f);
+}
+
+static void parse_loc_prefix(const char *msg, uint32_t *line_out, uint32_t *col_out) {
+	*line_out = 0;
+	*col_out = 0;
+	if (!msg) return;
+	const char *sep = strstr(msg, ": ");
+	if (!sep) return;
+	const char *c2 = sep;
+	while (c2 > msg && c2[-1] != ':') c2--;
+	if (c2 <= msg) return;
+	const char *c1 = c2 - 1;
+	while (c1 > msg && c1[-1] != ':') c1--;
+	if (c1 <= msg) return;
+	char *e1 = NULL, *e2 = NULL;
+	unsigned long l = strtoul(c1, &e1, 10);
+	unsigned long c = strtoul(c2, &e2, 10);
+	if (e1 == c2 - 1 && e2 == sep && l > 0) {
+		*line_out = (uint32_t)l;
+		*col_out = (uint32_t)c;
+	}
+}
+
 static MirModule *load_and_build_mir(Arena *a, const char *path, int strict_cert,
                                      const char *today_iso, MirDiagList *diags) {
 	char *src = expand_imports(path, a);
+	still_diag_set_source(src, (int)strlen(src));
 	Lexer lex;
 	lexer_init(&lex, src, a, arena_strdup(a, path));
 	Parser p;
@@ -255,7 +338,12 @@ static void usage(const char *prog) {
            "  --vcc-verify-cert <file>   Lean 4 certificate file checked against --vcc-verify-obj\n"
            "  --manifest <wky.toml>      optional project manifest (recommended for *-spec/*-impl projects)\n"
            "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
+           "  --draft                    draft mode: keep all runtime traps and forbid trap elision / nsw / nuw\n"
            "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
+           "  --no-vc-cache              disable per-function content-addressed VC cache (.wky-cache/shards/)\n"
+           "  --vc-cache-dir=<path>      override per-function VC cache shard directory\n"
+           "  --vc-cache-stats           print per-function VC cache hit/miss summary\n"
+           "  --diag-json                emit structured JSON diagnostics (alias for --diagnostic-format=json)\n"
            "  --check-genesis            verify day-one spec strength (uniqueness, OkEq, stubs, domain projection)\n"
            "  --genesis-file <file.wgen> Genesis domain/error/refined-type projection sidecar\n"
            "  --asm-gate                 verify post-O3 machine code (traps, stack budget, @secret CT)\n"
@@ -343,7 +431,11 @@ int main(int argc, char **argv) {
 	int build_mir = 0;
 	const char *manifest_path = NULL;
 	int strict_cert = 0;
+	int draft_mode = 0;
 	int verify_contracts = 0;
+	int vc_cache_enable = 1;
+	const char *vc_cache_dir = NULL;
+	int vc_cache_stats = 0;
 	int check_genesis = 0;
 	const char *genesis_file = NULL;
 	int asm_gate = 0;
@@ -471,8 +563,20 @@ int main(int argc, char **argv) {
             manifest_path = argv[++i];
         } else if (strcmp(argv[i], "--strict-cert") == 0) {
             strict_cert = 1;
+        } else if (strcmp(argv[i], "--draft") == 0) {
+            draft_mode = 1;
         } else if (strcmp(argv[i], "--verify-contracts") == 0) {
             verify_contracts = 1;
+        } else if (strcmp(argv[i], "--no-vc-cache") == 0) {
+            vc_cache_enable = 0;
+        } else if (strncmp(argv[i], "--vc-cache-dir=", 15) == 0) {
+            vc_cache_dir = argv[i] + 15;
+        } else if (strcmp(argv[i], "--vc-cache-dir") == 0 && i + 1 < argc) {
+            vc_cache_dir = argv[++i];
+        } else if (strcmp(argv[i], "--vc-cache-stats") == 0) {
+            vc_cache_stats = 1;
+        } else if (strcmp(argv[i], "--diag-json") == 0) {
+            json_diagnostics = 1;
         } else if (strcmp(argv[i], "--check-genesis") == 0) {
             check_genesis = 1;
         } else if (strcmp(argv[i], "--genesis-file") == 0 && i + 1 < argc) {
@@ -701,7 +805,15 @@ int main(int argc, char **argv) {
 		                                          max_stack_bytes, check_ct, &rep,
 		                                          aerr, sizeof(aerr));
 		if (st != WKY_ASM_OK) {
-			fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)st, aerr);
+			if (json_diagnostics) {
+				emit_verify_diag_json("asm_gate",
+				                      rep.err_file ? rep.err_file : asm_gate_obj,
+				                      rep.err_line, rep.err_col,
+				                      rep.err_func, aerr, NULL, rep.err_hint,
+				                      NULL, 0, 0, NULL);
+			} else {
+				fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)st, aerr);
+			}
 			arena_free(&ag_arena);
 			return 1;
 		}
@@ -778,7 +890,16 @@ int main(int argc, char **argv) {
 		char qerr[1024] = "";
 		WkyQedStatus st = wky_qed_leaf_run(&q_arena, &cfg, &rep, qerr, sizeof(qerr));
 		if (st != WKY_QED_OK) {
-			fprintf(stderr, "still: qed-leaf FAILED (%d): %s\n", (int)st, qerr);
+			if (json_diagnostics) {
+				emit_verify_diag_json("qed_leaf",
+				                      rep.wky_src_file[0] ? rep.wky_src_file
+				                          : (qed_candidate ? qed_candidate : qed_challenge),
+				                      rep.wky_src_line, rep.wky_src_col,
+				                      rep.wky_src_fn[0] ? rep.wky_src_fn : NULL,
+				                      qerr, NULL, NULL, NULL, 0, 0, NULL);
+			} else {
+				fprintf(stderr, "still: qed-leaf FAILED (%d): %s\n", (int)st, qerr);
+			}
 			arena_free(&q_arena);
 			return 1;
 		}
@@ -926,8 +1047,15 @@ int main(int argc, char **argv) {
 		mir_diag_init(&diags, &a);
 		MirModule *mir = mir_build_from_ast(&a, src_path, root, &diags);
 		mir->strict_cert = strict_cert;
+		mir->draft_mode = draft_mode;
 		mir->sanitize_thread = sanitize_thread;
 		mir->today_iso = today_iso;
+		if (strict_cert && draft_mode) {
+			fprintf(stderr, "still: --draft is forbidden under --strict-cert\n");
+			free(expanded);
+			arena_free(&a);
+			return 1;
+		}
 		if (has_active_pkg) {
 			mir->package_name = active_pkg.name;
 			mir->is_spec_package = (active_pkg.kind == WKY_PKG_SPEC);
@@ -946,9 +1074,23 @@ int main(int argc, char **argv) {
 		}
 		if (need_verify && !ok) {
 			for (MirDiagnostic *d = diags.head; d; d = d->next) {
-				fprintf(stderr, "MIR error [%d] in %s (line %u): %s\n",
-				        (int)d->code, d->func_name, d->line, d->message);
-				if (d->note) fprintf(stderr, "  note: %s\n", d->note);
+				const char *df = d->file ? d->file : src_path;
+				uint32_t dc = d->col ? d->col : 1u;
+				if (json_diagnostics) {
+					emit_verify_diag_json("mir", df, d->line, dc, d->func_name,
+					                      d->message, NULL, d->note,
+					                      df, d->secondary_line, d->secondary_col, d->secondary_msg);
+				} else {
+					fprintf(stderr, "%s:%u:%u: MIR error [%d] in %s (line %u): %s\n",
+					        df, d->line, dc, (int)d->code, d->func_name, d->line, d->message);
+					print_source_line_snippet(stderr, df, d->line, dc);
+					if (d->secondary_line > 0 && d->secondary_msg) {
+						uint32_t sc = d->secondary_col ? d->secondary_col : 1u;
+						fprintf(stderr, "%s:%u:%u: note: %s\n", df, d->secondary_line, sc, d->secondary_msg);
+						print_source_line_snippet(stderr, df, d->secondary_line, sc);
+					}
+					if (d->note) fprintf(stderr, "  hint: %s\n", d->note);
+				}
 			}
 			free(expanded);
 			arena_free(&a);
@@ -959,7 +1101,24 @@ int main(int argc, char **argv) {
 			char conc_err[1024] = "";
 			WkyConcStatus cst = wky_concurrency_verify_module(&a, mir, &crep, conc_err, sizeof(conc_err));
 			if (cst != WKY_CONC_OK) {
-				fprintf(stderr, "still: concurrency check FAILED (%d): %s\n", (int)cst, conc_err);
+				if (json_diagnostics) {
+					emit_verify_diag_json("concurrency",
+					                      crep.err_file ? crep.err_file : src_path,
+					                      crep.err_line, crep.err_col,
+					                      crep.err_func, conc_err, NULL, crep.err_hint,
+					                      crep.err_file ? crep.err_file : src_path,
+					                      crep.sec_line, crep.sec_col, crep.sec_msg);
+				} else {
+					const char *cf = crep.err_file ? crep.err_file : src_path;
+					fprintf(stderr, "still: concurrency check FAILED (%d): %s\n", (int)cst, conc_err);
+					if (crep.err_line > 0)
+						print_source_line_snippet(stderr, cf, crep.err_line, crep.err_col ? crep.err_col : 1u);
+					if (crep.sec_line > 0 && crep.sec_msg) {
+						fprintf(stderr, "%s:%u:%u: note: %s\n",
+						        cf, crep.sec_line, crep.sec_col ? crep.sec_col : 1u, crep.sec_msg);
+						print_source_line_snippet(stderr, cf, crep.sec_line, crep.sec_col ? crep.sec_col : 1u);
+					}
+				}
 				free(expanded);
 				arena_free(&a);
 				return 1;
@@ -1013,13 +1172,35 @@ int main(int argc, char **argv) {
 			}
 		}
 		if (verify_contracts || strict_cert) {
-			char cerr[1024] = "";
-			WkyContractStatus cs = wky_verify_module_contracts(&a, mir, verify_contracts, cerr, sizeof(cerr));
+			WkyContractCacheOpts copts = {
+				.enable_cache = vc_cache_enable,
+				.cache_dir = vc_cache_dir
+			};
+			WkyContractCacheStats cstats = {0};
+			WkyContractDiag cdiag = {0};
+			char cerr[2048] = "";
+			WkyContractStatus cs = wky_verify_module_contracts_ex(&a, mir, verify_contracts,
+			                                                      &copts, &cstats, &cdiag,
+			                                                      cerr, sizeof(cerr));
 			if (cs != WKY_CONTRACT_OK) {
-				fprintf(stderr, "still: contract verification FAILED (%d): %s\n", (int)cs, cerr);
+				if (json_diagnostics) {
+					emit_verify_diag_json(cdiag.kind ? cdiag.kind : "smt",
+					                      cdiag.file ? cdiag.file : src_path,
+					                      cdiag.line, cdiag.col,
+					                      cdiag.func_name, cerr,
+					                      cdiag.counterexample, cdiag.hint,
+					                      NULL, 0, 0, NULL);
+				} else {
+					fprintf(stderr, "still: contract verification FAILED (%d): %s\n", (int)cs, cerr);
+				}
 				free(expanded);
 				arena_free(&a);
 				return 1;
+			}
+			if (vc_cache_stats) {
+				printf("vc-cache: hits=%u misses=%u writes=%u funcs=%u proved_insns=%u\n",
+				       cstats.cache_hits, cstats.cache_misses, cstats.cache_writes,
+				       cstats.funcs_checked, cstats.insns_proved_trap_free);
 			}
 		}
 		if (anchor_base || anchor_release) {
@@ -1051,7 +1232,14 @@ int main(int argc, char **argv) {
 				WkyDeltaStatus ds = wky_delta_verify_anchor(&a, labels[ai], amod, mir, dptr,
 				                                            stdout, derr, sizeof(derr));
 				if (ds != WKY_DELTA_OK) {
-					fprintf(stderr, "still: delta check FAILED (%d): %s\n", (int)ds, derr);
+					if (json_diagnostics) {
+						uint32_t dl = 0, dc = 0;
+						parse_loc_prefix(derr, &dl, &dc);
+						emit_verify_diag_json("delta", src_path, dl, dc, NULL, derr,
+						                      NULL, NULL, NULL, 0, 0, NULL);
+					} else {
+						fprintf(stderr, "still: delta check FAILED (%d): %s\n", (int)ds, derr);
+					}
 					free(expanded);
 					arena_free(&a);
 					return 1;
@@ -1132,7 +1320,7 @@ int main(int argc, char **argv) {
 			WkyVccConfig vcfg = {
 				.arch = vcc_arch,
 				.format = vcc_format,
-				.proved_no_abort = (verify_contracts || strict_cert) ? 1 : 0,
+				.proved_no_abort = (!draft_mode && (verify_contracts || strict_cert)) ? 1 : 0,
 				.only_certified = vcc_only_certified,
 				.strict_proved_subset = (vcc_only_certified || strict_cert || vcc_emit_lean != NULL) ? 1 : 0
 			};
@@ -1152,7 +1340,15 @@ int main(int argc, char **argv) {
 				                                           max_stack_bytes, check_ct, &rep,
 				                                           aerr, sizeof(aerr));
 				if (ast != WKY_ASM_OK) {
-					fprintf(stderr, "still: wky-vcc asm-gate FAILED (%d): %s\n", (int)ast, aerr);
+					if (json_diagnostics) {
+						emit_verify_diag_json("asm_gate",
+						                      rep.err_file ? rep.err_file : src_path,
+						                      rep.err_line, rep.err_col,
+						                      rep.err_func, aerr, NULL, rep.err_hint,
+						                      NULL, 0, 0, NULL);
+					} else {
+						fprintf(stderr, "still: wky-vcc asm-gate FAILED (%d): %s\n", (int)ast, aerr);
+					}
 					free(expanded);
 					arena_free(&a);
 					return 1;
@@ -1199,7 +1395,15 @@ int main(int argc, char **argv) {
 				                                           max_stack_bytes, check_ct, &rep,
 				                                           aerr, sizeof(aerr));
 				if (ast != WKY_ASM_OK) {
-					fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)ast, aerr);
+					if (json_diagnostics) {
+						emit_verify_diag_json("asm_gate",
+						                      rep.err_file ? rep.err_file : src_path,
+						                      rep.err_line, rep.err_col,
+						                      rep.err_func, aerr, NULL, rep.err_hint,
+						                      NULL, 0, 0, NULL);
+					} else {
+						fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)ast, aerr);
+					}
 					if (tmp_obj_buf[0]) unlink(tmp_obj_buf);
 					LLVMDisposeModule(lmod);
 					LLVMContextDispose(lctx);

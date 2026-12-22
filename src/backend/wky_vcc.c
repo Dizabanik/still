@@ -544,7 +544,8 @@ static int compile_func_arm64(const MirFunc *fn, const WkyVccConfig *cfg,
 
     int has_calls = func_has_calls(fn);
     int is_secret = fn->assurance.is_secret;
-    int elide_traps = cfg->proved_no_abort && (fn->assurance.is_no_abort || fn->assurance.is_boundary);
+    int elide_traps = cfg->proved_no_abort && !fn->assurance.is_draft &&
+                      (fn->assurance.is_no_abort || fn->assurance.is_boundary);
     uint32_t lc = fn->local_count;
     uint32_t frame = (lc == 0) ? 0u : ((lc * 8u + 15u) & ~15u);
     if (frame > 4080u) {
@@ -684,7 +685,8 @@ static int compile_func_arm64(const MirFunc *fn, const WkyVccConfig *cfg,
                 int bits = type_bits(dt);
                 uint32_t sf = (bits <= 32) ? 0u : 1u;
                 int sgn = type_is_signed(dt);
-                int checked = (in->op == MIR_OP_CHECKED_BINOP && !elide_traps);
+                int checked = (in->op == MIR_OP_CHECKED_BINOP &&
+                               !(elide_traps && (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE)));
 
                 a64_load_local(text, fn, in->src_path.root_local, 8);
                 a64_load_local(text, fn, in->src2_path.root_local, 9);
@@ -1107,7 +1109,8 @@ static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
     }
 
     int is_secret = fn->assurance.is_secret;
-    int elide_traps = cfg->proved_no_abort && (fn->assurance.is_no_abort || fn->assurance.is_boundary);
+    int elide_traps = cfg->proved_no_abort && !fn->assurance.is_draft &&
+                      (fn->assurance.is_no_abort || fn->assurance.is_boundary);
     uint32_t lc = fn->local_count;
     uint32_t frame = (lc == 0) ? 0u : ((lc * 8u + 15u) & ~15u);
 
@@ -1240,7 +1243,8 @@ static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
                 int bits = type_bits(dt);
                 int w = (bits > 32) ? 1 : 0;
                 int sgn = type_is_signed(dt);
-                int checked = (in->op == MIR_OP_CHECKED_BINOP && !elide_traps);
+                int checked = (in->op == MIR_OP_CHECKED_BINOP &&
+                               !(elide_traps && (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE)));
 
                 x86_load_local(text, fn, in->src_path.root_local, 0); /* rax */
                 x86_load_local(text, fn, in->src2_path.root_local, 1); /* rcx */
@@ -2325,6 +2329,9 @@ static int emit_lean_translation_cert(const char *path, Arena *arena, const MirM
 
     for (uint32_t i = 0; i < fc; ++i) {
         const MirFunc *fn = funcs[i].fn;
+        fprintf(f, "-- wky-src: %s:%u:%u fn=%s\n",
+                mod->source_file ? mod->source_file : "<wky>",
+                fn->line, fn->col ? fn->col : 1u, fn->name);
         if (fn->assurance.is_asm_verified) {
             fprintf(f, "def %s_emitted_bytes : List UInt8 := [", fn->name);
             for (size_t k = 0; k < funcs[i].text_size; ++k) {

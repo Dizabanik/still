@@ -1,8 +1,17 @@
 #include "still/mir_build.h"
+#include "still/diagnostics.h"
 #include "still/lexer.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint32_t resolve_src_line(int raw_line) {
+    if (raw_line <= 0) return 0;
+    const char *file = NULL;
+    int mapped = raw_line;
+    still_diag_location(raw_line, &file, &mapped);
+    return mapped > 0 ? (uint32_t)mapped : (uint32_t)raw_line;
+}
 
 typedef struct LocalBind {
     const char *name;
@@ -258,7 +267,7 @@ static MirSymExpr lower_sym_index(BuildCtx *ctx, ASTNode *idx) {
 static int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path) {
     if (!n) return 0;
     if (n->type == NODE_VAR_REF) {
-        uint32_t line = n->line > 0 ? (uint32_t)n->line : 0;
+        uint32_t line = resolve_src_line(n->line);
         uint32_t id = lookup_or_bind_global(ctx, n->data.var_ref.name, line);
         if (id == MIR_NO_LOCAL) return 0;
         *out_path = mir_path_local(id);
@@ -369,9 +378,19 @@ static uint32_t lower_expr(BuildCtx *ctx, ASTNode *n) {
     return lower_expr_as(ctx, n, NULL);
 }
 
+static uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty);
 static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     if (!n) return MIR_NO_LOCAL;
-    uint32_t line = n->line > 0 ? (uint32_t)n->line : 0;
+    uint32_t saved_col = ctx->mod->cur_build_col;
+    if (n->column > 0) ctx->mod->cur_build_col = (uint32_t)n->column;
+    uint32_t r = lower_expr_as_impl(ctx, n, expected_ty);
+    ctx->mod->cur_build_col = saved_col;
+    return r;
+}
+
+static uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
+    if (!n) return MIR_NO_LOCAL;
+    uint32_t line = resolve_src_line(n->line);
     MirType *ty = n->data_type ? lower_type(ctx->mod, n->data_type)
                                : (expected_ty ? expected_ty : mir_type_prim(ctx->mod, MIR_TY_I32));
 
@@ -936,9 +955,18 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     }
 }
 
+static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n);
 static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
     if (!n) return;
-    uint32_t line = n->line > 0 ? (uint32_t)n->line : 0;
+    uint32_t saved_col = ctx->mod->cur_build_col;
+    if (n->column > 0) ctx->mod->cur_build_col = (uint32_t)n->column;
+    lower_stmt_impl(ctx, n);
+    ctx->mod->cur_build_col = saved_col;
+}
+
+static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
+    if (!n) return;
+    uint32_t line = resolve_src_line(n->line);
     switch (n->type) {
     case NODE_BLOCK: {
         LocalBind *saved = ctx->binds;
@@ -1090,7 +1118,8 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
                 is_err_ret = 1;
         }
         if (is_err_ret) emit_errdefers_lifo(ctx);
-        MirTerm t = { .kind = is_err_ret ? MIR_TERM_FAULT_RET : MIR_TERM_RET, .line = line };
+        MirTerm t = { .kind = is_err_ret ? MIR_TERM_FAULT_RET : MIR_TERM_RET,
+                      .line = line, .col = ctx->mod->cur_build_col };
         if (n->data.ret_stmt.expr) {
             MirPath rp;
             if (!is_err_ret && lower_path(ctx, n->data.ret_stmt.expr, &rp) && rp.proj_count > 0 &&
@@ -1246,7 +1275,7 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
             for (ASTNode *b = arm->data.match_arm.bindings; b; b = b->next) {
                 MirType *bt = lower_type(ctx->mod, b->data_type);
                 uint32_t bid = mir_add_local(ctx->mod, ctx->fn, b->data.var_decl.name, bt, 0,
-                                             MIR_MODE_COPY, b->line);
+                                             MIR_MODE_COPY, (int)resolve_src_line(b->line));
                 if (tgt != MIR_NO_LOCAL) {
                     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                         .op = mir_type_is_view(ctx->mod, bt) ? MIR_OP_SUBVIEW : MIR_OP_LOAD,
@@ -1387,7 +1416,7 @@ static MirAccessMode param_access_mode(MirModule *m, const ASTNode *arg, const M
 }
 
 static void register_function_signature(MirModule *m, Arena *arena, ASTNode *node) {
-    uint32_t ln = node->line > 0 ? (uint32_t)node->line : 0;
+    uint32_t ln = resolve_src_line(node->line);
     const char *fname = node->data.func.name;
     if (fname && (!strcmp(fname, "Err") || !strcmp(fname, "Fault") || !strcmp(fname, "fault"))) {
         char msg[192];
@@ -1405,6 +1434,7 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
         return;
     }
     MirFunc *fn = mir_add_func(m, fname, lower_type(m, node->data.func.ret_type), ln);
+    fn->col = node->column > 0 ? (uint32_t)node->column : 1u;
     fn->is_pub = node->is_pub;
     fn->is_unsafe = node->data.func.is_unsafe;
     fn->is_pure = node->data.func.is_pure;
@@ -1500,8 +1530,10 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
     for (ASTNode *arg = node->data.func.args; arg; arg = arg->next) {
         MirType *pt = lower_type(m, arg->data_type);
         MirAccessMode mode = param_access_mode(m, arg, pt);
-        mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, arg->line);
+        m->cur_build_col = arg->column > 0 ? (uint32_t)arg->column : 1u;
+        mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, (int)resolve_src_line(arg->line));
     }
+    m->cur_build_col = 0;
     if (node->data.func.has_explicit_from) {
         uint32_t cnt = node->data.func.from_dep_count > 0 ? (uint32_t)node->data.func.from_dep_count : 0;
         MirFromDep *deps = cnt ? arena_alloc(arena, sizeof(*deps) * cnt) : NULL;
@@ -1536,6 +1568,7 @@ static void lower_function_body(MirModule *m, Arena *arena, ASTNode *node, MirDi
 MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                               ASTNode *root, MirDiagList *diags) {
     MirModule *m = mir_module_new(arena, module_name);
+    m->source_file = module_name ? arena_strdup(arena, module_name) : NULL;
     if (!root) return m;
     /* Pass 1: register structs (`view struct`, `unique struct`, `@inv`). */
     for (ASTNode *n = root->next; n; n = n->next) {
@@ -1545,7 +1578,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             snprintf(msg, sizeof(msg), "duplicate struct declaration '%s' in MIR module",
                      n->data.struct_decl.name);
             mir_record_build_error(m, MIR_ERR_STRUCTURAL,
-                                   n->line > 0 ? (uint32_t)n->line : 0,
+                                   resolve_src_line(n->line),
                                    n->data.struct_decl.name, msg);
             continue;
         }
@@ -1578,14 +1611,14 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             snprintf(msg, sizeof(msg), "duplicate global variable '%s' in MIR module",
                      n->data.var_decl.name);
             mir_record_build_error(m, MIR_ERR_STRUCTURAL,
-                                   n->line > 0 ? (uint32_t)n->line : 0,
+                                   resolve_src_line(n->line),
                                    n->data.var_decl.name, msg);
             continue;
         }
         MirGlobal *g = arena_alloc(arena, sizeof(*g));
         g->name = arena_strdup(arena, n->data.var_decl.name);
         g->type = lower_type(m, n->data_type);
-        g->line = n->line > 0 ? (uint32_t)n->line : 0;
+        g->line = resolve_src_line(n->line);
         g->next = m->globals;
         m->globals = g;
         m->global_count++;
@@ -1597,14 +1630,14 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
         if (n->type == NODE_EXTERN_FN) {
             MirFunc *fn = mir_add_func(m, n->data.extern_fn.name,
                                        lower_type(m, n->data.extern_fn.ret_type),
-                                       n->line > 0 ? (uint32_t)n->line : 0);
+                                       resolve_src_line(n->line));
             fn->is_extern = 1;
             fn->assurance.has_unverified_ffi = 1;
             fn->assurance.effect_mask |= WKY_EFF_FFI;
             for (ASTNode *arg = n->data.extern_fn.args; arg; arg = arg->next) {
                 MirType *pt = lower_type(m, arg->data_type);
                 MirAccessMode mode = param_access_mode(m, arg, pt);
-                mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, arg->line);
+                mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, (int)resolve_src_line(arg->line));
             }
         } else if (n->type == NODE_FUNC_DECL && !n->data.func.type_param_count && n->data.func.body) {
             register_function_signature(m, arena, n);

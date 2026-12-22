@@ -15,6 +15,8 @@ typedef struct {
     MirPath *moved_paths;
     uint32_t moved_count;
     uint32_t moved_cap;
+    uint32_t moved_line;
+    uint32_t moved_col;
 } OwnSlot;
 
 typedef struct {
@@ -56,6 +58,8 @@ static OwnEnv env_clone(Arena *arena, const OwnEnv *src) {
         dst.slots[i].state = src->slots[i].state;
         dst.slots[i].moved_count = src->slots[i].moved_count;
         dst.slots[i].moved_cap = src->slots[i].moved_count;
+        dst.slots[i].moved_line = src->slots[i].moved_line;
+        dst.slots[i].moved_col = src->slots[i].moved_col;
         if (src->slots[i].moved_count) {
             dst.slots[i].moved_paths = arena_alloc(arena, sizeof(MirPath) * src->slots[i].moved_count);
             for (uint32_t j = 0; j < src->slots[i].moved_count; ++j)
@@ -118,7 +122,17 @@ static int env_merge(Arena *arena, OwnEnv *dst, const OwnEnv *inc) {
         const OwnSlot *s = &inc->slots[i];
         LocState prev = d->state;
         uint32_t prev_moved = d->moved_count;
-        if (d->state == s->state && s->moved_count == 0) continue;
+        if (d->state == s->state && s->moved_count == 0) {
+            if (!d->moved_line && s->moved_line) {
+                d->moved_line = s->moved_line;
+                d->moved_col = s->moved_col;
+            }
+            continue;
+        }
+        if (!d->moved_line && s->moved_line) {
+            d->moved_line = s->moved_line;
+            d->moved_col = s->moved_col;
+        }
 
         if (d->state == ST_UNINIT || s->state == ST_UNINIT) {
             if (d->state != s->state) {
@@ -171,8 +185,9 @@ static int path_is_live(const OwnEnv *env, const MirPath *p, const MirFact *fact
     return 1;
 }
 
-static void mark_moved(Arena *arena, OwnEnv *env, const MirPath *p) {
+static void mark_moved_at(Arena *arena, OwnEnv *env, const MirPath *p, uint32_t line, uint32_t col) {
     OwnSlot *s = &env->slots[p->root_local];
+    if (line) { s->moved_line = line; s->moved_col = col; }
     if (p->proj_count == 0) {
         s->state = ST_MOVED;
         s->moved_count = 0;
@@ -222,18 +237,38 @@ static int path_type_is_copy(const MirModule *m, const MirFunc *fn, const MirPat
     return mir_type_is_copy(m, t);
 }
 
-static int check_require_live(const MirFunc *fn, const OwnEnv *env, const MirPath *p,
-                              uint32_t line, MirDiagList *diags) {
+static int check_require_live_col(const MirFunc *fn, const OwnEnv *env, const MirPath *p,
+                                  uint32_t line, uint32_t col, MirDiagList *diags) {
     const char *reason = NULL;
     if (!path_is_live(env, p, env->facts, &reason)) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "use of `%s` rejected: %s",
-                 p->root_local < fn->local_count ? fn->locals[p->root_local].name : "?", reason);
-        mir_diag_add(diags, MIR_ERR_OWNERSHIP, line, fn->name, msg,
-                     "re-initialize moved fields or borrow with `read`/`mut` before moving");
+        char msg[256], smsg[192];
+        const char *lname = p->root_local < fn->local_count ? fn->locals[p->root_local].name : "?";
+        uint32_t sl = 0, sc = 1;
+        smsg[0] = '\0';
+        if (p->root_local < env->local_count) {
+            const OwnSlot *slot = &env->slots[p->root_local];
+            if (slot->moved_line) {
+                sl = slot->moved_line;
+                sc = slot->moved_col ? slot->moved_col : 1;
+                snprintf(smsg, sizeof(smsg), "`%s` was moved or freed here", lname);
+            } else if (p->root_local < fn->local_count && fn->locals[p->root_local].decl_line > 0) {
+                sl = (uint32_t)fn->locals[p->root_local].decl_line;
+                sc = fn->locals[p->root_local].decl_col > 0 ? (uint32_t)fn->locals[p->root_local].decl_col : 1;
+                snprintf(smsg, sizeof(smsg), "`%s` declared here", lname);
+            }
+        }
+        snprintf(msg, sizeof(msg), "use of `%s` rejected: %s", lname, reason);
+        mir_diag_add_span(diags, MIR_ERR_OWNERSHIP, line, col, sl, sc,
+                          smsg[0] ? smsg : NULL, fn->name, msg,
+                          "re-initialize moved fields or pass by immutable borrow (default) or `mut` before moving");
         return 0;
     }
     return 1;
+}
+
+static int check_require_live(const MirFunc *fn, const OwnEnv *env, const MirPath *p,
+                              uint32_t line, MirDiagList *diags) {
+    return check_require_live_col(fn, env, p, line, 0, diags);
 }
 
 static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
@@ -275,9 +310,9 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
 
         case MIR_OP_MOVE:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
                 if (!path_type_is_copy(m, fn, &in->src_path)) {
-                    mark_moved(arena, env, &in->src_path);
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
                 }
             }
             if (in->dst_local != MIR_NO_LOCAL) {
@@ -288,9 +323,9 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
 
         case MIR_OP_FIELD_MOVE:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
                 if (!path_type_is_copy(m, fn, &in->src_path)) {
-                    mark_moved(arena, env, &in->src_path);
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
                 }
             }
             if (in->dst_local != MIR_NO_LOCAL) {
@@ -301,10 +336,10 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
 
         case MIR_OP_REINIT:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
                 if (!path_type_is_copy(m, fn, &in->src_path) &&
                     !(in->has_dst_path && mir_path_equal(&in->src_path, &in->dst_path))) {
-                    mark_moved(arena, env, &in->src_path);
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
                 }
             }
             if (in->has_dst_path) {
@@ -318,8 +353,8 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_FREE:
         case MIR_OP_DROP:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
-                mark_moved(arena, env, &in->src_path);
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+                mark_moved_at(arena, env, &in->src_path, in->line, in->col);
             }
             break;
 
@@ -328,7 +363,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_SUBVIEW:
         case MIR_OP_LOAD:
             if (in->has_src_path && emit_diags) {
-                check_require_live(fn, env, &in->src_path, in->line, diags);
+                check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
                 /* Immutable Shared<T> / AtomicShared<T> forbid mut loans! */
                 if (in->op == MIR_OP_LOAN_MUT &&
                     mir_type_is_shared(m, local_type(fn, in->src_path.root_local))) {
@@ -354,10 +389,10 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
 
         case MIR_OP_STORE:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
                 if (!path_type_is_copy(m, fn, &in->src_path) &&
                     !(in->has_dst_path && mir_path_equal(&in->src_path, &in->dst_path))) {
-                    mark_moved(arena, env, &in->src_path);
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
                 }
             }
             if (in->has_dst_path) {
@@ -387,7 +422,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                                  "cannot push a value overlapping its target Vec", NULL);
                 }
                 if (!path_type_is_copy(m, fn, &in->src_path))
-                    mark_moved(arena, env, &in->src_path);
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
             }
             break;
 
@@ -425,9 +460,9 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_SEND:
         case MIR_OP_GLOBAL_STORE:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
                 if (!path_type_is_copy(m, fn, &in->src_path))
-                    mark_moved(arena, env, &in->src_path);
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
             }
             break;
 
@@ -480,7 +515,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             }
             for (uint32_t i = 0; i < in->arg_count; ++i) {
                 if (in->args[i].mode == MIR_MODE_TAKE && !path_type_is_copy(m, fn, &in->args[i].path)) {
-                    mark_moved(arena, env, &in->args[i].path);
+                    mark_moved_at(arena, env, &in->args[i].path, in->line, in->col);
                 } else if (in->args[i].mode == MIR_MODE_OUT) {
                     mark_live(env, &in->args[i].path);
                 }

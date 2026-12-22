@@ -30,6 +30,15 @@ typedef struct {
     uint32_t wait_free_funcs_checked;
     uint32_t linearizable_funcs_checked;
     int cpc_ethos_certified;
+    /* Populated on failure for exact file:line:col + JSON diagnostics. */
+    const char *err_file;
+    uint32_t err_line;
+    uint32_t err_col;
+    uint32_t sec_line;
+    uint32_t sec_col;
+    const char *sec_msg;
+    const char *err_func;
+    const char *err_hint;
 } WkyConcReport;
 
 /* Verify all Phase 4 concurrency obligations across a MIR module:

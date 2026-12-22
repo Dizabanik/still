@@ -46,6 +46,11 @@ typedef struct {
     int con_ron_status;
     int con_agua_status;
     int lake_paranoid_status;
+    /* .wky source provenance parsed from `-- wky-src:` comments on failure. */
+    char wky_src_file[256];
+    uint32_t wky_src_line;
+    uint32_t wky_src_col;
+    char wky_src_fn[128];
 } WkyQedReport;
 
 /* Execute the QED_LEAF-style dual-ledger release gate:

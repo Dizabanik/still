@@ -1387,6 +1387,35 @@ static WkyAsmStatus calc_stack_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
     return WKY_ASM_OK;
 }
 
+static WkyAsmStatus asm_enrich_fail(const MirModule *mir, const MirFunc *mf,
+                                    const AsmFunc *af, WkyAsmReport *rep,
+                                    WkyAsmStatus st, const char *hint,
+                                    char *err_buf, size_t err_cap) {
+    const char *file = (mir && mir->source_file) ? mir->source_file
+                     : (mir && mir->name ? mir->name : NULL);
+    uint32_t ln = mf ? mf->line : 0;
+    uint32_t cl = (mf && mf->col) ? mf->col : 1u;
+    if (rep) {
+        rep->err_file = file;
+        rep->err_line = ln;
+        rep->err_col = cl;
+        rep->err_func = af ? af->name : (mf ? mf->name : NULL);
+        rep->err_hint = hint;
+    }
+    if (err_buf && err_cap && file && ln > 0) {
+        char orig[1024];
+        snprintf(orig, sizeof(orig), "%s", err_buf);
+        if (hint && *hint)
+            snprintf(err_buf, err_cap, "%s:%u:%u: %s\n  hint: %s", file, ln, cl, orig, hint);
+        else
+            snprintf(err_buf, err_cap, "%s:%u:%u: %s", file, ln, cl, orig);
+    } else if (err_buf && err_cap && hint && *hint) {
+        size_t l = strlen(err_buf);
+        if (l + 16 < err_cap) snprintf(err_buf + l, err_cap - l, "\n  hint: %s", hint);
+    }
+    return st;
+}
+
 WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                                      const char *disasm_text,
                                      WkyAsmArch arch_hint,
@@ -1734,13 +1763,17 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             snprintf(err_buf, err_cap,
                      "asm-gate: '%s' contains reachable trap '%s' (forbidden under @no_abort)",
                      af->name, af->trap_detail ? af->trap_detail : "trap");
-            return WKY_ASM_TRAP_FOUND;
+            return asm_enrich_fail(mir, mf, af, report_out, WKY_ASM_TRAP_FOUND,
+                                   "prove safety via --verify-contracts / @requires(...) so trap elision removes the trap",
+                                   err_buf, err_cap);
         }
         if (must_check_ct && af->has_ct_viol) {
             snprintf(err_buf, err_cap,
                      "asm-gate: @secret function '%s' uses variable-latency instruction '%s'",
                      af->name, af->ct_detail ? af->ct_detail : "ct");
-            return WKY_ASM_CT_VIOLATION;
+            return asm_enrich_fail(mir, mf, af, report_out, WKY_ASM_CT_VIOLATION,
+                                   "replace variable-latency div/sqrt/helper ops with constant-time bitwise logic",
+                                   err_buf, err_cap);
         }
         if (must_check_ct && arch == WKY_ASM_ARCH_ARM64) {
             int check_dit = (check_ct_all & 2) != 0;
@@ -1748,14 +1781,20 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             int is_void_ret = (mir && mf && (!mf->ret_type || mf->ret_type->kind == MIR_TY_VOID));
             WkyAsmStatus cgs = verify_arm64_ct_cfg(arena, af, check_dit, check_scrub, is_void_ret,
                                                    err_buf, err_cap);
-            if (cgs != WKY_ASM_OK) return cgs;
+            if (cgs != WKY_ASM_OK)
+                return asm_enrich_fail(mir, mf, af, report_out, cgs,
+                                       "ensure @secret code is branchless, uses constant-index memory, and scrubs all registers/slots",
+                                       err_buf, err_cap);
         } else if (must_check_ct && arch == WKY_ASM_ARCH_X86_64) {
             int check_dit = (check_ct_all & 2) != 0;
             int check_scrub = (mir ? (mf && mf->assurance.is_secret) : check_dit);
             int is_void_ret = (mir && mf && (!mf->ret_type || mf->ret_type->kind == MIR_TY_VOID));
             WkyAsmStatus cgs = verify_x86_ct_cfg(arena, af, check_dit, check_scrub, is_void_ret,
                                                  err_buf, err_cap);
-            if (cgs != WKY_ASM_OK) return cgs;
+            if (cgs != WKY_ASM_OK)
+                return asm_enrich_fail(mir, mf, af, report_out, cgs,
+                                       "ensure @secret code is branchless, uses constant-index memory, and scrubs all registers/slots",
+                                       err_buf, err_cap);
         }
         if (must_check_trap) {
             /* Propagate trap absence transitively across the full direct call graph. */
@@ -1766,11 +1805,16 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 snprintf(err_buf, err_cap,
                          "asm-gate: '%s' transitively reaches '%s' containing trap '%s' post-O3",
                          af->name, trap_hit->name, trap_hit->trap_detail ? trap_hit->trap_detail : "trap");
-                return WKY_ASM_TRAP_FOUND;
+                return asm_enrich_fail(mir, mf, af, report_out, WKY_ASM_TRAP_FOUND,
+                                       "eliminate traps in called helper or mark and verify callee under @no_abort",
+                                       err_buf, err_cap);
             }
             uint64_t total_stack = 0;
             WkyAsmStatus ss = calc_stack_dfs(funcs, fc, af, mir, vis, memo, &total_stack, err_buf, err_cap);
-            if (ss != WKY_ASM_OK) return ss;
+            if (ss != WKY_ASM_OK)
+                return asm_enrich_fail(mir, mf, af, report_out, ss,
+                                       "avoid dynamic alloca, indirect calls, or unbounded recursion under @no_abort",
+                                       err_buf, err_cap);
             if (total_stack > max_stack_seen) {
                 max_stack_seen = total_stack;
                 worst_fn = af->name;
@@ -1779,7 +1823,9 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 snprintf(err_buf, err_cap,
                          "asm-gate: '%s' worst-case post-O3 stack %llu bytes exceeds budget %llu bytes",
                          af->name, (unsigned long long)total_stack, (unsigned long long)limit);
-                return WKY_ASM_STACK_EXCEEDED;
+                return asm_enrich_fail(mir, mf, af, report_out, WKY_ASM_STACK_EXCEEDED,
+                                       "reduce local stack arrays or raise @max_stack(N) in the locked spec",
+                                       err_buf, err_cap);
             }
         }
     }
@@ -1792,7 +1838,9 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 snprintf(err_buf, err_cap,
                          "asm-gate: required function '%s' not found in post-O3 object (fail-closed)",
                          mf->name);
-                return WKY_ASM_TOOL_ERROR;
+                return asm_enrich_fail(mir, mf, NULL, report_out, WKY_ASM_TOOL_ERROR,
+                                       "ensure the boundary function is `pub` and not eliminated by dead-code removal",
+                                       err_buf, err_cap);
             }
         }
     }
