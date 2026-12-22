@@ -82,6 +82,23 @@ static int same_parameters(Parser *p, ParserGenericImpl *left, ParserGenericImpl
     return !a && !b;
 }
 
+static int same_opt_str(const char *a, const char *b) {
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    return strcmp(a, b) == 0;
+}
+
+static int same_concrete_params(ASTNode *a, ASTNode *b) {
+    ASTNode *pa = a->data.func.args;
+    ASTNode *pb = b->data.func.args;
+    while (pa && pb) {
+        if (!wky_types_same(pa->data_type, pb->data_type)) return 0;
+        pa = pa->next;
+        pb = pb->next;
+    }
+    return !pa && !pb;
+}
+
 void parser_validate_declarations(Parser *p, ASTNode *program) {
     size_t capacity=(size_t)p->struct_name_count+p->generic_struct_count+1;
     ASTNode **path=arena_alloc(p->arena,sizeof(*path)*capacity);
@@ -144,6 +161,68 @@ void parser_validate_declarations(Parser *p, ASTNode *program) {
             p->had_error = 1;
             still_diag_error_node(STILL_E_TYPE, p->lexer->filename, block,
                 "impl target '%s' must name a concrete struct with a definition", name);
+        }
+    }
+
+    /* Duplicate concrete top-level struct, function, and impl-method definitions.
+     * Functions/methods with the same name and DIFFERENT parameter types remain
+     * valid overloads (preserving both function overloading and operator overloading). */
+    for (ASTNode *cur = program->next; cur && !p->had_error; cur = cur->next) {
+        if (cur->type == NODE_STRUCT_DECL && !cur->data.struct_decl.type_param_count &&
+            !cur->data.struct_decl.is_opaque) {
+            for (ASTNode *prev = program->next; prev && prev != cur; prev = prev->next) {
+                if (prev->type == NODE_STRUCT_DECL && !prev->data.struct_decl.type_param_count &&
+                    !prev->data.struct_decl.is_opaque &&
+                    same_opt_str(prev->module_name, cur->module_name) &&
+                    !strcmp(prev->data.struct_decl.name, cur->data.struct_decl.name)) {
+                    p->had_error = 1;
+                    still_diag_error_node(STILL_E_SCOPE, p->lexer->filename, cur,
+                        "duplicate struct declaration '%s'", cur->data.struct_decl.name);
+                    break;
+                }
+            }
+        } else if (cur->type == NODE_FUNC_DECL && !cur->data.func.type_param_count) {
+            for (ASTNode *prev = program->next; prev && prev != cur; prev = prev->next) {
+                if (prev->type == NODE_FUNC_DECL && !prev->data.func.type_param_count &&
+                    same_opt_str(prev->module_name, cur->module_name) &&
+                    !strcmp(prev->data.func.name, cur->data.func.name) &&
+                    same_concrete_params(prev, cur)) {
+                    p->had_error = 1;
+                    still_diag_error_node(STILL_E_SCOPE, p->lexer->filename, cur,
+                        "duplicate function definition '%s' with identical parameter types",
+                        cur->data.func.name);
+                    break;
+                }
+            }
+        } else if (cur->type == NODE_IMPL_BLOCK && !cur->data.impl.type_param_count) {
+            for (ASTNode *m = cur->data.impl.methods; m && !p->had_error; m = m->next) {
+                if (m->type != NODE_FUNC_DECL || m->data.func.type_param_count) continue;
+                for (ASTNode *ob = program->next; ob && !p->had_error; ob = ob->next) {
+                    if (ob->type != NODE_IMPL_BLOCK || ob->data.impl.type_param_count) {
+                        if (ob == cur) break;
+                        continue;
+                    }
+                    if (!same_opt_str(ob->module_name, cur->module_name) ||
+                        strcmp(ob->data.impl.struct_name, cur->data.impl.struct_name) != 0 ||
+                        !same_opt_str(ob->data.impl.interface_name, cur->data.impl.interface_name)) {
+                        if (ob == cur) break;
+                        continue;
+                    }
+                    for (ASTNode *pm = ob->data.impl.methods; pm; pm = pm->next) {
+                        if (pm == m) break;
+                        if (pm->type == NODE_FUNC_DECL && !pm->data.func.type_param_count &&
+                            !strcmp(pm->data.func.name, m->data.func.name) &&
+                            same_concrete_params(pm, m)) {
+                            p->had_error = 1;
+                            still_diag_error_node(STILL_E_SCOPE, p->lexer->filename, m,
+                                "duplicate method '%s' on '%s' with identical parameter types",
+                                m->data.func.name, cur->data.impl.struct_name);
+                            break;
+                        }
+                    }
+                    if (ob == cur) break;
+                }
+            }
         }
     }
 }

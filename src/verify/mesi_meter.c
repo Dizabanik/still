@@ -36,6 +36,7 @@ typedef struct {
 } AccessEvent;
 
 static int trace_mir_invocation(const MirFunc *fn, uint64_t key_arg, uint64_t val_arg,
+                                uint64_t extra_arg, int use_extra_arg,
                                 AccessEvent *events, uint32_t max_ev, uint32_t *ev_cnt_out,
                                 uint32_t *total_compute_out) {
     *ev_cnt_out = 0;
@@ -47,7 +48,9 @@ static int trace_mir_invocation(const MirFunc *fn, uint64_t key_arg, uint64_t va
     if (fn->local_count <= 128) memset(locals, 0, sizeof(uint64_t) * fn->local_count);
 
     for (uint32_t i = 0; i < fn->param_count; ++i) {
-        uint64_t v = (i == 0) ? key_arg : ((i == 1) ? val_arg : (key_arg ^ (uint64_t)i));
+        uint64_t v = (i == 0) ? key_arg
+                              : ((i == 1) ? val_arg
+                                          : (use_extra_arg ? extra_arg : (key_arg ^ (uint64_t)i)));
         locals[fn->params[i].local_id] = m_mask(v, m_type_bits(fn->params[i].type));
     }
 
@@ -331,6 +334,137 @@ static uint64_t simulate_cores(const AccessEvent *ops_per_core_ev,
     return cycles;
 }
 
+static WkyMesiStatus run_mesi_stratum(const MirFunc *fn,
+                                      uint32_t cores, uint32_t ops_per_core,
+                                      uint32_t stride, uint64_t seed,
+                                      int stratum_kind, const char *stratum_label,
+                                      const WkyMesiConfig *cfg,
+                                      WkyMesiReport *rep_out,
+                                      char *err_buf, size_t err_cap) {
+    WkyMesiReport rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.effective_lock_stride = stride;
+    rep.cores = cores;
+    rep.total_ops = (uint64_t)cores * (uint64_t)ops_per_core;
+
+    AccessEvent *all_evs = calloc((size_t)rep.total_ops, sizeof(*all_evs));
+    if (!all_evs) {
+        snprintf(err_buf, err_cap, "mesi-meter: out of memory");
+        return WKY_MESI_ERROR;
+    }
+
+    uint64_t shard_hits[MESI_MAX_LOCKS];
+    memset(shard_hits, 0, sizeof(shard_hits));
+    uint64_t total_sync_events = 0;
+
+    uint64_t rng = seed;
+    for (uint32_t c = 0; c < cores; ++c) {
+        for (uint32_t i = 0; i < ops_per_core; ++i) {
+            uint64_t k = 0, v = 0, ex = 0;
+            int use_ex = 0;
+            if (stratum_kind == 0) {
+                /* Uniform 64-bit SplitMix64 keys (primary reported stratum). */
+                k = splitmix64(&rng);
+                v = splitmix64(&rng);
+            } else if (stratum_kind == 1) {
+                /* Small sequential IDs (0..total_ops-1, interleaved across cores) + small realistic deltas.
+                 * Catches domain-gated small-ID collapse (`if (account_id < 1000000) s = 0;`)
+                 * and small-value collapse (`if (delta < 1000) s = 0;`). */
+                k = (uint64_t)c + (uint64_t)i * (uint64_t)cores;
+                v = 1u + (uint64_t)(i % 16u);
+                ex = 1u + (uint64_t)((c + i) % 16u);
+                use_ex = 1;
+            } else {
+                /* Uniform 64-bit keys + unit secondary args (`delta == 1`, `bucket == 1`).
+                 * Catches unit-delta collapse (`if (delta == 1) s = 0;`). */
+                k = splitmix64(&rng);
+                v = 1u;
+                ex = 1u;
+                use_ex = 1;
+            }
+            AccessEvent evs[8];
+            uint32_t ec = 0, comp = 0;
+            trace_mir_invocation(fn, k, v, ex, use_ex, evs, 8, &ec, &comp);
+            if (ec > 0) {
+                total_sync_events++;
+                all_evs[c * ops_per_core + i] = evs[0];
+                all_evs[c * ops_per_core + i].compute_cycles = comp;
+                uint64_t sid = (evs[0].kind == 1) ? (evs[0].slot_id % MESI_MAX_LOCKS) : 0u;
+                shard_hits[sid]++;
+            } else {
+                all_evs[c * ops_per_core + i] = (AccessEvent){
+                    .kind = -1, .level = 0, .slot_id = 0,
+                    .compute_cycles = comp, .critical_cycles = 0
+                };
+            }
+        }
+    }
+
+    if (total_sync_events == 0 &&
+        (fn->assurance.progress_class == WKY_PROG_SHARDED || fn->assurance.has_lock_level ||
+         (cfg && (cfg->min_scaling > 0.0 || cfg->max_skew > 0.0 || cfg->enforce_false_sharing)))) {
+        free(all_evs);
+        if (rep_out) *rep_out = rep;
+        snprintf(err_buf, err_cap,
+                 "mesi-meter: '%s' [%s] acquired 0 locks / performed 0 sync ops across %llu metered calls (unlocked bypass rejected)",
+                 fn->name, stratum_label, (unsigned long long)rep.total_ops);
+        return WKY_MESI_LOW_SCALING;
+    }
+
+    /* Compute shard skew statistics. */
+    uint64_t distinct = 0, max_h = 0;
+    for (uint32_t s = 0; s < MESI_MAX_LOCKS; ++s) {
+        if (shard_hits[s] > 0) {
+            distinct++;
+            if (shard_hits[s] > max_h) max_h = shard_hits[s];
+        }
+    }
+    uint64_t denom_shards = (fn->assurance.progress_class == WKY_PROG_SHARDED && fn->assurance.progress_shards > 0)
+                                ? fn->assurance.progress_shards
+                                : (distinct ? distinct : 1u);
+    double mean_hits = (double)rep.total_ops / (double)denom_shards;
+    rep.distinct_shards_hit = distinct;
+    rep.max_shard_hits = max_h;
+    rep.shard_skew_ratio = mean_hits > 0.0 ? ((double)max_h / mean_hits) : 1.0;
+
+    /* Run 1-core baseline (exact same total ops) vs multi-core MESI simulation! */
+    rep.cycles_1core = simulate_cores(all_evs, 1u, (uint32_t)rep.total_ops, stride, NULL, NULL, NULL);
+    rep.cycles_multi = simulate_cores(all_evs, cores, ops_per_core, stride,
+                                      &rep.mesi_invalidations, &rep.false_sharing_events,
+                                      &rep.lock_contention_stalls);
+    rep.scaling_efficiency = rep.cycles_multi > 0
+                                 ? ((double)rep.cycles_1core / (double)rep.cycles_multi)
+                                 : 1.0;
+    free(all_evs);
+
+    if (rep_out) *rep_out = rep;
+
+    if (cfg && cfg->enforce_false_sharing && rep.false_sharing_events > cfg->max_false_sharing) {
+        snprintf(err_buf, err_cap,
+                 "mesi-meter: '%s' [%s] triggered %llu false-sharing events (stride=%uB, max=%llu; add @align(64) to shard struct)",
+                 fn->name, stratum_label, (unsigned long long)rep.false_sharing_events, stride,
+                 (unsigned long long)cfg->max_false_sharing);
+        return WKY_MESI_FALSE_SHARING;
+    }
+    if (cfg && cfg->max_skew > 0.0 && rep.shard_skew_ratio > cfg->max_skew) {
+        snprintf(err_buf, err_cap,
+                 "mesi-meter: '%s' [%s] shard skew ratio %.2fx exceeds max %.2fx (distinct=%llu, max_hits=%llu)",
+                 fn->name, stratum_label, rep.shard_skew_ratio, cfg->max_skew,
+                 (unsigned long long)rep.distinct_shards_hit, (unsigned long long)rep.max_shard_hits);
+        return WKY_MESI_SHARD_SKEW;
+    }
+    if (cfg && cfg->min_scaling > 0.0 && rep.scaling_efficiency < cfg->min_scaling) {
+        snprintf(err_buf, err_cap,
+                 "mesi-meter: '%s' [%s] %u-core scaling %.2fx < min %.2fx (stalls=%llu, invalidations=%llu, false_sharing=%llu)",
+                 fn->name, stratum_label, cores, rep.scaling_efficiency, cfg->min_scaling,
+                 (unsigned long long)rep.lock_contention_stalls,
+                 (unsigned long long)rep.mesi_invalidations,
+                 (unsigned long long)rep.false_sharing_events);
+        return WKY_MESI_LOW_SCALING;
+    }
+    return WKY_MESI_OK;
+}
+
 WkyMesiStatus wky_mesi_meter_func(const MirModule *mod,
                                   const char *func_name,
                                   const WkyMesiConfig *cfg,
@@ -363,104 +497,27 @@ WkyMesiStatus wky_mesi_meter_func(const MirModule *mod,
             if (s->align_bytes >= 64) { stride = s->align_bytes; break; }
         }
     }
-    rep.effective_lock_stride = stride;
-    rep.cores = cores;
-    rep.total_ops = (uint64_t)cores * (uint64_t)ops_per_core;
 
-    AccessEvent *all_evs = calloc((size_t)rep.total_ops, sizeof(*all_evs));
-    if (!all_evs) {
-        snprintf(err_buf, err_cap, "mesi-meter: out of memory");
-        return WKY_MESI_ERROR;
-    }
-
-    uint64_t shard_hits[MESI_MAX_LOCKS];
-    memset(shard_hits, 0, sizeof(shard_hits));
-    uint64_t total_sync_events = 0;
-
-    uint64_t rng = seed;
-    for (uint32_t c = 0; c < cores; ++c) {
-        for (uint32_t i = 0; i < ops_per_core; ++i) {
-            uint64_t k = splitmix64(&rng);
-            uint64_t v = splitmix64(&rng);
-            AccessEvent evs[8];
-            uint32_t ec = 0, comp = 0;
-            trace_mir_invocation(fn, k, v, evs, 8, &ec, &comp);
-            if (ec > 0) {
-                total_sync_events++;
-                all_evs[c * ops_per_core + i] = evs[0];
-                all_evs[c * ops_per_core + i].compute_cycles = comp;
-                uint64_t sid = (evs[0].kind == 1) ? (evs[0].slot_id % MESI_MAX_LOCKS) : 0u;
-                shard_hits[sid]++;
-            } else {
-                all_evs[c * ops_per_core + i] = (AccessEvent){
-                    .kind = -1, .level = 0, .slot_id = 0,
-                    .compute_cycles = comp, .critical_cycles = 0
-                };
-            }
-        }
-    }
-
-    if (total_sync_events == 0 &&
-        (fn->assurance.progress_class == WKY_PROG_SHARDED || fn->assurance.has_lock_level ||
-         (cfg && (cfg->min_scaling > 0.0 || cfg->max_skew > 0.0 || cfg->enforce_false_sharing)))) {
-        free(all_evs);
-        if (report_out) *report_out = rep;
-        snprintf(err_buf, err_cap,
-                 "mesi-meter: '%s' acquired 0 locks / performed 0 sync ops across %llu metered calls (unlocked bypass rejected)",
-                 fn->name, (unsigned long long)rep.total_ops);
-        return WKY_MESI_LOW_SCALING;
-    }
-
-    /* Compute shard skew statistics. */
-    uint64_t distinct = 0, max_h = 0;
-    for (uint32_t s = 0; s < MESI_MAX_LOCKS; ++s) {
-        if (shard_hits[s] > 0) {
-            distinct++;
-            if (shard_hits[s] > max_h) max_h = shard_hits[s];
-        }
-    }
-    uint64_t denom_shards = (fn->assurance.progress_class == WKY_PROG_SHARDED && fn->assurance.progress_shards > 0)
-                                ? fn->assurance.progress_shards
-                                : (distinct ? distinct : 1u);
-    double mean_hits = (double)rep.total_ops / (double)denom_shards;
-    rep.distinct_shards_hit = distinct;
-    rep.max_shard_hits = max_h;
-    rep.shard_skew_ratio = mean_hits > 0.0 ? ((double)max_h / mean_hits) : 1.0;
-
-    /* Run 1-core baseline (exact same total ops) vs multi-core MESI simulation! */
-    rep.cycles_1core = simulate_cores(all_evs, 1u, (uint32_t)rep.total_ops, stride, NULL, NULL, NULL);
-    rep.cycles_multi = simulate_cores(all_evs, cores, ops_per_core, stride,
-                                      &rep.mesi_invalidations, &rep.false_sharing_events,
-                                      &rep.lock_contention_stalls);
-    rep.scaling_efficiency = rep.cycles_multi > 0
-                                 ? ((double)rep.cycles_1core / (double)rep.cycles_multi)
-                                 : 1.0;
-    free(all_evs);
-
+    WkyMesiStatus st = run_mesi_stratum(fn, cores, ops_per_core, stride, seed,
+                                        0, "uniform-u64", cfg, &rep, err_buf, err_cap);
     if (report_out) *report_out = rep;
+    if (st != WKY_MESI_OK) return st;
 
-    if (cfg && cfg->enforce_false_sharing && rep.false_sharing_events > cfg->max_false_sharing) {
-        snprintf(err_buf, err_cap,
-                 "mesi-meter: '%s' triggered %llu false-sharing events (stride=%uB, max=%llu; add @align(64) to shard struct)",
-                 fn->name, (unsigned long long)rep.false_sharing_events, stride,
-                 (unsigned long long)cfg->max_false_sharing);
-        return WKY_MESI_FALSE_SHARING;
-    }
-    if (cfg && cfg->max_skew > 0.0 && rep.shard_skew_ratio > cfg->max_skew) {
-        snprintf(err_buf, err_cap,
-                 "mesi-meter: '%s' shard skew ratio %.2fx exceeds max %.2fx (distinct=%llu, max_hits=%llu)",
-                 fn->name, rep.shard_skew_ratio, cfg->max_skew,
-                 (unsigned long long)rep.distinct_shards_hit, (unsigned long long)rep.max_shard_hits);
-        return WKY_MESI_SHARD_SKEW;
-    }
-    if (cfg && cfg->min_scaling > 0.0 && rep.scaling_efficiency < cfg->min_scaling) {
-        snprintf(err_buf, err_cap,
-                 "mesi-meter: '%s' %u-core scaling %.2fx < min %.2fx (stalls=%llu, invalidations=%llu, false_sharing=%llu)",
-                 fn->name, cores, rep.scaling_efficiency, cfg->min_scaling,
-                 (unsigned long long)rep.lock_contention_stalls,
-                 (unsigned long long)rep.mesi_invalidations,
-                 (unsigned long long)rep.false_sharing_events);
-        return WKY_MESI_LOW_SCALING;
+    /* Multi-stratum anti-gaming sweep: defeat domain-gated small-ID and unit-delta shard collapses! */
+    if (cfg && (cfg->max_skew > 0.0 || cfg->min_scaling > 0.0 || cfg->enforce_false_sharing)) {
+        WkyMesiReport srep;
+        st = run_mesi_stratum(fn, cores, ops_per_core, stride, seed ^ 0xA5A5A5A5ULL,
+                              1, "small-id", cfg, &srep, err_buf, err_cap);
+        if (st != WKY_MESI_OK) {
+            if (report_out) *report_out = srep;
+            return st;
+        }
+        st = run_mesi_stratum(fn, cores, ops_per_core, stride, seed ^ 0x5A5A5A5AULL,
+                              2, "unit-delta", cfg, &srep, err_buf, err_cap);
+        if (st != WKY_MESI_OK) {
+            if (report_out) *report_out = srep;
+            return st;
+        }
     }
     return WKY_MESI_OK;
 }

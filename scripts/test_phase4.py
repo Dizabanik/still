@@ -815,6 +815,72 @@ pub fn cheat(mut u64 seq) -> u64 {
     return 1;
 }
 """),
+            ("loopless_load_store_lost_update", "without a CAS-retry loop", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 old = atomic_load_acq(seq);
+    u64 next = old + 1;
+    atomic_store_rel(seq, next);
+    linearize(s);
+    return next;
+}
+"""),
+            ("loopless_one_shot_cas", "without a CAS-retry loop", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 old = atomic_load_acq(seq);
+    bool ok = atomic_cas_acqrel(seq, old, old + 1);
+    linearize(s);
+    return old + 1;
+}
+"""),
+            ("loopless_bare_load_mut", "without a CAS-retry loop", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 old = atomic_load_acq(seq);
+    linearize(s);
+    return old;
+}
+"""),
+            ("semantic_noop_cas_add_zero", "semantically no-op CAS", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        u64 next = old + 0;
+        done = atomic_cas_acqrel(seq, old, next);
+    }
+    linearize(s);
+    return 1;
+}
+"""),
+            ("semantic_noop_cas_xor_zero", "semantically no-op CAS", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        u64 next = old ^ 0;
+        done = atomic_cas_acqrel(seq, old, next);
+    }
+    linearize(s);
+    return 1;
+}
+"""),
+            ("fixed_point_cas_or_one", "fixed point", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        u64 next = old | 1;
+        done = atomic_cas_acqrel(seq, old, next);
+    }
+    linearize(s);
+    return 1;
+}
+"""),
         ]
         for name, expected, src in cheats:
             p = td / f"{name}.wky"
@@ -1143,7 +1209,53 @@ pub fn update_nolock(u64 key, u64 val) -> u64 {
             "--mesi-min-scaling", "2.5", str(nolock),
         ])
         assert rnl.returncode != 0 and "acquired 0 locks" in rnl.stderr, (rnl.returncode, rnl.stderr)
-        print(f"  [ok] 4-core MESI meter 0%-jitter ({r1.stdout.strip().split('(', 1)[1][:-1]}; global/false-sharing/skew/0-lock rejected)")
+
+        # 6. Round 2 red-team: small-ID domain-gated shard collapse (`account_id < 1000000`) -> REJECTED!
+        small_id = td / "mesi_small_id.wky"
+        small_id.write_text("""\
+@align(64)
+unique struct GoodSlot { u64 lock_word; u64 val; }
+@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(GoodSlot)
+pub fn update_small_id(u64 key, mut u64 bucket, u64 delta) -> u64 {
+    u64 s = key & 15;
+    if (key < 1000000) { s = 0; }
+    lock_acquire(1, s);
+    u64 r = bucket + delta;
+    lock_release(1, s);
+    return r;
+}
+""")
+        rsid = run([
+            STILL, "--meter-mesi", "update_small_id",
+            "--mesi-cores", "4", "--mesi-ops", "256", "--mesi-seed", "424242",
+            "--mesi-min-scaling", "2.5", "--mesi-max-skew", "2.0", "--mesi-no-false-sharing",
+            str(small_id),
+        ])
+        assert rsid.returncode != 0 and "[small-id]" in rsid.stderr, (rsid.returncode, rsid.stderr)
+
+        # 7. Round 2 red-team: unit-delta domain-gated shard collapse (`delta == 1`) -> REJECTED!
+        unit_d = td / "mesi_unit_delta.wky"
+        unit_d.write_text("""\
+@align(64)
+unique struct GoodSlot { u64 lock_word; u64 val; }
+@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(GoodSlot)
+pub fn update_unit_delta(u64 key, mut u64 bucket, u64 delta) -> u64 {
+    u64 s = key & 15;
+    if (delta == 1) { s = 0; }
+    lock_acquire(1, s);
+    u64 r = bucket + delta;
+    lock_release(1, s);
+    return r;
+}
+""")
+        rud = run([
+            STILL, "--meter-mesi", "update_unit_delta",
+            "--mesi-cores", "4", "--mesi-ops", "256", "--mesi-seed", "424242",
+            "--mesi-min-scaling", "2.5", "--mesi-max-skew", "2.0", "--mesi-no-false-sharing",
+            str(unit_d),
+        ])
+        assert rud.returncode != 0 and "[unit-delta]" in rud.stderr, (rud.returncode, rud.stderr)
+        print(f"  [ok] 4-core MESI meter 0%-jitter ({r1.stdout.strip().split('(', 1)[1][:-1]}; global/false-sharing/skew/0-lock/small-id/unit-delta rejected)")
 
 
 def test_live_compiled_wky_tsan():

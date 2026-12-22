@@ -75,6 +75,9 @@ private def checkCompiledExec (env : Environment) (name : Name) : List String :=
       errs := errs.concat s!"unsafe:{name}"
     if ci.isPartial then
       errs := errs.concat s!"partial:{name}"
+    for dep in ci.getUsedConstantsAsSet do
+      if dep.getRoot == `IO || dep.getRoot == `System then
+        errs := errs.concat s!"forbidden_io:{name}->{dep}"
   let csimpState := Compiler.CSimp.ext.getState env
   if csimpState.map.contains name then
     errs := errs.concat s!"csimp:{name}"
@@ -112,6 +115,9 @@ def main (args : List String) : IO UInt32 := do
     if (← isStdlibOLean mname stdLibPrefix) then continue
     modulesChecked := modulesChecked + 1
     let mdata := env.header.moduleData[i]!
+    for imp in mdata.imports do
+      if imp.module == `Lean || imp.module.getRoot == `Lean then
+        compiledViolations := compiledViolations.concat s!"[{mname}] forbidden_import:{imp.module}"
     for cname in mdata.constNames do
       constsChecked := constsChecked + 1
       let (v', a') := collectAxiomsAux env cname visited seenAxioms

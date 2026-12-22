@@ -438,10 +438,277 @@ static int callee_writes_param_any(const MirModule *mod, const MirFunc *fn,
     return 0;
 }
 
+static int conc_bv_sort(const MirType *t, DxSort *out) {
+    if (!t) return 0;
+    switch (t->kind) {
+    case MIR_TY_BOOL: *out = (DxSort){ .kind = DX_SORT_BOOL }; return 1;
+    case MIR_TY_I8:   *out = (DxSort){ .kind = DX_SORT_BV, .width = 8,  .is_signed = 1 }; return 1;
+    case MIR_TY_U8:   *out = (DxSort){ .kind = DX_SORT_BV, .width = 8,  .is_signed = 0 }; return 1;
+    case MIR_TY_I16:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 16, .is_signed = 1 }; return 1;
+    case MIR_TY_U16:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 16, .is_signed = 0 }; return 1;
+    case MIR_TY_I32:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 1 }; return 1;
+    case MIR_TY_U32:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 0 }; return 1;
+    case MIR_TY_I64:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 1 }; return 1;
+    case MIR_TY_U64:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 }; return 1;
+    default: return 0;
+    }
+}
+
+typedef struct {
+    const char *sym;
+    DxSort sort;
+    int valid;
+    int has_param;   /* depends on at least one external function parameter */
+    int pure_param;  /* built strictly from function params + constants + pure ops */
+} ConcSym;
+
+static const char *conc_coerce_bv(Arena *a, const ConcSym *v, DxSort dst) {
+    if (v->sort.kind != DX_SORT_BV || dst.kind != DX_SORT_BV || v->sort.width == dst.width)
+        return v->sym;
+    if (v->sort.width > dst.width)
+        return fmt_s(a, "((_ extract %u 0) %s)", dst.width - 1, v->sym);
+    return fmt_s(a, "((_ %s %u) %s)",
+                 v->sort.is_signed ? "sign_extend" : "zero_extend",
+                 dst.width - v->sort.width, v->sym);
+}
+
+/* Symbolically verify that a @progress(lock_free) CAS(cas_target, exp, des) inside a loop
+ * is NOT a semantic no-op (`old + 0`, `old ^ 0`, `(old + 1) - 1`) AND (when `des` depends
+ * purely on `old` + constants) has NO fixed point (`old | 1`, `old & 1`, constant `des`). */
+static WkyConcStatus check_cas_semantic_progress(Arena *arena, const MirFunc *fn,
+                                                 const unsigned char *in_loop,
+                                                 uint32_t hdr, uint32_t cas_bb, uint32_t cas_ii,
+                                                 uint32_t cas_target,
+                                                 char *err_buf, size_t err_cap) {
+    uint32_t bc = fn->block_count;
+    uint32_t lc = fn->local_count;
+    char *decls = NULL;
+    size_t dsz = 0;
+    FILE *df = open_memstream(&decls, &dsz);
+    if (!df) return WKY_CONC_OK;
+    fputs("(set-logic QF_BV)\n", df);
+
+    ConcSym *st = arena_alloc(arena, sizeof(*st) * (lc ? lc : 1));
+    memset(st, 0, sizeof(*st) * (lc ? lc : 1));
+    for (uint32_t i = 0; i < fn->param_count; ++i) {
+        DxSort s;
+        if (!conc_bv_sort(fn->params[i].type, &s)) continue;
+        uint32_t lid = fn->params[i].local_id;
+        if (lid >= lc || lid == cas_target) continue;
+        fprintf(df, "(declare-const p_%s ", fn->params[i].name);
+        dx_emit_sort(df, s);
+        fputs(")\n", df);
+        st[lid] = (ConcSym){ .sym = fmt_s(arena, "p_%s", fn->params[i].name),
+                             .sort = s, .valid = 1, .has_param = 1, .pure_param = 1 };
+    }
+    DxSort old_sort = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+    if (cas_target < lc) conc_bv_sort(fn->locals[cas_target].type, &old_sort);
+    fprintf(df, "(declare-const v_cas_old ");
+    dx_emit_sort(df, old_sort);
+    fputs(")\n", df);
+
+    /* Walk loop blocks in BFS order from hdr (skipping back-edges to hdr) up to cas_bb. */
+    uint32_t *order = arena_alloc(arena, sizeof(*order) * bc);
+    unsigned char *seen = arena_alloc(arena, bc);
+    memset(seen, 0, bc);
+    uint32_t qh = 0, qt = 0;
+    order[qt++] = hdr;
+    seen[hdr] = 1;
+    while (qh < qt) {
+        uint32_t b = order[qh++];
+        const MirTerm *t = &fn->blocks[b].term;
+        uint32_t succs[2] = { 0, 0 };
+        uint32_t sc = 0;
+        if (t->kind == MIR_TERM_BR && t->target < bc) succs[sc++] = t->target;
+        else if (t->kind == MIR_TERM_COND_BR) {
+            if (t->target < bc) succs[sc++] = t->target;
+            if (t->else_target < bc) succs[sc++] = t->else_target;
+        }
+        for (uint32_t si = 0; si < sc; ++si) {
+            uint32_t v = succs[si];
+            if (in_loop[v] && v != hdr && !seen[v]) {
+                seen[v] = 1;
+                order[qt++] = v;
+            }
+        }
+    }
+
+    uint32_t tmp_id = 0;
+    ConcSym exp_v = {0}, des_v = {0};
+    int found = 0;
+    for (uint32_t oi = 0; oi < qt && !found; ++oi) {
+        uint32_t b = order[oi];
+        const MirBlock *blk = &fn->blocks[b];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (b == cas_bb && ii == cas_ii) {
+                if (in->has_src_path && in->src_path.root_local < lc)
+                    exp_v = st[in->src_path.root_local];
+                if (in->has_src2_path && in->src2_path.root_local < lc)
+                    des_v = st[in->src2_path.root_local];
+                found = 1;
+                break;
+            }
+            switch (in->op) {
+            case MIR_OP_ATOMIC_LOAD:
+                if (in->dst_local < lc && in->has_src_path && in->src_path.root_local == cas_target) {
+                    DxSort ds;
+                    if (conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
+                        ConcSym base = { .sym = "v_cas_old", .sort = old_sort, .valid = 1 };
+                        st[in->dst_local] = (ConcSym){
+                            .sym = conc_coerce_bv(arena, &base, ds),
+                            .sort = ds, .valid = 1, .has_param = 0, .pure_param = 1
+                        };
+                    }
+                }
+                break;
+            case MIR_OP_CONST_INT:
+                if (in->dst_local < lc) {
+                    DxSort ds;
+                    if (conc_bv_sort(fn->locals[in->dst_local].type, &ds) && ds.kind == DX_SORT_BV) {
+                        uint64_t uv = (uint64_t)in->int_imm;
+                        if (ds.width < 64) uv &= ((1ULL << ds.width) - 1ULL);
+                        st[in->dst_local] = (ConcSym){
+                            .sym = fmt_s(arena, "(_ bv%llu %u)", (unsigned long long)uv, ds.width),
+                            .sort = ds, .valid = 1, .has_param = 0, .pure_param = 1
+                        };
+                    }
+                }
+                break;
+            case MIR_OP_COPY:
+            case MIR_OP_MOVE:
+            case MIR_OP_LOAD:
+            case MIR_OP_CAST:
+                if (in->dst_local < lc && in->has_src_path && in->src_path.root_local < lc &&
+                    st[in->src_path.root_local].valid) {
+                    DxSort ds;
+                    if (conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
+                        ConcSym sv = st[in->src_path.root_local];
+                        st[in->dst_local] = (ConcSym){
+                            .sym = conc_coerce_bv(arena, &sv, ds),
+                            .sort = ds, .valid = 1, .has_param = sv.has_param, .pure_param = sv.pure_param
+                        };
+                    }
+                }
+                break;
+            case MIR_OP_STORE:
+            case MIR_OP_REINIT:
+                if (in->has_dst_path && in->has_src_path &&
+                    in->dst_path.root_local < lc && in->src_path.root_local < lc &&
+                    st[in->src_path.root_local].valid) {
+                    DxSort ds;
+                    if (conc_bv_sort(fn->locals[in->dst_path.root_local].type, &ds)) {
+                        ConcSym sv = st[in->src_path.root_local];
+                        st[in->dst_path.root_local] = (ConcSym){
+                            .sym = conc_coerce_bv(arena, &sv, ds),
+                            .sort = ds, .valid = 1, .has_param = sv.has_param, .pure_param = sv.pure_param
+                        };
+                    }
+                }
+                break;
+            case MIR_OP_CHECKED_BINOP:
+            case MIR_OP_WRAP_BINOP:
+                if (in->dst_local < lc && in->has_src_path && in->has_src2_path &&
+                    st[in->src_path.root_local].valid && st[in->src2_path.root_local].valid) {
+                    DxSort ds;
+                    if (conc_bv_sort(fn->locals[in->dst_local].type, &ds) && ds.kind == DX_SORT_BV) {
+                        ConcSym lv = st[in->src_path.root_local];
+                        ConcSym rv = st[in->src2_path.root_local];
+                        const char *ls = conc_coerce_bv(arena, &lv, ds);
+                        const char *rs = conc_coerce_bv(arena, &rv, ds);
+                        const char *op = NULL;
+                        switch (in->sub_op) {
+                        case MIR_BIN_ADD: op = "bvadd"; break;
+                        case MIR_BIN_SUB: op = "bvsub"; break;
+                        case MIR_BIN_MUL: op = "bvmul"; break;
+                        case MIR_BIN_DIV: op = ds.is_signed ? "bvsdiv" : "bvudiv"; break;
+                        case MIR_BIN_MOD: op = ds.is_signed ? "bvsrem" : "bvurem"; break;
+                        case MIR_BIN_AND: op = "bvand"; break;
+                        case MIR_BIN_OR:  op = "bvor";  break;
+                        case MIR_BIN_XOR: op = "bvxor"; break;
+                        case MIR_BIN_SHL: op = "bvshl"; break;
+                        case MIR_BIN_SHR: op = ds.is_signed ? "bvashr" : "bvlshr"; break;
+                        default: break;
+                        }
+                        if (op) {
+                            const char *tn = fmt_s(arena, "lf_%u", tmp_id++);
+                            fprintf(df, "(define-fun %s () ", tn);
+                            dx_emit_sort(df, ds);
+                            fprintf(df, " (%s %s %s))\n", op, ls, rs);
+                            st[in->dst_local] = (ConcSym){
+                                .sym = tn, .sort = ds, .valid = 1,
+                                .has_param = (lv.has_param || rv.has_param),
+                                .pure_param = (lv.pure_param && rv.pure_param)
+                            };
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    fclose(df);
+
+    if (!found || !exp_v.valid || !des_v.valid ||
+        exp_v.sort.kind != DX_SORT_BV || des_v.sort.kind != DX_SORT_BV) {
+        free(decls);
+        return WKY_CONC_OK;
+    }
+
+    DxSort cs = exp_v.sort;
+    const char *es = exp_v.sym;
+    const char *ds = conc_coerce_bv(arena, &des_v, cs);
+
+    /* Query 1: Must NOT be identically a no-op (`exists inputs. desired != expected`). */
+    {
+        char *q1 = NULL; size_t q1sz = 0;
+        FILE *qf = open_memstream(&q1, &q1sz);
+        fputs(decls, qf);
+        fprintf(qf, "(assert (distinct %s %s))\n(check-sat)\n", es, ds);
+        fclose(qf);
+        char zerr[256] = "";
+        WkyZ3Status zs = wky_z3_check_smt(q1, NULL, 0, zerr, sizeof(zerr));
+        free(q1);
+        if (zs == WKY_Z3_UNSAT) {
+            free(decls);
+            snprintf(err_buf, err_cap,
+                     "concurrency: @progress(lock_free) '%s' performs semantically no-op CAS (desired is identically equal to expected; e.g. old + 0 / old ^ 0 rejected)",
+                     fn->name);
+            return WKY_CONC_LOCK_FREE_VIOLATION;
+        }
+    }
+
+    /* Query 2: When `desired` depends purely on `old` + constants (no external param like delta),
+     * reject fixed points where `desired(old) == old` (catches idempotent latches like `old | 1`,
+     * `old & 1`, constant `0`/`1`, etc.). */
+    if (!des_v.has_param) {
+        char *q2 = NULL; size_t q2sz = 0;
+        FILE *qf = open_memstream(&q2, &q2sz);
+        fputs(decls, qf);
+        fprintf(qf, "(assert (= %s %s))\n(check-sat)\n", es, ds);
+        fclose(qf);
+        char zerr[256] = "";
+        WkyZ3Status zs = wky_z3_check_smt(q2, NULL, 0, zerr, sizeof(zerr));
+        free(q2);
+        if (zs == WKY_Z3_SAT) {
+            free(decls);
+            snprintf(err_buf, err_cap,
+                     "concurrency: @progress(lock_free) '%s' CAS transition has a fixed point where desired == expected (degenerate/idempotent CAS like `old | 1` rejected)",
+                     fn->name);
+            return WKY_CONC_LOCK_FREE_VIOLATION;
+        }
+    }
+
+    free(decls);
+    return WKY_CONC_OK;
+}
+
 static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                                             const MirFunc *fn, int is_wf, int require_lin,
                                             FnLockSummary *summaries, uint32_t sum_n,
-                                            uint32_t depth, int *any_atomic_out,
+                                            uint32_t depth, int *any_atomic_out, int *any_cas_loop_out,
                                             char *err_buf, size_t err_cap) {
     if (depth > 32) {
         snprintf(err_buf, err_cap,
@@ -466,6 +733,8 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
     uint32_t bc = fn->block_count;
     int saw_linearize = 0;
     int saw_atomic_op = 0;
+    int saw_atomic_store_or_cas = 0;
+    int saw_cas_loop = 0;
 
     /* 1. Weak-memory ordering check (ARM64 / x86-TSO): forbid Relaxed atomic ops on
      *    synchronization/linearization primitives in lock_free/wait_free functions (and callees!). */
@@ -476,6 +745,8 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
             if (in->op == MIR_OP_LINEARIZE) saw_linearize = 1;
             if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)
                 saw_atomic_op = 1;
+            if (in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)
+                saw_atomic_store_or_cas = 1;
             if (in->op == MIR_OP_ATOMIC_CAS && in->mem_order == WKY_ORD_RELAXED) {
                 snprintf(err_buf, err_cap,
                          "concurrency: @progress(%s) '%s' (line %u) forbids Relaxed atomic CAS (weak-memory ARM64/TSO requires AcqRel or SeqCst)",
@@ -565,11 +836,13 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                              is_wf ? "wait_free" : "lock_free", fn->name, in->callee_name);
                     return WKY_CONC_LOCK_FREE_VIOLATION;
                 }
-                int sub_atom = 0;
+                int sub_atom = 0, sub_cas_loop = 0;
                 WkyConcStatus cst = check_nonblocking_body(arena, mod, callee, is_wf, 0,
-                                                           summaries, sum_n, depth + 1, &sub_atom, err_buf, err_cap);
+                                                           summaries, sum_n, depth + 1,
+                                                           &sub_atom, &sub_cas_loop, err_buf, err_cap);
                 if (cst != WKY_CONC_OK) return cst;
                 if (sub_atom) saw_atomic_op = 1;
+                if (sub_cas_loop) saw_cas_loop = 1;
             }
         }
     }
@@ -582,7 +855,25 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
         return WKY_CONC_LOCK_FREE_VIOLATION;
     }
 
-    if (is_wf) return WKY_CONC_OK;
+    if (is_wf) {
+        if (any_cas_loop_out) *any_cas_loop_out = 0;
+        return WKY_CONC_OK;
+    }
+
+    /* Reject loopless @progress(lock_free) bypasses on `mut` state or atomic_store/one-shot CAS!
+     * (Defeats `atomic_load_acq + atomic_store_rel` lost-update races, bare store/load cheats,
+     * and one-shot ignored CAS outside a retry loop.) */
+    if (require_lin && be_cnt == 0 && !saw_cas_loop) {
+        int has_mut_param = 0;
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi)
+            if (fn->params[pi].mode == MIR_MODE_MUT) has_mut_param = 1;
+        if (has_mut_param || saw_atomic_store_or_cas) {
+            snprintf(err_buf, err_cap,
+                     "concurrency: @progress(lock_free) '%s' mutates or accesses shared state without a CAS-retry loop (loopless atomic_load/store lost-update race or one-shot CAS rejected; use a CAS-retry loop or @progress(wait_free) for read-only loads)",
+                     fn->name);
+            return WKY_CONC_LOCK_FREE_VIOLATION;
+        }
+    }
 
     /* 2. @progress(lock_free): enforce Canonical Lock-Free CAS-Retry Form per loop header!
      *    Rules enforced for every natural loop headed by `hdr`:
@@ -672,6 +963,7 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                      fn->name);
             return WKY_CONC_LOCK_FREE_VIOLATION;
         }
+        saw_cas_loop = 1;
 
         /* (b) Forward must-execute-CAS dataflow across in_loop: EVERY back-edge -> hdr must execute CAS! */
         unsigned char *cd_reach = arena_alloc(arena, bc);
@@ -846,7 +1138,15 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                 }
             }
         }
+
+        /* (e) Semantic no-op & fixed-point CAS verification via SMT (`old + 0`, `old ^ 0`, `old | 1`). */
+        {
+            WkyConcStatus sp = check_cas_semantic_progress(arena, fn, in_loop, hdr, cas_bb, cas_ii,
+                                                           cas_target, err_buf, err_cap);
+            if (sp != WKY_CONC_OK) return sp;
+        }
     }
+    if (any_cas_loop_out) *any_cas_loop_out = saw_cas_loop;
     return WKY_CONC_OK;
 }
 
@@ -859,8 +1159,9 @@ static WkyConcStatus check_lock_and_wait_free(Arena *arena, const MirModule *mod
     int is_wf = (pc == WKY_PROG_WAIT_FREE);
     int is_lf = (pc == WKY_PROG_LOCK_FREE);
     if (!is_wf && !is_lf) return WKY_CONC_OK;
-    int any_atom = 0;
-    WkyConcStatus st = check_nonblocking_body(arena, mod, fn, is_wf, 1, summaries, sum_n, 0, &any_atom, err_buf, err_cap);
+    int any_atom = 0, any_cas_loop = 0;
+    WkyConcStatus st = check_nonblocking_body(arena, mod, fn, is_wf, 1, summaries, sum_n, 0,
+                                              &any_atom, &any_cas_loop, err_buf, err_cap);
     if (st != WKY_CONC_OK) return st;
     if (is_wf) rep->wait_free_funcs_checked++;
     else rep->lock_free_funcs_checked++;
@@ -868,40 +1169,6 @@ static WkyConcStatus check_lock_and_wait_free(Arena *arena, const MirModule *mod
 }
 
 /* --- Pass 4: @progress(sharded(K)) real MIR SSA SMT verifier (bounds + surjectivity + @align(64)) --- */
-static int conc_bv_sort(const MirType *t, DxSort *out) {
-    if (!t) return 0;
-    switch (t->kind) {
-    case MIR_TY_BOOL: *out = (DxSort){ .kind = DX_SORT_BOOL }; return 1;
-    case MIR_TY_I8:   *out = (DxSort){ .kind = DX_SORT_BV, .width = 8,  .is_signed = 1 }; return 1;
-    case MIR_TY_U8:   *out = (DxSort){ .kind = DX_SORT_BV, .width = 8,  .is_signed = 0 }; return 1;
-    case MIR_TY_I16:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 16, .is_signed = 1 }; return 1;
-    case MIR_TY_U16:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 16, .is_signed = 0 }; return 1;
-    case MIR_TY_I32:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 1 }; return 1;
-    case MIR_TY_U32:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 0 }; return 1;
-    case MIR_TY_I64:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 1 }; return 1;
-    case MIR_TY_U64:  *out = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 }; return 1;
-    default: return 0;
-    }
-}
-
-typedef struct {
-    const char *sym;
-    DxSort sort;
-    int valid;
-    int has_param;   /* depends on at least one function parameter */
-    int pure_param;  /* built strictly from function params + constants + pure ops */
-} ConcSym;
-
-static const char *conc_coerce_bv(Arena *a, const ConcSym *v, DxSort dst) {
-    if (v->sort.kind != DX_SORT_BV || dst.kind != DX_SORT_BV || v->sort.width == dst.width)
-        return v->sym;
-    if (v->sort.width > dst.width)
-        return fmt_s(a, "((_ extract %u 0) %s)", dst.width - 1, v->sym);
-    return fmt_s(a, "((_ %s %u) %s)",
-                 v->sort.is_signed ? "sign_extend" : "zero_extend",
-                 dst.width - v->sort.width, v->sym);
-}
-
 /* Parse Z3 `(get-model)` output: `(define-fun v_<name> () <sort> <val>)` */
 static int extract_z3_val(const char *ce_str, const char *var_name, DxSort sort,
                           char *smt_lit_out, size_t cap) {

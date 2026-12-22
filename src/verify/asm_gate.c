@@ -326,6 +326,34 @@ static int is_arm64_frame_record_pair(const char *ops) {
     return strstr(ops, "x29, x30") != NULL;
 }
 
+static int parse_arm64_x_reg(const char *s, const char **after) {
+    if (!s || s[0] != 'x' || !isdigit((unsigned char)s[1])) return -1;
+    char *end = NULL;
+    long n = strtol(s + 1, &end, 10);
+    if (n < 0 || n > 30) return -1;
+    if (after) *after = end;
+    return (int)n;
+}
+
+/* Matches ABI callee-saved register save/restore pairs (`stp/ldp x19..x30, x19..x30, [sp...]`).
+ * Only exempted as non-secret prologue saves BEFORE `msr DIT, #1` executes (saves caller state). */
+static int is_arm64_callee_saved_pair(const char *ops) {
+    if (!ops) return 0;
+    const char *p = ops;
+    while (*p == ' ' || *p == '\t') p++;
+    int r1 = parse_arm64_x_reg(p, &p);
+    if (r1 < 19 || r1 > 30) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ',') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    int r2 = parse_arm64_x_reg(p, &p);
+    if (r2 < 19 || r2 > 30) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ',') return 0;
+    return strstr(p, "[sp") != NULL;
+}
+
 static int parse_vec_reg_num(const char *tok) {
     if (!tok || !*tok) return -1;
     char c = (char)tolower((unsigned char)tok[0]);
@@ -1506,18 +1534,22 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                     ai.br_target = baddr;
                 }
             }
+            int is_prologue_cs_save = (!cur->has_dit_enable && !strcmp(mnem, "stp") &&
+                                       is_arm64_callee_saved_pair(ops));
             if ((!strcmp(mnem, "sub") && !strncmp(ops, "sp,", 3)) ||
                 (!strcmp(mnem, "stp") && is_arm64_frame_record_pair(ops)) ||
+                is_prologue_cs_save ||
                 (!strcmp(mnem, "mov") && !strcmp(ops, "x29, sp")) ||
                 (!strcmp(mnem, "add") && !strncmp(ops, "x29, sp,", 8))) {
                 ai.is_prologue = 1;
             }
             if ((!strcmp(mnem, "add") && !strncmp(ops, "sp,", 3)) ||
-                (!strcmp(mnem, "ldp") && is_arm64_frame_record_pair(ops))) {
+                (!strcmp(mnem, "ldp") &&
+                 (is_arm64_frame_record_pair(ops) || is_arm64_callee_saved_pair(ops)))) {
                 ai.is_epilogue = 1;
             }
             if (!strcmp(mnem, "str") || !strcmp(mnem, "stp") || !strcmp(mnem, "stur")) {
-                if (!is_arm64_frame_record_pair(ops) &&
+                if (!is_arm64_frame_record_pair(ops) && !is_prologue_cs_save &&
                     parse_arm64_stack_slots(mnem, ops, &ai.slot_key1, &ai.has_slot2, &ai.slot_key2)) {
                     if (strstr(ops, "xzr") || strstr(ops, "wzr")) {
                         ai.is_stack_zero = 1;

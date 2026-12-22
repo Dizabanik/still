@@ -223,6 +223,7 @@ typedef struct MirAssurance {
     int is_strong_fault_rollback;
     int is_draft;
     int has_unsafe;
+    int has_inline_asm;
     int has_unverified_ffi;
     int is_nondeterministic;
     int is_abort_on_oom;
@@ -457,21 +458,6 @@ struct MirFunc {
     struct MirFunc *next;
 };
 
-struct MirModule {
-    Arena *arena;
-    const char *name;
-    const char *package_name;
-    int is_spec_package;
-    int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
-    int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
-    const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
-    MirStruct *structs;
-    uint32_t struct_count;
-    MirFunc *funcs;
-    uint32_t func_count;
-    uint32_t next_type_id;
-};
-
 /* --- Diagnostics (structured, never calls exit() inside src/mir/) --- */
 typedef enum {
     MIR_ERR_STRUCTURAL = 1,
@@ -486,6 +472,26 @@ typedef enum {
     MIR_ERR_HYGIENE,
     MIR_ERR_CONCURRENCY
 } MirDiagCode;
+
+struct MirModule {
+    Arena *arena;
+    const char *name;
+    const char *package_name;
+    int is_spec_package;
+    int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
+    int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
+    const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
+    MirStruct *structs;
+    uint32_t struct_count;
+    MirFunc *funcs;
+    uint32_t func_count;
+    uint32_t next_type_id;
+    int has_build_error;
+    MirDiagCode build_err_code;
+    uint32_t build_err_line;
+    const char *build_err_fn;
+    const char *build_err_msg;
+};
 
 struct MirDiagnostic {
     MirDiagCode code;

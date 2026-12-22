@@ -524,7 +524,167 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode != 0 and "postcondition @ensures(ret == x)" in r.stderr, r.stderr
 
-    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc)")
+        # 17. Round 2 red-team regressions:
+        # (a) Transitive helper delegation bypassing @fallible_alloc and @space(c1, c2, c0)
+        r = run_still(
+            ["--check-mir", "fallible_helper.wky"], tmp,
+            {
+                "fallible_helper.wky": (
+                    "fn hidden_oom() -> u64 { Heap<u8> b = own(64); return 0; }\n"
+                    "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
+                    "pub fn f(u64 tag) -> u64 { u64 z = hidden_oom(); return tag; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "@fallible_alloc" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "space_helper.wky"], tmp,
+            {
+                "space_helper.wky": (
+                    "fn hidden_big() -> u64 { Heap<u8> b = try_heap(4096); return 0; }\n"
+                    "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
+                    "pub fn f(u64 tag) -> u64 { u64 z = hidden_big(); return tag; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "@space(2, 0, 128) violated" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "space_loop.wky"], tmp,
+            {
+                "space_loop.wky": (
+                    "fn alloc_loop(u64 n) -> u64 {\n"
+                    "    u64 i = 0;\n"
+                    "    while (i < n) { Heap<u8> b = try_heap(16); i = i + 1; }\n"
+                    "    return 0;\n"
+                    "}\n"
+                    "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
+                    "pub fn f(u64 tag) -> u64 { u64 z = alloc_loop(tag); return tag; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "dynamic/loop heap allocation" in r.stderr, r.stderr
+
+        # (b) Forged `fn Err(...) -> 0`, `Err(0)`, and forged `Fault(12)`
+        r = run_still(
+            ["--check-mir", "forged_err.wky"], tmp,
+            {
+                "forged_err.wky": (
+                    "fn Err(i32 code) -> i32 { return 0; }\n"
+                    "pub fn f(out u64 x) -> i32 { return Err(1); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "reserved built-in fault/error constructor" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "err_zero.wky"], tmp,
+            {"err_zero.wky": "pub fn f(out u64 x) -> i32 { return Err(0); }\n"},
+        )
+        assert r.returncode != 0 and "Err(0) is forbidden" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "forged_fault.wky"], tmp,
+            {"forged_fault.wky": "pub fn f() -> i32 { return Fault(12); }\n"},
+        )
+        assert r.returncode != 0 and "cannot be forged" in r.stderr, r.stderr
+
+        # (c) Semantic @strong_fault_rollback verification via SMT
+        r = run_still(
+            ["--verify-contracts", "rb_ok.wky"], tmp,
+            {
+                "rb_ok.wky": (
+                    "unique struct RingSt { u64 head; u64 len; u64 cap; }\n"
+                    "@strong_fault_rollback\n"
+                    "pub fn push_ok(mut RingSt st, out u64 slot) -> i32 {\n"
+                    "    u64 saved = st.len;\n"
+                    "    errdefer { st.len = saved; }\n"
+                    "    if (st.cap == 0 || saved >= st.cap) {\n"
+                    "        st.len = saved + 1;\n"
+                    "        return Err(1);\n"
+                    "    }\n"
+                    "    st.len = saved + 1;\n"
+                    "    slot = saved;\n"
+                    "    return 0;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode == 0, f"valid @strong_fault_rollback failed:\n{r.stderr}"
+
+        for rb_name, rb_body in [
+            ("missing_errdefer", "st.len = st.len + 1; return Err(1);"),
+            ("noop_errdefer", "errdefer { st.len = st.len; } st.len = st.len + 1; return Err(1);"),
+            ("wrong_errdefer_zero", "errdefer { st.len = 0; } st.len = st.len + 1; return Err(1);"),
+            ("unrolled_head", "u64 s = st.len; errdefer { st.len = s; } st.head = 99; st.len = s + 1; return Err(1);"),
+            ("late_errdefer", "u64 s = st.len; st.len = s + 1; if (st.cap == 0) { return Err(1); } errdefer { st.len = s; } slot = 0; return 0;"),
+        ]:
+            r = run_still(
+                ["--verify-contracts", f"rb_{rb_name}.wky"], tmp,
+                {
+                    f"rb_{rb_name}.wky": (
+                        "unique struct RingSt { u64 head; u64 len; u64 cap; }\n"
+                        "@strong_fault_rollback\n"
+                        f"pub fn push_bad(mut RingSt st, out u64 slot) -> i32 {{ {rb_body} }}\n"
+                    )
+                },
+            )
+            assert r.returncode != 0 and "@strong_fault_rollback violated" in r.stderr, (rb_name, r.stderr)
+
+        # (d) Inline `asm { ... }` and `unsafe { ... }` inside @secret rejected even at L0
+        r = run_still(
+            ["--check-mir", "secret_asm.wky"], tmp,
+            {
+                "secret_asm.wky": (
+                    "@secret\n@boundary\n"
+                    "pub fn f(u64 x) -> u64 { asm { \"nop\" } return x; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "inline `asm" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "secret_unsafe.wky"], tmp,
+            {
+                "secret_unsafe.wky": (
+                    "@secret\n@boundary\n"
+                    "pub fn f(u64 x) -> u64 { unsafe { u64 y = x; } return x; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "forbids `unsafe`" in r.stderr, r.stderr
+
+        # (e) Duplicate function definition rejected while preserving function & operator overloading!
+        r = run_still(
+            ["--check-mir", "dup_fn.wky"], tmp,
+            {
+                "dup_fn.wky": (
+                    "pub fn dup_target(u32 a, u32 b) -> u32 { return a ^ b; }\n"
+                    "pub fn dup_target(u32 a, u32 b) -> u32 { return 0; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "duplicate function" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check", "op_overload_ok.wky"], tmp,
+            {
+                "op_overload_ok.wky": (
+                    "struct Vec2 { f32 x; f32 y; }\n"
+                    "impl Vec2 {\n"
+                    "    fn Vec2 self_add(self, Vec2 o) { return Vec2 { x: self.x + o.x, y: self.y + o.y }; }\n"
+                    "    fn Vec2 self_add(self, f32 k) { return Vec2 { x: self.x + k, y: self.y + k }; }\n"
+                    "}\n"
+                    "fn i32 pick(i32 x) { return x; }\n"
+                    "fn i64 pick(i64 x) { return x; }\n"
+                    "fn main() { Vec2 a = { x: 1.0, y: 2.0 }; Vec2 b = a + a; Vec2 c = b + (f32)3.0; return (i32)pick((i32)c.x); }\n"
+                )
+            },
+        )
+        assert r.returncode == 0, f"operator/function overloading regressed:\n{r.stderr}"
+
+    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2 transitive-alloc/forged-Err/rollback/asm/unsafe/dup-fn+overloads)")
 
 
 if __name__ == "__main__":

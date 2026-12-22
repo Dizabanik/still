@@ -113,6 +113,119 @@ uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn) {
     return e;
 }
 
+static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int depth);
+
+/* Transitive check for trapping heap allocations (`own`/`heap`) under @fallible_alloc. */
+static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+    if (!fn || !taint_visited_add(visited, fn)) return 0;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_ALLOC && in->callee_name &&
+                (!strcmp(in->callee_name, "own") || !strcmp(in->callee_name, "heap")))
+                return 1;
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                if (callee && has_trapping_alloc_dfs(m, callee, visited)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn) {
+    TaintVisited visited;
+    visited.items = visited.inline_buf;
+    visited.count = 0;
+    visited.cap = 256;
+    visited.heap_owned = 0;
+    int hit = has_trapping_alloc_dfs(m, fn, &visited);
+    if (visited.heap_owned) free(visited.items);
+    return hit;
+}
+
+static int block_in_cfg_loop(const MirFunc *fn, uint32_t start_bb) {
+    uint32_t bc = fn->block_count;
+    if (start_bb >= bc || bc > 1024) return bc > 1024;
+    unsigned char vis[1024];
+    uint32_t q[1024];
+    memset(vis, 0, bc);
+    uint32_t qh = 0, qt = 0;
+    const MirTerm *st = &fn->blocks[start_bb].term;
+    if (st->kind == MIR_TERM_BR && st->target < bc) {
+        if (st->target == start_bb) return 1;
+        vis[st->target] = 1; q[qt++] = st->target;
+    } else if (st->kind == MIR_TERM_COND_BR) {
+        if (st->target == start_bb || st->else_target == start_bb) return 1;
+        if (st->target < bc && !vis[st->target]) { vis[st->target] = 1; q[qt++] = st->target; }
+        if (st->else_target < bc && !vis[st->else_target]) { vis[st->else_target] = 1; q[qt++] = st->else_target; }
+    }
+    while (qh < qt) {
+        uint32_t u = q[qh++];
+        const MirTerm *t = &fn->blocks[u].term;
+        uint32_t succs[2] = { 0, 0 };
+        uint32_t sc = 0;
+        if (t->kind == MIR_TERM_BR && t->target < bc) succs[sc++] = t->target;
+        else if (t->kind == MIR_TERM_COND_BR) {
+            if (t->target < bc) succs[sc++] = t->target;
+            if (t->else_target < bc) succs[sc++] = t->else_target;
+        }
+        for (uint32_t i = 0; i < sc; ++i) {
+            uint32_t v = succs[i];
+            if (v == start_bb) return 1;
+            if (!vis[v]) { vis[v] = 1; q[qt++] = v; }
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    uint64_t bytes;
+    int overflow;
+    int has_dyn;
+    int has_cycle;
+} SpaceAcc;
+
+static void space_alloc_dfs(const MirModule *m, const MirFunc *fn,
+                            const MirFunc **stack, uint32_t depth, SpaceAcc *acc) {
+    if (!fn) return;
+    for (uint32_t i = 0; i < depth; ++i) {
+        if (stack[i] == fn) { acc->has_cycle = 1; return; }
+    }
+    if (depth >= 64) { acc->has_cycle = 1; return; }
+    stack[depth] = fn;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        int in_loop = -1;
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_ALLOC) {
+                if (in_loop < 0) in_loop = block_in_cfg_loop(fn, bi);
+                if (in_loop || in->has_src_path) {
+                    acc->has_dyn = 1;
+                } else {
+                    const MirType *dmt = (in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count)
+                                             ? fn->locals[in->dst_local].type : NULL;
+                    uint64_t esz = (dmt && dmt->inner) ? mir_type_est_bytes(m, dmt->inner, 0) : 1;
+                    uint64_t cnt = in->int_imm > 0 ? (uint64_t)in->int_imm : 1;
+                    if (esz > 0 && cnt > UINT64_MAX / esz) acc->overflow = 1;
+                    else {
+                        uint64_t b = cnt * esz;
+                        if (acc->bytes > UINT64_MAX - b) acc->overflow = 1;
+                        else acc->bytes += b;
+                    }
+                }
+            } else if (in->op == MIR_OP_VEC_PUSH) {
+                acc->has_dyn = 1;
+            } else if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                if (callee) space_alloc_dfs(m, callee, stack, depth + 1, acc);
+            }
+        }
+    }
+}
+
 static int type_has_mut_view(const MirModule *m, const MirType *t, uint32_t depth) {
     if (!t || depth > 32) return 0;
     if ((t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE) &&
@@ -233,6 +346,26 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          "declare the required effects on @boundary or remove the effectful call");
         }
     }
+    /* Reject inline asm in verified MIR functions (un-auditable by MIR/SMT/DIT). */
+    if (fn->assurance.has_inline_asm) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "inline `asm { ... }` is forbidden in verified wky_mir functions",
+                     "remove raw inline assembly from verified boundaries and @secret code");
+    }
+    /* Reject `unsafe` blocks directly or transitively inside @secret functions (even at L0!). */
+    if (fn->assurance.is_secret &&
+        (fn->assurance.has_unsafe || fn->is_unsafe ||
+         (mir_func_taint_mask(m, fn) & WKY_TAINT_UNSAFE) != 0)) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "@secret function forbids `unsafe` blocks or unsafe calls (directly or transitively)",
+                     "use safe branchless Whisky operations inside @secret boundaries");
+    }
+    /* Transitive @fallible_alloc check: forbid direct OR transitive trapping own()/heap()! */
+    if (fn->assurance.is_fallible_alloc && mir_func_has_trapping_alloc(m, fn)) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "trapping `own(n)` / `heap(n)` is forbidden under @fallible_alloc (directly or transitively)",
+                     "use `try_own(n)` / `try_heap(n)` returning Fault<Oom> or opt out with @abort_on_oom");
+    }
     /* Transitive @noalloc enforcement: direct or transitive heap allocation is strictly forbidden. */
     if (fn->assurance.is_noalloc && (mir_func_effect_mask(m, fn) & WKY_EFF_ALLOC) != 0) {
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
@@ -278,29 +411,10 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          NULL);
         }
     }
-    uint64_t space_const_bytes = 0;
-    int space_const_ov = 0;
-    int space_has_dyn_alloc = 0;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
-            if (in->op == MIR_OP_ALLOC) {
-                if (in->has_src_path) {
-                    space_has_dyn_alloc = 1;
-                } else {
-                    const MirType *dmt = (in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count)
-                                             ? fn->locals[in->dst_local].type : NULL;
-                    uint64_t esz = (dmt && dmt->inner) ? mir_type_est_bytes(m, dmt->inner, 0) : 1;
-                    uint64_t cnt = in->int_imm > 0 ? (uint64_t)in->int_imm : 1;
-                    if (esz > 0 && cnt > UINT64_MAX / esz) space_const_ov = 1;
-                    else {
-                        uint64_t b = cnt * esz;
-                        if (space_const_bytes > UINT64_MAX - b) space_const_ov = 1;
-                        else space_const_bytes += b;
-                    }
-                }
-            }
             if (fn->assurance.is_noalloc &&
                 (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
@@ -385,11 +499,17 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             }
         }
     }
-    /* Static @space(c1, c2, c0) enforcement against constant MIR_OP_ALLOC bytes:
-     * heap_bytes <= c1 * logical_size + c2 * T_max + c0.
-     * When logical_size is absent/0 (scalar-only params) or c1 == 0, static allocations
-     * MUST NOT exceed c0 bytes! */
+    /* Interprocedural static @space(c1, c2, c0) enforcement against constant MIR_OP_ALLOC
+     * bytes across `fn` and all transitive callees:
+     *   heap_bytes <= c1 * logical_size + c2 * T_max + c0.
+     * When logical_size is absent/0 (scalar-only params) or c1 == 0, direct + transitive
+     * static allocations MUST NOT exceed c0 bytes (and cyclic/loop allocations fail closed)! */
     if (fn->assurance.has_space_bounds) {
+        SpaceAcc sacc;
+        memset(&sacc, 0, sizeof(sacc));
+        const MirFunc *call_stack[64];
+        space_alloc_dfs(m, fn, call_stack, 0, &sacc);
+
         int has_logical_input = (fn->assurance.logical_size_fn != NULL);
         for (uint32_t pi = 0; pi < fn->param_count && !has_logical_input; ++pi) {
             MirTypeKind k = fn->params[pi].type ? fn->params[pi].type->kind : MIR_TY_VOID;
@@ -400,22 +520,27 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         int non_concurrent = ((fn->assurance.effect_mask & WKY_EFF_SYNC) == 0);
         if ((!has_logical_input || fn->assurance.space_c1 == 0) &&
             (non_concurrent || fn->assurance.space_c2 == 0)) {
-            if (space_const_ov || space_const_bytes > fn->assurance.space_c0) {
+            if (sacc.overflow || sacc.bytes > fn->assurance.space_c0) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
-                         "@space(%llu, %llu, %llu) violated: static heap allocations total %llu bytes > c0=%llu",
+                         "@space(%llu, %llu, %llu) violated: static heap allocations (direct + transitive) total %llu bytes > c0=%llu",
                          (unsigned long long)fn->assurance.space_c1,
                          (unsigned long long)fn->assurance.space_c2,
                          (unsigned long long)fn->assurance.space_c0,
-                         (unsigned long long)space_const_bytes,
+                         (unsigned long long)sacc.bytes,
                          (unsigned long long)fn->assurance.space_c0);
                 mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
-                             "reduce heap allocation size/count to stay within @space(c1, c2, c0)");
+                             "reduce direct/transitive heap allocation size to stay within @space(c1, c2, c0)");
             }
-            if (space_has_dyn_alloc && fn->assurance.space_c1 == 0) {
+            if (sacc.has_cycle && (mir_func_effect_mask(m, fn) & WKY_EFF_ALLOC) != 0) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
-                             "@space(0, _, c0) forbids dynamic runtime-sized heap allocation",
-                             "use constant-bounded allocation <= c0 or declare a non-zero linear coefficient");
+                             "@space violated: unbounded recursive allocation cycle detected (fail-closed)",
+                             "avoid recursion across allocating helpers inside @space-bounded functions");
+            }
+            if (sacc.has_dyn && (!has_logical_input || fn->assurance.space_c1 == 0)) {
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                             "@space forbids unbounded dynamic/loop heap allocation without logical_size scaling",
+                             "use constant-bounded allocation <= c0 outside loops");
             }
         }
     }
@@ -432,7 +557,14 @@ int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
 }
 
 int mir_verify_module(const MirModule *m, MirDiagList *diags) {
-    int ok = check_struct_laws(m, diags);
+    int ok = 1;
+    if (m->has_build_error) {
+        mir_diag_add(diags, m->build_err_code ? m->build_err_code : MIR_ERR_STRUCTURAL,
+                     m->build_err_line, m->build_err_fn ? m->build_err_fn : "<module>",
+                     m->build_err_msg ? m->build_err_msg : "MIR build error", NULL);
+        ok = 0;
+    }
+    if (!check_struct_laws(m, diags)) ok = 0;
     for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
         if (!mir_verify_func(m, fn, diags)) ok = 0;
     }

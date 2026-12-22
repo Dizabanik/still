@@ -89,9 +89,29 @@ static int contains_word(const char *text, const char *word) {
     while ((p = strstr(p, word)) != NULL) {
         int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]) ||
                       (!has_dot && p[-1] == '.');
-        int right_ok = !is_ident_ch((unsigned char)p[wl]);
+        int right_ok = !is_ident_ch((unsigned char)p[wl]) ||
+                       (!has_dot && p[wl] == '.');
         if (left_ok && right_ok) return 1;
         p += wl;
+    }
+    return 0;
+}
+
+/* Detect `import Lean` / `import Lean.*` (even across multiple spaces/tabs) after
+ * comment/string/guillemet stripping so candidate proof shards cannot import Lean's
+ * metaprogramming/compiler internals and execute build-time IO before L1 runs. */
+static int contains_lean_import(const char *text) {
+    const char *p = text;
+    while ((p = strstr(p, "import")) != NULL) {
+        int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]);
+        const char *q = p + 6;
+        if (left_ok && (*q == ' ' || *q == '\t')) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (strncmp(q, "Lean", 4) == 0 &&
+                (q[4] == '\0' || q[4] == '.' || isspace((unsigned char)q[4])))
+                return 1;
+        }
+        p += 6;
     }
     return 0;
 }
@@ -403,8 +423,9 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 return WKY_QED_COMPILED_EXEC_VIOLATION;
             }
         }
-        /* Extra strict L0 prefilter checks (at L1/L2, post-elaboration `wky_lean_env_audit.lean`
-         * also audits the full `.olean` environment across transitive imports). */
+        /* Extra strict L0 prefilter checks (runs BEFORE `lean` elaboration to prevent
+         * build-time code execution via `import Lean` / `elab` / `macro` / `IO`, while
+         * L1/L2 also audit the elaborated `.olean` environment across transitive imports). */
         if (cfg->tier == WKY_TIER_L0) {
             if (strstr(clean, "+native") != NULL) {
                 rep.logical_violations++;
@@ -415,8 +436,23 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 if (report_out) *report_out = rep;
                 return WKY_QED_LOGICAL_AXIOM_VIOLATION;
             }
+            if (contains_lean_import(clean)) {
+                rep.compiled_violations++;
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF Compiled Execution Ledger REJECTED 'import Lean' (metaprogramming/compiler internals forbidden) in '%s'",
+                         cfg->candidate_path);
+                free(clean);
+                if (report_out) *report_out = rep;
+                return WKY_QED_COMPILED_EXEC_VIOLATION;
+            }
             static const char *const bad_l0_meta[] = {
-                "elabCommand", "CommandElabM", NULL
+                "elab", "elab_rules", "macro", "macro_rules",
+                "syntax", "syntax_rules", "declare_syntax_cat",
+                "elabCommand", "CommandElabM", "TermElabM", "MetaM", "CoreM",
+                "setImplementedBy", "addEntry", "externAttr",
+                "regularInitAttr", "builtinInitAttr", "builtin_initialize",
+                "modifyEnv", "setEnv", "IO", "System",
+                "mkStr1", "mkSimple", NULL
             };
             for (int i = 0; bad_l0_meta[i]; ++i) {
                 if (contains_word(clean, bad_l0_meta[i])) {

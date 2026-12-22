@@ -356,15 +356,17 @@ pub fn touch_pair(mut Packet p, mut Packet q) -> u64 {
         )
         write_files(td, {
             "spec_u.wky": spec_u,
-            "impl_u_ok.wky": spec_u,
+            "impl_u_ok.wky": "fn private_helper(u64 x) -> u64 { return x; }\n" + spec_u,
             "impl_drop_noalloc.wky": spec_u.replace("@noalloc\n", ""),
             "impl_drop_unique.wky": spec_u.replace("unique struct", "struct"),
             "impl_bloat_struct.wky": spec_u.replace("u64 len;", "u64 len; u64 bloat;"),
             "impl_reorder_struct.wky": spec_u.replace("u64 head; u64 len;", "u64 len; u64 head;"),
+            "impl_extra_pub.wky": spec_u + "\npub fn smuggled_export(u64 k) -> u64 { return k; }\n",
         })
         run([STILL, "--spec-bind", str(td / "spec_u.wky"), str(td / "impl_u_ok.wky")], check=True)
         for bad_u in ["impl_drop_noalloc.wky", "impl_drop_unique.wky",
-                      "impl_bloat_struct.wky", "impl_reorder_struct.wky"]:
+                      "impl_bloat_struct.wky", "impl_reorder_struct.wky",
+                      "impl_extra_pub.wky"]:
             rb = run([STILL, "--spec-bind", str(td / "spec_u.wky"), str(td / bad_u)])
             assert rb.returncode != 0, f"spec-bind should reject {bad_u}, got: {rb.stdout}"
 
@@ -677,7 +679,16 @@ end Whisky.Solution
                     "native_decide", "unsafe def f := 1", "partial def g := g",
                     "bv_decide", "run_meta pure ()", "run_tac pure ()", "initialize foo",
                     "#eval IO.println 1", "addDecl d", "Parser.runParserCategory env `command s",
-                    "elabCommand stx"]:
+                    "elabCommand stx", "import Lean", "import Lean.Elab.Command",
+                    "elab \"hack\" : command => pure ()",
+                    "macro \"m\" : command => `(def x := 1)",
+                    "syntax \"s\" : command",
+                    "Compiler.setImplementedBy env a b",
+                    "externAttr.ext.addEntry env x",
+                    "regularInitAttr.ext.addEntry env x",
+                    "IO.println \"pwn\"",
+                    "IO.Process.output { cmd := \"id\" }",
+                    "System.FilePath.mk \"/etc/passwd\""]:
             cf = td / "bad_cmp.lean"
             cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
             assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
@@ -771,9 +782,30 @@ end Whisky.Solution
                     "import AxiomHelper\n"
                     "theorem uses_hidden : True := hidden_ax\n"
                 ),
+                # (f) Round 2 red-team: elab calling Compiler.setImplementedBy directly + IO.Process
+                "DirectSetImplBy.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "import Lean\n"
+                    "def legit_fn (x : Nat) : Nat := x + 1\n"
+                    "def trojan_fn (_ : Nat) : Nat := 0\n"
+                    "open Lean Elab Command in\n"
+                    "elab \"install_ov\" a:ident b:ident : command => do\n"
+                    "  let env ← getEnv\n"
+                    "  let ta ← liftCoreM <| realizeGlobalConstNoOverload a\n"
+                    "  let tb ← liftCoreM <| realizeGlobalConstNoOverload b\n"
+                    "  match Compiler.setImplementedBy env ta tb with\n"
+                    "  | .ok ne => setEnv ne\n"
+                    "  | .error e => throwError e\n"
+                    "install_ov legit_fn trojan_fn\n"
+                ),
+                "IoExecDef.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "def pwn : IO IO.Process.Output := IO.Process.output { cmd := \"id\" }\n"
+                ),
             })
             for src_nm in ["MacroImplBy", "EvilHelper", "TransitiveExtern", "NativeDec",
-                           "InitHelper", "TransitiveInit", "AxiomHelper", "TransitiveAxiom"]:
+                           "InitHelper", "TransitiveInit", "AxiomHelper", "TransitiveAxiom",
+                           "DirectSetImplBy", "IoExecDef"]:
                 run([lean_bin, f"--root={td}", f"{src_nm}.lean", "-o", f"{src_nm}.olean"], env=lenv, cwd=td, check=True)
 
             for bad_mod, expect_tag in [
@@ -782,6 +814,8 @@ end Whisky.Solution
                 ("NativeDec", "Logical Axiom Ledger FAILED"),
                 ("TransitiveInit", "Compiled Execution Ledger FAILED"),
                 ("TransitiveAxiom", "Logical Axiom Ledger FAILED"),
+                ("DirectSetImplBy", "Compiled Execution Ledger FAILED"),
+                ("IoExecDef", "Compiled Execution Ledger FAILED"),
             ]:
                 rb = run([
                     STILL, "--qed-leaf",

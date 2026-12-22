@@ -334,6 +334,20 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
         fprintf(df, "fn %s params=%u eff=0x%x\n", sf->name, sf->param_count, ia->effect_mask);
     }
 
+    /* 3. Closed-world public export boundary: reject extra `pub` / `@boundary` functions in
+     *    impl that are not declared in spec (private helper `fn`s remain 100% fluid). */
+    for (const MirFunc *im = impl_mod->funcs; im; im = im->next) {
+        if (!im->is_pub && !im->assurance.is_boundary) continue;
+        const MirFunc *sf = mir_find_func(spec_mod, im->name);
+        if (!sf || (!sf->is_pub && !sf->assurance.is_boundary)) {
+            fclose(df); free(digest_buf);
+            snprintf(err_buf, err_cap,
+                     "spec-binder: impl exports undeclared public/boundary function '%s' not present in spec (closed-world export boundary violation)",
+                     im->name);
+            return WKY_BIND_SIGNATURE_MISMATCH;
+        }
+    }
+
     fclose(df);
     still_sha256_hex((const unsigned char *)digest_buf, digest_sz, rep.abi_digest_hex);
     free(digest_buf);

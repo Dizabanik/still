@@ -108,6 +108,16 @@ static MirType *lower_type(MirModule *m, const Type *t) {
     return res;
 }
 
+static void mir_record_build_error(MirModule *m, MirDiagCode code, uint32_t line,
+                                   const char *fn_name, const char *msg) {
+    if (!m || m->has_build_error) return;
+    m->has_build_error = 1;
+    m->build_err_code = code;
+    m->build_err_line = line;
+    m->build_err_fn = fn_name ? arena_strdup(m->arena, fn_name) : "<module>";
+    m->build_err_msg = msg ? arena_strdup(m->arena, msg) : "MIR build error";
+}
+
 static uint32_t lookup_local(BuildCtx *ctx, const char *name) {
     if (!name) return MIR_NO_LOCAL;
     for (LocalBind *b = ctx->binds; b; b = b->next) {
@@ -745,6 +755,76 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return MIR_NO_LOCAL;
         }
+        if (cname && !strcmp(cname, "Err")) {
+            MirType *ety = expected_ty ? expected_ty : ty;
+            if (!n->data.call.args || n->data.call.args->next) {
+                mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
+                                       "Err(code) requires exactly 1 non-zero error code argument");
+                return new_temp(ctx, ety, line);
+            }
+            ASTNode *arg = n->data.call.args;
+            if (arg->type == NODE_LITERAL) {
+                if (arg->data.literal.i64_val == 0) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
+                                           "Err(0) is forbidden: fault/error code must be non-zero");
+                }
+                uint32_t dst = new_temp(ctx, ety, line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CONST_INT, .line = line, .dst_local = dst,
+                    .int_imm = arg->data.literal.i64_val ? (int64_t)arg->data.literal.i64_val : 1
+                });
+                return dst;
+            }
+            /* Dynamic error code: guarantee non-zero return at runtime (0 -> 1) so
+             * `return Err(x)` can never forge an Ok(0) return bypassing `out` init. */
+            uint32_t v = lower_expr_as(ctx, arg, ety);
+            uint32_t dst = new_temp(ctx, ety, line);
+            uint32_t z = new_temp(ctx, ety, line);
+            uint32_t one = new_temp(ctx, ety, line);
+            uint32_t is_z = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_INT, .line = line, .dst_local = z, .int_imm = 0
+            });
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_INT, .line = line, .dst_local = one, .int_imm = 1
+            });
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CMP, .sub_op = MIR_CMP_EQ, .line = line, .dst_local = is_z,
+                .has_src_path = 1, .src_path = mir_path_local(v != MIR_NO_LOCAL ? v : z),
+                .has_src2_path = 1, .src2_path = mir_path_local(z)
+            });
+            uint32_t fix_bb = mir_add_block(ctx->mod, ctx->fn, "err_fix_zero");
+            uint32_t keep_bb = mir_add_block(ctx->mod, ctx->fn, "err_keep");
+            uint32_t merge_bb = mir_add_block(ctx->mod, ctx->fn, "err_merge");
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                .kind = MIR_TERM_COND_BR, .line = line, .cond_local = is_z,
+                .target = fix_bb, .else_target = keep_bb
+            };
+            ctx->cur_bb = fix_bb;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_local(dst),
+                .has_src_path = 1, .src_path = mir_path_local(one), .has_dst_overwrite = 1
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+            ctx->cur_bb = keep_bb;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_local(dst),
+                .has_src_path = 1, .src_path = mir_path_local(v != MIR_NO_LOCAL ? v : one), .has_dst_overwrite = 1
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+            ctx->cur_bb = merge_bb;
+            return dst;
+        }
+        if (cname && (!strcmp(cname, "Fault") || !strcmp(cname, "fault"))) {
+            uint32_t dst = new_temp(ctx, expected_ty ? expected_ty : ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_FAULT_CREATE, .line = line, .dst_local = dst,
+                .callee_name = arena_strdup(ctx->arena, cname)
+            });
+            return dst;
+        }
         if (cname && (!strcmp(cname, "own") || !strcmp(cname, "try_own") ||
                       !strcmp(cname, "heap") || !strcmp(cname, "try_heap") ||
                       !strcmp(cname, "shared") || !strcmp(cname, "atomic_shared"))) {
@@ -803,6 +883,15 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             if (cl != MIR_NO_LOCAL) { call.has_src_path = 1; call.src_path = mir_path_local(cl); }
         }
         mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, call);
+        return dst;
+    }
+    case NODE_ASM: {
+        ctx->fn->assurance.has_inline_asm = 1;
+        ctx->fn->assurance.has_unsafe = 1;
+        uint32_t dst = new_temp(ctx, ty, line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_NOP, .line = line, .dst_local = dst
+        });
         return dst;
     }
     case NODE_BLOCK:
@@ -1232,10 +1321,15 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
             ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = ctx->continue_bb };
         }
         break;
+    case NODE_ASM:
+        ctx->fn->assurance.has_inline_asm = 1;
+        ctx->fn->assurance.has_unsafe = 1;
+        break;
     case NODE_UNSAFE_BLOCK:
     case NODE_UNCHECKED_BLOCK: {
         int prev = ctx->in_unsafe;
         ctx->in_unsafe = 1;
+        ctx->fn->assurance.has_unsafe = 1;
         for (ASTNode *s = n->data.block.stmts; s; s = s->next) lower_stmt(ctx, s);
         ctx->in_unsafe = prev;
         break;
@@ -1262,9 +1356,24 @@ static MirAccessMode param_access_mode(MirModule *m, const ASTNode *arg, const M
 }
 
 static void register_function_signature(MirModule *m, Arena *arena, ASTNode *node) {
-    if (mir_find_func(m, node->data.func.name)) return;
-    MirFunc *fn = mir_add_func(m, node->data.func.name, lower_type(m, node->data.func.ret_type),
-                               node->line > 0 ? (uint32_t)node->line : 0);
+    uint32_t ln = node->line > 0 ? (uint32_t)node->line : 0;
+    const char *fname = node->data.func.name;
+    if (fname && (!strcmp(fname, "Err") || !strcmp(fname, "Fault") || !strcmp(fname, "fault"))) {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "cannot define user function '%s': reserved built-in fault/error constructor", fname);
+        mir_record_build_error(m, MIR_ERR_HYGIENE, ln, fname, msg);
+        return;
+    }
+    if (mir_find_func(m, fname)) {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "duplicate function definition '%s' in MIR module (redefinition/symbol collision forbidden)",
+                 fname);
+        mir_record_build_error(m, MIR_ERR_STRUCTURAL, ln, fname, msg);
+        return;
+    }
+    MirFunc *fn = mir_add_func(m, fname, lower_type(m, node->data.func.ret_type), ln);
     fn->is_pub = node->is_pub;
     fn->is_unsafe = node->data.func.is_unsafe;
     fn->is_pure = node->data.func.is_pure;
@@ -1394,6 +1503,15 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
     /* Pass 1: register structs (`view struct`, `unique struct`, `@inv`). */
     for (ASTNode *n = root->next; n; n = n->next) {
         if (n->type != NODE_STRUCT_DECL) continue;
+        if (mir_find_struct(m, n->data.struct_decl.name)) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "duplicate struct declaration '%s' in MIR module",
+                     n->data.struct_decl.name);
+            mir_record_build_error(m, MIR_ERR_STRUCTURAL,
+                                   n->line > 0 ? (uint32_t)n->line : 0,
+                                   n->data.struct_decl.name, msg);
+            continue;
+        }
         uint32_t fc = 0;
         for (ASTNode *f = n->data.struct_decl.fields; f; f = f->next) fc++;
         MirField *fields = fc ? arena_alloc(arena, sizeof(*fields) * fc) : NULL;
