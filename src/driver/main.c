@@ -251,6 +251,8 @@ static void usage(const char *prog) {
            "  --vcc-format <macho|elf>   object format for --vcc-obj (default: macho on macOS, elf on Linux)\n"
            "  --vcc-emit-lean <file>     emit Lean 4 per-binary translation certificate for --vcc-obj\n"
            "  --vcc-only-certified       emit only @certified_binary / @asm_verified functions in --vcc-obj\n"
+           "  --vcc-verify-obj <path.o>  verify emitted .o .text bytes & symbols match --vcc-verify-cert\n"
+           "  --vcc-verify-cert <file>   Lean 4 certificate file checked against --vcc-verify-obj\n"
            "  --manifest <wky.toml>      optional project manifest (recommended for *-spec/*-impl projects)\n"
            "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
            "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
@@ -384,6 +386,8 @@ int main(int argc, char **argv) {
 	const char *validate_package = NULL;
 	const char *vcc_obj = NULL;
 	const char *vcc_emit_lean = NULL;
+	const char *vcc_verify_obj = NULL;
+	const char *vcc_verify_cert = NULL;
 	int vcc_only_certified = 0;
 #if defined(__aarch64__) || defined(__arm64__)
 	WkyVccArch vcc_arch = WKY_VCC_ARCH_ARM64;
@@ -570,6 +574,10 @@ int main(int argc, char **argv) {
             vcc_obj = argv[++i];
         } else if (strcmp(argv[i], "--vcc-emit-lean") == 0 && i + 1 < argc) {
             vcc_emit_lean = argv[++i];
+        } else if (strcmp(argv[i], "--vcc-verify-obj") == 0 && i + 1 < argc) {
+            vcc_verify_obj = argv[++i];
+        } else if (strcmp(argv[i], "--vcc-verify-cert") == 0 && i + 1 < argc) {
+            vcc_verify_cert = argv[++i];
         } else if (strcmp(argv[i], "--vcc-only-certified") == 0) {
             vcc_only_certified = 1;
         } else if (strcmp(argv[i], "--vcc-arch") == 0 && i + 1 < argc) {
@@ -735,6 +743,19 @@ int main(int argc, char **argv) {
 			return 1;
 		}
 		printf("cpc: PASS (ethos=%s)\n", rep.carcara_passed ? "correct" : "unavailable");
+		return 0;
+	}
+	if (vcc_verify_obj) {
+		char verr[1024] = "";
+		if (!vcc_verify_cert) {
+			fprintf(stderr, "still: --vcc-verify-obj requires --vcc-verify-cert <Cert.lean>\n");
+			return 2;
+		}
+		if (!wky_vcc_verify_obj_cert(vcc_verify_obj, vcc_verify_cert, verr, sizeof(verr))) {
+			fprintf(stderr, "still: vcc-verify-obj FAILED: %s\n", verr);
+			return 1;
+		}
+		printf("vcc-verify-obj: PASS (%s <-> %s)\n", vcc_verify_obj, vcc_verify_cert);
 		return 0;
 	}
 	if (qed_leaf) {
@@ -1112,7 +1133,8 @@ int main(int argc, char **argv) {
 				.arch = vcc_arch,
 				.format = vcc_format,
 				.proved_no_abort = (verify_contracts || strict_cert) ? 1 : 0,
-				.only_certified = vcc_only_certified
+				.only_certified = vcc_only_certified,
+				.strict_proved_subset = (vcc_only_certified || strict_cert || vcc_emit_lean != NULL) ? 1 : 0
 			};
 			WkyVccReport vrep;
 			char verr[1024] = "";

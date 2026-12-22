@@ -200,6 +200,8 @@ add_test(NAME phase4-concurrency COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase4.py $<TARGET_FILE:still>)
 add_test(NAME phase5-vcc COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase5_vcc.py $<TARGET_FILE:still>)
+add_test(NAME vcc-isa-lockstep COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_vcc_isa_lockstep.py $<TARGET_FILE:still>)
 add_test(NAME check-mode COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_check_mode.py $<TARGET_FILE:still>)
 add_test(NAME tooling COMMAND ${Python3_EXECUTABLE}

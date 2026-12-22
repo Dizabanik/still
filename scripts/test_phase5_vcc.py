@@ -843,29 +843,72 @@ pub fn asm_ct_xor64(u64 a, u64 b) -> u64 {{
         cert_arm = cert_out / "CertArm.lean"
         cert_x86 = cert_out / "CertX86.lean"
         cert_asm = cert_out / "CertAsm.lean"
+        cert_asm_x86 = cert_out / "CertAsmX86.lean"
+        arm_o = td_p / "arm.o"
+        x86_o = td_p / "x86.o"
+        asm_o = td_p / "asm.o"
+        asm_x86_o = td_p / "asm_x86.o"
+
+        asm_x86_wky = td_p / "asm_x86_cert.wky"
+        asm_x86_wky.write_text("""\
+@asm_verified(x86_64, "0faee84889f84831f04831c94831d24831f64831ff4d31c04d31c94d31d24d31dbc3")
+@secret
+@noalloc
+@no_abort
+@max_stack(64)
+@ensures(ret == (a ^ b))
+pub fn asm_x86_xor64(u64 a, u64 b) -> u64 {
+    return a ^ b;
+}
+""")
 
         run([
             STILL, "--verify-contracts", "--asm-gate", "--check-dit",
-            "--vcc-obj", str(td_p / "arm.o"), "--vcc-arch", "arm64", "--vcc-format", "macho",
+            "--vcc-obj", str(arm_o), "--vcc-arch", "arm64", "--vcc-format", "macho",
             "--vcc-emit-lean", str(cert_arm), str(crypto_wky),
         ], env=env, check=True)
         run([
             STILL, "--verify-contracts", "--asm-gate", "--check-dit",
-            "--vcc-obj", str(td_p / "x86.o"), "--vcc-arch", "x86_64", "--vcc-format", "elf",
+            "--vcc-obj", str(x86_o), "--vcc-arch", "x86_64", "--vcc-format", "elf",
             "--vcc-emit-lean", str(cert_x86), str(crypto_wky),
         ], env=env, check=True)
         run([
             STILL, "--verify-contracts", "--asm-gate", "--check-dit",
-            "--vcc-obj", str(td_p / "asm.o"), "--vcc-arch", "arm64", "--vcc-format", "macho",
+            "--vcc-obj", str(asm_o), "--vcc-arch", "arm64", "--vcc-format", "macho",
             "--vcc-emit-lean", str(cert_asm), str(asm_wky),
         ], env=env, check=True)
+        run([
+            STILL, "--verify-contracts", "--asm-gate", "--check-dit",
+            "--vcc-obj", str(asm_x86_o), "--vcc-arch", "x86_64", "--vcc-format", "elf",
+            "--vcc-emit-lean", str(cert_asm_x86), str(asm_x86_wky),
+        ], env=env, check=True)
 
-        # Verify ZERO `set_option` commands in all 3 emitted certificates
-        for p in (cert_arm, cert_x86, cert_asm):
+        # Verify standalone `--vcc-verify-obj` passes on Mach-O ARM64 & ELF64 x86-64
+        for op, cp in ((arm_o, cert_arm), (x86_o, cert_x86), (asm_o, cert_asm), (asm_x86_o, cert_asm_x86)):
+            rv = run([STILL, "--vcc-verify-obj", str(op), "--vcc-verify-cert", str(cp)], env=env, check=True)
+            assert "vcc-verify-obj: PASS" in rv.stdout, rv.stdout
+
+        # Negative .o <-> Cert binding tamper test: flip 1 byte inside Mach-O & ELF64 `.text`!
+        for orig_o, orig_c in ((arm_o, cert_arm), (x86_o, cert_x86)):
+            raw_o = bytearray(orig_o.read_bytes())
+            # Find the emitted `msr DIT, #1` (5f 41 03 d5) or `lfence` (0f ae e8) inside .o and flip 1 bit
+            needle = bytes([0x5f, 0x41, 0x03, 0xd5]) if orig_o == arm_o else bytes([0x0f, 0xae, 0xe8])
+            idx = raw_o.find(needle)
+            assert idx > 0
+            raw_o[idx] ^= 0x01
+            bad_o = td_p / f"tampered_{orig_o.name}"
+            bad_o.write_bytes(bytes(raw_o))
+            rv_bad = run([STILL, "--vcc-verify-obj", str(bad_o), "--vcc-verify-cert", str(orig_c)], env=env)
+            assert rv_bad.returncode != 0 and "SHA-256 mismatch" in rv_bad.stderr, (rv_bad.stdout, rv_bad.stderr)
+
+        # Verify ZERO `set_option` commands in all 4 emitted certificates & functional proofs present
+        for p in (cert_arm, cert_x86, cert_asm, cert_asm_x86):
             assert not re.search(r"(?m)^\s*set_option\b", p.read_text()), f"Unexpected set_option in {p.name}"
+        assert "asm_ct_xor64_functional_spec" in cert_asm.read_text()
+        assert "asm_x86_xor64_functional_spec" in cert_asm_x86.read_text()
 
-        # Typecheck + QED_LEAF audit + con-leche + con-ron on all 3 UNMODIFIED certificates!
-        for name in ("CertArm", "CertX86", "CertAsm"):
+        # Typecheck + QED_LEAF audit + con-leche + con-ron on all 4 UNMODIFIED certificates!
+        for name in ("CertArm", "CertX86", "CertAsm", "CertAsmX86"):
             run([
                 lean_bin, "-DwarningAsError=true", f"--root={cert_out}",
                 str(cert_out / f"{name}.lean"), "-o", str(cert_out / f"{name}.olean"),
@@ -879,7 +922,41 @@ pub fn asm_ct_xor64(u64 a, u64 b) -> u64 {{
                 rcr = run([str(CON_RON_CAND), "--olean", f"--search-path={lp}", name], env=lenv, check=True)
                 assert "accepted" in rcr.stdout, (rcr.stdout, rcr.stderr)
 
-        # 3. Adversarial tamper test: flip 1 bit in CertArm's emitted ARM64 word -> Lean MUST reject!
+        # 3a. Adversarial @asm_verified wrong-answer cheat: valid CT ARM64 bytes returning 0 (`mov x0, xzr`)
+        #     passes decodability & asm-gate --check-dit, MUST FAIL Lean functional contract proof!
+        WRONG_CT_HEX = (
+            "5f4103d5df3f03d5e0031faa"
+            "e1031faae2031faae3031faae4031faae5031faae6031faae7031faa"
+            "e8031faae9031faaea031faaeb031faaec031faaed031faaee031faaef031faa"
+            "c0035fd6"
+        )
+        wrong_asm_wky = td_p / "wrong_asm.wky"
+        wrong_asm_wky.write_text(f"""\
+@asm_verified(arm64, "{WRONG_CT_HEX}")
+@secret
+@noalloc
+@no_abort
+@max_stack(64)
+@ensures(ret == (a ^ b))
+pub fn asm_zero_cheat(u64 a, u64 b) -> u64 {{
+    return a ^ b;
+}}
+""")
+        cert_wrong_asm = cert_out / "CertWrongAsm.lean"
+        run([
+            STILL, "--verify-contracts", "--asm-gate", "--check-dit",
+            "--vcc-obj", str(td_p / "wrong_asm.o"), "--vcc-arch", "arm64", "--vcc-format", "macho",
+            "--vcc-emit-lean", str(cert_wrong_asm), str(wrong_asm_wky),
+        ], env=env, check=True)
+        rw_lean = run([
+            lean_bin, "-DwarningAsError=true", f"--root={cert_out}",
+            str(cert_wrong_asm), "-o", str(cert_out / "CertWrongAsm.olean"),
+        ], env=lenv)
+        assert rw_lean.returncode != 0 and "0#64 = a ^^^ b" in (rw_lean.stdout + rw_lean.stderr), (
+            rw_lean.stdout, rw_lean.stderr
+        )
+
+        # 3b. Adversarial tamper test: flip 1 bit in CertArm's emitted ARM64 word -> Lean MUST reject!
         tampered = cert_out / "TamperedArm.lean"
         arm_txt = cert_arm.read_text()
         arm_bad = arm_txt.replace("0xd503415f", "0xd503415e", 1)
@@ -889,18 +966,24 @@ pub fn asm_ct_xor64(u64 a, u64 b) -> u64 {{
                  env=lenv)
         assert rt.returncode != 0, "Tampered ARM64 certificate unexpectedly typechecked!"
 
-        # 4. Adversarial QED_LEAF anti-hijack negative tests:
-        #    (a) Plain `def honest._unsafe_rec` (ZERO `partial`, ZERO `unsafe`, ZERO `@[implemented_by]`!)
-        #        silently hijacks `honest` in Lean 4.37 runtime — MUST be caught by wky_lean_env_audit.lean!
-        hijack_rec = cert_out / "HijackUnsafeRec.lean"
-        hijack_rec.write_text("""\
-def honest (n : Nat) : Nat := n + 1
-def honest._unsafe_rec (_ : Nat) : Nat := 999
-""")
-        run([lean_bin, f"--root={cert_out}", str(hijack_rec), "-o", str(cert_out / "HijackUnsafeRec.olean")],
-            env=lenv, check=True)
-        rh1 = run([lean_bin, "--run", AUDIT_SCRIPT, "HijackUnsafeRec"], env=lenv)
-        assert rh1.returncode != 0 and "unsafe_rec_hijack:honest._unsafe_rec" in rh1.stderr, (rh1.stdout, rh1.stderr)
+        # 4. Adversarial QED_LEAF anti-hijack & fresh-sandbox negative tests:
+        #    (a) All Lean compiler-internal suffix hijacks (`_unsafe_rec`, `_redArg`, `_cstage1`,
+        #        `_cstage2`, `_sunfold`, `_boxed`) MUST be rejected by wky_lean_env_audit.lean!
+        for suf, tag in [
+            ("_unsafe_rec", "unsafe_rec_hijack"),
+            ("_boxed", "boxed_hijack"),
+            ("_redArg", "redarg_hijack"),
+            ("_cstage1", "cstage1_hijack"),
+            ("_cstage2", "cstage2_hijack"),
+            ("_sunfold", "sunfold_hijack"),
+        ]:
+            mod_nm = f"Hijack{suf.lstrip('_').capitalize()}"
+            hp = cert_out / f"{mod_nm}.lean"
+            hp.write_text(f"def honest (n : Nat) : Nat := n + 1\ndef honest.{suf} (_ : Nat) : Nat := 999\n")
+            run([lean_bin, f"--root={cert_out}", str(hp), "-o", str(cert_out / f"{mod_nm}.olean")],
+                env=lenv, check=True)
+            rh = run([lean_bin, "--run", AUDIT_SCRIPT, mod_nm], env=lenv)
+            assert rh.returncode != 0 and tag in rh.stderr, (suf, rh.stdout, rh.stderr)
 
         #    (b) Forged `unsafe def MyInd.ctorIdx._impl` returning bogus constant MUST be caught!
         hijack_ctor = cert_out / "HijackCtorIdx.lean"
@@ -915,7 +998,86 @@ def MyEnum.pick (x : MyEnum) : Nat := match x with | .a => 0 | .b => 1
         rh2 = run([lean_bin, "--run", AUDIT_SCRIPT, "HijackCtorIdx"], env=lenv)
         assert rh2.returncode != 0 and "implemented_by:MyEnum.pick" in rh2.stderr, (rh2.stdout, rh2.stderr)
 
-    print("  [ok] Lean 4.37 WkyVcc + unmodified ARM64/x86-64/@asm_verified certs + QED_LEAF + con-leche + con-ron + tamper/hijack blocks")
+        #    (c) Fresh sandbox isolation test: pre-build a GOOD `PrebuiltSol.olean` in search path,
+        #        then overwrite `PrebuiltSol.lean` with a broken proof (using `sorry`-free type error).
+        #        L1 QED_LEAF MUST compile fresh inside an isolated sandbox and REJECT the tampered `.lean`
+        #        (proving pre-built `.olean` files in `--qed-search-path` are NEVER trusted!).
+        sb_dir = td_p / "sb_test"
+        sb_dir.mkdir()
+        sb_spec = sb_dir / "spec.wky"
+        sb_spec.write_text("""\
+@boundary
+@proof_shard(lean)
+@noalloc
+@ensures(ret == a)
+pub fn id_fn(u64 a) -> u64 { return a; }
+""")
+        sb_ch = sb_dir / "Challenge.lean"
+        r_ch = run([STILL, "--emit-lean-challenge", str(sb_ch), "--only-lean-shards", str(sb_spec)],
+                   env=env, check=True)
+        ch_digest = r_ch.stdout.strip().split()[-1]
+        sb_sol = sb_dir / "PrebuiltSol.lean"
+        sb_sol.write_text(f"""\
+-- ChallengeSHA256: {ch_digest}
+import Challenge
+def id_impl (a : BitVec 64) : BitVec 64 := a
+theorem id_ok : Whisky.Challenge.id_fn_spec_ok id_impl := by
+  intro a _
+  rfl
+""")
+        sb_lp = f"{sb_dir}:{sys_lp}"
+        sb_env = env.copy()
+        sb_env["LEAN_PATH"] = sb_lp
+        # Pre-build VALID Challenge.olean + PrebuiltSol.olean
+        run([lean_bin, f"--root={sb_dir}", str(sb_ch), "-o", str(sb_dir / "Challenge.olean")],
+            env=sb_env, check=True)
+        run([lean_bin, f"--root={sb_dir}", str(sb_sol), "-o", str(sb_dir / "PrebuiltSol.olean")],
+            env=sb_env, check=True)
+        # Now swap PrebuiltSol.lean with a BROKEN proof while leaving the valid PrebuiltSol.olean on disk!
+        sb_sol.write_text(f"""\
+-- ChallengeSHA256: {ch_digest}
+import Challenge
+def id_impl (_ : BitVec 64) : BitVec 64 := 0#64
+theorem id_ok : Whisky.Challenge.id_fn_spec_ok id_impl := by
+  intro a _
+  rfl
+""")
+        r_sb = run([
+            STILL, "--qed-leaf",
+            "--qed-challenge", str(sb_ch),
+            "--qed-candidate", str(sb_sol),
+            "--qed-candidate-module", "PrebuiltSol",
+            "--qed-search-path", sb_lp,
+            "--qed-env-audit", AUDIT_SCRIPT,
+            "--qed-tier", "L1",
+        ], env=sb_env)
+        assert r_sb.returncode != 0 and "fresh sandbox Lean compile FAILED" in r_sb.stderr, (r_sb.stdout, r_sb.stderr)
+
+    print("  [ok] Lean 4.37 WkyVcc + unmodified ARM64/x86-64/@asm_verified functional proofs + .o-cert binding + QED_LEAF fresh sandbox + suffix blocks")
+
+
+def test_strict_proved_subset_enforcement():
+    """Verify `--vcc-only-certified` / `--strict-cert` hard-reject ANY `@certified_binary`
+    function using a wky_mir construct outside `compileFunc*_correct` (no silent unproved lowering)."""
+    env = tool_env()
+    unproved_cases = [
+        ("loop", "@certified_binary\n@noalloc\npub fn f(u64 n) -> u64 { u64 i = 0; while (i < n) { i = i + 1; } return i; }\n", "multi-block"),
+        ("mut_ptr", "@certified_binary\n@noalloc\npub fn f(mut u64 a) -> u64 { a = a ^ 1; return a; }\n", "mut/out"),
+        ("call", "@noalloc\nfn h(u64 x) -> u64 { return x ^ 1; }\n@certified_binary\n@noalloc\npub fn f(u64 a) -> u64 { return h(a); }\n", "direct function call"),
+        ("cast", "@certified_binary\n@noalloc\npub fn f(u32 a) -> u64 { return (u64)a; }\n", "MIR_OP_CAST"),
+        ("div", "@certified_binary\n@noalloc\npub fn f(u64 a, u64 b) -> u64 { return a / b; }\n", "division/modulo"),
+        ("unproved_checked", "@certified_binary\n@noalloc\npub fn f(u64 a, u64 b) -> u64 { return a + b; }\n", "unproved checked arithmetic"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="wky_p55_subset_") as td:
+        td_p = Path(td)
+        for name, code, expect in unproved_cases:
+            p = td_p / f"{name}.wky"
+            p.write_text(code)
+            r = run([STILL, "--vcc-only-certified", "--vcc-obj", str(td_p / f"{name}.o"), str(p)], env=env)
+            assert r.returncode != 0 and "outside Lean-proved subset" in r.stderr and expect in r.stderr, (
+                name, r.stdout, r.stderr
+            )
+    print("  [ok] --vcc-only-certified hard-rejects all 6 unproved @certified_binary constructs (loop/mut/call/cast/div/checked)")
 
 
 def main():
@@ -925,8 +1087,9 @@ def main():
     test_multitarget_and_asm_gate()
     test_asm_verified_positive_and_negative()
     test_certified_binary_anti_gaming()
+    test_strict_proved_subset_enforcement()
     test_lean_vcc_and_certificates()
-    print("Phase 5 wky-vcc suite PASSED (all 6 test groups).")
+    print("Phase 5 wky-vcc suite PASSED (all 7 test groups).")
 
 
 if __name__ == "__main__":

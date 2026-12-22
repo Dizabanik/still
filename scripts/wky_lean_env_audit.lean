@@ -109,6 +109,14 @@ private def checkCompiledExec (env : Environment) (name : Name) : List String :=
       errs := errs.concat s!"impl_hijack:{name}"
   | .str _ "_boxed" =>
     errs := errs.concat s!"boxed_hijack:{name}"
+  | .str _ "_redArg" =>
+    errs := errs.concat s!"redarg_hijack:{name}"
+  | .str _ "_cstage1" =>
+    errs := errs.concat s!"cstage1_hijack:{name}"
+  | .str _ "_cstage2" =>
+    errs := errs.concat s!"cstage2_hijack:{name}"
+  | .str _ "_sunfold" =>
+    errs := errs.concat s!"sunfold_hijack:{name}"
   | _ => pure ()
   if let some tgt := Compiler.getImplementedBy? env name then
     if !isGenuineCtorIdx env name tgt then

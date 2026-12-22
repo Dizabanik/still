@@ -1,4 +1,5 @@
 #include "still/wky_vcc.h"
+#include "still/delta_expr.h"
 #include "support/sha256.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -204,6 +205,9 @@ static uint32_t a64_strb_base(uint32_t rt, uint32_t rn) {
     return 0x39000000u | ((rn & 31u) << 5) | (rt & 31u);
 }
 
+static uint32_t a64_adds_imm(uint32_t sf, uint32_t rd, uint32_t rn, uint32_t imm12) {
+    return (sf << 31) | 0x31000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
 static uint32_t a64_movz_x(uint32_t rd, uint16_t imm16, uint32_t hw) {
     return 0xd2800000u | ((hw & 3u) << 21) | ((uint32_t)imm16 << 5) | (rd & 31u);
 }
@@ -373,21 +377,49 @@ static int func_has_calls(const MirFunc *fn) {
 }
 
 /* Determine whether `fn` falls inside the pure straight-line / single-block scalar
- * subset that `lean/WkyVcc/Verify.lean` proves with bit-for-bit byte equality. */
-static int func_is_lean_certifiable(const MirFunc *fn, WkyVccArch arch, int proved_no_abort) {
+ * subset that `lean/WkyVcc/Verify.lean` proves with bit-for-bit byte equality.
+ * When returning 0, writes the exact unproved construct into `reason`. */
+static int func_lean_cert_diagnose(const MirFunc *fn, WkyVccArch arch, int proved_no_abort,
+                                   char *reason, size_t reason_cap) {
     if (fn->assurance.is_asm_verified) return 1;
     uint32_t max_p = (arch == WKY_VCC_ARCH_X86_64) ? 6u : 8u;
-    if (fn->block_count != 1 || fn->param_count > max_p || fn->local_count > 48) return 0;
-    if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) return 0;
+    if (fn->block_count != 1) {
+        if (reason) snprintf(reason, reason_cap, "multi-block CFG / branches or loops (%u blocks)", fn->block_count);
+        return 0;
+    }
+    if (fn->param_count > max_p) {
+        if (reason) snprintf(reason, reason_cap, "%u parameters exceeds Lean-proved limit %u", fn->param_count, max_p);
+        return 0;
+    }
+    if (fn->local_count > 48) {
+        if (reason) snprintf(reason, reason_cap, "%u locals exceeds Lean-proved frame limit 48", fn->local_count);
+        return 0;
+    }
+    if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
+        if (reason) snprintf(reason, reason_cap, "void return type");
+        return 0;
+    }
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
-        if (param_is_by_ptr(&fn->params[pi])) return 0;
+        if (param_is_by_ptr(&fn->params[pi])) {
+            if (reason) snprintf(reason, reason_cap, "mut/out pointer parameter '%s'", fn->params[pi].name);
+            return 0;
+        }
         int pb = type_bits(fn->params[pi].type);
-        if (!type_is_supported_scalar(fn->params[pi].type) || (pb != 1 && pb != 32 && pb != 64)) return 0;
+        if (!type_is_supported_scalar(fn->params[pi].type) || (pb != 1 && pb != 32 && pb != 64)) {
+            if (reason) snprintf(reason, reason_cap, "unsupported parameter '%s' width %d bits", fn->params[pi].name, pb);
+            return 0;
+        }
     }
     int rb = type_bits(fn->ret_type);
-    if (!type_is_supported_scalar(fn->ret_type) || (rb != 1 && rb != 32 && rb != 64)) return 0;
+    if (!type_is_supported_scalar(fn->ret_type) || (rb != 1 && rb != 32 && rb != 64)) {
+        if (reason) snprintf(reason, reason_cap, "unsupported return width %d bits", rb);
+        return 0;
+    }
     const MirBlock *blk = &fn->blocks[0];
-    if (blk->term.kind != MIR_TERM_RET) return 0;
+    if (blk->term.kind != MIR_TERM_RET) {
+        if (reason) snprintf(reason, reason_cap, "non-RET block terminator (%d)", (int)blk->term.kind);
+        return 0;
+    }
     for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
         const MirInst *in = &blk->insts[ii];
         if (in->is_ghost) continue;
@@ -405,31 +437,60 @@ static int func_is_lean_certifiable(const MirFunc *fn, WkyVccArch arch, int prov
         case MIR_OP_MOVE:
         case MIR_OP_STORE:
         case MIR_OP_REINIT:
-            if (in->has_dst_path && in->dst_path.proj_count != 0) return 0;
-            if (in->has_src_path && in->src_path.proj_count != 0) return 0;
+            if (in->has_dst_path && in->dst_path.proj_count != 0) {
+                if (reason) snprintf(reason, reason_cap, "struct/field projection write");
+                return 0;
+            }
+            if (in->has_src_path && in->src_path.proj_count != 0) {
+                if (reason) snprintf(reason, reason_cap, "struct/field projection read");
+                return 0;
+            }
             break;
         case MIR_OP_WRAP_BINOP:
         case MIR_OP_CHECKED_BINOP: {
+            if (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD) {
+                if (reason) snprintf(reason, reason_cap, "division/modulo operation");
+                return 0;
+            }
             if (in->op == MIR_OP_CHECKED_BINOP && !proved_no_abort &&
                 (in->sub_op == MIR_BIN_ADD || in->sub_op == MIR_BIN_SUB ||
-                 in->sub_op == MIR_BIN_MUL || in->sub_op == MIR_BIN_DIV ||
-                 in->sub_op == MIR_BIN_MOD))
+                 in->sub_op == MIR_BIN_MUL)) {
+                if (reason) snprintf(reason, reason_cap, "unproved checked arithmetic trap (prove @no_abort via --verify-contracts/--strict-cert)");
                 return 0;
-            if (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD) return 0;
-            if (in->has_src_path && in->src_path.proj_count != 0) return 0;
-            if (in->has_src2_path && in->src2_path.proj_count != 0) return 0;
+            }
+            if ((in->has_src_path && in->src_path.proj_count != 0) ||
+                (in->has_src2_path && in->src2_path.proj_count != 0)) {
+                if (reason) snprintf(reason, reason_cap, "projected binop operand");
+                return 0;
+            }
             int db = type_bits(fn->locals[in->dst_local].type);
-            if (db != 32 && db != 64) return 0;
+            if (db != 32 && db != 64) {
+                if (reason) snprintf(reason, reason_cap, "non-32/64-bit binop width (%d bits)", db);
+                return 0;
+            }
             break;
         }
         case MIR_OP_CMP: {
-            if (in->has_src_path && in->src_path.proj_count != 0) return 0;
-            if (in->has_src2_path && in->src2_path.proj_count != 0) return 0;
+            if ((in->has_src_path && in->src_path.proj_count != 0) ||
+                (in->has_src2_path && in->src2_path.proj_count != 0)) {
+                if (reason) snprintf(reason, reason_cap, "projected cmp operand");
+                return 0;
+            }
             int lb = type_bits(fn->locals[in->src_path.root_local].type);
-            if (lb != 32 && lb != 64) return 0;
+            if (lb != 32 && lb != 64) {
+                if (reason) snprintf(reason, reason_cap, "non-32/64-bit cmp width (%d bits)", lb);
+                return 0;
+            }
             break;
         }
+        case MIR_OP_CAST:
+            if (reason) snprintf(reason, reason_cap, "scalar width/sign cast (MIR_OP_CAST)");
+            return 0;
+        case MIR_OP_CALL:
+            if (reason) snprintf(reason, reason_cap, "direct function call '%s' (MIR_OP_CALL)", in->callee_name ? in->callee_name : "?");
+            return 0;
         default:
+            if (reason) snprintf(reason, reason_cap, "unsupported MIR opcode %d", (int)in->op);
             return 0;
         }
     }
@@ -685,15 +746,32 @@ static int compile_func_arm64(const MirFunc *fn, const WkyVccConfig *cfg,
                     break;
                 case MIR_BIN_DIV:
                     if (checked) {
-                        PUSH_TRAP_BR(text->len, 3, (sf << 8) | 9u); /* CBZ R9 */
+                        PUSH_TRAP_BR(text->len, 3, (sf << 8) | 9u); /* CBZ R9 (div by 0) */
                         bb_u32(text, 0);
+                        if (sgn) {
+                            /* Trap on INT_MIN / -1 (ARM64 sdiv wraps instead of trapping!). */
+                            bb_u32(text, a64_adds_imm(sf, 10, 9, 1));      /* adds r10, r9, #1 */
+                            bb_u32(text, a64_bcond(1u, 4));                /* b.ne +4 insns (skip to sdiv) */
+                            bb_u32(text, a64_movz_x(11, 0x8000u, sf ? 3u : 1u)); /* INT_MIN */
+                            bb_u32(text, a64_cmp(sf, 8, 11));              /* cmp r8, INT_MIN */
+                            PUSH_TRAP_BR(text->len, 2, 0u);                /* b.eq trap */
+                            bb_u32(text, 0);
+                        }
                     }
                     bb_u32(text, sgn ? a64_sdiv(sf, 8, 8, 9) : a64_udiv(sf, 8, 8, 9));
                     break;
                 case MIR_BIN_MOD:
                     if (checked) {
-                        PUSH_TRAP_BR(text->len, 3, (sf << 8) | 9u); /* CBZ R9 */
+                        PUSH_TRAP_BR(text->len, 3, (sf << 8) | 9u); /* CBZ R9 (mod by 0) */
                         bb_u32(text, 0);
+                        if (sgn) {
+                            bb_u32(text, a64_adds_imm(sf, 10, 9, 1));
+                            bb_u32(text, a64_bcond(1u, 4));
+                            bb_u32(text, a64_movz_x(11, 0x8000u, sf ? 3u : 1u));
+                            bb_u32(text, a64_cmp(sf, 8, 11));
+                            PUSH_TRAP_BR(text->len, 2, 0u); /* b.eq trap */
+                            bb_u32(text, 0);
+                        }
                     }
                     bb_u32(text, sgn ? a64_sdiv(sf, 10, 8, 9) : a64_udiv(sf, 10, 8, 9));
                     bb_u32(text, a64_msub(sf, 8, 10, 9, 8)); /* x8 = x8 - q * x9 */
@@ -1182,17 +1260,32 @@ static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
                     }
                     break;
                 case MIR_BIN_MUL:
-                    x86_imul_rr(text, w, 0, 1);
-                    if (checked) {
+                    if (checked && !sgn) {
+                        /* Unsigned 1-operand MUL rcx/ecx sets CF=OF=1 iff high half RDX/EDX != 0. */
+                        if (w) bb_u8(text, 0x48u);
+                        bb_u8(text, 0xf7u); bb_u8(text, 0xe1u);
                         bb_u8(text, 0x0fu); bb_u8(text, 0x80u); /* jo rel32 */
                         PUSH_XTRAP(text->len); bb_u32(text, 0);
+                    } else {
+                        x86_imul_rr(text, w, 0, 1);
+                        if (checked) {
+                            bb_u8(text, 0x0fu); bb_u8(text, 0x80u); /* jo rel32 */
+                            PUSH_XTRAP(text->len); bb_u32(text, 0);
+                        }
                     }
                     break;
                 case MIR_BIN_AND: x86_alu_rr(text, 0x21u, w, 0, 1); break;
                 case MIR_BIN_OR:  x86_alu_rr(text, 0x09u, w, 0, 1); break;
                 case MIR_BIN_XOR: x86_alu_rr(text, 0x31u, w, 0, 1); break;
-                case MIR_BIN_SHL: x86_shift_cl(text, w, 4, 0); break;
-                case MIR_BIN_SHR: x86_shift_cl(text, w, sgn ? 7u : 5u, 0); break;
+                case MIR_BIN_SHL:
+                    /* Zero-extend eax->rax so `(cl & 31) == 0` never leaves dirty upper 32 bits. */
+                    if (!w) x86_mov_rr(text, 0, 0, 0);
+                    x86_shift_cl(text, w, 4, 0);
+                    break;
+                case MIR_BIN_SHR:
+                    if (!w) x86_mov_rr(text, 0, 0, 0);
+                    x86_shift_cl(text, w, sgn ? 7u : 5u, 0);
+                    break;
                 case MIR_BIN_DIV:
                 case MIR_BIN_MOD:
                     if (checked) {
@@ -1201,6 +1294,23 @@ static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
                         bb_u8(text, 0x85u); bb_u8(text, 0xc9u);
                         bb_u8(text, 0x0fu); bb_u8(text, 0x84u);
                         PUSH_XTRAP(text->len); bb_u32(text, 0);
+                        if (sgn) {
+                            /* Explicit INT_MIN / -1 -> ud2 trap (matches ARM64 brk #1). */
+                            if (w) bb_u8(text, 0x48u);
+                            bb_u8(text, 0x83u); bb_u8(text, 0xf9u); bb_u8(text, 0xffu); /* cmp rcx/ecx, -1 */
+                            if (w) {
+                                bb_u8(text, 0x75u); bb_u8(text, 19u); /* jne +19 */
+                                x86_mov_imm64(text, 2, 0x8000000000000000ULL); /* 10B: mov rdx, INT64_MIN */
+                                bb_u8(text, 0x48u); bb_u8(text, 0x39u); bb_u8(text, 0xd0u); /* 3B: cmp rax, rdx */
+                                bb_u8(text, 0x0fu); bb_u8(text, 0x84u); /* 6B: je trap */
+                                PUSH_XTRAP(text->len); bb_u32(text, 0);
+                            } else {
+                                bb_u8(text, 0x75u); bb_u8(text, 11u); /* jne +11 */
+                                bb_u8(text, 0x3du); bb_u32(text, 0x80000000u); /* 5B: cmp eax, INT32_MIN */
+                                bb_u8(text, 0x0fu); bb_u8(text, 0x84u); /* 6B: je trap */
+                                PUSH_XTRAP(text->len); bb_u32(text, 0);
+                            }
+                        }
                     }
                     if (sgn) {
                         if (w) { bb_u8(text, 0x48u); bb_u8(text, 0x99u); } /* cqo */
@@ -1623,6 +1733,9 @@ static size_t x86_vcc_insn_len(const uint8_t *p, size_t rem) {
         if (p[1] == 0xafu && rem >= 3) return 3; /* imul r32, r32 */
         if (p[1] >= 0x90u && p[1] <= 0x9fu && rem >= 7) return 7; /* setcc al; movzx rax, al */
     }
+    if (b0 == 0x89u && rem >= 4 && p[1] == 0xc0u && p[2] == 0xd3u) {
+        return 4; /* mov eax, eax; shl/shr/sar eax, cl */
+    }
     if ((b0 & 0xf0u) == 0x40u && rem >= 2) {
         uint8_t b1 = p[1];
         if ((b1 == 0x89u || b1 == 0x8bu) && rem >= 3) {
@@ -1637,7 +1750,563 @@ static size_t x86_vcc_insn_len(const uint8_t *p, size_t rem) {
     return rem >= 2 ? 2u : rem; /* 32-bit ALU / cmp / shift */
 }
 
-static int emit_lean_translation_cert(const char *path, WkyVccArch arch,
+/* =========================================================================
+ * @asm_verified Functional Proof Helpers (Untrusted Decode Witness + Contract)
+ * ========================================================================= */
+
+typedef struct {
+    int used_alu;
+    int used_cmp;
+    int used_slot;
+    int used_movk;
+    int used_reg;
+} AsmWitnessFlags;
+
+static const char *a64_cond_lean_name(uint32_t c) {
+    switch (c) {
+    case 0:  return "Arm64Cond.eq"; case 1:  return "Arm64Cond.ne";
+    case 2:  return "Arm64Cond.hs"; case 3:  return "Arm64Cond.lo";
+    case 8:  return "Arm64Cond.hi"; case 9:  return "Arm64Cond.ls";
+    case 10: return "Arm64Cond.ge"; case 11: return "Arm64Cond.lt";
+    case 12: return "Arm64Cond.gt"; case 13: return "Arm64Cond.le";
+    default: return NULL;
+    }
+}
+
+static int emit_a64_witness_insn(FILE *f, uint32_t w, AsmWitnessFlags *fl) {
+    if (w == 0xd503415fu) { fputs("Arm64Insn.msrDit1", f); return 1; }
+    if (w == 0xd5033fdfu) { fputs("Arm64Insn.isb", f); return 1; }
+    if (w == 0xd65f03c0u) { fputs("Arm64Insn.ret", f); return 1; }
+    if (w == 0xd4200020u) { fputs("Arm64Insn.brk1", f); return 1; }
+    if ((w & 0xffc003ffu) == 0xd10003ffu) {
+        fprintf(f, "Arm64Insn.subSp %u", (w >> 10) & 0xfffu);
+        return 1;
+    }
+    if ((w & 0xffc003ffu) == 0x910003ffu) {
+        fprintf(f, "Arm64Insn.addSp %u", (w >> 10) & 0xfffu);
+        return 1;
+    }
+    if ((w & 0xffc003e0u) == 0xf90003e0u) {
+        fl->used_slot = 1;
+        fprintf(f, "Arm64Insn.strXSp %u %u", w & 31u, ((w >> 10) & 0xfffu) << 3);
+        return 1;
+    }
+    if ((w & 0xffc003e0u) == 0xf94003e0u) {
+        fl->used_slot = 1; fl->used_reg = 1;
+        fprintf(f, "Arm64Insn.ldrXSp %u %u", w & 31u, ((w >> 10) & 0xfffu) << 3);
+        return 1;
+    }
+    if ((w & 0xff800000u) == 0xd2800000u) {
+        fl->used_reg = 1;
+        fprintf(f, "Arm64Insn.movzX %u %u %u", w & 31u, (w >> 5) & 0xffffu, (w >> 21) & 3u);
+        return 1;
+    }
+    if ((w & 0xff800000u) == 0xf2800000u) {
+        fl->used_reg = 1; fl->used_movk = 1;
+        fprintf(f, "Arm64Insn.movkX %u %u %u", w & 31u, (w >> 5) & 0xffffu, (w >> 21) & 3u);
+        return 1;
+    }
+    if ((w & 0xffffffe0u) == 0xaa1f03e0u) {
+        fl->used_reg = 1;
+        fprintf(f, "Arm64Insn.movZeroX %u", w & 31u);
+        return 1;
+    }
+    if ((w & 0xffff0fe0u) == 0x1a9f07e0u) {
+        const char *cn = a64_cond_lean_name(((w >> 12) & 0xfu) ^ 1u);
+        if (!cn) return 0;
+        fl->used_cmp = 1; fl->used_reg = 1;
+        fprintf(f, "Arm64Insn.cset %u %s", w & 31u, cn);
+        return 1;
+    }
+    if ((w & 0x7fe0fc1fu) == 0x6b00001fu) {
+        fl->used_cmp = 1;
+        fprintf(f, "Arm64Insn.cmp %s %u %u", (w >> 31) ? "true" : "false",
+                (w >> 5) & 31u, (w >> 16) & 31u);
+        return 1;
+    }
+    uint32_t op31 = w & 0x7fe0fc00u;
+    const char *aop = NULL;
+    if (op31 == 0x0b000000u) aop = "Arm64AluOp.add";
+    else if (op31 == 0x4b000000u) aop = "Arm64AluOp.sub";
+    else if (op31 == 0x1b007c00u) aop = "Arm64AluOp.mul";
+    else if (op31 == 0x0a000000u) aop = "Arm64AluOp.and";
+    else if (op31 == 0x2a000000u) aop = "Arm64AluOp.orr";
+    else if (op31 == 0x4a000000u) aop = "Arm64AluOp.eor";
+    else if (op31 == 0x1ac02000u) aop = "Arm64AluOp.lslv";
+    else if (op31 == 0x1ac02400u) aop = "Arm64AluOp.lsrv";
+    else if (op31 == 0x1ac02800u) aop = "Arm64AluOp.asrv";
+    if (!aop) return 0;
+    fl->used_alu = 1; fl->used_reg = 1;
+    fprintf(f, "Arm64Insn.alu %s %s %u %u %u", aop, (w >> 31) ? "true" : "false",
+            w & 31u, (w >> 5) & 31u, (w >> 16) & 31u);
+    return 1;
+}
+
+static const char *x86_cond_lean_name(uint8_t op) {
+    switch (op) {
+    case 0x94u: return "X86Cond.e";  case 0x95u: return "X86Cond.ne";
+    case 0x92u: return "X86Cond.b";  case 0x96u: return "X86Cond.be";
+    case 0x97u: return "X86Cond.a";  case 0x93u: return "X86Cond.ae";
+    case 0x9cu: return "X86Cond.l";  case 0x9eu: return "X86Cond.le";
+    case 0x9fu: return "X86Cond.g";  case 0x9du: return "X86Cond.ge";
+    default: return NULL;
+    }
+}
+
+static int x86_slot_from_disp(uint32_t d, uint32_t *slot_out) {
+    uint32_t neg = (uint32_t)(0u - d);
+    if (neg >= 8u && (neg % 8u) == 0 && neg <= 8u * 48u) {
+        *slot_out = neg / 8u - 1u;
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_u64_le(const uint8_t *p) {
+    return (uint64_t)rd_u32_le(p) | ((uint64_t)rd_u32_le(p + 4) << 32);
+}
+
+static int emit_x86_witness_insn(FILE *f, const uint8_t *p, size_t rem,
+                                 size_t *len_out, AsmWitnessFlags *fl) {
+    if (rem == 0) return 0;
+    uint8_t b0 = p[0];
+    if (b0 == 0x55u) { fputs("X86Insn.pushRbp", f); *len_out = 1; return 1; }
+    if (b0 == 0x5du) { fputs("X86Insn.popRbp", f); *len_out = 1; return 1; }
+    if (b0 == 0xc3u) { fputs("X86Insn.ret", f); *len_out = 1; return 1; }
+    if (b0 == 0x0fu) {
+        if (rem >= 3 && p[1] == 0xaeu && p[2] == 0xe8u) {
+            fputs("X86Insn.lfence", f); *len_out = 3; return 1;
+        }
+        if (rem >= 3 && p[1] == 0xafu && (p[2] & 0xc0u) == 0xc0u) {
+            uint8_t dst = (p[2] >> 3) & 7u, src = p[2] & 7u;
+            fl->used_alu = 1; fl->used_reg = 1;
+            if (dst == 0 && src == 1) fputs("X86Insn.alu X86AluOp.imul false", f);
+            else fprintf(f, "X86Insn.aluRR X86AluOp.imul false %u %u", dst, src);
+            *len_out = 3; return 1;
+        }
+        if (rem >= 7 && p[2] == 0xc0u && p[3] == 0x48u && p[4] == 0x0fu &&
+            p[5] == 0xb6u && p[6] == 0xc0u) {
+            const char *cn = x86_cond_lean_name(p[1]);
+            if (!cn) return 0;
+            fl->used_cmp = 1; fl->used_reg = 1;
+            fprintf(f, "X86Insn.setccMovzx %s", cn);
+            *len_out = 7; return 1;
+        }
+        return 0;
+    }
+    if (b0 == 0x89u && rem >= 4 && p[1] == 0xc0u && p[2] == 0xd3u) {
+        fl->used_alu = 1; fl->used_reg = 1;
+        if (p[3] == 0xe0u) { fputs("X86Insn.alu X86AluOp.shl false", f); *len_out = 4; return 1; }
+        if (p[3] == 0xe8u) { fputs("X86Insn.alu X86AluOp.shr false", f); *len_out = 4; return 1; }
+        if (p[3] == 0xf8u) { fputs("X86Insn.alu X86AluOp.sar false", f); *len_out = 4; return 1; }
+        return 0;
+    }
+    if ((b0 & 0xf0u) == 0x40u) {
+        if (rem < 2) return 0;
+        int is64 = (b0 & 8u) != 0;
+        uint8_t rexR = (b0 & 4u) ? 8u : 0u;
+        uint8_t rexB = (b0 & 1u) ? 8u : 0u;
+        uint8_t b1 = p[1];
+        if (b0 == 0x48u && b1 == 0x89u && rem >= 3 && p[2] == 0xe5u) {
+            fputs("X86Insn.movRbpRsp", f); *len_out = 3; return 1;
+        }
+        if (b0 == 0x48u && b1 == 0x81u && rem >= 7) {
+            if (p[2] == 0xecu) { fprintf(f, "X86Insn.subRsp %u", rd_u32_le(p + 3)); *len_out = 7; return 1; }
+            if (p[2] == 0xc4u) { fprintf(f, "X86Insn.addRsp %u", rd_u32_le(p + 3)); *len_out = 7; return 1; }
+            return 0;
+        }
+        if (b0 == 0x48u && b1 == 0xc7u && rem >= 11 && p[2] == 0x85u && rd_u32_le(p + 7) == 0) {
+            uint32_t sl = 0;
+            if (!x86_slot_from_disp(rd_u32_le(p + 3), &sl)) return 0;
+            fl->used_slot = 1;
+            fprintf(f, "X86Insn.zeroRbp %u", sl); *len_out = 11; return 1;
+        }
+        if (is64 && b1 >= 0xb8u && b1 <= 0xbfu && rem >= 10) {
+            fl->used_reg = 1;
+            fprintf(f, "X86Insn.movImm64 %u (BitVec.ofNat 64 %llu)",
+                    (unsigned)((b1 - 0xb8u) | rexB), (unsigned long long)rd_u64_le(p + 2));
+            *len_out = 10; return 1;
+        }
+        if ((b1 == 0x89u || b1 == 0x8bu) && rem >= 3) {
+            uint8_t m = p[2];
+            if ((m & 0xc7u) == 0x85u && is64 && rexB == 0 && rem >= 7) {
+                uint32_t sl = 0;
+                if (!x86_slot_from_disp(rd_u32_le(p + 3), &sl)) return 0;
+                uint8_t reg = ((m >> 3) & 7u) | rexR;
+                fl->used_slot = 1;
+                if (b1 == 0x8bu) fl->used_reg = 1;
+                fprintf(f, "X86Insn.%s %u %u", b1 == 0x89u ? "storeRbp" : "loadRbp", reg, sl);
+                *len_out = 7; return 1;
+            }
+            if ((m & 0xc0u) == 0xc0u && b1 == 0x89u) {
+                uint8_t src = ((m >> 3) & 7u) | rexR;
+                uint8_t dst = (m & 7u) | rexB;
+                fl->used_reg = 1;
+                fprintf(f, "X86Insn.movRR %s %u %u", is64 ? "true" : "false", dst, src);
+                *len_out = 3; return 1;
+            }
+            return 0;
+        }
+        if (b1 == 0x0fu && rem >= 4 && p[2] == 0xafu && (p[3] & 0xc0u) == 0xc0u) {
+            uint8_t dst = ((p[3] >> 3) & 7u) | rexR;
+            uint8_t src = (p[3] & 7u) | rexB;
+            fl->used_alu = 1; fl->used_reg = 1;
+            if (dst == 0 && src == 1) fprintf(f, "X86Insn.alu X86AluOp.imul %s", is64 ? "true" : "false");
+            else fprintf(f, "X86Insn.aluRR X86AluOp.imul %s %u %u", is64 ? "true" : "false", dst, src);
+            *len_out = 4; return 1;
+        }
+        if (rem >= 3 && (p[2] & 0xc0u) == 0xc0u) {
+            uint8_t m = p[2];
+            uint8_t src = ((m >> 3) & 7u) | rexR;
+            uint8_t dst = (m & 7u) | rexB;
+            if (b1 == 0x31u && is64 && src == dst) {
+                fl->used_reg = 1;
+                fprintf(f, "X86Insn.xorZero %u", dst); *len_out = 3; return 1;
+            }
+            if (b1 == 0x39u && dst == 0 && src == 1) {
+                fl->used_cmp = 1;
+                fprintf(f, "X86Insn.cmpRaxRcx %s", is64 ? "true" : "false"); *len_out = 3; return 1;
+            }
+            if (b1 == 0xd3u && dst == 0) {
+                uint8_t sub = (m >> 3) & 7u;
+                fl->used_alu = 1; fl->used_reg = 1;
+                if (sub == 4u) { fprintf(f, "X86Insn.alu X86AluOp.shl %s", is64 ? "true" : "false"); *len_out = 3; return 1; }
+                if (sub == 5u) { fprintf(f, "X86Insn.alu X86AluOp.shr %s", is64 ? "true" : "false"); *len_out = 3; return 1; }
+                if (sub == 7u) { fprintf(f, "X86Insn.alu X86AluOp.sar %s", is64 ? "true" : "false"); *len_out = 3; return 1; }
+                return 0;
+            }
+            const char *op = NULL;
+            if (b1 == 0x01u) op = "X86AluOp.add";
+            else if (b1 == 0x29u) op = "X86AluOp.sub";
+            else if (b1 == 0x21u) op = "X86AluOp.and";
+            else if (b1 == 0x09u) op = "X86AluOp.or";
+            else if (b1 == 0x31u) op = "X86AluOp.xor";
+            if (!op) return 0;
+            fl->used_alu = 1; fl->used_reg = 1;
+            if (dst == 0 && src == 1) fprintf(f, "X86Insn.alu %s %s", op, is64 ? "true" : "false");
+            else fprintf(f, "X86Insn.aluRR %s %s %u %u", op, is64 ? "true" : "false", dst, src);
+            *len_out = 3; return 1;
+        }
+        return 0;
+    }
+    if (rem >= 2 && (p[1] & 0xc0u) == 0xc0u) {
+        uint8_t m = p[1];
+        uint8_t src = (m >> 3) & 7u, dst = m & 7u;
+        if (b0 == 0x89u) {
+            fl->used_reg = 1;
+            fprintf(f, "X86Insn.movRR false %u %u", dst, src); *len_out = 2; return 1;
+        }
+        if (b0 == 0x39u && dst == 0 && src == 1) {
+            fl->used_cmp = 1;
+            fputs("X86Insn.cmpRaxRcx false", f); *len_out = 2; return 1;
+        }
+        const char *op = NULL;
+        if (b0 == 0x01u) op = "X86AluOp.add";
+        else if (b0 == 0x29u) op = "X86AluOp.sub";
+        else if (b0 == 0x21u) op = "X86AluOp.and";
+        else if (b0 == 0x09u) op = "X86AluOp.or";
+        else if (b0 == 0x31u) op = "X86AluOp.xor";
+        if (!op) return 0;
+        fl->used_alu = 1; fl->used_reg = 1;
+        if (dst == 0 && src == 1) fprintf(f, "X86Insn.alu %s false", op);
+        else fprintf(f, "X86Insn.aluRR %s false %u %u", op, dst, src);
+        *len_out = 2; return 1;
+    }
+    return 0;
+}
+
+static const char *asm_bv_lean_type(const MirType *t) {
+    if (!t) return NULL;
+    switch (t->kind) {
+    case MIR_TY_BOOL: return "Bool";
+    case MIR_TY_I32: case MIR_TY_U32: return "BitVec 32";
+    case MIR_TY_I64: case MIR_TY_U64: return "BitVec 64";
+    default: return NULL;
+    }
+}
+
+static void emit_asm_dx_val(FILE *f, const DxNode *n) {
+    if (!n) { fputs("0#64", f); return; }
+    switch (n->kind) {
+    case DX_BOOL:
+        fputs(n->uval ? "true" : "false", f);
+        break;
+    case DX_INT: {
+        uint32_t w = (n->sort.kind == DX_SORT_BV && n->sort.width) ? n->sort.width : 64u;
+        fprintf(f, "(BitVec.ofNat %u %llu)", w, (unsigned long long)n->uval);
+        break;
+    }
+    case DX_VAR:
+        fputs(n->name, f);
+        break;
+    case DX_FIELD:
+        emit_asm_dx_val(f, n->lhs);
+        fprintf(f, ".%s", n->field);
+        break;
+    case DX_UNOP:
+        if (n->op == DOP_NOT) { fputs("(!", f); emit_asm_dx_val(f, n->lhs); fputc(')', f); }
+        else if (n->op == DOP_BNOT) { fputs("(~~~", f); emit_asm_dx_val(f, n->lhs); fputc(')', f); }
+        else { fputs("(-", f); emit_asm_dx_val(f, n->lhs); fputc(')', f); }
+        break;
+    case DX_BINOP: {
+        if (n->op == DOP_SHL || n->op == DOP_SHR) {
+            uint32_t w = (n->lhs && n->lhs->sort.kind == DX_SORT_BV && n->lhs->sort.width)
+                         ? n->lhs->sort.width : 64u;
+            int sgn = (n->lhs && n->lhs->sort.kind == DX_SORT_BV && n->lhs->sort.is_signed);
+            if (n->op == DOP_SHR && sgn) {
+                fputs("(BitVec.sshiftRight ", f);
+                emit_asm_dx_val(f, n->lhs);
+                fputs(" (", f); emit_asm_dx_val(f, n->rhs);
+                fprintf(f, ".toNat %% %u))", w);
+            } else {
+                fputc('(', f);
+                emit_asm_dx_val(f, n->lhs);
+                fprintf(f, " %s (", n->op == DOP_SHL ? "<<<" : ">>>");
+                emit_asm_dx_val(f, n->rhs);
+                fprintf(f, ".toNat %% %u))", w);
+            }
+            break;
+        }
+        const char *op = "+";
+        switch (n->op) {
+        case DOP_BOR:  op = "|||"; break;
+        case DOP_BXOR: op = "^^^"; break;
+        case DOP_BAND: op = "&&&"; break;
+        case DOP_ADD:  op = "+"; break;
+        case DOP_SUB:  op = "-"; break;
+        case DOP_MUL:  op = "*"; break;
+        case DOP_DIV:  op = "/"; break;
+        case DOP_MOD:  op = "%"; break;
+        case DOP_OR:   op = "||"; break;
+        case DOP_AND:  op = "&&"; break;
+        default:       op = "=="; break;
+        }
+        fputc('(', f);
+        emit_asm_dx_val(f, n->lhs);
+        fprintf(f, " %s ", op);
+        emit_asm_dx_val(f, n->rhs);
+        fputc(')', f);
+        break;
+    }
+    }
+}
+
+static void emit_asm_dx_prop(FILE *f, const DxNode *n) {
+    if (!n) { fputs("True", f); return; }
+    if (n->kind == DX_BOOL) { fputs(n->uval ? "True" : "False", f); return; }
+    if (n->kind == DX_UNOP && n->op == DOP_NOT) {
+        fputs("(¬ ", f); emit_asm_dx_prop(f, n->lhs); fputc(')', f);
+        return;
+    }
+    if (n->kind == DX_BINOP) {
+        if (n->op == DOP_AND) {
+            fputc('(', f); emit_asm_dx_prop(f, n->lhs); fputs(" ∧ ", f); emit_asm_dx_prop(f, n->rhs); fputc(')', f);
+            return;
+        }
+        if (n->op == DOP_OR) {
+            fputc('(', f); emit_asm_dx_prop(f, n->lhs); fputs(" ∨ ", f); emit_asm_dx_prop(f, n->rhs); fputc(')', f);
+            return;
+        }
+        int is_sgn = (n->lhs && n->lhs->sort.kind == DX_SORT_BV && n->lhs->sort.is_signed);
+        if (is_sgn && n->op >= DOP_LT && n->op <= DOP_GE) {
+            int swap = (n->op == DOP_GT || n->op == DOP_GE);
+            const char *fn_nm = (n->op == DOP_LT || n->op == DOP_GT) ? "BitVec.slt" : "BitVec.sle";
+            fprintf(f, "(%s ", fn_nm);
+            emit_asm_dx_val(f, swap ? n->rhs : n->lhs);
+            fputc(' ', f);
+            emit_asm_dx_val(f, swap ? n->lhs : n->rhs);
+            fputs(" = true)", f);
+            return;
+        }
+        const char *op = NULL;
+        switch (n->op) {
+        case DOP_EQ: op = "="; break;
+        case DOP_NE: op = "≠"; break;
+        case DOP_LT: op = "<"; break;
+        case DOP_LE: op = "≤"; break;
+        case DOP_GT: op = ">"; break;
+        case DOP_GE: op = "≥"; break;
+        default: break;
+        }
+        if (op) {
+            fputc('(', f);
+            emit_asm_dx_val(f, n->lhs);
+            fprintf(f, " %s ", op);
+            emit_asm_dx_val(f, n->rhs);
+            fputc(')', f);
+            return;
+        }
+    }
+    fputc('(', f); emit_asm_dx_val(f, n); fputs(" = true)", f);
+}
+
+static int emit_asm_verified_functional_cert(FILE *f, Arena *arena, const MirModule *mod,
+                                             const MirFunc *fn, WkyVccArch arch,
+                                             const uint8_t *bytes, size_t nbytes,
+                                             char *err_buf, size_t err_cap) {
+    if (!fn->ensures_expr || !*fn->ensures_expr) {
+        snprintf(err_buf, err_cap,
+                 "wky-vcc: @asm_verified function '%s' requires @ensures(...) for Lean functional proof",
+                 fn->name);
+        return 0;
+    }
+    uint32_t max_p = (arch == WKY_VCC_ARCH_X86_64) ? 6u : 8u;
+    if (fn->param_count > max_p || !asm_bv_lean_type(fn->ret_type)) {
+        snprintf(err_buf, err_cap,
+                 "wky-vcc: @asm_verified function '%s' signature unsupported for Lean functional proof",
+                 fn->name);
+        return 0;
+    }
+    DxVar pvars[16], qvars[17];
+    for (uint32_t i = 0; i < fn->param_count; ++i) {
+        if (param_is_by_ptr(&fn->params[i]) || !asm_bv_lean_type(fn->params[i].type)) {
+            snprintf(err_buf, err_cap,
+                     "wky-vcc: @asm_verified function '%s' param '%s' unsupported for Lean functional proof",
+                     fn->name, fn->params[i].name);
+            return 0;
+        }
+        DxSort s;
+        if (!dx_sort_from_mir_type(fn->params[i].type, 0, &s))
+            s = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        pvars[i] = (DxVar){ .name = fn->params[i].name, .sort = s, .mir_type = fn->params[i].type };
+    }
+    DxSort rs = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+    dx_sort_from_mir_type(fn->ret_type, 0, &rs);
+    memcpy(qvars, pvars, sizeof(DxVar) * fn->param_count);
+    qvars[fn->param_count] = (DxVar){ .name = "ret", .sort = rs, .mir_type = fn->ret_type };
+
+    DxNode *req_n = NULL, *ens_n = NULL;
+    int esc = 0;
+    const char *req_s = fn->requires_expr ? fn->requires_expr : "true";
+    if (!dx_parse_and_check(arena, mod, req_s, pvars, fn->param_count, 0, 0, 1,
+                            &req_n, NULL, &esc, err_buf, err_cap) ||
+        !dx_parse_and_check(arena, mod, fn->ensures_expr, qvars, fn->param_count + 1, 0, 0, 1,
+                            &ens_n, NULL, &esc, err_buf, err_cap)) {
+        return 0;
+    }
+
+    /* Emit untrusted decode witness list verified inside Lean by `by decide`. */
+    AsmWitnessFlags fl = {0, 0, 0, 0, 0};
+    char *wit_buf = NULL;
+    size_t wit_sz = 0;
+    FILE *wf = open_memstream(&wit_buf, &wit_sz);
+    if (!wf) {
+        snprintf(err_buf, err_cap, "wky-vcc: out of memory building @asm_verified witness");
+        return 0;
+    }
+    fputc('[', wf);
+    if (arch == WKY_VCC_ARCH_ARM64) {
+        if ((nbytes % 4u) != 0) {
+            fclose(wf); free(wit_buf);
+            snprintf(err_buf, err_cap, "wky-vcc: @asm_verified(arm64) '%s' byte length not 4-byte aligned", fn->name);
+            return 0;
+        }
+        for (size_t off = 0; off < nbytes; off += 4) {
+            if (off) fputs(", ", wf);
+            if (!emit_a64_witness_insn(wf, rd_u32_le(bytes + off), &fl)) {
+                fclose(wf); free(wit_buf);
+                snprintf(err_buf, err_cap,
+                         "wky-vcc: @asm_verified(arm64) '%s' instruction 0x%08x at +%zu outside verified ARM64 decoder",
+                         fn->name, rd_u32_le(bytes + off), off);
+                return 0;
+            }
+        }
+    } else {
+        size_t off = 0;
+        int first = 1;
+        while (off < nbytes) {
+            size_t ilen = 0;
+            if (!first) fputs(", ", wf);
+            first = 0;
+            if (!emit_x86_witness_insn(wf, bytes + off, nbytes - off, &ilen, &fl) || ilen == 0) {
+                fclose(wf); free(wit_buf);
+                snprintf(err_buf, err_cap,
+                         "wky-vcc: @asm_verified(x86_64) '%s' instruction byte 0x%02x at +%zu outside verified x86-64 decoder",
+                         fn->name, (unsigned)bytes[off], off);
+                return 0;
+            }
+            off += ilen;
+        }
+    }
+    fputc(']', wf);
+    fclose(wf);
+
+    const char *dec_fn = (arch == WKY_VCC_ARCH_ARM64) ? "decodeArm64Bytes" : "decodeX86Bytes";
+    const char *exec_fn = (arch == WKY_VCC_ARCH_ARM64) ? "execArm64Func" : "execX86Func";
+    const char *ct_fn = (arch == WKY_VCC_ARCH_ARM64) ? "arm64SecretCtOk" : "x86SecretCtOk";
+
+    fprintf(f, "theorem %s_asm_decodable : %s %s_emitted_bytes ≠ none := by\n",
+            fn->name, dec_fn, fn->name);
+    fprintf(f, "  decide\n\n");
+    if (fn->assurance.is_secret) {
+        fprintf(f, "theorem %s_asm_secret_ct : (match %s %s_emitted_bytes with\n",
+                fn->name, dec_fn, fn->name);
+        fprintf(f, "    | some prog => %s prog 0\n", ct_fn);
+        fprintf(f, "    | none => false) = true := by\n");
+        fprintf(f, "  rfl\n\n");
+    }
+
+    /* Functional contract theorem: ∀ params, requires -> ensures(exec(decode(bytes), params)) */
+    fprintf(f, "-- Functional contract proof for @asm_verified(%s): machine bytes satisfy @requires -> @ensures\n",
+            arch == WKY_VCC_ARCH_ARM64 ? "arm64" : "x86_64");
+    fprintf(f, "theorem %s_functional_spec", fn->name);
+    for (uint32_t i = 0; i < fn->param_count; ++i)
+        fprintf(f, " (%s : %s)", fn->params[i].name, asm_bv_lean_type(fn->params[i].type));
+    fputs(" :\n    ", f);
+    emit_asm_dx_prop(f, req_n);
+    fputs(" →\n    (match ", f);
+    fprintf(f, "%s %s_emitted_bytes with\n", dec_fn, fn->name);
+    fprintf(f, "     | some prog =>\n");
+    int rbits = type_bits(fn->ret_type);
+    fprintf(f, "         let raw : BitVec 64 := %s prog [", exec_fn);
+    for (uint32_t i = 0; i < fn->param_count; ++i) {
+        if (i) fputs(", ", f);
+        int pb = type_bits(fn->params[i].type);
+        if (pb == 1) fprintf(f, "(if %s then 1#64 else 0#64)", fn->params[i].name);
+        else if (pb == 32) fprintf(f, "(%s.zeroExtend 64)", fn->params[i].name);
+        else fputs(fn->params[i].name, f);
+    }
+    fputs("]\n", f);
+    if (rbits == 1)
+        fputs("         let ret : Bool := raw != 0#64\n", f);
+    else if (rbits == 32)
+        fputs("         let ret : BitVec 32 := raw.truncate 32\n", f);
+    else
+        fputs("         let ret : BitVec 64 := raw\n", f);
+    fputs("         ", f);
+    emit_asm_dx_prop(f, ens_n);
+    fputs("\n     | none => False) := by\n", f);
+    fputs("  intro _hreq\n", f);
+    fprintf(f, "  have hdec : %s %s_emitted_bytes = some %s := by decide\n",
+            dec_fn, fn->name, wit_buf);
+    fputs("  rw [hdec]\n", f);
+    if (arch == WKY_VCC_ARCH_ARM64) {
+        fputs("  simp [execArm64Func, initArm64State, stepArm64, Arm64State.getReg", f);
+        if (fl.used_reg) fputs(", Arm64State.setReg", f);
+        if (fl.used_slot) fputs(", Arm64State.setSlot", f);
+        if (fl.used_alu) fputs(", evalArm64Alu, evalBinop", f);
+        if (fl.used_cmp) fputs(", evalArm64Cond, evalCmpBool", f);
+        if (fl.used_movk) fputs(", movkUpdate", f);
+        fputs("]\n\n", f);
+    } else {
+        fputs("  simp [execX86Func, initX86State, stepX86", f);
+        if (fl.used_reg) fputs(", X86State.setReg", f);
+        if (fl.used_slot) fputs(", X86State.setSlot", f);
+        if (fl.used_alu) fputs(", evalX86Alu, evalBinop", f);
+        if (fl.used_cmp) fputs(", evalX86Cond, evalCmpBool", f);
+        fputs("]\n\n", f);
+    }
+
+    free(wit_buf);
+    return 1;
+}
+
+static int emit_lean_translation_cert(const char *path, Arena *arena, const MirModule *mod,
+                                      WkyVccArch arch,
                                       const ByteBuf *text,
                                       const EmittedFunc *funcs, uint32_t fc,
                                       const char *text_sha256,
@@ -1663,19 +2332,13 @@ static int emit_lean_translation_cert(const char *path, WkyVccArch arch,
                 fprintf(f, "0x%02x", (unsigned)text->data[funcs[i].text_off + k]);
             }
             fputs("]\n\n", f);
-            fprintf(f, "-- @asm_verified(%s) machine-code integrity check\n",
+            fprintf(f, "-- @asm_verified(%s) decodability + hardware CT + functional contract proof\n",
                     fn->assurance.asm_verified_arch ? fn->assurance.asm_verified_arch : "?");
-            if (arch == WKY_VCC_ARCH_ARM64) {
-                fprintf(f, "theorem %s_asm_decodable : decodeArm64Bytes %s_emitted_bytes ≠ none := by\n",
-                        fn->name, fn->name);
-                fprintf(f, "  decide\n\n");
-                if (fn->assurance.is_secret) {
-                    fprintf(f, "theorem %s_asm_secret_ct : (match decodeArm64Bytes %s_emitted_bytes with\n",
-                            fn->name, fn->name);
-                    fprintf(f, "    | some prog => arm64SecretCtOk prog 0\n");
-                    fprintf(f, "    | none => false) = true := by\n");
-                    fprintf(f, "  rfl\n\n");
-                }
+            if (!emit_asm_verified_functional_cert(f, arena, mod, fn, arch,
+                                                   text->data + funcs[i].text_off, funcs[i].text_size,
+                                                   err_buf, err_cap)) {
+                fclose(f);
+                return 0;
             }
             continue;
         }
@@ -1693,8 +2356,7 @@ static int emit_lean_translation_cert(const char *path, WkyVccArch arch,
             fprintf(f, "def %s_emitted_words : List UInt32 := [", fn->name);
             for (size_t k = 0; k < funcs[i].text_size; k += 4) {
                 const uint8_t *p = text->data + funcs[i].text_off + k;
-                uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-                             ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+                uint32_t w = rd_u32_le(p);
                 if (k) fputs(", ", f);
                 fprintf(f, "0x%08x", w);
             }
@@ -1782,7 +2444,7 @@ static int emit_lean_translation_cert(const char *path, WkyVccArch arch,
         fprintf(f, "}\n\n");
 
         if (arch == WKY_VCC_ARCH_ARM64) {
-            fprintf(f, "-- Exact bit-for-bit byte equality between C wky-vcc and Lean verified Arm64 compiler (zero set_option):\n");
+            fprintf(f, "-- Exact bit-for-bit byte equality between C wky-vcc and Lean verified Arm64 compiler:\n");
             fprintf(f, "theorem %s_bytes_certified : encodeArm64Bytes (compileFuncArm64 %s_mir) = %s_emitted_words.flatMap u32ToLeBytes :=\n",
                     fn->name, fn->name, fn->name);
             fprintf(f, "  encodeArm64Bytes_eq_of_words (compileFuncArm64 %s_mir) %s_emitted_words rfl\n\n",
@@ -1800,7 +2462,7 @@ static int emit_lean_translation_cert(const char *path, WkyVccArch arch,
                 fprintf(f, "  exact secretArm64_ct_invariant %s_mir (by decide) rfl\n\n", fn->name);
             }
         } else {
-            fprintf(f, "-- Exact bit-for-bit byte equality between C wky-vcc and Lean verified x86-64 compiler (zero set_option):\n");
+            fprintf(f, "-- Exact bit-for-bit byte equality between C wky-vcc and Lean verified x86-64 compiler:\n");
             fprintf(f, "theorem %s_bytes_certified : encodeX86Bytes (compileFuncX86 %s_mir) = %s_emitted_insns.flatten :=\n",
                     fn->name, fn->name, fn->name);
             fprintf(f, "  encodeX86Bytes_eq_of_insns (compileFuncX86 %s_mir) %s_emitted_insns rfl\n\n",
@@ -1820,6 +2482,415 @@ static int emit_lean_translation_cert(const char *path, WkyVccArch arch,
 }
 
 /* =========================================================================
+ * Post-Emit `.o` Binary <-> `Cert*.lean` Binding Verifier
+ * ========================================================================= */
+
+typedef struct {
+    char name[256];
+    uint64_t text_off;
+    uint64_t sym_size; /* 0 if unknown (Mach-O nlist_64 has no st_size) */
+    int matched;
+} ObjSym;
+
+static uint8_t *read_whole_file(const char *path, size_t *sz_out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    uint8_t *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return NULL;
+    }
+    buf[sz] = '\0';
+    fclose(f);
+    *sz_out = (size_t)sz;
+    return buf;
+}
+
+static uint16_t rd_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static int parse_obj_text_and_syms(const uint8_t *buf, size_t sz,
+                                   WkyVccArch *arch_out,
+                                   const uint8_t **text_out, size_t *text_len_out,
+                                   ObjSym **syms_out, uint32_t *sym_cnt_out,
+                                   char *err_buf, size_t err_cap) {
+    if (sz < 64) {
+        snprintf(err_buf, err_cap, "vcc-verify-obj: object file too small (%zu bytes)", sz);
+        return 0;
+    }
+    uint32_t magic = rd_u32_le(buf);
+    if (magic == 0xfeedfacfu) {
+        /* Mach-O 64-bit relocatable object */
+        uint32_t cputype = rd_u32_le(buf + 4);
+        if (cputype != 0x0100000cu) {
+            snprintf(err_buf, err_cap, "vcc-verify-obj: unsupported Mach-O cputype 0x%x", cputype);
+            return 0;
+        }
+        *arch_out = WKY_VCC_ARCH_ARM64;
+        uint32_t ncmds = rd_u32_le(buf + 16);
+        uint32_t sizeofcmds = rd_u32_le(buf + 20);
+        if ((size_t)32 + sizeofcmds > sz) {
+            snprintf(err_buf, err_cap, "vcc-verify-obj: truncated Mach-O load commands");
+            return 0;
+        }
+        uint64_t text_file_off = 0, text_sz = 0;
+        int found_text = 0;
+        uint32_t symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
+        int found_symtab = 0;
+        size_t pos = 32;
+        for (uint32_t ci = 0; ci < ncmds; ++ci) {
+            if (pos + 8 > sz) return 0;
+            uint32_t cmd = rd_u32_le(buf + pos);
+            uint32_t cmdsize = rd_u32_le(buf + pos + 4);
+            if (cmdsize < 8 || pos + cmdsize > sz) return 0;
+            if (cmd == 0x19u && cmdsize >= 72) { /* LC_SEGMENT_64 */
+                uint32_t nsects = rd_u32_le(buf + pos + 64);
+                size_t spos = pos + 72;
+                for (uint32_t si = 0; si < nsects; ++si, spos += 80) {
+                    if (spos + 80 > pos + cmdsize) return 0;
+                    if (memcmp(buf + spos, "__text", 6) == 0 && memcmp(buf + spos + 16, "__TEXT", 6) == 0) {
+                        text_sz = rd_u64_le(buf + spos + 40);
+                        text_file_off = rd_u32_le(buf + spos + 48);
+                        uint32_t nreloc = rd_u32_le(buf + spos + 60);
+                        if (nreloc != 0) {
+                            snprintf(err_buf, err_cap,
+                                     "vcc-verify-obj: Mach-O __text has %u external relocations (expected 0 in closed certified binary)",
+                                     nreloc);
+                            return 0;
+                        }
+                        found_text = 1;
+                    }
+                }
+            } else if (cmd == 0x2u && cmdsize >= 24) { /* LC_SYMTAB */
+                symoff = rd_u32_le(buf + pos + 8);
+                nsyms = rd_u32_le(buf + pos + 12);
+                stroff = rd_u32_le(buf + pos + 16);
+                strsize = rd_u32_le(buf + pos + 20);
+                found_symtab = 1;
+            }
+            pos += cmdsize;
+        }
+        if (!found_text || !found_symtab || text_file_off + text_sz > sz ||
+            (uint64_t)symoff + (uint64_t)nsyms * 16u > sz || (uint64_t)stroff + strsize > sz) {
+            snprintf(err_buf, err_cap, "vcc-verify-obj: malformed Mach-O __text or LC_SYMTAB");
+            return 0;
+        }
+        ObjSym *syms = calloc(nsyms ? nsyms : 1, sizeof(*syms));
+        uint32_t sc = 0;
+        for (uint32_t si = 0; si < nsyms; ++si) {
+            const uint8_t *nl = buf + symoff + (size_t)si * 16u;
+            uint32_t n_strx = rd_u32_le(nl);
+            uint8_t n_type = nl[4];
+            uint8_t n_sect = nl[5];
+            uint64_t n_val = rd_u64_le(nl + 8);
+            if ((n_type & 0x0eu) != 0x0eu || n_sect != 1) continue; /* N_SECT in __text */
+            if (n_strx >= strsize) { free(syms); return 0; }
+            const char *raw_nm = (const char *)(buf + stroff + n_strx);
+            if (raw_nm[0] == '_') raw_nm++;
+            snprintf(syms[sc].name, sizeof(syms[sc].name), "%s", raw_nm);
+            syms[sc].text_off = n_val;
+            syms[sc].sym_size = 0;
+            sc++;
+        }
+        *text_out = buf + text_file_off;
+        *text_len_out = (size_t)text_sz;
+        *syms_out = syms;
+        *sym_cnt_out = sc;
+        return 1;
+    }
+    if (buf[0] == 0x7fu && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
+        if (buf[4] != 2 || buf[5] != 1) {
+            snprintf(err_buf, err_cap, "vcc-verify-obj: expected 64-bit little-endian ELF");
+            return 0;
+        }
+        uint16_t emach = rd_u16_le(buf + 18);
+        if (emach == 183u) *arch_out = WKY_VCC_ARCH_ARM64;
+        else if (emach == 62u) *arch_out = WKY_VCC_ARCH_X86_64;
+        else {
+            snprintf(err_buf, err_cap, "vcc-verify-obj: unsupported ELF e_machine %u", emach);
+            return 0;
+        }
+        uint64_t shoff = rd_u64_le(buf + 40);
+        uint16_t shentsize = rd_u16_le(buf + 58);
+        uint16_t shnum = rd_u16_le(buf + 60);
+        uint16_t shstrndx = rd_u16_le(buf + 62);
+        if (shentsize < 64 || shstrndx >= shnum || shoff + (uint64_t)shnum * shentsize > sz) {
+            snprintf(err_buf, err_cap, "vcc-verify-obj: malformed ELF section headers");
+            return 0;
+        }
+        const uint8_t *shstr_hdr = buf + shoff + (size_t)shstrndx * shentsize;
+        uint64_t shstr_off = rd_u64_le(shstr_hdr + 24);
+        uint64_t shstr_sz = rd_u64_le(shstr_hdr + 32);
+        if (shstr_off + shstr_sz > sz) return 0;
+
+        int text_shndx = -1;
+        uint64_t text_off = 0, text_sz = 0;
+        uint64_t sym_off = 0, sym_sz = 0, str_off = 0, str_sz = 0;
+        int found_sym = 0;
+        for (uint16_t si = 0; si < shnum; ++si) {
+            const uint8_t *sh = buf + shoff + (size_t)si * shentsize;
+            uint32_t sh_name = rd_u32_le(sh);
+            uint32_t sh_type = rd_u32_le(sh + 4);
+            uint64_t foff = rd_u64_le(sh + 24);
+            uint64_t fsz = rd_u64_le(sh + 32);
+            if (sh_type == 4u || sh_type == 9u) { /* SHT_RELA / SHT_REL */
+                snprintf(err_buf, err_cap,
+                         "vcc-verify-obj: ELF contains external relocation section (forbidden in closed certified binary)");
+                return 0;
+            }
+            if (sh_name < shstr_sz) {
+                const char *nm = (const char *)(buf + shstr_off + sh_name);
+                if (strcmp(nm, ".text") == 0 && sh_type == 1u) {
+                    text_shndx = (int)si;
+                    text_off = foff; text_sz = fsz;
+                } else if (sh_type == 2u) { /* SHT_SYMTAB */
+                    uint32_t sh_link = rd_u32_le(sh + 40);
+                    if (sh_link < shnum) {
+                        const uint8_t *strh = buf + shoff + (size_t)sh_link * shentsize;
+                        sym_off = foff; sym_sz = fsz;
+                        str_off = rd_u64_le(strh + 24);
+                        str_sz = rd_u64_le(strh + 32);
+                        found_sym = 1;
+                    }
+                }
+            }
+        }
+        if (text_shndx < 0 || !found_sym || text_off + text_sz > sz ||
+            sym_off + sym_sz > sz || str_off + str_sz > sz) {
+            snprintf(err_buf, err_cap, "vcc-verify-obj: missing ELF .text or .symtab");
+            return 0;
+        }
+        uint32_t nsyms = (uint32_t)(sym_sz / 24u);
+        ObjSym *syms = calloc(nsyms ? nsyms : 1, sizeof(*syms));
+        uint32_t sc = 0;
+        for (uint32_t si = 1; si < nsyms; ++si) {
+            const uint8_t *sy = buf + sym_off + (size_t)si * 24u;
+            uint32_t st_name = rd_u32_le(sy);
+            uint8_t st_info = sy[4];
+            uint16_t st_shndx = rd_u16_le(sy + 6);
+            uint64_t st_val = rd_u64_le(sy + 8);
+            uint64_t st_size = rd_u64_le(sy + 16);
+            if ((st_info & 0xfu) != 2u || (int)st_shndx != text_shndx) continue; /* STT_FUNC in .text */
+            if (st_name >= str_sz) { free(syms); return 0; }
+            snprintf(syms[sc].name, sizeof(syms[sc].name), "%s", (const char *)(buf + str_off + st_name));
+            syms[sc].text_off = st_val;
+            syms[sc].sym_size = st_size;
+            sc++;
+        }
+        *text_out = buf + text_off;
+        *text_len_out = (size_t)text_sz;
+        *syms_out = syms;
+        *sym_cnt_out = sc;
+        return 1;
+    }
+    snprintf(err_buf, err_cap, "vcc-verify-obj: unrecognized object magic 0x%08x", magic);
+    return 0;
+}
+
+static int parse_lean_hex_list(const char *p, int is_u32_words, int is_nested, ByteBuf *out) {
+    while (*p && *p != '[') p++;
+    if (*p != '[') return 0;
+    p++;
+    int depth = 1;
+    while (*p && depth > 0) {
+        if (*p == '[') {
+            if (!is_nested) return 0;
+            depth++; p++;
+        } else if (*p == ']') {
+            depth--; p++;
+        } else if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            char *end = NULL;
+            unsigned long v = strtoul(p, &end, 16);
+            if (end == p) return 0;
+            if (is_u32_words) bb_u32(out, (uint32_t)v);
+            else bb_u8(out, (uint8_t)(v & 0xffu));
+            p = end;
+        } else if (isdigit((unsigned char)*p)) {
+            char *end = NULL;
+            unsigned long v = strtoul(p, &end, 10);
+            if (end == p) return 0;
+            if (is_u32_words) bb_u32(out, (uint32_t)v);
+            else bb_u8(out, (uint8_t)(v & 0xffu));
+            p = end;
+        } else {
+            p++;
+        }
+    }
+    return depth == 0;
+}
+
+int wky_vcc_verify_obj_cert(const char *obj_path,
+                            const char *lean_cert_path,
+                            char *err_buf, size_t err_cap) {
+    if (!obj_path || !lean_cert_path) {
+        snprintf(err_buf, err_cap, "vcc-verify-obj: missing object or certificate path");
+        return 0;
+    }
+    size_t obj_sz = 0, cert_sz = 0;
+    uint8_t *obj_buf = read_whole_file(obj_path, &obj_sz);
+    if (!obj_buf) {
+        snprintf(err_buf, err_cap, "vcc-verify-obj: cannot read object '%s'", obj_path);
+        return 0;
+    }
+    uint8_t *cert_buf = read_whole_file(lean_cert_path, &cert_sz);
+    if (!cert_buf) {
+        free(obj_buf);
+        snprintf(err_buf, err_cap, "vcc-verify-obj: cannot read certificate '%s'", lean_cert_path);
+        return 0;
+    }
+
+    WkyVccArch arch = WKY_VCC_ARCH_ARM64;
+    const uint8_t *text = NULL;
+    size_t text_len = 0;
+    ObjSym *syms = NULL;
+    uint32_t sym_cnt = 0;
+    if (!parse_obj_text_and_syms(obj_buf, obj_sz, &arch, &text, &text_len, &syms, &sym_cnt, err_buf, err_cap)) {
+        free(obj_buf); free(cert_buf);
+        return 0;
+    }
+
+    /* 1. Verify exact SHA-256 of on-disk `.text` against `-- TextSHA256:` header. */
+    const char *cert = (const char *)cert_buf;
+    const char *hdr = strstr(cert, "-- TextSHA256: ");
+    if (!hdr) {
+        free(syms); free(obj_buf); free(cert_buf);
+        snprintf(err_buf, err_cap, "vcc-verify-obj: missing '-- TextSHA256:' header in '%s'", lean_cert_path);
+        return 0;
+    }
+    char decl_sha[65];
+    memcpy(decl_sha, hdr + 15, 64);
+    decl_sha[64] = '\0';
+    char actual_sha[65];
+    still_sha256_hex(text, text_len, actual_sha);
+    if (strcmp(decl_sha, actual_sha) != 0) {
+        free(syms); free(obj_buf); free(cert_buf);
+        snprintf(err_buf, err_cap,
+                 "vcc-verify-obj: .text SHA-256 mismatch (obj=%.16s..., cert=%.16s...)",
+                 actual_sha, decl_sha);
+        return 0;
+    }
+
+    /* 2. Parse every `def <fn>_emitted_{words,insns,bytes}` from certificate and verify
+     *    byte-for-byte equality against `.o` symbol bytes in `.text`. */
+    uint32_t cert_funcs = 0;
+    const char *line = cert;
+    while (line && *line) {
+        if (strncmp(line, "def ", 4) == 0) {
+            const char *nm_start = line + 4;
+            const char *sp = nm_start;
+            while (*sp && !isspace((unsigned char)*sp) && *sp != ':') sp++;
+            size_t nlen = (size_t)(sp - nm_start);
+            int kind = 0; /* 1=words, 2=insns, 3=bytes */
+            size_t base_len = 0;
+            if (nlen > 14 && memcmp(nm_start + nlen - 14, "_emitted_words", 14) == 0) {
+                kind = 1; base_len = nlen - 14;
+            } else if (nlen > 14 && memcmp(nm_start + nlen - 14, "_emitted_insns", 14) == 0) {
+                kind = 2; base_len = nlen - 14;
+            } else if (nlen > 14 && memcmp(nm_start + nlen - 14, "_emitted_bytes", 14) == 0) {
+                kind = 3; base_len = nlen - 14;
+            }
+            if (kind && base_len > 0 && base_len < 255) {
+                char fn_name[256];
+                memcpy(fn_name, nm_start, base_len);
+                fn_name[base_len] = '\0';
+                const char *eq = strstr(sp, ":=");
+                if (!eq) {
+                    free(syms); free(obj_buf); free(cert_buf);
+                    snprintf(err_buf, err_cap, "vcc-verify-obj: malformed def for '%s'", fn_name);
+                    return 0;
+                }
+                ByteBuf expected;
+                bb_init(&expected);
+                if (!parse_lean_hex_list(eq + 2, kind == 1, kind == 2, &expected)) {
+                    bb_free(&expected); free(syms); free(obj_buf); free(cert_buf);
+                    snprintf(err_buf, err_cap, "vcc-verify-obj: failed parsing emitted byte list for '%s'", fn_name);
+                    return 0;
+                }
+                int found_idx = -1;
+                for (uint32_t si = 0; si < sym_cnt; ++si) {
+                    if (strcmp(syms[si].name, fn_name) == 0) { found_idx = (int)si; break; }
+                }
+                if (found_idx < 0) {
+                    bb_free(&expected); free(syms); free(obj_buf); free(cert_buf);
+                    snprintf(err_buf, err_cap, "vcc-verify-obj: certified symbol '%s' missing from object '%s'",
+                             fn_name, obj_path);
+                    return 0;
+                }
+                uint64_t soff = syms[found_idx].text_off;
+                if (syms[found_idx].sym_size != 0 && syms[found_idx].sym_size != expected.len) {
+                    bb_free(&expected); free(syms); free(obj_buf); free(cert_buf);
+                    snprintf(err_buf, err_cap,
+                             "vcc-verify-obj: symbol '%s' size mismatch (obj=%llu, cert=%zu)",
+                             fn_name, (unsigned long long)syms[found_idx].sym_size, expected.len);
+                    return 0;
+                }
+                if (soff + expected.len > text_len ||
+                    memcmp(text + soff, expected.data, expected.len) != 0) {
+                    bb_free(&expected); free(syms); free(obj_buf); free(cert_buf);
+                    snprintf(err_buf, err_cap,
+                             "vcc-verify-obj: .text bytes for '%s' at +0x%llx DO NOT MATCH Lean certificate '%s'",
+                             fn_name, (unsigned long long)soff, lean_cert_path);
+                    return 0;
+                }
+                /* Verify intra-module direct call targets land strictly on defined symbols. */
+                if (arch == WKY_VCC_ARCH_ARM64 && (expected.len % 4u) == 0) {
+                    for (size_t off = 0; off < expected.len; off += 4) {
+                        uint32_t w = rd_u32_le(expected.data + off);
+                        if ((w & 0xfc000000u) == 0x94000000u) { /* BL imm26 */
+                            int32_t imm26 = (int32_t)(w & 0x03ffffffu);
+                            if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
+                            int64_t tgt = (int64_t)(soff + off) + (int64_t)imm26 * 4;
+                            int tgt_ok = 0;
+                            for (uint32_t j = 0; j < sym_cnt; ++j)
+                                if ((int64_t)syms[j].text_off == tgt) { tgt_ok = 1; break; }
+                            if (!tgt_ok) {
+                                bb_free(&expected); free(syms); free(obj_buf); free(cert_buf);
+                                snprintf(err_buf, err_cap,
+                                         "vcc-verify-obj: ARM64 BL in '%s' targets invalid offset 0x%llx",
+                                         fn_name, (unsigned long long)tgt);
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                syms[found_idx].matched = 1;
+                cert_funcs++;
+                bb_free(&expected);
+            }
+        }
+        const char *nl = strchr(line, '\n');
+        line = nl ? nl + 1 : NULL;
+    }
+
+    if (cert_funcs == 0) {
+        free(syms); free(obj_buf); free(cert_buf);
+        snprintf(err_buf, err_cap, "vcc-verify-obj: no certified function byte definitions found in '%s'", lean_cert_path);
+        return 0;
+    }
+    for (uint32_t si = 0; si < sym_cnt; ++si) {
+        if (!syms[si].matched) {
+            char unm[256];
+            snprintf(unm, sizeof(unm), "%s", syms[si].name);
+            free(syms); free(obj_buf); free(cert_buf);
+            snprintf(err_buf, err_cap,
+                     "vcc-verify-obj: object '%s' contains uncertified symbol '%s' absent from '%s'",
+                     obj_path, unm, lean_cert_path);
+            return 0;
+        }
+    }
+
+    free(syms);
+    free(obj_buf);
+    free(cert_buf);
+    return 1;
+}
+
+/* =========================================================================
  * Public Entry Point
  * ========================================================================= */
 
@@ -1830,7 +2901,6 @@ int wky_vcc_emit_module(Arena *arena,
                         const char *lean_cert_path,
                         WkyVccReport *report_out,
                         char *err_buf, size_t err_cap) {
-    (void)arena;
     if (!mod || !cfg || !obj_path) {
         snprintf(err_buf, err_cap, "wky-vcc: invalid arguments");
         return 0;
@@ -1853,6 +2923,18 @@ int wky_vcc_emit_module(Arena *arena,
         if (fn->is_extern) continue;
         if (cfg->only_certified && !fn->assurance.is_certified_binary && !fn->assurance.is_asm_verified)
             continue;
+        int fn_proved_no_abort = cfg->proved_no_abort && (fn->assurance.is_no_abort || fn->assurance.is_boundary);
+        char unproved_reason[256] = "";
+        int certifiable = func_lean_cert_diagnose(fn, cfg->arch, fn_proved_no_abort,
+                                                  unproved_reason, sizeof(unproved_reason));
+        if ((cfg->strict_proved_subset || cfg->only_certified || lean_cert_path != NULL) &&
+            fn->assurance.is_certified_binary && !fn->assurance.is_asm_verified && !certifiable) {
+            snprintf(err_buf, err_cap,
+                     "wky-vcc: @certified_binary function '%s' uses construct outside Lean-proved subset: %s",
+                     fn->name, unproved_reason);
+            free(efuncs); free(call_fixups); bb_free(&text);
+            return 0;
+        }
         /* Align each function to 16 bytes for clean disassembly / Mach-O subsections. */
         while (text.len & 15u) {
             if (cfg->arch == WKY_VCC_ARCH_ARM64) bb_u32(&text, 0xd503201fu); /* nop */
@@ -1872,7 +2954,7 @@ int wky_vcc_emit_module(Arena *arena,
             .is_global = (fn->is_pub || !strcmp(fn->name, "main")) ? 1 : 0,
             .text_off = start_off,
             .text_size = text.len - start_off,
-            .lean_certifiable = func_is_lean_certifiable(fn, cfg->arch, cfg->proved_no_abort && (fn->assurance.is_no_abort || fn->assurance.is_boundary))
+            .lean_certifiable = certifiable
         };
         rep.funcs_emitted++;
         if (fn->assurance.is_asm_verified) rep.asm_verified_emitted++;
@@ -1923,8 +3005,12 @@ int wky_vcc_emit_module(Arena *arena,
     }
 
     if (wok && lean_cert_path) {
-        wok = emit_lean_translation_cert(lean_cert_path, cfg->arch, &text, efuncs, ecount,
+        wok = emit_lean_translation_cert(lean_cert_path, arena, mod, cfg->arch, &text, efuncs, ecount,
                                          rep.text_sha256, err_buf, err_cap);
+        if (wok) {
+            /* Independently re-read emitted `.o` and Lean certificate from disk to verify binding. */
+            wok = wky_vcc_verify_obj_cert(obj_path, lean_cert_path, err_buf, err_cap);
+        }
     }
 
     free(efuncs);

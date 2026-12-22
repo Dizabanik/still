@@ -6,11 +6,17 @@
 #include "still/driver.h"
 #include "support/sha256.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <spawn.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -327,10 +333,233 @@ static int run_checker_cmd(char *const argv[], char *out, size_t out_cap) {
     return run_checker_cmd_env(argv, NULL, out, out_cap);
 }
 
+static int run_checker_cmd_cwd(char *const argv[], const char *cwd,
+                               const char *lean_path_env,
+                               char *out, size_t out_cap) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return 1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 1;
+    }
+    if (pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        if (cwd && chdir(cwd) != 0) _exit(126);
+        if (lean_path_env) setenv("LEAN_PATH", lean_path_env, 1);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    size_t total = 0;
+    ssize_t n;
+    while (total + 1 < out_cap && (n = read(pipefd[0], out + total, out_cap - 1 - total)) > 0)
+        total += (size_t)n;
+    out[total] = '\0';
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+}
+
+static int mkdir_p(const char *dir) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return 0;
+    return 1;
+}
+
+static int copy_file_ro(const char *src, const char *dst) {
+    const char *sl = strrchr(dst, '/');
+    if (sl && sl != dst) {
+        char parent[1024];
+        size_t plen = (size_t)(sl - dst);
+        if (plen >= sizeof(parent)) return 0;
+        memcpy(parent, dst, plen);
+        parent[plen] = '\0';
+        mkdir_p(parent);
+    }
+    FILE *in = fopen(src, "rb");
+    if (!in) return 0;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return 0; }
+    unsigned char buf[4096];
+    size_t n;
+    int ok = 1;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    }
+    fclose(in);
+    if (fclose(out) != 0) ok = 0;
+    if (ok) chmod(dst, 0444); /* lock read-only inside sandbox */
+    return ok;
+}
+
+static void rm_rf_dir(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) { unlink(path); return; }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        char child[1024];
+        snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        struct stat st;
+        if (lstat(child, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                chmod(child, 0700);
+                rm_rf_dir(child);
+            } else {
+                if (!S_ISLNK(st.st_mode)) chmod(child, 0644);
+                unlink(child);
+            }
+        }
+    }
+    closedir(d);
+    chmod(path, 0700);
+    rmdir(path);
+}
+
+static int module_to_relpath(const char *mod, const char *ext, char *out, size_t cap) {
+    if (!mod || !*mod) return 0;
+    size_t j = 0;
+    for (const char *p = mod; *p; ++p) {
+        if (*p == '/' || *p == '\\') return 0;
+        if (*p == '.' && (p == mod || p[1] == '.' || p[1] == '\0')) return 0;
+        if (j + 2 >= cap) return 0;
+        out[j++] = (*p == '.') ? '/' : *p;
+    }
+    size_t el = strlen(ext);
+    if (j + el + 1 >= cap) return 0;
+    memcpy(out + j, ext, el + 1);
+    return 1;
+}
+
 static int has_suffix(const char *s, const char *sfx) {
     if (!s || !sfx) return 0;
     size_t sl = strlen(s), xl = strlen(sfx);
     return sl >= xl && !strcmp(s + sl - xl, sfx);
+}
+
+static int is_olean_artifact(const char *name) {
+    return has_suffix(name, ".olean") ||
+           has_suffix(name, ".olean.server") ||
+           has_suffix(name, ".olean.private") ||
+           has_suffix(name, ".ir");
+}
+
+static int rel_is_excluded(const char *child_rel, const char *excl_ol) {
+    if (!excl_ol || !excl_ol[0]) return 0;
+    size_t el = strlen(excl_ol);
+    if (strcmp(child_rel, excl_ol) == 0) return 1;
+    if (strncmp(child_rel, excl_ol, el) == 0 && child_rel[el] == '.') return 1;
+    /* Also exclude matching .ir sidecar if excl_ol ends with .olean */
+    if (el > 6 && strcmp(excl_ol + el - 6, ".olean") == 0) {
+        size_t base_len = el - 6;
+        if (strncmp(child_rel, excl_ol, base_len) == 0 &&
+            strcmp(child_rel + base_len, ".ir") == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int rel_is_prefix_dir(const char *dir_rel, const char *excl_ol) {
+    if (!dir_rel || !dir_rel[0] || !excl_ol || !excl_ol[0]) return 0;
+    size_t dl = strlen(dir_rel);
+    return strncmp(excl_ol, dir_rel, dl) == 0 && excl_ol[dl] == '/';
+}
+
+static void ensure_parent_dir(const char *dst) {
+    const char *sl = strrchr(dst, '/');
+    if (sl && sl != dst) {
+        char parent[1024];
+        size_t plen = (size_t)(sl - dst);
+        if (plen < sizeof(parent)) {
+            memcpy(parent, dst, plen);
+            parent[plen] = '\0';
+            mkdir_p(parent);
+        }
+    }
+}
+
+static void copy_helper_oleans_rec(const char *src_root, const char *rel,
+                                   const char *dst_root,
+                                   const char *excl1, const char *excl2) {
+    char cur_src[1024];
+    if (rel[0]) snprintf(cur_src, sizeof(cur_src), "%s/%s", src_root, rel);
+    else snprintf(cur_src, sizeof(cur_src), "%s", src_root);
+    DIR *d = opendir(cur_src);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        char child_rel[1024];
+        if (rel[0]) snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, ent->d_name);
+        else snprintf(child_rel, sizeof(child_rel), "%s", ent->d_name);
+        char child_src[1024];
+        snprintf(child_src, sizeof(child_src), "%s/%s", src_root, child_rel);
+        struct stat st;
+        if (lstat(child_src, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            char resolved[PATH_MAX];
+            struct stat tst;
+            if (!realpath(child_src, resolved) || stat(resolved, &tst) != 0) continue;
+            if (S_ISDIR(tst.st_mode)) {
+                if (rel_is_prefix_dir(child_rel, excl1) || rel_is_prefix_dir(child_rel, excl2)) {
+                    copy_helper_oleans_rec(src_root, child_rel, dst_root, excl1, excl2);
+                } else {
+                    char child_dst[1024];
+                    snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+                    struct stat dst_st;
+                    if (lstat(child_dst, &dst_st) != 0) {
+                        ensure_parent_dir(child_dst);
+                        (void)symlink(resolved, child_dst);
+                    }
+                }
+            } else if (S_ISREG(tst.st_mode) && is_olean_artifact(ent->d_name)) {
+                if (rel_is_excluded(child_rel, excl1) || rel_is_excluded(child_rel, excl2))
+                    continue;
+                char child_dst[1024];
+                snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+                struct stat dst_st;
+                if (lstat(child_dst, &dst_st) != 0) {
+                    ensure_parent_dir(child_dst);
+                    (void)symlink(resolved, child_dst);
+                }
+            }
+        } else if (S_ISDIR(st.st_mode)) {
+            copy_helper_oleans_rec(src_root, child_rel, dst_root, excl1, excl2);
+        } else if (S_ISREG(st.st_mode) && is_olean_artifact(ent->d_name)) {
+            if (rel_is_excluded(child_rel, excl1) || rel_is_excluded(child_rel, excl2))
+                continue; /* NEVER trust pre-built Challenge/Candidate .olean */
+            char child_dst[1024];
+            snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+            struct stat dst_st;
+            if (lstat(child_dst, &dst_st) != 0)
+                copy_file_ro(child_src, child_dst);
+        }
+    }
+    closedir(d);
+}
+
+static void derive_mod_from_path(const char *path, char *out, size_t cap) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    size_t len = strlen(base);
+    if (len > 5 && strcmp(base + len - 5, ".lean") == 0) len -= 5;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, base, len);
+    out[len] = '\0';
 }
 
 static int verify_pins_file(const char *pins_path, uint32_t *count_out,
@@ -578,7 +807,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             "unsafe", "partial", "bv_decide", "run_meta",
             "run_tac", "initialize", "builtin_init", "addDecl", "runParserCategory",
             "dbg_trace", "dbgTrace", "dbgTraceVal", "dbgTraceIfShared",
-            "_unsafe_rec", "_boxed", NULL
+            "_unsafe_rec", "_boxed", "_redArg", "_cstage1", "_cstage2", "_sunfold", NULL
         };
         for (int i = 0; bad_compiled[i]; ++i) {
             if (contains_word(clean, bad_compiled[i])) {
@@ -692,20 +921,173 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
         }
     }
 
-    /* 4. L1/L2 Post-Elaboration Environment Audit + Multi-Runtime External Checkers.
-     *    Source-text scanning above is strictly an L0 prefilter; L1/L2 inspect the
-     *    actual elaborated Lean `.olean` Environment across ALL transitive imports
-     *    to catch macro-synthesized @[implemented_by], transitive @[extern]/initialize,
-     *    and kernel-level axioms (`sorryAx`, `Lean.ofReduceBool`, `_native.decide.ax_*`). */
+    /* 4. L1/L2 Sandboxed Fresh Lean Compilation + Post-Elaboration Environment Audit
+     *    + Multi-Runtime External Checkers.
+     *    NEVER trusts pre-built candidate/challenge `.olean` files from `--qed-search-path`:
+     *    when a `.lean` candidate is supplied at L1/L2, compiles BOTH `Challenge.lean`
+     *    (locked read-only `0444`) and the candidate `.lean` fresh inside an isolated
+     *    temporary sandbox directory, putting the sandbox FIRST in `LEAN_PATH`. */
     char cout[8192];
     int missing_any = 0;
-    if (cfg->tier >= WKY_TIER_L1 && cfg->candidate_module) {
+
+    char sandbox_dir[256] = "";
+    int has_sandbox = 0;
+    char eff_lp[6144] = "";
+    char derived_cand_mod[256] = "";
+    const char *eff_cand_mod = cfg->candidate_module;
+    const char *eff_lp_ptr = cfg->lean_search_path;
+
+    if (cfg->tier >= WKY_TIER_L1 && cfg->candidate_path && has_suffix(cfg->candidate_path, ".lean")) {
+        if (!eff_cand_mod || !*eff_cand_mod) {
+            derive_mod_from_path(cfg->candidate_path, derived_cand_mod, sizeof(derived_cand_mod));
+            eff_cand_mod = derived_cand_mod;
+        }
+        if (tool_exists("lean")) {
+            static unsigned long sb_seq = 0;
+            int sb_ok = 0;
+            for (int tries = 0; tries < 64; ++tries) {
+                snprintf(sandbox_dir, sizeof(sandbox_dir), "/tmp/wky_qed_sandbox_%ld_%lu_%d",
+                         (long)getpid(), ++sb_seq, tries);
+                if (mkdir(sandbox_dir, 0700) == 0) { sb_ok = 1; break; }
+            }
+            if (!sb_ok) {
+                snprintf(err_buf, err_cap, "QED_LEAF: failed creating isolated sandbox directory");
+                if (report_out) *report_out = rep;
+                return WKY_QED_CHECKER_REJECTED;
+            }
+            has_sandbox = 1;
+
+            /* Resolve Lean sysroot libdir and isolate search path strictly to `<sandbox>:<sysroot>`
+             * (copying any non-Challenge/non-Candidate helper `.olean`s into `<sandbox>` so
+             * `con-leche`/`con-ron` never see duplicate module roots and pre-built Challenge or
+             * Candidate `.olean`s in caller dirs are NEVER trusted). */
+            char sys_libdir[1024] = "";
+            {
+                char *ld_argv[] = { "lean", "--print-libdir", NULL };
+                if (run_checker_cmd(ld_argv, sys_libdir, sizeof(sys_libdir)) == 0) {
+                    size_t l = strlen(sys_libdir);
+                    while (l > 0 && (sys_libdir[l - 1] == '\n' || sys_libdir[l - 1] == '\r'))
+                        sys_libdir[--l] = '\0';
+                }
+            }
+            char ch_mod[256] = "";
+            char ch_rel_src[320] = "", ch_rel_ol[320] = "";
+            if (cfg->challenge_path && has_suffix(cfg->challenge_path, ".lean")) {
+                if (cfg->challenge_module && *cfg->challenge_module)
+                    snprintf(ch_mod, sizeof(ch_mod), "%s", cfg->challenge_module);
+                else
+                    derive_mod_from_path(cfg->challenge_path, ch_mod, sizeof(ch_mod));
+                if (!module_to_relpath(ch_mod, ".lean", ch_rel_src, sizeof(ch_rel_src)) ||
+                    !module_to_relpath(ch_mod, ".olean", ch_rel_ol, sizeof(ch_rel_ol))) {
+                    rm_rf_dir(sandbox_dir);
+                    snprintf(err_buf, err_cap, "QED_LEAF: invalid challenge module name '%s'", ch_mod);
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_CHECKER_REJECTED;
+                }
+            }
+            char cd_rel_src[320] = "", cd_rel_ol[320] = "";
+            if (!module_to_relpath(eff_cand_mod, ".lean", cd_rel_src, sizeof(cd_rel_src)) ||
+                !module_to_relpath(eff_cand_mod, ".olean", cd_rel_ol, sizeof(cd_rel_ol))) {
+                rm_rf_dir(sandbox_dir);
+                snprintf(err_buf, err_cap, "QED_LEAF: invalid candidate module name '%s'", eff_cand_mod);
+                if (report_out) *report_out = rep;
+                return WKY_QED_CHECKER_REJECTED;
+            }
+            if (cfg->lean_search_path && *cfg->lean_search_path) {
+                char *sp_dup = strdup(cfg->lean_search_path);
+                if (sp_dup) {
+                    char *tok = strtok(sp_dup, ":");
+                    while (tok) {
+                        if (*tok && (!sys_libdir[0] || strcmp(tok, sys_libdir) != 0)) {
+                            /* Check it's not Lean's stdlib directory (e.g. contains Init.olean + Lean.olean) */
+                            char probe[1024];
+                            snprintf(probe, sizeof(probe), "%s/Lean.olean", tok);
+                            if (access(probe, R_OK) != 0) {
+                                copy_helper_oleans_rec(tok, "", sandbox_dir, ch_rel_ol, cd_rel_ol);
+                            } else if (!sys_libdir[0]) {
+                                snprintf(sys_libdir, sizeof(sys_libdir), "%s", tok);
+                            }
+                        }
+                        tok = strtok(NULL, ":");
+                    }
+                    free(sp_dup);
+                }
+            }
+            if (sys_libdir[0]) snprintf(eff_lp, sizeof(eff_lp), "%s:%s", sandbox_dir, sys_libdir);
+            else snprintf(eff_lp, sizeof(eff_lp), "%s", sandbox_dir);
+            eff_lp_ptr = eff_lp;
+
+            char root_flag[320];
+            snprintf(root_flag, sizeof(root_flag), "--root=%s", sandbox_dir);
+
+            /* Compile Challenge.lean fresh inside sandbox (read-only 0444). */
+            char ch_dst_src[640] = "", ch_dst_ol[640] = "";
+            char ch_ol_sha_before[65] = "";
+            if (ch_rel_src[0]) {
+                snprintf(ch_dst_src, sizeof(ch_dst_src), "%s/%s", sandbox_dir, ch_rel_src);
+                snprintf(ch_dst_ol, sizeof(ch_dst_ol), "%s/%s", sandbox_dir, ch_rel_ol);
+                if (!copy_file_ro(cfg->challenge_path, ch_dst_src)) {
+                    rm_rf_dir(sandbox_dir);
+                    snprintf(err_buf, err_cap, "QED_LEAF: failed staging read-only Challenge.lean into sandbox");
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_CHECKER_REJECTED;
+                }
+                char *ch_argv[] = { "lean", root_flag, ch_dst_src, "-o", ch_dst_ol, NULL };
+                if (run_checker_cmd_cwd(ch_argv, sandbox_dir, eff_lp_ptr, cout, sizeof(cout)) != 0) {
+                    rm_rf_dir(sandbox_dir);
+                    snprintf(err_buf, err_cap, "QED_LEAF: sandbox Challenge.lean compile FAILED: %.300s", cout);
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_CHECKER_REJECTED;
+                }
+                chmod(ch_dst_ol, 0444);
+                if (!file_sha256_hex(ch_dst_ol, ch_ol_sha_before)) {
+                    rm_rf_dir(sandbox_dir);
+                    snprintf(err_buf, err_cap, "QED_LEAF: failed hashing sandbox Challenge.olean");
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_CHECKER_REJECTED;
+                }
+            }
+
+            /* Compile candidate `.lean` fresh inside sandbox (read-only 0444). */
+            char cd_dst_src[640], cd_dst_ol[640];
+            snprintf(cd_dst_src, sizeof(cd_dst_src), "%s/%s", sandbox_dir, cd_rel_src);
+            snprintf(cd_dst_ol, sizeof(cd_dst_ol), "%s/%s", sandbox_dir, cd_rel_ol);
+            if (!copy_file_ro(cfg->candidate_path, cd_dst_src)) {
+                rm_rf_dir(sandbox_dir);
+                snprintf(err_buf, err_cap, "QED_LEAF: failed staging read-only candidate into sandbox");
+                if (report_out) *report_out = rep;
+                return WKY_QED_CHECKER_REJECTED;
+            }
+            char *cd_argv[] = { "lean", root_flag, cd_dst_src, "-o", cd_dst_ol, NULL };
+            if (run_checker_cmd_cwd(cd_argv, sandbox_dir, eff_lp_ptr, cout, sizeof(cout)) != 0) {
+                rm_rf_dir(sandbox_dir);
+                snprintf(err_buf, err_cap, "QED_LEAF: fresh sandbox Lean compile FAILED: %.300s", cout);
+                if (report_out) *report_out = rep;
+                return WKY_QED_CHECKER_REJECTED;
+            }
+            /* Verify candidate compilation did NOT tamper with Challenge.olean or Challenge.lean. */
+            if (ch_ol_sha_before[0]) {
+                char ch_ol_sha_after[65] = "";
+                if (!file_sha256_hex(ch_dst_ol, ch_ol_sha_after) ||
+                    strcmp(ch_ol_sha_before, ch_ol_sha_after) != 0) {
+                    rm_rf_dir(sandbox_dir);
+                    snprintf(err_buf, err_cap,
+                             "QED_LEAF SANDBOX TAMPERING: Challenge.olean modified during candidate compilation");
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_DIGEST_MISMATCH;
+                }
+            }
+        }
+    }
+
+    if (cfg->tier >= WKY_TIER_L1 && eff_cand_mod) {
         const char *audit_script = cfg->env_audit_script ? cfg->env_audit_script
                                                          : "scripts/wky_lean_env_audit.lean";
         if (tool_exists("lean") && access(audit_script, R_OK) == 0) {
-            char *argv[] = { "lean", "--run", (char *)audit_script, (char *)cfg->candidate_module, NULL };
-            rep.env_audit_status = run_checker_cmd_env(argv, cfg->lean_search_path, cout, sizeof(cout));
+            char *argv[] = { "lean", "--run", (char *)audit_script, (char *)eff_cand_mod, NULL };
+            rep.env_audit_status = run_checker_cmd_env(argv, eff_lp_ptr, cout, sizeof(cout));
             if (rep.env_audit_status != 0 || !strstr(cout, "AUDIT_OK ")) {
+                if (has_sandbox) rm_rf_dir(sandbox_dir);
                 if (strstr(cout, "AUDIT_LOGICAL_FAIL")) {
                     rep.logical_violations++;
                     snprintf(err_buf, err_cap, "QED_LEAF post-elaboration Logical Axiom Ledger FAILED: %.300s", cout);
@@ -729,13 +1111,13 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
         missing_any = 1;
     }
 
-    int use_olean = (cfg->candidate_module != NULL && cfg->lean_search_path != NULL);
+    int use_olean = (eff_cand_mod != NULL && eff_lp_ptr != NULL);
     int use_ndjson = (!use_olean && has_suffix(cfg->candidate_path, ".ndjson") &&
                       (!cfg->challenge_path || has_suffix(cfg->challenge_path, ".ndjson")));
     if (cfg->tier >= WKY_TIER_L1 && (use_olean || use_ndjson)) {
-        char sp_arg[4096];
+        char sp_arg[6200];
         if (use_olean)
-            snprintf(sp_arg, sizeof(sp_arg), "--search-path=%s", cfg->lean_search_path);
+            snprintf(sp_arg, sizeof(sp_arg), "--search-path=%s", eff_lp_ptr);
 
         if (tool_exists("con-leche")) {
             char *argv[8];
@@ -748,7 +1130,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                     argv[ac++] = "--compare";
                     argv[ac++] = (char *)cfg->challenge_module;
                 }
-                argv[ac++] = (char *)cfg->candidate_module;
+                argv[ac++] = (char *)eff_cand_mod;
             } else {
                 if (cfg->challenge_path) {
                     argv[ac++] = "--compare";
@@ -759,6 +1141,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             argv[ac] = NULL;
             rep.con_leche_status = run_checker_cmd(argv, cout, sizeof(cout));
             if (rep.con_leche_status != 0 || !strstr(cout, "accepted")) {
+                if (has_sandbox) rm_rf_dir(sandbox_dir);
                 snprintf(err_buf, err_cap, "con-leche FAILED: %.240s", cout);
                 if (report_out) *report_out = rep;
                 return WKY_QED_CHECKER_REJECTED;
@@ -776,7 +1159,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                     argv[ac++] = "--compare";
                     argv[ac++] = (char *)cfg->challenge_module;
                 }
-                argv[ac++] = (char *)cfg->candidate_module;
+                argv[ac++] = (char *)eff_cand_mod;
             } else {
                 if (cfg->challenge_path) {
                     argv[ac++] = "--compare";
@@ -787,6 +1170,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             argv[ac] = NULL;
             rep.con_ron_status = run_checker_cmd(argv, cout, sizeof(cout));
             if (rep.con_ron_status != 0 || !strstr(cout, "accepted")) {
+                if (has_sandbox) rm_rf_dir(sandbox_dir);
                 snprintf(err_buf, err_cap, "con-ron FAILED: %.240s", cout);
                 if (report_out) *report_out = rep;
                 return WKY_QED_CHECKER_REJECTED;
@@ -795,6 +1179,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
     } else if (cfg->tier >= WKY_TIER_L1) {
         missing_any = 1;
     }
+    if (has_sandbox) rm_rf_dir(sandbox_dir);
     if (cfg->tier >= WKY_TIER_L2 && cfg->candidate_path) {
         if (tool_exists("con-agua")) {
             char *argv[] = { "con-agua", (char *)cfg->candidate_path, NULL };
