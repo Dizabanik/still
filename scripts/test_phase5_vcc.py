@@ -44,8 +44,8 @@ LEAN_VCC_ROOT = ROOT / "lean"
 CON_LECHE_CAND = ROOT / "third_party/con-leche/.lake/build/bin/con-leche"
 CON_RON_CAND = ROOT / "third_party/con-ron/target/release/con-ron"
 CVC5_CAND = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
-ETHOS_CAND = ROOT / "third_party/ethos/bin/ethos"
-CPC_SIG_CAND = ROOT / "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo"
+ETHOS_CAND = ROOT / "third_party/ethos-bin/ethos"
+CPC_SIG_CAND = ROOT / "third_party/cvc5/proofs/eo/cpc/Cpc.eo"
 ELAN_BIN = Path.home() / ".elan" / "bin"
 
 

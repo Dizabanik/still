@@ -1,6 +1,7 @@
-# Whisky Phase 3 External Verification Toolchain Lockfile
-# Subrepos live untracked under third_party/ (gitignored except third_party/timbr.LICENSE).
-# Re-populate locally by cloning each repo at the exact commit/tag below.
+# Whisky Phase 3+ External Verification Toolchain Lockfile
+# All external verification source repos are tracked as git submodules under third_party/
+# (see .gitmodules; initialize with `git submodule update --init --recursive`).
+# Downloaded prebuilt platform binaries live gitignored under third_party/{cvc5-bin,ethos-bin}/.
 
 [lean]
 toolchain = "leanprover/lean4:v4.37.0"
@@ -44,10 +45,26 @@ repo = "https://github.com/cvc5/ethos.git"
 tag = "ethos-0.3.0"
 commit = "74756fb0c4a8be42e0867c4fb718c012172d5507"
 release_url_macos_arm64 = "https://github.com/cvc5/ethos/releases/download/ethos-0.3.0/ethos-macOS-arm64.zip"
-local_bin = "third_party/ethos/bin/ethos"
-cpc_sig = "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo"
+local_bin = "third_party/ethos-bin/ethos"
+cpc_sig = "third_party/cvc5/proofs/eo/cpc/Cpc.eo"
 cpc_sig_repo = "https://github.com/cvc5/cvc5.git"
 cpc_sig_tag = "cvc5-1.5.0"
+cpc_sig_commit = "2a078f06930b52bdfaa46e31d8443504b2a98c63"
 cpc_sig_sha256 = "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 cpc_tree_sha256 = "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 cpc_tree_files = 35
+
+[con-agua]
+repo = "https://github.com/leanprover/con-agua.git"
+commit = "d86aeec2ac66082d421e67d366fb8db9cf4e9c5c"
+matched_con_leche_commit = "2605918cd2ebcb897eb357b29d3a3b7f8298a31e"
+platform = "linux-x86_64"
+local_bin = "third_party/con-agua/checker"
+checker_s_sha256 = "3fcc1c3d1eb6c37a301f07f0008d9576de6df7ce8ea7df50129bbc9ce28624af"
+pins_bin_sha256 = "30708274aa32d3779d29dce07260b4dae9ad8452a69776f44debdc32c980c9b3"
+main_c_sha256 = "41254aadb5622fc83d43c9a709a1a26f2751408faae147fc2f1505207dcd1828"
+
+[whisky-gates]
+lean_env_audit_path = "scripts/wky_lean_env_audit.lean"
+lean_env_audit_sha256 = "af6ca717009c68cf1eb03e83706de30182c3522153d86c09911c6a84848427b7"
+codeowners_path = ".github/CODEOWNERS"

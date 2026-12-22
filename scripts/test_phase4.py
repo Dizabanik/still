@@ -27,8 +27,8 @@ STILL = str(Path(sys.argv[1]).resolve())
 ROOT = Path(__file__).resolve().parent.parent
 
 CVC5_CAND = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
-ETHOS_CAND = ROOT / "third_party/ethos/bin/ethos"
-CPC_SIG_CAND = ROOT / "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo"
+ETHOS_CAND = ROOT / "third_party/ethos-bin/ethos"
+CPC_SIG_CAND = ROOT / "third_party/cvc5/proofs/eo/cpc/Cpc.eo"
 
 
 def tool_env():

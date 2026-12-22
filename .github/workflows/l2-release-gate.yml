@@ -1,0 +1,72 @@
+name: L2 Release & Merge Gate
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  l2-cold-dag-and-con-agua:
+    name: L2 Release Gate (Cold DAG + con-leche + con-ron + con-agua x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install LLVM 21, cvc5 1.5.0, Ethos 0.3.0, Lean 4.37.0, and build x86-64 con-agua
+        run: |
+          mkdir -p build-l2 third_party
+          bash scripts/ci/setup_toolchain.sh | tee build-l2/toolchain.txt
+          sudo apt-get update && sudo apt-get install -y z3 unzip curl
+          curl -fsSL https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip -o /tmp/cvc5.zip
+          unzip -q /tmp/cvc5.zip -d third_party/cvc5-bin
+          curl -fsSL https://github.com/cvc5/ethos/releases/download/ethos-0.3.0/ethos-Linux-x86_64.zip -o /tmp/ethos.zip
+          mkdir -p third_party/ethos-bin && unzip -q /tmp/ethos.zip -d third_party/ethos-bin
+          git submodule update --init --depth 1 timbr third_party/cvc5 third_party/con-agua
+          clang -std=gnu23 -O2 -pthread -o third_party/con-agua/checker third_party/con-agua/main.c third_party/con-agua/checker.s
+          ln -sf "$(pwd)/third_party/con-agua/checker" third_party/con-agua/con-agua
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          echo "$(pwd)/third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin" >> "$GITHUB_PATH"
+          echo "$(pwd)/third_party/ethos-bin" >> "$GITHUB_PATH"
+          echo "$(pwd)/third_party/con-agua" >> "$GITHUB_PATH"
+          echo "WKY_ETHOS_CPC_SIG=$(pwd)/third_party/cvc5/proofs/eo/cpc/Cpc.eo" >> "$GITHUB_ENV"
+          echo "WKY_CON_AGUA_BIN=$(pwd)/third_party/con-agua/checker" >> "$GITHUB_ENV"
+
+      - name: Verify ALL cryptographic pins (--strict --require-con-agua)
+        run: python3 scripts/ci/verify_pins.py --strict --require-con-agua
+
+      - name: Cold-start build & full DAG verification (--no-vc-cache)
+        env:
+          CC: clang
+          WKY_NO_VC_CACHE: "1"
+        run: |
+          cmake -S . -B build-l2 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-l2 --parallel 4
+          ctest --test-dir build-l2 --output-on-failure -E '^unit$' -j 2
+          ctest --test-dir build-l2 --output-on-failure -R '^unit$'
+
+      - name: L2 3-runtime Lean certificate check (con-leche + con-ron + con-agua --jobs=1 --compare, fail-closed)
+        env:
+          WKY_NO_VC_CACHE: "1"
+        run: |
+          test -x "$WKY_CON_AGUA_BIN" || { echo "FATAL: con-agua binary missing at $WKY_CON_AGUA_BIN" >&2; exit 1; }
+          LEAN_BIN_DIR="$(lean --print-prefix)/bin"
+          export PATH="$LEAN_BIN_DIR:$PATH"
+          cd lean && lake build && cd ..
+          python3 scripts/test_phase5_vcc.py build-l2/still
+          python3 scripts/test_vcc_isa_lockstep.py build-l2/still
+          python3 scripts/test_diagnostics.py build-l2/still | tee build-l2/l2-diagnostics.log
+          grep -q "live L2 3-runtime con-agua --compare" build-l2/l2-diagnostics.log

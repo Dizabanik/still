@@ -58,6 +58,7 @@ venv/
 /todo.md
 /tmp/
 .cache/
+.wky-cache/
 .claude/
 .codex/
 .DS_Store
@@ -70,11 +71,13 @@ Thumbs.db
 .env.*
 !.env.example
 
-# Cloned external verification tool subrepos (pinned in scripts/verify_tools.lock).
-/third_party/*
-!/third_party/timbr.LICENSE
+# Downloaded platform-specific prebuilt release binaries (non-repo zips).
+# Source repos under third_party/ are tracked as git submodules (see .gitmodules).
+/third_party/cvc5-bin/
+/third_party/ethos-bin/
 
 # Compiled Lean 4 verification artifacts.
+.lake/
 *.olean
 *.ilean
 *.c.lean

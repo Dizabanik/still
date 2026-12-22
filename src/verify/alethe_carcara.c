@@ -600,6 +600,8 @@ int wky_cpc_find_sig_path(const char *explicit_path, char *out_buf, size_t out_c
         if (sl) {
             *sl = '\0';
             char cand[1280];
+            snprintf(cand, sizeof(cand), "%s/../cvc5/proofs/eo/cpc/Cpc.eo", ethos_bin);
+            if (access(cand, R_OK) == 0) { snprintf(out_buf, out_cap, "%s", cand); return 1; }
             snprintf(cand, sizeof(cand), "%s/../cvc5-cpc/proofs/eo/cpc/Cpc.eo", ethos_bin);
             if (access(cand, R_OK) == 0) { snprintf(out_buf, out_cap, "%s", cand); return 1; }
             snprintf(cand, sizeof(cand), "%s/cpc/Cpc.eo", ethos_bin);
@@ -607,6 +609,7 @@ int wky_cpc_find_sig_path(const char *explicit_path, char *out_buf, size_t out_c
         }
     }
     static const char *const defaults[] = {
+        "third_party/cvc5/proofs/eo/cpc/Cpc.eo",
         "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo",
         "/usr/local/share/cvc5/proofs/eo/cpc/Cpc.eo",
         "/opt/homebrew/share/cvc5/proofs/eo/cpc/Cpc.eo",
@@ -895,7 +898,7 @@ WkyAletheStatus wky_ethos_verify_cpc(const char *smt_problem_path,
     if (!wky_cpc_find_sig_path(cpc_sig_path, sig_buf, sizeof(sig_buf))) {
         if (report_out) *report_out = rep;
         snprintf(err_buf, err_cap,
-                 "CPC signature Cpc.eo not found (set WKY_ETHOS_CPC_SIG or install third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo)");
+                 "CPC signature Cpc.eo not found (set WKY_ETHOS_CPC_SIG or init submodule third_party/cvc5)");
         return WKY_ALETHE_TOOL_MISSING;
     }
     /* Verify cryptographic pin of Cpc.eo + all transitively included .eo files BEFORE invoking ethos. */

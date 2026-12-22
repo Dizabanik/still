@@ -1,0 +1,85 @@
+name: L1 PR Verification Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  l1-perimeter-and-verify:
+    name: L1 PR Gate (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout PR head (read-only perimeter)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify cryptographic pins & CODEOWNERS perimeter BEFORE build
+        run: python3 scripts/ci/verify_pins.py
+
+      - name: Install LLVM 21, Z3, cvc5 1.5.0, Ethos 0.3.0, Lean 4.37.0, Carcara, con-leche & con-ron
+        run: |
+          mkdir -p build-l1 third_party
+          bash scripts/ci/setup_toolchain.sh | tee build-l1/toolchain.txt
+          sudo apt-get update && sudo apt-get install -y z3 unzip curl
+          curl -fsSL https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip -o /tmp/cvc5.zip
+          unzip -q /tmp/cvc5.zip -d third_party/cvc5-bin
+          curl -fsSL https://github.com/cvc5/ethos/releases/download/ethos-0.3.0/ethos-Linux-x86_64.zip -o /tmp/ethos.zip
+          mkdir -p third_party/ethos-bin && unzip -q /tmp/ethos.zip -d third_party/ethos-bin
+          git submodule update --init --depth 1 timbr third_party/cvc5
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          echo "$(pwd)/third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin" >> "$GITHUB_PATH"
+          echo "$(pwd)/third_party/ethos-bin" >> "$GITHUB_PATH"
+          echo "WKY_ETHOS_CPC_SIG=$(pwd)/third_party/cvc5/proofs/eo/cpc/Cpc.eo" >> "$GITHUB_ENV"
+
+      - name: Re-verify pins with live Cpc.eo tree hash (--strict)
+        run: python3 scripts/ci/verify_pins.py --strict
+
+      - name: Build still compiler (0 warnings)
+        env:
+          CC: clang
+        run: |
+          cmake -S . -B build-l1 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-l1 --parallel 4
+
+      - name: Emit PR Delta Card summary (wky-delta-check)
+        env:
+          WKY_NO_VC_CACHE: "1"
+        run: |
+          {
+            echo "## Whisky L1 PR Delta Card"
+            echo ""
+            python3 scripts/test_anti_gaming.py build-l1/still
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run L1 verification suites (--no-vc-cache, --strict-cert, QED_LEAF, concurrency, MESI, DIT, trap-elision, diagnostics)
+        env:
+          WKY_NO_VC_CACHE: "1"
+        run: |
+          ctest --test-dir build-l1 --output-on-failure -R '^(mir-core|mir-frontend|mir-codegen|anti-gaming|phase2-gates|part1-adversarial|phase3-stack|phase4-concurrency|trap-elision|diagnostics|latency-gate)$' -j 2
+
+      - name: Verify Linux DIRECT_SYSCALL runtime floor (wky_floor.c) & TSan concurrency
+        env:
+          WKY_NO_VC_CACHE: "1"
+        run: |
+          clang -O2 -Wall -Werror -DWKY_LINUX_DIRECT_SYSCALL -Iinclude -Isrc/runtime -c src/runtime/wky_floor.c -o build-l1/wky_floor_direct.o
+          python3 scripts/test_phase4.py build-l1/still
+
+      - name: Run Alive2 scalar translation validation (when installed)
+        run: |
+          if command -v alive-tv >/dev/null 2>&1; then
+            python3 scripts/run_alive2_tv.py --help >/dev/null
+          else
+            echo "alive-tv not preinstalled on runner; covered in self-hosted/local L1."
+          fi

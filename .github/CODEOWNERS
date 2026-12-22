@@ -1,0 +1,20 @@
+# Whisky Security & Verification Perimeter CODEOWNERS
+#
+# Prevents coding agents and unreviewed PRs from silently modifying locked
+# specifications, formal proof kernels, verifier gates, or pinned tool digests.
+# Require security/verification maintainer approval for all paths below.
+
+/.github/CODEOWNERS                 @whisky-security-reviewers
+/.github/workflows/                 @whisky-security-reviewers
+/*-spec/                            @whisky-security-reviewers
+/**/*-spec/                         @whisky-security-reviewers
+/tools/                             @whisky-security-reviewers
+/scripts/verify_tools.lock          @whisky-security-reviewers
+/scripts/wky_lean_env_audit.lean    @whisky-security-reviewers
+/scripts/ci/                        @whisky-security-reviewers
+/lean/WkyVcc/                       @whisky-security-reviewers
+/lean/lean-toolchain                @whisky-security-reviewers
+/src/verify/                        @whisky-security-reviewers
+/include/still/mir.h                @whisky-security-reviewers
+/.gitmodules                        @whisky-security-reviewers
+/third_party/                       @whisky-security-reviewers

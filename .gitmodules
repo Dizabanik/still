@@ -1,3 +1,24 @@
 [submodule "timbr"]
 	path = timbr
 	url = https://github.com/Dizabanik/timbr.git
+[submodule "third_party/alive2"]
+	path = third_party/alive2
+	url = https://github.com/AliveToolkit/alive2.git
+[submodule "third_party/carcara"]
+	path = third_party/carcara
+	url = https://github.com/ufmg-smite/carcara.git
+[submodule "third_party/con-agua"]
+	path = third_party/con-agua
+	url = https://github.com/leanprover/con-agua.git
+[submodule "third_party/con-leche"]
+	path = third_party/con-leche
+	url = https://github.com/leanprover/con-leche.git
+[submodule "third_party/con-ron"]
+	path = third_party/con-ron
+	url = https://github.com/leanprover/con-ron.git
+[submodule "third_party/ethos"]
+	path = third_party/ethos
+	url = https://github.com/cvc5/ethos.git
+[submodule "third_party/cvc5"]
+	path = third_party/cvc5
+	url = https://github.com/cvc5/cvc5.git
