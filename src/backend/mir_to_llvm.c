@@ -327,6 +327,15 @@ static LLVMValueRef resolve_path_addr(MirCodegen *cg, const MirFunc *fn, LLVMVal
         } else if (pr->kind == MIR_PROJ_INDEX) {
             LLVMValueRef idx = eval_sym(cg, &pr->index_expr, slots, fn);
             if (ty && ty->kind == MIR_TY_ARRAY) {
+                if (ty->array_len > 0) {
+                    int static_in_bounds = (LLVMIsAConstantInt(idx) &&
+                                            LLVMConstIntGetZExtValue(idx) < ty->array_len);
+                    if (!static_in_bounds) {
+                        LLVMValueRef len_val = LLVMConstInt(cg->i64_ty, ty->array_len, 0);
+                        LLVMValueRef oob = LLVMBuildICmp(cg->builder, LLVMIntUGE, idx, len_val, "aoob");
+                        emit_trap_if(cg, ll_fn, oob);
+                    }
+                }
                 LLVMTypeRef at = lower_mir_type(cg, ty);
                 LLVMValueRef zero = LLVMConstNull(cg->i64_ty);
                 LLVMValueRef idxs[2] = { zero, idx };
@@ -874,6 +883,15 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
                 }
             }
             (void)pv;
+        } else if (l->is_global) {
+            LLVMValueRef gv = l->name ? LLVMGetNamedGlobal(cg->mod, l->name) : NULL;
+            if (gv) {
+                slots[i] = gv;
+            } else {
+                slots[i] = build_entry_alloca(cg, ll_fn, lt, l->name);
+                if (LLVMGetTypeKind(lt) != LLVMVoidTypeKind)
+                    LLVMBuildStore(cg->builder, LLVMConstNull(lt), slots[i]);
+            }
         } else {
             slots[i] = build_entry_alloca(cg, ll_fn, lt, l->name);
             if (LLVMGetTypeKind(lt) != LLVMVoidTypeKind)
@@ -1027,6 +1045,7 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
 
             case MIR_OP_REINIT:
             case MIR_OP_STORE:
+            case MIR_OP_GLOBAL_STORE:
                 if (in->has_dst_path && in->has_src_path) {
                     const MirType *dty = NULL, *sty = NULL;
                     LLVMValueRef src_addr = resolve_path_addr(cg, fn, slots, &in->src_path, &sty, ll_fn);
@@ -1358,11 +1377,6 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
                 LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(sfn), sfn, &sv, 1, "");
                 break;
             }
-
-            case MIR_OP_GLOBAL_STORE:
-                set_err(err_buf, err_cap, "mir_to_llvm does not yet emit global_store");
-                free(bbs); free(slots);
-                return 0;
             }
         }
 
@@ -1460,6 +1474,15 @@ LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
 
     declare_runtime_helpers(&cg);
     define_struct_bodies(&cg);
+
+    for (const MirGlobal *g = m->globals; g; g = g->next) {
+        if (!g->name || LLVMGetNamedGlobal(mod, g->name)) continue;
+        LLVMTypeRef gt = lower_mir_type(&cg, g->type);
+        if (LLVMGetTypeKind(gt) == LLVMVoidTypeKind) gt = cg.i64_ty;
+        LLVMValueRef gv = LLVMAddGlobal(mod, gt, g->name);
+        LLVMSetInitializer(gv, LLVMConstNull(gt));
+        LLVMSetLinkage(gv, LLVMInternalLinkage);
+    }
 
     for (const MirFunc *fn = m->funcs; fn; fn = fn->next) {
         if (LLVMGetNamedFunction(mod, fn->name)) continue;

@@ -179,8 +179,79 @@ static DxNode *dx_parse_primary(DxParser *dp) {
         ident[len] = '\0';
         dx_skip_ws(dp);
         if (*dp->p == '(') {
-            dx_fail(dp, "calls to helpers, P_old, or P_new are forbidden in the Primitive Delta DSL");
-            return NULL;
+            int is_old = !strcmp(ident, "old");
+            int is_post = !strcmp(ident, "post");
+            if (!is_old && !is_post) {
+                dx_fail(dp, "calls to helpers, P_old, or P_new are forbidden in the Primitive Delta DSL");
+                return NULL;
+            }
+            dp->p++; /* '(' */
+            dx_skip_ws(dp);
+            if (!(isalpha((unsigned char)*dp->p) || *dp->p == '_')) {
+                dx_fail(dp, "expected parameter identifier inside old(...)/post(...)");
+                return NULL;
+            }
+            const char *ts = dp->p;
+            while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
+            size_t tlen = (size_t)(dp->p - ts);
+            char *tident = arena_alloc(dp->arena, tlen + 1);
+            memcpy(tident, ts, tlen);
+            tident[tlen] = '\0';
+            if (is_post && !strcmp(tident, "ret")) {
+                dx_fail(dp, "post(...) applies to mut/out parameters, not 'ret'");
+                return NULL;
+            }
+            const DxVar *dv = find_var(dp, tident);
+            if (!dv) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "identifier '%s' in %s(...) is not a parameter of this boundary",
+                         tident, is_post ? "post" : "old");
+                dx_fail(dp, msg);
+                return NULL;
+            }
+            char flat[256];
+            if (is_post) snprintf(flat, sizeof(flat), "post_%s", tident);
+            else snprintf(flat, sizeof(flat), "%s", tident);
+            DxNode *n = dx_new(dp, DX_VAR);
+            n->name = arena_strdup(dp->arena, flat);
+            n->is_post = is_post;
+            n->sort = dv->sort;
+            n->mir_type = dv->mir_type;
+            while (dx_match(dp, ".")) {
+                dx_skip_ws(dp);
+                const char *fs = dp->p;
+                while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
+                size_t fl = (size_t)(dp->p - fs);
+                if (!fl) { dx_fail(dp, "expected field name after '.'"); return NULL; }
+                char *fn = arena_alloc(dp->arena, fl + 1);
+                memcpy(fn, fs, fl);
+                fn[fl] = '\0';
+                size_t cur_len = strlen(flat);
+                if (cur_len + 2 + fl < sizeof(flat))
+                    snprintf(flat + cur_len, sizeof(flat) - cur_len, "__%s", fn);
+                const MirType *ft = resolve_field_type(dp->mod, n->mir_type, fn);
+                DxNode *proj = dx_new(dp, DX_FIELD);
+                proj->lhs = n;
+                proj->field = fn;
+                proj->flat_sym = arena_strdup(dp->arena, flat);
+                proj->is_post = is_post;
+                proj->mir_type = ft;
+                if (ft && dx_sort_from_mir_type(ft, dp->force_math_int, &proj->sort)) {
+                    /* exact field sort */
+                } else {
+                    proj->sort = dp->force_math_int
+                                     ? (DxSort){ .kind = DX_SORT_INT }
+                                     : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                }
+                n = proj;
+            }
+            dx_skip_ws(dp);
+            if (*dp->p != ')') {
+                dx_fail(dp, "expected ')' closing old(...)/post(...)");
+                return NULL;
+            }
+            dp->p++;
+            return n;
         }
         if (!strcmp(ident, "true") || !strcmp(ident, "false")) {
             DxNode *n = dx_new(dp, DX_BOOL);
@@ -536,8 +607,27 @@ void dx_collect_fields(Arena *arena, const DxNode *n,
         }
         return;
     }
+    if (n->kind == DX_VAR && n->is_post && n->name) {
+        for (uint32_t i = 0; i < *count; ++i)
+            if (!strcmp(out_vars[i].name, n->name)) return;
+        if (*count < max) {
+            out_vars[*count] = (DxVar){
+                .name = arena_strdup(arena, n->name),
+                .sort = n->sort,
+                .mir_type = n->mir_type
+            };
+            (*count)++;
+        }
+        return;
+    }
     dx_collect_fields(arena, n->lhs, out_vars, count, max);
     dx_collect_fields(arena, n->rhs, out_vars, count, max);
+}
+
+int dx_has_post(const DxNode *n) {
+    if (!n) return 0;
+    if (n->is_post) return 1;
+    return dx_has_post(n->lhs) || dx_has_post(n->rhs);
 }
 
 static const DxNode *find_subst(const char *name, const DxSubst *substs, uint32_t count) {
@@ -612,9 +702,17 @@ void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
         }
         break;
     }
-    case DX_FIELD:
+    case DX_FIELD: {
+        if (n->flat_sym) {
+            const DxNode *sub = find_subst(n->flat_sym, substs, subst_count);
+            if (sub) {
+                dx_emit_smt_as(f, sub, effective_sort(n), var_prefix, NULL, 0);
+                break;
+            }
+        }
         fprintf(f, "%s%s", pfx, n->flat_sym ? n->flat_sym : "field");
         break;
+    }
     case DX_UNOP: {
         DxSort s = effective_sort(n);
         if (n->op == DOP_NOT) {

@@ -285,6 +285,12 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
             fclose(df); free(decls);
             return WKY_CONTRACT_VIOLATED;
         }
+        if (dx_has_post(req_node)) {
+            fclose(df); free(decls);
+            snprintf(err_buf, err_cap, "%s: post(...) is only allowed in @ensures(...), not @requires(...)",
+                     fn->name);
+            return WKY_CONTRACT_VIOLATED;
+        }
     }
     if (fn->ensures_expr) {
         DxVar qvars[17];
@@ -298,19 +304,43 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
         }
     }
 
-    /* Declare any field projections mentioned in @requires / @ensures. */
+    /* Declare any entry-state field projections mentioned in @requires / @ensures.
+     * `post_*` symbols are substituted with exact exit-state SSA values at MIR_TERM_RET. */
     DxVar fvars[64];
     uint32_t fcount = 0;
     dx_collect_fields(arena, req_node, fvars, &fcount, 64);
     dx_collect_fields(arena, ens_node, fvars, &fcount, 64);
     for (uint32_t i = 0; i < fcount; ++i) {
+        if (strncmp(fvars[i].name, "post_", 5) == 0) {
+            /* Validate that `post(x)` / `post(s.f)` targets a `mut` or `out` parameter! */
+            const char *rest = fvars[i].name + 5;
+            const char *sep = strstr(rest, "__");
+            size_t plen = sep ? (size_t)(sep - rest) : strlen(rest);
+            int ok_mut_out = 0;
+            for (uint32_t pi = 0; pi < pc; ++pi) {
+                if ((fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT) &&
+                    strlen(fn->params[pi].name) == plen &&
+                    strncmp(fn->params[pi].name, rest, plen) == 0) {
+                    ok_mut_out = 1;
+                    break;
+                }
+            }
+            if (!ok_mut_out) {
+                fclose(df); free(decls);
+                snprintf(err_buf, err_cap,
+                         "%s: post(%.*s...) requires a `mut` or `out` parameter",
+                         fn->name, (int)plen, rest);
+                return WKY_CONTRACT_VIOLATED;
+            }
+            continue;
+        }
         fprintf(df, "(declare-const v_%s ", fvars[i].name);
         dx_emit_sort(df, fvars[i].sort);
         fputs(")\n", df);
     }
 
     /* Track scalar fields of struct parameters (enables exact @strong_fault_rollback proofs
-     * on `mut Struct` parameters and field-projection @ensures like `src.nonce_lo ^ src.nonce_hi`). */
+     * on `mut Struct` parameters and field-projection @ensures like `post(dst.alg_id) == 1`). */
     TrackedField tfields[128];
     uint32_t tf_count = 0;
     for (uint32_t pi = 0; pi < pc; ++pi) {
@@ -341,7 +371,7 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                 .field_name = st->fields[fi].name,
                 .entry_sym = esym,
                 .sort = fs,
-                .is_mut_param = (fn->params[pi].mode == MIR_MODE_MUT)
+                .is_mut_param = (fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT)
             };
         }
     }
@@ -479,6 +509,58 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->is_ghost) continue;
+            /* Under @no_abort, verify fixed-array index projections (`[N]T`) stay in bounds! */
+            if (check_no_abort) {
+                const MirPath *paths[3] = {
+                    in->has_dst_path ? &in->dst_path : NULL,
+                    in->has_src_path ? &in->src_path : NULL,
+                    in->has_src2_path ? &in->src2_path : NULL
+                };
+                for (int pk = 0; pk < 3; ++pk) {
+                    const MirPath *p = paths[pk];
+                    if (!p || p->proj_count == 0 || p->root_local >= lc) continue;
+                    const MirType *pty = fn->locals[p->root_local].type;
+                    for (uint32_t pj = 0; pj < p->proj_count && pty; ++pj) {
+                        const MirProj *pr = &p->projs[pj];
+                        if (pr->kind == MIR_PROJ_FIELD) {
+                            if (pty->kind == MIR_TY_VIEW_REF || pty->kind == MIR_TY_OWNER) pty = pty->inner;
+                            const MirStruct *ms = (pty && pty->kind == MIR_TY_STRUCT && pty->name)
+                                                      ? mir_find_struct(mod, pty->name) : NULL;
+                            pty = (ms && pr->field_index < ms->field_count) ? ms->fields[pr->field_index].type : NULL;
+                        } else if (pr->kind == MIR_PROJ_DEREF) {
+                            pty = pty->inner;
+                        } else if (pr->kind == MIR_PROJ_INDEX) {
+                            if (pty->kind == MIR_TY_ARRAY && pty->array_len > 0) {
+                                if (pr->index_expr.kind == MIR_SYM_CONST) {
+                                    if (pr->index_expr.value < 0 ||
+                                        (uint64_t)pr->index_expr.value >= pty->array_len) {
+                                        PUSH_OB(pc_sym, "false", in->line,
+                                                "constant array index out of bounds under @no_abort");
+                                    }
+                                } else if (pr->index_expr.kind == MIR_SYM_LOCAL &&
+                                           pr->index_expr.local_id < lc &&
+                                           state[pr->index_expr.local_id].valid) {
+                                    DxSort u64s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                                    const char *isym = coerce_sym_bv(arena, state[pr->index_expr.local_id], u64s);
+                                    if (isym) {
+                                        PUSH_OB(pc_sym,
+                                                fmt_arena(arena, "(bvult %s (_ bv%llu 64))",
+                                                          isym, (unsigned long long)pty->array_len),
+                                                in->line, "array index may be out of bounds under @no_abort");
+                                    } else {
+                                        PUSH_OB(pc_sym, "false", in->line,
+                                                "array index sort unmodeled under @no_abort");
+                                    }
+                                } else {
+                                    PUSH_OB(pc_sym, "false", in->line,
+                                            "dynamic array index unmodeled; cannot prove bounds under @no_abort");
+                                }
+                            }
+                            pty = pty->inner;
+                        }
+                    }
+                }
+            }
             switch (in->op) {
             case MIR_OP_NOP:
             case MIR_OP_END_LOAN:
@@ -982,8 +1064,57 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                 }
             }
         } else if (t->kind == MIR_TERM_RET && ens_node) {
+            /* Build post-state substitution map for `ret`, `post(mut_param)`, and `post(mut_struct.field)`. */
+            DxSubst rsubs[160];
+            DxNode rnodes[160];
+            uint32_t rsub_cnt = 0;
+
+            for (uint32_t pi = 0; pi < pc && rsub_cnt < 158; ++pi) {
+                if (fn->params[pi].mode != MIR_MODE_MUT && fn->params[pi].mode != MIR_MODE_OUT) continue;
+                uint32_t lid = fn->params[pi].local_id;
+                if (fn->params[pi].type && fn->params[pi].type->kind == MIR_TY_STRUCT) continue;
+                const char *psym = NULL;
+                if (lid < lc && state[lid].valid) {
+                    psym = coerce_sym_bv(arena, state[lid], pvars[pi].sort);
+                }
+                if (!psym) {
+                    char *pu = fmt_arena(arena, "_post_u%u", sym_seq++);
+                    fprintf(df, "(declare-const %s ", pu);
+                    dx_emit_sort(df, pvars[pi].sort);
+                    fputs(")\n", df);
+                    psym = pu;
+                }
+                rnodes[rsub_cnt] = (DxNode){
+                    .kind = DX_VAR, .name = psym, .is_raw_smt = 1, .sort = pvars[pi].sort
+                };
+                rsubs[rsub_cnt] = (DxSubst){
+                    .name = fmt_arena(arena, "post_%s", fn->params[pi].name),
+                    .expr = &rnodes[rsub_cnt]
+                };
+                rsub_cnt++;
+            }
+            for (uint32_t fi = 0; fi < tf_count && rsub_cnt < 158; ++fi) {
+                if (!tfields[fi].is_mut_param) continue;
+                const char *fsym = fstate[fi].valid ? fstate[fi].sym : NULL;
+                if (!fsym) {
+                    char *pu = fmt_arena(arena, "_post_fu%u", sym_seq++);
+                    fprintf(df, "(declare-const %s ", pu);
+                    dx_emit_sort(df, tfields[fi].sort);
+                    fputs(")\n", df);
+                    fsym = pu;
+                }
+                rnodes[rsub_cnt] = (DxNode){
+                    .kind = DX_VAR, .name = fsym, .is_raw_smt = 1, .sort = tfields[fi].sort
+                };
+                rsubs[rsub_cnt] = (DxSubst){
+                    .name = fmt_arena(arena, "post_%s__%s", tfields[fi].param_name, tfields[fi].field_name),
+                    .expr = &rnodes[rsub_cnt]
+                };
+                rsub_cnt++;
+            }
+
             if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
-                char *es = dx_to_smt_str(arena, ens_node, NULL, 0);
+                char *es = dx_to_smt_str(arena, ens_node, rsubs, rsub_cnt);
                 PUSH_OB(pc_sym, es, t->line,
                         fmt_arena(arena, "postcondition @ensures(%s) may be violated",
                                   fn->ensures_expr));
@@ -994,9 +1125,10 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                 fprintf(df, "(declare-const %s ", ret_u);
                 dx_emit_sort(df, ret_sort);
                 fputs(")\n", df);
-                DxNode rn = { .kind = DX_VAR, .name = ret_u, .is_raw_smt = 1, .sort = ret_sort };
-                DxSubst rsub = { .name = "ret", .expr = &rn };
-                char *es = dx_to_smt_str(arena, ens_node, &rsub, 1);
+                rnodes[rsub_cnt] = (DxNode){ .kind = DX_VAR, .name = ret_u, .is_raw_smt = 1, .sort = ret_sort };
+                rsubs[rsub_cnt] = (DxSubst){ .name = "ret", .expr = &rnodes[rsub_cnt] };
+                rsub_cnt++;
+                char *es = dx_to_smt_str(arena, ens_node, rsubs, rsub_cnt);
                 PUSH_OB(pc_sym, es, t->line,
                         fmt_arena(arena, "postcondition @ensures(%s) violated on unmodeled return value",
                                   fn->ensures_expr));
@@ -1005,9 +1137,10 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                 if (!rs) {
                     PUSH_OB(pc_sym, "false", t->line, "return type mismatch checking @ensures");
                 } else {
-                    DxNode rn = { .kind = DX_VAR, .name = rs, .is_raw_smt = 1, .sort = ret_sort };
-                    DxSubst rsub = { .name = "ret", .expr = &rn };
-                    char *es = dx_to_smt_str(arena, ens_node, &rsub, 1);
+                    rnodes[rsub_cnt] = (DxNode){ .kind = DX_VAR, .name = rs, .is_raw_smt = 1, .sort = ret_sort };
+                    rsubs[rsub_cnt] = (DxSubst){ .name = "ret", .expr = &rnodes[rsub_cnt] };
+                    rsub_cnt++;
+                    char *es = dx_to_smt_str(arena, ens_node, rsubs, rsub_cnt);
                     PUSH_OB(pc_sym, es, t->line,
                             fmt_arena(arena, "postcondition @ensures(%s) may be violated",
                                       fn->ensures_expr));

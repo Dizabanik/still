@@ -118,12 +118,35 @@ static void mir_record_build_error(MirModule *m, MirDiagCode code, uint32_t line
     m->build_err_msg = msg ? arena_strdup(m->arena, msg) : "MIR build error";
 }
 
+static const MirGlobal *mir_find_global(const MirModule *m, const char *name) {
+    if (!m || !name) return NULL;
+    for (const MirGlobal *g = m->globals; g; g = g->next)
+        if (!strcmp(g->name, name)) return g;
+    return NULL;
+}
+
 static uint32_t lookup_local(BuildCtx *ctx, const char *name) {
     if (!name) return MIR_NO_LOCAL;
     for (LocalBind *b = ctx->binds; b; b = b->next) {
         if (!strcmp(b->name, name)) return b->local_id;
     }
     return MIR_NO_LOCAL;
+}
+
+static uint32_t lookup_or_bind_global(BuildCtx *ctx, const char *name, uint32_t line) {
+    uint32_t id = lookup_local(ctx, name);
+    if (id != MIR_NO_LOCAL) return id;
+    const MirGlobal *g = mir_find_global(ctx->mod, name);
+    if (!g) return MIR_NO_LOCAL;
+    id = mir_add_local(ctx->mod, ctx->fn, g->name, g->type, 0, MIR_MODE_COPY, (int)line);
+    ctx->fn->locals[id].is_global = 1;
+    LocalBind *b = arena_alloc(ctx->arena, sizeof(*b));
+    b->name = arena_strdup(ctx->arena, g->name);
+    b->local_id = id;
+    b->scope_depth = 0;
+    b->next = ctx->binds;
+    ctx->binds = b;
+    return id;
 }
 
 static void bind_local(BuildCtx *ctx, const char *name, uint32_t id) {
@@ -235,7 +258,8 @@ static MirSymExpr lower_sym_index(BuildCtx *ctx, ASTNode *idx) {
 static int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path) {
     if (!n) return 0;
     if (n->type == NODE_VAR_REF) {
-        uint32_t id = lookup_local(ctx, n->data.var_ref.name);
+        uint32_t line = n->line > 0 ? (uint32_t)n->line : 0;
+        uint32_t id = lookup_or_bind_global(ctx, n->data.var_ref.name, line);
         if (id == MIR_NO_LOCAL) return 0;
         *out_path = mir_path_local(id);
         return 1;
@@ -375,7 +399,7 @@ static uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         return dst;
     }
     case NODE_VAR_REF: {
-        uint32_t id = lookup_local(ctx, n->data.var_ref.name);
+        uint32_t id = lookup_or_bind_global(ctx, n->data.var_ref.name, line);
         if (id == MIR_NO_LOCAL) {
             id = mir_add_local(ctx->mod, ctx->fn, n->data.var_ref.name, ty, 0, MIR_MODE_COPY, (int)line);
             ctx->fn->locals[id].is_global = 1;
@@ -1039,8 +1063,11 @@ static void lower_stmt(BuildCtx *ctx, ASTNode *n) {
         MirType *dst_ty = has_dst ? mir_path_type(ctx, &dst) : NULL;
         uint32_t val = lower_expr_as(ctx, n->data.assign.value, dst_ty);
         if (has_dst && val != MIR_NO_LOCAL) {
+            int is_glob_write = (dst.root_local < ctx->fn->local_count &&
+                                 ctx->fn->locals[dst.root_local].is_global);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = (dst.proj_count > 0) ? MIR_OP_REINIT : MIR_OP_STORE,
+                .op = is_glob_write ? MIR_OP_GLOBAL_STORE
+                                    : ((dst.proj_count > 0) ? MIR_OP_REINIT : MIR_OP_STORE),
                 .line = line, .dst_local = MIR_NO_LOCAL,
                 .has_dst_path = 1, .dst_path = dst,
                 .has_src_path = 1, .src_path = mir_path_local(val),
@@ -1531,6 +1558,28 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             ? arena_strdup(arena, n->data.struct_decl.inv_expr) : NULL;
     }
     mir_compute_struct_flags(m);
+
+    /* Pass 1b: register top-level module globals so reads/writes emit explicit
+     * MIR global accesses (`MIR_OP_GLOBAL_STORE`) instead of silently dropping! */
+    for (ASTNode *n = root->next; n; n = n->next) {
+        if (n->type != NODE_VAR_DECL || !n->data.var_decl.name) continue;
+        if (mir_find_global(m, n->data.var_decl.name)) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "duplicate global variable '%s' in MIR module",
+                     n->data.var_decl.name);
+            mir_record_build_error(m, MIR_ERR_STRUCTURAL,
+                                   n->line > 0 ? (uint32_t)n->line : 0,
+                                   n->data.var_decl.name, msg);
+            continue;
+        }
+        MirGlobal *g = arena_alloc(arena, sizeof(*g));
+        g->name = arena_strdup(arena, n->data.var_decl.name);
+        g->type = lower_type(m, n->data_type);
+        g->line = n->line > 0 ? (uint32_t)n->line : 0;
+        g->next = m->globals;
+        m->globals = g;
+        m->global_count++;
+    }
 
     /* Pass 2: pre-register all extern and user function signatures so forward
      * calls resolve exact access modes, `from(...)`, and `holds(...)`. */

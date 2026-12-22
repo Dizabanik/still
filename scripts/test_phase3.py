@@ -670,7 +670,8 @@ end Whisky.Solution
 
         for tok in ["sorry", "sorryAx", "admit", "axiom foo : False",
                     "Lean.ofReduceBool", "Lean.trustCompiler", "«sorry»", "Lean.«ofReduceBool»",
-                    "set_option debug.skipKernelTC true", "Declaration.axiomDecl",
+                    "set_option debug.skipKernelTC true", "set_option debug.byAsSorry true",
+                    "Declaration.axiomDecl",
                     "theorem t : (1 + 1) = 2 := by decide +native"]:
             cf = td / "bad_log.lean"
             cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
@@ -688,7 +689,13 @@ end Whisky.Solution
                     "regularInitAttr.ext.addEntry env x",
                     "IO.println \"pwn\"",
                     "IO.Process.output { cmd := \"id\" }",
-                    "System.FilePath.mk \"/etc/passwd\""]:
+                    "System.FilePath.mk \"/etc/passwd\"",
+                    "theorem t : 1 + 1 = 2 := by decide (config := { native := true })",
+                    "theorem t : 1 + 1 = 2 := by decide (native := true)",
+                    "import Std.Tactic.BVDecide",
+                    "import Init.Meta",
+                    "bv_normalize",
+                    "meta def sneaky : Nat := 1"]:
             cf = td / "bad_cmp.lean"
             cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
             assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
@@ -802,10 +809,20 @@ end Whisky.Solution
                     f"-- ChallengeSHA256: {digest}\n"
                     "def pwn : IO IO.Process.Output := IO.Process.output { cmd := \"id\" }\n"
                 ),
+                # (g) Round 3 red-team: debug.byAsSorry + decide (config := { native := true })
+                "ByAsSorry.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "set_option debug.byAsSorry true in\n"
+                    "theorem bogus : False := by exact False.elim\n"
+                ),
+                "ConfigNative.lean": (
+                    f"-- ChallengeSHA256: {digest}\n"
+                    "theorem cfg_nat : ∀ k : Fin 8, k.val < 8 := by decide (config := { native := true })\n"
+                ),
             })
             for src_nm in ["MacroImplBy", "EvilHelper", "TransitiveExtern", "NativeDec",
                            "InitHelper", "TransitiveInit", "AxiomHelper", "TransitiveAxiom",
-                           "DirectSetImplBy", "IoExecDef"]:
+                           "DirectSetImplBy", "IoExecDef", "ByAsSorry", "ConfigNative"]:
                 run([lean_bin, f"--root={td}", f"{src_nm}.lean", "-o", f"{src_nm}.olean"], env=lenv, cwd=td, check=True)
 
             for bad_mod, expect_tag in [
@@ -816,6 +833,8 @@ end Whisky.Solution
                 ("TransitiveAxiom", "Logical Axiom Ledger FAILED"),
                 ("DirectSetImplBy", "Compiled Execution Ledger FAILED"),
                 ("IoExecDef", "Compiled Execution Ledger FAILED"),
+                ("ByAsSorry", "Logical Axiom Ledger FAILED"),
+                ("ConfigNative", "Logical Axiom Ledger FAILED"),
             ]:
                 rb = run([
                     STILL, "--qed-leaf",

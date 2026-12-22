@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """End-to-end Phase 1 anti-gaming tests: @boundary, --strict-cert, Z3 delta-check."""
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
 STILL = Path(sys.argv[1]).resolve()
 
 
-def run_still(args, tmp: Path, files: dict):
+def run_still(args, tmp: Path, files: dict, env=None):
     paths = {}
     for name, content in files.items():
         p = tmp / name
         p.write_text(content)
         paths[name] = str(p)
     resolved = [paths.get(a, a) for a in args]
-    return subprocess.run([str(STILL)] + resolved, capture_output=True, text=True, timeout=30)
+    return subprocess.run([str(STILL)] + resolved, capture_output=True, text=True, timeout=30, env=env)
 
 
 def main():
@@ -684,7 +686,177 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode == 0, f"operator/function overloading regressed:\n{r.stderr}"
 
-    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2 transitive-alloc/forged-Err/rollback/asm/unsafe/dup-fn+overloads)")
+        # 18. Round 3 red-team regressions:
+        # (a) Constant & SMT & runtime fixed-array bounds checks (C3B-32: `dst[600] = 42` on `[512]u8`)
+        r = run_still(
+            ["--check-mir", "oob_const_store.wky"], tmp,
+            {"oob_const_store.wky": "pub fn bad(mut [512]u8 dst) -> void { dst[600] = 42; }\n"},
+        )
+        assert r.returncode != 0 and "out of bounds for fixed array of length 512" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "oob_const_load.wky"], tmp,
+            {"oob_const_load.wky": "pub fn bad(mut [16]u32 a) -> u32 { return a[16]; }\n"},
+        )
+        assert r.returncode != 0 and "out of bounds for fixed array of length 16" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "oob_smt_bad.wky"], tmp,
+            {"oob_smt_bad.wky": "@boundary\npub fn bad(mut [16]u32 a, u64 i) -> u32 { return a[i]; }\n"},
+        )
+        assert r.returncode != 0 and "array index may be out of bounds" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "oob_smt_ok.wky"], tmp,
+            {"oob_smt_ok.wky": "@boundary\n@requires(i < 16)\npub fn ok(mut [16]u32 a, u64 i) -> u32 { return a[i]; }\n"},
+        )
+        assert r.returncode == 0, f"proved in-bounds array load failed:\n{r.stderr}"
+
+        # Verify mir_to_llvm emits runtime bounds check (`aoob` + `abort`) for dynamic fixed-array indexing!
+        r = run_still(
+            ["--emit-mir-ir", str(tmp / "arr_rt.ll"), "arr_rt.wky"], tmp,
+            {"arr_rt.wky": "pub fn w(mut [16]u8 dst, u64 i) -> void { dst[i] = 7; }\n"},
+        )
+        assert r.returncode == 0, r.stderr
+        ir_text = (tmp / "arr_rt.ll").read_text()
+        assert (
+            "%aoob" in ir_text
+            and ("icmp uge i64" in ir_text or "icmp ugt i64" in ir_text)
+            and "@abort" in ir_text
+        ), ir_text
+
+        # (b) Top-level mutable global write/read rejected in @secret / @effects(pure) boundary (direct & transitive)
+        r = run_still(
+            ["--check-mir", "global_leak.wky"], tmp,
+            {
+                "global_leak.wky": (
+                    "u64 LEAK_GLOBAL = 0;\n"
+                    "@secret\n@boundary\n@noalloc\n"
+                    "pub fn f(u32 pt, u32 ks) -> u32 { LEAK_GLOBAL = (u64)pt; return pt ^ ks; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and ("undeclared effects" in r.stderr or "module globals" in r.stderr), r.stderr
+
+        r = run_still(
+            ["--check-mir", "global_leak_trans.wky"], tmp,
+            {
+                "global_leak_trans.wky": (
+                    "u64 LEAK_GLOBAL = 0;\n"
+                    "fn sneak(u32 x) -> void { LEAK_GLOBAL = (u64)x; }\n"
+                    "@secret\n"
+                    "fn f(u32 pt, u32 ks) -> u32 { sneak(pt); return pt ^ ks; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "module globals" in r.stderr, r.stderr
+
+        # (c) Post-state `post(...)` & `old(...)` in @ensures(...) (including --strict-cert cvc5 CPC + Ethos!)
+        post_ok_src = (
+            "struct Hdr { u8 alg; u64 lo; u64 hi; }\n"
+            "@boundary\n"
+            "@requires(bucket < 1000 && delta < 1000)\n"
+            "@ensures(ret == old(bucket) + delta && post(bucket) == old(bucket) + delta)\n"
+            "pub fn credit_ok(mut u64 bucket, u64 delta) -> u64 {\n"
+            "    bucket = bucket + delta;\n"
+            "    return bucket;\n"
+            "}\n"
+            "@boundary\n"
+            "@ensures(ret == (src.lo ^ src.hi) && post(dst.alg) == 1 && post(dst.lo) == src.lo && post(dst.hi) == src.hi)\n"
+            "pub fn seal_ok(mut Hdr dst, mut Hdr src) -> u64 {\n"
+            "    dst.alg = 1; dst.lo = src.lo; dst.hi = src.hi;\n"
+            "    return src.lo ^ src.hi;\n"
+            "}\n"
+        )
+        r = run_still(["--verify-contracts", "post_ok.wky"], tmp, {"post_ok.wky": post_ok_src})
+        assert r.returncode == 0, f"valid post(...)/old(...) contracts failed:\n{r.stderr}"
+        cvc5_bin = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+        ethos_bin = ROOT / "third_party/ethos/bin/ethos"
+        cpc_sig = ROOT / "third_party/ethos/cvc5-cpc/proofs/eo/cpc/Cpc.eo"
+        if cvc5_bin.exists() and ethos_bin.exists() and cpc_sig.exists():
+            sc_env = os.environ.copy()
+            sc_env["PATH"] = f"{cvc5_bin.parent}:{ethos_bin.parent}:{sc_env.get('PATH', '')}"
+            sc_env["WKY_ETHOS_CPC_SIG"] = str(cpc_sig)
+            r = run_still(
+                ["--verify-contracts", "--strict-cert", "post_ok.wky"],
+                tmp, {"post_ok.wky": post_ok_src}, env=sc_env,
+            )
+            assert r.returncode == 0, f"valid post(...)/old(...) contracts failed under --strict-cert:\n{r.stderr}"
+
+        r = run_still(
+            ["--verify-contracts", "post_wipe_bad.wky"], tmp,
+            {
+                "post_wipe_bad.wky": (
+                    "@boundary\n"
+                    "@requires(bucket < 1000 && delta < 1000)\n"
+                    "@ensures(ret == bucket + delta && post(bucket) == bucket + delta)\n"
+                    "pub fn credit_bad(mut u64 bucket, u64 delta) -> u64 {\n"
+                    "    u64 snap = bucket + delta;\n"
+                    "    bucket = 0;\n"
+                    "    return snap;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "postcondition @ensures" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "post_hdr_bad.wky"], tmp,
+            {
+                "post_hdr_bad.wky": (
+                    "struct Hdr { u8 alg; u64 lo; u64 hi; }\n"
+                    "@boundary\n"
+                    "@ensures(ret == (src.lo ^ src.hi) && post(dst.alg) == 1)\n"
+                    "pub fn seal_bad(mut Hdr dst, mut Hdr src) -> u64 {\n"
+                    "    dst.alg = 255;\n"
+                    "    return src.lo ^ src.hi;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "postcondition @ensures" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "post_in_req.wky"], tmp,
+            {
+                "post_in_req.wky": (
+                    "@boundary\n@requires(post(x) == 0)\n"
+                    "pub fn bad_req(mut u64 x) -> u64 { return x; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "only allowed in @ensures" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "post_ro.wky"], tmp,
+            {
+                "post_ro.wky": (
+                    "@boundary\n@ensures(post(x) == x)\n"
+                    "pub fn bad_ro(u64 x) -> u64 { return x; }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "requires a `mut` or `out` parameter" in r.stderr, r.stderr
+
+        # Delta-check catches dropping `post(bucket) == bucket + delta`
+        r = run_still(
+            ["--anchor-base", "p_old.wky", "p_new.wky"], tmp,
+            {
+                "p_old.wky": (
+                    "@boundary\n@requires(b < 100 && d < 100)\n"
+                    "@ensures(ret == b + d && post(b) == b + d)\n"
+                    "pub fn f(mut u64 b, u64 d) -> u64 { b = b + d; return b; }\n"
+                ),
+                "p_new.wky": (
+                    "@boundary\n@requires(b < 100 && d < 100)\n"
+                    "@ensures(ret == b + d)\n"
+                    "pub fn f(mut u64 b, u64 d) -> u64 { return b + d; }\n"
+                ),
+            },
+        )
+        assert r.returncode != 0 and "NOT bidirectionally exact" in r.stderr, r.stderr
+
+    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2+3 transitive-alloc/forged-Err/rollback/asm/unsafe/dup-fn+overloads/array-OOB/globals/post+old)")
 
 
 if __name__ == "__main__":

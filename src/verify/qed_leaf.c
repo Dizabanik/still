@@ -97,21 +97,44 @@ static int contains_word(const char *text, const char *word) {
     return 0;
 }
 
-/* Detect `import Lean` / `import Lean.*` (even across multiple spaces/tabs) after
- * comment/string/guillemet stripping so candidate proof shards cannot import Lean's
- * metaprogramming/compiler internals and execute build-time IO before L1 runs. */
-static int contains_lean_import(const char *text) {
+/* Detect `import Lean` / `import Lean.*`, `import Init.Meta*`, and
+ * `import Std.Tactic.BVDecide*` after comment/string/guillemet stripping so
+ * candidate proof shards cannot import metaprogramming/compiler internals or
+ * unverified native SAT/BV checkers before L1 runs. */
+static int contains_forbidden_import(const char *text) {
+    static const char *const banned[] = {
+        "Lean", "Init.Meta", "Std.Tactic.BVDecide", NULL
+    };
     const char *p = text;
     while ((p = strstr(p, "import")) != NULL) {
         int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]);
         const char *q = p + 6;
         if (left_ok && (*q == ' ' || *q == '\t')) {
             while (*q == ' ' || *q == '\t') q++;
-            if (strncmp(q, "Lean", 4) == 0 &&
-                (q[4] == '\0' || q[4] == '.' || isspace((unsigned char)q[4])))
-                return 1;
+            for (int i = 0; banned[i]; ++i) {
+                size_t bl = strlen(banned[i]);
+                if (strncmp(q, banned[i], bl) == 0 &&
+                    (q[bl] == '\0' || q[bl] == '.' || isspace((unsigned char)q[bl])))
+                    return 1;
+            }
         }
         p += 6;
+    }
+    return 0;
+}
+
+/* Detect `set_option debug.*` (e.g. `debug.byAsSorry`, `debug.skipKernelTC`,
+ * `debug.proofAsSorry`) after comment/string/guillemet stripping. */
+static int contains_debug_option(const char *text) {
+    const char *p = text;
+    while ((p = strstr(p, "set_option")) != NULL) {
+        int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]);
+        const char *q = p + 10;
+        if (left_ok && (*q == ' ' || *q == '\t')) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (strncmp(q, "debug.", 6) == 0) return 1;
+        }
+        p += 10;
     }
     return 0;
 }
@@ -436,10 +459,19 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 if (report_out) *report_out = rep;
                 return WKY_QED_LOGICAL_AXIOM_VIOLATION;
             }
-            if (contains_lean_import(clean)) {
+            if (contains_debug_option(clean)) {
+                rep.logical_violations++;
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF Logical Axiom Ledger REJECTED 'set_option debug.*' (e.g. debug.byAsSorry/skipKernelTC) in '%s'",
+                         cfg->candidate_path);
+                free(clean);
+                if (report_out) *report_out = rep;
+                return WKY_QED_LOGICAL_AXIOM_VIOLATION;
+            }
+            if (contains_forbidden_import(clean)) {
                 rep.compiled_violations++;
                 snprintf(err_buf, err_cap,
-                         "QED_LEAF Compiled Execution Ledger REJECTED 'import Lean' (metaprogramming/compiler internals forbidden) in '%s'",
+                         "QED_LEAF Compiled Execution Ledger REJECTED forbidden meta/compiler import ('import Lean' / 'Init.Meta' / 'BVDecide') in '%s'",
                          cfg->candidate_path);
                 free(clean);
                 if (report_out) *report_out = rep;
@@ -452,7 +484,9 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 "setImplementedBy", "addEntry", "externAttr",
                 "regularInitAttr", "builtinInitAttr", "builtin_initialize",
                 "modifyEnv", "setEnv", "IO", "System",
-                "mkStr1", "mkSimple", NULL
+                "mkStr1", "mkSimple",
+                "byAsSorry", "proofAsSorry", "native", "BVDecide",
+                "bv_normalize", "meta", NULL
             };
             for (int i = 0; bad_l0_meta[i]; ++i) {
                 if (contains_word(clean, bad_l0_meta[i])) {

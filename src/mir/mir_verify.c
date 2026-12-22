@@ -3,13 +3,43 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int check_path_bounds(const MirFunc *fn, const MirPath *p, uint32_t line,
+static int check_path_bounds(const MirModule *m, const MirFunc *fn, const MirPath *p, uint32_t line,
                              const char *what, MirDiagList *diags) {
     if (p->root_local >= fn->local_count) {
         char msg[256];
         snprintf(msg, sizeof(msg), "%s references out-of-range local _%u", what, p->root_local);
         mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name, msg, NULL);
         return 0;
+    }
+    /* Compile-time constant bounds check on fixed-size arrays (`[N]T`). */
+    const MirType *ty = fn->locals[p->root_local].type;
+    for (uint32_t i = 0; i < p->proj_count && ty; ++i) {
+        const MirProj *pr = &p->projs[i];
+        if (pr->kind == MIR_PROJ_FIELD) {
+            if (ty->kind == MIR_TY_VIEW_REF || ty->kind == MIR_TY_OWNER) ty = ty->inner;
+            if (ty && ty->kind == MIR_TY_STRUCT && ty->name) {
+                const MirStruct *s = mir_find_struct(m, ty->name);
+                ty = (s && pr->field_index < s->field_count) ? s->fields[pr->field_index].type : NULL;
+            } else {
+                ty = NULL;
+            }
+        } else if (pr->kind == MIR_PROJ_DEREF) {
+            ty = ty->inner;
+        } else if (pr->kind == MIR_PROJ_INDEX) {
+            if (ty->kind == MIR_TY_ARRAY && ty->array_len > 0 &&
+                pr->index_expr.kind == MIR_SYM_CONST) {
+                if (pr->index_expr.value < 0 || (uint64_t)pr->index_expr.value >= ty->array_len) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "constant array index %lld out of bounds for fixed array of length %llu",
+                             (long long)pr->index_expr.value, (unsigned long long)ty->array_len);
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, line, fn->name, msg,
+                                 "array index must satisfy 0 <= index < length");
+                    return 0;
+                }
+            }
+            ty = ty->inner;
+        }
     }
     return 1;
 }
@@ -141,6 +171,41 @@ static int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn) {
     visited.cap = 256;
     visited.heap_owned = 0;
     int hit = has_trapping_alloc_dfs(m, fn, &visited);
+    if (visited.heap_owned) free(visited.items);
+    return hit;
+}
+
+/* Transitive check for mutable module-global access (forbidden in @secret). */
+static int has_global_access_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+    if (!fn || !taint_visited_add(visited, fn)) return 0;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_GLOBAL_STORE ||
+                (in->has_dst_path && in->dst_path.root_local < fn->local_count &&
+                 fn->locals[in->dst_path.root_local].is_global) ||
+                (in->has_src_path && in->src_path.root_local < fn->local_count &&
+                 fn->locals[in->src_path.root_local].is_global) ||
+                (in->has_src2_path && in->src2_path.root_local < fn->local_count &&
+                 fn->locals[in->src2_path.root_local].is_global))
+                return 1;
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                if (callee && has_global_access_dfs(m, callee, visited)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mir_func_has_global_access(const MirModule *m, const MirFunc *fn) {
+    TaintVisited visited;
+    visited.items = visited.inline_buf;
+    visited.count = 0;
+    visited.cap = 256;
+    visited.heap_owned = 0;
+    int hit = has_global_access_dfs(m, fn, &visited);
     if (visited.heap_owned) free(visited.items);
     return hit;
 }
@@ -360,6 +425,12 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "@secret function forbids `unsafe` blocks or unsafe calls (directly or transitively)",
                      "use safe branchless Whisky operations inside @secret boundaries");
     }
+    /* Reject direct or transitive module-global access inside @secret functions (covert exfil channel). */
+    if (fn->assurance.is_secret && mir_func_has_global_access(m, fn)) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "@secret function cannot access or mutate module globals (directly or transitively)",
+                     "pass secret data explicitly through verified parameters");
+    }
     /* Transitive @fallible_alloc check: forbid direct OR transitive trapping own()/heap()! */
     if (fn->assurance.is_fallible_alloc && mir_func_has_trapping_alloc(m, fn)) {
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
@@ -425,16 +496,28 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
                              "instruction dst_local out of range", NULL);
             }
-            if (in->has_dst_path) check_path_bounds(fn, &in->dst_path, in->line, "dst_path", diags);
-            if (in->has_src_path) check_path_bounds(fn, &in->src_path, in->line, "src_path", diags);
-            if (in->has_src2_path) check_path_bounds(fn, &in->src2_path, in->line, "src2_path", diags);
+            if (in->has_dst_path) check_path_bounds(m, fn, &in->dst_path, in->line, "dst_path", diags);
+            if (in->has_src_path) check_path_bounds(m, fn, &in->src_path, in->line, "src_path", diags);
+            if (in->has_src2_path) check_path_bounds(m, fn, &in->src2_path, in->line, "src2_path", diags);
             for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
-                check_path_bounds(fn, &in->args[ai].path, in->line, "call arg", diags);
+                check_path_bounds(m, fn, &in->args[ai].path, in->line, "call arg", diags);
                 for (uint32_t ci = 0; ci < in->args[ai].capture_root_count; ++ci) {
                     if (in->args[ai].capture_roots[ci] >= fn->local_count) {
                         mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
                                      "callback capture root out of range", NULL);
                     }
+                }
+            }
+            /* Hygiene: @secret functions cannot read or write mutable module globals (covert channel). */
+            if (fn->assurance.is_secret) {
+                if (in->op == MIR_OP_GLOBAL_STORE ||
+                    (in->has_src_path && in->src_path.root_local < fn->local_count &&
+                     fn->locals[in->src_path.root_local].is_global) ||
+                    (in->has_src2_path && in->src2_path.root_local < fn->local_count &&
+                     fn->locals[in->src2_path.root_local].is_global)) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "@secret function cannot access or mutate module globals (side-channel/exfiltration forbidden)",
+                                 "pass secret data explicitly through verified parameters");
                 }
             }
             /* Hygiene: ghost data must not feed runtime stores, sends, or globals. */
@@ -489,7 +572,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, t->line, fn->name,
                          "conditional branch references invalid local or block", NULL);
         } else if ((t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) && t->has_ret_path) {
-            check_path_bounds(fn, &t->ret_path, t->line, "ret_path", diags);
+            check_path_bounds(m, fn, &t->ret_path, t->line, "ret_path", diags);
             if (t->kind == MIR_TERM_RET && t->ret_path.root_local < fn->local_count &&
                 fn->locals[t->ret_path.root_local].is_ghost &&
                 fn->ret_type && fn->ret_type->kind != MIR_TY_MATH_INT &&

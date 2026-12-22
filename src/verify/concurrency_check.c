@@ -965,6 +965,25 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
         }
         saw_cas_loop = 1;
 
+        int has_mut_param = 0;
+        unsigned char *is_mut_p = arena_alloc(arena, lc ? lc : 1);
+        memset(is_mut_p, 0, lc ? lc : 1);
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].mode == MIR_MODE_MUT && fn->params[pi].local_id < lc) {
+                is_mut_p[fn->params[pi].local_id] = 1;
+                has_mut_param = 1;
+            }
+        }
+        /* Reject fake CAS loops targeting a thread-private stack local (e.g. `u64 fake = 0`)
+         * instead of a shared parameter! */
+        if (cas_target >= lc || !fn->locals[cas_target].is_param ||
+            (has_mut_param && !is_mut_p[cas_target])) {
+            snprintf(err_buf, err_cap,
+                     "concurrency: @progress(lock_free) '%s' CAS loop targets thread-private or non-mut local '%s' instead of shared parameter (fake-local CAS bypass rejected)",
+                     fn->name, cas_target < lc ? fn->locals[cas_target].name : "?");
+            return WKY_CONC_LOCK_FREE_VIOLATION;
+        }
+
         /* (b) Forward must-execute-CAS dataflow across in_loop: EVERY back-edge -> hdr must execute CAS! */
         unsigned char *cd_reach = arena_alloc(arena, bc);
         unsigned char *cd_in = arena_alloc(arena, bc);
@@ -1144,6 +1163,29 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
             WkyConcStatus sp = check_cas_semantic_progress(arena, fn, in_loop, hdr, cas_bb, cas_ii,
                                                            cas_target, err_buf, err_cap);
             if (sp != WKY_CONC_OK) return sp;
+        }
+    }
+
+    /* Reject ANY `atomic_store` on a shared `mut` parameter inside @progress(lock_free)
+     * (even if the function also has a CAS loop on another variable — kills lost-update races). */
+    if (require_lin) {
+        unsigned char *mp = arena_alloc(arena, fn->local_count ? fn->local_count : 1);
+        memset(mp, 0, fn->local_count ? fn->local_count : 1);
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].mode == MIR_MODE_MUT && fn->params[pi].local_id < fn->local_count)
+                mp[fn->params[pi].local_id] = 1;
+        }
+        for (uint32_t b = 0; b < bc; ++b) {
+            for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
+                const MirInst *in = &fn->blocks[b].insts[ii];
+                if (in->op == MIR_OP_ATOMIC_STORE && in->has_dst_path &&
+                    in->dst_path.root_local < fn->local_count && mp[in->dst_path.root_local]) {
+                    snprintf(err_buf, err_cap,
+                             "concurrency: @progress(lock_free) '%s' (line %u) performs atomic_store on shared mut parameter `%s` (lost-update race / unlocked write rejected)",
+                             fn->name, in->line, fn->locals[in->dst_path.root_local].name);
+                    return WKY_CONC_LOCK_FREE_VIOLATION;
+                }
+            }
         }
     }
     if (any_cas_loop_out) *any_cas_loop_out = saw_cas_loop;

@@ -473,6 +473,13 @@ typedef enum {
     MIR_ERR_CONCURRENCY
 } MirDiagCode;
 
+typedef struct MirGlobal {
+    const char *name;
+    MirType *type;
+    uint32_t line;
+    struct MirGlobal *next;
+} MirGlobal;
+
 struct MirModule {
     Arena *arena;
     const char *name;
@@ -481,6 +488,8 @@ struct MirModule {
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
     int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
     const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
+    MirGlobal *globals;
+    uint32_t global_count;
     MirStruct *structs;
     uint32_t struct_count;
     MirFunc *funcs;

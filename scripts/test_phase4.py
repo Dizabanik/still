@@ -881,6 +881,35 @@ pub fn cheat(mut u64 seq) -> u64 {
     return 1;
 }
 """),
+            ("fake_local_cas_hiding_race", "fake-local CAS bypass rejected", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 fake = 0;
+    bool done = false;
+    while (!done) {
+        u64 f_old = atomic_load_acq(fake);
+        done = atomic_cas_acqrel(fake, f_old, f_old + 1);
+        u64 old = atomic_load_acq(seq);
+        atomic_store_rel(seq, old + 1);
+    }
+    linearize(s);
+    return 0;
+}
+"""),
+            ("atomic_store_other_mut_param", "performs atomic_store on shared mut parameter", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 a, mut u64 b) -> u64 {
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(a);
+        done = atomic_cas_acqrel(a, old, old + 1);
+    }
+    u64 bv = atomic_load_acq(b);
+    atomic_store_rel(b, bv + 1);
+    linearize(s);
+    return bv;
+}
+"""),
         ]
         for name, expected, src in cheats:
             p = td / f"{name}.wky"

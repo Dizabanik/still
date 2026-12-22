@@ -47,8 +47,9 @@ typedef struct DxNode {
     uint64_t uval;
     const char *name;
     const char *field;
-    const char *flat_sym; /* for DX_FIELD: a__b */
+    const char *flat_sym; /* for DX_FIELD: a__b (or post_a__b when is_post) */
     int is_raw_smt;       /* emit `name` verbatim without var_prefix (for SSA subs) */
+    int is_post;          /* 1 if inside `post(...)` (exit-state of mut/out param/field) */
     struct DxNode *lhs;
     struct DxNode *rhs;
     DxSort sort;
@@ -88,9 +89,12 @@ int dx_parse_and_check(Arena *arena, const MirModule *mod, const char *expr,
                        DxNode **out, uint32_t *node_count_out,
                        int *escalated_out, char *err_buf, size_t err_cap);
 
-/* Collect flattened field symbols referenced inside `n` into `out_vars` (deduplicated). */
+/* Collect flattened field symbols and `post(...)` output variables into `out_vars` (deduplicated). */
 void dx_collect_fields(Arena *arena, const DxNode *n,
                        DxVar *out_vars, uint32_t *count, uint32_t max);
+
+/* Returns 1 if `n` contains any `post(...)` state projection. */
+int dx_has_post(const DxNode *n);
 
 /* Emit SMT-LIB2 expression for `n`. Applies optional `substs` (matched by `DX_VAR.name`)
  * and optional `var_prefix` (default "v_"). */
