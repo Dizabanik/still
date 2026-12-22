@@ -1566,7 +1566,10 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             if (!strcmp(mnem, "brk") || !strcmp(mnem, "udf") || !strcmp(mnem, "hlt")) {
                 cur->has_trap = 1;
                 cur->trap_detail = arena_strdup(arena, mnem);
-            } else if (!strcmp(mnem, "sdiv") || !strcmp(mnem, "udiv")) {
+            } else if (!strcmp(mnem, "sdiv") || !strcmp(mnem, "udiv") ||
+                       !strncmp(mnem, "fdiv", 4) || !strncmp(mnem, "fsqrt", 5) ||
+                       !strncmp(mnem, "frsqrte", 7) || !strncmp(mnem, "frecpe", 6) ||
+                       !strncmp(mnem, "frsqrts", 7) || !strncmp(mnem, "frecps", 6)) {
                 cur->has_ct_viol = 1;
                 cur->ct_detail = arena_strdup(arena, mnem);
             } else if (!strcmp(mnem, "blr") || !strcmp(mnem, "blraa") || !strcmp(mnem, "blrab")) {
@@ -1652,7 +1655,17 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 cur->trap_detail = arena_strdup(arena, mnem);
             } else if (!strcmp(mnem, "div") || !strcmp(mnem, "idiv") ||
                        !strcmp(mnem, "divq") || !strcmp(mnem, "idivq") ||
-                       !strcmp(mnem, "divl") || !strcmp(mnem, "idivl")) {
+                       !strcmp(mnem, "divl") || !strcmp(mnem, "idivl") ||
+                       !strcmp(mnem, "divss") || !strcmp(mnem, "divsd") ||
+                       !strcmp(mnem, "divps") || !strcmp(mnem, "divpd") ||
+                       !strcmp(mnem, "vdivss") || !strcmp(mnem, "vdivsd") ||
+                       !strcmp(mnem, "vdivps") || !strcmp(mnem, "vdivpd") ||
+                       !strcmp(mnem, "sqrtss") || !strcmp(mnem, "sqrtsd") ||
+                       !strcmp(mnem, "sqrtps") || !strcmp(mnem, "sqrtpd") ||
+                       !strcmp(mnem, "vsqrtss") || !strcmp(mnem, "vsqrtsd") ||
+                       !strcmp(mnem, "vsqrtps") || !strcmp(mnem, "vsqrtpd") ||
+                       !strncmp(mnem, "rcp", 3) || !strncmp(mnem, "vrcp", 4) ||
+                       !strncmp(mnem, "rsqrt", 5) || !strncmp(mnem, "vrsqrt", 6)) {
                 cur->has_ct_viol = 1;
                 cur->ct_detail = arena_strdup(arena, mnem);
             } else if (!strcmp(mnem, "rep") && (strstr(ops, "movsb") || strstr(ops, "stosb"))) {

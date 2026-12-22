@@ -313,7 +313,9 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
             (ia->has_unverified_ffi && !sa->has_unverified_ffi) ||
             (ia->is_abort_on_oom && !sa->is_abort_on_oom) ||
             (ia->effect_mask & ~sa->effect_mask) != 0 ||
-            ia->space_c1 > sa->space_c1 || ia->space_c2 > sa->space_c2 || ia->space_c0 > sa->space_c0 ||
+            (sa->has_space_bounds &&
+             (!ia->has_space_bounds ||
+              ia->space_c1 > sa->space_c1 || ia->space_c2 > sa->space_c2 || ia->space_c0 > sa->space_c0)) ||
             (sa->max_depth && (!ia->max_depth || ia->max_depth > sa->max_depth)) ||
             (sa->max_stack_bytes && (!ia->max_stack_bytes || ia->max_stack_bytes > sa->max_stack_bytes)) ||
             (sa->has_lock_level && (!ia->has_lock_level || ia->lock_level > sa->lock_level)) ||
@@ -331,7 +333,12 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
             return WKY_BIND_ASSURANCE_MISMATCH;
         }
         rep.bound_funcs++;
-        fprintf(df, "fn %s params=%u eff=0x%x\n", sf->name, sf->param_count, ia->effect_mask);
+        fprintf(df, "fn %s params=%u eff=0x%x space=%d:%llu:%llu:%llu\n",
+                sf->name, sf->param_count, ia->effect_mask,
+                ia->has_space_bounds,
+                (unsigned long long)ia->space_c1,
+                (unsigned long long)ia->space_c2,
+                (unsigned long long)ia->space_c0);
     }
 
     /* 3. Closed-world public export boundary: reject extra `pub` / `@boundary` functions in

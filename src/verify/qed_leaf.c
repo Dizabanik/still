@@ -123,20 +123,117 @@ static int contains_forbidden_import(const char *text) {
     return 0;
 }
 
-/* Detect `set_option debug.*` (e.g. `debug.byAsSorry`, `debug.skipKernelTC`,
- * `debug.proofAsSorry`) after comment/string/guillemet stripping. */
-static int contains_debug_option(const char *text) {
+/* Detect `set_option debug.*`, `set_option warningAsError`, `set_option maxHeartbeats`,
+ * or `set_option linter.*` after comment/string/guillemet stripping. */
+static int contains_forbidden_option(const char *text) {
+    static const char *const bad_opts[] = {
+        "debug.", "warningAsError", "maxHeartbeats", "linter.", NULL
+    };
     const char *p = text;
     while ((p = strstr(p, "set_option")) != NULL) {
         int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]);
         const char *q = p + 10;
-        if (left_ok && (*q == ' ' || *q == '\t')) {
-            while (*q == ' ' || *q == '\t') q++;
-            if (strncmp(q, "debug.", 6) == 0) return 1;
+        if (left_ok && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) {
+            while (*q && isspace((unsigned char)*q)) q++;
+            for (int i = 0; bad_opts[i]; ++i) {
+                size_t bl = strlen(bad_opts[i]);
+                if (strncmp(q, bad_opts[i], bl) == 0) return 1;
+            }
         }
         p += 10;
     }
     return 0;
+}
+
+/* Detect `namespace Challenge` or `namespace Whisky.Challenge` shadowing inside candidate files. */
+static int contains_challenge_namespace_shadow(const char *text) {
+    const char *p = text;
+    while ((p = strstr(p, "namespace")) != NULL) {
+        int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]);
+        const char *q = p + 9;
+        if (left_ok && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) {
+            while (*q && isspace((unsigned char)*q)) q++;
+            if ((strncmp(q, "Challenge", 9) == 0 &&
+                 (q[9] == '\0' || q[9] == '.' || isspace((unsigned char)q[9]))) ||
+                (strncmp(q, "Whisky.Challenge", 16) == 0 &&
+                 (q[16] == '\0' || q[16] == '.' || isspace((unsigned char)q[16])))) {
+                return 1;
+            }
+        }
+        p += 9;
+    }
+    return 0;
+}
+
+/* Scan raw Lean source for standalone `-- ChallengeSHA256: <64-hex>` line comments outside
+ * block comments (`/- ... -/`). Rejects block-comment-hidden headers, mismatches, and duplicates. */
+static int scan_challenge_sha256_headers(const char *raw, const char *expected_hex,
+                                         int *lock_count_out, int *mismatch_out,
+                                         int *hidden_in_block_out) {
+    int lock_count = 0, mismatch = 0, hidden = 0;
+    int block_depth = 0;
+    const char *p = raw;
+    while (*p) {
+        const char *line = p;
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        const char *end = line + len;
+
+        /* Check if this line is a standalone top-level `-- ChallengeSHA256: <64-hex>` header. */
+        int standalone_ok = 0;
+        if (block_depth == 0) {
+            const char *s = line;
+            while (s < end && (*s == ' ' || *s == '\t')) s++;
+            if (s + 2 <= end && s[0] == '-' && s[1] == '-') {
+                s += 2;
+                while (s < end && (*s == ' ' || *s == '\t')) s++;
+                if (s + 16 <= end && strncmp(s, "ChallengeSHA256:", 16) == 0) {
+                    const char *h = s + 16;
+                    while (h < end && (*h == ' ' || *h == '\t')) h++;
+                    if (h + 64 <= end && strncmp(h, expected_hex, 64) == 0) {
+                        const char *after = h + 64;
+                        while (after < end && (*after == ' ' || *after == '\t' || *after == '\r')) after++;
+                        if (after == end) {
+                            lock_count++;
+                            standalone_ok = 1;
+                        } else {
+                            mismatch = 1;
+                        }
+                    } else {
+                        mismatch = 1;
+                    }
+                }
+            }
+        }
+
+        /* Advance block-comment state across the line and detect any non-standalone mentions. */
+        if (!standalone_ok) {
+            for (const char *c = line; c < end; ) {
+                if (c + 1 < end && c[0] == '/' && c[1] == '-') {
+                    block_depth++;
+                    c += 2;
+                    continue;
+                }
+                if (block_depth > 0 && c + 1 < end && c[0] == '-' && c[1] == '/') {
+                    block_depth--;
+                    c += 2;
+                    continue;
+                }
+                if (c + 16 <= end && strncmp(c, "ChallengeSHA256:", 16) == 0) {
+                    if (block_depth > 0) hidden = 1;
+                    else mismatch = 1;
+                    c += 16;
+                    continue;
+                }
+                c++;
+            }
+        }
+        p = nl ? (nl + 1) : end;
+    }
+    *lock_count_out = lock_count;
+    *mismatch_out = mismatch;
+    *hidden_in_block_out = hidden;
+    return 1;
 }
 
 static int tool_exists(const char *name) {
@@ -364,21 +461,24 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
     if (cfg->candidate_path) {
         char *raw = read_file(cfg->candidate_path);
         if (cfg->challenge_path && rep.challenge_sha256[0]) {
-            /* Enforce mandatory, UNIQUE ChallengeSHA256 header matching the locked Challenge.lean!
-             * Rejects missing header AND duplicate/conflicting headers (e.g. valid line 1 + forged line 2). */
-            int lock_count = 0;
-            const char *scan = raw;
-            while ((scan = strstr(scan, "ChallengeSHA256:")) != NULL) {
-                scan += 16;
-                while (*scan && isspace((unsigned char)*scan)) scan++;
-                if (strncmp(scan, rep.challenge_sha256, 64) != 0) {
-                    free(raw);
-                    snprintf(err_buf, err_cap,
-                             "QED_LEAF: candidate proof references mismatched ChallengeSHA256");
-                    if (report_out) *report_out = rep;
-                    return WKY_QED_DIGEST_MISMATCH;
-                }
-                lock_count++;
+            /* Enforce mandatory, UNIQUE standalone `-- ChallengeSHA256: <64-hex>` line comment
+             * outside `/- ... -/` block comments! Rejects block-comment-hidden, missing,
+             * mismatched, or duplicate headers. */
+            int lock_count = 0, mismatch = 0, hidden = 0;
+            scan_challenge_sha256_headers(raw, rep.challenge_sha256, &lock_count, &mismatch, &hidden);
+            if (hidden) {
+                free(raw);
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF: ChallengeSHA256 header cannot be placed inside a `/- ... -/` block comment (use a standalone `-- ChallengeSHA256: <hex>` line)");
+                if (report_out) *report_out = rep;
+                return WKY_QED_DIGEST_MISMATCH;
+            }
+            if (mismatch) {
+                free(raw);
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF: candidate proof references mismatched or malformed ChallengeSHA256");
+                if (report_out) *report_out = rep;
+                return WKY_QED_DIGEST_MISMATCH;
             }
             if (lock_count == 0) {
                 free(raw);
@@ -403,8 +503,8 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
         /* 3a. Logical Axiom Ledger */
         static const char *const bad_logical[] = {
             "sorry", "sorryAx", "admit", "axiom",
-            "Lean.ofReduceBool", "Lean.trustCompiler",
-            "skipKernelTC", "axiomDecl", NULL
+            "Lean.ofReduceBool", "Lean.ofReduceNat", "ofReduceNat",
+            "Lean.trustCompiler", "skipKernelTC", "axiomDecl", NULL
         };
         for (int i = 0; bad_logical[i]; ++i) {
             if (contains_word(clean, bad_logical[i])) {
@@ -459,10 +559,19 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 if (report_out) *report_out = rep;
                 return WKY_QED_LOGICAL_AXIOM_VIOLATION;
             }
-            if (contains_debug_option(clean)) {
+            if (contains_forbidden_option(clean)) {
                 rep.logical_violations++;
                 snprintf(err_buf, err_cap,
-                         "QED_LEAF Logical Axiom Ledger REJECTED 'set_option debug.*' (e.g. debug.byAsSorry/skipKernelTC) in '%s'",
+                         "QED_LEAF Logical Axiom Ledger REJECTED forbidden `set_option` (debug.*/warningAsError/maxHeartbeats/linter.*) in '%s'",
+                         cfg->candidate_path);
+                free(clean);
+                if (report_out) *report_out = rep;
+                return WKY_QED_LOGICAL_AXIOM_VIOLATION;
+            }
+            if (contains_challenge_namespace_shadow(clean)) {
+                rep.logical_violations++;
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF Logical Axiom Ledger REJECTED `namespace Challenge` shadowing in '%s'",
                          cfg->candidate_path);
                 free(clean);
                 if (report_out) *report_out = rep;
@@ -486,7 +595,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 "modifyEnv", "setEnv", "IO", "System",
                 "mkStr1", "mkSimple",
                 "byAsSorry", "proofAsSorry", "native", "BVDecide",
-                "bv_normalize", "meta", NULL
+                "bv_normalize", "meta", "run_cmd", "run_elab", "opaque", NULL
             };
             for (int i = 0; bad_l0_meta[i]; ++i) {
                 if (contains_word(clean, bad_l0_meta[i])) {

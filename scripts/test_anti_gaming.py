@@ -856,7 +856,78 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode != 0 and "NOT bidirectionally exact" in r.stderr, r.stderr
 
-    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2+3 transitive-alloc/forged-Err/rollback/asm/unsafe/dup-fn+overloads/array-OOB/globals/post+old)")
+        # 19. Round 4 red-team regressions:
+        # (a) `return Err(k)` forbidden on non-Result/Fault/i32 return types (blocks @ensures bypass)
+        r = run_still(
+            ["--verify-contracts", "err_u64_bypass.wky"], tmp,
+            {
+                "err_u64_bypass.wky": (
+                    "@boundary\n@requires(true)\n@ensures(ret == (tag ^ 165))\n"
+                    "pub fn f(u64 tag) -> u64 { return Err(42); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "return Err(...)" in r.stderr, r.stderr
+
+        # (b) Even on i32, `return Err(k)` cannot bypass @ensures on non-Result/Fault/OkEq boundary
+        r = run_still(
+            ["--verify-contracts", "err_i32_ens_bypass.wky"], tmp,
+            {
+                "err_i32_ens_bypass.wky": (
+                    "@boundary\n@requires(true)\n@ensures(ret == 0)\n"
+                    "pub fn f(u64 tag) -> i32 { return Err(1); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "cannot bypass @ensures" in r.stderr, r.stderr
+
+        # (c) Dropping @space(2, 0, 128) rejected by BOTH --spec-bind and --anchor-base
+        space_spec = (
+            "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
+            "@requires(true)\n@ensures(ret == (tag ^ 165))\n"
+            "pub fn f(u64 tag) -> u64 { Heap<u8> h = try_heap(64); return tag ^ 165; }\n"
+        )
+        space_drop = (
+            "@boundary\n@effects(alloc)\n@fallible_alloc\n"
+            "@requires(true)\n@ensures(ret == (tag ^ 165))\n"
+            "pub fn f(u64 tag) -> u64 { Heap<u8> h = try_heap(1000000); return tag ^ 165; }\n"
+        )
+        r = run_still(["--spec-bind", "sp_spec.wky", "sp_drop.wky"], tmp,
+                      {"sp_spec.wky": space_spec, "sp_drop.wky": space_drop})
+        assert r.returncode != 0 and "Assurance Tuple or contract mismatch" in r.stderr, r.stderr
+        r = run_still(["--anchor-base", "sp_spec.wky", "sp_drop.wky"], tmp,
+                      {"sp_spec.wky": space_spec, "sp_drop.wky": space_drop})
+        assert r.returncode != 0 and "dropped @space" in r.stderr, r.stderr
+
+        # (d) Non-scalar casts (`(u64)slice` / `(u64)Shared`) rejected outside unsafe
+        r = run_still(
+            ["--check-mir", "cast_slice.wky"], tmp,
+            {
+                "cast_slice.wky": (
+                    "pub fn f() -> u64 {\n"
+                    "    [8]u8 buf;\n"
+                    "    []u8 v = buf;\n"
+                    "    return (u64)v;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "non-scalar cast" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "cast_shared.wky"], tmp,
+            {
+                "cast_shared.wky": (
+                    "@boundary\n@effects(sync)\n"
+                    "pub fn f(Shared<u64> sh) -> void {\n"
+                    "    thread_send((u64)sh);\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "non-scalar cast" in r.stderr, r.stderr
+
+    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2+3+4 transitive-alloc/forged-Err/rollback/asm/unsafe/dup-fn+overloads/array-OOB/globals/post+old/Err-bypass/space-drop/non-scalar-cast)")
 
 
 if __name__ == "__main__":

@@ -237,7 +237,11 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
         else if (!os->inv_expr || strcmp(os->inv_expr, ns->inv_expr) != 0)
             ADD_ISSUE("changed struct '%s' @inv(%s); ", ns->name, ns->inv_expr);
     }
-    if (na->space_c1 > oa->space_c1 || na->space_c2 > oa->space_c2 || na->space_c0 > oa->space_c0)
+    if (oa->has_space_bounds && !na->has_space_bounds)
+        ADD_ISSUE("dropped @space(%llu,%llu,%llu); ",
+                  (unsigned long long)oa->space_c1, (unsigned long long)oa->space_c2, (unsigned long long)oa->space_c0);
+    else if (oa->has_space_bounds && na->has_space_bounds &&
+             (na->space_c1 > oa->space_c1 || na->space_c2 > oa->space_c2 || na->space_c0 > oa->space_c0))
         ADD_ISSUE("loosened @space (%llu,%llu,%llu -> %llu,%llu,%llu); ",
                   (unsigned long long)oa->space_c1, (unsigned long long)oa->space_c2, (unsigned long long)oa->space_c0,
                   (unsigned long long)na->space_c1, (unsigned long long)na->space_c2, (unsigned long long)na->space_c0);

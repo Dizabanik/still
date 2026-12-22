@@ -3,6 +3,41 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int mir_type_is_scalar(const MirType *t) {
+    if (!t) return 0;
+    switch (t->kind) {
+    case MIR_TY_BOOL:
+    case MIR_TY_CHAR:
+    case MIR_TY_I8:  case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64:
+    case MIR_TY_U8:  case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64:
+    case MIR_TY_F32: case MIR_TY_F64:
+    case MIR_TY_ENUM:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static const MirType *resolve_path_type(const MirModule *m, const MirFunc *fn, const MirPath *p) {
+    if (!p || p->root_local >= fn->local_count) return NULL;
+    const MirType *ty = fn->locals[p->root_local].type;
+    for (uint32_t i = 0; i < p->proj_count && ty; ++i) {
+        const MirProj *pr = &p->projs[i];
+        if (pr->kind == MIR_PROJ_FIELD) {
+            if (ty->kind == MIR_TY_VIEW_REF || ty->kind == MIR_TY_OWNER) ty = ty->inner;
+            if (ty && ty->kind == MIR_TY_STRUCT && ty->name) {
+                const MirStruct *s = mir_find_struct(m, ty->name);
+                ty = (s && pr->field_index < s->field_count) ? s->fields[pr->field_index].type : NULL;
+            } else {
+                ty = NULL;
+            }
+        } else if (pr->kind == MIR_PROJ_DEREF || pr->kind == MIR_PROJ_INDEX) {
+            ty = ty->inner;
+        }
+    }
+    return ty;
+}
+
 static int check_path_bounds(const MirModule *m, const MirFunc *fn, const MirPath *p, uint32_t line,
                              const char *what, MirDiagList *diags) {
     if (p->root_local >= fn->local_count) {
@@ -508,6 +543,18 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     }
                 }
             }
+            /* Hygiene: outside `unsafe`, casts are strictly scalar-to-scalar (prevents
+             * origin / Shared<T> non-Send taint erasure via `(u64)slice` or `(u64)shared`). */
+            if (in->op == MIR_OP_CAST && !fn->is_unsafe && !fn->assurance.has_unsafe &&
+                in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count && in->has_src_path) {
+                const MirType *st = resolve_path_type(m, fn, &in->src_path);
+                const MirType *dt = fn->locals[in->dst_local].type;
+                if (st && dt && (!mir_type_is_scalar(st) || !mir_type_is_scalar(dt))) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "non-scalar cast (e.g., view/slice/Shared/struct to integer) is forbidden outside `unsafe`",
+                                 "use scalar values or an explicit safe accessor instead of erasing ownership/origin types");
+                }
+            }
             /* Hygiene: @secret functions cannot read or write mutable module globals (covert channel). */
             if (fn->assurance.is_secret) {
                 if (in->op == MIR_OP_GLOBAL_STORE ||
@@ -571,14 +618,24 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     t->else_target >= fn->block_count)) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, t->line, fn->name,
                          "conditional branch references invalid local or block", NULL);
-        } else if ((t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) && t->has_ret_path) {
-            check_path_bounds(m, fn, &t->ret_path, t->line, "ret_path", diags);
-            if (t->kind == MIR_TERM_RET && t->ret_path.root_local < fn->local_count &&
-                fn->locals[t->ret_path.root_local].is_ghost &&
-                fn->ret_type && fn->ret_type->kind != MIR_TY_MATH_INT &&
-                fn->ret_type->kind != MIR_TY_MATH_REAL) {
-                mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
-                             "ghost value cannot be returned as a runtime value", NULL);
+        } else if (t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) {
+            if (t->kind == MIR_TERM_FAULT_RET) {
+                MirTypeKind rk = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;
+                if (rk != MIR_TY_RESULT && rk != MIR_TY_FAULT && rk != MIR_TY_I32) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
+                                 "`return Err(...)` is only allowed in functions returning Result<T, E>, Fault<K>, or i32 status",
+                                 "do not forge Err(...) to bypass contracts on non-error return types");
+                }
+            }
+            if (t->has_ret_path) {
+                check_path_bounds(m, fn, &t->ret_path, t->line, "ret_path", diags);
+                if (t->kind == MIR_TERM_RET && t->ret_path.root_local < fn->local_count &&
+                    fn->locals[t->ret_path.root_local].is_ghost &&
+                    fn->ret_type && fn->ret_type->kind != MIR_TY_MATH_INT &&
+                    fn->ret_type->kind != MIR_TY_MATH_REAL) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
+                                 "ghost value cannot be returned as a runtime value", NULL);
+                }
             }
         }
     }

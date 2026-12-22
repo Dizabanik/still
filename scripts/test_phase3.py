@@ -695,10 +695,22 @@ end Whisky.Solution
                     "import Std.Tactic.BVDecide",
                     "import Init.Meta",
                     "bv_normalize",
-                    "meta def sneaky : Nat := 1"]:
+                    "meta def sneaky : Nat := 1",
+                    "set_option warningAsError false",
+                    "set_option maxHeartbeats 0",
+                    "set_option linter.unusedVariables false",
+                    "namespace Challenge\ndef fake : Prop := True\nend Challenge",
+                    "run_cmd pure ()",
+                    "run_elab pure ()",
+                    "Lean.ofReduceNat",
+                    "opaque hidden_val : Nat"]:
             cf = td / "bad_cmp.lean"
             cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
             assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
+        # Red-team Round 4: ChallengeSHA256 hidden inside a block comment `/- ... -/` must fail!
+        cf_blk_hdr = td / "blk_hdr.lean"
+        cf_blk_hdr.write_text(f"/- -- ChallengeSHA256: {digest} -/\ndef x : Nat := 1\n")
+        assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf_blk_hdr), "--qed-tier", "L0"]).returncode != 0
         # Red-team regression: missing ChallengeSHA256 and duplicate valid+forged ChallengeSHA256
         cf_no_hdr = td / "no_hdr.lean"
         cf_no_hdr.write_text("import Challenge\ndef x : Nat := 1\n")
@@ -976,6 +988,17 @@ def test_asm_gate_dit_and_scrub():
             ("dirty_gpr_x8", (
                 "msr DIT, #1\nisb\n"
                 "add x8, x0, x1\nadd x0, x8, #1\nret\n"
+            ), False),
+            # Negative (h2): Round 4 variable-latency FP division & sqrt in @secret
+            ("var_lat_fdiv", (
+                "msr DIT, #1\nisb\n"
+                "fmov d0, x0\nfmov d1, x1\nfdiv d0, d0, d1\nfmov x0, d0\n"
+                "movi v0.2d, #0\nmovi v1.2d, #0\nret\n"
+            ), False),
+            ("var_lat_fsqrt", (
+                "msr DIT, #1\nisb\n"
+                "fmov d0, x0\nfsqrt d0, d0\nfmov x0, d0\n"
+                "movi v0.2d, #0\nret\n"
             ), False),
             # Negative (i): early-return branch skips caller-saved GPR x8 scrub
             ("early_ret_dirty_gpr", (

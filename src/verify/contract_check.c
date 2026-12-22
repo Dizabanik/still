@@ -1034,34 +1034,46 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
         }
 
         const MirTerm *t = &blk->term;
-        if (t->kind == MIR_TERM_FAULT_RET && fn->assurance.is_strong_fault_rollback) {
-            /* Semantic @strong_fault_rollback proof: on EVERY fault/Err exit path (after
-             * LIFO errdefer execution), every `mut` parameter (scalar and tracked struct fields)
-             * MUST equal its entry value: `view(self_after) == view(self_before)`. */
-            for (uint32_t pi = 0; pi < pc; ++pi) {
-                if (fn->params[pi].mode != MIR_MODE_MUT) continue;
-                uint32_t lid = fn->params[pi].local_id;
-                if (fn->params[pi].type && fn->params[pi].type->kind == MIR_TY_STRUCT) {
-                    for (uint32_t fi = 0; fi < tf_count; ++fi) {
-                        if (tfields[fi].local_id != lid) continue;
-                        const char *cond_s = fstate[fi].valid
-                            ? fmt_arena(arena, "(= %s %s)", fstate[fi].sym, tfields[fi].entry_sym)
+        if (t->kind == MIR_TERM_FAULT_RET) {
+            if (fn->assurance.is_strong_fault_rollback) {
+                /* Semantic @strong_fault_rollback proof: on EVERY fault/Err exit path (after
+                 * LIFO errdefer execution), every `mut` parameter (scalar and tracked struct fields)
+                 * MUST equal its entry value: `view(self_after) == view(self_before)`. */
+                for (uint32_t pi = 0; pi < pc; ++pi) {
+                    if (fn->params[pi].mode != MIR_MODE_MUT) continue;
+                    uint32_t lid = fn->params[pi].local_id;
+                    if (fn->params[pi].type && fn->params[pi].type->kind == MIR_TY_STRUCT) {
+                        for (uint32_t fi = 0; fi < tf_count; ++fi) {
+                            if (tfields[fi].local_id != lid) continue;
+                            const char *cond_s = fstate[fi].valid
+                                ? fmt_arena(arena, "(= %s %s)", fstate[fi].sym, tfields[fi].entry_sym)
+                                : "false";
+                            PUSH_OB(pc_sym, cond_s, t->line,
+                                    fmt_arena(arena,
+                                              "@strong_fault_rollback violated: '%s.%s' not restored to entry state on fault exit",
+                                              tfields[fi].param_name, tfields[fi].field_name));
+                        }
+                    } else if (lid < lc) {
+                        const char *esym = fmt_arena(arena, "v_%s", fn->params[pi].name);
+                        const char *cond_s = state[lid].valid
+                            ? fmt_arena(arena, "(= %s %s)", state[lid].sym, esym)
                             : "false";
                         PUSH_OB(pc_sym, cond_s, t->line,
                                 fmt_arena(arena,
-                                          "@strong_fault_rollback violated: '%s.%s' not restored to entry state on fault exit",
-                                          tfields[fi].param_name, tfields[fi].field_name));
+                                          "@strong_fault_rollback violated: mut parameter '%s' not restored to entry state on fault exit",
+                                          fn->params[pi].name));
                     }
-                } else if (lid < lc) {
-                    const char *esym = fmt_arena(arena, "v_%s", fn->params[pi].name);
-                    const char *cond_s = state[lid].valid
-                        ? fmt_arena(arena, "(= %s %s)", state[lid].sym, esym)
-                        : "false";
-                    PUSH_OB(pc_sym, cond_s, t->line,
-                            fmt_arena(arena,
-                                      "@strong_fault_rollback violated: mut parameter '%s' not restored to entry state on fault exit",
-                                      fn->params[pi].name));
                 }
+            }
+            /* Soundness: a non-Result/Fault function declaring @ensures(...) (without @unique_mod(OkEq))
+             * MUST NOT bypass its postcondition by executing `return Err(...)`! */
+            MirTypeKind rk = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;
+            int is_tagged_err = (rk == MIR_TY_RESULT || rk == MIR_TY_FAULT ||
+                                 (fn->unique_mod_expr && strcmp(fn->unique_mod_expr, "OkEq") == 0));
+            if (ens_node && !is_tagged_err) {
+                PUSH_OB(pc_sym, "false", t->line,
+                        fmt_arena(arena, "`return Err(...)` cannot bypass @ensures(%s) on non-Result/Fault function",
+                                  fn->ensures_expr));
             }
         } else if (t->kind == MIR_TERM_RET && ens_node) {
             /* Build post-state substitution map for `ret`, `post(mut_param)`, and `post(mut_struct.field)`. */
