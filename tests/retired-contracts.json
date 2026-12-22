@@ -1,0 +1,186 @@
+[
+  {
+    "reason": "The cooperative coroutine and chan<T> runtime was removed. The MIR OS-thread checks have their own phase4-concurrency suite.",
+    "files": [
+      "concurrency/active_cancel.wky",
+      "concurrency/blocked_parent_release.wky",
+      "concurrency/blocked_recv_cancel.wky",
+      "concurrency/blocked_select_release.wky",
+      "concurrency/blocked_send_cancel.wky",
+      "concurrency/blocked_view_release.wky",
+      "concurrency/cancel_cleanup.wky",
+      "concurrency/cancel_initial_owner_parameter.wky",
+      "concurrency/cancel_select.wky",
+      "concurrency/cancel_stable.wky",
+      "concurrency/channel_closed_recv.wky",
+      "concurrency/channel_closed_send.wky",
+      "concurrency/channel_discard.wky",
+      "concurrency/channel_fifo_dynamic.wky",
+      "concurrency/channel_index_once.wky",
+      "concurrency/channel_metadata.wky",
+      "concurrency/channel_zero.wky",
+      "concurrency/clone_handle_views.wky",
+      "concurrency/completed_promise.wky",
+      "concurrency/global_cleanup.wky",
+      "concurrency/handle_clone_nested.wky",
+      "concurrency/nested_handles.wky",
+      "concurrency/owned_channel.wky",
+      "concurrency/owned_drip.wky",
+      "concurrency/owned_select.wky",
+      "concurrency/queued_handles.wky",
+      "concurrency/reentrant_parent_cleanup.wky",
+      "concurrency/reject_defer_suspend.wky",
+      "concurrency/reject_handle_after_cancel.wky",
+      "concurrency/reject_handle_copy.wky",
+      "ir/chan_suspend_shape.wky",
+      "test_channels.wky"
+    ]
+  },
+  {
+    "reason": "Descriptor-backed owners and resize invalidation were removed. The MIR codegen suite exercises Vec growth, moves, and cleanup.",
+    "files": [
+      "containers/nested_resize.wky",
+      "containers/nested_shrink_pinned.wky",
+      "containers/resize.wky",
+      "containers/resize_binding.wky",
+      "containers/resize_noalloc.wky",
+      "containers/resize_pinned.wky",
+      "containers/resize_reference.wky",
+      "containers/resize_stale.wky",
+      "structs/lifecycle_resize_stale.wky"
+    ],
+    "audit_cases": [
+      "lifecycle-resize-retains-and-cleans"
+    ]
+  },
+  {
+    "reason": "Dynamic boxed and checked interface views were removed. The original cases record the removed descriptor and dispatch behavior.",
+    "files": [
+      "structs/interface_view.wky",
+      "structs/interface_view_dregs_stale.wky",
+      "structs/interface_view_empty.wky",
+      "structs/interface_view_managed_subobject_resize_stale.wky",
+      "structs/interface_view_match_stale.wky",
+      "structs/interface_view_pinned.wky",
+      "structs/interface_view_stack_destructor_stale.wky",
+      "structs/interface_view_stack_indirect_replace_stale.wky",
+      "structs/interface_view_stack_loop_fallthrough_stale.wky",
+      "structs/interface_view_stack_move_stale.wky",
+      "structs/interface_view_stack_pinned_replace.wky",
+      "structs/interface_view_stack_release_stale.wky",
+      "structs/interface_view_stack_replace_stale.wky",
+      "structs/interface_view_stack_return.wky",
+      "structs/interface_view_stack_stale.wky",
+      "structs/interface_view_stack_subobject_pinned_root_replace.wky",
+      "structs/interface_view_stack_subobject_replace_stale.wky",
+      "structs/interface_view_stale.wky",
+      "structs/interface_associated_types.wky"
+    ],
+    "audit_cases": [
+      "dynamic-interface-transfer-and-mutation",
+      "dynamic-interface-heterogeneous-array",
+      "dynamic-interface-reject-nonconformance",
+      "dynamic-view-stack-value",
+      "dynamic-view-reject-immutable-stack-value",
+      "dynamic-view-distinct-interface-types",
+      "dynamic-view-reject-foreign-representation",
+      "dynamic-interface-reject-unbound-associated-type",
+      "dynamic-interface-unknown-type",
+      "dynamic-view-stack-subobject-and-array",
+      "dynamic-view-stack-lifecycle-and-owner",
+      "dynamic-view-global-and-match-dregs",
+      "dynamic-view-managed-element-and-subobject",
+      "dynamic-view-associated-alias-const-generic",
+      "dynamic-view-single-field-wrapper",
+      "dynamic-view-reject-raw-pointer",
+      "dynamic-view-reject-slice-element",
+      "dynamic-view-reject-const-subobject",
+      "dynamic-view-reject-packed-subobject",
+      "dynamic-interface-reject-unsafe-method",
+      "dynamic-interface-reject-drip-method",
+      "dynamic-box-reject-const-call"
+    ]
+  },
+  {
+    "reason": "The resource descriptor and adopt_resource/resource_address operations were removed.",
+    "audit_cases": [
+      "resource-cleanup-through-structs",
+      "resource-stack-address",
+      "resource-adoption-unsafe",
+      "resource-cleanup-wrong-type",
+      "resource-cannot-clone-aggregate",
+      "resource-cannot-copy",
+      "resource-callback-effect"
+    ]
+  },
+  {
+    "reason": "Descriptor-specific view generations, stability pins, allocation budgets, and arena invalidation were removed. Active tests still cover static view lifetimes and owner moves.",
+    "files": [
+      "effects/noalloc_arena_cleanup.wky",
+      "effects/noalloc_arena_subview.wky",
+      "effects/noalloc_cancel.wky",
+      "effects/noalloc_handle_aggregate.wky",
+      "effects/noalloc_handle_replace.wky",
+      "managed/allocation_failure.wky",
+      "managed/allocation_trap.wky",
+      "managed/arena_graph.wky",
+      "managed/array_read_callback.wky",
+      "managed/array_read_operator_callback.wky",
+      "managed/callback_invalidation.wky",
+      "managed/empty_views.wky",
+      "managed/nested_clone_failure.wky",
+      "managed/nested_pinned.wky",
+      "managed/nested_replace.wky",
+      "managed/nested_replace_pinned.wky",
+      "managed/nested_take_pinned.wky",
+      "managed/nested_write_callback.wky",
+      "managed/offset_identity.wky",
+      "managed/offset_negative.wky",
+      "managed/offset_overflow.wky",
+      "managed/offset_past.wky",
+      "managed/one_past.wky",
+      "managed/owner_reassignment.wky",
+      "managed/reuse.wky",
+      "managed/stable_alias_invalidation.wky",
+      "managed/stable_bounds.wky",
+      "managed/stable_counters.wky",
+      "managed/stable_move.wky",
+      "managed/stable_rebind.wky",
+      "managed/stale.wky",
+      "managed/store_index_callback.wky",
+      "managed/subobject_extent.wky",
+      "managed/subobject_pinned.wky",
+      "managed/subobject_views.wky",
+      "managed/write_callback.wky",
+      "ownership/stack_owned_arena_clone.wky",
+      "ownership/stack_owned_pinned.wky",
+      "structs/borrow_pin_policy.wky",
+      "structs/loop_stale_ref.wky"
+    ]
+  },
+  {
+    "reason": "These audit cases require interface conformance lowering, which the MIR compiler rejects explicitly. Parser-level interface diagnostics remain active.",
+    "audit_cases": [
+      "conditional-interface-associated-types",
+      "generic-function-multiple-interface-bounds",
+      "incomparable-specializations",
+      "interface-imported-contract",
+      "lifecycle-managed-allocation-and-erasure",
+      "specialized-inherent-impl"
+    ]
+  },
+  {
+    "reason": "The built-in set and pour syntax was removed. Use Vec or arrays for collection iteration.",
+    "files": [
+      "test_set.wky"
+    ]
+  },
+  {
+    "reason": "filter, press and dregs were removed. Active tests exercise typed result propagation and errdefer.",
+    "files": [
+      "fallible/reject_filter_type.wky",
+      "fallible/void_error_handler.wky",
+      "ir/typed_error_shape.wky"
+    ]
+  }
+]

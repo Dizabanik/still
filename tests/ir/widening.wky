@@ -15,5 +15,7 @@ fn i32 main() {
     return 0;
 }
 
-// CHECK: %widen_l = zext i16
-// CHECK-NOT: %widen_l = sext i16
+// CHECK-NOT: sext i16
+// CHECK: zext i16 {{%[-a-zA-Z0-9._]+}} to i32
+// CHECK-NOT: sext i16
+// CHECK: call { i32, i1 } @llvm.sadd.with.overflow.i32

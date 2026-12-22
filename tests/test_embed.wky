@@ -9,13 +9,11 @@ struct Person {
     u8 age;
 }
 impl Person {
-    @unsafe
-    fn u32 describe(Person p) {
-        return ((u32)p.age) * 100 + 1;
+    fn u32 describe(self) {
+        return ((u32)self.age) * 100 + 1;
     }
-    @unsafe
-    fn void birthday(Person* p) {
-        p->age = p->age + 1;
+    fn void birthday(self*) {
+        self.age = self.age + 1;
     }
 }
 
@@ -29,9 +27,8 @@ struct Inner {
     i32 deep;
 }
 impl Inner {
-    @unsafe
-    fn i32 get(Inner* s) {
-        return s->deep;
+    fn i32 get(self*) {
+        return self.deep;
     }
 }
 struct Mid {
@@ -48,8 +45,7 @@ struct Base {
     i32 value;
 }
 impl Base {
-    @unsafe
-    fn i32 who(Base b) {
+    fn i32 who(self) {
         return 1;
     }
 }
@@ -58,8 +54,7 @@ struct Derived {
     i32 value;
 }
 impl Derived {
-    @unsafe
-    fn i32 who(Derived d) {
+    fn i32 who(self) {
         return 2;
     }
 }

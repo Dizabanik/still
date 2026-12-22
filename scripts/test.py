@@ -29,7 +29,7 @@ def main():
             result["test"] = str(src.relative_to(ROOT))
             records.append(result)
             print(f"{result['status']:11} {result['test']} O{result.get('optimization', '-')}" , flush=True)
-            if result["status"] in {"FAIL", "XPASS"}:
+            if result["status"] in {"FAIL", "XPASS", "UNSUPPORTED"}:
                 print(result["detail"], flush=True)
     counts = Counter(r["status"] for r in records)
     print(dict(counts))

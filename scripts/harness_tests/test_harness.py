@@ -10,13 +10,36 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from test_support import classify, environment, invoke, load_case, _check_execution, _check_variant
+from test_support import (
+    classify, environment, invoke, load_case, retired_contracts, retired_fixture_reason, run_case,
+    _check_execution, _check_variant,
+)
 from bench import checked_output, schedule, summary, benchmark, build_commands, ROOT
 from bench_oracles import oracle, semantics_oracle
 from generate_property_cases import document
 
 
 class HarnessTests(unittest.TestCase):
+    def test_retired_contracts_are_explicit_and_keep_the_original_oracles(self):
+        test_root = ROOT / "tests"
+        case_ids = {
+            case["id"]
+            for case in json.loads((test_root / "struct-readiness.json").read_text())["cases"]
+        }
+        for group in retired_contracts():
+            self.assertTrue(group["reason"])
+            self.assertTrue(set(group.get("audit_cases", [])) <= case_ids)
+            for path in group.get("files", []):
+                source = test_root / path
+                self.assertTrue(source.is_file(), path)
+                self.assertIsNotNone(load_case(source))
+                self.assertEqual(run_case(source, "unused")[0]["status"], "UNSUPPORTED")
+        self.assertIsNone(retired_fixture_reason(test_root / "concurrency" / "new_mir_case.wky"))
+        with patch("test_support.invoke", return_value=subprocess.CompletedProcess([], 1, b"", b"")) as runner:
+            active = run_case(test_root / "ownership" / "moved_use.wky", "still")
+        self.assertTrue(all(result["status"] == "FAIL" for result in active))
+        self.assertTrue(runner.called)
+
     def test_expected_failure_is_narrow(self):
         expected = {'phase':'output','pattern':'actual=1','reason':'alias bug'}
         self.assertEqual(classify('output','actual=1',expected,2)[0],'XFAIL')

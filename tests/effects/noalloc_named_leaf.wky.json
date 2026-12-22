@@ -1,1 +1,1 @@
-{"kind":"reject","diagnostic":"noalloc contract failed"}
+{"kind":"reject","diagnostic":"MIR error \\[10\\].*in inspect .*\\x60@noalloc\\x60 function directly or transitively allocates heap memory"}

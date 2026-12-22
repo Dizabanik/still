@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "error\\[E0007\\].*local.*escape"
+  "diagnostic": "MIR error \\[4\\].*returned view borrows from local `a`"
 }

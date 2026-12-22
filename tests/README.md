@@ -1,20 +1,30 @@
 # Compiler tests
 
-Run `./run.sh` to build and run CTest, or run the dependency-free runner against a specific compiler:
+Build `still` and run the registered CTest suites from the repository root.
+`./run.sh` is a local build-and-test wrapper.
 
 ```sh
-python3 scripts/test.py --still ./still --json build/test-results.json
-python3 scripts/test.py --still ./still --filter contracts/
-python3 -m unittest discover -s scripts/harness_tests -v
+ctest --test-dir build-cmake --output-on-failure --parallel 2
+python3 scripts/test.py --still build-cmake/still --strict --filter contracts/
 ```
 
-The standalone runner and `tests/wky_format.py` (the optional lit adapter) share `scripts/test_support.py`. FileCheck must be on PATH for IR tests; override it with `FILECHECK=/absolute/path/FileCheck`. CTest uses the compiler it just built, not a stale executable elsewhere in the repository.
+The standalone runner and the optional lit adapter use
+[`scripts/test_support.py`](../scripts/test_support.py). Put LLVM
+`FileCheck` on `PATH` for IR tests, or set `FILECHECK` to its path.
+Use `--json <path>` on the standalone runner for per-optimization results.
 
-## Executable contracts
+## Add a fixture
 
-Existing `.wky.out` examples run at **O0, O2, and O3**, with `--bounds-check=safe`. Each build has a private working directory. Tests compare stdout as **bytes**, require the declared exit status, and reject unexpected stderr. Compiler switches inherited through `STILL_NO_OPT`, `STILL_NO_PRINTF`, and `STILL_DUMP_BAD` are cleared. Timeouts kill the subprocess group, including compiler children.
+| Kind | What must happen |
+| --- | --- |
+| `run` | Compile and compare stdout and stderr byte for byte, plus the expected process status. |
+| `reject` | Exit 1 during compilation and match the specified diagnostic regex. |
+| `trap` | Compile, then trigger the expected runtime trap with the specified diagnostic and process status. The default trap status is SIGABRT. |
+| `ir` | Compile and apply FileCheck directives to emitted LLVM IR. |
 
-A `.wky.json` sidecar adds a precise contract:
+A `.wky.out` file is the expected stdout for a run case. Use a
+`.wky.json` sidecar to specify arguments, input, output, status,
+optimization levels, flags, or the expected failure.
 
 ```json
 {
@@ -22,67 +32,58 @@ A `.wky.json` sidecar adds a precise contract:
   "optimizations": [0, 2, 3],
   "flags": ["--bounds-check=safe"],
   "args": ["hello world", ""],
-  "stdin": "",
-  "stdout": "expected bytes\n",
+  "stdout": "2 arguments\n",
   "stderr": "",
   "exit": 0
 }
 ```
 
-Supported kinds:
+`inputs` can supply several executions for one compilation. Without
+overrides, run, trap and reject fixtures use O0, O2 and O3 with safe bounds
+checks. Each compilation has its own working directory. Timeouts kill
+the subprocess group. A crash or unrelated diagnostic fails a rejection
+or trap test.
 
-| Kind | What passes |
-| --- | --- |
-| `run` | Executable's stdout, stderr and exit code match the oracle. |
-| `reject` | Compiler exits 1 and emits the required diagnostic regex. Acceptance, an unrelated parser error, a compiler crash, or a timeout fails. |
-| `trap` | Program terminates through the specified checked failure, with the required stderr diagnostic and exit code (SIGABRT by default). A segfault or bus error never counts as memory safety. |
-| `ir` | FileCheck verifies emitted IR at the explicit optimization level and flags. |
+Place IR fixtures under [`tests/ir`](ir). Use `// OPT: 2` and
+`// FLAGS: --bounds-check=safe` to specify the setup when there is no
+sidecar. Use `CHECK` directives for the generated IR. Pair an eliminated
+check assertion with a fixture that requires the check and an execution
+test for the underlying behavior.
 
-An `inputs` list can supply multiple argument/stdin/output cases for one compilation. `runtime_integer_stream.wky` runs 16 deterministic seeds/counts, including zero, unsigned extrema, and array/loop boundaries, at every optimization level. Its checked-in expected values come from `scripts/generate_property_cases.py`, never from compiler output. Run that generator with `--check` to verify the vectors. Known failures must use separate cases, so one failure cannot hide the rest of a multi-input test.
+An `xfail` entry must specify a reason, phase and, where required, a
+narrow diagnostic pattern. An unexpected pass is reported as `XPASS`.
+`--strict` also fails matching expected failures. Keep a known failure in
+its own fixture so other inputs remain checked.
 
-IR files accept `// OPT: 2` and `// FLAGS: --bounds-check=safe`. In particular, a check-elimination test must actually enable checks first. Both a retained dynamic check and an eliminated static check are covered. Output tests accompany code-shape tests; a missing trap alone does not prove a loop was correctly optimized.
+## Find the right suite
 
-### Known gaps are visible
+- [`test_mir_default.py`](../scripts/test_mir_default.py) checks that the
+  plain build and `--check` use MIR and validate its contracts.
+- [`ownership/`](ownership), [`fallible/`](fallible), and [`structs/`](structs)
+  cover source behavior through the default compiler invocation.
+- [`test_stdlib_section5.py`](../scripts/test_stdlib_section5.py) checks
+  the text, file and math modules at O0, O2 and O3.
+- [`struct-readiness.json`](struct-readiness.json) is the independent
+  checklist used by the `structs-and-impls` CTest target.
+- [`mir/`](mir) contains MIR core tests. The
+  [frontend](../scripts/test_mir_frontend.py) and
+  [codegen](../scripts/test_mir_codegen.py) runners check real source input.
+- [`CMakeLists.txt`](../CMakeLists.txt) lists the separate checks for
+  proof tools, interop, reproducible builds, the runtime and tooling.
+- [`future-contracts.json`](future-contracts.json) lists proposed acceptance
+  scenarios. They become executable fixtures as their behavior is defined.
 
-An `xfail` object must state the reason, failure phase, and (where appropriate) a narrow identifying pattern. It may apply to specific optimization levels. A different failure is **FAIL**, and a newly successful contract is **XPASS**, which fails the suite until the obsolete expectation is removed. Results preserve each optimization separately in JSON. `--strict` makes documented XFAILs fail too.
+## Retired contracts
 
-The original aliasing, purity, local escape, slice construction, default bounds, main/argv, embedded NUL, and diagnostic contracts are now required passes. No checked-in executable contract currently uses XFAIL. CTest runs with `--strict`.
+[`retired-contracts.json`](retired-contracts.json) lists cases specific to
+features removed in the MIR transition, including cooperative channels,
+descriptor resize, and dynamic interface views. Both fixture runners
+report these as `UNSUPPORTED` with the reason. The struct audit applies
+the same list to its embedded cases. The original source and expected
+output stay available. An active case with a wrong result, crash or
+unmatched diagnostic still fails.
 
-Additional regression cases cover pointer inference and returns, purity through aliases/calls, escaped aggregate fields and slices, invalid argument indices, empty string comparisons, 5,000-byte literals, debug builds, mutated loop indices, and malformed signatures. The matrix test checks both independently calculated output and removal of redundant stack copies.
-
-The lifetime check analyzes local address flow through SSA values and aggregates, rejecting returned local addresses and direct stores into escaping memory. It conservatively treats pointer-returning calls as potentially returning an argument. This is not the future ownership/checked-pointer system: raw pointer arithmetic, arbitrary FFI retention, heap use-after-free, and data races still require the planned model. Purity permits pointer reads and local mutation; external writes and calls without verified effects are rejected. LLVM infers optimization attributes from bodies.
-
-Legacy tests without output oracles now have explicit expected outputs (generic parameters, operator coverage, tuples). `test_new.wky` no longer reads freed memory: pointer-to-pointer access occurs before free. A future invalid-access test must demand a checked failure, never a particular value from freed memory.
-
-The suite also exercises empty and overlapping slices, negative/upper bounds, short-circuit side effects, wrapping unsigned arithmetic, independently calculated signed division/remainder, argument bytes, and both success/failure of `--test` with `@ignore`.
-
-Attributes use `@name`; contracts cover stacked attributes, public functions and
-SoA structs, misspellings, wrong declaration kinds, and rejection of the former
-hash syntax. Raw malloc contracts exercise aliasing, dereferences, indexing,
-element offsets/differences, null tests, and cleanup at all optimization levels.
-
-The separate `scripts/audit_structs.py` readiness audit reads
-`struct-readiness.json` and returns failure for every unimplemented requirement.
-It is not included in the passing CTest count and never marks a known defect as
-a pass. See [the audit report](../docs/compiler-and-toolchain/struct-readiness.md)
-for verified bugs and missing capabilities.
-
-Declaration contracts require `Type name` for explicit types and
-`let name = expression` for inference. They cover managed and composite types,
-globals, qualified bindings, `for` initializers, aliases, type-like value names,
-and malformed nested delimiters. The tooling suite rejects suffix annotations
-in check/format modes and compares bitcode, IR, and native objects for equivalent
-explicit and inferred bindings at O0/O2/O3. Formatter tests run the formatted
-managed examples against independently specified output.
-Unsigned inference cases include tuple literals and function returns above the
-signed 64-bit range, plus explicit wrapping with signed literal operands and
-deliberate truncation. Their expected values use integer arithmetic modulo the
-target width, independently of the compiler.
-
-## Future language contracts
-
-[future-contracts.json](future-contracts.json) defines setup/action/expected behavior for the proposed pointer, ownership, arena, stability, effect, container, concurrency, error, arithmetic, string, FFI, numerical and tooling features. Each group links to a workload in [the future benchmark plan](../bench/future-contracts.json).
-
-These are **planned acceptance specifications**, not executable compiler tests. They deliberately avoid freezing speculative syntax. They do not count as PASS, XFAIL, or implemented features. Once syntax and diagnostics are defined, promote each scenario to an executable `.wky` case with an independent oracle and remove or link its pending entry. The harness tests check uniqueness, completeness of each scenario, and benchmark links.
-
-Adversarial cases include descriptor reuse and generation exhaustion, accessing metadata after arena destruction, reentrant invalidation during stable access, suspension boundaries, union-payload replacement, allocation failure, locking and transfer, and transitive effects. Implementing only happy paths is insufficient to close a feature.
+MIR ownership cleanup can be checked with the native allocator harness in
+[`test_mir_codegen.py`](../scripts/test_mir_codegen.py). It counts live
+allocations and detects unexpected frees through allocation interposition,
+including on typed error paths.

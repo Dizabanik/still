@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "immutable binding"
+  "diagnostic": "MIR error \\[3\\].*cannot assign to immutable `const` binding 'x'"
 }

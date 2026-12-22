@@ -1,11 +1,9 @@
 struct Cell { i32 number; }
-impl Cell { fn i32 read(self*) { return self.number; } }
+impl Cell { fn i32 read(self) { return self.number; } }
 fn main() {
-    owner<Cell> first = own(1), second = own(1);
-    first[0].number=3;
-    second[0].number=7;
-    ref<Cell> first_view=ref_of(first), second_view=ref_of(second);
-    ref<Cell> view=first_view;
+    [1]Cell first = {Cell{number: 3}}, second = {Cell{number: 7}};
+    []Cell first_view = first[0..1], second_view = second[0..1];
+    []Cell view = first_view;
     i32 total=0;
     for (i64 i=0; i<2; i+=1) {
         total+=view[0].read();

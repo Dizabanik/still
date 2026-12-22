@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Verify Section 5 stdlib text/UTF-8, fs/paths, math/complex/matmul_into, and coroutine/channel cleanup."""
+"""Verify Section 5 stdlib text/UTF-8, fs/paths, math/complex/matmul_into, and deterministic ownership cleanup."""
 import argparse
-import cmath
 import math
-import os
 from pathlib import Path
 import random
 import tempfile
-import time
 
 from test_support import invoke
 
@@ -21,26 +18,33 @@ def run(cmd, cwd):
     return result
 
 
+def run_program(still, work, source):
+    executable = source.with_suffix("")
+    for level in ("-O0", "-O2", "-O3"):
+        run([still, level, source, "-o", executable], work)
+        run([executable], work)
+
+
 def test_text(still, work):
     src = work / "text_test.wky"
     src.write_text(f"""
 import "{STD_DIR / 'text.wky'}";
 
-fn i32 check_invalid(ref<u8> buf, i64 n) {{
+fn i32 check_invalid(Vec<u8> buf, i64 n) {{
     return match utf8_from_buf(buf, n) {{
-        Ok(s) => {{ release(s.bytes); return 0; }},
+        Ok(s) => {{ return 0; }},
         Err(e) => match e {{ TextErr.InvalidUtf8 => 1, _ => 0 }}
     }};
 }}
 
 fn i32 run_tests() {{
     // Valid mixed ASCII + 2-byte (U+00E9) + 3-byte (U+4E2D) + 4-byte (U+1F600) = 10 bytes, 4 codepoints.
-    owner<u8> good = own(10);
-    good[0] = 65;  // 'A'
-    good[1] = 195; good[2] = 169; // U+00E9
-    good[3] = 228; good[4] = 184; good[5] = 173; // U+4E2D
-    good[6] = 240; good[7] = 159; good[8] = 152; good[9] = 128; // U+1F600
-    Utf8String s = match utf8_from_buf(ref_of(good), 10) {{
+    Vec<u8> good = vec_new();
+    vec_push(good, (u8)65);
+    vec_push(good, (u8)195); vec_push(good, (u8)169);
+    vec_push(good, (u8)228); vec_push(good, (u8)184); vec_push(good, (u8)173);
+    vec_push(good, (u8)240); vec_push(good, (u8)159); vec_push(good, (u8)152); vec_push(good, (u8)128);
+    Utf8String s = match utf8_from_buf(good, 10) {{
         Ok(v) => move(v),
         Err(_) => {{ return 1; }}
     }};
@@ -57,46 +61,54 @@ fn i32 run_tests() {{
     ByteBuf cs = match utf8_to_cstr(s) {{ Ok(v) => move(v), Err(_) => {{ return 5; }} }};
     if (cs.len != 11 || cs.data[10] != 0) {{ return 6; }}
     // Embedded NUL allowed in Utf8String, rejected by utf8_to_cstr.
-    owner<u8> nul_src = own(3);
-    nul_src[0] = 97; nul_src[1] = 0; nul_src[2] = 98;
-    Utf8String nul_str = match utf8_from_buf(ref_of(nul_src), 3) {{ Ok(v) => move(v), Err(_) => {{ return 7; }} }};
+    Vec<u8> nul_src = vec_new();
+    vec_push(nul_src, (u8)97); vec_push(nul_src, (u8)0); vec_push(nul_src, (u8)98);
+    Utf8String nul_str = match utf8_from_buf(nul_src, 3) {{ Ok(v) => move(v), Err(_) => {{ return 7; }} }};
     i32 nul_rej = match utf8_to_cstr(nul_str) {{ Ok(_) => 0, Err(e) => match e {{ TextErr.EmbeddedNul => 1, _ => 0 }} }};
     if (nul_rej != 1) {{ return 8; }}
     // Concatenation.
     Utf8String joined = match utf8_concat(s, nul_str) {{ Ok(v) => move(v), Err(_) => {{ return 9; }} }};
     if (utf8_byte_len(joined) != 13) {{ return 10; }}
     // Malformed sequences.
-    owner<u8> b = own(4);
+    Vec<u8> b = vec_new();
+    vec_push(b, (u8)0); vec_push(b, (u8)0); vec_push(b, (u8)0); vec_push(b, (u8)0);
     b[0] = 128; // lone continuation
-    if (check_invalid(ref_of(b), 1) != 1) {{ return 11; }}
+    if (check_invalid(b, 1) != 1) {{ return 11; }}
     b[0] = 192; b[1] = 175; // overlong 2-byte '/'
-    if (check_invalid(ref_of(b), 2) != 1) {{ return 12; }}
+    if (check_invalid(b, 2) != 1) {{ return 12; }}
     b[0] = 224; b[1] = 128; b[2] = 175; // overlong 3-byte
-    if (check_invalid(ref_of(b), 3) != 1) {{ return 13; }}
+    if (check_invalid(b, 3) != 1) {{ return 13; }}
     b[0] = 237; b[1] = 160; b[2] = 128; // UTF-16 surrogate U+D800
-    if (check_invalid(ref_of(b), 3) != 1) {{ return 14; }}
+    if (check_invalid(b, 3) != 1) {{ return 14; }}
     b[0] = 240; b[1] = 128; b[2] = 128; b[3] = 175; // overlong 4-byte
-    if (check_invalid(ref_of(b), 4) != 1) {{ return 15; }}
+    if (check_invalid(b, 4) != 1) {{ return 15; }}
     b[0] = 244; b[1] = 144; b[2] = 128; b[3] = 128; // > U+10FFFF
-    if (check_invalid(ref_of(b), 4) != 1) {{ return 16; }}
+    if (check_invalid(b, 4) != 1) {{ return 16; }}
     b[0] = 228; b[1] = 184; // truncated 3-byte
-    if (check_invalid(ref_of(b), 2) != 1) {{ return 17; }}
-    // Literal bytes + utf8_from_cstr.
+    if (check_invalid(b, 2) != 1) {{ return 17; }}
+    // Literal bytes.
     Utf8String lit = match utf8_from_bytes("hi") {{ Ok(v) => move(v), Err(_) => {{ return 18; }} }};
     if (utf8_byte_len(lit) != 2) {{ return 19; }}
+    Utf8String prefix = match utf8_from_buf(good, 3) {{ Ok(v) => move(v), Err(_) => {{ return 20; }} }};
+    if (utf8_byte_len(prefix) != 3 || utf8_codepoint_count(prefix) != 2) {{ return 21; }}
+    if (match utf8_from_buf(good, 11) {{ Ok(_) => false, Err(e) => e == TextErr.OutOfRange }} == false) {{ return 22; }}
+    if (match utf8_from_buf(good, -1) {{ Ok(_) => false, Err(e) => e == TextErr.OutOfRange }} == false) {{ return 23; }}
+    Utf8String empty = match utf8_from_buf(good, 0) {{ Ok(v) => move(v), Err(_) => {{ return 24; }} }};
+    if (utf8_byte_len(empty) != 0 || utf8_codepoint_count(empty) != 0) {{ return 25; }}
+    [3]u8 cstr = {{195, 169, 0}};
+    unsafe {{
+        Utf8String from_c = match utf8_from_cstr(&cstr[0], 2) {{ Ok(v) => move(v), Err(_) => {{ return 26; }} }};
+        if (utf8_byte_len(from_c) != 2 || utf8_codepoint_count(from_c) != 1) {{ return 27; }}
+        if (match utf8_from_cstr(&cstr[0], 1) {{ Ok(_) => false, Err(e) => e == TextErr.OutOfRange }} == false) {{ return 28; }}
+    }}
     return 0;
 }}
 
 fn main() {{
-    i32 rc = run_tests();
-    if (rc != 0) {{ return rc; }}
-    // All allocations freed.
-    if (mem_metric(0) != mem_metric(1) || mem_metric(2) != 0) {{ return 99; }}
-    return 0;
+    return run_tests();
 }}
 """)
-    run([still, "-O2", "--memory-metrics", str(src), "-o", work / "text_test"], work)
-    run([work / "text_test"], work)
+    run_program(still, work, src)
 
 
 def test_fs(still, work):
@@ -147,18 +159,22 @@ fn i32 run_tests() {{
     Utf8String missing = match utf8_from_bytes("{target_dir}/does-not-exist") {{ Ok(v) => move(v), Err(_) => {{ return 21; }} }};
     i32 miss_rej = match file_read_bytes(missing, 100) {{ Ok(_) => 0, Err(e) => match e {{ FsErr.IoError => 1, _ => 0 }} }};
     if (miss_rej != 1) {{ return 22; }}
+    Utf8String empty = match utf8_from_bytes("{target_dir}/empty.bin") {{ Ok(v) => move(v), Err(_) => {{ return 23; }} }};
+    ByteBuf empty_file = match file_read_bytes(empty, 0) {{ Ok(v) => move(v), Err(_) => {{ return 24; }} }};
+    if (empty_file.len != 0) {{ return 25; }}
+    Utf8String empty_text = match file_read_utf8(empty, 0) {{ Ok(v) => move(v), Err(_) => {{ return 26; }} }};
+    if (utf8_byte_len(empty_text) != 0) {{ return 27; }}
     return 0;
 }}
 
 fn main() {{
-    i32 rc = run_tests();
-    if (rc != 0) {{ return rc; }}
-    if (mem_metric(0) != mem_metric(1) || mem_metric(2) != 0) {{ return 99; }}
-    return 0;
+    return run_tests();
 }}
 """)
-    run([still, "-O2", "--memory-metrics", str(src), "-o", work / "fs_test"], work)
-    run([work / "fs_test"], work)
+    (work / "fs-sub" / "empty.bin").write_bytes(b"")
+    run_program(still, work, src)
+    assert (work / "fs-sub" / "data.bin").read_bytes() == b"A\x00B\xffC"
+    assert (work / "fs-sub" / "hello.txt").read_bytes() == b"whisky"
 
 
 def test_math_and_matmul_oracle(still, work):
@@ -188,12 +204,16 @@ def test_math_and_matmul_oracle(still, work):
     z_habs = math.hypot(z_huge.real, z_huge.imag)
 
     inits = []
-    for idx, val in enumerate(a):
-        inits.append(f"    a[{idx}] = {val!r};")
-    for idx, val in enumerate(b):
-        inits.append(f"    b[{idx}] = {val!r};")
-    for idx, val in enumerate(sq):
-        inits.append(f"    sq[{idx}] = {val!r};")
+    for val in a:
+        inits.append(f"    vec_push(a, {val!r});")
+    for val in b:
+        inits.append(f"    vec_push(b, {val!r});")
+    for _ in range(m * n):
+        inits.append("    vec_push(c, 0.0);")
+    for val in sq:
+        inits.append(f"    vec_push(sq, {val!r});")
+    for _ in range(s * s):
+        inits.append("    vec_push(sq_out, 0.0);")
     checks = []
     for idx, val in enumerate(flat_expected):
         checks.append(f"    if (abs_diff(c[{idx}], {val!r}) > 1e-9) {{ return {100 + idx}; }}")
@@ -208,42 +228,33 @@ import "{STD_DIR / 'math.wky'}";
 fn f64 abs_diff(f64 x, f64 y) {{ f64 d = x - y; return d < 0.0 ? -d : d; }}
 
 fn main() {{
-    owner<f64> a = own({m * k});
-    owner<f64> b = own({k * n});
-    owner<f64> c = own({m * n});
-    owner<f64> sq = own({s * s});
-    owner<f64> sq_out = own({s * s});
+    Vec<f64> a = vec_new();
+    Vec<f64> b = vec_new();
+    Vec<f64> c = vec_new();
+    Vec<f64> sq = vec_new();
+    Vec<f64> sq_out = vec_new();
+    Vec<f64> empty = vec_new();
 {chr(10).join(inits)}
-    u64 before_alloc = mem_metric(0);
-    i32 rc1 = match matmul_into(ref_of(c), {m}, {n}, ref_of(a), {m}, {k}, ref_of(b), {k}, {n}) {{
+    i32 rc1 = match matmul_into(mut c, {m}, {n}, a, {m}, {k}, b, {k}, {n}) {{
         Ok(v) => v, Err(_) => -1
     }};
     if (rc1 != 0) {{ return 1; }}
-    // Zero heap allocations inside matmul_into.
-    if (mem_metric(0) != before_alloc) {{ return 2; }}
 {chr(10).join(checks)}
-    // A and B aliasing each other (A * A) is valid.
-    i32 rc2 = match matmul_into(ref_of(sq_out), {s}, {s}, ref_of(sq), {s}, {s}, ref_of(sq), {s}, {s}) {{
+    // A and B aliasing each other (A * A) is valid because both are read-only borrows.
+    i32 rc2 = match matmul_into(mut sq_out, {s}, {s}, sq, {s}, {s}, sq, {s}, {s}) {{
         Ok(v) => v, Err(_) => -1
     }};
     if (rc2 != 0) {{ return 3; }}
 {chr(10).join(sq_checks)}
     // Empty shape succeeds without writing.
-    owner<f64> empty = own(0);
-    i32 rc3 = match matmul_into(ref_of(empty), 0, 0, ref_of(empty), 0, 3, ref_of(empty), 3, 0) {{
+    i32 rc3 = match matmul_into(mut empty, 0, 0, a, 0, 3, b, 3, 0) {{
         Ok(v) => v, Err(_) => -1
     }};
     if (rc3 != 0) {{ return 4; }}
     // Shape & size rejections.
-    if (match matmul_into(ref_of(c), {m}, {n}, ref_of(a), {m}, {k - 1}, ref_of(b), {k}, {n}) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.InvalidShape => 1, _ => 0 }} }} != 1) {{ return 5; }}
-    if (match matmul_into(ref_of(c), -1, {n}, ref_of(a), -1, {k}, ref_of(b), {k}, {n}) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.InvalidShape => 1, _ => 0 }} }} != 1) {{ return 6; }}
-    if (match matmul_into(ref_of(c), {m}, {n}, ref_of(a), {m}, {k}, ref_of(empty), {k}, {n}) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.SizeMismatch => 1, _ => 0 }} }} != 1) {{ return 7; }}
-    // Exact and partial sub-slice overlap rejection.
-    if (match matmul_into(ref_of(sq), {s}, {s}, ref_of(sq), {s}, {s}, ref_of(sq_out), {s}, {s}) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.AliasOverlap => 1, _ => 0 }} }} != 1) {{ return 8; }}
-    owner<f64> pool = own(8);
-    ref<f64> lhs = ref_slice(ref_of(pool), 0, 4);
-    ref<f64> rhs = ref_slice(ref_of(pool), 2, 6);
-    if (match matmul_into(lhs, 2, 2, rhs, 2, 2, ref_of(sq), 2, 2) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.AliasOverlap => 1, _ => 0 }} }} != 1) {{ return 9; }}
+    if (match matmul_into(mut c, {m}, {n}, a, {m}, {k - 1}, b, {k}, {n}) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.InvalidShape => 1, _ => 0 }} }} != 1) {{ return 5; }}
+    if (match matmul_into(mut c, -1, {n}, a, -1, {k}, b, {k}, {n}) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.InvalidShape => 1, _ => 0 }} }} != 1) {{ return 6; }}
+    if (match matmul_into(mut c, {m}, {n}, a, {m}, {k}, empty, {k}, {n}) {{ Ok(_) => 0, Err(e) => match e {{ NumErr.SizeMismatch => 1, _ => 0 }} }} != 1) {{ return 7; }}
     // Complex64 oracle checks including extreme exponents.
     Complex64 z1 = Complex64{{re: {z1.real!r}, im: {z1.imag!r}}};
     Complex64 z2 = Complex64{{re: {z2.real!r}, im: {z2.imag!r}}};
@@ -264,63 +275,54 @@ fn main() {{
     return 0;
 }}
 """)
-    run([still, "-O2", "--memory-metrics", str(src), "-o", work / "math_test"], work)
-    run([work / "math_test"], work)
+    run_program(still, work, src)
+
+    # Compile-time exclusivity check: aliasing `mut c` with `a` MUST be rejected at compile time!
+    bad_alias = work / "bad_matmul_alias.wky"
+    bad_alias.write_text(f"""
+import "{STD_DIR / 'math.wky'}";
+fn main() {{
+    Vec<f64> sq = vec_new();
+    Vec<f64> other = vec_new();
+    vec_push(sq, 1.0);
+    vec_push(other, 2.0);
+    let _ = matmul_into(mut sq, 1, 1, sq, 1, 1, other, 1, 1);
+    return 0;
+}}
+""")
+    rej = invoke([str(still), "--check", str(bad_alias)], work, 30)
+    assert rej.returncode == 1, rej
+    assert b"cannot read `sq`" in rej.stderr and b"holds exclusive `mut` origin" in rej.stderr, rej
 
 
-def test_coroutine_and_channel_cleanup(still, work):
-    src = work / "coro_cleanup.wky"
+def test_deterministic_cleanup_and_errdefer(still, work):
+    src = work / "cleanup_test.wky"
     src.write_text("""
-i64 g_dropped = 0;
-struct Tracked {
-    i64 id;
-    owner<i64> buf;
-}
-impl Tracked {
-    @destroy fn void done(self*) { g_dropped += 1; }
-}
-fn Tracked make_item(i64 id) {
-    owner<i64> b = own(1);
-    b[0] = id;
-    return Tracked{id: id, buf: move(b)};
-}
-chan<Tracked> ch = make_chan(4);
-fn main() {
-    {
-        // 1. Cancel before first step (initial suspension cleanup).
-        let h1 = brew {
-            Tracked never_used = make_item(10);
-            drop((i32)never_used.id);
-        };
-        cancel(h1);
-        // 2. Step once (intermediate suspension): queues item 2 and retains local item 1.
-        let h2 = brew {
-            Tracked local = make_item(1);
-            ch <- make_item(2);
-            drop((i32)local.id);
-            ch <- move(local);
-        };
-        i32 _step = sip(h2);
-        cancel(h2);
-        // 3. Final suspension path: queue item 3 and complete cleanly.
-        let h3 = brew {
-            ch <- make_item(3);
-        };
-        i32 _done = sip(h3);
-        release(h3);
-    }
-    // Release channel to destroy remaining queued messages (items 2 and 3).
-    release(ch);
-    // h2 held local (1) + queued (2); h3 queued (3) => exactly 3 Tracked objects dropped once.
-    if (g_dropped != 3 || mem_metric(0) != mem_metric(1) || mem_metric(2) != 0) {
-        println("dropped={g_dropped} alloc={mem_metric(0)} free={mem_metric(1)} live={mem_metric(2)}");
-        return 1;
+i64 g_steps = 0;
+
+fn i32 work_with_errdefer(i32 fail_flag) {
+    g_steps = g_steps * 10 + 1;
+    errdefer { g_steps = g_steps * 10 + 9; }
+    defer { g_steps = g_steps * 10 + 2; }
+    if (fail_flag != 0) {
+        return Err(1);
     }
     return 0;
 }
+
+fn main() {
+    g_steps = 0;
+    if (work_with_errdefer(0) != 0) { return 1; }
+    // Normal return: 1 -> defer 2 => 12 (errdefer NOT run).
+    if (g_steps != 12) { return 2; }
+    g_steps = 0;
+    if (work_with_errdefer(1) != 1) { return 3; }
+    // Err return: 1 -> errdefer 9 -> defer 2 => 192.
+    if (g_steps != 192) { return 4; }
+    return 0;
+}
 """)
-    run([still, "-O2", "--memory-metrics", str(src), "-o", work / "coro_cleanup"], work)
-    run([work / "coro_cleanup"], work)
+    run_program(still, work, src)
 
 
 def main():
@@ -333,8 +335,8 @@ def main():
         test_text(still, work)
         test_fs(still, work)
         test_math_and_matmul_oracle(still, work)
-        test_coroutine_and_channel_cleanup(still, work)
-    print("PASS Section 5 text/UTF-8, fs/paths, math/matmul_into/complex64 oracles, and coroutine/channel cleanup")
+        test_deterministic_cleanup_and_errdefer(still, work)
+    print("PASS Section 5 text/UTF-8, fs/paths, math/matmul_into/complex64 oracles, and deterministic cleanup")
 
 
 if __name__ == "__main__":

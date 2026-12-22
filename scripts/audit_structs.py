@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import tempfile
 
-from test_support import invoke
+from test_support import invoke, retired_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -74,13 +74,29 @@ def main():
     manifest = ROOT / 'tests/struct-readiness.json'
     cases = json.loads(manifest.read_text())['cases']
     assert cases and len({case['id'] for case in cases}) == len(cases)
+    retired = {
+        case_id: group['reason']
+        for group in retired_contracts()
+        for case_id in group.get('audit_cases', [])
+    }
     with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs = [pool.submit(audit, compiler, case, opt) for case in cases for opt in (0, 2, 3)]
+        jobs = [
+            pool.submit(audit, compiler, case, opt)
+            for case in cases if case['id'] not in retired
+            for opt in (0, 2, 3)
+        ]
         records = [job.result() for job in jobs]
+    records.extend(
+        {'id': case['id'], 'status': 'UNSUPPORTED', 'reason': retired[case['id']]}
+        for case in cases if case['id'] in retired
+    )
     counts = dict(Counter(record['status'] for record in records))
     for case in cases:
         results = [record for record in records if record['id'] == case['id']]
-        print(case['id'] + ': ' + ', '.join(f"O{r['optimization']} {r['status']}" for r in results))
+        if case['id'] in retired:
+            print(f"{case['id']}: UNSUPPORTED ({retired[case['id']]})")
+        else:
+            print(case['id'] + ': ' + ', '.join(f"O{r['optimization']} {r['status']}" for r in results))
     print(counts)
     report = {'platform': platform.platform(),
               'compiler_sha256': hashlib.sha256(Path(compiler).read_bytes()).hexdigest(),

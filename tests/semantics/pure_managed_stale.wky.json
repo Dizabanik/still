@@ -1,4 +1,4 @@
 {
-  "kind": "trap",
-  "diagnostic": "stale reference"
+  "kind": "reject",
+  "diagnostic": "MIR error \\[5\\].*cannot mutate/move/drop `values` while live binding `view` holds read-only origin"
 }

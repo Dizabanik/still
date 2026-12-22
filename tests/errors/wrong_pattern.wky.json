@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "E0004.*expects 1 bindings"
+  "diagnostic": "MIR error \\[1\\].*pattern 'Some' expects 1 bindings, got 2"
 }

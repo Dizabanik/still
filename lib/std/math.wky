@@ -98,13 +98,14 @@ fn bool check_extent(i64 rows, i64 cols, u64 avail) {
 }
 
 // Computes C = A * B (row-major) into caller-owned C without allocating.
-// Rejects shape mismatches, undersized buffers, and any overlap between C and A or B.
-// Allows A and B to alias each other (e.g., A * A).
+// Non-aliasing between exclusive `mut []f64 c` and read-only `[]f64 a`/`b` is
+// statically guaranteed by wky_mir ownership/origins (`noalias` vs `readonly`),
+// while `a` and `b` may alias each other (e.g., A * A).
 @noalloc
 pub fn result<i32, NumErr> matmul_into(
-    ref<f64> c, i64 c_rows, i64 c_cols,
-    ref<f64> a, i64 a_rows, i64 a_cols,
-    ref<f64> b, i64 b_rows, i64 b_cols
+    mut []f64 c, i64 c_rows, i64 c_cols,
+    []f64 a, i64 a_rows, i64 a_cols,
+    []f64 b, i64 b_rows, i64 b_cols
 ) {
     if (c_rows < 0 || c_cols < 0 || a_rows < 0 || a_cols < 0 || b_rows < 0 || b_cols < 0) {
         return err(NumErr.InvalidShape);
@@ -112,32 +113,24 @@ pub fn result<i32, NumErr> matmul_into(
     if (a_cols != b_rows || c_rows != a_rows || c_cols != b_cols) {
         return err(NumErr.InvalidShape);
     }
-    if (!check_extent(c_rows, c_cols, mem_len(c))
-        || !check_extent(a_rows, a_cols, mem_len(a))
-        || !check_extent(b_rows, b_cols, mem_len(b))) {
+    if (!check_extent(c_rows, c_cols, c.len)
+        || !check_extent(a_rows, a_cols, a.len)
+        || !check_extent(b_rows, b_cols, b.len)) {
         return err(NumErr.SizeMismatch);
     }
-    if (ref_overlaps(c, a) || ref_overlaps(c, b)) {
-        return err(NumErr.AliasOverlap);
+    if (c_rows == 0 || c_cols == 0) { return ok(0); }
+    i64 total_c = c_rows * c_cols;
+    for (i64 idx = 0; idx < total_c; idx += 1) {
+        c[idx] = 0.0;
     }
-    stable(c) {
-        stable(a) {
-            stable(b) {
-                i64 total_c = c_rows * c_cols;
-                for (i64 idx = 0; idx < total_c; idx += 1) {
-                    c[idx] = 0.0;
-                }
-                for (i64 i = 0; i < a_rows; i += 1) {
-                    i64 c_row = i * c_cols;
-                    i64 a_row = i * a_cols;
-                    for (i64 k = 0; k < a_cols; k += 1) {
-                        f64 aik = a[a_row + k];
-                        i64 b_row = k * b_cols;
-                        for (i64 j = 0; j < b_cols; j += 1) {
-                            c[c_row + j] += aik * b[b_row + j];
-                        }
-                    }
-                }
+    for (i64 i = 0; i < a_rows; i += 1) {
+        i64 c_row = i * c_cols;
+        i64 a_row = i * a_cols;
+        for (i64 k = 0; k < a_cols; k += 1) {
+            f64 aik = a[a_row + k];
+            i64 b_row = k * b_cols;
+            for (i64 j = 0; j < b_cols; j += 1) {
+                c[c_row + j] += aik * b[b_row + j];
             }
         }
     }

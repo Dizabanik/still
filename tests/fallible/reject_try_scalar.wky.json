@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "try expects"
+  "diagnostic": "MIR error \\[1\\].*try\\(\\.\\.\\.\\) expects a result<T, E> or option<T> expression"
 }

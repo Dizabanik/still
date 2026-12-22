@@ -8,12 +8,12 @@ pub enum TextErr {
     AllocFailed
 }
 
-pub struct ByteBuf {
+pub unique struct ByteBuf {
     pub owner<u8> data;
     pub i64 len;
 }
 
-pub struct Utf8String {
+pub unique struct Utf8String {
     pub owner<u8> bytes;
     pub i64 len;
 }
@@ -54,7 +54,7 @@ pub fn bool is_valid_utf8([]u8 raw) {
     return true;
 }
 
-pub fn bool is_valid_utf8_ref(ref<u8> raw, i64 n) {
+fn bool is_valid_utf8_owner(owner<u8> raw, i64 n) {
     i64 i = 0;
     while (i < n) {
         u8 b0 = raw[i];
@@ -92,7 +92,7 @@ pub fn bool is_valid_utf8_ref(ref<u8> raw, i64 n) {
 pub fn result<Utf8String, TextErr> utf8_from_bytes([]u8 raw) {
     if (!is_valid_utf8(raw)) { return err(TextErr.InvalidUtf8); }
     i64 n = (i64)raw.len;
-    owner<u8> buf = try_own((u64)n);
+    owner<u8> buf = try_own((u64)(n > 0 ? n : 1));
     if (!allocated(buf)) { return err(TextErr.AllocFailed); }
     for (i64 i = 0; i < n; i += 1) {
         buf[i] = raw[i];
@@ -100,10 +100,17 @@ pub fn result<Utf8String, TextErr> utf8_from_bytes([]u8 raw) {
     return ok(Utf8String{bytes: move(buf), len: n});
 }
 
-pub fn result<Utf8String, TextErr> utf8_from_buf(ref<u8> raw, i64 n) {
-    if (n < 0 || (u64)n > mem_len(raw)) { return err(TextErr.OutOfRange); }
-    if (!is_valid_utf8_ref(raw, n)) { return err(TextErr.InvalidUtf8); }
-    owner<u8> buf = try_own((u64)n);
+pub fn result<Utf8String, TextErr> utf8_from_buf([]u8 raw, i64 n) {
+    if (n < 0 || (u64)n > raw.len) { return err(TextErr.OutOfRange); }
+    return utf8_from_bytes(raw[0..n]);
+}
+
+// The caller must supply the extent of the live allocation. MIR owners
+// carry an address, so this function cannot discover the buffer's length.
+pub unsafe fn result<Utf8String, TextErr> utf8_from_owner(owner<u8> raw, i64 n) {
+    if (n < 0 || !allocated(raw)) { return err(TextErr.OutOfRange); }
+    if (!is_valid_utf8_owner(raw, n)) { return err(TextErr.InvalidUtf8); }
+    owner<u8> buf = try_own((u64)(n > 0 ? n : 1));
     if (!allocated(buf)) { return err(TextErr.AllocFailed); }
     for (i64 i = 0; i < n; i += 1) {
         buf[i] = raw[i];
@@ -118,20 +125,20 @@ pub unsafe fn result<Utf8String, TextErr> utf8_from_cstr(u8* ptr, i64 max_len) {
         n += 1;
     }
     if (n == max_len && ptr[n] != 0) { return err(TextErr.OutOfRange); }
-    owner<u8> buf = try_own((u64)n);
+    owner<u8> buf = try_own((u64)(n > 0 ? n : 1));
     if (!allocated(buf)) { return err(TextErr.AllocFailed); }
     for (i64 i = 0; i < n; i += 1) {
         buf[i] = ptr[i];
     }
-    if (!is_valid_utf8_ref(ref_of(buf), n)) { return err(TextErr.InvalidUtf8); }
+    if (!is_valid_utf8_owner(buf, n)) { return err(TextErr.InvalidUtf8); }
     return ok(Utf8String{bytes: move(buf), len: n});
 }
 
-pub fn i64 utf8_byte_len(@borrow Utf8String* s) {
+pub fn i64 utf8_byte_len(Utf8String s) {
     return s.len;
 }
 
-pub fn i64 utf8_codepoint_count(@borrow Utf8String* s) {
+pub fn i64 utf8_codepoint_count(Utf8String s) {
     i64 count = 0;
     for (i64 i = 0; i < s.len; i += 1) {
         if ((s.bytes[i] & 192) != 128) {
@@ -141,7 +148,7 @@ pub fn i64 utf8_codepoint_count(@borrow Utf8String* s) {
     return count;
 }
 
-pub fn result<i32, TextErr> utf8_codepoint_at_byte(@borrow Utf8String* s, i64 idx) {
+pub fn result<i32, TextErr> utf8_codepoint_at_byte(Utf8String s, i64 idx) {
     if (idx < 0 || idx >= s.len) { return err(TextErr.OutOfRange); }
     u8 b0 = s.bytes[idx];
     if ((b0 & 192) == 128) { return err(TextErr.InvalidUtf8); }
@@ -163,7 +170,7 @@ pub fn result<i32, TextErr> utf8_codepoint_at_byte(@borrow Utf8String* s, i64 id
     return ok(cp);
 }
 
-pub fn result<ByteBuf, TextErr> utf8_to_cstr(@borrow Utf8String* s) {
+pub fn result<ByteBuf, TextErr> utf8_to_cstr(Utf8String s) {
     for (i64 i = 0; i < s.len; i += 1) {
         if (s.bytes[i] == 0) { return err(TextErr.EmbeddedNul); }
     }
@@ -176,9 +183,9 @@ pub fn result<ByteBuf, TextErr> utf8_to_cstr(@borrow Utf8String* s) {
     return ok(ByteBuf{data: move(buf), len: s.len + 1});
 }
 
-pub fn result<Utf8String, TextErr> utf8_concat(@borrow Utf8String* a, @borrow Utf8String* b) {
+pub fn result<Utf8String, TextErr> utf8_concat(Utf8String a, Utf8String b) {
     i64 total = a.len + b.len;
-    owner<u8> buf = try_own((u64)total);
+    owner<u8> buf = try_own((u64)(total > 0 ? total : 1));
     if (!allocated(buf)) { return err(TextErr.AllocFailed); }
     for (i64 i = 0; i < a.len; i += 1) {
         buf[i] = a.bytes[i];

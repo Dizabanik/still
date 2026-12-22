@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "error\\[E0007\\].*pure"
+  "diagnostic": "MIR error \\[10\\].*in bad .*\\x60@pure\\x60 function cannot perform.*global writes"
 }

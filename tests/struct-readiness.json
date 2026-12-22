@@ -206,15 +206,15 @@
       "stdout": "7\n"
     },
     {
-      "id": "checked-reference-associated-call",
+      "id": "mutable-slice-associated-call",
       "kind": "run",
-      "source": "struct Point{i32 value;}\nimpl Point{fn void change(ref<Point> self,i32 value){self[0].value=value;} }\nfn main(){owner<Point> points=own(1);ref<Point> view=ref_of(points);Point.change(view,11);println(\"{points[0].value}\");return 0;}\n",
+      "source": "struct Point { i32 value; }\nimpl Point { fn void change(mut []Point self, i32 value) { self[0].value = value; } }\nfn main() {\n    [1]Point points = {Point{value: 0}};\n    Point.change(mut points, 11);\n    println(\"{points[0].value}\");\n    return 0;\n}\n",
       "stdout": "11\n"
     },
     {
-      "id": "checked-reference-receiver",
+      "id": "indexed-mutating-receiver",
       "kind": "run",
-      "source": "struct Point{i32 value;}\nimpl Point{fn void change(ref<Point> self,i32 value){self[0].value=value;} }\nfn main(){owner<Point> points=own(1);ref<Point> view=ref_of(points);view.change(11);println(\"{points[0].value}\");return 0;}\n",
+      "source": "struct Point { i32 value; }\nimpl Point { fn void change(self*, i32 value) { self.value = value; } }\nfn main() {\n    [1]Point points = {Point{value: 0}};\n    points[0].change(11);\n    println(\"{points[0].value}\");\n    return 0;\n}\n",
       "stdout": "11\n"
     },
     {
@@ -245,7 +245,7 @@
       "id": "borrowed-receiver-global-escape",
       "kind": "reject",
       "source": "struct Cell{i32 value;} Cell* escaped=0; impl Cell{fn void leak(self*){escaped=self;}} fn main(){Cell c={};c.leak();return 0;}",
-      "diagnostic": "E0009.*borrowed receiver"
+      "diagnostic": "MIR error \\[9\\].*cannot store a `view` value with non-empty origins into a global"
     },
     {
       "id": "borrowed-receiver-forward-helper",
@@ -350,7 +350,7 @@
       "id": "generic-ordinary-field-not-embedded",
       "kind": "reject",
       "source": "struct Inner{i32 value;}struct Outer{Inner named;}fn i32 read(T x){return x.value;}fn main(){Outer x={named:Inner{value:7}};println(\"{read(x)}\");return 0;}",
-      "diagnostic": "no field"
+      "diagnostic": "MIR error \\[1\\].*no member 'value' on expression"
     },
     {
       "id": "large-overload-signatures",
@@ -610,7 +610,7 @@
     {
       "id": "generic-instance-key-identity",
       "kind": "run",
-      "source": "struct Box(Value){Value field;}\nstruct i32_ptr { i32 number; }\nstruct Box__i32 { i32 other; }\nstruct $tuple(T){T item; }\nimpl $tuple(T){fn T get(self){return self.item;}}\nfn main(){Box(i32_ptr) wrapped={field:i32_ptr{number:17}};Box(i32*) pointer;Box(i32) ordinary={field:7};Box__i32 user={other:11};$tuple(i32) dollar={item:13};(i32,i32) pair=(19,23);println(\"{wrapped.field.number} {!pointer.field} {ordinary.field} {user.other} {dollar.get()} {pair.1}\");return 0;}\n",
+      "source": "struct Box(Value){Value field;}\nstruct i32_ptr { i32 number; }\nstruct Box__i32 { i32 other; }\nstruct $tuple(T){T item; }\nimpl $tuple(T){fn T get(self){return self.item;}}\nfn main(){Box(i32_ptr) wrapped={field:i32_ptr{number:17}};Box(i32*) pointer = {field: 0};Box(i32) ordinary={field:7};Box__i32 user={other:11};$tuple(i32) dollar={item:13};(i32,i32) pair=(19,23);println(\"{wrapped.field.number} {!pointer.field} {ordinary.field} {user.other} {dollar.get()} {pair.1}\");return 0;}\n",
       "stdout": "17 true 7 11 13 23\n"
     },
     {
@@ -911,13 +911,13 @@
       "id": "c-layout-reject-symbol-collision",
       "kind": "reject",
       "source": "@c_layout struct Pair {i32 a;i32 b;} extern \"c\" fn Pair transform(Pair pair); @c_abi pub fn Pair transform(Pair pair){return pair;} fn main(){return 0;}\n",
-      "diagnostic": "duplicate native function"
+      "diagnostic": "MIR error \\[1\\].*duplicate function definition 'transform'.*symbol collision"
     },
     {
       "id": "c-layout-reject-overloaded-export",
       "kind": "reject",
       "source": "@c_layout struct Pair {i32 a;i32 b;} @c_abi pub fn Pair transform(Pair pair){return pair;} fn i32 transform(i32 number){return number;} fn main(){return 0;}\n",
-      "diagnostic": "must have a unique native symbol"
+      "diagnostic": "MIR error \\[1\\].*duplicate function definition 'transform'.*symbol collision"
     },
     {
       "id": "dynamic-view-stack-subobject-and-array",

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Verify that the default driver checks and builds Whisky through MIR."""
+
+import argparse
+from pathlib import Path
+import tempfile
+
+from test_support import invoke
+
+
+REMOVED_FEATURES = {
+    "cooperative_channel": (
+        "pub fn main() -> i32 { chan<i32> queue = make_chan(1); return 0; }",
+        b"legacy `chan<T>` type has been removed",
+    ),
+    "descriptor_view": (
+        "pub fn main() -> i32 { owner<i32> a = own(1); let v = ref_of(a); return 0; }",
+        b"legacy builtin 'ref_of' has been removed",
+    ),
+    "dynamic_interface": (
+        """interface Read { fn i32 get(self*); }
+struct Cell { i32 number; }
+impl Cell : Read { fn i32 get(self*) { return self.number; } }
+pub fn main() -> i32 { return 0; }
+""",
+        b"legacy dynamic `interface` impl blocks have been removed",
+    ),
+    "native_resource": (
+        "pub fn main() -> i32 { resource item; return 0; }",
+        b"descriptor types have been removed",
+    ),
+    "legacy_set": (
+        "pub fn main() -> i32 { let values = set {1, 2}; return 0; }",
+        b"type has been removed; use `Vec<T>` or fixed arrays",
+    ),
+    "legacy_error_handler": (
+        "pub fn main() -> i32 { filter { press e = 1; } dregs (e) {} return 0; }",
+        b"legacy `filter`/`press` error syntax has been removed",
+    ),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("still", type=Path)
+    still = parser.parse_args().still.resolve()
+
+    with tempfile.TemporaryDirectory(prefix="still-mir-default-") as directory:
+        work = Path(directory)
+        source = work / "sum.wky"
+        source.write_text(
+            """pub fn main() -> i32 {
+    Vec<i32> values = vec_new();
+    vec_push(values, 20);
+    vec_push(values, 22);
+    return values[0] + values[1];
+}
+"""
+        )
+        checked = invoke([str(still), "--check", str(source)], work)
+        assert checked.returncode == 0, checked
+        assert set(work.iterdir()) == {source}, list(work.iterdir())
+
+        # A plain source build must use MIR. The vector operations are
+        # executable MIR operations and this command supplies no MIR flag.
+        built = invoke([str(still), str(source)], work)
+        assert built.returncode == 0, built
+        ran = invoke([str(source.with_suffix(""))], work)
+        assert (ran.returncode, ran.stdout, ran.stderr) == (42, b"", b""), ran
+
+        rejected = work / "moved.wky"
+        rejected.write_text(
+            """pub fn main() -> i32 {
+    owner<i32> first = own(1);
+    owner<i32> second = move(first);
+    return first[0];
+}
+"""
+        )
+        for flags in ([], ["--check"]):
+            failure = invoke([str(still), *flags, str(rejected)], work)
+            assert failure.returncode == 1, failure
+            assert b"owner has already been moved or freed" in failure.stderr, failure
+        assert not rejected.with_suffix("").exists()
+
+        contracted = work / "bad-contract.wky"
+        contracted.write_text(
+            """@boundary
+@ensures(ret == input)
+pub fn changed(u32 input) -> u32 {
+    return 0;
+}
+"""
+        )
+        failure = invoke([str(still), "-c", str(contracted)], work)
+        assert failure.returncode == 1, failure
+        assert b"postcondition @ensures(ret == input)" in failure.stderr, failure
+
+        for name, (body, diagnostic) in REMOVED_FEATURES.items():
+            fixture = work / f"{name}.wky"
+            fixture.write_text(body)
+            failure = invoke([str(still), "--check", str(fixture)], work)
+            assert failure.returncode == 1 and diagnostic in failure.stderr, failure
+
+    print("PASS default MIR build, check-only ownership validation, and automatic contracts")
+
+
+if __name__ == "__main__":
+    main()

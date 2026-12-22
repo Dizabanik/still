@@ -19,7 +19,7 @@ pub enum FsErr {
     InvalidUtf8
 }
 
-pub fn result<Utf8String, FsErr> path_join(@borrow Utf8String* dir, @borrow Utf8String* leaf) {
+pub fn result<Utf8String, FsErr> path_join(Utf8String dir, Utf8String leaf) {
     if (leaf.len == 0) { return err(FsErr.InvalidPath); }
     for (i64 i = 0; i < dir.len; i += 1) {
         if (dir.bytes[i] == 0) { return err(FsErr.EmbeddedNul); }
@@ -61,7 +61,7 @@ pub fn result<Utf8String, FsErr> path_join(@borrow Utf8String* dir, @borrow Utf8
 [3]u8 FS_MODE_WB = {119, 98, 0}; // "wb"
 [3]u8 FS_MODE_RB = {114, 98, 0}; // "rb"
 
-pub fn result<i32, FsErr> file_write_bytes(@borrow Utf8String* path, @borrow ByteBuf* data) {
+pub fn result<i32, FsErr> file_write_bytes(Utf8String path, ByteBuf data) {
     ByteBuf cpath = match utf8_to_cstr(path) {
         Ok(v) => move(v),
         Err(_) => { return err(FsErr.EmbeddedNul); }
@@ -92,7 +92,7 @@ pub fn result<i32, FsErr> file_write_bytes(@borrow Utf8String* path, @borrow Byt
     }
 }
 
-pub fn result<ByteBuf, FsErr> file_read_bytes(@borrow Utf8String* path, i64 max_bytes) {
+pub fn result<ByteBuf, FsErr> file_read_bytes(Utf8String path, i64 max_bytes) {
     if (max_bytes < 0) { return err(FsErr.InvalidPath); }
     ByteBuf cpath = match utf8_to_cstr(path) {
         Ok(v) => move(v),
@@ -122,7 +122,7 @@ pub fn result<ByteBuf, FsErr> file_read_bytes(@borrow Utf8String* path, i64 max_
             fclose(fp);
             return err(FsErr.IoError);
         }
-        owner<u8> buf = try_own((u64)sz);
+        owner<u8> buf = try_own((u64)(sz > 0 ? sz : 1));
         if (!allocated(buf)) {
             fclose(fp);
             return err(FsErr.IoError);
@@ -148,10 +148,16 @@ pub fn result<ByteBuf, FsErr> file_read_bytes(@borrow Utf8String* path, i64 max_
     }
 }
 
-pub fn result<Utf8String, FsErr> file_read_utf8(@borrow Utf8String* path, i64 max_bytes) {
+pub fn result<Utf8String, FsErr> file_read_utf8(Utf8String path, i64 max_bytes) {
     ByteBuf raw = try(file_read_bytes(path, max_bytes));
-    return match utf8_from_buf(ref_of(raw.data), raw.len) {
-        Ok(text) => ok(move(text)),
-        Err(_) => err(FsErr.InvalidUtf8)
-    };
+    unsafe {
+        // file_read_bytes allocated at least raw.len bytes.
+        return match utf8_from_owner(raw.data, raw.len) {
+            Ok(text) => ok(move(text)),
+            Err(error) => match error {
+                TextErr.InvalidUtf8 => err(FsErr.InvalidUtf8),
+                else => err(FsErr.IoError)
+            }
+        };
+    }
 }

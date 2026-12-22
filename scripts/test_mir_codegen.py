@@ -16,7 +16,7 @@ def compile_and_run(name: str, source: str, opt: str = "-O2", expect_exit: int =
         exe = Path(tmp) / "prog"
         src.write_text(source)
         r = subprocess.run(
-            [str(STILL), "--build-mir", "--emit-mir-ir", str(ll), opt, "-o", str(exe), str(src)],
+            [str(STILL), "--emit-ir", str(ll), opt, "-o", str(exe), str(src)],
             capture_output=True,
             text=True,
         )
@@ -89,7 +89,7 @@ pub fn read_two(ref<i32> x, ref<i32> y) -> i32 {
 """
         )
         r = subprocess.run(
-            [str(STILL), "--emit-mir-ir", str(ll), "--emit-mir-obj", str(obj), "-O0", str(src)],
+            [str(STILL), "-c", "--emit-ir", str(ll), "--emit-obj", str(obj), "-O0", str(src)],
             capture_output=True,
             text=True,
         )
@@ -160,7 +160,7 @@ fn bad(take owner<u8> x) -> void {
 """
         )
         r = subprocess.run(
-            [str(STILL), "--build-mir", "-o", str(exe), str(src)],
+            [str(STILL), "-o", str(exe), str(src)],
             capture_output=True,
             text=True,
         )
@@ -181,7 +181,7 @@ pub fn main() -> i32 {
 """
         )
         r = subprocess.run(
-            [str(STILL), "--build-mir", "-O2", "-o", str(exe), str(src)],
+            [str(STILL), "-O2", "-o", str(exe), str(src)],
             capture_output=True,
             text=True,
         )
@@ -306,6 +306,95 @@ pub fn entry() -> i32 {
         expect_min_allocs=2,
     )
 
+    run_leak_check(
+        "result_payload_cleanup",
+        """
+fn value(bool pass) -> result<owner<i32>, i32> {
+    owner<i32> values = own(1);
+    values[0] = 42;
+    if (!pass) { return err(8); }
+    return ok(move(values));
+}
+fn read(bool pass) -> result<i32, i32> {
+    owner<i32> values = try(value(pass));
+    return ok(values[0]);
+}
+pub fn entry() -> i32 {
+    let a = match read(true) { Ok(number) => number, Err(code) => -code };
+    let b = match read(false) { Ok(number) => number, Err(code) => -code };
+    return a - b;
+}
+""",
+        expect_exit=50,
+        expect_min_allocs=2,
+    )
+
+    run_leak_check(
+        "option_payload_cleanup",
+        """
+fn make(bool pass) -> option<owner<i32>> {
+    if (!pass) { return none(); }
+    owner<i32> values = own(1);
+    values[0] = 7;
+    return some(move(values));
+}
+fn read(bool pass) -> option<i32> {
+    owner<i32> values = try(make(pass));
+    return some(values[0]);
+}
+pub fn entry() -> i32 {
+    let a = match read(true) { Some(number) => number, None => -1 };
+    let b = match read(false) { Some(number) => number, None => -1 };
+    return a - b;
+}
+""",
+        expect_exit=8,
+        expect_min_allocs=1,
+    )
+
+    run_leak_check(
+        "owned_error_cleanup",
+        """
+fn fail() -> result<i64, owner<i64>> {
+    owner<i64> error = own(1);
+    error[0] = 19;
+    return err(move(error));
+}
+fn relay() -> result<i64, owner<i64>> {
+    owner<i64> local = own(3);
+    return ok(try(fail()));
+}
+pub fn entry() -> i32 {
+    return match relay() { Ok(_) => 1, Err(error) => (i32)error[0] };
+}
+""",
+        expect_exit=19,
+        expect_min_allocs=2,
+    )
+
+    for name, pair_decl, initializer in (
+        ("partial_literal_cleanup", "struct Pair { owner<i64> first; i64 last; }",
+         "{first: own(1), last: try(fail())}"),
+        ("partial_call_cleanup", "enum Pair { Value(owner<i64>, i64), Empty }",
+         "Pair.Value(own(1), try(fail()))"),
+    ):
+        run_leak_check(
+            name,
+            f"""
+{pair_decl}
+fn fail() -> result<i64, i32> {{ return err(9); }}
+fn make() -> result<i64, i32> {{
+    Pair pair = {initializer};
+    return ok(1);
+}}
+pub fn entry() -> i32 {{
+    return match make() {{ Ok(value) => (i32)value, Err(code) => code }};
+}}
+""",
+            expect_exit=9,
+            expect_min_allocs=1,
+        )
+
     # 9. Dynamic own(n) and negative-size trap
     run_leak_check(
         "dynamic_own_ok",
@@ -339,7 +428,7 @@ fn alloc_n(i32 n) -> i32 {
 pub fn main() -> i32 { return alloc_n(0 - 1); }
 """
         )
-        r = subprocess.run([str(STILL), "--build-mir", "-O2", "-o", str(exe), str(src)],
+        r = subprocess.run([str(STILL), "-O2", "-o", str(exe), str(src)],
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         run = subprocess.run([str(exe)], capture_output=True, text=True)
@@ -368,7 +457,7 @@ pub fn main() -> i32 { return alloc_n(0 - 1); }
         )
         exe = root / "calc"
         r = subprocess.run(
-            [str(STILL), "--emit-mir", "--build-mir", "-O2", "-o", str(exe), str(impl_dir)],
+            [str(STILL), "--emit-mir", "-O2", "-o", str(exe), str(impl_dir)],
             capture_output=True, text=True,
         )
         assert r.returncode == 0, f"pkg build failed:\n{r.stderr}"
@@ -383,11 +472,29 @@ pub fn main() -> i32 { return alloc_n(0 - 1); }
         )
         exe2 = root / "calc2"
         r2 = subprocess.run(
-            [str(STILL), "--build-mir", "-o", str(exe2), str(impl_dir)],
+            [str(STILL), "-o", str(exe2), str(impl_dir)],
             capture_output=True, text=True,
         )
         assert r2.returncode != 0 and "SPEC MIR error [4]" in r2.stderr, r2.stderr
         assert not exe2.exists()
+
+    run_leak_check(
+        "match_cleanup_each_iteration",
+        """
+enum Value { Owned(owner<i64>), Empty }
+pub fn entry() -> i32 {
+    for (i32 i = 0; i < 30; i += 1) {
+        owner<i64> pointer = own(1);
+        Value value = Value.Owned(move(pointer));
+        match move(value) { else => {} }
+    }
+    return 0;
+}
+""",
+        expect_exit=0,
+        expect_min_allocs=30,
+        expect_peak_live=1,
+    )
 
     print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml)")
 
@@ -403,12 +510,13 @@ static void *g_live_ptrs[MAX_SLOTS];
 static long long g_allocs = 0;
 static long long g_frees = 0;
 static long long g_live = 0;
+static long long g_peak_live = 0;
 
 void spy_set_active(int on) {
     g_active = on;
     if (!on) {
-        fprintf(stderr, "ALLOC_STATS allocs=%lld frees=%lld live=%lld\n",
-                g_allocs, g_frees, g_live);
+        fprintf(stderr, "ALLOC_STATS allocs=%lld frees=%lld live=%lld peak_live=%lld\n",
+                g_allocs, g_frees, g_live, g_peak_live);
     }
 }
 
@@ -416,6 +524,7 @@ static void track_add(void *p) {
     if (!g_active || !p) return;
     g_allocs++;
     g_live++;
+    if (g_live > g_peak_live) g_peak_live = g_live;
     for (int i = 0; i < MAX_SLOTS; ++i) {
         if (!g_live_ptrs[i]) { g_live_ptrs[i] = p; return; }
     }
@@ -431,20 +540,36 @@ static void track_remove(void *p) {
     abort();
 }
 
-static void *spy_calloc(size_t n, size_t sz) {
-    void *p = calloc(n, sz);
+#if defined(__APPLE__)
+#define REAL_CALLOC calloc
+#define REAL_REALLOC realloc
+#define REAL_FREE free
+#else
+extern void *__real_calloc(size_t n, size_t sz);
+extern void *__real_realloc(void *ptr, size_t sz);
+extern void __real_free(void *ptr);
+#define REAL_CALLOC __real_calloc
+#define REAL_REALLOC __real_realloc
+#define REAL_FREE __real_free
+#define spy_calloc __wrap_calloc
+#define spy_realloc __wrap_realloc
+#define spy_free __wrap_free
+#endif
+
+void *spy_calloc(size_t n, size_t sz) {
+    void *p = REAL_CALLOC(n, sz);
     track_add(p);
     return p;
 }
-static void *spy_realloc(void *ptr, size_t sz) {
+void *spy_realloc(void *ptr, size_t sz) {
     if (ptr) track_remove(ptr);
-    void *p = realloc(ptr, sz);
+    void *p = REAL_REALLOC(ptr, sz);
     track_add(p);
     return p;
 }
-static void spy_free(void *ptr) {
+void spy_free(void *ptr) {
     if (ptr) track_remove(ptr);
-    free(ptr);
+    REAL_FREE(ptr);
 }
 
 #if defined(__APPLE__)
@@ -470,7 +595,10 @@ int main(void) {
 """
 
 
-def run_leak_check(name: str, source: str, expect_exit: int, expect_min_allocs: int):
+def run_leak_check(
+    name: str, source: str, expect_exit: int, expect_min_allocs: int,
+    expect_peak_live: int | None = None,
+):
     with tempfile.TemporaryDirectory(prefix="wky-mir-leak-") as tmp:
         src = Path(tmp) / "prog.wky"
         obj = Path(tmp) / "prog.o"
@@ -484,14 +612,14 @@ def run_leak_check(name: str, source: str, expect_exit: int, expect_min_allocs: 
         # Compile at -O0 so LLVM does not elide dead calloc/free pairs,
         # exercising every emitted auto-drop instruction at runtime.
         r = subprocess.run(
-            [str(STILL), "--emit-mir-obj", str(obj), "-O0", str(src)],
+            [str(STILL), "-c", "--emit-obj", str(obj), "-O0", str(src)],
             capture_output=True, text=True, timeout=30,
         )
         assert r.returncode == 0, f"{name} compile failed:\n{r.stderr}"
         # Also verify -O2 compiles cleanly.
         obj_o2 = Path(tmp) / "prog_o2.o"
         r_o2 = subprocess.run(
-            [str(STILL), "--emit-mir-obj", str(obj_o2), "-O2", str(src)],
+            [str(STILL), "-c", "--emit-obj", str(obj_o2), "-O2", str(src)],
             capture_output=True, text=True, timeout=30,
         )
         assert r_o2.returncode == 0, f"{name} -O2 compile failed:\n{r_o2.stderr}"
@@ -502,20 +630,25 @@ def run_leak_check(name: str, source: str, expect_exit: int, expect_min_allocs: 
             env["DYLD_INSERT_LIBRARIES"] = str(spy_dylib)
             run = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=10)
         else:
-            subprocess.run(["clang", str(obj), str(spy_c), str(drv_c), "-o", str(exe)], check=True, timeout=30)
+            subprocess.run(
+                ["clang", str(obj), str(spy_c), str(drv_c),
+                 "-Wl,--wrap=calloc,--wrap=realloc,--wrap=free", "-o", str(exe)],
+                check=True, timeout=30,
+            )
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
         assert run.returncode == expect_exit, (
             f"{name} exit={run.returncode} expected={expect_exit}\nSTDERR:\n{run.stderr}"
         )
         assert "DOUBLE_FREE" not in run.stderr, f"{name} double free!\n{run.stderr}"
-        if sys.platform == "darwin":
-            m = [ln for ln in run.stderr.splitlines() if ln.startswith("ALLOC_STATS ")]
-            assert m, f"{name} missing ALLOC_STATS:\n{run.stderr}"
-            parts = dict(kv.split("=") for kv in m[-1].split()[1:])
-            allocs, frees, live = int(parts["allocs"]), int(parts["frees"]), int(parts["live"])
-            assert live == 0, f"{name} leaked memory: {m[-1]}"
-            assert allocs >= expect_min_allocs, f"{name} too few allocs: {m[-1]}"
-            assert frees == allocs, f"{name} mismatched frees: {m[-1]}"
+        stats = [line for line in run.stderr.splitlines() if line.startswith("ALLOC_STATS ")]
+        assert len(stats) == 1, f"{name} expected one ALLOC_STATS line:\n{run.stderr}"
+        parts = dict(field.split("=") for field in stats[0].split()[1:])
+        allocations = int(parts["allocs"])
+        assert int(parts["live"]) == 0, f"{name} leaked memory: {stats[0]}"
+        assert allocations >= expect_min_allocs, f"{name} too few allocations: {stats[0]}"
+        assert int(parts["frees"]) == allocations, f"{name} mismatched frees: {stats[0]}"
+        if expect_peak_live is not None:
+            assert int(parts["peak_live"]) == expect_peak_live, f"{name} wrong peak: {stats[0]}"
 
 
 if __name__ == "__main__":

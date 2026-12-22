@@ -1,51 +1,52 @@
-import stdc;
+fn result<i32, i32> succeeds() {
+    println("f1: trying");
+    return ok(0);
+}
 
-// filter/dregs/press: explicit error slot + handler stack. `press` stores
-// into the innermost active filter's err slot and branches to its dregs
-// block. No unwinding, so nounwind survives on every function.
+fn result<i32, i32> fails() {
+    println("f2: trying");
+    return err(42);
+}
 
-@unsafe
+fn result<i32, i32> inner() {
+    return err(7);
+}
+
+fn result<i32, i32> outer() {
+    match inner() {
+        Ok(_) => {}
+        Err(code) => { println("f3: inner caught {code}"); }
+    }
+    println("f3: back in outer try");
+    return ok(0);
+}
+
+fn result<i32, i32> fails_after_cleanup() {
+    defer println("f5: deferred cleanup");
+    return err(9);
+}
 
 fn i32 main() {
-    // 1. No press: try body runs, catch is skipped.
-    filter {
-        stdc.printf("f1: trying\n");
-    } dregs (e) {
-        stdc.printf("f1: caught %d\n", e);
+    match succeeds() {
+        Ok(_) => {}
+        Err(code) => { println("f1: caught {code}"); }
     }
-    stdc.printf("f1: done\n");
+    println("f1: done");
 
-    // 2. Press with a value: catch runs with the error.
-    filter {
-        stdc.printf("f2: trying\n");
-        press e = 42;
-        stdc.printf("f2: unreachable\n");
-    } dregs (e) {
-        stdc.printf("f2: caught %d\n", e);
+    match fails() {
+        Ok(_) => { println("f2: unreachable"); }
+        Err(code) => { println("f2: caught {code}"); }
     }
-    stdc.printf("f2: done\n");
+    println("f2: done");
 
-    // 3. Nested filters: press targets the innermost.
-    filter {
-        filter {
-            press inner = 7;
-            stdc.printf("f3: unreachable inner\n");
-        } dregs (inner) {
-            stdc.printf("f3: inner caught %d\n", inner);
-        }
-        stdc.printf("f3: back in outer try\n");
-    } dregs (outer) {
-        stdc.printf("f3: outer caught %d\n", outer);
+    match outer() {
+        Ok(_) => {}
+        Err(code) => { println("f3: outer caught {code}"); }
     }
 
-    // 4. press from a helper function is not supported (no unwinding);
-    //    press must appear lexically inside the filter's try block.
-
-    // 5. defer runs when press transfers control.
-    filter {
-        defer stdc.printf("f5: deferred cleanup\n");
-        press err = 9;
-    } dregs (err) {
-        stdc.printf("f5: caught %d\n", err);
+    match fails_after_cleanup() {
+        Ok(_) => {}
+        Err(code) => { println("f5: caught {code}"); }
     }
+    return 0;
 }

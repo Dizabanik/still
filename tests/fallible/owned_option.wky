@@ -3,5 +3,6 @@ fn option<i64> read(bool pass) { owner<i64> p=try(make(pass)); return some(p[0])
 fn main() {
  println("{match read(true) { Some(v)=>v, None=>-1 }}");
  println("{match read(false) { Some(v)=>v, None=>-1 }}");
- println("{mem_metric(2)}"); return 0;
+ // Allocation counts are checked by option_payload_cleanup in mir-codegen.
+ return 0;
 }

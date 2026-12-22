@@ -1,1 +1,15 @@
-alias Buffer=owner<i64>; alias View=ref<i64>; fn i64 read(View p) { return p[0]; } fn main() { Buffer a=own(1); a[0]=19; let r=ref_of(a); let b=move(a); println("{read(r)} {b[0]}"); return 0; }
+alias Buffer = owner<i64>;
+alias View = []i64;
+
+fn i64 read_value(View view) {
+    return view[0];
+}
+
+fn main() {
+    Buffer original = own(1);
+    original[0] = 19;
+    Buffer moved = move(original);
+    View view = read_view(moved);
+    println("{read_value(view)} {moved[0]}");
+    return 0;
+}

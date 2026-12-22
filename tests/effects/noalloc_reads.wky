@@ -1,2 +1,13 @@
-@noalloc fn i64 sum(ref<i64> p) { i64 total=0; stable(p) { for(i64 i=0;i<(i64)mem_len(p);i+=1) { total+=p[i]; } } return total; }
-fn main() { owner<i64> a=own(2); a[0]=4; a[1]=5; println("{sum(ref_of(a))}"); return 0; }
+@noalloc fn i64 sum([]i64 values) {
+    i64 total = 0;
+    for (i64 i = 0; i < (i64)values.len; i += 1) {
+        total += values[i];
+    }
+    return total;
+}
+
+fn main() {
+    [2]i64 values = {4, 5};
+    println("{sum(values)}");
+    return 0;
+}

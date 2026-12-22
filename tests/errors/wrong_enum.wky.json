@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "not in enum"
+  "diagnostic": "MIR error \\[1\\].*variant 'B\\.Second' does not belong to enum 'A'"
 }

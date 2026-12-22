@@ -1,5 +1,6 @@
 """Shared, dependency-free test execution for lit and the standalone runner."""
 import difflib
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,24 @@ import re
 import signal
 import subprocess
 import tempfile
+
+
+TEST_ROOT = Path(__file__).resolve().parents[1] / "tests"
+
+
+@lru_cache(maxsize=1)
+def retired_contracts():
+    return json.loads((TEST_ROOT / "retired-contracts.json").read_text())
+
+
+def retired_fixture_reason(src):
+    if not src.is_relative_to(TEST_ROOT):
+        return None
+    relative = src.relative_to(TEST_ROOT).as_posix()
+    for group in retired_contracts():
+        if relative in group.get("files", []):
+            return group["reason"]
+    return None
 
 
 def environment(extra=None):
@@ -153,6 +172,9 @@ def classify(phase, detail, xfail, opt):
 def run_case(src, still):
     src = Path(src).resolve()
     try:
+        retired = retired_fixture_reason(src)
+        if retired:
+            return [{"status": "UNSUPPORTED", "detail": retired}]
         spec = load_case(src)
         if spec is None:
             return [{"status": "FAIL", "detail": "no output oracle or case manifest"}]

@@ -3,7 +3,7 @@ import stdc;
 
 @unsafe
 
-fn str classify(int n) {
+fn char* classify(int n) {
     if (n < 10) { return "small"; }
     if (n < 100) { return "medium"; }
     return "large";
@@ -11,10 +11,10 @@ fn str classify(int n) {
 
 @unsafe
 
-fn u8 main() {
+fn i32 main() {
     stdc.printf("%s\n", classify(7));
     let bytes = "roast";
-    if (strlen(bytes) == 5) {
+    if (stdc.strlen(bytes) == 5) {
         std.io.puts("len ok\n");
     } else {
         std.io.eputs("len bad\n");
@@ -22,4 +22,5 @@ fn u8 main() {
     }
     stdc.printf("unreachable\n");
     std.process.exit(0);
+    return 1;
 }

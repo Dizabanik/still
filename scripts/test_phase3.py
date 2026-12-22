@@ -4,7 +4,7 @@
      + live cvc5 1.5.0 -> carcara v1.2.0 + holey status rejection
   2. wky-spec-binder Value-ABI, opaque (Inv_M, View_M), and live extern "C" shells
   3. wky_floor.c sealed Fault<Oom>/Fault<Io> & linear WkyFd under ASan+UBSan
-  4. wky_mir reference interpreter differential fuzzing vs still --build-mir -O3
+  4. wky_mir reference interpreter differential fuzzing vs still -O3
   5. Lean 4 Challenge.lean export -> real lean v4.37.0 -> post-elaboration env audit
      -> real con-leche --olean --compare + con-ron --olean --compare
      + negative tests for macro @[implemented_by], transitive @[extern], decide +native,

@@ -1,8 +1,3 @@
-#!/usr/bin/env wky run
-// Typed errors (IDEAS 3): `dregs (ErrType e)` carries a payload struct.
-// Still a plain store + branch -- no unwinding, nounwind survives, zero
-// runtime overhead over the legacy i32 slot.
-
 struct ParseErr {
     i32 code;
     i32 line;
@@ -13,94 +8,93 @@ struct IoErr {
     bool fatal;
 }
 
-@unsafe
+fn result<i32, ParseErr> parse(i32 code, i32 line) {
+    if (code == 0) { return ok(line); }
+    return err(ParseErr{code: code, line: line});
+}
+
+fn result<i32, IoErr> read_file() {
+    return err(IoErr{fd: 9, fatal: true});
+}
+
+fn result<i32, ParseErr> parse_nested() {
+    match parse(7, 1) {
+        Ok(_) => {}
+        Err(inner) => { println("t3: inner code={inner.code}"); }
+    }
+    println("t3: outer try continues");
+    return ok(0);
+}
+
+fn result<i32, ParseErr> read_and_parse() {
+    match read_file() {
+        Ok(_) => {}
+        Err(io) => { println("t5: io fd={io.fd} fatal={((i32)io.fatal)}"); }
+    }
+    println("t5: outer try continues");
+    return ok(0);
+}
+
+fn result<i32, ParseErr> relay(i32 code, i32 line) {
+    return ok(try(parse(code, line)));
+}
+
+fn result<i32, ParseErr> fail_after_cleanup() {
+    defer println("t6: cleanup");
+    return err(ParseErr{code: 11, line: 4});
+}
+
+fn result<i32, u8> small_failure() { return err((u8)200); }
+fn result<i32, f64> ratio_failure() { return err(0.5); }
 
 fn i32 main() {
-    // 1. Typed payload: press a struct, catch it with fields intact.
-    filter {
-        stdc.printf("t1: parsing\n");
-        ParseErr payload = { .code = 3, .line = 17 };
-        press err = payload;
-        stdc.printf("t1: unreachable\n");
-    } dregs (ParseErr err) {
-        stdc.printf("t1: code=%d line=%d\n", err.code, err.line);
+    println("t1: parsing");
+    match parse(3, 17) {
+        Ok(_) => { println("t1: unreachable"); }
+        Err(payload) => { println("t1: code={payload.code} line={payload.line}"); }
     }
-    stdc.printf("t1: done\n");
+    println("t1: done");
 
-    // 2. No press: catch skipped entirely.
-    filter {
-        stdc.printf("t2: ok path\n");
-    } dregs (ParseErr e2) {
-        stdc.printf("t2: caught %d\n", e2.code);
+    match parse(0, 0) {
+        Ok(_) => { println("t2: ok path"); }
+        Err(payload) => { println("t2: caught {payload.code}"); }
+    }
+    match parse_nested() {
+        Ok(_) => {}
+        Err(outer) => { println("t3: outer code={outer.code}"); }
     }
 
-    // 3. Nested typed filters: innermost handler wins.
-    filter {
-        filter {
-            ParseErr p7 = { .code = 7, .line = 1 };
-            press inner = p7;
-        } dregs (ParseErr inner) {
-            stdc.printf("t3: inner code=%d\n", inner.code);
-        }
-        stdc.printf("t3: outer try continues\n");
-    } dregs (ParseErr outer) {
-        stdc.printf("t3: outer code=%d\n", outer.code);
+    result<i32, i32> scalar = err(42);
+    match scalar {
+        Ok(_) => {}
+        Err(code) => { println("t4: legacy {code}"); }
     }
 
-    // 4. Legacy typeless dregs still works (i32 slot).
-    filter {
-        press old = 42;
-    } dregs (old) {
-        stdc.printf("t4: legacy %d\n", old);
+    match read_and_parse() {
+        Ok(_) => {}
+        Err(outer) => { println("t5: unreachable {outer.code}"); }
+    }
+    match relay(5, 99) {
+        Ok(_) => {}
+        Err(up) => { println("t5: rethrown as ParseErr {up.line}"); }
+    }
+    match fail_after_cleanup() {
+        Ok(_) => {}
+        Err(payload) => { println("t6: caught code={payload.code}"); }
     }
 
-    // 5. Different payload types at different nesting levels.
-    filter {
-        filter {
-            IoErr ioerr = { .fd = 9, .fatal = true };
-            press io = ioerr;
-        } dregs (IoErr io) {
-            stdc.printf("t5: io fd=%u fatal=%d\n", io.fd, io.fatal);
-        }
-        stdc.printf("t5: outer try continues\n");
-    } dregs (ParseErr never) {
-        stdc.printf("t5: unreachable %d\n", never.code);
-    }
-    filter {
-        ParseErr uperr = { .code = 5, .line = 99 };
-        press up = uperr;
-    } dregs (ParseErr up) {
-        stdc.printf("t5: rethrown as ParseErr %d\n", up.line);
-    }
-
-    // 6. defer runs before the typed press transfers control.
-    filter {
-        defer stdc.printf("t6: cleanup\n");
-        ParseErr boomerr = { .code = 11, .line = 4 };
-        press boom = boomerr;
-    } dregs (ParseErr boom) {
-        stdc.printf("t6: caught code=%d\n", boom.code);
-    }
-
-    // 7. Typed error through a helper-shaped pattern: build the payload
-    //    from runtime values.
     let base = 100;
-    filter {
-        ParseErr derived = { .code = base + 23, .line = base / 10 };
-        press e = derived;
-    } dregs (ParseErr e) {
-        stdc.printf("t7: runtime payload %d %d\n", e.code, e.line);
+    match relay(base + 23, base / 10) {
+        Ok(_) => {}
+        Err(payload) => { println("t7: runtime payload {payload.code} {payload.line}"); }
     }
-
-    // 8. Scalar payloads: u8 and f64 slots.
-    filter {
-        press small = 200;
-    } dregs (u8 small) {
-        stdc.printf("t8: u8 payload %d\n", ((i32)small));
+    match small_failure() {
+        Ok(_) => {}
+        Err(small) => { println("t8: u8 payload {small}"); }
     }
-    filter {
-        press ratio = 0.5;
-    } dregs (f64 ratio) {
-        stdc.printf("t8: f64 payload %.1f\n", ratio);
+    match ratio_failure() {
+        Ok(_) => {}
+        Err(ratio) => { println("t8: f64 payload {ratio:.1f}"); }
     }
+    return 0;
 }

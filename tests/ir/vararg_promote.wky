@@ -13,5 +13,6 @@ fn i32 main() {
     return 0;
 }
 
-// CHECK: %vararg_prom = sext i16
-// CHECK: %vararg_prom{{[0-9]*}} = zext i8
+// CHECK: [[SIGNED:%[-a-zA-Z0-9._]+]] = sext i16 {{%[-a-zA-Z0-9._]+}} to i32
+// CHECK: [[UNSIGNED:%[-a-zA-Z0-9._]+]] = zext i8 {{%[-a-zA-Z0-9._]+}} to i32
+// CHECK: call i32 (ptr, ...) @printf(ptr {{[^,]+}}, i32 [[SIGNED]], i32 [[UNSIGNED]])

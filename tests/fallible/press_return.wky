@@ -1,2 +1,14 @@
-fn result<i64,i32> check(i64 x) { if (x < 0) { press e = 13; } return ok(x); }
-fn main() { println("{match check(-1) { Ok(v) => v, Err(e) => -(i64)e }}"); return 0; }
+fn result<i64, i32> check(i64 x) {
+    if (x < 0) { return err(13); }
+    return ok(x);
+}
+
+fn result<i64, i32> relay(i64 x) {
+    let value = try(check(x));
+    return ok(value);
+}
+
+fn main() {
+    println("{match relay(-1) { Ok(v) => v, Err(e) => -(i64)e }}");
+    return 0;
+}

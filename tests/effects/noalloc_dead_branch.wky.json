@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "error\\[E0009\\].*kernel -> .*calloc"
+  "diagnostic": "MIR error \\[10\\].*in kernel .*\\x60@noalloc\\x60 function directly or transitively allocates heap memory"
 }

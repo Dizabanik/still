@@ -1,1 +1,1 @@
-{"kind":"reject","diagnostic":"has been moved"}
+{"kind":"reject","diagnostic":"MIR error \\[2\\].*use of `root` rejected: owner has already been moved or freed"}

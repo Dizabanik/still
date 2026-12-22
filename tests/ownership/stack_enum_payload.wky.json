@@ -1,1 +1,1 @@
-{"kind":"reject","diagnostic":"local address may escape"}
+{"kind":"reject","diagnostic":"MIR error \\[4\\].*returned view borrows from local `local`"}

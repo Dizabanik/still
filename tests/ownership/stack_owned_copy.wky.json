@@ -1,1 +1,1 @@
-{"kind":"reject","diagnostic":"an owner cannot be copied"}
+{"kind":"reject","diagnostic":"MIR error \\[2\\].*cannot copy non-Copy owned value"}

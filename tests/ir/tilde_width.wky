@@ -14,5 +14,7 @@ fn i32 main() {
     return 0;
 }
 
-// CHECK: %xor = xor i64 {{%.*}}, -1
+// CHECK: store i64 -1, ptr [[SLOT:%[-a-zA-Z0-9._]+]]
+// CHECK: [[MASK:%[-a-zA-Z0-9._]+]] = load i64, ptr [[SLOT]]
+// CHECK: xor i64 {{%[-a-zA-Z0-9._]+}}, [[MASK]]
 // CHECK-NOT: xor i64 {{%.*}}, 4294967295

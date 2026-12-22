@@ -15,16 +15,16 @@ fn i32 main() {
 
     owner<i64> original = own(1);
     original[0] = 11;
-    let borrowed = ref_of(original);
-    let copied = clone(original);
+    owner<i64> copied = own(1);
+    copied[0] = original[0];
     let moved = move(original);
+    []i64 borrowed = read_view(moved);
     copied[0] = 13;
     println("{moved[0]} {borrowed[0]} {copied[0]}");
 
-    let pool = arena();
-    ref<i64> item = arena_new(pool, 1);
+    owner<i64> item = own(1);
     item[0] = 7;
-    let item_view = item;
+    []i64 item_view = read_view(item);
     [2]i64 values = {17, 19};
     let slice = values[0..2];
     let pair = (number, borrowed);

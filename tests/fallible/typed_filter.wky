@@ -1,6 +1,9 @@
 struct Error { i64 code; }
 fn result<i64,Error> fail() { return err(Error{code:17}); }
 fn main() {
- filter { let v = try(fail()); println("unexpected {v}"); }
- dregs(Error e) { println("{e.code}"); } return 0;
+    match fail() {
+        Ok(v) => { println("unexpected {v}"); }
+        Err(e) => { println("{e.code}"); }
+    }
+    return 0;
 }

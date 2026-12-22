@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "E0010.*has been moved"
+  "diagnostic": "MIR error \\[2\\].*use of `a` rejected: owner has already been moved or freed"
 }
