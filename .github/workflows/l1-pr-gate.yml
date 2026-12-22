@@ -36,9 +36,12 @@ jobs:
           unzip -q /tmp/cvc5.zip -d third_party/cvc5-bin
           curl -fsSL https://github.com/cvc5/ethos/releases/download/ethos-0.3.0/ethos-Linux-x86_64.zip -o /tmp/ethos.zip
           mkdir -p third_party/ethos-bin && unzip -q /tmp/ethos.zip -d third_party/ethos-bin
+          chmod +x third_party/ethos-bin/ethos
           git submodule update --init --depth 1 timbr third_party/cvc5
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
+          LEAN_PREFIX="$("$HOME/.elan/bin/lean" --print-prefix)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          echo "$LEAN_PREFIX/bin" >> "$GITHUB_PATH"
           echo "$(pwd)/third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin" >> "$GITHUB_PATH"
           echo "$(pwd)/third_party/ethos-bin" >> "$GITHUB_PATH"
           echo "WKY_ETHOS_CPC_SIG=$(pwd)/third_party/cvc5/proofs/eo/cpc/Cpc.eo" >> "$GITHUB_ENV"

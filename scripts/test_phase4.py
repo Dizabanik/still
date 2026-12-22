@@ -26,7 +26,9 @@ from pathlib import Path
 STILL = str(Path(sys.argv[1]).resolve())
 ROOT = Path(__file__).resolve().parent.parent
 
-CVC5_CAND = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+_CVC5_MAC = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+_CVC5_LIN = ROOT / "third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin/cvc5"
+CVC5_CAND = _CVC5_MAC if _CVC5_MAC.exists() else _CVC5_LIN
 ETHOS_CAND = ROOT / "third_party/ethos-bin/ethos"
 CPC_SIG_CAND = ROOT / "third_party/cvc5/proofs/eo/cpc/Cpc.eo"
 

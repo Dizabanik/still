@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Part 1 verification suite: signed INT_MIN/-1 UB fix & proof-gated LLVM trap elision."""
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ def tool_env():
     env = os.environ.copy()
     extra = [
         str(ROOT / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin"),
+        str(ROOT / "third_party" / "cvc5-bin" / "cvc5-Linux-x86_64-static" / "bin"),
         str(ROOT / "third_party" / "ethos-bin"),
         "/opt/homebrew/opt/llvm/bin",
     ]
@@ -119,13 +121,15 @@ def test_proved_ir_and_vectorization():
         loop_hdr = [ln for ln in ir0.splitlines() if "define " in ln and "@add_one_loop(" in ln][0]
         assert "noalias" in loop_hdr and "readonly" in loop_hdr, f"missing noalias/readonly: {loop_hdr}"
 
-        # 2. Proved -O3 IR + --strict-cert (cvc5 CPC + Ethos) + --asm-gate!
+        # 2. Proved -O3 IR + --strict-cert (when cvc5+ethos present, else --verify-contracts) + --asm-gate!
+        has_strict = bool(shutil.which("cvc5", path=env["PATH"]) and shutil.which("ethos", path=env["PATH"]))
+        cert_flag = "--strict-cert" if has_strict else "--verify-contracts"
         r3 = run_cmd([
-            str(STILL), "--strict-cert", "--vc-cache-dir", str(cache_dir),
+            str(STILL), cert_flag, "--vc-cache-dir", str(cache_dir),
             "--emit-mir-ir", str(ll3), "--emit-mir-obj", str(obj3),
             "--asm-gate", "-O3", str(src),
         ], env=env)
-        assert r3.returncode == 0, f"proved -O3 --strict-cert --asm-gate failed:\n{r3.stderr}"
+        assert r3.returncode == 0, f"proved -O3 {cert_flag} --asm-gate failed:\n{r3.stderr}"
         ir3 = ll3.read_text()
         assert "with.overflow" not in ir3 and "@wky_trap" not in ir3 and "@abort" not in ir3, ir3
         # Confirm -O3 vectorized add_one_loop into SIMD (<4 x i32> / <8 x i32>)!

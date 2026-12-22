@@ -770,7 +770,9 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         r = run_still(["--verify-contracts", "post_ok.wky"], tmp, {"post_ok.wky": post_ok_src})
         assert r.returncode == 0, f"valid post(...)/old(...) contracts failed:\n{r.stderr}"
-        cvc5_bin = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+        _cvc5_mac = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+        _cvc5_lin = ROOT / "third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin/cvc5"
+        cvc5_bin = _cvc5_mac if _cvc5_mac.exists() else _cvc5_lin
         ethos_bin = ROOT / "third_party/ethos-bin/ethos"
         cpc_sig = ROOT / "third_party/cvc5/proofs/eo/cpc/Cpc.eo"
         if cvc5_bin.exists() and ethos_bin.exists() and cpc_sig.exists():

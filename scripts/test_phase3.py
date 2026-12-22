@@ -34,7 +34,9 @@ ALIVE_RUNNER = str(ROOT / "scripts" / "run_alive2_tv.py")
 AUDIT_SCRIPT = str(ROOT / "scripts" / "wky_lean_env_audit.lean")
 
 # Discover local cloned/installed tool binaries (when present under third_party/ or ~/.elan/bin).
-CVC5_CAND = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+_CVC5_MAC = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+_CVC5_LIN = ROOT / "third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin/cvc5"
+CVC5_CAND = _CVC5_MAC if _CVC5_MAC.exists() else _CVC5_LIN
 CARCARA_CAND = ROOT / "third_party/carcara/target/release/carcara"
 ETHOS_CAND = ROOT / "third_party/ethos-bin/ethos"
 CPC_SIG_CAND = ROOT / "third_party/cvc5/proofs/eo/cpc/Cpc.eo"
@@ -751,7 +753,7 @@ end Whisky.Solution
 
         # Live end-to-end Lean 4.37.0 + post-elaboration env audit + con-leche + con-ron!
         lean_bin = shutil.which("lean", path=env["PATH"])
-        if lean_bin and CON_LECHE_CAND.exists() and CON_RON_CAND.exists():
+        if lean_bin and shutil.which("con-leche", path=env["PATH"]) and shutil.which("con-ron", path=env["PATH"]):
             sys_lp = run([lean_bin, "--print-libdir"], env=env, check=True).stdout.strip()
             lp = f"{td}:{sys_lp}"
             lenv = env.copy()

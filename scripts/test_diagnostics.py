@@ -260,6 +260,9 @@ def test_surface3_asm_gate():
 
 def build_con_agua_wrapper(td: Path):
     """Return path to executable con-agua binary (native on Linux x86-64, or Docker wrapper on macOS)."""
+    env_bin = os.environ.get("WKY_CON_AGUA_BIN")
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
     if not CON_AGUA_CAND.exists():
         return None
     if platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64"):
@@ -380,9 +383,14 @@ def test_surface4_lean_provenance_and_con_agua():
 
             # Live L2 con-leche + con-ron + con-agua --jobs=1 --compare test via `still --qed-leaf --qed-tier L2`!
             lean_prefix = run([lean_bin, "--print-prefix"], env=env, check=True).stdout.strip()
-            leanexport_bin = shutil.which("leanexport", path=env["PATH"]) or str(Path(lean_prefix) / "bin/leanexport")
+            lean_bin_dir = str(Path(lean_prefix) / "bin")
+            if Path(lean_bin_dir).is_dir():
+                lenv["PATH"] = f"{lean_bin_dir}:{lenv['PATH']}"
+            leanexport_bin = shutil.which("leanexport", path=lenv["PATH"]) or str(Path(lean_prefix) / "bin/leanexport")
+            has_leche = bool(shutil.which("con-leche", path=lenv["PATH"]))
+            has_ron = bool(shutil.which("con-ron", path=lenv["PATH"]))
             agua_bin = build_con_agua_wrapper(td)
-            if agua_bin and CON_LECHE_CAND.exists() and CON_RON_CAND.exists() and Path(leanexport_bin).exists():
+            if agua_bin and has_leche and has_ron and Path(leanexport_bin).exists():
                 (td / "ChCone.lean").write_text(
                     "namespace WkyCone\n"
                     "axiom target_thm : ∀ n : Nat, n + 0 = n\n"

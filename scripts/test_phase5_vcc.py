@@ -43,7 +43,9 @@ LEAN_VCC_ROOT = ROOT / "lean"
 
 CON_LECHE_CAND = ROOT / "third_party/con-leche/.lake/build/bin/con-leche"
 CON_RON_CAND = ROOT / "third_party/con-ron/target/release/con-ron"
-CVC5_CAND = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+_CVC5_MAC = ROOT / "third_party/cvc5-bin/cvc5-macOS-arm64-static/bin/cvc5"
+_CVC5_LIN = ROOT / "third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin/cvc5"
+CVC5_CAND = _CVC5_MAC if _CVC5_MAC.exists() else _CVC5_LIN
 ETHOS_CAND = ROOT / "third_party/ethos-bin/ethos"
 CPC_SIG_CAND = ROOT / "third_party/cvc5/proofs/eo/cpc/Cpc.eo"
 ELAN_BIN = Path.home() / ".elan" / "bin"
@@ -915,11 +917,13 @@ pub fn asm_x86_xor64(u64 a, u64 b) -> u64 {
             ], env=lenv, check=True)
             ra_c = run([lean_bin, "--run", AUDIT_SCRIPT, name], env=lenv, check=True)
             assert "AUDIT_OK" in ra_c.stdout and "axioms=3" in ra_c.stdout, (ra_c.stdout, ra_c.stderr)
-            if CON_LECHE_CAND.exists():
-                rcl = run([str(CON_LECHE_CAND), "--olean", f"--search-path={lp}", name], env=lenv, check=True)
+            leche_bin = str(CON_LECHE_CAND) if CON_LECHE_CAND.exists() else shutil.which("con-leche", path=lenv["PATH"])
+            if leche_bin:
+                rcl = run([leche_bin, "--olean", f"--search-path={lp}", name], env=lenv, check=True)
                 assert "accepted" in rcl.stdout, (rcl.stdout, rcl.stderr)
-            if CON_RON_CAND.exists():
-                rcr = run([str(CON_RON_CAND), "--olean", f"--search-path={lp}", name], env=lenv, check=True)
+            ron_bin = str(CON_RON_CAND) if CON_RON_CAND.exists() else shutil.which("con-ron", path=lenv["PATH"])
+            if ron_bin:
+                rcr = run([ron_bin, "--olean", f"--search-path={lp}", name], env=lenv, check=True)
                 assert "accepted" in rcr.stdout, (rcr.stdout, rcr.stderr)
 
         # 3a. Adversarial @asm_verified wrong-answer cheat: valid CT ARM64 bytes returning 0 (`mov x0, xzr`)
