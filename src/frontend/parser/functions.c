@@ -107,6 +107,41 @@ static const char *parse_experiment_expires(Arena *arena, const char *raw) {
 	return out;
 }
 
+static int parse_asm_verified_attr(Arena *arena, const char *raw,
+                                   const char **arch_out, const char **hex_out) {
+	if (!raw) return 0;
+	const char *comma = strchr(raw, ',');
+	if (!comma) return 0;
+	const char *as = raw;
+	while (as < comma && (*as == ' ' || *as == '\t' || *as == '"')) as++;
+	const char *ae = comma;
+	while (ae > as && (ae[-1] == ' ' || ae[-1] == '\t' || ae[-1] == '"')) ae--;
+	size_t alen = (size_t)(ae - as);
+	const char *arch = NULL;
+	if (alen == 5 && !strncmp(as, "arm64", 5)) arch = "arm64";
+	else if (alen == 6 && !strncmp(as, "x86_64", 6)) arch = "x86_64";
+	else return 0;
+	const char *hs = comma + 1;
+	size_t rlen = strlen(hs);
+	char *buf = arena_alloc(arena, rlen + 1);
+	size_t n = 0;
+	for (const char *q = hs; *q; ++q) {
+		if (*q == ' ' || *q == '\t' || *q == '"' || *q == '_' || *q == '\n' || *q == '\r')
+			continue;
+		unsigned char c = (unsigned char)*q;
+		if (c >= '0' && c <= '9') buf[n++] = (char)c;
+		else if (c >= 'a' && c <= 'f') buf[n++] = (char)c;
+		else if (c >= 'A' && c <= 'F') buf[n++] = (char)(c - 'A' + 'a');
+		else return 0;
+	}
+	buf[n] = '\0';
+	if (n == 0 || (n & 1u) != 0) return 0;
+	if (!strcmp(arch, "arm64") && ((n / 2u) % 4u) != 0) return 0;
+	*arch_out = arch;
+	*hex_out = buf;
+	return 1;
+}
+
 void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	Token declaration=p->cur;
 	// Attributes directly above `fn` attach to it: @test, @ignore.
@@ -132,6 +167,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	unsigned attr_lock_level = 0;
 	unsigned long long attr_progress_shards = 0;
 	const char *attr_linearizable = NULL, *attr_shard_struct = NULL;
+	int attr_certified_binary = 0, attr_asm_verified = 0;
+	const char *attr_asm_arch = NULL, *attr_asm_hex = NULL;
 	while (p->cur.type == TOK_ATTRIBUTE) {
 		if (strcmp(p->cur.text, "test") == 0)
 			attr_is_test = 1;
@@ -226,6 +263,18 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 				parser_report_error_code(p, STILL_E_TYPE, "@shard_struct requires a struct name");
 				return;
 			}
+			continue;
+		} else if (!strcmp(p->cur.text,"certified_binary")) {
+			attr_certified_binary = 1;
+		} else if (!strcmp(p->cur.text,"asm_verified")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			if (!parse_asm_verified_attr(p->arena, raw, &attr_asm_arch, &attr_asm_hex)) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@asm_verified requires (arm64|x86_64, \"<hex-machine-bytes>\")");
+				return;
+			}
+			attr_asm_verified = 1;
 			continue;
 		} else if (!strcmp(p->cur.text,"max_stack")) {
 			parser_advance(p);
@@ -620,6 +669,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.progress_class = attr_progress_class;
 	fn_node->data.func.progress_shards = attr_progress_shards;
 	fn_node->data.func.shard_struct_name = attr_shard_struct;
+	fn_node->data.func.is_certified_binary = attr_certified_binary;
+	fn_node->data.func.is_asm_verified = attr_asm_verified;
+	fn_node->data.func.asm_verified_arch = attr_asm_arch;
+	fn_node->data.func.asm_verified_hex = attr_asm_hex;
 	fn_node->data.func.name = func_name;
 	fn_node->data.func.ret_type = ret_type;
 	fn_node->data.func.args = args_head;

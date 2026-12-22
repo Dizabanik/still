@@ -313,6 +313,9 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
             buf_printf(b, "(%llu)", (unsigned long long)a->progress_shards);
     }
     if (a->shard_struct_name) buf_printf(b, ",sstruct=%s", a->shard_struct_name);
+    if (a->is_certified_binary) buf_printf(b, ",certbin=1");
+    if (a->is_asm_verified && a->asm_verified_arch)
+        buf_printf(b, ",asmv=%s:%s", a->asm_verified_arch, a->asm_verified_hex ? a->asm_verified_hex : "");
     if (a->experiment_expires) buf_printf(b, ",exp=%s", a->experiment_expires);
     buf_printf(b, ") {\n");
     if (fn->requires_expr)   buf_printf(b, "  @requires(%s);\n", fn->requires_expr);

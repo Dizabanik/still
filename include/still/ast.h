@@ -249,6 +249,11 @@ struct ASTNode {
 			int progress_class;       /* 0=none, 1=wait_free, 2=lock_free, 3=sharded */
 			unsigned long long progress_shards;
 			const char *shard_struct_name;
+			/* Phase 5: Lean-verified backend (@certified_binary) & @asm_verified */
+			int is_certified_binary;
+			int is_asm_verified;
+			const char *asm_verified_arch;  /* "arm64" or "x86_64" */
+			const char *asm_verified_hex;   /* normalized lowercase hex machine bytes */
 		} func;
 		struct {
 			char *name;

@@ -60,10 +60,59 @@ private partial def collectAxiomsAux (env : Environment) (name : Name)
       deps.foldl (init := (visited, axioms)) fun (v, a) d =>
         collectAxiomsAux env d v a
 
+private partial def stripLambdas : Expr → Expr
+  | .lam _ _ body _ => stripLambdas body
+  | e => e
+
+/-- Lean 4.37 automatically synthesizes `T.ctorIdx` with `@[implemented_by T.ctorIdx._impl]`
+    for every `inductive T`, where `T.ctorIdx._impl` is an `unsafe def` whose body is strictly
+    `fun ... (x : T ...) => getObjTagNat T x`. Allow ONLY that exact compiler-synthesized shape
+    so ordinary inductive types audit cleanly while rejecting any forged `ctorIdx._impl` or
+    user-supplied `unsafe` / `@[implemented_by]`. -/
+private def isGenuineCtorIdxImpl (env : Environment) (name : Name) : Bool :=
+  match name with
+  | .str (.str indName "ctorIdx") "_impl" =>
+    match env.find? indName, env.find? name with
+    | some (.inductInfo _), some ci =>
+      match ci with
+      | .defnInfo d =>
+        if !ci.isUnsafe then false
+        else
+          let body := stripLambdas d.value
+          let fn := body.getAppFn
+          let args := body.getAppArgs
+          match args.toList with
+          | [tyArg, .bvar 0] =>
+            fn.isConstOf `getObjTagNat &&
+            tyArg.getAppFn.isConstOf indName &&
+            tyArg.getAppArgs.all (fun a => a.isBVar)
+          | _ => false
+      | _ => false
+    | _, _ => false
+  | _ => false
+
+private def isGenuineCtorIdx (env : Environment) (name tgt : Name) : Bool :=
+  match name with
+  | .str indName "ctorIdx" =>
+    tgt == Name.str name "_impl" &&
+    (match env.find? indName with | some (.inductInfo _) => true | _ => false) &&
+    isGenuineCtorIdxImpl env tgt
+  | _ => false
+
 private def checkCompiledExec (env : Environment) (name : Name) : List String := Id.run do
   let mut errs : List String := []
+  match name with
+  | .str _ "_unsafe_rec" =>
+    errs := errs.concat s!"unsafe_rec_hijack:{name}"
+  | .str _ "_impl" =>
+    if !isGenuineCtorIdxImpl env name then
+      errs := errs.concat s!"impl_hijack:{name}"
+  | .str _ "_boxed" =>
+    errs := errs.concat s!"boxed_hijack:{name}"
+  | _ => pure ()
   if let some tgt := Compiler.getImplementedBy? env name then
-    errs := errs.concat s!"implemented_by:{name}->{tgt}"
+    if !isGenuineCtorIdx env name tgt then
+      errs := errs.concat s!"implemented_by:{name}->{tgt}"
   if isExtern env name || (getExternAttrData? env name).isSome then
     errs := errs.concat s!"extern:{name}"
   if let some expSym := getExportNameFor? env name then
@@ -73,7 +122,7 @@ private def checkCompiledExec (env : Environment) (name : Name) : List String :=
      (getBuiltinInitFnNameFor? env name).isSome then
     errs := errs.concat s!"initialize:{name}"
   if let some ci := env.find? name then
-    if ci.isUnsafe then
+    if ci.isUnsafe && !isGenuineCtorIdxImpl env name then
       errs := errs.concat s!"unsafe:{name}"
     if ci.isPartial then
       errs := errs.concat s!"partial:{name}"

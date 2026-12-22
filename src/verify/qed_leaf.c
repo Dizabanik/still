@@ -577,7 +577,8 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             "implemented_by", "extern", "csimp", "native_decide",
             "unsafe", "partial", "bv_decide", "run_meta",
             "run_tac", "initialize", "builtin_init", "addDecl", "runParserCategory",
-            "dbg_trace", "dbgTrace", "dbgTraceVal", "dbgTraceIfShared", NULL
+            "dbg_trace", "dbgTrace", "dbgTraceVal", "dbgTraceIfShared",
+            "_unsafe_rec", "_boxed", NULL
         };
         for (int i = 0; bad_compiled[i]; ++i) {
             if (contains_word(clean, bad_compiled[i])) {

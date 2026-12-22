@@ -22,6 +22,7 @@
 #include "still/parser.h"
 #include "still/qed_leaf.h"
 #include "still/spec_binder.h"
+#include "still/wky_vcc.h"
 #include "support/sha256.h"
 #include <timbr.h>
 #include <stdio.h>
@@ -245,6 +246,11 @@ static void usage(const char *prog) {
            "  --emit-mir-ir <path>       verify wky_mir and emit descriptor-free LLVM IR\n"
            "  --emit-mir-obj <path>      verify wky_mir and emit native object via mir_to_llvm\n"
            "  --build-mir                verify wky_mir, lower via mir_to_llvm, and link -o <exe>\n"
+           "  --vcc-obj <path.o>         compile flat wky_mir via zero-LLVM verified backend wky-vcc\n"
+           "  --vcc-arch <arm64|x86_64>  target ISA for --vcc-obj (default: host arch)\n"
+           "  --vcc-format <macho|elf>   object format for --vcc-obj (default: macho on macOS, elf on Linux)\n"
+           "  --vcc-emit-lean <file>     emit Lean 4 per-binary translation certificate for --vcc-obj\n"
+           "  --vcc-only-certified       emit only @certified_binary / @asm_verified functions in --vcc-obj\n"
            "  --manifest <wky.toml>      optional project manifest (recommended for *-spec/*-impl projects)\n"
            "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
            "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
@@ -376,6 +382,20 @@ int main(int argc, char **argv) {
 	const char *delta_file = NULL;
 	const char *today_override = NULL;
 	const char *validate_package = NULL;
+	const char *vcc_obj = NULL;
+	const char *vcc_emit_lean = NULL;
+	int vcc_only_certified = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+	WkyVccArch vcc_arch = WKY_VCC_ARCH_ARM64;
+#else
+	WkyVccArch vcc_arch = WKY_VCC_ARCH_X86_64;
+#endif
+#ifdef __APPLE__
+	WkyVccFormat vcc_format = WKY_VCC_FMT_MACHO;
+#else
+	WkyVccFormat vcc_format = WKY_VCC_FMT_ELF;
+#endif
+	int vcc_format_explicit = 0;
 	int runtime_external = 0;
 	int list_symbols = 0;
 	const char *definition_spec = NULL;
@@ -546,6 +566,25 @@ int main(int argc, char **argv) {
             today_override = argv[++i];
         } else if (strcmp(argv[i], "--validate-package") == 0 && i + 1 < argc) {
             validate_package = argv[++i];
+        } else if (strcmp(argv[i], "--vcc-obj") == 0 && i + 1 < argc) {
+            vcc_obj = argv[++i];
+        } else if (strcmp(argv[i], "--vcc-emit-lean") == 0 && i + 1 < argc) {
+            vcc_emit_lean = argv[++i];
+        } else if (strcmp(argv[i], "--vcc-only-certified") == 0) {
+            vcc_only_certified = 1;
+        } else if (strcmp(argv[i], "--vcc-arch") == 0 && i + 1 < argc) {
+            const char *va = argv[++i];
+            if (!strcmp(va, "arm64") || !strcmp(va, "aarch64")) vcc_arch = WKY_VCC_ARCH_ARM64;
+            else if (!strcmp(va, "x86_64") || !strcmp(va, "amd64")) {
+                vcc_arch = WKY_VCC_ARCH_X86_64;
+                if (!vcc_format_explicit) vcc_format = WKY_VCC_FMT_ELF;
+            } else { fprintf(stderr, "still: --vcc-arch expects arm64 or x86_64\n"); return 2; }
+        } else if (strcmp(argv[i], "--vcc-format") == 0 && i + 1 < argc) {
+            const char *vf = argv[++i];
+            vcc_format_explicit = 1;
+            if (!strcmp(vf, "macho")) vcc_format = WKY_VCC_FMT_MACHO;
+            else if (!strcmp(vf, "elf")) vcc_format = WKY_VCC_FMT_ELF;
+            else { fprintf(stderr, "still: --vcc-format expects macho or elf\n"); return 2; }
         } else if (strncmp(argv[i], "--runtime-mode=", 15) == 0) {
             const char *rm = argv[i] + 15;
             if (!strcmp(rm, "embed")) runtime_external = 0;
@@ -848,7 +887,7 @@ int main(int argc, char **argv) {
 		arena_free(&a);
 		return rc;
 	}
-	if (emit_mir || check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
+	if (emit_mir || check_mir || emit_mir_ir || emit_mir_obj || build_mir || vcc_obj ||
 	    strict_cert || verify_contracts || check_genesis || genesis_file ||
 	    asm_gate || anchor_base || anchor_release || check_concurrency || meter_mesi_func ||
 	    spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func) {
@@ -872,7 +911,7 @@ int main(int argc, char **argv) {
 			mir->package_name = active_pkg.name;
 			mir->is_spec_package = (active_pkg.kind == WKY_PKG_SPEC);
 		}
-		int need_verify = check_mir || emit_mir_ir || emit_mir_obj || build_mir ||
+		int need_verify = check_mir || emit_mir_ir || emit_mir_obj || build_mir || vcc_obj ||
 		                  strict_cert || verify_contracts || check_genesis || genesis_file ||
 		                  asm_gate || anchor_base || anchor_release || check_concurrency ||
 		                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
@@ -1067,6 +1106,41 @@ int main(int argc, char **argv) {
 				return 10 + (int)ist;
 			}
 			printf("interp: %llu\n", (unsigned long long)rval);
+		}
+		if (vcc_obj) {
+			WkyVccConfig vcfg = {
+				.arch = vcc_arch,
+				.format = vcc_format,
+				.proved_no_abort = (verify_contracts || strict_cert) ? 1 : 0,
+				.only_certified = vcc_only_certified
+			};
+			WkyVccReport vrep;
+			char verr[1024] = "";
+			if (!wky_vcc_emit_module(&a, mir, &vcfg, vcc_obj, vcc_emit_lean,
+			                         &vrep, verr, sizeof(verr))) {
+				fprintf(stderr, "still: wky-vcc FAILED: %s\n", verr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			if (asm_gate || strict_cert || check_ct) {
+				WkyAsmReport rep;
+				char aerr[1024] = "";
+				WkyAsmStatus ast = wky_asm_gate_check_file(&a, vcc_obj, mir,
+				                                           max_stack_bytes, check_ct, &rep,
+				                                           aerr, sizeof(aerr));
+				if (ast != WKY_ASM_OK) {
+					fprintf(stderr, "still: wky-vcc asm-gate FAILED (%d): %s\n", (int)ast, aerr);
+					free(expanded);
+					arena_free(&a);
+					return 1;
+				}
+			}
+			printf("wky-vcc: PASS (arch=%s, fmt=%s, funcs=%u, asm_verified=%u, secret=%u, bytes=%zu, sha256=%.16s...)\n",
+			       vcc_arch == WKY_VCC_ARCH_ARM64 ? "arm64" : "x86_64",
+			       vcc_format == WKY_VCC_FMT_MACHO ? "macho" : "elf",
+			       vrep.funcs_emitted, vrep.asm_verified_emitted, vrep.secret_funcs_emitted,
+			       vrep.text_bytes, vrep.text_sha256);
 		}
 		if (emit_mir_ir || emit_mir_obj || build_mir) {
 			mir_elaborate_drops(mir);

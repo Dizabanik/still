@@ -326,19 +326,25 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
             (sa->progress_class == WKY_PROG_SHARDED &&
              (ia->progress_class == WKY_PROG_NONE ||
               (ia->progress_class == WKY_PROG_SHARDED && ia->progress_shards < sa->progress_shards))) ||
-            !str_eq_opt(sa->shard_struct_name, ia->shard_struct_name)) {
+            !str_eq_opt(sa->shard_struct_name, ia->shard_struct_name) ||
+            (sa->is_certified_binary && !ia->is_certified_binary) ||
+            (ia->is_asm_verified && !sa->is_asm_verified) ||
+            (sa->is_asm_verified && (!ia->is_asm_verified ||
+                !str_eq_opt(sa->asm_verified_arch, ia->asm_verified_arch) ||
+                !str_eq_opt(sa->asm_verified_hex, ia->asm_verified_hex)))) {
             fclose(df); free(digest_buf);
             snprintf(err_buf, err_cap,
                      "spec-binder: Assurance Tuple or contract mismatch on '%s'", sf->name);
             return WKY_BIND_ASSURANCE_MISMATCH;
         }
         rep.bound_funcs++;
-        fprintf(df, "fn %s params=%u eff=0x%x space=%d:%llu:%llu:%llu\n",
+        fprintf(df, "fn %s params=%u eff=0x%x space=%d:%llu:%llu:%llu certbin=%d asmv=%d\n",
                 sf->name, sf->param_count, ia->effect_mask,
                 ia->has_space_bounds,
                 (unsigned long long)ia->space_c1,
                 (unsigned long long)ia->space_c2,
-                (unsigned long long)ia->space_c0);
+                (unsigned long long)ia->space_c0,
+                ia->is_certified_binary, ia->is_asm_verified);
     }
 
     /* 3. Closed-world public export boundary: reject extra `pub` / `@boundary` functions in

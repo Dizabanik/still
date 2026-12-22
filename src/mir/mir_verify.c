@@ -480,6 +480,13 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "inline `asm { ... }` is forbidden in verified wky_mir functions",
                      "remove raw inline assembly from verified boundaries and @secret code");
     }
+    /* @asm_verified requires a formal @ensures(...) contract so verified inline machine
+     * bytes cannot smuggle unchecked code past specification verification. */
+    if (fn->assurance.is_asm_verified && !fn->ensures_expr) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "@asm_verified function requires an explicit @ensures(...) specification",
+                     "attach @requires(...) and @ensures(...) for Lean ISA proof obligation");
+    }
     /* Reject `unsafe` blocks directly or transitively inside @secret functions (even at L0!). */
     if (fn->assurance.is_secret &&
         (fn->assurance.has_unsafe || fn->is_unsafe ||

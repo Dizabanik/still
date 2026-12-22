@@ -209,6 +209,12 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
     if (!oa->is_draft && na->is_draft) ADD_ISSUE("added @draft; ");
     if (!oa->is_abort_on_oom && na->is_abort_on_oom) ADD_ISSUE("added @abort_on_oom; ");
     if (oa->is_secret && !na->is_secret) ADD_ISSUE("dropped @secret; ");
+    if (oa->is_certified_binary && !na->is_certified_binary) ADD_ISSUE("dropped @certified_binary; ");
+    if (!oa->is_asm_verified && na->is_asm_verified) ADD_ISSUE("added unapproved @asm_verified; ");
+    else if (oa->is_asm_verified && na->is_asm_verified &&
+             (!oa->asm_verified_hex || !na->asm_verified_hex ||
+              strcmp(oa->asm_verified_hex, na->asm_verified_hex) != 0))
+        ADD_ISSUE("modified @asm_verified machine bytes; ");
     if (oa->max_stack_bytes > 0 && (na->max_stack_bytes == 0 || na->max_stack_bytes > oa->max_stack_bytes))
         ADD_ISSUE("loosened @max_stack (%llu -> %llu); ",
                   oa->max_stack_bytes, na->max_stack_bytes);

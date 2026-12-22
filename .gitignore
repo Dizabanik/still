@@ -74,4 +74,9 @@ Thumbs.db
 /third_party/*
 !/third_party/timbr.LICENSE
 
+# Compiled Lean 4 verification artifacts.
+*.olean
+*.ilean
+*.c.lean
+
 # Do not ignore *.out: tests/*.wky.out are byte-exact output fixtures.

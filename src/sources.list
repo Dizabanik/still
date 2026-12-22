@@ -47,6 +47,7 @@ src/backend/scope.c
 src/backend/types/layout.c
 src/backend/types/overloads.c
 src/backend/types/registry.c
+src/backend/wky_vcc.c
 src/driver/format.c
 src/driver/imports.c
 src/driver/main.c

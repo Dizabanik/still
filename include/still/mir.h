@@ -248,6 +248,11 @@ typedef struct MirAssurance {
     WkyProgressClass progress_class;
     uint64_t progress_shards;
     const char *shard_struct_name;
+    /* Phase 5: Verified backend wky-vcc & @asm_verified escape valve */
+    int is_certified_binary;
+    int is_asm_verified;
+    const char *asm_verified_arch;
+    const char *asm_verified_hex;
 } MirAssurance;
 
 enum {

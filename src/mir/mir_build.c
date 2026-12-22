@@ -1443,6 +1443,12 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
     fn->assurance.progress_shards = node->data.func.progress_shards;
     fn->assurance.shard_struct_name = node->data.func.shard_struct_name
         ? arena_strdup(arena, node->data.func.shard_struct_name) : NULL;
+    fn->assurance.is_certified_binary = node->data.func.is_certified_binary;
+    fn->assurance.is_asm_verified = node->data.func.is_asm_verified;
+    fn->assurance.asm_verified_arch = node->data.func.asm_verified_arch
+        ? arena_strdup(arena, node->data.func.asm_verified_arch) : NULL;
+    fn->assurance.asm_verified_hex = node->data.func.asm_verified_hex
+        ? arena_strdup(arena, node->data.func.asm_verified_hex) : NULL;
     if (node->data.func.is_boundary) {
         /* Zero-boilerplate strict defaults on `@boundary`. */
         fn->assurance.is_boundary = 1;
