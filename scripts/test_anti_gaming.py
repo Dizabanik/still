@@ -927,7 +927,63 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode != 0 and "non-scalar cast" in r.stderr, r.stderr
 
-    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2+3+4 transitive-alloc/forged-Err/rollback/asm/unsafe/dup-fn+overloads/array-OOB/globals/post+old/Err-bypass/space-drop/non-scalar-cast)")
+        # 20. Round 5 red-team regressions:
+        # (a) @secret forbids direct or transitive `thread_send` exfiltration
+        r = run_still(
+            ["--check-mir", "secret_send_direct.wky"], tmp,
+            {
+                "secret_send_direct.wky": (
+                    "@secret\n@noalloc\n"
+                    "pub fn f(u32 key) -> void { thread_send((u64)key); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "thread_send" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "secret_send_trans.wky"], tmp,
+            {
+                "secret_send_trans.wky": (
+                    "fn exfil(u64 x) -> void { thread_send(x); }\n"
+                    "@secret\n@noalloc\n"
+                    "pub fn f(u32 key) -> void { exfil((u64)key); }\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "thread_send" in r.stderr, r.stderr
+
+        # (b) Dynamic `i32 code = 0; return Err(code);` is clamped to non-zero (1) in MIR
+        #     and independently verified non-zero by SMT contract_check (can never forge Ok(0)!)
+        err_dyn_src = (
+            "@strong_fault_rollback\n"
+            "pub fn f(i32 c) -> i32 {\n"
+            "    return Err(c);\n"
+            "}\n"
+        )
+        r = run_still(["--verify-contracts", "err_dyn_zero.wky"], tmp, {"err_dyn_zero.wky": err_dyn_src})
+        assert r.returncode == 0, f"clamped dynamic Err(c) failed SMT non-zero check:\n{r.stderr}"
+        r = run_still(["--interp-func", "f", "--interp-args", "0", "err_dyn_zero.wky"], tmp,
+                      {"err_dyn_zero.wky": err_dyn_src})
+        assert r.returncode == 0 and "interp: 1" in r.stdout, (r.returncode, r.stdout, r.stderr)
+        r = run_still(["--interp-func", "f", "--interp-args", "7", "err_dyn_zero.wky"], tmp,
+                      {"err_dyn_zero.wky": err_dyn_src})
+        assert r.returncode == 0 and "interp: 7" in r.stdout, (r.returncode, r.stdout, r.stderr)
+
+        # (c) 1-arg `extern fn` lowers cleanly with exact LLVM parameter signature
+        r = run_still(
+            ["--emit-mir-ir", str(tmp / "ext1.ll"), "ext1.wky"], tmp,
+            {
+                "ext1.wky": (
+                    "extern fn ext_sink(u32 x) -> void;\n"
+                    "pub fn caller(u32 v) -> void { ext_sink(v); }\n"
+                )
+            },
+        )
+        assert r.returncode == 0, f"1-arg extern fn LLVM lowering failed:\n{r.stderr}"
+        ext_ir = (tmp / "ext1.ll").read_text()
+        assert "declare void @ext_sink(i32" in ext_ir and "call void @ext_sink(i32" in ext_ir, ext_ir
+
+    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2-5 full regression suite)")
 
 
 if __name__ == "__main__":

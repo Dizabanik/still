@@ -703,7 +703,12 @@ end Whisky.Solution
                     "run_cmd pure ()",
                     "run_elab pure ()",
                     "Lean.ofReduceNat",
-                    "opaque hidden_val : Nat"]:
+                    "opaque hidden_val : Nat",
+                    "import\n  Lean.Compiler.ImplementedByAttr",
+                    "import\n  Lean.Elab.Command",
+                    "import\n  Init.Meta",
+                    "@[command_elab Lean.Parser.Command.print]\ndef h : Nat := 0",
+                    "def x := Compiler.implementedByAttr.setParam"]:
             cf = td / "bad_cmp.lean"
             cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
             assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok

@@ -245,6 +245,34 @@ static int mir_func_has_global_access(const MirModule *m, const MirFunc *fn) {
     return hit;
 }
 
+/* Transitive check for thread_send (MIR_OP_SEND) — forbidden in @secret functions! */
+static int has_thread_send_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+    if (!fn || !taint_visited_add(visited, fn)) return 0;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_SEND) return 1;
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                if (callee && has_thread_send_dfs(m, callee, visited)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mir_func_has_thread_send(const MirModule *m, const MirFunc *fn) {
+    TaintVisited visited;
+    visited.items = visited.inline_buf;
+    visited.count = 0;
+    visited.cap = 256;
+    visited.heap_owned = 0;
+    int hit = has_thread_send_dfs(m, fn, &visited);
+    if (visited.heap_owned) free(visited.items);
+    return hit;
+}
+
 static int block_in_cfg_loop(const MirFunc *fn, uint32_t start_bb) {
     uint32_t bc = fn->block_count;
     if (start_bb >= bc || bc > 1024) return bc > 1024;
@@ -465,6 +493,12 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                      "@secret function cannot access or mutate module globals (directly or transitively)",
                      "pass secret data explicitly through verified parameters");
+    }
+    /* Reject direct or transitive thread_send inside @secret functions (channel exfiltration). */
+    if (fn->assurance.is_secret && mir_func_has_thread_send(m, fn)) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "@secret function cannot perform thread_send (directly or transitively; secret channel exfiltration forbidden)",
+                     "keep secret values strictly within constant-time boundaries");
     }
     /* Transitive @fallible_alloc check: forbid direct OR transitive trapping own()/heap()! */
     if (fn->assurance.is_fallible_alloc && mir_func_has_trapping_alloc(m, fn)) {

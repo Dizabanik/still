@@ -1065,6 +1065,24 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                     }
                 }
             }
+            /* Soundness: dynamic `return Err(code)` must prove error code != 0 (prevents
+             * forging Ok(0) via `i32 code = 0; return Err(code);` bypassing `out` init!). */
+            if (t->has_ret_path) {
+                DxSort esort;
+                if (t->ret_path.proj_count == 0 && t->ret_path.root_local < lc &&
+                    state[t->ret_path.root_local].valid &&
+                    bv_int_sort(fn->ret_type, &esort) && esort.kind == DX_SORT_BV) {
+                    const char *cs = coerce_sym_bv(arena, state[t->ret_path.root_local], esort);
+                    if (cs) {
+                        PUSH_OB(pc_sym, fmt_arena(arena, "(distinct %s (_ bv0 %u))", cs, esort.width),
+                                t->line, "Err(code) error code may be 0 (forging Ok(0) forbidden)");
+                    } else {
+                        PUSH_OB(pc_sym, "false", t->line, "Err(code) error code sort unmodeled (must be non-zero)");
+                    }
+                } else {
+                    PUSH_OB(pc_sym, "false", t->line, "Err(code) error code is unmodeled; cannot prove non-zero");
+                }
+            }
             /* Soundness: a non-Result/Fault function declaring @ensures(...) (without @unique_mod(OkEq))
              * MUST NOT bypass its postcondition by executing `return Err(...)`! */
             MirTypeKind rk = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;

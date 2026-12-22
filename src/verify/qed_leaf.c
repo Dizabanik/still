@@ -109,8 +109,8 @@ static int contains_forbidden_import(const char *text) {
     while ((p = strstr(p, "import")) != NULL) {
         int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]);
         const char *q = p + 6;
-        if (left_ok && (*q == ' ' || *q == '\t')) {
-            while (*q == ' ' || *q == '\t') q++;
+        if (left_ok && isspace((unsigned char)*q)) {
+            while (*q && isspace((unsigned char)*q)) q++;
             for (int i = 0; banned[i]; ++i) {
                 size_t bl = strlen(banned[i]);
                 if (strncmp(q, banned[i], bl) == 0 &&
@@ -595,7 +595,10 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 "modifyEnv", "setEnv", "IO", "System",
                 "mkStr1", "mkSimple",
                 "byAsSorry", "proofAsSorry", "native", "BVDecide",
-                "bv_normalize", "meta", "run_cmd", "run_elab", "opaque", NULL
+                "bv_normalize", "meta", "run_cmd", "run_elab", "opaque",
+                "command_elab", "term_elab", "tactic_elab", "attr_elab",
+                "implementedByAttr", "CommandElab", "TermElab",
+                "setParam", "initFn", "Lean.Elab", "Lean.Compiler", NULL
             };
             for (int i = 0; bad_l0_meta[i]; ++i) {
                 if (contains_word(clean, bad_l0_meta[i])) {

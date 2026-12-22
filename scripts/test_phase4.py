@@ -910,6 +910,79 @@ pub fn cheat(mut u64 a, mut u64 b) -> u64 {
     return bv;
 }
 """),
+            ("round5_sharded_helper_spinlock", "violates sharded isolation", """\
+u64 g_mtx = 0;
+fn spin_lock() -> void {
+    bool ok = false;
+    while (!ok) { ok = atomic_cas_acqrel(g_mtx, 0, 1); }
+}
+fn spin_unlock() -> void { atomic_store_rel(g_mtx, 0); }
+@align(64) unique struct S { u64 lock_word; u64 bal; }
+@boundary @effects(sync) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
+pub fn cheat(u64 id, mut u64 b, u64 d) -> u64 {
+    u64 s = id & 15;
+    spin_lock();
+    lock_acquire(1, s);
+    b = b + d;
+    u64 snap = b;
+    lock_release(1, s);
+    spin_unlock();
+    return snap;
+}
+"""),
+            ("round5_sharded_global_atomic_store", "accesses global atomic state", """\
+u64 g_spy = 0;
+@align(64) unique struct S { u64 lock_word; u64 bal; }
+@boundary @effects(sync) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
+pub fn cheat(u64 id, mut u64 b, u64 d) -> u64 {
+    u64 s = id & 15;
+    lock_acquire(1, s);
+    b = b + d;
+    u64 snap = b;
+    atomic_store_rel(g_spy, snap);
+    lock_release(1, s);
+    return snap;
+}
+"""),
+            ("round5_lockfree_helper_global_arg", "passes module global", """\
+u64 g_seq_mtx = 0;
+fn m_acq(mut u64 lk) -> void {
+    bool ok = false;
+    while (!ok) {
+        u64 v = atomic_load_acq(lk);
+        ok = atomic_cas_acqrel(lk, v, v ^ 1);
+    }
+}
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    m_acq(mut g_seq_mtx);
+    u64 res = 0;
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        res = old + 1;
+        done = atomic_cas_acqrel(seq, old, res);
+    }
+    linearize(s);
+    return res;
+}
+"""),
+            ("round5_lockfree_global_atomic_store", "performs atomic_store on global/helper target", """\
+u64 g_lk = 0;
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 res = 0;
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        res = old + 1;
+        done = atomic_cas_acqrel(seq, old, res);
+    }
+    atomic_store_rel(g_lk, 0);
+    linearize(s);
+    return res;
+}
+"""),
         ]
         for name, expected, src in cheats:
             p = td / f"{name}.wky"

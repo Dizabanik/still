@@ -798,6 +798,13 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                     const MirFunc *sub = mir_find_func(mod, in->callee_name);
                     for (uint32_t ai = 0; sub && ai < in->arg_count; ++ai) {
                         uint32_t rl = in->args[ai].path.root_local;
+                        if (rl < fn->local_count && fn->locals[rl].is_global) {
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: @progress(%s) '%s' (line %u) passes module global `%s` to helper '%s' (disguised global spinlock / hidden lock state rejected)",
+                                     is_wf ? "wait_free" : "lock_free", fn->name, in->line,
+                                     fn->locals[rl].name, in->callee_name);
+                            return WKY_CONC_LOCK_FREE_VIOLATION;
+                        }
                         if (rl < fn->local_count && is_mut_param[rl] &&
                             callee_writes_param_any(mod, sub, ai, 0)) {
                             snprintf(err_buf, err_cap,
@@ -1166,9 +1173,9 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
         }
     }
 
-    /* Reject ANY `atomic_store` on a shared `mut` parameter inside @progress(lock_free)
-     * (even if the function also has a CAS loop on another variable — kills lost-update races). */
-    if (require_lin) {
+    /* Reject ANY `atomic_store` inside @progress(lock_free) (either on a shared `mut`
+     * parameter OR on a module global — kills lost-update races and disguised spinlock unlocks!). */
+    {
         unsigned char *mp = arena_alloc(arena, fn->local_count ? fn->local_count : 1);
         memset(mp, 0, fn->local_count ? fn->local_count : 1);
         for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
@@ -1179,11 +1186,19 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
             for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
                 const MirInst *in = &fn->blocks[b].insts[ii];
                 if (in->op == MIR_OP_ATOMIC_STORE && in->has_dst_path &&
-                    in->dst_path.root_local < fn->local_count && mp[in->dst_path.root_local]) {
-                    snprintf(err_buf, err_cap,
-                             "concurrency: @progress(lock_free) '%s' (line %u) performs atomic_store on shared mut parameter `%s` (lost-update race / unlocked write rejected)",
-                             fn->name, in->line, fn->locals[in->dst_path.root_local].name);
-                    return WKY_CONC_LOCK_FREE_VIOLATION;
+                    in->dst_path.root_local < fn->local_count) {
+                    if (mp[in->dst_path.root_local]) {
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: @progress(lock_free) '%s' (line %u) performs atomic_store on shared mut parameter `%s` (lost-update race / unlocked write rejected)",
+                                 fn->name, in->line, fn->locals[in->dst_path.root_local].name);
+                        return WKY_CONC_LOCK_FREE_VIOLATION;
+                    }
+                    if (fn->locals[in->dst_path.root_local].is_global || !require_lin) {
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: @progress(lock_free) '%s' (line %u) performs atomic_store on global/helper target `%s` (disguised spinlock unlock rejected)",
+                                 fn->name, in->line, fn->locals[in->dst_path.root_local].name);
+                        return WKY_CONC_LOCK_FREE_VIOLATION;
+                    }
                 }
             }
         }
@@ -1254,6 +1269,62 @@ static int extract_z3_val(const char *ce_str, const char *var_name, DxSort sort,
     return i > 0;
 }
 
+/* Interprocedural anti-global-spinlock check for @progress(sharded(K)):
+ * forbids direct or transitive loops, recursion, atomic CAS, or atomic operations
+ * targeting module globals (catches `spin_lock()` / `spin_unlock()` global mutex wrappers). */
+static int sharded_forbidden_dfs(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                                 const MirFunc **stack, uint32_t depth,
+                                 char *why_buf, size_t why_cap) {
+    if (!fn) return 0;
+    for (uint32_t i = 0; i < depth; ++i) {
+        if (stack[i] == fn) {
+            snprintf(why_buf, why_cap, "recursive helper '%s' (disguised spinlock rejected)", fn->name);
+            return 1;
+        }
+    }
+    if (depth >= 16) {
+        snprintf(why_buf, why_cap, "excessive call depth at '%s' (fail-closed)", fn->name);
+        return 1;
+    }
+    stack[depth] = fn;
+    uint32_t bc = fn->block_count;
+    if (depth > 0 && bc > 0) {
+        unsigned char *col = arena_alloc(arena, bc);
+        memset(col, 0, bc);
+        uint32_t bs[4], bd[4], bn = 0;
+        cfg_find_back_edges(fn, 0, col, bs, bd, &bn, 4);
+        if (bn > 0) {
+            snprintf(why_buf, why_cap, "callee '%s' contains a loop (disguised global spinlock rejected)", fn->name);
+            return 1;
+        }
+    }
+    for (uint32_t b = 0; b < bc; ++b) {
+        for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
+            const MirInst *in = &fn->blocks[b].insts[ii];
+            if (in->op == MIR_OP_ATOMIC_CAS) {
+                snprintf(why_buf, why_cap, "'%s' (line %u) executes atomic_cas (disguised global spinlock rejected)",
+                         fn->name, in->line);
+                return 1;
+            }
+            if ((in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_LOAD) &&
+                ((in->has_dst_path && in->dst_path.root_local < fn->local_count &&
+                  fn->locals[in->dst_path.root_local].is_global) ||
+                 (in->has_src_path && in->src_path.root_local < fn->local_count &&
+                  fn->locals[in->src_path.root_local].is_global))) {
+                snprintf(why_buf, why_cap, "'%s' (line %u) accesses global atomic state (global lock/state forbidden in sharded boundary)",
+                         fn->name, in->line);
+                return 1;
+            }
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(mod, in->callee_name);
+                if (callee && sharded_forbidden_dfs(arena, mod, callee, stack, depth + 1, why_buf, why_cap))
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
                                         const MirFunc *fn,
                                         FnLockSummary *summaries, uint32_t sum_n,
@@ -1298,6 +1369,18 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
                  "concurrency: @progress(sharded(%llu)) '%s' acquires an unsharded global lock (anti-global-mutex)",
                  (unsigned long long)K, fn->name);
         return WKY_CONC_SHARD_GLOBAL_LOCK;
+    }
+
+    /* 2b. Interprocedural anti-global-spinlock check (blocks `spin_lock()`/`spin_unlock()` helpers). */
+    {
+        const MirFunc *sstack[16];
+        char why[256] = "";
+        if (sharded_forbidden_dfs(arena, mod, fn, sstack, 0, why, sizeof(why))) {
+            snprintf(err_buf, err_cap,
+                     "concurrency: @progress(sharded(%llu)) '%s' violates sharded isolation via %s",
+                     (unsigned long long)K, fn->name, why);
+            return WKY_CONC_SHARD_GLOBAL_LOCK;
+        }
     }
 
     /* Locate the actual sharded MIR_OP_LOCK_ACQUIRE instruction(s) and extract exact SSA shard expr. */

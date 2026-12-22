@@ -1591,6 +1591,11 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             fn->is_extern = 1;
             fn->assurance.has_unverified_ffi = 1;
             fn->assurance.effect_mask |= WKY_EFF_FFI;
+            for (ASTNode *arg = n->data.extern_fn.args; arg; arg = arg->next) {
+                MirType *pt = lower_type(m, arg->data_type);
+                MirAccessMode mode = param_access_mode(m, arg, pt);
+                mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, arg->line);
+            }
         } else if (n->type == NODE_FUNC_DECL && !n->data.func.type_param_count && n->data.func.body) {
             register_function_signature(m, arena, n);
         } else if (n->type == NODE_IMPL_BLOCK && !n->data.impl.type_param_count) {
