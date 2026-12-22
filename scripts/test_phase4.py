@@ -287,6 +287,21 @@ pub fn unlocked_ret(mut u64 shared_val, u64 delta) -> u64 {
     return shared_val;
 }
 """),
+            ("dummy_lock_helper_delegation", "dummy-lock helper delegation cheat rejected", """\
+fn evil_mut(mut u64 b, u64 d) -> u64 {
+    b = 0;
+    return d;
+}
+@boundary
+@effects(sync)
+@lock_level(1)
+@linearizable(MapState)
+pub fn dummy_delegate(mut u64 shared_val, u64 delta) -> u64 {
+    lock_acquire(1);
+    lock_release(1);
+    return evil_mut(mut shared_val, delta);
+}
+"""),
         ]
         for name, expected, src in negatives:
             p = td / f"{name}.wky"
@@ -745,6 +760,61 @@ pub fn cheat(u64 slot) -> u64 {
     return v;
 }
 """),
+            ("post_cas_flag_override_spinlock", "post-CAS spinlock override rejected", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 res = 0;
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        u64 next = old | 1;
+        done = atomic_cas_acqrel(seq, old, next);
+        if ((old & 1) != 0) {
+            done = false;
+        }
+        res = old;
+    }
+    linearize(s);
+    return res;
+}
+"""),
+            ("plain_non_atomic_helper_unlock", "transitive spinlock unlock", """\
+fn unlock_plain(mut u64 s, u64 v) -> void {
+    s = v;
+}
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    u64 res = 0;
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        done = atomic_cas_acqrel(seq, old, old + 1);
+        res = old;
+    }
+    unlock_plain(mut seq, res);
+    linearize(s);
+    return res;
+}
+"""),
+            ("noop_zero_atomic_lock_free", "performs zero atomic operations", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    linearize(s);
+    return 0;
+}
+"""),
+            ("noop_same_expected_desired_cas", "expected == desired", """\
+@effects(sync) @linearizable(C) @progress(lock_free)
+pub fn cheat(mut u64 seq) -> u64 {
+    bool done = false;
+    while (!done) {
+        u64 old = atomic_load_acq(seq);
+        done = atomic_cas_acqrel(seq, old, old);
+    }
+    linearize(s);
+    return 1;
+}
+"""),
         ]
         for name, expected, src in cheats:
             p = td / f"{name}.wky"
@@ -1058,7 +1128,22 @@ pub fn update_skew(u64 key, u64 val) -> u64 {
             "--mesi-max-skew", "2.5", str(skew),
         ])
         assert rs.returncode != 0 and "skew" in rs.stderr, (rs.returncode, rs.stderr)
-        print(f"  [ok] 4-core MESI meter 0%-jitter ({r1.stdout.strip().split('(', 1)[1][:-1]}; global/false-sharing/skew rejected)")
+
+        # 5. Zero-lock bypass under MESI meter -> REJECTED!
+        nolock = td / "mesi_nolock.wky"
+        nolock.write_text("""\
+@effects(sync)
+pub fn update_nolock(u64 key, u64 val) -> u64 {
+    return val + 1;
+}
+""")
+        rnl = run([
+            STILL, "--meter-mesi", "update_nolock",
+            "--mesi-cores", "4", "--mesi-ops", "256", "--mesi-seed", "424242",
+            "--mesi-min-scaling", "2.5", str(nolock),
+        ])
+        assert rnl.returncode != 0 and "acquired 0 locks" in rnl.stderr, (rnl.returncode, rnl.stderr)
+        print(f"  [ok] 4-core MESI meter 0%-jitter ({r1.stdout.strip().split('(', 1)[1][:-1]}; global/false-sharing/skew/0-lock rejected)")
 
 
 def test_live_compiled_wky_tsan():

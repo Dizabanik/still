@@ -1297,6 +1297,8 @@ static void register_function_signature(MirModule *m, Arena *arena, ASTNode *nod
     fn->assurance.lock_level = node->data.func.lock_level;
     fn->assurance.linearizable_state = node->data.func.linearizable_state
         ? arena_strdup(arena, node->data.func.linearizable_state) : NULL;
+    fn->assurance.is_noalloc = node->data.func.is_noalloc;
+    fn->assurance.has_space_bounds = node->data.func.has_space_bounds;
     fn->assurance.progress_class = (WkyProgressClass)node->data.func.progress_class;
     fn->assurance.progress_shards = node->data.func.progress_shards;
     fn->assurance.shard_struct_name = node->data.func.shard_struct_name

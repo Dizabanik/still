@@ -729,7 +729,44 @@ static int slot_index_of(uint64_t *table, uint32_t *count, uint64_t key) {
     return (int)((*count)++);
 }
 
-/* CFG-based ARM64 DIT ordering/dominance + tail-call ban + all-exit-path stack, NEON & GPR scrubbing. */
+static int is_arm64_var_indexed_mem(const char *mnem, const char *ops) {
+    if (!mnem || !ops) return 0;
+    if (strncmp(mnem, "ldr", 3) != 0 && strncmp(mnem, "str", 3) != 0 &&
+        strncmp(mnem, "ldp", 3) != 0 && strncmp(mnem, "stp", 3) != 0 &&
+        strncmp(mnem, "ldur", 4) != 0 && strncmp(mnem, "stur", 4) != 0 &&
+        strncmp(mnem, "ld1", 3) != 0 && strncmp(mnem, "st1", 3) != 0)
+        return 0;
+    const char *lb = strchr(ops, '[');
+    const char *rb = lb ? strchr(lb + 1, ']') : NULL;
+    if (!lb || !rb) return 0;
+    const char *comma = memchr(lb + 1, ',', (size_t)(rb - lb - 1));
+    if (!comma) return 0;
+    const char *p = comma + 1;
+    while (p < rb && (*p == ' ' || *p == '\t')) p++;
+    if (p >= rb || *p == '#') return 0;
+    /* Register-indexed addressing `[xBase, xIdx]` or `[xBase, wIdx, uxtw #2]` */
+    char c = (char)tolower((unsigned char)*p);
+    return (c == 'x' || c == 'w') && (p + 1 < rb) && isdigit((unsigned char)p[1]);
+}
+
+static int is_x86_var_indexed_mem(const char *ops) {
+    if (!ops) return 0;
+    const char *lp = strchr(ops, '(');
+    while (lp) {
+        const char *rp = strchr(lp + 1, ')');
+        if (!rp) break;
+        const char *comma = memchr(lp + 1, ',', (size_t)(rp - lp - 1));
+        if (comma) {
+            const char *p = comma + 1;
+            while (p < rp && (*p == ' ' || *p == '\t')) p++;
+            if (p < rp && *p == '%') return 1;
+        }
+        lp = strchr(rp + 1, '(');
+    }
+    return 0;
+}
+
+/* CFG-based ARM64 DIT ordering/dominance + tail-call ban + CT branch/index ban + all-exit-path stack, NEON & GPR scrubbing. */
 static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                                         int check_dit, int check_scrub, int is_void_ret,
                                         char *err_buf, size_t err_cap) {
@@ -908,6 +945,18 @@ static WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
             if (in->is_tail_call) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: @secret function '%s' performs tail-call jump '%s %s' (forbidden: bypasses exit scrubbing)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (in->is_cond_br) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret function '%s' contains secret-dependent conditional branch '%s %s' (forbidden: timing side-channel; use branchless bitwise/csel)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (is_arm64_var_indexed_mem(in->mnem, in->ops)) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret function '%s' performs variable-indexed memory access '%s %s' (forbidden: cache-timing side-channel)",
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
@@ -1162,6 +1211,18 @@ static WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             if (in->is_tail_call) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: @secret x86-64 function '%s' performs tail-call jump '%s %s' (forbidden: bypasses exit scrubbing)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (in->is_cond_br) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret x86-64 function '%s' contains secret-dependent conditional branch '%s %s' (forbidden: timing side-channel; use branchless bitwise/cmov)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (is_x86_var_indexed_mem(in->ops)) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret x86-64 function '%s' performs variable-indexed memory access '%s %s' (forbidden: cache-timing side-channel)",
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
@@ -1626,13 +1687,13 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
 
         if (must_check_trap && af->has_trap) {
             snprintf(err_buf, err_cap,
-                     "asm-gate: '%s' contains reachable trap '%s' post-O3 (forbidden under @no_abort)",
+                     "asm-gate: '%s' contains reachable trap '%s' (forbidden under @no_abort)",
                      af->name, af->trap_detail ? af->trap_detail : "trap");
             return WKY_ASM_TRAP_FOUND;
         }
         if (must_check_ct && af->has_ct_viol) {
             snprintf(err_buf, err_cap,
-                     "asm-gate: @secret function '%s' uses variable-latency instruction '%s' post-O3",
+                     "asm-gate: @secret function '%s' uses variable-latency instruction '%s'",
                      af->name, af->ct_detail ? af->ct_detail : "ct");
             return WKY_ASM_CT_VIOLATION;
         }

@@ -84,9 +84,11 @@ static int is_ident_ch(unsigned char c) {
 
 static int contains_word(const char *text, const char *word) {
     size_t wl = strlen(word);
+    int has_dot = (strchr(word, '.') != NULL);
     const char *p = text;
     while ((p = strstr(p, word)) != NULL) {
-        int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]);
+        int left_ok = (p == text) || !is_ident_ch((unsigned char)p[-1]) ||
+                      (!has_dot && p[-1] == '.');
         int right_ok = !is_ident_ch((unsigned char)p[wl]);
         if (left_ok && right_ok) return 1;
         p += wl;
@@ -319,17 +321,36 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
     if (cfg->candidate_path) {
         char *raw = read_file(cfg->candidate_path);
         if (cfg->challenge_path && rep.challenge_sha256[0]) {
-            const char *lock = strstr(raw, "ChallengeSHA256:");
-            if (lock) {
-                lock += 16;
-                while (*lock && isspace((unsigned char)*lock)) lock++;
-                if (strncmp(lock, rep.challenge_sha256, 64) != 0) {
+            /* Enforce mandatory, UNIQUE ChallengeSHA256 header matching the locked Challenge.lean!
+             * Rejects missing header AND duplicate/conflicting headers (e.g. valid line 1 + forged line 2). */
+            int lock_count = 0;
+            const char *scan = raw;
+            while ((scan = strstr(scan, "ChallengeSHA256:")) != NULL) {
+                scan += 16;
+                while (*scan && isspace((unsigned char)*scan)) scan++;
+                if (strncmp(scan, rep.challenge_sha256, 64) != 0) {
                     free(raw);
                     snprintf(err_buf, err_cap,
                              "QED_LEAF: candidate proof references mismatched ChallengeSHA256");
                     if (report_out) *report_out = rep;
                     return WKY_QED_DIGEST_MISMATCH;
                 }
+                lock_count++;
+            }
+            if (lock_count == 0) {
+                free(raw);
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF: candidate proof missing mandatory ChallengeSHA256 digest lock header");
+                if (report_out) *report_out = rep;
+                return WKY_QED_DIGEST_MISMATCH;
+            }
+            if (lock_count > 1) {
+                free(raw);
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF: candidate proof contains duplicate ChallengeSHA256 headers (%d found; exactly 1 required)",
+                         lock_count);
+                if (report_out) *report_out = rep;
+                return WKY_QED_DIGEST_MISMATCH;
             }
         }
         char *clean = strip_lean_comments_and_strings(raw);
@@ -339,7 +360,8 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
         /* 3a. Logical Axiom Ledger */
         static const char *const bad_logical[] = {
             "sorry", "sorryAx", "admit", "axiom",
-            "Lean.ofReduceBool", "Lean.trustCompiler", NULL
+            "Lean.ofReduceBool", "Lean.trustCompiler",
+            "skipKernelTC", "axiomDecl", NULL
         };
         for (int i = 0; bad_logical[i]; ++i) {
             if (contains_word(clean, bad_logical[i])) {
@@ -353,11 +375,22 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             }
         }
 
-        /* 3b. Compiled Execution Ledger (closes the 9 lake comparator bypasses!) */
+        /* 3b. Compiled Execution & Build-Time Metaprogramming Ledger
+         *     Always blocks `#eval` / `addDecl` / `runParserCategory` (prevents arbitrary
+         *     build-time execution & silent axiom injection BEFORE `lean` runs!). */
+        if (strstr(clean, "#eval") != NULL) {
+            rep.compiled_violations++;
+            snprintf(err_buf, err_cap,
+                     "QED_LEAF Compiled Execution Ledger REJECTED '#eval' (build-time code execution forbidden) in '%s'",
+                     cfg->candidate_path);
+            free(clean);
+            if (report_out) *report_out = rep;
+            return WKY_QED_COMPILED_EXEC_VIOLATION;
+        }
         static const char *const bad_compiled[] = {
             "implemented_by", "extern", "csimp", "native_decide",
             "unsafe", "partial", "bv_decide", "run_meta",
-            "run_tac", "initialize", NULL
+            "run_tac", "initialize", "addDecl", "runParserCategory", NULL
         };
         for (int i = 0; bad_compiled[i]; ++i) {
             if (contains_word(clean, bad_compiled[i])) {
@@ -368,6 +401,33 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 free(clean);
                 if (report_out) *report_out = rep;
                 return WKY_QED_COMPILED_EXEC_VIOLATION;
+            }
+        }
+        /* Extra strict L0 prefilter checks (at L1/L2, post-elaboration `wky_lean_env_audit.lean`
+         * also audits the full `.olean` environment across transitive imports). */
+        if (cfg->tier == WKY_TIER_L0) {
+            if (strstr(clean, "+native") != NULL) {
+                rep.logical_violations++;
+                snprintf(err_buf, err_cap,
+                         "QED_LEAF Logical Axiom Ledger REJECTED 'decide +native' in '%s'",
+                         cfg->candidate_path);
+                free(clean);
+                if (report_out) *report_out = rep;
+                return WKY_QED_LOGICAL_AXIOM_VIOLATION;
+            }
+            static const char *const bad_l0_meta[] = {
+                "elabCommand", "CommandElabM", NULL
+            };
+            for (int i = 0; bad_l0_meta[i]; ++i) {
+                if (contains_word(clean, bad_l0_meta[i])) {
+                    rep.compiled_violations++;
+                    snprintf(err_buf, err_cap,
+                             "QED_LEAF Compiled Execution Ledger REJECTED '%s' in '%s'",
+                             bad_l0_meta[i], cfg->candidate_path);
+                    free(clean);
+                    if (report_out) *report_out = rep;
+                    return WKY_QED_COMPILED_EXEC_VIOLATION;
+                }
             }
         }
         free(clean);

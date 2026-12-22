@@ -478,7 +478,53 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode != 0 and "callee 'need_pos' @requires(x > 0)" in r.stderr, r.stderr
 
-    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed)")
+        # 16. Red-team regressions: @noalloc direct/transitive/delta, @space static cap, callee mut havoc
+        r = run_still(
+            ["--check-mir", "noalloc_bad.wky"], tmp,
+            {"noalloc_bad.wky": "@noalloc\n@effects(alloc)\npub fn f() -> u64 { Heap<u8> h = try_heap(8); return 1; }\n"},
+        )
+        assert r.returncode != 0 and "@noalloc" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--anchor-base", "old.wky", "new.wky"], tmp,
+            {
+                "old.wky": "@boundary\n@noalloc\npub fn f(u64 x) -> u64 { return x; }\n",
+                "new.wky": "@boundary\npub fn f(u64 x) -> u64 { return x; }\n",
+            },
+        )
+        assert r.returncode != 0 and "dropped @noalloc" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "space_bad.wky"], tmp,
+            {
+                "space_bad.wky": (
+                    "@boundary\n@effects(alloc)\n@space(2, 0, 128)\n"
+                    "pub fn f(u64 tag) -> u64 {\n"
+                    "    Heap<u8> a = try_heap(999999);\n"
+                    "    return tag;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "@space(2, 0, 128) violated" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--verify-contracts", "mut_havoc.wky"], tmp,
+            {
+                "mut_havoc.wky": (
+                    "fn zero_it(mut u64 v) -> void { v = 0; }\n"
+                    "@boundary\n@ensures(ret == x)\n"
+                    "pub fn f(u64 x) -> u64 {\n"
+                    "    u64 tmp = x;\n"
+                    "    zero_it(mut tmp);\n"
+                    "    return tmp;\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "postcondition @ensures(ret == x)" in r.stderr, r.stderr
+
+    print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc)")
 
 
 if __name__ == "__main__":

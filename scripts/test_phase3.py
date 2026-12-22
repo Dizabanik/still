@@ -349,6 +349,25 @@ pub fn touch_pair(mut Packet p, mut Packet q) -> u64 {
             rb = run([STILL, "--spec-bind", str(td / "spec.wky"), str(td / bad)])
             assert rb.returncode != 0, f"spec-bind should reject {bad}, got: {rb.stdout}"
 
+        # Red-team regression: dropping @noalloc, dropping `unique`, or bloating/reordering non-@c_layout structs
+        spec_u = (
+            "unique struct State { u64 head; u64 len; }\n"
+            "@boundary\n@noalloc\npub fn keep_noalloc(u64 x) -> u64 { return x; }\n"
+        )
+        write_files(td, {
+            "spec_u.wky": spec_u,
+            "impl_u_ok.wky": spec_u,
+            "impl_drop_noalloc.wky": spec_u.replace("@noalloc\n", ""),
+            "impl_drop_unique.wky": spec_u.replace("unique struct", "struct"),
+            "impl_bloat_struct.wky": spec_u.replace("u64 len;", "u64 len; u64 bloat;"),
+            "impl_reorder_struct.wky": spec_u.replace("u64 head; u64 len;", "u64 len; u64 head;"),
+        })
+        run([STILL, "--spec-bind", str(td / "spec_u.wky"), str(td / "impl_u_ok.wky")], check=True)
+        for bad_u in ["impl_drop_noalloc.wky", "impl_drop_unique.wky",
+                      "impl_bloat_struct.wky", "impl_reorder_struct.wky"]:
+            rb = run([STILL, "--spec-bind", str(td / "spec_u.wky"), str(td / bad_u)])
+            assert rb.returncode != 0, f"spec-bind should reject {bad_u}, got: {rb.stdout}"
+
         shell_c = td / "shells.c"
         run([STILL, "--emit-c-shells", str(shell_c), str(td / "spec.wky")], check=True)
         driver_c = td / "driver.c"
@@ -648,16 +667,30 @@ end Whisky.Solution
         assert run([STILL, "--qed-leaf", "--qed-pins", str(miss_pins), "--qed-tier", "L0"]).returncode != 0
 
         for tok in ["sorry", "sorryAx", "admit", "axiom foo : False",
-                    "Lean.ofReduceBool", "Lean.trustCompiler", "«sorry»", "Lean.«ofReduceBool»"]:
+                    "Lean.ofReduceBool", "Lean.trustCompiler", "«sorry»", "Lean.«ofReduceBool»",
+                    "set_option debug.skipKernelTC true", "Declaration.axiomDecl",
+                    "theorem t : (1 + 1) = 2 := by decide +native"]:
             cf = td / "bad_log.lean"
-            cf.write_text(f"-- ChallengeSHA256: {digest}\ndef x := {tok}\n")
+            cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
             assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
         for tok in ["@[implemented_by fast]", "@[extern \"c_fn\"]", "@[csimp]",
                     "native_decide", "unsafe def f := 1", "partial def g := g",
-                    "bv_decide", "run_meta pure ()", "run_tac pure ()", "initialize foo"]:
+                    "bv_decide", "run_meta pure ()", "run_tac pure ()", "initialize foo",
+                    "#eval IO.println 1", "addDecl d", "Parser.runParserCategory env `command s",
+                    "elabCommand stx"]:
             cf = td / "bad_cmp.lean"
             cf.write_text(f"-- ChallengeSHA256: {digest}\n{tok}\n")
             assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf), "--qed-tier", "L0"]).returncode != 0, tok
+        # Red-team regression: missing ChallengeSHA256 and duplicate valid+forged ChallengeSHA256
+        cf_no_hdr = td / "no_hdr.lean"
+        cf_no_hdr.write_text("import Challenge\ndef x : Nat := 1\n")
+        assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf_no_hdr), "--qed-tier", "L0"]).returncode != 0
+        cf_dup_hdr = td / "dup_hdr.lean"
+        cf_dup_hdr.write_text(f"-- ChallengeSHA256: {digest}\n-- ChallengeSHA256: {'0' * 64}\ndef x : Nat := 1\n")
+        assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf_dup_hdr), "--qed-tier", "L0"]).returncode != 0
+        cf_dup_same = td / "dup_same.lean"
+        cf_dup_same.write_text(f"-- ChallengeSHA256: {digest}\n-- ChallengeSHA256: {digest}\ndef x : Nat := 1\n")
+        assert run([STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(cf_dup_same), "--qed-tier", "L0"]).returncode != 0
         for bad_ax in ["sorryAx", "custom_unsound_axiom"]:
             af = td / "bad_ax.txt"
             af.write_text(f"propext\n{bad_ax}\n")
@@ -912,6 +945,17 @@ def test_asm_gate_dit_and_scrub():
                 "msr DIT, #1\nisb\n"
                 "br x9\n"
             ), False),
+            # Negative (l): secret-dependent conditional branch `cbz` / `b.ne` (red-team ct_tag_eq128 exploit)
+            ("secret_cond_branch", (
+                "msr DIT, #1\nisb\n"
+                "cmp x0, x1\nb.ne .Ldiff\nmov x0, #1\nret\n"
+                ".Ldiff:\nmov x0, #0\nret\n"
+            ), False),
+            # Negative (m): variable-indexed secret LUT load `[x0, x1]` (cache-timing channel)
+            ("secret_indexed_load", (
+                "msr DIT, #1\nisb\n"
+                "ldr x0, [x0, x1]\nret\n"
+            ), False),
         ]
         for label, body, expect_ok in cases:
             sfile = td / f"{label}.s"
@@ -924,18 +968,32 @@ def test_asm_gate_dit_and_scrub():
             else:
                 assert r.returncode != 0, f"{label} should fail --check-dit: {r.stdout}"
 
-        # Live @secret Whisky functions (scalar AND void-return): pass --asm-gate --check-dit at -O0 & -O3!
+        # Live @secret Whisky functions (scalar u64, u32-return [no mrs x0, NZCV at -O0!],
+        # by-value 4-arg CT tag [no pre-DIT hoist at -O3!], AND void-return): pass at BOTH -O0 & -O3!
         sec_wky = td / "sec.wky"
         sec_wky.write_text(
-            "@secret\n@boundary\npub fn xor_key(u64 a, u64 b) -> u64 {\n    u64 t = a ^ b;\n    return t;\n}\n"
-            "@secret\n@boundary\npub fn wipe_void(u64 a, u64 b) -> void {\n    u64 t = a ^ b;\n}\n"
+            "@secret\n@boundary\n@noalloc\npub fn xor_key(u64 a, u64 b) -> u64 {\n    u64 t = a ^ b;\n    return t;\n}\n"
+            "@secret\n@boundary\n@noalloc\npub fn xor_u32(u32 a, u32 b) -> u32 {\n    u32 t = a ^ b;\n    return t;\n}\n"
+            "@secret\n@boundary\n@noalloc\npub fn ct_eq_byval(u64 a0, u64 a1, u64 b0, u64 b1) -> u64 {\n"
+            "    u64 d = (a0 ^ b0) | (a1 ^ b1);\n"
+            "    d = d | (d >> 32); d = d | (d >> 16); d = d | (d >> 8);\n"
+            "    d = d | (d >> 4);  d = d | (d >> 2);  d = d | (d >> 1);\n"
+            "    return (d & 1) ^ 1;\n}\n"
+            "@secret\n@boundary\n@noalloc\npub fn wipe_void(u64 a, u64 b) -> void {\n    u64 t = a ^ b;\n}\n"
         )
         sec_drv = td / "sec_drv.c"
         sec_drv.write_text(
             "#include <assert.h>\n#include <stdint.h>\n"
             "extern uint64_t xor_key(uint64_t a, uint64_t b);\n"
+            "extern uint32_t xor_u32(uint32_t a, uint32_t b);\n"
+            "extern uint64_t ct_eq_byval(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1);\n"
             "extern void wipe_void(uint64_t a, uint64_t b);\n"
-            "int main(void) { assert(xor_key(0x1234ULL, 0x00FFULL) == 0x12CBULL); wipe_void(1, 2); return 0; }\n"
+            "int main(void) {\n"
+            "    assert(xor_key(0x1234ULL, 0x00FFULL) == 0x12CBULL);\n"
+            "    assert(xor_u32(0u, 0u) == 0u && xor_u32(0xCAFEBABEu, 0x13579BDFu) == (0xCAFEBABEu ^ 0x13579BDFu));\n"
+            "    assert(ct_eq_byval(1, 2, 1, 2) == 1 && ct_eq_byval(1, 2, 1, 3) == 0);\n"
+            "    wipe_void(1, 2); return 0;\n"
+            "}\n"
         )
         for opt in ["-O0", "-O3"]:
             ofile = td / f"sec_{opt[1:]}.o"
@@ -943,7 +1001,21 @@ def test_asm_gate_dit_and_scrub():
             sexe = td / f"sec_exe_{opt[1:]}"
             run([clang, "-O2", str(sec_drv), str(ofile), "-o", str(sexe)], check=True)
             run([str(sexe)], check=True)
-        print("  [ok] asm_gate --check-dit CFG (isb, ordering, early clear, stack/NEON/GPR scrub, tail-call ban) + live @secret (-O0/-O3)")
+
+        # Red-team regression: live branching @secret `if (d == 0)` MUST fail --check-dit at BOTH -O0 & -O3!
+        br_sec = td / "sec_br.wky"
+        br_sec.write_text(
+            "@secret\n@boundary\n@noalloc\n"
+            "pub fn bad_ct(u64 a, u64 b) -> u64 {\n"
+            "    u64 d = a ^ b;\n"
+            "    if (d == 0) { return 1; }\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        for opt in ["-O0", "-O3"]:
+            rbr = run([STILL, "--emit-mir-obj", str(td / f"br_{opt[1:]}.o"), opt, "--asm-gate", "--check-dit", str(br_sec)])
+            assert rbr.returncode != 0 and "conditional branch" in rbr.stderr, (opt, rbr.returncode, rbr.stderr)
+        print("  [ok] asm_gate --check-dit CFG (isb, ordering, early clear, branch/index ban, stack/NEON/GPR scrub, tail-call ban) + live @secret (-O0/-O3 incl. u32 & by-value)")
 
 
 def test_postfix_read_hygiene():

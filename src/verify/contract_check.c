@@ -749,6 +749,26 @@ static WkyContractStatus verify_func_body(Arena *arena, const MirModule *mod,
                         state[in->dst_local].valid = 0;
                     }
                 }
+                /* Soundness: havoc any `mut` or `out` argument passed to a callee so
+                 * caller SMT verification never assumes the callee left it unchanged! */
+                for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                    int is_mut_arg = (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT) ||
+                                     (callee && ai < callee->param_count &&
+                                      (callee->params[ai].mode == MIR_MODE_MUT || callee->params[ai].mode == MIR_MODE_OUT));
+                    if (is_mut_arg && in->args[ai].path.root_local < lc) {
+                        uint32_t rl = in->args[ai].path.root_local;
+                        DxSort ms;
+                        if (bv_int_sort(fn->locals[rl].type, &ms)) {
+                            char *hv = fmt_arena(arena, "_hv%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", hv);
+                            dx_emit_sort(df, ms);
+                            fputs(")\n", df);
+                            state[rl] = (SymVal){ .sym = hv, .sort = ms, .valid = 1 };
+                        } else {
+                            state[rl].valid = 0;
+                        }
+                    }
+                }
                 break;
             }
 

@@ -375,6 +375,7 @@ WkyMesiStatus wky_mesi_meter_func(const MirModule *mod,
 
     uint64_t shard_hits[MESI_MAX_LOCKS];
     memset(shard_hits, 0, sizeof(shard_hits));
+    uint64_t total_sync_events = 0;
 
     uint64_t rng = seed;
     for (uint32_t c = 0; c < cores; ++c) {
@@ -385,6 +386,7 @@ WkyMesiStatus wky_mesi_meter_func(const MirModule *mod,
             uint32_t ec = 0, comp = 0;
             trace_mir_invocation(fn, k, v, evs, 8, &ec, &comp);
             if (ec > 0) {
+                total_sync_events++;
                 all_evs[c * ops_per_core + i] = evs[0];
                 all_evs[c * ops_per_core + i].compute_cycles = comp;
                 uint64_t sid = (evs[0].kind == 1) ? (evs[0].slot_id % MESI_MAX_LOCKS) : 0u;
@@ -396,6 +398,17 @@ WkyMesiStatus wky_mesi_meter_func(const MirModule *mod,
                 };
             }
         }
+    }
+
+    if (total_sync_events == 0 &&
+        (fn->assurance.progress_class == WKY_PROG_SHARDED || fn->assurance.has_lock_level ||
+         (cfg && (cfg->min_scaling > 0.0 || cfg->max_skew > 0.0 || cfg->enforce_false_sharing)))) {
+        free(all_evs);
+        if (report_out) *report_out = rep;
+        snprintf(err_buf, err_cap,
+                 "mesi-meter: '%s' acquired 0 locks / performed 0 sync ops across %llu metered calls (unlocked bypass rejected)",
+                 fn->name, (unsigned long long)rep.total_ops);
+        return WKY_MESI_LOW_SCALING;
     }
 
     /* Compute shard skew statistics. */

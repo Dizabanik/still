@@ -297,6 +297,7 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
                a->is_nondeterministic, a->is_abort_on_oom,
                (unsigned long long)a->space_c1, (unsigned long long)a->space_c2,
                (unsigned long long)a->space_c0, a->effect_mask);
+    if (a->is_noalloc) buf_printf(b, ",noalloc=1");
     if (a->is_secret) buf_printf(b, ",secret=1");
     if (a->is_lemma) buf_printf(b, ",lemma=1");
     if (a->fuel) buf_printf(b, ",fuel=%d", a->fuel);

@@ -156,6 +156,31 @@ static int check_struct_laws(const MirModule *m, MirDiagList *diags) {
     return (diags ? diags->count : 0) == before;
 }
 
+static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int depth) {
+    if (!t || depth > 16) return 8;
+    switch (t->kind) {
+    case MIR_TY_VOID: return 0;
+    case MIR_TY_BOOL: case MIR_TY_CHAR: case MIR_TY_I8: case MIR_TY_U8: return 1;
+    case MIR_TY_I16: case MIR_TY_U16: return 2;
+    case MIR_TY_I32: case MIR_TY_U32: case MIR_TY_F32: case MIR_TY_ENUM: case MIR_TY_FAULT: return 4;
+    case MIR_TY_I64: case MIR_TY_U64: case MIR_TY_F64:
+    case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK: return 8;
+    case MIR_TY_VIEW_SLICE: return 16;
+    case MIR_TY_VEC: return 24;
+    case MIR_TY_ARRAY: return t->array_len * mir_type_est_bytes(m, t->inner, depth + 1);
+    case MIR_TY_STRUCT: {
+        const MirStruct *s = t->name ? mir_find_struct(m, t->name) : NULL;
+        if (!s || s->field_count == 0) return 8;
+        uint64_t sum = 0;
+        for (uint32_t i = 0; i < s->field_count; ++i)
+            sum += mir_type_est_bytes(m, s->fields[i].type, depth + 1);
+        return sum ? sum : 8;
+    }
+    default: return 8;
+    }
+}
+
 static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     /* --strict-cert anti-gaming & expiration checks (transitive over call graph!). */
@@ -208,6 +233,12 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          "declare the required effects on @boundary or remove the effectful call");
         }
     }
+    /* Transitive @noalloc enforcement: direct or transitive heap allocation is strictly forbidden. */
+    if (fn->assurance.is_noalloc && (mir_func_effect_mask(m, fn) & WKY_EFF_ALLOC) != 0) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "`@noalloc` function directly or transitively allocates heap memory",
+                     "remove heap allocations or drop @noalloc");
+    }
     for (uint32_t i = 0; i < fn->from_dep_count; ++i) {
         if (fn->from_deps[i].param_index >= fn->param_count) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
@@ -247,10 +278,35 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          NULL);
         }
     }
+    uint64_t space_const_bytes = 0;
+    int space_const_ov = 0;
+    int space_has_dyn_alloc = 0;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_ALLOC) {
+                if (in->has_src_path) {
+                    space_has_dyn_alloc = 1;
+                } else {
+                    const MirType *dmt = (in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count)
+                                             ? fn->locals[in->dst_local].type : NULL;
+                    uint64_t esz = (dmt && dmt->inner) ? mir_type_est_bytes(m, dmt->inner, 0) : 1;
+                    uint64_t cnt = in->int_imm > 0 ? (uint64_t)in->int_imm : 1;
+                    if (esz > 0 && cnt > UINT64_MAX / esz) space_const_ov = 1;
+                    else {
+                        uint64_t b = cnt * esz;
+                        if (space_const_bytes > UINT64_MAX - b) space_const_ov = 1;
+                        else space_const_bytes += b;
+                    }
+                }
+            }
+            if (fn->assurance.is_noalloc &&
+                (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)) {
+                mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                             "`@noalloc` function cannot allocate heap memory",
+                             "remove heap allocation or drop @noalloc");
+            }
             if (in->dst_local != MIR_NO_LOCAL && in->dst_local >= fn->local_count) {
                 mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
                              "instruction dst_local out of range", NULL);
@@ -326,6 +382,40 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 fn->ret_type->kind != MIR_TY_MATH_REAL) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
                              "ghost value cannot be returned as a runtime value", NULL);
+            }
+        }
+    }
+    /* Static @space(c1, c2, c0) enforcement against constant MIR_OP_ALLOC bytes:
+     * heap_bytes <= c1 * logical_size + c2 * T_max + c0.
+     * When logical_size is absent/0 (scalar-only params) or c1 == 0, static allocations
+     * MUST NOT exceed c0 bytes! */
+    if (fn->assurance.has_space_bounds) {
+        int has_logical_input = (fn->assurance.logical_size_fn != NULL);
+        for (uint32_t pi = 0; pi < fn->param_count && !has_logical_input; ++pi) {
+            MirTypeKind k = fn->params[pi].type ? fn->params[pi].type->kind : MIR_TY_VOID;
+            if (k == MIR_TY_VIEW_SLICE || k == MIR_TY_VEC || k == MIR_TY_OWNER ||
+                k == MIR_TY_HEAP || k == MIR_TY_ARRAY || k == MIR_TY_STRUCT)
+                has_logical_input = 1;
+        }
+        int non_concurrent = ((fn->assurance.effect_mask & WKY_EFF_SYNC) == 0);
+        if ((!has_logical_input || fn->assurance.space_c1 == 0) &&
+            (non_concurrent || fn->assurance.space_c2 == 0)) {
+            if (space_const_ov || space_const_bytes > fn->assurance.space_c0) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "@space(%llu, %llu, %llu) violated: static heap allocations total %llu bytes > c0=%llu",
+                         (unsigned long long)fn->assurance.space_c1,
+                         (unsigned long long)fn->assurance.space_c2,
+                         (unsigned long long)fn->assurance.space_c0,
+                         (unsigned long long)space_const_bytes,
+                         (unsigned long long)fn->assurance.space_c0);
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
+                             "reduce heap allocation size/count to stay within @space(c1, c2, c0)");
+            }
+            if (space_has_dyn_alloc && fn->assurance.space_c1 == 0) {
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                             "@space(0, _, c0) forbids dynamic runtime-sized heap allocation",
+                             "use constant-bounded allocation <= c0 or declare a non-zero linear coefficient");
             }
         }
     }

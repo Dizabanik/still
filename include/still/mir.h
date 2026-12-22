@@ -217,6 +217,7 @@ typedef struct MirAssurance {
     int is_deterministic;
     int is_total;
     int is_pure;
+    int is_noalloc;
     int is_no_abort;
     int is_fallible_alloc;
     int is_strong_fault_rollback;
@@ -226,6 +227,7 @@ typedef struct MirAssurance {
     int is_nondeterministic;
     int is_abort_on_oom;
     int has_explicit_effects;
+    int has_space_bounds;
     int is_secret;
     int is_lemma;
     int fuel;

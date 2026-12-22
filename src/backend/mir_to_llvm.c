@@ -643,24 +643,115 @@ static int is_x86_64_triple(const char *triple) {
     return triple && (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5));
 }
 
-static void emit_secret_entry_barrier(MirCodegen *cg) {
+/* Emit hardware constant-time entry barrier (`msr DIT, #1; isb` on ARM64, `lfence` on x86-64)
+ * tied directly to all scalar/pointer parameters (`=r,...,0,...,~{memory}`) in ONE inline-asm
+ * node so:
+ *   - at -O0, no register-copy `mov` executes ahead of `msr DIT, #1; isb`;
+ *   - at -O3, LLVM cannot hoist ANY op on by-value secret parameters ahead of `msr DIT, #1; isb`. */
+static void emit_secret_entry_barrier_with_params(MirCodegen *cg, LLVMValueRef ll_fn,
+                                                  const MirFunc *fn, LLVMValueRef *param_vals) {
     const char *triple = LLVMGetTarget(cg->mod);
-    if (is_arm64_triple(triple)) {
+    const char *asm_s = NULL;
+    if (is_arm64_triple(triple)) asm_s = "msr DIT, #1\nisb";
+    else if (is_x86_64_triple(triple)) asm_s = "lfence";
+    else return;
+
+    uint32_t idx_map[8];
+    LLVMTypeRef arg_tys[8];
+    LLVMValueRef arg_vals[8];
+    int narrow[8];
+    LLVMTypeRef orig_tys[8];
+    uint32_t k = 0;
+
+    for (uint32_t pi = 0; pi < fn->param_count && k < 8; ++pi) {
+        LLVMValueRef pv = LLVMGetParam(ll_fn, pi);
+        param_vals[pi] = pv;
+        LLVMTypeRef pt = LLVMTypeOf(pv);
+        LLVMTypeKind tk = LLVMGetTypeKind(pt);
+        if (tk != LLVMIntegerTypeKind && tk != LLVMPointerTypeKind) continue;
+        /* Only tie >=32-bit ints & ptrs directly so we emit zero pre-DIT zext at -O0. */
+        if (tk == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(pt) < 32) continue;
+        idx_map[k] = pi;
+        orig_tys[k] = pt;
+        narrow[k] = 0;
+        arg_tys[k] = pt;
+        arg_vals[k] = pv;
+        k++;
+    }
+    for (uint32_t pi = k; pi < fn->param_count; ++pi) {
+        if (!param_vals[pi]) param_vals[pi] = LLVMGetParam(ll_fn, pi);
+    }
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        if (!param_vals[pi]) param_vals[pi] = LLVMGetParam(ll_fn, pi);
+    }
+
+    if (k == 0) {
         LLVMTypeRef void_fn = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
-        const char *asm_s = "msr DIT, #1\nisb";
         const char *cons = "~{memory}";
         LLVMValueRef ia = LLVMGetInlineAsm(void_fn, (char *)asm_s, strlen(asm_s),
                                            (char *)cons, strlen(cons), 1, 0,
                                            LLVMInlineAsmDialectATT, 0);
         LLVMBuildCall2(cg->builder, void_fn, ia, NULL, 0, "");
-    } else if (is_x86_64_triple(triple)) {
+        return;
+    }
+
+    /* Pin each parameter directly to its exact ABI input register (x0..x7 / w0..w7 on ARM64,
+     * rdi/rsi/rdx/rcx/r8/r9 on x86-64) so -O0 emits ZERO pre-DIT register moves AND -O3
+     * cannot hoist any secret computation ahead of `msr DIT, #1; isb` / `lfence`! */
+    int is_arm64 = is_arm64_triple(triple);
+    static const char *const x86_regs64[6] = { "rdi", "rsi", "rdx", "rcx", "r8", "r9" };
+    static const char *const x86_regs32[6] = { "edi", "esi", "edx", "ecx", "r8d", "r9d" };
+    uint32_t max_abi = is_arm64 ? 8u : 6u;
+    if (k > max_abi) k = max_abi;
+    /* Only pin contiguous leading integer/pointer ABI params so register index == ABI slot! */
+    uint32_t pin_k = 0;
+    for (uint32_t i = 0; i < k; ++i) {
+        if (idx_map[i] != i) break;
+        pin_k++;
+    }
+    k = pin_k;
+    if (k == 0) {
         LLVMTypeRef void_fn = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
-        const char *asm_s = "lfence";
         const char *cons = "~{memory}";
         LLVMValueRef ia = LLVMGetInlineAsm(void_fn, (char *)asm_s, strlen(asm_s),
                                            (char *)cons, strlen(cons), 1, 0,
                                            LLVMInlineAsmDialectATT, 0);
         LLVMBuildCall2(cg->builder, void_fn, ia, NULL, 0, "");
+        return;
+    }
+
+    char cons[384];
+    size_t pos = 0;
+    for (uint32_t i = 0; i < k; ++i) {
+        int is32 = (LLVMGetTypeKind(arg_tys[i]) == LLVMIntegerTypeKind &&
+                    LLVMGetIntTypeWidth(arg_tys[i]) == 32);
+        if (is_arm64) {
+            pos += (size_t)snprintf(cons + pos, sizeof(cons) - pos, "%s={%c%u}",
+                                    i ? "," : "", is32 ? 'w' : 'x', i);
+        } else {
+            pos += (size_t)snprintf(cons + pos, sizeof(cons) - pos, "%s={%s}",
+                                    i ? "," : "", is32 ? x86_regs32[i] : x86_regs64[i]);
+        }
+    }
+    for (uint32_t i = 0; i < k; ++i) {
+        pos += (size_t)snprintf(cons + pos, sizeof(cons) - pos, ",%u", i);
+    }
+    snprintf(cons + pos, sizeof(cons) - pos, ",~{memory}");
+
+    LLVMTypeRef ret_ty = (k == 1) ? arg_tys[0]
+                                  : LLVMStructTypeInContext(cg->ctx, arg_tys, k, 0);
+    LLVMTypeRef ft = LLVMFunctionType(ret_ty, arg_tys, k, 0);
+    LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s),
+                                       cons, strlen(cons), 1, 0,
+                                       LLVMInlineAsmDialectATT, 0);
+    LLVMValueRef res = LLVMBuildCall2(cg->builder, ft, ia, arg_vals, k, "sec_dit");
+    if (k == 1) {
+        param_vals[idx_map[0]] = res;
+    } else {
+        for (uint32_t i = 0; i < k; ++i) {
+            (void)narrow[i]; (void)orig_tys[i];
+            param_vals[idx_map[i]] = LLVMBuildExtractValue(cg->builder, res, i, "sec_p");
+        }
     }
 }
 
@@ -671,8 +762,11 @@ static LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMVa
                                  LLVMGetTypeKind(rt) == LLVMPointerTypeKind);
     if (is_arm64_triple(triple)) {
         if (is_scalar) {
-            /* Pin return value into x0/w0 while scrubbing all caller-saved non-return GPRs (x1..x17)
-             * and caller-saved NEON registers (v0..v7, v16..v31) right before ret. */
+            /* Widen sub-64-bit integers (i1/i8/i16/i32) to i64 so `={x0},0` matches
+             * register width cleanly at BOTH -O0 (avoiding FastISel `mrs x0, NZCV`) and -O3! */
+            int sub64 = (LLVMGetTypeKind(rt) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(rt) < 64);
+            LLVMTypeRef ct = sub64 ? cg->i64_ty : rt;
+            LLVMValueRef arg = sub64 ? LLVMBuildZExt(cg->builder, rv, ct, "scrub_zext") : rv;
             const char *asm_s =
                 "mov x1, xzr\nmov x2, xzr\nmov x3, xzr\nmov x4, xzr\n"
                 "mov x5, xzr\nmov x6, xzr\nmov x7, xzr\nmov x8, xzr\n"
@@ -684,11 +778,12 @@ static LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMVa
                 "={x0},0,~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},"
                 "~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},"
                 "~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{memory}";
-            LLVMTypeRef ft = LLVMFunctionType(rt, &rt, 1, 0);
+            LLVMTypeRef ft = LLVMFunctionType(ct, &ct, 1, 0);
             LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s),
                                                (char *)cons, strlen(cons), 1, 0,
                                                LLVMInlineAsmDialectATT, 0);
-            return LLVMBuildCall2(cg->builder, ft, ia, &rv, 1, "scrub_rv");
+            LLVMValueRef r64 = LLVMBuildCall2(cg->builder, ft, ia, &arg, 1, "scrub_rv");
+            return sub64 ? LLVMBuildTrunc(cg->builder, r64, rt, "scrub_trunc") : r64;
         } else {
             const char *asm_s =
                 "mov x0, xzr\nmov x1, xzr\nmov x2, xzr\nmov x3, xzr\nmov x4, xzr\n"
@@ -709,6 +804,9 @@ static LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMVa
         }
     } else if (is_x86_64_triple(triple)) {
         if (is_scalar) {
+            int sub64 = (LLVMGetTypeKind(rt) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(rt) < 64);
+            LLVMTypeRef ct = sub64 ? cg->i64_ty : rt;
+            LLVMValueRef arg = sub64 ? LLVMBuildZExt(cg->builder, rv, ct, "scrub_zext") : rv;
             const char *asm_s =
                 "xor %rcx, %rcx\nxor %rdx, %rdx\nxor %rsi, %rsi\nxor %rdi, %rdi\n"
                 "xor %r8, %r8\nxor %r9, %r9\nxor %r10, %r10\nxor %r11, %r11\n"
@@ -716,11 +814,12 @@ static LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMVa
             const char *cons =
                 "={rax},0,~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},"
                 "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{cc},~{memory}";
-            LLVMTypeRef ft = LLVMFunctionType(rt, &rt, 1, 0);
+            LLVMTypeRef ft = LLVMFunctionType(ct, &ct, 1, 0);
             LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s),
                                                (char *)cons, strlen(cons), 1, 0,
                                                LLVMInlineAsmDialectATT, 0);
-            return LLVMBuildCall2(cg->builder, ft, ia, &rv, 1, "scrub_rv");
+            LLVMValueRef r64 = LLVMBuildCall2(cg->builder, ft, ia, &arg, 1, "scrub_rv");
+            return sub64 ? LLVMBuildTrunc(cg->builder, r64, rt, "scrub_trunc") : r64;
         } else {
             const char *asm_s =
                 "xor %rax, %rax\nxor %rcx, %rcx\nxor %rdx, %rdx\nxor %rsi, %rsi\nxor %rdi, %rdi\n"
@@ -747,7 +846,13 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
         bbs[bi] = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, fn->blocks[bi].label);
     }
     LLVMPositionBuilderAtEnd(cg->builder, bbs[0]);
-    if (fn->assurance.is_secret) emit_secret_entry_barrier(cg);
+    LLVMValueRef *param_vals = fn->param_count ? calloc(fn->param_count, sizeof(*param_vals)) : NULL;
+    if (fn->assurance.is_secret) {
+        emit_secret_entry_barrier_with_params(cg, ll_fn, fn, param_vals);
+    } else {
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi)
+            param_vals[pi] = LLVMGetParam(ll_fn, pi);
+    }
     LLVMValueRef *slots = fn->local_count ? calloc(fn->local_count, sizeof(*slots)) : NULL;
     for (uint32_t i = 0; i < fn->local_count; ++i) {
         const MirLocal *l = &fn->locals[i];
@@ -757,7 +862,7 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
             LLVMValueRef pv = NULL;
             for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
                 if (fn->params[pi].local_id == i) {
-                    pv = LLVMGetParam(ll_fn, pi);
+                    pv = param_vals[pi];
                     if (pass_by_ptr(fn->params[pi].type, fn->params[pi].mode)) {
                         slots[i] = pv;
                     } else {
@@ -775,6 +880,7 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
                 LLVMBuildStore(cg->builder, LLVMConstNull(lt), slots[i]);
         }
     }
+    free(param_vals);
 
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];

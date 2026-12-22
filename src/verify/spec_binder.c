@@ -146,6 +146,20 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
                      ss->name, ss->align_bytes, is->align_bytes);
             return WKY_BIND_ABI_MISMATCH;
         }
+        if (ss->is_unique && !is->is_unique) {
+            fclose(df); free(digest_buf);
+            snprintf(err_buf, err_cap,
+                     "spec-binder: struct '%s' dropped `unique` ownership qualifier required by spec",
+                     ss->name);
+            return WKY_BIND_ABI_MISMATCH;
+        }
+        if (ss->is_view != is->is_view) {
+            fclose(df); free(digest_buf);
+            snprintf(err_buf, err_cap,
+                     "spec-binder: struct '%s' `view` qualifier mismatch against spec",
+                     ss->name);
+            return WKY_BIND_ABI_MISMATCH;
+        }
         if (ss->is_c_layout || is->is_c_layout) {
             if (!ss->is_c_layout || !is->is_c_layout) {
                 fclose(df); free(digest_buf);
@@ -203,11 +217,32 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
                     (unsigned long long)il.total_size,
                     (unsigned long long)il.align,
                     (unsigned long long)il.pad_bytes);
-        } else if (ss->inv_expr && !str_eq_opt(ss->inv_expr, is->inv_expr)) {
-            fclose(df); free(digest_buf);
-            snprintf(err_buf, err_cap,
-                     "spec-binder: refined type @inv(...) mismatch on struct '%s'", ss->name);
-            return WKY_BIND_ABI_MISMATCH;
+        } else {
+            if (ss->inv_expr && !str_eq_opt(ss->inv_expr, is->inv_expr)) {
+                fclose(df); free(digest_buf);
+                snprintf(err_buf, err_cap,
+                         "spec-binder: refined type @inv(...) mismatch on struct '%s'", ss->name);
+                return WKY_BIND_ABI_MISMATCH;
+            }
+            if (!ss->is_opaque && ss->field_count > 0) {
+                if (ss->field_count != is->field_count) {
+                    fclose(df); free(digest_buf);
+                    snprintf(err_buf, err_cap,
+                             "spec-binder: struct '%s' field count mismatch (%u in spec vs %u in impl)",
+                             ss->name, ss->field_count, is->field_count);
+                    return WKY_BIND_ABI_MISMATCH;
+                }
+                for (uint32_t fi = 0; fi < ss->field_count; ++fi) {
+                    if (strcmp(ss->fields[fi].name, is->fields[fi].name) != 0 ||
+                        !mir_types_equal(ss->fields[fi].type, is->fields[fi].type)) {
+                        fclose(df); free(digest_buf);
+                        snprintf(err_buf, err_cap,
+                                 "spec-binder: struct '%s' field %u ('%s') mismatch against spec",
+                                 ss->name, fi, ss->fields[fi].name);
+                        return WKY_BIND_ABI_MISMATCH;
+                    }
+                }
+            }
         }
     }
 
@@ -266,6 +301,7 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
             !str_eq_opt(sa->proof_shard, ia->proof_shard) ||
             sa->is_deterministic != ia->is_deterministic ||
             sa->is_total != ia->is_total ||
+            (sa->is_noalloc && !ia->is_noalloc) ||
             sa->is_no_abort != ia->is_no_abort ||
             sa->is_fallible_alloc != ia->is_fallible_alloc ||
             sa->is_strong_fault_rollback != ia->is_strong_fault_rollback ||

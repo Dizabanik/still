@@ -7,12 +7,16 @@
 #include "support/sha256.h"
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -421,8 +425,10 @@ WkyAletheStatus wky_alethe_verify_proof(Arena *arena,
     return WKY_ALETHE_OK;
 }
 
-static int run_cmd_capture_dyn(char *const argv[], char **out_ptr, int *exit_code) {
+static int run_cmd_capture_dyn_timeout(char *const argv[], unsigned timeout_ms,
+                                       char **out_ptr, int *exit_code, int *timed_out) {
     *out_ptr = NULL;
+    if (timed_out) *timed_out = 0;
     int pipefd[2];
     if (pipe(pipefd) != 0) return 0;
     posix_spawn_file_actions_t fa;
@@ -436,26 +442,69 @@ static int run_cmd_capture_dyn(char *const argv[], char **out_ptr, int *exit_cod
     posix_spawn_file_actions_destroy(&fa);
     close(pipefd[1]);
     if (sr != 0) { close(pipefd[0]); return 0; }
+
+    int fl = fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
     size_t cap = 65536, total = 0;
     char *buf = malloc(cap);
-    if (!buf) { close(pipefd[0]); return 0; }
-    ssize_t n;
-    while ((n = read(pipefd[0], buf + total, cap - 1 - total)) > 0) {
-        total += (size_t)n;
-        if (total + 1 >= cap) {
-            cap *= 2;
-            char *nb = realloc(buf, cap);
-            if (!nb) { free(buf); close(pipefd[0]); return 0; }
-            buf = nb;
+    if (!buf) { kill(pid, SIGKILL); close(pipefd[0]); waitpid(pid, NULL, 0); return 0; }
+
+    struct timespec ts_start;
+    clock_gettime(CLOCK_MONOTONIC, &ts_start);
+    int did_timeout = 0;
+    for (;;) {
+        int wait_ms = -1;
+        if (timeout_ms > 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t elapsed = (int64_t)(now.tv_sec - ts_start.tv_sec) * 1000LL +
+                              (int64_t)(now.tv_nsec - ts_start.tv_nsec) / 1000000LL;
+            if (elapsed >= (int64_t)timeout_ms) {
+                did_timeout = 1;
+                kill(pid, SIGKILL);
+                break;
+            }
+            wait_ms = (int)((int64_t)timeout_ms - elapsed);
+        }
+        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN | POLLHUP };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr == 0) {
+            did_timeout = 1;
+            kill(pid, SIGKILL);
+            break;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        ssize_t n = read(pipefd[0], buf + total, cap - 1 - total);
+        if (n > 0) {
+            total += (size_t)n;
+            if (total + 1 >= cap) {
+                cap *= 2;
+                char *nb = realloc(buf, cap);
+                if (!nb) { kill(pid, SIGKILL); free(buf); close(pipefd[0]); waitpid(pid, NULL, 0); return 0; }
+                buf = nb;
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EINTR) {
+            break;
         }
     }
     buf[total] = '\0';
     close(pipefd[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (exit_code) *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (timed_out) *timed_out = did_timeout;
+    if (exit_code) *exit_code = (!did_timeout && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
     *out_ptr = buf;
     return 1;
+}
+
+static int run_cmd_capture_dyn(char *const argv[], char **out_ptr, int *exit_code) {
+    return run_cmd_capture_dyn_timeout(argv, 0, out_ptr, exit_code, NULL);
 }
 
 WkyAletheStatus wky_cvc5_prove_and_check(Arena *arena,
@@ -863,10 +912,25 @@ WkyAletheStatus wky_ethos_verify_cpc(const char *smt_problem_path,
     };
     char *cout = NULL;
     int rc = -1;
+    int timed_out = 0;
+    unsigned ethos_tlimit_ms = 15000u;
+    const char *tl_env = getenv("WKY_CVC5_TLIMIT_MS");
+    if (tl_env && *tl_env) {
+        unsigned long v = strtoul(tl_env, NULL, 10);
+        if (v >= 10 && v <= 120000) ethos_tlimit_ms = (unsigned)v;
+    }
     rep.carcara_invoked = 1;
-    if (!run_cmd_capture_dyn(argv, &cout, &rc) || !cout) {
+    if (!run_cmd_capture_dyn_timeout(argv, ethos_tlimit_ms, &cout, &rc, &timed_out) || !cout) {
         if (report_out) *report_out = rep;
         snprintf(err_buf, err_cap, "failed invoking ethos");
+        return WKY_ALETHE_CARCARA_REJECTED;
+    }
+    if (timed_out) {
+        if (report_out) *report_out = rep;
+        snprintf(err_buf, err_cap,
+                 "ethos CPC checker timed out (%u ms) under --strict-cert (fail-closed; simplify wide BV ops or route via @proof_shard(lean))",
+                 ethos_tlimit_ms);
+        free(cout);
         return WKY_ALETHE_CARCARA_REJECTED;
     }
     const char *st = cout;

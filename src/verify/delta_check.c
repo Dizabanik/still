@@ -196,6 +196,7 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
     if (!oa->is_nondeterministic && na->is_nondeterministic) ADD_ISSUE("added @nondeterministic; ");
     if (oa->is_total && !na->is_total) ADD_ISSUE("dropped @total; ");
     if (oa->is_no_abort && !na->is_no_abort) ADD_ISSUE("dropped @no_abort; ");
+    if (oa->is_noalloc && !na->is_noalloc) ADD_ISSUE("dropped @noalloc; ");
     if (oa->is_fallible_alloc && !na->is_fallible_alloc) ADD_ISSUE("dropped @fallible_alloc; ");
     if (oa->is_strong_fault_rollback && !na->is_strong_fault_rollback) ADD_ISSUE("dropped @strong_fault_rollback; ");
     if (oa->is_pure && !na->is_pure) ADD_ISSUE("dropped @effects(pure); ");
