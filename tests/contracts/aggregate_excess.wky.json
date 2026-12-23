@@ -1,1 +1,1 @@
-{"kind":"reject","diagnostic":"error\\[E0004\\].*too many fields"}
+{"kind":"reject","diagnostic":"MIR error \\[1\\].*too many fields in struct initializer"}

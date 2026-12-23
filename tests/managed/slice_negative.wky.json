@@ -1,4 +1,4 @@
 {
   "kind": "trap",
-  "diagnostic": "slice out of bounds"
+  "diagnostic": "slice range out of bounds"
 }

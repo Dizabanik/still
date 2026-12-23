@@ -33,7 +33,7 @@ int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out) {
     case MIR_TY_U16:  width = 16; is_signed = 0; break;
     case MIR_TY_U32:  width = 32; is_signed = 0; break;
     case MIR_TY_U64:  width = 64; is_signed = 0; break;
-    case MIR_TY_CHAR: width = 32; is_signed = 0; break;
+    case MIR_TY_CHAR: width = 8; is_signed = 0; break;
     default:
         /* Struct/opaque/slice/ref values may be used through field projections (x.len). */
         if (ty->kind == MIR_TY_STRUCT || ty->kind == MIR_TY_VIEW_REF ||

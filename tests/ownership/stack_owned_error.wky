@@ -1,32 +1,24 @@
-struct Error { i64 code; [2]owner<i64> data; }
-fn Error relay(Error input) {
-    filter { press error=move(input); }
-    dregs(Error error) { return move(error); }
-    return {code:0};
+unique struct Error { i64 code; [2]owner<i64> data; }
+fn result<i64,Error> fail(i64 code, i64 number) {
+    Error error = {code: code, data: {own(1), own(1)}};
+    error.data[0][0] = number;
+    return err(move(error));
 }
+fn result<i64,Error> relay(take Error input) { return err(move(input)); }
 fn i64 early() {
-    filter { press error={code:19,data:{own(1),own(1)}}; }
-    dregs(Error error) { return error.code; }
-    return 0;
+    return match fail(19, 0) { Ok(number)=>number, Err(error)=>error.code };
 }
 fn main() {
-    ref<i64> borrowed;
-    filter {
-        owner<i64> temporary=own(1);
-        press error={code:17,data:{own(1),own(1)}};
-    } dregs(Error error) {
-        error.data[0][0]=31;
-        borrowed=ref_of(error.data[0]);
-        println("{error.code} {borrowed[0]}");
+    match fail(17, 31) {
+        Ok(number) => { println("unexpected {number}"); },
+        Err(error) => { []i64 borrowed = read_view(error.data[0]); println("{error.code} {borrowed[0]}"); }
     }
-    try_stable(borrowed) { println("unexpected"); } else { println("handler cleaned"); }
-    println("{early()} {mem_metric(2)}");
-    {
-        Error error={code:23,data:{own(1)}};
-        error.data[0][0]=37;
-        let returned=relay(move(error));
-        println("{returned.code} {returned.data[0][0]}");
+    println("{early()}");
+    Error error = {code: 23, data: {own(1)}};
+    error.data[0][0] = 37;
+    match relay(take error) {
+        Ok(number) => { println("unexpected {number}"); },
+        Err(returned) => { println("{returned.code} {returned.data[0][0]}"); }
     }
-    println("{mem_metric(2)} {mem_metric(0)==mem_metric(1)}");
     return 0;
 }

@@ -10,6 +10,7 @@ static int mir_type_is_scalar(const MirType *t) {
     case MIR_TY_CHAR:
     case MIR_TY_I8:  case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64:
     case MIR_TY_U8:  case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64:
+    case MIR_TY_F16: case MIR_TY_BF16:
     case MIR_TY_F32: case MIR_TY_F64:
     case MIR_TY_ENUM:
         return 1;
@@ -18,24 +19,88 @@ static int mir_type_is_scalar(const MirType *t) {
     }
 }
 
-static const MirType *resolve_path_type(const MirModule *m, const MirFunc *fn, const MirPath *p) {
+const MirType *mir_resolve_path_type(const MirModule *m, const MirFunc *fn, const MirPath *p) {
     if (!p || p->root_local >= fn->local_count) return NULL;
     const MirType *ty = fn->locals[p->root_local].type;
     for (uint32_t i = 0; i < p->proj_count && ty; ++i) {
         const MirProj *pr = &p->projs[i];
         if (pr->kind == MIR_PROJ_FIELD) {
-            if (ty->kind == MIR_TY_VIEW_REF || ty->kind == MIR_TY_OWNER) ty = ty->inner;
+            while (ty && (ty->kind == MIR_TY_VIEW_REF || ty->kind == MIR_TY_OWNER ||
+                          ty->kind == MIR_TY_HEAP || ty->kind == MIR_TY_RAW_PTR))
+                ty = ty->inner;
             if (ty && ty->kind == MIR_TY_STRUCT && ty->name) {
                 const MirStruct *s = mir_find_struct(m, ty->name);
                 ty = (s && pr->field_index < s->field_count) ? s->fields[pr->field_index].type : NULL;
             } else {
                 ty = NULL;
             }
-        } else if (pr->kind == MIR_PROJ_DEREF || pr->kind == MIR_PROJ_INDEX) {
+        } else if (pr->kind == MIR_PROJ_INDEX) {
+            if (ty->kind == MIR_TY_VIEW_REF) ty = ty->inner;
+            if (ty) ty = ty->inner;
+        } else if (pr->kind == MIR_PROJ_DEREF) {
             ty = ty->inner;
         }
     }
     return ty;
+}
+
+int mir_func_may_drop_struct(const MirModule *m, const MirFunc *fn, const MirStruct *s) {
+    for (uint32_t i = 0; i < fn->local_count; ++i) {
+        const MirLocal *local = &fn->locals[i];
+        if (!local->is_global && (!local->is_param || local->param_mode == MIR_MODE_TAKE) &&
+            mir_type_drops_struct(m, local->type, s)) return 1;
+    }
+    for (uint32_t b = 0; b < fn->block_count; ++b) {
+        const MirBlock *block = &fn->blocks[b];
+        for (uint32_t i = 0; i < block->inst_count; ++i) {
+            const MirInst *in = &block->insts[i];
+            const MirPath *path = NULL;
+            if ((in->op == MIR_OP_DROP || in->op == MIR_OP_FREE) && in->has_src_path) path = &in->src_path;
+            if ((in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) && in->has_dst_path) path = &in->dst_path;
+            if (path && mir_type_drops_struct(m, mir_resolve_path_type(m, fn, path), s)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int has_untracked_cleanup_storage(const MirModule *m, const MirType *type, unsigned depth) {
+    if (!type || depth > 64) return 0;
+    switch (type->kind) {
+    case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
+        return mir_type_has_destructor(m, type->inner) || has_untracked_cleanup_storage(m, type->inner, depth + 1);
+    case MIR_TY_ARRAY: case MIR_TY_VEC: case MIR_TY_OPTION:
+        return has_untracked_cleanup_storage(m, type->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return has_untracked_cleanup_storage(m, type->inner, depth + 1) ||
+               has_untracked_cleanup_storage(m, type->error, depth + 1);
+    default:
+        /* Struct fields and enum payloads are checked at their declarations. */
+        return 0;
+    }
+}
+
+static void check_cleanup_storage(const MirModule *m, const MirType *type, uint32_t line,
+                                  const char *name, MirDiagList *diags) {
+    if (has_untracked_cleanup_storage(m, type, 0))
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, name,
+                     "this storage cannot track destruction of its elements", "use Vec<T> or an inline array");
+}
+
+static void check_cleanup_partial_move(const MirModule *m, const MirFunc *fn, const MirPath *path,
+                                       uint32_t line, MirDiagList *diags) {
+    if (!mir_type_contains_owner(m, mir_resolve_path_type(m, fn, path))) return;
+    MirPath prefix = *path;
+    for (uint32_t i = 0; i < path->proj_count; ++i) {
+        prefix.proj_count = i;
+        const MirType *type = mir_resolve_path_type(m, fn, &prefix);
+        while (type && (type->kind == MIR_TY_VIEW_REF || type->kind == MIR_TY_RAW_PTR)) type = type->inner;
+        const MirStruct *s = type && type->kind == MIR_TY_STRUCT ? mir_find_struct(m, type->name) : NULL;
+        if (s && s->destructor) {
+            mir_diag_add(diags, MIR_ERR_OWNERSHIP, line, fn->name,
+                         "cannot move an owned field out of a struct with a destructor", NULL);
+            return;
+        }
+    }
 }
 
 static int check_path_bounds(const MirModule *m, const MirFunc *fn, const MirPath *p, uint32_t line,
@@ -61,8 +126,8 @@ static int check_path_bounds(const MirModule *m, const MirFunc *fn, const MirPat
         } else if (pr->kind == MIR_PROJ_DEREF) {
             ty = ty->inner;
         } else if (pr->kind == MIR_PROJ_INDEX) {
-            if (ty->kind == MIR_TY_ARRAY && ty->array_len > 0 &&
-                pr->index_expr.kind == MIR_SYM_CONST) {
+            if (ty->kind == MIR_TY_VIEW_REF && ty->inner) ty = ty->inner;
+            if (ty->kind == MIR_TY_ARRAY && pr->index_expr.kind == MIR_SYM_CONST) {
                 if (pr->index_expr.value < 0 || (uint64_t)pr->index_expr.value >= ty->array_len) {
                     char msg[256];
                     snprintf(msg, sizeof(msg),
@@ -116,6 +181,8 @@ static uint32_t taint_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *v
     if (fn->assurance.has_unsafe || fn->is_unsafe) t |= WKY_TAINT_UNSAFE;
     if (fn->assurance.is_abort_on_oom) t |= WKY_TAINT_ABORT_ON_OOM;
     if (!m) return t;
+    for (const MirStruct *s = m->structs; s; s = s->next)
+        if (s->destructor && mir_func_may_drop_struct(m, fn, s)) t |= taint_dfs(m, s->destructor, visited);
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
@@ -140,12 +207,27 @@ uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn) {
     return t;
 }
 
+static int writes_external_memory(const MirModule *m, const MirFunc *fn, const MirInst *in) {
+    if (in->op == MIR_OP_GLOBAL_STORE) return 1;
+    if ((in->op != MIR_OP_STORE && in->op != MIR_OP_REINIT) || !in->has_dst_path ||
+        in->dst_path.root_local >= fn->local_count) return 0;
+    MirPath prefix = in->dst_path;
+    for (uint32_t i = 0; i < in->dst_path.proj_count; ++i) {
+        prefix.proj_count = i;
+        const MirType *ty = mir_resolve_path_type(m, fn, &prefix);
+        if (ty && ty->kind == MIR_TY_RAW_PTR) return 1;
+    }
+    return 0;
+}
+
 static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
     uint32_t e = (fn->is_extern || fn->assurance.has_explicit_effects || fn->assurance.is_boundary)
                      ? fn->assurance.effect_mask
                      : 0u;
     if (!m) return e;
+    for (const MirStruct *s = m->structs; s; s = s->next)
+        if (s->destructor && mir_func_may_drop_struct(m, fn, s)) e |= effect_dfs(m, s->destructor, visited);
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
@@ -156,7 +238,7 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
                      in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_ATOMIC_LOAD ||
                      in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)
                 e |= WKY_EFF_SYNC;
-            else if (in->op == MIR_OP_GLOBAL_STORE)
+            else if (in->op == MIR_OP_CALL_INDIRECT || writes_external_memory(m, fn, in))
                 e |= WKY_EFF_FFI;
             else if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
@@ -176,6 +258,23 @@ uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn) {
     uint32_t e = effect_dfs(m, fn, &visited);
     if (visited.heap_owned) free(visited.items);
     return e;
+}
+
+static const char *find_unknown_alloc_effect(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+    if (!fn || !taint_visited_add(visited, fn)) return NULL;
+    if (fn->assurance.has_unverified_ffi) return fn->name;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *block = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < block->inst_count; ++ii) {
+            const MirInst *in = &block->insts[ii];
+            if (in->op == MIR_OP_CALL_INDIRECT) return "<indirect call>";
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const char *name = find_unknown_alloc_effect(m, mir_find_func(m, in->callee_name), visited);
+                if (name) return name;
+            }
+        }
+    }
+    return NULL;
 }
 
 static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int depth);
@@ -375,11 +474,141 @@ static int type_has_secret(const MirType *t, uint32_t depth) {
     return type_has_secret(t->inner, depth + 1) || type_has_secret(t->error, depth + 1);
 }
 
+typedef struct {
+    const MirStruct *record;
+    const MirEnum *tagged;
+    unsigned char state; /* 0 unvisited, 1 active, 2 complete */
+} LayoutNode;
+
+static int visit_value_layout(LayoutNode *nodes, uint32_t count, LayoutNode *node);
+
+static int type_has_finite_layout(LayoutNode *nodes, uint32_t count, const MirType *type) {
+    if (!type) return 1;
+    switch (type->kind) {
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_has_finite_layout(nodes, count, type->inner);
+    case MIR_TY_RESULT:
+        return type_has_finite_layout(nodes, count, type->inner) &&
+               type_has_finite_layout(nodes, count, type->error);
+    case MIR_TY_STRUCT:
+    case MIR_TY_ENUM:
+        if (!type->name) return 1;
+        for (uint32_t i = 0; i < count; ++i) {
+            const char *name = type->kind == MIR_TY_STRUCT
+                ? (nodes[i].record ? nodes[i].record->name : NULL)
+                : (nodes[i].tagged ? nodes[i].tagged->name : NULL);
+            if (name && !strcmp(name, type->name)) return visit_value_layout(nodes, count, &nodes[i]);
+        }
+        return 1;
+    default:
+        return 1; /* A pointer, owner or view does not embed its element. */
+    }
+}
+
+static int visit_value_layout(LayoutNode *nodes, uint32_t count, LayoutNode *node) {
+    if (node->state) return node->state == 2;
+    node->state = 1;
+    if (node->record) {
+        for (uint32_t i = 0; i < node->record->field_count; ++i)
+            if (!type_has_finite_layout(nodes, count, node->record->fields[i].type)) return 0;
+    } else {
+        for (uint32_t i = 0; i < node->tagged->variant_count; ++i) {
+            const MirEnumVariant *v = &node->tagged->variants[i];
+            for (uint32_t j = 0; j < v->payload_count; ++j)
+                if (!type_has_finite_layout(nodes, count, v->payload_types[j])) return 0;
+        }
+    }
+    node->state = 2;
+    return 1;
+}
+
+static int check_value_layouts(const MirModule *m, MirDiagList *diags) {
+    uint32_t count = m->struct_count + m->enum_count;
+    if (!count) return 1;
+    Arena work;
+    arena_init(&work, 4096);
+    LayoutNode *nodes = arena_alloc(&work, count * sizeof(*nodes));
+    uint32_t i = 0;
+    for (const MirStruct *s = m->structs; s; s = s->next) nodes[i++] = (LayoutNode){ .record = s };
+    for (const MirEnum *e = m->enums; e; e = e->next) nodes[i++] = (LayoutNode){ .tagged = e };
+    int ok = 1;
+    for (i = 0; i < count; ++i) {
+        if (visit_value_layout(nodes, count, &nodes[i])) continue;
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, 0,
+                     nodes[i].record ? nodes[i].record->name : nodes[i].tagged->name,
+                     "recursive value layout embeds itself without indirection",
+                     "use a pointer or a container with indirect storage to break the cycle");
+        ok = 0;
+        break;
+    }
+    arena_free(&work);
+    return ok;
+}
+
+static int is_c_value_type(const MirModule *m, const MirType *type, int allow_void, unsigned depth) {
+    if (!type || depth > 64 || type->is_secret) return 0;
+    switch (type->kind) {
+    case MIR_TY_VOID: return allow_void;
+    case MIR_TY_BOOL: case MIR_TY_CHAR:
+    case MIR_TY_I8: case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64:
+    case MIR_TY_U8: case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64:
+    case MIR_TY_F16: case MIR_TY_BF16: case MIR_TY_F32: case MIR_TY_F64:
+    case MIR_TY_RAW_PTR:
+        return 1;
+    case MIR_TY_STRUCT: {
+        const MirStruct *s = mir_find_struct(m, type->name);
+        return s && s->is_c_layout && !s->is_opaque && !s->is_unique && !s->is_view;
+    }
+    case MIR_TY_ARRAY:
+        return type->array_len && is_c_value_type(m, type->inner, 0, depth + 1);
+    case MIR_TY_CALLBACK:
+        if (!is_c_value_type(m, type->cb_ret, 1, depth + 1)) return 0;
+        for (uint32_t i = 0; i < type->cb_param_count; ++i)
+            if (!is_c_value_type(m, type->cb_params[i].type, 0, depth + 1)) return 0;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int needs_c_abi_adapter(const MirType *type) {
+    return type && (type->kind == MIR_TY_STRUCT || type->kind == MIR_TY_ARRAY ||
+                    type->kind == MIR_TY_CALLBACK || type->kind == MIR_TY_BOOL);
+}
+
+static void check_c_signature(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
+    if (!fn->is_c_abi && !(fn->is_extern && fn->line)) return;
+    if (!is_c_value_type(m, fn->ret_type, 1, 0))
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
+                     "C ABI return type must be a C scalar, pointer, callback, or complete @c_layout record", NULL);
+    int adapter = needs_c_abi_adapter(fn->ret_type);
+    for (uint32_t i = 0; i < fn->param_count; ++i) {
+        const MirType *type = fn->params[i].type;
+        if (!is_c_value_type(m, type, 0, 0))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
+                         "C ABI parameters must be C scalars, pointers, callbacks, or complete @c_layout records", NULL);
+        adapter |= needs_c_abi_adapter(type);
+    }
+    if (fn->is_variadic && adapter)
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
+                     "variadic C calls with ABI adapters require a fixed-signature wrapper", NULL);
+}
+
 static int check_struct_laws(const MirModule *m, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     for (const MirStruct *s = m->structs; s; s = s->next) {
         for (uint32_t i = 0; i < s->field_count; ++i) {
             const MirType *ft = s->fields[i].type;
+            if (s->is_c_layout && !is_c_value_type(m, ft, 0, 0))
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->fields[i].line, s->name,
+                             "@c_layout fields must be named C scalars, pointers, callbacks, arrays or complete @c_layout records", NULL);
+            for (uint32_t j = 0; j < i; ++j) {
+                if (strcmp(s->fields[i].name, s->fields[j].name)) continue;
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->fields[i].line, s->name,
+                             "duplicate field declaration in struct", NULL);
+                break;
+            }
             /* Read-only view law: forbid mut borrows stored inside `view struct`s. */
             if (s->is_view && type_has_mut_view(m, ft, 0)) {
                 mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, 0, s->name,
@@ -397,12 +626,30 @@ static int check_struct_laws(const MirModule *m, MirDiagList *diags) {
     return (diags ? diags->count : 0) == before;
 }
 
+static int check_enum_tags(const MirModule *m, MirDiagList *diags) {
+    int ok = 1;
+    for (const MirEnum *e = m->enums; e; e = e->next) {
+        if (!e->has_payload) continue;
+        /* Dispatch and drop can recover the payload type only from its tag. */
+        for (uint32_t i = 0; i < e->variant_count; ++i) {
+            for (uint32_t j = 0; j < i; ++j) {
+                if (e->variants[i].tag != e->variants[j].tag) continue;
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, e->line, e->name,
+                             "duplicate discriminant in enum with payloads", NULL);
+                ok = 0;
+                break;
+            }
+        }
+    }
+    return ok;
+}
+
 static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int depth) {
     if (!t || depth > 16) return 8;
     switch (t->kind) {
     case MIR_TY_VOID: return 0;
     case MIR_TY_BOOL: case MIR_TY_CHAR: case MIR_TY_I8: case MIR_TY_U8: return 1;
-    case MIR_TY_I16: case MIR_TY_U16: return 2;
+    case MIR_TY_I16: case MIR_TY_U16: case MIR_TY_F16: case MIR_TY_BF16: return 2;
     case MIR_TY_I32: case MIR_TY_U32: case MIR_TY_F32: case MIR_TY_ENUM: case MIR_TY_FAULT: return 4;
     case MIR_TY_I64: case MIR_TY_U64: case MIR_TY_F64:
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
@@ -422,8 +669,156 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
     }
 }
 
+static void check_nominal_value_type(const MirFunc *fn, const MirType *dst, const MirType *src,
+                                     uint32_t line, MirDiagList *diags) {
+    if (!dst || !src || dst->kind != src->kind || mir_types_equal(dst, src)) return;
+    if (dst->kind == MIR_TY_STRUCT || dst->kind == MIR_TY_ENUM)
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name,
+                     dst->kind == MIR_TY_STRUCT ? "cannot convert between distinct struct types"
+                                                : "cannot convert between distinct enum types", NULL);
+}
+
+static int is_borrow_type(const MirType *type) {
+    return type && (type->kind == MIR_TY_VIEW_REF || type->kind == MIR_TY_VIEW_SLICE);
+}
+
+static int path_crosses_readonly_view(const MirModule *m, const MirFunc *fn, const MirPath *path) {
+    MirPath prefix = *path;
+    for (uint32_t i = 0; i < path->proj_count; ++i) {
+        prefix.proj_count = i;
+        const MirType *type = mir_resolve_path_type(m, fn, &prefix);
+        if (is_borrow_type(type) && type->access != MIR_ORIGIN_MUT) return 1;
+        if (type && type->kind == MIR_TY_VIEW_REF && path->projs[i].kind == MIR_PROJ_INDEX &&
+            is_borrow_type(type->inner) && type->inner->access != MIR_ORIGIN_MUT) return 1;
+    }
+    return 0;
+}
+
+static int takes_unaligned_packed_address(const MirModule *m, const MirFunc *fn, const MirPath *path) {
+    MirPath prefix = *path;
+    for (uint32_t i = 0; i < path->proj_count; ++i) {
+        if (path->projs[i].kind != MIR_PROJ_FIELD) continue;
+        prefix.proj_count = i;
+        const MirType *parent = mir_resolve_path_type(m, fn, &prefix);
+        while (parent && (parent->kind == MIR_TY_RAW_PTR || parent->kind == MIR_TY_VIEW_REF ||
+                          parent->kind == MIR_TY_OWNER || parent->kind == MIR_TY_HEAP)) parent = parent->inner;
+        const MirStruct *s = parent && parent->kind == MIR_TY_STRUCT ? mir_find_struct(m, parent->name) : NULL;
+        if (!s || !s->is_c_layout || !s->is_packed) continue;
+        const MirType *field = mir_resolve_path_type(m, fn, path);
+        while (field && field->kind == MIR_TY_ARRAY) field = field->inner;
+        if (field && field->kind != MIR_TY_I8 && field->kind != MIR_TY_U8 &&
+            field->kind != MIR_TY_BOOL && field->kind != MIR_TY_CHAR) return 1;
+    }
+    return 0;
+}
+
+static void check_borrow_value_type(const MirFunc *fn, const MirType *dst, const MirType *src,
+                                    uint32_t line, MirDiagList *diags) {
+    if (!dst || !src) return;
+    if (src->kind == MIR_TY_VIEW_REF && dst->kind != MIR_TY_VIEW_REF) {
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name,
+                     "a borrowed pointer must keep its borrow and pointee type", NULL);
+    } else if (is_borrow_type(dst) && (dst->kind != src->kind ||
+               !mir_types_equal(dst->inner, src->inner) ||
+               (dst->access == MIR_ORIGIN_MUT && src->access != MIR_ORIGIN_MUT))) {
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name,
+                     "borrowed pointer or slice element type must match and access cannot be strengthened",
+                     NULL);
+    }
+}
+
+static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
+                                     const MirInst *in, MirDiagList *diags) {
+    const MirType *dst = in->dst_local < fn->local_count ? fn->locals[in->dst_local].type : NULL;
+    const MirType *src = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+    int mut_borrow = in->op == MIR_OP_LOAN_MUT || in->op == MIR_OP_MUT_PAIR ||
+                     (in->op == MIR_OP_SUBVIEW && is_borrow_type(dst) && dst->access == MIR_ORIGIN_MUT);
+    if (mut_borrow && src &&
+        ((is_borrow_type(src) && src->access != MIR_ORIGIN_MUT) ||
+         path_crosses_readonly_view(m, fn, &in->src_path) ||
+         fn->locals[in->src_path.root_local].is_const))
+        mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                     "cannot create a mutable borrow of an immutable binding or view", NULL);
+    if (in->op == MIR_OP_SUBVIEW || in->op == MIR_OP_LOAN_READ || in->op == MIR_OP_LOAN_MUT) {
+        if (src && takes_unaligned_packed_address(m, fn, &in->src_path))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "packed field cannot supply an aligned pointer", NULL);
+        if (!is_borrow_type(dst) || !src) return;
+        const MirType *container = src;
+        if (src->kind == MIR_TY_VIEW_REF && dst->kind == MIR_TY_VIEW_SLICE)
+            container = src->inner;
+        if (!container) return;
+        const MirType *elem = container;
+        if (dst->kind == MIR_TY_VIEW_SLICE &&
+            (container->kind == MIR_TY_ARRAY || container->kind == MIR_TY_VEC ||
+             container->kind == MIR_TY_HEAP || container->kind == MIR_TY_OWNER ||
+             container->kind == MIR_TY_VIEW_SLICE))
+            elem = container->inner;
+        if (dst->kind == MIR_TY_VIEW_REF && src->kind == MIR_TY_VIEW_REF)
+            elem = src->inner;
+        if (!mir_types_equal(dst->inner, elem))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "borrowed pointer or slice element type must match its backing storage", NULL);
+        if (mut_borrow && container != src && is_borrow_type(container) &&
+            container->access != MIR_ORIGIN_MUT)
+            mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                         "cannot create a mutable borrow of an immutable binding or view", NULL);
+    } else if (in->op == MIR_OP_CAST) {
+        check_borrow_value_type(fn, dst, src, in->line, diags);
+    } else if (in->op == MIR_OP_VEC_PUSH && in->has_dst_path && src) {
+        const MirType *vec = mir_resolve_path_type(m, fn, &in->dst_path);
+        if (vec && vec->kind == MIR_TY_VIEW_REF) vec = vec->inner;
+        if (vec && vec->kind == MIR_TY_VEC && !mir_types_equal(vec->inner, src))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "the value passed to vec_push must match the Vec element type", NULL);
+    } else if (in->op == MIR_OP_ENUM_CONSTRUCT && dst) {
+        const MirEnum *en = dst->kind == MIR_TY_ENUM ? mir_find_enum(m, dst->name) : NULL;
+        for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+            const MirType *payload = NULL;
+            if (dst->kind == MIR_TY_OPTION || dst->kind == MIR_TY_RESULT)
+                payload = in->variant_index ? dst->inner : dst->error;
+            else if (en && in->variant_index < en->variant_count &&
+                     ai < en->variants[in->variant_index].payload_count)
+                payload = en->variants[in->variant_index].payload_types[ai];
+            check_borrow_value_type(fn, payload, mir_resolve_path_type(m, fn, &in->args[ai].path),
+                                    in->line, diags);
+        }
+    }
+    if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) &&
+        in->has_dst_path && path_crosses_readonly_view(m, fn, &in->dst_path))
+        mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                     "cannot write through a read-only view", NULL);
+}
+
+static int has_unmodeled_cleanup(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+    if (!fn || !taint_visited_add(visited, fn)) return 0;
+    for (const MirStruct *s = m->structs; s; s = s->next)
+        if (s->destructor && mir_func_may_drop_struct(m, fn, s)) return 1;
+    for (uint32_t b = 0; b < fn->block_count; ++b) {
+        for (uint32_t i = 0; i < fn->blocks[b].inst_count; ++i) {
+            const MirInst *in = &fn->blocks[b].insts[i];
+            if (in->op == MIR_OP_CALL && has_unmodeled_cleanup(m, mir_find_func(m, in->callee_name), visited)) return 1;
+        }
+    }
+    return 0;
+}
+
 static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
+    check_c_signature(m, fn, diags);
+    if (m->strict_cert || fn->requires_expr || fn->ensures_expr || fn->assurance.is_boundary || fn->assurance.is_secret ||
+        fn->assurance.is_no_abort || fn->assurance.is_total || fn->assurance.is_noalloc || fn->is_pure) {
+        const MirStruct *s = m->structs;
+        while (s && !s->destructor) s = s->next;
+        if (s) {
+            TaintVisited visited = { .cap = 256 };
+            visited.items = visited.inline_buf;
+            if (has_unmodeled_cleanup(m, fn, &visited))
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                             "this assurance cannot verify implicit destructor calls", NULL);
+            if (visited.heap_owned) free(visited.items);
+        }
+    }
     /* --strict-cert anti-gaming & expiration checks (transitive over call graph!). */
     if (m->today_iso && fn->assurance.experiment_expires &&
         strcmp(m->today_iso, fn->assurance.experiment_expires) > 0) {
@@ -519,6 +914,23 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "`@noalloc` function directly or transitively allocates heap memory",
                      "remove heap allocations or drop @noalloc");
     }
+    if (fn->assurance.is_noalloc) {
+        TaintVisited visited = {0};
+        visited.items = visited.inline_buf;
+        visited.cap = sizeof(visited.inline_buf) / sizeof(*visited.inline_buf);
+        const char *unknown = find_unknown_alloc_effect(m, fn, &visited);
+        if (visited.heap_owned) free(visited.items);
+        if (unknown) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "`@noalloc` cannot establish the allocation effect of '%s'", unknown);
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg, NULL);
+        }
+    }
+    if (fn->is_pure && !fn->assurance.is_boundary &&
+        (mir_func_effect_mask(m, fn) & ~WKY_EFF_ALLOC) != 0) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "`pure` function may perform an externally visible write or call an effectful function", NULL);
+    }
     for (uint32_t i = 0; i < fn->from_dep_count; ++i) {
         if (fn->from_deps[i].param_index >= fn->param_count) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
@@ -542,12 +954,18 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
     }
     for (uint32_t i = 0; i < fn->local_count; ++i) {
         const MirType *lt = fn->locals[i].type;
+        check_cleanup_storage(m, lt, (uint32_t)fn->locals[i].decl_line, fn->name, diags);
+        if ((fn->is_extern || fn->is_c_abi) && fn->locals[i].is_param && mir_type_has_destructor(m, lt))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, (uint32_t)fn->locals[i].decl_line, fn->name,
+                         "foreign calls cannot pass a Whisky destructor by value", NULL);
         if (!lt) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, (uint32_t)fn->locals[i].decl_line, fn->name,
                          "local has NULL type", NULL);
-        } else if (!fn->is_unsafe && lt->kind == MIR_TY_RAW_PTR) {
+        } else if (!fn->is_unsafe && !fn->assurance.has_unsafe && !fn->is_extern && !fn->is_c_abi &&
+                   (fn->assurance.is_boundary || fn->assurance.is_secret || m->strict_cert) &&
+                   lt->kind == MIR_TY_RAW_PTR) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, (uint32_t)fn->locals[i].decl_line, fn->name,
-                         "raw pointer type is forbidden outside `unsafe` functions", NULL);
+                         "raw pointer type is forbidden inside @boundary/@secret/--strict-cert outside `unsafe`", NULL);
         } else if (lt->kind == MIR_TY_VEC && type_has_mut_view(m, lt->inner, 0)) {
             mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, (uint32_t)fn->locals[i].decl_line, fn->name,
                          "Vec<mut Elem> is forbidden; `view` containers are strictly read-only",
@@ -558,10 +976,25 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          NULL);
         }
     }
+    check_cleanup_storage(m, fn->ret_type, fn->line, fn->name, diags);
+    if ((fn->is_extern || fn->is_c_abi) && mir_type_has_destructor(m, fn->ret_type))
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
+                     "foreign calls cannot return a Whisky destructor by value", NULL);
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
+            /* An ordinary `pure` function cannot modify caller-owned storage.
+             * Verified boundaries model writes to their declared `mut`/`out`
+             * parameters separately from effects on external memory. */
+            if (fn->is_pure && !fn->assurance.is_boundary && in->has_dst_path &&
+                in->dst_path.root_local < fn->local_count &&
+                (in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_VEC_PUSH)) {
+                const MirLocal *target = &fn->locals[in->dst_path.root_local];
+                if (target->is_param && (target->param_mode == MIR_MODE_MUT || target->param_mode == MIR_MODE_OUT))
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "`pure` function may perform an externally visible write through a parameter", NULL);
+            }
             if (fn->assurance.is_noalloc &&
                 (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
@@ -574,9 +1007,35 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             }
             if (in->has_dst_path) check_path_bounds(m, fn, &in->dst_path, in->line, "dst_path", diags);
             if (in->has_src_path) check_path_bounds(m, fn, &in->src_path, in->line, "src_path", diags);
+            if (in->op == MIR_OP_FINISH_STRUCT) {
+                const MirType *type = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                const MirStruct *s = type && type->kind == MIR_TY_STRUCT ? mir_find_struct(m, type->name) : NULL;
+                if (!s || !s->destructor || in->dst_local != MIR_NO_LOCAL || in->src_path.proj_count)
+                    mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                                 "invalid destructor activation", NULL);
+            }
+            if (in->has_src_path && (in->op == MIR_OP_MOVE || in->op == MIR_OP_FIELD_MOVE ||
+                                     in->op == MIR_OP_DROP || in->op == MIR_OP_FREE))
+                check_cleanup_partial_move(m, fn, &in->src_path, in->line, diags);
+            if (in->op == MIR_OP_LOAD && in->has_src_path &&
+                mir_type_contains_owner(m, mir_resolve_path_type(m, fn, &in->src_path)))
+                mir_diag_add(diags, MIR_ERR_OWNERSHIP, in->line, fn->name,
+                             "cannot copy an owning value; use move to transfer ownership", NULL);
+            if (in->has_src_path &&
+                (in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_FIELD_MOVE ||
+                 in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE)) {
+                const MirType *dst = in->has_dst_path ? mir_resolve_path_type(m, fn, &in->dst_path) :
+                    in->dst_local < fn->local_count ? fn->locals[in->dst_local].type : NULL;
+                const MirType *src = mir_resolve_path_type(m, fn, &in->src_path);
+                check_nominal_value_type(fn, dst, src, in->line, diags);
+                check_borrow_value_type(fn, dst, src, in->line, diags);
+            }
+            check_borrow_instruction(m, fn, in, diags);
             if (in->has_src2_path) check_path_bounds(m, fn, &in->src2_path, in->line, "src2_path", diags);
             for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                 check_path_bounds(m, fn, &in->args[ai].path, in->line, "call arg", diags);
+                if (in->args[ai].mode == MIR_MODE_TAKE)
+                    check_cleanup_partial_move(m, fn, &in->args[ai].path, in->line, diags);
                 for (uint32_t ci = 0; ci < in->args[ai].capture_root_count; ++ci) {
                     if (in->args[ai].capture_roots[ci] >= fn->local_count) {
                         mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
@@ -584,11 +1043,19 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     }
                 }
             }
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                for (uint32_t ai = 0; callee && ai < callee->param_count && ai < in->arg_count; ++ai) {
+                    const MirType *actual = mir_resolve_path_type(m, fn, &in->args[ai].path);
+                    check_nominal_value_type(fn, callee->params[ai].type, actual, in->line, diags);
+                    check_borrow_value_type(fn, callee->params[ai].type, actual, in->line, diags);
+                }
+            }
             /* Hygiene: outside `unsafe`, casts are strictly scalar-to-scalar (prevents
              * origin / Shared<T> non-Send taint erasure via `(u64)slice` or `(u64)shared`). */
             if (in->op == MIR_OP_CAST && !fn->is_unsafe && !fn->assurance.has_unsafe &&
                 in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count && in->has_src_path) {
-                const MirType *st = resolve_path_type(m, fn, &in->src_path);
+                const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
                 const MirType *dt = fn->locals[in->dst_local].type;
                 if (st && dt && (!mir_type_is_scalar(st) || !mir_type_is_scalar(dt))) {
                     mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
@@ -670,6 +1137,10 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             }
             if (t->has_ret_path) {
                 check_path_bounds(m, fn, &t->ret_path, t->line, "ret_path", diags);
+                check_cleanup_partial_move(m, fn, &t->ret_path, t->line, diags);
+                const MirType *ret = mir_resolve_path_type(m, fn, &t->ret_path);
+                check_nominal_value_type(fn, fn->ret_type, ret, t->line, diags);
+                check_borrow_value_type(fn, fn->ret_type, ret, t->line, diags);
                 if (t->kind == MIR_TERM_RET && t->ret_path.root_local < fn->local_count &&
                     fn->locals[t->ret_path.root_local].is_ghost &&
                     fn->ret_type && fn->ret_type->kind != MIR_TY_MATH_INT &&
@@ -677,6 +1148,9 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
                                  "ghost value cannot be returned as a runtime value", NULL);
                 }
+            } else if (fn->ret_type && (fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_OPTION)) {
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, t->line, fn->name,
+                             "fallible function must return a value", NULL);
             }
         }
     }
@@ -730,24 +1204,65 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
 }
 
 int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
-    if (!check_structure(m, fn, diags)) return 0;
+    MirDiagnostic *prev_tail = diags ? diags->tail : NULL;
+    if (!check_structure(m, fn, diags)) {
+        if (diags && fn->file) {
+            for (MirDiagnostic *d = prev_tail ? prev_tail->next : diags->head; d; d = d->next)
+                if (!d->file) d->file = fn->file;
+        }
+        return 0;
+    }
     if (fn->is_extern) return 1;
     int ok_own = mir_check_ownership(m, fn, diags);
     int ok_org = mir_check_origins(m, fn, diags);
+    if (diags && fn->file) {
+        for (MirDiagnostic *d = prev_tail ? prev_tail->next : diags->head; d; d = d->next)
+            if (!d->file) d->file = fn->file;
+    }
     return ok_own && ok_org;
 }
 
 int mir_verify_module(const MirModule *m, MirDiagList *diags) {
     int ok = 1;
     if (m->has_build_error) {
-        mir_diag_add(diags, m->build_err_code ? m->build_err_code : MIR_ERR_STRUCTURAL,
-                     m->build_err_line, m->build_err_fn ? m->build_err_fn : "<module>",
-                     m->build_err_msg ? m->build_err_msg : "MIR build error", NULL);
+        mir_diag_add_span(diags, m->build_err_code ? m->build_err_code : MIR_ERR_STRUCTURAL,
+                          m->build_err_line, m->build_err_col ? m->build_err_col : 1u,
+                          0, 0, NULL,
+                          m->build_err_fn ? m->build_err_fn : "<module>",
+                          m->build_err_msg ? m->build_err_msg : "MIR build error", NULL);
+        if (diags && diags->tail)
+            diags->tail->file = m->build_err_file ? m->build_err_file : m->source_file;
         ok = 0;
     }
+    if (!check_value_layouts(m, diags)) return 0;
+    if (!check_enum_tags(m, diags)) ok = 0;
     if (!check_struct_laws(m, diags)) ok = 0;
+    uint32_t before_cleanup = diags ? diags->count : 0;
+    for (const MirStruct *s = m->structs; s; s = s->next) {
+        if (s->destructor && (s->is_opaque || s->is_c_layout || s->is_c_union || s->is_view))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->line, s->name,
+                         "destructors require an owning Whisky struct", NULL);
+        for (uint32_t i = 0; i < s->field_count; ++i) {
+            check_cleanup_storage(m, s->fields[i].type, s->fields[i].line, s->name, diags);
+            if ((s->is_c_layout || s->is_c_union) && mir_type_has_destructor(m, s->fields[i].type))
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->fields[i].line, s->name,
+                             "foreign layout cannot contain a Whisky destructor", NULL);
+        }
+    }
+    for (const MirEnum *e = m->enums; e; e = e->next)
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                check_cleanup_storage(m, e->variants[i].payload_types[j], e->line, e->name, diags);
+    for (const MirGlobal *g = m->globals; g; g = g->next) {
+        check_cleanup_storage(m, g->type, g->line, g->name, diags);
+        if (mir_type_has_destructor(m, g->type))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, g->line, g->name,
+                         "global storage does not run Whisky destructors at program exit", NULL);
+    }
+    if (diags && diags->count != before_cleanup) ok = 0;
     for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
         if (!mir_verify_func(m, fn, diags)) ok = 0;
     }
+    if (ok && !mir_check_raw_captures(m, diags)) ok = 0;
     return ok;
 }

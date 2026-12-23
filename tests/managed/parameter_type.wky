@@ -1,1 +1,2 @@
-fn void bad(ref<u8> p) {} fn main() { owner<i64> a = own(1); bad(ref_of(a)); return 0; }
+fn void read(ref<u8> p) {}
+fn main() { i64 a = 1; let p = &a; read(p); return 0; }

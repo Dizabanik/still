@@ -1,18 +1,14 @@
 enum Status { Some(i32), None }
-fn T inspected(ref<T> borrowed,Status status) {
-    stable(borrowed) {
-        return match status { Some(extra)=>borrowed[0]+(T)extra, None=>borrowed[0] };
-    }
+fn generic(T) T inspected([]T borrowed, Status status) {
+    return match status { Some(extra) => borrowed[0] + (T)extra, None => borrowed[0] };
 }
-fn owner<T> transferred(owner<T> value) { return move(value); }
-fn T cleanup(T value) {
-    owner<T> temporary=own(1);
-    temporary[0]=value;
-    defer { println("deferred {temporary[0]}"); }
-    filter { press error=value; } dregs (T error) {
-        return error+1;
-    }
-    return value;
+fn generic(T) owner<T> transferred(take owner<T> value) { return move(value); }
+
+fn generic(T) result<T, T> cleanup(T value) {
+    owner<T> temporary = own(1);
+    temporary[0] = value;
+    errdefer { println("deferred {temporary[0]}"); }
+    return err(temporary[0]);
 }
 struct Signed(T) { i32 negative; T value; }
 impl(T) Signed(T) {
@@ -24,16 +20,17 @@ fn main() {
         signed_owner[0]=-10;
         owner<u8> byte_owner=own(1);
         byte_owner[0]=20;
-        println("{inspected(ref_of(signed_owner),Status.Some(3))} {inspected(ref_of(byte_owner),Status.None)}");
+        [1]i64 signed_values = {signed_owner[0]};
+        [1]u8 byte_values = {byte_owner[0]};
+        println("{inspected(signed_values, Status.Some(3))} {inspected(byte_values, Status.None)}");
         let moved_signed=transferred(move(signed_owner));
         let moved_byte=transferred(move(byte_owner));
         println("{moved_signed[0]} {moved_byte[0]}");
-        let cleaned_signed=cleanup((i64)-5);
-        let cleaned_byte=cleanup((u8)6);
+        i64 cleaned_signed = match cleanup((i64)-5) { Ok(value) => value, Err(error) => error + 1 };
+        u8 cleaned_byte = match cleanup((u8)6) { Ok(value) => value, Err(error) => error + 1 };
         println("{cleaned_signed} {cleaned_byte}");
         let record=Signed(u8){negative:-100,value:(u8)7};
         println("{record.sum()}");
     }
-    println("{mem_metric(2)} {mem_metric(0)==mem_metric(1)}");
     return 0;
 }

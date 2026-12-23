@@ -68,6 +68,7 @@ ASTNode *parser_struct_literal(Parser *p) {
 		StructInitItem *item = arena_alloc(p->arena, sizeof(StructInitItem));
 		item->field_name = NULL;
 		item->spread_from = NULL;
+		item->is_shorthand = 0;
 
 		// `..base` spread (IDEAS 1.3): remaining fields copy from `base`.
 		if (p->cur.type == TOK_DOTDOT) {

@@ -1,8 +1,13 @@
 enum Value { Owned(owner<i64>), Empty }
+fn Value make(i64 number) {
+    owner<i64> storage = own(1);
+    storage[0] = number;
+    return Value.Owned(move(storage));
+}
 fn main() {
- { owner<i64> p=own(1); p[0]=42; Value a=Value.Owned(move(p));
-   Value copied=clone(a);
-   println("{match move(a) { Owned(v)=>v[0], Empty=>0 }}");
-   println("{match move(copied) { Owned(v)=>v[0], Empty=>0 }}"); }
- println("{mem_metric(2)} {mem_metric(0)==mem_metric(1)}"); return 0;
+    Value first = make(42);
+    Value second = make(42);
+    println("{match move(first) { Owned(value)=>value[0], Empty=>0 }}");
+    println("{match move(second) { Owned(value)=>value[0], Empty=>0 }}");
+    return 0;
 }

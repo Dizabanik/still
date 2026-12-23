@@ -338,12 +338,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			// type is the METHOD'S return type, stamped here so downstream
 			// consumers (varargs str decay, coercions) see it.
 			if (!index->data_type) {
-				Type *ibase = expr->data_type;
-				if (!ibase && expr->type == NODE_VAR_REF) {
-					ASTNode *idecl =
-						parser_find_decl(p, expr->data.var_ref.name);
-					ibase = idecl ? idecl->data_type : NULL;
-				}
+				Type *ibase = parser_deduce_node_type(p, expr);
 				if (ibase && ibase->kind == TYPE_STRUCT && ibase->name) {
 					parser_require_impls(p, ibase->name);
 					char *imethod=parser_qualified_name(p,ibase->name,"__","self_index");
@@ -352,6 +347,9 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					key.next = NULL;
 					int signature = parser_select_signature(p, imethod, &operand);
 					if (signature >= 0) index->data_type = p->fn_sigs[signature].ret;
+					if (parser_fn_sig_known(p, imethod)) index->data.index.overload_name = imethod;
+					char *setter = parser_qualified_name(p, ibase->name, "__", "self_index_set");
+					if (parser_fn_sig_known(p, setter)) index->data.index.setter_name = setter;
 				}
 			}
 			expr = index;

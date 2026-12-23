@@ -37,19 +37,11 @@ if(STILL_NATIVE_CPU)
     list(APPEND RUNTIME_CPU_ARGS --native)
 endif()
 set(IO_HEADER ${CMAKE_BINARY_DIR}/generated/wky_runtime_bc.h)
-set(MEMORY_HEADER ${CMAKE_BINARY_DIR}/generated/wky_memory_bc.h)
-set(MEMORY_METRICS_HEADER ${CMAKE_BINARY_DIR}/generated/wky_memory_metrics_bc.h)
-add_custom_command(OUTPUT ${IO_HEADER} ${MEMORY_HEADER} ${MEMORY_METRICS_HEADER}
+add_custom_command(OUTPUT ${IO_HEADER}
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_runtime.py
         --clang ${LLVM_BINDIR}/clang --source ${CMAKE_SOURCE_DIR}/src/runtime/wky_runtime.c
         --output ${IO_HEADER} --symbol wky_runtime_bc ${RUNTIME_CPU_ARGS}
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_runtime.py
-        --clang ${LLVM_BINDIR}/clang --source ${CMAKE_SOURCE_DIR}/src/runtime/wky_memory.c
-        --output ${MEMORY_HEADER} ${RUNTIME_CPU_ARGS}
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_runtime.py
-        --clang ${LLVM_BINDIR}/clang --source ${CMAKE_SOURCE_DIR}/src/runtime/wky_memory.c
-        --output ${MEMORY_METRICS_HEADER} --symbol wky_memory_metrics_bc --metrics ${RUNTIME_CPU_ARGS}
-    DEPENDS src/runtime/wky_runtime.c src/runtime/wky_memory.c src/runtime/wky_memory.h scripts/embed_runtime.py
+    DEPENDS src/runtime/wky_runtime.c scripts/embed_runtime.py
     VERBATIM)
 
 set(CMAKE_C_STANDARD 11)
@@ -86,8 +78,6 @@ file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/sources.list" STILL_SRC REGEX "^[^
 
 add_executable(still
 	${IO_HEADER}
-	${MEMORY_HEADER}
-	${MEMORY_METRICS_HEADER}
 	${STILL_SRC}
 	timbr/timbr.c)
 target_include_directories(still PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
@@ -97,21 +87,13 @@ target_compile_options(still PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS}
 target_link_libraries(still PRIVATE ${LLVM_LIBS})
 set_target_properties(still PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}" INSTALL_RPATH "${LLVM_LIBDIR}")
 install(TARGETS still RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-add_library(wky_runtime STATIC src/runtime/wky_memory.c src/runtime/wky_runtime.c)
+add_library(wky_runtime STATIC src/runtime/wky_runtime.c)
 target_include_directories(wky_runtime PRIVATE src/runtime)
 set_target_properties(wky_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(wky_runtime PRIVATE -O2)
 target_link_libraries(wky_runtime PUBLIC m)
-add_library(wky_runtime_metrics STATIC src/runtime/wky_memory.c src/runtime/wky_runtime.c)
-target_include_directories(wky_runtime_metrics PRIVATE src/runtime)
-target_compile_definitions(wky_runtime_metrics PRIVATE WKY_MEMORY_METRICS)
-set_target_properties(wky_runtime_metrics PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_options(wky_runtime_metrics PRIVATE -O2)
-target_link_libraries(wky_runtime_metrics PUBLIC m)
-install(TARGETS wky_runtime wky_runtime_metrics ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(FILES src/runtime/wky_memory.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/whisky)
+install(TARGETS wky_runtime ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(PROGRAMS scripts/import_c_header.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME still-import-header)
-install(FILES scripts/cpp_class_bindings.py DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still)
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
@@ -119,8 +101,6 @@ install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky DESTINATION ${CMA
 # Debug variant with runtime checks (bounds traps) -- mirrors `make debug`.
 add_executable(still_debug EXCLUDE_FROM_ALL
 	${IO_HEADER}
-	${MEMORY_HEADER}
-	${MEMORY_METRICS_HEADER}
 	${STILL_SRC}
 	timbr/timbr.c)
 target_include_directories(still_debug PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
@@ -143,17 +123,6 @@ add_test(NAME structs-and-impls COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/audit_structs.py --still $<TARGET_FILE:still>
     --json ${CMAKE_BINARY_DIR}/struct-results.json)
 
-# Same implementation as embedded bitcode, with a two-bit generation counter
-# to make identity exhaustion executable in CI. ASan/UBSan checks the checker.
-add_executable(memory_runtime_test tests/runtime/memory.c src/runtime/wky_memory.c)
-target_include_directories(memory_runtime_test PRIVATE src/runtime)
-target_compile_definitions(memory_runtime_test PRIVATE WKY_GENERATION_MAX=3 WKY_MEMORY_METRICS)
-target_compile_options(memory_runtime_test PRIVATE -UNDEBUG -O2 -fsanitize=address,undefined -fno-omit-frame-pointer)
-target_link_options(memory_runtime_test PRIVATE -fsanitize=address,undefined)
-find_package(Threads REQUIRED)
-target_link_libraries(memory_runtime_test PRIVATE Threads::Threads)
-add_test(NAME memory-runtime COMMAND ${Python3_EXECUTABLE}
-    ${CMAKE_SOURCE_DIR}/scripts/test_memory_runtime.py $<TARGET_FILE:memory_runtime_test>)
 add_executable(print_runtime_test tests/runtime/printing.c src/runtime/wky_runtime.c)
 target_compile_options(print_runtime_test PRIVATE -UNDEBUG -O2 -fsanitize=address,undefined -fno-omit-frame-pointer)
 target_link_options(print_runtime_test PRIVATE -fsanitize=address,undefined)
@@ -188,6 +157,8 @@ add_test(NAME mir-frontend COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_mir_frontend.py $<TARGET_FILE:still>)
 add_test(NAME mir-codegen COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_mir_codegen.py $<TARGET_FILE:still>)
+add_test(NAME mir-default COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_mir_default.py $<TARGET_FILE:still>)
 add_test(NAME anti-gaming COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_anti_gaming.py $<TARGET_FILE:still>)
 add_test(NAME phase2-gates COMMAND ${Python3_EXECUTABLE}
@@ -238,8 +209,6 @@ add_test(NAME c-struct-layout COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_c_struct_layout.py $<TARGET_FILE:still>)
 add_test(NAME c-callbacks COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_c_callbacks.py $<TARGET_FILE:still>)
-add_test(NAME cpp-classes COMMAND ${Python3_EXECUTABLE}
-    ${CMAKE_SOURCE_DIR}/scripts/test_cpp_classes.py $<TARGET_FILE:still>)
 add_test(NAME source-layout COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_source_layout.py)
 add_test(NAME reproducible-build COMMAND ${Python3_EXECUTABLE}

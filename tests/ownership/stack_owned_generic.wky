@@ -1,18 +1,20 @@
-struct First { owner<i64> data; i64 tag; }
-struct Second { i64 tag; ref<i64> borrowed; [2]owner<i64> data; }
-fn T duplicate(T value) { return clone(value); }
-fn T transferred(T value) { return move(value); }
+unique struct First { owner<i64> data; i64 tag; }
+unique struct Second { i64 tag; [2]owner<i64> data; }
+
+fn generic(T) T transferred(take T value) {
+    return move(value);
+}
+
 fn main() {
     First first={data:own(1),tag:7};
     first.data[0]=31;
-    let stale=ref_of(first.data);
-    let copy=duplicate(move(first));
-    let moved=transferred(move(copy));
+    let moved=transferred(take first);
     println("{moved.tag} {moved.data[0]}");
-    try_stable(stale) { println("unexpected"); } else { println("parameter cleaned"); }
+
     Second second={tag:11,data:{own(1),own(1)}};
+    second.data[0][0]=23;
     second.data[1][0]=37;
-    let other=transferred(duplicate(move(second)));
-    println("{other.tag} {other.data[1][0]}");
+    let other=transferred(take second);
+    println("{other.tag} {other.data[0][0]} {other.data[1][0]}");
     return 0;
 }

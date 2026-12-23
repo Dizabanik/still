@@ -496,6 +496,51 @@ pub fn entry() -> i32 {
         expect_peak_live=1,
     )
 
+    run_leak_check(
+        "tagged_cleanup_on_loop_exit",
+        """
+enum Value { Pair(owner<i64>, owner<i64>), Empty }
+pub fn entry() -> i32 {
+    for (i32 i = 0; i < 10; i += 1) {
+        Value value = Value.Pair(own(1), own(1));
+        match move(value) {
+            else => { if (i < 9) { continue; } break; }
+        }
+    }
+    option<owner<i64>> some_owner = some(own(1));
+    result<i32, owner<i64>> error_owner = err(own(1));
+    release(some_owner);
+    release(error_owner);
+    return 0;
+}
+""",
+        expect_exit=0,
+        expect_min_allocs=22,
+        expect_peak_live=2,
+    )
+
+    compile_and_run(
+        "try_alloc_size_and_oom",
+        """
+fn bool succeeds(u64 count) {
+    owner<u8> bytes = try_own(count);
+    return allocated(bytes);
+}
+fn bool succeeds_wide(i64 count) {
+    owner<i64> values = try_own(count);
+    return allocated(values);
+}
+pub fn main() -> i32 {
+    if (!succeeds(1)) { return 1; }
+    if (succeeds(18446744073709551615)) { return 2; }
+    if (succeeds_wide(9223372036854775807)) { return 3; }
+    if (succeeds_wide(-1)) { return 4; }
+    return 0;
+}
+""",
+        opt="-O0",
+    )
+
     print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml)")
 
 

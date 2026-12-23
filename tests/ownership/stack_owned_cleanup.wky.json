@@ -1,1 +1,4 @@
-{"kind":"run","stdout":"loop cleaned\n13\nerror cleaned\ndefer 3 true\n7\n17\n23 true\n0 false 23\n"}
+{
+  "kind": "run",
+  "stdout": "loop 2\nerror 13 3\ndefer 3 10\n7\n17\n6\n"
+}

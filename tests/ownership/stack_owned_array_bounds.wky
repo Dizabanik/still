@@ -1,6 +1,7 @@
 fn main() {
-    [2][2]owner<i64> values={{own(1)}};
-    i64 index=2;
-    let borrowed=ref_of(values[0][index]);
+    [2][2]owner<i64> values = {{own(1)}};
+    i64 index = 2;
+    []i64 borrowed = read_view(values[0][index]);
+    println("{borrowed.len}");
     return 0;
 }

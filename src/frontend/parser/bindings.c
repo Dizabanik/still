@@ -407,6 +407,12 @@ ASTNode *parser_expr_stmt_tail(Parser *p, ASTNode *expr,
 						 "Invalid assignment target. Must be variable, field, "
 						 "element or dereference.");
 		}
+		if (expr->type == NODE_VAR_REF) {
+			ASTNode *decl = parser_find_decl(p, expr->data.var_ref.name);
+			if (decl && (decl->type == NODE_CONST_DECL ||
+			    (decl->type == NODE_VAR_DECL && (decl->data.var_decl.is_const || decl->data.var_decl.is_orbit))))
+				parser_report_error_code(p, STILL_E_TYPE, "cannot assign to immutable binding '%s'", expr->data.var_ref.name);
+		}
 
 		ASTNode *assign = arena_alloc(p->arena, sizeof(ASTNode));
 		assign->type = NODE_ASSIGN;
@@ -528,6 +534,7 @@ ASTNode *parser_variables_statement(Parser *p, int stmt_line, int is_c_style_dec
             }
             ASTNode *node=arena_alloc(p->arena,sizeof(*node));
             node->type=NODE_VAR_DECL; node->line=stmt_line;
+            node->module_name=p->cur_module;
             node->data.var_decl.name=name; node->data.var_decl.init=init;
             node->data.var_decl.is_orbit=is_orbit; node->data.var_decl.is_const=is_const;
             node->data_type=type;

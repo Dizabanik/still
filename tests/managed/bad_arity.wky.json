@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "expects 1 arguments"
+  "diagnostic": "read_view expects one argument"
 }

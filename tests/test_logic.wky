@@ -12,7 +12,7 @@ fn i32 main() {
     // Modulo, unary minus, logical not
     u32 a = 17;
     stdc.printf("a %% 5 = %d\n", a % 5);
-    stdc.printf("-a as i32: %d\n", (i32)(0 - a));
+    stdc.printf("-a as i32: %d\n", 0 - (i32)a);
     bool t = true;
     stdc.printf("!t = %d\n", !t);
 

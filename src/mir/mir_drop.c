@@ -43,6 +43,10 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
         if (in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count)
             st[in->dst_local] = DS_LIVE;
         break;
+    case MIR_OP_FINISH_STRUCT:
+        if (in->has_src_path && in->src_path.root_local < fn->local_count)
+            st[in->src_path.root_local] = DS_LIVE;
+        break;
     case MIR_OP_MOVE:
     case MIR_OP_FIELD_MOVE:
         if (in->has_src_path && needs_drop(m, fn, in->src_path.root_local)) {
@@ -101,6 +105,22 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
             needs_drop(m, fn, in->dst_local))
             st[in->dst_local] = DS_LIVE;
         break;
+    case MIR_OP_ENUM_CONSTRUCT:
+        for (uint32_t i = 0; i < in->arg_count; ++i) {
+            if (in->args[i].path.proj_count == 0 &&
+                needs_drop(m, fn, in->args[i].path.root_local)) {
+                st[in->args[i].path.root_local] = DS_MOVED;
+            }
+        }
+        if (in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count &&
+            needs_drop(m, fn, in->dst_local))
+            st[in->dst_local] = DS_LIVE;
+        break;
+    case MIR_OP_ENUM_PAYLOAD:
+        if (in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count &&
+            needs_drop(m, fn, in->dst_local))
+            st[in->dst_local] = DS_LIVE;
+        break;
     case MIR_OP_END_SCOPE:
         if (in->dst_local < fn->local_count && st[in->dst_local] != DS_UNINIT)
             st[in->dst_local] = DS_MOVED;
@@ -128,15 +148,18 @@ static void elaborate_func(MirModule *m, MirFunc *fn) {
     }
     reached[0] = 1;
 
-    uint32_t qcap = bc * 8 + 16;
+    uint32_t qcap = bc + 1;
     uint32_t *queue = arena_alloc(&work, sizeof(*queue) * qcap);
+    unsigned char *queued = arena_alloc(&work, bc);
+    memset(queued, 0, bc);
     uint32_t qh = 0, qt = 0;
     queue[qt++] = 0;
+    queued[0] = 1;
     DropState *cur = arena_alloc(&work, sizeof(DropState) * lc);
-    uint32_t steps = 0, max_steps = bc * 64 + 64;
-    while (qh != qt && steps < max_steps) {
-        uint32_t bi = queue[qh++ % qcap];
-        ++steps;
+    while (qh != qt) {
+        uint32_t bi = queue[qh];
+        qh = (qh + 1) % qcap;
+        queued[bi] = 0;
         memcpy(cur, in_st[bi], sizeof(DropState) * lc);
         for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii)
             step_inst(m, fn, &fn->blocks[bi].insts[ii], cur);
@@ -149,17 +172,20 @@ static void elaborate_func(MirModule *m, MirFunc *fn) {
         }
         for (uint32_t s = 0; s < sc; ++s) {
             uint32_t tg = succs[s];
+            int changed = !reached[tg];
             if (!reached[tg]) {
                 memcpy(in_st[tg], cur, sizeof(DropState) * lc);
                 reached[tg] = 1;
-                queue[qt++ % qcap] = tg;
             } else {
-                int changed = 0;
                 for (uint32_t i = 0; i < lc; ++i) {
                     DropState j = join_state(in_st[tg][i], cur[i]);
                     if (j != in_st[tg][i]) { in_st[tg][i] = j; changed = 1; }
                 }
-                if (changed) queue[qt++ % qcap] = tg;
+            }
+            if (changed && !queued[tg]) {
+                queue[qt] = tg;
+                qt = (qt + 1) % qcap;
+                queued[tg] = 1;
             }
         }
     }
@@ -170,7 +196,8 @@ static void elaborate_func(MirModule *m, MirFunc *fn) {
         MirBlock *blk = &fn->blocks[bi];
         memcpy(cur, in_st[bi], sizeof(DropState) * lc);
 
-        uint32_t new_cap = blk->inst_count + lc + 8;
+        /* Each input instruction can emit a drop plus the original. */
+        uint32_t new_cap = 2 * blk->inst_count + lc + 1;
         MirInst *rewritten = arena_alloc(m->arena, sizeof(*rewritten) * new_cap);
         uint32_t rc = 0;
 

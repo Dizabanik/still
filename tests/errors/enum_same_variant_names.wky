@@ -9,7 +9,7 @@ fn i64 second(Second value) {
 fn main() {
     owner<i64> owned=own(1);
     owned[0]=42;
-    let borrowed=Second.Value(ref_of(owned));
+    let borrowed=Second.Value(&owned[0]);
     println("{first(First.Value(19))} {second(borrowed)} {first(First.Empty)} {second(Second.Empty)}");
     return 0;
 }

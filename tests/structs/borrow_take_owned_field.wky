@@ -1,1 +1,12 @@
-struct Cell{owner<i32> values;}impl Cell{fn owner<i32> take(self*){return move(self.values);}}fn main(){Cell c={values:own(2)};owner<i32> result=c.take();println("{mem_len(result)} {allocated(c.values)}");return 0;}
+unique struct Cell { owner<i32> values; }
+impl Cell {
+    fn owner<i32> extract(take Cell self) { return move(self.values); }
+}
+fn main() {
+    Cell cell = {values: own(2)};
+    cell.values[0] = 9;
+    cell.values[1] = 17;
+    owner<i32> values = cell.extract();
+    println("{values[0]} {values[1]}");
+    return 0;
+}

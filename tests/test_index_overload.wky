@@ -33,19 +33,17 @@ impl Names {
 @unsafe
 
 fn i32 main() {
-    Grid g;
+    Grid g = {};
     g[0] = 10;
     g[1] = 20;
-    g[2] = g[0] + g[1];
+    i32 combined = g[0] + g[1];
+    g[2] = combined;
     stdc.printf("%d %d %d\n", g[0], g[1], g[2]);
     stdc.printf("oob=%d\n", g[9]);
     g[9] = 5;
     stdc.printf("after-oob=%d\n", g[2]);
 
-    Names n;
-    n.names[0] = "espresso";
-    n.names[1] = "latte";
-    n.names[2] = "flat white";
+    Names n = {names: {"espresso", "latte", "flat white"}};
     stdc.printf("%s/%s/%s\n", n[0], n[1], n[2]);
     stdc.printf("miss=%s\n", n[7]);
     return 0;

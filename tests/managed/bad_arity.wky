@@ -1,1 +1,1 @@
-fn main() { owner<i64> a = own(2); let p=ref_of(a,a); return 0; }
+fn main() { [2]i64 values = {1, 2}; let view = read_view(values, values); return 0; }

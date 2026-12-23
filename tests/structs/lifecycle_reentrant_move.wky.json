@@ -1,1 +1,4 @@
-{"kind":"trap","diagnostic":"reentrant ownership mutation"}
+{
+  "kind": "reject",
+  "diagnostic": "MIR error \\[8\\].*call may conflict with a live borrow"
+}

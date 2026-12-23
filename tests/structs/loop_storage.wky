@@ -5,20 +5,16 @@ impl Cell {
         return self.number;
     }
 }
-
 fn main() {
-    owner<Cell> cells = own(2);
-    ref<Cell> view = ref_of(cells);
+    [2]Cell cells = {};
     i32 total = 0;
-    for (i64 i=0; i<10; i+=1) {
-        total += view[i % 2].add(1);
-    }
-    release(cells);
-    for (i64 i=0; i<0; i+=1) {
-        total += view[i].add(1);
-    }
-    for (i64 i=0; i<10; i+=1) {
-        if (i < 0) { total += view[i].add(1); }
+    {
+        let view = mut_view(cells);
+        for (i64 i=0; i<10; i+=1) { total += view[i % 2].add(1); }
+        for (i64 i=0; i<0; i+=1) { total += view[i].add(1); }
+        for (i64 i=0; i<10; i+=1) {
+            if (i < 0) { total += view[i].add(1); }
+        }
     }
     println("{total}");
     return 0;

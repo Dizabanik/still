@@ -1,5 +1,9 @@
+fn result<i64,i64> fail() { return err(7); }
 fn main() {
-    filter { press error=7; } dregs(error) { println("{error}"); }
+    match fail() {
+        Ok(number) => {},
+        Err(error) => { println("{error}"); }
+    }
     println("{error}");
     return 0;
 }

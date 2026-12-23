@@ -411,7 +411,7 @@ fn main() { U u = {i: 1}; return u.i; }
     rejected = invoke([str(still), '--check', 'safe-union.wky'], work, 45)
     assert rejected.returncode == 1 and b'accessing a C union member' in rejected.stderr, rejected
 
-    # Verify --emit-cpp-header facade + union + @align(32) exports.
+    # Verify --emit-c-header (C11 & C++17 compatible) + union + @align(32) exports.
     (work / 'facade-export.wky').write_text("""
 @c_layout @c_union pub struct Word { pub i32 i; pub f32 f; }
 @c_layout @align(32) pub struct Wide { pub u32 x; }
@@ -426,7 +426,7 @@ fn main() { U u = {i: 1}; return u.i; }
 }
 """)
     run([still, '-O2', '-g', '-c', 'facade-export.wky',
-         '--emit-c-header', 'facade.h', '--emit-cpp-header', 'facade.hpp',
+         '--emit-c-header', 'facade.h',
          '-o', 'facade-export.o'], work)
     (work / 'facade-user.c').write_text("""
 #include "facade.h"
@@ -439,13 +439,13 @@ int main(void) {
 }
 """)
     (work / 'facade-user.cpp').write_text("""
-#include "facade.hpp"
+#include "facade.h"
 int main() {
-    wky::Word w{};
+    Word w{};
     w.f = 6.0f;
-    wky::Word r = wky::wky_flip(w, false);
-    wky::Wide x{9};
-    return !(r.i == 12 && wky::wky_bump_wide(x, 3).x == 12 && alignof(wky::Wide) == 32);
+    Word r = wky_flip(w, false);
+    Wide x{9};
+    return !(r.i == 12 && wky_bump_wide(x, 3).x == 12 && alignof(Wide) == 32);
 }
 """)
     run([cc, *target_flags(work), '-std=c11', '-Wall', '-Wextra', '-Werror',

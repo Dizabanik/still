@@ -1,1 +1,4 @@
-{"kind":"reject","diagnostic":"reserved for compiler runtime symbols"}
+{
+  "kind": "reject",
+  "diagnostic": "reserved compiler/runtime symbol name"
+}

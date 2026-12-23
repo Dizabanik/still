@@ -1,0 +1,14 @@
+fn generic(T) i64 length(T values) {
+    return values.len;
+}
+
+fn i64 lengths(mut []i32 writable, []i32 readable) {
+    return length(mut writable) * 10 + length(readable);
+}
+
+fn main() {
+    [2]i32 writable = {1, 2};
+    [3]i32 readable = {3, 4, 5};
+    println("{lengths(mut writable, readable)}");
+    return 0;
+}

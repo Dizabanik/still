@@ -21,7 +21,7 @@ static char *type_key(Arena *arena, Type *type) {
     const char *name = type->name ? type->name : "";
     const char *inner = type_key(arena, type->inner);
     const char *error = type_key(arena, type->error);
-    size_t size = strlen(name) + strlen(inner) + strlen(error) + 96;
+    size_t size = strlen(name) + strlen(inner) + strlen(error) + 128;
     const char **arguments = NULL;
     if (type->argument_count) {
         arguments = arena_alloc(arena,type->argument_count * sizeof(*arguments));
@@ -31,8 +31,11 @@ static char *type_key(Arena *arena, Type *type) {
         }
     }
     char *key = arena_alloc(arena, size);
-    char *tail = key + sprintf(key,"%d_%zu_%s_%ld_%zu_%s_%s",type->kind,strlen(name),name,
-                               type->array_len,strlen(inner),inner,error);
+    int borrow = (type->kind == TYPE_PTR || type->kind == TYPE_AMP) && type->borrowed;
+    int access = (type->kind == TYPE_REF || type->kind == TYPE_SLICE) ? type->origin_access : 0;
+    char *tail = key + sprintf(key,"%d_%d_%d_%d_%zu_%s_%ld_%zu_%s_%s",
+                               type->kind, borrow, access, !!type->is_secret, strlen(name), name,
+                               type->array_len, strlen(inner), inner, error);
     for (int i = 0; i < type->argument_count; ++i)
         tail += sprintf(tail,"_t%zu_%s",strlen(arguments[i]),arguments[i]);
     return key;

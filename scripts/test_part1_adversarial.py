@@ -29,9 +29,9 @@ def main():
             {
                 "uaf.wky": (
                     "view struct TokenView { []u8 text; }\n"
-                    "fn push_into(mut Vec<TokenView> out holds(src), []u8 src) -> void {\n"
+                    "fn push_into(mut Vec<TokenView> out holds(src), Heap<u8> src) -> void {\n"
                     "    []u8 v = read_view(src);\n"
-                    "    vec_push(out, v);\n"
+                    "    vec_push(out, TokenView{text: v});\n"
                     "}\n"
                     "pub fn uaf() -> void {\n"
                     "    Vec<TokenView> outer = vec_new();\n"
@@ -41,7 +41,7 @@ def main():
                     "            push_into(mut r, local_buf);\n"
                     "        }\n"
                     "    }\n"
-                    "    []u8 dangling = vec_pop(outer);\n"
+                    "    TokenView dangling = vec_pop(outer);\n"
                     "}\n"
                 )
             },

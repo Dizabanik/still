@@ -10,10 +10,8 @@ import shutil
 import subprocess
 import tempfile
 
-from cpp_class_bindings import ClassBindings
 
-
-GENERATOR_VERSION = "3"
+GENERATOR_VERSION = "4"
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 RESERVED = frozenset("""
     fn let const extern asm mut enum pub match pure struct impl orbit brew sip drip drop
@@ -119,11 +117,9 @@ def clang_metadata(command, header_path, language, args):
         "header": str(header_path.resolve()),
         "include_dirs": [str(Path(path).resolve()) for path in args.I],
         "defines": list(args.D),
-        "cpp_errors": args.cpp_errors if args.classes else None,
         "functions": list(args.function),
         "records": list(args.record),
         "enums": list(args.enums),
-        "classes": list(args.classes),
     }
 
 
@@ -850,32 +846,19 @@ def main():
     parser.add_argument("--function", action="append", default=[], metavar="NAME")
     parser.add_argument("--record", action="append", default=[], metavar="NAME")
     parser.add_argument("--enum", dest="enums", action="append", default=[], metavar="NAME")
-    parser.add_argument("--class", dest="classes", action="append", default=[], metavar="QUALIFIED[=NAME]")
-    parser.add_argument("--cpp-member", dest="cpp_members", action="append", default=[], metavar="CLASS::TEMPLATE<ARGS>[=NAME]")
-    parser.add_argument("--cpp-function", dest="cpp_functions", action="append", default=[], metavar="QUALIFIED[=NAME]")
     parser.add_argument("--metadata", type=Path, help="write JSON build metadata describing toolchain and options")
-    parser.add_argument("--cache-dir", type=Path, help="cache generated bindings and adapters keyed by transitive includes")
-    outputs = parser.add_mutually_exclusive_group()
-    outputs.add_argument("--cpp-object", type=Path, help="compile C++ class adapters to this object")
-    outputs.add_argument("--cpp-bitcode", type=Path, help="compile C++ class adapters to LLVM bitcode")
-    parser.add_argument("--cpp-errors", choices=("terminate", "result"), default="terminate")
+    parser.add_argument("--cache-dir", type=Path, help="cache generated bindings keyed by transitive includes")
     parser.add_argument("--language", choices=("c", "c++"))
     parser.add_argument("--clang", default=shutil.which("clang-21") or "clang")
     parser.add_argument("-I", action="append", default=[], metavar="DIRECTORY")
     parser.add_argument("-D", action="append", default=[], metavar="NAME[=VALUE]")
     args = parser.parse_args()
-    if not (args.function or args.record or args.enums or args.classes or args.cpp_functions):
-        parser.error("select at least one --function, --record, --enum, --class or --cpp-function")
-    need_cpp_adapters = bool(args.classes or args.cpp_functions)
-    language = args.language or ("c++" if need_cpp_adapters or args.header.suffix in {".hh", ".hpp", ".hxx"} else "c")
-    native_output = args.cpp_object or args.cpp_bitcode
-    if need_cpp_adapters and (language != "c++" or not native_output):
-        parser.error("--class and --cpp-function require C++ mode and --cpp-object or --cpp-bitcode")
-    if native_output and not need_cpp_adapters:
-        parser.error("C++ adapter output requires --class or --cpp-function")
-    paths = [path.resolve() for path in (args.header, args.output, native_output, args.metadata) if path]
+    if not (args.function or args.record or args.enums):
+        parser.error("select at least one --function, --record, or --enum")
+    language = args.language or ("c++" if args.header.suffix in {".hh", ".hpp", ".hxx"} else "c")
+    paths = [path.resolve() for path in (args.header, args.output, args.metadata) if path]
     if len(set(paths)) != len(paths):
-        parser.error("input, binding, object and metadata paths must be different")
+        parser.error("input, binding, and metadata paths must be different")
     command = [args.clang, "-x", language, "-std=c++17" if language == "c++" else "-std=c17"]
     command += [f"-I{path}" for path in args.I] + [f"-D{macro}" for macro in args.D]
     try:
@@ -886,18 +869,13 @@ def main():
         if args.cache_dir or args.metadata:
             transitive_headers = collect_transitive_headers(command, args.header)
             meta = clang_metadata(command, args.header, language, args)
-            meta["cpp_members"] = list(args.cpp_members)
-            meta["cpp_functions"] = list(args.cpp_functions)
             meta["transitive_headers"] = transitive_headers
             cache_key = compute_cache_key(meta, transitive_headers)
             meta["cache_key"] = cache_key
         if args.cache_dir:
             cache_entry = args.cache_dir.resolve() / cache_key
             cached_wky = cache_entry / "binding.wky"
-            cached_native = cache_entry / ("native.bc" if args.cpp_bitcode else "native.o")
-            if cached_wky.is_file() and (not native_output or cached_native.is_file()):
-                if native_output:
-                    shutil.copy2(cached_native, native_output)
+            if cached_wky.is_file():
                 if args.metadata:
                     meta["cache_hit"] = True
                     args.metadata.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
@@ -907,79 +885,20 @@ def main():
                 else:
                     print(cached_text, end="")
                 return
-        selections = []
-        requests = {}
-        for selection in args.classes:
-            qualified, separator, alias = selection.partition("=")
-            qualified = qualified.strip().removeprefix("::")
-            if not TYPE_SPEC_RE.fullmatch(qualified):
-                raise ValueError(f"invalid C++ class selection {qualified!r}")
-            if "<" in qualified:
-                if not separator:
-                    raise ValueError("a C++ template instance needs an explicit Whisky name")
-                requests[f"wky_native_class_selection_{len(requests)}"] = qualified
-            selections.append((qualified, alias if separator else qualified.split("::")[-1]))
-        cpp_member_selections = []
-        for selection in args.cpp_members:
-            qualified, separator, alias = selection.partition("=")
-            qualified = qualified.strip().removeprefix("::")
-            if not TYPE_SPEC_RE.fullmatch(qualified) or "::" not in qualified:
-                raise ValueError(f"invalid C++ template member selection {qualified!r}")
-            if "<" in qualified and not separator:
-                raise ValueError("a C++ template member needs an explicit Whisky name")
-            cpp_member_selections.append((qualified, alias if separator else qualified.split("::")[-1]))
-        cpp_fn_selections = []
-        for selection in args.cpp_functions:
-            qualified, separator, alias = selection.partition("=")
-            qualified = qualified.strip().removeprefix("::")
-            if not TYPE_SPEC_RE.fullmatch(qualified):
-                raise ValueError(f"invalid C++ function selection {qualified!r}")
-            if "<" in qualified and not separator:
-                raise ValueError("a C++ template function needs an explicit Whisky name")
-            cpp_fn_selections.append((qualified, alias if separator else qualified.split("::")[-1]))
         macros = clang_call(command, "-dM", "-E", "-", input="")
         little_endian = "__BYTE_ORDER__ __ORDER_BIG_ENDIAN__" not in macros
         ast_flags = ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
-        if requests:
-            inspect = "\n".join(f"using {key} = ::{name};\nstatic_assert(sizeof({key}) > 0);"
-                                for key, name in requests.items())
-            dump = clang_call(command, *ast_flags, "-include", str(args.header.resolve()), "-", input=inspect)
-        else:
-            dump = clang_call(command, *ast_flags, str(args.header.resolve()))
+        dump = clang_call(command, *ast_flags, str(args.header.resolve()))
         tree = json.loads(dump)
         header = Header(tree, scalar_types(macros), language == "c++",
                         command=command, header_path=args.header, little_endian=little_endian)
         output = header.generate(args.function, args.record, args.enums)
-        if need_cpp_adapters:
-            if len({qualified for qualified, _ in selections}) != len(selections):
-                raise ValueError("select each C++ class type once")
-            bindings = ClassBindings(tree, header, symbol_name, args.cpp_errors, requests, selections,
-                                     command=command, header_path=args.header,
-                                     member_selections=cpp_member_selections,
-                                     fn_selections=cpp_fn_selections)
-            for qualified, alias in selections:
-                bindings.add_class(qualified, alias)
-            for qualified, alias in cpp_fn_selections:
-                bindings.add_free_function(qualified, alias)
-            bindings.validate_producers()
-            # Use the same forced include, flags, and language as the AST
-            # extraction. The wrappers see the real class definitions.
-            with tempfile.TemporaryDirectory(prefix="still-cpp-", dir=native_output.resolve().parent) as tmp:
-                obj = Path(tmp) / "classes"
-                code = "\n\n".join(bindings.native) + "\n"
-                emission = ["-emit-llvm"] if args.cpp_bitcode else []
-                clang_call(command, "-include", str(args.header.resolve()), "-O3", "-fPIC",
-                           *emission, "-c", "-", "-o", str(obj), input=code)
-                obj.replace(native_output)
-            output += "\n" + "\n".join(bindings.declarations)
         if cache_entry:
             cache_entry.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="still-cache-", dir=cache_entry.parent) as ctmp:
                 staging = Path(ctmp) / "entry"
                 staging.mkdir()
                 (staging / "binding.wky").write_text(output, encoding="utf-8")
-                if native_output:
-                    shutil.copy2(native_output, staging / ("native.bc" if args.cpp_bitcode else "native.o"))
                 if meta is not None:
                     (staging / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
                 try:

@@ -1,1 +1,2 @@
-enum Value { Some(ref<i32>), Empty } fn main() { owner<i64> a=own(1); let b=Value.Some(ref_of(a)); return 0; }
+enum Value { Some(ref<i32>), Empty }
+fn main() { i64 a = 1; let b = Value.Some(&a); return 0; }

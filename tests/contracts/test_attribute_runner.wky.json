@@ -4,5 +4,5 @@
     "--bounds-check=safe",
     "--test"
   ],
-  "stdout": "PASS check_value\n"
+  "stdout": "  PASS check_value\n  SKIP ignored\n"
 }

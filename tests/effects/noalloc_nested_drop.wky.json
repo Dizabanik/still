@@ -1,1 +1,4 @@
-{"kind":"run","stdout":"97\n0 true\n"}
+{
+  "kind": "run",
+  "stdout": "97\n"
+}

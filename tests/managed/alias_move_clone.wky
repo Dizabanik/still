@@ -1,17 +1,16 @@
 fn main() {
-    owner<i64> a = own(4);
-    a[0] = 42;
-    let r = ref_of(a);
-    let s = ref_slice(r, 0, 2);
-    s[1] = 7;
-    stable(r) {
-        r[0] = r[0] + r[1];
+    Vec<i64> values = vec_new();
+    vec_push(values, 42);
+    vec_push(values, 7);
+    {
+        let items = mut_view(values);
+        items[0] += items[1];
     }
-    println("{r[0]} {mem_len(s)} {mem_metric(2)}");
-    let b = move(a);
-    let c = clone(b);
-    c[0] = 3;
-    println("{b[0]} {c[0]}");
+    []i64 view = read_view(values);
+    println("{view[0]} {view.len}");
+    let moved = move(values);
+    [2]i64 copied = {moved[0], moved[1]};
+    copied[0] = 3;
+    println("{moved[0]} {copied[0]}");
     return 0;
 }
-

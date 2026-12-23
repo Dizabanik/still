@@ -1,4 +1,13 @@
-@unsafe
-fn i32* identity(i32* p) { return p; }
-@unsafe
-fn i32 main() { i32 x=3; let p=&x; let q=identity(p); *q=11; println("{x} {*p}"); return 0; }
+@unsafe fn i32* identity(i32* p) { return p; }
+@unsafe fn i32 main() {
+    i32 x = 3;
+    i32 copied;
+    {
+        let p = (i32*)&x;
+        let q = identity(p);
+        *q = 11;
+        copied = *q;
+    }
+    println("{x} {copied}");
+    return 0;
+}

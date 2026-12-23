@@ -16,8 +16,8 @@ fn i32 main() {
     return 0;
 }
 
-// CHECK: @.strlit.0 = private unnamed_addr constant [4 x i8] c"wky\00"
+// CHECK: @.str.0 = private unnamed_addr constant [4 x i8] c"wky\00"
 // CHECK-NOT: call {{.*}} @strlen
-// CHECK-LABEL: define i32 @wky_main
+// CHECK-LABEL: define i32 @main
 // CHECK: call i32 @memcmp
 // CHECK-NOT: call i32 @strcmp

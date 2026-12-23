@@ -1,16 +1,14 @@
-i32 trace;
+owner<i32> global = own(1);
 struct Item { i32 value; }
-owner<Item> global;
 impl Item {
     @destroy fn void finish(self*) {
-        trace+=self.value;
-        owner<Item> stolen=move(global);
-        release(stolen);
+        owner<i32> taken = move(global);
+        release(taken);
     }
 }
 fn main() {
-    global=own(2);
-    global[1]=Item{value:3};
-    resize(global,1);
+    []i32 view = read_view(global);
+    { Item item = {value: 3}; }
+    println("{view[0]}");
     return 0;
 }

@@ -1,3 +1,7 @@
-struct Item { owner<i64> data; }
-@noalloc fn Item copy(Item input) { return clone(input); }
-fn main() { Item value={data:own(1)}; let copied=copy(move(value)); return 0; }
+unique struct Item { owner<i64> data; }
+@noalloc fn Item copy(ref<Item> input) {
+    owner<i64> copied = own(1);
+    copied[0] = input.data[0];
+    return {data: move(copied)};
+}
+fn main() { return 0; }

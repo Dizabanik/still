@@ -40,15 +40,7 @@ $(BUILD_DIR)/wky_runtime_bc.h: src/runtime/wky_runtime.c scripts/embed_runtime.p
 	@mkdir -p $(@D)
 	python3 scripts/embed_runtime.py --clang "$(LLVM_BINDIR)/clang" --source $< --output $@ --symbol wky_runtime_bc $(RUNTIME_CPU_FLAGS)
 
-$(BUILD_DIR)/wky_memory_bc.h: src/runtime/wky_memory.c src/runtime/wky_memory.h scripts/embed_runtime.py
-	@mkdir -p $(@D)
-	python3 scripts/embed_runtime.py --clang "$(LLVM_BINDIR)/clang" --source $< --output $@ $(RUNTIME_CPU_FLAGS)
-
-$(BUILD_DIR)/wky_memory_metrics_bc.h: src/runtime/wky_memory.c src/runtime/wky_memory.h scripts/embed_runtime.py
-	@mkdir -p $(@D)
-	python3 scripts/embed_runtime.py --clang "$(LLVM_BINDIR)/clang" --source $< --output $@ --symbol wky_memory_metrics_bc --metrics $(RUNTIME_CPU_FLAGS)
-
-$(BUILD_DIR)/src/backend/program.o: $(BUILD_DIR)/wky_runtime_bc.h $(BUILD_DIR)/wky_memory_bc.h $(BUILD_DIR)/wky_memory_metrics_bc.h
+$(BUILD_DIR)/src/backend/mir_to_llvm.o: $(BUILD_DIR)/wky_runtime_bc.h
 $(OBJS): VERSION
 
 $(TARGET): $(OBJS)

@@ -1,12 +1,12 @@
-struct Item { owner<i64> child; }
-fn Item replace(ref<Item> parent) {
-    remove(parent);
-    return {child:own(1)};
+unique struct Item { owner<i64> child; }
+owner<Item> object;
+fn Item replace() {
+    release(object);
+    return {child: own(1)};
 }
 fn main() {
-    arena region=arena();
-    ref<Item> object=arena_new(region,1);
-    object[0]={child:own(1)};
-    object[0]=replace(object);
+    object = own(1);
+    let checked = mut_view(object);
+    checked[0] = replace();
     return 0;
 }

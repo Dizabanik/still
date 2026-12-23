@@ -78,6 +78,9 @@ static const char *subop_name(MirSubOp op) {
     case MIR_CMP_LE:  return "le";
     case MIR_CMP_GT:  return "gt";
     case MIR_CMP_GE:  return "ge";
+    case MIR_UN_NEG:  return "neg";
+    case MIR_UN_NOT:  return "not";
+    case MIR_UN_BNOT: return "bnot";
     }
     return "?";
 }
@@ -89,6 +92,7 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_CONST_FLOAT:   return "const_float";
     case MIR_OP_CONST_BOOL:    return "const_bool";
     case MIR_OP_CONST_NULL:    return "const_null";
+    case MIR_OP_CONST_STR:     return "const_str";
     case MIR_OP_COPY:          return "copy";
     case MIR_OP_MOVE:          return "move";
     case MIR_OP_FIELD_MOVE:    return "field_move";
@@ -108,8 +112,17 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_STORE:         return "store";
     case MIR_OP_CHECKED_BINOP: return "checked_binop";
     case MIR_OP_WRAP_BINOP:    return "wrap_binop";
+    case MIR_OP_UNOP:          return "unop";
     case MIR_OP_CMP:           return "cmp";
     case MIR_OP_CAST:          return "cast";
+    case MIR_OP_FUNC_ADDR:     return "func_addr";
+    case MIR_OP_SIZEOF:        return "sizeof";
+    case MIR_OP_ENUM_CONSTRUCT:return "enum_construct";
+    case MIR_OP_ENUM_TAG:      return "enum_tag";
+    case MIR_OP_ENUM_PAYLOAD:  return "enum_payload";
+    case MIR_OP_SLICE_LEN:     return "slice_len";
+    case MIR_OP_SLICE_SUB:     return "slice_sub";
+    case MIR_OP_INTRINSIC:     return "intrinsic";
     case MIR_OP_CALL:          return "call";
     case MIR_OP_CALL_INDIRECT: return "call_indirect";
     case MIR_OP_SEND:          return "send";
@@ -121,6 +134,7 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_LINEARIZE:     return "linearize";
     case MIR_OP_FAULT_CREATE:  return "fault_create";
     case MIR_OP_END_SCOPE:     return "end_scope";
+    case MIR_OP_FINISH_STRUCT: return "finish_struct";
     case MIR_OP_MUT_PAIR:      return "mut_pair";
     case MIR_OP_LOCK_ACQUIRE:  return "lock_acquire";
     case MIR_OP_LOCK_RELEASE:  return "lock_release";
@@ -255,6 +269,7 @@ static void print_struct(Buf *b, const MirStruct *s) {
                s->name);
     if (s->is_opaque) buf_printf(b, " [opaque]");
     if (s->is_c_layout) buf_printf(b, " [c_layout]");
+    if (s->destructor) buf_printf(b, " @destroy(%s)", s->destructor->name);
     if (s->align_bytes) buf_printf(b, " @align(%u)", s->align_bytes);
     if (s->inv_expr) buf_printf(b, " @inv(%s)", s->inv_expr);
     buf_printf(b, " {\n");
@@ -346,13 +361,23 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
             buf_printf(b, "    ");
             if (in->dst_local != MIR_NO_LOCAL) buf_printf(b, "_%u = ", in->dst_local);
             buf_printf(b, "%s", opcode_name(in->op));
-            if (in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP || in->op == MIR_OP_CMP)
+            if (in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP ||
+                in->op == MIR_OP_CMP || in->op == MIR_OP_UNOP)
                 buf_printf(b, ".%s", subop_name(in->sub_op));
-            if (in->op == MIR_OP_CALL) buf_printf(b, " %s", in->callee_name ? in->callee_name : "?");
+            if (in->op == MIR_OP_CALL || in->op == MIR_OP_FUNC_ADDR || in->op == MIR_OP_INTRINSIC ||
+                in->op == MIR_OP_ALLOC)
+                buf_printf(b, " %s", in->callee_name ? in->callee_name : "?");
+            if (in->op == MIR_OP_CONST_STR)
+                buf_printf(b, " len=%zu", in->str_len);
+            if (in->op == MIR_OP_ENUM_CONSTRUCT || in->op == MIR_OP_ENUM_PAYLOAD)
+                buf_printf(b, " v=%u f=%u", in->variant_index, in->field_index);
+            if (in->op == MIR_OP_CAST && in->int_imm != MIR_CAST_PLAIN)
+                buf_printf(b, " %s", in->int_imm == MIR_CAST_CHECKED ? "checked" : "lossy");
             if (in->has_dst_path) { buf_printf(b, " dst="); print_path(b, &in->dst_path); }
             if (in->has_src_path) { buf_printf(b, " src="); print_path(b, &in->src_path); }
             if (in->has_src2_path) { buf_printf(b, " src2="); print_path(b, &in->src2_path); }
-            if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL)
+            if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL ||
+                (in->op == MIR_OP_ALLOC && !in->has_src_path))
                 buf_printf(b, " imm=%lld", (long long)in->int_imm);
             if (in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE)
                 buf_printf(b, " lvl=%u", in->lock_level);
@@ -363,6 +388,7 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
             if (in->is_static_origin) buf_printf(b, " [static]");
             if (in->is_ghost) buf_printf(b, " [ghost]");
             if (in->has_dst_overwrite) buf_printf(b, " [overwrite]");
+            if (in->address_of_storage) buf_printf(b, " [address-of]");
             if (in->arg_count) {
                 buf_printf(b, "(");
                 for (uint32_t ai = 0; ai < in->arg_count; ++ai) {

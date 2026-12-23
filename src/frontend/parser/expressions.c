@@ -63,6 +63,7 @@ static ASTNode *parser_unary_inner(Parser *p) {
 			Type *ptr = arena_alloc(p->arena, sizeof(Type));
 			ptr->kind = TYPE_PTR;
 			ptr->inner = inner;
+			ptr->borrowed = 1;
 			n->data_type = ptr;
 		}
 		return n;

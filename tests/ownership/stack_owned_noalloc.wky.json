@@ -1,1 +1,4 @@
-{"kind":"reject","diagnostic":"noalloc contract failed"}
+{
+  "kind": "reject",
+  "diagnostic": "`@noalloc` function cannot allocate heap memory"
+}

@@ -51,14 +51,21 @@ static int mir_type_abi_sa(const MirModule *mod, const MirType *t,
     case MIR_TY_STRUCT: {
         const MirStruct *s = mir_find_struct(mod, t->name);
         if (!s || s->is_opaque) return 0;
-        uint64_t off = 0, max_a = 1;
+        uint64_t off = 0, max_a = 1, max_sz = 0;
         for (uint32_t i = 0; i < s->field_count; ++i) {
             uint64_t fs = 0, fa = 0;
             if (!mir_type_abi_sa(mod, s->fields[i].type, &fs, &fa, depth + 1)) return 0;
-            off = align_up(off, fa) + fs;
+            if (s->is_packed) fa = 1;
+            if (s->is_c_union) {
+                if (fs > max_sz) max_sz = fs;
+            } else {
+                off = align_up(off, fa) + fs;
+            }
             if (fa > max_a) max_a = fa;
         }
-        *size_out = align_up(off, max_a);
+        if (s->align_bytes > max_a) max_a = s->align_bytes;
+        uint64_t raw = s->is_c_union ? max_sz : off;
+        *size_out = align_up(raw, max_a);
         *align_out = max_a;
         return 1;
     }

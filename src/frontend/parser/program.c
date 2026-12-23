@@ -61,6 +61,7 @@ ASTNode *parse_program(Parser *p) {
 			else
 				goto parse_soa_struct;
 		} else if (p->cur.type == TOK_EXTERN) {
+			Token declaration = p->cur;
 			// extern "c" fn ret name(args...);  -- a C symbol declaration.
 			// The linker resolves the symbol. By-value records get an ABI
 			// adapter for the exact prototype declared here.
@@ -141,6 +142,8 @@ ASTNode *parse_program(Parser *p) {
 
 			ASTNode *node = arena_alloc(p->arena, sizeof(ASTNode));
 			node->type = NODE_EXTERN_FN;
+			node->line = declaration.line;
+			node->column = (int)declaration.posA;
 			node->module_name = p->cur_module;
 			node->data.extern_fn.name = fn_name;
 			node->data.extern_fn.ret_type = ret_type;

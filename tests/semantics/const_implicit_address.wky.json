@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "immutable binding"
+  "diagnostic": "cannot create a mutable borrow of an immutable binding or view"
 }

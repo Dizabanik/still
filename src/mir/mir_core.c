@@ -143,6 +143,8 @@ MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view, int is_un
         for (uint32_t i = 0; i < field_count; ++i) {
             s->fields[i].name = fields[i].name ? arena_strdup(m->arena, fields[i].name) : "";
             s->fields[i].type = fields[i].type;
+            s->fields[i].is_pub = fields[i].is_pub;
+            s->fields[i].line = fields[i].line;
         }
         s->field_count = field_count;
     }
@@ -156,6 +158,44 @@ MirStruct *mir_find_struct(const MirModule *m, const char *name) {
     if (!m || !name) return NULL;
     for (MirStruct *s = m->structs; s; s = s->next) {
         if (!strcmp(s->name, name)) return s;
+    }
+    return NULL;
+}
+
+MirEnum *mir_add_enum(MirModule *m, const char *name, MirEnumVariant *variants,
+                      uint32_t variant_count, int is_pub, uint32_t line) {
+    MirEnum *e = arena_alloc(m->arena, sizeof(*e));
+    memset(e, 0, sizeof(*e));
+    e->name = name ? arena_strdup(m->arena, name) : "anon_enum";
+    e->is_pub = is_pub ? 1 : 0;
+    e->line = line;
+    if (variant_count && variants) {
+        e->variants = arena_alloc(m->arena, sizeof(*variants) * variant_count);
+        for (uint32_t i = 0; i < variant_count; ++i) {
+            e->variants[i] = variants[i];
+            e->variants[i].name = variants[i].name ? arena_strdup(m->arena, variants[i].name) : "";
+            if (variants[i].payload_count > 0) e->has_payload = 1;
+        }
+        e->variant_count = variant_count;
+    }
+    e->next = m->enums;
+    m->enums = e;
+    m->enum_count++;
+    return e;
+}
+
+MirEnum *mir_find_enum(const MirModule *m, const char *name) {
+    if (!m || !name) return NULL;
+    for (MirEnum *e = m->enums; e; e = e->next) {
+        if (!strcmp(e->name, name)) return e;
+    }
+    return NULL;
+}
+
+MirEnumVariant *mir_find_enum_variant(const MirEnum *e, const char *variant_name) {
+    if (!e || !variant_name) return NULL;
+    for (uint32_t i = 0; i < e->variant_count; ++i) {
+        if (!strcmp(e->variants[i].name, variant_name)) return &e->variants[i];
     }
     return NULL;
 }
@@ -182,6 +222,14 @@ static int type_is_view_depth(const MirModule *m, const MirType *t, uint32_t dep
         MirStruct *s = mir_find_struct(m, t->name);
         return s ? s->is_view : 0;
     }
+    case MIR_TY_ENUM: {
+        MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_is_view_depth(m, e->variants[i].payload_types[j], depth + 1)) return 1;
+        return 0;
+    }
     default:
         return 0;
     }
@@ -204,6 +252,14 @@ static int type_is_unique_depth(const MirModule *m, const MirType *t, uint32_t d
     case MIR_TY_STRUCT: {
         MirStruct *s = mir_find_struct(m, t->name);
         return s ? s->is_unique : 0;
+    }
+    case MIR_TY_ENUM: {
+        MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_is_unique_depth(m, e->variants[i].payload_types[j], depth + 1)) return 1;
+        return 0;
     }
     default:
         return 0;
@@ -265,8 +321,17 @@ static int type_has_heap_drop_depth(const MirModule *m, const MirType *t, uint32
     case MIR_TY_STRUCT: {
         MirStruct *s = mir_find_struct(m, t->name);
         if (!s) return 0;
+        if (s->destructor) return 1;
         for (uint32_t i = 0; i < s->field_count; ++i)
             if (type_has_heap_drop_depth(m, s->fields[i].type, depth + 1)) return 1;
+        return 0;
+    }
+    case MIR_TY_ENUM: {
+        MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_has_heap_drop_depth(m, e->variants[i].payload_types[j], depth + 1)) return 1;
         return 0;
     }
     default:
@@ -276,6 +341,46 @@ static int type_has_heap_drop_depth(const MirModule *m, const MirType *t, uint32
 
 int mir_type_has_heap_drop(const MirModule *m, const MirType *t) {
     return type_has_heap_drop_depth(m, t, 0);
+}
+
+static int type_has_destructor(const MirModule *m, const MirType *type,
+                               const MirStruct *match, const MirType **parents, uint32_t depth) {
+    if (!type || depth > 64) return 0;
+    for (uint32_t i = 0; i < depth; ++i)
+        if (parents[i] == type) return 0;
+    parents[depth] = type;
+    switch (type->kind) {
+    case MIR_TY_ARRAY: case MIR_TY_VEC: case MIR_TY_OPTION:
+        return type_has_destructor(m, type->inner, match, parents, depth + 1);
+    case MIR_TY_RESULT:
+        return type_has_destructor(m, type->inner, match, parents, depth + 1) ||
+               type_has_destructor(m, type->error, match, parents, depth + 1);
+    case MIR_TY_STRUCT: {
+        const MirStruct *s = mir_find_struct(m, type->name);
+        if (s && s->destructor && (!match || s == match)) return 1;
+        for (uint32_t i = 0; s && i < s->field_count; ++i)
+            if (type_has_destructor(m, s->fields[i].type, match, parents, depth + 1)) return 1;
+        return 0;
+    }
+    case MIR_TY_ENUM: {
+        const MirEnum *e = mir_find_enum(m, type->name);
+        for (uint32_t i = 0; e && i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_has_destructor(m, e->variants[i].payload_types[j], match, parents, depth + 1)) return 1;
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+int mir_type_has_destructor(const MirModule *m, const MirType *type) {
+    return mir_type_drops_struct(m, type, NULL);
+}
+
+int mir_type_drops_struct(const MirModule *m, const MirType *type, const MirStruct *s) {
+    const MirType *parents[65];
+    return type_has_destructor(m, type, s, parents, 0);
 }
 
 static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint32_t depth) {
@@ -304,6 +409,14 @@ static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint3
         for (uint32_t i = 0; i < s->field_count; ++i) {
             if (type_contains_owner_depth(m, s->fields[i].type, depth + 1)) return 1;
         }
+        return 0;
+    }
+    case MIR_TY_ENUM: {
+        MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_contains_owner_depth(m, e->variants[i].payload_types[j], depth + 1)) return 1;
         return 0;
     }
     default:
@@ -342,8 +455,14 @@ static int type_is_copy_depth(const MirModule *m, const MirType *t, uint32_t dep
         }
         return 1;
     }
-    case MIR_TY_ENUM:
+    case MIR_TY_ENUM: {
+        MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 1;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (!type_is_copy_depth(m, e->variants[i].payload_types[j], depth + 1)) return 0;
         return 1;
+    }
     default:
         return 1;
     }
@@ -446,6 +565,8 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_U16: return "u16";
     case MIR_TY_U32: return "u32";
     case MIR_TY_U64: return "u64";
+    case MIR_TY_F16: return "f16";
+    case MIR_TY_BF16: return "bf16";
     case MIR_TY_F32: return "f32";
     case MIR_TY_F64: return "f64";
     case MIR_TY_MATH_INT: return "Int";

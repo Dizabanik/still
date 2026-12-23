@@ -1,1 +1,11 @@
-struct Cell{owner<i32> values;}impl Cell{fn ref<i32> view(self*){return ref_of(self.values);}}fn main(){Cell c={values:own(2)};ref<i32> result=c.view();println("{mem_len(result)}");return 0;}
+struct Cell { [2]i32 values; }
+impl Cell {
+    fn []i32 view(ref<Cell> self) from(self) { return self.values[0..2]; }
+}
+fn main() {
+    Cell cell = {values: {11, 23}};
+    []i32 values = cell.view();
+    if (values[0] != 11 || values[1] != 23) { return 1; }
+    println("{values.len}");
+    return 0;
+}

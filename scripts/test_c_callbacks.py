@@ -56,7 +56,7 @@ fn main() {
         let item = c_item(Item{value:35,read:&read_item});
         if (f(5) != 15 || c_apply(tripler, 5) != 16 || picked(7) != 14
             || c_raw_choose()(11) != 22 || selected(11) != 33 || c_zero(&half) != 1.0
-            || item.value != 42 || item.read(&stored) != 49 || held.call(8) != 24) { return 2; }
+            || item.value != 42 || item.read((Item*)&stored) != 49 || held.call(8) != 24) { return 2; }
     }
     return 0;
 }
@@ -253,18 +253,11 @@ import "adapted-bindings.wky";
     *counter += (i32)delta;
 }
 
-struct OwnedBuffer {
-    resource handle;
-    u64 len;
-}
-unsafe fn void release_buf(void* raw) {
-    if (raw != 0) { c_free_buffer(ByteBuffer{data: (u8*)raw, len: 1}); }
-}
 fn i64 use_buffer() {
     unsafe {
         ByteBuffer raw = c_alloc_buffer(8, 3);
         if (raw.data == 0 || raw.len != 8) { return -1; }
-        OwnedBuffer _buf = {handle: adopt_resource((void*)raw.data, release_buf), len: raw.len};
+        defer { c_free_buffer(raw); }
         if (c_live_buffers() != 1) { return -2; }
         u64 before = c_sum_buffer(raw.data, raw.len);
         raw.data[0] += 10;
@@ -317,7 +310,7 @@ fn main() {
 }
 """)
     run([still, "-O2", "-c", "adapted-export.wky",
-         "--emit-c-header", "adapted-exp.h", "--emit-cpp-header", "adapted-exp.hpp",
+         "--emit-c-header", "adapted-exp.h",
          "-o", "adapted-export.o"], work)
     (work / "adapted-exp-consumer.c").write_text("""
 #include "adapted-exp.h"
@@ -332,21 +325,21 @@ int main(void) {
     return !(r.a == 4 && r.b == 10 && r.c == 5.5);
 }
 """)
-    for language, standard, hdr in (("c", "c11", "adapted-exp.h"), ("c++", "c++17", "adapted-exp.hpp")):
+    for language, standard in (("c", "c11"), ("c++", "c++17")):
         if language == "c":
             src = "adapted-exp-consumer.c"
         else:
             src = "adapted-exp-consumer.cpp"
             (work / src).write_text("""
-#include "adapted-exp.hpp"
-static wky::Pair scale_pair(wky::Pair p, int16_t d) {
+#include "adapted-exp.h"
+static Pair scale_pair(Pair p, int16_t d) {
     p.a = static_cast<int8_t>(p.a + d);
     p.b = static_cast<int16_t>(p.b * 2);
     p.c += static_cast<double>(d);
     return p;
 }
 int main() {
-    wky::Pair r = wky::wky_invoke_pair(scale_pair, wky::Pair{1, 5, 2.5}, 3);
+    Pair r = wky_invoke_pair(scale_pair, Pair{1, 5, 2.5}, 3);
     return !(r.a == 4 && r.b == 10 && r.c == 5.5);
 }
 """)

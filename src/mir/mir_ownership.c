@@ -237,6 +237,12 @@ static int path_type_is_copy(const MirModule *m, const MirFunc *fn, const MirPat
     return mir_type_is_copy(m, t);
 }
 
+static int is_read_only_param(const MirFunc *fn, uint32_t local_id) {
+    if (!fn || local_id >= fn->local_count) return 0;
+    const MirLocal *l = &fn->locals[local_id];
+    return l->is_param && l->param_mode == MIR_MODE_READ;
+}
+
 static int check_require_live_col(const MirFunc *fn, const OwnEnv *env, const MirPath *p,
                                   uint32_t line, uint32_t col, MirDiagList *diags) {
     const char *reason = NULL;
@@ -276,11 +282,18 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
     for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
         const MirInst *in = &blk->insts[ii];
         switch (in->op) {
+        case MIR_OP_FINISH_STRUCT:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            break;
         case MIR_OP_NOP:
         case MIR_OP_CONST_INT:
         case MIR_OP_CONST_FLOAT:
         case MIR_OP_CONST_BOOL:
         case MIR_OP_CONST_NULL:
+        case MIR_OP_CONST_STR:
+        case MIR_OP_FUNC_ADDR:
+        case MIR_OP_SIZEOF:
         case MIR_OP_ALLOC:
         case MIR_OP_VEC_NEW:
         case MIR_OP_FAULT_CREATE:
@@ -309,21 +322,17 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             break;
 
         case MIR_OP_MOVE:
-            if (in->has_src_path) {
-                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
-                if (!path_type_is_copy(m, fn, &in->src_path)) {
-                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
-                }
-            }
-            if (in->dst_local != MIR_NO_LOCAL) {
-                MirPath dst = mir_path_local(in->dst_local);
-                mark_live(env, &dst);
-            }
-            break;
-
         case MIR_OP_FIELD_MOVE:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+                if (emit_diags) {
+                    check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+                    if (!path_type_is_copy(m, fn, &in->src_path) &&
+                        is_read_only_param(fn, in->src_path.root_local)) {
+                        mir_diag_add_span(diags, MIR_ERR_OWNERSHIP, in->line, in->col, 0, 0, NULL, fn->name,
+                                          "cannot move out of immutable borrowed parameter",
+                                          "declare the parameter with `take` to transfer ownership");
+                    }
+                }
                 if (!path_type_is_copy(m, fn, &in->src_path)) {
                     mark_moved_at(arena, env, &in->src_path, in->line, in->col);
                 }
@@ -343,6 +352,11 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 }
             }
             if (in->has_dst_path) {
+                if (emit_diags && is_read_only_param(fn, in->dst_path.root_local)) {
+                    mir_diag_add_span(diags, MIR_ERR_EXCLUSIVITY, in->line, in->col, 0, 0, NULL, fn->name,
+                                      "cannot mutate immutable borrowed parameter",
+                                      "declare the parameter as `mut` to mutate through it");
+                }
                 mark_live(env, &in->dst_path);
             } else if (in->dst_local != MIR_NO_LOCAL) {
                 MirPath dst = mir_path_local(in->dst_local);
@@ -353,7 +367,14 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_FREE:
         case MIR_OP_DROP:
             if (in->has_src_path) {
-                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+                if (emit_diags) {
+                    check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+                    if (is_read_only_param(fn, in->src_path.root_local)) {
+                        mir_diag_add_span(diags, MIR_ERR_OWNERSHIP, in->line, in->col, 0, 0, NULL, fn->name,
+                                          "cannot free/release immutable borrowed parameter",
+                                          "declare the parameter with `take` to consume it");
+                    }
+                }
                 mark_moved_at(arena, env, &in->src_path, in->line, in->col);
             }
             break;
@@ -364,12 +385,17 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_LOAD:
             if (in->has_src_path && emit_diags) {
                 check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
-                /* Immutable Shared<T> / AtomicShared<T> forbid mut loans! */
+                /* Immutable Shared<T> / AtomicShared<T> and read-only params forbid mut loans! */
                 if (in->op == MIR_OP_LOAN_MUT &&
                     mir_type_is_shared(m, local_type(fn, in->src_path.root_local))) {
                     mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
                                  "Shared<T>/AtomicShared<T> is strictly immutable; cannot borrow as `mut`",
                                  "use read-only access or an explicit synchronized wrapper");
+                }
+                if (in->op == MIR_OP_LOAN_MUT && is_read_only_param(fn, in->src_path.root_local)) {
+                    mir_diag_add_span(diags, MIR_ERR_EXCLUSIVITY, in->line, in->col, 0, 0, NULL, fn->name,
+                                      "cannot borrow immutable parameter as `mut`",
+                                      "declare the parameter as `mut` to mutate it");
                 }
             }
             if (in->dst_local != MIR_NO_LOCAL) {
@@ -396,6 +422,11 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 }
             }
             if (in->has_dst_path) {
+                if (emit_diags && is_read_only_param(fn, in->dst_path.root_local)) {
+                    mir_diag_add_span(diags, MIR_ERR_EXCLUSIVITY, in->line, in->col, 0, 0, NULL, fn->name,
+                                      "cannot mutate immutable borrowed parameter",
+                                      "declare the parameter as `mut` to mutate through it");
+                }
                 if (emit_diags && in->dst_path.proj_count > 0 &&
                     mir_type_is_shared(m, local_type(fn, in->dst_path.root_local))) {
                     mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
@@ -449,8 +480,44 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             break;
 
         case MIR_OP_CAST:
+        case MIR_OP_UNOP:
+        case MIR_OP_ENUM_TAG:
+        case MIR_OP_ENUM_PAYLOAD:
+        case MIR_OP_SLICE_LEN:
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_SLICE_SUB:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->has_src2_path && emit_diags)
+                check_require_live(fn, env, &in->src2_path, in->line, diags);
+            for (uint32_t ai = 0; ai < in->arg_count; ++ai)
+                if (emit_diags) check_require_live(fn, env, &in->args[ai].path, in->line, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_ENUM_CONSTRUCT:
+        case MIR_OP_INTRINSIC:
+            for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                if (emit_diags) check_require_live(fn, env, &in->args[ai].path, in->line, diags);
+                if (in->op == MIR_OP_ENUM_CONSTRUCT &&
+                    !path_type_is_copy(m, fn, &in->args[ai].path)) {
+                    if (emit_diags && is_read_only_param(fn, in->args[ai].path.root_local))
+                        mir_diag_add_span(diags, MIR_ERR_OWNERSHIP, in->line, in->col, 0, 0, NULL,
+                                          fn->name, "cannot move payload from an immutable borrowed parameter",
+                                          "declare the parameter with `take` to consume it");
+                    mark_moved_at(arena, env, &in->args[ai].path, in->line, in->col);
+                }
+            }
             if (in->dst_local != MIR_NO_LOCAL) {
                 MirPath dst = mir_path_local(in->dst_local);
                 mark_live(env, &dst);
@@ -464,19 +531,33 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 if (!path_type_is_copy(m, fn, &in->src_path))
                     mark_moved_at(arena, env, &in->src_path, in->line, in->col);
             }
+            if (in->op == MIR_OP_GLOBAL_STORE && in->has_dst_path)
+                mark_live(env, &in->dst_path);
             break;
 
         case MIR_OP_CALL:
         case MIR_OP_CALL_INDIRECT:
             if (in->op == MIR_OP_CALL_INDIRECT && in->has_src_path && emit_diags) {
-                check_require_live(fn, env, &in->src_path, in->line, diags);
+                check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
             }
             if (emit_diags) {
                 for (uint32_t i = 0; i < in->arg_count; ++i) {
                     const MirCallArg *ai = &in->args[i];
                     /* `out` arguments may start uninitialized (caller-allocated slot). */
                     if (ai->mode != MIR_MODE_OUT)
-                        check_require_live(fn, env, &ai->path, in->line, diags);
+                        check_require_live_col(fn, env, &ai->path, in->line, in->col, diags);
+                    if ((ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_OUT) &&
+                        is_read_only_param(fn, ai->path.root_local)) {
+                        mir_diag_add_span(diags, MIR_ERR_EXCLUSIVITY, in->line, in->col, 0, 0, NULL, fn->name,
+                                          "cannot pass immutable borrowed parameter as `mut`/`out`",
+                                          "declare the parameter as `mut`");
+                    }
+                    if (ai->mode == MIR_MODE_TAKE && !path_type_is_copy(m, fn, &ai->path) &&
+                        is_read_only_param(fn, ai->path.root_local)) {
+                        mir_diag_add_span(diags, MIR_ERR_OWNERSHIP, in->line, in->col, 0, 0, NULL, fn->name,
+                                          "cannot pass immutable borrowed parameter as `take`",
+                                          "declare the parameter as `take`");
+                    }
                     if ((ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_OUT) &&
                         mir_type_is_shared(m, local_type(fn, ai->path.root_local))) {
                         mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,

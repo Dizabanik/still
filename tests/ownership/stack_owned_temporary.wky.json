@@ -1,1 +1,4 @@
-{"kind":"reject","diagnostic":"bind an owned temporary"}
+{
+  "kind": "reject",
+  "diagnostic": "cannot take address of non-lvalue expression"
+}

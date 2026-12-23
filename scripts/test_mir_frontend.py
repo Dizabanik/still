@@ -63,7 +63,7 @@ view struct TokenView {
 pub fn lex([]u8 src) -> Vec<TokenView> {
     Vec<TokenView> out = vec_new();
     []u8 tok = read_view(src);
-    vec_push(out, tok);
+    vec_push(out, TokenView{text: tok, line: 1});
     return out;
 }
 """
@@ -89,7 +89,7 @@ pub fn lex([]u8 src) -> Vec<TokenView> {
 view struct TokenView { []u8 text; }
 fn collect([]u8 src, mut Vec<TokenView> out holds(src)) -> void {
     []u8 v = read_view(src);
-    vec_push(out, v);
+    vec_push(out, TokenView{text: v});
 }
 """,
     )
@@ -99,7 +99,7 @@ fn collect([]u8 src, mut Vec<TokenView> out holds(src)) -> void {
 view struct TokenView { []u8 text; }
 fn collect([]u8 src, mut Vec<TokenView> out) -> void holds(out <- src) {
     []u8 v = read_view(src);
-    vec_push(out, v);
+    vec_push(out, TokenView{text: v});
 }
 """,
     )
@@ -109,7 +109,7 @@ fn collect([]u8 src, mut Vec<TokenView> out) -> void holds(out <- src) {
 view struct TokenView { []u8 text; }
 fn collect([]u8 src, mut Vec<TokenView> out) -> void {
     []u8 v = read_view(src);
-    vec_push(out, v);
+    vec_push(out, TokenView{text: v});
 }
 """,
         "MIR error [6]",
@@ -124,11 +124,11 @@ fn caller(take Heap<u8> src) -> void {
     Vec<TokenView> out = vec_new();
     collect(src, mut out);
     release(src);
-    []u8 popped = vec_pop(out);
+    TokenView popped = vec_pop(out);
 }
 fn collect(Heap<u8> src, mut Vec<TokenView> out holds(src)) -> void {
     []u8 v = read_view(src);
-    vec_push(out, v);
+    vec_push(out, TokenView{text: v});
 }
 """,
         "MIR error [5]",
@@ -139,6 +139,25 @@ fn collect(Heap<u8> src, mut Vec<TokenView> out holds(src)) -> void {
         "escape_local_heap",
         "fn bad() -> []u8 { Heap<u8> tmp = heap(16); []u8 v = read_view(tmp); return v; }\n",
         "MIR error [4]",
+    )
+    expect_err(
+        "borrow_of_copy_local_outlives_scope",
+        """
+fn bad() -> i32 {
+    []i32 view;
+    {
+        [1]i32 storage = {7};
+        view = storage[0..1];
+    }
+    return view[0];
+}
+""",
+        "MIR error [5]",
+    )
+    expect_err(
+        "mutable_borrow_through_readonly_slice",
+        "fn bad([]i32 view) -> void { let element = &view[0]; }\n",
+        "cannot create a mutable borrow of an immutable binding or view",
     )
     expect_err(
         "double_move",
@@ -177,13 +196,13 @@ fn bad(Heap<Token> h) -> void {}
         "Heap<T> is strictly for boxing plain copyable values",
     )
 
-    # 9. Sending a view across a channel rejected
+    # 9. Sending a view across a thread boundary rejected
     expect_err(
         "send_view_rejected",
         """
-fn bad(chan<[]u8> ch, []u8 src) -> void {
+fn bad([]u8 src) -> void {
     []u8 v = read_view(src);
-    ch <- v;
+    thread_send(v);
 }
 """,
         "MIR error [9]",

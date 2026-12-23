@@ -96,6 +96,16 @@ pub fn changed(u32 input) -> u32 {
         assert failure.returncode == 1, failure
         assert b"postcondition @ensures(ret == input)" in failure.stderr, failure
 
+        conversion = work / "narrow.wky"
+        body = "@no_abort\npub fn narrow(i32 x) -> i8 { return (i8)x; }\n"
+        conversion.write_text(body)
+        command = [str(still), "--verify-contracts", "--check", str(conversion)]
+        failure = invoke(command, work)
+        assert failure.returncode == 1 and b"checked numeric conversion may fail" in failure.stderr, failure
+        conversion.write_text("@requires(x >= 0 && x <= 127)\n" + body)
+        checked = invoke(command, work)
+        assert checked.returncode == 0, checked
+
         for name, (body, diagnostic) in REMOVED_FEATURES.items():
             fixture = work / f"{name}.wky"
             fixture.write_text(body)

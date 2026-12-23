@@ -1,22 +1,17 @@
-struct Item { i64 tag; [2]owner<i64> data; }
-fn Item make(i64 n) { return {tag:n,data:{own(1),own(1)}}; }
+unique struct Item { i64 tag; [2]owner<i64> data; }
+fn Item make(i64 n) { return {tag: n, data: {own(1), own(1)}}; }
 fn main() {
-    owner<Item> heap=own(2);
-    heap[1]=make(11);
-    heap[1].data[0][0]=31;
-    let view=ref_of(heap[1].data[0]);
-    let copied=clone(heap[1]);
-    copied.data[0][0]=37;
-    println("{heap[1].tag} {view[0]} {copied.data[0][0]}");
-    let taken=move(heap[1]);
-    println("{allocated(heap[1].data[0])} {taken.data[0][0]}");
-    heap[0]=move(copied);
-    release(heap[0]);
-    println("{allocated(heap[0].data[1])}");
-    release(heap);
-    println("{view[0]}");
-    Item replacement={..move(taken),tag:17,data:{own(1)}};
-    try_stable(view) { println("unexpected"); } else { println("spread dropped"); }
-    println("{replacement.tag} {allocated(replacement.data[0])} {allocated(replacement.data[1])}");
+    Vec<Item> storage = vec_new();
+    Item item = make(11);
+    item.data[0][0] = 31;
+    vec_push(storage, move(item));
+    []i64 view = read_view(storage[0].data[0]);
+    println("{storage[0].tag} {view[0]}");
+    Item taken = vec_pop(storage);
+    release(storage);
+    println("{taken.tag} {taken.data[0][0]}");
+    Item replacement = {..move(taken), tag: 17, data: {own(1)}};
+    replacement.data[0][0] = 41;
+    println("{replacement.tag} {replacement.data[0][0]}");
     return 0;
 }

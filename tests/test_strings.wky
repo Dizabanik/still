@@ -24,12 +24,15 @@ fn int main() {
     }
 
     // Runtime-built string: content comparison must not depend on address.
-    // A concat builds a fresh buffer; the result compares by CONTENT.
-    let joined = a + " pie";
+    []u8 suffix = " pie";
+    [9]u8 buffer = {};
+    for (i64 i = 0; i < a.len; i += 1) { buffer[i] = a[i]; }
+    for (i64 i = 0; i < suffix.len; i += 1) { buffer[a.len + i] = suffix[i]; }
+    []u8 joined = buffer;
     if (joined == "apple pie") {
         stdc.printf("runtime eq\n");
     }
-    stdc.printf("joined=%s len=%lld\n", joined.data, joined.len);
+    stdc.printf("joined=%.*s len=%lld\n", (i32)joined.len, joined.data, joined.len);
 
     stdc.printf("%s\n", "tab:\tx");
     stdc.printf("%s\n", "hex:\x41\x42");

@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "cannot decay"
+  "diagnostic": "a borrowed pointer must keep its borrow and pointee type"
 }

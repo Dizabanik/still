@@ -661,6 +661,10 @@ static int compile_func_arm64(const MirFunc *fn, const WkyVccConfig *cfg,
                 break;
 
             case MIR_OP_CAST:
+                if (in->int_imm == MIR_CAST_CHECKED) {
+                    snprintf(err_buf, err_cap, "wky-vcc(arm64): '%s' unsupported checked cast", fn->name);
+                    free(bb_offs); free(fixups); free(trap_fixups); return 0;
+                }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && in->has_src_path) {
                     if (in->src_path.proj_count != 0) {
                         snprintf(err_buf, err_cap, "wky-vcc(arm64): '%s' unsupported projection on cast", fn->name);
@@ -1213,6 +1217,10 @@ static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
                 break;
 
             case MIR_OP_CAST:
+                if (in->int_imm == MIR_CAST_CHECKED) {
+                    snprintf(err_buf, err_cap, "wky-vcc(x86-64): '%s' unsupported checked cast", fn->name);
+                    free(bb_offs); free(fixups); free(trap_disps); return 0;
+                }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && in->has_src_path &&
                     in->src_path.proj_count == 0) {
                     x86_load_local(text, fn, in->src_path.root_local, 0);

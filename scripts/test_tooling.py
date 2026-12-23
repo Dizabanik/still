@@ -74,9 +74,8 @@ if(x==41){println("yes");}else{println("no");}return 0;}
         # access, macros and coroutine syntax. Managed declaration fixtures
         # also execute against their independent output oracles.
         for relative in ('tests/test_struct_defaults.wky', 'tests/contracts/named_evaluation.wky',
-                         'tests/managed/alias_move_clone.wky', 'tests/test_generics.wky',
+                         'tests/test_generics.wky',
                          'tests/ir/fp_permissions.wky', 'tests/numeric/comptime_width.wky',
-                         'tests/contracts/c_style_types.wky', 'tests/contracts/c_style_inference.wky',
                          'tests/semantics/attributes_function.wky',
                          'tests/semantics/attributes_soa.wky'):
             path = repository / relative
@@ -85,7 +84,7 @@ if(x==41){println("yes");}else{println("no");}return 0;}
             canonical = run('--format', path).stdout
             target.write_bytes(canonical)
             assert run('--format', target).stdout == canonical, relative
-            if 'c_style_' in relative or 'attributes_' in relative:
+            if 'attributes_' in relative:
                 run('--check', target)
                 compiled = run('-O3', target, '-o', root / 'formatted-program')
                 assert not compiled.stderr, compiled
@@ -93,21 +92,6 @@ if(x==41){println("yes");}else{println("no");}return 0;}
                 expected = json.loads(path.with_suffix('.wky.json').read_text())['stdout'].encode()
                 assert executed.returncode == 0 and executed.stdout == expected and not executed.stderr, executed
         print('PASS formatter: representative syntax round trips')
-
-        struct_cases = json.loads((repository / 'tests/struct-readiness.json').read_text())['cases']
-        for case in struct_cases:
-            if case['id'] not in ('conditional-interface-associated-types', 'resource-cleanup-through-structs'):
-                continue
-            source.write_text(case['source'])
-            formatted = run('--format', source).stdout
-            if 'interface' in case['id']:
-                assert b'::Item' in formatted and b':: Item' not in formatted
-            target.write_bytes(formatted)
-            assert run('--format', target).stdout == formatted
-            compiled = run('-O3', target, '-o', root / 'formatted-program')
-            assert not compiled.stderr, compiled
-            executed = invoke([str(root / 'formatted-program')], root)
-            assert executed.returncode == 0 and not executed.stderr and executed.stdout == case['stdout'].encode(), executed
 
         # Explicit types must precede names in every declaration context.
         # Colons used for struct labels and renames remain covered above.
@@ -157,14 +141,13 @@ if(x==41){println("yes");}else{println("no");}return 0;}
 fn int main(){
 '''
         suffix = '''    copied[0]+=1;
-    stable(view){println("{copied[0]} {view[1]} {ready}");}
+    println("{copied[0]} {values[1]} {ready}");
     return 0;
 }
 '''
         bindings = (('i64', 'seed', '(i64)std.process.arg_count()+40'),
                     ('owner<i64>', 'values', 'make(seed)'),
-                    ('ref<i64>', 'view', 'ref_of(values)'),
-                    ('owner<i64>', 'copied', 'clone(values)'),
+                    ('owner<i64>', 'copied', 'make(seed)'),
                     ('bool', 'ready', 'true'))
         for opt in (0, 2, 3):
             builds = []

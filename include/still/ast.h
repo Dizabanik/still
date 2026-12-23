@@ -343,6 +343,8 @@ struct ASTNode {
 		struct {
 			ASTNode *object;
 			ASTNode *index;
+			char *overload_name;
+			char *setter_name;
 		} index;
 		struct {
 			ASTNode *callee;

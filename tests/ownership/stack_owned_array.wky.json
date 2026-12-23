@@ -1,1 +1,4 @@
-{"kind":"run","stdout":"29 37 31 false\narray dropped\n"}
+{
+  "kind": "run",
+  "stdout": "29 37 31\narray dropped\n"
+}

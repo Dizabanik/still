@@ -56,18 +56,18 @@ static void test_transitive_types(void) {
     MirType *fault = mir_type_fault(m, "Oom");
 
     /* Reverse declaration order: Outer before Inner. */
-    MirField outer_fields[] = { { "items", mir_type_vec(m, mir_type_struct(m, "Inner", 0)) } };
+    MirField outer_fields[] = { { .name = "items", .type = mir_type_vec(m, mir_type_struct(m, "Inner", 0)) } };
     MirStruct *outer = mir_add_struct(m, "Outer", 0, 0, outer_fields, 1);
     assert(!outer->is_view);
 
-    MirField inner_fields[] = { { "text", read_slice } };
+    MirField inner_fields[] = { { .name = "text", .type = read_slice } };
     MirStruct *inner = mir_add_struct(m, "Inner", 0, 0, inner_fields, 1);
     assert(inner->is_view);
     assert(outer->is_view); /* propagated transitively! */
     assert(outer->is_unique); /* Vec makes Outer unique transitively! */
 
     /* Declaration-level unique struct (scalar field only -> move-only, no heap drop!) */
-    MirField fd_fields[] = { { "fd", i32 } };
+    MirField fd_fields[] = { { .name = "fd", .type = i32 } };
     MirStruct *fd_s = mir_add_struct(m, "Fd", 0, 1, fd_fields, 1);
     assert(fd_s->is_unique);
     assert(!mir_type_is_copy(m, mir_type_struct(m, "Fd", 0)));
@@ -115,7 +115,7 @@ static void test_ownership_and_partial_moves(void) {
     MirModule *m = mir_module_new(&a, "own");
     MirType *i32 = mir_type_prim(m, MIR_TY_I32);
     MirType *own = mir_type_owner(m, i32);
-    MirField fields[] = { { "a", own }, { "b", own } };
+    MirField fields[] = { { .name = "a", .type = own }, { .name = "b", .type = own } };
     mir_add_struct(m, "Pair", 0, 1, fields, 2);
     MirType *pair_ty = mir_type_struct(m, "Pair", 0);
 
@@ -435,7 +435,7 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* Regression: loading a scalar field from a mut view must NOT inherit its borrow origin. */
     {
-        MirField sfields[] = { { "len", i32 } };
+        MirField sfields[] = { { .name = "len", .type = i32 } };
         mir_add_struct(m, "BufHeader", 0, 0, sfields, 1);
         MirType *hdr_mut = mir_type_view_ref(m, MIR_ORIGIN_MUT, mir_type_struct(m, "BufHeader", 0));
         MirFunc *fn = mir_add_func(m, "scalar_load_no_borrow_ok", i32, 1);
@@ -996,7 +996,7 @@ static void test_phase4_concurrency_mir_core(void) {
 
     /* 3. Direct 4-core MESI simulation determinism check under ASan+UBSan */
     MirModule *mm = mir_module_new(&a, "mesi_core");
-    MirField sf[1] = {{ "w", u64_t }};
+    MirField sf[1] = {{ .name = "w", .type = u64_t }};
     MirStruct *st = mir_add_struct(mm, "AlignedSlot", 0, 1, sf, 1);
     st->align_bytes = 64;
     MirFunc *mf = mir_add_func(mm, "sh_op", u64_t, 1);

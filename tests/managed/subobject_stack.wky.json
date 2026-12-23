@@ -1,1 +1,4 @@
-{"kind":"reject","diagnostic":"requires managed storage"}
+{
+  "kind": "reject",
+  "diagnostic": "borrowed pointer addresses one value; only index zero is allowed"
+}

@@ -7,11 +7,11 @@ static uint32_t type_bits(const MirType *t) {
     if (!t) return 64;
     switch (t->kind) {
     case MIR_TY_BOOL: return 1;
+    case MIR_TY_CHAR:
     case MIR_TY_I8:
     case MIR_TY_U8:   return 8;
     case MIR_TY_I16:
     case MIR_TY_U16:  return 16;
-    case MIR_TY_CHAR:
     case MIR_TY_I32:
     case MIR_TY_U32:  return 32;
     case MIR_TY_I64:
@@ -166,9 +166,37 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                     }
                     const MirType *st = fn->locals[in->src_path.root_local].type;
                     const MirType *dt = fn->locals[in->dst_local].type;
+                    if (st->kind == MIR_TY_F16 || st->kind == MIR_TY_BF16 ||
+                        st->kind == MIR_TY_F32 || st->kind == MIR_TY_F64) {
+                        snprintf(err_buf, err_cap, "interpreter does not support floating-point casts");
+                        status = WKY_INTERP_ERROR;
+                        goto done;
+                    }
                     uint64_t sv = locals[in->src_path.root_local];
                     uint64_t ext = type_signed(st) ? (uint64_t)as_signed(sv, st) : sv;
-                    locals[in->dst_local] = mask_bits(ext, type_bits(dt));
+                    uint64_t converted = mask_bits(ext, type_bits(dt));
+                    if (in->int_imm == MIR_CAST_CHECKED) {
+                        __int128 before = type_signed(st) ? (__int128)as_signed(sv, st) : (__int128)sv;
+                        __int128 after = type_signed(dt) ? (__int128)as_signed(converted, dt) : (__int128)converted;
+                        if (before != after) {
+                            status = WKY_INTERP_TRAP_OVERFLOW;
+                            goto done;
+                        }
+                    }
+                    locals[in->dst_local] = converted;
+                }
+                break;
+
+            case MIR_OP_UNOP:
+                if (in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
+                    const MirType *dt = fn->locals[in->dst_local].type;
+                    uint32_t w = type_bits(dt);
+                    uint64_t sv = mask_bits(locals[in->src_path.root_local], w);
+                    uint64_t out = sv;
+                    if (in->sub_op == MIR_UN_NOT) out = sv ? 0u : 1u;
+                    else if (in->sub_op == MIR_UN_BNOT) out = mask_bits(~sv, w);
+                    else if (in->sub_op == MIR_UN_NEG) out = mask_bits(0u - sv, w);
+                    locals[in->dst_local] = out;
                 }
                 break;
 

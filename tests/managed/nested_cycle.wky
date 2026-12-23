@@ -1,8 +1,8 @@
 struct Node { owner<Node> child; }
 fn main() {
     owner<Node> root = own(1);
-    let borrowed = ref_of(root);
+    []Node borrowed = read_view(root);
     root[0].child = move(root);
-    println("{allocated(borrowed[0].child)}");
+    println("{borrowed.len}");
     return 0;
 }

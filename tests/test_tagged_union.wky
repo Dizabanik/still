@@ -70,7 +70,7 @@ fn i32 main() {
     stdc.printf("area(c2) = %.2f\n", area(c2));
 
     let s1 = Status.Ok(200);
-    let s2 = Err(404);
+    let s2 = Status.Err(404);
     print_status(s1);
     print_status(s2);
 

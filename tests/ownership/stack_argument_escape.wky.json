@@ -1,1 +1,1 @@
-{"kind":"reject","diagnostic":"error\\[E0007\\].*local address.*escape.*forward.*remember"}
+{"kind":"reject","diagnostic":"MIR error \\[4\\].*address of `x` may escape through call to `forward`"}

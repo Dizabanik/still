@@ -39,8 +39,7 @@ fn i64 still_answer(){return 1;}
 fn main(){
     owner<i64> values=own(2);
     values[0]=wky_answer(); values[1]=still_answer();
-    let view=ref_of(values);
-    stable(view){println("{view[0]+view[1]}");}
+    println("{values[0]+values[1]}");
     return 0;
 }
 ''')
@@ -51,11 +50,12 @@ fn main(){
         assert result.returncode == 0 and result.stdout == b'42\n' and not result.stderr, result
         ir = (work / 'output.ll').read_text()
         assert f'producer: "still {version}"' in ir, ir[-5000:]
-        assert '"wky.source"' in ir and '%struct.WkyDescriptor' in ir, ir[:5000]
+        assert '"wky.source"' in ir and '%struct.WkyDescriptor' not in ir, ir[:5000]
         runtime = re.findall(r'^define ([^\n]*@__wky_[^\n]*)', ir, re.M)
         assert runtime and all(row.startswith('internal ') for row in runtime), runtime
         assert not re.search(r'[@%]"?(?:__)?kawa[_\.]', ir), ir[:5000]
         report = json.loads((work / 'report.json').read_bytes())
+        assert report['backend'] == 'wky_mir', report
         functions = {f['name']: f for f in report['functions']}
         assert functions['wky_answer']['role'] == 'source', functions['wky_answer']
         assert functions['still_answer']['role'] == 'source', functions['still_answer']
@@ -65,10 +65,6 @@ fn main(){
 struct Node { i32 number; Node* next; [2]Wire samples; }
 enum Color { Red, Green, Blue }
 enum Entry { Empty, Pair(i32, f64), Link(i32, owner<Entry>) }
-interface Read { alias Item; fn Read::Item get(self*); }
-struct Boxed { i64 value; }
-impl Boxed : Read { alias Item = i64; fn i64 get(self*) { return self.value; } }
-impl Boxed { @destroy fn void done(self*) {} }
 @c_abi pub fn i32 cb_id(i32 x) { return x; }
 pub fn i32 read(Node value) { return value.number; }
 fn main() {
@@ -78,20 +74,14 @@ fn main() {
     option<i32> maybe = some(9);
     result<i32, i32> res = ok(11);
     owner<i32> owned = own(2);
-    ref<i32> borrowed = ref_of(owned);
-    arena pool = arena();
-    chan<i32> ch = make_chan(4);
+    Vec<i32> vec = vec_new();
+    vec_push(vec, 5);
     str text = "hi";
-    Boxed item = {value:5};
-    view<Read, i64> v = borrow_interface(Read, item);
-    dyn<Read, i64> d = box_interface(Read, Boxed{value:6});
     callback<i32, i32> fn_ptr = &cb_id;
-    let _ = (color, maybe, res, borrowed, text, v, fn_ptr);
+    let _ = (color, maybe, res, text, fn_ptr);
     release(list);
-    release(item);
-    release(pool);
-    release(ch);
-    release(d);
+    release(owned);
+    release(vec);
     return read(entry) == 42 ? 0 : 1;
 }
 """)
@@ -110,20 +100,7 @@ fn main() {
                 'name: "Entry::Link"',
                 'name: "option<i32>"',
                 'name: "result<i32,i32>"',
-                'name: "owner<i32>"',
-                'name: "ref<i32>"',
-                'name: "arena"',
-                'name: "chan<i32>"',
                 'name: "[]u8"',
-                'name: "view<Read,i64>"',
-                'name: "dyn<Read,i64>"',
-                'name: "__wky_active"',
-                'name: "descriptor"',
-                'name: "generation"',
-                'name: "offset"',
-                'name: "extent"',
-                'name: "vtable"',
-                'name: "closed"',
                 'DILocalVariable(name: "entry"',
                 'DILocalVariable(name: "value", arg: 1',
             ):

@@ -1,4 +1,4 @@
 {
   "kind": "run",
-  "stdout": "return 24\nafter 0\nloop 0\nerror 16\ncaught 7 0\n5 5\n"
+  "stdout": "return 3 0\nafter 3\nloop 6\nerror 2 6\ncaught 7 8\n"
 }

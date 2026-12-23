@@ -181,7 +181,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             tmp,
             {
                 "old.wky": "fn h(u64 x) -> u64 { return x; }\n@boundary\npub fn f(u64 x) -> u64 { return h(x); }\n",
-                "new.wky": "@unsafe\nfn h(u64 x) -> u64 { return x; }\n@boundary\npub fn f(u64 x) -> u64 { return h(x); }\n",
+                "new.wky": "fn h(u64 x) -> u64 { unsafe { return x; } }\n@boundary\npub fn f(u64 x) -> u64 { return h(x); }\n",
             },
         )
         assert r.returncode != 0 and "introduced transitive unsafe" in r.stderr, r.stderr
@@ -977,7 +977,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             {
                 "ext1.wky": (
                     "extern fn ext_sink(u32 x) -> void;\n"
-                    "pub fn caller(u32 v) -> void { ext_sink(v); }\n"
+                    "pub fn caller(u32 v) -> void { unsafe { ext_sink(v); } }\n"
                 )
             },
         )

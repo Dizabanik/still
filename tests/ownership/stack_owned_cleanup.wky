@@ -1,34 +1,31 @@
-struct Item { i64 tag; [2]owner<i64> data; }
-fn Item make(i64 n) { return {tag:n, data:{own(1),own(1)}}; }
-@noalloc fn i64 consume(Item value) { return value.tag; }
+i64 drops;
+unique struct Item { i64 tag; [2]owner<i64> data; }
+impl Item { @destroy fn void finish(self*) { drops += 1; } }
+fn Item make(i64 tag) { return {tag: tag, data: {own(1), own(1)}}; }
+fn i64 consume(take Item value) { return value.tag; }
 fn i64 early() {
-    Item a = make(3);
-    defer println("defer {a.tag} {allocated(a.data[0])}");
+    Item value = make(3);
+    value.data[0][0] = 10;
+    defer println("defer {value.tag} {value.data[0][0]}");
     return 7;
 }
+fn result<i64,i64> fail() {
+    Item item = make(5);
+    return err(13);
+}
 fn main() {
-    ref<i64> stale;
-    for (i64 i=0; i<3; i=i+1) {
+    for (i64 i=0; i<3; i+=1) {
         Item item = make(i);
-        stale=ref_of(item.data[0]);
         if (i==0) { continue; }
         break;
     }
-    try_stable(stale) { println("unexpected"); } else { println("loop cleaned"); }
-    filter {
-        Item item = make(5);
-        stale=ref_of(item.data[0]);
-        press error=13;
-    } dregs (error) { println("{error}"); }
-    try_stable(stale) { println("unexpected"); } else { println("error cleaned"); }
+    println("loop {drops}");
+    let failure = match fail() { Ok(n)=>n, Err(n)=>n };
+    println("error {failure} {drops}");
     println("{early()}");
-    println("{consume(make(17))}");
-    make(19);
-    Item item=make(23);
-    let copied=try_clone(item);
-    println("{copied.tag} {allocated(copied.data[1])}");
-    mem_budget(0);
-    let failed=try_clone(item);
-    println("{failed.tag} {allocated(failed.data[0])} {item.tag}");
+    Item item = make(17);
+    println("{consume(take item)}");
+    { make(19); }
+    println("{drops}");
     return 0;
 }

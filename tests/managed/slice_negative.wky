@@ -1,1 +1,1 @@
-fn main() { owner<i64> a = own(2); let p=ref_of(a); let q=ref_slice(p,-1,1); return 0; }
+fn main() { [2]i64 a = {1, 2}; []i64 view = a; let sub = view[-1..1]; println("{sub.len}"); return 0; }

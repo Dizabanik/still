@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 4u
+#define WKY_MIR_CHECKER_VERSION 8u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -19,6 +19,8 @@ typedef struct MirBlock MirBlock;
 typedef struct MirType MirType;
 typedef struct MirStruct MirStruct;
 typedef struct MirField MirField;
+typedef struct MirEnum MirEnum;
+typedef struct MirEnumVariant MirEnumVariant;
 typedef struct MirLocal MirLocal;
 typedef struct MirParam MirParam;
 typedef struct MirInst MirInst;
@@ -55,6 +57,8 @@ typedef enum {
     MIR_TY_U16,
     MIR_TY_U32,
     MIR_TY_U64,
+    MIR_TY_F16,
+    MIR_TY_BF16,
     MIR_TY_F32,
     MIR_TY_F64,
     MIR_TY_MATH_INT,     /* unbounded ghost integer for specs/contracts */
@@ -105,10 +109,13 @@ struct MirType {
 struct MirField {
     const char *name;
     MirType *type;
+    int is_pub;
+    uint32_t line;
 };
 
 struct MirStruct {
     const char *name;
+    const MirFunc *destructor;
     MirField *fields;
     uint32_t field_count;
     int is_view;                /* strictly read-only origin-bearing aggregate */
@@ -116,9 +123,30 @@ struct MirStruct {
     const char *inv_expr;       /* optional `@inv(...)` refined-type invariant */
     int is_opaque;              /* opaque handle module */
     int is_c_layout;
+    int is_packed;
+    int is_c_union;
+    int is_pub;
+    uint32_t line;
     uint32_t align_bytes;       /* explicit @align(N) requirement (0 = natural) */
     uint32_t struct_id;
     struct MirStruct *next;
+};
+
+struct MirEnumVariant {
+    const char *name;
+    int64_t tag;
+    MirType *payload_types[16];
+    uint32_t payload_count;
+};
+
+struct MirEnum {
+    const char *name;
+    MirEnumVariant *variants;
+    uint32_t variant_count;
+    int has_payload;
+    int is_pub;
+    uint32_t line;
+    struct MirEnum *next;
 };
 
 /* --- Symbolic expressions for path disjointness & loop induction --- */
@@ -283,11 +311,12 @@ typedef enum {
     MIR_OP_CONST_FLOAT,
     MIR_OP_CONST_BOOL,
     MIR_OP_CONST_NULL,
+    MIR_OP_CONST_STR,           /* NUL-terminated string literal -> read slice<u8> (origin==empty) */
     MIR_OP_COPY,                /* bitwise copy of copyable value */
     MIR_OP_MOVE,                /* move whole owner/value from src_path to dst */
     MIR_OP_FIELD_MOVE,          /* partial move of field src_path to dst */
     MIR_OP_REINIT,              /* re-initialize moved local or field dst_path */
-    MIR_OP_ALLOC,               /* fallible allocation -> dst (owner/vec) */
+    MIR_OP_ALLOC,               /* allocation -> dst; callee_name distinguishes trapping and try variants */
     MIR_OP_FREE,                /* explicit free of owner src_path */
     MIR_OP_DROP,                /* deterministic drop of owner/view src_path */
     MIR_OP_LOAN_READ,           /* borrow src_path read-only -> dst */
@@ -302,8 +331,17 @@ typedef enum {
     MIR_OP_STORE,               /* store src into dst_path (overwrites!) */
     MIR_OP_CHECKED_BINOP,       /* checked +, -, *, /, % */
     MIR_OP_WRAP_BINOP,          /* wrapping +, -, *, bitwise */
+    MIR_OP_UNOP,                /* unary -, !, ~ */
     MIR_OP_CMP,                 /* comparison -> bool */
     MIR_OP_CAST,                /* numeric cast */
+    MIR_OP_FUNC_ADDR,           /* function pointer value &fn -> dst_local */
+    MIR_OP_SIZEOF,              /* sizeof/alignof/offsetof type query -> dst_local */
+    MIR_OP_ENUM_CONSTRUCT,      /* construct enum / option / result variant -> dst_local */
+    MIR_OP_ENUM_TAG,            /* extract integer tag of enum / option / result -> dst_local */
+    MIR_OP_ENUM_PAYLOAD,        /* extract payload field of enum / option / result -> dst_local */
+    MIR_OP_SLICE_LEN,           /* .len of slice / vec / array -> dst_local */
+    MIR_OP_SLICE_SUB,           /* subslice obj[start..end] -> dst_local */
+    MIR_OP_INTRINSIC,           /* compiler intrinsic (qadd/qsub/qmul/sum/max/min/dot/...) */
     MIR_OP_CALL,                /* direct call to callee_name */
     MIR_OP_CALL_INDIRECT,       /* indirect call through callback local */
     MIR_OP_SEND,                /* send value across OS thread channel (origin==empty) */
@@ -320,7 +358,8 @@ typedef enum {
     MIR_OP_LOCK_RELEASE,        /* release lock at lock_level (optional shard index in src_path) */
     MIR_OP_ATOMIC_LOAD,         /* atomic load from src_path with mem_order -> dst_local */
     MIR_OP_ATOMIC_STORE,        /* atomic store src_path into dst_path with mem_order */
-    MIR_OP_ATOMIC_CAS           /* atomic CAS on dst_path (expected=src_path, desired=src2_path) -> bool dst_local */
+    MIR_OP_ATOMIC_CAS,          /* atomic CAS on dst_path (expected=src_path, desired=src2_path) -> bool dst_local */
+    MIR_OP_FINISH_STRUCT        /* src_path is a completed struct with a destructor */
 } MirOpcode;
 
 typedef enum {
@@ -339,7 +378,10 @@ typedef enum {
     MIR_CMP_LT,
     MIR_CMP_LE,
     MIR_CMP_GT,
-    MIR_CMP_GE
+    MIR_CMP_GE,
+    MIR_UN_NEG,
+    MIR_UN_NOT,
+    MIR_UN_BNOT
 } MirSubOp;
 
 #define MIR_NO_LOCAL UINT32_MAX
@@ -357,6 +399,14 @@ enum {
     MIR_INSN_PROVED_TRAP_FREE = 1u << 0
 };
 
+/* Numeric conversion policy in MIR_OP_CAST.int_imm. A plain cast is
+ * also used for internal arithmetic promotions. */
+enum {
+    MIR_CAST_PLAIN = 0,
+    MIR_CAST_CHECKED = 1,
+    MIR_CAST_LOSSY = 2
+};
+
 struct MirInst {
     MirOpcode op;
     MirSubOp sub_op;
@@ -369,6 +419,11 @@ struct MirInst {
     MirPath src2_path;          /* secondary source path (BINOP/CMP/LOOP_INDEX hi) */
     int64_t int_imm;
     double float_imm;
+    const char *str_imm;
+    size_t str_len;
+    uint32_t variant_index;
+    uint32_t field_index;
+    int is_unchecked;           /* inside `unchecked { ... }` block (never allowed under @no_abort) */
     int is_ghost;
     int is_static_origin;       /* CONST_NULL / string literal: origin = empty */
     int has_dst_path;
@@ -376,6 +431,7 @@ struct MirInst {
     int has_src2_path;
     int has_dst_overwrite;      /* 1 when dst_local is fully replaced */
     int is_scoped_suspend;      /* 1 when LOAN_MUT suspends src_path root for `with` block */
+    int address_of_storage;     /* Explicit `&place`, including the address of a raw pointer slot */
     uint32_t lock_level;        /* for LOCK_ACQUIRE / LOCK_RELEASE (1..64) */
     WkyMemOrder mem_order;      /* for ATOMIC_LOAD / ATOMIC_STORE / ATOMIC_CAS */
     MirType *cast_type;
@@ -427,6 +483,7 @@ struct MirLocal {
     int is_ghost;
     int is_temp;
     int is_global;
+    int is_const;
     int decl_line;
     int decl_col;
 };
@@ -440,14 +497,23 @@ struct MirParam {
 
 struct MirFunc {
     const char *name;
+    const char *file;
     uint32_t line;
     uint32_t col;
     int is_pub;
     int is_extern;
+    int is_variadic;
+    int is_c_abi;
+    int is_test;
+    int is_ignored;
+    unsigned fp_permissions;    /* 1=contract, 2=reassoc, 4=finite-only */
     int is_unsafe;
     int is_pure;
     int is_noalloc;
     MirAssurance assurance;
+    int is_nocapture;
+    int is_stdc_builtin;
+    int has_receiver;
     MirType *ret_type;
     MirParam *params;
     uint32_t param_count;
@@ -492,6 +558,13 @@ typedef struct MirGlobal {
     const char *name;
     MirType *type;
     uint32_t line;
+    int is_const;
+    int is_pub;
+    int init_kind;              /* 0=zero, 1=int, 2=float, 3=str */
+    int64_t init_int;
+    double init_float;
+    const char *init_str;
+    size_t init_str_len;
     struct MirGlobal *next;
 } MirGlobal;
 
@@ -505,18 +578,28 @@ struct MirModule {
     int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
     int contracts_verified;     /* 1 ONLY after wky_verify_module_contracts returns WKY_CONTRACT_OK */
     int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
+    int uses_print;             /* 1 if print/println runtime helpers are called */
+    int runtime_external;       /* --runtime-mode=external */
+    int debug_build;            /* -g DWARF debug info */
+    int test_mode;              /* --test runner synthesis */
+    int bounds_check_mode;      /* 2=safe (default), 1=always, -1=never */
     uint32_t cur_build_col;     /* transient parser column while lowering AST -> MIR */
+    const char *cur_build_file; /* transient resolved file while lowering AST -> MIR */
     const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
     MirGlobal *globals;
     uint32_t global_count;
     MirStruct *structs;
     uint32_t struct_count;
+    MirEnum *enums;
+    uint32_t enum_count;
     MirFunc *funcs;
     uint32_t func_count;
     uint32_t next_type_id;
     int has_build_error;
     MirDiagCode build_err_code;
     uint32_t build_err_line;
+    uint32_t build_err_col;
+    const char *build_err_file;
     const char *build_err_fn;
     const char *build_err_msg;
 };
@@ -561,11 +644,19 @@ MirType *mir_type_callback(MirModule *m, MirCallbackParam *params, uint32_t coun
 MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view, int is_unique,
                           MirField *fields, uint32_t field_count);
 MirStruct *mir_find_struct(const MirModule *m, const char *name);
+MirEnum *mir_add_enum(MirModule *m, const char *name, MirEnumVariant *variants,
+                      uint32_t variant_count, int is_pub, uint32_t line);
+MirEnum *mir_find_enum(const MirModule *m, const char *name);
+MirEnumVariant *mir_find_enum_variant(const MirEnum *e, const char *variant_name);
 void mir_compute_struct_flags(MirModule *m);
 int mir_type_is_view(const MirModule *m, const MirType *t);
 int mir_type_is_owner(const MirModule *m, const MirType *t);
 int mir_type_is_unique(const MirModule *m, const MirType *t);
 int mir_type_has_heap_drop(const MirModule *m, const MirType *t);
+int mir_type_has_destructor(const MirModule *m, const MirType *t);
+int mir_type_drops_struct(const MirModule *m, const MirType *type, const MirStruct *s);
+int mir_func_may_drop_struct(const MirModule *m, const MirFunc *fn, const MirStruct *s);
+const MirType *mir_resolve_path_type(const MirModule *m, const MirFunc *fn, const MirPath *path);
 int mir_type_is_shared(const MirModule *m, const MirType *t);
 int mir_type_is_send(const MirModule *m, const MirType *t);
 int mir_type_is_copy(const MirModule *m, const MirType *t);
@@ -629,6 +720,7 @@ void mir_hash_module(const MirModule *m, char out_hex[65]);
 /* --- Verification & drop-elaboration passes --- */
 int mir_check_ownership(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
 int mir_check_origins(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
+int mir_check_raw_captures(const MirModule *m, MirDiagList *diags);
 int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
 int mir_verify_module(const MirModule *m, MirDiagList *diags);
 /* Run AFTER mir_verify_module: converts live/partial/maybe-moved END_SCOPE

@@ -45,9 +45,12 @@ fn i32 main() {
     [8]u8 word = { 'k', 'a', 'w', 'a', 'k', 'a', 'w', 'a' };
     printf("k_count=%d a_count=%d\n", count_char(word, 'k'), count_char(word, 'a'));
 
-    // slice var decays from array; mutation through the slice is visible
+    // Mutate the array through an exclusive view before reading it again.
+    {
+        let writable = mut_view(nums);
+        writable[0] = 99;
+    }
     []i32 view = nums;
-    view[0] = 99;
     printf("mutated=%d original_len_ok=%d\n", nums[0], ((i32)view.len));
 
     // slice through pointer-ish access: data member

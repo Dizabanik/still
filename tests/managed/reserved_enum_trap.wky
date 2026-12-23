@@ -1,2 +1,2 @@
-enum wky { trap(i64) }
+fn void wky_trap() {}
 fn main() { return 0; }

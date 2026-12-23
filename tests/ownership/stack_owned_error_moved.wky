@@ -1,9 +1,12 @@
-struct Error { owner<i64> data; }
+unique struct Error { owner<i64> data; }
+fn result<i64,Error> fail() { return err(Error{data: own(1)}); }
 fn main() {
-    filter { press error={data:own(1)}; }
-    dregs(Error error) {
-        let moved=move(error);
-        println("{error.data[0]}");
+    match fail() {
+        Ok(number) => {},
+        Err(error) => {
+            let moved = move(error);
+            println("{error.data[0]}");
+        }
     }
     return 0;
 }

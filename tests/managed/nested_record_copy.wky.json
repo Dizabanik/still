@@ -1,1 +1,4 @@
-{"kind":"reject","diagnostic":"an owner cannot be copied"}
+{
+  "kind": "reject",
+  "diagnostic": "cannot copy an owning value"
+}

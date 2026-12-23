@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "error\\[E0009\\].*mystery"
+  "diagnostic": "MIR error \\[10\\].*noalloc.*allocation effect of 'mystery'"
 }

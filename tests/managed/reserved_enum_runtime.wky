@@ -1,2 +1,2 @@
-enum Collision { __wky_mem_replace(i64) }
+fn void __wky_mem_replace() {}
 fn main() { return 0; }

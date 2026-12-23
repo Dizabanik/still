@@ -1,4 +1,4 @@
 {
-  "kind": "run",
-  "stdout": "2\n"
+  "kind": "reject",
+  "diagnostic": "holds exclusive `mut` origin"
 }

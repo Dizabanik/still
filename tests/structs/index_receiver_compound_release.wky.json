@@ -1,4 +1,4 @@
 {
-  "kind": "trap",
-  "diagnostic": "pinned|stable"
+  "kind": "reject",
+  "diagnostic": "MIR error \\[8\\].*call may conflict with a live borrow"
 }

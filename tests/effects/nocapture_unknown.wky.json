@@ -1,1 +1,4 @@
-{"kind":"reject","diagnostic":"error\\[E0009\\].*nocapture.*remember.*unknown"}
+{
+  "kind": "reject",
+  "diagnostic": "MIR error \\[6\\].*nocapture contract failed"
+}

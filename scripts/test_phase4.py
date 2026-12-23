@@ -77,7 +77,7 @@ pub fn send_good(u64 x, take Packet p, take AtomicShared<u64> arc) -> void {
         bad_view = td / "send_view.wky"
         bad_view.write_text("""\
 @effects(sync)
-pub fn send_bad_view(u64 buf) -> void {
+pub fn send_bad_view([8]u8 buf) -> void {
     []u8 v = read_view(buf);
     thread_send(v);
 }

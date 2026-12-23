@@ -1719,16 +1719,59 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 break;
 
-            case MIR_OP_CAST:
+            case MIR_OP_UNOP:
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
                     DxSort ds;
                     if (in->has_src_path && in->src_path.proj_count == 0 &&
+                        in->src_path.root_local < lc && state[in->src_path.root_local].valid &&
                         bv_int_sort(fn->locals[in->dst_local].type, &ds)) {
-                        const char *c = coerce_sym_bv(arena, state[in->src_path.root_local], ds);
-                        state[in->dst_local] = c ? (SymVal){ .sym = c, .sort = ds, .valid = 1 }
-                                                 : (SymVal){ .valid = 0 };
+                        const char *sv = coerce_sym_bv(arena, state[in->src_path.root_local], ds);
+                        if (sv && ds.kind == DX_SORT_BOOL && in->sub_op == MIR_UN_NOT) {
+                            char *t = fmt_arena(arena, "_u%u", sym_seq++);
+                            fprintf(df, "(define-fun %s () Bool (not %s))\n", t, sv);
+                            state[in->dst_local] = (SymVal){ .sym = t, .sort = ds, .valid = 1 };
+                        } else if (sv && ds.kind == DX_SORT_BV &&
+                                   (in->sub_op == MIR_UN_BNOT || in->sub_op == MIR_UN_NEG)) {
+                            char *t = fmt_arena(arena, "_u%u", sym_seq++);
+                            fprintf(df, "(define-fun %s () (_ BitVec %u) (%s %s))\n",
+                                    t, ds.width, in->sub_op == MIR_UN_BNOT ? "bvnot" : "bvneg", sv);
+                            state[in->dst_local] = (SymVal){ .sym = t, .sort = ds, .valid = 1 };
+                        } else {
+                            state[in->dst_local].valid = 0;
+                        }
                     } else {
                         state[in->dst_local].valid = 0;
+                    }
+                }
+                break;
+
+            case MIR_OP_CAST:
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    DxSort ds;
+                    const char *fits = NULL;
+                    if (in->has_src_path && in->src_path.proj_count == 0 &&
+                        in->src_path.root_local < lc &&
+                        bv_int_sort(fn->locals[in->dst_local].type, &ds)) {
+                        SymVal source = state[in->src_path.root_local];
+                        const char *c = coerce_sym_bv(arena, source, ds);
+                        SymVal converted = { .sym = c, .sort = ds, .valid = c != NULL };
+                        if (in->int_imm == MIR_CAST_CHECKED && check_no_abort && c &&
+                            source.sort.kind == DX_SORT_BV && ds.kind == DX_SORT_BV) {
+                            uint32_t width = source.sort.width > ds.width ? source.sort.width : ds.width;
+                            DxSort wide = { .kind = DX_SORT_BV, .width = width + 1, .is_signed = 1 };
+                            const char *lhs = coerce_sym_bv(arena, source, wide);
+                            const char *rhs = coerce_sym_bv(arena, converted, wide);
+                            if (lhs && rhs) fits = fmt_arena(arena, "(= %s %s)", lhs, rhs);
+                        }
+                        state[in->dst_local] = converted;
+                    } else {
+                        state[in->dst_local].valid = 0;
+                    }
+                    if (in->int_imm == MIR_CAST_CHECKED && check_no_abort) {
+                        PUSH_OB_EX(pc_sym, fits ? fits : "false", in->line, in->col,
+                                   "overflow", "numeric conversion is in range",
+                                   "checked numeric conversion may fail under @no_abort",
+                                   "guard the conversion or require that its operand fits the destination");
                     }
                 }
                 break;

@@ -1,1 +1,1 @@
-{"kind":"reject","diagnostic":"MIR error \\[10\\].*constant array index 1 out of bounds for fixed array of length 1"}
+{"kind":"reject","diagnostic":"MIR error \\[1\\].*too many elements in array initializer"}

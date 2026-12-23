@@ -190,7 +190,7 @@
     {
       "id": "const-receiver-mutation",
       "kind": "reject",
-      "source": "struct Item{i32 value;}\nimpl Item{@unsafe fn void set(self*,i32 v){self.value=v;} }\nfn main(){const Item x={value:7};unsafe{x.set(11);}return 0;}\n",
+      "source": "struct Item{i32 value;}\nimpl Item{fn void set(mut ref<Item> self,i32 v){self.value=v;} }\nfn main(){const Item x={value:7};x.set(11);return 0;}\n",
       "diagnostic": "const|read.only|immutable"
     },
     {
@@ -239,25 +239,25 @@
       "id": "borrowed-receiver-return",
       "kind": "reject",
       "source": "struct Cell{i32 value;} impl Cell{fn Cell* leak(self*){return self;}} fn main(){return 0;}",
-      "diagnostic": "E0009.*borrowed receiver"
+      "diagnostic": "borrowed pointer must keep its borrow"
     },
     {
       "id": "borrowed-receiver-global-escape",
       "kind": "reject",
       "source": "struct Cell{i32 value;} Cell* escaped=0; impl Cell{fn void leak(self*){escaped=self;}} fn main(){Cell c={};c.leak();return 0;}",
-      "diagnostic": "MIR error \\[9\\].*cannot store a `view` value with non-empty origins into a global"
+      "diagnostic": "a borrowed pointer must keep its borrow and pointee type"
     },
     {
       "id": "borrowed-receiver-forward-helper",
       "kind": "run",
-      "source": "struct Cell{i32 value;} impl Cell{fn void set(self*,i32 x){assign(self,x);}} fn void assign(Cell* c,i32 x){unsafe{c->value=x;}} fn main(){Cell c={};c.set(7);println(\"{c.value}\");return 0;}",
+      "source": "struct Cell{i32 value;} impl Cell{fn void set(mut ref<Cell> self,i32 x){assign(mut self,x);}} fn void assign(mut ref<Cell> c,i32 x){c.value=x;} fn main(){Cell c={};c.set(7);println(\"{c.value}\");return 0;}",
       "stdout": "7\n"
     },
     {
       "id": "borrowed-receiver-nonzero-index",
       "kind": "reject",
       "source": "struct Cell{i32 value;} impl Cell{fn i32 bad(self*){return self[1].value;}} fn main(){return 0;}",
-      "diagnostic": "E0003.*unsafe"
+      "diagnostic": "borrowed pointer addresses one value; only index zero is allowed"
     },
     {
       "id": "receiver-evaluated-once",
@@ -530,7 +530,7 @@
       "libraries": {
         "lib.wky": "pub struct Grid{pub i32 value;} impl Grid{fn i32 self_index(self,i64 key){return self.value+(i32)key;}}\n"
       },
-      "diagnostic": "E0006.*private index method"
+      "diagnostic": "private index method"
     },
     {
       "id": "private-index-writer",
@@ -539,7 +539,7 @@
       "libraries": {
         "lib.wky": "pub struct Grid{pub i32 value;} impl Grid{fn void self_index_set(self*,i64 key,i32 value){self.value=value+(i32)key;}}\n"
       },
-      "diagnostic": "E0006.*private index method"
+      "diagnostic": "private index method"
     },
     {
       "id": "index-getter-overload-return-shapes",
@@ -557,19 +557,19 @@
       "id": "borrowed-pointer-reassignment",
       "kind": "reject",
       "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*){let pointer=self;unsafe{pointer=(Cell*)0;}return pointer.value;}} fn main(){Cell cell={value:7};return cell.read();}\n",
-      "diagnostic": "E0003.*borrowed pointer must keep"
+      "diagnostic": "borrowed pointer or slice element type must match and access cannot be strengthened"
     },
     {
       "id": "borrowed-pointer-branch",
       "kind": "reject",
       "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*,bool choose,Cell* raw){let pointer=choose ? self : raw;return pointer.value;}} fn main(){return 0;}\n",
-      "diagnostic": "E0003.*both branches must borrow"
+      "diagnostic": "borrowed pointer.*(keep its borrow|element type must match)"
     },
     {
       "id": "borrowed-pointer-slot-address",
       "kind": "reject",
       "source": "struct Cell{i32 value;} fn void clear(Cell** slot){unsafe{*slot=(Cell*)0;}} impl Cell{fn i32 read(self*){clear(&self);return self.value;}} fn main(){return 0;}\n",
-      "diagnostic": "E0003.*address of a borrowed pointer binding"
+      "diagnostic": "cannot take the address of a borrowed pointer binding"
     },
     {
       "id": "private-operator-overload",
@@ -578,7 +578,7 @@
         "lib.wky": "pub struct Number{pub i32 value;} impl Number{fn i32 self_add(Number a,Number b){return a.value+b.value;}}\n"
       },
       "source": "import \"lib.wky\"; fn main(){Number a={value:7};return a+a;}\n",
-      "diagnostic": "E0006.*private function or method"
+      "diagnostic": "private function or method"
     },
     {
       "id": "private-array-length-constant",
@@ -592,7 +592,7 @@
     {
       "id": "generic-dependent-fields-and-methods",
       "kind": "run",
-      "source": "struct Packet(Element) { Box(Element) item; (Element, i32) pair; }\nstruct Box(T) { T value; }\nimpl Box(Value) { fn Value get(self) { return self.value; } fn void set(self*, Value value) { self.value = value; } }\nimpl Packet(U) {\n    fn Box(U) read(self) { return self.item; }\n    fn void set(self*, U value) { self.item.set(value); }\n}\nfn main() {\n    Packet(i64) packet = {item: Box(i64){value:(i64)7}, pair:((i64)2, 4)};\n    Packet(str) text = {item:Box(str){value:\"Whisky\"}, pair:(\"nested\", 3)};\n    packet.set((i64)11);\n    println(\"{packet.read().get()} {packet.pair.0} {text.read().get()} {text.pair.0}\");\n    return 0;\n}\n",
+      "source": "struct Packet(Element) { Box(Element) item; (Element, i32) pair; }\nstruct Box(T) { T value; }\nimpl Box(Value) { fn Value get(self) { return self.value; } fn void set(self*, Value value) holds(self <- value) { self.value = value; } }\nimpl Packet(U) {\n    fn Box(U) read(self) { return self.item; }\n    fn void set(self*, U value) holds(self <- value) { self.item.set(value); }\n}\nfn main() {\n    Packet(i64) packet = {item: Box(i64){value:(i64)7}, pair:((i64)2, 4)};\n    Packet(str) text = {item:Box(str){value:\"Whisky\"}, pair:(\"nested\", 3)};\n    packet.set((i64)11);\n    println(\"{packet.read().get()} {packet.pair.0} {text.read().get()} {text.pair.0}\");\n    return 0;\n}\n",
       "stdout": "11 2 Whisky nested\n"
     },
     {
@@ -635,7 +635,7 @@
       "id": "conditional-impl-absent",
       "kind": "reject",
       "source": "interface Key { fn i32 get(self); } struct Box(T) { T item; } impl Box(T) where T: Key { fn i32 read(self) { return self.item.get(); } } fn main() { Box(i32) box={item:7}; return box.read(); }\n",
-      "diagnostic": "(cannot find function|no method).*read"
+      "diagnostic": "(cannot find function|no method|undefined function).*read"
     },
     {
       "id": "conditional-impl-overlap",
@@ -830,6 +830,18 @@
       "stdout": "19\n19\n"
     },
     {
+      "id": "generic-destructor-after-conditional-move",
+      "kind": "run",
+      "source": "i32 drops;\ni32 sum;\nstruct Marker(T) { T id; }\nimpl Marker(T) { @destroy fn void finish(self*) { drops += 1; sum += (i32)self.id; } }\nfn void exercise(bool consume) {\n    Marker(i32) marker = {id: 0};\n    if (consume) { let moved = move(marker); release(moved); }\n}\nfn main() {\n    exercise(true);\n    exercise(false);\n    {\n        Vec<Marker(i64)> values = vec_new();\n        vec_push(values, Marker(i64){id:7});\n        vec_push(values, Marker(i64){id:8});\n    }\n    println(\"{drops} {sum}\");\n    return 0;\n}\n",
+      "stdout": "4 15\n"
+    },
+    {
+      "id": "destructor-for-empty-block-temporary",
+      "kind": "run",
+      "source": "i32 drops;\nstruct Empty {}\nimpl Empty { @destroy fn void finish(self*) { drops += 1; } }\nfn main() {\n    { Empty{}; }\n    println(\"{drops}\");\n    return 0;\n}\n",
+      "stdout": "1\n"
+    },
+    {
       "id": "struct-constructor-return-type",
       "kind": "reject",
       "source": "struct Cell {} impl Cell{@construct fn i32 make(){return 0;}} fn main(){return 0;}\n",
@@ -844,8 +856,8 @@
     {
       "id": "destructor-reject-clone",
       "kind": "reject",
-      "source": "struct Cell{} impl Cell{@destroy fn void cleanup(self*){}} fn main(){Cell cell={};Cell second=clone(cell);return 0;}\n",
-      "diagnostic": "cannot be cloned"
+      "source": "struct Cell{} impl Cell{@destroy fn void cleanup(self*){}} fn main(){Cell cell={};Cell second=cell;return 0;}\n",
+      "diagnostic": "cannot copy non-Copy owned value"
     },
     {
       "id": "lifecycle-managed-allocation-and-erasure",
@@ -887,7 +899,7 @@
       "id": "c-layout-reject-untyped-by-value-call",
       "kind": "reject",
       "source": "@c_layout struct Pair{i32 x;i32 y;} @c_layout struct Other{i64 value;} extern \"c\" fn i32 sum(Pair pair); fn main(){Other other={};unsafe{return sum(other);}}\n",
-      "diagnostic": "incompatible aggregate types"
+      "diagnostic": "distinct struct types"
     },
     {
       "id": "c-layout-reject-variadic-with-record",
@@ -899,7 +911,7 @@
       "id": "c-layout-reject-unsafe-call-outside-unsafe",
       "kind": "reject",
       "source": "@c_layout struct Pair {i32 a;i32 b;} extern \"c\" fn i32 sum(Pair pair); fn main(){Pair pair={};return sum(pair);}\n",
-      "diagnostic": "calling foreign code requires an unsafe block"
+      "diagnostic": "calling an unsafe function requires an unsafe block"
     },
     {
       "id": "c-layout-reject-checked-export",

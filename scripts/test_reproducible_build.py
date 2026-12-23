@@ -54,53 +54,49 @@ def test_parallel_isolated_outputs(still, work):
 
 
 def test_shared_runtime_identity(still, build_dir, cc, work):
-    runtime_metrics = build_dir / "libwky_runtime_metrics.a"
-    assert runtime_metrics.is_file(), runtime_metrics
+    runtime_lib = build_dir / "libwky_runtime.a"
+    assert runtime_lib.is_file(), runtime_lib
     (work / "lib_a.wky").write_text("""
-@c_abi pub fn i64 lib_a_alloc_and_count() {
-    owner<i64> buf = own(4);
-    buf[0] = 11;
-    i64 count = mem_metric(0);
-    return count;
+@c_abi pub fn i64 lib_a_print_and_val(i64 x) {
+    println("{x}");
+    return x + 1;
 }
 """)
     (work / "lib_b.wky").write_text("""
-@c_abi pub fn i64 lib_b_alloc_and_count() {
-    owner<i64> buf = own(4);
-    buf[0] = 22;
-    i64 count = mem_metric(0);
-    return count;
+@c_abi pub fn i64 lib_b_print_and_val(i64 y) {
+    println("{y}");
+    return y + 2;
 }
 """)
-    run([still, "-O2", "--runtime-mode=external", "--memory-metrics",
+    run([still, "-O2", "--runtime-mode=external",
          "--emit-obj", "lib_a.o", "--emit-c-header", "lib_a.h",
          "--emit-interface", "lib_a.iface.json", "-c", "lib_a.wky"], work)
-    run([still, "-O2", "--runtime-mode=external", "--memory-metrics",
+    run([still, "-O2", "--runtime-mode=external",
          "--emit-obj", "lib_b.o", "--emit-c-header", "lib_b.h",
          "--emit-interface", "lib_b.iface.json", "-c", "lib_b.wky"], work)
     iface_a = json.loads((work / "lib_a.iface.json").read_text())
-    assert iface_a["runtime"]["mode"] == "external" and iface_a["runtime"]["uses_memory"] is True, iface_a
-    # Also verify lib_a and lib_b have NO embedded definitions of __wky_mem_alloc.
+    assert iface_a["runtime"]["mode"] == "external" and iface_a["runtime"]["uses_print"] is True, iface_a
+    # Also verify lib_a and lib_b have NO embedded definitions of __wky_print_i64.
     nm = subprocess.run(["nm", str(work / "lib_a.o")], text=True, capture_output=True)
-    assert any("U ___wky_mem_alloc" in line or "U __wky_mem_alloc" in line for line in nm.stdout.splitlines()), nm.stdout
+    assert any("U ___wky_print_i64" in line or "U __wky_print_i64" in line for line in nm.stdout.splitlines()), nm.stdout
     (work / "driver.c").write_text("""
 #include "lib_a.h"
 #include "lib_b.h"
 #include <stdio.h>
 int main(void) {
-    int64_t a = lib_a_alloc_and_count();
-    int64_t b = lib_b_alloc_and_count();
-    // Both libraries must share one global allocation registry: a == 1, b == 2.
-    if (a != 1 || b != 2) {
-        fprintf(stderr, "expected a=1, b=2, got a=%lld, b=%lld\\n", (long long)a, (long long)b);
+    int64_t a = lib_a_print_and_val(10);
+    int64_t b = lib_b_print_and_val(20);
+    if (a != 11 || b != 22) {
+        fprintf(stderr, "expected a=11, b=22, got a=%lld, b=%lld\\n", (long long)a, (long long)b);
         return 1;
     }
     return 0;
 }
 """)
-    run([cc, "-std=c11", "-O2", "driver.c", "lib_a.o", "lib_b.o", str(runtime_metrics),
+    run([cc, "-std=c11", "-O2", "driver.c", "lib_a.o", "lib_b.o", str(runtime_lib),
          "-lm", "-pthread", "-o", "shared-rt-app"], work)
-    run([work / "shared-rt-app"], work)
+    out = run([work / "shared-rt-app"], work).stdout
+    assert out == b"10\n20\n", out
 
 
 def test_header_cache_transitive_invalidation(work):
@@ -166,10 +162,10 @@ def test_install_tree(build_dir, work):
     for rel in (
         "bin/still",
         "bin/still-import-header",
-        "bin/cpp_class_bindings.py",
         "lib/libwky_runtime.a",
-        "lib/libwky_runtime_metrics.a",
-        "include/whisky/wky_memory.h",
+        "share/whisky/std/text.wky",
+        "share/whisky/std/fs.wky",
+        "share/whisky/std/math.wky",
     ):
         assert (prefix / rel).exists(), f"missing installed artifact: {rel}"
 

@@ -1,4 +1,4 @@
 {
   "kind": "reject",
-  "diagnostic": "error\\[E0007\\].*pure"
+  "diagnostic": "MIR error \\[10\\].*pure.*externally visible write or call an effectful function"
 }

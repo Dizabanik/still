@@ -1,1 +1,4 @@
-{"kind":"reject","diagnostic":"cannot find variable"}
+{
+  "kind": "reject",
+  "diagnostic": "undefined identifier 'error'"
+}

@@ -1,1 +1,3 @@
-struct P { i64 x; } unsafe fn void update(P* p) { p.x=2; } fn main() { const P p={x:1}; unsafe { update(p); } return 0; }
+struct P { i64 x; }
+fn void update(mut ref<P> p) { p.x=2; }
+fn main() { const P p={x:1}; update(mut p); return 0; }

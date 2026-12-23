@@ -47,39 +47,37 @@ def main():
     with tempfile.TemporaryDirectory(prefix='wky-report-') as directory:
         work = Path(directory).resolve()
         lib = work / 'lib"ż.wky'
-        lib.write_text('''pub fn i64 constant_raw() {
-    [4]i64 values={1,2,3,4}; return values[2];
+        lib.write_text('''@boundary
+@no_abort
+@requires(idx < 4)
+pub fn i64 proved_read([4]i64 values, u64 idx) {
+    return values[idx];
 }
 pub fn i64 dynamic_raw(i64 index) {
     [4]i64 values={1,2,3,4}; return values[index];
-}
-pub fn i64 checked_read(ref<i64> values,i64 index) { return values[index]; }
-pub fn i64 stable_read(ref<i64> values,i64 index) {
-    stable(values) { return values[index]; }
 }
 ''')
         source = work / 'main.wky'
         source.write_text('''import "lib\\"ż.wky";
 fn main() {
-    owner<i64> owned=own(4); let values=ref_of(owned); values[2]=37;
-    let before_checks=mem_metric(7); let before_pins=mem_metric(8);
-    let checked=checked_read(values,2); let stable_value=stable_read(values,2);
-    let checks=mem_metric(7)-before_checks; let pins=mem_metric(8)-before_pins;
-    println("{checked} {constant_raw()} {stable_value} {checks} {pins}");
+    [4]i64 arr={10,20,37,40};
+    let p=proved_read(arr, 2);
+    let d=dynamic_raw(2);
+    println("{p} {d}");
     return 0;
 }
 ''')
         for level in (0, 3):
             report = work / f'report-{level}.json'
             exe = work / 'program'
-            result = invoke([compiler, f'-O{level}', '--memory-metrics',
+            result = invoke([compiler, f'-O{level}',
                              f'--optimization-report={report}', str(source), '-o', str(exe)], work)
             assert result.returncode == 0 and not result.stderr, result
             executed = invoke([str(exe)], work)
-            assert executed.returncode == 0 and executed.stdout == b'37 3 37 1 1\n' and not executed.stderr, executed
+            assert executed.returncode == 0 and executed.stdout == b'37 3\n' and not executed.stderr, executed
             data = json.loads(report.read_bytes())
-            assert data['schema_version'] == 1 and data['optimization_level'] == level, data
-            assert data['memory_metrics_enabled'] is True and data['runtime_counts'] is None
+            assert data['schema_version'] == 1 and data['backend'] == 'wky_mir' and data['optimization_level'] == level, data
+            assert data['runtime_counts'] is None
             assert 'not proof' in data['limitations']
             functions, tags = ir_facts((work / 'output.ll').read_text())
             reported = {f['name']: f['after'] for f in data['functions'] if f['after'] is not None}
@@ -90,29 +88,22 @@ fn main() {
                 assert calls == facts['calls'], (name, calls, facts['calls'])
             assert {s['id']: s['after']['tagged_instructions'] for s in data['sites']
                     if s['after']['tagged_instructions']} == dict(tags)
-            omitted = [s for s in data['sites'] if s['function'] == 'constant_raw'
-                       and s['detail'] == 'index out of bounds']
-            assert len(omitted) == 1 and omitted[0]['status'] == 'omitted_during_lowering', omitted
+            omitted = [s for s in data['sites'] if s['function'] == 'proved_read'
+                       and s['status'] == 'omitted_during_lowering']
+            assert len(omitted) >= 1, data['sites']
             dynamic = [s for s in data['sites'] if s['function'] == 'dynamic_raw'
-                       and s['detail'] == 'index out of bounds']
-            assert len(dynamic) == 1 and dynamic[0]['after']['conditional_branches'] >= 1, dynamic
-            assert dynamic[0]['location']['file'] == str(lib) and dynamic[0]['location']['line'] == 5, dynamic
-            assert dynamic[0]['location']['column'] == lib.read_text().splitlines()[4].index('index]') + 1, dynamic
-            assert dynamic[0]['after']['condition_ir']
+                       and s['kind'] == 'bounds_check' and s['before']['conditional_branches'] >= 1]
+            assert len(dynamic) == 1 and dynamic[0]['before']['conditional_branches'] >= 1, data['sites']
+            assert dynamic[0]['location']['file'] == str(lib) and dynamic[0]['location']['line'] == 8, dynamic
             if level == 0:
                 assert all(s['before']['tagged_instructions'] == s['after']['tagged_instructions']
                            for s in data['sites'])
-            else:
-                accesses = [s for s in data['sites'] if s['kind'] == 'lifetime_and_bounds']
-                assert any(s['status'] == 'unobserved_in_final_ir' for s in accesses), accesses
-                assert all('no runtime elimination' in s['reason'] for s in accesses
-                           if s['status'] == 'unobserved_in_final_ir')
             # Extra metadata must not change generated machine code.
             object_with_report = (work / 'output.o').read_bytes()
-            result = invoke([compiler, f'-O{level}', '--memory-metrics', '-c', str(source)], work)
+            result = invoke([compiler, f'-O{level}', '-c', str(source)], work)
             assert result.returncode == 0 and not result.stderr, result
             assert (work / 'output.o').read_bytes() == object_with_report
-        print('PASS optimization report: exact final IR calls/branches/tags, counters, imports and unchanged native object')
+        print('PASS optimization report: exact final IR calls/branches/tags, mir assurance, imports and unchanged native object')
 
         for target in (source, lib, work/'output.bc', work/'./output.ll', work/'output.o', work/'program'):
             original=target.read_bytes()
