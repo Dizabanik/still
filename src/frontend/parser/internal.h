@@ -28,6 +28,7 @@ int parser_keyword(Parser *p, const char *word);
 void parser_interface(Parser *p, int is_pub);
 TypeRequirement *parser_type_requirements(Parser *p, char **parameters, int count);
 void parser_impl_contract(Parser *p, ASTNode *block);
+int parser_effective_parameter_mode(const ASTNode *param, const Type *type);
 int parser_requirements_include(TypeRequirement *all, TypeRequirement *required);
 int parser_requirements_apply(Parser *p, TypeRequirement *requirements, Type **arguments);
 void parser_validate_requirements(Parser *p, TypeRequirement *requirements, const char *module);

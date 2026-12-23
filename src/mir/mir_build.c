@@ -4809,7 +4809,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             ? arena_strdup(arena, n->data.struct_decl.inv_expr) : NULL;
     }
     for (ASTNode *n = root->next; n; n = n->next) {
-        if (n->type != NODE_IMPL_BLOCK || n->data.impl.type_param_count || n->data.impl.interface_name) continue;
+        if (n->type != NODE_IMPL_BLOCK || n->data.impl.type_param_count) continue;
         MirStruct *s = mir_find_struct(m, n->data.impl.struct_name);
         if (!s) continue;
         for (ASTNode *method = n->data.impl.methods; method; method = method->next)
@@ -4822,7 +4822,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
     uint32_t runtime_init_cnt = 0, runtime_init_cap = 0;
     for (ASTNode *top = root->next; top; top = top->next) {
         int impl = top->type == NODE_IMPL_BLOCK;
-        if (impl && (top->data.impl.type_param_count || top->data.impl.interface_name)) continue;
+        if (impl && top->data.impl.type_param_count) continue;
         for (ASTNode *n = impl ? top->data.impl.methods : top; n; n = impl ? n->next : NULL) {
             if ((n->type == NODE_VAR_DECL || n->type == NODE_CONST_DECL) && n->data.var_decl.is_orbit) {
                 LocalBind *binding = arena_alloc(arena, sizeof(*binding));
@@ -4883,14 +4883,8 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                 bodies[body_count++] = oe;
             }
         } else if (n->type == NODE_IMPL_BLOCK && !n->data.impl.type_param_count) {
-            if (n->data.impl.interface_name) {
-                /* Skip or reject legacy interface impl blocks cleanly when dyn interfaces are used;
-                 * plain `impl Struct { ... }` has interface_name == NULL. */
-                mir_record_build_error(m, MIR_ERR_STRUCTURAL, resolve_src_line(n->line),
-                                       n->data.impl.struct_name ? n->data.impl.struct_name : "<impl>",
-                                       "legacy dynamic `interface` impl blocks have been removed; use direct `impl Struct { ... }` methods");
-                continue;
-            }
+            /* The frontend checks conformance and specializes generic impls.
+             * Their concrete methods use the same direct-call lowering as inherent methods. */
             for (ASTNode *meth = n->data.impl.methods; meth; meth = meth->next) {
                 if (meth->type == NODE_FUNC_DECL && meth->data.func.body) {
                     if (meth->data.func.is_constructor) {

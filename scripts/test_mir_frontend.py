@@ -77,6 +77,58 @@ pub fn lex([]u8 src) -> Vec<TokenView> {
     expect_err("multi_from_wrong", "fn pick([]u8 a, []u8 b) -> []u8 from(a) { return b; }\n", "MIR error [6]")
     expect_err("multi_from_missing", "fn pick([]u8 a, []u8 b) -> []u8 { return a; }\n", "MIR error [6]")
 
+    expect_ok(
+        "conformance_uses_effective_receiver_mode",
+        """
+interface Inspect { fn i32 read(self*); }
+struct Cell { i32 number; }
+impl Cell : Inspect { fn i32 read(mut self*) { return self.number; } }
+""",
+    )
+    expect_err(
+        "conformance_cannot_consume_borrowed_argument",
+        """
+interface Inspect { fn void read(self, owner<i32> value); }
+struct Cell { i32 number; }
+impl Cell : Inspect { fn void read(self, take owner<i32> value) { release(value); } }
+""",
+        "impl of 'Inspect' requires one matching method 'read'",
+    )
+    expect_err(
+        "conforming_method_cannot_return_stack_view",
+        """
+interface Inspect { fn []i32 read(self*); }
+struct Cell { i32 number; }
+impl Cell : Inspect {
+    fn []i32 read(self*) {
+        [1]i32 storage = {7};
+        return storage[0..1];
+    }
+}
+""",
+        "returned view borrows from local `storage`",
+    )
+    expect_err(
+        "specialization_cannot_consume_borrowed_argument",
+        """
+interface Mark {}
+struct Token { i32 id; }
+impl Token : Mark {}
+struct Wrap(T) { T value; }
+impl Wrap(T) { fn void accept(self*, owner<i32> value) {} }
+impl Wrap(T) specialize where T: Mark {
+    fn void accept(self*, take owner<i32> value) { release(value); }
+}
+fn main() {
+    Wrap(Token) wrapped = {};
+    owner<i32> value = own(1);
+    wrapped.accept(value);
+    return 0;
+}
+""",
+        "specialized method must preserve parameter access modes",
+    )
+
     # 3. Hash sensitivity to from(...) changes
     ha = HASH_RE.search(expect_ok("hash_a", "fn pick([]u8 a, []u8 b) -> []u8 from(a) { return a; }\n", emit=True).stdout).group(1)
     hab = HASH_RE.search(expect_ok("hash_ab", "fn pick([]u8 a, []u8 b) -> []u8 from(a, b) { return a; }\n", emit=True).stdout).group(1)

@@ -1,5 +1,12 @@
 #include "internal.h"
 
+int parser_effective_parameter_mode(const ASTNode *param, const Type *type) {
+	if (param->data.var_decl.access_mode) return param->data.var_decl.access_mode;
+	if (type && (type->borrowed ||
+	    ((type->kind == TYPE_REF || type->kind == TYPE_SLICE) && type->origin_access == 2))) return 2;
+	return 0;
+}
+
 /* Capture raw balanced text inside `@attr(...)` straight from the lexer buffer
  * so SMT/delta-check parses the exact source contract expression. */
 static char *parser_capture_attr_expr(Parser *p) {

@@ -44,11 +44,17 @@ void parser_merge_specialization(Parser *p, const char *type_name) {
                             return;
                         }
                         x = method->data.func.args; y = replacement->data.func.args;
-                        for (; x; x = x->next, y = y->next)
+                        for (; x; x = x->next, y = y->next) {
                             if (strcmp(x->data.var_decl.name,y->data.var_decl.name)) {
                                 parser_report_error_code(p,STILL_E_TYPE,"specialized method must preserve parameter labels");
                                 return;
                             }
+                            if (parser_effective_parameter_mode(x, x->data_type) !=
+                                parser_effective_parameter_mode(y, y->data_type)) {
+                                parser_report_error_code(p, STILL_E_TYPE, "specialized method must preserve parameter access modes");
+                                return;
+                            }
+                        }
                         replaced = 1;
                         break;
                     }

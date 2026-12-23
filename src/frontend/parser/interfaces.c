@@ -214,10 +214,14 @@ static int matches_requirement(Parser *p, ParserInterface *interface, ASTNode *b
         (required->data.func.is_nocapture && !provided->data.func.is_nocapture)) return 0;
     ASTNode *argument = provided->data.func.args;
     for (ASTNode *expect = required->data.func.args; expect; expect = expect->next) {
-        if (!argument || (!required->data.func.is_unsafe &&
-            expect->data_type->borrowed != argument->data_type->borrowed) ||
+        if (!argument) return 0;
+        Type *expected_type = resolve_requirement(p, interface, block, expect->data_type);
+        if (!expected_type || parser_effective_parameter_mode(expect, expected_type) !=
+                parser_effective_parameter_mode(argument, argument->data_type) ||
+            (!required->data.func.is_unsafe &&
+            expected_type->borrowed != argument->data_type->borrowed) ||
             (expect != required->data.func.args && strcmp(expect->data.var_decl.name, argument->data.var_decl.name)) ||
-            !wky_types_same(resolve_requirement(p, interface, block, expect->data_type), argument->data_type)) return 0;
+            !wky_types_same(expected_type, argument->data_type)) return 0;
         argument = argument->next;
     }
     return !argument;

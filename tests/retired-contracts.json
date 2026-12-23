@@ -159,17 +159,6 @@
     ]
   },
   {
-    "reason": "These audit cases require interface conformance lowering, which the MIR compiler rejects explicitly. Parser-level interface diagnostics remain active.",
-    "audit_cases": [
-      "conditional-interface-associated-types",
-      "generic-function-multiple-interface-bounds",
-      "incomparable-specializations",
-      "interface-imported-contract",
-      "lifecycle-managed-allocation-and-erasure",
-      "specialized-inherent-impl"
-    ]
-  },
-  {
     "reason": "The built-in set and pour syntax was removed. Use Vec or arrays for collection iteration.",
     "files": [
       "test_set.wky"

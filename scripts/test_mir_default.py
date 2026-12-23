@@ -21,9 +21,10 @@ REMOVED_FEATURES = {
         """interface Read { fn i32 get(self*); }
 struct Cell { i32 number; }
 impl Cell : Read { fn i32 get(self*) { return self.number; } }
+fn i32 get_value(dyn<Read> value) { return value.get(); }
 pub fn main() -> i32 { return 0; }
 """,
-        b"legacy dynamic `interface` impl blocks have been removed",
+        b"legacy dynamic `dyn<I>`/`view<I>` interface types have been removed",
     ),
     "native_resource": (
         "pub fn main() -> i32 { resource item; return 0; }",

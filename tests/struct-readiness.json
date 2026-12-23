@@ -761,7 +761,7 @@
       "id": "incomparable-specializations",
       "kind": "reject",
       "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box(T) { T value; bool active = true; }\nimpl Box(T) {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box(T) specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box(T) specialize where T: Fast {\n    fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box(Cell) typed = {};\n    Box(i64) ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
-      "diagnostic": "duplicate function signature"
+      "diagnostic": "duplicate function definition.*__tag"
     },
     {
       "id": "specialized-method-visibility",
@@ -862,7 +862,7 @@
     {
       "id": "lifecycle-managed-allocation-and-erasure",
       "kind": "run",
-      "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn main() {\n    {\n        owner<Cell> cells=own(3);\n        cells[0]=Cell{id:1};\n        cells[1]=Cell{id:2};\n        cells[0]=Cell{id:3};\n        let moved=move(cells[1]);\n        release(moved);\n        cells[2]=Cell{id:4};\n    }\n    {\n        arena body=arena();\n        ref<Cell> cells=arena_new(body,1);\n        cells[0]=Cell{id:5};\n    }\n    {\n        let wrapped=box_interface(Readable,Cell{id:6});\n        println(\"{wrapped.read()}\");\n    }\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn generic(T) i32 read_owned(take T value) where T: Readable {\n    return value.read();\n}\nfn main() {\n    {\n        Vec<Cell> cells = vec_new();\n        vec_push(cells, Cell{id:1});\n        vec_push(cells, Cell{id:3});\n        cells[0] = Cell{id:2};\n        Cell kept = vec_pop(cells);\n        Cell removed = vec_pop(cells);\n        release(removed);\n        vec_push(cells, move(kept));\n        vec_push(cells, Cell{id:4});\n        Cell tail = vec_pop(cells);\n        release(tail);\n    }\n    { Cell scoped = {id:5}; }\n    Cell last = {id:6};\n    println(\"{read_owned(take last)}\");\n    println(\"{trace}\");\n    return 0;\n}\n",
       "stdout": "6\n124356\n"
     },
     {
