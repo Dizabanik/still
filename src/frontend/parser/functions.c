@@ -542,7 +542,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		arg->data_type = arg_type;
 		*args_tail = arg;
 		args_tail = &arg->next;
-		/* Optional parameter-inline `holds(src1, src2)` (e.g., `mut Vec<TokenView> out holds(src)`). */
+		/* Optional parameter-inline `holds(src1, src2)` (e.g., `mut vec(TokenView) out holds(src)`). */
 		if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "holds") &&
 		    lexer_peek(p->lexer).type == TOK_LPAREN) {
 			parser_advance(p);

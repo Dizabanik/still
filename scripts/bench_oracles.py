@@ -6,6 +6,46 @@ def oracle(name, args):
     rounds, seed = args[:2]
     if not 0 <= rounds <= 100_000_000 or not 0 <= seed <= 65535:
         raise ValueError("input exceeds the benchmark's proven arithmetic domain")
+    if name == "stdlib_vec":
+        if len(args) != 3 or args[2] not in (0, 1):
+            raise ValueError("the vector benchmark takes a reserve flag (0 or 1)")
+        total = sum((i + 1) * ((i * 17 + seed) & 65535) for i in range(rounds)) & MASK
+        return f"{total} 0\n".encode()
+    if name == "stdlib_vec_matrix":
+        if len(args) != 5:
+            raise ValueError("the vector matrix takes length, seed, reserve, kind and batch count")
+        reserve, kind, batches = args[2:]
+        if reserve not in (0, 1) or kind not in range(4) or not 1 <= batches <= 1_000_000:
+            raise ValueError("invalid vector matrix configuration")
+        if rounds * batches > 100_000_000:
+            raise ValueError("the vector matrix allows up to 100 million elements across batches")
+
+        def weight(value):
+            if kind == 0:
+                return value % 256
+            if kind == 3:
+                return value + 3 * (value ^ 43690) + 5 * ((value * 3) % 65536) + 7 * (65535 - value)
+            return value  # The floating workload round-trips exact quarters.
+
+        total = 0
+        for offset in range(min(batches, 4)):
+            repetitions = 1 + (batches - 1 - offset) // 4
+            subtotal = sum((i + 1) * weight((i * 17 + seed + offset) % 65536) for i in range(rounds))
+            total += repetitions * subtotal
+        return f"{total & MASK} {rounds * batches}\n".encode()
+    if name == "stdlib_sort":
+        if len(args) != 4 or args[2] not in range(4) or args[3] not in (0, 1):
+            raise ValueError("the sorting benchmark takes a pattern (0..3) and a stable flag")
+        pattern = args[2]
+        state = seed
+        values = []
+        for i in range(rounds):
+            state = (state * 1103515245 + 12345) & MASK
+            values.append([state, i, rounds - i, state % 8][pattern])
+        acc = 0
+        for value in sorted(values):
+            acc = (acc * 31 + value) & MASK
+        return f"{acc} {rounds}\n".encode()
     n = args[2] if len(args) == 3 else None
     if n is not None and not 1 <= n <= 4096:
         raise ValueError("active length must be 1..4096")

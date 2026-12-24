@@ -291,7 +291,7 @@ static int inst_writes_local(const MirInst *in, uint32_t lid) {
         return 1;
     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
          in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_ATOMIC_STORE ||
-         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH) &&
+         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE) &&
         in->has_dst_path && in->dst_path.root_local == lid)
         return 1;
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
@@ -313,7 +313,7 @@ static void record_inst_mod_locals(const MirFunc *fn, const MirInst *in, unsigne
     if (in->has_dst_path && in->dst_path.root_local < lc &&
         (in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
          in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_ATOMIC_STORE ||
-         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH))
+         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE))
         mod[in->dst_path.root_local] = 1;
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
         for (uint32_t a = 0; a < in->arg_count; ++a) {
@@ -1921,6 +1921,16 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 break;
             }
+
+            case MIR_OP_VEC_RESERVE:
+                if ((check_no_abort && in->dst_local == MIR_NO_LOCAL) ||
+                    fn->assurance.is_strong_fault_rollback) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "allocation", "vec reserve",
+                               "cannot verify trapping allocation or rollback of vec capacity",
+                               "reserve capacity outside the contracted body");
+                }
+                if (in->dst_local < lc) state[in->dst_local].valid = 0;
+                break;
 
             case MIR_OP_MUT_PAIR:
                 if (check_no_abort && in->has_src2_path) {

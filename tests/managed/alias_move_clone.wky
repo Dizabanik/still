@@ -1,5 +1,5 @@
 fn main() {
-    Vec<i64> values = vec_new();
+    vec(i64) values = vec_new();
     vec_push(values, 42);
     vec_push(values, 7);
     {

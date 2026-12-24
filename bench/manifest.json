@@ -525,6 +525,610 @@
         "rust": "bench2.rs"
       },
       "contract": "Historical fixed-input workload; differential output verification only; no independent oracle or cross-language ranking. Loop-invariant work may be hoisted; do not interpret as repeated memory bandwidth."
+    },
+    {
+      "name": "stdlib_vec",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec.wky",
+        "cpp": "stdlib/vec.cpp",
+        "rust": "stdlib/vec.rs"
+      },
+      "contract": "Reserved and growing contiguous i64 vectors; append in order, consume backward without shrinking.",
+      "oracle": "stdlib_vec",
+      "cases": [
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          1,
+          1,
+          0
+        ],
+        [
+          7,
+          65535,
+          0
+        ],
+        [
+          65,
+          17,
+          0
+        ],
+        [
+          1025,
+          255,
+          1
+        ]
+      ],
+      "timing_args": [
+        5000000,
+        12345,
+        1
+      ],
+      "quick_args": [
+        10000,
+        12345,
+        1
+      ]
+    },
+    {
+      "name": "stdlib_sort",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/sort.wky",
+        "cpp": "stdlib/sort.cpp",
+        "rust": "stdlib/sort.rs"
+      },
+      "contract": "Default unstable comparison sort over contiguous i64 inputs, including sorted, reversed and duplicate keys.",
+      "oracle": "stdlib_sort",
+      "cases": [
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          23,
+          7,
+          0,
+          0
+        ],
+        [
+          24,
+          1,
+          2,
+          0
+        ],
+        [
+          25,
+          9,
+          0,
+          0
+        ],
+        [
+          129,
+          42,
+          1,
+          0
+        ],
+        [
+          1025,
+          255,
+          3,
+          0
+        ]
+      ],
+      "timing_args": [
+        1000000,
+        12345,
+        0,
+        0
+      ],
+      "quick_args": [
+        10000,
+        12345,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "stdlib_stable_sort",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/sort.wky",
+        "cpp": "stdlib/sort.cpp",
+        "rust": "stdlib/sort.rs"
+      },
+      "contract": "Stable comparison sort over contiguous i64 inputs, including alternate input orders and duplicate keys.",
+      "oracle": "stdlib_sort",
+      "cases": [
+        [
+          0,
+          0,
+          0,
+          1
+        ],
+        [
+          1,
+          1,
+          0,
+          1
+        ],
+        [
+          25,
+          9,
+          0,
+          1
+        ],
+        [
+          129,
+          42,
+          2,
+          1
+        ],
+        [
+          1025,
+          255,
+          3,
+          1
+        ]
+      ],
+      "timing_args": [
+        1000000,
+        12345,
+        0,
+        1
+      ],
+      "quick_args": [
+        10000,
+        12345,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "stdlib_vec_byte_small",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec_matrix.wky",
+        "cpp": "stdlib/vec_matrix.cpp",
+        "rust": "stdlib/vec_matrix.rs"
+      },
+      "contract": "Reserved 64-byte u8 vectors with batched append and reverse consumption.",
+      "oracle": "stdlib_vec_matrix",
+      "cases": [
+        [
+          0,
+          0,
+          1,
+          0,
+          1
+        ],
+        [
+          1,
+          65535,
+          1,
+          0,
+          2
+        ],
+        [
+          9,
+          1,
+          0,
+          0,
+          4
+        ],
+        [
+          64,
+          42,
+          1,
+          0,
+          5
+        ],
+        [
+          257,
+          12345,
+          1,
+          0,
+          3
+        ]
+      ],
+      "timing_args": [
+        64,
+        12345,
+        1,
+        0,
+        250000
+      ],
+      "quick_args": [
+        64,
+        12345,
+        1,
+        0,
+        8
+      ]
+    },
+    {
+      "name": "stdlib_vec_byte_large",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec_matrix.wky",
+        "cpp": "stdlib/vec_matrix.cpp",
+        "rust": "stdlib/vec_matrix.rs"
+      },
+      "contract": "Reserved two-megabyte u8 vectors with batched append and reverse consumption.",
+      "oracle": "stdlib_vec_matrix",
+      "cases": [
+        [
+          0,
+          0,
+          1,
+          0,
+          1
+        ],
+        [
+          1,
+          65535,
+          1,
+          0,
+          2
+        ],
+        [
+          9,
+          1,
+          0,
+          0,
+          4
+        ],
+        [
+          64,
+          42,
+          1,
+          0,
+          5
+        ],
+        [
+          257,
+          12345,
+          1,
+          0,
+          3
+        ]
+      ],
+      "timing_args": [
+        2097152,
+        12345,
+        1,
+        0,
+        16
+      ],
+      "quick_args": [
+        4096,
+        12345,
+        1,
+        0,
+        8
+      ]
+    },
+    {
+      "name": "stdlib_vec_i64_medium_grow",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec_matrix.wky",
+        "cpp": "stdlib/vec_matrix.cpp",
+        "rust": "stdlib/vec_matrix.rs"
+      },
+      "contract": "Grow-on-demand 4096-element i64 vectors with batched append and reverse consumption.",
+      "oracle": "stdlib_vec_matrix",
+      "cases": [
+        [
+          0,
+          0,
+          0,
+          1,
+          1
+        ],
+        [
+          1,
+          65535,
+          0,
+          1,
+          2
+        ],
+        [
+          9,
+          1,
+          0,
+          1,
+          4
+        ],
+        [
+          64,
+          42,
+          1,
+          1,
+          5
+        ],
+        [
+          257,
+          12345,
+          0,
+          1,
+          3
+        ]
+      ],
+      "timing_args": [
+        4096,
+        12345,
+        0,
+        1,
+        4096
+      ],
+      "quick_args": [
+        4096,
+        12345,
+        0,
+        1,
+        8
+      ]
+    },
+    {
+      "name": "stdlib_vec_f64_medium",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec_matrix.wky",
+        "cpp": "stdlib/vec_matrix.cpp",
+        "rust": "stdlib/vec_matrix.rs"
+      },
+      "contract": "Reserved 4096-element f64 vectors with batched append and reverse consumption.",
+      "oracle": "stdlib_vec_matrix",
+      "cases": [
+        [
+          0,
+          0,
+          1,
+          2,
+          1
+        ],
+        [
+          1,
+          65535,
+          1,
+          2,
+          2
+        ],
+        [
+          9,
+          1,
+          0,
+          2,
+          4
+        ],
+        [
+          64,
+          42,
+          1,
+          2,
+          5
+        ],
+        [
+          257,
+          12345,
+          1,
+          2,
+          3
+        ]
+      ],
+      "timing_args": [
+        4096,
+        12345,
+        1,
+        2,
+        4096
+      ],
+      "quick_args": [
+        4096,
+        12345,
+        1,
+        2,
+        8
+      ]
+    },
+    {
+      "name": "stdlib_vec_f64_large",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec_matrix.wky",
+        "cpp": "stdlib/vec_matrix.cpp",
+        "rust": "stdlib/vec_matrix.rs"
+      },
+      "contract": "Reserved million-element f64 vectors with batched append and reverse consumption.",
+      "oracle": "stdlib_vec_matrix",
+      "cases": [
+        [
+          0,
+          0,
+          1,
+          2,
+          1
+        ],
+        [
+          1,
+          65535,
+          1,
+          2,
+          2
+        ],
+        [
+          9,
+          1,
+          0,
+          2,
+          4
+        ],
+        [
+          64,
+          42,
+          1,
+          2,
+          5
+        ],
+        [
+          257,
+          12345,
+          1,
+          2,
+          3
+        ]
+      ],
+      "timing_args": [
+        1048576,
+        12345,
+        1,
+        2,
+        16
+      ],
+      "quick_args": [
+        4096,
+        12345,
+        1,
+        2,
+        8
+      ]
+    },
+    {
+      "name": "stdlib_vec_record_large",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec_matrix.wky",
+        "cpp": "stdlib/vec_matrix.cpp",
+        "rust": "stdlib/vec_matrix.rs"
+      },
+      "contract": "Reserved vectors of 32-byte records with batched append and reverse consumption.",
+      "oracle": "stdlib_vec_matrix",
+      "cases": [
+        [
+          0,
+          0,
+          1,
+          3,
+          1
+        ],
+        [
+          1,
+          65535,
+          1,
+          3,
+          2
+        ],
+        [
+          9,
+          1,
+          0,
+          3,
+          4
+        ],
+        [
+          64,
+          42,
+          1,
+          3,
+          5
+        ],
+        [
+          257,
+          12345,
+          1,
+          3,
+          3
+        ]
+      ],
+      "timing_args": [
+        655360,
+        12345,
+        1,
+        3,
+        12
+      ],
+      "quick_args": [
+        4096,
+        12345,
+        1,
+        3,
+        8
+      ]
+    },
+    {
+      "name": "stdlib_vec_record_large_grow",
+      "suite": "stdlib",
+      "sources": {
+        "wky": "stdlib/vec_matrix.wky",
+        "cpp": "stdlib/vec_matrix.cpp",
+        "rust": "stdlib/vec_matrix.rs"
+      },
+      "contract": "Grow-on-demand vectors of 32-byte records with batched append and reverse consumption.",
+      "oracle": "stdlib_vec_matrix",
+      "cases": [
+        [
+          0,
+          0,
+          0,
+          3,
+          1
+        ],
+        [
+          1,
+          65535,
+          0,
+          3,
+          2
+        ],
+        [
+          9,
+          1,
+          0,
+          3,
+          4
+        ],
+        [
+          64,
+          42,
+          1,
+          3,
+          5
+        ],
+        [
+          257,
+          12345,
+          0,
+          3,
+          3
+        ]
+      ],
+      "timing_args": [
+        655360,
+        12345,
+        0,
+        3,
+        12
+      ],
+      "quick_args": [
+        4096,
+        12345,
+        0,
+        3,
+        8
+      ]
     }
   ]
 }

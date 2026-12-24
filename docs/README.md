@@ -34,6 +34,7 @@ function contracts. [Install still](getting-started/installation.md) ·
 - [Streams](stdlib/std-io.md)
 - [Process arguments and exit](stdlib/std-process.md)
 - [C library calls](stdlib/stdc.md)
+- [Vectors and sorting](stdlib/collections.md)
 - [Text, files, and math](stdlib/text-fs-math.md)
 - [C ABI and C++ linking](design/c-cpp-interop.md)
 

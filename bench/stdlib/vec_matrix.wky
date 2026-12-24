@@ -1,0 +1,82 @@
+import std.vec;
+
+interface SampleCodec {
+    alias Item;
+    fn SampleCodec::Item encode(self, i64 value);
+    fn i64 checksum(self, SampleCodec::Item value);
+}
+
+struct ByteCodec {}
+impl ByteCodec : SampleCodec {
+    alias Item = u8;
+    fn u8 encode(self, i64 value) { return (u8)(value & 255); }
+    fn i64 checksum(self, u8 value) { return (i64)value; }
+}
+
+struct IntegerCodec {}
+impl IntegerCodec : SampleCodec {
+    alias Item = i64;
+    fn i64 encode(self, i64 value) { return value; }
+    fn i64 checksum(self, i64 value) { return value; }
+}
+
+struct FloatCodec {}
+impl FloatCodec : SampleCodec {
+    alias Item = f64;
+    fn f64 encode(self, i64 value) { return (f64)value * 0.25; }
+    fn i64 checksum(self, f64 value) { return (i64)(value * 4.0); }
+}
+
+@c_layout struct Record { i64 a; i64 b; i64 c; i64 d; }
+struct RecordCodec {}
+impl RecordCodec : SampleCodec {
+    alias Item = Record;
+    fn Record encode(self, i64 value) {
+        return Record{a: value, b: value ^ 43690, c: (value * 3) & 65535, d: 65535 - value};
+    }
+    fn i64 checksum(self, Record value) { return value.a + 3 * value.b + 5 * value.c + 7 * value.d; }
+}
+
+fn i64 input(i32 id) {
+    str text = std.process.arg_at(id);
+    i64 value = 0;
+    for (i64 i = 0; i < text.len; i += 1) { value = value * 10 + (i64)text[i] - 48; }
+    return value;
+}
+
+fn generic(C) i64 exercise(i64 count, i64 seed, bool reserve, i64 batches, C codec) where C: SampleCodec {
+    i64 total = 0;
+    for (i64 iteration = 0; iteration < batches; iteration += 1) {
+        vec(C::Item) values = std.vec.new();
+        if (reserve) { values.reserve(count); }
+        for (i64 i = 0; i < count; i += 1) {
+            i64 raw = (i * 17 + seed + (iteration & 3)) & 65535;
+            values.push(codec.encode(raw));
+        }
+        for (i64 i = count; i > 0; i -= 1) {
+            let item = values.pop();
+            match item {
+                Some(value) => { total = (total + i * codec.checksum(value)) & 2147483647; },
+                None => { return -1; },
+            }
+        }
+        if (!values.empty()) { return -1; }
+    }
+    return total;
+}
+
+fn main() {
+    i64 count = input(1);
+    i64 seed = input(2);
+    bool reserve = input(3) != 0;
+    i64 kind = input(4);
+    i64 batches = input(5);
+    i64 total = -1;
+    if (kind == 0) { total = exercise(count, seed, reserve, batches, ByteCodec{}); }
+    else if (kind == 1) { total = exercise(count, seed, reserve, batches, IntegerCodec{}); }
+    else if (kind == 2) { total = exercise(count, seed, reserve, batches, FloatCodec{}); }
+    else if (kind == 3 && sizeof(Record) == 32) { total = exercise(count, seed, reserve, batches, RecordCodec{}); }
+    if (total < 0) { return 1; }
+    println("{total} {count * batches}");
+    return 0;
+}

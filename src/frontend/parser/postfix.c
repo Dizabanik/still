@@ -527,7 +527,52 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			}
 			parser_consume(p, TOK_RPAREN, "Expected ')' after arguments");
 
-			// --- NEW: Rewrite AST for Method Calls ---
+			// Rewrite standard collection calls before specialization, so method
+			// syntax goes through the same intrinsic or verified function path.
+			if (self_obj && method_name) {
+				const char *name = NULL;
+				Type *receiver = parser_deduce_node_type(p, self_obj);
+				if (receiver && receiver->kind == TYPE_REF) receiver = receiver->inner;
+				if (receiver && receiver->kind == TYPE_VEC) {
+					static const struct { const char *method, *function; } methods[] = {
+						{"push", "vec_push"}, {"pop", "std_vec_pop"}, {"get", "std_vec_get"},
+						{"view", "read_view"}, {"len", "vec_len"}, {"capacity", "vec_capacity"},
+						{"empty", "vec_empty"}, {"reserve", "vec_reserve"},
+						{"try_reserve", "vec_try_reserve"}
+					};
+					for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); ++i)
+						if (!strcmp(methods[i].method, method_name)) { name = methods[i].function; break; }
+					if (name) {
+						self_obj->next = head;
+						head = self_obj;
+					}
+				} else if (self_obj->type == NODE_MEMBER_ACCESS) {
+					ASTNode *root = self_obj->data.member_access.object;
+					if (root && root->type == NODE_VAR_REF && !strcmp(root->data.var_ref.name, "std") &&
+					    !parser_find_decl(p, "std")) {
+						const char *module = self_obj->data.member_access.member;
+						if (!strcmp(module, "algo")) name = parser_qualified_name(p, "std_algo", "_", method_name);
+						if (!strcmp(module, "vec")) {
+							if (!strcmp(method_name, "new")) name = "vec_new";
+							if (!strcmp(method_name, "with_capacity")) name = "vec_with_capacity";
+						}
+					}
+				}
+				if (name) {
+					ASTNode *callee = arena_alloc(p->arena, sizeof(*callee));
+					callee->type = NODE_VAR_REF;
+					callee->line = expr->line;
+					callee->module_name = expr->module_name;
+					callee->data.var_ref.name = arena_strdup(p->arena, name);
+					call->data.call.callee = callee;
+					call->data.call.args = head;
+					parser_specialize_call(p, call);
+					if (!call->data_type) call->data_type = parser_deduce_node_type(p, call);
+					expr = call;
+					continue;
+				}
+			}
+
             if (parser_interface_call(p, call, expr, head)) {
                 expr = call;
                 continue;

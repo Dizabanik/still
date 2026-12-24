@@ -578,7 +578,7 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_VIEW_REF: return "view_ref";
     case MIR_TY_VIEW_SLICE: return "view_slice";
     case MIR_TY_ARRAY: return "array";
-    case MIR_TY_VEC: return "Vec";
+    case MIR_TY_VEC: return "vec";
     case MIR_TY_STRUCT: return "struct";
     case MIR_TY_ENUM: return "enum";
     case MIR_TY_OPTION: return "option";

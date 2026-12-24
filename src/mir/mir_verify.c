@@ -83,7 +83,7 @@ static void check_cleanup_storage(const MirModule *m, const MirType *type, uint3
                                   const char *name, MirDiagList *diags) {
     if (has_untracked_cleanup_storage(m, type, 0))
         mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, name,
-                     "this storage cannot track destruction of its elements", "use Vec<T> or an inline array");
+                     "this storage cannot track destruction of its elements", "use vec(T) or an inline array");
 }
 
 static void check_cleanup_partial_move(const MirModule *m, const MirFunc *fn, const MirPath *path,
@@ -232,7 +232,8 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
-            if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)
+            if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE)
                 e |= WKY_EFF_ALLOC;
             else if (in->op == MIR_OP_SEND || in->op == MIR_OP_LOCK_ACQUIRE ||
                      in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_ATOMIC_LOAD ||
@@ -286,6 +287,7 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_VEC_RESERVE && in->dst_local == MIR_NO_LOCAL) return 1;
             if (in->op == MIR_OP_ALLOC && in->callee_name &&
                 (!strcmp(in->callee_name, "own") || !strcmp(in->callee_name, "heap")))
                 return 1;
@@ -765,12 +767,50 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
                          "cannot create a mutable borrow of an immutable binding or view", NULL);
     } else if (in->op == MIR_OP_CAST) {
         check_borrow_value_type(fn, dst, src, in->line, diags);
-    } else if (in->op == MIR_OP_VEC_PUSH && in->has_dst_path && src) {
-        const MirType *vec = mir_resolve_path_type(m, fn, &in->dst_path);
-        if (vec && vec->kind == MIR_TY_VIEW_REF) vec = vec->inner;
-        if (vec && vec->kind == MIR_TY_VEC && !mir_types_equal(vec->inner, src))
+    } else if (in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_POP ||
+               in->op == MIR_OP_VEC_RESERVE || in->op == MIR_OP_VEC_CAPACITY) {
+        int uses_dst = in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE;
+        const MirPath *path = uses_dst ? &in->dst_path : &in->src_path;
+        const MirType *vec = (uses_dst ? in->has_dst_path : in->has_src_path)
+            ? mir_resolve_path_type(m, fn, path) : NULL;
+        if (!vec || vec->kind != MIR_TY_VEC || !vec->inner || vec->inner->kind == MIR_TY_VOID) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
-                         "the value passed to vec_push must match the Vec element type", NULL);
+                         "vec operation requires checked vector storage", NULL);
+            return;
+        }
+        const MirLocal *local = &fn->locals[path->root_local];
+        int read_only = local->is_const || mir_type_is_shared(m, local->type) ||
+                        (local->is_param && local->param_mode == MIR_MODE_READ);
+        if (in->op != MIR_OP_VEC_CAPACITY && (read_only || path_crosses_readonly_view(m, fn, path)))
+            mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                         "cannot mutate a vec through an immutable binding or view", NULL);
+        if (takes_unaligned_packed_address(m, fn, path))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "packed field cannot supply aligned vec storage", NULL);
+        if (in->op == MIR_OP_VEC_PUSH && !mir_types_equal(vec->inner, src))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "the value passed to vec_push must match the vec element type", NULL);
+        if (in->op == MIR_OP_VEC_PUSH && src && !mir_type_is_copy(m, src)) {
+            const MirLocal *value = &fn->locals[in->src_path.root_local];
+            if (value->is_const || (value->is_param && value->param_mode == MIR_MODE_READ) ||
+                path_crosses_readonly_view(m, fn, &in->src_path))
+                mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                             "cannot move a vec element argument from immutable storage", NULL);
+        }
+        if (in->op == MIR_OP_VEC_POP && !mir_types_equal(vec->inner, dst))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "vec_pop result must match the vec element type", NULL);
+        if (in->op == MIR_OP_VEC_RESERVE && (!src || src->kind != MIR_TY_I64 ||
+            (in->dst_local != MIR_NO_LOCAL && (!dst || dst->kind != MIR_TY_BOOL))))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "vec reserve needs an i64 capacity and an optional boolean result", NULL);
+        if (in->op == MIR_OP_VEC_CAPACITY && (!dst || dst->kind != MIR_TY_I64))
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                         "vec capacity result must be i64", NULL);
+        if (fn->is_pure && !fn->assurance.is_boundary &&
+            in->op != MIR_OP_VEC_CAPACITY && (local->is_param || local->is_global))
+            mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                         "pure function cannot mutate externally visible vector storage", NULL);
     } else if (in->op == MIR_OP_ENUM_CONSTRUCT && dst) {
         const MirEnum *en = dst->kind == MIR_TY_ENUM ? mir_find_enum(m, dst->name) : NULL;
         for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
@@ -905,7 +945,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
     /* Transitive @fallible_alloc check: forbid direct OR transitive trapping own()/heap()! */
     if (fn->assurance.is_fallible_alloc && mir_func_has_trapping_alloc(m, fn)) {
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
-                     "trapping `own(n)` / `heap(n)` is forbidden under @fallible_alloc (directly or transitively)",
+                     "trapping `own(n)` / `heap(n)` is or vec reservation is forbidden under @fallible_alloc (directly or transitively)",
                      "use `try_own(n)` / `try_heap(n)` returning Fault<Oom> or opt out with @abort_on_oom");
     }
     /* Transitive @noalloc enforcement: direct or transitive heap allocation is strictly forbidden. */
@@ -968,7 +1008,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          "raw pointer type is forbidden inside @boundary/@secret/--strict-cert outside `unsafe`", NULL);
         } else if (lt->kind == MIR_TY_VEC && type_has_mut_view(m, lt->inner, 0)) {
             mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, (uint32_t)fn->locals[i].decl_line, fn->name,
-                         "Vec<mut Elem> is forbidden; `view` containers are strictly read-only",
+                         "vec(mut Elem) is forbidden; `view` containers are strictly read-only",
                          "store indices or use `with (mut v[i] as e)` / `v.pair(i, j)`");
         } else if (lt->kind == MIR_TY_HEAP && lt->inner && !mir_type_is_copy(m, lt->inner)) {
             mir_diag_add(diags, MIR_ERR_OWNERSHIP, (uint32_t)fn->locals[i].decl_line, fn->name,
@@ -996,7 +1036,8 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                  "`pure` function may perform an externally visible write through a parameter", NULL);
             }
             if (fn->assurance.is_noalloc &&
-                (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)) {
+                (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                              "`@noalloc` function cannot allocate heap memory",
                              "remove heap allocation or drop @noalloc");
@@ -1107,7 +1148,8 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             }
             /* Hygiene: @effects(pure) @boundary (or --strict-cert @pure) cannot allocate. */
             if (fn->assurance.is_pure && (fn->assurance.is_boundary || m->strict_cert) &&
-                (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW || in->op == MIR_OP_VEC_PUSH)) {
+                (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                              "`@effects(pure)` boundary cannot allocate heap memory",
                              "declare @effects(alloc) or avoid heap allocation");

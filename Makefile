@@ -41,6 +41,10 @@ $(BUILD_DIR)/wky_runtime_bc.h: src/runtime/wky_runtime.c scripts/embed_runtime.p
 	python3 scripts/embed_runtime.py --clang "$(LLVM_BINDIR)/clang" --source $< --output $@ --symbol wky_runtime_bc $(RUNTIME_CPU_FLAGS)
 
 $(BUILD_DIR)/src/backend/mir_to_llvm.o: $(BUILD_DIR)/wky_runtime_bc.h
+$(BUILD_DIR)/wky_stdlib.h: scripts/embed_whisky.py lib/std/vec.wky lib/std/algo.wky
+	python3 scripts/embed_whisky.py $@ lib/std/vec.wky lib/std/algo.wky
+
+$(BUILD_DIR)/src/driver/imports.o: $(BUILD_DIR)/wky_stdlib.h
 $(OBJS): VERSION
 
 $(TARGET): $(OBJS)

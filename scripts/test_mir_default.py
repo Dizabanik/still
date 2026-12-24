@@ -32,7 +32,7 @@ pub fn main() -> i32 { return 0; }
     ),
     "legacy_set": (
         "pub fn main() -> i32 { let values = set {1, 2}; return 0; }",
-        b"type has been removed; use `Vec<T>` or fixed arrays",
+        b"type has been removed; use `vec(T)` or fixed arrays",
     ),
     "legacy_error_handler": (
         "pub fn main() -> i32 { filter { press e = 1; } dregs (e) {} return 0; }",
@@ -51,7 +51,7 @@ def main():
         source = work / "sum.wky"
         source.write_text(
             """pub fn main() -> i32 {
-    Vec<i32> values = vec_new();
+    vec(i32) values = vec_new();
     vec_push(values, 20);
     vec_push(values, 22);
     return values[0] + values[1];

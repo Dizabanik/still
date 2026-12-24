@@ -33,7 +33,7 @@ typedef struct WkyEmitOpts {
 
 /* Lower a verified wky_mir module directly to descriptor-free LLVM 21 IR:
  *   - unique struct / Heap<T> / owner<T> -> raw ptr / value (deterministic drop)
- *   - Vec<T>      -> { ptr, i64 len, i64 cap } (deterministic growable buffer)
+ *   - vec(T)      -> { ptr, i64 len, i64 cap } (deterministic growable buffer)
  *   - read ref    -> readonly ptr (never noalias across shared reads)
  *   - mut/out ref -> noalias ptr (soundly guaranteed by mir_ownership/mir_origins)
  *   - read/mut [] -> { ptr, i64 len }

@@ -457,6 +457,11 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             }
             break;
 
+        case MIR_OP_VEC_RESERVE:
+            if (emit_diags && in->has_dst_path)
+                check_require_live(fn, env, &in->dst_path, in->line, diags);
+            /* The capacity operand and optional result have ordinary value lifetimes. */
+            /* fall through */
         case MIR_OP_VEC_POP:
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
@@ -484,6 +489,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_ENUM_TAG:
         case MIR_OP_ENUM_PAYLOAD:
         case MIR_OP_SLICE_LEN:
+        case MIR_OP_VEC_CAPACITY:
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
             if (in->dst_local != MIR_NO_LOCAL) {

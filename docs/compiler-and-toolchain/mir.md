@@ -12,7 +12,7 @@ Save this as `sum.wky`.
 
 ```wky
 pub fn main() -> i32 {
-    Vec<i32> numbers = vec_new();
+    vec(i32) numbers = vec_new();
     vec_push(numbers, 20);
     vec_push(numbers, 22);
     return numbers[0] + numbers[1];
@@ -85,7 +85,7 @@ view struct TokenView {
     []u8 text;
 }
 
-fn collect([]u8 source, mut Vec<TokenView> output holds(source)) -> void {
+fn collect([]u8 source, mut vec(TokenView) output holds(source)) -> void {
     vec_push(output, TokenView{text: read_view(source)});
 }
 ```

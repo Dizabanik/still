@@ -1,0 +1,23 @@
+import std.vec;
+
+fn i64 input(i32 id) {
+    str text = std.process.arg_at(id);
+    i64 value = 0;
+    for (i64 i = 0; i < text.len; i += 1) { value = value * 10 + (i64)text[i] - 48; }
+    return value;
+}
+
+fn main() {
+    i64 count = input(1);
+    i64 seed = input(2);
+    vec(i64) values = std.vec.new();
+    if (input(3) != 0) { values.reserve(count); }
+    for (i64 i = 0; i < count; i += 1) { values.push((i * 17 + seed) & 65535); }
+    i64 total = 0;
+    for (i64 i = count; i > 0; i -= 1) {
+        i64 value = match values.pop() { Some(item) => item, None => 0 };
+        total = (total + i * value) & 2147483647;
+    }
+    println("{total} {values.len()}");
+    return 0;
+}

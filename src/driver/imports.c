@@ -86,10 +86,13 @@ char *read_file(const char *path) {
 // file's directory; each file expands at most once (first use wins), so
 // diamond includes are safe and cycles terminate.
 
+#include "wky_stdlib.h"
+
 typedef struct ImportCtx {
 	char **paths;
 	size_t count;
 	size_t capacity;
+	unsigned std_modules;
 } ImportCtx;
 
 static int is_ident_char(char ch) {
@@ -183,6 +186,30 @@ static void expand_text(ImportCtx *ctx, const char *src_dir, const char *src,
 			const char *q = p + 6;
 			while (*q == ' ' || *q == '\t')
 				q++;
+			static const struct { const char *name; const char *source; } modules[] = {
+				{"std.vec", wky_std_vec}, {"std.algo", wky_std_algo}
+			};
+			const char *std_end = NULL;
+			for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); ++i) {
+				size_t n = strlen(modules[i].name);
+				if (strncmp(q, modules[i].name, n) != 0) continue;
+				const char *semi = q + n;
+				while (*semi == ' ' || *semi == '\t') ++semi;
+				if (*semi != ';') continue;
+				if (!(ctx->std_modules & (1u << i))) {
+					ctx->std_modules |= 1u << i;
+					append_marker(out, out_len, out_cap, modules[i].name, 1);
+					expand_text(ctx, src_dir, modules[i].source, modules[i].name, a, out, out_len, out_cap);
+					append_marker(out, out_len, out_cap, current_file, original_line);
+					const char *line_start = p;
+					while (line_start > src && line_start[-1] != '\n') --line_start;
+					for (const char *pad = line_start; pad <= semi; ++pad)
+						append_char(out, out_len, out_cap, ' ');
+				}
+				std_end = semi + 1;
+				break;
+			}
+			if (std_end) { p = std_end; continue; }
 			if (*q == '"') {
 				// Quoted import: find the closing quote and the ';'.
 				const char *after=q;

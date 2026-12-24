@@ -618,7 +618,7 @@ pub fn id_signed(i32 x) -> i32 {
         r1 = run([STILL, "--emit-lean-challenge", str(ch1), "--only-lean-shards", str(sf)], check=True)
         run([STILL, "--emit-lean-challenge", str(ch2), "--only-lean-shards", str(sf)], check=True)
         assert ch1.read_text() == ch2.read_text(), "Challenge.lean export is non-deterministic"
-        assert "CheckerVersionID: 8 cpc_tree=1ec032a5f706e5a1" in ch1.read_text(), ch1.read_text()
+        assert "CheckerVersionID: 9 cpc_tree=1ec032a5f706e5a1" in ch1.read_text(), ch1.read_text()
         m = re.search(r"lean-challenge: ([0-9a-f]{64})", r1.stdout)
         assert m, r1.stdout
         digest = m.group(1)

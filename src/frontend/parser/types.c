@@ -153,12 +153,19 @@ Type *parser_type(Parser *p) {
 		return t;
 	}
 	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "vec") && lexer_peek(p->lexer).type == TOK_LPAREN) {
+		t->kind = TYPE_VEC;
+		parser_advance(p);
+		parser_advance(p);
+		t->inner = parser_type(p);
+		parser_consume(p, TOK_RPAREN, "Expected ')' after vec element type");
+		goto handle_type_postfix;
+	}
 	if (tok == TOK_IDENTIFIER &&
-	    (!strcmp(p->cur.text, "Vec") || !strcmp(p->cur.text, "Heap") ||
+	    (!strcmp(p->cur.text, "Heap") ||
 	     !strcmp(p->cur.text, "Shared") || !strcmp(p->cur.text, "AtomicShared")) &&
 	    lexer_peek(p->lexer).type == TOK_LANGLE) {
-		t->kind = !strcmp(p->cur.text, "Vec") ? TYPE_VEC :
-		          !strcmp(p->cur.text, "Heap") ? TYPE_HEAP :
+		t->kind = !strcmp(p->cur.text, "Heap") ? TYPE_HEAP :
 		          !strcmp(p->cur.text, "Shared") ? TYPE_SHARED :
 		          TYPE_ATOMIC_SHARED;
 		parser_advance(p);

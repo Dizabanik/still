@@ -983,12 +983,54 @@ static LLVMValueRef emit_numeric_conversion(MirCodegen *cg, LLVMValueRef fn, LLV
     return coerce_val(cg, value, dst, is_float_mir_type(from) ? to_signed : from_signed);
 }
 
+/* Grow only on success. A zero-sized element still needs a non-null
+ * allocation, and all byte offsets must fit the signed address range. */
+static LLVMValueRef emit_vec_reserve(MirCodegen *cg, LLVMValueRef ll_fn,
+                                    LLVMValueRef vec_slot, const MirType *elem_type,
+                                    LLVMValueRef requested) {
+    LLVMTypeRef vt = wky_cg_vec_type(cg);
+    uint64_t size = type_byte_size(cg, wky_cg_lower_type(cg, elem_type));
+    if (!size) size = 1;
+    LLVMValueRef data_p = LLVMBuildStructGEP2(cg->builder, vt, vec_slot, 0, "data_slot");
+    LLVMValueRef cap_p = LLVMBuildStructGEP2(cg->builder, vt, vec_slot, 2, "capacity_slot");
+    LLVMValueRef capacity = LLVMBuildLoad2(cg->builder, cg->i64_ty, cap_p, "capacity");
+    LLVMBasicBlockRef start = LLVMGetInsertBlock(cg->builder);
+    LLVMBasicBlockRef check = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "reserve_check");
+    LLVMBasicBlockRef alloc = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "reserve_alloc");
+    LLVMBasicBlockRef store = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "reserve_store");
+    LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "reserve_done");
+    LLVMBuildCondBr(cg->builder,
+        LLVMBuildICmp(cg->builder, LLVMIntUGT, requested, capacity, "reserve_grow"), check, done);
+    LLVMPositionBuilderAtEnd(cg->builder, check);
+    LLVMValueRef limit = LLVMConstInt(cg->i64_ty, INT64_MAX / size, 0);
+    LLVMBuildCondBr(cg->builder,
+        LLVMBuildICmp(cg->builder, LLVMIntULE, requested, limit, "reserve_fits"), alloc, done);
+    LLVMPositionBuilderAtEnd(cg->builder, alloc);
+    LLVMValueRef bytes = LLVMBuildMul(cg->builder, requested, LLVMConstInt(cg->i64_ty, size, 0), "reserve_bytes");
+    LLVMValueRef old_data = LLVMBuildLoad2(cg->builder, cg->ptr_ty, data_p, "old_data");
+    LLVMValueRef data = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->realloc_fn),
+                                      cg->realloc_fn, (LLVMValueRef[]){old_data, bytes}, 2, "reserved_data");
+    LLVMBuildCondBr(cg->builder, LLVMBuildIsNull(cg->builder, data, "reserve_oom"), done, store);
+    LLVMPositionBuilderAtEnd(cg->builder, store);
+    LLVMBuildStore(cg->builder, data, data_p);
+    LLVMBuildStore(cg->builder, requested, cap_p);
+    LLVMBuildBr(cg->builder, done);
+    LLVMPositionBuilderAtEnd(cg->builder, done);
+    LLVMValueRef result = LLVMBuildPhi(cg->builder, cg->i1_ty, "reserved");
+    LLVMValueRef yes = LLVMConstInt(cg->i1_ty, 1, 0);
+    LLVMValueRef no = LLVMConstNull(cg->i1_ty);
+    LLVMAddIncoming(result, (LLVMValueRef[]){yes, no, no, yes},
+                    (LLVMBasicBlockRef[]){start, check, alloc, store}, 4);
+    return result;
+}
+
 static void emit_vec_push(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,
                           const MirType *elem_mir_ty, LLVMValueRef elem_val) {
     LLVMTypeRef vt = wky_cg_vec_type(cg);
     LLVMTypeRef et = wky_cg_lower_type(cg, elem_mir_ty);
     if (LLVMGetTypeKind(et) == LLVMVoidTypeKind) et = cg->i8_ty;
     uint64_t esize = type_byte_size(cg, et);
+    if (!esize) esize = 1;
 
     LLVMValueRef data_p = LLVMBuildStructGEP2(cg->builder, vt, vec_slot, 0, "vdp");
     LLVMValueRef len_p  = LLVMBuildStructGEP2(cg->builder, vt, vec_slot, 1, "vlp");
@@ -1009,12 +1051,9 @@ static void emit_vec_push(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_s
     LLVMValueRef ov_cap = LLVMBuildICmp(cg->builder, LLVMIntULE, new_cap, cap, "cap_ov");
     LLVMValueRef cap_check = LLVMBuildAnd(cg->builder, LLVMBuildNot(cg->builder, is_zero, "nz"), ov_cap, "bad_cap");
     emit_trap_if(cg, ll_fn, cap_check);
-    LLVMValueRef byte_fn = LLVMGetIntrinsicDeclaration(
-        cg->mod, LLVMLookupIntrinsicID("llvm.umul.with.overflow", 23), &cg->i64_ty, 1);
-    LLVMValueRef mul_res = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(byte_fn), byte_fn,
-        (LLVMValueRef[]){ new_cap, LLVMConstInt(cg->i64_ty, esize, 0) }, 2, "mulov");
-    LLVMValueRef bytes = LLVMBuildExtractValue(cg->builder, mul_res, 0, "bytes");
-    emit_trap_if(cg, ll_fn, LLVMBuildExtractValue(cg->builder, mul_res, 1, "bov"));
+    LLVMValueRef fits = LLVMConstInt(cg->i64_ty, INT64_MAX / esize, 0);
+    emit_trap_if(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntUGT, new_cap, fits, "vec_capacity_overflow"));
+    LLVMValueRef bytes = LLVMBuildMul(cg->builder, new_cap, LLVMConstInt(cg->i64_ty, esize, 0), "vec_bytes");
     LLVMValueRef old_ptr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, data_p, "old_ptr");
     LLVMValueRef new_ptr = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->realloc_fn),
         cg->realloc_fn, (LLVMValueRef[]){ old_ptr, bytes }, 2, "new_ptr");
@@ -2315,6 +2354,26 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
                     }
                 }
                 break;
+
+            case MIR_OP_VEC_RESERVE: {
+                const MirType *vt = NULL;
+                LLVMValueRef slot = resolve_path_addr(cg, fn, slots, &in->dst_path, &vt, ll_fn);
+                LLVMValueRef requested = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                LLVMValueRef ok = emit_vec_reserve(cg, ll_fn, slot, vt->inner, requested);
+                if (in->dst_local != MIR_NO_LOCAL)
+                    LLVMBuildStore(cg->builder, ok, slots[in->dst_local]);
+                else
+                    emit_trap_if(cg, ll_fn, LLVMBuildNot(cg->builder, ok, "reserve_failed"));
+                break;
+            }
+
+            case MIR_OP_VEC_CAPACITY: {
+                LLVMValueRef slot = resolve_path_addr(cg, fn, slots, &in->src_path, NULL, ll_fn);
+                LLVMValueRef field = LLVMBuildStructGEP2(cg->builder, wky_cg_vec_type(cg), slot, 2, "capacity_slot");
+                LLVMBuildStore(cg->builder, LLVMBuildLoad2(cg->builder, cg->i64_ty, field, "capacity"),
+                               slots[in->dst_local]);
+                break;
+            }
 
             case MIR_OP_VEC_PUSH:
                 if (in->has_dst_path && in->has_src_path) {

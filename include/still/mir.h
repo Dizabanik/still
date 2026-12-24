@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 8u
+#define WKY_MIR_CHECKER_VERSION 9u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -70,7 +70,7 @@ typedef enum {
     MIR_TY_VIEW_REF,     /* borrowed reference to inner (access = READ/MUT) */
     MIR_TY_VIEW_SLICE,   /* borrowed slice { ptr, len } (access = READ/MUT) */
     MIR_TY_ARRAY,        /* fixed-size [N]inner */
-    MIR_TY_VEC,          /* owned growable Vec<inner> (origin-polymorphic) */
+    MIR_TY_VEC,          /* owned growable vec(inner) (origin-polymorphic) */
     MIR_TY_STRUCT,       /* named struct (may be declared `view struct`) */
     MIR_TY_ENUM,         /* named tagged union / enum */
     MIR_TY_OPTION,       /* option<inner> */
@@ -327,6 +327,8 @@ typedef enum {
     MIR_OP_VEC_NEW,             /* empty origin-polymorphic Vec -> dst */
     MIR_OP_VEC_PUSH,            /* push src (may be view!) into mut dst vec */
     MIR_OP_VEC_POP,             /* pop from mut vec (does NOT shrink origins!) */
+    MIR_OP_VEC_RESERVE,         /* mut dst_path, requested capacity in src_path, optional bool dst */
+    MIR_OP_VEC_CAPACITY,        /* read vec capacity -> dst_local */
     MIR_OP_LOAD,                /* load value at src_path -> dst */
     MIR_OP_STORE,               /* store src into dst_path (overwrites!) */
     MIR_OP_CHECKED_BINOP,       /* checked +, -, *, /, % */

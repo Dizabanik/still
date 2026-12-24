@@ -206,7 +206,7 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                         return WKY_CONC_LINEARIZABLE_VIOLATION;
                     }
                     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
-                         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_POP) &&
+                         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE) &&
                         in->has_dst_path && in->dst_path.root_local < lc &&
                         is_shared[in->dst_path.root_local]) {
                         snprintf(err_buf, err_cap,
@@ -217,7 +217,8 @@ static WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                     }
                     if ((in->op == MIR_OP_LOAD || in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE ||
                          in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP ||
-                         in->op == MIR_OP_CMP || in->op == MIR_OP_CAST) &&
+                         in->op == MIR_OP_CMP || in->op == MIR_OP_CAST ||
+                         in->op == MIR_OP_VEC_POP || in->op == MIR_OP_VEC_CAPACITY) &&
                         ((in->has_src_path && in->src_path.root_local < lc && is_shared[in->src_path.root_local]) ||
                          (in->has_src2_path && in->src2_path.root_local < lc && is_shared[in->src2_path.root_local]))) {
                         uint32_t rl = (in->has_src_path && in->src_path.root_local < lc && is_shared[in->src_path.root_local])

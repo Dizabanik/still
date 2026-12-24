@@ -31,7 +31,7 @@ backing pointer. Dereferencing a raw pointer requires `unsafe`.
 
 A slice must stay within the backing storage. An empty half-open range is
 valid. Returning a slice of a local array would outlive the array and is
-rejected. For growable owned storage, use `Vec<T>`.
+rejected. For growable owned storage, use `vec(T)`.
 [Memory and ownership](memory-and-errors.md)
 
 ## Index checks

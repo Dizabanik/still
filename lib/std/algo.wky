@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: Apache-2.0
+// Sorts over exclusive slices. A comparator supplies before(self, left, right).
+
+struct std_ascending(T) {}
+
+impl std_ascending(T) {
+    fn bool before(self, T left, T right) { return left < right; }
+}
+
+fn generic(T, C) void std_algo_insert_range(mut []T values, i64 begin, i64 end, C order) {
+    for (i64 i = begin + 1; i < end; i += 1) {
+        T key = values[i];
+        i64 j = i;
+        while (j > begin && order.before(key, values[j - 1])) {
+            values[j] = values[j - 1];
+            j -= 1;
+        }
+        values[j] = key;
+    }
+}
+
+fn generic(T, C) void std_algo_sift(mut []T values, i64 base, i64 count, i64 root, C order) {
+    T value = values[base + root];
+    while (root < count / 2) {
+        i64 child = 2 * root + 1;
+        if (child + 1 < count && order.before(values[base + child], values[base + child + 1])) {
+            child += 1;
+        }
+        if (!order.before(value, values[base + child])) { break; }
+        values[base + root] = values[base + child];
+        root = child;
+    }
+    values[base + root] = value;
+}
+
+fn generic(T, C) void std_algo_heap_range(mut []T values, i64 begin, i64 end, C order) {
+    i64 count = end - begin;
+    for (i64 parent = count / 2; parent > 0; parent -= 1) {
+        std_algo_sift(mut values, begin, count, parent - 1, order);
+    }
+    for (i64 tail = count - 1; tail > 0; tail -= 1) {
+        T last = values[begin + tail];
+        values[begin + tail] = values[begin];
+        values[begin] = last;
+        std_algo_sift(mut values, begin, tail, 0, order);
+    }
+}
+
+fn generic(T, C) i64 std_algo_partition(mut []T values, i64 begin, i64 end, C order) {
+    // Median-of-three pivot. Keep a value copy so swapping positions cannot move the pivot.
+    T first = values[begin];
+    T mid = values[begin + (end - begin) / 2];
+    T last = values[end - 1];
+    if (order.before(mid, first)) { T swap = mid; mid = first; first = swap; }
+    if (order.before(last, mid)) {
+        mid = order.before(last, first) ? first : last;
+    }
+    i64 left = begin;
+    i64 right = end - 1;
+    while (true) {
+        while (left < end && order.before(values[left], mid)) { left += 1; }
+        while (right >= begin && order.before(mid, values[right])) { right -= 1; }
+        if (left >= right) {
+            i64 split = right + 1;
+            if (split <= begin) { return begin + 1; }
+            if (split >= end) { return end - 1; }
+            return split;
+        }
+        T temp = values[left];
+        values[left] = values[right];
+        values[right] = temp;
+        left += 1;
+        right -= 1;
+    }
+}
+
+// A branchless partition for small elements. The write index never
+// exceeds the scan index, so both accesses stay inside the checked slice.
+fn generic(T, C) i64 std_algo_partition_small(mut []T values, i64 begin, i64 end, C order) {
+    i64 last = end - 1;
+    i64 middle = begin + (end - begin) / 2;
+    i64 index = middle;
+    if (order.before(values[middle], values[begin])) { index = begin; }
+    i64 low = index == middle ? begin : middle;
+    if (order.before(values[last], values[index])) {
+        index = order.before(values[last], values[low]) ? low : last;
+    }
+    T pivot = values[index];
+    values[index] = values[last];
+    i64 split = begin;
+    for (i64 i = begin; i < last; i += 1) {
+        T current = values[i];
+        T boundary = values[split];
+        bool before = order.before(current, pivot);
+        values[i] = before ? boundary : current;
+        values[split] = before ? current : boundary;
+        split += (i64)before;
+    }
+    values[last] = values[split];
+    values[split] = pivot;
+    return split;
+}
+
+fn generic(T, C) void std_algo_quick_range(mut []T values, i64 begin, i64 end, i64 budget, C order) {
+    i64 lo = begin;
+    i64 hi = end;
+    i64 depth = budget;
+    while (hi - lo > 24) {
+        if (depth == 0) { std_algo_heap_range(mut values, lo, hi, order); return; }
+        if (depth > 0) { depth -= 1; }
+        i64 split = lo;
+        i64 upper = lo;
+        if (depth >= 0 && sizeof(T) <= 16) {
+            split = std_algo_partition_small(mut values, lo, hi, order);
+            upper = split + 1;
+            // A minimum pivot can have a large equal run. Skip it before
+            // continuing so duplicate-heavy inputs do not spend the depth budget on ties.
+            if (split == lo) {
+                T pivot = values[split];
+                for (i64 i = upper; i < hi; i += 1) {
+                    if (!order.before(pivot, values[i])) {
+                        T temp = values[upper];
+                        values[upper] = values[i];
+                        values[i] = temp;
+                        upper += 1;
+                    }
+                }
+            }
+        } else {
+            split = std_algo_partition(mut values, lo, hi, order);
+            upper = split;
+        }
+        // Recurse into the smaller half to bound stack depth.
+        if (split - lo < hi - upper) {
+            std_algo_quick_range(mut values, lo, split, depth, order);
+            lo = upper;
+        } else {
+            std_algo_quick_range(mut values, upper, hi, depth, order);
+            hi = split;
+        }
+    }
+    std_algo_insert_range(mut values, lo, hi, order);
+}
+
+@noalloc
+pub fn generic(T, C) void std_algo_sort_by(mut []T values, C order) {
+    std_require_copyable_elements(values);
+    i64 length = values.len;
+    if (length > 24) {
+        i64 ascending = 1;
+        while (ascending < length && !order.before(values[ascending], values[ascending - 1])) {
+            ascending += 1;
+        }
+        if (ascending == length) { return; }
+        i64 descending = 1;
+        while (descending < length && !order.before(values[descending - 1], values[descending])) {
+            descending += 1;
+        }
+        if (descending == length) {
+            for (i64 left = 0; left < length / 2; left += 1) {
+                i64 right = length - 1 - left;
+                T temp = values[left];
+                values[left] = values[right];
+                values[right] = temp;
+            }
+            return;
+        }
+    }
+    i64 depth = 0;
+    for (i64 span = length; span > 1; span /= 2) { depth += 2; }
+    std_algo_quick_range(mut values, 0, values.len, depth, order);
+}
+
+@noalloc
+pub fn generic(T) void std_algo_sort(mut []T values) {
+    std_algo_sort_by(mut values, std_ascending(T){});
+}
+
+@noalloc
+pub fn generic(T, C) void std_algo_quicksort_by(mut []T values, C order) {
+    std_require_copyable_elements(values);
+    std_algo_quick_range(mut values, 0, values.len, -1, order);
+}
+
+@noalloc
+pub fn generic(T) void std_algo_quicksort(mut []T values) {
+    std_algo_quicksort_by(mut values, std_ascending(T){});
+}
+
+@noalloc
+pub fn generic(T, C) void std_algo_heapsort_by(mut []T values, C order) {
+    std_require_copyable_elements(values);
+    std_algo_heap_range(mut values, 0, values.len, order);
+}
+
+@noalloc
+pub fn generic(T) void std_algo_heapsort(mut []T values) {
+    std_algo_heapsort_by(mut values, std_ascending(T){});
+}
+
+@noalloc
+pub fn generic(T, C) void std_algo_insertionsort_by(mut []T values, C order) {
+    std_require_copyable_elements(values);
+    std_algo_insert_range(mut values, 0, values.len, order);
+}
+
+@noalloc
+pub fn generic(T) void std_algo_insertionsort(mut []T values) {
+    std_algo_insertionsort_by(mut values, std_ascending(T){});
+}
+
+fn generic(T, C) void std_algo_merge_runs(mut []T dest, i64 begin, i64 end, []T left, []T right, C order) {
+    i64 front = begin;
+    i64 back = end;
+    i64 lhead = 0;
+    i64 rhead = 0;
+    i64 ltail = left.len;
+    i64 rtail = right.len;
+
+    // Each run has two distinct candidates while this loop runs. Taking
+    // left ties at the front and right ties at the back preserves stability.
+    if (sizeof(T) <= 16) {
+        while (lhead < ltail - 1 && rhead < rtail - 1) {
+            T lfirst = left[lhead];
+            T rfirst = right[rhead];
+            T llast = left[ltail - 1];
+            T rlast = right[rtail - 1];
+            bool front_right = order.before(rfirst, lfirst);
+            bool back_left = order.before(rlast, llast);
+            dest[front] = front_right ? rfirst : lfirst;
+            dest[back - 1] = back_left ? llast : rlast;
+            lhead += (i64)!front_right;
+            rhead += (i64)front_right;
+            ltail -= (i64)back_left;
+            rtail -= (i64)!back_left;
+            front += 1;
+            back -= 1;
+        }
+    }
+
+    while (lhead < ltail && rhead < rtail) {
+        T lvalue = left[lhead];
+        T rvalue = right[rhead];
+        bool take_right = order.before(rvalue, lvalue);
+        dest[front] = take_right ? rvalue : lvalue;
+        lhead += (i64)!take_right;
+        rhead += (i64)take_right;
+        front += 1;
+    }
+    while (lhead < ltail) {
+        dest[front] = left[lhead];
+        lhead += 1;
+        front += 1;
+    }
+    while (rhead < rtail) {
+        dest[front] = right[rhead];
+        rhead += 1;
+        front += 1;
+    }
+}
+
+fn generic(T, C) void std_algo_merge_pass(mut []T dest, []T source, i64 width, C order) {
+    i64 length = source.len;
+    i64 base = 0;
+    while (base < length) {
+        i64 remaining = length - base;
+        i64 mid = base + (width < remaining ? width : remaining);
+        remaining = length - mid;
+        i64 end = mid + (width < remaining ? width : remaining);
+        if (mid == end || !order.before(source[mid], source[mid - 1])) {
+            for (i64 i = base; i < end; i += 1) { dest[i] = source[i]; }
+        } else {
+            std_algo_merge_runs(mut dest, base, end, source[base..mid], source[mid..end], order);
+        }
+        base = end;
+    }
+}
+
+pub fn generic(T, C) void std_algo_mergesort_by(mut []T values, C order) {
+    std_require_copyable_elements(values);
+    i64 length = values.len;
+    if (length <= 24) { std_algo_insert_range(mut values, 0, length, order); return; }
+
+    i64 ascending = 1;
+    while (ascending < length && !order.before(values[ascending], values[ascending - 1])) {
+        ascending += 1;
+    }
+    if (ascending == length) { return; }
+
+    vec(T) scratch = vec_with_capacity(length);
+    for (i64 i = 0; i < length; i += 1) {
+        T copy = values[i];
+        vec_push(scratch, copy);
+    }
+    for (i64 lo = 0; lo < length; ) {
+        i64 remaining = length - lo;
+        i64 hi = lo + (remaining < 24 ? remaining : 24);
+        std_algo_insert_range(mut values, lo, hi, order);
+        lo = hi;
+    }
+
+    i64 width = 24;
+    while (width < length) {
+        std_algo_merge_pass(mut scratch, values, width, order);
+        if (width >= length - width) {
+            for (i64 i = 0; i < length; i += 1) { values[i] = scratch[i]; }
+            return;
+        }
+        width *= 2;
+        std_algo_merge_pass(mut values, scratch, width, order);
+        if (width >= length - width) { return; }
+        width *= 2;
+    }
+}
+
+pub fn generic(T) void std_algo_mergesort(mut []T values) {
+    std_algo_mergesort_by(mut values, std_ascending(T){});
+}
+
+pub fn generic(T, C) i64 std_algo_lower_bound_by([]T values, T key, C order) {
+    i64 lo = 0;
+    i64 hi = values.len;
+    while (lo < hi) {
+        i64 mid = lo + (hi - lo) / 2;
+        if (order.before(values[mid], key)) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+pub fn generic(T) i64 std_algo_lower_bound([]T values, T key) {
+    return std_algo_lower_bound_by(values, key, std_ascending(T){});
+}

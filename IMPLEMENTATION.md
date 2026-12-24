@@ -17,7 +17,7 @@ view origins and function safety rules before native emission.
 Moves, mutable borrows, returned and retained views, and cleanup paths
 are explicit in MIR. Drop elaboration inserts scope cleanup before
 LLVM code generation. Generic bounds and associated types resolve to
-concrete calls, including conditional impls. Use `Vec<T>` for growable
+concrete calls, including conditional impls. Use `vec(T)` for growable
 owning storage and slices or reference views for borrowing. C interop
 supports selected layouts, signatures and callbacks. Ordinary Whisky
 layouts are compiler internals.

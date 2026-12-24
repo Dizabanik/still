@@ -47,13 +47,13 @@ pub fn main() -> i32 {
         expect_exit=55,
     )
 
-    # 2. Vec<i32> push past initial cap (8 -> 16 -> 32) + pop + sum
+    # 2. vec(i32) push past initial cap (8 -> 16 -> 32) + pop + sum
     # Push 0..19 (sum = 190), pop last (19), remaining sum = 171
     compile_and_run(
         "vec_grow_and_pop",
         """
 pub fn main() -> i32 {
-    Vec<i32> v = vec_new();
+    vec(i32) v = vec_new();
     for (i32 i = 0; i < 20; i = i + 1) {
         vec_push(v, i);
     }
@@ -113,7 +113,7 @@ fn swap_elem(mut i32 a, mut i32 b) -> void {
     b = t;
 }
 pub fn main() -> i32 {
-    Vec<i32> v = vec_new();
+    vec(i32) v = vec_new();
     vec_push(v, 10);
     vec_push(v, 42);
     i32 i = 0;
@@ -192,6 +192,42 @@ pub fn main() -> i32 {
     # 8. Deterministic auto-drop (zero leaks, zero double-frees) verified via
     # exact calloc/realloc/free instrumentation around `pub fn entry()`!
     run_leak_check(
+        "reserved_vec_and_introsort",
+        """
+import std.vec;
+import std.algo;
+
+pub fn entry() -> i32 {
+    vec(i32) values = std.vec.with_capacity(128);
+    for (i32 i = 127; i >= 0; i -= 1) { values.push(i); }
+    std.algo.sort(mut values);
+    []i32 view = values.view();
+    return view[20] + view[22];
+}
+""",
+        expect_exit=42,
+        expect_min_allocs=1,
+        expect_max_allocs=1,
+    )
+
+    run_leak_check(
+        "ordered_mergesort_no_scratch",
+        """
+import std.algo;
+
+pub fn entry() -> i32 {
+    [128]i32 values = {};
+    for (i32 i = 0; i < 128; i += 1) { values[i] = i / 2; }
+    std.algo.mergesort(mut values);
+    return values[40] + values[44];
+}
+""",
+        expect_exit=42,
+        expect_min_allocs=0,
+        expect_max_allocs=0,
+    )
+
+    run_leak_check(
         "autodrop_loop_1000",
         """
 pub fn entry() -> i32 {
@@ -211,15 +247,15 @@ pub fn entry() -> i32 {
     run_leak_check(
         "autodrop_returned_vec",
         """
-fn make_vec() -> Vec<i32> {
-    Vec<i32> v = vec_new();
+fn make_vec() -> vec(i32) {
+    vec(i32) v = vec_new();
     for (i32 i = 0; i < 12; i = i + 1) {
         vec_push(v, i);
     }
     return v;
 }
 pub fn entry() -> i32 {
-    Vec<i32> v = make_vec();
+    vec(i32) v = make_vec();
     return v[11];
 }
 """,
@@ -642,7 +678,7 @@ int main(void) {
 
 def run_leak_check(
     name: str, source: str, expect_exit: int, expect_min_allocs: int,
-    expect_peak_live: int | None = None,
+    expect_peak_live: int | None = None, expect_max_allocs: int | None = None,
 ):
     with tempfile.TemporaryDirectory(prefix="wky-mir-leak-") as tmp:
         src = Path(tmp) / "prog.wky"
@@ -691,6 +727,8 @@ def run_leak_check(
         allocations = int(parts["allocs"])
         assert int(parts["live"]) == 0, f"{name} leaked memory: {stats[0]}"
         assert allocations >= expect_min_allocs, f"{name} too few allocations: {stats[0]}"
+        if expect_max_allocs is not None:
+            assert allocations <= expect_max_allocs, f"{name} too many allocations: {stats[0]}"
         assert int(parts["frees"]) == allocations, f"{name} mismatched frees: {stats[0]}"
         if expect_peak_live is not None:
             assert int(parts["peak_live"]) == expect_peak_live, f"{name} wrong peak: {stats[0]}"

@@ -37,6 +37,12 @@ if(STILL_NATIVE_CPU)
     list(APPEND RUNTIME_CPU_ARGS --native)
 endif()
 set(IO_HEADER ${CMAKE_BINARY_DIR}/generated/wky_runtime_bc.h)
+set(STD_HEADER ${CMAKE_BINARY_DIR}/generated/wky_stdlib.h)
+add_custom_command(OUTPUT ${STD_HEADER}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_whisky.py
+        ${STD_HEADER} ${CMAKE_SOURCE_DIR}/lib/std/vec.wky ${CMAKE_SOURCE_DIR}/lib/std/algo.wky
+    DEPENDS scripts/embed_whisky.py lib/std/vec.wky lib/std/algo.wky
+    VERBATIM)
 add_custom_command(OUTPUT ${IO_HEADER}
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_runtime.py
         --clang ${LLVM_BINDIR}/clang --source ${CMAKE_SOURCE_DIR}/src/runtime/wky_runtime.c
@@ -78,6 +84,7 @@ file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/sources.list" STILL_SRC REGEX "^[^
 
 add_executable(still
 	${IO_HEADER}
+	${STD_HEADER}
 	${STILL_SRC}
 	timbr/timbr.c)
 target_include_directories(still PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
@@ -96,11 +103,13 @@ install(TARGETS wky_runtime ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(PROGRAMS scripts/import_c_header.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME still-import-header)
 install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still)
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
-install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
+install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky lib/std/vec.wky lib/std/algo.wky
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
 
 # Debug variant with runtime checks (bounds traps) -- mirrors `make debug`.
 add_executable(still_debug EXCLUDE_FROM_ALL
 	${IO_HEADER}
+	${STD_HEADER}
 	${STILL_SRC}
 	timbr/timbr.c)
 target_include_directories(still_debug PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
@@ -130,6 +139,7 @@ add_test(NAME print-runtime COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_print_runtime.py $<TARGET_FILE:print_runtime_test>)
 
 add_executable(mir_core_test
+    ${STD_HEADER}
     tests/mir/test_mir.c
     src/mir/mir_core.c
     src/mir/mir_disjoint.c
@@ -149,7 +159,7 @@ add_executable(mir_core_test
     src/driver/imports.c
     src/support/arena.c
     src/support/sha256.c)
-target_include_directories(mir_core_test PRIVATE include src)
+target_include_directories(mir_core_test PRIVATE include src ${CMAKE_BINARY_DIR}/generated)
 target_compile_options(mir_core_test PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
 target_link_options(mir_core_test PRIVATE -fsanitize=address,undefined)
 add_test(NAME mir-core COMMAND mir_core_test)
@@ -215,6 +225,8 @@ add_test(NAME reproducible-build COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_reproducible_build.py $<TARGET_FILE:still>)
 add_test(NAME stdlib-section5 COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_stdlib_section5.py $<TARGET_FILE:still>)
+add_test(NAME stdlib-collections COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_stdlib_collections.py $<TARGET_FILE:still>)
 endif()
 
 # Benchmarks build every language from source and verify output before timing.
@@ -232,6 +244,14 @@ add_custom_target(bench-verify
 	WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
 	USES_TERMINAL
 	DEPENDS still)
+
+add_custom_target(bench-stdlib-verify
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/bench.py
+        --still $<TARGET_FILE:still> --suite stdlib --quick --verify-only --sanitize-native
+        --json ${CMAKE_BINARY_DIR}/stdlib-benchmark-verification.json
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    USES_TERMINAL
+    DEPENDS still)
 
 add_custom_target(bench-memory
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/bench_memory.py

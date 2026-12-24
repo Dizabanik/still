@@ -30,7 +30,7 @@ def test_text(still, work):
     src.write_text(f"""
 import "{STD_DIR / 'text.wky'}";
 
-fn i32 check_invalid(Vec<u8> buf, i64 n) {{
+fn i32 check_invalid(vec(u8) buf, i64 n) {{
     return match utf8_from_buf(buf, n) {{
         Ok(s) => {{ return 0; }},
         Err(e) => match e {{ TextErr.InvalidUtf8 => 1, _ => 0 }}
@@ -39,7 +39,7 @@ fn i32 check_invalid(Vec<u8> buf, i64 n) {{
 
 fn i32 run_tests() {{
     // Valid mixed ASCII + 2-byte (U+00E9) + 3-byte (U+4E2D) + 4-byte (U+1F600) = 10 bytes, 4 codepoints.
-    Vec<u8> good = vec_new();
+    vec(u8) good = vec_new();
     vec_push(good, (u8)65);
     vec_push(good, (u8)195); vec_push(good, (u8)169);
     vec_push(good, (u8)228); vec_push(good, (u8)184); vec_push(good, (u8)173);
@@ -61,7 +61,7 @@ fn i32 run_tests() {{
     ByteBuf cs = match utf8_to_cstr(s) {{ Ok(v) => move(v), Err(_) => {{ return 5; }} }};
     if (cs.len != 11 || cs.data[10] != 0) {{ return 6; }}
     // Embedded NUL allowed in Utf8String, rejected by utf8_to_cstr.
-    Vec<u8> nul_src = vec_new();
+    vec(u8) nul_src = vec_new();
     vec_push(nul_src, (u8)97); vec_push(nul_src, (u8)0); vec_push(nul_src, (u8)98);
     Utf8String nul_str = match utf8_from_buf(nul_src, 3) {{ Ok(v) => move(v), Err(_) => {{ return 7; }} }};
     i32 nul_rej = match utf8_to_cstr(nul_str) {{ Ok(_) => 0, Err(e) => match e {{ TextErr.EmbeddedNul => 1, _ => 0 }} }};
@@ -70,7 +70,7 @@ fn i32 run_tests() {{
     Utf8String joined = match utf8_concat(s, nul_str) {{ Ok(v) => move(v), Err(_) => {{ return 9; }} }};
     if (utf8_byte_len(joined) != 13) {{ return 10; }}
     // Malformed sequences.
-    Vec<u8> b = vec_new();
+    vec(u8) b = vec_new();
     vec_push(b, (u8)0); vec_push(b, (u8)0); vec_push(b, (u8)0); vec_push(b, (u8)0);
     b[0] = 128; // lone continuation
     if (check_invalid(b, 1) != 1) {{ return 11; }}
@@ -228,12 +228,12 @@ import "{STD_DIR / 'math.wky'}";
 fn f64 abs_diff(f64 x, f64 y) {{ f64 d = x - y; return d < 0.0 ? -d : d; }}
 
 fn main() {{
-    Vec<f64> a = vec_new();
-    Vec<f64> b = vec_new();
-    Vec<f64> c = vec_new();
-    Vec<f64> sq = vec_new();
-    Vec<f64> sq_out = vec_new();
-    Vec<f64> empty = vec_new();
+    vec(f64) a = vec_new();
+    vec(f64) b = vec_new();
+    vec(f64) c = vec_new();
+    vec(f64) sq = vec_new();
+    vec(f64) sq_out = vec_new();
+    vec(f64) empty = vec_new();
 {chr(10).join(inits)}
     i32 rc1 = match matmul_into(mut c, {m}, {n}, a, {m}, {k}, b, {k}, {n}) {{
         Ok(v) => v, Err(_) => -1
@@ -282,8 +282,8 @@ fn main() {{
     bad_alias.write_text(f"""
 import "{STD_DIR / 'math.wky'}";
 fn main() {{
-    Vec<f64> sq = vec_new();
-    Vec<f64> other = vec_new();
+    vec(f64) sq = vec_new();
+    vec(f64) other = vec_new();
     vec_push(sq, 1.0);
     vec_push(other, 2.0);
     let _ = matmul_into(mut sq, 1, 1, sq, 1, 1, other, 1, 1);

@@ -73,10 +73,11 @@ def build_commands(entry, compilers, directory, sanitize=False):
         exe = str(directory / lang)
         if lang == "wky":
             flags = ["-O3", "--bounds-check=safe"]
-        elif lang == "c":
-            flags = ["-O3", "-march=native", "-std=c11", "-ffp-contract=off"]
+        elif lang in {"c", "cpp"}:
+            standard = "-std=c++20" if lang == "cpp" else "-std=c11"
+            flags = ["-O3", "-march=native", standard, "-ffp-contract=off"]
             if sanitize:
-                flags = ["-O1", "-g", "-std=c11", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+                flags = ["-O1", "-g", standard, "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
         elif lang == "rust":
             flags = ["--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=native",
                      "-C", "codegen-units=1", "-C", "panic=abort", "-C", "overflow-checks=no"]
@@ -136,20 +137,22 @@ def benchmark(entry, compilers, args, work, rng):
             if expected is None:
                 expected = output
         row["timed_stdout_sha256"] = digest(expected)
+        native = "cpp" if "cpp" in commands else "c"
+        sanitizer_key = f"{native}_sanitizer"
         if args.sanitize_c:
             sanitized = folder / "sanitized"
             sanitized.mkdir()
-            command = build_commands(entry, compilers, sanitized, sanitize=True)["c"]
-            row["c_sanitizer_command"] = command
+            command = build_commands(entry, compilers, sanitized, sanitize=True)[native]
+            row[f"{sanitizer_key}_command"] = command
             result = invoke(command, sanitized, args.compile_timeout)
             if result.returncode:
-                raise RuntimeError("C sanitizer build failed: " + result.stderr.decode(errors="replace"))
+                raise RuntimeError(f"{native} sanitizer build failed: " + result.stderr.decode(errors="replace"))
             for case in cases + [run_args]:
                 reference = oracle(entry["oracle"], case) if entry.get("oracle") else expected
-                checked_output(invoke([str(sanitized/"c"), *map(str,case)], sanitized, args.timeout), reference, entry.get("comparison"))
-            row["c_sanitizer"] = "passed (untimed)"
+                checked_output(invoke([str(sanitized/native), *map(str,case)], sanitized, args.timeout), reference, entry.get("comparison"))
+            row[sanitizer_key] = "passed (untimed)"
         else:
-            row["c_sanitizer"] = "not run"
+            row[sanitizer_key] = "not run"
         if args.verify_only:
             row["status"] = "verified"
             return row
@@ -189,8 +192,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--still", default=str(ROOT/"build-cmake/still"))
     ap.add_argument("--cc", default="clang")
+    ap.add_argument("--cxx", default="clang++")
     ap.add_argument("--rustc", default="rustc")
-    ap.add_argument("--suite", choices=["matched", "historical", "all"], default="matched")
+    ap.add_argument("--suite", choices=["matched", "historical", "stdlib", "all"], default="matched")
     ap.add_argument("--filter", default="")
     ap.add_argument("--runs", type=int, default=9)
     ap.add_argument("--warmups", type=int, default=2)
@@ -201,7 +205,8 @@ def main():
     ap.add_argument("--quick", action="store_true", help="smaller timed inputs; exploratory timing only")
     ap.add_argument("--iterations", type=int, help="override iterations for matched workloads (1..100000000)")
     ap.add_argument("--verify-only", action="store_true")
-    ap.add_argument("--sanitize-c", action="store_true", help="run separate untimed ASan/UBSan C builds")
+    ap.add_argument("--sanitize-c", "--sanitize-native", action="store_true",
+                    help="run separate untimed ASan/UBSan C or C++ builds")
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args()
     if args.runs < 1 or args.warmups < 0 or min(args.timeout,args.compile_timeout) <= 0:
@@ -216,7 +221,9 @@ def main():
         for entry in selected:
             print(f"{entry['name']}: {entry['suite']} — {entry['contract']}")
         return 0
-    compilers = {"wky": args.still, "c": args.cc, "rust": args.rustc}
+    candidates = {"wky": args.still, "c": args.cc, "cpp": args.cxx, "rust": args.rustc}
+    compilers = {language: candidates[language] for language in candidates
+                 if any(language in entry["sources"] for entry in selected)}
     for lang, compiler in compilers.items():
         found = shutil.which(compiler)
         if not found:

@@ -208,7 +208,8 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(len(manifest),len({e['name'] for e in manifest}))
         registered=set()
         for entry in manifest:
-            self.assertEqual(set(entry['sources']),{'wky','c','rust'})
+            native = 'cpp' if entry['suite'] == 'stdlib' else 'c'
+            self.assertEqual(set(entry['sources']), {'wky', native, 'rust'})
             self.assertTrue(entry['contract'])
             for path in entry['sources'].values():
                 self.assertTrue((ROOT/'bench'/path).is_file(),path)
@@ -217,6 +218,10 @@ class HarnessTests(unittest.TestCase):
                 self.assertGreaterEqual(len(entry['cases']),8)
                 self.assertIn(0,[case[0] for case in entry['cases']])
                 for case in entry['cases']: oracle(entry['oracle'],case)
+            if entry['suite'] == 'stdlib':
+                self.assertIn(0, [case[0] for case in entry['cases']])
+                for case in entry['cases'] + [entry['quick_args']]:
+                    self.assertTrue(oracle(entry['oracle'], case))
         for path in (ROOT/'bench').glob('*.wky'):
             if path.with_suffix('.c').exists() and path.with_suffix('.rs').exists():
                 self.assertIn(path.name,registered)

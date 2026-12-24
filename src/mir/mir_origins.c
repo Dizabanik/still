@@ -3,10 +3,10 @@
 #include <string.h>
 
 /* Pure syntactic, decidable, monotone two-slot origin & borrow checker.
- * Zero SMT calls, zero slot(k) annotations, zero Vec<mut Elem>.
+ * Zero SMT calls, zero slot(k) annotations, zero vec(mut Elem).
  *
  * Two-slot invariant per local `v`:
- *   - ref_origin[v]:  the root object(s) borrowed by `v` itself (e.g. `mut Vec<Tok> r` -> {outer}).
+ *   - ref_origin[v]:  the root object(s) borrowed by `v` itself (e.g. `mut vec(Tok) r` -> {outer}).
  *   - elem_origin[v]: the read-only origins stored inside `v` (e.g. views held inside `outer`).
  * Any `VEC_PUSH`, `ORIGIN_JOIN`, or `holds(dst <- src)` write through `dst` propagates
  * `elem_origin(src)` back into `elem_origin[root]` for EVERY `mut` root in `ref_origin[dst]`
@@ -68,7 +68,7 @@ static int bitset_get(const unsigned char *bs, uint32_t id) { return (bs[id >> 3
 static void inst_use_def(const MirInst *in, unsigned char *use, unsigned char *def, uint32_t lc) {
     if (in->has_src_path && in->src_path.root_local < lc) bitset_set(use, in->src_path.root_local);
     if (in->has_src2_path && in->src2_path.root_local < lc) bitset_set(use, in->src2_path.root_local);
-    if ((in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_ORIGIN_JOIN || in->dst_path.proj_count) &&
+    if ((in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE || in->op == MIR_OP_ORIGIN_JOIN || in->dst_path.proj_count) &&
         in->has_dst_path && in->dst_path.root_local < lc)
         bitset_set(use, in->dst_path.root_local);
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
@@ -354,7 +354,7 @@ static int call_accesses_global(const MirModule *m, const MirFunc *callee, const
                 if (in->has_src_path && names_global(fn, &in->src_path, name) &&
                     (!writes_only || in->op == MIR_OP_MOVE || in->op == MIR_OP_FIELD_MOVE ||
                      in->op == MIR_OP_DROP || in->op == MIR_OP_FREE || in->op == MIR_OP_LOAN_MUT ||
-                     in->op == MIR_OP_VEC_POP || in->op == MIR_OP_MUT_PAIR)) return 1;
+                     in->op == MIR_OP_VEC_POP || in->op == MIR_OP_VEC_RESERVE || in->op == MIR_OP_MUT_PAIR)) return 1;
                 if (!writes_only && in->has_src2_path && names_global(fn, &in->src2_path, name)) return 1;
                 for (uint32_t a = 0; a < in->arg_count; ++a) {
                     const MirCallArg *arg = &in->args[a];
@@ -706,7 +706,12 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                             co.access = MIR_ORIGIN_READ;
                             mir_origin_set_add(arena, &new_ref, co);
                         }
-                    } else {
+                    }
+                    uint32_t root = in->src_path.root_local;
+                    const MirType *base = fn->locals[root].type;
+                    const MirType *source = mir_resolve_path_type(m, fn, &in->src_path);
+                    if (!carried.count || (!env->ref_origin[root].count &&
+                        ((base && base->kind == MIR_TY_VEC) || (source && source->kind == MIR_TY_VEC)))) {
                         MirOrigin o = {
                             .root_local = in->src_path.root_local,
                             .access = MIR_ORIGIN_READ,
@@ -846,6 +851,10 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                 collect_combined_origins(arena, env, in->src_path.root_local, &elem_os);
                 if (emit_diags) {
                     check_not_suspended(fn, env, vec_id, MIR_NO_LOCAL, in->line, in->col, diags);
+                    const MirType *element = mir_resolve_path_type(m, fn, &in->src_path);
+                    check_not_suspended(fn, env, in->src_path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
+                    check_lock_conflict(fn, env, la, &in->src_path, !mir_type_is_copy(m, element),
+                                        MIR_NO_LOCAL, in->line, in->col, diags);
                     /* Read-only view law: forbid pushing `mut` borrows into Vec! */
                     for (uint32_t k = 0; k < elem_os.count; ++k) {
                         uint32_t sl = (in->src_path.root_local < lc && env->loan_line[in->src_path.root_local])
@@ -855,7 +864,7 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                         if (elem_os.items[k].access == MIR_ORIGIN_MUT) {
                             mir_diag_add_span(diags, MIR_ERR_ORIGIN_BOUNDARY, in->line, in->col, sl, sc,
                                               "mutable borrow created here", fn->name,
-                                              "Vec<mut Elem> is forbidden; `view` collections are strictly read-only",
+                                              "vec(mut Elem) is forbidden; `view` collections are strictly read-only",
                                               "store indices or use `with (mut v[i] as e)` / `v.pair(i, j)` for mutation");
                         }
                         /* Self-invalidating push check (also catches indirect mut borrow of target Vec!). */
@@ -879,6 +888,18 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                 }
                 /* TWO-SLOT PROPAGATION: elem_os flows into BOTH vec_id AND any root borrowed mutably by vec_id! */
                 propagate_elem_origin(arena, env, vec_id, &elem_os);
+            }
+            break;
+
+        case MIR_OP_VEC_RESERVE:
+            if (in->has_dst_path && emit_diags) {
+                uint32_t root = in->dst_path.root_local;
+                check_not_suspended(fn, env, root, MIR_NO_LOCAL, in->line, in->col, diags);
+                check_lock_conflict(fn, env, la, &in->dst_path, 1, root, in->line, in->col, diags);
+            }
+            if (in->dst_local != MIR_NO_LOCAL) {
+                mir_origin_set_init(&env->ref_origin[in->dst_local]);
+                mir_origin_set_init(&env->elem_origin[in->dst_local]);
             }
             break;
 
@@ -1012,7 +1033,9 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                     const MirCallArg *src_arg = &in->args[hd->src_param];
                     MirOriginSet src_os;
                     collect_combined_origins(arena, env, src_arg->path.root_local, &src_os);
-                    if (src_os.count == 0) {
+                    const MirType *storage = mir_resolve_path_type(m, fn, &src_arg->path);
+                    if (src_os.count == 0 || (storage && storage->kind == MIR_TY_VEC &&
+                                              !env->ref_origin[src_arg->path.root_local].count)) {
                         MirOrigin o = {
                             .root_local = src_arg->path.root_local,
                             .access = MIR_ORIGIN_READ,
@@ -1033,9 +1056,10 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                             const MirCallArg *pa = &in->args[pi];
                             MirOriginSet arg_os;
                             collect_combined_origins(arena, env, pa->path.root_local, &arg_os);
-                            if (arg_os.count > 0) {
-                                mir_origin_set_union(arena, &ret_os, &arg_os);
-                            } else {
+                            mir_origin_set_union(arena, &ret_os, &arg_os);
+                            const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
+                            if (!arg_os.count || (storage && storage->kind == MIR_TY_VEC &&
+                                                  !env->ref_origin[pa->path.root_local].count)) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
                                     .access = MIR_ORIGIN_READ,
@@ -1051,9 +1075,10 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
                             const MirCallArg *pa = &in->args[single];
                             MirOriginSet arg_os;
                             collect_combined_origins(arena, env, pa->path.root_local, &arg_os);
-                            if (arg_os.count > 0) {
-                                mir_origin_set_union(arena, &ret_os, &arg_os);
-                            } else {
+                            mir_origin_set_union(arena, &ret_os, &arg_os);
+                            const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
+                            if (!arg_os.count || (storage && storage->kind == MIR_TY_VEC &&
+                                                  !env->ref_origin[pa->path.root_local].count)) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
                                     .access = MIR_ORIGIN_READ,
@@ -1124,7 +1149,13 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
         case MIR_OP_CMP:
         case MIR_OP_ENUM_TAG:
         case MIR_OP_SLICE_LEN:
+        case MIR_OP_VEC_CAPACITY:
         case MIR_OP_INTRINSIC:
+            if (emit_diags && in->has_src_path &&
+                (in->op == MIR_OP_VEC_CAPACITY || in->op == MIR_OP_SLICE_LEN)) {
+                check_not_suspended(fn, env, in->src_path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
+                check_lock_conflict(fn, env, la, &in->src_path, 0, MIR_NO_LOCAL, in->line, in->col, diags);
+            }
             if (in->dst_local != MIR_NO_LOCAL) {
                 MirOriginSet result;
                 mir_origin_set_init(&result);

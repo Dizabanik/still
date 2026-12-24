@@ -108,6 +108,8 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_VEC_NEW:       return "vec_new";
     case MIR_OP_VEC_PUSH:      return "vec_push";
     case MIR_OP_VEC_POP:       return "vec_pop";
+    case MIR_OP_VEC_RESERVE:   return "vec_reserve";
+    case MIR_OP_VEC_CAPACITY:  return "vec_capacity";
     case MIR_OP_LOAD:          return "load";
     case MIR_OP_STORE:         return "store";
     case MIR_OP_CHECKED_BINOP: return "checked_binop";
@@ -183,7 +185,7 @@ static void print_type(Buf *b, const MirType *t) {
     case MIR_TY_VIEW_SLICE:
         buf_printf(b, "%s slice<", access_name(t->access)); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VEC:
-        buf_printf(b, "Vec<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+        buf_printf(b, "vec("); print_type(b, t->inner); buf_printf(b, ")"); break;
     case MIR_TY_ARRAY:
         buf_printf(b, "[%llu]", (unsigned long long)t->array_len); print_type(b, t->inner); break;
     case MIR_TY_OPTION:

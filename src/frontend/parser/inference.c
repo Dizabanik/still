@@ -66,21 +66,28 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 				Type *inner=parser_deduce_node_type(p,n->data.call.args);
 				if (inner) { Type *result=arena_alloc(p->arena,sizeof(*result)); result->kind=TYPE_OPTION; result->inner=inner; return result; }
 			}
-			if ((!strcmp(name, "read_view") || !strcmp(name, "mut_view")) &&
+			if ((!strcmp(name, "read_ref") || !strcmp(name, "read_view") || !strcmp(name, "mut_view")) &&
 			    n->data.call.args && !n->data.call.args->next) {
 				Type *source = parser_deduce_node_type(p, n->data.call.args);
 				if (source && (source->kind == TYPE_REF || source->borrowed)) source = source->inner;
 				if (!source || source->kind == TYPE_PTR || source->kind == TYPE_AMP) return NULL;
 				Type *element = source;
-				if (source->kind == TYPE_ARRAY || source->kind == TYPE_VEC ||
-				    source->kind == TYPE_SLICE || source->kind == TYPE_HEAP || source->kind == TYPE_OWNER)
+				int is_ref = !strcmp(name, "read_ref");
+				if (!is_ref && (source->kind == TYPE_ARRAY || source->kind == TYPE_VEC ||
+				    source->kind == TYPE_SLICE || source->kind == TYPE_HEAP || source->kind == TYPE_OWNER))
 					element = source->inner;
 				Type *view = arena_alloc(p->arena, sizeof(*view));
-				view->kind = TYPE_SLICE;
-				view->origin_access = !strcmp(name, "mut_view") ? 2 : 1;
+				view->kind = is_ref ? TYPE_REF : TYPE_SLICE;
+				view->origin_access = is_ref ? 0 : (!strcmp(name, "mut_view") ? 2 : 1);
 				view->inner = element;
 				return view;
 			}
+            if (!strcmp(name, "vec_len") || !strcmp(name, "vec_capacity") ||
+                !strcmp(name, "vec_try_reserve") || !strcmp(name, "vec_empty")) {
+                Type *result = arena_alloc(p->arena, sizeof(*result));
+                result->kind = (!strcmp(name, "vec_len") || !strcmp(name, "vec_capacity")) ? TYPE_I64 : TYPE_BOOL;
+                return result;
+            }
             int signature=parser_select_signature(p,name,n->data.call.args);
             if (signature>=0) return parser_call_return_type(p,signature,n->data.call.args);
 		}
@@ -92,7 +99,7 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 				if (!ot->inner) break;
 				ot = ot->inner;
 			}
-			if ((ot->kind == TYPE_SLICE || ot->kind == TYPE_ARRAY) &&
+			if ((ot->kind == TYPE_SLICE || ot->kind == TYPE_ARRAY || ot->kind == TYPE_VEC) &&
 				n->data.member_access.member &&
 				strcmp(n->data.member_access.member, "len") == 0) {
 				Type *t = arena_alloc(p->arena, sizeof(Type));

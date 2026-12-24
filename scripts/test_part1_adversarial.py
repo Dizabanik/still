@@ -23,18 +23,18 @@ def main():
         tmp = Path(d)
 
         # --- Part 1 Required Adversarial Suite ---
-        # 1. UAF via `mut` borrow of outer Vec<TokenView> pushing a view of a local buffer
+        # 1. UAF via `mut` borrow of outer vec(TokenView) pushing a view of a local buffer
         r = run_still(
             ["--check-mir", "uaf.wky"], tmp,
             {
                 "uaf.wky": (
                     "view struct TokenView { []u8 text; }\n"
-                    "fn push_into(mut Vec<TokenView> out holds(src), Heap<u8> src) -> void {\n"
+                    "fn push_into(mut vec(TokenView) out holds(src), Heap<u8> src) -> void {\n"
                     "    []u8 v = read_view(src);\n"
                     "    vec_push(out, TokenView{text: v});\n"
                     "}\n"
                     "pub fn uaf() -> void {\n"
-                    "    Vec<TokenView> outer = vec_new();\n"
+                    "    vec(TokenView) outer = vec_new();\n"
                     "    {\n"
                     "        Heap<u8> local_buf = heap(8);\n"
                     "        with (mut outer as r) {\n"
@@ -54,7 +54,7 @@ def main():
             {
                 "self.wky": (
                     "pub fn bad() -> void {\n"
-                    "    Vec<[]u8> v = vec_new();\n"
+                    "    vec([]u8) v = vec_new();\n"
                     "    []u8 elem = read_view(v[0]);\n"
                     "    vec_push(v, elem);\n"
                     "}\n"
@@ -104,7 +104,7 @@ def main():
         # 5. arr.pair(i, j) rejected under @no_abort without proof of i != j; passes with @requires(i != j)
         pair_bad = (
             "@boundary\n"
-            "pub fn bad_pair(mut Vec<i32> arr, u64 i, u64 j) -> void {\n"
+            "pub fn bad_pair(mut vec(i32) arr, u64 i, u64 j) -> void {\n"
             "    with (mut arr.pair(i, j) as p) {}\n"
             "}\n"
         )
@@ -114,7 +114,7 @@ def main():
         pair_ok = (
             "@boundary\n"
             "@requires(i != j)\n"
-            "pub fn ok_pair(mut Vec<i32> arr, u64 i, u64 j) -> void {\n"
+            "pub fn ok_pair(mut vec(i32) arr, u64 i, u64 j) -> void {\n"
             "    with (mut arr.pair(i, j) as p) {}\n"
             "}\n"
         )
@@ -133,13 +133,13 @@ def main():
         )
         assert r.returncode != 0 and "strictly immutable" in r.stderr, r.stderr
 
-        # 7. Removed syntax loudly rejected: `read`, `slot(k)`, `mut` in `view struct`, `Vec<mut []u8>`
+        # 7. Removed syntax loudly rejected: `read`, `slot(k)`, `mut` in `view struct`, `vec(mut []u8)`
         rejected_syntax = [
             ("fn f(read []u8 x) -> void {}\n", "silent default"),
             ("fn f(read []u8 x, u32 n) -> void {}\n", "silent default"),
             ("view struct P { []u8 a slot(0); }\n", "slot(k)"),
             ("view struct M { mut []u8 a; }\n", "strictly read-only"),
-            ("fn f() -> void { Vec<mut []u8> v = vec_new(); }\n", "Vec<mut Elem> is forbidden"),
+            ("fn f() -> void { vec(mut []u8) v = vec_new(); }\n", "vec(mut Elem) is forbidden"),
             ("fn f([]u8 a) -> void { g(read a); }\n", "silent default"),
         ]
         for idx, (src, needle) in enumerate(rejected_syntax):

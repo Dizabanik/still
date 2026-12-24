@@ -247,7 +247,7 @@ static MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const 
         break;
     case TYPE_SET:
         mir_record_build_error(m, MIR_ERR_STRUCTURAL, line, fn_name,
-                               "legacy `set<T>` type has been removed; use `Vec<T>` or fixed arrays");
+                               "legacy `set<T>` type has been removed; use `vec(T)` or fixed arrays");
         res = mir_type_prim(m, MIR_TY_I64);
         break;
     case TYPE_HANDLE:
@@ -2174,7 +2174,7 @@ static uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_
                       !strcmp(cname, "borrow_interface") || !strcmp(cname, "box_interface"))) {
             char msg[256];
             snprintf(msg, sizeof(msg),
-                     "legacy builtin '%s' has been removed in wky_mir; use static `unique struct`, slices/views, or `Vec<T>`",
+                     "legacy builtin '%s' has been removed in wky_mir; use static `unique struct`, slices/views, or `vec(T)`",
                      cname);
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
             return MIR_NO_LOCAL;
@@ -2230,76 +2230,172 @@ static uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_
                 return dst;
             }
         }
-        if (cname && (!strcmp(cname, "read_view") || !strcmp(cname, "mut_view"))) {
+        if (cname && (!strcmp(cname, "read_ref") || !strcmp(cname, "read_view") || !strcmp(cname, "mut_view"))) {
+            MirPath p;
             if (!n->data.call.args || n->data.call.args->next) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "%s expects one argument", cname);
-                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
+                char message[128];
+                snprintf(message, sizeof(message), "%s expects one argument", cname);
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, message);
                 return MIR_NO_LOCAL;
             }
-            MirPath p;
-            if (lower_path(ctx, n->data.call.args, &p)) {
-                int is_mut = !strcmp(cname, "mut_view");
-                MirType *source = mir_path_type(ctx, &p);
-                if (source && source->kind == MIR_TY_VIEW_REF) source = source->inner;
-                if (!source || source->kind == MIR_TY_RAW_PTR) {
-                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                           "read_view and mut_view require storage with a known element type");
-                    return MIR_NO_LOCAL;
-                }
-                MirType *elem = source;
-                if (source->kind == MIR_TY_ARRAY || source->kind == MIR_TY_VEC ||
-                    source->kind == MIR_TY_VIEW_SLICE || source->kind == MIR_TY_HEAP ||
-                    source->kind == MIR_TY_OWNER)
-                    elem = source->inner;
-                MirType *vt = mir_type_view_slice(ctx->mod, is_mut ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
-                                                  elem);
-                uint32_t dst = new_temp(ctx, vt, line);
-                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                    .op = is_mut ? MIR_OP_LOAN_MUT : MIR_OP_SUBVIEW,
-                    .line = line, .dst_local = dst, .has_src_path = 1, .src_path = p
-                });
-                return dst;
+            if (!lower_path(ctx, n->data.call.args, &p)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "a view requires an addressable argument");
+                return MIR_NO_LOCAL;
             }
+            int is_mut = !strcmp(cname, "mut_view");
+            int is_ref = !strcmp(cname, "read_ref");
+            MirType *source = mir_path_type(ctx, &p);
+            if (source && source->kind == MIR_TY_VIEW_REF) {
+                if (!is_ref) p = mir_path_deref(ctx->arena, p);
+                source = source->inner;
+            }
+            if (!source || source->kind == MIR_TY_RAW_PTR) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "a view requires checked storage with a known element type");
+                return MIR_NO_LOCAL;
+            }
+            MirType *elem = source;
+            if (!is_ref && (source->kind == MIR_TY_ARRAY || source->kind == MIR_TY_VEC ||
+                source->kind == MIR_TY_VIEW_SLICE || source->kind == MIR_TY_HEAP ||
+                source->kind == MIR_TY_OWNER))
+                elem = source->inner;
+            MirType *vt = is_ref ? mir_type_view_ref(ctx->mod, MIR_ORIGIN_READ, elem)
+                : mir_type_view_slice(ctx->mod, is_mut ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ, elem);
+            uint32_t dst = new_temp(ctx, vt, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = is_ref ? MIR_OP_LOAN_READ : is_mut ? MIR_OP_LOAN_MUT : MIR_OP_SUBVIEW,
+                .line = line, .dst_local = dst, .has_src_path = 1, .src_path = p
+            });
+            return dst;
         }
-        if (cname && !strcmp(cname, "vec_new") && !n->data.call.args) {
+        if (cname && !strcmp(cname, "std_require_copyable_elements")) {
+            MirPath path;
+            const MirType *type = NULL;
+            if (n->data.call.args && !n->data.call.args->next && lower_path(ctx, n->data.call.args, &path))
+                type = mir_path_type(ctx, &path);
+            if (!type || type->kind != MIR_TY_VIEW_SLICE || !mir_type_is_copy(ctx->mod, type->inner))
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "sorting requires copyable element types");
+            return MIR_NO_LOCAL;
+        }
+        if (cname && (!strcmp(cname, "vec_new") || !strcmp(cname, "vec_with_capacity"))) {
+            ASTNode *capacity = n->data.call.args;
+            int sized = !strcmp(cname, "vec_with_capacity");
+            if ((sized && (!capacity || capacity->next)) || (!sized && capacity)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "vec.new takes no arguments and vec.with_capacity takes one capacity");
+                return MIR_NO_LOCAL;
+            }
             MirType *vt = (expected_ty && expected_ty->kind == MIR_TY_VEC) ? expected_ty
                           : ((ty->kind == MIR_TY_VEC) ? ty : mir_type_vec(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_U8)));
+            if (sized && (!expected_ty || expected_ty->kind != MIR_TY_VEC) && ty->kind != MIR_TY_VEC) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "vec.with_capacity needs an expected vec(element) type");
+                return MIR_NO_LOCAL;
+            }
             uint32_t dst = new_temp(ctx, vt, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_VEC_NEW, .line = line, .dst_local = dst
             });
+            if (sized) {
+                MirType *i64 = mir_type_prim(ctx->mod, MIR_TY_I64);
+                uint32_t count = lower_expr_as(ctx, capacity, i64);
+                if (count == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                if (!is_int_type(ctx->fn->locals[count].type)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "vec capacity must be an integer");
+                    return MIR_NO_LOCAL;
+                }
+                if (!mir_types_equal(ctx->fn->locals[count].type, i64))
+                    count = checked_conversion(ctx, mir_path_local(count), i64, line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_VEC_RESERVE, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_dst_path = 1, .dst_path = mir_path_local(dst),
+                    .has_src_path = 1, .src_path = mir_path_local(count)
+                });
+            }
             return dst;
         }
-        if (cname && !strcmp(cname, "vec_push") && n->data.call.args && n->data.call.args->next &&
-            !n->data.call.args->next->next) {
-            MirPath vp, ep;
-            if (lower_path(ctx, n->data.call.args, &vp)) {
-                MirType *vty = mir_path_type(ctx, &vp);
-                MirType *ety = (vty && vty->inner) ? vty->inner : NULL;
-                if (!lower_path(ctx, n->data.call.args->next, &ep)) {
-                    uint32_t tmp = lower_expr_as(ctx, n->data.call.args->next, ety);
-                    ep = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
-                }
-                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                    .op = MIR_OP_VEC_PUSH, .line = line, .dst_local = MIR_NO_LOCAL,
-                    .has_dst_path = 1, .dst_path = vp, .has_src_path = 1, .src_path = ep
-                });
+        if (cname && (!strcmp(cname, "vec_push") || !strcmp(cname, "vec_pop") ||
+                      !strcmp(cname, "vec_len") || !strcmp(cname, "vec_capacity") ||
+                      !strcmp(cname, "vec_empty") || !strcmp(cname, "vec_reserve") ||
+                      !strcmp(cname, "vec_try_reserve"))) {
+            int push = !strcmp(cname, "vec_push");
+            int pop = !strcmp(cname, "vec_pop");
+            int fallible = !strcmp(cname, "vec_try_reserve");
+            int reserve = fallible || !strcmp(cname, "vec_reserve");
+            ASTNode *receiver = n->data.call.args;
+            ASTNode *argument = receiver ? receiver->next : NULL;
+            MirPath vp;
+            if ((push || reserve) != !!argument || (argument && argument->next) ||
+                !lower_path(ctx, receiver, &vp)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "vec operation requires an addressable receiver and the correct number of arguments");
                 return MIR_NO_LOCAL;
             }
-        }
-        if (cname && !strcmp(cname, "vec_pop") && n->data.call.args && !n->data.call.args->next) {
-            MirPath vp;
-            if (lower_path(ctx, n->data.call.args, &vp)) {
-                MirType *vty = mir_path_type(ctx, &vp);
-                MirType *ety = (vty && vty->inner) ? vty->inner : ty;
-                uint32_t dst = new_temp(ctx, ety, line);
+            MirType *vt = mir_path_type(ctx, &vp);
+            if (vt && vt->kind == MIR_TY_VIEW_REF) {
+                vp = mir_path_deref(ctx->arena, vp);
+                vt = vt->inner;
+            }
+            if (!vt || vt->kind != MIR_TY_VEC || !vt->inner || vt->inner->kind == MIR_TY_VOID) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "vec operation requires a vec with a concrete element type");
+                return MIR_NO_LOCAL;
+            }
+            if (push || reserve) {
+                MirPath operand;
+                if (reserve || !lower_path(ctx, argument, &operand)) {
+                    MirType *type = reserve ? mir_type_prim(ctx->mod, MIR_TY_I64) : vt->inner;
+                    uint32_t value = lower_expr_as(ctx, argument, type);
+                    if (value == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                    if (reserve) {
+                        if (!is_int_type(ctx->fn->locals[value].type)) {
+                            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                                   "vec capacity must be an integer");
+                            return MIR_NO_LOCAL;
+                        }
+                        if (!mir_types_equal(ctx->fn->locals[value].type, type))
+                            value = checked_conversion(ctx, mir_path_local(value), type, line);
+                    }
+                    operand = mir_path_local(value);
+                }
+                if (push) {
+                    const MirType *source = mir_path_type(ctx, &operand);
+                    if (source && !mir_types_equal(source, vt->inner) &&
+                        (is_int_type(source) || is_float_type(source)) &&
+                        (is_int_type(vt->inner) || is_float_type(vt->inner))) {
+                        operand = mir_path_local(checked_conversion(ctx, operand, vt->inner, line));
+                    }
+                }
+                uint32_t dst = fallible ? new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line) : MIR_NO_LOCAL;
                 mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                    .op = MIR_OP_VEC_POP, .line = line, .dst_local = dst,
-                    .has_src_path = 1, .src_path = vp
+                    .op = reserve ? MIR_OP_VEC_RESERVE : MIR_OP_VEC_PUSH, .line = line, .dst_local = dst,
+                    .has_dst_path = 1, .dst_path = vp, .has_src_path = 1, .src_path = operand
                 });
                 return dst;
             }
+            MirType *i64 = mir_type_prim(ctx->mod, MIR_TY_I64);
+            uint32_t dst = new_temp(ctx, pop ? vt->inner : i64, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = pop ? MIR_OP_VEC_POP : !strcmp(cname, "vec_capacity") ? MIR_OP_VEC_CAPACITY : MIR_OP_SLICE_LEN,
+                .line = line, .dst_local = dst, .has_src_path = 1, .src_path = vp
+            });
+            if (!strcmp(cname, "vec_empty")) {
+                uint32_t zero = new_temp(ctx, i64, line);
+                uint32_t empty = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CONST_INT, .line = line, .dst_local = zero
+                });
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CMP, .sub_op = MIR_CMP_EQ, .line = line, .dst_local = empty,
+                    .has_src_path = 1, .src_path = mir_path_local(dst),
+                    .has_src2_path = 1, .src2_path = mir_path_local(zero)
+                });
+                return empty;
+            }
+            return dst;
         }
         if (cname && (!strcmp(cname, "lock_acquire") || !strcmp(cname, "lock_release")) &&
             n->data.call.args) {
@@ -3170,7 +3266,7 @@ static uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_
     case NODE_SET_LITERAL:
     case NODE_SET_POUR:
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "legacy `set`/`pour` syntax has been removed; use `Vec<T>`");
+                               "legacy `set`/`pour` syntax has been removed; use `vec(T)`");
         return MIR_NO_LOCAL;
     case NODE_FILTER:
     case NODE_PRESS:
@@ -4300,7 +4396,7 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
     case NODE_SET_LITERAL:
     case NODE_SET_POUR:
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "legacy `set`/`pour` syntax has been removed; use `Vec<T>`");
+                               "legacy `set`/`pour` syntax has been removed; use `vec(T)`");
         break;
     default:
         lower_expr(ctx, n);

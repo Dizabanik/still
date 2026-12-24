@@ -194,7 +194,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ("@boundary\n@abort_on_oom\npub fn f() -> void {}\n", "@abort_on_oom"),
             ("@experiment(expires = \"2020-01-01\")\npub fn f() -> void {}\n", "expired on 2020-01-01"),
             ("@boundary\n@effects(alloc)\npub fn f() -> owner<u8> { return own(4); }\n", "@fallible_alloc"),
-            ("@boundary\npub fn f() -> void { Vec<u8> v = vec_new(); }\n", "@effects(pure)"),
+            ("@boundary\npub fn f() -> void { vec(u8) v = vec_new(); }\n", "@effects(pure)"),
         ]
         for idx, (src, needle) in enumerate(strict_cases):
             r = run_still(["--strict-cert", "--today", "2026-12-19", "c.wky"], tmp, {"c.wky": src})

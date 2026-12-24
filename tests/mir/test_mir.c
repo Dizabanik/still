@@ -296,7 +296,7 @@ static void test_origins_vec_views_and_boundaries(void) {
         assert_ok(m, collect, "collect_decl");
     }
 
-    /* 1. Multi-owner Vec<TokenView>: locks BOTH input and other; NLL unlocks after last use */
+    /* 1. Multi-owner vec(TokenView): locks BOTH input and other; NLL unlocks after last use */
     {
         MirFunc *fn = mir_add_func(m, "multi_owner_vec_bad", i32, 1);
         uint32_t in1 = mir_add_local(m, fn, "in1", own_u8, 1, MIR_MODE_TAKE, 1);
@@ -475,7 +475,9 @@ static void test_origins_vec_views_and_boundaries(void) {
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_ALLOC, .dst_local = local_buf, .int_imm = 8 });
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_SUBVIEW, .dst_local = view_l, .has_src_path = 1, .src_path = mir_path_local(local_buf) });
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_LOAN_MUT, .dst_local = r, .has_src_path = 1, .src_path = mir_path_local(outer), .is_scoped_suspend = 1 });
-        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_PUSH, .line = 5, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1, .dst_path = mir_path_local(r), .has_src_path = 1, .src_path = mir_path_local(view_l) });
+        mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_PUSH, .line = 5, .dst_local = MIR_NO_LOCAL, .has_dst_path = 1,
+                                     .dst_path = mir_path_deref(&a, mir_path_local(r)),
+                                     .has_src_path = 1, .src_path = mir_path_local(view_l) });
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_END_SCOPE, .line = 6, .dst_local = r });
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_END_SCOPE, .line = 6, .dst_local = local_buf });
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_POP, .line = 7, .dst_local = popped, .has_src_path = 1, .src_path = mir_path_local(outer) });
@@ -497,7 +499,7 @@ static void test_origins_vec_views_and_boundaries(void) {
         assert_err(m, fn, MIR_ERR_EXCLUSIVITY, "scoped_suspend_bad");
     }
 
-    /* 8. Vec<mut Elem> rejected unconditionally under read-only view law */
+    /* 8. vec(mut Elem) rejected unconditionally under read-only view law */
     {
         MirFunc *fn = mir_add_func(m, "vec_mut_forbidden", i32, 1);
         uint32_t out = mir_add_local(m, fn, "out", vec_m, 0, MIR_MODE_COPY, 1);

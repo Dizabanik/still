@@ -832,7 +832,7 @@
     {
       "id": "generic-destructor-after-conditional-move",
       "kind": "run",
-      "source": "i32 drops;\ni32 sum;\nstruct Marker(T) { T id; }\nimpl Marker(T) { @destroy fn void finish(self*) { drops += 1; sum += (i32)self.id; } }\nfn void exercise(bool consume) {\n    Marker(i32) marker = {id: 0};\n    if (consume) { let moved = move(marker); release(moved); }\n}\nfn main() {\n    exercise(true);\n    exercise(false);\n    {\n        Vec<Marker(i64)> values = vec_new();\n        vec_push(values, Marker(i64){id:7});\n        vec_push(values, Marker(i64){id:8});\n    }\n    println(\"{drops} {sum}\");\n    return 0;\n}\n",
+      "source": "i32 drops;\ni32 sum;\nstruct Marker(T) { T id; }\nimpl Marker(T) { @destroy fn void finish(self*) { drops += 1; sum += (i32)self.id; } }\nfn void exercise(bool consume) {\n    Marker(i32) marker = {id: 0};\n    if (consume) { let moved = move(marker); release(moved); }\n}\nfn main() {\n    exercise(true);\n    exercise(false);\n    {\n        vec(Marker(i64)) values = vec_new();\n        vec_push(values, Marker(i64){id:7});\n        vec_push(values, Marker(i64){id:8});\n    }\n    println(\"{drops} {sum}\");\n    return 0;\n}\n",
       "stdout": "4 15\n"
     },
     {
@@ -862,7 +862,7 @@
     {
       "id": "lifecycle-managed-allocation-and-erasure",
       "kind": "run",
-      "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn generic(T) i32 read_owned(take T value) where T: Readable {\n    return value.read();\n}\nfn main() {\n    {\n        Vec<Cell> cells = vec_new();\n        vec_push(cells, Cell{id:1});\n        vec_push(cells, Cell{id:3});\n        cells[0] = Cell{id:2};\n        Cell kept = vec_pop(cells);\n        Cell removed = vec_pop(cells);\n        release(removed);\n        vec_push(cells, move(kept));\n        vec_push(cells, Cell{id:4});\n        Cell tail = vec_pop(cells);\n        release(tail);\n    }\n    { Cell scoped = {id:5}; }\n    Cell last = {id:6};\n    println(\"{read_owned(take last)}\");\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn generic(T) i32 read_owned(take T value) where T: Readable {\n    return value.read();\n}\nfn main() {\n    {\n        vec(Cell) cells = vec_new();\n        vec_push(cells, Cell{id:1});\n        vec_push(cells, Cell{id:3});\n        cells[0] = Cell{id:2};\n        Cell kept = vec_pop(cells);\n        Cell removed = vec_pop(cells);\n        release(removed);\n        vec_push(cells, move(kept));\n        vec_push(cells, Cell{id:4});\n        Cell tail = vec_pop(cells);\n        release(tail);\n    }\n    { Cell scoped = {id:5}; }\n    Cell last = {id:6};\n    println(\"{read_owned(take last)}\");\n    println(\"{trace}\");\n    return 0;\n}\n",
       "stdout": "6\n124356\n"
     },
     {

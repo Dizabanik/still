@@ -7,7 +7,7 @@ needs access to it.
 | --- | --- |
 | `[N]T` | Fixed-length inline storage. |
 | `owner<T>` | Own a heap allocation of elements. |
-| `Vec<T>` | Own a growable buffer. Use `vec_new`, `vec_push` and `vec_pop`. |
+| `vec(T)` | Own a growable buffer. Use `vec_new`, `vec_push` and `vec_pop`. |
 | `Heap<T>` | Own heap storage for copyable elements. |
 | `[]T`, `ref<T>` | Borrow a range or a single value from live storage. |
 | `unique struct` or a struct with a destructor | Move a record and its cleanup responsibility together. |
