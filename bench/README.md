@@ -6,17 +6,15 @@ C and Rust sources for each invocation.
 
 ```sh
 python3 scripts/bench.py --list
-python3 scripts/bench.py --still build-cmake/still --filter runtime_mix \
-  --quick --verify-only --sanitize-c
-python3 scripts/bench.py --still build-cmake/still --filter runtime_mix \
+cmake --build build-cmake --target bench-verify
+python3 scripts/bench.py --still build-cmake/still \
   --runs 9 --warmups 2 --json build-cmake/bench.json
 ```
 
-`runtime_mix` passes the quick correctness check on the current
-compiler. The other five matched workloads still need updates to their
-Whisky fixtures for MIR's read-only slices or definite initialization
-rules. `bench-verify` runs the whole matched set and currently reports
-those failures.
+`bench-verify` checks all six matched workloads against their oracles
+with quick inputs and untimed C sanitizer builds. The Whisky fixtures
+initialize inline buffers before use and retain active-range checks
+where the logical length is smaller than the buffer.
 
 ## Read the timing
 

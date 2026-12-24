@@ -10,14 +10,16 @@ unsafe fn i64 input(i32 arg) {
 
 unsafe fn i32 main() {
     i64 rounds=input(1); i64 state=input(2); i64 n=input(3);
-    [4096]i64 data;
+    [4096]i64 data = {};
+    if (n < 1 || n > (i64)data.len) { return 1; }
     for (i64 i=0; i<4096; i+=1) { data[i]=(i*17+state)&65535; }
-    []i64 view=data[0..n]; i64 acc=0;
+    i64 acc=0;
     for (i64 r=0; r<rounds; r+=1) {
         state=(state*1103515245+12345)&2147483647;
         i64 index=state%n;
-        view[index]=(view[index]*3+r)&65535;
-        acc=(acc+view[index])&2147483647;
+        if (index < 0 || index >= n) { return 1; }
+        data[index]=(data[index]*3+r)&65535;
+        acc=(acc+data[index])&2147483647;
     }
     println("{acc} {state}"); return 0;
 }
