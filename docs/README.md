@@ -1,47 +1,53 @@
 # Whisky documentation
 
-Whisky is a systems programming language that compiles ahead of time to native machine code using LLVM. Its compiler is `still`, and source files use the `.wky` extension.
+Still uses MIR for regular builds and `--check`. The compiler checks
+ownership and view lifetimes on this path and can prove annotated
+function contracts. [Install still](getting-started/installation.md) ·
+[Build your first program](getting-started/hello-world.md)
 
-The language provides direct memory control through explicit pointers and stack structures, alongside managed owners, bounded references, arenas, and stability scopes.
+## Write and verify MIR code
 
-## Design goals
+- [Build and inspect MIR](compiler-and-toolchain/mir.md) for parameter access, ownership transfers and views.
+- [Contracts and verification](compiler-and-toolchain/verification.md) for writing contracts, interpreting solver results, and checking Lean and object artifacts.
+- [Review safety and proof evidence](compiler-and-toolchain/reviewing-safety.md) for reviewing call boundaries, specification changes and proof coverage.
+- [Command-line reference](compiler-and-toolchain/cli-reference.md) to choose between checking source, building a binary and checking an artifact.
 
-1. Efficient machine code: Whisky generates native code directly through LLVM, supporting optimizations such as link-time optimization and loop vectorization.
-2. Explicit syntax: The grammar avoids hidden control flow, background garbage collection, and silent heap allocations.
-3. Structured memory management: The type system distinguishes owned heap buffers (`owner<T>`) from bounded views (`ref<T>`), tracking ownership transfers statically and validating references at runtime.
-4. Predictable compiler tooling: Single-pass type deduction, deterministic grammar, stable error codes (`E0001` to `E0010`), and machine-readable JSON diagnostic output.
+## Learn the language
 
-## Documentation index
+| Topic | What it covers |
+| --- | --- |
+| [Bindings and types](language-guide/basic-types-and-variables.md) | Declarations, literals, arithmetic, conversions, and `orbit` |
+| [Functions and operators](language-guide/functions-and-operators.md) | Calls, effects, attributes, and operator methods |
+| [Control flow](language-guide/control-flow.md) | Branches, loops, matches, and `defer` |
+| [Arrays and slices](language-guide/slices-and-arrays.md) | Inline storage, index checks, and subranges |
+| [Tuples and destructuring](language-guide/tuples-and-destructuring.md) | Multiple return values and binding patterns |
+| [Structs and methods](language-guide/structs-methods-and-impls.md) | Initialization, receivers, embedding, lifecycle, and static interfaces |
+| [Enums and tagged unions](language-guide/enums-and-tagged-unions.md) | Variants, patterns, and owned payloads |
+| [Generics](language-guide/generics.md) | Generic functions and structs, bounds, and associated types |
+| [Memory](language-guide/memory-and-errors.md) | Owners, borrowed views, and raw pointers |
+| [Typed errors](language-guide/typed-errors.md) | Options, results, propagation, and handlers |
+| [Send values across threads](language-guide/coroutines-and-channels.md) | Transferring ownership and checking sendability |
+| [Formatted printing](language-guide/formatted-io.md) | Interpolation, width, precision, and byte strings |
 
-### 1. Vision and architecture
-* [Vision and roadmap](vision-and-roadmap.md): Design principles, anti-goals, and proposed numerical and compute extensions.
+## Library and native code
 
-### 2. Getting started
-* [Installation and toolchain setup](getting-started/installation.md): Building the compiler from source, required dependencies, and environment setup.
-* [Hello world](getting-started/hello-world.md): Writing, compiling, and running your first Whisky program.
+- [Streams](stdlib/std-io.md)
+- [Process arguments and exit](stdlib/std-process.md)
+- [C library calls](stdlib/stdc.md)
+- [Text, files, and math](stdlib/text-fs-math.md)
+- [C ABI and C++ linking](design/c-cpp-interop.md)
 
-### 3. Language guide
-* [Basic types and variables](language-guide/basic-types-and-variables.md): Primitive scalar types, constants, variable declarations, and derived bindings (`orbit`).
-* [Control flow](language-guide/control-flow.md): Conditionals (`if`/`else`), loops (`while`, range `for`), `match` statements, and scoped cleanup (`defer`).
-* [Functions and operator overloading](language-guide/functions-and-operators.md): Function declarations, multi-return values, `pure fn`, unsafe boundaries, and operator overloading.
-* [Structs, methods, and impls](language-guide/structs-methods-and-impls.md): Struct declarations, field access, `impl` blocks, `self`/`self*` receivers, associated functions, and struct embedding.
-* [Tuples and destructuring](language-guide/tuples-and-destructuring.md): First-class tuples, positional indexing, and pattern destructuring for tuples, structs, and arrays.
-* [Generics and monomorphization](language-guide/generics.md): Parameterized generic structs, generic `impl` blocks, and compile-time monomorphization.
-* [Enums and tagged unions](language-guide/enums-and-tagged-unions.md): Variant declarations, payload storage, exhaustive pattern matching, and memory layout.
-* [Slices and arrays](language-guide/slices-and-arrays.md): Fixed-size arrays, non-owning slices (`[]T`), slicing syntax, and bounds-checking policies.
-* [Ownership, raw access, and typed errors](language-guide/memory-and-errors.md): Managed owners (`owner<T>`), references (`ref<T>`), arenas, unsafe operations, options, results, and `filter`/`dregs` blocks.
-* [Coroutines and channels](language-guide/coroutines-and-channels.md): Cooperative stackless tasks (`brew`/`sip`/`drop`), managed channel rings, and `select` expressions.
-* [Formatted I/O](language-guide/formatted-io.md): String interpolation, format specifiers, and compile-time desugared printing.
+## Build tools
 
-### 4. Standard library
-* [`stdc`: Native C runtime](stdlib/stdc.md): C standard library function declarations and foreign function calls.
-* [`std.io`: Stream output](stdlib/std-io.md): Standard output and standard error writing functions.
-* [`std.process`: Process metadata](stdlib/std-process.md): Command-line argument access and process termination.
+- [Imports, manifests, and separate compilation](compiler-and-toolchain/projects-and-modules.md)
+- [Diagnostics](compiler-and-toolchain/diagnostics-and-errors.md)
+- [Optimization and benchmarking](compiler-and-toolchain/performance-guide.md)
 
-### 5. Compiler and toolchain
-* [Compiler CLI reference](compiler-and-toolchain/cli-reference.md): Command-line options for `still`, optimization settings, diagnostic modes, and formatting flags.
-* [Diagnostics and error codes](compiler-and-toolchain/diagnostics-and-errors.md): Compiler error code catalog (`E0001` to `E0010`), warnings, and terminal formatting.
-* [Performance and benchmarks](compiler-and-toolchain/performance-guide.md): Matched workload suite, measurement methodology, and testing harnesses.
+## Work on the compiler
 
-### 6. Design proposals
-* [C and C++ interoperability proposal](design/c-cpp-interop.md): Prospective design for bidirectional C and C++ header import and symbol export.
+- [Implementation status](../IMPLEMENTATION.md)
+- [Project direction](vision-and-roadmap.md)
+- [Compiler source map](compiler-and-toolchain/source-architecture.md)
+- [Struct and interface tests](compiler-and-toolchain/struct-readiness.md)
+- [OS-thread concurrency checks](design/concurrency-and-threads.md)
+- [Test harness](../tests/README.md)

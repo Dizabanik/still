@@ -1,262 +1,70 @@
 # Control flow
 
-Whisky provides conditional branching, loops, pattern matching, and deterministic scope cleanup.
-
-## Conditionals: `if` and `else`
-
-Conditionals evaluate boolean expressions. Parentheses around conditions and brace-delimited blocks are required:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    let score = 85;
-
-    if (score >= 90) {
-        println("Grade: A");
-    } else if (score >= 80) {
-        println("Grade: B");
-    } else {
-        println("Grade: C");
-    }
-
-    return 0;
-}
-```
+Use `if (condition) { ... }`, optionally followed by `else if` or `else`.
+`&&` stops at a false left operand, and `||` stops at a true left operand.
+Use `condition ? yes : no` to select a value. Only the selected branch runs.
 
 ## Loops
 
-### While loops
-
-The `while` loop executes its block as long as its condition evaluates to `true`:
-
 ```wky
-import stdc;
-
 fn i32 main() {
-    let i = 0;
-    let sum = 0;
-
-    while (i < 10) {
-        sum += i;
-        i += 1;
+    [4]i32 values = {10, 20, 30, 40};
+    i32 total = 0;
+    for (i in 0..values.len) {
+        if (values[i] == 20) { continue; }
+        total += values[i];
     }
-
-    println("sum={sum}");
+    println("{total}");
     return 0;
 }
 ```
 
-### Range-based loops
+| Form | What it does |
+| --- | --- |
+| `while (condition) { ... }` | Tests the condition before each iteration. |
+| `for (i in start..end) { ... }` | Visits integer indices up to but excluding `end`. Write `..=` to include it. |
+| `for (value in items) { ... }` | Visits elements of an array or slice. |
+| `batch (value in items) { ... }` | Uses the collection-iteration form directly. |
+| `for (let i = 0; i < n; i += 1) { ... }` | Runs an initializer, a condition test, and a step after each iteration. |
 
-Whisky supports half-open ranges (`start..end`, representing `[start, end)`) and inclusive ranges (`start..=end`, representing `[start, end]`):
+`break` exits the loop. `continue` proceeds to its next iteration, including
+the step for a three-part `for`.
 
-```wky
-import stdc;
+## Match and switch
 
-fn i32 main() {
-    let total_half = 0;
-    for (i in 0..10) {
-        total_half += i;
-    }
-
-    let total_incl = 0;
-    for (i in 0..=10) {
-        total_incl += i;
-    }
-
-    println("half={total_half} incl={total_incl}");
-    return 0;
-}
-```
-
-### Collection and slice iteration
-
-A `for` loop iterates directly over fixed-size arrays and slices:
+A `match` chooses one arm. It can execute a block or produce a value. Use
+`else` for a fallback. A value-producing match must cover the possible inputs.
 
 ```wky
-import stdc;
-
-fn i32 main() {
-    [5]i32 values = {10, 20, 30, 40, 50};
-    let acc = 0;
-
-    for (v in values) {
-        acc += v;
-    }
-
-    println("acc={acc}");
-    return 0;
-}
-```
-
-### C-style for loops
-
-Three-part `for` loops are also supported:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    let count = 0;
-    for (let i = 0; i < 5; i += 1) {
-        count += i;
-    }
-    println("count={count}");
-    return 0;
-}
-```
-
-### Batch iteration
-
-The `batch` statement provides zero-copy iteration across contiguous buffers:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    [4]i32 items = {1, 2, 3, 4};
-    let total = 0;
-
-    batch (item in items) {
-        total += item;
-    }
-
-    println("total={total}");
-    return 0;
-}
-```
-
-## Pattern matching: `match`
-
-The `match` construct supports exhaustive pattern matching over integer values, enum variants, and tagged union payloads. A match can act as a statement or as an expression that returns a value:
-
-```wky
-import stdc;
-
-enum State {
-    Idle,
-    Running,
-    Finished,
-}
-
-fn i32 main() {
-    let s = State.Running;
-
-    match s {
-        State.Idle => {
-            println("State is Idle");
-        }
-        State.Running => {
-            println("State is Running");
-        }
-        State.Finished => {
-            println("State is Finished");
-        }
-    }
-
-    let code = match s {
-        State.Idle => 0,
-        State.Running => 1,
-        State.Finished => 2,
-    };
-
-    println("code={code}");
-    return 0;
-}
-```
-
-If variants are not exhaustively covered, an `else` branch must be provided:
-
-```wky
-let description = match code {
-    1 => "active",
-    else => "inactive",
+let label = match count {
+    0 => "empty",
+    1 => "one",
+    else => "many",
 };
 ```
 
-## Scoped cleanup: `defer`
+For tagged values, a match can bind [the selected variant's payload](enums-and-tagged-unions.md).
+C-style `switch (value)` uses `case constant:` and `default:`. Its cases
+fall through unless control leaves the case. A `break` inside the switch
+exits the switch.
 
-The `defer` statement schedules a statement or block to execute when the enclosing lexical scope exits. Execution occurs on normal return, loop break or continue, block exit, and error propagation.
+## Scope cleanup
 
-Multiple `defer` actions execute in reverse order of declaration (last in, first out):
+`defer` runs at the end of the enclosing scope, including on early return,
+`break`, `continue`, or typed error propagation out of that scope.
+Each loop iteration has its own body scope. Deferred actions run in reverse
+registration order.
 
 ```wky
-import stdc;
-
-fn void run_work() {
-    println("start");
-    defer println("cleanup 1");
-    defer println("cleanup 2");
-    println("work done");
-}
-
 fn i32 main() {
-    run_work();
+    i32 count = 1;
+    defer(count) { println("captured: {count}"); }
+    defer { println("current: {count}"); }
+    count = 2;
     return 0;
 }
 ```
 
-Output:
-```
-start
-work done
-cleanup 2
-cleanup 1
-```
-
-### Value capture in defer
-
-By default, a defer block accesses enclosing variables by reference at the moment the defer executes. Specifying capture variables in parentheses (`defer(x)`) evaluates and copies those values at the point the defer is scheduled:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    i32 a = 100;
-    i32 b = 200;
-
-    defer(a) {
-        println("captured a={a}");
-    }
-    defer {
-        println("live b={b}");
-    }
-
-    a = 111;
-    b = 222;
-    return 0;
-}
-```
-
-Output:
-```
-live b=222
-captured a=100
-```
-
-### Defer in loops and blocks
-
-`defer` binds to the nearest enclosing block scope. In a loop, deferred operations run at the end of each iteration:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    for (i in 0..3) {
-        defer println("end iter {i}");
-        println("begin iter {i}");
-    }
-    return 0;
-}
-```
-
-Output:
-```
-begin iter 0
-end iter 0
-begin iter 1
-end iter 1
-begin iter 2
-end iter 2
-```
+This prints `current: 2` followed by `captured: 1`. A capture list copies
+the listed values when the defer is registered. Ordinary references to
+enclosing bindings read their values when the defer runs.

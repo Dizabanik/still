@@ -1,55 +1,51 @@
-# Performance and benchmarks
+# Optimization and benchmarks
 
-Whisky compiles to native machine code through LLVM. Performance varies with workload, target platform, and optimization flags. This repository establishes no broad speed ranking against C or Rust.
-
-## Matched comparisons
-
-The benchmark driver in `scripts/bench.py` builds Whisky, C, and Rust implementations from source on each invocation. Matched workloads compare equivalent algorithms and memory layouts against independent Python output oracles.
-
-The test harness validates boundary conditions and the full timed input before recording execution samples. It alternates execution order, reporting individual samples, median, median absolute deviation (MAD), compiler versions, and binary checksums.
+The ordinary compiler uses LLVM with `-O2` by default. Change the
+optimization level with `-O0` through `-O3`. Benchmark the flags you
+intend to ship, including bounds checks. If you need to inspect emitted
+code, give its artifacts explicit paths.
 
 ```sh
-# Correctness verification with C address and undefined behavior sanitizers:
-python3 scripts/bench.py --still build-cmake/still \
-  --quick --verify-only --sanitize-c --json build-cmake/verified.json
-
-# Measurements on an idle system:
-python3 scripts/bench.py --still build-cmake/still \
-  --runs 9 --warmups 2 --json build-cmake/measurements.json
+mkdir -p build
+still -O3 --emit-ir build/program.ll \
+  --optimization-report=build/opt.json program.wky -o build/program
 ```
 
-### Reviewed matched workloads
+The optimization report counts static IR operations before and after the
+passes and can track tagged operations per source site. Use timings or
+a runtime profiler when you need execution counts.
 
-* `runtime_mix`: Runtime-seeded scalar recurrence with carried loop dependencies and bounded 64-bit integer arithmetic.
-* `dynamic_gather`: Checked random read, modify, and write operations across an initialized 4096-slot buffer with varying active lengths.
-* `indexed_graph`: In-place mutation during dependent traversal across inline graph nodes.
-* `overlap_views`: Sequential updates through overlapping slice views of the same buffer.
-* `matrix4`: 4x4 integer matrix and vector recurrence with explicit output buffers.
-* `ring_pipeline`: Three capacity-64 batch buffers executing an identical single-thread pipeline schedule.
+## Profile-guided optimization
 
-Byte-exact stdout comparison is standard across workloads. When floating-point rounding differs across platforms, workloads specify bounded absolute error tolerances.
-
-### Historical benchmarks
-
-The historical test suite (`b1` to `b16` and `bench2`) provides differential regression coverage. These tests do not establish comparative language speed rankings:
-* `b6_chan` compares cooperative Whisky coroutines with C `ucontext` switches and Rust operating system threads. Different scheduling mechanisms cannot be treated as equivalent costs.
-* `b14_format` measures standard formatting routines and stdout buffer flush policies.
-* `b4_reductions` contains loop-invariant operations that optimizers can hoist depending on compilation flags.
-* Prior published numbers from earlier compiler versions do not apply to revised sources.
-
-## Managed memory and compiler tooling suites
-
-Specialized harnesses test managed memory performance, ownership costs, and compiler driver throughput:
-
-* `bench_memory.py`: Tests bounded reference lookups and stability scope pins (`stable`), comparing checked reference overhead against sanitized C implementations.
-* `bench_owners.py`: Measures allocation, cloning, transfer, and drop cycles for complex ownership graphs.
-* `bench_semantics.py`: Verifies typed result propagation, enum payload matching, and single-threaded channel transfers.
-* `bench_tools.py`: Tests `still` compilation throughput, syntax check speeds (`--check`), and code formatting (`--format`).
-
-Run the automated correctness verification script:
+Use Clang and `llvm-profdata` from the same LLVM 21 toolchain.
+Build an instrumented executable, run representative inputs, then merge
+the collected raw profile.
 
 ```sh
-bash scripts/ci/verify_benchmarks.sh build-cmake
+still --pgo-gen --emit-obj build/instrumented.o \
+  program.wky -o build/instrumented
+LLVM_PROFILE_FILE=build/run.profraw ./build/instrumented
+llvm-profdata merge -output=build/run.profdata build/run.profraw
+still -O3 --pgo-use=build/run.profdata --emit-obj build/program.o \
+  program.wky -o build/program
 ```
 
-Continuous integration runs this check as a correctness gate rather than measuring execution speed on shared virtual machines.
+## Compare equivalent workloads
+
+The matched benchmark runner rebuilds Whisky, C and Rust implementations
+and checks their results against independent oracles. It records individual
+samples, medians, median absolute deviations, toolchain details and
+artifact hashes. Use `--verify-only` for validation and run measurements
+separately on an idle host.
+
+```sh
+python3 scripts/bench.py --still build-cmake/still \
+  --filter runtime_mix --quick --verify-only --sanitize-c --json build-cmake/verified.json
+python3 scripts/bench.py --still build-cmake/still \
+  --filter runtime_mix --runs 9 --warmups 2 --json build-cmake/measurements.json
+```
+
+A comparison applies to the reported workload and configuration. Historical
+cases can differ in scheduling, bounds checks or buffering policy. The
+[benchmark guide](../../bench/README.md) lists the matched workloads,
+measurement controls and specialized harnesses.

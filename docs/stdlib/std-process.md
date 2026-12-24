@@ -1,65 +1,25 @@
-# Standard library: `std.process`
+# Process arguments and exit
 
-The `std.process` module provides access to process execution arguments and process termination.
-
-## Command-line arguments
-
-Whisky captures `argc` and `argv` from the host operating system entry point during program startup.
-
-### Functions
-
-* `std.process.arg_count() -> i32`: Returns the number of command-line arguments passed to the process.
-* `std.process.arg_at(i32 index) -> str`: Returns the argument at the specified index as a string slice view.
-
-### Example
+`std.process.arg_count()` returns the host argument count as `i32`. Index
+zero is normally the program name. `std.process.arg_at(index)` returns a
+`str` view of the bytes of that argument, excluding the terminating NUL.
+A negative index or an index at or beyond the count traps.
 
 ```wky
-import stdc;
-
 fn i32 main() {
     let count = std.process.arg_count();
-    println("Total arguments: {count}");
-
     for (i in 0..count) {
-        let arg = std.process.arg_at(i);
-        println("  arg[{i}] = {arg}");
+        println("{i}: {std.process.arg_at(i)}");
     }
-
     return 0;
 }
 ```
 
-Running the executable:
-```sh
-./myprog foo bar
-```
+Still also accepts `main(i32 argc, str* argv)` for sized argument views
+or `main(i32 argc, char** argv)` for C argument pointers. Access via the
+pointer requires `unsafe`.
 
-Output:
-```
-Total arguments: 3
-  arg[0] = ./myprog
-  arg[1] = foo
-  arg[2] = bar
-```
-
-## Process termination: `std.process.exit`
-
-`std.process.exit(i32 code)` terminates the current process immediately with the specified exit status:
-
-```wky
-import stdc;
-
-fn void check_limit(i32 val) {
-    if (val < 0) {
-        std.io.eputs("Error: negative value not permitted\n");
-        unsafe { std.process.exit(1); }
-    }
-}
-
-fn i32 main() {
-    check_limit(-1);
-    return 0;
-}
-```
-
-The compiler attaches LLVM's `noreturn` attribute to `std.process.exit`, enabling dead-code elimination and omitting epilogues for code following an exit call.
+Return from `main` to run lexical cleanup and set the status. If you need
+to terminate from inside a call, `unsafe { std.process.exit(1); }` calls libc
+`exit`. It never returns to the current function or its callers to run
+their defers.

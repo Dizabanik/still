@@ -1,99 +1,53 @@
-# Hello world and basic workflow
+# Build your first Whisky program
 
-This guide shows how to write, compile, and run a Whisky program.
-
-## Writing a first program
-
-Create a source file named `hello.wky`:
+Save this program as `answer.wky`.
 
 ```wky
-import stdc;
+fn twice(i32 value) -> i32 {
+    return value * 2;
+}
 
-fn i32 main() {
-    println("Hello, Whisky!");
-    return 0;
+pub fn main() -> i32 {
+    return twice(21);
 }
 ```
 
-The program includes the following components:
-* `import stdc;`: Imports C runtime declarations and hooks the standard I/O runtime.
-* `fn i32 main()`: The program entry point. Functions specify their return type before the function name.
-* `println(...)`: Formatted printing with an automatic trailing newline.
-* `return 0;`: Returns status code 0 to the host operating system.
+In `twice`, the parameter type comes before its name and the return type
+comes after `->`. The return value of `main` becomes the process exit status.
 
-## Compiling and executing
-
-Compile the source file into a native executable using `still`:
+## Check, inspect, and build
 
 ```sh
-still hello.wky -o hello
+still --check answer.wky
+still --check-mir --emit-mir answer.wky
+still answer.wky -o answer
+./answer
+echo $?
 ```
 
-Run the compiled executable:
+`--check` runs the normal compilation checks without linking. The
+second invocation prints the intermediate representation and its
+digest, and verifies MIR. A regular build also verifies MIR, emits a
+native object through LLVM and links the executable. The last command
+prints `42`.
+
+You can also evaluate `twice` without linking a native program.
 
 ```sh
-./hello
+still --interp-func twice --interp-args 21 answer.wky
 ```
 
-Output:
-```
-Hello, Whisky!
-```
+This prints `interp: 42`. Use the [MIR guide](../compiler-and-toolchain/mir.md)
+to build a program with owned storage and views, or
+[verify a function contract](../compiler-and-toolchain/verification.md#check-a-function-contract).
 
-## String interpolation
-
-Expressions enclosed in `{}` inside string literals are evaluated and formatted according to their static types at compile time:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    let language = "Whisky";
-    let version_major = 0;
-    let version_minor = 1;
-    let ratio = 3.14159;
-
-    println("Language: {language} v{version_major}.{version_minor}");
-    println("Ratio formatted: {ratio:.2f}");
-    return 0;
-}
-```
-
-Running this program prints:
-
-```
-Language: Whisky v0.1
-Ratio formatted: 3.14
-```
-
-## Common compiler options
-
-Check syntax and types without generating object files or invoking the linker:
+## Format source
 
 ```sh
-still --check hello.wky
+still --format answer.wky
+still --format-check answer.wky
 ```
 
-Format source code in place:
-
-```sh
-still --format hello.wky
-```
-
-Enable full optimizations and link-time optimization:
-
-```sh
-still -O3 --lto hello.wky -o hello
-```
-
-Force runtime bounds checks on all array and slice indexing operations:
-
-```sh
-still --bounds-check=always hello.wky -o hello
-```
-
-Emit intermediate LLVM bitcode without linking:
-
-```sh
-still -c hello.wky
-```
+`--format` prints canonical source to stdout. `--format-check` returns
+status 1 when the source needs formatting. Both commands stop at the
+frontend. Use `--check` when you also want ownership and origin checks.

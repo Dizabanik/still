@@ -1,41 +1,38 @@
-# Cooperative concurrency, coroutine promises, and OS-thread design
+# OS-thread concurrency checks
 
-## Cooperative baseline
+Use `still --check-concurrency source.wky` to check annotated concurrency
+guarantees in MIR. The checker covers supported ownership transfers, lock ordering, and
+declared linearizability and progress properties. `thread_send` checks
+that a value has a sendable type and an empty origin set. A borrowed view
+carries an origin, and single-threaded `Shared<T>` is not sendable.
 
-Whisky executes coroutines (`brew`) and bounded ring channels (`chan<T>`) on a
-single OS thread. `chan<T>` transfers owning values FIFO with power-of-two
-backing storage for the requested positive capacity, tracks closed state, and
-destroys queued messages exactly once when the channel leaves scope.
+`@lock_level(N)` names an acquisition level. The checker inspects call
+paths for inversions and unreleased locks. `@linearizable(State)` and
+`@progress(...)` select further checks on supported synchronized,
+lock-free, wait-free or sharded code. The implemented patterns are
+exercised in [the concurrency verifier fixtures](../../scripts/test_phase4.py).
+A passing progress check applies to those modeled patterns.
 
-## Coroutine promises and captures
+## Native runtime and instrumentation
 
-- Each `brew { ... }` block allocates a managed coroutine handle sharing
-  `WkyDescriptor` identity and generation checking with `owner<T>`.
-- Handles are affine (move/cancel/release; never cloned).
-- **Cancellation cleanup**: `cancel(h)` or scope exit runs cleanup at initial
-  suspension (before the first `sip`), intermediate suspension points (after
-  yielding via `drop`), and completed/final suspension. Locals held in the
-  suspended frame and values already transferred to a channel are each
-  destroyed once in LIFO order.
-- Planned typed promise extension: parameterize handles by explicit yield and
-  return types (`handle<Yield, Return>`) and require explicit capture lists for
-  owning values moving into a suspended frame, keeping zero implicit heap
-  promotion.
+[`wky_concurrency.h`](../../src/runtime/wky_concurrency.h) exposes
+C implementations of atomic shared ownership, a bounded pthread channel,
+and sharded mutexes. MIR code generation emits calls to runtime entry
+points for some operations. Programs using those entry points need to
+supply the runtime when linking. The installed `libwky_runtime.a` provides the I/O
+runtime.
 
-## OS-thread ownership handoff contract (prerequisite before shared mutable state)
+`--sanitize-thread` attaches the LLVM thread-sanitizer attribute to
+MIR-emitted functions. Build and link the instrumentation and platform
+TSan runtime as part of the native test. `--meter-mesi <function>` runs a
+deterministic contention model. It reports simulated scaling, skew and
+false sharing. Use real measurements for hardware throughput.
 
-Before exposing OS-thread spawning or shared mutable regions:
-
-1. **Thread confinement (implemented today)**: Every `WkyDescriptor` is bound
-   to its creating thread ID; dereferencing or dropping a managed handle on a
-   foreign thread traps in the checked memory runtime.
-2. **Ownership handoff**: Sending a value across an OS-thread channel transfers
-   exclusive ownership (re-homing descriptor ownership only after proving zero
-   active pins and zero retained sender aliases). Non-transferable types
-   (raw pointers, stack views, active pins) are rejected statically.
-3. **Cancellation and shutdown**: Sender/receiver cancellation wakes blocked
-   waiters, closes the queue, and destroys every undelivered message exactly
-   once before releasing channel metadata.
-4. **Synchronization cost**: Keep cooperative `chan<T>` free of atomic or mutex
-   overhead on the single-threaded baseline; add locking/atomics only on an
-   explicitly typed cross-thread channel/region API.
+| Model option | Effect |
+| --- | --- |
+| `--mesi-cores N` | Cores in the simulation. Defaults to 4. |
+| `--mesi-ops N` | Operations per core. Defaults to 256. |
+| `--mesi-seed N` | Seed for reproducible simulation inputs. |
+| `--mesi-min-scaling F` | Reject scaling efficiency below this threshold. |
+| `--mesi-max-skew F` | Reject a shard skew ratio above this threshold. |
+| `--mesi-no-false-sharing` | Reject cross-core false-sharing events. |

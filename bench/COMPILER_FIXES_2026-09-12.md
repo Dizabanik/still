@@ -1,5 +1,9 @@
 # Compiler fixes and performance — 2026-09-12
 
+The measurements and pass counts below apply to the September 2026
+checkout used for this report. For current workloads and commands, see
+the [benchmark guide](README.md).
+
 All 12 previously failing contracts are now required passes. The strict suite contains 340 passing optimization variants/IR cases, with no XFAILs; the 20 harness tests also pass. The 56 future feature specifications remain planned work.
 
 ## Compiler changes
@@ -48,13 +52,12 @@ python3 scripts/bench.py --iterations 50000000 --runs 7 --warmups 2 --json build
 python3 scripts/bench.py --suite all --quick --verify-only --sanitize-c
 ```
 
-Local reports (build artifacts, not checked-in universal performance claims):
+The historical run wrote these local build artifacts.
 
-- [Before full run](../build/performance-before-fixes.json)
-- [After full run](../build/performance-after-fixes.json)
-- [Paired matrix samples](../build/performance-matrix-paired.json)
-- [Strict test results](../build-cmake/unit-results.json)
-- [All 23 benchmark correctness and C sanitizer checks](../build/benchmark-fixes-verification.json)
-- [Historical verification after the final string change](../build/historical-fixes-verification.json)
+- Before and after runs: `build/performance-before-fixes.json` and `build/performance-after-fixes.json`
+- Paired matrix samples: `build/performance-matrix-paired.json`
+- Strict test results: `build-cmake/unit-results.json`
+- Correctness and C sanitizer checks: `build/benchmark-fixes-verification.json`
+- Final string-change verification: `build/historical-fixes-verification.json`
 
 The six matched workloads were reverified in the final measured run. C sanitizer runs are untimed and validate the C reference programs, not generated Whisky machine code. All validation here ran on macOS; the Linux CI workflow has not been executed locally.

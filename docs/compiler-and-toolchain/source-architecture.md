@@ -1,135 +1,54 @@
-# Compiler source architecture
+# Compiler source map
 
-The compiler is organized by stage and responsibility. Each `.c` file is a
-separate translation unit. Compiler sources are listed explicitly in
-[`src/sources.list`](../../src/sources.list), shared by CMake and Make.
-The embedded runtimes have their own build rules and are not linked into the
-compiler as ordinary source files.
+The driver expands imports, parses the resulting source, builds MIR and
+runs the checks and output stages requested by the command. Formatting
+and symbol queries return from the frontend. Standalone artifact checks
+return before loading Whisky source.
+[Driver](../../src/driver/main.c)
 
-```text
-include/still/          Shared AST, lexer, parser, compiler, driver, and support interfaces
-src/
-  driver/              CLI, import expansion, source formatting, native linker invocation
-  frontend/
-    ast.c              AST cloning and type substitution
-    lexer.c            Tokenization
-    members.c          Shared visibility-aware embedding search
-    types.c            Nominal and structural type equality
-    parser/            Grammar, type deduction, and syntax desugaring
-  backend/
-    analysis/          Ownership, language semantics, safety, and effect verification
-    concurrency/       Channels, coroutine frames, and select lowering
-    lower/             Expressions, calls, statements, control flow, and value operations
-    memory/            Managed operations and aggregate ownership layouts
-    types/             Type registries, LLVM representations, and overload resolution
-    constants.c        Constant expressions and global initializers
-    context.c          Compiler and target initialization
-    program.c          Whole-program declaration passes and embedded runtime linking
-    emission.c         LLVM verification, optimization, and artifact output
-    scope.c            Symbol environments and entry-block storage
-    comptime.c         Compile-time interpretation
-    generics.c         Function specialization
-    intrinsics.c       Reduction and saturating operation lowering
-    debug.c            Source debug metadata
-    metadata.c         Optimization metadata
-    report.c           Optimization reports
-  runtime/             I/O and managed memory implementations embedded as LLVM bitcode
-  support/             Arena allocation, diagnostics, and artifact hashing
-```
+| Area | Where to read |
+| --- | --- |
+| Source loading, paths and manifests | [`src/driver`](../../src/driver) |
+| Tokens and source grammar | [Lexer](../../src/frontend/lexer.c), [parser](../../src/frontend/parser) |
+| Interface conformance and method specialization | [`interfaces.c`](../../src/frontend/parser/interfaces.c), [`specialization.c`](../../src/frontend/parser/specialization.c) |
+| MIR lowering and verification | [`src/mir`](../../src/mir) |
+| LLVM code generation, C ABI and debug info | [`mir_to_llvm.c`](../../src/backend/mir_to_llvm.c), [`mir_c_abi.c`](../../src/backend/mir_c_abi.c), [`mir_debug.c`](../../src/backend/mir_debug.c) |
+| Direct scalar native emitter | [`wky_vcc.c`](../../src/backend/wky_vcc.c) |
+| Solver, specification and object checks | [`src/verify`](../../src/verify) |
+| Runtime libraries | [`src/runtime`](../../src/runtime) |
+| Shared interfaces and support | [`include/still`](../../include/still), [`src/support`](../../src/support) |
 
-## Parser responsibilities
+## From source to MIR
 
-`program.c` handles the top-level declaration walk. `bodies.c` records function
-input during that pass, then parses bodies with all signatures available.
-`declarations.c` checks generic templates even when unused. `storage.c` grows
-parser registries without invalidating their arena-allocated entries.
-Function and enum grammar
-live in `functions.c` and `enums.c`. `types.c` parses types; `inference.c` deduces
-expression types; `generics.c` handles generic struct and tuple specialization.
-`members.c` owns member lookup and promotion.
+The lexer supplies tokens and source locations. `parser/program.c`
+walks declarations and `parser/bodies.c` defers bodies until
+signatures are available. For grammar work, start with `functions.c`
+for declarations, `types.c` for type syntax, `postfix.c` for
+calls and indexing, or `statements.c` for dispatch. `inference.c`
+deduces expression types.
 
-Expression parsing is divided into precedence/unary operations (`expressions.c`),
-primary expressions (`primary.c`), postfix calls/member/index operations
-(`postfix.c`), and aggregate literals (`literals.c`). Operator-method desugaring
-is in `operators.c`, and formatted printing is in `printing.c`.
+The frontend verifies conformance and specializes generic impls and
+functions. `mir_build.c` registers their concrete method signatures
+and lowers their bodies to typed basic blocks and projected storage
+paths. `mir_verify.c` checks structural and effect rules and calls
+the ownership and origin analyses. The interpreter, printer and
+canonical hash are separate files in the MIR directory.
 
-`bindings.c` handles declarations, destructuring, and assignment syntax.
-`statements.c` dispatches statement grammar and manages blocks. Branches, loops,
-and switch parsing live in `control_flow.c`; tagged-union matching is in
-`match.c`. `state.c` handles parser initialization and diagnostics.
+## From checked MIR to an output
 
-The parser's private interface is `src/frontend/parser/internal.h`. Operations
-used only within one file remain `static`. Token advancement, token predicates,
-and local declaration lookup remain inline so the split does not add calls on
-these hot paths. The shared `include/still/parser.h` exposes only the parser
-state and the existing parser entry points.
+`contract_check.c` builds solver obligations from the modeled bodies.
+`lean_export.c` exports specification obligations for Lean.
+`mir_drop.c` resolves scope cleanup before native lowering.
+`mir_to_llvm.c` lowers and optimizes the regular native build.
+`wky_vcc.c` emits a narrower scalar subset directly and can write
+a Lean translation certificate. CMake embeds the I/O runtime from
+`src/runtime/wky_runtime.c` for the default LLVM build.
+[Verification commands](verification.md)
 
-## Dependency boundaries
+## Change a compiler stage
 
-The frontend and support layers do not depend on LLVM or backend internals.
-The driver connects source loading, parsing, diagnostics, and backend emission.
-The backend uses LLVM and the shared AST; its internal interfaces stay in
-`src/backend/internal.h`. The `analysis/` directory includes checks over both
-ASTs and generated LLVM instructions; it is part of the backend, rather than
-an independent frontend pass.
-
-`analysis/structures.c` validates collisions and finite aggregate layouts before
-LLVM type bodies are created. `analysis/storage.c` computes conservative storage
-effects for borrowed receiver pin elision; `analysis/safety.c` checks that
-borrowed addresses do not escape. Parser and backend member lookup share the
-breadth-first resolver in `frontend/members.c`.
-
-Runtime sources depend on their own C interfaces and the system libraries.
-They must not include compiler headers. Generated runtime bitcode headers belong
-in the build directory and are consumed by `backend/program.c`.
-
-Use `#include "still/..."` for shared compiler interfaces and paths such as
-`#include "backend/internal.h"` for private cross-directory interfaces. A local
-header can use its leaf name. Include headers, never implementation `.c` files.
-These are internal compiler interfaces, not a supported embedding SDK.
-
-## Extending the compiler
-
-Add a source file to `src/sources.list` when it introduces a coherent
-responsibility. Keep that list sorted, with one path per line. Both release and
-debug builds use it. Name files for their responsibility inside their directory;
-there is no need to repeat `parser_` or `codegen_` in every filename. Existing
-function prefixes still distinguish subsystem and language interfaces.
-
-Keep grammar changes near the relevant grammar module, with executable language
-contracts in `tests/`. Representation changes often need coordinated updates
-to type lowering, value operations, and runtime layout contracts. Do not move a
-check into another stage merely to make a file shorter.
-
-## Verifying a structural refactor
-
-Run CTest and the benchmark correctness targets as described in
-[`CONTRIBUTING.md`](../../CONTRIBUTING.md). For a refactor that should preserve
-emission exactly, retain the original compiler and run:
-
-```sh
-python3 scripts/compare_compilers.py \
-  --baseline /absolute/path/to/still-before \
-  --candidate build-cmake/still \
-  --json build-cmake/compiler-equivalence.json
-```
-
-This compares status, diagnostics, LLVM IR, bitcode, and object bytes over the
-existing test corpus at each specified optimization level. It supplements the
-independent runtime and IR assertions; identical output alone does not prove
-the language implementation is correct. Compiler latency measurements should
-use both binaries on the same machine, with the same toolchain and build flags,
-in interleaved runs while the machine is otherwise idle:
-
-```sh
-python3 scripts/bench_compilers.py \
-  --baseline /absolute/path/to/still-before \
-  --candidate build-cmake/still \
-  --samples 15 --warmups 3 --json build-cmake/compiler-latency.json
-```
-
-The paired benchmark validates independent execution checksums and requires
-identical formatter output and emitted artifacts before timing check, format,
-and build operations. It records every sample, median/MAD, process RSS, compiler
-hash, source hash, and toolchain version. Small process timings remain noisy;
-the runner reports them without imposing a speed threshold.
+CMake and Make read [`src/sources.list`](../../src/sources.list).
+Add compiler translation units there. Keep private interfaces with their
+stage and shared ones in `include/still/`. Changes to lifecycle or
+representations may need coordinated updates to verification, cleanup
+and runtime code. [Test harness](../../tests/README.md)

@@ -1,65 +1,37 @@
-# Formatted I/O and string interpolation
+# Formatted printing
 
-Whisky compiles string interpolation and formatting directly into typed calls to a buffered I/O runtime.
+`println(value)` writes a value and a newline. `print(value)` writes a value
+without adding a newline. Use `println()` for an empty line.
 
-## Interpolation syntax
-
-Use `println(...)` to print formatted text with a trailing newline, or `print(...)` without a newline. Expressions enclosed in `{}` are evaluated and formatted based on their static types:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    let name = "Whisky";
-    let iterations = 1_000_000;
-    let ratio = 1.618;
-
-    println("Project {name}: {iterations} runs, ratio = {ratio:.2f}");
-    return 0;
-}
-```
-
-Output:
-```
-Project Whisky: 1000000 runs, ratio = 1.62
-```
-
-## Format specifiers
-
-Format specifiers follow an expression after a colon (`:`):
-
-| Specifier | Description | Example | Output |
-|:---|:---|:---|:---|
-| `{v:.Nf}` | Fixed-point float with $N$ fractional digits | `println("{pi:.2f}")` | `3.14` |
-| `{v:0Nd}` | Zero-padded integer with width $N$ | `println("{42:04d}")` | `0042` |
-| `{v:x}` | Lowercase hexadecimal integer | `println("{255:x}")` | `ff` |
-| `{v:X}` | Uppercase hexadecimal integer | `println("{255:X}")` | `FF` |
-| `{{` and `}}` | Escaped literal braces | `println("{{val}}")` | `{val}` |
-
-### Combined formatting example
+Within a print call, braces in a string literal can enclose an expression.
+Still compiles the formatting into typed print calls. The expressions run
+when the program reaches the print statement.
 
 ```wky
-import stdc;
-
 fn i32 main() {
-    i64 id = 42;
-    u64 hex_val = 0xABCD;
+    i32 id = 42;
     f64 ratio = 3.14159265;
-
-    println("ID: {id:05d} | HEX: 0x{hex_val:X} | RATIO: {ratio:.3f}");
+    println("id={id:05d}, hex={id:X}, ratio={ratio:.3f}");
+    println("{{id}} is {id}");
     return 0;
 }
 ```
 
-Output:
-```
-ID: 00042 | HEX: 0xABCD | RATIO: 3.142
+```text
+id=00042, hex=2A, ratio=3.142
+{id} is 42
 ```
 
-## Runtime implementation details
+| Form | Formatting |
+| --- | --- |
+| `{value}` | Default format for the value's type |
+| `{value:.2f}` | Fixed-point with two digits after the decimal |
+| `{value:5d}`, `{value:05d}` | Minimum integer width, padded with spaces or zeros |
+| `{value:x}`, `{value:X}` | Lowercase or uppercase hexadecimal |
+| `{{`, `}}` | Literal brace |
 
-1. Compile-time typed desugaring: The parser transforms interpolation expressions into direct AST calls to runtime routines (such as `__wky_print_str`, `__wky_print_f64_prec`, and `__wky_print_nl`). The runtime parses no format strings.
-2. Buffered output: The runtime manages a static 64KB thread buffer (`__wky_io_buf`). Output accumulates in user-space memory and flushes to the operating system in larger chunks to reduce write system call frequency.
-3. Lock management: The runtime flushes without per-character locking, synchronizing during flush operations and querying terminal line buffering using standard POSIX checks.
-4. Two-digit decimal formatting: Integer printing (`__wky_print_u64`) uses a 100-entry two-digit ASCII lookup table (`__wky_digits_2`), formatting 64-bit integers with fewer hardware division instructions.
-5. Fixed-point float scaling: Precision specifiers (`{v:.2f}`) use 128-bit scaling and IEEE-754 round-to-nearest/even arithmetic to match standard C library formatting outputs.
+Byte arrays, byte slices and strings print using their length, including
+embedded NUL bytes. Printing a raw character pointer requires `unsafe` and
+scans a NUL-terminated C string. Output uses Whisky's buffered stdout path.
+See [stream functions](../stdlib/std-io.md) when writing to stderr or
+passing a C string to libc.

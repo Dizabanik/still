@@ -25,9 +25,8 @@ the fields. Using an owned string does not require a NUL terminator.
 | `utf8_codepoint_at_byte(text, index)` | Scalar value at a byte boundary. A continuation-byte index returns an error. |
 | `utf8_concat(a, b)` | A newly allocated concatenation or an allocation error |
 
-The text functions reserve `TextErr.AllocFailed` for allocation failure.
-The current MIR emitter can trap inside `try_own` before the function
-can return that error.
+The text functions return `TextErr.AllocFailed` when `try_own` cannot
+allocate the output buffer.
 
 ## Paths and files
 

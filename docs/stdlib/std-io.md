@@ -1,40 +1,27 @@
-# Standard library: `std.io`
+# Streams
 
-The `std.io` module provides basic stream output routines for standard output and standard error.
+Use `print` and `println` for length-aware [formatted output](../language-guide/formatted-io.md).
+The dotted stream functions use C-string semantics.
 
-## Writing to standard output: `std.io.puts`
-
-`std.io.puts` writes a string directly to `stdout`:
+| Call | Behavior |
+| --- | --- |
+| `std.io.puts(text)` | Calls libc `puts` on stdout and appends a newline. |
+| `std.io.eputs(text)` | Measures a NUL-terminated string and writes those bytes directly to stderr. Add `\n` yourself if you want a newline. |
 
 ```wky
 import stdc;
 
 fn i32 main() {
-    std.io.puts("Output via std.io.puts\n");
+    unsafe {
+        std.io.puts("working");
+        std.io.eputs("example diagnostic\n");
+    }
     return 0;
 }
 ```
 
-## Writing to standard error: `std.io.eputs`
-
-`std.io.eputs` writes a string directly to `stderr` (file descriptor 2).
-
-Standard error writes bypass the stdout user-space buffer and invoke the `write` system call directly. This ensures error messages appear immediately without interleaving behind buffered stdout output:
-
-```wky
-import stdc;
-
-fn i32 main() {
-    std.io.eputs("Fatal error encountered\n");
-    return 1;
-}
-```
-
-## Function summary
-
-| Function | Output stream | Buffering | Formatting support |
-|:---|:---|:---|:---|
-| `println(...)` | `stdout` | 64KB user buffer | Full string interpolation (`{}`) |
-| `print(...)` | `stdout` | 64KB user buffer | Full string interpolation (`{}`) |
-| `std.io.puts` | `stdout` | System line buffering | Raw string |
-| `std.io.eputs` | `stderr` | Unbuffered direct write | Raw string |
+Pass a NUL-terminated string, such as a literal in the example. An arbitrary
+slice may have no terminator at its end. These calls stop at the first NUL.
+The stderr wrapper returns the string length, so its return value does not
+report short writes or I/O errors. Stdout can still have buffered data when
+the stderr write occurs.

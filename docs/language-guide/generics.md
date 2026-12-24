@@ -1,111 +1,99 @@
-# Generics and monomorphization
+# Generics
 
-Whisky supports generic structs and generic `impl` blocks. The compiler monomorphizes generic definitions at compile time, emitting specialized, concrete machine code for each distinct type combination without runtime virtual method tables or dynamic boxing.
-
-## Multi-parameter generic structs
-
-Generic structs declare type parameter names within parentheses following the struct name:
+Generic structs declare type parameters in parentheses. Substitute concrete
+types in the same position. Still specializes each concrete application
+at compile time.
 
 ```wky
-import stdc;
-
-struct Pair(A, B) {
-    A first;
-    B second;
-}
-
-fn i32 main() {
-    let p = Pair(i32, str) { first: 101, second: "Order" };
-    println("first={p.first} second={p.second}");
-    return 0;
-}
-```
-
-Whisky supports up to eight type parameters per generic struct.
-
-## Generic impl blocks
-
-Methods and associated constructors for generic types are declared in `impl` blocks parameterized over the corresponding type variables:
-
-```wky
-import stdc;
-
 struct Pair(A, B) {
     A first;
     B second;
 }
 
 impl(A, B) Pair(A, B) {
-    fn Pair(A, B) new(A f, B s) {
-        return Pair(A, B) { first: f, second: s };
-    }
-
-    fn A get_first(self) {
-        return self.first;
-    }
-
-    fn B get_second(self) {
-        return self.second;
-    }
-
     fn Pair(B, A) swap(self) {
         return Pair(B, A) { first: self.second, second: self.first };
     }
 }
 
 fn i32 main() {
-    let p = Pair(i64, str).new(42, "answer");
-    println("Original: ({p.get_first()}, {p.get_second()})");
-
-    let swapped = p.swap();
-    println("Swapped: ({swapped.get_first()}, {swapped.get_second()})");
+    Pair(i32, i64) pair = { first: 7, second: 99 };
+    let swapped = pair.swap();
+    println("{swapped.first} {swapped.second}");
     return 0;
 }
 ```
 
-Output:
-```
-Original: (42, answer)
-Swapped: (answer, 42)
-```
+A struct may have up to eight type parameters. Type arguments can themselves
+be generic structs or tuples. A method can return another concrete instance,
+as `swap` does here.
 
-## Method chaining on generic instances
+## Generic functions and bounds
 
-Generic method return types are tracked by the type deduction pass, allowing method calls to chain across changing type parameters:
+Declare a generic free function with `fn generic(T) ReturnType name(...)`.
+A bound such as `where T: Readable` requires an explicit conformance.
+Still infers the type argument from the call and specializes the function
+for that type.
+
+Save this as `sample.wky`.
 
 ```wky
-import stdc;
-
-struct Pair(A, B) {
-    A first;
-    B second;
+interface Readable {
+    alias Item;
+    fn Readable::Item read(self*);
 }
 
-impl(A, B) Pair(A, B) {
-    fn Pair(A, B) new(A f, B s) {
-        return Pair(A, B) { first: f, second: s };
-    }
+struct Meter { i64 count; }
 
-    fn Pair(B, A) swap(self) {
-        return Pair(B, A) { first: self.second, second: self.first };
-    }
+impl Meter : Readable {
+    alias Item = i64;
+    fn i64 read(self*) { return self.count; }
 }
 
-fn i32 main() {
-    let p = Pair(i32, i64).new(10, 20);
+struct Box(T) { T source; }
 
-    // Initial: Pair(i32, i64) -> swap: Pair(i64, i32) -> swap: Pair(i32, i64)
-    let p2 = p.swap().swap();
+impl Box(T) : Readable where T: Readable {
+    alias Item = T::Item;
+    fn T::Item read(self*) { return self.source.read(); }
+}
 
-    println("p2 = ({p2.first}, {p2.second})");
+fn generic(T) T::Item sample(T value) where T: Readable {
+    return value.read();
+}
+
+pub fn main() -> i32 {
+    Box(Meter) wrapped = { source: Meter { count: 42 } };
+    println("{sample(wrapped)}");
     return 0;
 }
 ```
 
-## Monomorphization model
+```sh
+still sample.wky -o sample
+./sample
+still --check-mir --emit-mir sample.wky
+```
 
-Each concrete instantiation of a generic struct produces a dedicated type symbol in the generated LLVM module.
+The program prints `42`. In this call `T` is `Box(Meter)`. Its
+conditional conformance applies because `Meter : Readable`, and
+`T::Item` resolves to `i64`. The emitted MIR calls concrete methods.
+They go through the ordinary ownership and lifetime checks.
 
-* Struct fields are laid out contiguously according to target alignment rules for the specialized types.
-* Function bodies are specialized for the concrete argument and return types, enabling direct call inlining and register passing.
-* Unused specializations are omitted from the final binary by the compiler and linker.
+Use `where T: First + Second` to require multiple conformances. Each
+conformance must provide its associated types and matching methods.
+Check the receiver, parameter labels and access modes, types, and the
+interface's safety and effect requirements.
+[Review a generic call](../compiler-and-toolchain/reviewing-safety.md#trace-ownership-across-a-call)
+
+## Conditional methods and specialization
+
+An inherent `impl Box(T) where T: Readable` makes its methods available
+only when the bound holds. Use `impl Box(T) : Readable where T: Readable`
+to declare a conformance under the same condition.
+
+An inherent `specialize where ...` impl can replace an inherent method
+when its bounds strictly extend the original bounds. Keep the signature,
+access modes, visibility and effects the same. If two applicable
+specializations have incomparable bounds and define the same method,
+compilation fails.
+[Struct and interface tests](../compiler-and-toolchain/struct-readiness.md)
