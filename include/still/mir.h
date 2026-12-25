@@ -244,6 +244,7 @@ typedef struct MirAssurance {
     int is_boundary;
     int is_deterministic;
     int is_total;
+    int is_partial;
     int is_pure;
     int is_noalloc;
     int is_no_abort;
@@ -543,6 +544,7 @@ struct MirFunc {
     const char *inv_expr;
     const char *decreases_expr;
     const char *unique_mod_expr; /* "OkEq" or observer expr over `ret` */
+    int is_verified;            /* transient flag set when contract_check verifies this function */
     /* Per-function inferred/verified facts for diagnostics */
     struct MirFunc *next;
 };
@@ -583,8 +585,10 @@ struct MirModule {
     const char *package_name;
     int is_spec_package;
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
-    int draft_mode;
-    int forbid_entry_traps;     /* Phase 2.1: reject any wrapper reaching __wky_precond_trap */             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
+    int verify_all;             /* treat all non-extern functions as @no_abort (+ @total unless @partial) */
+    int explain_facts;          /* emit inferred-fact provenance diagnostics */
+    int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
+    int forbid_entry_traps;     /* Phase 2.1: reject any wrapper reaching __wky_precond_trap */
     int contracts_verified;     /* 1 ONLY after wky_verify_module_contracts returns WKY_CONTRACT_OK */
     int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
     int uses_print;             /* 1 if print/println runtime helpers are called */

@@ -4674,6 +4674,7 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->has_receiver = node->data.func.has_receiver;
     fn->is_noalloc = node->data.func.is_noalloc;
     fn->assurance.is_pure = node->data.func.is_pure;
+    fn->assurance.is_partial = node->data.func.is_partial;
     fn->assurance.has_unsafe = node->data.func.is_unsafe;
     fn->assurance.is_draft = node->data.func.is_draft;
     fn->assurance.experiment_expires = node->data.func.experiment_expires

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -445,7 +446,7 @@ static ContractCallGraph build_call_graph(Arena *arena, MirModule *mod) {
     int *q = arena_alloc(arena, sizeof(int) * nf);
     uint32_t qh = 0, qt = 0;
     for (uint32_t u = 0; u < nf; ++u) {
-        if (cg.fns[u]->assurance.is_no_abort || cg.fns[u]->assurance.is_boundary) {
+        if (mod->verify_all || cg.fns[u]->assurance.is_no_abort || cg.fns[u]->assurance.is_boundary) {
             cg.eff_no_abort[u] = 1;
             q[qt++] = (int)u;
         }
@@ -463,7 +464,8 @@ static ContractCallGraph build_call_graph(Arena *arena, MirModule *mod) {
     }
     qh = 0; qt = 0;
     for (uint32_t u = 0; u < nf; ++u) {
-        if (cg.fns[u]->assurance.is_total) {
+        if (cg.fns[u]->assurance.is_total ||
+            (mod->verify_all && !cg.fns[u]->assurance.is_partial)) {
             cg.eff_total[u] = 1;
             q[qt++] = (int)u;
         }
@@ -570,6 +572,23 @@ static uint32_t resolve_diag_col(const char *file, uint32_t line, uint32_t raw_c
     return c;
 }
 
+static const char *classify_diag_category(const char *kind, const char *expr, const char *hint) {
+    if (!kind) return "false_claim";
+    if (!strcmp(kind, "loop") || !strcmp(kind, "unsupported")) return "unsupported_semantics";
+    if (!strcmp(kind, "cache") || !strcmp(kind, "pin")) return "invalid_certificate";
+    if (!strcmp(kind, "solver")) {
+        if ((expr && (strstr(expr, "timeout") || strstr(expr, "timed out") || strstr(expr, "unknown"))) ||
+            (hint && (strstr(hint, "timeout") || strstr(hint, "limit"))))
+            return "solver_limit";
+        return "invalid_certificate";
+    }
+    if (!strcmp(kind, "requires") || !strcmp(kind, "overflow") || !strcmp(kind, "underflow") ||
+        !strcmp(kind, "div0") || !strcmp(kind, "shift") || !strcmp(kind, "bounds") ||
+        !strcmp(kind, "invariant") || !strcmp(kind, "termination") || !strcmp(kind, "cast"))
+        return "missing_fact";
+    return "false_claim";
+}
+
 static void record_contract_diag(Arena *arena, WkyContractDiag *diag_out,
                                  const MirModule *mod, const char *func_name,
                                  uint32_t line, uint32_t col,
@@ -583,6 +602,7 @@ static void record_contract_diag(Arena *arena, WkyContractDiag *diag_out,
     diag_out->col = resolve_diag_col(file, line, col);
     diag_out->func_name = func_name ? arena_strdup(arena, func_name) : "";
     diag_out->kind = kind ? arena_strdup(arena, kind) : "contract";
+    diag_out->category = arena_strdup(arena, classify_diag_category(kind, expr, hint));
     diag_out->expr = expr ? arena_strdup(arena, expr) : "";
     diag_out->counterexample = (ce && *ce) ? arena_strdup(arena, ce) : NULL;
     diag_out->hint = (hint && *hint) ? arena_strdup(arena, hint) : NULL;
@@ -610,7 +630,8 @@ static void format_contract_error(char *err_buf, size_t err_cap,
                                 "%s: %s: %s", file, func_name, desc);
     }
     if (ce && *ce && pos + 8 < err_cap)
-        pos += (size_t)snprintf(err_buf + pos, err_cap - pos, " (counterexample: %s)", ce);
+        pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
+                                " (counterexample, abstract solver model — not replayed: %s)", ce);
     if (trim_snip[0] && pos + 16 < err_cap)
         pos += (size_t)snprintf(err_buf + pos, err_cap - pos, "\n  | %s", trim_snip);
     if (hint && *hint && pos + 16 < err_cap)
@@ -2085,9 +2106,11 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
                                             const char *decls_and_defs,
                                             const Obligation *obs, uint32_t ob_count,
                                             const char *func_name,
+                                            uint32_t *obs_checked_out,
                                             char proof_digest_out[65],
                                             WkyContractDiag *diag_out,
                                             char *err_buf, size_t err_cap) {
+    if (obs_checked_out) *obs_checked_out += ob_count;
     if (ob_count == 0) {
         still_sha256_hex((const unsigned char *)"trivial_ok", 10, proof_digest_out);
         return WKY_CONTRACT_OK;
@@ -2178,6 +2201,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           unsigned char *cand_proved,
                                           unsigned char *cand_proved_req,
                                           const uint32_t *inst_off,
+                                          uint32_t *obs_checked_out,
                                           char proof_digest_out[65],
                                           WkyContractDiag *diag_out,
                                           char *err_buf, size_t err_cap) {
@@ -2342,6 +2366,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             uint32_t fc = 0;
             dx_collect_fields(arena, req_node, tmp, &fc, fcap);
             dx_collect_fields(arena, ens_node, tmp, &fc, fcap);
+            dx_collect_fields(arena, ens_ok_node, tmp, &fc, fcap);
+            dx_collect_fields(arena, ens_err_node, tmp, &fc, fcap);
             for (uint32_t di = 0; di < fn_dec_tuple.count; ++di)
                 dx_collect_fields(arena, fn_dec_tuple.nodes[di], tmp, &fc, fcap);
             if (fc < fcap) {
@@ -2762,6 +2788,12 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 if (lp->is_canon_total_ok && lp->iv_local < lc && state[lp->iv_local].valid) {
                     lp->canon_iv_entry_sym = state[lp->iv_local].sym;
+                    if (mod->explain_facts) {
+                        fprintf(stdout, "[fact] %s:%u: induction var '%s' increases monotonically toward '%s' (source: canonical counted loop)\n",
+                                fn->name, hdr_ln,
+                                fn->locals[lp->iv_local].name ? fn->locals[lp->iv_local].name : "i",
+                                lp->hi_local < lc && fn->locals[lp->hi_local].name ? fn->locals[lp->hi_local].name : "hi");
+                    }
                 }
             } else if (lp->kind == LOOP_UNMODELED_CALLER) {
                 for (uint32_t li = 0; li < lc; ++li) {
@@ -3233,13 +3265,13 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                            in->line, in->col, "overflow", "signed add no-overflow",
                                            na_chain ? fmt_arena(arena, "checked signed ADD may overflow under @no_abort (call chain: %s)", na_chain)
                                                     : "checked signed ADD may overflow under @no_abort",
-                                           "add a `@requires(...)` upper/lower bound or guard before adding");
+                                           "add a `@requires(...)` bound (e.g., for positive values `rhs <= MAX - lhs`) or guard before adding");
                             } else {
                                 PUSH_OB_EX(pc_sym, fmt_arena(arena, "(not (bvult %s %s))", t, ls),
                                            in->line, in->col, "overflow", "unsigned add no-overflow",
                                            na_chain ? fmt_arena(arena, "checked unsigned ADD may overflow under @no_abort (call chain: %s)", na_chain)
                                                     : "checked unsigned ADD may overflow under @no_abort",
-                                           "add `@requires(...)` bound or use bitwise wrapping arithmetic");
+                                           "add `@requires(rhs <= MAX - lhs)` (or guard with `if (rhs <= MAX - lhs)`) before adding");
                             }
                         } else if (in->sub_op == MIR_BIN_SUB) {
                             emitted_safety = 1;
@@ -4605,7 +4637,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     fclose(df);
 
     WkyContractStatus st = run_obligations_z3(arena, mod, decls, obs, ob_cnt,
-                                              fn->name, proof_digest_out,
+                                              fn->name, obs_checked_out, proof_digest_out,
                                               diag_out, err_buf, err_cap);
     free(tfl.items);
     free(fvars_v.items);
@@ -4670,8 +4702,12 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
     if (diag_out) memset(diag_out, 0, sizeof(*diag_out));
     mod->contracts_verified = 0;
 
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
     /* Always clear any stale per-instruction proof flags before verification. */
     for (MirFunc *fn = mod->funcs; fn; fn = fn->next) {
+        fn->is_verified = 0;
         for (uint32_t bi = 0; bi < fn->block_count; ++bi)
             for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii)
                 fn->blocks[bi].insts[ii].proof_flags &=
@@ -4705,7 +4741,8 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         int eff_no_abort = cg.eff_no_abort[fi];
         int eff_total = cg.eff_total[fi];
         int in_rec = (cg.self_loop[fi] || cg.scc_size[cg.scc_id[fi]] > 1);
-        int should_verify = fn->assurance.is_boundary ||
+        int should_verify = mod->verify_all ||
+                            fn->assurance.is_boundary ||
                             fn->assurance.is_strong_fault_rollback ||
                             eff_no_abort ||
                             eff_total ||
@@ -4717,6 +4754,10 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                               fn->ensures_ok_expr || fn->ensures_err_expr ||
                               fn->assurance.is_no_abort));
         if (!should_verify) continue;
+        if (mod->explain_facts && fn->requires_expr && fn->requires_expr[0]) {
+            fprintf(stdout, "[fact] %s:%u: %s (source: entry @requires)\n",
+                    fn->name, fn->line, fn->requires_expr);
+        }
         stats.funcs_checked++;
 
         uint32_t total_insts = count_func_insts(fn);
@@ -4769,6 +4810,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                 }
                 if (pin_ok) {
                     stats.cache_hits++;
+                    fn->is_verified = 1;
                     apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],
                                        cand_proved, cand_proved_req, inst_off, &stats.insns_proved_trap_free);
                     continue;
@@ -4781,17 +4823,24 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         WkyContractStatus st = verify_func_body(arena, mod, fn, &cg, (int)fi,
                                                 eff_no_abort, eff_total,
                                                 cand_proved, cand_proved_req, inst_off,
+                                                &stats.obligations_checked,
                                                 proof_digest, diag_out, err_buf, err_cap);
         if (st != WKY_CONTRACT_OK) {
             /* Fail-closed: clear any flags set on earlier functions in this module too. */
-            for (MirFunc *rf = mod->funcs; rf; rf = rf->next)
+            for (MirFunc *rf = mod->funcs; rf; rf = rf->next) {
+                rf->is_verified = 0;
                 for (uint32_t bi = 0; bi < rf->block_count; ++bi)
                     for (uint32_t ii = 0; ii < rf->blocks[bi].inst_count; ++ii)
                         rf->blocks[bi].insts[ii].proof_flags &=
                             ~(MIR_INSN_PROVED_TRAP_FREE | MIR_INSN_PROVED_REQUIRES);
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            stats.elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                               (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
             if (stats_out) *stats_out = stats;
             return st;
         }
+        fn->is_verified = 1;
         apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],
                            cand_proved, cand_proved_req, inst_off, &stats.insns_proved_trap_free);
         if (use_cache && key_hex[0]) {
@@ -4801,9 +4850,59 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         }
     }
 
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    stats.elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                       (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     if (!mod->draft_mode) mod->contracts_verified = 1;
     if (stats_out) *stats_out = stats;
     return WKY_CONTRACT_OK;
+}
+
+void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
+    if (!out || !mod) return;
+    uint32_t verified = 0, extern_cnt = 0, unverified = 0;
+    if (json) fputs("{\"type\":\"verify_inventory\",\"functions\":[", out);
+    int first = 1;
+    for (const MirFunc *fn = mod->funcs; fn; fn = fn->next) {
+        if (fn->block_count == 0 && !fn->is_extern) continue;
+        const char *status = "unverified";
+        const char *reason = "not_contracted";
+        if (fn->is_extern) {
+            status = "trusted_extern";
+            reason = (fn->requires_expr || fn->ensures_expr) ? "extern_contracted" : "extern_uncontracted";
+            extern_cnt++;
+        } else if (fn->is_verified) {
+            status = "verified";
+            reason = fn->assurance.is_partial ? "verified_partial" : "verified_total_no_abort";
+            verified++;
+        } else {
+            if (fn->assurance.is_draft) reason = "draft";
+            else if (fn->assurance.has_unsafe) reason = "has_unsafe";
+            else if (fn->assurance.is_partial) reason = "partial";
+            unverified++;
+        }
+        if (json) {
+            if (!first) fputc(',', out);
+            first = 0;
+            fputs("{\"name\":", out);
+            still_diag_json_string(out, fn->name ? fn->name : "");
+            fputs(",\"status\":", out);
+            still_diag_json_string(out, status);
+            fputs(",\"reason\":", out);
+            still_diag_json_string(out, reason);
+            fprintf(out, ",\"line\":%u}", fn->line);
+        } else {
+            fprintf(out, "inventory: %-14s %-24s (%s, line %u)\n",
+                    status, fn->name ? fn->name : "?", reason, fn->line);
+        }
+    }
+    if (json) {
+        fprintf(out, "],\"verified\":%u,\"trusted_extern\":%u,\"unverified\":%u}\n",
+                verified, extern_cnt, unverified);
+    } else {
+        fprintf(out, "inventory summary: verified=%u trusted_extern=%u unverified=%u\n",
+                verified, extern_cnt, unverified);
+    }
 }
 
 WkyContractStatus wky_verify_module_contracts(Arena *arena,

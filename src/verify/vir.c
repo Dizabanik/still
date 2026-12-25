@@ -2327,14 +2327,14 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
             free(buf);
             if (sst == WKY_ALETHE_OK) {
                 snprintf(err_buf, err_cap,
-                         "vir: '%s' has contradictory/unsatisfiable @requires(%s) (certified unsat)",
+                         "vir: [contradictory_assumptions] '%s' has contradictory/unsatisfiable @requires(%s) (certified unsat)",
                          fn->name, fn->requires_expr);
                 if (out_vf) *out_vf = vf;
                 return 0;
             }
             if (sst != WKY_ALETHE_SAT) {
                 snprintf(err_buf, err_cap,
-                         "vir: '%s' could not verify @requires(%s) satisfiability (fail-closed): %s",
+                         "vir: [solver_limit] '%s' could not verify @requires(%s) satisfiability (fail-closed): %s",
                          fn->name, fn->requires_expr, serr);
                 if (out_vf) *out_vf = vf;
                 return 0;
@@ -2353,17 +2353,17 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
             still_sha256_hex((const unsigned char *)smt, strlen(smt), ob->proof_digest);
         } else if (st == WKY_ALETHE_SAT) {
             ob->status = VIR_OB_REFUTED;
-            snprintf(err_buf, err_cap, "vir: obligation '%s' refuted (sat): %s", ob->oid, ob->predicate);
+            snprintf(err_buf, err_cap, "vir: [false_claim] obligation '%s' refuted (abstract sat model): %s", ob->oid, ob->predicate);
             if (out_vf) *out_vf = vf;
             return 0;
         } else if (strstr(cerr, "timed out") || strstr(cerr, "timeout")) {
             ob->status = VIR_OB_TIMEOUT_UNRESOLVED;
-            snprintf(err_buf, err_cap, "vir: obligation '%s' unresolved (timeout): %s", ob->oid, cerr);
+            snprintf(err_buf, err_cap, "vir: [solver_limit] obligation '%s' unresolved (timeout): %s", ob->oid, cerr);
             if (out_vf) *out_vf = vf;
             return 0;
         } else {
             ob->status = VIR_OB_UNKNOWN_UNRESOLVED;
-            snprintf(err_buf, err_cap, "vir: obligation '%s' unresolved: %s", ob->oid, cerr);
+            snprintf(err_buf, err_cap, "vir: [invalid_certificate] obligation '%s' unresolved: %s", ob->oid, cerr);
             if (out_vf) *out_vf = vf;
             return 0;
         }

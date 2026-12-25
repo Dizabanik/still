@@ -239,18 +239,23 @@ static char *read_source_line_text(const char *file_path, uint32_t line) {
 	return NULL;
 }
 
-static void emit_verify_diag_json(const char *category, const char *code_str,
-                                  const char *file, uint32_t line, uint32_t col,
-                                  const char *func_name, const char *message,
-                                  const char *counterexample, const char *hint,
-                                  const char *sec_file, uint32_t sec_line, uint32_t sec_col,
-                                  const char *sec_msg) {
+static void emit_verify_diag_json_ex(const char *category, const char *outcome_category,
+                                     const char *code_str,
+                                     const char *file, uint32_t line, uint32_t col,
+                                     const char *func_name, const char *message,
+                                     const char *counterexample, const char *hint,
+                                     const char *sec_file, uint32_t sec_line, uint32_t sec_col,
+                                     const char *sec_msg) {
 	FILE *out = stderr;
 	const char *mapped_file = file ? file : "<wky>";
 	char *src_line = read_source_line_text(file, line);
 	uint32_t c = col ? col : 1u;
 	fputs("{\"type\":\"diagnostic\",\"level\":\"error\",\"category\":", out);
 	still_diag_json_string(out, category ? category : "verify");
+	if (outcome_category && *outcome_category) {
+		fputs(",\"outcome_category\":", out);
+		still_diag_json_string(out, outcome_category);
+	}
 	if (code_str && *code_str) {
 		fputs(",\"code\":", out);
 		still_diag_json_string(out, code_str);
@@ -285,6 +290,16 @@ static void emit_verify_diag_json(const char *category, const char *code_str,
 	fputs("}\n", out);
 }
 
+static void emit_verify_diag_json(const char *category, const char *code_str,
+                                  const char *file, uint32_t line, uint32_t col,
+                                  const char *func_name, const char *message,
+                                  const char *counterexample, const char *hint,
+                                  const char *sec_file, uint32_t sec_line, uint32_t sec_col,
+                                  const char *sec_msg) {
+	emit_verify_diag_json_ex(category, NULL, code_str, file, line, col, func_name,
+	                         message, counterexample, hint, sec_file, sec_line, sec_col, sec_msg);
+}
+
 static int mir_module_has_contract_annotations(const MirModule *m) {
 	if (!m) return 0;
 	if (mir_module_has_inv(m)) return 1;
@@ -292,7 +307,8 @@ static int mir_module_has_contract_annotations(const MirModule *m) {
 		if (f->is_extern || !f->blocks) continue;
 		if (f->assurance.is_no_abort || f->assurance.is_boundary ||
 		    f->assurance.is_total || f->decreases_expr ||
-		    f->requires_expr || f->ensures_expr || f->inv_expr ||
+		    f->requires_expr || f->ensures_expr ||
+		    f->ensures_ok_expr || f->ensures_err_expr || f->inv_expr ||
 		    f->assurance.has_space_bounds || f->assurance.is_strong_fault_rollback)
 			return 1;
 	}
@@ -415,6 +431,9 @@ static void usage(const char *prog) {
            "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
            "  --draft                    draft mode: keep all runtime traps and forbid trap elision / nsw / nuw\n"
            "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
+           "  --verify-all               verify every non-extern function as @no_abort + @total (unless @partial)\n"
+           "  --verify-inventory         print verified / trusted_extern / unverified inventory\n"
+           "  --explain-facts            print inferred facts and provenance during verification\n"
            "  --vir-check                verify scalar M0 subset via custom SSA Vir + independent manifest + CPC/Ethos\n"
            "  --vir-math-int             use mathematical Int (QF_LIA) mode with --vir-check (unsigned/linear subset)\n"
            "  --no-vc-cache              disable per-function content-addressed VC cache (.wky-cache/shards/)\n"
@@ -509,6 +528,9 @@ int main(int argc, char **argv) {
 	int strict_cert = 0;
 	int draft_mode = 0;
 	int verify_contracts = 0;
+	int verify_all = 0;
+	int verify_inventory = 0;
+	int explain_facts = 0;
 	int vir_check = 0;
 	int vir_math_int = 0;
 	int vc_cache_enable = 1;
@@ -627,6 +649,13 @@ int main(int argc, char **argv) {
             draft_mode = 1;
         } else if (strcmp(argv[i], "--verify-contracts") == 0) {
             verify_contracts = 1;
+        } else if (strcmp(argv[i], "--verify-all") == 0) {
+            verify_all = 1;
+            verify_contracts = 1;
+        } else if (strcmp(argv[i], "--verify-inventory") == 0) {
+            verify_inventory = 1;
+        } else if (strcmp(argv[i], "--explain-facts") == 0) {
+            explain_facts = 1;
         } else if (strcmp(argv[i], "--vir-check") == 0) {
             vir_check = 1;
         } else if (strcmp(argv[i], "--vir-math-int") == 0) {
@@ -1222,6 +1251,8 @@ int main(int argc, char **argv) {
 	int auto_verify_contracts = (want_default_build && !draft_mode &&
 	                             !emit_mir_ir && !emit_mir_obj &&
 	                             mir_module_has_contract_annotations(mir));
+	mir->verify_all = verify_all;
+	mir->explain_facts = explain_facts;
 	if (verify_contracts || strict_cert || auto_verify_contracts) {
 		WkyContractCacheOpts copts = {
 			.enable_cache = vc_cache_enable,
@@ -1236,24 +1267,30 @@ int main(int argc, char **argv) {
 		                                                      cerr, sizeof(cerr));
 		if (cs != WKY_CONTRACT_OK) {
 			if (json_diagnostics) {
-				emit_verify_diag_json(cdiag.kind ? cdiag.kind : "smt", "E0009",
-				                      cdiag.file ? cdiag.file : src_path,
-				                      cdiag.line, cdiag.col,
-				                      cdiag.func_name, cerr,
-				                      cdiag.counterexample, cdiag.hint,
-				                      NULL, 0, 0, NULL);
+				emit_verify_diag_json_ex(cdiag.kind ? cdiag.kind : "smt",
+				                         cdiag.category, "E0009",
+				                         cdiag.file ? cdiag.file : src_path,
+				                         cdiag.line, cdiag.col,
+				                         cdiag.func_name, cerr,
+				                         cdiag.counterexample, cdiag.hint,
+				                         NULL, 0, 0, NULL);
 			} else {
-				fprintf(stderr, "still: contract verification FAILED (%d): %s\n", (int)cs, cerr);
+				fprintf(stderr, "still: contract verification FAILED (%d) [%s]: %s\n",
+				        (int)cs, cdiag.category ? cdiag.category : "verify", cerr);
 			}
 			free(expanded);
 			arena_free(&a);
 			return 1;
 		}
 		if (vc_cache_stats) {
-			printf("vc-cache: hits=%u misses=%u writes=%u funcs=%u proved_insns=%u\n",
+			printf("vc-cache: hits=%u misses=%u writes=%u funcs=%u proved_insns=%u obligations=%u elapsed_ms=%.2f\n",
 			       cstats.cache_hits, cstats.cache_misses, cstats.cache_writes,
-			       cstats.funcs_checked, cstats.insns_proved_trap_free);
+			       cstats.funcs_checked, cstats.insns_proved_trap_free,
+			       cstats.obligations_checked, cstats.elapsed_ms);
 		}
+	}
+	if (verify_inventory || verify_all) {
+		wky_verify_print_inventory(stdout, mir, json_diagnostics);
 	}
 	if (vir_check) {
 		uint32_t vir_funcs = 0, vir_obs = 0;

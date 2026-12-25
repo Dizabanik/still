@@ -5,6 +5,7 @@
 #include "still/mir.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 typedef enum {
     WKY_CONTRACT_OK = 0,
@@ -25,6 +26,8 @@ typedef struct {
     uint32_t cache_writes;
     uint32_t cache_tampered;
     uint32_t insns_proved_trap_free;
+    uint32_t obligations_checked;
+    double elapsed_ms;
 } WkyContractCacheStats;
 
 typedef struct {
@@ -32,9 +35,10 @@ typedef struct {
     uint32_t line;
     uint32_t col;
     const char *func_name;
+    const char *category;       /* false_claim | missing_fact | contradictory_assumptions | unsupported_semantics | solver_limit | invalid_certificate */
     const char *kind;           /* e.g. "requires", "ensures", "overflow", "div0", "bounds", "loop", "cache" */
     const char *expr;           /* failing obligation / contract expression */
-    const char *counterexample; /* concrete SMT variable assignment if SAT */
+    const char *counterexample; /* abstract SMT solver model if SAT (not replayed) */
     const char *hint;           /* actionable remediation hint */
 } WkyContractDiag;
 
@@ -73,6 +77,7 @@ typedef struct {
 const WkyMirOpCoverage *wky_mir_opcode_coverage(MirOpcode op);
 uint32_t wky_mir_opcode_coverage_count(void);
 int wky_mir_func_requires_is_runtime_evaluable(Arena *arena, const MirModule *mod, const MirFunc *fn);
+void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json);
 
 WkyContractStatus wky_verify_module_contracts(Arena *arena,
                                               MirModule *mod,
