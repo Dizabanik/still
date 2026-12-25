@@ -39,7 +39,9 @@ typedef enum {
     VIR_OB_INV_PRESERVE,
     VIR_OB_TERMINATION,
     VIR_OB_BOUNDS,
-    VIR_OB_DEPTH
+    VIR_OB_DEPTH,
+    VIR_OB_REFINEMENT,
+    VIR_OB_STRUCT_INV
 } VirObKind;
 
 typedef enum {
@@ -58,11 +60,15 @@ enum {
     VIR_ASSUME_EUCLID_UMOD    = 1u << 2,
     VIR_ASSUME_LOOP_INV       = 1u << 3,
     VIR_ASSUME_CALLEE_ENSURES = 1u << 4,
+    VIR_ASSUME_REFINEMENT     = 1u << 5,
+    VIR_ASSUME_STRUCT_INV     = 1u << 6,
     VIR_ASSUME_ALLOWED_MASK   = (VIR_ASSUME_REQUIRES |
                                  VIR_ASSUME_BRANCH_COND |
                                  VIR_ASSUME_EUCLID_UMOD |
                                  VIR_ASSUME_LOOP_INV |
-                                 VIR_ASSUME_CALLEE_ENSURES)
+                                 VIR_ASSUME_CALLEE_ENSURES |
+                                 VIR_ASSUME_REFINEMENT |
+                                 VIR_ASSUME_STRUCT_INV)
 };
 
 typedef enum {
@@ -94,6 +100,7 @@ typedef struct {
     char state_digest[65];      /* SHA-256 of entry + current SSA env */
     const char *predicate;      /* canonical required proposition */
     uint32_t assumption_mask;   /* bitmask of VIR_ASSUME_* */
+    uint32_t decl_limit;        /* decls prefix visible at obligation point (prevents post-call ensures leakage) */
     char mir_sha256[65];        /* SHA-256 binding obligation to typed MirFunc */
     VirObStatus status;
     char proof_digest[65];      /* non-empty SHA-256 when VERIFIED_CPC_ETHOS */

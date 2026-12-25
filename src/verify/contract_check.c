@@ -106,6 +106,7 @@ typedef struct {
     const char *expr;
     const char *desc;
     const char *hint;
+    size_t decl_len;
 } Obligation;
 
 typedef struct {
@@ -2194,6 +2195,8 @@ static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFun
                                 char *err_buf, size_t err_cap) {
     uint32_t lc = fn->local_count;
     #define BE_PUSH_OB(cond_s, knd, ex, dsc, hnt) do { \
+        fflush(df); \
+        long _bep = ftell(df); \
         if (*ob_cnt_p == *ob_cap_p) { \
             uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32; \
             Obligation *no = realloc(*obs_p, sizeof(*no) * nc); \
@@ -2202,7 +2205,8 @@ static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFun
         } \
         (*obs_p)[(*ob_cnt_p)++] = (Obligation){ \
             .pc = pc_sym, .cond = (cond_s), .line = bln, .col = col, \
-            .kind = (knd), .expr = (ex), .desc = (dsc), .hint = (hnt) }; \
+            .kind = (knd), .expr = (ex), .desc = (dsc), .hint = (hnt), \
+            .decl_len = (_bep > 0) ? (size_t)_bep : 0 }; \
     } while (0)
 
     if (blp->kind == LOOP_ANNOTATED) {
@@ -2304,6 +2308,30 @@ static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFun
     #undef BE_PUSH_OB
 }
 
+static void emit_ob_decls_slice(FILE *f, const char *decls_and_defs,
+                                size_t full_len, size_t decl_len, int tighten_bv) {
+    size_t use_len = (decl_len > 0 && decl_len <= full_len) ? decl_len : full_len;
+    if (tighten_bv && use_len >= 20 && !strncmp(decls_and_defs, "(set-logic QF_UFBV)\n", 20)) {
+        char *tmp = malloc(use_len + 1u);
+        if (tmp) {
+            memcpy(tmp, decls_and_defs, use_len);
+            tmp[use_len] = '\0';
+            if (!strstr(tmp + 20, "(declare-fun ") &&
+                !strstr(tmp + 20, "FloatingPoint") &&
+                !strstr(tmp + 20, "Array") &&
+                !strstr(tmp + 20, " Int") &&
+                !strstr(tmp + 20, "fp.")) {
+                fputs("(set-logic QF_BV)\n", f);
+                fwrite(tmp + 20, 1, use_len - 20, f);
+                free(tmp);
+                return;
+            }
+            free(tmp);
+        }
+    }
+    fwrite(decls_and_defs, 1, use_len, f);
+}
+
 static WkyContractStatus run_obligations_z3(Arena *arena,
                                             const MirModule *mod,
                                             const char *decls_and_defs,
@@ -2345,24 +2373,22 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
         if (df) { fputs(smt, df); fclose(df); }
     }
 
-    /* Tighten logic from QF_UFBV to QF_BV when no UFs, floats, arrays, or Ints appear;
-     * avoids exponential UF+BV proof-production blowup in cvc5 1.5.0 CPC. */
-    const char *decls_body = decls_and_defs;
-    const char *eff_logic_hdr = NULL;
-    if (!strncmp(decls_and_defs, "(set-logic QF_UFBV)\n", 20) &&
-        !strstr(decls_and_defs + 20, "(declare-fun ") &&
-        !strstr(decls_and_defs + 20, "FloatingPoint") &&
-        !strstr(decls_and_defs + 20, "Array") &&
-        !strstr(decls_and_defs + 20, " Int") &&
-        !strstr(decls_and_defs + 20, "fp.")) {
-        eff_logic_hdr = "(set-logic QF_BV)\n";
-        decls_body = decls_and_defs + 20;
+    size_t full_decls_len = strlen(decls_and_defs);
+    int has_interleaved_assert = 0;
+    for (uint32_t i = 0; i < ob_count; ++i) {
+        if (obs[i].decl_len > 0 && obs[i].decl_len < full_decls_len &&
+            strstr(decls_and_defs + obs[i].decl_len, "(assert ") != NULL) {
+            has_interleaved_assert = 1;
+            break;
+        }
     }
 
     if (mod->strict_cert) {
         /* Prove each obligation individually with cvc5 1.5.0 CPC -> Ethos 0.3.0:
          * wide `(assert (or ...))` disjunctions cause exponential DSL-rewrite
-         * proof blowup in cvc5 CPC, whereas individual VCs finish in milliseconds. */
+         * proof blowup in cvc5 CPC, whereas individual VCs finish in milliseconds.
+         * Slice decls_and_defs to obs[i].decl_len so post-call @ensures never
+         * leak backwards to prove earlier @requires/safety obligations. */
         for (uint32_t i = 0; i < ob_count; ++i) {
             char *osmt = NULL;
             size_t osz = 0;
@@ -2372,8 +2398,7 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
                 snprintf(err_buf, err_cap, "open_memstream failed");
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
-            if (eff_logic_hdr) fputs(eff_logic_hdr, of);
-            fputs(decls_body, of);
+            emit_ob_decls_slice(of, decls_and_defs, full_decls_len, obs[i].decl_len, 1);
             fprintf(of, "(assert (and %s (not %s)))\n(check-sat)\n", obs[i].pc, obs[i].cond);
             fclose(of);
             WkyAletheReport arep;
@@ -2386,7 +2411,7 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
                 char *msmt = NULL; size_t msz = 0;
                 FILE *mf = open_memstream(&msmt, &msz);
                 if (mf) {
-                    fputs(decls_and_defs, mf);
+                    emit_ob_decls_slice(mf, decls_and_defs, full_decls_len, obs[i].decl_len, 0);
                     fprintf(mf, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                             obs[i].pc, obs[i].cond);
                     fclose(mf);
@@ -2412,11 +2437,41 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
         }
         free(smt);
         return WKY_CONTRACT_OK;
-    } else {
+    } else if (!has_interleaved_assert) {
         WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, err_buf, err_cap);
         free(smt);
         if (zs == WKY_Z3_UNSAT) return WKY_CONTRACT_OK;
         if (zs == WKY_Z3_ERROR) return WKY_CONTRACT_SOLVER_ERROR;
+    } else {
+        /* When post-call `(assert ...)` statements exist between obligations, check each
+         * obligation against its exact prefix so callee @ensures never proves its own @requires. */
+        free(smt);
+        for (uint32_t i = 0; i < ob_count; ++i) {
+            smt = NULL; sz = 0;
+            f = open_memstream(&smt, &sz);
+            if (!f) {
+                snprintf(err_buf, err_cap, "open_memstream failed");
+                return WKY_CONTRACT_SOLVER_ERROR;
+            }
+            emit_ob_decls_slice(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0);
+            fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
+                    obs[i].pc, obs[i].cond);
+            fclose(f);
+            char ce[512] = "";
+            WkyZ3Status zs = wky_z3_check_smt(smt, ce, sizeof(ce), err_buf, err_cap);
+            free(smt);
+            if (zs == WKY_Z3_ERROR) return WKY_CONTRACT_SOLVER_ERROR;
+            if (zs == WKY_Z3_SAT) {
+                format_contract_error(err_buf, err_cap, mod, func_name,
+                                      obs[i].line, obs[i].col, obs[i].desc, ce, obs[i].hint);
+                record_contract_diag(arena, diag_out, mod, func_name,
+                                     obs[i].line, obs[i].col,
+                                     obs[i].kind, obs[i].expr ? obs[i].expr : obs[i].desc,
+                                     ce, obs[i].hint);
+                return WKY_CONTRACT_VIOLATED;
+            }
+        }
+        return WKY_CONTRACT_OK;
     }
 
     /* At least one obligation failed: pinpoint exact failing obligation + counterexample. */
@@ -2427,7 +2482,7 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
             snprintf(err_buf, err_cap, "open_memstream failed");
             return WKY_CONTRACT_SOLVER_ERROR;
         }
-        fputs(decls_and_defs, f);
+        emit_ob_decls_slice(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0);
         fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                 obs[i].pc, obs[i].cond);
         fclose(f);
@@ -3326,6 +3381,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     Obligation *obs = NULL;
     uint32_t ob_cnt = 0, ob_cap = 0;
     #define PUSH_OB_EX(pc_s, cond_s, ln, cl, knd, ex, dsc, hnt) do { \
+        fflush(df); \
         if (ob_cnt == ob_cap) { \
             uint32_t nc = ob_cap ? ob_cap * 2 : 32; \
             Obligation *no = realloc(obs, sizeof(*no) * nc); \
@@ -3333,7 +3389,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             obs = no; ob_cap = nc; \
         } \
         obs[ob_cnt++] = (Obligation){ .pc = (pc_s), .cond = (cond_s), .line = (ln), .col = (cl), \
-                                      .kind = (knd), .expr = (ex), .desc = (dsc), .hint = (hnt) }; \
+                                      .kind = (knd), .expr = (ex), .desc = (dsc), .hint = (hnt), \
+                                      .decl_len = dsz }; \
     } while (0)
 
     uint32_t sym_seq = 0;

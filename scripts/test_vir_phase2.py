@@ -585,11 +585,152 @@ def test_lean_m0_soundness(td: Path):
     print("  [ok] Lean 4 SoundnessM2.lean compiled cleanly (0 warnings, standard 3 axioms only)")
 
 
+def test_vir_parity_and_ens_isolation(td: Path):
+    # 1. Soundness regression: callee @ensures MUST NOT leak backwards to prove its own @requires
+    #    (neither in Vir nor in contract_check Z3 / --strict-cert!).
+    proof_bad_req = """
+proof fn bool need_pos(u32 a)
+    requires a > 0
+    ensures a >= 1
+{
+    return a >= 1;
+}
+@no_abort
+pub fn u32 bad_lemma(u32 x) {
+    ghost need_pos(x);
+    return x;
+}
+"""
+    ens_leak = """
+@no_abort
+@requires(a > 0)
+@ensures(ret == a && a >= 1)
+pub fn u32 callee(u32 a) { return a; }
+@no_abort
+pub fn u32 caller(u32 x) { return callee(x); }
+"""
+    for label, src in [("proof_bad_req", proof_bad_req), ("ens_leak", ens_leak)]:
+        rcc = run_still(td, f"{label}_cc.wky", src, ["--verify-contracts", "--no-vc-cache"])
+        assert rcc.returncode != 0 and "requires" in rcc.stderr, (label, rcc.stdout, rcc.stderr)
+        if HAS_STRICT:
+            rv = run_still(td, f"{label}_vir.wky", src, ["--vir-check"])
+            assert rv.returncode != 0 and "requires" in rv.stderr, (label, rv.stdout, rv.stderr)
+            rs = run_still(td, f"{label}_sc.wky", src, ["--verify-contracts", "--strict-cert", "--no-vc-cache"])
+            assert rs.returncode != 0 and "requires" in rs.stderr, (label, rs.stdout, rs.stderr)
+
+    if not HAS_STRICT:
+        print("  [ok] ens-isolation regression (contract_check); skipping live CPC parity tests")
+        return
+
+    # 2. Refinement types in Vir (pass + reject return/local/call-arg)
+    ref_ok = """
+type Price = u64 where it > 0;
+@no_abort
+@ensures(ret == p)
+pub fn Price id_price(Price p) { return p; }
+"""
+    ref_bad = """
+type Price = u64 where it > 0;
+@no_abort
+pub fn Price bad_price(u64 x) { return x; }
+"""
+    assert run_still(td, "v_ref_ok.wky", ref_ok, ["--vir-check"]).returncode == 0
+    rb = run_still(td, "v_ref_bad.wky", ref_bad, ["--vir-check"])
+    assert rb.returncode != 0 and "refinement" in rb.stderr, (rb.stdout, rb.stderr)
+
+    # 3. ghost proof fn lemma calls in Vir
+    lem_ok = """
+proof fn bool eq_lemma(u32 a, u32 b)
+    requires a < 100 && a == b
+    ensures a * 2 == b + b
+{
+    return a * 2 == b + b;
+}
+@no_abort
+@requires(x < 100 && x == y)
+@ensures(ret == y + y)
+pub fn u32 use_lemma(u32 x, u32 y) {
+    ghost eq_lemma(x, y);
+    return x * 2;
+}
+"""
+    assert run_still(td, "v_lem_ok.wky", lem_ok, ["--vir-check"]).returncode == 0
+
+    # 4. Flattened value-struct fields + @inv + multi-field @strong_fault_rollback in Vir
+    st_ok = """
+@inv(lo <= hi)
+struct Pair { i32 lo; i32 hi; }
+@no_abort
+@ensures(ret == post(p.hi))
+pub fn i32 bump_pair(mut Pair p) {
+    if (p.hi < 1000) { p.hi = p.hi + 1; }
+    return p.hi;
+}
+"""
+    st_bad = """
+@inv(lo <= hi)
+struct Pair { i32 lo; i32 hi; }
+@no_abort
+pub fn i32 break_pair(mut Pair p) { p.lo = 10; p.hi = 5; return 0; }
+"""
+    assert run_still(td, "v_st_ok.wky", st_ok, ["--vir-check"]).returncode == 0
+    rsb = run_still(td, "v_st_bad.wky", st_bad, ["--vir-check"])
+    assert rsb.returncode != 0 and "struct_inv" in rsb.stderr, (rsb.stdout, rsb.stderr)
+
+    rb_st_ok = """
+struct Acc { i32 a; i32 b; }
+@strong_fault_rollback
+@no_abort
+pub fn i32 tx_ok(mut Acc s, i32 fail) {
+    i32 old_a = s.a; i32 old_b = s.b;
+    errdefer { s.a = old_a; s.b = old_b; }
+    s.a = 99; s.b = 77;
+    if (fail != 0) { return Err(1); }
+    return 0;
+}
+"""
+    rb_st_bad = """
+struct Acc { i32 a; i32 b; }
+@strong_fault_rollback
+@no_abort
+pub fn i32 tx_bad(mut Acc s, i32 fail) {
+    i32 old_a = s.a;
+    errdefer { s.a = old_a; }
+    s.a = 99; s.b = 77;
+    if (fail != 0) { return Err(1); }
+    return 0;
+}
+"""
+    assert run_still(td, "v_rbst_ok.wky", rb_st_ok, ["--vir-check"]).returncode == 0
+    rrbb = run_still(td, "v_rbst_bad.wky", rb_st_bad, ["--vir-check"])
+    assert rrbb.returncode != 0 and "fault_ensures" in rrbb.stderr, (rrbb.stdout, rrbb.stderr)
+
+    # 5. Canonical counted `for` loop synthesis in Vir (no manual @invariant) + opaque floats
+    cfor = """
+@total
+@no_abort
+@requires(n <= 100)
+@ensures(ret == n * 3)
+pub fn u32 count_for3(u32 n) {
+    u32 acc = 0;
+    for (u32 i = 0; i < n; i = i + 1) { acc = acc + 3; }
+    return acc;
+}
+"""
+    assert run_still(td, "v_cfor.wky", cfor, ["--vir-check", "--vir-math-int"]).returncode == 0
+    assert run_still(td, "v_flt.wky", "@no_abort\npub fn f64 fadd(f64 a, f64 b) { return a + b; }\n", ["--vir-check"]).returncode == 0
+    rf2i = run_still(td, "v_f2i.wky", "@no_abort\npub fn i32 f2i(f64 a) { return (i32)a; }\n", ["--vir-check"])
+    assert rf2i.returncode != 0 and "float" in rf2i.stderr, (rf2i.stdout, rf2i.stderr)
+
+    print("  [ok] Vir parity (refinement, ghost proof fn, struct @inv/rollback, canon for, floats) + ens-isolation fix")
+
+
 def main():
     print("Running Phase 2.0 Vir & SoundnessM0 test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-vir-p2-") as d:
         td = Path(d)
         test_vir_end_to_end(td)
+        test_vir_parity_and_ens_isolation(td)
         test_lean_m0_soundness(td)
     print("Phase 2.0 Vir & SoundnessM0 tests PASSED!")
 
