@@ -105,7 +105,8 @@ static int find_tool_on_path(const char *name, char *out_buf, size_t out_cap) {
     if (!path || !name) return 0;
     char *dup = strdup(path);
     if (!dup) return 0;
-    char *tok = strtok(dup, ":");
+    char *savep = NULL;
+    char *tok = strtok_r(dup, ":", &savep);
     while (tok) {
         char full[1024];
         snprintf(full, sizeof(full), "%s/%s", tok, name);
@@ -114,7 +115,7 @@ static int find_tool_on_path(const char *name, char *out_buf, size_t out_cap) {
             free(dup);
             return 1;
         }
-        tok = strtok(NULL, ":");
+        tok = strtok_r(NULL, ":", &savep);
     }
     free(dup);
     return 0;

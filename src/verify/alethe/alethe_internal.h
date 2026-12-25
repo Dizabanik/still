@@ -14,8 +14,10 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +51,7 @@ typedef struct {
 typedef enum {
     SCMD_SET_LOGIC = 0,
     SCMD_DECL_CONST,
+    SCMD_DECL_FUN,
     SCMD_DEF_FUN0,
     SCMD_ASSERT,
     SCMD_CHECK_SAT,
@@ -59,6 +62,8 @@ typedef struct {
     const char *start;
     size_t len;
     char name[128];
+    const char *args_start;
+    size_t args_len;
     const char *sort_start;
     size_t sort_len;
     const char *body_start;
@@ -89,9 +94,16 @@ typedef struct {
 } FactSet;
 /* ---- Exact total-bijection QF_BV -> QF_LIA/QF_NIA translator ---- */
 
+typedef enum {
+    B2IS_BOOL = 0,
+    B2IS_BV,
+    B2IS_ARRAY
+} B2ISortKind;
 typedef struct {
-    int is_bool; /* 1=Bool, 0=BV(width) */
-    uint32_t width;
+    B2ISortKind kind;
+    uint32_t width;      /* B2IS_BV */
+    uint32_t idx_sort;   /* B2IS_ARRAY: index into ctx->sorts */
+    uint32_t val_sort;   /* B2IS_ARRAY: index into ctx->sorts */
     int is_const;
     unsigned __int128 cval;
     unsigned __int128 max_val;
@@ -103,11 +115,32 @@ typedef struct {
     size_t raw_body_len;
 } B2ISym;
 typedef struct {
+    char name[128];
+    B2ISort *arg_sorts;
+    uint32_t nargs;
+    B2ISort ret_sort;
+} B2IFunc;
+typedef struct {
+    char *term;
+    uint32_t width;
+} B2IRangeAssert;
+typedef struct {
     B2ISym *syms;
     uint32_t scnt, scap;
+    B2IFunc *funcs;
+    uint32_t fcnt, fcap;
+    B2ISort *sorts;
+    uint32_t sort_cnt, sort_cap;
+    B2IRangeAssert *rngs;
+    uint32_t rcnt, rcap;
+    char prefix[64];
     int signed_widths[128];
+    int sdiv_widths[128];
+    int srem_widths[128];
     int signed_mode; /* 1 = centered [-2^(w-1), 2^(w-1)-1] bijection (pure signed queries) */
     int has_nonlinear;
+    int has_array;
+    int has_uf;
     int ok;
 } B2ICtx;
 
@@ -124,6 +157,7 @@ int cpc_walk_file(CpcWalkState *st, const char *path, char *err_buf, size_t err_
 void fmt_pow2(uint32_t w, char buf[48]);
 void fmt_u128(unsigned __int128 v, char buf[48]);
 uint64_t monotonic_ms_now(void);
+int parse_bv_const_u128(const char *s, size_t len, unsigned __int128 *val_out, uint32_t *width_out);
 int parse_sexpr_head_args(const char *s, size_t len,
                                  char *head_out, size_t hcap,
                                  const char **a0, size_t *l0,
@@ -141,6 +175,10 @@ char *smt_add_certified_antisym_cuts(const char *src,
                                             const char *cpc_sig_path,
                                             int require_external,
                                             uint64_t deadline_ms);
+char *smt_add_certified_bv_cuts(const char *src,
+                                       const char *cpc_sig_path,
+                                       int require_external,
+                                       uint64_t deadline_ms);
 int smt_contains_tok(const char *s, const char *tok);
 int smt_has_expensive_op(const char *s);
 char *smt_prune_dead_defs(const char *src);

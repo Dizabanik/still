@@ -79,4 +79,18 @@ WkyAletheStatus wky_cvc5_cpc_prove_and_check(Arena *arena,
                                              WkyAletheReport *report_out,
                                              char *err_buf, size_t err_cap);
 
+typedef struct {
+    const char *smt_source;
+    WkyAletheStatus status;
+    WkyAletheReport report;
+    char err[512];
+} WkyCpcBatchItem;
+
+/* Verify independent CPC obligations concurrently using a bounded worker pool
+ * (WKY_CPC_JOBS overrides worker count; deterministic earliest-failure stop). */
+void wky_cvc5_cpc_prove_batch(WkyCpcBatchItem *items,
+                              uint32_t count,
+                              const char *cpc_sig_path,
+                              int require_external);
+
 #endif

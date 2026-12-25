@@ -48,9 +48,11 @@ const char *indep_arith_pred(Arena *arena, VirArithMode mode,
             return vir_fmt(arena, "(and (=> (and (bvslt %s (_ bv0 %u)) (bvsge %s (_ bv0 %u))) (bvslt (bvsub %s %s) (_ bv0 %u))) (=> (and (bvsge %s (_ bv0 %u)) (bvslt %s (_ bv0 %u))) (bvsge (bvsub %s %s) (_ bv0 %u))))",
                            ls, w, rs, w, ls, rs, w, ls, w, rs, w, ls, rs, w);
         if (sub == MIR_BIN_MUL) {
-            const char *ext = sgn ? "sign" : "zero";
-            return vir_fmt(arena, "(= (bvmul ((_ %s_extend %u) %s) ((_ %s_extend %u) %s)) ((_ %s_extend %u) (bvmul %s %s)))",
-                           ext, w, ls, ext, w, rs, ext, w, ls, rs);
+            if (sgn)
+                return vir_fmt(arena, "(= (bvmul ((_ sign_extend %u) %s) ((_ sign_extend %u) %s)) ((_ sign_extend %u) (bvmul %s %s)))",
+                               w, ls, w, rs, w, ls, rs);
+            return vir_fmt(arena, "(= ((_ extract %u %u) (bvmul ((_ zero_extend %u) %s) ((_ zero_extend %u) %s))) (_ bv0 %u))",
+                           2u * w - 1u, w, w, ls, w, rs, w);
         }
     }
     if (kind == VIR_OB_CAST_RANGE) {

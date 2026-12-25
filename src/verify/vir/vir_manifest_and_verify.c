@@ -180,32 +180,41 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
         }
     }
 
+    WkyCpcBatchItem *batch = vf.ob_count ? calloc(vf.ob_count, sizeof(*batch)) : NULL;
+    char **smts = vf.ob_count ? calloc(vf.ob_count, sizeof(*smts)) : NULL;
+    for (uint32_t i = 0; i < vf.ob_count; ++i) {
+        smts[i] = vir_emit_smt2_obligation(arena, &vf, &vf.obs[i]);
+        batch[i].smt_source = smts[i];
+    }
+    wky_cvc5_cpc_prove_batch(batch, vf.ob_count, cpc_sig_path, 1);
     for (uint32_t i = 0; i < vf.ob_count; ++i) {
         VirObligation *ob = &vf.obs[i];
-        char *smt = vir_emit_smt2_obligation(arena, &vf, ob);
-        WkyAletheReport rep = {0};
-        char cerr[512] = "";
-        WkyAletheStatus st = wky_cvc5_cpc_prove_and_check(arena, smt, cpc_sig_path, 1, &rep, cerr, sizeof(cerr));
+        WkyAletheStatus st = batch[i].status;
         if (st == WKY_ALETHE_OK) {
             ob->status = VIR_OB_VERIFIED_CPC_ETHOS;
-            still_sha256_hex((const unsigned char *)smt, strlen(smt), ob->proof_digest);
+            still_sha256_hex((const unsigned char *)smts[i], strlen(smts[i]), ob->proof_digest);
         } else if (st == WKY_ALETHE_SAT) {
             ob->status = VIR_OB_REFUTED;
             snprintf(err_buf, err_cap, "vir: [false_claim] obligation '%s' refuted (abstract sat model): %s", ob->oid, ob->predicate);
+            free(batch); free(smts);
             if (out_vf) *out_vf = vf;
             return 0;
-        } else if (strstr(cerr, "timed out") || strstr(cerr, "timeout")) {
+        } else if (strstr(batch[i].err, "timed out") || strstr(batch[i].err, "timeout")) {
             ob->status = VIR_OB_TIMEOUT_UNRESOLVED;
-            snprintf(err_buf, err_cap, "vir: [solver_limit] obligation '%s' unresolved (timeout): %s", ob->oid, cerr);
+            snprintf(err_buf, err_cap, "vir: [solver_limit] obligation '%s' unresolved (timeout): %s", ob->oid, batch[i].err);
+            free(batch); free(smts);
             if (out_vf) *out_vf = vf;
             return 0;
         } else {
             ob->status = VIR_OB_UNKNOWN_UNRESOLVED;
-            snprintf(err_buf, err_cap, "vir: [invalid_certificate] obligation '%s' unresolved: %s", ob->oid, cerr);
+            snprintf(err_buf, err_cap, "vir: [invalid_certificate] obligation '%s' unresolved: %s", ob->oid, batch[i].err);
+            free(batch); free(smts);
             if (out_vf) *out_vf = vf;
             return 0;
         }
     }
+    free(batch);
+    free(smts);
 
     vs = vir_validate_manifest(expected, expected_cnt, vf.obs, vf.ob_count,
                                vf.mir_sha256, 1, err_buf, err_cap);

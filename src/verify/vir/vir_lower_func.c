@@ -782,9 +782,11 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, in->sub_op, w, sgn,
                                in->line, in->col, sgn ? VIR_OB_OVERFLOW : VIR_OB_UNDERFLOW, opsig, pc, entry_vals, vals, pred, ob_assume);
                     } else if (is_chk && in->sub_op == MIR_BIN_MUL) {
-                        const char *ext = sgn ? "sign" : "zero";
-                        const char *pred = vir_fmt(arena, "(= (bvmul ((_ %s_extend %u) %s) ((_ %s_extend %u) %s)) ((_ %s_extend %u) (bvmul %s %s)))",
-                                                   ext, w, lv.sym, ext, w, rv.sym, ext, w, lv.sym, rv.sym);
+                        const char *pred = sgn
+                            ? vir_fmt(arena, "(= (bvmul ((_ sign_extend %u) %s) ((_ sign_extend %u) %s)) ((_ sign_extend %u) (bvmul %s %s)))",
+                                      w, lv.sym, w, rv.sym, w, lv.sym, rv.sym)
+                            : vir_fmt(arena, "(= ((_ extract %u %u) (bvmul ((_ zero_extend %u) %s) ((_ zero_extend %u) %s))) (_ bv0 %u))",
+                                      2u * w - 1u, w, w, lv.sym, w, rv.sym, w);
                         add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, in->sub_op, w, sgn,
                                in->line, in->col, VIR_OB_OVERFLOW, opsig, pc, entry_vals, vals, pred, ob_assume);
                     } else if (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD) {

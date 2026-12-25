@@ -241,6 +241,25 @@ int parse_smt_top_commands(const char *src, SmtCmdVec *out) {
                         cmd.sort_len = (size_t)(q - ss);
                     }
                 }
+            } else if (!strcmp(kw, "declare-fun")) {
+                if (read_atom(NULL, &q, cmd.name, sizeof(cmd.name))) {
+                    skip_ws_cmt(&q);
+                    if (q[0] == '(') {
+                        const char *as = q;
+                        if (skip_sexpr(&q)) {
+                            size_t al = (size_t)(q - as);
+                            skip_ws_cmt(&q);
+                            const char *ss = q;
+                            if (skip_sexpr(&q)) {
+                                cmd.kind = SCMD_DECL_FUN;
+                                cmd.args_start = as;
+                                cmd.args_len = al;
+                                cmd.sort_start = ss;
+                                cmd.sort_len = (size_t)(q - ss);
+                            }
+                        }
+                    }
+                }
             } else if (!strcmp(kw, "define-fun")) {
                 if (read_atom(NULL, &q, cmd.name, sizeof(cmd.name))) {
                     skip_ws_cmt(&q);
@@ -295,7 +314,9 @@ static void mark_sym_refs(const char *s, size_t len, SmtCmdVec *cmds) {
             size_t sl = i - st;
             for (uint32_t k = 0; k < cmds->count; ++k) {
                 if (!cmds->items[k].keep &&
-                    (cmds->items[k].kind == SCMD_DECL_CONST || cmds->items[k].kind == SCMD_DEF_FUN0) &&
+                    (cmds->items[k].kind == SCMD_DECL_CONST ||
+                     cmds->items[k].kind == SCMD_DECL_FUN ||
+                     cmds->items[k].kind == SCMD_DEF_FUN0) &&
                     strlen(cmds->items[k].name) == sl && !memcmp(cmds->items[k].name, s + st, sl))
                     cmds->items[k].keep = 1;
             }
@@ -309,7 +330,9 @@ static void mark_sym_refs(const char *s, size_t len, SmtCmdVec *cmds) {
         if (sl == 0 || sl >= 128) continue;
         for (uint32_t k = 0; k < cmds->count; ++k) {
             if (!cmds->items[k].keep &&
-                (cmds->items[k].kind == SCMD_DECL_CONST || cmds->items[k].kind == SCMD_DEF_FUN0) &&
+                (cmds->items[k].kind == SCMD_DECL_CONST ||
+                 cmds->items[k].kind == SCMD_DECL_FUN ||
+                 cmds->items[k].kind == SCMD_DEF_FUN0) &&
                 strlen(cmds->items[k].name) == sl && !memcmp(cmds->items[k].name, s + st, sl))
                 cmds->items[k].keep = 1;
         }
@@ -378,10 +401,9 @@ char *smt_prune_dead_defs(const char *src) {
     return out;
 }
 
-static char *smt_build_subset_query(const SmtCmdVec *cmds, const char *logic,
-                                    const char *a1, size_t l1,
-                                    const char *a2, size_t l2,
-                                    const char *goal, size_t gl) {
+static char *smt_build_subset_query_n(const SmtCmdVec *cmds, const char *logic,
+                                      const char *const *prems, const size_t *plens, uint32_t nprems,
+                                      const char *goal, size_t gl) {
     SmtCmdVec copy;
     copy.count = cmds->count;
     copy.cap = cmds->count;
@@ -389,8 +411,9 @@ static char *smt_build_subset_query(const SmtCmdVec *cmds, const char *logic,
     if (!copy.items) return NULL;
     memcpy(copy.items, cmds->items, sizeof(SmtCmd) * cmds->count);
     for (uint32_t i = 0; i < copy.count; ++i) copy.items[i].keep = 0;
-    mark_sym_refs(a1, l1, &copy);
-    mark_sym_refs(a2, l2, &copy);
+    for (uint32_t i = 0; i < nprems; ++i) {
+        if (prems[i] && plens[i]) mark_sym_refs(prems[i], plens[i], &copy);
+    }
     mark_sym_refs(goal, gl, &copy);
     int changed = 1;
     while (changed) {
@@ -413,20 +436,34 @@ static char *smt_build_subset_query(const SmtCmdVec *cmds, const char *logic,
     fprintf(f, "(set-logic %s)\n", logic);
     for (uint32_t i = 0; i < copy.count; ++i) {
         if (!copy.items[i].keep) continue;
-        if (copy.items[i].kind != SCMD_DECL_CONST && copy.items[i].kind != SCMD_DEF_FUN0) continue;
+        if (copy.items[i].kind != SCMD_DECL_CONST &&
+            copy.items[i].kind != SCMD_DECL_FUN &&
+            copy.items[i].kind != SCMD_DEF_FUN0) continue;
         fwrite(copy.items[i].start, 1, copy.items[i].len, f);
         fputc('\n', f);
     }
-    fputs("(assert (and ", f);
-    fwrite(a1, 1, l1, f);
-    fputc(' ', f);
-    fwrite(a2, 1, l2, f);
+    fputs("(assert (and", f);
+    for (uint32_t i = 0; i < nprems; ++i) {
+        if (prems[i] && plens[i]) {
+            fputc(' ', f);
+            fwrite(prems[i], 1, plens[i], f);
+        }
+    }
     fputs(" (not ", f);
     fwrite(goal, 1, gl, f);
     fputs(")))\n(check-sat)\n", f);
     fclose(f);
     free(copy.items);
     return out;
+}
+
+static char *smt_build_subset_query(const SmtCmdVec *cmds, const char *logic,
+                                    const char *a1, size_t l1,
+                                    const char *a2, size_t l2,
+                                    const char *goal, size_t gl) {
+    const char *ps[2] = { a1, a2 };
+    size_t ls[2] = { l1, l2 };
+    return smt_build_subset_query_n(cmds, logic, ps, ls, 2u, goal, gl);
 }
 
 int parse_sexpr_head_args(const char *s, size_t len,
@@ -768,5 +805,564 @@ const B2ISym *b2i_find_sym(const B2ICtx *ctx, const char *name) {
     for (uint32_t i = 0; i < ctx->scnt; ++i)
         if (!strcmp(ctx->syms[i].name, name)) return &ctx->syms[i];
     return NULL;
+}
+
+int parse_bv_const_u128(const char *s, size_t len, unsigned __int128 *val_out, uint32_t *width_out) {
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1])) len--;
+    if (len < 3) return 0;
+    if (!strncmp(s, "#x", 2) && (len - 2) * 4u <= 127u) {
+        unsigned __int128 v = 0;
+        for (size_t i = 2; i < len; ++i) {
+            char ch = s[i];
+            unsigned d = (ch >= '0' && ch <= '9') ? (unsigned)(ch - '0') :
+                         (ch >= 'a' && ch <= 'f') ? (unsigned)(ch - 'a' + 10) :
+                         (ch >= 'A' && ch <= 'F') ? (unsigned)(ch - 'A' + 10) : 99u;
+            if (d == 99u) return 0;
+            v = (v << 4) | d;
+        }
+        *val_out = v;
+        *width_out = (uint32_t)((len - 2) * 4u);
+        return 1;
+    }
+    if (!strncmp(s, "#b", 2) && (len - 2) <= 127u) {
+        unsigned __int128 v = 0;
+        for (size_t i = 2; i < len; ++i) {
+            if (s[i] != '0' && s[i] != '1') return 0;
+            v = (v << 1) | (unsigned)(s[i] - '0');
+        }
+        *val_out = v;
+        *width_out = (uint32_t)(len - 2);
+        return 1;
+    }
+    if (s[0] != '(' || s[len - 1] != ')') return 0;
+    char *buf = malloc(len + 1);
+    if (!buf) return 0;
+    memcpy(buf, s + 1, len - 2);
+    buf[len - 2] = '\0';
+    const char *q = buf;
+    char head[16], op[64], n1[32];
+    int ok = 0;
+    if (read_atom(NULL, &q, head, sizeof(head)) && !strcmp(head, "_") &&
+        read_atom(NULL, &q, op, sizeof(op)) && read_atom(NULL, &q, n1, sizeof(n1))) {
+        skip_ws_cmt(&q);
+        if (*q == '\0' && !strncmp(op, "bv", 2) && op[2] != '\0') {
+            char *endp = NULL;
+            unsigned long w = strtoul(n1, &endp, 10);
+            if (endp && *endp == '\0' && w >= 1ul && w <= 127ul) {
+                unsigned __int128 v = 0;
+                unsigned __int128 max_u128 = ~(unsigned __int128)0;
+                int digits_ok = 1;
+                for (const char *d = op + 2; *d; ++d) {
+                    if (!isdigit((unsigned char)*d)) { digits_ok = 0; break; }
+                    unsigned dig = (unsigned)(*d - '0');
+                    if (v > (max_u128 - dig) / 10u) { digits_ok = 0; break; }
+                    v = v * 10u + dig;
+                }
+                if (digits_ok && v < pow2_u128((uint32_t)w)) {
+                    *val_out = v;
+                    *width_out = (uint32_t)w;
+                    ok = 1;
+                }
+            }
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+typedef struct {
+    char key[128];
+    uint32_t width;
+    int has_uub;
+    unsigned __int128 uub;
+    const char *uub_expr;
+    size_t uub_len;
+    int has_nonneg;
+    const char *nn_expr;
+    size_t nn_len;
+    int has_sub;
+    unsigned __int128 sub;
+    const char *sub_expr;
+    size_t sub_len;
+    int has_nz;
+    const char *nz_expr;
+    size_t nz_len;
+} BvBoundEntry;
+
+typedef struct {
+    BvBoundEntry *items;
+    uint32_t count, cap;
+} BvBoundSet;
+
+static BvBoundEntry *bv_bound_get(BvBoundSet *bs, const char *s, size_t len, uint32_t width) {
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1])) len--;
+    if (len == 0 || len >= 128 || width == 0 || width > 127) return NULL;
+    for (uint32_t i = 0; i < bs->count; ++i) {
+        if (bs->items[i].width == width && strlen(bs->items[i].key) == len &&
+            !memcmp(bs->items[i].key, s, len))
+            return &bs->items[i];
+    }
+    if (bs->count == bs->cap) {
+        uint32_t nc = bs->cap ? bs->cap * 2u : 32u;
+        BvBoundEntry *ni = realloc(bs->items, sizeof(*ni) * nc);
+        if (!ni) return NULL;
+        bs->items = ni;
+        bs->cap = nc;
+    }
+    BvBoundEntry *e = &bs->items[bs->count++];
+    memset(e, 0, sizeof(*e));
+    memcpy(e->key, s, len);
+    e->key[len] = '\0';
+    e->width = width;
+    return e;
+}
+
+static uint32_t min_bit_width_u128(unsigned __int128 v) {
+    uint32_t k = 0;
+    while (v > 0) { v >>= 1; k++; }
+    return k;
+}
+
+static int parse_zext_term(const char *s, size_t len, uint32_t *ext_out,
+                           const char **arg_out, size_t *alen_out) {
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1])) len--;
+    if (len < 6 || s[0] != '(' || s[len - 1] != ')') return 0;
+    char *tmp = malloc(len + 1);
+    if (!tmp) return 0;
+    memcpy(tmp, s + 1, len - 2);
+    tmp[len - 2] = '\0';
+    const char *q = tmp;
+    skip_ws_cmt(&q);
+    if (*q != '(') { free(tmp); return 0; }
+    const char *op_s = q;
+    if (!skip_sexpr(&q)) { free(tmp); return 0; }
+    size_t op_l = (size_t)(q - op_s);
+    skip_ws_cmt(&q);
+    const char *arg_s = q;
+    if (!skip_sexpr(&q)) { free(tmp); return 0; }
+    size_t arg_l = (size_t)(q - arg_s);
+    skip_ws_cmt(&q);
+    int ok = 0;
+    unsigned long k = 0;
+    if (*q == '\0' && op_l < 64) {
+        char optxt[64];
+        memcpy(optxt, op_s, op_l); optxt[op_l] = '\0';
+        if (sscanf(optxt, "(_ zero_extend %lu)", &k) == 1 && k >= 1ul && k <= 127ul) {
+            *ext_out = (uint32_t)k;
+            *arg_out = s + 1 + (arg_s - tmp);
+            *alen_out = arg_l;
+            ok = 1;
+        }
+    }
+    free(tmp);
+    return ok;
+}
+
+static void collect_bv_bounds(const SmtCmdVec *cmds, const char *s, size_t len,
+                              int depth, BvBoundSet *bs) {
+    if (depth > 24 || bs->count >= 256) return;
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1])) len--;
+    if (len == 0) return;
+    if (s[0] != '(') {
+        if (len < 128) {
+            for (uint32_t i = 0; i < cmds->count; ++i) {
+                if (cmds->items[i].kind == SCMD_DEF_FUN0 &&
+                    strlen(cmds->items[i].name) == len &&
+                    !memcmp(cmds->items[i].name, s, len)) {
+                    collect_bv_bounds(cmds, cmds->items[i].body_start, cmds->items[i].body_len,
+                                      depth + 1, bs);
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    char head[64];
+    const char *a0 = NULL, *a1 = NULL;
+    size_t l0 = 0, l1 = 0;
+    int na = 0;
+    if (!parse_sexpr_head_args(s, len, head, sizeof(head), &a0, &l0, &a1, &l1, &na)) return;
+    if (!strcmp(head, "and")) {
+        char *tmp = malloc(len + 1);
+        if (!tmp) return;
+        memcpy(tmp, s + 1, len - 2);
+        tmp[len - 2] = '\0';
+        const char *q = tmp;
+        char dummy[64];
+        if (read_atom(NULL, &q, dummy, sizeof(dummy))) {
+            for (;;) {
+                skip_ws_cmt(&q);
+                if (!*q) break;
+                const char *st = q;
+                if (!skip_sexpr(&q)) break;
+                collect_bv_bounds(cmds, s + 1 + (st - tmp), (size_t)(q - st), depth + 1, bs);
+            }
+        }
+        free(tmp);
+        return;
+    }
+    const char *ih = head;
+    int negated = 0;
+    const char *expr_s = s;
+    size_t expr_l = len;
+    if (!strcmp(head, "not") && na == 1) {
+        const char *cur = a0; size_t clen = l0;
+        for (int ex = 0; ex < 8 && clen > 0 && clen < 128; ++ex) {
+            while (clen && isspace((unsigned char)*cur)) { cur++; clen--; }
+            while (clen && isspace((unsigned char)cur[clen - 1])) clen--;
+            if (clen == 0 || cur[0] != '(') {
+                int found = 0;
+                for (uint32_t i = 0; i < cmds->count; ++i) {
+                    if (cmds->items[i].kind == SCMD_DEF_FUN0 &&
+                        strlen(cmds->items[i].name) == clen &&
+                        !memcmp(cmds->items[i].name, cur, clen)) {
+                        cur = cmds->items[i].body_start; clen = cmds->items[i].body_len;
+                        found = 1; break;
+                    }
+                }
+                if (!found) break;
+            } else break;
+        }
+        char ih_buf[64];
+        if (!parse_sexpr_head_args(cur, clen, ih_buf, sizeof(ih_buf), &a0, &l0, &a1, &l1, &na))
+            return;
+        ih = ih_buf;
+        negated = 1;
+    }
+    if (na != 2) return;
+    unsigned __int128 c0 = 0, c1 = 0;
+    uint32_t w0 = 0, w1 = 0;
+    int is_c0 = parse_bv_const_u128(a0, l0, &c0, &w0);
+    int is_c1 = parse_bv_const_u128(a1, l1, &c1, &w1);
+    if (is_c0 == is_c1) return;
+    const char *xs = is_c1 ? a0 : a1;
+    size_t xl = is_c1 ? l0 : l1;
+    unsigned __int128 cv = is_c1 ? c1 : c0;
+    uint32_t w = is_c1 ? w1 : w0;
+    unsigned __int128 half = pow2_u128(w - 1u);
+
+    if (!negated && !strcmp(ih, "=")) {
+        BvBoundEntry *e = bv_bound_get(bs, xs, xl, w);
+        if (!e) return;
+        if (!e->has_uub || cv < e->uub) {
+            e->has_uub = 1; e->uub = cv; e->uub_expr = expr_s; e->uub_len = expr_l;
+        }
+        if (cv < half) { e->has_nonneg = 1; e->nn_expr = expr_s; e->nn_len = expr_l; }
+        if (cv != 0) { e->has_nz = 1; e->nz_expr = expr_s; e->nz_len = expr_l; }
+        return;
+    }
+    if (!negated && !strcmp(ih, "distinct") && cv == 0) {
+        BvBoundEntry *e = bv_bound_get(bs, xs, xl, w);
+        if (e && !e->has_nz) { e->has_nz = 1; e->nz_expr = expr_s; e->nz_len = expr_l; }
+        return;
+    }
+    /* Normalize relation so it reads (x OP cv). */
+    const char *op = ih;
+    if (negated) {
+        if (!strcmp(ih, "bvult")) op = "bvuge";
+        else if (!strcmp(ih, "bvule")) op = "bvugt";
+        else if (!strcmp(ih, "bvugt")) op = "bvule";
+        else if (!strcmp(ih, "bvuge")) op = "bvult";
+        else if (!strcmp(ih, "bvslt")) op = "bvsge";
+        else if (!strcmp(ih, "bvsle")) op = "bvsgt";
+        else if (!strcmp(ih, "bvsgt")) op = "bvsle";
+        else if (!strcmp(ih, "bvsge")) op = "bvslt";
+        else return;
+    }
+    if (is_c0) {
+        if (!strcmp(op, "bvult")) op = "bvugt";
+        else if (!strcmp(op, "bvule")) op = "bvuge";
+        else if (!strcmp(op, "bvugt")) op = "bvult";
+        else if (!strcmp(op, "bvuge")) op = "bvule";
+        else if (!strcmp(op, "bvslt")) op = "bvsgt";
+        else if (!strcmp(op, "bvsle")) op = "bvsge";
+        else if (!strcmp(op, "bvsgt")) op = "bvslt";
+        else if (!strcmp(op, "bvsge")) op = "bvsle";
+        else return;
+    }
+    BvBoundEntry *e = bv_bound_get(bs, xs, xl, w);
+    if (!e) return;
+    if (!strcmp(op, "bvule")) {
+        if (!e->has_uub || cv < e->uub) { e->has_uub = 1; e->uub = cv; e->uub_expr = expr_s; e->uub_len = expr_l; }
+    } else if (!strcmp(op, "bvult") && cv > 0) {
+        unsigned __int128 ub = cv - 1u;
+        if (!e->has_uub || ub < e->uub) { e->has_uub = 1; e->uub = ub; e->uub_expr = expr_s; e->uub_len = expr_l; }
+    } else if (!strcmp(op, "bvugt")) {
+        if (!e->has_nz) { e->has_nz = 1; e->nz_expr = expr_s; e->nz_len = expr_l; }
+    } else if (!strcmp(op, "bvuge") && cv > 0) {
+        if (!e->has_nz) { e->has_nz = 1; e->nz_expr = expr_s; e->nz_len = expr_l; }
+    } else if (!strcmp(op, "bvsge") && (cv == 0 || cv < half)) {
+        if (!e->has_nonneg) { e->has_nonneg = 1; e->nn_expr = expr_s; e->nn_len = expr_l; }
+        if (cv > 0 && cv < half && !e->has_nz) { e->has_nz = 1; e->nz_expr = expr_s; e->nz_len = expr_l; }
+    } else if (!strcmp(op, "bvsgt") && (cv == 0 || cv < half || cv == bv_max_u128(w))) {
+        if (!e->has_nonneg) { e->has_nonneg = 1; e->nn_expr = expr_s; e->nn_len = expr_l; }
+        if (cv < half && !e->has_nz) { e->has_nz = 1; e->nz_expr = expr_s; e->nz_len = expr_l; }
+    } else if (!strcmp(op, "bvsle") && cv < half) {
+        if (!e->has_sub || cv < e->sub) { e->has_sub = 1; e->sub = cv; e->sub_expr = expr_s; e->sub_len = expr_l; }
+    } else if (!strcmp(op, "bvslt") && cv > 0 && cv <= half) {
+        unsigned __int128 ub = cv - 1u;
+        if (!e->has_sub || ub < e->sub) { e->has_sub = 1; e->sub = ub; e->sub_expr = expr_s; e->sub_len = expr_l; }
+    }
+}
+
+typedef struct {
+    char **items;
+    uint32_t count, cap;
+} CutList;
+
+static int cut_list_has(const CutList *cl, const char *s) {
+    for (uint32_t i = 0; i < cl->count; ++i)
+        if (!strcmp(cl->items[i], s)) return 1;
+    return 0;
+}
+
+static void cut_list_add(CutList *cl, const char *s) {
+    if (cut_list_has(cl, s)) return;
+    if (cl->count == cl->cap) {
+        uint32_t nc = cl->cap ? cl->cap * 2u : 16u;
+        char **ni = realloc(cl->items, sizeof(*ni) * nc);
+        if (!ni) return;
+        cl->items = ni;
+        cl->cap = nc;
+    }
+    cl->items[cl->count++] = strdup(s);
+}
+
+static int certify_cut(const SmtCmdVec *cmds, const char *logic,
+                       const char *const *prems, const size_t *plens, uint32_t nprems,
+                       const char *goal, const char *cpc_sig_path,
+                       int require_external, uint64_t deadline_ms) {
+    uint64_t now = monotonic_ms_now();
+    if (now >= deadline_ms) return 0;
+    unsigned rem = (unsigned)(deadline_ms - now);
+    if (rem < 150u) return 0;
+    if (rem > 2500u) rem = 2500u;
+    char *qsub = smt_build_subset_query_n(cmds, logic, prems, plens, nprems, goal, strlen(goal));
+    if (!qsub) return 0;
+    char cerr[256] = "";
+    WkyAletheReport rep;
+    WkyAletheStatus st = wky_cvc5_cpc_prove_and_check_raw(qsub, cpc_sig_path,
+                                                          require_external, rem,
+                                                          &rep, cerr, sizeof(cerr));
+    free(qsub);
+    return st == WKY_ALETHE_OK;
+}
+
+static const BvBoundEntry *bv_bound_find(const BvBoundSet *bs, const char *s, size_t len) {
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1])) len--;
+    if (len == 0 || len >= 128) return NULL;
+    for (uint32_t i = 0; i < bs->count; ++i) {
+        if (strlen(bs->items[i].key) == len && !memcmp(bs->items[i].key, s, len))
+            return &bs->items[i];
+    }
+    return NULL;
+}
+
+static void scan_expr_for_bv_cuts(const SmtCmdVec *cmds, const char *logic,
+                                  const BvBoundSet *bs, const char *s, size_t len,
+                                  int depth, CutList *cuts,
+                                  const char *cpc_sig_path, int require_external,
+                                  uint64_t deadline_ms) {
+    if (depth > 32 || cuts->count >= 16u || monotonic_ms_now() >= deadline_ms) return;
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1])) len--;
+    if (len < 3 || s[0] != '(') return;
+    char head[64] = "";
+    const char *a0 = NULL, *a1 = NULL;
+    size_t l0 = 0, l1 = 0;
+    int na = 0;
+    if (parse_sexpr_head_args(s, len, head, sizeof(head), &a0, &l0, &a1, &l1, &na) && !strcmp(head, "bvmul") && na == 2) {
+        uint32_t e0 = 0, e1 = 0;
+        const char *x0 = NULL, *x1 = NULL;
+        size_t xl0 = 0, xl1 = 0;
+        if (parse_zext_term(a0, l0, &e0, &x0, &xl0) &&
+            parse_zext_term(a1, l1, &e1, &x1, &xl1) && e0 == e1) {
+            const BvBoundEntry *b0 = bv_bound_find(bs, x0, xl0);
+            const BvBoundEntry *b1 = bv_bound_find(bs, x1, xl1);
+            if (b0 && b1 && b0->width == b1->width && b0->width + e0 <= 128u) {
+                uint32_t w = b0->width, tw = w + e0;
+                int ok0 = (b0->has_uub || (b0->has_nonneg && b0->has_sub));
+                int ok1 = (b1->has_uub || (b1->has_nonneg && b1->has_sub));
+                if (ok0 && ok1) {
+                    unsigned __int128 ub0 = b0->has_uub ? b0->uub : b0->sub;
+                    if (b0->has_nonneg && b0->has_sub && b0->sub < ub0) ub0 = b0->sub;
+                    unsigned __int128 ub1 = b1->has_uub ? b1->uub : b1->sub;
+                    if (b1->has_nonneg && b1->has_sub && b1->sub < ub1) ub1 = b1->sub;
+                    uint32_t k0 = min_bit_width_u128(ub0);
+                    uint32_t k1 = min_bit_width_u128(ub1);
+                    if (k0 < w && k1 < w && k0 + k1 < tw) {
+                        char c0[384], c1[384], c2[768];
+                        if (k0 == 0) snprintf(c0, sizeof(c0), "(= %.*s (_ bv0 %u))", (int)xl0, x0, w);
+                        else snprintf(c0, sizeof(c0), "(= ((_ extract %u %u) %.*s) (_ bv0 %u))",
+                                      w - 1u, k0, (int)xl0, x0, w - k0);
+                        if (k1 == 0) snprintf(c1, sizeof(c1), "(= %.*s (_ bv0 %u))", (int)xl1, x1, w);
+                        else snprintf(c1, sizeof(c1), "(= ((_ extract %u %u) %.*s) (_ bv0 %u))",
+                                      w - 1u, k1, (int)xl1, x1, w - k1);
+                        if (k0 + k1 == 0) snprintf(c2, sizeof(c2), "(= %.*s (_ bv0 %u))", (int)len, s, tw);
+                        else snprintf(c2, sizeof(c2), "(= ((_ extract %u %u) %.*s) (_ bv0 %u))",
+                                      tw - 1u, k0 + k1, (int)len, s, tw - (k0 + k1));
+                        if (!cut_list_has(cuts, c2)) {
+                            const char *p0[2]; size_t pl0[2]; uint32_t np0 = 0;
+                            if (b0->has_uub && ub0 == b0->uub) { p0[np0] = b0->uub_expr; pl0[np0] = b0->uub_len; np0++; }
+                            else { p0[np0] = b0->nn_expr; pl0[np0] = b0->nn_len; np0++; p0[np0] = b0->sub_expr; pl0[np0] = b0->sub_len; np0++; }
+                            const char *p1[2]; size_t pl1[2]; uint32_t np1 = 0;
+                            if (b1->has_uub && ub1 == b1->uub) { p1[np1] = b1->uub_expr; pl1[np1] = b1->uub_len; np1++; }
+                            else { p1[np1] = b1->nn_expr; pl1[np1] = b1->nn_len; np1++; p1[np1] = b1->sub_expr; pl1[np1] = b1->sub_len; np1++; }
+                            int v0 = cut_list_has(cuts, c0) || certify_cut(cmds, logic, p0, pl0, np0, c0, cpc_sig_path, require_external, deadline_ms);
+                            if (v0) cut_list_add(cuts, c0);
+                            int v1 = v0 && (cut_list_has(cuts, c1) || certify_cut(cmds, logic, p1, pl1, np1, c1, cpc_sig_path, require_external, deadline_ms));
+                            if (v1) cut_list_add(cuts, c1);
+                            if (v0 && v1) {
+                                const char *p2[2] = { c0, c1 };
+                                size_t pl2[2] = { strlen(c0), strlen(c1) };
+                                if (certify_cut(cmds, logic, p2, pl2, 2u, c2, cpc_sig_path, require_external, deadline_ms))
+                                    cut_list_add(cuts, c2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (!strcmp(head, "bvsdiv") && na == 2) {
+        const BvBoundEntry *ba = bv_bound_find(bs, a0, l0);
+        const BvBoundEntry *bd = bv_bound_find(bs, a1, l1);
+        if (ba && bd && ba->width == bd->width && ba->width >= 2u &&
+            ba->has_nonneg && bd->has_nonneg && bd->has_nz) {
+            uint32_t w = ba->width;
+            int has_small = (ba->has_sub && bd->has_sub &&
+                             min_bit_width_u128(ba->sub) <= 12u &&
+                             min_bit_width_u128(bd->sub) <= 12u);
+            if (has_small) {
+                uint32_t k0 = min_bit_width_u128(ba->sub);
+                uint32_t k1 = min_bit_width_u128(bd->sub);
+                if (k0 < w && k1 < w) {
+                    char c0[384], c1[384];
+                    if (k0 == 0) snprintf(c0, sizeof(c0), "(= %.*s (_ bv0 %u))", (int)l0, a0, w);
+                    else snprintf(c0, sizeof(c0), "(= ((_ extract %u %u) %.*s) (_ bv0 %u))",
+                                  w - 1u, k0, (int)l0, a0, w - k0);
+                    if (k1 == 0) snprintf(c1, sizeof(c1), "(= %.*s (_ bv0 %u))", (int)l1, a1, w);
+                    else snprintf(c1, sizeof(c1), "(= ((_ extract %u %u) %.*s) (_ bv0 %u))",
+                                  w - 1u, k1, (int)l1, a1, w - k1);
+                    const char *pa[2] = { ba->nn_expr, ba->sub_expr };
+                    size_t pla[2] = { ba->nn_len, ba->sub_len };
+                    const char *pd[2] = { bd->nn_expr, bd->sub_expr };
+                    size_t pld[2] = { bd->nn_len, bd->sub_len };
+                    if (!cut_list_has(cuts, c0) && certify_cut(cmds, logic, pa, pla, 2u, c0, cpc_sig_path, require_external, deadline_ms))
+                        cut_list_add(cuts, c0);
+                    if (!cut_list_has(cuts, c1) && certify_cut(cmds, logic, pd, pld, 2u, c1, cpc_sig_path, require_external, deadline_ms))
+                        cut_list_add(cuts, c1);
+                }
+            }
+            /* Zero-TCB sign-bit bvsdiv == bvudiv rewrite cut (0.03s in cvc5 CPC + Ethos). */
+            char sa[384], sd[384], nzd[384], eqg[512];
+            snprintf(sa, sizeof(sa), "(= ((_ extract %u %u) %.*s) (_ bv0 1))", w - 1u, w - 1u, (int)l0, a0);
+            snprintf(sd, sizeof(sd), "(= ((_ extract %u %u) %.*s) (_ bv0 1))", w - 1u, w - 1u, (int)l1, a1);
+            snprintf(nzd, sizeof(nzd), "(distinct %.*s (_ bv0 %u))", (int)l1, a1, w);
+            snprintf(eqg, sizeof(eqg), "(= (bvsdiv %.*s %.*s) (bvudiv %.*s %.*s))",
+                     (int)l0, a0, (int)l1, a1, (int)l0, a0, (int)l1, a1);
+            if (!cut_list_has(cuts, eqg)) {
+                const char *pa[1] = { ba->nn_expr }; size_t pla[1] = { ba->nn_len };
+                const char *pd[1] = { bd->nn_expr }; size_t pld[1] = { bd->nn_len };
+                int va = cut_list_has(cuts, sa) || certify_cut(cmds, logic, pa, pla, 1u, sa, cpc_sig_path, require_external, deadline_ms);
+                if (va) cut_list_add(cuts, sa);
+                int vd = va && (cut_list_has(cuts, sd) || certify_cut(cmds, logic, pd, pld, 1u, sd, cpc_sig_path, require_external, deadline_ms));
+                if (vd) cut_list_add(cuts, sd);
+                if (va && vd) {
+                    const char *pe[3] = { sa, sd, nzd };
+                    size_t ple[3] = { strlen(sa), strlen(sd), strlen(nzd) };
+                    if (certify_cut(cmds, logic, pe, ple, 3u, eqg, cpc_sig_path, require_external, deadline_ms))
+                        cut_list_add(cuts, eqg);
+                }
+            }
+        }
+    }
+    char *tmp = malloc(len + 1);
+    if (!tmp) return;
+    memcpy(tmp, s + 1, len - 2);
+    tmp[len - 2] = '\0';
+    const char *q = tmp;
+    if (skip_sexpr(&q)) {
+        for (;;) {
+            skip_ws_cmt(&q);
+            if (!*q) break;
+            const char *st = q;
+            if (!skip_sexpr(&q)) break;
+            scan_expr_for_bv_cuts(cmds, logic, bs, s + 1 + (st - tmp), (size_t)(q - st),
+                                  depth + 1, cuts, cpc_sig_path, require_external, deadline_ms);
+        }
+    }
+    free(tmp);
+}
+
+char *smt_add_certified_bv_cuts(const char *src,
+                                const char *cpc_sig_path,
+                                int require_external,
+                                uint64_t deadline_ms) {
+    SmtCmdVec cmds;
+    if (!parse_smt_top_commands(src, &cmds) || cmds.count == 0) {
+        free(cmds.items);
+        return NULL;
+    }
+    const char *logic = "QF_BV";
+    BvBoundSet bs;
+    memset(&bs, 0, sizeof(bs));
+    for (uint32_t i = 0; i < cmds.count; ++i) {
+        if (cmds.items[i].kind == SCMD_SET_LOGIC && cmds.items[i].name[0])
+            logic = cmds.items[i].name;
+        else if (cmds.items[i].kind == SCMD_ASSERT)
+            collect_bv_bounds(&cmds, cmds.items[i].body_start, cmds.items[i].body_len, 0, &bs);
+    }
+    if ((strcmp(logic, "QF_BV") != 0 && strcmp(logic, "QF_UFBV") != 0) || bs.count == 0) {
+        free(bs.items);
+        free(cmds.items);
+        return NULL;
+    }
+    CutList cuts;
+    memset(&cuts, 0, sizeof(cuts));
+    for (uint32_t i = 0; i < cmds.count; ++i) {
+        if (cmds.items[i].kind == SCMD_DEF_FUN0 || cmds.items[i].kind == SCMD_ASSERT) {
+            scan_expr_for_bv_cuts(&cmds, logic, &bs, cmds.items[i].body_start, cmds.items[i].body_len,
+                                  0, &cuts, cpc_sig_path, require_external, deadline_ms);
+        }
+    }
+    free(bs.items);
+    if (cuts.count == 0) {
+        free(cuts.items);
+        free(cmds.items);
+        return NULL;
+    }
+    char *out = NULL;
+    size_t osz = 0;
+    FILE *f = open_memstream(&out, &osz);
+    if (!f) {
+        for (uint32_t k = 0; k < cuts.count; ++k) free(cuts.items[k]);
+        free(cuts.items);
+        free(cmds.items);
+        return NULL;
+    }
+    int inserted = 0;
+    for (uint32_t i = 0; i < cmds.count; ++i) {
+        if (cmds.items[i].kind == SCMD_CHECK_SAT && !inserted) {
+            for (uint32_t k = 0; k < cuts.count; ++k)
+                fprintf(f, "(assert %s)\n", cuts.items[k]);
+            inserted = 1;
+        }
+        fwrite(cmds.items[i].start, 1, cmds.items[i].len, f);
+        fputc('\n', f);
+    }
+    if (!inserted) {
+        for (uint32_t k = 0; k < cuts.count; ++k)
+            fprintf(f, "(assert %s)\n", cuts.items[k]);
+    }
+    fclose(f);
+    for (uint32_t k = 0; k < cuts.count; ++k) free(cuts.items[k]);
+    free(cuts.items);
+    free(cmds.items);
+    return out;
 }
 

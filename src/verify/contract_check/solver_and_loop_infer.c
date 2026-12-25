@@ -52,27 +52,29 @@ WkyContractStatus run_obligations_z3(Arena *arena,
     }
 
     if (mod->strict_cert) {
-        /* Prove each obligation individually with cvc5 1.5.0 CPC -> Ethos 0.3.0:
-         * wide `(assert (or ...))` disjunctions cause exponential DSL-rewrite
-         * proof blowup in cvc5 CPC, whereas individual VCs finish in milliseconds.
-         * Slice decls_and_defs to obs[i].decl_len so post-call @ensures never
-         * leak backwards to prove earlier @requires/safety obligations. */
+        /* Prove each obligation individually with cvc5 1.5.0 CPC -> Ethos 0.3.0
+         * (parallelized via bounded worker pool; earliest failing index wins
+         * deterministically). Slice decls_and_defs to obs[i].decl_len so post-call
+         * @ensures never leak backwards to prove earlier @requires/safety obligations. */
+        WkyCpcBatchItem *batch = ob_count ? calloc(ob_count, sizeof(*batch)) : NULL;
+        char **osmts = ob_count ? calloc(ob_count, sizeof(*osmts)) : NULL;
         for (uint32_t i = 0; i < ob_count; ++i) {
-            char *osmt = NULL;
             size_t osz = 0;
-            FILE *of = open_memstream(&osmt, &osz);
+            FILE *of = open_memstream(&osmts[i], &osz);
             if (!of) {
-                free(smt);
+                for (uint32_t j = 0; j < i; ++j) free(osmts[j]);
+                free(osmts); free(batch); free(smt);
                 snprintf(err_buf, err_cap, "open_memstream failed");
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
             emit_ob_decls_slice(of, decls_and_defs, full_decls_len, obs[i].decl_len, 1);
             fprintf(of, "(assert (and %s (not %s)))\n(check-sat)\n", obs[i].pc, obs[i].cond);
             fclose(of);
-            WkyAletheReport arep;
-            char aerr[512] = "";
-            WkyAletheStatus ast = wky_cvc5_cpc_prove_and_check(arena, osmt, NULL, 1, &arep, aerr, sizeof(aerr));
-            free(osmt);
+            batch[i].smt_source = osmts[i];
+        }
+        wky_cvc5_cpc_prove_batch(batch, ob_count, NULL, 1);
+        for (uint32_t i = 0; i < ob_count; ++i) {
+            WkyAletheStatus ast = batch[i].status;
             if (ast == WKY_ALETHE_OK) continue;
             if (ast == WKY_ALETHE_SAT) {
                 char ce[512] = "";
@@ -87,7 +89,8 @@ WkyContractStatus run_obligations_z3(Arena *arena,
                     (void)wky_z3_check_smt(msmt, ce, sizeof(ce), zerr, sizeof(zerr));
                     free(msmt);
                 }
-                free(smt);
+                for (uint32_t j = 0; j < ob_count; ++j) free(osmts[j]);
+                free(osmts); free(batch); free(smt);
                 format_contract_error(err_buf, err_cap, mod, func_name,
                                       obs[i].line, obs[i].col, obs[i].desc, ce, obs[i].hint);
                 record_contract_diag(arena, diag_out, mod, func_name,
@@ -96,14 +99,18 @@ WkyContractStatus run_obligations_z3(Arena *arena,
                                      ce, obs[i].hint);
                 return WKY_CONTRACT_VIOLATED;
             }
-            free(smt);
+            char aerr_copy[512];
+            snprintf(aerr_copy, sizeof(aerr_copy), "%s", batch[i].err);
+            for (uint32_t j = 0; j < ob_count; ++j) free(osmts[j]);
+            free(osmts); free(batch); free(smt);
             snprintf(err_buf, err_cap, "%s: --strict-cert certified cvc5 CPC->Ethos check failed: %s",
-                     func_name, aerr);
-            record_contract_diag(arena, diag_out, mod, func_name, 0, 0, "solver", aerr, NULL,
+                     func_name, aerr_copy);
+            record_contract_diag(arena, diag_out, mod, func_name, 0, 0, "solver", aerr_copy, NULL,
                                  "ensure cvc5 1.5.0, ethos 0.3.0, and pinned Cpc.eo are intact");
             return WKY_CONTRACT_SOLVER_ERROR;
         }
-        free(smt);
+        for (uint32_t j = 0; j < ob_count; ++j) free(osmts[j]);
+        free(osmts); free(batch); free(smt);
         return WKY_CONTRACT_OK;
     } else if (!has_interleaved_assert) {
         WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, err_buf, err_cap);
