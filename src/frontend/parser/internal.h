@@ -29,6 +29,8 @@ void parser_interface(Parser *p, int is_pub);
 TypeRequirement *parser_type_requirements(Parser *p, char **parameters, int count);
 void parser_impl_contract(Parser *p, ASTNode *block);
 char *parser_capture_attr_expr(Parser *p);
+char *parser_capture_bare_clause(Parser *p, int stop_at_semi, int (*is_clause_kw)(const char *));
+const char *parser_conjoin_expr(Arena *arena, const char *prev, const char *next);
 int parser_effective_parameter_mode(const ASTNode *param, const Type *type);
 int parser_requirements_include(TypeRequirement *all, TypeRequirement *required);
 int parser_requirements_apply(Parser *p, TypeRequirement *requirements, Type **arguments);

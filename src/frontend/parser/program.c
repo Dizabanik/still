@@ -306,6 +306,15 @@ parse_soa_struct:;
 			ASTNode **fields_tail = &fields_head;
 
 			while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+				if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "invariant") &&
+				    lexer_peek(p->lexer).type != TOK_SEMICOLON) {
+					parser_advance(p);
+					char *inv = parser_capture_bare_clause(p, 1, NULL);
+					parser_consume(p, TOK_SEMICOLON, "Expected ';' after struct invariant");
+					st->data.struct_decl.inv_expr =
+						parser_conjoin_expr(p->arena, st->data.struct_decl.inv_expr, inv);
+					continue;
+				}
 				int f_pub = 0;
 				if (p->cur.type == TOK_PUB) {
 					f_pub = 1;

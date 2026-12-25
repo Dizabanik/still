@@ -9,6 +9,83 @@ int parser_effective_parameter_mode(const ASTNode *param, const Type *type) {
 
 /* Capture raw balanced text inside `@attr(...)` straight from the lexer buffer
  * so SMT/delta-check parses the exact source contract expression. */
+static int is_fn_clause_kw(const char *s) {
+	if (!s) return 0;
+	return !strcmp(s, "requires") || !strcmp(s, "ensures") ||
+	       !strcmp(s, "ensures_ok") || !strcmp(s, "ensures_err") ||
+	       !strcmp(s, "decreases") || !strcmp(s, "uses") ||
+	       !strcmp(s, "may_diverge") || !strcmp(s, "from") ||
+	       !strcmp(s, "holds");
+}
+
+const char *parser_conjoin_expr(Arena *arena, const char *prev, const char *next) {
+	if (!next || !*next) return prev;
+	if (!prev || !*prev) return next;
+	size_t n = strlen(prev) + strlen(next) + 10;
+	char *joined = arena_alloc(arena, n);
+	snprintf(joined, n, "(%s) && (%s)", prev, next);
+	return joined;
+}
+
+static int is_tight_after(TokenType t) {
+	return t == TOK_DOT || t == TOK_LPAREN || t == TOK_LBRACKET;
+}
+
+static int is_tight_before(TokenType t) {
+	return t == TOK_DOT || t == TOK_RPAREN || t == TOK_LBRACKET ||
+	       t == TOK_RBRACKET || t == TOK_COMMA;
+}
+
+char *parser_capture_bare_clause(Parser *p, int stop_at_semi, int (*is_clause_kw)(const char *)) {
+	size_t cap = 128, len = 0;
+	char *buf = malloc(cap);
+	if (!buf) { parser_report_error(p, "out of memory capturing contract clause"); return NULL; }
+	buf[0] = '\0';
+	int paren = 0, bracket = 0, count = 0;
+	TokenType prev_ty = TOK_EOF;
+	while (!p->had_error && p->cur.type != TOK_EOF) {
+		if (paren == 0 && bracket == 0) {
+			if (p->cur.type == TOK_LBRACE || p->cur.type == TOK_ATTRIBUTE) break;
+			if (p->cur.type == TOK_SEMICOLON) break;
+			if (stop_at_semi && p->cur.type == TOK_RBRACE) break;
+			if (is_clause_kw && p->cur.type == TOK_IDENTIFIER && is_clause_kw(p->cur.text)) break;
+		}
+		const char *tx = p->cur.text ? p->cur.text : "";
+		size_t tl = strlen(tx);
+		int need_sp = (count > 0 && !is_tight_after(prev_ty) && !is_tight_before(p->cur.type));
+		if (len + (size_t)need_sp + tl + 1 > cap) {
+			while (len + (size_t)need_sp + tl + 1 > cap) cap *= 2;
+			char *nb = realloc(buf, cap);
+			if (!nb) { free(buf); parser_report_error(p, "out of memory capturing contract clause"); return NULL; }
+			buf = nb;
+		}
+		if (need_sp) buf[len++] = ' ';
+		memcpy(buf + len, tx, tl);
+		len += tl;
+		buf[len] = '\0';
+		if (p->cur.type == TOK_LPAREN) paren++;
+		else if (p->cur.type == TOK_RPAREN && paren > 0) paren--;
+		else if (p->cur.type == TOK_LBRACKET) bracket++;
+		else if (p->cur.type == TOK_RBRACKET && bracket > 0) bracket--;
+		prev_ty = p->cur.type;
+		count++;
+		parser_advance(p);
+	}
+	if (paren != 0 || bracket != 0) {
+		free(buf);
+		parser_report_error(p, "unbalanced parentheses or brackets in contract clause");
+		return NULL;
+	}
+	if (count == 0) {
+		free(buf);
+		parser_report_error(p, "expected expression in contract clause");
+		return NULL;
+	}
+	char *res = arena_strdup(p->arena, buf);
+	free(buf);
+	return res;
+}
+
 char *parser_capture_attr_expr(Parser *p) {
 	if (p->cur.type != TOK_LPAREN) {
 		parser_report_error(p, "Expected '(' after attribute name");
@@ -50,12 +127,15 @@ char *parser_capture_attr_expr(Parser *p) {
 	return out;
 }
 
-static unsigned parse_effects_mask(const char *raw) {
+static unsigned parse_effects_mask_ex(const char *raw, const char **bad_tok_out, size_t *bad_len_out) {
 	unsigned mask = 0;
+	if (bad_tok_out) *bad_tok_out = NULL;
+	if (bad_len_out) *bad_len_out = 0;
 	if (!raw || !*raw) return 0;
 	const char *s = raw;
 	while (*s) {
 		while (*s == ' ' || *s == '\t' || *s == ',') s++;
+		if (!*s) break;
 		const char *start = s;
 		while (*s && *s != ' ' && *s != '\t' && *s != ',') s++;
 		size_t n = (size_t)(s - start);
@@ -70,8 +150,16 @@ static unsigned parse_effects_mask(const char *raw) {
 		else if (n == 3 && !strncmp(start, "ffi", 3)) mask |= 1u << 7;
 		else if ((n == 4 && !strncmp(start, "sync", 4)) ||
 		         (n == 11 && !strncmp(start, "concurrency", 11))) mask |= 1u << 8;
+		else if (bad_tok_out && !*bad_tok_out) {
+			*bad_tok_out = start;
+			if (bad_len_out) *bad_len_out = n;
+		}
 	}
 	return mask;
+}
+
+static unsigned parse_effects_mask(const char *raw) {
+	return parse_effects_mask_ex(raw, NULL, NULL);
 }
 
 static int parse_progress_attr(const char *raw, int *cls_out, unsigned long long *shards_out) {
@@ -580,8 +668,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_LBRACE && p->cur.type != TOK_SEMICOLON) {
 			Token next = lexer_peek(p->lexer);
 			int is_origin_clause = p->cur.type == TOK_IDENTIFIER &&
-				(!strcmp(p->cur.text, "from") || !strcmp(p->cur.text, "holds")) &&
-				next.type == TOK_LPAREN;
+				is_fn_clause_kw(p->cur.text) &&
+				(next.type == TOK_LPAREN || (strcmp(p->cur.text, "from") && strcmp(p->cur.text, "holds")));
 			if (!is_origin_clause)
 				ret_type = parser_type(p);
 		}
@@ -628,6 +716,44 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 				else break;
 			}
 			parser_consume(p, TOK_RPAREN, "Expected ')' after holds(...)");
+		}
+	}
+
+	/* Phase 3.3: bare contextual contract clauses lowering to the exact same MirFunc fields. */
+	while (!p->had_error && p->cur.type == TOK_IDENTIFIER && is_fn_clause_kw(p->cur.text) &&
+	       strcmp(p->cur.text, "from") != 0 && strcmp(p->cur.text, "holds") != 0) {
+		const char *kw = p->cur.text;
+		parser_advance(p);
+		if (!strcmp(kw, "may_diverge")) {
+			attr_partial = 1;
+		} else if (!strcmp(kw, "uses")) {
+			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+			if (raw) {
+				const char *bad = NULL; size_t bad_len = 0;
+				unsigned m = parse_effects_mask_ex(raw, &bad, &bad_len);
+				if (bad) {
+					parser_report_error_code(p, STILL_E_TYPE,
+						"unknown effect '%.*s' in `uses` clause", (int)bad_len, bad);
+					return;
+				}
+				attr_has_effects = 1;
+				attr_effect_mask |= m;
+			}
+		} else if (!strcmp(kw, "requires")) {
+			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+			attr_req = parser_conjoin_expr(p->arena, attr_req, raw);
+		} else if (!strcmp(kw, "ensures")) {
+			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+			attr_ens = parser_conjoin_expr(p->arena, attr_ens, raw);
+		} else if (!strcmp(kw, "ensures_ok")) {
+			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+			attr_ens_ok = parser_conjoin_expr(p->arena, attr_ens_ok, raw);
+		} else if (!strcmp(kw, "ensures_err")) {
+			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+			attr_ens_err = parser_conjoin_expr(p->arena, attr_ens_err, raw);
+		} else if (!strcmp(kw, "decreases")) {
+			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+			if (raw && *raw) attr_dec = raw;
 		}
 	}
 

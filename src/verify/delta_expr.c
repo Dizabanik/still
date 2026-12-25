@@ -324,6 +324,10 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             return n;
         }
         const DxVar *dv = find_var(dp, ident);
+        if (!dv && !strcmp(ident, "result")) {
+            dv = find_var(dp, "ret");
+            if (dv) ident = "ret";
+        }
         if (!dv) {
             char msg[256];
             snprintf(msg, sizeof(msg), "identifier '%s' is not a parameter of this boundary", ident);

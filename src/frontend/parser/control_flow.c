@@ -26,38 +26,47 @@ ASTNode *parser_if_statement(Parser *p) {
 		return node;
 	}
 
-static void parser_parse_loop_contracts(Parser *p, const char **inv_out, const char **dec_out) {
-		while (!p->had_error && p->cur.type == TOK_ATTRIBUTE) {
-			if (p->cur.text && !strcmp(p->cur.text, "invariant")) {
-				parser_advance(p);
-				char *expr = parser_capture_attr_expr(p);
-				if (expr && *expr) {
-					if (*inv_out) {
-						size_t n = strlen(*inv_out) + strlen(expr) + 10;
-						char *joined = arena_alloc(p->arena, n);
-						snprintf(joined, n, "(%s) && (%s)", *inv_out, expr);
-						*inv_out = joined;
-					} else {
-						*inv_out = expr;
-					}
+static int is_loop_clause_kw(const char *s) {
+	return s && (!strcmp(s, "invariant") || !strcmp(s, "decreases"));
+}
+
+static void parser_parse_loop_contracts(Parser *p, const char **inv_out, const char **dec_out,
+                                        int allow_bare) {
+		while (!p->had_error) {
+			if (p->cur.type == TOK_ATTRIBUTE) {
+				if (p->cur.text && !strcmp(p->cur.text, "invariant")) {
+					parser_advance(p);
+					char *expr = parser_capture_attr_expr(p);
+					*inv_out = parser_conjoin_expr(p->arena, *inv_out, expr);
+				} else if (p->cur.text && !strcmp(p->cur.text, "decreases")) {
+					parser_advance(p);
+					char *expr = parser_capture_attr_expr(p);
+					if (expr && *expr) *dec_out = expr;
+				} else {
+					parser_report_error(p, "Unknown loop attribute '@%s' (expected @invariant or @decreases)",
+					                    p->cur.text ? p->cur.text : "");
+					break;
 				}
-			} else if (p->cur.text && !strcmp(p->cur.text, "decreases")) {
+			} else if (allow_bare && p->cur.type == TOK_IDENTIFIER &&
+			           is_loop_clause_kw(p->cur.text)) {
+				const char *kw = p->cur.text;
 				parser_advance(p);
-				char *expr = parser_capture_attr_expr(p);
-				if (expr && *expr) *dec_out = expr;
+				char *expr = parser_capture_bare_clause(p, 0, is_loop_clause_kw);
+				if (!strcmp(kw, "invariant"))
+					*inv_out = parser_conjoin_expr(p->arena, *inv_out, expr);
+				else if (expr && *expr)
+					*dec_out = expr;
 			} else {
-				parser_report_error(p, "Unknown loop attribute '@%s' (expected @invariant or @decreases)",
-				                    p->cur.text ? p->cur.text : "");
 				break;
 			}
 		}
 	}
 
 static ASTNode *parser_loop_body(Parser *p, const char **inv_out, const char **dec_out) {
-		parser_parse_loop_contracts(p, inv_out, dec_out);
+		parser_parse_loop_contracts(p, inv_out, dec_out, 1);
 		int saved_declarations = p->decl_count;
 		parser_consume(p, TOK_LBRACE, "Expected '{'");
-		parser_parse_loop_contracts(p, inv_out, dec_out);
+		parser_parse_loop_contracts(p, inv_out, dec_out, 0);
 		ASTNode *block = arena_alloc(p->arena, sizeof(ASTNode));
 		block->type = NODE_BLOCK;
 		ASTNode **tail = &block->data.block.stmts;

@@ -2333,9 +2333,11 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
                 return 0;
             }
             if (sst != WKY_ALETHE_SAT) {
+                const char *cat = (strstr(serr, "timed out") || strstr(serr, "timeout") || strstr(serr, "unknown"))
+                                      ? "solver_limit" : "invalid_certificate";
                 snprintf(err_buf, err_cap,
-                         "vir: [solver_limit] '%s' could not verify @requires(%s) satisfiability (fail-closed): %s",
-                         fn->name, fn->requires_expr, serr);
+                         "vir: [%s] '%s' could not verify @requires(%s) satisfiability (fail-closed): %s",
+                         cat, fn->name, fn->requires_expr, serr);
                 if (out_vf) *out_vf = vf;
                 return 0;
             }
