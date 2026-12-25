@@ -57,6 +57,7 @@ typedef struct Type {
 	struct Type *error; // Error payload of result<T, E>
 	char *name;			// For struct/alias/enum names
 	long array_len;		// For [N]T fixed-size arrays
+	const char *refinement_name; // e.g. "Price" for `type Price = u64 where it > 0;`
 	struct Type **arguments; // unresolved arguments of a generic struct application
 	int argument_count;
 } Type;
@@ -242,6 +243,7 @@ struct ASTNode {
 			int is_lemma;
 			int is_spec_fn;
 			int is_proof_fn;
+			int is_contract_v2;
 			int fuel;
 			unsigned long long max_depth;
 			const char *logical_size_fn;
@@ -423,6 +425,7 @@ struct ASTNode {
 		struct {
 			char *name;
 			Type *target_type;
+			const char *refinement_expr;
 		} alias;
 		struct {
 			ASTNode *chan;

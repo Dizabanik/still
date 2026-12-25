@@ -24,6 +24,7 @@
 #include "still/vir.h"
 #include "support/sha256.h"
 #include <timbr.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -434,6 +435,7 @@ static void usage(const char *prog) {
            "  --verify-all               verify every non-extern function as @no_abort + @total (unless @partial)\n"
            "  --verify-inventory         print verified / trusted_extern / unverified inventory\n"
            "  --explain-facts            print inferred facts and provenance during verification\n"
+           "  --migrate-contracts        rewrite legacy ensures/post(x) clauses to explicit @contract_v2 on stdout\n"
            "  --vir-check                verify scalar M0 subset via custom SSA Vir + independent manifest + CPC/Ethos\n"
            "  --vir-math-int             use mathematical Int (QF_LIA) mode with --vir-check (unsigned/linear subset)\n"
            "  --no-vc-cache              disable per-function content-addressed VC cache (.wky-cache/shards/)\n"
@@ -510,6 +512,179 @@ static void usage(const char *prog) {
 		   prog);
 }
 
+static char *rewrite_v2_ens_expr(const char *s, size_t n,
+                                 const char *const *muts, uint32_t mut_cnt) {
+	char *out = malloc(n * 6 + 16);
+	if (!out) return NULL;
+	size_t o = 0, i = 0;
+	while (i < n) {
+		if (isalpha((unsigned char)s[i]) || s[i] == '_') {
+			size_t st = i;
+			while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+			size_t idl = i - st;
+			int is_field = (st > 0 && s[st - 1] == '.');
+			if (!is_field && ((idl == 4 && !strncmp(s + st, "post", 4)) ||
+			                  (idl == 3 && !strncmp(s + st, "old", 3)))) {
+				size_t j = i;
+				while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+				if (j < n && s[j] == '(') {
+					size_t p_open = j++;
+					while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+					size_t id2 = j;
+					while (j < n && (isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+					size_t id2l = j - id2;
+					size_t k = j;
+					while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+					if (idl == 4 && id2l > 0 && k < n && s[k] == ')') {
+						int is_m = 0;
+						for (uint32_t m = 0; m < mut_cnt; ++m)
+							if (strlen(muts[m]) == id2l && !strncmp(muts[m], s + id2, id2l)) { is_m = 1; break; }
+						if (is_m) {
+							memcpy(out + o, s + id2, id2l);
+							o += id2l;
+							i = k + 1;
+							continue;
+						}
+					} else if (idl == 3 && id2l > 0 && k < n && s[k] == ')') {
+						memcpy(out + o, s + st, (k + 1) - st);
+						o += (k + 1) - st;
+						i = k + 1;
+						continue;
+					}
+					(void)p_open;
+				}
+			}
+			int is_m = 0;
+			if (!is_field) {
+				for (uint32_t m = 0; m < mut_cnt; ++m)
+					if (strlen(muts[m]) == idl && !strncmp(muts[m], s + st, idl)) { is_m = 1; break; }
+			}
+			if (is_m) {
+				memcpy(out + o, "old(", 4); o += 4;
+				memcpy(out + o, s + st, idl); o += idl;
+				out[o++] = ')';
+			} else {
+				memcpy(out + o, s + st, idl); o += idl;
+			}
+		} else {
+			out[o++] = s[i++];
+		}
+	}
+	out[o] = '\0';
+	return out;
+}
+
+static int run_migrate_contracts(const char *src_path, const MirModule *mir) {
+	char *raw = read_file(src_path);
+	if (!raw) return 1;
+	size_t rlen = strlen(raw);
+	size_t lcap = 64, lcnt = 0;
+	char **lines = malloc(sizeof(*lines) * lcap);
+	if (!lines) { free(raw); return 1; }
+	size_t pos = 0;
+	while (pos <= rlen) {
+		size_t nl = pos;
+		while (nl < rlen && raw[nl] != '\n') nl++;
+		if (lcnt == lcap) {
+			lcap *= 2;
+			char **gl = realloc(lines, sizeof(*lines) * lcap);
+			if (!gl) { free(lines); free(raw); return 1; }
+			lines = gl;
+		}
+		size_t ll = nl - pos;
+		lines[lcnt] = malloc(ll + 1);
+		if (ll) memcpy(lines[lcnt], raw + pos, ll);
+		lines[lcnt][ll] = '\0';
+		lcnt++;
+		if (nl >= rlen) break;
+		pos = nl + 1;
+	}
+	free(raw);
+	if (lcnt > 0 && lines[lcnt - 1][0] == '\0') { free(lines[--lcnt]); }
+	unsigned char *add_v2 = calloc(lcnt ? lcnt : 1, 1);
+	for (const MirFunc *fn = mir->funcs; fn; fn = fn->next) {
+		if (fn->is_extern || fn->assurance.is_contract_v2 || fn->line == 0 || fn->line > lcnt) continue;
+		if (!fn->ensures_expr && !fn->ensures_ok_expr && !fn->ensures_err_expr) continue;
+		const char *muts[32]; uint32_t mcnt = 0;
+		for (uint32_t pi = 0; pi < fn->param_count && mcnt < 32; ++pi) {
+			if (fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT)
+				muts[mcnt++] = fn->params[pi].name;
+		}
+		if (mcnt == 0) continue;
+		size_t fl = fn->line - 1;
+		size_t hdr_start = fl;
+		while (hdr_start > 0) {
+			const char *prev = lines[hdr_start - 1];
+			while (*prev == ' ' || *prev == '\t') prev++;
+			if (*prev == '@') hdr_start--;
+			else break;
+		}
+		size_t hdr_end = fl;
+		while (hdr_end < lcnt && !strchr(lines[hdr_end], '{')) hdr_end++;
+		if (hdr_end >= lcnt) hdr_end = lcnt - 1;
+		add_v2[hdr_start] = 1;
+		for (size_t li = hdr_start; li <= hdr_end; ++li) {
+			const char *ln = lines[li];
+			const char *kws[] = { "@ensures_ok(", "@ensures_err(", "@ensures(", "ensures_ok ", "ensures_err ", "ensures " };
+			for (size_t ki = 0; ki < sizeof(kws) / sizeof(*kws); ++ki) {
+				const char *hit = strstr(ln, kws[ki]);
+				if (!hit) continue;
+				if (kws[ki][0] != '@' && hit > ln && (isalnum((unsigned char)hit[-1]) || hit[-1] == '_' || hit[-1] == '@'))
+					continue;
+				size_t p_off = (size_t)(hit - ln);
+				size_t klen = strlen(kws[ki]);
+				if (kws[ki][0] == '@') {
+					size_t es = p_off + klen, e = es;
+					int d = 1;
+					while (ln[e] && d > 0) {
+						if (ln[e] == '(') d++;
+						else if (ln[e] == ')') { d--; if (!d) break; }
+						e++;
+					}
+					if (d == 0) {
+						char *rw = rewrite_v2_ens_expr(ln + es, e - es, muts, mcnt);
+						if (rw) {
+							size_t nl_len = es + strlen(rw) + strlen(ln + e) + 1;
+							char *nl = malloc(nl_len);
+							memcpy(nl, ln, es);
+							strcpy(nl + es, rw);
+							strcat(nl, ln + e);
+							free(rw);
+							free(lines[li]);
+							lines[li] = nl;
+							ln = lines[li];
+						}
+					}
+				} else {
+					size_t es = p_off + klen;
+					size_t e = strlen(ln);
+					char *rw = rewrite_v2_ens_expr(ln + es, e - es, muts, mcnt);
+					if (rw) {
+						size_t nl_len = es + strlen(rw) + 1;
+						char *nl = malloc(nl_len);
+						memcpy(nl, ln, es);
+						strcpy(nl + es, rw);
+						free(rw);
+						free(lines[li]);
+						lines[li] = nl;
+						ln = lines[li];
+					}
+				}
+				break;
+			}
+		}
+	}
+	for (size_t li = 0; li < lcnt; ++li) {
+		if (add_v2[li]) fputs("@contract_v2\n", stdout);
+		fputs(lines[li], stdout);
+		fputc('\n', stdout);
+		free(lines[li]);
+	}
+	free(lines);
+	free(add_v2);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *src_path = NULL;
 	const char *out_name = NULL;
@@ -531,6 +706,7 @@ int main(int argc, char **argv) {
 	int verify_all = 0;
 	int verify_inventory = 0;
 	int explain_facts = 0;
+	int migrate_contracts = 0;
 	int vir_check = 0;
 	int vir_math_int = 0;
 	int vc_cache_enable = 1;
@@ -656,6 +832,8 @@ int main(int argc, char **argv) {
             verify_inventory = 1;
         } else if (strcmp(argv[i], "--explain-facts") == 0) {
             explain_facts = 1;
+        } else if (strcmp(argv[i], "--migrate-contracts") == 0) {
+            migrate_contracts = 1;
         } else if (strcmp(argv[i], "--vir-check") == 0) {
             vir_check = 1;
         } else if (strcmp(argv[i], "--vir-math-int") == 0) {
@@ -1121,6 +1299,12 @@ int main(int argc, char **argv) {
 	MirDiagList diags;
 	mir_diag_init(&diags, &a);
 	MirModule *mir = mir_build_from_ast(&a, src_path, root, &diags);
+	if (migrate_contracts) {
+		int mrc = run_migrate_contracts(src_path, mir);
+		free(expanded);
+		arena_free(&a);
+		return mrc;
+	}
 	mir->strict_cert = strict_cert;
 	mir->draft_mode = draft_mode;
 	mir->forbid_entry_traps = forbid_entry_traps;

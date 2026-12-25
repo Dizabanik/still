@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 16u
+#define WKY_MIR_CHECKER_VERSION 17u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -265,6 +265,7 @@ typedef struct MirAssurance {
     int is_lemma;
     int is_spec_fn;
     int is_proof_fn;
+    int is_contract_v2;
     int fuel;
     unsigned long long max_depth;
     unsigned long long max_stack_bytes;
@@ -493,6 +494,7 @@ struct MirLocal {
     uint32_t id;
     const char *name;
     MirType *type;
+    const char *refinement_name;
     MirAccessMode param_mode;   /* for params; MIR_MODE_COPY for non-params */
     int is_param;
     int is_ghost;
@@ -507,6 +509,7 @@ struct MirParam {
     uint32_t local_id;
     const char *name;
     MirType *type;
+    const char *refinement_name;
     MirAccessMode mode;
 };
 
@@ -552,6 +555,7 @@ struct MirFunc {
     int is_stdc_builtin;
     int has_receiver;
     MirType *ret_type;
+    const char *ret_refinement;
     MirParam *params;
     uint32_t param_count;
     MirLocal *locals;
@@ -615,6 +619,14 @@ typedef struct MirGlobal {
     struct MirGlobal *next;
 } MirGlobal;
 
+typedef struct MirRefinement {
+    const char *name;
+    MirType *base_type;
+    const char *pred_expr;
+    uint32_t line;
+    struct MirRefinement *next;
+} MirRefinement;
+
 struct MirModule {
     Arena *arena;
     const char *name;
@@ -643,6 +655,8 @@ struct MirModule {
     uint32_t struct_count;
     MirEnum *enums;
     uint32_t enum_count;
+    MirRefinement *refinements;
+    uint32_t refinement_count;
     MirFunc *funcs;
     uint32_t func_count;
     uint32_t generic_func_template_count;
@@ -697,6 +711,9 @@ MirType *mir_type_callback(MirModule *m, MirCallbackParam *params, uint32_t coun
 MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view, int is_unique,
                           MirField *fields, uint32_t field_count);
 MirStruct *mir_find_struct(const MirModule *m, const char *name);
+MirRefinement *mir_add_refinement(MirModule *m, const char *name, MirType *base_type,
+                                  const char *pred_expr, uint32_t line);
+MirRefinement *mir_find_refinement(const MirModule *m, const char *name);
 MirEnum *mir_add_enum(MirModule *m, const char *name, MirEnumVariant *variants,
                       uint32_t variant_count, int is_pub, uint32_t line);
 MirEnum *mir_find_enum(const MirModule *m, const char *name);

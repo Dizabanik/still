@@ -3841,6 +3841,8 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         }
         uint32_t id = mir_add_local(ctx->mod, ctx->fn, n->data.var_decl.name, decl_ty, 0,
                                     MIR_MODE_COPY, (int)line);
+        if (n->data_type && n->data_type->refinement_name)
+            ctx->fn->locals[id].refinement_name = arena_strdup(ctx->arena, n->data_type->refinement_name);
         ctx->fn->locals[id].is_const = is_const;
         ctx->fn->locals[id].is_ghost = is_ghost;
         if (val != MIR_NO_LOCAL) {
@@ -4704,6 +4706,9 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->assurance.is_lemma = node->data.func.is_lemma;
     fn->assurance.is_spec_fn = node->data.func.is_spec_fn;
     fn->assurance.is_proof_fn = node->data.func.is_proof_fn;
+    fn->assurance.is_contract_v2 = node->data.func.is_contract_v2;
+    if (node->data.func.ret_type && node->data.func.ret_type->refinement_name)
+        fn->ret_refinement = arena_strdup(arena, node->data.func.ret_type->refinement_name);
     fn->assurance.fuel = node->data.func.fuel;
     if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
         fn->is_pure = 1;
@@ -4786,7 +4791,13 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
         MirType *pt = ptypes[pi];
         MirAccessMode mode = param_access_mode(m, arg, pt);
         m->cur_build_col = arg->column > 0 ? (uint32_t)arg->column : 1u;
-        mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, (int)resolve_src_line(arg->line));
+        uint32_t plid = mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, (int)resolve_src_line(arg->line));
+        if (arg->data_type && arg->data_type->refinement_name) {
+            const char *rn = arena_strdup(arena, arg->data_type->refinement_name);
+            fn->locals[plid].refinement_name = rn;
+            if (fn->param_count > 0)
+                fn->params[fn->param_count - 1u].refinement_name = rn;
+        }
     }
     m->cur_build_col = 0;
     if (node->data.func.has_explicit_from) {
@@ -4908,7 +4919,16 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
         mir_add_enum(m, n->data.enum_decl.name, vars, vc, n->is_pub, resolve_src_line(n->line));
     }
 
-    /* Pass 1b: register structs (`view struct`, `unique struct`, `@c_layout`, `@packed`, `@c_union`, `@inv`). */
+    /* Pass 1b: register refinement aliases (`type Price = u64 where it > 0;`). */
+    for (ASTNode *n = root->next; n; n = n->next) {
+        if (n->type == NODE_ALIAS && n->data.alias.refinement_expr && n->data_type) {
+            MirType *bt = lower_type_bm(&bm, n->data_type, resolve_src_line(n->line), n->data.alias.name);
+            mir_add_refinement(m, n->data.alias.name, bt, n->data.alias.refinement_expr,
+                               resolve_src_line(n->line));
+        }
+    }
+
+    /* Pass 1c: register structs (`view struct`, `unique struct`, `@c_layout`, `@packed`, `@c_union`, `@inv`). */
     for (ASTNode *n = root->next; n; n = n->next) {
         if (n->type != NODE_STRUCT_DECL) continue;
         if (n->data.struct_decl.type_param_count > 0) continue; /* skip unspecialized generic templates */

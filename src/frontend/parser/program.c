@@ -481,7 +481,8 @@ parse_soa_struct:;
 				*tail = imp;
 				tail = &imp->next;
 			}
-		} else if (p->cur.type == TOK_ALIAS) {
+		} else if (p->cur.type == TOK_ALIAS ||
+		           (parser_keyword(p, "type") && lexer_peek(p->lexer).type == TOK_IDENTIFIER)) {
 			ASTNode *s = parser_statement(p);
 			if (s) {
 				s->is_pub = is_pub;

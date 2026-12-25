@@ -257,7 +257,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	const char *attr_ens_ok = NULL, *attr_ens_err = NULL;
 	const char *attr_inv = NULL, *attr_dec = NULL, *attr_umod = NULL;
 	const char *attr_lsize = NULL, *attr_proof_shard = NULL;
-	int attr_secret = 0, attr_lemma = 0, attr_fuel = 0;
+	int attr_secret = 0, attr_lemma = 0, attr_fuel = 0, attr_contract_v2 = 0;
 	unsigned long long attr_max_stack = 0, attr_max_depth = 0;
 	int attr_has_lock_level = 0, attr_progress_class = 0;
 	unsigned attr_lock_level = 0;
@@ -303,6 +303,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(p->cur.text,"unique_mod")) {
 			parser_advance(p); attr_umod = parser_capture_attr_expr(p); continue;
 		} else if (!strcmp(p->cur.text,"secret")) attr_secret=1;
+		else if (!strcmp(p->cur.text,"contract_v2")) attr_contract_v2=1;
 		else if (!strcmp(p->cur.text,"lemma")) attr_lemma=1;
 		else if (!strcmp(p->cur.text,"fuel")) {
 			parser_advance(p);
@@ -809,6 +810,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_lemma = attr_lemma;
 	fn_node->data.func.is_spec_fn = is_spec_fn;
 	fn_node->data.func.is_proof_fn = is_proof_fn;
+	fn_node->data.func.is_contract_v2 = attr_contract_v2;
 	fn_node->data.func.fuel = attr_fuel;
 	fn_node->data.func.max_depth = attr_max_depth;
 	fn_node->data.func.logical_size_fn = attr_lsize;

@@ -190,6 +190,8 @@ add_test(NAME phase2-foundations COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase2_foundations.py $<TARGET_FILE:still>)
 add_test(NAME phase3-workflow COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase3_workflow.py $<TARGET_FILE:still>)
+add_test(NAME phase3-dx COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase3_dx.py $<TARGET_FILE:still>)
 add_test(NAME mir-frontend COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_mir_frontend.py $<TARGET_FILE:still>)
 add_test(NAME mir-codegen COMMAND ${Python3_EXECUTABLE}

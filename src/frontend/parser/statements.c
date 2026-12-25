@@ -76,6 +76,13 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		return NULL;
 
 	int is_c_style_decl = parser_is_c_style_declaration(p);
+	if (is_c_style_decl && parser_keyword(p, "type")) {
+		Lexer la = *p->lexer;
+		Token t1 = lexer_next(&la);
+		Token t2 = lexer_next(&la);
+		if (t1.type == TOK_IDENTIFIER && t2.type == TOK_ASSIGN)
+			is_c_style_decl = 0;
+	}
 
 	if (p->cur.type == TOK_IDENTIFIER &&
 		(!strcmp(p->cur.text, "stable") || !strcmp(p->cur.text, "try_stable")) &&
@@ -485,21 +492,53 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		press->data.press.target = target;
 		return press;
 	}
-	if (p->cur.type == TOK_ALIAS) {
+	if (p->cur.type == TOK_ALIAS ||
+	    (parser_keyword(p, "type") && lexer_peek(p->lexer).type == TOK_IDENTIFIER)) {
 		parser_advance(p);
 		char *name = p->cur.text;
-		parser_consume(p, TOK_IDENTIFIER, "Alias name");
+		parser_consume(p, TOK_IDENTIFIER, "Alias/type name");
 		parser_consume(p, TOK_ASSIGN, "=");
 
-		// [FIX] Capture the type!
 		Type *target_type = parser_type(p);
+		char *ref_expr = NULL;
+		if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "where")) {
+			size_t ws = p->lexer->pos;
+			/* Advance past `where` and capture raw predicate until `;` at paren depth 0. */
+			const char *src = p->lexer->src;
+			size_t len = p->lexer->len;
+			int depth = 0;
+			size_t pe = ws;
+			while (pe < len) {
+				char ch = src[pe];
+				if (ch == '(' || ch == '[' || ch == '{') depth++;
+				else if ((ch == ')' || ch == ']' || ch == '}') && depth > 0) depth--;
+				else if (ch == ';' && depth == 0) break;
+				else if (ch == '\n') { p->lexer->line++; p->lexer->posL = pe + 1; }
+				pe++;
+			}
+			size_t s = ws, e = pe;
+			while (s < e && (src[s] == ' ' || src[s] == '\t' || src[s] == '\r' || src[s] == '\n')) s++;
+			while (e > s && (src[e - 1] == ' ' || src[e - 1] == '\t' || src[e - 1] == '\r' || src[e - 1] == '\n')) e--;
+			ref_expr = arena_alloc(p->arena, (e > s ? e - s : 0) + 1);
+			if (e > s) memcpy(ref_expr, src + s, e - s);
+			ref_expr[e > s ? e - s : 0] = '\0';
+			p->lexer->pos = pe;
+			p->lexer->posA = pe;
+			parser_advance(p);
+			if (target_type) {
+				Type *copied = arena_alloc(p->arena, sizeof(*copied));
+				*copied = *target_type;
+				copied->refinement_name = name;
+				target_type = copied;
+			}
+		}
 
 		parser_consume(p, TOK_SEMICOLON, ";");
 		ASTNode *alias = arena_alloc(p->arena, sizeof(ASTNode));
 		alias->type = NODE_ALIAS;
+		alias->line = stmt_line;
 		alias->data.alias.name = name;
-
-		// [FIX] Store the target type in the node's data_type field
+		alias->data.alias.refinement_expr = ref_expr;
 		alias->data_type = target_type;
 		if (PARSER_GROW(p,aliases,p->alias_count+1)) {
 			p->aliases[p->alias_count].name = name;

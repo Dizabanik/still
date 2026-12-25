@@ -63,6 +63,7 @@ typedef struct {
     const char *smt_name; /* optional override (e.g. "v_cap_a") */
     DxSort sort;
     const MirType *mir_type;
+    int is_mut_param;     /* 1 for mut/out params under @contract_v2 ensures clauses */
 } DxVar;
 
 typedef struct {
@@ -90,6 +91,13 @@ int dx_parse_and_check(Arena *arena, const MirModule *mod, const char *expr,
                        int force_math_int, int enforce_cap, int require_bool,
                        DxNode **out, uint32_t *node_count_out,
                        int *escalated_out, char *err_buf, size_t err_cap);
+
+int dx_parse_and_check_v2(Arena *arena, const MirModule *mod, const char *expr,
+                          const DxVar *vars, uint32_t var_count,
+                          int force_math_int, int enforce_cap, int require_bool,
+                          int contract_v2_ensures,
+                          DxNode **out, uint32_t *node_count_out,
+                          int *escalated_out, char *err_buf, size_t err_cap);
 
 /* Collect flattened field symbols and `post(...)` output variables into `out_vars` (deduplicated). */
 void dx_collect_fields(Arena *arena, const DxNode *n,

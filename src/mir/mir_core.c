@@ -163,6 +163,29 @@ MirStruct *mir_find_struct(const MirModule *m, const char *name) {
     return NULL;
 }
 
+MirRefinement *mir_add_refinement(MirModule *m, const char *name, MirType *base_type,
+                                  const char *pred_expr, uint32_t line) {
+    if (!m || !name || !pred_expr) return NULL;
+    MirRefinement *r = arena_alloc(m->arena, sizeof(*r));
+    memset(r, 0, sizeof(*r));
+    r->name = arena_strdup(m->arena, name);
+    r->base_type = base_type;
+    r->pred_expr = arena_strdup(m->arena, pred_expr);
+    r->line = line;
+    r->next = m->refinements;
+    m->refinements = r;
+    m->refinement_count++;
+    return r;
+}
+
+MirRefinement *mir_find_refinement(const MirModule *m, const char *name) {
+    if (!m || !name) return NULL;
+    for (MirRefinement *r = m->refinements; r; r = r->next) {
+        if (!strcmp(r->name, name)) return r;
+    }
+    return NULL;
+}
+
 MirEnum *mir_add_enum(MirModule *m, const char *name, MirEnumVariant *variants,
                       uint32_t variant_count, int is_pub, uint32_t line) {
     MirEnum *e = arena_alloc(m->arena, sizeof(*e));

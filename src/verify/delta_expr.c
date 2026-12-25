@@ -90,6 +90,7 @@ typedef struct {
     const DxVar *vars;
     uint32_t var_count;
     int force_math_int;
+    int contract_v2_ensures;
     char err[256];
     int failed;
 } DxParser;
@@ -336,11 +337,18 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             return NULL;
         }
         DxNode *n = dx_new(dp, DX_VAR);
-        n->name = ident;
+        if (dp->contract_v2_ensures && dv->is_mut_param) {
+            char pbuf[256];
+            snprintf(pbuf, sizeof(pbuf), "post_%s", ident);
+            n->name = arena_strdup(dp->arena, pbuf);
+            n->is_post = 1;
+        } else {
+            n->name = ident;
+        }
         n->sort = dv->sort;
         n->mir_type = dv->mir_type;
         char flat[256];
-        snprintf(flat, sizeof(flat), "%s", ident);
+        snprintf(flat, sizeof(flat), "%s", n->name);
         while (dx_match(dp, ".")) {
             dx_skip_ws(dp);
             const char *fs = dp->p;
@@ -669,17 +677,19 @@ static int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap
     return 0;
 }
 
-int dx_parse_and_check(Arena *arena, const MirModule *mod, const char *expr,
-                       const DxVar *vars, uint32_t var_count,
-                       int force_math_int, int enforce_cap, int require_bool,
-                       DxNode **out, uint32_t *node_count_out,
-                       int *escalated_out, char *err_buf, size_t err_cap) {
+int dx_parse_and_check_v2(Arena *arena, const MirModule *mod, const char *expr,
+                          const DxVar *vars, uint32_t var_count,
+                          int force_math_int, int enforce_cap, int require_bool,
+                          int contract_v2_ensures,
+                          DxNode **out, uint32_t *node_count_out,
+                          int *escalated_out, char *err_buf, size_t err_cap) {
     if (escalated_out) *escalated_out = 0;
     if (node_count_out) *node_count_out = 0;
     DxParser dp = {
         .arena = arena, .mod = mod, .p = expr,
         .vars = vars, .var_count = var_count,
-        .force_math_int = force_math_int
+        .force_math_int = force_math_int,
+        .contract_v2_ensures = contract_v2_ensures
     };
     DxNode *n = dx_parse_or(&dp);
     dx_skip_ws(&dp);
@@ -703,6 +713,16 @@ int dx_parse_and_check(Arena *arena, const MirModule *mod, const char *expr,
     }
     *out = n;
     return 1;
+}
+
+int dx_parse_and_check(Arena *arena, const MirModule *mod, const char *expr,
+                       const DxVar *vars, uint32_t var_count,
+                       int force_math_int, int enforce_cap, int require_bool,
+                       DxNode **out, uint32_t *node_count_out,
+                       int *escalated_out, char *err_buf, size_t err_cap) {
+    return dx_parse_and_check_v2(arena, mod, expr, vars, var_count,
+                                 force_math_int, enforce_cap, require_bool, 0,
+                                 out, node_count_out, escalated_out, err_buf, err_cap);
 }
 
 void dx_collect_fields(Arena *arena, const DxNode *n,
@@ -1211,7 +1231,8 @@ int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
         pvars[dx_pc++] = (DxVar){
             .name = fn->params[i].name,
             .sort = s,
-            .mir_type = fn->params[i].type
+            .mir_type = fn->params[i].type,
+            .is_mut_param = (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT)
         };
     }
     DxSort ret_sort = force_math_int
@@ -1225,21 +1246,22 @@ int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
 
     DxNode *req_n = NULL, *ens_n = NULL, *ok_n = NULL, *err_n = NULL;
     int esc = 0;
+    int v2 = fn->assurance.is_contract_v2;
     if (fn->requires_expr && fn->requires_expr[0] &&
-        !dx_parse_and_check(arena, mod, fn->requires_expr, pvars, dx_pc,
-                            force_math_int, 0, 1, &req_n, NULL, &esc, err_buf, err_cap))
+        !dx_parse_and_check_v2(arena, mod, fn->requires_expr, pvars, dx_pc,
+                               force_math_int, 0, 1, 0, &req_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_expr && fn->ensures_expr[0] &&
-        !dx_parse_and_check(arena, mod, fn->ensures_expr, qvars, dx_pc + 1u,
-                            force_math_int, 0, 1, &ens_n, NULL, &esc, err_buf, err_cap))
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_expr, qvars, dx_pc + 1u,
+                               force_math_int, 0, 1, v2, &ens_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_ok_expr && fn->ensures_ok_expr[0] &&
-        !dx_parse_and_check(arena, mod, fn->ensures_ok_expr, qvars, dx_pc + 1u,
-                            force_math_int, 0, 1, &ok_n, NULL, &esc, err_buf, err_cap))
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_ok_expr, qvars, dx_pc + 1u,
+                               force_math_int, 0, 1, v2, &ok_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_err_expr && fn->ensures_err_expr[0] &&
-        !dx_parse_and_check(arena, mod, fn->ensures_err_expr, qvars, dx_pc + 1u,
-                            force_math_int, 0, 1, &err_n, NULL, &esc, err_buf, err_cap))
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_err_expr, qvars, dx_pc + 1u,
+                               force_math_int, 0, 1, v2, &err_n, NULL, &esc, err_buf, err_cap))
         return 0;
     fn->req_ast = req_n;
     fn->ens_ast = ens_n;
