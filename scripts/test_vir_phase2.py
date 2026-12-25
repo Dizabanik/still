@@ -445,6 +445,60 @@ pub fn i32 oc_bad_ok(bool fail) {
 
     print("  [ok] Phase 2.6 frontend ghost (erasure + 6 non-interference checks + contextual ident) and D6 @ensures_ok/@ensures_err")
 
+    # Verify @ensures_ok / @ensures_err are enforced across ALL gates (not just --vir-check):
+    # (a) --verify-contracts rejects violated @ensures_ok and @ensures_err
+    r_vc_ok = run_still(td, "oc_bad_ok.wky", oc_bad_ok, ["--verify-contracts"])
+    assert r_vc_ok.returncode != 0 and "ensures_ok" in r_vc_ok.stderr, (r_vc_ok.stdout, r_vc_ok.stderr)
+    r_vc_err = run_still(td, "oc_bad_err.wky", oc_bad_err, ["--verify-contracts"])
+    assert r_vc_err.returncode != 0 and "ensures_err" in r_vc_err.stderr, (r_vc_err.stdout, r_vc_err.stderr)
+    # (b) --verify-contracts accepts valid @ensures_ok / @ensures_err with errdefer rollback
+    r_vc_good = run_still(td, "oc_ok.wky", oc_ok, ["--verify-contracts"])
+    assert r_vc_good.returncode == 0, (r_vc_good.stdout, r_vc_good.stderr)
+    # (c) --anchor-base delta_check rejects silently dropping/weakening @ensures_ok or @ensures_err
+    oc_base = """
+@boundary
+@requires(st < 100)
+@ensures_ok(ret == 0 && post(st) == old(st) + 1)
+@ensures_err(ret == 1 && post(st) == old(st))
+pub fn i32 oc_delta(mut i32 st, bool fail) {
+    errdefer { st = st - 1; }
+    st = st + 1;
+    if (fail) { return Err(1); }
+    return 0;
+}
+"""
+    oc_weaken = """
+@boundary
+@requires(st < 100)
+@ensures_ok(ret == 0)
+@ensures_err(ret == 1 && post(st) == old(st))
+pub fn i32 oc_delta(mut i32 st, bool fail) {
+    errdefer { st = st - 1; }
+    st = st + 1;
+    if (fail) { return Err(1); }
+    return 0;
+}
+"""
+    base_p = td / "oc_base.wky"
+    base_p.write_text(oc_base)
+    r_dc = run_still(td, "oc_weaken.wky", oc_weaken, ["--anchor-base", str(base_p)])
+    assert r_dc.returncode != 0 and "@ensures_ok" in r_dc.stderr, (r_dc.stdout, r_dc.stderr)
+    # (d) --check-genesis rejects contradictory @ensures_err
+    gen_bad_err = """
+@boundary
+@requires(x < 10)
+@ensures_ok(ret == 0)
+@ensures_err(ret == 1 && ret == 2)
+pub fn i32 gen_bad(i32 x) { return 0; }
+"""
+    r_gb = run_still(td, "gen_bad.wky", gen_bad_err, ["--check-genesis"])
+    assert r_gb.returncode != 0 and "ensures_err" in r_gb.stderr, (r_gb.stdout, r_gb.stderr)
+    # (e) --emit-lean-challenge fails closed instead of dropping @ensures_ok/@ensures_err
+    lean_out = td / "Challenge_oc.lean"
+    r_le = run_still(td, "oc_base.wky", oc_base, ["--emit-lean-challenge", str(lean_out)])
+    assert r_le.returncode != 0 and "@ensures_ok/@ensures_err" in r_le.stderr, (r_le.stdout, r_le.stderr)
+    print("  [ok] @ensures_ok/@ensures_err enforced across contract_check, delta_check, genesis_check, and fail-closed lean_export")
+
 
 def test_lean_m0_soundness(td: Path):
     lean = shutil.which("lean", path=ENV["PATH"])

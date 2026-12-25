@@ -1029,7 +1029,12 @@ pub fn i32 main() { return 0; }
     r_na = run_still(td, "nested_alias.wky", nested_alias, ["--verify-contracts", "--check"])
     assert r_na.returncode != 0 and "with (mut" in r_na.stderr, r_na.stderr
 
-    # (d) Stale checker-version VC cache shard cannot satisfy v11 verification
+    # (d) Stale checker-version VC cache shard cannot satisfy current verification
+    mir_h_ver = (ROOT / "include" / "still" / "mir.h").read_text()
+    m_ver = re.search(r"#define\s+WKY_MIR_CHECKER_VERSION\s+(\d+)u?", mir_h_ver)
+    assert m_ver, "WKY_MIR_CHECKER_VERSION not found in include/still/mir.h"
+    cur_ver = int(m_ver.group(1))
+    stale_ver = cur_ver - 1
     cache_v = td / "vc_ver_check"
     lm_path = td / "legal_mut.wky"
     r_c1 = subprocess.run(
@@ -1040,13 +1045,13 @@ pub fn i32 main() { return 0; }
     shards = list(cache_v.glob("*.wvc"))
     assert shards, "expected VC cache shards to be written"
     txt = shards[0].read_text()
-    assert "checker_ver=11\n" in txt, txt
-    # Simulate a validly-MAC'd older v10 shard dropped in cache -> MUST fail closed on checker_ver!
+    assert f"checker_ver={cur_ver}\n" in txt, txt
+    # Simulate a validly-MAC'd older shard dropped in cache -> MUST fail closed on checker_ver!
     import hashlib
     key_hex = shards[0].stem
-    payload_v10 = txt.split("mac=", 1)[0].replace("checker_ver=11\n", "checker_ver=10\n", 1)
-    mac_v10 = hashlib.sha256((payload_v10 + key_hex).encode()).hexdigest()
-    shards[0].write_text(payload_v10 + f"mac={mac_v10}\n")
+    payload_stale = txt.split("mac=", 1)[0].replace(f"checker_ver={cur_ver}\n", f"checker_ver={stale_ver}\n", 1)
+    mac_stale = hashlib.sha256((payload_stale + key_hex).encode()).hexdigest()
+    shards[0].write_text(payload_stale + f"mac={mac_stale}\n")
     r_c2 = subprocess.run(
         [str(STILL), "--verify-contracts", f"--vc-cache-dir={cache_v}", "--check", str(lm_path)],
         capture_output=True, text=True, env=ENV,

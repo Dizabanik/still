@@ -167,8 +167,15 @@ int wky_emit_lean_challenge(Arena *arena,
     uint32_t emitted = 0;
     for (const MirFunc *fn = spec_mod->funcs; fn; fn = fn->next) {
         int is_lean = fn->assurance.proof_shard && !strcmp(fn->assurance.proof_shard, "lean");
-        if (only_lean_shards ? !is_lean : !(fn->assurance.is_boundary || is_lean))
+        if (!only_lean_shards ? !(fn->assurance.is_boundary || is_lean) : !is_lean)
             continue;
+        if (fn->ensures_ok_expr || fn->ensures_err_expr) {
+            fclose(mf); free(body);
+            snprintf(err_buf, err_cap,
+                     "lean-export: '%s' uses @ensures_ok/@ensures_err which are not yet supported in Challenge.lean export (fail-closed)",
+                     fn->name);
+            return 0;
+        }
 
         DxVar pvars[16], qvars[17];
         uint32_t pc = fn->param_count < 16 ? fn->param_count : 16;

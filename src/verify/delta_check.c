@@ -800,6 +800,36 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                          fsrc, fln, fcl, anchor_label, old_f->name, q_old_s, q_new_s, ce);
             return st;
         }
+        /* Outcome clauses (@ensures_ok / @ensures_err) must also preserve exact equivalence. */
+        const char *oc_old[2] = { old_f->ensures_ok_expr, old_f->ensures_err_expr };
+        const char *oc_new[2] = { new_f->ensures_ok_expr, new_f->ensures_err_expr };
+        const char *oc_lbl[2] = { "@ensures_ok", "@ensures_err" };
+        for (int oi = 0; oi < 2; ++oi) {
+            if (!oc_old[oi] && !oc_new[oi]) continue;
+            const char *os = oc_old[oi] ? oc_old[oi] : "true";
+            const char *ns = oc_new[oi] ? oc_new[oi] : "true";
+            DxNode *on = NULL, *nn = NULL;
+            if (!dx_parse_and_check(arena, anchor_mod, os, old_qvars, old_pc + 1, use_math_int, 0, 1, &on, NULL, &esc, err_buf, err_cap) ||
+                !dx_parse_and_check(arena, new_mod, ns, new_qvars, new_pc + 1, use_math_int, 0, 1, &nn, NULL, &esc, err_buf, err_cap))
+                return WKY_DELTA_REJECTED;
+            DxVar ofv[64]; uint32_t ofc = fcount;
+            memcpy(ofv, fvars, sizeof(DxVar) * fcount);
+            dx_collect_fields(arena, on, ofv, &ofc, 64);
+            dx_collect_fields(arena, nn, ofv, &ofc, 64);
+            ce[0] = '\0';
+            st = check_equiv(
+                arena, new_mod->strict_cert, use_math_int, old_vars, old_pc, 1, new_ret_s, ofv, ofc,
+                p_old, p_new, nn, on, embed_substs, embed_cnt,
+                has_project ? &proj_subst : NULL,
+                1, d_relax, ce, sizeof(ce), err_buf, err_cap);
+            if (st != WKY_DELTA_OK) {
+                if (st == WKY_DELTA_REJECTED)
+                    snprintf(err_buf, err_cap,
+                             "%s:%u:%u: [%s] %s: %s delta is NOT bidirectionally exact (old %s(%s) vs new %s(%s), counterexample: %s)\n  hint: preserve the original outcome clause or declare the exact relaxation via `relax_outputs: ...;` in a .wdelta file",
+                             fsrc, fln, fcl, anchor_label, old_f->name, oc_lbl[oi], oc_lbl[oi], os, oc_lbl[oi], ns, ce);
+                return st;
+            }
+        }
 
         int has_breaking_spec = strcmp(drop_s, "false") != 0 || strcmp(relax_s, "false") != 0 ||
                                 has_embed || has_project;

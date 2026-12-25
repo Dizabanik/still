@@ -281,11 +281,18 @@ static WkyGenesisStatus verify_genesis_func(Arena *arena, const MirModule *mod,
     const char *req_s = fn->requires_expr ? fn->requires_expr : "true";
     const char *ens_s = fn->ensures_expr ? fn->ensures_expr : "true";
     int esc = 0;
-    DxNode *p_node = NULL, *q_node = NULL, *excl_node = NULL, *err_node = NULL, *obs_node = NULL;
+    DxNode *p_node = NULL, *q_node = NULL, *q_ok_node = NULL, *q_err_node = NULL;
+    DxNode *excl_node = NULL, *err_node = NULL, *obs_node = NULL;
     if (!dx_parse_and_check(arena, mod, req_s, pvars, pc, use_int, 0, 1, &p_node, NULL, &esc, err_buf, err_cap) ||
         !dx_parse_and_check(arena, mod, ens_s, qvars, pc + 1, use_int, 0, 1, &q_node, NULL, &esc, err_buf, err_cap)) {
         return WKY_GENESIS_REJECTED;
     }
+    if (fn->ensures_ok_expr &&
+        !dx_parse_and_check(arena, mod, fn->ensures_ok_expr, qvars, pc + 1, use_int, 0, 1, &q_ok_node, NULL, &esc, err_buf, err_cap))
+        return WKY_GENESIS_REJECTED;
+    if (fn->ensures_err_expr &&
+        !dx_parse_and_check(arena, mod, fn->ensures_err_expr, qvars, pc + 1, use_int, 0, 1, &q_err_node, NULL, &esc, err_buf, err_cap))
+        return WKY_GENESIS_REJECTED;
 
     int is_okeq = (fn->unique_mod_expr && !strcmp(fn->unique_mod_expr, "OkEq"));
     int has_obs = (fn->unique_mod_expr && !is_okeq);
@@ -320,6 +327,8 @@ static WkyGenesisStatus verify_genesis_func(Arena *arena, const MirModule *mod,
     uint32_t fcount = 0;
     dx_collect_fields(arena, p_node, fvars, &fcount, 64);
     dx_collect_fields(arena, q_node, fvars, &fcount, 64);
+    dx_collect_fields(arena, q_ok_node, fvars, &fcount, 64);
+    dx_collect_fields(arena, q_err_node, fvars, &fcount, 64);
     dx_collect_fields(arena, excl_node, fvars, &fcount, 64);
     dx_collect_fields(arena, err_node, fvars, &fcount, 64);
     dx_collect_fields(arena, obs_node, fvars, &fcount, 64);
@@ -340,13 +349,38 @@ static WkyGenesisStatus verify_genesis_func(Arena *arena, const MirModule *mod,
         if (err_node) { fputs(" (not ", f); dx_emit_smt(f, err_node, "v_", NULL, 0); fputc(')', f); }
         fputc(' ', f);
         dx_emit_smt(f, q_node, "v_", NULL, 0);
+        if (q_ok_node) { fputc(' ', f); dx_emit_smt(f, q_ok_node, "v_", NULL, 0); }
         fputs("))\n(check-sat)\n", f);
         fclose(f);
         WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, err_buf, err_cap);
         free(smt);
         if (zs == WKY_Z3_UNSAT) {
             snprintf(err_buf, err_cap,
-                     "%s: vacuous/contradictory spec (no input/output satisfies @requires && !error_inputs && @ensures)",
+                     "%s: vacuous/contradictory spec (no input/output satisfies @requires && !error_inputs && @ensures/@ensures_ok)",
+                     fn->name);
+            return WKY_GENESIS_REJECTED;
+        }
+        if (zs == WKY_Z3_ERROR) return WKY_GENESIS_SOLVER_ERROR;
+    }
+    if (q_err_node) {
+        char *smt = NULL; size_t sz = 0;
+        FILE *f = open_memstream(&smt, &sz);
+        if (!f) { snprintf(err_buf, err_cap, "open_memstream failed"); return WKY_GENESIS_SOLVER_ERROR; }
+        fprintf(f, "(set-logic %s)\n", logic);
+        emit_decls(f, pvars, pc, "v_");
+        emit_decls(f, fvars, fcount, "v_");
+        fputs("(declare-const v_ret ", f); dx_emit_sort(f, ret_s); fputs(")\n", f);
+        fputs("(assert (and ", f);
+        dx_emit_smt(f, p_node, "v_", NULL, 0);
+        fputc(' ', f);
+        dx_emit_smt(f, q_err_node, "v_", NULL, 0);
+        fputs("))\n(check-sat)\n", f);
+        fclose(f);
+        WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, err_buf, err_cap);
+        free(smt);
+        if (zs == WKY_Z3_UNSAT) {
+            snprintf(err_buf, err_cap,
+                     "%s: vacuous/contradictory @ensures_err spec (no input/output satisfies @requires && @ensures_err)",
                      fn->name);
             return WKY_GENESIS_REJECTED;
         }

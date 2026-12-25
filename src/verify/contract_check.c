@@ -1377,6 +1377,8 @@ static void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFun
 
     collect_spec_refs_in_expr(arena, mod, fn->requires_expr, &spec_bodies);
     collect_spec_refs_in_expr(arena, mod, fn->ensures_expr, &spec_bodies);
+    collect_spec_refs_in_expr(arena, mod, fn->ensures_ok_expr, &spec_bodies);
+    collect_spec_refs_in_expr(arena, mod, fn->ensures_err_expr, &spec_bodies);
     collect_spec_refs_in_expr(arena, mod, fn->unique_mod_expr, &spec_bodies);
     if (fn->assurance.logical_size_fn) {
         const MirFunc *lf = mir_find_func(mod, fn->assurance.logical_size_fn);
@@ -2187,6 +2189,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     int check_total = eff_total || fn->assurance.is_total;
     int is_unannotated_caller = (!check_no_abort && !check_total &&
                                  !fn->requires_expr && !fn->ensures_expr &&
+                                 !fn->ensures_ok_expr && !fn->ensures_err_expr &&
                                  !fn->decreases_expr && !fn->assurance.is_strong_fault_rollback);
     const char *na_chain = (!fn->assurance.is_no_abort && !fn->assurance.is_boundary && eff_no_abort)
                                ? cg_format_chain(arena, cg, fn_idx, cg->na_pred) : NULL;
@@ -2271,7 +2274,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     if (fn->ret_type && fn->ret_type->kind != MIR_TY_VOID)
         contract_val_sort(fn->ret_type, &ret_sort);
 
-    DxNode *req_node = NULL, *ens_node = NULL;
+    DxNode *req_node = NULL, *ens_node = NULL, *ens_ok_node = NULL, *ens_err_node = NULL;
     DecTuple fn_dec_tuple = {0};
     if (fn->requires_expr) {
         int esc = 0;
@@ -2289,16 +2292,33 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             return WKY_CONTRACT_VIOLATED;
         }
     }
-    if (fn->ensures_expr) {
+    if (fn->ensures_expr || fn->ensures_ok_expr || fn->ensures_err_expr) {
         DxVarVec qv = {0};
         for (uint32_t i = 0; i < dx_pc; ++i) dxvarvec_push(&qv, pvars[i]);
         dxvarvec_push(&qv, (DxVar){ .name = "ret", .sort = ret_sort, .mir_type = fn->ret_type });
         int esc = 0;
-        if (!dx_parse_and_check(arena, mod, fn->ensures_expr, qv.items, qv.count, 0, 0, 1,
+        if (fn->ensures_expr &&
+            !dx_parse_and_check(arena, mod, fn->ensures_expr, qv.items, qv.count, 0, 0, 1,
                                 &ens_node, NULL, &esc, err_buf, err_cap)) {
             free(qv.items); free(pvars_v.items); fclose(df); free(decls);
             record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                                  "ensures", fn->ensures_expr, NULL, err_buf);
+            return WKY_CONTRACT_VIOLATED;
+        }
+        if (fn->ensures_ok_expr &&
+            !dx_parse_and_check(arena, mod, fn->ensures_ok_expr, qv.items, qv.count, 0, 0, 1,
+                                &ens_ok_node, NULL, &esc, err_buf, err_cap)) {
+            free(qv.items); free(pvars_v.items); fclose(df); free(decls);
+            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                 "ensures_ok", fn->ensures_ok_expr, NULL, err_buf);
+            return WKY_CONTRACT_VIOLATED;
+        }
+        if (fn->ensures_err_expr &&
+            !dx_parse_and_check(arena, mod, fn->ensures_err_expr, qv.items, qv.count, 0, 0, 1,
+                                &ens_err_node, NULL, &esc, err_buf, err_cap)) {
+            free(qv.items); free(pvars_v.items); fclose(df); free(decls);
+            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                 "ensures_err", fn->ensures_err_expr, NULL, err_buf);
             return WKY_CONTRACT_VIOLATED;
         }
         free(qv.items);
@@ -4334,6 +4354,71 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                      fn->ensures_expr),
                            "annotate with `@unique_mod(OkEq)` or return a normal value satisfying @ensures");
             }
+            if (ens_err_node) {
+                SubstVec rsv = {0};
+                for (uint32_t pi = 0; pi < pc; ++pi) {
+                    if (fn->params[pi].mode != MIR_MODE_MUT && fn->params[pi].mode != MIR_MODE_OUT) continue;
+                    uint32_t lid = fn->params[pi].local_id;
+                    if (fn->params[pi].type && fn->params[pi].type->kind == MIR_TY_STRUCT) continue;
+                    DxSort psort;
+                    if (!contract_val_sort(fn->params[pi].type, &psort)) continue;
+                    const char *psym = (lid < lc && state[lid].valid) ? coerce_sym_bv(arena, state[lid], psort) : NULL;
+                    if (!psym) {
+                        char *pu = fmt_arena(arena, "_post_eu%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", pu);
+                        dx_emit_sort(df, psort);
+                        fputs(")\n", df);
+                        psym = pu;
+                    }
+                    substvec_push(&rsv, fmt_arena(arena, "post_%s", fn->params[pi].name), psym, psort);
+                }
+                for (uint32_t fi = 0; fi < tf_count; ++fi) {
+                    if (!tfields[fi].is_mut_param || tfields[fi].has_elem_idx) continue;
+                    const char *fsym = fstate[fi].valid ? fstate[fi].sym : NULL;
+                    if (!fsym) {
+                        char *pu = fmt_arena(arena, "_post_efu%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", pu);
+                        dx_emit_sort(df, tfields[fi].sort);
+                        fputs(")\n", df);
+                        fsym = pu;
+                    }
+                    substvec_push(&rsv,
+                                  fmt_arena(arena, "post_%s__%s", tfields[fi].param_name, tfields[fi].field_name),
+                                  fsym, tfields[fi].sort);
+                }
+                if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
+                    char *es = dx_to_smt_str(arena, ens_err_node, rsv.subs, rsv.count);
+                    PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures_err", fn->ensures_err_expr,
+                               fmt_arena(arena, "error postcondition @ensures_err(%s) may be violated", fn->ensures_err_expr),
+                               "fix error rollback/value or adjust @requires(...)");
+                } else if (!t->has_ret_path || t->ret_path.proj_count != 0 ||
+                           t->ret_path.root_local >= lc || !state[t->ret_path.root_local].valid) {
+                    char *ret_u = fmt_arena(arena, "_ret_eu%u", sym_seq++);
+                    fprintf(df, "(declare-const %s ", ret_u);
+                    dx_emit_sort(df, ret_sort);
+                    fputs(")\n", df);
+                    substvec_push(&rsv, "ret", ret_u, ret_sort);
+                    char *es = dx_to_smt_str(arena, ens_err_node, rsv.subs, rsv.count);
+                    PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures_err", fn->ensures_err_expr,
+                               fmt_arena(arena, "error postcondition @ensures_err(%s) violated on unmodeled fault return",
+                                         fn->ensures_err_expr),
+                               "return a modeled error value satisfying @ensures_err");
+                } else {
+                    const char *rs = coerce_sym_bv(arena, state[t->ret_path.root_local], ret_sort);
+                    if (!rs) {
+                        PUSH_OB_EX(pc_sym, "false", t->line, t->col, "ensures_err", fn->ensures_err_expr,
+                                   "return type mismatch checking @ensures_err",
+                                   "match the Err(...) value type with the function signature");
+                    } else {
+                        substvec_push(&rsv, "ret", rs, ret_sort);
+                        char *es = dx_to_smt_str(arena, ens_err_node, rsv.subs, rsv.count);
+                        PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures_err", fn->ensures_err_expr,
+                                   fmt_arena(arena, "error postcondition @ensures_err(%s) may be violated", fn->ensures_err_expr),
+                                   "fix error rollback/value or adjust @requires(...)");
+                    }
+                }
+                substvec_free(&rsv);
+            }
         } else if (t->kind == MIR_TERM_RET) {
             /* Check struct @inv on return value, mut/out params, and globals on normal exit. */
             if (t->has_ret_path && t->ret_path.proj_count == 0 && t->ret_path.root_local < lc &&
@@ -4359,7 +4444,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                          0, t->line, t->col, "return global");
                 }
             }
-            if (ens_node) {
+            if (ens_node || ens_ok_node) {
                 SubstVec rsv = {0};
 
                 for (uint32_t pi = 0; pi < pc; ++pi) {
@@ -4395,34 +4480,50 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                   fsym, tfields[fi].sort);
                 }
 
-                if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
-                    char *es = dx_to_smt_str(arena, ens_node, rsv.subs, rsv.count);
-                    PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures", fn->ensures_expr,
-                               fmt_arena(arena, "postcondition @ensures(%s) may be violated", fn->ensures_expr),
-                               "fix the function implementation or strengthen @requires(...) to satisfy @ensures");
-                } else if (!t->has_ret_path || t->ret_path.proj_count != 0 ||
-                           t->ret_path.root_local >= lc || !state[t->ret_path.root_local].valid) {
-                    char *ret_u = fmt_arena(arena, "_ret_u%u", sym_seq++);
-                    fprintf(df, "(declare-const %s ", ret_u);
-                    dx_emit_sort(df, ret_sort);
-                    fputs(")\n", df);
-                    substvec_push(&rsv, "ret", ret_u, ret_sort);
-                    char *es = dx_to_smt_str(arena, ens_node, rsv.subs, rsv.count);
-                    PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures", fn->ensures_expr,
-                               fmt_arena(arena, "postcondition @ensures(%s) violated on unmodeled return value",
-                                         fn->ensures_expr),
-                               "return a modeled scalar value that satisfies @ensures");
-                } else {
-                    const char *rs = coerce_sym_bv(arena, state[t->ret_path.root_local], ret_sort);
-                    if (!rs) {
-                        PUSH_OB_EX(pc_sym, "false", t->line, t->col, "ensures", fn->ensures_expr,
-                                   "return type mismatch checking @ensures",
-                                   "match the return expression type with the function signature");
+                const DxNode *p_nodes[2] = { ens_node, ens_ok_node };
+                const char *p_exprs[2] = { fn->ensures_expr, fn->ensures_ok_expr };
+                const char *p_kinds[2] = { "ensures", "ensures_ok" };
+                const char *p_labels[2] = { "@ensures", "@ensures_ok" };
+                int ret_bound = 0;
+                const char *ret_sym_use = NULL;
+                int ret_mismatch = 0;
+                if (fn->ret_type && fn->ret_type->kind != MIR_TY_VOID) {
+                    if (!t->has_ret_path || t->ret_path.proj_count != 0 ||
+                        t->ret_path.root_local >= lc || !state[t->ret_path.root_local].valid) {
+                        char *ret_u = fmt_arena(arena, "_ret_u%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", ret_u);
+                        dx_emit_sort(df, ret_sort);
+                        fputs(")\n", df);
+                        ret_sym_use = ret_u;
+                        ret_bound = 1;
                     } else {
-                        substvec_push(&rsv, "ret", rs, ret_sort);
-                        char *es = dx_to_smt_str(arena, ens_node, rsv.subs, rsv.count);
-                        PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures", fn->ensures_expr,
-                                   fmt_arena(arena, "postcondition @ensures(%s) may be violated", fn->ensures_expr),
+                        const char *rs = coerce_sym_bv(arena, state[t->ret_path.root_local], ret_sort);
+                        if (!rs) ret_mismatch = 1;
+                        else { ret_sym_use = rs; ret_bound = 2; }
+                    }
+                    if (ret_sym_use) substvec_push(&rsv, "ret", ret_sym_use, ret_sort);
+                }
+                for (int pi_e = 0; pi_e < 2; ++pi_e) {
+                    if (!p_nodes[pi_e]) continue;
+                    if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
+                        char *es = dx_to_smt_str(arena, p_nodes[pi_e], rsv.subs, rsv.count);
+                        PUSH_OB_EX(pc_sym, es, t->line, t->col, p_kinds[pi_e], p_exprs[pi_e],
+                                   fmt_arena(arena, "postcondition %s(%s) may be violated", p_labels[pi_e], p_exprs[pi_e]),
+                                   "fix the function implementation or strengthen @requires(...) to satisfy the postcondition");
+                    } else if (ret_mismatch) {
+                        PUSH_OB_EX(pc_sym, "false", t->line, t->col, p_kinds[pi_e], p_exprs[pi_e],
+                                   fmt_arena(arena, "return type mismatch checking %s", p_labels[pi_e]),
+                                   "match the return expression type with the function signature");
+                    } else if (ret_bound == 1) {
+                        char *es = dx_to_smt_str(arena, p_nodes[pi_e], rsv.subs, rsv.count);
+                        PUSH_OB_EX(pc_sym, es, t->line, t->col, p_kinds[pi_e], p_exprs[pi_e],
+                                   fmt_arena(arena, "postcondition %s(%s) violated on unmodeled return value",
+                                             p_labels[pi_e], p_exprs[pi_e]),
+                                   "return a modeled scalar value that satisfies the postcondition");
+                    } else {
+                        char *es = dx_to_smt_str(arena, p_nodes[pi_e], rsv.subs, rsv.count);
+                        PUSH_OB_EX(pc_sym, es, t->line, t->col, p_kinds[pi_e], p_exprs[pi_e],
+                                   fmt_arena(arena, "postcondition %s(%s) may be violated", p_labels[pi_e], p_exprs[pi_e]),
                                    "fix the return value or add preconditions in @requires(...)");
                     }
                 }
@@ -4612,7 +4713,9 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                             cg.calls_requires[fi] ||
                             cg.touches_inv[fi] ||
                             (verify_all_contracted &&
-                             (fn->requires_expr || fn->ensures_expr || fn->assurance.is_no_abort));
+                             (fn->requires_expr || fn->ensures_expr ||
+                              fn->ensures_ok_expr || fn->ensures_err_expr ||
+                              fn->assurance.is_no_abort));
         if (!should_verify) continue;
         stats.funcs_checked++;
 
