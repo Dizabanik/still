@@ -1777,9 +1777,10 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 }
             }
         }
-        int allows_precond_trap = (!is_proven_sym && mf &&
+        int allows_precond_trap = (!is_proven_sym && !(mir && mir->forbid_entry_traps) && mf &&
                                    ((mf->requires_expr && mf->requires_expr[0]) || has_inv_param));
         int must_check_trap = mir ? (mf && (mf->assurance.is_boundary || mf->assurance.is_no_abort)) : 1;
+        if (mir && mir->forbid_entry_traps && af->has_precond_trap) must_check_trap = 1;
         int must_check_ct = check_ct_all || (mf && mf->assurance.is_secret);
         uint64_t limit = (mf && mf->assurance.max_stack_bytes) ? mf->assurance.max_stack_bytes : default_max_stack;
         if (!limit) limit = 65536u;
@@ -1789,8 +1790,11 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
 
         if (must_check_trap && (af->has_trap || (af->has_precond_trap && !allows_precond_trap))) {
             snprintf(err_buf, err_cap,
-                     "asm-gate: '%s' contains reachable trap '%s' (forbidden under @no_abort)",
-                     af->name, af->has_trap ? (af->trap_detail ? af->trap_detail : "trap") : "__wky_precond_trap");
+                     "asm-gate: '%s' contains reachable trap '%s' (%s)",
+                     af->name, af->has_trap ? (af->trap_detail ? af->trap_detail : "trap") : "__wky_precond_trap",
+                     (mir && mir->forbid_entry_traps && af->has_precond_trap)
+                         ? "forbidden under --forbid-entry-traps; wrap with a fallible validator"
+                         : "forbidden under @no_abort");
             return asm_enrich_fail(mir, mf, af, report_out, WKY_ASM_TRAP_FOUND,
                                    "prove safety via --verify-contracts / @requires(...) so trap elision removes the trap",
                                    err_buf, err_cap);

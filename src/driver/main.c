@@ -424,6 +424,7 @@ static void usage(const char *prog) {
            "  --check-genesis            verify day-one spec strength (uniqueness, OkEq, stubs, domain projection)\n"
            "  --genesis-file <file.wgen> Genesis domain/error/refined-type projection sidecar\n"
            "  --asm-gate                 verify post-O3 machine code (traps, stack budget, @secret CT)\n"
+           "  --forbid-entry-traps       reject release entry wrappers that can call __wky_precond_trap\n"
            "  --asm-gate-obj <path.o>    run post-O3 asm-gate standalone on an existing object file\n"
            "  --max-stack-bytes <N>      default post-O3 stack budget for asm-gate (default 65536)\n"
            "  --check-ct                 enforce constant-time instruction scan across all checked symbols\n"
@@ -516,6 +517,7 @@ int main(int argc, char **argv) {
 	int check_genesis = 0;
 	const char *genesis_file = NULL;
 	int asm_gate = 0;
+	int forbid_entry_traps = 0;
 	const char *asm_gate_obj = NULL;
 	uint64_t max_stack_bytes = 65536u;
 	int check_ct = 0;
@@ -645,6 +647,8 @@ int main(int argc, char **argv) {
             genesis_file = argv[++i];
         } else if (strcmp(argv[i], "--asm-gate") == 0) {
             asm_gate = 1;
+        } else if (strcmp(argv[i], "--forbid-entry-traps") == 0) {
+            forbid_entry_traps = 1;
         } else if (strcmp(argv[i], "--asm-gate-obj") == 0 && i + 1 < argc) {
             asm_gate_obj = argv[++i];
         } else if (strcmp(argv[i], "--max-stack-bytes") == 0 && i + 1 < argc) {
@@ -1090,6 +1094,7 @@ int main(int argc, char **argv) {
 	MirModule *mir = mir_build_from_ast(&a, src_path, root, &diags);
 	mir->strict_cert = strict_cert;
 	mir->draft_mode = draft_mode;
+	mir->forbid_entry_traps = forbid_entry_traps;
 	mir->sanitize_thread = sanitize_thread;
 	mir->today_iso = today_iso;
 	mir->uses_print |= p.uses_print;

@@ -581,7 +581,8 @@ struct MirModule {
     const char *package_name;
     int is_spec_package;
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
-    int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
+    int draft_mode;
+    int forbid_entry_traps;     /* Phase 2.1: reject any wrapper reaching __wky_precond_trap */             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
     int contracts_verified;     /* 1 ONLY after wky_verify_module_contracts returns WKY_CONTRACT_OK */
     int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
     int uses_print;             /* 1 if print/println runtime helpers are called */

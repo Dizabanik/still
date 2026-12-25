@@ -1073,6 +1073,72 @@ pub fn i32 main() { return 0; }
     print(f"  [ok] Phase 1 edge cases (call chain, dtor edge, 40 params, 70 callees, nested @inv C trap, opaque @inv, {len(ops)} opcode matrix rows)")
 
 
+def test_phase2_1_entry_and_validators(td: Path):
+    # 1. Public @boundary @requires(...) wrapper passes default --asm-gate,
+    #    MUST be rejected under --asm-gate --forbid-entry-traps, and __wky_proven_*
+    #    must NOT appear as an exported global symbol.
+    req_api = """
+@boundary
+@no_abort
+@requires(x < 100)
+@ensures(ret == x + 1)
+pub fn u32 inc_bounded(u32 x) {
+    return x + 1;
+}
+pub fn i32 main() { return 0; }
+"""
+    obj1 = td / "req_api.o"
+    r_ok = run_still(td, "req_api.wky", req_api, ["--verify-contracts", "--asm-gate", "--emit-mir-obj", str(obj1), "-O2"])
+    assert r_ok.returncode == 0, r_ok.stderr
+    r_forbid = run_still(td, "req_api.wky", req_api,
+                         ["--verify-contracts", "--asm-gate", "--forbid-entry-traps", "--emit-mir-obj", str(obj1), "-O2"])
+    assert r_forbid.returncode != 0 and "forbid-entry-traps" in r_forbid.stderr, r_forbid.stderr
+    nm = shutil.which("nm")
+    if nm:
+        r_nm = subprocess.run([nm, "-gU", str(obj1)], capture_output=True, text=True)
+        assert "__wky_proven_" not in r_nm.stdout, f"proven body leaked globally:\n{r_nm.stdout}"
+
+    # 2. Fallible validated public boundary (total domain, guards a <= limit && b <= limit - a)
+    #    calls private proven helper with zero entry traps -> PASSES --forbid-entry-traps AND executes cleanly!
+    val_api = """
+@no_abort
+@requires(a <= limit && b <= limit - a)
+@ensures(ret == a + b)
+fn u64 add_checked_inner(u64 a, u64 b, u64 limit) {
+    return a + b;
+}
+
+@boundary
+@no_abort
+pub fn i64 try_add_within_limit(u64 a, u64 b, u64 limit) {
+    if (a <= limit && b <= limit - a) {
+        u64 s = add_checked_inner(a, b, limit);
+        if (s <= 9223372036854775807) {
+            return (i64)s;
+        }
+        return -2;
+    }
+    return -1;
+}
+pub fn i32 main() {
+    u64 maxu = 18446744073709551615;
+    if (try_add_within_limit(maxu, 1, maxu) != -1) { return 1; }
+    if (try_add_within_limit(10, 20, 30) != 30) { return 2; }
+    if (try_add_within_limit(10, 21, 30) != -1) { return 3; }
+    return 0;
+}
+"""
+    obj2 = td / "val_api.o"
+    r_v = run_still(td, "val_api.wky", val_api,
+                    ["--verify-contracts", "--asm-gate", "--forbid-entry-traps", "--emit-mir-obj", str(obj2), "-O2"])
+    assert r_v.returncode == 0, r_v.stderr
+    exe = td / "val_api_exe"
+    r_ex = run_still(td, "val_api.wky", val_api, ["--verify-contracts", "-O2", "-o", str(exe)])
+    assert r_ex.returncode == 0, r_ex.stderr
+    assert subprocess.run([str(exe)]).returncode == 0
+    print("  [ok] Phase 2.1 (--forbid-entry-traps, private __wky_proven_, overflow-safe validator boundary)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1085,6 +1151,7 @@ def main():
         test_inductive_and_nested_loops(td)
         test_floats_in_no_abort(td)
         test_phase1_edge_cases(td)
+        test_phase2_1_entry_and_validators(td)
     print("All contract soundness & completeness tests PASSED!")
 
 
