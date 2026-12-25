@@ -986,10 +986,15 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "@secret function cannot perform thread_send (directly or transitively; secret channel exfiltration forbidden)",
                      "keep secret values strictly within constant-time boundaries");
     }
-    /* Transitive @fallible_alloc check: forbid direct OR transitive trapping allocations. */
-    if (fn->assurance.is_fallible_alloc && mir_func_has_trapping_alloc(m, fn)) {
+    /* Transitive fallible-allocation check: forbid direct OR transitive trapping allocations
+     * under @fallible_alloc, @no_abort, or --verify-all (unless explicitly @abort_on_oom). */
+    int require_fallible_alloc = (fn->assurance.is_fallible_alloc ||
+                                  fn->assurance.is_no_abort ||
+                                  m->verify_all) &&
+                                 !fn->assurance.is_abort_on_oom;
+    if (require_fallible_alloc && mir_func_has_trapping_alloc(m, fn)) {
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
-                     "trapping `own(n)` / `heap(n)` / `vec_push` / `shared` allocation or unchecked `vec_reserve` is forbidden under @fallible_alloc (directly or transitively)",
+                     "trapping `own(n)` / `heap(n)` / `vec_push` / `shared` allocation or unchecked `vec_reserve` is forbidden under @fallible_alloc/@no_abort/--verify-all (directly or transitively)",
                      "use `try_own(n)` / `try_heap(n)` or `bool ok = vec_try_reserve(v, n);`, or opt out with @abort_on_oom");
     }
     /* Transitive @noalloc enforcement: direct or transitive heap allocation is strictly forbidden. */
@@ -1215,11 +1220,12 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                              "`@pure` function cannot perform thread sends, locks, atomics, or global writes",
                              "declare @effects(sync) on concurrent boundaries");
             }
-            /* Hygiene: @fallible_alloc rejects trapping own/heap/shared/vec_push allocations. */
-            if (fn->assurance.is_fallible_alloc) {
+            /* Hygiene: @fallible_alloc/@no_abort/--verify-all reject trapping own/heap/shared/vec_push allocations. */
+            if ((fn->assurance.is_fallible_alloc || fn->assurance.is_no_abort || m->verify_all) &&
+                !fn->assurance.is_abort_on_oom) {
                 if (in->op == MIR_OP_VEC_PUSH) {
                     mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
-                                 "trapping `vec_push` is forbidden under @fallible_alloc",
+                                 "trapping `vec_push` is forbidden under @fallible_alloc/@no_abort/--verify-all",
                                  "pre-reserve with `bool ok = vec_try_reserve(v, n);` or opt out with @abort_on_oom");
                 } else if (in->op == MIR_OP_ALLOC) {
                     int is_try = in->callee_name &&
@@ -1229,7 +1235,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     int is_rc = dmt && (dmt->kind == MIR_TY_SHARED || dmt->kind == MIR_TY_ATOMIC_SHARED);
                     if (!is_try || is_rc) {
                         mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
-                                     "trapping `own(n)` / `heap(n)` / `shared` allocation is forbidden under @fallible_alloc",
+                                     "trapping `own(n)` / `heap(n)` / `shared` allocation is forbidden under @fallible_alloc/@no_abort/--verify-all",
                                      "use `try_own(n)` / `try_heap(n)` returning null on OOM or opt out with @abort_on_oom");
                     }
                 }

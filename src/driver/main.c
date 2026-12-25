@@ -1140,6 +1140,8 @@ int main(int argc, char **argv) {
 	                  strict_cert || verify_contracts || vir_check || check_genesis || genesis_file ||
 	                  asm_gate || anchor_base || anchor_release || check_concurrency ||
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
+	mir->verify_all = verify_all;
+	mir->explain_facts = explain_facts;
 	int ok = need_verify ? mir_verify_module(mir, &diags) : (diags.count == 0);
 	if (emit_mir) {
 		char hash[65];
@@ -1251,8 +1253,6 @@ int main(int argc, char **argv) {
 	int auto_verify_contracts = (want_default_build && !draft_mode &&
 	                             !emit_mir_ir && !emit_mir_obj &&
 	                             mir_module_has_contract_annotations(mir));
-	mir->verify_all = verify_all;
-	mir->explain_facts = explain_facts;
 	if (verify_contracts || strict_cert || auto_verify_contracts) {
 		WkyContractCacheOpts copts = {
 			.enable_cache = vc_cache_enable,

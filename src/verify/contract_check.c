@@ -4135,12 +4135,39 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     state[in->dst_local].valid = 0;
                 break;
 
+            case MIR_OP_VEC_PUSH:
+                if (check_no_abort && !fn->assurance.is_abort_on_oom) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "allocation", "vec_push",
+                               "trapping `vec_push` may abort on capacity overflow or OOM under @no_abort/--verify-all",
+                               "use fallible `vec_try_reserve` or opt out with @abort_on_oom outside --strict-cert");
+                }
+                if (in->has_dst_path && in->dst_path.root_local < lc)
+                    state[in->dst_path.root_local].valid = 0;
+                break;
+
+            case MIR_OP_ALLOC: {
+                int is_try = in->callee_name &&
+                    (!strcmp(in->callee_name, "try_own") || !strcmp(in->callee_name, "try_heap"));
+                const MirType *dmt = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                                         ? fn->locals[in->dst_local].type : NULL;
+                int is_rc = dmt && (dmt->kind == MIR_TY_SHARED || dmt->kind == MIR_TY_ATOMIC_SHARED);
+                if (check_no_abort && !fn->assurance.is_abort_on_oom && (!is_try || is_rc)) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "allocation",
+                               in->callee_name ? in->callee_name : "alloc",
+                               "trapping `own(n)` / `heap(n)` / `shared` allocation may abort on OOM under @no_abort/--verify-all",
+                               "use `try_own(n)` / `try_heap(n)` returning null on OOM or opt out with @abort_on_oom outside --strict-cert");
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    state[in->dst_local].valid = 0;
+                break;
+            }
+
             case MIR_OP_VEC_RESERVE:
-                if ((check_no_abort && in->dst_local == MIR_NO_LOCAL) ||
+                if ((check_no_abort && !fn->assurance.is_abort_on_oom && in->dst_local == MIR_NO_LOCAL) ||
                     fn->assurance.is_strong_fault_rollback) {
                     PUSH_OB_EX(pc_sym, "false", in->line, in->col, "allocation", "vec reserve",
                                "cannot verify trapping allocation or rollback of vec capacity",
-                               "reserve capacity outside the contracted body");
+                               "use `bool ok = vec_try_reserve(v, n);` outside @strong_fault_rollback");
                 }
                 if (in->dst_local < lc) state[in->dst_local].valid = 0;
                 break;
