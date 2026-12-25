@@ -155,7 +155,9 @@ typedef enum {
 	NODE_DEREF,
 	NODE_AMP,
 	NODE_ERRDEFER,
-	NODE_WITH_MUT
+	NODE_WITH_MUT,
+	NODE_TASKS,
+	NODE_GO
 } NodeType;
 
 typedef struct ASTNode ASTNode;
@@ -507,6 +509,14 @@ struct ASTNode {
 			char *name;
 			ASTNode *body;
 		} with_mut;
+		struct {
+			ASTNode *body;
+			int is_parallel;
+			unsigned long long stack_bytes;
+		} tasks;
+		struct {
+			ASTNode *call;
+		} go_stmt;
 	} data;
 
 	ASTNode *next;

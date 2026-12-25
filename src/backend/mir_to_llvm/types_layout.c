@@ -550,6 +550,12 @@ LLVMValueRef get_rt_send_u64_fn(MirCodegen *cg) {
     return cg->send_u64_fn;
 }
 
+LLVMValueRef get_rt_conc_fn(MirCodegen *cg, const char *nm, LLVMTypeRef ret, LLVMTypeRef *ps, unsigned pc) {
+    LLVMValueRef f = LLVMGetNamedFunction(cg->mod, nm);
+    if (!f) f = LLVMAddFunction(cg->mod, nm, LLVMFunctionType(ret, ps, pc, 0));
+    return f;
+}
+
 LLVMAtomicOrdering map_llvm_atomic_order(WkyMemOrder o) {
     switch (o) {
     case WKY_ORD_RELAXED: return LLVMAtomicOrderingMonotonic;

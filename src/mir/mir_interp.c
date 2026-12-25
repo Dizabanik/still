@@ -121,6 +121,15 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 }
                 break;
 
+            case MIR_OP_TASK_SCOPE_BEGIN:
+            case MIR_OP_TASK_SPAWN:
+            case MIR_OP_TASK_SCOPE_JOIN:
+            case MIR_OP_CANCEL_CHECK:
+            case MIR_OP_REQUEST_CANCEL:
+            case MIR_OP_CHAN_RECV:
+            case MIR_OP_FREEZE:
+                return 0; /* Multi-threaded / OS-sync ops unsupported in single-thread mir_interp. */
+
             case MIR_OP_CONST_INT:
             case MIR_OP_CONST_BOOL:
                 if (in->dst_local != MIR_NO_LOCAL) {

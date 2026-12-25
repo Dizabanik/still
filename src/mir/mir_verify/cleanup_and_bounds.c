@@ -230,8 +230,13 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
                 e |= WKY_EFF_ALLOC;
             else if (in->op == MIR_OP_SEND || in->op == MIR_OP_LOCK_ACQUIRE ||
                      in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_ATOMIC_LOAD ||
-                     in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)
+                     in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS ||
+                     in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
+                     in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_CANCEL_CHECK ||
+                     in->op == MIR_OP_REQUEST_CANCEL || in->op == MIR_OP_CHAN_RECV)
                 e |= WKY_EFF_SYNC;
+            else if (in->op == MIR_OP_FREEZE)
+                e |= WKY_EFF_ALLOC;
             else if (in->op == MIR_OP_CALL_INDIRECT || writes_external_memory(m, fn, in))
                 e |= WKY_EFF_FFI;
             else if (in->op == MIR_OP_CALL && in->callee_name) {
@@ -394,7 +399,8 @@ static int has_thread_send_dfs(const MirModule *m, const MirFunc *fn, TaintVisit
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
-            if (in->op == MIR_OP_SEND) return 1;
+            if (in->op == MIR_OP_SEND || in->op == MIR_OP_TASK_SPAWN ||
+                in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_CHAN_RECV) return 1;
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
                 if (callee && has_thread_send_dfs(m, callee, visited)) return 1;

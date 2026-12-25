@@ -62,7 +62,14 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_ATOMIC_LOAD,    "atomic_load",    WKY_COV_VERIFIED, "memory order rules (concurrency_check.c)", "fresh opaque value" },
     { MIR_OP_ATOMIC_STORE,   "atomic_store",   WKY_COV_VERIFIED, "memory order rules (concurrency_check.c)", "none" },
     { MIR_OP_ATOMIC_CAS,     "atomic_cas",     WKY_COV_VERIFIED, "canonical lock-free CAS rules (concurrency_check.c)", "fresh opaque bool" },
-    { MIR_OP_FINISH_STRUCT,  "finish_struct",  WKY_COV_VERIFIED, "check struct @inv (including nested fields)", "destructor flag / verified @inv" }
+    { MIR_OP_FINISH_STRUCT,  "finish_struct",  WKY_COV_VERIFIED, "check struct @inv (including nested fields)", "destructor flag / verified @inv" },
+    { MIR_OP_TASK_SCOPE_BEGIN,"task_scope_begin",WKY_COV_VERIFIED, "structured task scope balance & no lock held (concurrency_check.c)", "opaque scope handle" },
+    { MIR_OP_TASK_SPAWN,     "task_spawn",     WKY_COV_VERIFIED, "no detached spawn, Send/origin==empty, sibling disjointness (concurrency_check.c)", "havoc shared state" },
+    { MIR_OP_TASK_SCOPE_JOIN,"task_scope_join",WKY_COV_VERIFIED, "mandatory join on all exits & no lock held (concurrency_check.c)", "havoc shared state; fresh i32 status" },
+    { MIR_OP_CANCEL_CHECK,   "cancel_check",   WKY_COV_VERIFIED, "cooperative cancellation point (concurrency_check.c)", "havoc shared state; fresh opaque bool" },
+    { MIR_OP_REQUEST_CANCEL, "request_cancel", WKY_COV_VERIFIED, "cooperative cancellation request (concurrency_check.c)", "havoc shared state" },
+    { MIR_OP_CHAN_RECV,      "chan_recv",      WKY_COV_VERIFIED, "forbidden under lock / @total (concurrency_check.c)", "havoc shared state; fresh opaque u64" },
+    { MIR_OP_FREEZE,         "freeze",         WKY_COV_VERIFIED, "origin==empty & Send/freezable check (mir_origins)", "fresh immutable AtomicShared<T>" }
 };
 _Static_assert(sizeof(k_mir_cov) / sizeof(k_mir_cov[0]) == MIR_OP_COUNT,
                "k_mir_cov must contain exactly one entry for every MirOpcode");

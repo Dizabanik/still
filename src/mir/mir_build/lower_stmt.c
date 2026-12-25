@@ -145,6 +145,108 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         ctx->defers = saved_d;
         break;
     }
+    case NODE_TASKS: {
+        LocalBind *saved = ctx->binds;
+        ErrDeferEntry *saved_ed = ctx->errdefers;
+        DeferEntry *saved_d = ctx->defers;
+        TaskScopeEntry *saved_ts = ctx->task_scopes;
+        uint32_t depth = ++ctx->scope_depth;
+        uint32_t sc_id = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_RAW_PTR), line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_TASK_SCOPE_BEGIN, .line = line, .dst_local = sc_id,
+            .int_imm = (int64_t)n->data.tasks.stack_bytes
+        });
+        TaskScopeEntry *te = arena_alloc(ctx->arena, sizeof(*te));
+        te->scope_local = sc_id;
+        te->scope_depth = depth;
+        te->line = line;
+        te->is_parallel = n->data.tasks.is_parallel;
+        te->next = ctx->task_scopes;
+        ctx->task_scopes = te;
+
+        ASTNode *body = n->data.tasks.body;
+        ASTNode *stmts = (body && body->type == NODE_BLOCK) ? body->data.block.stmts : body;
+        for (ASTNode *s = stmts; s; s = s->next) {
+            if (n->data.tasks.is_parallel && s->type == NODE_CALL) {
+                ASTNode go_wrap = { .type = NODE_GO, .line = s->line, .column = s->column };
+                go_wrap.data.go_stmt.call = s;
+                lower_stmt(ctx, &go_wrap);
+            } else {
+                lower_stmt(ctx, s);
+            }
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind != MIR_TERM_NONE) break;
+        }
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            emit_defers_down_to(ctx, depth);
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                emit_scope_drops_down_to(ctx, depth, line);
+        }
+        ctx->scope_depth--;
+        ctx->binds = saved;
+        ctx->errdefers = saved_ed;
+        ctx->defers = saved_d;
+        ctx->task_scopes = saved_ts;
+        break;
+    }
+    case NODE_GO: {
+        if (!ctx->task_scopes) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "detached `go` thread spawn is forbidden; wrap inside `tasks { ... }` or `parallel { ... }`");
+            break;
+        }
+        ASTNode *ce = n->data.go_stmt.call;
+        if (!ce || ce->type != NODE_CALL || !ce->data.call.callee ||
+            ce->data.call.callee->type != NODE_VAR_REF ||
+            !ce->data.call.callee->data.var_ref.name) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "`go` / `parallel` task spawn requires a direct function call");
+            break;
+        }
+        const char *cname = ce->data.call.callee->data.var_ref.name;
+        uint32_t argc = 0;
+        for (ASTNode *a = ce->data.call.args; a; a = a->next) argc++;
+        MirType **arg_tys = argc ? arena_alloc(ctx->arena, sizeof(*arg_tys) * argc) : NULL;
+        ASTNode **arg_nodes = argc ? arena_alloc(ctx->arena, sizeof(*arg_nodes) * argc) : NULL;
+        uint32_t ai = 0;
+        for (ASTNode *a = ce->data.call.args; a; a = a->next, ++ai) {
+            arg_nodes[ai] = a;
+            arg_tys[ai] = deduce_ast_type(ctx, a, resolve_src_line(a->line ? a->line : n->line));
+        }
+        const MirFunc *target = resolve_overload(ctx, cname, argc, arg_tys, arg_nodes);
+        if (!target) target = mir_find_func(ctx->mod, cname);
+        if (!target || target->is_extern) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "task spawn target must be a known Whisky function (no extern/unknown targets)");
+            break;
+        }
+        if (target->ret_type && target->ret_type->kind != MIR_TY_VOID &&
+            target->ret_type->kind != MIR_TY_I32 && target->ret_type->kind != MIR_TY_RESULT) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "spawned task function must return void, i32, or result");
+            break;
+        }
+        MirCallArg *margs = argc ? arena_alloc(ctx->arena, sizeof(*margs) * argc) : NULL;
+        for (uint32_t i = 0; i < argc; ++i) {
+            ASTNode *a = arg_nodes[i];
+            MirAccessMode mode = (i < target->param_count) ? target->params[i].mode : MIR_MODE_READ;
+            if (a->arg_mode == 2) mode = MIR_MODE_MUT;
+            else if (a->arg_mode == 3) mode = MIR_MODE_TAKE;
+            else if (a->arg_mode == 4) mode = MIR_MODE_OUT;
+            MirPath ap;
+            if (!lower_path(ctx, a, &ap)) {
+                uint32_t tmp = lower_expr_as(ctx, a, (i < target->param_count) ? target->params[i].type : NULL);
+                ap = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
+            }
+            margs[i] = (MirCallArg){ .mode = mode, .path = ap };
+        }
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_TASK_SPAWN, .line = line, .dst_local = MIR_NO_LOCAL,
+            .callee_name = target->name,
+            .has_src_path = 1, .src_path = mir_path_local(ctx->task_scopes->scope_local),
+            .args = margs, .arg_count = argc
+        });
+        break;
+    }
     case NODE_CONST_DECL:
     case NODE_VAR_DECL: {
         if (n->data.var_decl.is_orbit) {

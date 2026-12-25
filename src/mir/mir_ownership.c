@@ -651,6 +651,53 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             }
             break;
 
+        case MIR_OP_TASK_SCOPE_BEGIN:
+        case MIR_OP_CANCEL_CHECK:
+        case MIR_OP_CHAN_RECV:
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_TASK_SCOPE_JOIN:
+            if (in->has_src_path && emit_diags)
+                check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_REQUEST_CANCEL:
+            if (in->has_src_path && emit_diags)
+                check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+            break;
+
+        case MIR_OP_FREEZE:
+            if (in->has_src_path) {
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+                if (!path_type_is_copy(m, fn, &in->src_path))
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
+            }
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_TASK_SPAWN:
+            for (uint32_t i = 0; i < in->arg_count; ++i) {
+                const MirCallArg *ai = &in->args[i];
+                if (ai->mode != MIR_MODE_OUT && emit_diags)
+                    check_require_live_col(fn, env, &ai->path, in->line, in->col, diags);
+                if (ai->mode == MIR_MODE_TAKE && !path_type_is_copy(m, fn, &ai->path))
+                    mark_moved_at(arena, env, &ai->path, in->line, in->col);
+                else if (ai->mode == MIR_MODE_OUT)
+                    mark_live(env, &ai->path);
+            }
+            break;
+
         case MIR_OP_END_LOAN:
         case MIR_OP_END_SCOPE:
         case MIR_OP_GHOST:

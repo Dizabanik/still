@@ -78,6 +78,7 @@ LLVMTypeRef function_llvm_type(MirCodegen *cg, const MirFunc *fn);
 LLVMValueRef get_null_cb_trap_fn(MirCodegen *cg);
 LLVMValueRef get_rt_lock_fn(MirCodegen *cg, int is_acq);
 LLVMValueRef get_rt_send_u64_fn(MirCodegen *cg);
+LLVMValueRef get_rt_conc_fn(MirCodegen *cg, const char *nm, LLVMTypeRef ret, LLVMTypeRef *ps, unsigned pc);
 int is_arm64_triple(const char *triple);
 int is_float_mir_type(const MirType *t);
 int is_llvm_fp(LLVMTypeKind k);

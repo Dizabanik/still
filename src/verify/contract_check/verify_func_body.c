@@ -1041,13 +1041,120 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             case MIR_OP_ASSERT:
             case MIR_OP_ASSUME:
             case MIR_OP_LINEARIZE:
+            case MIR_OP_FREE:
+            case MIR_OP_DROP:
+                break;
+
             case MIR_OP_LOCK_ACQUIRE:
             case MIR_OP_LOCK_RELEASE:
             case MIR_OP_ATOMIC_LOAD:
             case MIR_OP_ATOMIC_STORE:
             case MIR_OP_ATOMIC_CAS:
-            case MIR_OP_FREE:
-            case MIR_OP_DROP:
+            case MIR_OP_SEND:
+            case MIR_OP_CHAN_RECV:
+            case MIR_OP_CANCEL_CHECK:
+            case MIR_OP_REQUEST_CANCEL:
+            case MIR_OP_TASK_SPAWN:
+            case MIR_OP_TASK_SCOPE_JOIN: {
+                /* Phase 6: Check @inv before lock release; havoc all shared mut/out params
+                 * and globals across every lock/atomic/sync/suspension point so stale facts
+                 * can never leak across thread interference; re-assume @inv on lock acquire. */
+                if (in->op == MIR_OP_LOCK_RELEASE) {
+                    for (uint32_t pi = 0; pi < pc; ++pi) {
+                        if (fn->params[pi].mode != MIR_MODE_MUT && fn->params[pi].mode != MIR_MODE_OUT) continue;
+                        uint32_t lid = fn->params[pi].local_id;
+                        if (lid < lc && mir_type_has_inv(mod, fn->params[pi].type)) {
+                            (void)emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
+                                                 lid, fn->params[pi].type, 0, 0, tfields, tf_count, fstate,
+                                                 0, in->line, in->col, "lock release");
+                        }
+                    }
+                    for (uint32_t li = 0; li < lc; ++li) {
+                        if (fn->locals[li].is_global && mir_type_has_inv(mod, fn->locals[li].type)) {
+                            (void)emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
+                                                 li, fn->locals[li].type, 0, 0, tfields, tf_count, fstate,
+                                                 0, in->line, in->col, "global at lock release");
+                        }
+                    }
+                }
+                for (uint32_t li = 0; li < lc; ++li) {
+                    int is_mut_p = 0;
+                    for (uint32_t pi = 0; pi < pc; ++pi) {
+                        if (fn->params[pi].local_id == li &&
+                            (fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT)) {
+                            is_mut_p = 1;
+                            break;
+                        }
+                    }
+                    if (!is_mut_p && !fn->locals[li].is_global) continue;
+                    DxSort hs;
+                    if (contract_val_sort(fn->locals[li].type, &hs) &&
+                        (hs.kind == DX_SORT_BV || hs.kind == DX_SORT_BOOL || hs.kind == DX_SORT_FLOAT)) {
+                        char *hv = fmt_arena(arena, "_shv%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", hv);
+                        dx_emit_sort(df, hs);
+                        fputs(")\n", df);
+                        state[li] = (SymVal){ .sym = hv, .sort = hs, .valid = 1 };
+                    } else {
+                        state[li].valid = 0;
+                    }
+                    for (uint32_t fi = 0; fi < tf_count; ++fi) {
+                        if (tfields[fi].local_id != li) continue;
+                        char *fhv = fmt_arena(arena, "_sfhv%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", fhv);
+                        dx_emit_sort(df, tfields[fi].sort);
+                        fputs(")\n", df);
+                        fstate[fi] = (SymVal){ .sym = fhv, .sort = tfields[fi].sort, .valid = 1 };
+                    }
+                    for (uint32_t sa = 0; sa < sa_count; ++sa) {
+                        if (sarrs[sa].local_id != li) continue;
+                        if (sarrs[sa].is_smt_arr) {
+                            char *ahv = fmt_arena(arena, "_sahv%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", ahv);
+                            emit_smt_arr_sort(df, sarrs[sa].elem_sort);
+                            fputs(")\n", df);
+                            astate[sarrs[sa].elem_off] = (SymVal){ .sym = ahv, .sort = sarrs[sa].elem_sort, .valid = 1, .is_smt_arr = 1 };
+                        } else {
+                            for (uint64_t k = 0; k < sarrs[sa].len; ++k) {
+                                char *ahv = fmt_arena(arena, "_sahv%u", sym_seq++);
+                                fprintf(df, "(declare-const %s ", ahv);
+                                dx_emit_sort(df, sarrs[sa].elem_sort);
+                                fputs(")\n", df);
+                                astate[sarrs[sa].elem_off + k] = (SymVal){ .sym = ahv, .sort = sarrs[sa].elem_sort, .valid = 1 };
+                            }
+                        }
+                    }
+                    if ((in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
+                         in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
+                         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_SEND ||
+                         in->op == MIR_OP_CHAN_RECV || in->op == MIR_OP_CANCEL_CHECK ||
+                         in->op == MIR_OP_REQUEST_CANCEL || in->op == MIR_OP_TASK_SPAWN ||
+                         in->op == MIR_OP_TASK_SCOPE_JOIN) &&
+                        mir_type_has_inv(mod, fn->locals[li].type)) {
+                        (void)emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
+                                             li, fn->locals[li].type, 0, 0, tfields, tf_count, fstate,
+                                             1, in->line, in->col, "closed invariant after sync");
+                    }
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    DxSort ds;
+                    if (contract_val_sort(fn->locals[in->dst_local].type, &ds) &&
+                        (ds.kind == DX_SORT_BV || ds.kind == DX_SORT_BOOL || ds.kind == DX_SORT_FLOAT)) {
+                        char *hv = fmt_arena(arena, "_sync%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", hv);
+                        dx_emit_sort(df, ds);
+                        fputs(")\n", df);
+                        state[in->dst_local] = (SymVal){ .sym = hv, .sort = ds, .valid = 1 };
+                    } else {
+                        state[in->dst_local].valid = 0;
+                    }
+                }
+                break;
+            }
+            case MIR_OP_TASK_SCOPE_BEGIN:
+            case MIR_OP_FREEZE:
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    state[in->dst_local].valid = 0;
                 break;
 
             case MIR_OP_CONST_INT:

@@ -452,7 +452,11 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                  in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
                  in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
                  in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
-                 in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)) {
+                 in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS ||
+                 in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
+                 in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_CANCEL_CHECK ||
+                 in->op == MIR_OP_REQUEST_CANCEL || in->op == MIR_OP_CHAN_RECV ||
+                 in->op == MIR_OP_FREEZE)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                              "ghost computation cannot call functions, allocate, write globals, or perform sync/channel ops",
                              "keep ghost expressions pure and side-effect-free (or call an erased `proof fn` lemma)");
@@ -499,7 +503,10 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 (in->op == MIR_OP_SEND || in->op == MIR_OP_GLOBAL_STORE ||
                  in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
                  in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
-                 in->op == MIR_OP_ATOMIC_CAS)) {
+                 in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_TASK_SCOPE_BEGIN ||
+                 in->op == MIR_OP_TASK_SPAWN || in->op == MIR_OP_TASK_SCOPE_JOIN ||
+                 in->op == MIR_OP_CANCEL_CHECK || in->op == MIR_OP_REQUEST_CANCEL ||
+                 in->op == MIR_OP_CHAN_RECV)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                              "`@pure` function cannot perform thread sends, locks, atomics, or global writes",
                              "declare @effects(sync) on concurrent boundaries");

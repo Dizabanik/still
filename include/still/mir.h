@@ -248,6 +248,7 @@ typedef struct MirAssurance {
     int is_boundary;
     int is_deterministic;
     int is_total;
+    int has_explicit_total;
     int is_partial;
     int is_pure;
     int is_noalloc;
@@ -374,6 +375,14 @@ typedef enum {
     MIR_OP_ATOMIC_STORE,        /* atomic store src_path into dst_path with mem_order */
     MIR_OP_ATOMIC_CAS,          /* atomic CAS on dst_path (expected=src_path, desired=src2_path) -> bool dst_local */
     MIR_OP_FINISH_STRUCT,       /* src_path is a completed struct with a destructor or @inv */
+    /* Phase 6: Structured concurrency */
+    MIR_OP_TASK_SCOPE_BEGIN,    /* open structured task scope -> opaque ptr dst_local (int_imm=stack_bytes) */
+    MIR_OP_TASK_SPAWN,          /* spawn direct call callee_name(args...) in scope src_path */
+    MIR_OP_TASK_SCOPE_JOIN,     /* join all children in scope src_path -> optional i32 dst_local */
+    MIR_OP_CANCEL_CHECK,        /* read cooperative cancellation flag -> bool dst_local */
+    MIR_OP_REQUEST_CANCEL,      /* trigger cooperative cancellation with i32 code src_path */
+    MIR_OP_CHAN_RECV,           /* blocking cancel-aware recv on default channel -> u64 dst_local */
+    MIR_OP_FREEZE,              /* deeply freeze sendable value src_path -> AtomicShared<T> dst_local */
     MIR_OP_COUNT
 } MirOpcode;
 

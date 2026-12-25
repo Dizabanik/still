@@ -646,7 +646,11 @@ static int func_has_concurrency_surface(const MirFunc *fn) {
             MirOpcode op = fn->blocks[bi].insts[ii].op;
             if (op == MIR_OP_LOCK_ACQUIRE || op == MIR_OP_LOCK_RELEASE ||
                 op == MIR_OP_ATOMIC_LOAD || op == MIR_OP_ATOMIC_STORE ||
-                op == MIR_OP_ATOMIC_CAS || op == MIR_OP_SEND)
+                op == MIR_OP_ATOMIC_CAS || op == MIR_OP_SEND ||
+                op == MIR_OP_TASK_SCOPE_BEGIN || op == MIR_OP_TASK_SPAWN ||
+                op == MIR_OP_TASK_SCOPE_JOIN || op == MIR_OP_CANCEL_CHECK ||
+                op == MIR_OP_REQUEST_CANCEL || op == MIR_OP_CHAN_RECV ||
+                op == MIR_OP_FREEZE)
                 return 1;
         }
     }
@@ -704,6 +708,13 @@ WkyConcStatus wky_concurrency_verify_module(Arena *arena,
             return st;
         }
         st = check_sharded_func(arena, mod, fn, sums, fn_count, &rep, err_buf, err_cap);
+        if (st != WKY_CONC_OK) {
+            fn->evidence.concurrency = WKY_PROP_FAILED;
+            enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
+            if (report_out) *report_out = rep;
+            return st;
+        }
+        st = check_seqcst_policy(fn, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
             fn->evidence.concurrency = WKY_PROP_FAILED;
             enrich_conc_error(mod, fn, &rep, err_buf, err_cap);

@@ -275,6 +275,7 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     if (node->data.func.ret_type && node->data.func.ret_type->refinement_name)
         fn->ret_refinement = arena_strdup(arena, node->data.func.ret_type->refinement_name);
     fn->assurance.fuel = node->data.func.fuel;
+    fn->assurance.has_explicit_total = node->data.func.is_total;
     if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
         fn->is_pure = 1;
         fn->assurance.is_pure = 1;

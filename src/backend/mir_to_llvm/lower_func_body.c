@@ -1052,6 +1052,142 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(sfn), sfn, &sv, 1, "");
                 break;
             }
+            case MIR_OP_TASK_SCOPE_BEGIN: {
+                LLVMTypeRef ps[1] = { cg->i64_ty };
+                LLVMValueRef bfn = get_rt_conc_fn(cg, "wky_rt_task_scope_begin", cg->ptr_ty, ps, 1);
+                LLVMValueRef sc = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(bfn), bfn,
+                                                 (LLVMValueRef[]){ LLVMConstInt(cg->i64_ty, (uint64_t)in->int_imm, 0) }, 1, "task_sc");
+                if (in->dst_local != MIR_NO_LOCAL) LLVMBuildStore(cg->builder, sc, slots[in->dst_local]);
+                break;
+            }
+            case MIR_OP_TASK_SCOPE_JOIN: {
+                LLVMTypeRef ps[1] = { cg->ptr_ty };
+                LLVMValueRef jfn = get_rt_conc_fn(cg, "wky_rt_task_scope_join", cg->i32_ty, ps, 1);
+                LLVMValueRef sc = in->has_src_path ? load_path(cg, fn, slots, &in->src_path, ll_fn)
+                                                   : LLVMConstPointerNull(cg->ptr_ty);
+                LLVMValueRef rc = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(jfn), jfn, &sc, 1, "task_rc");
+                if (in->dst_local != MIR_NO_LOCAL) {
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
+                    LLVMBuildStore(cg->builder, coerce_val(cg, rc, dt, 1), slots[in->dst_local]);
+                }
+                break;
+            }
+            case MIR_OP_CANCEL_CHECK: {
+                LLVMValueRef cfn = get_rt_conc_fn(cg, "wky_rt_cancel_check", cg->i32_ty, NULL, 0);
+                LLVMValueRef cv = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cfn), cfn, NULL, 0, "cchk");
+                if (in->dst_local != MIR_NO_LOCAL)
+                    LLVMBuildStore(cg->builder, LLVMBuildICmp(cg->builder, LLVMIntNE, cv, LLVMConstNull(cg->i32_ty), "cflag"),
+                                   slots[in->dst_local]);
+                break;
+            }
+            case MIR_OP_REQUEST_CANCEL: {
+                LLVMTypeRef ps[1] = { cg->i32_ty };
+                LLVMValueRef rfn = get_rt_conc_fn(cg, "wky_rt_request_cancel", LLVMVoidTypeInContext(cg->ctx), ps, 1);
+                LLVMValueRef code = in->has_src_path
+                    ? coerce_val(cg, load_path(cg, fn, slots, &in->src_path, ll_fn), cg->i32_ty, 1)
+                    : LLVMConstInt(cg->i32_ty, 1, 0);
+                LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(rfn), rfn, &code, 1, "");
+                break;
+            }
+            case MIR_OP_CHAN_RECV: {
+                LLVMValueRef rfn = get_rt_conc_fn(cg, "wky_rt_recv_u64", cg->i64_ty, NULL, 0);
+                LLVMValueRef rv = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(rfn), rfn, NULL, 0, "crecv");
+                if (in->dst_local != MIR_NO_LOCAL) {
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
+                    LLVMBuildStore(cg->builder, coerce_val(cg, rv, dt, 0), slots[in->dst_local]);
+                }
+                break;
+            }
+            case MIR_OP_FREEZE: {
+                LLVMTypeRef ps[2] = { cg->ptr_ty, cg->i64_ty };
+                LLVMValueRef ffn = get_rt_conc_fn(cg, "wky_rt_freeze_bytes", cg->ptr_ty, ps, 2);
+                const MirType *sty = NULL;
+                LLVMValueRef saddr = resolve_path_addr(cg, fn, slots, &in->src_path, &sty, ll_fn);
+                uint64_t sz = wky_cg_type_size(cg, sty ? sty : fn->locals[in->src_path.root_local].type);
+                LLVMValueRef arc = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(ffn), ffn,
+                                                  (LLVMValueRef[]){ saddr, LLVMConstInt(cg->i64_ty, sz ? sz : 1u, 0) },
+                                                  2, "frozen");
+                if (in->dst_local != MIR_NO_LOCAL) LLVMBuildStore(cg->builder, arc, slots[in->dst_local]);
+                break;
+            }
+            case MIR_OP_TASK_SPAWN: {
+                const MirFunc *callee = in->callee_name ? mir_find_func(cg->mir, in->callee_name) : NULL;
+                LLVMValueRef target_ll = (callee && callee->name) ? LLVMGetNamedFunction(cg->mod, callee->name) : NULL;
+                if (!callee || !target_ll) break;
+                unsigned argc = in->arg_count;
+                LLVMTypeRef *ftys = argc ? calloc(argc, sizeof(*ftys)) : NULL;
+                for (unsigned ai = 0; ai < argc; ++ai) {
+                    const MirType *pt = (ai < callee->param_count) ? callee->params[ai].type : fn->locals[in->args[ai].path.root_local].type;
+                    MirAccessMode pm = (ai < callee->param_count) ? callee->params[ai].mode : in->args[ai].mode;
+                    ftys[ai] = is_ptr_like_param(pt, pm) ? cg->ptr_ty : wky_cg_lower_type(cg, pt);
+                    if (LLVMGetTypeKind(ftys[ai]) == LLVMVoidTypeKind) ftys[ai] = cg->i8_ty;
+                }
+                LLVMTypeRef pack_ty = argc ? LLVMStructTypeInContext(cg->ctx, ftys, argc, 0) : cg->i8_ty;
+                uint64_t pack_sz = argc ? (uint64_t)LLVMABISizeOfType(cg->target_data, pack_ty) : 0u;
+                LLVMValueRef pack_slot = argc ? build_entry_alloca(cg, ll_fn, pack_ty, NULL, "task_pack")
+                                              : LLVMConstPointerNull(cg->ptr_ty);
+                for (unsigned ai = 0; ai < argc; ++ai) {
+                    const MirType *pt = (ai < callee->param_count) ? callee->params[ai].type : fn->locals[in->args[ai].path.root_local].type;
+                    MirAccessMode pm = (ai < callee->param_count) ? callee->params[ai].mode : in->args[ai].mode;
+                    LLVMValueRef aval;
+                    if (is_ptr_like_param(pt, pm)) {
+                        const MirType *sty = NULL;
+                        aval = resolve_path_addr(cg, fn, slots, &in->args[ai].path, &sty, ll_fn);
+                    } else {
+                        aval = coerce_val(cg, load_path(cg, fn, slots, &in->args[ai].path, ll_fn),
+                                          ftys[ai], is_signed_mir_type(pt));
+                    }
+                    LLVMValueRef gep = LLVMBuildStructGEP2(cg->builder, pack_ty, pack_slot, ai, "tpf");
+                    LLVMBuildStore(cg->builder, aval, gep);
+                }
+                char tname[128];
+                snprintf(tname, sizeof(tname), "__wky_task_thunk_%u", cg->str_seq++);
+                LLVMTypeRef tps[1] = { cg->ptr_ty };
+                LLVMValueRef thunk = LLVMAddFunction(cg->mod, tname, LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), tps, 1, 0));
+                LLVMSetLinkage(thunk, LLVMInternalLinkage);
+                if (cg->mir && cg->mir->sanitize_thread) {
+                    unsigned tsan_k = LLVMGetEnumAttributeKindForName("sanitize_thread", 15);
+                    if (tsan_k)
+                        LLVMAddAttributeAtIndex(thunk, LLVMAttributeFunctionIndex,
+                                                LLVMCreateEnumAttribute(cg->ctx, tsan_k, 0));
+                }
+                LLVMBasicBlockRef saved_bb = LLVMGetInsertBlock(cg->builder);
+                LLVMBasicBlockRef tbb = LLVMAppendBasicBlockInContext(cg->ctx, thunk, "entry");
+                LLVMPositionBuilderAtEnd(cg->builder, tbb);
+                LLVMValueRef tptr = LLVMGetParam(thunk, 0);
+                LLVMValueRef *cargs = argc ? calloc(argc, sizeof(*cargs)) : NULL;
+                for (unsigned ai = 0; ai < argc; ++ai) {
+                    LLVMValueRef gep = LLVMBuildStructGEP2(cg->builder, pack_ty, tptr, ai, "tuf");
+                    cargs[ai] = LLVMBuildLoad2(cg->builder, ftys[ai], gep, "targ");
+                }
+                LLVMValueRef cres = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(target_ll), target_ll, cargs, argc, "");
+                if (callee->ret_type && callee->ret_type->kind == MIR_TY_I32) {
+                    LLVMTypeRef rps[1] = { cg->i32_ty };
+                    LLVMValueRef rcfn = get_rt_conc_fn(cg, "wky_rt_request_cancel", LLVMVoidTypeInContext(cg->ctx), rps, 1);
+                    LLVMValueRef fail = LLVMBuildICmp(cg->builder, LLVMIntNE, cres, LLVMConstNull(cg->i32_ty), "tfail");
+                    LLVMBasicBlockRef fbb = LLVMAppendBasicBlockInContext(cg->ctx, thunk, "cancel");
+                    LLVMBasicBlockRef obb = LLVMAppendBasicBlockInContext(cg->ctx, thunk, "done");
+                    LLVMBuildCondBr(cg->builder, fail, fbb, obb);
+                    LLVMPositionBuilderAtEnd(cg->builder, fbb);
+                    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(rcfn), rcfn, &cres, 1, "");
+                    LLVMBuildBr(cg->builder, obb);
+                    LLVMPositionBuilderAtEnd(cg->builder, obb);
+                }
+                LLVMBuildRetVoid(cg->builder);
+                LLVMPositionBuilderAtEnd(cg->builder, saved_bb);
+                free(cargs);
+                free(ftys);
+
+                LLVMTypeRef sps[4] = { cg->ptr_ty, cg->ptr_ty, cg->ptr_ty, cg->i64_ty };
+                LLVMValueRef sfn = get_rt_conc_fn(cg, "wky_rt_task_spawn", cg->i32_ty, sps, 4);
+                LLVMValueRef sc = in->has_src_path ? load_path(cg, fn, slots, &in->src_path, ll_fn)
+                                                   : LLVMConstPointerNull(cg->ptr_ty);
+                LLVMValueRef src = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(sfn), sfn,
+                                                  (LLVMValueRef[]){ sc, thunk, pack_slot, LLVMConstInt(cg->i64_ty, pack_sz, 0) },
+                                                  4, "spawn_rc");
+                (void)src;
+                break;
+            }
             }
             /* Emit runtime refinement check on writes to refined locals unless proved & not --draft. */
             int proved_ref = (!cg->mir->draft_mode && !fn->assurance.is_draft &&

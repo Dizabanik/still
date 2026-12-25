@@ -143,6 +143,13 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_ATOMIC_LOAD:   return "atomic_load";
     case MIR_OP_ATOMIC_STORE:  return "atomic_store";
     case MIR_OP_ATOMIC_CAS:    return "atomic_cas";
+    case MIR_OP_TASK_SCOPE_BEGIN: return "task_scope_begin";
+    case MIR_OP_TASK_SPAWN:    return "task_spawn";
+    case MIR_OP_TASK_SCOPE_JOIN: return "task_scope_join";
+    case MIR_OP_CANCEL_CHECK:  return "cancel_check";
+    case MIR_OP_REQUEST_CANCEL: return "request_cancel";
+    case MIR_OP_CHAN_RECV:     return "chan_recv";
+    case MIR_OP_FREEZE:        return "freeze";
     case MIR_OP_COUNT:         break;
     }
     return "?";

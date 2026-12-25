@@ -87,10 +87,23 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
             st[in->src_path.root_local] = DS_MOVED;
         break;
     case MIR_OP_SEND:
+    case MIR_OP_FREEZE:
     case MIR_OP_GLOBAL_STORE:
         if (in->has_src_path && needs_drop(m, fn, in->src_path.root_local) &&
             in->src_path.proj_count == 0)
             st[in->src_path.root_local] = DS_MOVED;
+        if (in->op == MIR_OP_FREEZE && in->dst_local != MIR_NO_LOCAL &&
+            in->dst_local < fn->local_count && needs_drop(m, fn, in->dst_local))
+            st[in->dst_local] = DS_LIVE;
+        break;
+    case MIR_OP_TASK_SPAWN:
+        for (uint32_t i = 0; i < in->arg_count; ++i) {
+            if (in->args[i].mode == MIR_MODE_TAKE &&
+                in->args[i].path.proj_count == 0 &&
+                needs_drop(m, fn, in->args[i].path.root_local)) {
+                st[in->args[i].path.root_local] = DS_MOVED;
+            }
+        }
         break;
     case MIR_OP_CALL:
     case MIR_OP_CALL_INDIRECT:

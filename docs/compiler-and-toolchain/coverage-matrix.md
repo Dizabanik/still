@@ -72,6 +72,13 @@ Status meanings:
 | `MIR_OP_ATOMIC_STORE` | `verified` | memory order rules (`concurrency_check.c`) | none |
 | `MIR_OP_ATOMIC_CAS` | `verified` | canonical lock-free CAS rules (`concurrency_check.c`) | fresh opaque bool |
 | `MIR_OP_FINISH_STRUCT` | `verified` | check struct `@inv` (including nested fields) | destructor flag / verified `@inv` |
+| `MIR_OP_TASK_SCOPE_BEGIN` | `verified` | structured task scope balance & no lock held (`concurrency_check.c`) | opaque scope handle |
+| `MIR_OP_TASK_SPAWN` | `verified` | no detached spawn, `Send`/origin==empty, sibling disjointness (`concurrency_check.c`) | havoc shared state |
+| `MIR_OP_TASK_SCOPE_JOIN` | `verified` | mandatory join on all exits & no lock held (`concurrency_check.c`) | havoc shared state; fresh `i32` status |
+| `MIR_OP_CANCEL_CHECK` | `verified` | cooperative cancellation point (`concurrency_check.c`) | havoc shared state; fresh opaque `bool` |
+| `MIR_OP_REQUEST_CANCEL` | `verified` | cooperative cancellation request (`concurrency_check.c`) | havoc shared state |
+| `MIR_OP_CHAN_RECV` | `verified` | forbidden under lock / `@total` (`concurrency_check.c`) | havoc shared state; fresh opaque `u64` |
+| `MIR_OP_FREEZE` | `verified` | origin==empty & `Send`/freezable check (`mir_origins`) | fresh immutable `AtomicShared<T>` |
 
 See [Contracts and verification](verification.md#assumption-source-audit) for
 the full list of assumptions accepted by the contract verifier.

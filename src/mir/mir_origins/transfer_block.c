@@ -610,9 +610,68 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
 
         case MIR_OP_ATOMIC_LOAD:
         case MIR_OP_ATOMIC_CAS:
+        case MIR_OP_TASK_SCOPE_BEGIN:
+        case MIR_OP_TASK_SCOPE_JOIN:
+        case MIR_OP_CANCEL_CHECK:
+        case MIR_OP_CHAN_RECV:
             if (in->dst_local != MIR_NO_LOCAL) {
                 mir_origin_set_init(&env->ref_origin[in->dst_local]);
                 mir_origin_set_init(&env->elem_origin[in->dst_local]);
+            }
+            break;
+
+        case MIR_OP_REQUEST_CANCEL:
+            break;
+
+        case MIR_OP_FREEZE:
+            if (in->has_src_path && emit_diags) {
+                MirOriginSet src_os;
+                collect_combined_origins(arena, env, in->src_path.root_local, &src_os);
+                if (src_os.count > 0) {
+                    mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
+                                 "cannot freeze a value carrying borrowed view origins",
+                                 "freeze only deeply owned or POD values (origin == empty)");
+                }
+                if (in->src_path.root_local < fn->local_count) {
+                    const MirType *st = fn->locals[in->src_path.root_local].type;
+                    if (st && !mir_type_is_send(m, st)) {
+                        mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
+                                     "cannot freeze non-thread-safe type (contains Shared<T>, view, or raw pointer)",
+                                     "freeze only deeply immutable Send values");
+                    }
+                }
+            }
+            if (in->dst_local != MIR_NO_LOCAL) {
+                mir_origin_set_init(&env->ref_origin[in->dst_local]);
+                mir_origin_set_init(&env->elem_origin[in->dst_local]);
+            }
+            break;
+
+        case MIR_OP_TASK_SPAWN:
+            if (emit_diags) {
+                for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                    uint32_t rl = in->args[ai].path.root_local;
+                    if (rl >= fn->local_count) continue;
+                    const MirType *at = fn->locals[rl].type;
+                    if (in->args[ai].mode != MIR_MODE_MUT && in->args[ai].mode != MIR_MODE_OUT) {
+                        MirOriginSet arg_os;
+                        collect_combined_origins(arena, env, rl, &arg_os);
+                        if (arg_os.count > 0) {
+                            mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
+                                         "cannot capture borrowed view with non-empty origins in spawned task",
+                                         "transfer owned/frozen values or pass disjoint `mut` roots joined by tasks/parallel scope");
+                        }
+                        if (at && !mir_type_is_send(m, at)) {
+                            mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
+                                         "cannot capture non-Send type (Shared<T>, view, or raw pointer) in spawned task",
+                                         "use AtomicShared<T> (via freeze()), unique struct, or POD values");
+                        }
+                    } else if (at && mir_type_is_shared(m, at)) {
+                        mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                                     "cannot pass Shared<T>/AtomicShared<T> as `mut` to spawned task",
+                                     "pass immutable AtomicShared<T> by value or take");
+                    }
+                }
             }
             break;
 

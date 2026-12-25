@@ -399,11 +399,21 @@ void emit_errdefers_lifo(BuildCtx *ctx) {
 }
 
 void emit_defers_down_to(BuildCtx *ctx, uint32_t min_depth) {
-    if (ctx->in_defer || !ctx->defers) return;
+    if (ctx->in_defer || (!ctx->defers && !ctx->task_scopes)) return;
     ctx->in_defer = 1;
-    for (DeferEntry *e = ctx->defers; e && e->scope_depth >= min_depth; e = e->next) {
+    DeferEntry *de = ctx->defers;
+    TaskScopeEntry *te = ctx->task_scopes;
+    while ((de && de->scope_depth >= min_depth) || (te && te->scope_depth >= min_depth)) {
+        if (te && te->scope_depth >= min_depth && (!de || de->scope_depth < te->scope_depth)) {
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_TASK_SCOPE_JOIN, .line = te->line, .dst_local = MIR_NO_LOCAL,
+                .has_src_path = 1, .src_path = mir_path_local(te->scope_local)
+            });
+            te = te->next;
+            continue;
+        }
         LocalBind *saved = ctx->binds;
-        for (DeferCapture *cap = e->captures; cap; cap = cap->next) {
+        for (DeferCapture *cap = de->captures; cap; cap = cap->next) {
             LocalBind *cb = arena_alloc(ctx->arena, sizeof(*cb));
             cb->name = cap->name;
             cb->local_id = cap->snap_local;
@@ -411,8 +421,9 @@ void emit_defers_down_to(BuildCtx *ctx, uint32_t min_depth) {
             cb->next = ctx->binds;
             ctx->binds = cb;
         }
-        lower_stmt(ctx, e->stmt);
+        lower_stmt(ctx, de->stmt);
         ctx->binds = saved;
+        de = de->next;
         if (ctx->fn->blocks[ctx->cur_bb].term.kind != MIR_TERM_NONE) break;
     }
     ctx->in_defer = 0;

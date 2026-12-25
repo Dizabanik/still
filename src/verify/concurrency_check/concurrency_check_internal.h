@@ -22,6 +22,7 @@ typedef struct {
     uint32_t max_lvl;
     int has_any_lock;
     int has_global_lock;
+    int has_wait_op; /* channel send/recv, task scope/spawn/join (forbidden under lock & in @total) */
     int color; /* 0=unvisited, 1=visiting, 2=done */
 } FnLockSummary;
 typedef struct {
@@ -51,6 +52,8 @@ WkyConcStatus check_lock_and_wait_free(Arena *arena, const MirModule *mod,
                                               FnLockSummary *summaries, uint32_t sum_n,
                                               WkyConcReport *rep,
                                               char *err_buf, size_t err_cap);
+WkyConcStatus check_seqcst_policy(const MirFunc *fn, WkyConcReport *rep,
+                                  char *err_buf, size_t err_cap);
 void collect_loop_blocks(const MirFunc *fn, uint32_t hdr, uint32_t src, unsigned char *in_loop);
 WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                                               FnLockSummary *arr, uint32_t n,

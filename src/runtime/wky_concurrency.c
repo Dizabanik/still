@@ -2,6 +2,9 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "wky_concurrency.h"
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -74,11 +77,20 @@ WkyChan *wky_chan_create(size_t capacity, size_t elem_size, WkyFault *fault_out)
     return ch;
 }
 
-WkyChanStatus wky_chan_send(WkyChan *ch, const void *elem) {
+WkyChanStatus wky_chan_send_ctx(WkyChan *ch, const void *elem, WkyTaskScope *scope) {
     if (!ch || !elem) return WKY_CHAN_CLOSED;
+    if (scope) {
+        wky_task_scope_register_chan(scope, ch);
+        if (wky_task_scope_is_cancelled(scope)) return WKY_CHAN_CANCELLED;
+    }
     pthread_mutex_lock(&ch->mu);
-    while (ch->count == ch->capacity && !ch->closed)
+    while (ch->count == ch->capacity && !ch->closed &&
+           !(scope && wky_task_scope_is_cancelled(scope)))
         pthread_cond_wait(&ch->not_full, &ch->mu);
+    if (scope && wky_task_scope_is_cancelled(scope)) {
+        pthread_mutex_unlock(&ch->mu);
+        return WKY_CHAN_CANCELLED;
+    }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mu);
         return WKY_CHAN_CLOSED;
@@ -89,6 +101,10 @@ WkyChanStatus wky_chan_send(WkyChan *ch, const void *elem) {
     pthread_cond_signal(&ch->not_empty);
     pthread_mutex_unlock(&ch->mu);
     return WKY_CHAN_OK;
+}
+
+WkyChanStatus wky_chan_send(WkyChan *ch, const void *elem) {
+    return wky_chan_send_ctx(ch, elem, NULL);
 }
 
 WkyChanStatus wky_chan_try_send(WkyChan *ch, const void *elem) {
@@ -104,11 +120,20 @@ WkyChanStatus wky_chan_try_send(WkyChan *ch, const void *elem) {
     return WKY_CHAN_OK;
 }
 
-WkyChanStatus wky_chan_recv(WkyChan *ch, void *out_elem) {
+WkyChanStatus wky_chan_recv_ctx(WkyChan *ch, void *out_elem, WkyTaskScope *scope) {
     if (!ch || !out_elem) return WKY_CHAN_CLOSED;
+    if (scope) {
+        wky_task_scope_register_chan(scope, ch);
+        if (wky_task_scope_is_cancelled(scope)) return WKY_CHAN_CANCELLED;
+    }
     pthread_mutex_lock(&ch->mu);
-    while (ch->count == 0 && !ch->closed)
+    while (ch->count == 0 && !ch->closed &&
+           !(scope && wky_task_scope_is_cancelled(scope)))
         pthread_cond_wait(&ch->not_empty, &ch->mu);
+    if (scope && wky_task_scope_is_cancelled(scope)) {
+        pthread_mutex_unlock(&ch->mu);
+        return WKY_CHAN_CANCELLED;
+    }
     if (ch->count == 0 && ch->closed) {
         pthread_mutex_unlock(&ch->mu);
         return WKY_CHAN_CLOSED;
@@ -119,6 +144,10 @@ WkyChanStatus wky_chan_recv(WkyChan *ch, void *out_elem) {
     pthread_cond_signal(&ch->not_full);
     pthread_mutex_unlock(&ch->mu);
     return WKY_CHAN_OK;
+}
+
+WkyChanStatus wky_chan_recv(WkyChan *ch, void *out_elem) {
+    return wky_chan_recv_ctx(ch, out_elem, NULL);
 }
 
 WkyChanStatus wky_chan_try_recv(WkyChan *ch, void *out_elem) {
@@ -135,6 +164,14 @@ WkyChanStatus wky_chan_try_recv(WkyChan *ch, void *out_elem) {
     pthread_cond_signal(&ch->not_full);
     pthread_mutex_unlock(&ch->mu);
     return WKY_CHAN_OK;
+}
+
+void wky_chan_wake_all(WkyChan *ch) {
+    if (!ch) return;
+    pthread_mutex_lock(&ch->mu);
+    pthread_cond_broadcast(&ch->not_empty);
+    pthread_cond_broadcast(&ch->not_full);
+    pthread_mutex_unlock(&ch->mu);
 }
 
 void wky_chan_close(WkyChan *ch) {
@@ -182,19 +219,27 @@ WkyShardTable *wky_shard_table_create(size_t shard_count, uint32_t lock_level, W
     tbl->slots = (WkyShardSlot *)raw;
     tbl->shard_count = shard_count;
     tbl->lock_level = lock_level;
-    for (size_t i = 0; i < shard_count; ++i)
+    for (size_t i = 0; i < shard_count; ++i) {
         pthread_mutex_init(&tbl->slots[i].mu, NULL);
+        atomic_init(&tbl->slots[i].poisoned, 0);
+    }
     return tbl;
 }
 
 int wky_shard_lock(WkyShardTable *tbl, size_t shard_idx) {
     if (!tbl || shard_idx >= tbl->shard_count) return 0;
+    if (atomic_load_explicit(&tbl->slots[shard_idx].poisoned, memory_order_seq_cst))
+        return 0; /* Poisoned mutex: refuse to expose potentially torn state. */
     uint32_t lvl = tbl->lock_level;
     uint64_t bit = 1ULL << (lvl - 1);
     uint32_t max_h = tls_max_level(g_tls_lock_mask);
     if ((g_tls_lock_mask & bit) || (max_h > 0 && lvl <= max_h))
         return 0; /* Deadlock order violation rejected at runtime! */
     pthread_mutex_lock(&tbl->slots[shard_idx].mu);
+    if (atomic_load_explicit(&tbl->slots[shard_idx].poisoned, memory_order_seq_cst)) {
+        pthread_mutex_unlock(&tbl->slots[shard_idx].mu);
+        return 0;
+    }
     g_tls_lock_mask |= bit;
     return 1;
 }
@@ -206,6 +251,16 @@ int wky_shard_unlock(WkyShardTable *tbl, size_t shard_idx) {
     g_tls_lock_mask &= ~bit;
     pthread_mutex_unlock(&tbl->slots[shard_idx].mu);
     return 1;
+}
+
+void wky_shard_poison(WkyShardTable *tbl, size_t shard_idx) {
+    if (!tbl || shard_idx >= tbl->shard_count) return;
+    atomic_store_explicit(&tbl->slots[shard_idx].poisoned, 1, memory_order_seq_cst);
+}
+
+int wky_shard_is_poisoned(WkyShardTable *tbl, size_t shard_idx) {
+    if (!tbl || shard_idx >= tbl->shard_count) return 1;
+    return atomic_load_explicit(&tbl->slots[shard_idx].poisoned, memory_order_seq_cst) != 0;
 }
 
 uint64_t wky_shard_add(WkyShardTable *tbl, size_t shard_idx, uint64_t delta, int *ok_out) {
@@ -240,9 +295,181 @@ void wky_shard_table_destroy(WkyShardTable *tbl) {
     wky_floor_free(tbl, sizeof(WkyShardTable));
 }
 
-/* --- 4. Compiled MIR Runtime Entrypoints (cache-line-aligned lock pool + channel send) --- */
+/* --- 4. Structured Task Scope (no detached threads, cooperative cancellation, join-all) --- */
+typedef struct WkyTaskNode {
+    pthread_t tid;
+    WkyTaskFn fn;
+    void (*thunk)(void *);
+    void *arg;
+    size_t arg_size;
+    WkyTaskScope *scope;
+    struct WkyTaskNode *next;
+} WkyTaskNode;
+
+typedef struct WkyChanNode {
+    WkyChan *ch;
+    struct WkyChanNode *next;
+} WkyChanNode;
+
+struct WkyTaskScope {
+    pthread_mutex_t mu;
+    WkyTaskNode *tasks;
+    WkyChanNode *chans;
+    size_t stack_bytes;
+    _Atomic int cancelled;
+    _Atomic int first_err;
+    struct WkyTaskScope *prev_tls;
+};
+
+static _Thread_local WkyTaskScope *g_tls_task_scope = NULL;
+
+static void *wky_task_trampoline(void *ptr) {
+    WkyTaskNode *node = (WkyTaskNode *)ptr;
+    WkyTaskScope *prev = g_tls_task_scope;
+    g_tls_task_scope = node->scope;
+    if (node->fn) {
+        int rc = node->fn(node->arg, node->scope);
+        if (rc != 0) wky_task_scope_request_cancel(node->scope, rc);
+    } else if (node->thunk) {
+        node->thunk(node->arg);
+    }
+    g_tls_task_scope = prev;
+    return NULL;
+}
+
+WkyTaskScope *wky_task_scope_create(size_t stack_bytes, WkyFault *fault_out) {
+    WkyTaskScope *sc = (WkyTaskScope *)wky_floor_try_alloc(1, sizeof(WkyTaskScope), fault_out);
+    if (!sc) return NULL;
+    memset(sc, 0, sizeof(*sc));
+    pthread_mutex_init(&sc->mu, NULL);
+    if (stack_bytes > 0) {
+#ifdef PTHREAD_STACK_MIN
+        size_t min_st = (size_t)PTHREAD_STACK_MIN;
+        sc->stack_bytes = stack_bytes < min_st ? min_st : stack_bytes;
+#else
+        sc->stack_bytes = stack_bytes < 65536u ? 65536u : stack_bytes;
+#endif
+    }
+    atomic_init(&sc->cancelled, 0);
+    atomic_init(&sc->first_err, 0);
+    return sc;
+}
+
+void wky_task_scope_register_chan(WkyTaskScope *sc, WkyChan *ch) {
+    if (!sc || !ch) return;
+    pthread_mutex_lock(&sc->mu);
+    for (WkyChanNode *c = sc->chans; c; c = c->next) {
+        if (c->ch == ch) { pthread_mutex_unlock(&sc->mu); return; }
+    }
+    WkyChanNode *cn = (WkyChanNode *)malloc(sizeof(*cn));
+    if (cn) {
+        cn->ch = ch;
+        cn->next = sc->chans;
+        sc->chans = cn;
+    }
+    pthread_mutex_unlock(&sc->mu);
+}
+
+void wky_task_scope_request_cancel(WkyTaskScope *sc, int err_code) {
+    if (!sc) return;
+    int expected = 0;
+    int code = err_code != 0 ? err_code : ECANCELED;
+    (void)atomic_compare_exchange_strong_explicit(
+        &sc->first_err, &expected, code, memory_order_seq_cst, memory_order_seq_cst);
+    atomic_store_explicit(&sc->cancelled, 1, memory_order_seq_cst);
+    pthread_mutex_lock(&sc->mu);
+    for (WkyChanNode *c = sc->chans; c; c = c->next)
+        wky_chan_wake_all(c->ch);
+    pthread_mutex_unlock(&sc->mu);
+}
+
+int wky_task_scope_is_cancelled(const WkyTaskScope *sc) {
+    if (!sc) return 0;
+    return atomic_load_explicit(&sc->cancelled, memory_order_seq_cst) != 0;
+}
+
+int wky_task_scope_first_error(const WkyTaskScope *sc) {
+    if (!sc) return 0;
+    return atomic_load_explicit(&sc->first_err, memory_order_seq_cst);
+}
+
+static int task_scope_spawn_internal(WkyTaskScope *sc, WkyTaskFn fn, void (*thunk)(void *),
+                                     const void *arg, size_t arg_size) {
+    if (!sc || (!fn && !thunk)) return EINVAL;
+    WkyFault flt = {0};
+    WkyTaskNode *node = (WkyTaskNode *)wky_floor_try_alloc(1, sizeof(WkyTaskNode), &flt);
+    if (!node) {
+        wky_task_scope_request_cancel(sc, ENOMEM);
+        return ENOMEM;
+    }
+    memset(node, 0, sizeof(*node));
+    node->fn = fn;
+    node->thunk = thunk;
+    node->scope = sc;
+    node->arg_size = arg_size;
+    if (arg && arg_size > 0) {
+        node->arg = wky_floor_try_alloc(1, arg_size, &flt);
+        if (!node->arg) {
+            wky_floor_free(node, sizeof(*node));
+            wky_task_scope_request_cancel(sc, ENOMEM);
+            return ENOMEM;
+        }
+        memcpy(node->arg, arg, arg_size);
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    if (sc->stack_bytes > 0)
+        (void)pthread_attr_setstacksize(&attr, sc->stack_bytes);
+    int rc = pthread_create(&node->tid, &attr, wky_task_trampoline, node);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        if (node->arg) wky_floor_free(node->arg, node->arg_size);
+        wky_floor_free(node, sizeof(*node));
+        wky_task_scope_request_cancel(sc, rc);
+        return rc;
+    }
+    pthread_mutex_lock(&sc->mu);
+    node->next = sc->tasks;
+    sc->tasks = node;
+    pthread_mutex_unlock(&sc->mu);
+    return 0;
+}
+
+int wky_task_scope_spawn(WkyTaskScope *sc, WkyTaskFn fn, const void *arg, size_t arg_size) {
+    return task_scope_spawn_internal(sc, fn, NULL, arg, arg_size);
+}
+
+int wky_task_scope_join_all(WkyTaskScope *sc) {
+    if (!sc) return 0;
+    WkyTaskNode *head = NULL;
+    pthread_mutex_lock(&sc->mu);
+    head = sc->tasks;
+    sc->tasks = NULL;
+    pthread_mutex_unlock(&sc->mu);
+    while (head) {
+        WkyTaskNode *next = head->next;
+        (void)pthread_join(head->tid, NULL);
+        if (head->arg) wky_floor_free(head->arg, head->arg_size);
+        wky_floor_free(head, sizeof(*head));
+        head = next;
+    }
+    int err = atomic_load_explicit(&sc->first_err, memory_order_seq_cst);
+    WkyChanNode *cn = sc->chans;
+    while (cn) {
+        WkyChanNode *cnext = cn->next;
+        free(cn);
+        cn = cnext;
+    }
+    sc->chans = NULL;
+    pthread_mutex_destroy(&sc->mu);
+    wky_floor_free(sc, sizeof(*sc));
+    return err;
+}
+
+/* --- 5. Compiled MIR Runtime Entrypoints (poisoned lock pool + task scope + channel + freeze) --- */
 typedef struct WkyRtLockSlot {
     _Alignas(64) pthread_mutex_t mu;
+    _Atomic int poisoned;
 } WkyRtLockSlot;
 
 static WkyRtLockSlot g_rt_locks[16][64];
@@ -250,21 +477,44 @@ static pthread_once_t g_rt_locks_once = PTHREAD_ONCE_INIT;
 
 static void wky_rt_locks_init(void) {
     for (size_t l = 0; l < 16; ++l)
-        for (size_t s = 0; s < 64; ++s)
+        for (size_t s = 0; s < 64; ++s) {
             pthread_mutex_init(&g_rt_locks[l][s].mu, NULL);
+            atomic_init(&g_rt_locks[l][s].poisoned, 0);
+        }
 }
 
-void wky_rt_lock_acquire(uint32_t level, uint64_t shard_idx, uint32_t is_sharded) {
+int32_t wky_rt_lock_acquire_checked(uint32_t level, uint64_t shard_idx, uint32_t is_sharded) {
     pthread_once(&g_rt_locks_once, wky_rt_locks_init);
     uint32_t lidx = (level >= 1 && level <= 16) ? (level - 1u) : 0u;
     uint32_t sidx = is_sharded ? (uint32_t)(shard_idx & 63u) : 0u;
+    if (atomic_load_explicit(&g_rt_locks[lidx][sidx].poisoned, memory_order_seq_cst))
+        return 0;
     pthread_mutex_lock(&g_rt_locks[lidx][sidx].mu);
+    if (atomic_load_explicit(&g_rt_locks[lidx][sidx].poisoned, memory_order_seq_cst)) {
+        pthread_mutex_unlock(&g_rt_locks[lidx][sidx].mu);
+        return 0;
+    }
+    return 1;
+}
+
+void wky_rt_lock_acquire(uint32_t level, uint64_t shard_idx, uint32_t is_sharded) {
+    if (!wky_rt_lock_acquire_checked(level, shard_idx, is_sharded)) {
+        fprintf(stderr, "Whisky: trap: poisoned mutex at lock level %u\n", level);
+        abort();
+    }
 }
 
 void wky_rt_lock_release(uint32_t level, uint64_t shard_idx, uint32_t is_sharded) {
     uint32_t lidx = (level >= 1 && level <= 16) ? (level - 1u) : 0u;
     uint32_t sidx = is_sharded ? (uint32_t)(shard_idx & 63u) : 0u;
     pthread_mutex_unlock(&g_rt_locks[lidx][sidx].mu);
+}
+
+void wky_rt_lock_poison(uint32_t level, uint64_t shard_idx, uint32_t is_sharded) {
+    pthread_once(&g_rt_locks_once, wky_rt_locks_init);
+    uint32_t lidx = (level >= 1 && level <= 16) ? (level - 1u) : 0u;
+    uint32_t sidx = is_sharded ? (uint32_t)(shard_idx & 63u) : 0u;
+    atomic_store_explicit(&g_rt_locks[lidx][sidx].poisoned, 1, memory_order_seq_cst);
 }
 
 static _Atomic(WkyChan *) g_rt_default_chan = NULL;
@@ -275,5 +525,58 @@ void wky_rt_set_default_chan(WkyChan *ch) {
 
 void wky_rt_send_u64(uint64_t val) {
     WkyChan *ch = atomic_load_explicit(&g_rt_default_chan, memory_order_acquire);
-    if (ch) (void)wky_chan_send(ch, &val);
+    if (ch) (void)wky_chan_send_ctx(ch, &val, g_tls_task_scope);
+}
+
+uint64_t wky_rt_recv_u64(void) {
+    WkyChan *ch = atomic_load_explicit(&g_rt_default_chan, memory_order_acquire);
+    uint64_t val = 0;
+    if (ch) (void)wky_chan_recv_ctx(ch, &val, g_tls_task_scope);
+    return val;
+}
+
+void *wky_rt_task_scope_begin(uint64_t stack_bytes) {
+    WkyFault flt = {0};
+    WkyTaskScope *sc = wky_task_scope_create((size_t)stack_bytes, &flt);
+    if (!sc) {
+        fprintf(stderr, "Whisky: trap: failed to allocate structured task scope\n");
+        abort();
+    }
+    sc->prev_tls = g_tls_task_scope;
+    g_tls_task_scope = sc;
+    return sc;
+}
+
+int32_t wky_rt_task_spawn(void *scope_ptr, void (*thunk)(void *), const void *arg, uint64_t arg_size) {
+    WkyTaskScope *sc = (WkyTaskScope *)scope_ptr;
+    if (!sc) {
+        fprintf(stderr, "Whisky: trap: task spawn outside structured task scope\n");
+        abort();
+    }
+    return (int32_t)task_scope_spawn_internal(sc, NULL, thunk, arg, (size_t)arg_size);
+}
+
+int32_t wky_rt_task_scope_join(void *scope_ptr) {
+    WkyTaskScope *sc = (WkyTaskScope *)scope_ptr;
+    if (!sc) return 0;
+    if (g_tls_task_scope == sc) g_tls_task_scope = sc->prev_tls;
+    return (int32_t)wky_task_scope_join_all(sc);
+}
+
+uint32_t wky_rt_cancel_check(void) {
+    return (uint32_t)wky_task_scope_is_cancelled(g_tls_task_scope);
+}
+
+void wky_rt_request_cancel(int32_t err_code) {
+    wky_task_scope_request_cancel(g_tls_task_scope, err_code);
+}
+
+void *wky_rt_freeze_bytes(const void *data, uint64_t size) {
+    WkyFault flt = {0};
+    WkyAtomicArc *arc = wky_arc_new(data, (size_t)size, NULL, &flt);
+    if (!arc) {
+        fprintf(stderr, "Whisky: trap: freeze allocation failed (OOM)\n");
+        abort();
+    }
+    return arc;
 }

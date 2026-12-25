@@ -149,6 +149,32 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		p->decl_count=saved_declarations;
 		return n;
 	}
+	if (p->cur.type == TOK_IDENTIFIER &&
+		(!strcmp(p->cur.text, "tasks") || !strcmp(p->cur.text, "parallel")) &&
+		lexer_peek(p->lexer).type == TOK_LBRACE) {
+		int is_par = !strcmp(p->cur.text, "parallel");
+		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+		n->type = NODE_TASKS;
+		n->line = p->cur.line;
+		n->data.tasks.is_parallel = is_par;
+		n->data.tasks.stack_bytes = 0;
+		parser_advance(p);
+		n->data.tasks.body = parser_block(p);
+		return n;
+	}
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "go")) {
+		Lexer la = *p->lexer;
+		Token nxt = lexer_next(&la);
+		if (nxt.type == TOK_IDENTIFIER) {
+			ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+			n->type = NODE_GO;
+			n->line = p->cur.line;
+			parser_advance(p);
+			n->data.go_stmt.call = parser_expr(p);
+			parser_consume(p, TOK_SEMICOLON, "Expected ';' after go statement");
+			return n;
+		}
+	}
 	if (p->cur.type == TOK_ASM) {
 		// Statement-level asm: `asm { "..." : "..." }` with no trailing
 		// ';' required (block form, like IDEAS 2.8 shows). The expression

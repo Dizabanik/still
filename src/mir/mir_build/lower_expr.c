@@ -1175,6 +1175,48 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return MIR_NO_LOCAL;
         }
+        if (cname && (!strcmp(cname, "cancel_check") || !strcmp(cname, "task_cancelled")) &&
+            !n->data.call.args) {
+            uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CANCEL_CHECK, .line = line, .dst_local = dst
+            });
+            return dst;
+        }
+        if (cname && !strcmp(cname, "request_cancel") &&
+            n->data.call.args && !n->data.call.args->next) {
+            uint32_t code = lower_expr(ctx, n->data.call.args);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_REQUEST_CANCEL, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_src_path = (code != MIR_NO_LOCAL),
+                .src_path = mir_path_local(code != MIR_NO_LOCAL ? code : 0)
+            });
+            return MIR_NO_LOCAL;
+        }
+        if (cname && !strcmp(cname, "chan_recv") && !n->data.call.args) {
+            uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_U64), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CHAN_RECV, .line = line, .dst_local = dst
+            });
+            return dst;
+        }
+        if (cname && !strcmp(cname, "freeze") &&
+            n->data.call.args && !n->data.call.args->next) {
+            MirPath sp;
+            if (!lower_path(ctx, n->data.call.args, &sp)) {
+                uint32_t tmp = lower_expr(ctx, n->data.call.args);
+                sp = mir_path_local(tmp != MIR_NO_LOCAL ? tmp : 0);
+            }
+            MirType *inner = mir_path_type(ctx, &sp);
+            if (!inner) inner = mir_type_prim(ctx->mod, MIR_TY_U64);
+            MirType *arc_ty = mir_type_shared(ctx->mod, inner, 1);
+            uint32_t dst = new_temp(ctx, arc_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_FREEZE, .line = line, .dst_local = dst,
+                .has_src_path = 1, .src_path = sp
+            });
+            return dst;
+        }
         /* Numeric builtins: checked_{add,sub,mul}, wrap_{add,sub,mul}, sat_{add,sub,mul}, qadd/qsub/qmul, lossy_* */
         if (cname && (!strcmp(cname, "checked_add") || !strcmp(cname, "checked_sub") || !strcmp(cname, "checked_mul") ||
                       !strcmp(cname, "wrap_add") || !strcmp(cname, "wrap_sub") || !strcmp(cname, "wrap_mul")) &&

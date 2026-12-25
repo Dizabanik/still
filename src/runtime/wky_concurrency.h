@@ -39,23 +39,30 @@ typedef struct WkyChan {
 } WkyChan;
 
 typedef enum {
-    WKY_CHAN_OK     = 0,
-    WKY_CHAN_CLOSED = 1,
-    WKY_CHAN_FULL   = 2,
-    WKY_CHAN_EMPTY  = 3
+    WKY_CHAN_OK        = 0,
+    WKY_CHAN_CLOSED    = 1,
+    WKY_CHAN_FULL      = 2,
+    WKY_CHAN_EMPTY     = 3,
+    WKY_CHAN_CANCELLED = 4
 } WkyChanStatus;
+
+typedef struct WkyTaskScope WkyTaskScope;
 
 WkyChan *wky_chan_create(size_t capacity, size_t elem_size, WkyFault *fault_out);
 WkyChanStatus wky_chan_send(WkyChan *ch, const void *elem);
+WkyChanStatus wky_chan_send_ctx(WkyChan *ch, const void *elem, WkyTaskScope *scope);
 WkyChanStatus wky_chan_try_send(WkyChan *ch, const void *elem);
 WkyChanStatus wky_chan_recv(WkyChan *ch, void *out_elem);
+WkyChanStatus wky_chan_recv_ctx(WkyChan *ch, void *out_elem, WkyTaskScope *scope);
 WkyChanStatus wky_chan_try_recv(WkyChan *ch, void *out_elem);
 void wky_chan_close(WkyChan *ch);
+void wky_chan_wake_all(WkyChan *ch);
 void wky_chan_destroy(WkyChan *ch);
 
-/* --- 3. Cache-Line-Isolated (@align(64)) Sharded Mutex Table + Lock-Level Audit --- */
+/* --- 3. Cache-Line-Isolated (@align(64)) Sharded Mutex Table + Lock-Level Audit & Poisoning --- */
 typedef struct WkyShardSlot {
     _Alignas(64) pthread_mutex_t mu;
+    _Atomic int poisoned;
     uint64_t value;
     uint64_t hits;
 } WkyShardSlot;
@@ -67,17 +74,40 @@ typedef struct WkyShardTable {
 } WkyShardTable;
 
 WkyShardTable *wky_shard_table_create(size_t shard_count, uint32_t lock_level, WkyFault *fault_out);
-/* Returns 1 on success, 0 if runtime lock-level inversion/re-entry was attempted. */
+/* Returns 1 on success, 0 if runtime lock-level inversion/re-entry or poisoned lock was hit. */
 int wky_shard_lock(WkyShardTable *tbl, size_t shard_idx);
 int wky_shard_unlock(WkyShardTable *tbl, size_t shard_idx);
+void wky_shard_poison(WkyShardTable *tbl, size_t shard_idx);
+int wky_shard_is_poisoned(WkyShardTable *tbl, size_t shard_idx);
 uint64_t wky_shard_add(WkyShardTable *tbl, size_t shard_idx, uint64_t delta, int *ok_out);
 uint64_t wky_shard_total_sum(WkyShardTable *tbl);
 void wky_shard_table_destroy(WkyShardTable *tbl);
 
-/* --- 4. Compiled MIR Runtime Entrypoints (linked by mir_to_llvm.c) --- */
+/* --- 4. Structured Task Scope (no detached threads, fallible spawn, cooperative cancel) --- */
+typedef int (*WkyTaskFn)(void *arg, WkyTaskScope *scope);
+
+WkyTaskScope *wky_task_scope_create(size_t stack_bytes, WkyFault *fault_out);
+int wky_task_scope_spawn(WkyTaskScope *sc, WkyTaskFn fn, const void *arg, size_t arg_size);
+void wky_task_scope_register_chan(WkyTaskScope *sc, WkyChan *ch);
+void wky_task_scope_request_cancel(WkyTaskScope *sc, int err_code);
+int wky_task_scope_is_cancelled(const WkyTaskScope *sc);
+int wky_task_scope_first_error(const WkyTaskScope *sc);
+/* Joins every spawned child thread and destroys the scope; returns first non-zero error or 0. */
+int wky_task_scope_join_all(WkyTaskScope *sc);
+
+/* --- 5. Compiled MIR Runtime Entrypoints (linked by mir_to_llvm.c) --- */
 void wky_rt_lock_acquire(uint32_t level, uint64_t shard_idx, uint32_t is_sharded);
+int32_t wky_rt_lock_acquire_checked(uint32_t level, uint64_t shard_idx, uint32_t is_sharded);
 void wky_rt_lock_release(uint32_t level, uint64_t shard_idx, uint32_t is_sharded);
+void wky_rt_lock_poison(uint32_t level, uint64_t shard_idx, uint32_t is_sharded);
 void wky_rt_set_default_chan(WkyChan *ch);
 void wky_rt_send_u64(uint64_t val);
+uint64_t wky_rt_recv_u64(void);
+void *wky_rt_task_scope_begin(uint64_t stack_bytes);
+int32_t wky_rt_task_spawn(void *scope_ptr, void (*thunk)(void *), const void *arg, uint64_t arg_size);
+int32_t wky_rt_task_scope_join(void *scope_ptr);
+uint32_t wky_rt_cancel_check(void);
+void wky_rt_request_cancel(int32_t err_code);
+void *wky_rt_freeze_bytes(const void *data, uint64_t size);
 
 #endif

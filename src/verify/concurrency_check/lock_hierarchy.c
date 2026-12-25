@@ -69,6 +69,11 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                     if (!in->has_src_path) cur->has_global_lock = 1;
                 }
             }
+            if (in->op == MIR_OP_SEND || in->op == MIR_OP_CHAN_RECV ||
+                in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
+                in->op == MIR_OP_TASK_SCOPE_JOIN) {
+                cur->has_wait_op = 1;
+            }
         }
     }
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
@@ -89,6 +94,7 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                 cur->acq_mask |= cs->acq_mask;
                 if (cs->has_any_lock) cur->has_any_lock = 1;
                 if (cs->has_global_lock) cur->has_global_lock = 1;
+                if (cs->has_wait_op) cur->has_wait_op = 1;
             }
         }
     }
@@ -122,6 +128,14 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
         return WKY_CONC_SECRET_LOCK;
     }
 
+    /* Phase 6: blocking concurrency ops cannot appear inside explicit @total functions without progress proof. */
+    if (fn->assurance.has_explicit_total && my_sum && (my_sum->has_any_lock || my_sum->has_wait_op)) {
+        snprintf(err_buf, err_cap,
+                 "concurrency: @total function '%s' performs blocking concurrency op (lock/channel/task join); mark @partial or remove blocking",
+                 fn->name);
+        return WKY_CONC_LOCK_FREE_VIOLATION;
+    }
+
     /* Identify protected shared-state locals (`mut`/`out` params and views loaned from them)
      * so `@linearizable(State)` can reject unlocked non-atomic accesses (dummy-lock cheat!). */
     uint32_t lc = fn->local_count;
@@ -137,7 +151,8 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
         for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
             for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
                 const MirInst *in = &fn->blocks[bi].insts[ii];
-                if ((in->op == MIR_OP_LOAN_MUT || in->op == MIR_OP_LOAN_READ || in->op == MIR_OP_SUBVIEW) &&
+                if ((in->op == MIR_OP_LOAN_MUT || in->op == MIR_OP_LOAN_READ || in->op == MIR_OP_SUBVIEW ||
+                     in->op == MIR_OP_MUT_PAIR) &&
                     in->dst_local < lc && in->has_src_path && in->src_path.root_local < lc &&
                     is_shared[in->src_path.root_local]) {
                     is_shared[in->dst_local] = 1;
@@ -146,15 +161,32 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
         }
     }
 
+    typedef struct {
+        MirPath path;
+        int is_write;
+        uint32_t scope_lvl;
+        uint32_t line;
+        uint32_t spawn_bb;
+        uint32_t spawn_ii;
+    } TaskArgAccess;
+    uint32_t max_ta = 128u;
     uint32_t bc = fn->block_count;
     unsigned char *reach = arena_alloc(arena, bc);
     uint64_t *in_mask = arena_alloc(arena, sizeof(*in_mask) * bc);
+    uint32_t *in_scope = arena_alloc(arena, sizeof(*in_scope) * bc);
+    uint32_t *in_ta_cnt = arena_alloc(arena, sizeof(*in_ta_cnt) * bc);
+    TaskArgAccess **in_ta = arena_alloc(arena, sizeof(*in_ta) * bc);
+    uint64_t *in_locked_loan = arena_alloc(arena, sizeof(*in_locked_loan) * bc * (lc ? lc : 1));
     uint32_t (*in_shard)[64] = arena_alloc(arena, sizeof(*in_shard) * bc);
     uint32_t (*in_lk_line)[64] = arena_alloc(arena, sizeof(*in_lk_line) * bc);
     uint32_t (*in_lk_col)[64] = arena_alloc(arena, sizeof(*in_lk_col) * bc);
     unsigned char *in_lin = arena_alloc(arena, bc);
     memset(reach, 0, bc);
     memset(in_mask, 0, sizeof(*in_mask) * bc);
+    memset(in_scope, 0, sizeof(*in_scope) * bc);
+    memset(in_ta_cnt, 0, sizeof(*in_ta_cnt) * bc);
+    memset(in_ta, 0, sizeof(*in_ta) * bc);
+    memset(in_locked_loan, 0, sizeof(*in_locked_loan) * bc * (lc ? lc : 1));
     memset(in_lk_line, 0, sizeof(*in_lk_line) * bc);
     memset(in_lk_col, 0, sizeof(*in_lk_col) * bc);
     for (uint32_t b = 0; b < bc; ++b)
@@ -162,12 +194,19 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
     memset(in_lin, 0, bc);
     reach[0] = 1;
 
+    TaskArgAccess *ta_buf = arena_alloc(arena, sizeof(*ta_buf) * max_ta);
     int changed = 1;
     for (uint32_t iter = 0; iter < bc * 8 + 16 && changed; ++iter) {
         changed = 0;
         for (uint32_t bi = 0; bi < bc; ++bi) {
             if (!reach[bi]) continue;
             uint64_t mask = in_mask[bi];
+            uint32_t sc_depth = in_scope[bi];
+            uint32_t ta_cnt = in_ta_cnt[bi];
+            if (ta_cnt > 0 && in_ta[bi])
+                memcpy(ta_buf, in_ta[bi], sizeof(*ta_buf) * ta_cnt);
+            uint64_t *ll_mask = arena_alloc(arena, sizeof(*ll_mask) * (lc ? lc : 1));
+            memcpy(ll_mask, &in_locked_loan[bi * (lc ? lc : 1)], sizeof(*ll_mask) * (lc ? lc : 1));
             uint32_t sh_loc[64], lk_line[64], lk_col[64];
             memcpy(sh_loc, in_shard[bi], sizeof(sh_loc));
             memcpy(lk_line, in_lk_line[bi], sizeof(lk_line));
@@ -176,6 +215,131 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
             const MirBlock *blk = &fn->blocks[bi];
             for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
                 const MirInst *in = &blk->insts[ii];
+                /* Phase 6: forbid blocking/channel/task ops and indirect callbacks while holding a lock. */
+                if (mask != 0) {
+                    if (in->op == MIR_OP_SEND || in->op == MIR_OP_CHAN_RECV ||
+                        in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
+                        in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_CANCEL_CHECK) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: '%s' (line %u) executes blocking/channel/task/cancel op while holding lock(s) (mask 0x%llx)",
+                                 fn->name, in->line, (unsigned long long)mask);
+                        return WKY_CONC_DEADLOCK_ORDER;
+                    }
+                    if (in->op == MIR_OP_CALL_INDIRECT) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: '%s' (line %u) invokes indirect callback while holding lock(s) (reentry/deadlock risk)",
+                                 fn->name, in->line);
+                        return WKY_CONC_DEADLOCK_ORDER;
+                    }
+                    if (in->op == MIR_OP_CALL && in->callee_name) {
+                        const FnLockSummary *cs = find_summary(summaries, sum_n, in->callee_name);
+                        if (cs && cs->has_wait_op) {
+                            rep->err_line = in->line; rep->err_col = in->col;
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: '%s' (line %u) calls '%s' (performs blocking channel/task op) while holding lock(s) (mask 0x%llx)",
+                                     fn->name, in->line, in->callee_name, (unsigned long long)mask);
+                            return WKY_CONC_DEADLOCK_ORDER;
+                        }
+                    }
+                }
+                /* Phase 6: track locked borrows so locked views cannot escape lock scope. */
+                if ((in->op == MIR_OP_LOAN_READ || in->op == MIR_OP_LOAN_MUT ||
+                     in->op == MIR_OP_SUBVIEW || in->op == MIR_OP_MUT_PAIR) &&
+                    in->dst_local < lc && in->has_src_path && in->src_path.root_local < lc) {
+                    uint32_t srl = in->src_path.root_local;
+                    if (ll_mask[srl] != 0)
+                        ll_mask[in->dst_local] = ll_mask[srl];
+                    else if (mask != 0 && is_shared[srl])
+                        ll_mask[in->dst_local] = mask;
+                } else if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_LOAD) &&
+                           in->dst_local < lc && in->has_src_path && in->src_path.root_local < lc &&
+                           ll_mask[in->src_path.root_local] != 0) {
+                    const MirType *dt = fn->locals[in->dst_local].type;
+                    if (dt && (dt->kind == MIR_TY_VIEW_REF || dt->kind == MIR_TY_VIEW_SLICE ||
+                               dt->kind == MIR_TY_RAW_PTR))
+                        ll_mask[in->dst_local] = ll_mask[in->src_path.root_local];
+                } else if ((in->op == MIR_OP_END_LOAN || in->op == MIR_OP_END_SCOPE) &&
+                           in->dst_local < lc) {
+                    ll_mask[in->dst_local] = 0;
+                } else if (in->op == MIR_OP_DROP && in->has_src_path && in->src_path.root_local < lc) {
+                    ll_mask[in->src_path.root_local] = 0;
+                }
+                if ((in->op == MIR_OP_SEND || in->op == MIR_OP_GLOBAL_STORE) &&
+                    in->has_src_path && in->src_path.root_local < lc &&
+                    ll_mask[in->src_path.root_local] != 0) {
+                    rep->err_line = in->line; rep->err_col = in->col;
+                    snprintf(err_buf, err_cap,
+                             "concurrency: '%s' (line %u) escapes locked view `%s` via %s",
+                             fn->name, in->line, fn->locals[in->src_path.root_local].name,
+                             in->op == MIR_OP_SEND ? "thread_send" : "global store");
+                    return WKY_CONC_LINEARIZABLE_VIOLATION;
+                }
+                /* Phase 6: structured task scope lifecycle & sibling disjointness. */
+                if (in->op == MIR_OP_TASK_SCOPE_BEGIN) {
+                    sc_depth++;
+                } else if (in->op == MIR_OP_TASK_SCOPE_JOIN) {
+                    if (sc_depth == 0) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: '%s' (line %u) joins task scope when no structured scope is active",
+                                 fn->name, in->line);
+                        return WKY_CONC_LINEARIZABLE_VIOLATION;
+                    }
+                    while (ta_cnt > 0 && ta_buf[ta_cnt - 1].scope_lvl == sc_depth) ta_cnt--;
+                    sc_depth--;
+                } else if (in->op == MIR_OP_TASK_SPAWN) {
+                    if (sc_depth == 0) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: '%s' (line %u) spawns detached task outside structured tasks/parallel scope",
+                                 fn->name, in->line);
+                        return WKY_CONC_LINEARIZABLE_VIOLATION;
+                    }
+                    for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                        uint32_t rl = in->args[ai].path.root_local;
+                        if (rl < lc && ll_mask[rl] != 0) {
+                            rep->err_line = in->line; rep->err_col = in->col;
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: '%s' (line %u) escapes locked view `%s` into spawned task",
+                                     fn->name, in->line, fn->locals[rl].name);
+                            return WKY_CONC_LINEARIZABLE_VIOLATION;
+                        }
+                        int is_w = (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT);
+                        for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
+                            if (ta_buf[ti].scope_lvl != sc_depth) continue;
+                            if (ta_buf[ti].spawn_bb == bi && ta_buf[ti].spawn_ii == ii) continue;
+                            if ((is_w || ta_buf[ti].is_write) &&
+                                mir_paths_may_overlap(&in->args[ai].path, &ta_buf[ti].path, NULL)) {
+                                rep->err_line = in->line; rep->err_col = in->col;
+                                rep->sec_line = ta_buf[ti].line;
+                                rep->sec_msg = "conflicting sibling task argument here";
+                                snprintf(err_buf, err_cap,
+                                         "concurrency: '%s' (line %u) spawns task with overlapping %s access on `%s` (data race across parallel/tasks siblings)",
+                                         fn->name, in->line,
+                                         is_w && ta_buf[ti].is_write ? "mut/mut" : "mut/read",
+                                         rl < lc && fn->locals[rl].name ? fn->locals[rl].name : "?");
+                                return WKY_CONC_LINEARIZABLE_VIOLATION;
+                            }
+                        }
+                        if (ta_cnt < max_ta) {
+                            ta_buf[ta_cnt++] = (TaskArgAccess){
+                                .path = in->args[ai].path,
+                                .is_write = is_w,
+                                .scope_lvl = sc_depth,
+                                .line = in->line,
+                                .spawn_bb = bi,
+                                .spawn_ii = ii
+                            };
+                        } else {
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: '%s' exceeds 128 tracked task arguments (fail-closed)",
+                                     fn->name);
+                            return WKY_CONC_LINEARIZABLE_VIOLATION;
+                        }
+                    }
+                }
                 /* @linearizable(State): reject unlocked non-atomic access to protected shared state! */
                 if (fn->assurance.linearizable_state && mask == 0 &&
                     fn->assurance.progress_class != WKY_PROG_LOCK_FREE &&
@@ -274,6 +438,16 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                                  fn->name, in->line, lvl, sh_loc[lvl - 1], rel_sh);
                         return WKY_CONC_LOCK_IMBALANCE;
                     }
+                    /* Phase 6: forbid releasing a lock while any derived locked view is still live. */
+                    for (uint32_t lid = 0; lid < lc; ++lid) {
+                        if (ll_mask[lid] & bit) {
+                            rep->err_line = in->line; rep->err_col = in->col;
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: '%s' (line %u) releases lock level %u while locked view `%s` is still live (escaping locked reference)",
+                                     fn->name, in->line, lvl, fn->locals[lid].name ? fn->locals[lid].name : "?");
+                            return WKY_CONC_LINEARIZABLE_VIOLATION;
+                        }
+                    }
                     mask &= ~bit;
                     sh_loc[lvl - 1] = MIR_NO_LOCAL;
                     lk_line[lvl - 1] = 0;
@@ -306,6 +480,22 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                              (unsigned long long)mask);
                     return WKY_CONC_LOCK_IMBALANCE;
                 }
+                if (sc_depth != 0) {
+                    snprintf(err_buf, err_cap,
+                             "concurrency: '%s' (line %u) exits via %s with unjoined structured task scope (depth %u)",
+                             fn->name, t->line,
+                             t->kind == MIR_TERM_FAULT_RET ? "fault return" : "return",
+                             sc_depth);
+                    return WKY_CONC_LOCK_IMBALANCE;
+                }
+                if (t->has_ret_path && t->ret_path.root_local < lc &&
+                    ll_mask[t->ret_path.root_local] != 0) {
+                    snprintf(err_buf, err_cap,
+                             "concurrency: '%s' (line %u) returns locked view `%s` outside lock scope",
+                             fn->name, t->line,
+                             fn->locals[t->ret_path.root_local].name ? fn->locals[t->ret_path.root_local].name : "?");
+                    return WKY_CONC_LINEARIZABLE_VIOLATION;
+                }
                 if (t->kind == MIR_TERM_RET && fn->assurance.linearizable_state &&
                     t->has_ret_path && t->ret_path.root_local < lc && is_shared[t->ret_path.root_local]) {
                     snprintf(err_buf, err_cap,
@@ -333,6 +523,13 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                     if (!reach[dst]) {
                         reach[dst] = 1;
                         in_mask[dst] = mask;
+                        in_scope[dst] = sc_depth;
+                        in_ta_cnt[dst] = ta_cnt;
+                        if (ta_cnt > 0) {
+                            in_ta[dst] = arena_alloc(arena, sizeof(*ta_buf) * max_ta);
+                            memcpy(in_ta[dst], ta_buf, sizeof(*ta_buf) * ta_cnt);
+                        }
+                        memcpy(&in_locked_loan[dst * (lc ? lc : 1)], ll_mask, sizeof(*ll_mask) * (lc ? lc : 1));
                         memcpy(in_shard[dst], sh_loc, sizeof(sh_loc));
                         memcpy(in_lk_line[dst], lk_line, sizeof(lk_line));
                         memcpy(in_lk_col[dst], lk_col, sizeof(lk_col));
@@ -344,6 +541,34 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                                      "concurrency: '%s' merges control-flow paths with inconsistent held lock sets (0x%llx vs 0x%llx)",
                                      fn->name, (unsigned long long)in_mask[dst], (unsigned long long)mask);
                             return WKY_CONC_LOCK_IMBALANCE;
+                        }
+                        if (in_scope[dst] != sc_depth) {
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: '%s' merges control-flow paths with inconsistent task scope depth (%u vs %u)",
+                                     fn->name, in_scope[dst], sc_depth);
+                            return WKY_CONC_LOCK_IMBALANCE;
+                        }
+                        for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
+                            int seen = 0;
+                            for (uint32_t dj = 0; dj < in_ta_cnt[dst]; ++dj) {
+                                if (in_ta[dst][dj].spawn_bb == ta_buf[ti].spawn_bb &&
+                                    in_ta[dst][dj].spawn_ii == ta_buf[ti].spawn_ii &&
+                                    mir_path_equal(&in_ta[dst][dj].path, &ta_buf[ti].path)) {
+                                    seen = 1; break;
+                                }
+                            }
+                            if (!seen && in_ta_cnt[dst] < max_ta) {
+                                if (!in_ta[dst]) in_ta[dst] = arena_alloc(arena, sizeof(*ta_buf) * max_ta);
+                                in_ta[dst][in_ta_cnt[dst]++] = ta_buf[ti];
+                                changed = 1;
+                            }
+                        }
+                        uint64_t *dll = &in_locked_loan[dst * (lc ? lc : 1)];
+                        for (uint32_t lid = 0; lid < lc; ++lid) {
+                            if ((dll[lid] | ll_mask[lid]) != dll[lid]) {
+                                dll[lid] |= ll_mask[lid];
+                                changed = 1;
+                            }
                         }
                         unsigned char nlin = (unsigned char)(in_lin[dst] & lin);
                         if (nlin != in_lin[dst]) {
@@ -365,6 +590,38 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
         }
     }
     if (fn->assurance.linearizable_state) rep->linearizable_funcs_checked++;
+    return WKY_CONC_OK;
+}
+
+/* Phase 6: SeqCst default — Relaxed banned everywhere; weak Acquire/Release/AcqRel forbidden
+ * outside certified @progress(lock_free|wait_free) functions (@linearizable alone is insufficient). */
+WkyConcStatus check_seqcst_policy(const MirFunc *fn, WkyConcReport *rep,
+                                  char *err_buf, size_t err_cap) {
+    if (!fn || fn->is_extern || !fn->block_count) return WKY_CONC_OK;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op != MIR_OP_ATOMIC_LOAD && in->op != MIR_OP_ATOMIC_STORE &&
+                in->op != MIR_OP_ATOMIC_CAS) continue;
+            if (in->mem_order == WKY_ORD_RELAXED) {
+                rep->err_line = in->line; rep->err_col = in->col;
+                snprintf(err_buf, err_cap,
+                         "concurrency: '%s' (line %u) forbids Relaxed atomic ordering (Phase 6 requires SeqCst outside certified lock-free/wait-free code)",
+                         fn->name, in->line);
+                return WKY_CONC_WEAK_MEM_ORDER;
+            }
+            if (fn->assurance.progress_class != WKY_PROG_LOCK_FREE &&
+                fn->assurance.progress_class != WKY_PROG_WAIT_FREE &&
+                in->mem_order != WKY_ORD_SEQ_CST) {
+                rep->err_line = in->line; rep->err_col = in->col;
+                snprintf(err_buf, err_cap,
+                         "concurrency: '%s' (line %u) uses non-SeqCst atomic ordering without @progress(lock_free|wait_free) (@linearizable alone cannot justify weak memory orders)",
+                         fn->name, in->line);
+                return WKY_CONC_WEAK_MEM_ORDER;
+            }
+        }
+    }
     return WKY_CONC_OK;
 }
 

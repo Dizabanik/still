@@ -61,6 +61,13 @@ typedef struct DeferEntry {
     DeferCapture *captures;
     struct DeferEntry *next;
 } DeferEntry;
+typedef struct TaskScopeEntry {
+    uint32_t scope_local;
+    uint32_t scope_depth;
+    uint32_t line;
+    int is_parallel;
+    struct TaskScopeEntry *next;
+} TaskScopeEntry;
 typedef struct {
     Arena *arena;
     BuildMod *bm;
@@ -82,6 +89,7 @@ typedef struct {
     MirPath evaluated_path;
     ErrDeferEntry *errdefers;
     DeferEntry *defers;
+    TaskScopeEntry *task_scopes;
     MirDiagList *diags;
     uint32_t temp_seq;
 } BuildCtx;

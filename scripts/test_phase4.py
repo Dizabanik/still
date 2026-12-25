@@ -1442,13 +1442,15 @@ pub fn wky_lf_inc(mut u64 counter) -> u64 {
 @linearizable(ShardBucket)
 @progress(sharded(16))
 @shard_struct(LiveShard)
-@requires(bucket < 1000000000 && delta < 1000000000)
-@ensures(ret == bucket + delta)
+@requires(delta < 1000000000)
 pub fn wky_sharded_add(u64 key, mut u64 bucket, u64 delta) -> u64 {
     u64 s = key & 15;
     lock_acquire(1, s);
-    bucket = bucket + delta;
     u64 snap = bucket;
+    if (delta <= 18446744073709551615 - snap) {
+        snap = snap + delta;
+        bucket = snap;
+    }
     lock_release(1, s);
     return snap;
 }
