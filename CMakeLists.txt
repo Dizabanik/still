@@ -163,6 +163,29 @@ target_include_directories(mir_core_test PRIVATE include src ${CMAKE_BINARY_DIR}
 target_compile_options(mir_core_test PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
 target_link_options(mir_core_test PRIVATE -fsanitize=address,undefined)
 add_test(NAME mir-core COMMAND mir_core_test)
+add_executable(vir_manifest_test
+    tests/vir/test_vir_manifest.c
+    src/verify/vir.c
+    src/verify/alethe_carcara.c
+    src/verify/delta_expr.c
+    src/mir/mir_core.c
+    src/mir/mir_disjoint.c
+    src/mir/mir_drop.c
+    src/mir/mir_hash.c
+    src/mir/mir_origins.c
+    src/mir/mir_ownership.c
+    src/mir/mir_print.c
+    src/mir/mir_verify.c
+    src/verify/concurrency_check.c
+    src/driver/imports.c
+    src/support/arena.c
+    src/support/sha256.c)
+target_include_directories(vir_manifest_test PRIVATE include src ${CMAKE_BINARY_DIR}/generated)
+target_compile_options(vir_manifest_test PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
+target_link_options(vir_manifest_test PRIVATE -fsanitize=address,undefined)
+add_test(NAME vir-manifest COMMAND vir_manifest_test)
+add_test(NAME vir-phase2 COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_vir_phase2.py $<TARGET_FILE:still>)
 add_test(NAME mir-frontend COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_mir_frontend.py $<TARGET_FILE:still>)
 add_test(NAME mir-codegen COMMAND ${Python3_EXECUTABLE}

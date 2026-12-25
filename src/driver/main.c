@@ -21,6 +21,7 @@
 #include "still/parser.h"
 #include "still/qed_leaf.h"
 #include "still/spec_binder.h"
+#include "still/vir.h"
 #include "support/sha256.h"
 #include <timbr.h>
 #include <stdio.h>
@@ -414,6 +415,8 @@ static void usage(const char *prog) {
            "  --strict-cert              enforce anti-gaming gate (ban unsafe/FFI/@draft/expired @experiment/@abort_on_oom)\n"
            "  --draft                    draft mode: keep all runtime traps and forbid trap elision / nsw / nuw\n"
            "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
+           "  --vir-check                verify scalar M0 subset via custom SSA Vir + independent manifest + CPC/Ethos\n"
+           "  --vir-math-int             use mathematical Int (QF_LIA) mode with --vir-check (unsigned/linear subset)\n"
            "  --no-vc-cache              disable per-function content-addressed VC cache (.wky-cache/shards/)\n"
            "  --vc-cache-dir=<path>      override per-function VC cache shard directory\n"
            "  --vc-cache-stats           print per-function VC cache hit/miss summary\n"
@@ -505,6 +508,8 @@ int main(int argc, char **argv) {
 	int strict_cert = 0;
 	int draft_mode = 0;
 	int verify_contracts = 0;
+	int vir_check = 0;
+	int vir_math_int = 0;
 	int vc_cache_enable = 1;
 	const char *vc_cache_dir = NULL;
 	int vc_cache_stats = 0;
@@ -620,6 +625,10 @@ int main(int argc, char **argv) {
             draft_mode = 1;
         } else if (strcmp(argv[i], "--verify-contracts") == 0) {
             verify_contracts = 1;
+        } else if (strcmp(argv[i], "--vir-check") == 0) {
+            vir_check = 1;
+        } else if (strcmp(argv[i], "--vir-math-int") == 0) {
+            vir_math_int = 1;
         } else if (strcmp(argv[i], "--no-vc-cache") == 0) {
             vc_cache_enable = 0;
         } else if (strncmp(argv[i], "--vc-cache-dir=", 15) == 0) {
@@ -1066,7 +1075,7 @@ int main(int argc, char **argv) {
 	}
 
 	int has_analysis_tool_flag = emit_mir || check_mir || emit_mir_ir || emit_mir_obj ||
-	                             verify_contracts || strict_cert || check_genesis || genesis_file ||
+	                             verify_contracts || strict_cert || vir_check || check_genesis || genesis_file ||
 	                             asm_gate || anchor_base || anchor_release || check_concurrency ||
 	                             meter_mesi_func || spec_bind_path || emit_c_shells ||
 	                             emit_lean_challenge || interp_func;
@@ -1094,7 +1103,7 @@ int main(int argc, char **argv) {
 	}
 
 	int need_verify = want_default_build || check_mir || emit_mir_ir || emit_mir_obj ||
-	                  strict_cert || verify_contracts || check_genesis || genesis_file ||
+	                  strict_cert || verify_contracts || vir_check || check_genesis || genesis_file ||
 	                  asm_gate || anchor_base || anchor_release || check_concurrency ||
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 	int ok = need_verify ? mir_verify_module(mir, &diags) : (diags.count == 0);
@@ -1240,6 +1249,26 @@ int main(int argc, char **argv) {
 			       cstats.cache_hits, cstats.cache_misses, cstats.cache_writes,
 			       cstats.funcs_checked, cstats.insns_proved_trap_free);
 		}
+	}
+	if (vir_check) {
+		uint32_t vir_funcs = 0, vir_obs = 0;
+		VirArithMode vmode = vir_math_int ? VIR_ARITH_MATH_INT : VIR_ARITH_BV;
+		for (MirFunc *fn = mir->funcs; fn; fn = fn->next) {
+			if (fn->is_extern || fn->block_count == 0) continue;
+			if (fn->name && strcmp(fn->name, "__wky_globals_init") == 0) continue;
+			VirFunc vf = {0};
+			char verr[1024] = "";
+			if (!vir_verify_func_strict(&a, mir, fn, vmode, cpc_sig_path, &vf, verr, sizeof(verr))) {
+				fprintf(stderr, "still: vir check FAILED: %s\n", verr);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			vir_funcs++;
+			vir_obs += vf.ob_count;
+		}
+		printf("vir: PASS (%u funcs, %u obligations certified via cvc5 CPC + Ethos, mode=%s)\n",
+		       vir_funcs, vir_obs, vir_math_int ? "math_int" : "bv");
 	}
 	if (anchor_base || anchor_release) {
 		WkyDeltaSpec dspec;

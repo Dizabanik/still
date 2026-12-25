@@ -61,3 +61,4 @@ src/verify/lean_export.c
 src/verify/mesi_meter.c
 src/verify/qed_leaf.c
 src/verify/spec_binder.c
+src/verify/vir.c
