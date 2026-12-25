@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 15u
+#define WKY_MIR_CHECKER_VERSION 16u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -263,6 +263,8 @@ typedef struct MirAssurance {
     int has_space_bounds;
     int is_secret;
     int is_lemma;
+    int is_spec_fn;
+    int is_proof_fn;
     int fuel;
     unsigned long long max_depth;
     unsigned long long max_stack_bytes;

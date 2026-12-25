@@ -4425,7 +4425,14 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                                "legacy `set`/`pour` syntax has been removed; use `vec(T)`");
         break;
     default:
-        lower_expr(ctx, n);
+        if (n->type == NODE_CALL && n->data.call.is_ghost) {
+            int sg = ctx->mod->emitting_ghost;
+            ctx->mod->emitting_ghost = 1;
+            lower_expr(ctx, n);
+            ctx->mod->emitting_ghost = sg;
+        } else {
+            lower_expr(ctx, n);
+        }
         break;
     }
 }
@@ -4695,7 +4702,16 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
         ? arena_strdup(arena, node->data.func.unique_mod_expr) : NULL;
     fn->assurance.is_secret = node->data.func.is_secret;
     fn->assurance.is_lemma = node->data.func.is_lemma;
+    fn->assurance.is_spec_fn = node->data.func.is_spec_fn;
+    fn->assurance.is_proof_fn = node->data.func.is_proof_fn;
     fn->assurance.fuel = node->data.func.fuel;
+    if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
+        fn->is_pure = 1;
+        fn->assurance.is_pure = 1;
+        fn->assurance.is_total = 1;
+        fn->assurance.is_noalloc = 1;
+        if (fn->assurance.is_spec_fn && fn->assurance.fuel == 0) fn->assurance.fuel = 1;
+    }
     fn->assurance.max_depth = node->data.func.max_depth;
     fn->assurance.max_stack_bytes = node->data.func.max_stack_bytes;
     fn->assurance.logical_size_fn = node->data.func.logical_size_fn

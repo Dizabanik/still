@@ -216,6 +216,14 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 				it->data.var_decl.is_ghost = 1;
 			return g;
 		}
+		if (p->cur.type == TOK_IDENTIFIER && lexer_peek(p->lexer).type == TOK_LPAREN) {
+			ASTNode *call = parser_expr(p);
+			if (call && call->type == NODE_CALL) {
+				call->data.call.is_ghost = 1;
+				parser_consume(p, TOK_SEMICOLON, "Expected ';' after ghost proof call");
+				return call;
+			}
+		}
 		*p = saved;
 		*p->lexer = saved_lex;
 	}

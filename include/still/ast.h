@@ -240,6 +240,8 @@ struct ASTNode {
 			int is_secret;
 			unsigned long long max_stack_bytes;
 			int is_lemma;
+			int is_spec_fn;
+			int is_proof_fn;
 			int fuel;
 			unsigned long long max_depth;
 			const char *logical_size_fn;
@@ -353,6 +355,7 @@ struct ASTNode {
 			ASTNode *callee;
 			ASTNode *args;
 			int compiler_generated;
+			int is_ghost;
             ASTNode *interface_method;
             ASTNode **interface_methods;
             int interface_method_count;

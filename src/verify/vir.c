@@ -61,6 +61,15 @@ static char *vir_fmt(Arena *arena, const char *fmt, ...) {
     return buf;
 }
 
+static int mir_func_may_fault(const MirFunc *fn) {
+    if (!fn || fn->is_extern) return 1;
+    if (fn->ret_type && (fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_FAULT))
+        return 1;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi)
+        if (fn->blocks[bi].term.kind == MIR_TERM_FAULT_RET) return 1;
+    return 0;
+}
+
 static int vir_scalar_info(const MirType *ty, uint32_t *width_out, int *signed_out, int *is_bool_out) {
     if (!ty) return 0;
     if (is_bool_out) *is_bool_out = 0;
@@ -1386,6 +1395,24 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     strarr_push(&decls, vir_fmt(arena, "(assert (=> %s %s))", pc, vir_dx_to_str(arena, en, cs, csc)));
                     pc_assume |= VIR_ASSUME_CALLEE_ENSURES;
                 }
+                if (rec_ok && callee->ensures_ok_expr && callee->ensures_ok_expr[0] &&
+                    !mir_func_may_fault(callee)) {
+                    if (!callee->ensures_expr && ret_sym && callee->ret_type && callee->ret_type->kind != MIR_TY_VOID) {
+                        DxSort rs;
+                        dx_sort_from_mir_type(callee->ret_type, mode == VIR_ARITH_MATH_INT, &rs);
+                        cv[cvc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = callee->ret_type };
+                        DxNode *nd = arena_alloc(arena, sizeof(*nd)); memset(nd, 0, sizeof(*nd));
+                        nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = ret_sym; nd->sort = rs;
+                        cs[csc++] = (DxSubst){ .name = "ret", .expr = nd };
+                    }
+                    DxNode *okn = NULL; int esc = 0;
+                    if (!dx_parse_and_check(arena, mod, callee->ensures_ok_expr, cv, cvc,
+                                            mode == VIR_ARITH_MATH_INT, 0, 1, &okn, NULL, &esc, err_buf, err_cap)) {
+                        free(decls.items); free(obs.items); return 0;
+                    }
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s %s))", pc, vir_dx_to_str(arena, okn, cs, csc)));
+                    pc_assume |= VIR_ASSUME_CALLEE_ENSURES;
+                }
                 break;
             }
 
@@ -2102,7 +2129,9 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     env[rl] = (VirVal){ .sym = vir_fmt(arena, "_chv%u", seq++),
                                         .width = w, .is_signed = s, .is_bool = b, .valid = 1 };
                 }
-                if (callee->ensures_expr && callee->ensures_expr[0]) assume |= VIR_ASSUME_CALLEE_ENSURES;
+                if ((callee->ensures_expr && callee->ensures_expr[0]) ||
+                    (callee->ensures_ok_expr && callee->ensures_ok_expr[0] && !mir_func_may_fault(callee)))
+                    assume |= VIR_ASSUME_CALLEE_ENSURES;
             } else {
                 free(exp.items); snprintf(err_buf, err_cap, "vir-indep: unsupported opcode %d", (int)in->op); return 0;
             }

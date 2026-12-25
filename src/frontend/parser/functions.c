@@ -425,6 +425,14 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	int is_pure = (p->cur.type == TOK_PURE);
 	if (is_pure)
 		parser_advance(p);
+	int is_spec_fn = 0, is_proof_fn = 0;
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "spec") && lexer_peek(p->lexer).type == TOK_FN) {
+		is_spec_fn = 1; is_pure = 1; attr_total = 1; attr_noalloc = 1;
+		parser_advance(p);
+	} else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "proof") && lexer_peek(p->lexer).type == TOK_FN) {
+		is_proof_fn = 1; is_pure = 1; attr_total = 1; attr_noalloc = 1; attr_lemma = 1;
+		parser_advance(p);
+	}
 	if (p->cur.type==TOK_IDENTIFIER && !strcmp(p->cur.text,"unsafe")) { attr_unsafe=1; parser_advance(p); }
 	parser_consume(p, TOK_FN, "Expected 'fn'");
 
@@ -799,6 +807,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_secret = attr_secret;
 	fn_node->data.func.max_stack_bytes = attr_max_stack;
 	fn_node->data.func.is_lemma = attr_lemma;
+	fn_node->data.func.is_spec_fn = is_spec_fn;
+	fn_node->data.func.is_proof_fn = is_proof_fn;
 	fn_node->data.func.fuel = attr_fuel;
 	fn_node->data.func.max_depth = attr_max_depth;
 	fn_node->data.func.logical_size_fn = attr_lsize;

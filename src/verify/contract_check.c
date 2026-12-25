@@ -2300,6 +2300,15 @@ static int cc_static_call_depth(const MirModule *mod, const MirFunc *fn,
     return 1;
 }
 
+static int mir_func_may_fault(const MirFunc *fn) {
+    if (!fn || fn->is_extern) return 1;
+    if (fn->ret_type && (fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_FAULT))
+        return 1;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi)
+        if (fn->blocks[bi].term.kind == MIR_TERM_FAULT_RET) return 1;
+    return 0;
+}
+
 static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           MirFunc *fn,
                                           const ContractCallGraph *cg,
@@ -2927,7 +2936,10 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
-            if (in->is_ghost) continue;
+            int is_ghost_proof = (in->is_ghost && in->op == MIR_OP_CALL && in->callee_name &&
+                                  mir_find_func(mod, in->callee_name) &&
+                                  mir_find_func(mod, in->callee_name)->assurance.is_proof_fn);
+            if (in->is_ghost && !is_ghost_proof) continue;
             uint32_t flat_i = inst_off[bi] + ii;
 
             /* Phase 1.7 Coverage matrix gate: reject unverified opcodes in verified builds. */
@@ -4121,6 +4133,24 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                     free(cqv.items);
                 }
+                /* 5b. Outcome-specific @ensures_ok at call sites: assume ONLY when callee cannot fault. */
+                if (args_ok && recursion_ok && callee && callee->ensures_ok_expr && !mir_func_may_fault(callee)) {
+                    DxVarVec cqv = {0};
+                    for (uint32_t i = 0; i < c_pvars_v.count; ++i) dxvarvec_push(&cqv, c_pvars_v.items[i]);
+                    if (has_ret_sym && callee->ret_type && callee->ret_type->kind != MIR_TY_VOID) {
+                        dxvarvec_push(&cqv, (DxVar){ .name = "ret", .sort = ret_ds, .mir_type = callee->ret_type });
+                        if (!callee->ensures_expr) substvec_push(&call_sv, "ret", rsym, ret_ds);
+                    }
+                    DxNode *cok = NULL;
+                    int esc = 0;
+                    if (dx_parse_and_check(arena, mod, callee->ensures_ok_expr, cqv.items, cqv.count,
+                                           0, 0, 1, &cok, NULL, &esc, err_buf, err_cap) &&
+                        dx_refs_all_bound(cok, call_sv.subs, call_sv.count)) {
+                        char *ok_s = dx_to_smt_str(arena, cok, call_sv.subs, call_sv.count);
+                        fprintf(df, "(assert (=> %s %s))\n", pc_sym, ok_s);
+                    }
+                    free(cqv.items);
+                }
                 free(c_pvars_v.items);
                 substvec_free(&call_sv);
                 break;
@@ -5150,6 +5180,8 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         int should_verify = mod->verify_all ||
                             fn->assurance.is_boundary ||
                             fn->assurance.is_strong_fault_rollback ||
+                            fn->assurance.is_spec_fn ||
+                            fn->assurance.is_proof_fn ||
                             eff_no_abort ||
                             eff_total ||
                             fn->decreases_expr != NULL ||

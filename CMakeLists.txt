@@ -186,6 +186,8 @@ target_link_options(vir_manifest_test PRIVATE -fsanitize=address,undefined)
 add_test(NAME vir-manifest COMMAND vir_manifest_test)
 add_test(NAME vir-phase2 COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_vir_phase2.py $<TARGET_FILE:still>)
+add_test(NAME phase2-foundations COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase2_foundations.py $<TARGET_FILE:still>)
 add_test(NAME phase3-workflow COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase3_workflow.py $<TARGET_FILE:still>)
 add_test(NAME mir-frontend COMMAND ${Python3_EXECUTABLE}

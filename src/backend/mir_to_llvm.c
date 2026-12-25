@@ -3433,8 +3433,9 @@ static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
     int needs_cli_args = (mir_find_func(cg->mir, "__wky_arg_count") != NULL ||
                           mir_find_func(cg->mir, "__wky_arg_at") != NULL);
 
-    /* Pre-declare all functions */
+    /* Pre-declare all functions (erasing spec fn / proof fn completely). */
     for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) {
+        if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) continue;
         if (LLVMGetNamedFunction(cg->mod, fn->name)) continue;
         LLVMTypeRef ft;
         if (!strcmp(fn->name, "main") && fn->param_count == 0 && needs_cli_args &&
@@ -3458,6 +3459,7 @@ static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
     synthesize_std_helpers(cg);
 
     for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) {
+        if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) continue;
         if (mir_func_needs_checked_entry(cg->arena, cg->mir, fn)) {
             char *pname = make_proven_func_name(cg->arena, fn->name);
             LLVMValueRef p_fn = LLVMGetNamedFunction(cg->mod, pname);

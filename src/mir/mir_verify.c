@@ -362,11 +362,24 @@ static int has_global_access_dfs(const MirModule *m, const MirFunc *fn, TaintVis
                 (in->has_src2_path && in->src2_path.root_local < fn->local_count &&
                  fn->locals[in->src2_path.root_local].is_global))
                 return 1;
+            for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                if (in->args[ai].path.root_local < fn->local_count &&
+                    fn->locals[in->args[ai].path.root_local].is_global)
+                    return 1;
+            }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
                 if (callee && has_global_access_dfs(m, callee, visited)) return 1;
             }
         }
+        const MirTerm *t = &blk->term;
+        if (t->kind == MIR_TERM_COND_BR && t->cond_local < fn->local_count &&
+            fn->locals[t->cond_local].is_global)
+            return 1;
+        if ((t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) &&
+            t->has_ret_path && t->ret_path.root_local < fn->local_count &&
+            fn->locals[t->ret_path.root_local].is_global)
+            return 1;
     }
     return 0;
 }
@@ -1028,6 +1041,21 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "use `try_own(n)` / `try_heap(n)` or `bool ok = vec_try_reserve(v, n);`, or opt out with @abort_on_oom");
     }
     /* Transitive @noalloc enforcement: direct or transitive heap allocation is strictly forbidden. */
+    if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
+        if (fn->assurance.has_unsafe) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "`spec fn` / `proof fn` forbids `unsafe`", NULL);
+        }
+        if (mir_func_effect_mask(m, fn) != 0) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "`spec fn` / `proof fn` must be pure, allocation-free, sync-free, and FFI-free",
+                         "remove side effects, heap allocations, global writes, or effectful calls");
+        }
+        if (mir_func_has_global_access(m, fn)) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "`spec fn` / `proof fn` cannot read or mutate module globals", NULL);
+        }
+    }
     if (fn->assurance.is_noalloc && (mir_func_effect_mask(m, fn) & WKY_EFF_ALLOC) != 0) {
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                      "`@noalloc` function directly or transitively allocates heap memory",
@@ -1202,16 +1230,31 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                  "pass secret data explicitly through verified parameters");
                 }
             }
-            /* Hygiene: ghost expressions must be pure/erasable (no calls, allocs, globals, sends, or sync). */
-            if (in->is_ghost && (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
-                                 in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_SEND ||
-                                 in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
-                                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
-                                 in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
-                                 in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)) {
+            /* Hygiene: ghost expressions must be pure/erasable (no calls except verified `proof fn` lemmas,
+             * no allocs, globals, sends, or sync). */
+            int is_ghost_proof_call = (in->is_ghost && in->op == MIR_OP_CALL && in->callee_name &&
+                                       mir_find_func(m, in->callee_name) &&
+                                       mir_find_func(m, in->callee_name)->assurance.is_proof_fn);
+            if (in->is_ghost && !is_ghost_proof_call &&
+                (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
+                 in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_SEND ||
+                 in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+                 in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
+                 in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                              "ghost computation cannot call functions, allocate, write globals, or perform sync/channel ops",
-                             "keep ghost expressions pure and side-effect-free so erasure is sound");
+                             "keep ghost expressions pure and side-effect-free (or call an erased `proof fn` lemma)");
+            }
+            /* Hygiene: runtime non-ghost code cannot call erased `spec fn` / `proof fn` functions. */
+            if (!in->is_ghost && !fn->assurance.is_spec_fn && !fn->assurance.is_proof_fn &&
+                in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *cf = mir_find_func(m, in->callee_name);
+                if (cf && (cf->assurance.is_spec_fn || cf->assurance.is_proof_fn)) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "erased `spec fn` / `proof fn` cannot be called from runtime code",
+                                 "invoke `proof fn` lemmas via `ghost lemma(...);` or use `spec fn` in verification contexts");
+                }
             }
             /* Hygiene: ghost data must not feed any executable instruction, call, store, send, or global. */
             if (!in->is_ghost) {

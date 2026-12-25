@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Priority 3.5 / Phase 2 foundations & exit examples test suite.
+
+Covers:
+  1. `spec fn` and `proof fn`: purity, termination, LLVM IR erasure, runtime-call
+     ban, and `ghost lemma(...);` proof reuse in `contract_check`.
+  2. Call-site outcome-specific `@ensures_ok` propagation (non-faulting callee
+     propagates in both `contract_check` and `Vir`; faulting callee does NOT).
+  3. `lean_export.c` explicit fail-closed rejection on `@ensures_ok`/`@ensures_err`.
+  4. Mathematical specification arithmetic (`--vir-check --vir-math-int`) with
+     machine-correspondence overflow rejection.
+  5. Phase 2 exit examples through live `cvc5 1.5.0 CPC + Ethos 0.3.0`:
+     - iterative binary search (`bsearch4` on `[4]i32`, positive + buggy negative)
+     - 4-element sorting network (`sort4_perm`, sortedness + exact 24-way bijection
+       permutation, positive + duplicate-overwrite negative).
+"""
+
+import itertools
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STILL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build-cmake" / "still"
+
+
+def build_env():
+    env = os.environ.copy()
+    extra = [
+        str(ROOT / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin"),
+        str(ROOT / "third_party" / "cvc5-bin" / "cvc5-Linux-x86_64-static" / "bin"),
+        str(ROOT / "third_party" / "ethos-bin"),
+        "/opt/homebrew/opt/llvm/bin",
+    ]
+    env["PATH"] = ":".join([p for p in extra if Path(p).is_dir()] + [env.get("PATH", "")])
+    cpc = ROOT / "third_party" / "cvc5" / "proofs" / "eo" / "cpc" / "Cpc.eo"
+    if cpc.is_file():
+        env["WKY_ETHOS_CPC_SIG"] = str(cpc)
+    return env
+
+
+ENV = build_env()
+HAS_STRICT = bool(shutil.which("cvc5", path=ENV["PATH"]) and shutil.which("ethos", path=ENV["PATH"]))
+
+
+def run_still(td: Path, name: str, src: str, flags: list[str]):
+    p = td / name
+    p.write_text(src)
+    return subprocess.run([str(STILL)] + flags + [str(p)], capture_output=True, text=True, env=ENV)
+
+
+def test_spec_and_proof_fns(td: Path):
+    # 1. Valid spec fn + proof fn, used via `ghost lemma_pos(x);` and completely erased from LLVM IR
+    ll_path = td / "sp_ok.ll"
+    ok_src = """
+spec fn bool in_small_range(u32 x)
+    ensures ret == (x < 100)
+{
+    return x < 100;
+}
+
+proof fn void lemma_inc_pos(u32 x)
+    requires x < 100
+    ensures x < 101
+{
+}
+
+@no_abort
+@requires(x < 100)
+@ensures(ret == x + 1 && ret <= 101)
+pub fn u32 use_lemma(u32 x) {
+    ghost lemma_inc_pos(x);
+    return x + 1;
+}
+"""
+    r = run_still(td, "sp_ok.wky", ok_src, ["--verify-contracts", "--no-vc-cache", "--emit-mir-ir", str(ll_path)])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    ir = ll_path.read_text()
+    assert "in_small_range" not in ir, ir
+    assert "lemma_inc_pos" not in ir, ir
+    assert "@use_lemma" in ir, ir
+
+    # 2. Calling lemma when precondition is violated must fail contract verification
+    bad_pre = """
+proof fn void lemma_need_small(u32 x)
+    requires x < 10
+    ensures x < 11
+{
+}
+@no_abort
+@requires(x < 100)
+pub fn u32 bad_caller(u32 x) {
+    ghost lemma_need_small(x);
+    return x;
+}
+"""
+    r_bp = run_still(td, "sp_bad_pre.wky", bad_pre, ["--verify-contracts", "--no-vc-cache"])
+    assert r_bp.returncode != 0 and "requires" in r_bp.stderr, r_bp.stderr
+
+    # 3. Runtime (non-ghost) call to erased spec fn / proof fn must fail MIR hygiene
+    for label, call_name in [("rt_spec", "my_spec"), ("rt_proof", "my_proof")]:
+        src = f"""
+spec fn u32 my_spec(u32 x) {{ return x; }}
+proof fn void my_proof(u32 x) {{ }}
+pub fn u32 caller(u32 x) {{
+    {"u32 y = my_spec(x); return y;" if call_name == "my_spec" else "my_proof(x); return x;"}
+}}
+"""
+        r_rt = run_still(td, f"{label}.wky", src, ["--check-mir"])
+        assert r_rt.returncode != 0 and "erased" in r_rt.stderr, (label, r_rt.stderr)
+
+    # 4. Impure/allocating/global-accessing spec fn / proof fn must fail MIR hygiene
+    for label, src in [
+        ("sp_alloc", "spec fn void bad() { owner<i64> p = own(1); }\n"),
+        ("sp_global", "u32 g = 0;\nspec fn u32 bad() { return g; }\n"),
+        ("pr_unsafe", "unsafe proof fn void bad() { }\n"),
+        ("pr_loop", "proof fn void bad() { while (true) invariant true { } }\n"),
+    ]:
+        r_bad = run_still(td, f"{label}.wky", src, ["--verify-contracts", "--no-vc-cache"])
+        assert r_bad.returncode != 0, (label, r_bad.stdout, r_bad.stderr)
+
+    print("  [ok] spec fn / proof fn purity, termination, ghost lemma reuse, runtime-call ban, LLVM IR erasure")
+
+
+def test_outcome_call_sites_and_lean_export(td: Path):
+    # Non-faulting callee `@ensures_ok` propagates to caller in BOTH contract_check and Vir
+    ok_prop = """
+@no_abort
+@requires(x < 100)
+@ensures_ok(ret >= 10)
+fn u32 helper_ok(u32 x) {
+    if (x < 10) { return 10; }
+    return x;
+}
+@no_abort
+@requires(x < 100)
+@ensures(ret >= 10)
+pub fn u32 caller_ok(u32 x) {
+    return helper_ok(x);
+}
+"""
+    rc = run_still(td, "ok_prop.wky", ok_prop, ["--verify-contracts", "--no-vc-cache"])
+    assert rc.returncode == 0, (rc.stdout, rc.stderr)
+    if HAS_STRICT:
+        rv = run_still(td, "ok_prop.wky", ok_prop, ["--vir-check"])
+        assert rv.returncode == 0 and "vir: PASS" in rv.stdout, (rv.stdout, rv.stderr)
+
+    # Faulting callee `@ensures_ok` must NOT be assumed by caller unconditionally!
+    fault_prop = """
+@boundary
+@ensures_ok(ret == 42)
+fn result<u32, i32> may_fail(bool ok) {
+    if (ok) { return 42; }
+    return Err(1);
+}
+@no_abort
+@ensures(ret == 42)
+pub fn u32 unsound_caller(bool ok) {
+    result<u32, i32> r = may_fail(ok);
+    return 0;
+}
+"""
+    r_fp = run_still(td, "fault_prop.wky", fault_prop, ["--verify-contracts", "--no-vc-cache"])
+    assert r_fp.returncode != 0, (r_fp.stdout, r_fp.stderr)
+
+    # lean_export.c must remain explicitly fail-closed on @ensures_ok/@ensures_err
+    lean_out = td / "Challenge.lean"
+    lean_src = """
+@boundary
+@ensures_ok(ret >= 1)
+pub fn u32 outcome_fn(u32 x) { return 1; }
+"""
+    r_le = run_still(td, "lean_ok_fail.wky", lean_src, ["--emit-lean-challenge", str(lean_out)])
+    assert r_le.returncode != 0 and "not yet supported" in r_le.stderr, (r_le.stdout, r_le.stderr)
+
+    print("  [ok] outcome call-site @ensures_ok propagation + faulting non-propagation + lean_export fail-closed")
+
+
+def test_math_int_and_phase2_exit_examples(td: Path):
+    if not HAS_STRICT:
+        print("  [skip] cvc5/ethos unavailable; skipping live CPC Phase 2 exit examples")
+        return
+
+    # 1. Mathematical arithmetic mode (QF_LIA): machine-correspondence overflow rejected
+    mi_bad = """
+@no_abort
+pub fn u32 ovf_mi(u32 a, u32 b) {
+    return a + b;
+}
+"""
+    r_mb = run_still(td, "mi_bad.wky", mi_bad, ["--vir-check", "--vir-math-int"])
+    assert r_mb.returncode != 0 and "overflow" in r_mb.stderr, (r_mb.stdout, r_mb.stderr)
+
+    mi_ok = """
+@no_abort
+@requires(a <= 1000 && b <= 1000)
+@ensures(ret == a + b && ret <= 2000)
+pub fn u32 add_mi(u32 a, u32 b) {
+    return a + b;
+}
+"""
+    r_mo = run_still(td, "mi_ok.wky", mi_ok, ["--vir-check", "--vir-math-int"])
+    assert r_mo.returncode == 0 and "mode=math_int" in r_mo.stdout, (r_mo.stdout, r_mo.stderr)
+
+    # 2. Iterative Binary Search (`bsearch4` on `[4]i32`) via live cvc5 CPC + Ethos
+    bsearch4 = """
+@total
+@no_abort
+pub fn u64 bsearch4([4]i32 a, i32 target)
+    requires a[0] <= a[1] && a[1] <= a[2] && a[2] <= a[3]
+    ensures (ret < 4 && a[ret] == target) || (ret == 4 && a[0] != target && a[1] != target && a[2] != target && a[3] != target)
+{
+    u64 lo = 0;
+    u64 hi = 4;
+    while (lo < hi)
+        invariant lo <= hi && hi <= 4 && (0 >= lo || a[0] < target) && (1 >= lo || a[1] < target) && (2 >= lo || a[2] < target) && (3 >= lo || a[3] < target) && (hi > 0 || a[0] > target) && (hi > 1 || a[1] > target) && (hi > 2 || a[2] > target) && (hi > 3 || a[3] > target)
+        decreases hi - lo
+    {
+        u64 mid = lo + (hi - lo) / 2;
+        if (a[mid] == target) {
+            return mid;
+        }
+        if (a[mid] < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return 4;
+}
+"""
+    r_bs = run_still(td, "bsearch4.wky", bsearch4, ["--vir-check"])
+    assert r_bs.returncode == 0 and "vir: PASS" in r_bs.stdout, (r_bs.stdout, r_bs.stderr)
+
+    # Buggy binary search (returns mid + 1) must be refuted!
+    bsearch4_bad = bsearch4.replace("return mid;", "return mid + 1;")
+    r_bsb = run_still(td, "bsearch4_bad.wky", bsearch4_bad, ["--vir-check"])
+    assert r_bsb.returncode != 0 and "[false_claim]" in r_bsb.stderr, (r_bsb.stdout, r_bsb.stderr)
+
+    # 3. 4-element sorting network with full sortedness + exact 24-way bijection permutation
+    perm24 = " || ".join(
+        "(" + " && ".join(f"post(o{i}) == a{p[i]}" for i in range(4)) + ")"
+        for p in itertools.permutations(range(4))
+    )
+    sort4 = f"""
+@total
+@no_abort
+pub fn i32 sort4_perm(i32 a0, i32 a1, i32 a2, i32 a3, mut i32 o0, mut i32 o1, mut i32 o2, mut i32 o3)
+    ensures post(o0) <= post(o1) && post(o1) <= post(o2) && post(o2) <= post(o3)
+    ensures ({perm24})
+{{
+    i32 x0 = a0; i32 x1 = a1; i32 x2 = a2; i32 x3 = a3;
+    if (x0 > x1) {{ i32 t = x0; x0 = x1; x1 = t; }}
+    if (x2 > x3) {{ i32 t = x2; x2 = x3; x3 = t; }}
+    if (x0 > x2) {{ i32 t = x0; x0 = x2; x2 = t; }}
+    if (x1 > x3) {{ i32 t = x1; x1 = x3; x3 = t; }}
+    if (x1 > x2) {{ i32 t = x1; x1 = x2; x2 = t; }}
+    o0 = x0; o1 = x1; o2 = x2; o3 = x3;
+    return 0;
+}}
+"""
+    r_s4 = run_still(td, "sort4_perm.wky", sort4, ["--vir-check"])
+    assert r_s4.returncode == 0 and "vir: PASS" in r_s4.stdout, (r_s4.stdout, r_s4.stderr)
+
+    # Duplicate-overwrite sort cheat must be refuted by exact permutation contract!
+    sort4_dup = f"""
+@total
+@no_abort
+pub fn i32 sort4_dup(i32 a0, i32 a1, i32 a2, i32 a3, mut i32 o0, mut i32 o1, mut i32 o2, mut i32 o3)
+    ensures post(o0) <= post(o1) && post(o1) <= post(o2) && post(o2) <= post(o3)
+    ensures ({perm24})
+{{
+    o0 = a0; o1 = a0; o2 = a0; o3 = a0;
+    return 0;
+}}
+"""
+    r_sd = run_still(td, "sort4_dup.wky", sort4_dup, ["--vir-check"])
+    assert r_sd.returncode != 0 and "[false_claim]" in r_sd.stderr, (r_sd.stdout, r_sd.stderr)
+
+    print("  [ok] math_int (QF_LIA) correspondence, iterative bsearch4 (QF_ABV), sort4_perm (exact 24-way bijection)")
+
+
+def main():
+    print("Running Phase 2 foundations & exit examples suite...")
+    with tempfile.TemporaryDirectory(prefix="wky-p2f-") as d:
+        td = Path(d)
+        test_spec_and_proof_fns(td)
+        test_outcome_call_sites_and_lean_export(td)
+        test_math_int_and_phase2_exit_examples(td)
+    print("Phase 2 foundations & exit examples tests PASSED!")
+
+
+if __name__ == "__main__":
+    main()
