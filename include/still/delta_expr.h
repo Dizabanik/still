@@ -30,6 +30,7 @@ typedef enum {
     DX_VAR,
     DX_FIELD,
     DX_INDEX,
+    DX_ITE,
     DX_UNOP,
     DX_BINOP
 } DxKind;
@@ -54,6 +55,7 @@ typedef struct DxNode {
     int is_post;          /* 1 if inside `post(...)` (exit-state of mut/out param/field) */
     const char *const *arr_elems; /* non-NULL for scalarized fixed-size arrays in Vir/QF_BV */
     uint64_t arr_len;
+    struct DxNode *cond;  /* for DX_ITE: cond ? lhs : rhs */
     struct DxNode *lhs;
     struct DxNode *rhs;
     DxSort sort;

@@ -303,7 +303,7 @@ static int dx_has_div_by_var(const DxNode *n) {
     if (n->kind == DX_BINOP && (n->op == DOP_DIV || n->op == DOP_MOD)) {
         if (!n->rhs || n->rhs->kind != DX_INT || n->rhs->uval == 0) return 1;
     }
-    return dx_has_div_by_var(n->lhs) || dx_has_div_by_var(n->rhs);
+    return dx_has_div_by_var(n->cond) || dx_has_div_by_var(n->lhs) || dx_has_div_by_var(n->rhs);
 }
 
 static int dx_is_nonlinear_int(const DxNode *n) {
@@ -314,7 +314,7 @@ static int dx_is_nonlinear_int(const DxNode *n) {
         if (n->op == DOP_MUL && !l_lit && !r_lit) return 1;
         if ((n->op == DOP_DIV || n->op == DOP_MOD) && !r_lit) return 1;
     }
-    return dx_is_nonlinear_int(n->lhs) || dx_is_nonlinear_int(n->rhs);
+    return dx_is_nonlinear_int(n->cond) || dx_is_nonlinear_int(n->lhs) || dx_is_nonlinear_int(n->rhs);
 }
 
 static WkyDeltaStatus check_embed_injective(Arena *arena,

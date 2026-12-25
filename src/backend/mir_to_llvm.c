@@ -1906,6 +1906,28 @@ static LLVMValueRef eval_dx_llvm(MirCodegen *cg, LLVMValueRef ll_fn,
     }
     case DX_INDEX:
         return LLVMConstNull(dx_sort_llvm_type(cg, n->sort));
+    case DX_ITE: {
+        LLVMValueRef cv = eval_dx_llvm(cg, ll_fn, n->cond, fn, param_addrs, cur_struct, cur_struct_addr);
+        LLVMBasicBlockRef tbb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "dx_ite_t");
+        LLVMBasicBlockRef ebb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "dx_ite_e");
+        LLVMBasicBlockRef mbb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "dx_ite_m");
+        LLVMBuildCondBr(cg->builder, cv, tbb, ebb);
+        LLVMPositionBuilderAtEnd(cg->builder, tbb);
+        LLVMValueRef tv = eval_dx_llvm(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct, cur_struct_addr);
+        LLVMBasicBlockRef tend = LLVMGetInsertBlock(cg->builder);
+        LLVMBuildBr(cg->builder, mbb);
+        LLVMPositionBuilderAtEnd(cg->builder, ebb);
+        LLVMValueRef ev = eval_dx_llvm(cg, ll_fn, n->rhs, fn, param_addrs, cur_struct, cur_struct_addr);
+        LLVMBasicBlockRef eend = LLVMGetInsertBlock(cg->builder);
+        LLVMBuildBr(cg->builder, mbb);
+        LLVMPositionBuilderAtEnd(cg->builder, mbb);
+        LLVMTypeRef rty = dx_sort_llvm_type(cg, n->sort);
+        LLVMValueRef phi = LLVMBuildPhi(cg->builder, rty, "dx_ite");
+        LLVMValueRef vals[2] = { tv, ev };
+        LLVMBasicBlockRef bbs[2] = { tend, eend };
+        LLVMAddIncoming(phi, vals, bbs, 2);
+        return phi;
+    }
     case DX_UNOP: {
         LLVMValueRef v = eval_dx_llvm(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct, cur_struct_addr);
         if (n->op == DOP_NOT || n->op == DOP_BNOT) return LLVMBuildNot(cg->builder, v, "dx_not");

@@ -91,6 +91,9 @@ typedef struct {
     uint32_t var_count;
     int force_math_int;
     int contract_v2_ensures;
+    const char *active_specs[16];
+    uint32_t spec_depth;
+    int in_spec_body;
     char err[256];
     int failed;
 } DxParser;
@@ -159,6 +162,595 @@ static const MirType *resolve_field_type(const MirModule *mod, const MirType *ba
 }
 
 static DxNode *dx_parse_or(DxParser *dp);
+static int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap);
+static void resolve_lit_sort(DxNode *n, DxSort target);
+static int unify_int_sorts(DxSort a, DxSort b, int force_math_int, DxSort *out,
+                           char *err, size_t err_cap);
+
+static uint64_t dx_mask_width(uint32_t w) {
+    return (w == 0 || w >= 64u) ? UINT64_MAX : ((1ULL << w) - 1ULL);
+}
+
+static int64_t dx_sext(uint64_t v, uint32_t w) {
+    if (w == 0 || w >= 64u) return (int64_t)v;
+    uint64_t m = dx_mask_width(w);
+    v &= m;
+    uint64_t sbit = 1ULL << (w - 1u);
+    if (v & sbit) return (int64_t)(v | ~m);
+    return (int64_t)v;
+}
+
+static int dx_eval_const(const DxNode *n, int *is_bool_out, uint64_t *val_out) {
+    if (!n) return 0;
+    if (n->kind == DX_BOOL) {
+        if (is_bool_out) *is_bool_out = 1;
+        *val_out = n->uval ? 1ULL : 0ULL;
+        return 1;
+    }
+    if (n->kind == DX_INT) {
+        if (is_bool_out) *is_bool_out = 0;
+        *val_out = n->uval;
+        return 1;
+    }
+    if (n->kind == DX_ITE) {
+        int cb = 0; uint64_t cv = 0;
+        if (!dx_eval_const(n->cond, &cb, &cv) || !cb) return 0;
+        return dx_eval_const(cv ? n->lhs : n->rhs, is_bool_out, val_out);
+    }
+    if (n->kind == DX_UNOP) {
+        int lb = 0; uint64_t lv = 0;
+        if (!dx_eval_const(n->lhs, &lb, &lv)) return 0;
+        uint32_t w = (n->sort.kind == DX_SORT_BV && n->sort.width) ? n->sort.width : 64u;
+        if (n->op == DOP_NOT && lb) {
+            if (is_bool_out) *is_bool_out = 1;
+            *val_out = lv ? 0ULL : 1ULL;
+            return 1;
+        }
+        if (n->op == DOP_BNOT && !lb && n->sort.kind != DX_SORT_INT) {
+            if (is_bool_out) *is_bool_out = 0;
+            *val_out = (~lv) & dx_mask_width(w);
+            return 1;
+        }
+        if (n->op == DOP_NEG && !lb && n->sort.kind != DX_SORT_INT) {
+            if (is_bool_out) *is_bool_out = 0;
+            *val_out = (0ULL - lv) & dx_mask_width(w);
+            return 1;
+        }
+        return 0;
+    }
+    if (n->kind == DX_BINOP) {
+        int lb = 0, rb = 0; uint64_t lv = 0, rv = 0;
+        if (!dx_eval_const(n->lhs, &lb, &lv)) return 0;
+        if (n->op == DOP_AND && lb) {
+            if (!lv) { if (is_bool_out) *is_bool_out = 1; *val_out = 0; return 1; }
+            return dx_eval_const(n->rhs, is_bool_out, val_out);
+        }
+        if (n->op == DOP_OR && lb) {
+            if (lv) { if (is_bool_out) *is_bool_out = 1; *val_out = 1; return 1; }
+            return dx_eval_const(n->rhs, is_bool_out, val_out);
+        }
+        if (!dx_eval_const(n->rhs, &rb, &rv)) return 0;
+        if (lb && rb && (n->op == DOP_EQ || n->op == DOP_NE)) {
+            if (is_bool_out) *is_bool_out = 1;
+            *val_out = (n->op == DOP_EQ) ? (lv == rv) : (lv != rv);
+            return 1;
+        }
+        if (lb || rb) return 0;
+        DxSort cs = n->lhs->sort;
+        if (cs.kind == DX_SORT_LIT_INT) cs = n->rhs->sort;
+        if (cs.kind == DX_SORT_INT) return 0;
+        uint32_t w = (cs.kind == DX_SORT_BV && cs.width) ? cs.width : 64u;
+        int sgn = (cs.kind == DX_SORT_BV && cs.is_signed);
+        uint64_t m = dx_mask_width(w);
+        uint64_t ul = lv & m, ur = rv & m;
+        int64_t sl = dx_sext(ul, w), sr = dx_sext(ur, w);
+        if (n->op >= DOP_EQ && n->op <= DOP_GE) {
+            if (is_bool_out) *is_bool_out = 1;
+            switch (n->op) {
+            case DOP_EQ: *val_out = (ul == ur); return 1;
+            case DOP_NE: *val_out = (ul != ur); return 1;
+            case DOP_LT: *val_out = sgn ? (sl < sr) : (ul < ur); return 1;
+            case DOP_LE: *val_out = sgn ? (sl <= sr) : (ul <= ur); return 1;
+            case DOP_GT: *val_out = sgn ? (sl > sr) : (ul > ur); return 1;
+            case DOP_GE: *val_out = sgn ? (sl >= sr) : (ul >= ur); return 1;
+            default: return 0;
+            }
+        }
+        if (is_bool_out) *is_bool_out = 0;
+        switch (n->op) {
+        case DOP_ADD:  *val_out = (ul + ur) & m; return 1;
+        case DOP_SUB:  *val_out = (ul - ur) & m; return 1;
+        case DOP_MUL:  *val_out = (ul * ur) & m; return 1;
+        case DOP_BAND: *val_out = ul & ur; return 1;
+        case DOP_BOR:  *val_out = ul | ur; return 1;
+        case DOP_BXOR: *val_out = ul ^ ur; return 1;
+        case DOP_SHL:  if (ur >= w) return 0; *val_out = (ul << ur) & m; return 1;
+        case DOP_SHR:
+            if (ur >= w) return 0;
+            *val_out = sgn ? (((uint64_t)(sl >> ur)) & m) : (ul >> ur);
+            return 1;
+        case DOP_DIV:
+            if (ur == 0) return 0;
+            if (sgn) {
+                int64_t imin = (w >= 64u) ? INT64_MIN : -(1LL << (w - 1u));
+                if (sl == imin && sr == -1) return 0;
+                *val_out = ((uint64_t)(sl / sr)) & m;
+            } else {
+                *val_out = ul / ur;
+            }
+            return 1;
+        case DOP_MOD:
+            if (ur == 0) return 0;
+            if (sgn) {
+                int64_t imin = (w >= 64u) ? INT64_MIN : -(1LL << (w - 1u));
+                if (sl == imin && sr == -1) return 0;
+                *val_out = ((uint64_t)(sl % sr)) & m;
+            } else {
+                *val_out = ul % ur;
+            }
+            return 1;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+static DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
+                                   DxNode **args, uint32_t arg_cnt);
+
+static DxNode *dx_build_spec_path_proj(DxParser *dp, const MirFunc *callee,
+                                       DxNode *const *env, const MirPath *p) {
+    if (!p || p->root_local >= callee->local_count) {
+        dx_fail(dp, "spec fn references invalid local");
+        return NULL;
+    }
+    DxNode *cur = env[p->root_local];
+    if (!cur) {
+        dx_fail(dp, "spec fn reads uninitialized local");
+        return NULL;
+    }
+    for (uint32_t pj = 0; pj < p->proj_count; ++pj) {
+        const MirProj *pr = &p->projs[pj];
+        if (pr->kind == MIR_PROJ_FIELD) {
+            const MirType *bt = cur->mir_type;
+            if (bt && (bt->kind == MIR_TY_VIEW_REF || bt->kind == MIR_TY_OWNER)) bt = bt->inner;
+            const MirStruct *st = (bt && bt->kind == MIR_TY_STRUCT && bt->name)
+                                      ? mir_find_struct(dp->mod, bt->name) : NULL;
+            const char *fname = (st && pr->field_index < st->field_count)
+                                    ? st->fields[pr->field_index].name : NULL;
+            const MirType *ft = (st && pr->field_index < st->field_count)
+                                    ? st->fields[pr->field_index].type : NULL;
+            if (!fname || !ft) {
+                dx_fail(dp, "spec fn contains unsupported field projection");
+                return NULL;
+            }
+            const char *base_sym = cur->flat_sym ? cur->flat_sym : cur->name;
+            char flat[256];
+            snprintf(flat, sizeof(flat), "%s__%s", base_sym ? base_sym : "obj", fname);
+            DxNode *fn_nd = dx_new(dp, DX_FIELD);
+            fn_nd->lhs = cur;
+            fn_nd->field = fname;
+            fn_nd->flat_sym = arena_strdup(dp->arena, flat);
+            fn_nd->is_post = cur->is_post;
+            fn_nd->mir_type = ft;
+            if (!dx_sort_from_mir_type(ft, dp->force_math_int, &fn_nd->sort)) {
+                dx_fail(dp, "spec fn field type unsupported in contract expression");
+                return NULL;
+            }
+            cur = fn_nd;
+        } else if (pr->kind == MIR_PROJ_INDEX) {
+            const MirType *et = (cur->mir_type &&
+                                 (cur->mir_type->kind == MIR_TY_ARRAY ||
+                                  cur->mir_type->kind == MIR_TY_VEC ||
+                                  cur->mir_type->kind == MIR_TY_VIEW_SLICE))
+                                    ? cur->mir_type->inner : NULL;
+            if (!et) {
+                dx_fail(dp, "spec fn indexes non-array value");
+                return NULL;
+            }
+            DxNode *idx_nd = NULL;
+            DxSort idx_s = dp->force_math_int
+                               ? (DxSort){ .kind = DX_SORT_INT }
+                               : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+            if (pr->index_expr.kind == MIR_SYM_CONST && pr->index_expr.value >= 0) {
+                idx_nd = dx_new(dp, DX_INT);
+                idx_nd->uval = (uint64_t)pr->index_expr.value;
+                idx_nd->sort = idx_s;
+            } else if (pr->index_expr.kind == MIR_SYM_LOCAL &&
+                       pr->index_expr.local_id < callee->local_count &&
+                       env[pr->index_expr.local_id]) {
+                idx_nd = env[pr->index_expr.local_id];
+            } else {
+                dx_fail(dp, "spec fn contains unsupported dynamic index expression");
+                return NULL;
+            }
+            DxNode *ix = dx_new(dp, DX_INDEX);
+            ix->lhs = cur;
+            ix->rhs = idx_nd;
+            ix->is_post = cur->is_post;
+            ix->mir_type = et;
+            if (!dx_sort_from_mir_type(et, dp->force_math_int, &ix->sort)) {
+                dx_fail(dp, "spec fn array element type unsupported in contract expression");
+                return NULL;
+            }
+            cur = ix;
+        } else {
+            dx_fail(dp, "spec fn contains unsupported projection kind");
+            return NULL;
+        }
+    }
+    return cur;
+}
+
+static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
+                                   uint32_t bb, DxNode **env,
+                                   const unsigned char *visited) {
+    if (dp->failed) return NULL;
+    if (dp->nodes > 4096u) {
+        dx_fail(dp, "spec fn expansion exceeded 4096-node limit; simplify or use a proof fn lemma");
+        return NULL;
+    }
+    if (bb >= callee->block_count) {
+        dx_fail(dp, "spec fn CFG target out of range");
+        return NULL;
+    }
+    if (visited[bb]) {
+        dx_fail(dp, "loops inside spec fn are not supported during contract unfolding");
+        return NULL;
+    }
+    uint32_t lc = callee->local_count;
+    unsigned char *vis = arena_alloc(dp->arena, callee->block_count);
+    memcpy(vis, visited, callee->block_count);
+    vis[bb] = 1;
+
+    const MirBlock *blk = &callee->blocks[bb];
+    for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+        const MirInst *in = &blk->insts[ii];
+        if (in->is_ghost) continue;
+        switch (in->op) {
+        case MIR_OP_NOP:
+        case MIR_OP_END_SCOPE:
+        case MIR_OP_GHOST:
+        case MIR_OP_ASSERT:
+        case MIR_OP_ASSUME:
+            break;
+        case MIR_OP_CONST_INT: {
+            if (in->dst_local >= lc) { dx_fail(dp, "spec fn invalid dst local"); return NULL; }
+            DxSort ds;
+            if (!dx_sort_from_mir_type(callee->locals[in->dst_local].type, dp->force_math_int, &ds)) {
+                dx_fail(dp, "spec fn unsupported constant type");
+                return NULL;
+            }
+            if (ds.kind == DX_SORT_BOOL) {
+                DxNode *c = dx_new(dp, DX_BOOL);
+                c->uval = in->int_imm ? 1 : 0;
+                c->sort = ds;
+                env[in->dst_local] = c;
+            } else {
+                DxNode *c = dx_new(dp, DX_INT);
+                uint64_t v = (uint64_t)in->int_imm;
+                if (ds.kind == DX_SORT_BV && ds.width < 64u) v &= dx_mask_width(ds.width);
+                c->uval = v;
+                c->sort = ds;
+                env[in->dst_local] = c;
+            }
+            break;
+        }
+        case MIR_OP_CONST_BOOL: {
+            if (in->dst_local >= lc) { dx_fail(dp, "spec fn invalid dst local"); return NULL; }
+            DxNode *c = dx_new(dp, DX_BOOL);
+            c->uval = in->int_imm ? 1 : 0;
+            c->sort = (DxSort){ .kind = DX_SORT_BOOL };
+            env[in->dst_local] = c;
+            break;
+        }
+        case MIR_OP_COPY:
+        case MIR_OP_MOVE:
+        case MIR_OP_LOAD: {
+            if (in->dst_local >= lc || !in->has_src_path) {
+                dx_fail(dp, "spec fn invalid load/copy");
+                return NULL;
+            }
+            DxNode *v = dx_build_spec_path_proj(dp, callee, env, &in->src_path);
+            if (!v) return NULL;
+            env[in->dst_local] = v;
+            break;
+        }
+        case MIR_OP_STORE:
+        case MIR_OP_REINIT: {
+            if (!in->has_dst_path || in->dst_path.proj_count != 0 ||
+                in->dst_path.root_local >= lc || !in->has_src_path) {
+                dx_fail(dp, "spec fn contains unsupported mutation/store");
+                return NULL;
+            }
+            DxNode *v = dx_build_spec_path_proj(dp, callee, env, &in->src_path);
+            if (!v) return NULL;
+            env[in->dst_path.root_local] = v;
+            break;
+        }
+        case MIR_OP_UNOP: {
+            if (in->dst_local >= lc || !in->has_src_path) {
+                dx_fail(dp, "spec fn invalid unary op");
+                return NULL;
+            }
+            DxNode *sv = dx_build_spec_path_proj(dp, callee, env, &in->src_path);
+            if (!sv) return NULL;
+            DxNode *u = dx_new(dp, DX_UNOP);
+            u->lhs = sv;
+            if (in->sub_op == MIR_UN_NOT) u->op = DOP_NOT;
+            else if (in->sub_op == MIR_UN_BNOT) u->op = DOP_BNOT;
+            else if (in->sub_op == MIR_UN_NEG) u->op = DOP_NEG;
+            else { dx_fail(dp, "spec fn unsupported unary op"); return NULL; }
+            if (!dx_typecheck(u, dp->force_math_int, dp->err, sizeof(dp->err))) {
+                dp->failed = 1;
+                return NULL;
+            }
+            env[in->dst_local] = u;
+            break;
+        }
+        case MIR_OP_CHECKED_BINOP:
+        case MIR_OP_WRAP_BINOP:
+        case MIR_OP_CMP: {
+            if (in->dst_local >= lc || !in->has_src_path || !in->has_src2_path) {
+                dx_fail(dp, "spec fn invalid binary op");
+                return NULL;
+            }
+            DxNode *lv = dx_build_spec_path_proj(dp, callee, env, &in->src_path);
+            DxNode *rv = dx_build_spec_path_proj(dp, callee, env, &in->src2_path);
+            if (!lv || !rv) return NULL;
+            DxNode *b = dx_new(dp, DX_BINOP);
+            b->lhs = lv; b->rhs = rv;
+            if (in->op == MIR_OP_CMP) {
+                switch (in->sub_op) {
+                case MIR_CMP_EQ: b->op = DOP_EQ; break;
+                case MIR_CMP_NE: b->op = DOP_NE; break;
+                case MIR_CMP_LT: b->op = DOP_LT; break;
+                case MIR_CMP_LE: b->op = DOP_LE; break;
+                case MIR_CMP_GT: b->op = DOP_GT; break;
+                case MIR_CMP_GE: b->op = DOP_GE; break;
+                default: dx_fail(dp, "spec fn unsupported comparison"); return NULL;
+                }
+            } else {
+                switch (in->sub_op) {
+                case MIR_BIN_ADD: b->op = DOP_ADD; break;
+                case MIR_BIN_SUB: b->op = DOP_SUB; break;
+                case MIR_BIN_MUL: b->op = DOP_MUL; break;
+                case MIR_BIN_DIV: b->op = DOP_DIV; break;
+                case MIR_BIN_MOD: b->op = DOP_MOD; break;
+                case MIR_BIN_AND: b->op = DOP_BAND; break;
+                case MIR_BIN_OR:  b->op = DOP_BOR; break;
+                case MIR_BIN_XOR: b->op = DOP_BXOR; break;
+                case MIR_BIN_SHL: b->op = DOP_SHL; break;
+                case MIR_BIN_SHR: b->op = DOP_SHR; break;
+                default: dx_fail(dp, "spec fn unsupported binary op"); return NULL;
+                }
+            }
+            if (!dx_typecheck(b, dp->force_math_int, dp->err, sizeof(dp->err))) {
+                dp->failed = 1;
+                return NULL;
+            }
+            env[in->dst_local] = b;
+            break;
+        }
+        case MIR_OP_CAST: {
+            if (in->dst_local >= lc || !in->has_src_path) {
+                dx_fail(dp, "spec fn invalid cast");
+                return NULL;
+            }
+            DxNode *sv = dx_build_spec_path_proj(dp, callee, env, &in->src_path);
+            if (!sv) return NULL;
+            DxSort ds;
+            if (!dx_sort_from_mir_type(callee->locals[in->dst_local].type, dp->force_math_int, &ds)) {
+                dx_fail(dp, "spec fn unsupported cast target type");
+                return NULL;
+            }
+            if (sv->sort.kind == DX_SORT_LIT_INT) {
+                resolve_lit_sort(sv, ds);
+                env[in->dst_local] = sv;
+            } else if (dx_sorts_equal(sv->sort, ds) ||
+                       (sv->sort.kind == DX_SORT_BV && ds.kind == DX_SORT_BV &&
+                        ds.width >= sv->sort.width && !(sv->sort.is_signed && !ds.is_signed))) {
+                env[in->dst_local] = sv;
+            } else {
+                dx_fail(dp, "spec fn contains narrowing/signedness-changing cast unsupported in contract unfolding");
+                return NULL;
+            }
+            break;
+        }
+        case MIR_OP_CALL: {
+            const MirFunc *sub = in->callee_name ? mir_find_func(dp->mod, in->callee_name) : NULL;
+            if (!sub || !sub->assurance.is_spec_fn) {
+                dx_fail(dp, "spec fn can only call other pure spec fn functions");
+                return NULL;
+            }
+            if (in->arg_count != sub->param_count || in->arg_count > 16u) {
+                dx_fail(dp, "spec fn call argument count mismatch");
+                return NULL;
+            }
+            DxNode *cargs[16] = {0};
+            for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                cargs[ai] = dx_build_spec_path_proj(dp, callee, env, &in->args[ai].path);
+                if (!cargs[ai]) return NULL;
+            }
+            DxNode *res = dx_expand_spec_call(dp, sub, cargs, in->arg_count);
+            if (!res) return NULL;
+            if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                env[in->dst_local] = res;
+            break;
+        }
+        default: {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "spec fn '%s' contains unsupported MIR opcode %d in contract unfolding",
+                     callee->name, (int)in->op);
+            dx_fail(dp, msg);
+            return NULL;
+        }
+        }
+    }
+
+    const MirTerm *t = &blk->term;
+    if (t->kind == MIR_TERM_RET) {
+        if (!t->has_ret_path) {
+            dx_fail(dp, "spec fn must return a value");
+            return NULL;
+        }
+        return dx_build_spec_path_proj(dp, callee, env, &t->ret_path);
+    }
+    if (t->kind == MIR_TERM_BR) {
+        return dx_lower_spec_block(dp, callee, t->target, env, vis);
+    }
+    if (t->kind == MIR_TERM_COND_BR) {
+        if (t->cond_local >= lc || !env[t->cond_local]) {
+            dx_fail(dp, "spec fn conditional branch reads uninitialized local");
+            return NULL;
+        }
+        DxNode *cv = env[t->cond_local];
+        if (cv->sort.kind != DX_SORT_BOOL) {
+            dx_fail(dp, "spec fn branch condition must be Bool");
+            return NULL;
+        }
+        int cb = 0; uint64_t cval = 0;
+        if (dx_eval_const(cv, &cb, &cval) && cb) {
+            return dx_lower_spec_block(dp, callee, cval ? t->target : t->else_target, env, vis);
+        }
+        DxNode **tenv = lc ? arena_alloc(dp->arena, sizeof(*tenv) * lc) : NULL;
+        DxNode **eenv = lc ? arena_alloc(dp->arena, sizeof(*eenv) * lc) : NULL;
+        if (lc) {
+            memcpy(tenv, env, sizeof(*tenv) * lc);
+            memcpy(eenv, env, sizeof(*eenv) * lc);
+        }
+        DxNode *tr = dx_lower_spec_block(dp, callee, t->target, tenv, vis);
+        if (!tr) return NULL;
+        DxNode *er = dx_lower_spec_block(dp, callee, t->else_target, eenv, vis);
+        if (!er) return NULL;
+        DxNode *ite = dx_new(dp, DX_ITE);
+        ite->cond = cv;
+        ite->lhs = tr;
+        ite->rhs = er;
+        if (!dx_typecheck(ite, dp->force_math_int, dp->err, sizeof(dp->err))) {
+            dp->failed = 1;
+            return NULL;
+        }
+        return ite;
+    }
+    dx_fail(dp, "spec fn contains unsupported terminator in contract unfolding");
+    return NULL;
+}
+
+static DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
+                                   DxNode **args, uint32_t arg_cnt) {
+    if (!callee || !callee->assurance.is_spec_fn || callee->is_extern) {
+        dx_fail(dp, "only pure spec fn functions may be called in contracts");
+        return NULL;
+    }
+    if (!callee->ret_type || callee->ret_type->kind == MIR_TY_VOID) {
+        dx_fail(dp, "spec fn called in contract must return a value");
+        return NULL;
+    }
+    DxSort ret_s;
+    if (!dx_sort_from_mir_type(callee->ret_type, dp->force_math_int, &ret_s) ||
+        (ret_s.kind != DX_SORT_BOOL && ret_s.kind != DX_SORT_BV && ret_s.kind != DX_SORT_INT)) {
+        dx_fail(dp, "spec fn return type must be scalar bool/integer in contract expressions");
+        return NULL;
+    }
+    if (arg_cnt != callee->param_count) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "spec fn '%s' expects %u argument(s), got %u",
+                 callee->name, callee->param_count, arg_cnt);
+        dx_fail(dp, msg);
+        return NULL;
+    }
+    uint32_t active_hits = 0;
+    for (uint32_t i = 0; i < dp->spec_depth; ++i) {
+        if (!strcmp(dp->active_specs[i], callee->name)) active_hits++;
+    }
+    uint32_t max_fuel = callee->assurance.fuel > 0 ? (uint32_t)callee->assurance.fuel : 1u;
+    if (active_hits >= max_fuel) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "recursive spec fn '%s' exceeded @fuel(%u) unfolding depth (fail-closed)",
+                 callee->name, max_fuel);
+        dx_fail(dp, msg);
+        return NULL;
+    }
+    if (dp->spec_depth >= 16u) {
+        dx_fail(dp, "spec fn call nesting exceeded depth limit (16)");
+        return NULL;
+    }
+    if (callee->block_count == 0) {
+        dx_fail(dp, "spec fn has empty body");
+        return NULL;
+    }
+
+    uint32_t lc = callee->local_count;
+    DxNode **env = lc ? arena_alloc(dp->arena, sizeof(*env) * lc) : NULL;
+    if (lc) memset(env, 0, sizeof(*env) * lc);
+    for (uint32_t pi = 0; pi < arg_cnt; ++pi) {
+        if (callee->params[pi].mode == MIR_MODE_MUT || callee->params[pi].mode == MIR_MODE_OUT) {
+            dx_fail(dp, "spec fn cannot accept mut/out parameters");
+            return NULL;
+        }
+        DxSort ps;
+        if (!dx_sort_from_mir_type(callee->params[pi].type, dp->force_math_int, &ps)) {
+            dx_fail(dp, "spec fn parameter type unsupported in contract expression");
+            return NULL;
+        }
+        if (!dx_typecheck(args[pi], dp->force_math_int, dp->err, sizeof(dp->err))) {
+            dp->failed = 1;
+            return NULL;
+        }
+        const MirType *pt = callee->params[pi].type;
+        if (pt && (pt->kind == MIR_TY_ARRAY || pt->kind == MIR_TY_STRUCT ||
+                   pt->kind == MIR_TY_VIEW_REF || pt->kind == MIR_TY_VIEW_SLICE || pt->kind == MIR_TY_VEC)) {
+            if (!args[pi]->mir_type || args[pi]->mir_type->kind != pt->kind) {
+                dx_fail(dp, "spec fn aggregate argument type mismatch");
+                return NULL;
+            }
+            if (pt->kind == MIR_TY_ARRAY && args[pi]->mir_type->array_len != pt->array_len) {
+                dx_fail(dp, "spec fn array length mismatch");
+                return NULL;
+            }
+        } else if (ps.kind == DX_SORT_BOOL) {
+            if (args[pi]->sort.kind != DX_SORT_BOOL) {
+                dx_fail(dp, "spec fn expected Bool argument");
+                return NULL;
+            }
+        } else {
+            DxSort common;
+            if (!unify_int_sorts(args[pi]->sort, ps, dp->force_math_int, &common, dp->err, sizeof(dp->err))) {
+                dp->failed = 1;
+                return NULL;
+            }
+            if (args[pi]->sort.kind == DX_SORT_LIT_INT)
+                resolve_lit_sort(args[pi], ps);
+            else if (!dx_sorts_equal(args[pi]->sort, ps) &&
+                     !(args[pi]->sort.kind == DX_SORT_BV && ps.kind == DX_SORT_BV &&
+                       ps.width >= args[pi]->sort.width && !(args[pi]->sort.is_signed && !ps.is_signed))) {
+                dx_fail(dp, "spec fn integer argument width/signedness mismatch");
+                return NULL;
+            }
+        }
+        if (callee->params[pi].local_id < lc)
+            env[callee->params[pi].local_id] = args[pi];
+    }
+
+    unsigned char *visited = arena_alloc(dp->arena, callee->block_count);
+    memset(visited, 0, callee->block_count);
+    dp->active_specs[dp->spec_depth++] = callee->name;
+    int prev_in_spec = dp->in_spec_body;
+    dp->in_spec_body = 1;
+    DxNode *res = dx_lower_spec_block(dp, callee, 0, env, visited);
+    dp->in_spec_body = prev_in_spec;
+    dp->spec_depth--;
+    if (!res) return NULL;
+    if (!dx_typecheck(res, dp->force_math_int, dp->err, sizeof(dp->err))) {
+        dp->failed = 1;
+        return NULL;
+    }
+    if (res->sort.kind == DX_SORT_LIT_INT)
+        resolve_lit_sort(res, ret_s);
+    return res;
+}
 
 static DxNode *dx_parse_primary(DxParser *dp) {
     dx_skip_ws(dp);
@@ -197,6 +789,31 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             int is_old = !strcmp(ident, "old");
             int is_post = !strcmp(ident, "post");
             if (!is_old && !is_post) {
+                const MirFunc *sf = dp->mod ? mir_find_func(dp->mod, ident) : NULL;
+                if (sf && sf->assurance.is_spec_fn) {
+                    dp->p++; /* '(' */
+                    dx_skip_ws(dp);
+                    DxNode *sargs[16] = {0};
+                    uint32_t sargc = 0;
+                    if (*dp->p != ')') {
+                        while (1) {
+                            if (sargc >= 16u) {
+                                dx_fail(dp, "spec fn call exceeds maximum 16 arguments");
+                                return NULL;
+                            }
+                            DxNode *a = dx_parse_or(dp);
+                            if (!a || dp->failed) return NULL;
+                            sargs[sargc++] = a;
+                            dx_skip_ws(dp);
+                            if (*dp->p == ',') { dp->p++; continue; }
+                            if (*dp->p == ')') break;
+                            dx_fail(dp, "expected ',' or ')' in spec fn call");
+                            return NULL;
+                        }
+                    }
+                    dp->p++; /* ')' */
+                    return dx_expand_spec_call(dp, sf, sargs, sargc);
+                }
                 dx_fail(dp, "calls to helpers, P_old, or P_new are forbidden in the Primitive Delta DSL");
                 return NULL;
             }
@@ -559,6 +1176,10 @@ static void resolve_lit_sort(DxNode *n, DxSort target) {
     if (!n) return;
     if (n->kind == DX_INT && n->sort.kind == DX_SORT_LIT_INT) {
         n->sort = target;
+    } else if (n->kind == DX_ITE && n->sort.kind == DX_SORT_LIT_INT) {
+        n->sort = target;
+        resolve_lit_sort(n->lhs, target);
+        resolve_lit_sort(n->rhs, target);
     } else if (n->kind == DX_UNOP && (n->op == DOP_NEG || n->op == DOP_BNOT) &&
                n->sort.kind == DX_SORT_LIT_INT) {
         n->sort = target;
@@ -592,6 +1213,28 @@ static int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap
                                          : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 });
         }
         return 1;
+    case DX_ITE: {
+        if (!dx_typecheck(n->cond, force_math_int, err, err_cap)) return 0;
+        if (n->cond->sort.kind != DX_SORT_BOOL) {
+            snprintf(err, err_cap, "conditional expression condition must be Bool");
+            return 0;
+        }
+        if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
+        if (!dx_typecheck(n->rhs, force_math_int, err, err_cap)) return 0;
+        if (n->lhs->sort.kind == DX_SORT_BOOL && n->rhs->sort.kind == DX_SORT_BOOL) {
+            n->sort = (DxSort){ .kind = DX_SORT_BOOL };
+            return 1;
+        }
+        DxSort common;
+        if (!unify_int_sorts(n->lhs->sort, n->rhs->sort, force_math_int, &common, err, err_cap))
+            return 0;
+        if (common.kind != DX_SORT_LIT_INT) {
+            resolve_lit_sort(n->lhs, common);
+            resolve_lit_sort(n->rhs, common);
+        }
+        n->sort = common;
+        return 1;
+    }
     case DX_UNOP:
         if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
         if (n->op == DOP_NOT) {
@@ -754,6 +1397,7 @@ void dx_collect_fields(Arena *arena, const DxNode *n,
         }
         return;
     }
+    dx_collect_fields(arena, n->cond, out_vars, count, max);
     dx_collect_fields(arena, n->lhs, out_vars, count, max);
     dx_collect_fields(arena, n->rhs, out_vars, count, max);
 }
@@ -761,7 +1405,7 @@ void dx_collect_fields(Arena *arena, const DxNode *n,
 int dx_has_post(const DxNode *n) {
     if (!n) return 0;
     if (n->is_post) return 1;
-    return dx_has_post(n->lhs) || dx_has_post(n->rhs);
+    return dx_has_post(n->cond) || dx_has_post(n->lhs) || dx_has_post(n->rhs);
 }
 
 static const DxNode *find_subst(const char *name, const DxSubst *substs, uint32_t count) {
@@ -814,6 +1458,16 @@ void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
         fprintf(f, "(_ bv%llu 66)", (unsigned long long)n->uval);
         return;
     }
+    if (n->kind == DX_ITE) {
+        fputs("(ite ", f);
+        dx_emit_smt(f, n->cond, var_prefix, substs, subst_count);
+        fputc(' ', f);
+        dx_emit_smt_measure66(f, n->lhs, var_prefix, substs, subst_count);
+        fputc(' ', f);
+        dx_emit_smt_measure66(f, n->rhs, var_prefix, substs, subst_count);
+        fputc(')', f);
+        return;
+    }
     if (n->kind == DX_UNOP && n->op == DOP_NEG) {
         fputs("(bvneg ", f);
         dx_emit_smt_measure66(f, n->lhs, var_prefix, substs, subst_count);
@@ -854,6 +1508,7 @@ void dx_collect_all_refs(const DxNode *n, const char **out_names,
         if (*count < max) out_names[(*count)++] = n->flat_sym;
         return;
     }
+    dx_collect_all_refs(n->cond, out_names, count, max);
     dx_collect_all_refs(n->lhs, out_names, count, max);
     dx_collect_all_refs(n->rhs, out_names, count, max);
 }
@@ -934,6 +1589,19 @@ void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
             }
         }
         fprintf(f, "%s%s", pfx, n->flat_sym ? n->flat_sym : "field");
+        break;
+    }
+    case DX_ITE: {
+        DxSort s = effective_sort(n);
+        fputs("(ite ", f);
+        dx_emit_smt(f, n->cond, var_prefix, substs, subst_count);
+        fputc(' ', f);
+        if (s.kind == DX_SORT_BOOL) dx_emit_smt(f, n->lhs, var_prefix, substs, subst_count);
+        else dx_emit_smt_as(f, n->lhs, s, var_prefix, substs, subst_count);
+        fputc(' ', f);
+        if (s.kind == DX_SORT_BOOL) dx_emit_smt(f, n->rhs, var_prefix, substs, subst_count);
+        else dx_emit_smt_as(f, n->rhs, s, var_prefix, substs, subst_count);
+        fputc(')', f);
         break;
     }
     case DX_UNOP: {
@@ -1147,6 +1815,16 @@ static void dx_walk_definedness(Arena *arena, const DxNode *n,
                                 const char *guard,
                                 DxDefinedOb **arr, uint32_t *cnt, uint32_t *cap) {
     if (!n) return;
+    if (n->kind == DX_ITE) {
+        dx_walk_definedness(arena, n->cond, var_prefix, substs, subst_count, guard, arr, cnt, cap);
+        char *cs = dx_smt_to_arena(arena, n->cond, var_prefix, substs, subst_count, NULL);
+        char *tg = (!strcmp(guard, "true")) ? cs : dx_fmt_arena(arena, "(and %s %s)", guard, cs);
+        char *ncs = dx_fmt_arena(arena, "(not %s)", cs);
+        char *eg = (!strcmp(guard, "true")) ? ncs : dx_fmt_arena(arena, "(and %s %s)", guard, ncs);
+        dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, tg, arr, cnt, cap);
+        dx_walk_definedness(arena, n->rhs, var_prefix, substs, subst_count, eg, arr, cnt, cap);
+        return;
+    }
     if (n->kind == DX_BINOP && n->op == DOP_AND) {
         dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, guard, arr, cnt, cap);
         char *ls = dx_smt_to_arena(arena, n->lhs, var_prefix, substs, subst_count, NULL);

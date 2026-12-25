@@ -58,6 +58,15 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
         emit_lean_val(f, n->rhs);
         fputc(']', f);
         break;
+    case DX_ITE:
+        fputs("(if ", f);
+        emit_lean_val(f, n->cond);
+        fputs(" then ", f);
+        emit_lean_val(f, n->lhs);
+        fputs(" else ", f);
+        emit_lean_val(f, n->rhs);
+        fputc(')', f);
+        break;
     case DX_UNOP:
         if (n->op == DOP_NOT) { fputs("(!", f); emit_lean_val(f, n->lhs); fputc(')', f); }
         else if (n->op == DOP_BNOT) { fputs("(~~~", f); emit_lean_val(f, n->lhs); fputc(')', f); }
@@ -99,6 +108,16 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
     if (n->kind == DX_UNOP && n->op == DOP_NOT) {
         fputs("(¬ ", f);
         emit_lean_prop(f, n->lhs);
+        fputc(')', f);
+        return;
+    }
+    if (n->kind == DX_ITE) {
+        fputs("(if ", f);
+        emit_lean_val(f, n->cond);
+        fputs(" then ", f);
+        emit_lean_prop(f, n->lhs);
+        fputs(" else ", f);
+        emit_lean_prop(f, n->rhs);
         fputc(')', f);
         return;
     }

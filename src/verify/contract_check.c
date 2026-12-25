@@ -1467,13 +1467,40 @@ static void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFun
     collect_spec_refs_in_expr(arena, mod, fn->ensures_ok_expr, &spec_bodies);
     collect_spec_refs_in_expr(arena, mod, fn->ensures_err_expr, &spec_bodies);
     collect_spec_refs_in_expr(arena, mod, fn->unique_mod_expr, &spec_bodies);
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        collect_spec_refs_in_expr(arena, mod, fn->blocks[bi].loop_invariant_expr, &spec_bodies);
+        collect_spec_refs_in_expr(arena, mod, fn->blocks[bi].loop_decreases_expr, &spec_bodies);
+    }
     if (fn->assurance.logical_size_fn) {
         const MirFunc *lf = mir_find_func(mod, fn->assurance.logical_size_fn);
         fprintf(f, "---LOGICAL_SIZE---\n");
         if (lf) fputs(mir_print_func(arena, lf), f);
         else fprintf(f, "missing %s\n", fn->assurance.logical_size_fn);
     }
+    for (const MirGlobal *g = mod->globals; g; g = g->next) {
+        if (mir_type_has_inv(mod, g->type))
+            collect_structs_from_type(mod, g->type, &structs, 0);
+    }
+    for (uint32_t k = 0; k < structs.count; ++k) {
+        const MirStruct *s = mir_find_struct(mod, structs.items[k]);
+        if (s && s->inv_expr)
+            collect_spec_refs_in_expr(arena, mod, s->inv_expr, &spec_bodies);
+    }
     if (spec_bodies.count > 0) {
+        for (uint32_t k = 0; k < spec_bodies.count; ++k) {
+            const MirFunc *sf = mir_find_func(mod, spec_bodies.items[k]);
+            if (!sf) continue;
+            for (uint32_t bi = 0; bi < sf->block_count; ++bi) {
+                for (uint32_t ii = 0; ii < sf->blocks[bi].inst_count; ++ii) {
+                    const MirInst *in = &sf->blocks[bi].insts[ii];
+                    if (in->op == MIR_OP_CALL && in->callee_name) {
+                        const MirFunc *sub = mir_find_func(mod, in->callee_name);
+                        if (sub && sub->assurance.is_spec_fn)
+                            strvec_push_unique(&spec_bodies, sub->name);
+                    }
+                }
+            }
+        }
         if (spec_bodies.count > 1) qsort(spec_bodies.items, spec_bodies.count, sizeof(spec_bodies.items[0]), cmp_cstr_ptr);
         fprintf(f, "---SPEC_FN_BODIES---\n");
         for (uint32_t k = 0; k < spec_bodies.count; ++k) {
@@ -1483,10 +1510,6 @@ static void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFun
     }
 
     /* Include global structs carrying @inv referenced by this function. */
-    for (const MirGlobal *g = mod->globals; g; g = g->next) {
-        if (mir_type_has_inv(mod, g->type))
-            collect_structs_from_type(mod, g->type, &structs, 0);
-    }
     if (structs.count > 1) qsort(structs.items, structs.count, sizeof(structs.items[0]), cmp_cstr_ptr);
     fprintf(f, "---STRUCTS---\n");
     for (uint32_t k = 0; k < structs.count; ++k) {
@@ -1913,6 +1936,10 @@ static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
         return dx_node_runtime_evaluable(n->lhs, depth + 1);
     case DX_INDEX:
         return 0;
+    case DX_ITE:
+        return dx_node_runtime_evaluable(n->cond, depth + 1) &&
+               dx_node_runtime_evaluable(n->lhs, depth + 1) &&
+               dx_node_runtime_evaluable(n->rhs, depth + 1);
     case DX_UNOP:
         return dx_node_runtime_evaluable(n->lhs, depth + 1);
     case DX_BINOP:

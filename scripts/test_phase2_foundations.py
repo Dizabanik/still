@@ -424,6 +424,144 @@ pub fn i32 sort4_dup(i32 a0, i32 a1, i32 a2, i32 a3, mut i32 o0, mut i32 o1, mut
     print("  [ok] math_int (QF_LIA), bsearch4/bsearch8 (QF_BV scalarized), in-place sort4_arr + sort4_perm (exact 24-way bijection)")
 
 
+def test_spec_fn_calls_in_contracts(td: Path):
+    # 1. Branching pure spec fn callable from @ensures in both Z3 and Vir CPC+Ethos
+    clamp = """
+spec fn i32 clamp_pos(i32 x) {
+    if (x < 0) { return 0; }
+    return x;
+}
+@no_abort
+@ensures(ret == clamp_pos(x))
+pub fn i32 run_clamp(i32 x) {
+    if (x < 0) { return 0; }
+    return x;
+}
+"""
+    assert run_still(td, "spec_clamp.wky", clamp, ["--verify-contracts", "--no-vc-cache"]).returncode == 0
+    rv = run_still(td, "spec_clamp.wky", clamp, ["--vir-check"])
+    assert rv.returncode == 0 and "vir: PASS" in rv.stdout, (rv.stdout, rv.stderr)
+
+    clamp_wrong = """
+spec fn i32 clamp_pos(i32 x) {
+    if (x < 0) { return 0; }
+    return x;
+}
+@no_abort
+@ensures(ret == clamp_pos(x))
+pub fn i32 bad_clamp(i32 x) { return x; }
+"""
+    rb = run_still(td, "spec_clamp_bad.wky", clamp_wrong, ["--verify-contracts", "--no-vc-cache"])
+    assert rb.returncode != 0 and "[false_claim]" in rb.stderr, (rb.stdout, rb.stderr)
+
+    # 2. Definedness checks propagate inside spec fn branches (guarded passes, unguarded fails)
+    sdiv_ok = """
+spec fn i32 safe_div_spec(i32 a, i32 b) {
+    if (b != 0 && !(a == -2147483648 && b == -1)) { return a / b; }
+    return 0;
+}
+@no_abort
+@ensures(ret == safe_div_spec(a, b))
+pub fn i32 safe_div(i32 a, i32 b) {
+    if (b != 0 && !(a == -2147483648 && b == -1)) { return a / b; }
+    return 0;
+}
+"""
+    assert run_still(td, "spec_sdiv_ok.wky", sdiv_ok, ["--verify-contracts", "--no-vc-cache"]).returncode == 0
+    sdiv_bad = """
+spec fn i32 bad_div_spec(i32 a, i32 b) { return a / b; }
+@no_abort
+@ensures(ret == bad_div_spec(a, b))
+pub fn i32 bad_div(i32 a, i32 b) {
+    if (b == 0) { return 0; }
+    if (a == -2147483648 && b == -1) { return 0; }
+    return a / b;
+}
+"""
+    rd = run_still(td, "spec_sdiv_bad.wky", sdiv_bad, ["--verify-contracts", "--no-vc-cache"])
+    assert rd.returncode != 0 and ("overflow" in rd.stderr or "may be zero" in rd.stderr), (rd.stdout, rd.stderr)
+
+    # 3. Aggregate spec fn predicate `is_sorted4(post(a))` in both Z3 and Vir
+    s4_spec = """
+spec fn bool is_sorted4([4]i32 a) {
+    return a[0] <= a[1] && a[1] <= a[2] && a[2] <= a[3];
+}
+@total
+@no_abort
+@ensures(is_sorted4(post(a)))
+pub fn i32 sort4(mut [4]i32 a) {
+    if (a[0] > a[1]) { i32 t = a[0]; a[0] = a[1]; a[1] = t; }
+    if (a[2] > a[3]) { i32 t = a[2]; a[2] = a[3]; a[3] = t; }
+    if (a[0] > a[2]) { i32 t = a[0]; a[0] = a[2]; a[2] = t; }
+    if (a[1] > a[3]) { i32 t = a[1]; a[1] = a[3]; a[3] = t; }
+    if (a[1] > a[2]) { i32 t = a[1]; a[1] = a[2]; a[2] = t; }
+    return 0;
+}
+"""
+    assert run_still(td, "spec_s4.wky", s4_spec, ["--verify-contracts", "--no-vc-cache"]).returncode == 0
+    rs4v = run_still(td, "spec_s4.wky", s4_spec, ["--vir-check"])
+    assert rs4v.returncode == 0 and "vir: PASS" in rs4v.stdout, (rs4v.stdout, rs4v.stderr)
+
+    # 4. Nested spec fn + transitive VC cache invalidation + @fuel recursion + non-spec bans
+    nested_v1 = """
+spec fn u32 dbl(u32 x) { return x + x; }
+spec fn u32 quad(u32 x) { return dbl(dbl(x)); }
+@no_abort
+@requires(x < 100)
+@ensures(ret == quad(x))
+pub fn u32 f(u32 x) { return x * 4; }
+"""
+    cache_dir = td / "vc_cache"
+    nested_v2 = nested_v1.replace("return x + x;", "return x + x + 1;")
+    assert run_still(td, "spec_nested.wky", nested_v1, ["--verify-contracts", f"--vc-cache-dir={cache_dir}"]).returncode == 0
+    rn2 = run_still(td, "spec_nested.wky", nested_v2, ["--verify-contracts", f"--vc-cache-dir={cache_dir}"])
+    assert rn2.returncode != 0 and "[false_claim]" in rn2.stderr, (rn2.stdout, rn2.stderr)
+
+    fuel_ok = """
+@fuel(5)
+spec fn u32 fact(u32 n) decreases n {
+    if (n <= 1) { return 1; }
+    return n * fact(n - 1);
+}
+@no_abort
+@ensures(ret == fact(4))
+pub fn u32 f4() { return 24; }
+"""
+    assert run_still(td, "spec_fuel_ok.wky", fuel_ok, ["--verify-contracts", "--no-vc-cache"]).returncode == 0
+    fuel_bad = """
+@fuel(2)
+spec fn u32 fact(u32 n) decreases n {
+    if (n <= 1) { return 1; }
+    return n * fact(n - 1);
+}
+@no_abort
+@ensures(ret == fact(n))
+pub fn u32 fn_sym(u32 n) { return 1; }
+"""
+    rfb = run_still(td, "spec_fuel_bad.wky", fuel_bad, ["--verify-contracts", "--no-vc-cache"])
+    assert rfb.returncode != 0 and "fuel" in rfb.stderr, (rfb.stdout, rfb.stderr)
+
+    non_spec = """
+pub fn i32 helper(i32 x) { return x; }
+@no_abort
+@ensures(ret == helper(x))
+pub fn i32 caller(i32 x) { return x; }
+"""
+    rns = run_still(td, "spec_non_spec.wky", non_spec, ["--verify-contracts", "--no-vc-cache"])
+    assert rns.returncode != 0 and "forbidden" in rns.stderr, (rns.stdout, rns.stderr)
+
+    proof_ban = """
+proof fn bool lem(i32 x) { return x == x; }
+@no_abort
+@ensures(lem(x))
+pub fn i32 caller(i32 x) { return x; }
+"""
+    rpb = run_still(td, "spec_proof_ban.wky", proof_ban, ["--verify-contracts", "--no-vc-cache"])
+    assert rpb.returncode != 0 and "forbidden" in rpb.stderr, (rpb.stdout, rpb.stderr)
+
+    print("  [ok] spec fn calls in contracts (DX_ITE, definedness, aggregates, nested cache invalidation, @fuel, bans)")
+
+
 def main():
     print("Running Phase 2 foundations & exit examples suite...")
     with tempfile.TemporaryDirectory(prefix="wky-p2f-") as d:
@@ -431,6 +569,7 @@ def main():
         test_spec_and_proof_fns(td)
         test_outcome_call_sites_and_lean_export(td)
         test_math_int_and_phase2_exit_examples(td)
+        test_spec_fn_calls_in_contracts(td)
     print("Phase 2 foundations & exit examples tests PASSED!")
 
 
