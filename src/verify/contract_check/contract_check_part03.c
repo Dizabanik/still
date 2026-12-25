@@ -1,0 +1,772 @@
+#include "contract_check_internal.h"
+
+/* Returns: 1 = verified cache HIT (and populates cand_proved & cand_proved_req), 0 = MISS, -1 = TAMPERED/CORRUPT (fail-closed). */
+int vc_cache_try_load(const char *cache_dir, const char *key_hex,
+                             const MirModule *mod, const MirFunc *fn,
+                             uint32_t total_insts,
+                             unsigned char *cand_proved,
+                             unsigned char *cand_proved_req,
+                             int *cand_depth_proved,
+                             char proof_digest_out[65],
+                             char *err_buf, size_t err_cap) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.wvc", cache_dir, key_hex);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0; /* normal cache miss */
+
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz <= 0 || fsz > 1024 * 1024) {
+        fclose(f);
+        snprintf(err_buf, err_cap, "VC cache shard integrity FAILED (invalid size in '%s')", path);
+        return -1;
+    }
+    char *raw = malloc((size_t)fsz + 1);
+    if (!raw) { fclose(f); return 0; }
+    size_t got = fread(raw, 1, (size_t)fsz, f);
+    fclose(f);
+    raw[got] = '\0';
+
+    /* Locate `mac=` line at end and authenticate all preceding bytes + key_hex. */
+    char *mac_line = strstr(raw, "\nmac=");
+    if (!mac_line) {
+        free(raw);
+        snprintf(err_buf, err_cap, "VC cache shard integrity FAILED (missing MAC in '%s')", path);
+        return -1;
+    }
+    size_t payload_len = (size_t)(mac_line - raw) + 1; /* include trailing '\n' before mac= */
+    char file_mac[128] = "";
+    {
+        const char *mp = mac_line + 5;
+        size_t mi = 0;
+        while (mp[mi] && mp[mi] != '\n' && mp[mi] != '\r' && mi + 1 < sizeof(file_mac)) {
+            file_mac[mi] = mp[mi];
+            mi++;
+        }
+        file_mac[mi] = '\0';
+    }
+    if (!is_valid_hex64(file_mac)) {
+        free(raw);
+        snprintf(err_buf, err_cap, "VC cache shard integrity FAILED (malformed MAC in '%s')", path);
+        return -1;
+    }
+    char *auth_buf = malloc(payload_len + 65);
+    if (!auth_buf) { free(raw); return 0; }
+    memcpy(auth_buf, raw, payload_len);
+    memcpy(auth_buf + payload_len, key_hex, 64);
+    char expect_mac[65];
+    still_sha256_hex((const unsigned char *)auth_buf, payload_len + 64, expect_mac);
+    free(auth_buf);
+    if (strcmp(expect_mac, file_mac) != 0) {
+        free(raw);
+        snprintf(err_buf, err_cap,
+                 "VC cache shard integrity FAILED (MAC mismatch / tampered shard '%s')", path);
+        return -1;
+    }
+
+    /* Parse and cross-check every pinned field. */
+    raw[payload_len] = '\0';
+    const char *expect_mode = mod->strict_cert ? "cvc5_cpc_ethos" : "z3_qfbv";
+    int saw_hdr = 0, saw_key = 0, saw_mode = 0, saw_ver = 0, saw_cpc = 0;
+    int saw_status = 0, saw_func = 0, saw_insts = 0, saw_mask = 0, saw_req_mask = 0, saw_proof = 0;
+    int saw_depth = 0;
+    if (cand_depth_proved) *cand_depth_proved = 0;
+    uint32_t expected_mask_bytes = (total_insts + 7u) / 8u;
+    if (cand_proved && total_insts) memset(cand_proved, 0, total_insts);
+    if (cand_proved_req && total_insts) memset(cand_proved_req, 0, total_insts);
+
+    char *cur = raw;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = '\0';
+        if (!strcmp(cur, "wky_vc_shard v3")) {
+            saw_hdr = 1;
+        } else if (!strncmp(cur, "depth_proved=", 13)) {
+            if (cand_depth_proved) *cand_depth_proved = (strcmp(cur + 13, "1") == 0);
+            if (strcmp(cur + 13, "0") != 0 && strcmp(cur + 13, "1") != 0) goto tamper;
+            saw_depth = 1;
+        } else if (!strncmp(cur, "key=", 4)) {
+            if (strcmp(cur + 4, key_hex) != 0) goto tamper;
+            saw_key = 1;
+        } else if (!strncmp(cur, "mode=", 5)) {
+            if (strcmp(cur + 5, expect_mode) != 0) goto tamper;
+            saw_mode = 1;
+        } else if (!strncmp(cur, "checker_ver=", 12)) {
+            if ((uint32_t)strtoul(cur + 12, NULL, 10) != WKY_MIR_CHECKER_VERSION) goto tamper;
+            saw_ver = 1;
+        } else if (!strncmp(cur, "cpc_tree=", 9)) {
+            if (strcmp(cur + 9, WKY_CPC_TREE_SHA256) != 0) goto tamper;
+            saw_cpc = 1;
+        } else if (!strncmp(cur, "status=", 7)) {
+            if (strcmp(cur + 7, "OK") != 0) goto tamper;
+            saw_status = 1;
+        } else if (!strncmp(cur, "func=", 5)) {
+            if (strcmp(cur + 5, fn->name) != 0) goto tamper;
+            saw_func = 1;
+        } else if (!strncmp(cur, "total_insts=", 12)) {
+            if ((uint32_t)strtoul(cur + 12, NULL, 10) != total_insts) goto tamper;
+            saw_insts = 1;
+        } else if (!strncmp(cur, "proof_digest=", 13)) {
+            if (!is_valid_hex64(cur + 13)) goto tamper;
+            if (proof_digest_out) {
+                memcpy(proof_digest_out, cur + 13, 64);
+                proof_digest_out[64] = '\0';
+            }
+            saw_proof = 1;
+        } else if (!strncmp(cur, "trap_free_hex=", 14)) {
+            const char *hx = cur + 14;
+            if (strlen(hx) != (size_t)expected_mask_bytes * 2u) goto tamper;
+            for (uint32_t bi = 0; bi < expected_mask_bytes; ++bi) {
+                int hi = hex_nibble(hx[bi * 2]);
+                int lo = hex_nibble(hx[bi * 2 + 1]);
+                if (hi < 0 || lo < 0) goto tamper;
+                unsigned char byte_val = (unsigned char)((hi << 4) | lo);
+                for (uint32_t bit = 0; bit < 8; ++bit) {
+                    uint32_t idx = bi * 8u + bit;
+                    if (idx < total_insts && cand_proved && (byte_val & (1u << bit)))
+                        cand_proved[idx] = 1;
+                }
+            }
+            saw_mask = 1;
+        } else if (!strncmp(cur, "req_free_hex=", 13)) {
+            const char *hx = cur + 13;
+            if (strlen(hx) != (size_t)expected_mask_bytes * 2u) goto tamper;
+            for (uint32_t bi = 0; bi < expected_mask_bytes; ++bi) {
+                int hi = hex_nibble(hx[bi * 2]);
+                int lo = hex_nibble(hx[bi * 2 + 1]);
+                if (hi < 0 || lo < 0) goto tamper;
+                unsigned char byte_val = (unsigned char)((hi << 4) | lo);
+                for (uint32_t bit = 0; bit < 8; ++bit) {
+                    uint32_t idx = bi * 8u + bit;
+                    if (idx < total_insts && cand_proved_req && (byte_val & (1u << bit)))
+                        cand_proved_req[idx] = 1;
+                }
+            }
+            saw_req_mask = 1;
+        }
+        if (!nl) break;
+        cur = nl + 1;
+    }
+
+    free(raw);
+    if (!saw_hdr || !saw_key || !saw_mode || !saw_ver || !saw_cpc ||
+        !saw_status || !saw_func || !saw_insts || !saw_mask || !saw_req_mask || !saw_proof || !saw_depth) {
+        snprintf(err_buf, err_cap, "VC cache shard integrity FAILED (incomplete fields in '%s')", path);
+        return -1;
+    }
+    return 1;
+
+tamper:
+    free(raw);
+    snprintf(err_buf, err_cap,
+             "VC cache shard integrity FAILED (field mismatch / tampered shard '%s')", path);
+    return -1;
+}
+
+int vc_cache_save(const char *cache_dir, const char *key_hex,
+                         const MirModule *mod, const MirFunc *fn,
+                         uint32_t total_insts,
+                         const unsigned char *cand_proved,
+                         const unsigned char *cand_proved_req,
+                         int depth_proved,
+                         const char proof_digest[65]) {
+    if (!vc_mkdir_p(cache_dir)) return 0;
+    const char *mode_s = mod->strict_cert ? "cvc5_cpc_ethos" : "z3_qfbv";
+    uint32_t mask_bytes = (total_insts + 7u) / 8u;
+    char *mask_hex = malloc((size_t)mask_bytes * 2u + 1u);
+    char *req_hex = malloc((size_t)mask_bytes * 2u + 1u);
+    if (!mask_hex || !req_hex) { free(mask_hex); free(req_hex); return 0; }
+    static const char hex[] = "0123456789abcdef";
+    int allow_flags = (!mod->draft_mode && !fn->assurance.is_draft);
+    for (uint32_t bi = 0; bi < mask_bytes; ++bi) {
+        unsigned char b = 0, rb = 0;
+        if (allow_flags) {
+            for (uint32_t bit = 0; bit < 8; ++bit) {
+                uint32_t idx = bi * 8u + bit;
+                if (idx < total_insts) {
+                    if (cand_proved && cand_proved[idx]) b |= (unsigned char)(1u << bit);
+                    if (cand_proved_req && cand_proved_req[idx]) rb |= (unsigned char)(1u << bit);
+                }
+            }
+        }
+        mask_hex[bi * 2]     = hex[(b >> 4) & 0xF];
+        mask_hex[bi * 2 + 1] = hex[b & 0xF];
+        req_hex[bi * 2]      = hex[(rb >> 4) & 0xF];
+        req_hex[bi * 2 + 1]  = hex[rb & 0xF];
+    }
+    mask_hex[mask_bytes * 2u] = '\0';
+    req_hex[mask_bytes * 2u] = '\0';
+
+    char *payload = NULL;
+    size_t psz = 0;
+    FILE *pf = open_memstream(&payload, &psz);
+    if (!pf) { free(mask_hex); free(req_hex); return 0; }
+    fprintf(pf,
+            "wky_vc_shard v3\n"
+            "key=%s\n"
+            "mode=%s\n"
+            "checker_ver=%u\n"
+            "cpc_tree=%s\n"
+            "status=OK\n"
+            "func=%s\n"
+            "total_insts=%u\n"
+            "trap_free_hex=%s\n"
+            "req_free_hex=%s\n"
+            "depth_proved=%d\n"
+            "proof_digest=%s\n",
+            key_hex, mode_s, WKY_MIR_CHECKER_VERSION, WKY_CPC_TREE_SHA256,
+            fn->name, total_insts, mask_hex, req_hex, depth_proved ? 1 : 0, proof_digest);
+    fclose(pf);
+    free(mask_hex);
+    free(req_hex);
+
+    char *auth_buf = malloc(psz + 65);
+    if (!auth_buf) { free(payload); return 0; }
+    memcpy(auth_buf, payload, psz);
+    memcpy(auth_buf + psz, key_hex, 64);
+    char mac_hex[65];
+    still_sha256_hex((const unsigned char *)auth_buf, psz + 64, mac_hex);
+    free(auth_buf);
+
+    char final_path[1024], tmp_path[1100];
+    snprintf(final_path, sizeof(final_path), "%s/%s.wvc", cache_dir, key_hex);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.%s.tmp.%ld", cache_dir, key_hex, (long)getpid());
+    FILE *wf = fopen(tmp_path, "wb");
+    if (!wf) { free(payload); return 0; }
+    int ok = (fwrite(payload, 1, psz, wf) == psz) &&
+             (fprintf(wf, "mac=%s\n", mac_hex) > 0);
+    if (fclose(wf) != 0) ok = 0;
+    free(payload);
+    if (!ok) { unlink(tmp_path); return 0; }
+    if (rename(tmp_path, final_path) != 0) { unlink(tmp_path); return 0; }
+    return 1;
+}
+
+char *dx_to_smt_str(Arena *arena, const DxNode *n,
+                           const DxSubst *substs, uint32_t subst_cnt) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mf = open_memstream(&buf, &sz);
+    if (!mf) return "false";
+    dx_emit_smt(mf, n, "v_", substs, subst_cnt);
+    fclose(mf);
+    char *res = arena_strdup(arena, buf);
+    free(buf);
+    return res;
+}
+
+char *dx_to_smt_measure66_str(Arena *arena, const DxNode *n,
+                                     const DxSubst *substs, uint32_t subst_cnt) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mf = open_memstream(&buf, &sz);
+    if (!mf) return "(_ bv0 66)";
+    dx_emit_smt_measure66(mf, n, "v_", substs, subst_cnt);
+    fclose(mf);
+    char *res = arena_strdup(arena, buf);
+    free(buf);
+    return res;
+}
+
+int dx_refs_all_bound(const DxNode *n, const DxSubst *substs, uint32_t subst_cnt) {
+    uint32_t cap = 64, cnt = 0;
+    const char **refs = malloc(sizeof(*refs) * cap);
+    if (!refs) return 0;
+    /* Collect all refs dynamically via helper closure (grow up to 4096). */
+    while (1) {
+        cnt = 0;
+        dx_collect_all_refs(n, refs, &cnt, cap);
+        if (cnt < cap) break;
+        if (cap >= 65536u) { free(refs); return 0; }
+        cap *= 2;
+        const char **nr = realloc(refs, sizeof(*nr) * cap);
+        if (!nr) { free(refs); return 0; }
+        refs = nr;
+    }
+    int ok = 1;
+    for (uint32_t r = 0; r < cnt; ++r) {
+        int found = 0;
+        for (uint32_t s = 0; s < subst_cnt; ++s) {
+            if (!strcmp(substs[s].name, refs[r])) { found = 1; break; }
+        }
+        if (!found) { ok = 0; break; }
+    }
+    free(refs);
+    return ok;
+}
+
+int contract_scalar_arr_info(const MirType *t, uint64_t *len_out, DxSort *elem_sort_out) {
+    if (!t || t->kind != MIR_TY_ARRAY || !t->inner ||
+        t->array_len == 0 || t->array_len > CONTRACT_SCALAR_ARR_MAX)
+        return 0;
+    DxSort es;
+    if (!contract_val_sort(t->inner, &es) ||
+        (es.kind != DX_SORT_BV && es.kind != DX_SORT_BOOL && es.kind != DX_SORT_FLOAT))
+        return 0;
+    if (len_out) *len_out = t->array_len;
+    if (elem_sort_out) *elem_sort_out = es;
+    return 1;
+}
+
+int contract_arr_all_valid(const SymVal *astate, const ScalarArr *sa) {
+    for (uint64_t k = 0; k < sa->len; ++k)
+        if (!astate[sa->elem_off + k].valid) return 0;
+    return 1;
+}
+
+const char *const *clone_arr_state_syms(Arena *arena, const SymVal *astate, const ScalarArr *sa) {
+    const char **cp = arena_alloc(arena, sizeof(*cp) * sa->len);
+    for (uint64_t k = 0; k < sa->len; ++k) cp[k] = astate[sa->elem_off + k].sym;
+    return cp;
+}
+
+const char *const *clone_arr_entry_syms(Arena *arena, const ScalarArr *sa) {
+    const char **cp = arena_alloc(arena, sizeof(*cp) * sa->len);
+    for (uint64_t k = 0; k < sa->len; ++k) cp[k] = sa->entry_elems[k];
+    return cp;
+}
+
+int build_loop_substs(Arena *arena, uint32_t lc,
+                             const NaturalLoop *lp,
+                             const SymVal *state,
+                             const TrackedField *tfields, uint32_t tf_count,
+                             const SymVal *fstate,
+                             const ScalarArr *sarrs, uint32_t sa_count,
+                             const SymVal *astate,
+                             const DxNode *target_node,
+                             SubstVec *sv_out) {
+    sv_out->count = 0;
+    for (uint32_t k = 0; k < lp->lvar_cnt; ++k) {
+        uint32_t lid = lp->lvar_local_ids[k];
+        if (lid >= lc) continue;
+        int sai = find_scalar_arr(sarrs, sa_count, lid);
+        if (sai >= 0) {
+            if (contract_arr_all_valid(astate, &sarrs[sai])) {
+                substvec_push_arr(sv_out, lp->lvars[k].name,
+                                  clone_arr_state_syms(arena, astate, &sarrs[sai]),
+                                  sarrs[sai].len, sarrs[sai].elem_sort);
+            }
+            continue;
+        }
+        if (state[lid].valid) {
+            const char *cs = coerce_sym_bv(arena, state[lid], lp->lvars[k].sort);
+            if (cs) substvec_push(sv_out, lp->lvars[k].name, cs, lp->lvars[k].sort);
+        }
+        for (uint32_t fi = 0; fi < tf_count; ++fi) {
+            if (tfields[fi].local_id != lid || tfields[fi].has_elem_idx || !fstate[fi].valid) continue;
+            substvec_push(sv_out,
+                          fmt_arena(arena, "%s__%s", lp->lvars[k].name, tfields[fi].field_name),
+                          fstate[fi].sym, tfields[fi].sort);
+        }
+    }
+    return dx_refs_all_bound(target_node, sv_out->subs, sv_out->count);
+}
+
+static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
+    if (!n || depth > 64) return 0;
+    if (n->is_post) return 0;
+    switch (n->kind) {
+    case DX_BOOL:
+    case DX_INT:
+    case DX_VAR:
+        return 1;
+    case DX_FIELD:
+        return dx_node_runtime_evaluable(n->lhs, depth + 1);
+    case DX_INDEX:
+        return 0;
+    case DX_ITE:
+        return dx_node_runtime_evaluable(n->cond, depth + 1) &&
+               dx_node_runtime_evaluable(n->lhs, depth + 1) &&
+               dx_node_runtime_evaluable(n->rhs, depth + 1);
+    case DX_UNOP:
+        return dx_node_runtime_evaluable(n->lhs, depth + 1);
+    case DX_BINOP:
+        return dx_node_runtime_evaluable(n->lhs, depth + 1) &&
+               dx_node_runtime_evaluable(n->rhs, depth + 1);
+    }
+    return 0;
+}
+
+static int struct_inv_runtime_evaluable(Arena *arena, const MirModule *mod,
+                                        const MirStruct *s, int depth) {
+    if (!s || depth > 32 || s->is_opaque) return 1;
+    if (s->inv_expr && s->inv_expr[0]) {
+        DxVarVec vars = {0};
+        for (uint32_t fi = 0; fi < s->field_count; ++fi) {
+            DxSort fs;
+            if (!contract_val_sort(s->fields[fi].type, &fs)) continue;
+            dxvarvec_push(&vars, (DxVar){ .name = s->fields[fi].name, .sort = fs, .mir_type = s->fields[fi].type });
+        }
+        DxNode *inv = NULL;
+        int esc = 0;
+        char err[256] = "";
+        int ok = dx_parse_and_check(arena, mod, s->inv_expr, vars.items, vars.count, 0, 0, 1,
+                                    &inv, NULL, &esc, err, sizeof(err)) &&
+                 dx_node_runtime_evaluable(inv, 0);
+        free(vars.items);
+        if (!ok) return 0;
+    }
+    for (uint32_t fi = 0; fi < s->field_count; ++fi) {
+        const MirType *ft = s->fields[fi].type;
+        if (ft && ft->kind == MIR_TY_STRUCT) {
+            if (!struct_inv_runtime_evaluable(arena, mod, mir_find_struct(mod, ft->name), depth + 1))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+int wky_mir_func_requires_is_runtime_evaluable(Arena *arena, const MirModule *mod, const MirFunc *fn) {
+    if (!mod || !fn) return 1;
+    if (fn->requires_expr && fn->requires_expr[0]) {
+        DxVarVec vars = {0};
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            DxSort ps;
+            if (!contract_val_sort(fn->params[pi].type, &ps)) continue;
+            dxvarvec_push(&vars, (DxVar){ .name = fn->params[pi].name, .sort = ps, .mir_type = fn->params[pi].type });
+        }
+        DxNode *req = NULL;
+        int esc = 0;
+        char err[256] = "";
+        int ok = dx_parse_and_check(arena, mod, fn->requires_expr, vars.items, vars.count, 0, 0, 1,
+                                    &req, NULL, &esc, err, sizeof(err)) &&
+                 dx_node_runtime_evaluable(req, 0);
+        free(vars.items);
+        if (!ok) return 0;
+    }
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        if (fn->params[pi].mode == MIR_MODE_OUT) continue;
+        const MirType *pt = fn->params[pi].type;
+        if (pt && (pt->kind == MIR_TY_VIEW_REF || pt->kind == MIR_TY_OWNER || pt->kind == MIR_TY_HEAP))
+            pt = pt->inner;
+        if (pt && pt->kind == MIR_TY_STRUCT) {
+            if (!struct_inv_runtime_evaluable(arena, mod, mir_find_struct(mod, pt->name), 0))
+                return 0;
+        } else if (pt && pt->kind == MIR_TY_ARRAY && pt->inner && pt->inner->kind == MIR_TY_STRUCT) {
+            if (mir_type_has_inv(mod, pt)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int parse_struct_inv_node(Arena *arena, const MirModule *mod, const MirStruct *s,
+                                 DxNode **out, char *err_buf, size_t err_cap) {
+    *out = NULL;
+    if (!s || !s->inv_expr || !s->inv_expr[0] || s->is_opaque) return 1;
+    DxVarVec vars = {0};
+    for (uint32_t fi = 0; fi < s->field_count; ++fi) {
+        DxSort fs;
+        if (!contract_val_sort(s->fields[fi].type, &fs)) continue;
+        dxvarvec_push(&vars, (DxVar){ .name = s->fields[fi].name, .sort = fs, .mir_type = s->fields[fi].type });
+    }
+    int esc = 0;
+    int ok = dx_parse_and_check(arena, mod, s->inv_expr, vars.items, vars.count, 0, 0, 1,
+                                out, NULL, &esc, err_buf, err_cap);
+    free(vars.items);
+    if (!ok) return 0;
+    if (dx_has_post(*out)) {
+        snprintf(err_buf, err_cap, "struct '%s' @inv(...) cannot use post(...)", s->name);
+        return 0;
+    }
+    return 1;
+}
+
+/* Returns 1 if every applicable @inv obligation was emitted/assumed,
+ * 0 if any @inv could not be statically checked/assumed (fail-closed for caller proof flag). */
+int emit_local_inv(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                          FILE *df, Obligation **obs_p, uint32_t *ob_cnt_p, uint32_t *ob_cap_p,
+                          const char *pc_sym, uint32_t lid, const MirType *ty,
+                          int has_elem_idx, uint64_t elem_idx,
+                          const TrackedField *tfields, uint32_t tf_count,
+                          const SymVal *fstate, int is_assume,
+                          uint32_t line, uint32_t col, const char *ctx_desc) {
+    if (!ty || !mir_type_has_inv(mod, ty)) return 1;
+    if (ty->kind == MIR_TY_VIEW_REF || ty->kind == MIR_TY_OWNER || ty->kind == MIR_TY_HEAP) {
+        return emit_local_inv(arena, mod, fn, df, obs_p, ob_cnt_p, ob_cap_p, pc_sym,
+                              lid, ty->inner, has_elem_idx, elem_idx, tfields, tf_count, fstate,
+                              is_assume, line, col, ctx_desc);
+    }
+    if (ty->kind == MIR_TY_ARRAY && ty->inner && mir_type_has_inv(mod, ty->inner)) {
+        if (has_elem_idx || ty->array_len > 64) {
+            if (!is_assume) {
+                if (*ob_cnt_p == *ob_cap_p) {
+                    uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                    Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                    if (!no) abort();
+                    *obs_p = no; *ob_cap_p = nc;
+                }
+                (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                    .pc = pc_sym, .cond = "false", .line = line, .col = col,
+                    .kind = "invariant", .expr = "array element @inv",
+                    .desc = fmt_arena(arena, "cannot statically verify @inv on large/nested array in %s (fail-closed)", ctx_desc),
+                    .hint = "use a smaller fixed-size array (<= 64) or check invariants per element"
+                };
+            }
+            return 0;
+        }
+        int all_ok = 1;
+        for (uint64_t ei = 0; ei < ty->array_len; ++ei) {
+            if (!emit_local_inv(arena, mod, fn, df, obs_p, ob_cnt_p, ob_cap_p, pc_sym,
+                                lid, ty->inner, 1, ei, tfields, tf_count, fstate,
+                                is_assume, line, col, ctx_desc))
+                all_ok = 0;
+        }
+        return all_ok;
+    }
+    if (ty->kind != MIR_TY_STRUCT || !ty->name) return 1;
+    const MirStruct *s = mir_find_struct(mod, ty->name);
+    if (!s || s->is_opaque) return 1;
+    int all_ok = 1;
+    if (s->inv_expr && s->inv_expr[0]) {
+        DxNode *inv_n = NULL;
+        char ierr[256] = "";
+        int ok = parse_struct_inv_node(arena, mod, s, &inv_n, ierr, sizeof(ierr));
+        if (!ok) {
+            if (!is_assume) {
+                if (*ob_cnt_p == *ob_cap_p) {
+                    uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                    Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                    if (!no) abort();
+                    *obs_p = no; *ob_cap_p = nc;
+                }
+                (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                    .pc = pc_sym, .cond = "false", .line = line, .col = col,
+                    .kind = "invariant", .expr = s->inv_expr,
+                    .desc = fmt_arena(arena, "invalid struct '%s' @inv(%s): %s", s->name, s->inv_expr, ierr),
+                    .hint = "write @inv(...) using the struct's scalar field names"
+                };
+            }
+            return 0;
+        }
+        SubstVec sv = {0};
+        for (uint32_t fi = 0; fi < s->field_count; ++fi) {
+            int tfi = find_tracked_field_elem(tfields, tf_count, lid, fi, has_elem_idx, elem_idx);
+            if (tfi >= 0 && fstate[tfi].valid) {
+                substvec_push(&sv, s->fields[fi].name, fstate[tfi].sym, fstate[tfi].sort);
+            }
+        }
+        int bound = dx_refs_all_bound(inv_n, sv.subs, sv.count);
+        if (bound) {
+            char *inv_smt = dx_to_smt_str(arena, inv_n, sv.subs, sv.count);
+            if (is_assume) {
+                fprintf(df, "(assert (=> %s %s))\n", pc_sym, inv_smt);
+            } else {
+                if (*ob_cnt_p == *ob_cap_p) {
+                    uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                    Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                    if (!no) abort();
+                    *obs_p = no; *ob_cap_p = nc;
+                }
+                (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                    .pc = pc_sym, .cond = inv_smt, .line = line, .col = col,
+                    .kind = "invariant", .expr = s->inv_expr,
+                    .desc = fmt_arena(arena, "struct '%s' invariant @inv(%s) may be violated (%s)",
+                                      s->name, s->inv_expr, ctx_desc),
+                    .hint = "restore or establish the struct @inv(...) before construction completes, calls, or returns"
+                };
+            }
+        } else {
+            all_ok = 0;
+            if (!is_assume) {
+                if (*ob_cnt_p == *ob_cap_p) {
+                    uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                    Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                    if (!no) abort();
+                    *obs_p = no; *ob_cap_p = nc;
+                }
+                (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                    .pc = pc_sym, .cond = "false", .line = line, .col = col,
+                    .kind = "invariant", .expr = s->inv_expr,
+                    .desc = fmt_arena(arena, "struct '%s' invariant @inv(%s) references unmodeled state (%s, fail-closed)",
+                                      s->name, s->inv_expr, ctx_desc),
+                    .hint = "initialize all @inv(...) fields with modeled scalar expressions"
+                };
+            }
+        }
+        substvec_free(&sv);
+    }
+    /* Nested struct field invariants are checked at nested FINISH_STRUCT;
+     * mark all_ok = 0 when a struct contains an un-inlined nested @inv field
+     * so callers keep runtime entry checks until nested field paths are flattened. */
+    for (uint32_t fi = 0; fi < s->field_count; ++fi) {
+        if (mir_type_has_inv(mod, s->fields[fi].type)) {
+            all_ok = 0;
+            break;
+        }
+    }
+    return all_ok;
+}
+
+const char *resolve_sym_idx64(Arena *arena, uint32_t lc, const SymVal *state,
+                                     const MirSymExpr *ix) {
+    if (!ix) return NULL;
+    if (ix->kind == MIR_SYM_CONST && ix->value >= 0)
+        return fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)ix->value);
+    if ((ix->kind == MIR_SYM_LOCAL || ix->kind == MIR_SYM_AFFINE) &&
+        ix->local_id < lc && state[ix->local_id].valid) {
+        DxSort u64s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        const char *isym = coerce_sym_bv(arena, state[ix->local_id], u64s);
+        if (!isym) return NULL;
+        if (ix->kind == MIR_SYM_AFFINE) {
+            if (ix->scale != 1)
+                isym = fmt_arena(arena, "(bvmul %s (_ bv%llu 64))",
+                                 isym, (unsigned long long)(uint64_t)ix->scale);
+            if (ix->value != 0)
+                isym = fmt_arena(arena, "(bvadd %s (_ bv%llu 64))",
+                                 isym, (unsigned long long)(uint64_t)ix->value);
+        }
+        return isym;
+    }
+    return NULL;
+}
+
+void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                                FILE *df, Obligation **obs_p, uint32_t *ob_cnt_p, uint32_t *ob_cap_p,
+                                const char *pc_sym, const NaturalLoop *blp,
+                                const SymVal *state,
+                                const TrackedField *tfields, uint32_t tf_count,
+                                const SymVal *fstate,
+                                const ScalarArr *sarrs, uint32_t sa_count,
+                                const SymVal *astate,
+                                int check_total, uint32_t bln, uint32_t col,
+                                char *err_buf, size_t err_cap) {
+    uint32_t lc = fn->local_count;
+    #define BE_PUSH_OB(cond_s, knd, ex, dsc, hnt) do { \
+        fflush(df); \
+        long _bep = ftell(df); \
+        if (*ob_cnt_p == *ob_cap_p) { \
+            uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32; \
+            Obligation *no = realloc(*obs_p, sizeof(*no) * nc); \
+            if (!no) abort(); \
+            *obs_p = no; *ob_cap_p = nc; \
+        } \
+        (*obs_p)[(*ob_cnt_p)++] = (Obligation){ \
+            .pc = pc_sym, .cond = (cond_s), .line = bln, .col = col, \
+            .kind = (knd), .expr = (ex), .desc = (dsc), .hint = (hnt), \
+            .decl_len = (_bep > 0) ? (size_t)_bep : 0 }; \
+    } while (0)
+
+    if (blp->kind == LOOP_ANNOTATED) {
+        SubstVec bsv = {0};
+        if (build_loop_substs(arena, lc, blp, state, tfields, tf_count, fstate,
+                              sarrs, sa_count, astate, blp->inv_node, &bsv)) {
+            DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
+            dx_collect_definedness(arena, blp->inv_node, "v_", bsv.subs, bsv.count, "true", &ldefs, &ldcnt);
+            for (uint32_t di = 0; di < ldcnt; ++di) {
+                if (*ob_cnt_p == *ob_cap_p) {
+                    uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                    Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                    if (no) { *obs_p = no; *ob_cap_p = nc; }
+                }
+                const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
+                                      ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, ldefs[di].guard_smt);
+                if (*ob_cnt_p < *ob_cap_p)
+                    (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                        .pc = gpc, .cond = ldefs[di].smt_pred, .line = bln, .col = col,
+                        .kind = ldefs[di].kind, .expr = blp->inv_expr,
+                        .desc = fmt_arena(arena, "%s (loop @invariant(%s))", ldefs[di].desc, blp->inv_expr),
+                        .hint = "guard division/modulo/shift/index inside loop @invariant(...)"
+                    };
+            }
+            char *inv_b = dx_to_smt_str(arena, blp->inv_node, bsv.subs, bsv.count);
+            BE_PUSH_OB(inv_b, "loop_invariant", blp->inv_expr,
+                       fmt_arena(arena, "loop @invariant(%s) may not be preserved on back-edge", blp->inv_expr),
+                       "strengthen @invariant(...) or fix loop body mutations");
+        } else {
+            BE_PUSH_OB("false", "loop_invariant", blp->inv_expr,
+                       fmt_arena(arena, "loop @invariant(%s) references unmodeled state on back-edge", blp->inv_expr),
+                       "keep all invariant variables modeled inside the loop body");
+        }
+        substvec_free(&bsv);
+
+        /* Check struct @inv on loop-modified locals before returning to loop header. */
+        for (uint32_t li = 0; li < lc; ++li) {
+            if (blp->mod_locals[li] && mir_type_has_inv(mod, fn->locals[li].type)) {
+                (void)emit_local_inv(arena, mod, fn, df, obs_p, ob_cnt_p, ob_cap_p, pc_sym,
+                                     li, fn->locals[li].type, 0, 0, tfields, tf_count, fstate,
+                                     0, bln, col, "loop back-edge");
+            }
+        }
+
+        if (blp->dec_tuple.count > 0) {
+            int ok_dec = (blp->entry_dec_smt != NULL);
+            const char **back_smts = arena_alloc(arena, sizeof(const char *) * blp->dec_tuple.count);
+            for (uint32_t di = 0; di < blp->dec_tuple.count && ok_dec; ++di) {
+                SubstVec dsv = {0};
+                if (!blp->entry_dec_smt[di] ||
+                    !build_loop_substs(arena, lc, blp, state, tfields, tf_count, fstate,
+                                       sarrs, sa_count, astate, blp->dec_tuple.nodes[di], &dsv)) {
+                    ok_dec = 0;
+                } else {
+                    back_smts[di] = dx_to_smt_measure66_str(arena, blp->dec_tuple.nodes[di],
+                                                            dsv.subs, dsv.count);
+                }
+                substvec_free(&dsv);
+            }
+            if (!ok_dec) {
+                BE_PUSH_OB("false", "termination", blp->dec_expr,
+                           fmt_arena(arena, "loop @decreases(%s) could not be evaluated (fail-closed)", blp->dec_expr),
+                           "ensure all variables in @decreases(...) are modeled integers");
+            } else {
+                for (uint32_t di = 0; di < blp->dec_tuple.count; ++di) {
+                    BE_PUSH_OB(fmt_arena(arena, "(bvsge %s (_ bv0 66))", blp->entry_dec_smt[di]),
+                               "termination", blp->dec_expr,
+                               fmt_arena(arena, "loop @decreases(%s) may be negative", blp->dec_expr),
+                               "ensure the termination measure is >= 0 on every iteration");
+                    BE_PUSH_OB(fmt_arena(arena, "(bvsge %s (_ bv0 66))", back_smts[di]),
+                               "termination", blp->dec_expr,
+                               fmt_arena(arena, "loop @decreases(%s) becomes negative after iteration", blp->dec_expr),
+                               "ensure the termination measure stays >= 0 after each iteration");
+                }
+                const char *lex_lt = build_lex_lt_smt(arena, back_smts, blp->entry_dec_smt, blp->dec_tuple.count);
+                BE_PUSH_OB(lex_lt, "termination", blp->dec_expr,
+                           fmt_arena(arena, "loop @decreases(%s) does not strictly decrease", blp->dec_expr),
+                           "ensure each loop iteration strictly decreases the @decreases(...) measure lexicographically");
+            }
+            (void)err_buf; (void)err_cap;
+            return;
+        }
+    }
+    if ((blp->kind == LOOP_CANONICAL || (blp->kind == LOOP_ANNOTATED && blp->is_canon_total_ok)) &&
+        check_total && blp->canon_iv_entry_sym &&
+        blp->iv_local < lc && state[blp->iv_local].valid) {
+        DxSort ivs = state[blp->iv_local].sort;
+        if (ivs.kind == DX_SORT_BV && ivs.width > 0 && ivs.width < 66) {
+            const char *ext = ivs.is_signed ? "sign_extend" : "zero_extend";
+            uint32_t d = 66u - ivs.width;
+            BE_PUSH_OB(fmt_arena(arena, "(%s ((_ %s %u) %s) ((_ %s %u) %s))",
+                                 blp->step_const < 0 ? "bvslt" : "bvsgt",
+                                 ext, d, state[blp->iv_local].sym, ext, d, blp->canon_iv_entry_sym),
+                       "termination", "iv increases without wraparound",
+                       "counted loop induction variable may wrap around under @total",
+                       "bound the loop range so the step cannot overflow");
+        }
+    }
+    #undef BE_PUSH_OB
+}
+
+void emit_ob_decls_slice(FILE *f, const char *decls_and_defs,
+                                size_t full_len, size_t decl_len, int tighten_bv) {
+    size_t use_len = (decl_len > 0 && decl_len <= full_len) ? decl_len : full_len;
+    if (tighten_bv && use_len >= 20 && !strncmp(decls_and_defs, "(set-logic QF_UFBV)\n", 20)) {
+        char *tmp = malloc(use_len + 1u);
+        if (tmp) {
+            memcpy(tmp, decls_and_defs, use_len);
+            tmp[use_len] = '\0';
+            if (!strstr(tmp + 20, "(declare-fun ") &&
+                !strstr(tmp + 20, "FloatingPoint") &&
+                !strstr(tmp + 20, "Array") &&
+                !strstr(tmp + 20, " Int") &&
+                !strstr(tmp + 20, "fp.")) {
+                fputs("(set-logic QF_BV)\n", f);
+                fwrite(tmp + 20, 1, use_len - 20, f);
+                free(tmp);
+                return;
+            }
+            free(tmp);
+        }
+    }
+    fwrite(decls_and_defs, 1, use_len, f);
+}
+

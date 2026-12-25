@@ -1089,9 +1089,11 @@ pub fn i32 main() { return 0; }
     ]
     assert len(ops) >= 56, ops
     cov_md = (ROOT / "docs" / "compiler-and-toolchain" / "coverage-matrix.md").read_text()
-    cc_c = (ROOT / "src" / "verify" / "contract_check.c").read_text()
+    cc_files = sorted((ROOT / "src" / "verify" / "contract_check").glob("*.c"))
+    assert cc_files, "src/verify/contract_check/*.c not found"
+    cc_c = "\n".join(p.read_text() for p in cc_files)
     m_cov = re.search(r"static const WkyMirOpCoverage k_mir_cov\[\] = \{(.*?)\};", cc_c, re.S)
-    assert m_cov, "k_mir_cov[] not found in src/verify/contract_check.c"
+    assert m_cov, "k_mir_cov[] not found in src/verify/contract_check/*.c"
     cov_ops = re.findall(r"\{\s*(MIR_OP_[A-Z0-9_]+)\s*,", m_cov.group(1))
     assert cov_ops == ops, f"k_mir_cov[] order/set mismatch:\nexpected={ops}\nactual={cov_ops}"
     for op in ops:

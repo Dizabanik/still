@@ -1,0 +1,554 @@
+#include "mir_to_llvm_internal.h"
+
+void wky_cg_match_module_target(MirCodegen *cg, LLVMModuleRef linked) {
+    LLVMSetTarget(linked, LLVMGetTarget(cg->mod));
+    LLVMSetDataLayout(linked, LLVMGetDataLayoutStr(cg->mod));
+}
+
+static int link_embedded_io_runtime(MirCodegen *cg, char *err_buf, size_t err_cap) {
+    int needed = cg->mir->uses_print;
+    if (!needed) {
+        for (LLVMValueRef f = LLVMGetFirstFunction(cg->mod); f; f = LLVMGetNextFunction(f)) {
+            const char *nm = LLVMGetValueName(f);
+            if (nm && !strncmp(nm, "__wky_print_", 12) && !LLVMCountBasicBlocks(f)) {
+                needed = 1;
+                break;
+            }
+        }
+    }
+    if (!needed) return 1;
+    if (cg->opts && cg->opts->runtime_external) return 1;
+    LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRange(
+        (const char *)wky_runtime_bc, sizeof(wky_runtime_bc), "wky_runtime.bc", 0);
+    LLVMModuleRef rt_mod = NULL;
+    if (LLVMParseBitcodeInContext2(cg->ctx, buf, &rt_mod)) {
+        LLVMDisposeMemoryBuffer(buf);
+        set_err(err_buf, err_cap, "failed to parse embedded wky_runtime bitcode");
+        return 0;
+    }
+    LLVMDisposeMemoryBuffer(buf);
+    wky_cg_match_module_target(cg, rt_mod);
+    /* Record defined symbol names from rt_mod BEFORE linking so we can internalize
+     * them AFTER LLVMLinkModules2 (internalizing before linking prevents LLVM from
+     * resolving external declarations in cg->mod against rt_mod definitions). */
+    const char *rt_fns[64];
+    size_t rt_fn_cnt = 0;
+    const char *rt_globs[64];
+    size_t rt_glob_cnt = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(rt_mod); f; f = LLVMGetNextFunction(f)) {
+        if (LLVMCountBasicBlocks(f) && rt_fn_cnt < 64)
+            rt_fns[rt_fn_cnt++] = arena_strdup(cg->arena, LLVMGetValueName(f));
+    }
+    for (LLVMValueRef g = LLVMGetFirstGlobal(rt_mod); g; g = LLVMGetNextGlobal(g)) {
+        if (LLVMGetInitializer(g) && rt_glob_cnt < 64)
+            rt_globs[rt_glob_cnt++] = arena_strdup(cg->arena, LLVMGetValueName(g));
+    }
+    if (LLVMLinkModules2(cg->mod, rt_mod)) {
+        set_err(err_buf, err_cap, "failed to link embedded wky_runtime bitcode");
+        return 0;
+    }
+    for (size_t i = 0; i < rt_fn_cnt; ++i) {
+        LLVMValueRef f = LLVMGetNamedFunction(cg->mod, rt_fns[i]);
+        if (f && LLVMCountBasicBlocks(f)) LLVMSetLinkage(f, LLVMInternalLinkage);
+    }
+    for (size_t i = 0; i < rt_glob_cnt; ++i) {
+        LLVMValueRef g = LLVMGetNamedGlobal(cg->mod, rt_globs[i]);
+        if (g && LLVMGetInitializer(g)) LLVMSetLinkage(g, LLVMInternalLinkage);
+    }
+    return 1;
+}
+
+static int link_native_bitcode_files(MirCodegen *cg, char *err_buf, size_t err_cap) {
+    if (!cg->opts || !cg->opts->native_bitcode_count) return 1;
+    for (size_t i = 0; i < cg->opts->native_bitcode_count; ++i) {
+        const char *path = cg->opts->native_bitcode[i];
+        LLVMMemoryBufferRef bytes = NULL;
+        LLVMModuleRef lmod = NULL;
+        char *lerr = NULL;
+        if (LLVMCreateMemoryBufferWithContentsOfFile(path, &bytes, &lerr)) {
+            snprintf(err_buf, err_cap, "cannot read native bitcode '%s': %s", path, lerr ? lerr : "?");
+            if (lerr) LLVMDisposeMessage(lerr);
+            return 0;
+        }
+        LLVMBool bad = LLVMParseBitcodeInContext2(cg->ctx, bytes, &lmod);
+        LLVMDisposeMemoryBuffer(bytes);
+        if (bad) {
+            snprintf(err_buf, err_cap, "cannot parse native bitcode '%s'", path);
+            return 0;
+        }
+        char *actual = LLVMNormalizeTargetTriple(LLVMGetTarget(lmod));
+        char *expected = LLVMNormalizeTargetTriple(LLVMGetTarget(cg->mod));
+        int same = !strcmp(actual, expected);
+        const char *aos = strstr(actual, "-apple-macosx"), *eos = strstr(expected, "-apple-macosx");
+        if (!same && aos && eos && (aos - actual) == (eos - expected) &&
+            !memcmp(actual, expected, (size_t)(aos - actual))) {
+            unsigned fm[3] = {0}, to[3] = {0};
+            sscanf(aos + sizeof("-apple-macosx") - 1, "%u.%u.%u", &fm[0], &fm[1], &fm[2]);
+            sscanf(eos + sizeof("-apple-macosx") - 1, "%u.%u.%u", &to[0], &to[1], &to[2]);
+            same = fm[0] && (fm[0] < to[0] || (fm[0] == to[0] && (fm[1] < to[1] || (fm[1] == to[1] && fm[2] <= to[2]))));
+        }
+        if (!same) {
+            snprintf(err_buf, err_cap, "native bitcode '%s' targets '%s'; expected '%s'", path, actual, expected);
+            LLVMDisposeMessage(actual);
+            LLVMDisposeMessage(expected);
+            LLVMDisposeModule(lmod);
+            return 0;
+        }
+        LLVMDisposeMessage(actual);
+        LLVMDisposeMessage(expected);
+        const char *layout = LLVMGetDataLayoutStr(lmod);
+        if (!*layout || LLVMPointerSize(LLVMGetModuleDataLayout(lmod)) != LLVMPointerSize(cg->target_data) ||
+            LLVMByteOrder(LLVMGetModuleDataLayout(lmod)) != LLVMByteOrder(cg->target_data)) {
+            snprintf(err_buf, err_cap, "native bitcode '%s' has an incompatible data layout", path);
+            LLVMDisposeModule(lmod);
+            return 0;
+        }
+        wky_cg_match_module_target(cg, lmod);
+        for (LLVMValueRef f = LLVMGetFirstFunction(lmod); f; f = LLVMGetNextFunction(f)) {
+            if (!LLVMCountBasicBlocks(f)) continue;
+            LLVMValueRef prior = LLVMGetNamedFunction(cg->mod, LLVMGetValueName(f));
+            if (prior && !LLVMCountBasicBlocks(prior) &&
+                (LLVMGlobalGetValueType(prior) != LLVMGlobalGetValueType(f) ||
+                 LLVMGetFunctionCallConv(prior) != LLVMGetFunctionCallConv(f))) {
+                snprintf(err_buf, err_cap, "native bitcode '%s' disagrees with declaration of '%s'",
+                         path, LLVMGetValueName(f));
+                LLVMDisposeModule(lmod);
+                return 0;
+            }
+        }
+        if (LLVMLinkModules2(cg->mod, lmod)) {
+            snprintf(err_buf, err_cap, "cannot link native bitcode '%s'", path);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void emit_global_ctors_if_needed(MirCodegen *cg) {
+    LLVMValueRef ginit = LLVMGetNamedFunction(cg->mod, "__wky_globals_init");
+    if (!ginit || !LLVMCountBasicBlocks(ginit)) return;
+    LLVMTypeRef entry_fields[3] = { cg->i32_ty, cg->ptr_ty, cg->ptr_ty };
+    LLVMTypeRef entry_ty = LLVMStructTypeInContext(cg->ctx, entry_fields, 3, 0);
+    LLVMValueRef entry_vals[3] = { LLVMConstInt(cg->i32_ty, 65535, 0), ginit, LLVMConstNull(cg->ptr_ty) };
+    LLVMValueRef elem = LLVMConstStructInContext(cg->ctx, entry_vals, 3, 0);
+    LLVMValueRef arr = LLVMConstArray2(entry_ty, &elem, 1);
+    LLVMValueRef ctors = LLVMAddGlobal(cg->mod, LLVMTypeOf(arr), "llvm.global_ctors");
+    LLVMSetInitializer(ctors, arr);
+    LLVMSetLinkage(ctors, LLVMAppendingLinkage);
+}
+
+static void emit_test_runner_if_needed(MirCodegen *cg) {
+    if (!cg->mir->test_mode) return;
+    LLVMValueRef user_main = LLVMGetNamedFunction(cg->mod, "main");
+    if (user_main) {
+        LLVMSetValueName2(user_main, "__wky_user_main", sizeof("__wky_user_main") - 1);
+        LLVMSetLinkage(user_main, LLVMInternalLinkage);
+    }
+    LLVMTypeRef main_ty = LLVMFunctionType(cg->i32_ty, NULL, 0, 0);
+    LLVMValueRef main_fn = LLVMAddFunction(cg->mod, "main", main_ty);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(cg->ctx);
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(cg->ctx, main_fn, "entry"));
+    LLVMValueRef pfn = LLVMGetNamedFunction(cg->mod, "printf");
+    if (!pfn) pfn = LLVMAddFunction(cg->mod, "printf", LLVMFunctionType(cg->i32_ty, &cg->ptr_ty, 1, 1));
+    LLVMValueRef fail_slot = LLVMBuildAlloca(b, cg->i32_ty, "fails");
+    LLVMBuildStore(b, LLVMConstNull(cg->i32_ty), fail_slot);
+
+    /* Reverse order = declaration order */
+    uint32_t fc = 0;
+    for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) fc++;
+    const MirFunc **farr = fc ? arena_alloc(cg->arena, sizeof(*farr) * fc) : NULL;
+    { uint32_t i = fc; for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) farr[--i] = fn; }
+
+    LLVMValueRef fmt_pass = make_const_cstr(cg, "  PASS %s\n", 10);
+    LLVMValueRef fmt_fail = make_const_cstr(cg, "  FAIL %s\n", 10);
+    LLVMValueRef fmt_skip = make_const_cstr(cg, "  SKIP %s\n", 10);
+
+    for (uint32_t i = 0; i < fc; ++i) {
+        const MirFunc *fn = farr[i];
+        if (!fn->is_test || fn->is_extern) continue;
+        LLVMValueRef nm = make_const_cstr(cg, fn->name, strlen(fn->name));
+        if (fn->is_ignored) {
+            LLVMBuildCall2(b, LLVMGlobalGetValueType(pfn), pfn, (LLVMValueRef[]){ fmt_skip, nm }, 2, "");
+            continue;
+        }
+        LLVMValueRef tf = LLVMGetNamedFunction(cg->mod, fn->name);
+        if (!tf) continue;
+        LLVMTypeRef tft = LLVMGlobalGetValueType(tf);
+        LLVMValueRef r = LLVMBuildCall2(b, tft, tf, NULL, 0, "");
+        LLVMTypeRef rt = LLVMGetReturnType(tft);
+        if (LLVMGetTypeKind(rt) == LLVMVoidTypeKind) {
+            LLVMBuildCall2(b, LLVMGlobalGetValueType(pfn), pfn, (LLVMValueRef[]){ fmt_pass, nm }, 2, "");
+        } else {
+            LLVMValueRef ok = LLVMBuildICmp(b, LLVMIntEQ, r, LLVMConstNull(rt), "tok");
+            LLVMBasicBlockRef pbb = LLVMAppendBasicBlockInContext(cg->ctx, main_fn, "tpass");
+            LLVMBasicBlockRef fbb = LLVMAppendBasicBlockInContext(cg->ctx, main_fn, "tfail");
+            LLVMBasicBlockRef nbb = LLVMAppendBasicBlockInContext(cg->ctx, main_fn, "tnext");
+            LLVMBuildCondBr(b, ok, pbb, fbb);
+            LLVMPositionBuilderAtEnd(b, pbb);
+            LLVMBuildCall2(b, LLVMGlobalGetValueType(pfn), pfn, (LLVMValueRef[]){ fmt_pass, nm }, 2, "");
+            LLVMBuildBr(b, nbb);
+            LLVMPositionBuilderAtEnd(b, fbb);
+            LLVMBuildCall2(b, LLVMGlobalGetValueType(pfn), pfn, (LLVMValueRef[]){ fmt_fail, nm }, 2, "");
+            LLVMValueRef fc_v = LLVMBuildLoad2(b, cg->i32_ty, fail_slot, "fc");
+            LLVMBuildStore(b, LLVMBuildAdd(b, fc_v, LLVMConstInt(cg->i32_ty, 1, 0), "fc1"), fail_slot);
+            LLVMBuildBr(b, nbb);
+            LLVMPositionBuilderAtEnd(b, nbb);
+        }
+    }
+    LLVMValueRef fails = LLVMBuildLoad2(b, cg->i32_ty, fail_slot, "fails_out");
+    LLVMBuildRet(b, LLVMBuildSelect(b, LLVMBuildICmp(b, LLVMIntNE, fails, LLVMConstNull(cg->i32_ty), "anyf"),
+                                    LLVMConstInt(cg->i32_ty, 1, 0), LLVMConstNull(cg->i32_ty), "rc"));
+    LLVMDisposeBuilder(b);
+}
+
+static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
+    declare_runtime_helpers(cg);
+    define_struct_bodies(cg);
+    define_enum_layouts(cg);
+    wky_mir_di_init(cg, cg->opts && cg->opts->source_file ? cg->opts->source_file : cg->mir->source_file);
+
+    /* Globals */
+    for (const MirGlobal *g = cg->mir->globals; g; g = g->next) {
+        if (!g->name || LLVMGetNamedGlobal(cg->mod, g->name)) continue;
+        LLVMTypeRef gt = wky_cg_lower_type(cg, g->type);
+        if (LLVMGetTypeKind(gt) == LLVMVoidTypeKind) gt = cg->i64_ty;
+        LLVMValueRef gv = LLVMAddGlobal(cg->mod, gt, g->name);
+        uint64_t al = wky_cg_type_align(cg, g->type);
+        if (al > 1) LLVMSetAlignment(gv, (unsigned)al);
+        LLVMValueRef init = LLVMConstNull(gt);
+        if (g->init_kind == 1 && LLVMGetTypeKind(gt) == LLVMIntegerTypeKind)
+            init = LLVMConstInt(gt, (unsigned long long)g->init_int, 1);
+        else if (g->init_kind == 2 && is_llvm_fp(LLVMGetTypeKind(gt)))
+            init = LLVMConstReal(gt, g->init_float);
+        else if (g->init_kind == 3 && LLVMGetTypeKind(gt) == LLVMPointerTypeKind) {
+            init = make_const_cstr(cg, g->init_str ? g->init_str : "", g->init_str_len);
+        } else if (g->init_kind == 3 && g->type && g->type->kind == MIR_TY_VIEW_SLICE) {
+            LLVMValueRef cs = make_const_cstr(cg, g->init_str ? g->init_str : "", g->init_str_len);
+            LLVMValueRef vals[2] = { cs, LLVMConstInt(cg->i64_ty, g->init_str_len, 0) };
+            init = LLVMConstStructInContext(cg->ctx, vals, 2, 0);
+        }
+        LLVMSetInitializer(gv, init);
+        /* Non-folded constants are written once by __wky_globals_init. */
+        if (g->is_const && g->init_kind != 0) LLVMSetGlobalConstant(gv, 1);
+        LLVMSetLinkage(gv, g->is_pub ? LLVMExternalLinkage : LLVMInternalLinkage);
+    }
+
+    int needs_cli_args = (mir_find_func(cg->mir, "__wky_arg_count") != NULL ||
+                          mir_find_func(cg->mir, "__wky_arg_at") != NULL);
+
+    /* Pre-declare all functions (erasing spec fn / proof fn completely). */
+    for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) {
+        if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) continue;
+        if (LLVMGetNamedFunction(cg->mod, fn->name)) continue;
+        LLVMTypeRef ft;
+        if (!strcmp(fn->name, "main") && fn->param_count == 0 && needs_cli_args &&
+            !main_needs_wrapper(fn)) {
+            LLVMTypeRef mps[2] = { cg->i32_ty, cg->ptr_ty };
+            ft = LLVMFunctionType(wky_cg_lower_type(cg, fn->ret_type), mps, 2, 0);
+        } else {
+            ft = function_llvm_type(cg, fn);
+        }
+        LLVMValueRef ll_fn = LLVMAddFunction(cg->mod, fn->name, ft);
+        LLVMSetLinkage(ll_fn, (fn->is_pub || fn->is_extern || !strcmp(fn->name, "main"))
+                                  ? LLVMExternalLinkage : LLVMInternalLinkage);
+        attach_param_attrs(cg, ll_fn, fn);
+        if (mir_func_needs_checked_entry(cg->arena, cg->mir, fn)) {
+            char *pname = make_proven_func_name(cg->arena, fn->name);
+            LLVMValueRef p_fn = LLVMAddFunction(cg->mod, pname, ft);
+            LLVMSetLinkage(p_fn, LLVMPrivateLinkage);
+            attach_param_attrs(cg, p_fn, fn);
+        }
+    }
+    synthesize_std_helpers(cg);
+
+    for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) {
+        if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) continue;
+        if (mir_func_needs_checked_entry(cg->arena, cg->mir, fn)) {
+            char *pname = make_proven_func_name(cg->arena, fn->name);
+            LLVMValueRef p_fn = LLVMGetNamedFunction(cg->mod, pname);
+            if (!lower_func_body(cg, fn, p_fn, 0, err_buf, err_cap)) return 0;
+            if (!emit_checked_entry_wrapper(cg, fn, p_fn, err_buf, err_cap)) return 0;
+        } else {
+            LLVMValueRef ll_fn = LLVMGetNamedFunction(cg->mod, fn->name);
+            if (!lower_func_body(cg, fn, ll_fn, 1, err_buf, err_cap)) return 0;
+        }
+    }
+
+    const MirFunc *main_fn = mir_find_func(cg->mir, "main");
+    if (!cg->mir->test_mode && main_fn && !main_fn->is_extern && main_needs_wrapper(main_fn))
+        emit_main_wrapper(cg, main_fn);
+    emit_global_ctors_if_needed(cg);
+    emit_test_runner_if_needed(cg);
+    wky_mir_di_finalize(cg);
+
+    if (!link_embedded_io_runtime(cg, err_buf, err_cap)) return 0;
+
+    char *verify_err = NULL;
+    if (LLVMVerifyModule(cg->mod, LLVMReturnStatusAction, &verify_err)) {
+        set_err(err_buf, err_cap, verify_err);
+        LLVMDisposeMessage(verify_err);
+        return 0;
+    }
+    if (verify_err) LLVMDisposeMessage(verify_err);
+    return 1;
+}
+
+LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
+                              const char *target_triple,
+                              char *err_buf, size_t err_cap) {
+    LLVMInitializeNativeTarget();
+    LLVMInitializeNativeAsmPrinter();
+    LLVMInitializeNativeAsmParser();
+    char *triple = resolve_native_triple(target_triple, err_buf, err_cap);
+    if (!triple) return NULL;
+    LLVMTargetRef target = NULL;
+    char *target_err = NULL;
+    if (LLVMGetTargetFromTriple(triple, &target, &target_err)) {
+        set_err(err_buf, err_cap, target_err);
+        LLVMDisposeMessage(target_err);
+        free(triple);
+        return NULL;
+    }
+    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+        target, triple, "generic", "", LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
+    LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(m->name ? m->name : "wky_mir", ctx);
+    LLVMSetTarget(mod, triple);
+    LLVMSetModuleDataLayout(mod, td);
+    free(triple);
+
+    Arena local_arena;
+    arena_init(&local_arena, 65536);
+    MirCodegen cg = {
+        .arena = &local_arena, .mir = m, .opts = NULL, .ctx = ctx, .mod = mod,
+        .builder = LLVMCreateBuilderInContext(ctx), .target_data = td,
+        .ptr_ty = LLVMPointerTypeInContext(ctx, 0),
+        .i1_ty = LLVMInt1TypeInContext(ctx), .i8_ty = LLVMInt8TypeInContext(ctx),
+        .i32_ty = LLVMInt32TypeInContext(ctx), .i64_ty = LLVMInt64TypeInContext(ctx)
+    };
+    int ok = lower_module_into_cg(&cg, err_buf, err_cap);
+    if (ok) ok = wky_mir_emit_c_abi(&cg, err_buf, err_cap);
+    LLVMDisposeBuilder(cg.builder);
+    LLVMDisposeTargetData(td);
+    LLVMDisposeTargetMachine(tm);
+    arena_free(&local_arena);
+    if (!ok) {
+        LLVMDisposeModule(mod);
+        return NULL;
+    }
+    return mod;
+}
+
+int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
+                              const char *ir_path, const char *obj_path,
+                              char *err_buf, size_t err_cap) {
+    LLVMInitializeNativeTarget();
+    LLVMInitializeNativeAsmPrinter();
+    LLVMInitializeNativeAsmParser();
+    const char *triple = LLVMGetTarget(mod);
+    LLVMTargetRef target = NULL;
+    char *target_err = NULL;
+    if (LLVMGetTargetFromTriple(triple, &target, &target_err)) {
+        set_err(err_buf, err_cap, target_err);
+        LLVMDisposeMessage(target_err);
+        return 0;
+    }
+    LLVMCodeGenOptLevel cg_opt = opt_level <= 0 ? LLVMCodeGenLevelNone :
+                                 opt_level == 1 ? LLVMCodeGenLevelLess :
+                                 opt_level == 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
+    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+        target, triple, "generic", "", cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
+    if (opt_level > 0 && !getenv("STILL_NO_OPT")) {
+        const char *pipe = opt_level == 1 ? "default<O1>" :
+                           opt_level == 2 ? "default<O2>" : "default<O3>";
+        LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
+        LLVMErrorRef err = LLVMRunPasses(mod, pipe, tm, opts);
+        LLVMDisposePassBuilderOptions(opts);
+        if (err) {
+            char *msg = LLVMGetErrorMessage(err);
+            set_err(err_buf, err_cap, msg);
+            LLVMDisposeErrorMessage(msg);
+            LLVMDisposeTargetMachine(tm);
+            return 0;
+        }
+    }
+    if (ir_path) {
+        char *io_err = NULL;
+        if (LLVMPrintModuleToFile(mod, ir_path, &io_err)) {
+            set_err(err_buf, err_cap, io_err);
+            LLVMDisposeMessage(io_err);
+            LLVMDisposeTargetMachine(tm);
+            return 0;
+        }
+    }
+    if (obj_path) {
+        char *emit_err = NULL;
+        if (LLVMTargetMachineEmitToFile(tm, mod, (char *)obj_path, LLVMObjectFile, &emit_err)) {
+            set_err(err_buf, err_cap, emit_err);
+            LLVMDisposeMessage(emit_err);
+            LLVMDisposeTargetMachine(tm);
+            return 0;
+        }
+    }
+    LLVMDisposeTargetMachine(tm);
+    return 1;
+}
+
+int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
+                     char *target_out, size_t target_cap,
+                     char *err_buf, size_t err_cap) {
+    LLVMInitializeNativeTarget();
+    LLVMInitializeNativeAsmPrinter();
+    LLVMInitializeNativeAsmParser();
+    char *triple = resolve_native_triple((opts && opts->target_triple) ? opts->target_triple : NULL, err_buf, err_cap);
+    if (!triple) return 0;
+    LLVMTargetRef target = NULL;
+    char *target_err = NULL;
+    if (LLVMGetTargetFromTriple(triple, &target, &target_err)) {
+        set_err(err_buf, err_cap, target_err);
+        LLVMDisposeMessage(target_err);
+        free(triple);
+        return 0;
+    }
+    int opt_level = opts ? opts->opt_level : 2;
+    LLVMCodeGenOptLevel cg_opt = opt_level <= 0 ? LLVMCodeGenLevelNone :
+                                 opt_level == 1 ? LLVMCodeGenLevelLess :
+                                 opt_level == 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
+    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+        target, triple, "generic", "", cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
+    LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(m->name ? m->name : "wky_mir", ctx);
+    LLVMSetTarget(mod, triple);
+    LLVMSetModuleDataLayout(mod, td);
+    if (target_out && target_cap) snprintf(target_out, target_cap, "%s", triple);
+    free(triple);
+
+    Arena local_arena;
+    arena_init(&local_arena, 65536);
+    MirCodegen cg = {
+        .arena = &local_arena, .mir = m, .opts = opts, .ctx = ctx, .mod = mod,
+        .builder = LLVMCreateBuilderInContext(ctx), .target_data = td,
+        .ptr_ty = LLVMPointerTypeInContext(ctx, 0),
+        .i1_ty = LLVMInt1TypeInContext(ctx), .i8_ty = LLVMInt8TypeInContext(ctx),
+        .i32_ty = LLVMInt32TypeInContext(ctx), .i64_ty = LLVMInt64TypeInContext(ctx)
+    };
+
+    int ok = lower_module_into_cg(&cg, err_buf, err_cap);
+    if (ok && opts && opts->check_only) goto cleanup;
+
+    if (ok) ok = wky_mir_emit_c_abi(&cg, err_buf, err_cap);
+    if (ok) ok = link_native_bitcode_files(&cg, err_buf, err_cap);
+    if (!ok) goto cleanup;
+
+    MirOptSnapshot *report_before = wky_mir_report_snapshot(&cg);
+    char pipeline[256] = "";
+    if (!getenv("STILL_NO_OPT")) {
+        if (opts && opts->pgo_gen) strcat(pipeline, "pgo-instr-gen,instrprof,");
+        else if (opts && opts->pgo_use) {
+            char pgo_opt[1024];
+            snprintf(pgo_opt, sizeof(pgo_opt), "-pgo-test-profile-file=%s", opts->pgo_use);
+            const char *pgo_argv[] = { "still", pgo_opt };
+            LLVMParseCommandLineOptions(2, pgo_argv, "");
+            strcat(pipeline, "pgo-instr-use,");
+        }
+        if (opt_level == 1) strcat(pipeline, "default<O1>");
+        else if (opt_level == 2) strcat(pipeline, "default<O2>");
+        else if (opt_level >= 3) strcat(pipeline, "default<O3>");
+        if (opts && (opts->enable_lto || opt_level >= 3)) {
+            char lbuf[32];
+            snprintf(lbuf, sizeof(lbuf), "%slto<O%d>", *pipeline ? "," : "", opt_level > 0 ? opt_level : 2);
+            strcat(pipeline, lbuf);
+        }
+        if (*pipeline) {
+            LLVMPassBuilderOptionsRef popts = LLVMCreatePassBuilderOptions();
+            LLVMErrorRef perr = LLVMRunPasses(mod, pipeline, tm, popts);
+            LLVMDisposePassBuilderOptions(popts);
+            if (perr) {
+                char *msg = LLVMGetErrorMessage(perr);
+                set_err(err_buf, err_cap, msg);
+                LLVMDisposeErrorMessage(msg);
+                ok = 0;
+                goto cleanup;
+            }
+        }
+    }
+
+    if (opts && opts->opt_report_path) {
+        if (!wky_mir_report_write(&cg, report_before,
+                                  *pipeline ? pipeline : (getenv("STILL_NO_OPT") ? "disabled by STILL_NO_OPT" : "O0"),
+                                  err_buf, err_cap)) {
+            ok = 0;
+            goto cleanup;
+        }
+    }
+    if (opts && opts->c_header_path) {
+        if (!wky_mir_emit_c_header(&cg, opts->c_header_path, err_buf, err_cap)) {
+            ok = 0;
+            goto cleanup;
+        }
+    }
+    if (opts && opts->interface_path) {
+        if (!wky_mir_emit_interface(&cg, opts->interface_path, err_buf, err_cap)) {
+            ok = 0;
+            goto cleanup;
+        }
+    }
+    if (opts && (opts->bc_path || opts->emit_hash)) {
+        LLVMMemoryBufferRef mb = LLVMWriteBitcodeToMemoryBuffer(mod);
+        if (!mb) {
+            set_err(err_buf, err_cap, "error serializing bitcode");
+            ok = 0;
+            goto cleanup;
+        }
+        const char *bdata = LLVMGetBufferStart(mb);
+        size_t blen = LLVMGetBufferSize(mb);
+        if (opts->bc_path) {
+            FILE *bf = fopen(opts->bc_path, "wb");
+            if (!bf || (blen && fwrite(bdata, 1, blen, bf) != blen) || fclose(bf) != 0) {
+                if (bf) fclose(bf);
+                LLVMDisposeMemoryBuffer(mb);
+                set_err(err_buf, err_cap, "error writing bitcode");
+                ok = 0;
+                goto cleanup;
+            }
+        }
+        if (opts->emit_hash) {
+            char hex[65];
+            still_sha256_hex((const unsigned char *)bdata, blen, hex);
+            printf("hash: %s\n", hex);
+        }
+        LLVMDisposeMemoryBuffer(mb);
+    }
+    if (opts && opts->ir_path) {
+        char *io_err = NULL;
+        if (LLVMPrintModuleToFile(mod, opts->ir_path, &io_err)) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "error writing IR '%s': %s", opts->ir_path, io_err ? io_err : "I/O error");
+            set_err(err_buf, err_cap, msg);
+            LLVMDisposeMessage(io_err);
+            ok = 0;
+            goto cleanup;
+        }
+    }
+    if (opts && opts->obj_path) {
+        char *eerr = NULL;
+        if (LLVMTargetMachineEmitToFile(tm, mod, (char *)opts->obj_path, LLVMObjectFile, &eerr)) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "error writing object '%s': %s", opts->obj_path, eerr ? eerr : "I/O error");
+            set_err(err_buf, err_cap, msg);
+            LLVMDisposeMessage(eerr);
+            ok = 0;
+            goto cleanup;
+        }
+    }
+
+cleanup:
+    LLVMDisposeBuilder(cg.builder);
+    LLVMDisposeTargetData(td);
+    LLVMDisposeTargetMachine(tm);
+    LLVMDisposeModule(mod);
+    LLVMContextDispose(ctx);
+    arena_free(&local_arena);
+    return ok;
+}

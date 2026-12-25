@@ -145,14 +145,25 @@ add_executable(mir_core_test
     src/mir/mir_disjoint.c
     src/mir/mir_drop.c
     src/mir/mir_hash.c
-    src/mir/mir_origins.c
+    src/mir/mir_origins/mir_origins_part01.c
+    src/mir/mir_origins/mir_origins_part02.c
+    src/mir/mir_origins/mir_origins_part03.c
     src/mir/mir_ownership.c
     src/mir/mir_print.c
-    src/mir/mir_verify.c
-    src/verify/asm_gate.c
-    src/verify/concurrency_check.c
-    src/verify/alethe_carcara.c
-    src/verify/delta_expr.c
+    src/mir/mir_verify/mir_verify_part01.c
+    src/mir/mir_verify/mir_verify_part02.c
+    src/verify/asm_gate/asm_gate_part01.c
+    src/verify/asm_gate/asm_gate_part02.c
+    src/verify/asm_gate/asm_gate_part03.c
+    src/verify/concurrency_check/concurrency_check_part01.c
+    src/verify/concurrency_check/concurrency_check_part02.c
+    src/verify/concurrency_check/concurrency_check_part03.c
+    src/verify/alethe/alethe_part01.c
+    src/verify/alethe/alethe_part02.c
+    src/verify/alethe/alethe_part03.c
+    src/verify/delta_expr/delta_expr_part01.c
+    src/verify/delta_expr/delta_expr_part02.c
+    src/verify/delta_expr/delta_expr_part03.c
     src/verify/holdout.c
     src/verify/mesi_meter.c
     src/driver/package.c
@@ -165,18 +176,32 @@ target_link_options(mir_core_test PRIVATE -fsanitize=address,undefined)
 add_test(NAME mir-core COMMAND mir_core_test)
 add_executable(vir_manifest_test
     tests/vir/test_vir_manifest.c
-    src/verify/vir.c
-    src/verify/alethe_carcara.c
-    src/verify/delta_expr.c
+    src/verify/vir/vir_part01.c
+    src/verify/vir/vir_part02.c
+    src/verify/vir/vir_part03.c
+    src/verify/vir/vir_part04.c
+    src/verify/vir/vir_part05.c
+    src/verify/vir/vir_part06.c
+    src/verify/alethe/alethe_part01.c
+    src/verify/alethe/alethe_part02.c
+    src/verify/alethe/alethe_part03.c
+    src/verify/delta_expr/delta_expr_part01.c
+    src/verify/delta_expr/delta_expr_part02.c
+    src/verify/delta_expr/delta_expr_part03.c
     src/mir/mir_core.c
     src/mir/mir_disjoint.c
     src/mir/mir_drop.c
     src/mir/mir_hash.c
-    src/mir/mir_origins.c
+    src/mir/mir_origins/mir_origins_part01.c
+    src/mir/mir_origins/mir_origins_part02.c
+    src/mir/mir_origins/mir_origins_part03.c
     src/mir/mir_ownership.c
     src/mir/mir_print.c
-    src/mir/mir_verify.c
-    src/verify/concurrency_check.c
+    src/mir/mir_verify/mir_verify_part01.c
+    src/mir/mir_verify/mir_verify_part02.c
+    src/verify/concurrency_check/concurrency_check_part01.c
+    src/verify/concurrency_check/concurrency_check_part02.c
+    src/verify/concurrency_check/concurrency_check_part03.c
     src/driver/imports.c
     src/support/arena.c
     src/support/sha256.c)

@@ -40,7 +40,7 @@ $(BUILD_DIR)/wky_runtime_bc.h: src/runtime/wky_runtime.c scripts/embed_runtime.p
 	@mkdir -p $(@D)
 	python3 scripts/embed_runtime.py --clang "$(LLVM_BINDIR)/clang" --source $< --output $@ --symbol wky_runtime_bc $(RUNTIME_CPU_FLAGS)
 
-$(BUILD_DIR)/src/backend/mir_to_llvm.o: $(BUILD_DIR)/wky_runtime_bc.h
+$(BUILD_DIR)/src/backend/mir_to_llvm/mir_to_llvm_part01.o $(BUILD_DIR)/src/backend/mir_to_llvm/mir_to_llvm_part02.o $(BUILD_DIR)/src/backend/mir_to_llvm/mir_to_llvm_part03.o $(BUILD_DIR)/src/backend/mir_to_llvm/mir_to_llvm_part04.o $(BUILD_DIR)/src/backend/mir_to_llvm/mir_to_llvm_part05.o: $(BUILD_DIR)/wky_runtime_bc.h
 $(BUILD_DIR)/wky_stdlib.h: scripts/embed_whisky.py lib/std/vec.wky lib/std/algo.wky
 	python3 scripts/embed_whisky.py $@ lib/std/vec.wky lib/std/algo.wky
 

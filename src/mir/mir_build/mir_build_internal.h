@@ -1,0 +1,151 @@
+#pragma once
+/* Auto-split internal header for src/mir/mir_build.c (verbatim declarations). */
+
+
+#include "still/mir_build.h"
+#include "still/diagnostics.h"
+#include "still/lexer.h"
+#include "still/members.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct AliasEntry {
+    const char *name;
+    Type *target;
+    struct AliasEntry *next;
+} AliasEntry;
+typedef struct StructAstEntry {
+    const char *name;
+    ASTNode *decl;
+    struct StructAstEntry *next;
+} StructAstEntry;
+typedef struct OverloadEntry {
+    const char *source_name;
+    const char *mir_name;
+    MirFunc *fn;
+    ASTNode *decl;
+    struct OverloadEntry *next;
+} OverloadEntry;
+typedef struct {
+    Arena *arena;
+    MirModule *mod;
+    AliasEntry *aliases;
+    StructAstEntry *struct_asts;
+    OverloadEntry *overloads;
+    struct LocalBind *global_orbits;
+    uint32_t overload_seq;
+} BuildMod;
+typedef struct LocalBind {
+    const char *name;
+    uint32_t local_id;
+    uint32_t scope_depth;
+    ASTNode *orbit;
+    struct LocalBind *orbit_scope;
+    int evaluating;
+    struct LocalBind *next;
+} LocalBind;
+typedef struct ErrDeferEntry {
+    ASTNode *stmt;
+    uint32_t scope_depth;
+    struct ErrDeferEntry *next;
+} ErrDeferEntry;
+typedef struct DeferCapture {
+    const char *name;
+    uint32_t snap_local;
+    struct DeferCapture *next;
+} DeferCapture;
+typedef struct DeferEntry {
+    ASTNode *stmt;
+    uint32_t scope_depth;
+    DeferCapture *captures;
+    struct DeferEntry *next;
+} DeferEntry;
+typedef struct {
+    Arena *arena;
+    BuildMod *bm;
+    MirModule *mod;
+    MirFunc *fn;
+    uint32_t cur_bb;
+    uint32_t break_bb;
+    uint32_t continue_bb;
+    uint32_t loop_scope_depth;
+    uint32_t scope_depth;
+    int has_loop;
+    int in_unsafe;
+    int in_unchecked;
+    int in_errdefer;
+    int in_defer;
+    LocalBind *binds;
+    const char *module_name;
+    const ASTNode *evaluated_place;
+    MirPath evaluated_path;
+    ErrDeferEntry *errdefers;
+    DeferEntry *defers;
+    MirDiagList *diags;
+    uint32_t temp_seq;
+} BuildCtx;
+
+/* Cross-unit internal linkage declarations. */
+int append_struct_field_path(BuildCtx *ctx, const MirType *base, const char *field,
+                                    MirPath *path_inout, uint32_t depth);
+void bind_local(BuildCtx *ctx, const char *name, uint32_t id);
+uint32_t borrow_call_argument(BuildCtx *ctx, const MirFunc *target, uint32_t param,
+                                    MirPath path, const MirType *actual, uint32_t line);
+int call_arity_matches(const MirFunc *fn, uint32_t argc);
+void check_opaque_value_type(BuildCtx *ctx, const MirType *t, uint32_t line);
+void check_orbit_declaration(BuildCtx *ctx, LocalBind *binding, uint32_t line);
+void check_union_access(BuildCtx *ctx, const MirPath *p, uint32_t line);
+uint32_t checked_conversion(BuildCtx *ctx, MirPath source, MirType *dst, uint32_t line);
+MirType *deduce_ast_type(BuildCtx *ctx, ASTNode *n, uint32_t line);
+void emit_defers_down_to(BuildCtx *ctx, uint32_t min_depth);
+void emit_errdefers_lifo(BuildCtx *ctx);
+void emit_scope_drops_down_to(BuildCtx *ctx, uint32_t min_depth, uint32_t line);
+uint32_t ensure_bool(BuildCtx *ctx, uint32_t val_id, uint32_t line);
+MirFunc *ensure_runtime_print_fn(MirModule *m, const char *name);
+MirFunc *ensure_std_fn(MirModule *m, const char *qual);
+MirFunc *ensure_stdc_fn(MirModule *m, const char *name);
+MirFact *extract_cond_fact(BuildCtx *ctx, ASTNode *cond, int *negated);
+int extract_member_chain(const ASTNode *n, char *buf, size_t cap);
+int field_index_of(const MirModule *m, const MirType *base, const char *field);
+int find_enum_ctor(const MirModule *m, const char *cname, const MirType *hint_ty,
+                          const MirEnum **enum_out, uint32_t *var_idx_out);
+ASTNode *find_struct_ast(const BuildMod *bm, const char *name);
+int int_rank(const MirType *t);
+int integer_fits(const MirType *t, __int128 value);
+int is_byte_slice_type(const MirType *t);
+int is_float_type(const MirType *t);
+int is_int_type(const MirType *t);
+__int128 literal_integer_value(const MirType *t, int64_t bits);
+uint32_t lookup_local(BuildCtx *ctx, const char *name);
+uint32_t lookup_or_bind_global(BuildCtx *ctx, const char *name, uint32_t line);
+LocalBind *lookup_orbit(BuildCtx *ctx, const char *name);
+uint32_t lower_expr(BuildCtx *ctx, ASTNode *n);
+uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty);
+uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty);
+void lower_index_assignment(BuildCtx *ctx, ASTNode *target, ASTNode *rhs, uint32_t line);
+uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int want_value);
+uint32_t lower_orbit(BuildCtx *ctx, LocalBind *binding, uint32_t line);
+int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path);
+void lower_scoped_stmt(BuildCtx *ctx, ASTNode *stmt);
+void lower_stmt(BuildCtx *ctx, ASTNode *n);
+void lower_stmt_impl(BuildCtx *ctx, ASTNode *n);
+MirSymExpr lower_sym_index(BuildCtx *ctx, ASTNode *idx);
+MirType *lower_type(BuildCtx *ctx, const Type *t, uint32_t line);
+MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *fn_name);
+int map_named_arguments(const MirFunc *fn, ASTNode *const *args, uint32_t argc,
+                               uint32_t *source_indices);
+const MirGlobal *mir_find_global(const MirModule *m, const char *name);
+MirType *mir_path_type(const BuildCtx *ctx, const MirPath *p);
+void mir_record_build_error(MirModule *m, MirDiagCode code, uint32_t line,
+                                   const char *fn_name, const char *msg);
+uint32_t new_temp(BuildCtx *ctx, MirType *type, uint32_t line);
+int node_writes_var(const ASTNode *n, const char *name);
+MirType *promote_numeric(MirModule *m, MirType *a, MirType *b);
+int requires_checked_conversion(const MirType *src, const MirType *dst);
+const MirFunc *resolve_overload(BuildCtx *ctx, const char *source_name,
+                                       uint32_t argc, MirType **arg_types, ASTNode *const *named_args);
+const char *resolve_src_file(Arena *a, int raw_line, const char *fallback);
+uint32_t resolve_src_line(int raw_line);
+int tok_to_subop(int op, int *is_cmp, int *is_wrap);
+int validate_callback_type(const MirModule *m, const MirType *t);
