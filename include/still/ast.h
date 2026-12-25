@@ -231,6 +231,8 @@ struct ASTNode {
 			const char *experiment_expires; /* "YYYY-MM-DD" or NULL */
 			const char *requires_expr;
 			const char *ensures_expr;
+			const char *ensures_ok_expr;
+			const char *ensures_err_expr;
 			const char *inv_expr;
 			const char *decreases_expr;
 			/* Phase 2: Genesis uniqueness, CT secret, and post-O3 stack ceiling */
@@ -295,6 +297,7 @@ struct ASTNode {
 			ASTNode *init;
 			int is_orbit;
 			int is_const;
+			int is_ghost;
 			int needs_stack_identity;
 			int access_mode;   // 0 = silent read/copy, 2 = mut, 3 = take, 4 = out
 			// Struct FIELD default value (`f32 zoom = 1.0;` in a struct

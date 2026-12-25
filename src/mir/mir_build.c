@@ -326,6 +326,7 @@ static uint32_t new_temp(BuildCtx *ctx, MirType *type, uint32_t line) {
     snprintf(name, sizeof(name), "_t%u", ctx->temp_seq++);
     uint32_t id = mir_add_local(ctx->mod, ctx->fn, name, type, 0, MIR_MODE_COPY, (int)line);
     ctx->fn->locals[id].is_temp = 1;
+    if (ctx->mod && ctx->mod->emitting_ghost) ctx->fn->locals[id].is_ghost = 1;
     if (mir_type_has_destructor(ctx->mod, type)) bind_local(ctx, NULL, id);
     return id;
 }
@@ -3810,6 +3811,9 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             break;
         }
         int is_const = (n->type == NODE_CONST_DECL) || n->data.var_decl.is_const;
+        int is_ghost = n->data.var_decl.is_ghost;
+        int saved_ghost = ctx->mod->emitting_ghost;
+        if (is_ghost) ctx->mod->emitting_ghost = 1;
         MirType *decl_ty = n->data_type ? lower_type(ctx, n->data_type, line) : NULL;
         uint32_t val = MIR_NO_LOCAL;
         if (n->data.var_decl.init) {
@@ -3818,6 +3822,10 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                 decl_ty = ctx->fn->locals[val].type;
         }
         if (!decl_ty) decl_ty = mir_type_prim(ctx->mod, MIR_TY_I32);
+        if (is_ghost && !mir_type_is_copy(ctx->mod, decl_ty)) {
+            mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
+                                   "`ghost` bindings must have a Copy value type so proof erasure cannot affect ownership or drops");
+        }
         check_opaque_value_type(ctx, decl_ty, line);
         if (decl_ty->kind == MIR_TY_CALLBACK) {
             if (!validate_callback_type(ctx->mod, decl_ty)) {
@@ -3834,6 +3842,7 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         uint32_t id = mir_add_local(ctx->mod, ctx->fn, n->data.var_decl.name, decl_ty, 0,
                                     MIR_MODE_COPY, (int)line);
         ctx->fn->locals[id].is_const = is_const;
+        ctx->fn->locals[id].is_ghost = is_ghost;
         if (val != MIR_NO_LOCAL) {
             MirType *vt = ctx->fn->locals[val].type;
             /* Reject implicit copy/move of non-Copy owned values from bare lvalues without `move(...)`. */
@@ -3865,6 +3874,7 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             }
         }
         bind_local(ctx, n->data.var_decl.name, id);
+        ctx->mod->emitting_ghost = saved_ghost;
         break;
     }
     case NODE_ASSIGN: {
@@ -3891,6 +3901,9 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         check_union_access(ctx, &dst, line);
         const ASTNode *saved_place = ctx->evaluated_place;
         MirPath saved_path = ctx->evaluated_path;
+        int saved_ghost_a = ctx->mod->emitting_ghost;
+        if (dst.root_local < ctx->fn->local_count && ctx->fn->locals[dst.root_local].is_ghost)
+            ctx->mod->emitting_ghost = 1;
         ctx->evaluated_place = n->data.assign.target;
         ctx->evaluated_path = dst;
         uint32_t val = lower_expr_as(ctx, n->data.assign.value, dst_ty);
@@ -3918,6 +3931,7 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                 .is_unchecked = ctx->in_unchecked
             });
         }
+        ctx->mod->emitting_ghost = saved_ghost_a;
         break;
     }
     case NODE_RETURN: {
@@ -4668,6 +4682,10 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
         ? arena_strdup(arena, node->data.func.requires_expr) : NULL;
     fn->ensures_expr = node->data.func.ensures_expr
         ? arena_strdup(arena, node->data.func.ensures_expr) : NULL;
+    fn->ensures_ok_expr = node->data.func.ensures_ok_expr
+        ? arena_strdup(arena, node->data.func.ensures_ok_expr) : NULL;
+    fn->ensures_err_expr = node->data.func.ensures_err_expr
+        ? arena_strdup(arena, node->data.func.ensures_err_expr) : NULL;
     fn->inv_expr = node->data.func.inv_expr
         ? arena_strdup(arena, node->data.func.inv_expr) : NULL;
     fn->decreases_expr = node->data.func.decreases_expr

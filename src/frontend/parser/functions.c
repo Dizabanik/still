@@ -166,6 +166,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	unsigned attr_effect_mask = 0;
 	unsigned long long attr_c1 = 0, attr_c2 = 0, attr_c0 = 0;
 	const char *attr_expires = NULL, *attr_req = NULL, *attr_ens = NULL;
+	const char *attr_ens_ok = NULL, *attr_ens_err = NULL;
 	const char *attr_inv = NULL, *attr_dec = NULL, *attr_umod = NULL;
 	const char *attr_lsize = NULL, *attr_proof_shard = NULL;
 	int attr_secret = 0, attr_lemma = 0, attr_fuel = 0;
@@ -203,6 +204,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			parser_advance(p); attr_req = parser_capture_attr_expr(p); continue;
 		} else if (!strcmp(p->cur.text,"ensures")) {
 			parser_advance(p); attr_ens = parser_capture_attr_expr(p); continue;
+		} else if (!strcmp(p->cur.text,"ensures_ok")) {
+			parser_advance(p); attr_ens_ok = parser_capture_attr_expr(p); continue;
+		} else if (!strcmp(p->cur.text,"ensures_err")) {
+			parser_advance(p); attr_ens_err = parser_capture_attr_expr(p); continue;
 		} else if (!strcmp(p->cur.text,"inv")) {
 			parser_advance(p); attr_inv = parser_capture_attr_expr(p); continue;
 		} else if (!strcmp(p->cur.text,"decreases")) {
@@ -660,6 +665,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.experiment_expires = attr_expires;
 	fn_node->data.func.requires_expr = attr_req;
 	fn_node->data.func.ensures_expr = attr_ens;
+	fn_node->data.func.ensures_ok_expr = attr_ens_ok;
+	fn_node->data.func.ensures_err_expr = attr_ens_err;
 	fn_node->data.func.inv_expr = attr_inv;
 	fn_node->data.func.decreases_expr = attr_dec;
 	fn_node->data.func.unique_mod_expr = attr_umod;

@@ -1167,12 +1167,37 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                  "pass secret data explicitly through verified parameters");
                 }
             }
-            /* Hygiene: ghost data must not feed runtime stores, sends, or globals. */
-            if ((in->op == MIR_OP_STORE || in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_SEND) &&
-                in->has_src_path && in->src_path.root_local < fn->local_count &&
-                fn->locals[in->src_path.root_local].is_ghost) {
+            /* Hygiene: ghost expressions must be pure/erasable (no calls, allocs, globals, sends, or sync). */
+            if (in->is_ghost && (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
+                                 in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_SEND ||
+                                 in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+                                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+                                 in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
+                                 in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
-                             "ghost value cannot flow into runtime memory, globals, or channels", NULL);
+                             "ghost computation cannot call functions, allocate, write globals, or perform sync/channel ops",
+                             "keep ghost expressions pure and side-effect-free so erasure is sound");
+            }
+            /* Hygiene: ghost data must not feed any executable instruction, call, store, send, or global. */
+            if (!in->is_ghost) {
+                int dst_ghost = (in->dst_local != MIR_NO_LOCAL && in->dst_local < fn->local_count &&
+                                 fn->locals[in->dst_local].is_ghost);
+                if (!dst_ghost) {
+                    int g_leak = 0;
+                    if (in->has_src_path && in->src_path.root_local < fn->local_count &&
+                        fn->locals[in->src_path.root_local].is_ghost) g_leak = 1;
+                    if (in->has_src2_path && in->src2_path.root_local < fn->local_count &&
+                        fn->locals[in->src2_path.root_local].is_ghost) g_leak = 1;
+                    for (uint32_t ai = 0; ai < in->arg_count && !g_leak; ++ai) {
+                        if (in->args[ai].path.root_local < fn->local_count &&
+                            fn->locals[in->args[ai].path.root_local].is_ghost) g_leak = 1;
+                    }
+                    if (g_leak) {
+                        mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                     "ghost value cannot flow into runtime computation, calls, memory, globals, or channels",
+                                     "keep ghost values strictly inside ghost bindings and verification clauses");
+                    }
+                }
             }
             /* Hygiene: Fault<K> constructor is reserved for trusted runtime shims. */
             if (in->op == MIR_OP_FAULT_CREATE &&
@@ -1231,6 +1256,11 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     t->else_target >= fn->block_count)) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, t->line, fn->name,
                          "conditional branch references invalid local or block", NULL);
+        } else if (t->kind == MIR_TERM_COND_BR && t->cond_local < fn->local_count &&
+                   fn->locals[t->cond_local].is_ghost) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
+                         "ghost value cannot control a runtime branch",
+                         "use a non-ghost runtime condition for executable control flow");
         } else if (t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) {
             if (t->kind == MIR_TERM_FAULT_RET) {
                 MirTypeKind rk = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;

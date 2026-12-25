@@ -538,6 +538,8 @@ struct MirFunc {
     /* Formal contract clauses (canonical raw expressions for SMT/delta-check) */
     const char *requires_expr;
     const char *ensures_expr;
+    const char *ensures_ok_expr;
+    const char *ensures_err_expr;
     const char *inv_expr;
     const char *decreases_expr;
     const char *unique_mod_expr; /* "OkEq" or observer expr over `ret` */
@@ -591,6 +593,7 @@ struct MirModule {
     int test_mode;              /* --test runner synthesis */
     int bounds_check_mode;      /* 2=safe (default), 1=always, -1=never */
     uint32_t cur_build_col;     /* transient parser column while lowering AST -> MIR */
+    int emitting_ghost;         /* transient flag: tag newly created temps/insts as ghost */
     const char *cur_build_file; /* transient resolved file while lowering AST -> MIR */
     const char *today_iso;      /* "YYYY-MM-DD" for @experiment expiration checks */
     MirGlobal *globals;

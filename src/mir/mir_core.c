@@ -720,6 +720,7 @@ MirInst *mir_emit(MirModule *m, MirFunc *fn, uint32_t block_id, MirInst inst) {
         b->inst_cap = next_cap;
     }
     if (!inst.col && m) inst.col = m->cur_build_col;
+    if (m && m->emitting_ghost) inst.is_ghost = 1;
     MirInst *slot = &b->insts[b->inst_count++];
     *slot = inst;
     return slot;

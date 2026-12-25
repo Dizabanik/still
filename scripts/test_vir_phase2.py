@@ -369,6 +369,82 @@ pub fn i32 vacuous(i32 x) { return 0; }
 
     print("  [ok] live Vir M2 QF_ABV (stack push/prefix, swap sort/perm/frame, bsearch lookup, OOB, @max_depth, vacuous @requires)")
 
+    # 5. Phase 2.6: Frontend `ghost` declarations, LLVM IR erasure, non-interference, and
+    #    D6 outcome clauses (@ensures_ok / @ensures_err).
+    ghost_ok = """
+pub fn i32 ghost_erased(i32 x) {
+    ghost i32 g = x + 1;
+    ghost i32 g2 = g + 2;
+    g = g2;
+    return x;
+}
+"""
+    g_ll = td / "ghost_erased.ll"
+    r_go = run_still(td, "ghost_ok.wky", ghost_ok, ["--emit-mir-ir", str(g_ll)])
+    assert r_go.returncode == 0, (r_go.stdout, r_go.stderr)
+    ir_txt = g_ll.read_text()
+    assert "with.overflow" not in ir_txt and "wky_trap" not in ir_txt and "alloca" not in ir_txt.split("define")[1].split("}")[0].replace("%x", ""), ir_txt
+
+    for label, body in [
+        ("ghost_leak_arith", "pub fn i32 f(i32 x) { ghost i32 g = x; i32 y = g + 1; return y; }"),
+        ("ghost_leak_br", "pub fn i32 f(bool b) { ghost bool gb = b; if (gb) { return 1; } return 0; }"),
+        ("ghost_leak_ret", "pub fn i32 f(i32 x) { ghost i32 g = x; return g; }"),
+        ("ghost_leak_call", "fn void sink(i32 v) {} pub fn i32 f(i32 x) { ghost i32 g = x; sink(g); return 0; }"),
+        ("ghost_impure", "fn i32 imp() { return 1; } pub fn i32 f() { ghost i32 g = imp(); return 0; }"),
+        ("ghost_noncopy", "pub fn i32 f() { ghost vec(i32) v = vec_new(); return 0; }"),
+    ]:
+        rg = run_still(td, f"{label}.wky", body, ["--check-mir"])
+        assert rg.returncode != 0 and "ghost" in rg.stderr, (label, rg.returncode, rg.stdout, rg.stderr)
+
+    # Also confirm contextual keyword `ghost` still works as an ordinary variable name
+    ghost_ident = "pub fn i32 f(i32 ghost) { i32 y = ghost; return y; }\n"
+    r_gi = run_still(td, "ghost_ident.wky", ghost_ident, ["--check-mir"])
+    assert r_gi.returncode == 0, (r_gi.stdout, r_gi.stderr)
+
+    # D6 outcome clauses: @ensures_ok / @ensures_err verified through Vir + CPC/Ethos
+    oc_ok = """
+@no_abort
+@requires(st < 100)
+@ensures_ok(ret == 0 && post(st) == old(st) + 1)
+@ensures_err(ret == 1 && post(st) == old(st))
+pub fn i32 oc_ok(mut i32 st, bool fail) {
+    errdefer { st = st - 1; }
+    st = st + 1;
+    if (fail) { return Err(1); }
+    return 0;
+}
+"""
+    r_oco = run_still(td, "oc_ok.wky", oc_ok, ["--vir-check"])
+    assert r_oco.returncode == 0 and "vir: PASS" in r_oco.stdout, (r_oco.stdout, r_oco.stderr)
+
+    oc_bad_err = """
+@no_abort
+@requires(st < 100)
+@ensures_ok(ret == 0 && post(st) == old(st) + 1)
+@ensures_err(ret == 1 && post(st) == old(st))
+pub fn i32 oc_bad_err(mut i32 st, bool fail) {
+    st = st + 1;
+    if (fail) { return Err(1); }
+    return 0;
+}
+"""
+    r_obe = run_still(td, "oc_bad_err.wky", oc_bad_err, ["--vir-check"])
+    assert r_obe.returncode != 0 and "fault_ensures" in r_obe.stderr and "refuted" in r_obe.stderr, (r_obe.stdout, r_obe.stderr)
+
+    oc_bad_ok = """
+@no_abort
+@ensures_ok(ret == 42)
+@ensures_err(ret == 1)
+pub fn i32 oc_bad_ok(bool fail) {
+    if (fail) { return Err(1); }
+    return 7;
+}
+"""
+    r_obo = run_still(td, "oc_bad_ok.wky", oc_bad_ok, ["--vir-check"])
+    assert r_obo.returncode != 0 and "ensures" in r_obo.stderr and "refuted" in r_obo.stderr, (r_obo.stdout, r_obo.stderr)
+
+    print("  [ok] Phase 2.6 frontend ghost (erasure + 6 non-interference checks + contextual ident) and D6 @ensures_ok/@ensures_err")
+
 
 def test_lean_m0_soundness(td: Path):
     lean = shutil.which("lean", path=ENV["PATH"])

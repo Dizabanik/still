@@ -303,6 +303,8 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
         const MirAssurance *sa = &sf->assurance, *ia = &im->assurance;
         if (!str_eq_opt(sf->requires_expr, im->requires_expr) ||
             !str_eq_opt(sf->ensures_expr, im->ensures_expr) ||
+            !str_eq_opt(sf->ensures_ok_expr, im->ensures_ok_expr) ||
+            !str_eq_opt(sf->ensures_err_expr, im->ensures_err_expr) ||
             !str_eq_opt(sf->unique_mod_expr, im->unique_mod_expr) ||
             !str_eq_opt(sa->logical_size_fn, ia->logical_size_fn) ||
             !str_eq_opt(sa->proof_shard, ia->proof_shard) ||

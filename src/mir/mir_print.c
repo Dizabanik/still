@@ -338,6 +338,8 @@ static void print_func_sig_into(Buf *b, const MirFunc *fn) {
     buf_printf(b, ")");
     if (fn->requires_expr)   buf_printf(b, "\n  @requires(%s);", fn->requires_expr);
     if (fn->ensures_expr)    buf_printf(b, "\n  @ensures(%s);", fn->ensures_expr);
+    if (fn->ensures_ok_expr) buf_printf(b, "\n  @ensures_ok(%s);", fn->ensures_ok_expr);
+    if (fn->ensures_err_expr) buf_printf(b, "\n  @ensures_err(%s);", fn->ensures_err_expr);
     if (fn->inv_expr)        buf_printf(b, "\n  @inv(%s);", fn->inv_expr);
     if (fn->decreases_expr)  buf_printf(b, "\n  @decreases(%s);", fn->decreases_expr);
     if (fn->unique_mod_expr) buf_printf(b, "\n  @unique_mod(%s);", fn->unique_mod_expr);

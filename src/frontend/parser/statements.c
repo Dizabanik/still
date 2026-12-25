@@ -205,6 +205,20 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 			}
 		}
 	}
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "ghost")) {
+		Parser saved = *p;
+		Lexer saved_lex = *p->lexer;
+		parser_advance(p);
+		int g_cstyle = parser_is_c_style_declaration(p);
+		if (p->cur.type != TOK_ERROR && (p->cur.type == TOK_LET || g_cstyle)) {
+			ASTNode *g = parser_variables_statement(p, stmt_line, g_cstyle);
+			for (ASTNode *it = g; it; it = it->next)
+				it->data.var_decl.is_ghost = 1;
+			return g;
+		}
+		*p = saved;
+		*p->lexer = saved_lex;
+	}
 	if (p->cur.type == TOK_LET || p->cur.type == TOK_CONST ||
 		p->cur.type == TOK_ORBIT || is_c_style_decl) { return parser_variables_statement(p, stmt_line, is_c_style_decl); }
 	if (p->cur.type == TOK_RETURN) {
