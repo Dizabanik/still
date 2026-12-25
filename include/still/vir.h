@@ -33,7 +33,11 @@ typedef enum {
     VIR_OB_SHIFT_OOB,
     VIR_OB_CAST_RANGE,
     VIR_OB_ENSURES,
-    VIR_OB_FAULT_ENSURES
+    VIR_OB_FAULT_ENSURES,
+    VIR_OB_REQUIRES,
+    VIR_OB_INV_INIT,
+    VIR_OB_INV_PRESERVE,
+    VIR_OB_TERMINATION
 } VirObKind;
 
 typedef enum {
@@ -49,10 +53,14 @@ enum {
     VIR_ASSUME_NONE          = 0u,
     VIR_ASSUME_REQUIRES      = 1u << 0,
     VIR_ASSUME_BRANCH_COND   = 1u << 1,
-    VIR_ASSUME_EUCLID_UMOD   = 1u << 2,
-    VIR_ASSUME_ALLOWED_MASK  = (VIR_ASSUME_REQUIRES |
-                                VIR_ASSUME_BRANCH_COND |
-                                VIR_ASSUME_EUCLID_UMOD)
+    VIR_ASSUME_EUCLID_UMOD    = 1u << 2,
+    VIR_ASSUME_LOOP_INV       = 1u << 3,
+    VIR_ASSUME_CALLEE_ENSURES = 1u << 4,
+    VIR_ASSUME_ALLOWED_MASK   = (VIR_ASSUME_REQUIRES |
+                                 VIR_ASSUME_BRANCH_COND |
+                                 VIR_ASSUME_EUCLID_UMOD |
+                                 VIR_ASSUME_LOOP_INV |
+                                 VIR_ASSUME_CALLEE_ENSURES)
 };
 
 typedef enum {

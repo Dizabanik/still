@@ -120,7 +120,7 @@ pub fn i32 sdiv_mi(i32 a, i32 b) {
     r_sm = run_still(td, "sdiv_mi.wky", sdiv_mi, ["--vir-check", "--vir-math-int"])
     assert r_sm.returncode != 0 and "VIR_ARITH_BV" in r_sm.stderr, (r_sm.stdout, r_sm.stderr)
 
-    # 2c. Negative: loop fails closed in M0 scalar subset
+    # 2c. Negative: loop WITHOUT @invariant fails closed in M1 subset
     lp_src = """
 pub fn i32 lp(i32 n) {
     i32 i = 0;
@@ -129,7 +129,7 @@ pub fn i32 lp(i32 n) {
 }
 """
     r_lp = run_still(td, "lp.wky", lp_src, ["--vir-check"])
-    assert r_lp.returncode != 0 and "cycle/loop" in r_lp.stderr, (r_lp.stdout, r_lp.stderr)
+    assert r_lp.returncode != 0 and "@invariant" in r_lp.stderr, (r_lp.stdout, r_lp.stderr)
 
     # 2d. Negative: solver timeout remains unresolved (never VERIFIED)
     hard_mul = """
@@ -141,7 +141,135 @@ pub fn u64 mul_hard(u64 a, u64 b) {
     r_to = run_still(td, "mul_hard.wky", hard_mul, ["--vir-check"], extra_env={"WKY_CVC5_TLIMIT_MS": "10"})
     assert r_to.returncode != 0 and "unresolved (timeout)" in r_to.stderr, (r_to.stdout, r_to.stderr)
 
-    print("  [ok] live Vir BV + MATH_INT CPC/Ethos proofs, refutation, fail-closed M0, and timeout=unresolved")
+    # 3. Phase 2.2-2.4 M1 exit-gate workloads via live `still --vir-check` (cvc5 1.5.0 CPC + Ethos 0.3.0):
+    # (a) Counted loop + nested loops + false post-loop after break
+    m1_loops = """
+@no_abort
+@requires(n <= 100)
+@ensures(ret == n)
+pub fn u32 cnt_ok(u32 n) {
+    u32 i = 0;
+    while (i < n)
+    @invariant(i <= n)
+    @decreases(n - i)
+    {
+        i = i + 1;
+    }
+    return i;
+}
+
+@no_abort
+@requires(n <= 50)
+@ensures(ret == n)
+pub fn u32 nested_ok(u32 n) {
+    u32 i = 0;
+    while (i < n)
+    @invariant(i <= n)
+    @decreases(n - i)
+    {
+        u32 j = 0;
+        while (j < n)
+        @invariant(j <= n)
+        @decreases(n - j)
+        {
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+"""
+    r_ml = run_still(td, "m1_loops.wky", m1_loops, ["--vir-check"])
+    assert r_ml.returncode == 0 and "vir: PASS" in r_ml.stdout, (r_ml.stdout, r_ml.stderr)
+
+    break_bad = """
+@no_abort
+@requires(n > 0 && n <= 100)
+@ensures(ret == n)
+pub fn u32 break_bad(u32 n) {
+    u32 i = 0;
+    while (i < n)
+    @invariant(i <= n)
+    @decreases(n - i)
+    {
+        if (i == 0) { break; }
+        i = i + 1;
+    }
+    return i;
+}
+"""
+    r_brk = run_still(td, "break_bad.wky", break_bad, ["--vir-check"])
+    assert r_brk.returncode != 0 and "refuted" in r_brk.stderr, (r_brk.stdout, r_brk.stderr)
+
+    # (b) Direct call with mut scalar param, @requires, post()/old(), frame preservation
+    m1_call = """
+@no_abort
+@requires(c < 100)
+@ensures(post(c) == old(c) + 1)
+fn void step(mut i32 c) {
+    c = c + 1;
+}
+@no_abort
+@requires(x >= 0 && x < 99)
+@ensures(ret == x + 1)
+pub fn i32 caller_ok(i32 x) {
+    i32 y = x;
+    step(mut y);
+    return y;
+}
+"""
+    r_mc = run_still(td, "m1_call.wky", m1_call, ["--vir-check"])
+    assert r_mc.returncode == 0 and "vir: PASS" in r_mc.stdout, (r_mc.stdout, r_mc.stderr)
+
+    # (c) Recursive GCD (valid & bad non-decreasing measure)
+    gcd_ok = """
+@total
+@decreases(b)
+pub fn u32 gcd(u32 a, u32 b) {
+    if (b == 0) { return a; }
+    return gcd(b, a % b);
+}
+"""
+    r_g = run_still(td, "gcd_ok.wky", gcd_ok, ["--vir-check"])
+    assert r_g.returncode == 0 and "vir: PASS" in r_g.stdout, (r_g.stdout, r_g.stderr)
+
+    gcd_bad = """
+@total
+@decreases(b)
+pub fn u32 gcd_bad(u32 a, u32 b) {
+    if (b == 0) { return a; }
+    return gcd_bad(a, b);
+}
+"""
+    r_gb = run_still(td, "gcd_bad.wky", gcd_bad, ["--vir-check"])
+    assert r_gb.returncode != 0 and "refuted" in r_gb.stderr, (r_gb.stdout, r_gb.stderr)
+
+    # (d) Fallible mutable operation (@strong_fault_rollback + errdefer vs missing errdefer)
+    rb_ok = """
+@strong_fault_rollback
+pub fn i32 rb_ok(mut i32 x, bool commit) {
+    i32 saved = x;
+    errdefer { x = saved; }
+    x = 42;
+    if (!commit) { return Err(1); }
+    return 0;
+}
+"""
+    r_rbo = run_still(td, "rb_ok.wky", rb_ok, ["--vir-check"])
+    assert r_rbo.returncode == 0 and "vir: PASS" in r_rbo.stdout, (r_rbo.stdout, r_rbo.stderr)
+
+    rb_bad = """
+@strong_fault_rollback
+pub fn i32 rb_bad(mut i32 x, bool commit) {
+    x = 42;
+    if (!commit) { return Err(1); }
+    return 0;
+}
+"""
+    r_rbb = run_still(td, "rb_bad.wky", rb_bad, ["--vir-check"])
+    assert r_rbb.returncode != 0 and "refuted" in r_rbb.stderr, (r_rbb.stdout, r_rbb.stderr)
+
+    print("  [ok] live Vir M1 CPC/Ethos (BV/MATH_INT, calls+post/old, nested loops, break, gcd, rollback, timeout)")
 
 
 def test_lean_m0_soundness(td: Path):
@@ -178,6 +306,30 @@ def test_lean_m0_soundness(td: Path):
             assert used <= allowed, f"disallowed axiom in: {line}"
     assert "sorryAx" not in r2.stdout and "ofReduceBool" not in r2.stdout, r2.stdout
     print("  [ok] Lean 4 SoundnessM0.lean compiled cleanly (0 warnings, standard 3 axioms only)")
+
+    m1 = ROOT / "lean" / "WhiskyVir" / "SoundnessM1.lean"
+    assert m1.is_file(), m1
+    olean1 = td / "SoundnessM1.olean"
+    r3 = subprocess.run([lean, str(m1), "-o", str(olean1)], cwd=str(ROOT), capture_output=True, text=True, env=ENV)
+    assert r3.returncode == 0, (r3.stdout, r3.stderr)
+    assert "warning" not in r3.stderr.lower(), r3.stderr
+    ax1 = td / "CheckAx1.lean"
+    ax1.write_text(
+        "import SoundnessM1\n"
+        "#print axioms WhiskyVir.M1.while_loop_sound\n"
+        "#print axioms WhiskyVir.M1.break_does_not_imply_not_guard\n"
+        "#print axioms WhiskyVir.M1.rec_measure_terminates\n"
+        "#print axioms WhiskyVir.M1.ghost_erasure_sound\n"
+    )
+    r4 = subprocess.run([lean, str(ax1)], capture_output=True, text=True, env=env)
+    assert r4.returncode == 0, (r4.stdout, r4.stderr)
+    for line in r4.stdout.splitlines():
+        if "depends on axioms:" in line:
+            inner = line.split("[", 1)[1].split("]", 1)[0].strip()
+            used = {x.strip() for x in inner.split(",") if x.strip()}
+            assert used <= allowed, f"disallowed axiom in: {line}"
+    assert "sorryAx" not in r4.stdout and "ofReduceBool" not in r4.stdout, r4.stdout
+    print("  [ok] Lean 4 SoundnessM1.lean compiled cleanly (0 warnings, standard 3 axioms only)")
 
 
 def main():

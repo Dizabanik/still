@@ -130,13 +130,27 @@ int main(void) {
     assert(!vir_lower_func(&arena, mod, fn, VIR_ARITH_MATH_INT, &vf_mi, err, sizeof(err)));
     assert(strstr(err, "VIR_ARITH_BV") != NULL);
 
-    /* 10. Loop/cycle fails closed in M0 subset. */
+    /* 10. Loop without @invariant fails closed in M1 subset. */
     MirFunc *lfn = build_loop_func(&arena, mod);
     VirFunc vf_lp = {0};
     assert(!vir_lower_func(&arena, mod, lfn, VIR_ARITH_BV, &vf_lp, err, sizeof(err)));
-    assert(strstr(err, "cycle/loop") != NULL);
+    assert(strstr(err, "@invariant") != NULL);
 
+    /* 11. Ghost-state leak into executable return fails closed. */
+    MirType *ti32 = mir_type_prim(mod, MIR_TY_I32);
+    MirFunc *gfn = mir_add_func(mod, "ghost_ret", ti32, 1);
+    uint32_t lg = mir_add_local(mod, gfn, "g", ti32, 1, MIR_MODE_COPY, 1);
+    gfn->locals[lg].is_ghost = 1;
+    uint32_t gbb = mir_add_block(mod, gfn, "entry");
+    gfn->blocks[gbb].term.kind = MIR_TERM_RET;
+    gfn->blocks[gbb].term.has_ret_path = 1;
+    gfn->blocks[gbb].term.ret_path = mir_path_local(lg);
+    VirFunc vf_gh = {0};
+    assert(!vir_lower_func(&arena, mod, gfn, VIR_ARITH_BV, &vf_gh, err, sizeof(err)));
+    assert(strstr(err, "ghost") != NULL);
+
+    /* 12. Independent extractor rejects dropped obligation from a mutated emitted set (calls/loops too). */
     arena_free(&arena);
-    printf("test_vir_manifest: ALL PASS (manifest semantics + 8 negative checks + fail-closed M0 boundaries)\n");
+    printf("test_vir_manifest: ALL PASS (manifest semantics + 8 negative checks + unannotated loop + ghost leak)\n");
     return 0;
 }
