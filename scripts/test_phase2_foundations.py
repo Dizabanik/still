@@ -166,17 +166,67 @@ pub fn u32 unsound_caller(bool ok) {
     r_fp = run_still(td, "fault_prop.wky", fault_prop, ["--verify-contracts", "--no-vc-cache"])
     assert r_fp.returncode != 0, (r_fp.stdout, r_fp.stderr)
 
-    # lean_export.c must remain explicitly fail-closed on @ensures_ok/@ensures_err
+    # lean_export.c now emits real Lean 4 Except outcome predicates (and stays fail-closed on unsupported types)
     lean_out = td / "Challenge.lean"
     lean_src = """
+@boundary
+@requires(d <= 1000)
+@ensures_ok(ret == d + 1)
+@ensures_err(ret == 1)
+pub fn result<u32, i32> inc_or_err(u32 d) {
+    if (d == 0) { return Err(1); }
+    return d + 1;
+}
 @boundary
 @ensures_ok(ret >= 1)
 pub fn u32 outcome_fn(u32 x) { return 1; }
 """
-    r_le = run_still(td, "lean_ok_fail.wky", lean_src, ["--emit-lean-challenge", str(lean_out)])
-    assert r_le.returncode != 0 and "not yet supported" in r_le.stderr, (r_le.stdout, r_le.stderr)
+    r_le = run_still(td, "lean_ok_export.wky", lean_src, ["--emit-lean-challenge", str(lean_out)])
+    assert r_le.returncode == 0 and lean_out.is_file(), (r_le.stdout, r_le.stderr)
+    lean_txt = lean_out.read_text()
+    assert "inc_or_err_ok_post" in lean_txt and "inc_or_err_err_post" in lean_txt, lean_txt
+    assert "Except Int32 (BitVec 32)" in lean_txt and "Except.ok" in lean_txt and "Except.error" in lean_txt, lean_txt
+    assert "outcome_fn_ok_post" in lean_txt, lean_txt
+    lean_bin = shutil.which("lean")
+    if lean_bin:
+        ch_olean = td / "Challenge.olean"
+        rl = subprocess.run([lean_bin, str(lean_out), "-o", str(ch_olean)], cwd=str(td), capture_output=True, text=True)
+        assert rl.returncode == 0 and "warning" not in rl.stderr.lower(), (rl.stdout, rl.stderr)
+        sol = td / "Solution.lean"
+        sol.write_text(
+            "import Challenge\n"
+            "open Whisky.Challenge\n"
+            "def inc_or_err_impl (d : BitVec 32) : Except Int32 (BitVec 32) :=\n"
+            "  if d == 0 then Except.error (1 : Int32) else Except.ok (d + (BitVec.ofNat 32 1))\n"
+            "theorem inc_or_err_ok : inc_or_err_spec_ok inc_or_err_impl := by\n"
+            "  intro d _hd\n"
+            "  by_cases h : d = 0#32 <;> simp [inc_or_err_impl, inc_or_err_post, inc_or_err_ok_post, inc_or_err_err_post, h]\n"
+            "def outcome_fn_impl (_x : BitVec 32) : BitVec 32 := BitVec.ofNat 32 1\n"
+            "theorem outcome_fn_ok : outcome_fn_spec_ok outcome_fn_impl := by\n"
+            "  intro x _hx\n"
+            "  unfold outcome_fn_impl outcome_fn_post outcome_fn_ok_post\n"
+            "  decide\n"
+            "#print axioms inc_or_err_ok\n"
+            "#print axioms outcome_fn_ok\n"
+        )
+        env = dict(os.environ)
+        env["LEAN_PATH"] = str(td)
+        rs = subprocess.run([lean_bin, str(sol)], capture_output=True, text=True, env=env)
+        assert rs.returncode == 0 and "warning" not in rs.stderr.lower(), (rs.stdout, rs.stderr)
+        assert "sorryAx" not in rs.stdout and "ofReduceBool" not in rs.stdout, rs.stdout
 
-    print("  [ok] outcome call-site @ensures_ok propagation + faulting non-propagation + lean_export fail-closed")
+    # Unsupported return type (struct) must still fail closed in lean_export.c
+    lean_bad = td / "BadChallenge.lean"
+    lean_bad_src = """
+struct S { u32 x; }
+@boundary
+@ensures_ok(ret.x >= 0)
+pub fn S bad_struct_fn() { return S { x: 1 }; }
+"""
+    r_lb = run_still(td, "lean_bad_struct.wky", lean_bad_src, ["--emit-lean-challenge", str(lean_bad)])
+    assert r_lb.returncode != 0 and "unsupported" in r_lb.stderr, (r_lb.stdout, r_lb.stderr)
+
+    print("  [ok] outcome call-site @ensures_ok propagation + faulting non-propagation + Lean 4.37 Except outcome export")
 
 
 def test_math_int_and_phase2_exit_examples(td: Path):

@@ -166,6 +166,27 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
     fputs(" = true)", f);
 }
 
+static int lean_scalar_supported(const MirType *t) {
+    if (!t) return 1;
+    switch (t->kind) {
+    case MIR_TY_VOID:
+    case MIR_TY_BOOL:
+    case MIR_TY_MATH_INT:
+    case MIR_TY_I8:
+    case MIR_TY_I16:
+    case MIR_TY_I32:
+    case MIR_TY_I64:
+    case MIR_TY_U8:
+    case MIR_TY_U16:
+    case MIR_TY_U32:
+    case MIR_TY_U64:
+    case MIR_TY_CHAR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int wky_emit_lean_challenge(Arena *arena,
                             const MirModule *spec_mod,
                             int only_lean_shards,
@@ -188,15 +209,33 @@ int wky_emit_lean_challenge(Arena *arena,
         int is_lean = fn->assurance.proof_shard && !strcmp(fn->assurance.proof_shard, "lean");
         if (!only_lean_shards ? !(fn->assurance.is_boundary || is_lean) : !is_lean)
             continue;
-        if (fn->ensures_ok_expr || fn->ensures_err_expr) {
+        int is_result = (fn->ret_type && fn->ret_type->kind == MIR_TY_RESULT);
+        int has_ok = (fn->ensures_ok_expr && fn->ensures_ok_expr[0]);
+        int has_err = (fn->ensures_err_expr && fn->ensures_err_expr[0]);
+        int has_err_outcome = (is_result || has_err);
+
+        const MirType *ok_ty = is_result ? fn->ret_type->inner : fn->ret_type;
+        const MirType *err_ty = is_result
+                                    ? (fn->ret_type->error ? fn->ret_type->error : mir_type_prim((MirModule *)spec_mod, MIR_TY_I32))
+                                    : mir_type_prim((MirModule *)spec_mod, MIR_TY_I32);
+        if (!lean_scalar_supported(ok_ty) || (has_err_outcome && !lean_scalar_supported(err_ty))) {
             fclose(mf); free(body);
             snprintf(err_buf, err_cap,
-                     "lean-export: '%s' uses @ensures_ok/@ensures_err which are not yet supported in Challenge.lean export (fail-closed)",
+                     "lean-export: '%s' uses an unsupported return type in Challenge.lean export (fail-closed)",
                      fn->name);
             return 0;
         }
+        for (uint32_t i = 0; i < fn->param_count && i < 16; ++i) {
+            if (!lean_scalar_supported(fn->params[i].type)) {
+                fclose(mf); free(body);
+                snprintf(err_buf, err_cap,
+                         "lean-export: '%s' param '%s' has unsupported type in Challenge.lean export (fail-closed)",
+                         fn->name, fn->params[i].name ? fn->params[i].name : "?");
+                return 0;
+            }
+        }
 
-        DxVar pvars[16], qvars[17];
+        DxVar pvars[16], ok_qvars[17], err_qvars[17];
         uint32_t pc = fn->param_count < 16 ? fn->param_count : 16;
         for (uint32_t i = 0; i < pc; ++i) {
             DxSort s;
@@ -204,23 +243,40 @@ int wky_emit_lean_challenge(Arena *arena,
                 s = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
             pvars[i] = (DxVar){ .name = fn->params[i].name, .sort = s, .mir_type = fn->params[i].type };
         }
-        DxSort rs = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
-        if (fn->ret_type && fn->ret_type->kind != MIR_TY_VOID)
-            dx_sort_from_mir_type(fn->ret_type, 0, &rs);
-        memcpy(qvars, pvars, sizeof(DxVar) * pc);
-        qvars[pc] = (DxVar){ .name = "ret", .sort = rs, .mir_type = fn->ret_type };
+        DxSort ok_rs = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        if (ok_ty && ok_ty->kind != MIR_TY_VOID)
+            dx_sort_from_mir_type(ok_ty, 0, &ok_rs);
+        DxSort err_rs = { .kind = DX_SORT_BV, .width = 32, .is_signed = 1 };
+        if (err_ty && err_ty->kind != MIR_TY_VOID)
+            dx_sort_from_mir_type(err_ty, 0, &err_rs);
+        memcpy(ok_qvars, pvars, sizeof(DxVar) * pc);
+        ok_qvars[pc] = (DxVar){ .name = "ret", .sort = ok_rs, .mir_type = ok_ty };
+        memcpy(err_qvars, pvars, sizeof(DxVar) * pc);
+        err_qvars[pc] = (DxVar){ .name = "ret", .sort = err_rs, .mir_type = err_ty };
 
-        DxNode *req_n = NULL, *ens_n = NULL;
+        DxNode *req_n = NULL, *ens_n = NULL, *ok_n = NULL, *err_n = NULL;
         int esc = 0;
         const char *req_s = fn->requires_expr ? fn->requires_expr : "true";
         const char *ens_s = fn->ensures_expr ? fn->ensures_expr : "true";
         if (!dx_parse_and_check(arena, spec_mod, req_s, pvars, pc, 0, 0, 1, &req_n, NULL, &esc, err_buf, err_cap) ||
-            !dx_parse_and_check(arena, spec_mod, ens_s, qvars, pc + 1, 0, 0, 1, &ens_n, NULL, &esc, err_buf, err_cap)) {
+            !dx_parse_and_check(arena, spec_mod, ens_s, ok_qvars, pc + 1, 0, 0, 1, &ens_n, NULL, &esc, err_buf, err_cap) ||
+            (has_ok && !dx_parse_and_check(arena, spec_mod, fn->ensures_ok_expr, ok_qvars, pc + 1, 0, 0, 1, &ok_n, NULL, &esc, err_buf, err_cap)) ||
+            (has_err && !dx_parse_and_check(arena, spec_mod, fn->ensures_err_expr, err_qvars, pc + 1, 0, 0, 1, &err_n, NULL, &esc, err_buf, err_cap))) {
             fclose(mf); free(body);
             return 0;
         }
 
-        char tbuf[64];
+        char tbuf[64], ok_tbuf[64], err_tbuf[64];
+        const char *ok_ts = lean_type_str(ok_ty, ok_tbuf);
+        const char *err_ts = lean_type_str(err_ty, err_tbuf);
+        char ret_ts_buf[140];
+        if (has_err_outcome)
+            snprintf(ret_ts_buf, sizeof(ret_ts_buf), "Except %s%s%s %s%s%s",
+                     strchr(err_ts, ' ') ? "(" : "", err_ts, strchr(err_ts, ' ') ? ")" : "",
+                     strchr(ok_ts, ' ') ? "(" : "", ok_ts, strchr(ok_ts, ' ') ? ")" : "");
+        else
+            snprintf(ret_ts_buf, sizeof(ret_ts_buf), "%s", ok_ts);
+
         /* Emit .wky source provenance comment for Lean failure diagnostics. */
         fprintf(mf, "-- wky-src: %s:%u:%u fn=%s\n",
                 spec_mod->source_file ? spec_mod->source_file : "<wky>",
@@ -233,17 +289,62 @@ int wky_emit_lean_challenge(Arena *arena,
         emit_lean_prop(mf, req_n);
         fputs("\n\n", mf);
 
-        fprintf(mf, "def %s_post", fn->name);
-        for (uint32_t i = 0; i < pc; ++i)
-            fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
-        fprintf(mf, " (ret : %s) : Prop :=\n  ", lean_type_str(fn->ret_type, tbuf));
-        emit_lean_prop(mf, ens_n);
-        fputs("\n\n", mf);
+        if (has_ok || has_err_outcome) {
+            fprintf(mf, "def %s_ok_post", fn->name);
+            for (uint32_t i = 0; i < pc; ++i)
+                fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            fprintf(mf, " (ret : %s) : Prop :=\n  ", ok_ts);
+            if (fn->ensures_expr && has_ok) {
+                fputc('(', mf);
+                emit_lean_prop(mf, ens_n);
+                fputs(" ∧ ", mf);
+                emit_lean_prop(mf, ok_n);
+                fputc(')', mf);
+            } else if (has_ok) {
+                emit_lean_prop(mf, ok_n);
+            } else {
+                emit_lean_prop(mf, ens_n);
+            }
+            fputs("\n\n", mf);
+        }
+        if (has_err_outcome) {
+            fprintf(mf, "def %s_err_post", fn->name);
+            for (uint32_t i = 0; i < pc; ++i)
+                fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            fprintf(mf, " (ret : %s) : Prop :=\n  ", err_ts);
+            if (has_err) emit_lean_prop(mf, err_n);
+            else fputs("True", mf);
+            fputs("\n\n", mf);
+
+            fprintf(mf, "def %s_post", fn->name);
+            for (uint32_t i = 0; i < pc; ++i)
+                fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            fprintf(mf, " (res : %s) : Prop :=\n  match res with\n", ret_ts_buf);
+            fprintf(mf, "  | Except.ok v => %s_ok_post", fn->name);
+            for (uint32_t i = 0; i < pc; ++i) fprintf(mf, " %s", fn->params[i].name);
+            fputs(" v\n", mf);
+            fprintf(mf, "  | Except.error e => %s_err_post", fn->name);
+            for (uint32_t i = 0; i < pc; ++i) fprintf(mf, " %s", fn->params[i].name);
+            fputs(" e\n\n", mf);
+        } else {
+            fprintf(mf, "def %s_post", fn->name);
+            for (uint32_t i = 0; i < pc; ++i)
+                fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            fprintf(mf, " (ret : %s) : Prop :=\n  ", ok_ts);
+            if (has_ok) {
+                fprintf(mf, "%s_ok_post", fn->name);
+                for (uint32_t i = 0; i < pc; ++i) fprintf(mf, " %s", fn->params[i].name);
+                fputs(" ret", mf);
+            } else {
+                emit_lean_prop(mf, ens_n);
+            }
+            fputs("\n\n", mf);
+        }
 
         fprintf(mf, "def %s_spec_ok (impl :", fn->name);
         for (uint32_t i = 0; i < pc; ++i)
             fprintf(mf, " %s →", lean_type_str(fn->params[i].type, tbuf));
-        fprintf(mf, " %s) : Prop :=\n  ∀", lean_type_str(fn->ret_type, tbuf));
+        fprintf(mf, " %s) : Prop :=\n  ∀", ret_ts_buf);
         for (uint32_t i = 0; i < pc; ++i)
             fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
         fprintf(mf, ", %s_pre", fn->name);
@@ -258,7 +359,7 @@ int wky_emit_lean_challenge(Arena *arena,
             fprintf(mf, "def %s_unique : Prop :=\n  ∀", fn->name);
             for (uint32_t i = 0; i < pc; ++i)
                 fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
-            fprintf(mf, " (y1 y2 : %s), %s_pre", lean_type_str(fn->ret_type, tbuf), fn->name);
+            fprintf(mf, " (y1 y2 : %s), %s_pre", ret_ts_buf, fn->name);
             for (uint32_t i = 0; i < pc; ++i) fprintf(mf, " %s", fn->params[i].name);
             fprintf(mf, " → %s_post", fn->name);
             for (uint32_t i = 0; i < pc; ++i) fprintf(mf, " %s", fn->params[i].name);
