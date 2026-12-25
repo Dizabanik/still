@@ -314,13 +314,15 @@ def test_proof_only_and_lemma_version(td: Path):
     r_min = run_still(["--anchor-base", str(base), str(minor_ok)])
     assert r_min.returncode == 0, (r_min.stdout, r_min.stderr)
 
+    # Under exact D2 mathematical-integer semantics, `a - b <= a` is unconditionally true for u64,
+    # so test same-major weakening on `lemma_mid_bounds` where `< hi` is strictly stronger than `<= hi` / `true`.
     weakened = td / "lem_weak.wky"
-    weakened.write_text(lem.read_text().replace("ensures a - b <= a", "ensures a - b <= a + 1"))
+    weakened.write_text(lem.read_text().replace("lo + (hi - lo) / 2 < hi", "lo + (hi - lo) / 2 <= hi"))
     r_wk = run_still(["--anchor-base", str(base), str(weakened)])
     assert r_wk.returncode != 0 and "same-major @lemma_version" in (r_wk.stdout + r_wk.stderr), (r_wk.stdout, r_wk.stderr)
 
     vac_weak = td / "lem_vac_weak.wky"
-    vac_weak.write_text(lem.read_text().replace("ensures a - b <= a", "ensures true"))
+    vac_weak.write_text(lem.read_text().replace("ensures lo <= lo + (hi - lo) / 2 && lo + (hi - lo) / 2 < hi", "ensures true"))
     r_vw = run_still(["--anchor-base", str(base), str(vac_weak)])
     assert r_vw.returncode != 0 and "same-major @lemma_version" in (r_vw.stdout + r_vw.stderr), (r_vw.stdout, r_vw.stderr)
 

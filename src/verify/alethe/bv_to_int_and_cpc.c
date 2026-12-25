@@ -34,8 +34,35 @@ static void b2i_emit_sort(const B2ICtx *ctx, B2ISort s, FILE *f) {
     }
 }
 
+static void fmt_pow2_256(uint32_t w, char buf[96]) {
+    if (w <= 128u) { fmt_pow2(w, buf); return; }
+    char d[96];
+    d[0] = 1;
+    uint32_t len = 1;
+    for (uint32_t i = 0; i < w; ++i) {
+        unsigned carry = 0;
+        for (uint32_t j = 0; j < len; ++j) {
+            unsigned v = (unsigned)d[j] * 2u + carry;
+            d[j] = (char)(v % 10u);
+            carry = v / 10u;
+        }
+        if (carry) d[len++] = (char)carry;
+    }
+    for (uint32_t j = 0; j < len; ++j) buf[j] = (char)('0' + d[len - 1u - j]);
+    buf[len] = '\0';
+}
+
+static void fmt_pow2m1_256(uint32_t w, char buf[96]) {
+    fmt_pow2_256(w, buf);
+    size_t l = strlen(buf);
+    for (size_t i = l; i > 0; --i) {
+        if (buf[i - 1] > '0') { buf[i - 1]--; break; }
+        buf[i - 1] = '9';
+    }
+}
+
 static void b2i_add_range_assert(B2ICtx *ctx, const char *term, uint32_t width) {
-    if (!term || width == 0 || width >= 128u) return;
+    if (!term || width == 0 || width > 256u) return;
     for (uint32_t i = 0; i < ctx->rcnt; ++i) {
         if (ctx->rngs[i].width == width && !strcmp(ctx->rngs[i].term, term)) return;
     }
@@ -91,7 +118,7 @@ static int b2i_parse_sort(B2ICtx *ctx, const char *s, size_t len, int depth, B2I
     if (!tmp) return 0;
     memcpy(tmp, s, len); tmp[len] = '\0';
     unsigned long w = 0;
-    if (sscanf(tmp, "(_ BitVec %lu)", &w) == 1 && w >= 1ul && w <= 128ul) {
+    if (sscanf(tmp, "(_ BitVec %lu)", &w) == 1 && w >= 1ul && w <= 256ul) {
         free(tmp);
         out->kind = B2IS_BV;
         out->width = (uint32_t)w;
@@ -330,6 +357,29 @@ static char *b2i_try_mul_no_ovf(B2ICtx *ctx, const char *lhs, size_t llen,
     return NULL;
 }
 
+static uint32_t b2i_signed_bits_of_const(unsigned __int128 v, uint32_t w) {
+    int neg = 0;
+    unsigned __int128 mag = v;
+    if (w >= 1u && w <= 128u) {
+        unsigned __int128 half = pow2_u128(w - 1u);
+        if (v >= half) {
+            neg = 1;
+            mag = (w == 128u) ? ((~v) + 1u) : (pow2_u128(w) - v);
+        }
+    }
+    /* Find smallest b >= 1 such that mag <= 2^(b-1) - (neg ? 0 : 1). */
+    for (uint32_t b = 1u; b <= 128u; ++b) {
+        unsigned __int128 lim = pow2_u128(b - 1u);
+        if (neg ? (mag <= lim) : (mag < lim)) return b;
+    }
+    return 128u;
+}
+
+static uint32_t b2i_eff_sbits(B2ISort s) {
+    if (s.sbits >= 1u && s.sbits <= s.width) return s.sbits;
+    return s.width ? s.width : 256u;
+}
+
 static char *b2i_fmt_const(const B2ICtx *ctx, unsigned __int128 v, uint32_t w) {
     char nbuf[48];
     if (ctx->signed_mode && w >= 1u && w <= 128u) {
@@ -434,17 +484,21 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
             free(ae);
             return out;
         }
-        if (as.width + k > 128u) {
+        if (as.width + k > 256u) {
             free(ae); ctx->ok = 0; return NULL;
         }
         uint32_t nw = as.width + (uint32_t)k;
         if (is_zext || k == 0 || (is_sext && ctx->signed_mode)) {
-            *sort_out = (B2ISort){ .kind = B2IS_BV, .width = nw, .is_const = 0, .max_val = (is_sext ? bv_max_u128(nw) : as.max_val) };
+            uint32_t sb = is_sext ? b2i_eff_sbits(as) : (as.sbits && as.sbits < nw ? as.sbits + 1u : nw);
+            if (is_zext && !ctx->signed_mode) sb = 0;
+            *sort_out = (B2ISort){ .kind = B2IS_BV, .width = nw, .is_const = 0,
+                                   .max_val = (is_sext ? bv_max_u128(nw) : as.max_val),
+                                   .sbits = (k == 0 ? as.sbits : sb) };
             return ae;
         }
-        if (as.width >= 128u) { free(ae); ctx->ok = 0; return NULL; }
+        if (as.width > 256u) { free(ae); ctx->ok = 0; return NULL; }
         ctx->signed_widths[as.width] = 1;
-        char mbuf[48]; fmt_pow2(nw, mbuf);
+        char mbuf[96]; fmt_pow2_256(nw, mbuf);
         char *out = NULL; size_t osz = 0;
         FILE *f = open_memstream(&out, &osz);
         if (!f) { free(ae); ctx->ok = 0; return NULL; }
@@ -461,7 +515,8 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
         unsigned __int128 v = 0; uint32_t w = 0;
         free(buf);
         if (!parse_bv_const_u128(s, len, &v, &w)) { ctx->ok = 0; return NULL; }
-        *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .is_const = 1, .cval = v, .max_val = v };
+        *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .is_const = 1, .cval = v, .max_val = v,
+                               .sbits = ctx->signed_mode ? b2i_signed_bits_of_const(v, w) : 0 };
         return b2i_fmt_const(ctx, v, w);
     }
 
@@ -590,7 +645,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
             fprintf(f, "(%s %s %s)", uop, aes[0], aes[1]);
             *sort_out = (B2ISort){ .kind = B2IS_BOOL };
             ok = 1;
-        } else if (sop && w < 128u) {
+        } else if (sop && w <= 256u) {
             if (ctx->signed_mode) {
                 fprintf(f, "(%s %s %s)", sop, aes[0], aes[1]);
             } else {
@@ -600,28 +655,37 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
             *sort_out = (B2ISort){ .kind = B2IS_BOOL };
             ok = 1;
         } else if (!strcmp(head, "bvadd") || !strcmp(head, "bvsub") || !strcmp(head, "bvmul")) {
-            char mbuf[48]; fmt_pow2(w, mbuf);
+            char mbuf[96]; fmt_pow2_256(w, mbuf);
             const char *iop = !strcmp(head, "bvadd") ? "+" : !strcmp(head, "bvsub") ? "-" : "*";
             if (ctx->signed_mode) {
-                char hb[48]; fmt_pow2(w - 1u, hb);
+                char hb[96]; fmt_pow2_256(w - 1u, hb);
                 if (!strcmp(head, "bvmul") && !ass[0].is_const && !ass[1].is_const)
                     ctx->has_nonlinear = 1;
-                fprintf(f, "(- (mod (+ (%s %s %s) %s) %s) %s)", iop, aes[0], aes[1], hb, mbuf, hb);
-                *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w) };
+                uint32_t sa = b2i_eff_sbits(ass[0]), sb = b2i_eff_sbits(ass[1]);
+                uint32_t need = !strcmp(head, "bvmul") ? (sa + sb) : ((sa >= sb ? sa : sb) + 1u);
+                if (need <= w) {
+                    fprintf(f, "(%s %s %s)", iop, aes[0], aes[1]);
+                    *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w), .sbits = need };
+                } else {
+                    fprintf(f, "(- (mod (+ (%s %s %s) %s) %s) %s)", iop, aes[0], aes[1], hb, mbuf, hb);
+                    *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w), .sbits = w };
+                }
                 ok = 1;
             } else {
-                unsigned __int128 max_w = bv_max_u128(w);
                 int no_wrap = 0;
-                unsigned __int128 out_max = max_w;
-                if (!strcmp(head, "bvadd") && ass[0].max_val <= max_w - ass[1].max_val) {
-                    no_wrap = 1;
-                    out_max = ass[0].max_val + ass[1].max_val;
-                } else if (!strcmp(head, "bvmul")) {
-                    if (!ass[0].is_const && !ass[1].is_const) ctx->has_nonlinear = 1;
-                    if (ass[0].max_val == 0 || ass[1].max_val == 0) {
-                        no_wrap = 1; out_max = 0;
-                    } else if (ass[0].max_val <= max_w / ass[1].max_val) {
-                        no_wrap = 1; out_max = ass[0].max_val * ass[1].max_val;
+                unsigned __int128 out_max = bv_max_u128(w);
+                if (!strcmp(head, "bvmul") && !ass[0].is_const && !ass[1].is_const) ctx->has_nonlinear = 1;
+                if (w < 128u) {
+                    unsigned __int128 max_w = bv_max_u128(w);
+                    if (!strcmp(head, "bvadd") && ass[0].max_val <= max_w - ass[1].max_val) {
+                        no_wrap = 1;
+                        out_max = ass[0].max_val + ass[1].max_val;
+                    } else if (!strcmp(head, "bvmul")) {
+                        if (ass[0].max_val == 0 || ass[1].max_val == 0) {
+                            no_wrap = 1; out_max = 0;
+                        } else if (ass[0].max_val <= max_w / ass[1].max_val) {
+                            no_wrap = 1; out_max = ass[0].max_val * ass[1].max_val;
+                        }
                     }
                 }
                 if (no_wrap) fprintf(f, "(%s %s %s)", iop, aes[0], aes[1]);
@@ -635,7 +699,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
                 fprintf(f, "(div %s %s)", aes[0], aes[1]);
                 *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = ass[0].max_val / ass[1].cval };
             } else {
-                char maxb[48]; fmt_u128(bv_max_u128(w), maxb);
+                char maxb[96]; fmt_pow2m1_256(w, maxb);
                 fprintf(f, "(ite (= %s 0) %s (div %s %s))", aes[1], maxb, aes[0], aes[1]);
                 *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w) };
             }
@@ -651,16 +715,40 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
                 *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = ass[0].max_val };
             }
             ok = 1;
-        } else if ((!strcmp(head, "bvsdiv") || !strcmp(head, "bvsrem")) && ctx->signed_mode && w < 128u) {
-            ctx->has_nonlinear = 1; /* helper define-fun divides by formal parameter b */
-            if (!strcmp(head, "bvsdiv")) {
-                ctx->sdiv_widths[w] = 1;
-                fprintf(f, "(%ssdiv%u %s %s)", ctx->prefix, w, aes[0], aes[1]);
-            } else {
-                ctx->srem_widths[w] = 1;
-                fprintf(f, "(%ssrem%u %s %s)", ctx->prefix, w, aes[0], aes[1]);
+        } else if ((!strcmp(head, "bvsdiv") || !strcmp(head, "bvsrem")) && w <= 256u &&
+                   (ctx->signed_mode || (ass[1].is_const && ass[1].cval > 0 && w < 128u &&
+                                         ass[1].cval < pow2_u128(w - 1u)))) {
+            int is_div = !strcmp(head, "bvsdiv");
+            int const_pos = (ass[1].is_const && ass[1].cval > 0 && w < 128u &&
+                             ass[1].cval < pow2_u128(w - 1u));
+            char sa_buf[48], mbuf[96];
+            const char *sa_l = "", *sa_r = "";
+            if (!ctx->signed_mode) {
+                ctx->signed_widths[w] = 1;
+                fmt_pow2_256(w, mbuf);
+                snprintf(sa_buf, sizeof(sa_buf), "(%ss%u ", ctx->prefix, w);
+                sa_l = sa_buf;
+                sa_r = ")";
+                fputs("(mod ", f);
             }
-            *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w) };
+            if (const_pos) {
+                char cb[48]; fmt_u128(ass[1].cval, cb);
+                const char *iop = is_div ? "div" : "mod";
+                fprintf(f, "(ite (< %s%s%s 0) (- 0 (%s (- 0 %s%s%s) %s)) (%s %s%s%s %s))",
+                        sa_l, aes[0], sa_r, iop, sa_l, aes[0], sa_r, cb, iop, sa_l, aes[0], sa_r, cb);
+            } else {
+                ctx->has_nonlinear = 1; /* helper define-fun divides by formal parameter b */
+                if (is_div) {
+                    ctx->sdiv_widths[w] = 1;
+                    fprintf(f, "(%ssdiv%u %s%s%s %s%s%s)", ctx->prefix, w, sa_l, aes[0], sa_r, sa_l, aes[1], sa_r);
+                } else {
+                    ctx->srem_widths[w] = 1;
+                    fprintf(f, "(%ssrem%u %s%s%s %s%s%s)", ctx->prefix, w, sa_l, aes[0], sa_r, sa_l, aes[1], sa_r);
+                }
+            }
+            if (!ctx->signed_mode) fprintf(f, " %s)", mbuf);
+            *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w),
+                                   .sbits = ctx->signed_mode ? w : 0 };
             ok = 1;
         } else if (!strcmp(head, "bvshl") && ass[1].is_const && w < 128u) {
             unsigned __int128 sh = ass[1].cval;
@@ -740,25 +828,31 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
             }
             if (matched) ok = 1;
         }
-    } else if (na == 1 && ass[0].kind == B2IS_BV && ass[0].width < 128u && !strcmp(head, "bvneg")) {
-        char mbuf[48]; fmt_pow2(ass[0].width, mbuf);
+    } else if (na == 1 && ass[0].kind == B2IS_BV && ass[0].width <= 256u && !strcmp(head, "bvneg")) {
+        char mbuf[96]; fmt_pow2_256(ass[0].width, mbuf);
         if (ctx->signed_mode) {
-            char hb[48]; fmt_pow2(ass[0].width - 1u, hb);
-            fprintf(f, "(- (mod (+ (- 0 %s) %s) %s) %s)", aes[0], hb, mbuf, hb);
+            char hb[96]; fmt_pow2_256(ass[0].width - 1u, hb);
+            uint32_t need = b2i_eff_sbits(ass[0]) + 1u;
+            if (need <= ass[0].width) {
+                fprintf(f, "(- 0 %s)", aes[0]);
+                *sort_out = (B2ISort){ .kind = B2IS_BV, .width = ass[0].width, .max_val = bv_max_u128(ass[0].width), .sbits = need };
+            } else {
+                fprintf(f, "(- (mod (+ (- 0 %s) %s) %s) %s)", aes[0], hb, mbuf, hb);
+                *sort_out = (B2ISort){ .kind = B2IS_BV, .width = ass[0].width, .max_val = bv_max_u128(ass[0].width), .sbits = ass[0].width };
+            }
         } else {
             fprintf(f, "(mod (- 0 %s) %s)", aes[0], mbuf);
+            *sort_out = (B2ISort){ .kind = B2IS_BV, .width = ass[0].width, .max_val = bv_max_u128(ass[0].width) };
         }
-        *sort_out = (B2ISort){ .kind = B2IS_BV, .width = ass[0].width, .max_val = bv_max_u128(ass[0].width) };
         ok = 1;
-    } else if (na == 1 && ass[0].kind == B2IS_BV && ass[0].width < 128u && !strcmp(head, "bvnot")) {
+    } else if (na == 1 && ass[0].kind == B2IS_BV && ass[0].width <= 256u && !strcmp(head, "bvnot")) {
         if (ctx->signed_mode) {
             fprintf(f, "(- (- 0 %s) 1)", aes[0]);
             *sort_out = (B2ISort){ .kind = B2IS_BV, .width = ass[0].width, .max_val = bv_max_u128(ass[0].width) };
         } else {
-            unsigned __int128 max_w = bv_max_u128(ass[0].width);
-            char mb[48]; fmt_u128(max_w, mb);
+            char mb[96]; fmt_pow2m1_256(ass[0].width, mb);
             fprintf(f, "(- %s %s)", mb, aes[0]);
-            unsigned __int128 mv = ass[0].is_const ? (max_w - ass[0].cval) : max_w;
+            unsigned __int128 mv = (ass[0].width < 128u && ass[0].is_const) ? (bv_max_u128(ass[0].width) - ass[0].cval) : bv_max_u128(ass[0].width);
             *sort_out = (B2ISort){ .kind = B2IS_BV, .width = ass[0].width, .max_val = mv };
         }
         ok = 1;
@@ -818,10 +912,10 @@ static char *smt_bv_to_int_exact(const char *src) {
             fputs(")\n", bf);
             if (s.kind == B2IS_BV) {
                 if (ctx.signed_mode) {
-                    char hb[48]; fmt_pow2(s.width - 1u, hb);
+                    char hb[96]; fmt_pow2_256(s.width - 1u, hb);
                     fprintf(bf, "(assert (and (<= (- 0 %s) %s) (< %s %s)))\n", hb, c->name, c->name, hb);
                 } else {
-                    char mbuf[48]; fmt_pow2(s.width, mbuf);
+                    char mbuf[96]; fmt_pow2_256(s.width, mbuf);
                     fprintf(bf, "(assert (and (<= 0 %s) (< %s %s)))\n", c->name, c->name, mbuf);
                 }
             }
@@ -896,7 +990,7 @@ static char *smt_bv_to_int_exact(const char *src) {
             b2i_emit_sort(&ctx, s, bf);
             fprintf(bf, " %s)\n", tr);
             free(tr);
-            if (s.kind == B2IS_BV) s.max_val = bs.max_val;
+            if (s.kind == B2IS_BV) { s.max_val = bs.max_val; s.sbits = bs.sbits; }
             b2i_add_sym_ex(&ctx, c->name, s, c->body_start, c->body_len);
         } else if (c->kind == SCMD_ASSERT) {
             B2ISort bs;
@@ -938,17 +1032,17 @@ static char *smt_bv_to_int_exact(const char *src) {
             ctx.has_array ? "A" : "",
             ctx.has_uf ? "UF" : "",
             ctx.has_nonlinear ? "NIA" : "LIA");
-    for (uint32_t w = 1; w <= 127; ++w) {
+    for (uint32_t w = 1; w <= 256; ++w) {
         if (!ctx.signed_widths[w]) continue;
-        char hb[48], mb[48];
-        fmt_u128(pow2_u128(w - 1u), hb);
-        fmt_u128(pow2_u128(w), mb);
+        char hb[96], mb[96];
+        fmt_pow2_256(w - 1u, hb);
+        fmt_pow2_256(w, mb);
         fprintf(of, "(define-fun %ss%u ((x Int)) Int (ite (< x %s) x (- x %s)))\n",
                 ctx.prefix, w, hb, mb);
     }
-    for (uint32_t w = 1; w <= 127; ++w) {
+    for (uint32_t w = 1; w <= 256; ++w) {
         if (ctx.sdiv_widths[w]) {
-            char hb[48]; fmt_pow2(w - 1u, hb);
+            char hb[96]; fmt_pow2_256(w - 1u, hb);
             fprintf(of,
                     "(define-fun %ssdiv%u ((a Int) (b Int)) Int "
                     "(ite (= b 0) (ite (< a 0) 1 (- 1)) "

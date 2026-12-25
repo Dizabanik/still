@@ -237,6 +237,8 @@ add_test(NAME phase4-proofs COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase4_proofs.py $<TARGET_FILE:still>)
 add_test(NAME phase5-release COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase5_release.py $<TARGET_FILE:still>)
+add_test(NAME pre-phase6-fixes COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_pre_phase6_fixes.py $<TARGET_FILE:still>)
 add_test(NAME trap-elision COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_trap_elision.py $<TARGET_FILE:still>)
 add_test(NAME contract-soundness COMMAND ${Python3_EXECUTABLE}

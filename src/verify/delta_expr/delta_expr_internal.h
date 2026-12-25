@@ -35,8 +35,12 @@ typedef struct {
 /* Cross-unit internal linkage declarations. */
 void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
                  const DxSubst *substs, uint32_t subst_count);
+void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
+                    const DxSubst *substs, uint32_t subst_count, int in_bv_wrap);
 void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
                     const DxSubst *substs, uint32_t subst_count);
+void dx_emit_smt_as_ex(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
+                       const DxSubst *substs, uint32_t subst_count, int in_bv_wrap);
 DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
                                    DxNode **args, uint32_t arg_cnt);
 void dx_fail(DxParser *dp, const char *msg);

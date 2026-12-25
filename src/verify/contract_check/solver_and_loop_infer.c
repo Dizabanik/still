@@ -636,6 +636,143 @@ void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
     *extra_econd_out = ec;
 }
 
+const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
+                                      FILE *df, uint32_t *sym_seq_p,
+                                      const NaturalLoop *lp,
+                                      SymVal canon_lo_val, SymVal canon_hi_val,
+                                      const SymVal *entry_state,
+                                      const SymVal *hdr_state,
+                                      uint32_t line, int explain_facts) {
+    if (!lp || !lp->is_canon_total_ok) return NULL;
+    uint32_t lc = fn->local_count;
+    uint32_t iv = lp->iv_local;
+    if (iv >= lc || !hdr_state[iv].valid) return NULL;
+    DxSort iv_sort;
+    if (!bv_int_sort(fn->locals[iv].type, &iv_sort) || iv_sort.kind != DX_SORT_BV)
+        return NULL;
+    const char *lo_s = coerce_sym_bv(arena, canon_lo_val, iv_sort);
+    const char *hi_s = coerce_sym_bv(arena, canon_hi_val, iv_sort);
+    if (!lo_s || !hi_s) return NULL;
+    if (lp->step_const == 0 || lp->step_const == INT64_MIN) return NULL;
+
+    int asc = (lp->step_const > 0);
+    int is_strict = (lp->cmp_op == MIR_CMP_LT || lp->cmp_op == MIR_CMP_GT);
+    uint64_t step_abs = asc ? (uint64_t)lp->step_const
+                            : (uint64_t)(-(lp->step_const + 1)) + 1ULL;
+    const char *lo132 = bv_ext132(arena, lo_s, iv_sort);
+    const char *hi132 = bv_ext132(arena, hi_s, iv_sort);
+    const char *ivb132 = bv_ext132(arena, hdr_state[iv].sym, iv_sort);
+    const char *step132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)step_abs);
+
+    uint64_t iv_max = iv_sort.is_signed
+        ? ((iv_sort.width >= 64) ? (uint64_t)INT64_MAX : ((1ULL << (iv_sort.width - 1u)) - 1ULL))
+        : ((iv_sort.width >= 64) ? ~0ULL : ((1ULL << iv_sort.width) - 1ULL));
+    const char *iv_max132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)iv_max);
+    const char *iv_min132 = iv_sort.is_signed
+        ? fmt_arena(arena, "(bvneg (_ bv%llu 132))",
+                    (unsigned long long)((iv_sort.width >= 64) ? (1ULL << 63) : (1ULL << (iv_sort.width - 1u))))
+        : "(_ bv0 132)";
+
+    uint64_t over = is_strict ? (step_abs - 1ULL) : step_abs;
+    const char *over132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)over);
+    const char *no_wrap_iv = (over == 0ULL)
+        ? "true"
+        : (asc ? fmt_arena(arena, "(bvsle (bvadd %s %s) %s)", hi132, over132, iv_max132)
+               : fmt_arena(arena, "(bvsge (bvsub %s %s) %s)", hi132, over132, iv_min132));
+
+    const char *has_trips = asc
+        ? fmt_arena(arena, "(%s %s %s)", is_strict ? "bvslt" : "bvsle", lo132, hi132)
+        : fmt_arena(arena, "(%s %s %s)", is_strict ? "bvsgt" : "bvsge", lo132, hi132);
+    const char *span = asc
+        ? fmt_arena(arena, "(bvsub %s %s)", hi132, lo132)
+        : fmt_arena(arena, "(bvsub %s %s)", lo132, hi132);
+    const char *idx_diff = asc
+        ? fmt_arena(arena, "(bvsub %s %s)", ivb132, lo132)
+        : fmt_arena(arena, "(bvsub %s %s)", lo132, ivb132);
+
+    const char *iv_range = asc
+        ? (over == 0ULL
+               ? fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s %s))", lo132, ivb132, ivb132, hi132)
+               : fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s (bvadd %s %s)))", lo132, ivb132, ivb132, hi132, over132))
+        : (over == 0ULL
+               ? fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s %s))", hi132, ivb132, ivb132, lo132)
+               : fmt_arena(arena, "(and (bvsle (bvsub %s %s) %s) (bvsle %s %s))", hi132, over132, ivb132, ivb132, lo132));
+    if (step_abs > 1ULL) {
+        iv_range = fmt_arena(arena, "(and %s (= (bvurem %s %s) (_ bv0 132)))", iv_range, idx_diff, step132);
+    }
+    const char *b_iv = fmt_arena(arena, "(and (=> (not %s) (= %s %s)) (=> %s %s))",
+                                 has_trips, ivb132, lo132, has_trips, iv_range);
+    const char *hint = strcmp(no_wrap_iv, "true") == 0
+        ? b_iv
+        : fmt_arena(arena, "(=> %s %s)", no_wrap_iv, b_iv);
+
+    /* Also conjoin inferred accumulator invariants, guarded by (no_wrap_iv && range_ob)
+     * so true user hints strictly add to inferred facts without introducing spurious
+     * overflow obligations when a user invariant constrains a conditional accumulator. */
+    InferredCanonAcc inf_accs[16];
+    uint32_t acc_cnt = infer_canon_loop_accs(arena, fn, lp, entry_state, inf_accs, 16);
+    if (acc_cnt > 0) {
+        const char *pos_trips = NULL;
+        const char *idx_expr = NULL;
+        if (step_abs == 1ULL) {
+            pos_trips = is_strict ? span : fmt_arena(arena, "(bvadd %s (_ bv1 132))", span);
+            idx_expr = idx_diff;
+        } else {
+            const char *num = is_strict ? fmt_arena(arena, "(bvsub %s (_ bv1 132))", span) : span;
+            pos_trips = fmt_arena(arena, "(bvadd (bvudiv %s %s) (_ bv1 132))", num, step132);
+            idx_expr = fmt_arena(arena, "(bvudiv %s %s)", idx_diff, step132);
+        }
+        const char *trips = fmt_arena(arena, "(ite %s %s (_ bv0 132))", has_trips, pos_trips);
+        for (uint32_t k = 0; k < acc_cnt; ++k) {
+            const InferredCanonAcc *ac = &inf_accs[k];
+            if (!hdr_state[ac->acc_local].valid) continue;
+            const char *a0 = bv_ext132(arena, entry_state[ac->acc_local].sym, ac->acc_sort);
+            const char *ab = bv_ext132(arena, hdr_state[ac->acc_local].sym, ac->acc_sort);
+            int64_t mn_d = (int64_t)ac->min_w * ac->delta_k;
+            int64_t mx_d = (int64_t)ac->max_w * ac->delta_k;
+            uint64_t amax = ac->acc_sort.is_signed
+                ? ((ac->acc_sort.width >= 64) ? (uint64_t)INT64_MAX : ((1ULL << (ac->acc_sort.width - 1u)) - 1ULL))
+                : ((ac->acc_sort.width >= 64) ? ~0ULL : ((1ULL << ac->acc_sort.width) - 1ULL));
+            const char *max_lit = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)amax);
+            const char *min_lit = ac->acc_sort.is_signed
+                ? fmt_arena(arena, "(bvneg (_ bv%llu 132))",
+                            (unsigned long long)((ac->acc_sort.width >= 64) ? (1ULL << 63) : (1ULL << (ac->acc_sort.width - 1u))))
+                : "(_ bv0 132)";
+            const char *end_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mn_d));
+            const char *end_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mx_d));
+            const char *range_ob = fmt_arena(arena,
+                "(and (bvsge %s %s) (and (bvsle %s %s) (and (bvsge %s %s) (bvsle %s %s))))",
+                end_mn, min_lit, end_mn, max_lit, end_mx, min_lit, end_mx, max_lit);
+            const char *b_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mn_d));
+            const char *b_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mx_d));
+            const char *b_pred = ac->is_exact
+                ? fmt_arena(arena, "(= %s %s)", ab, b_mx)
+                : (mx_d > 0
+                       ? fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ab, b_mn, ab, b_mx)
+                       : fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ab, b_mx, ab, b_mn));
+            const char *guard = strcmp(no_wrap_iv, "true") == 0
+                ? range_ob
+                : fmt_arena(arena, "(and %s %s)", no_wrap_iv, range_ob);
+            const char *acc_hint = fmt_arena(arena, "(=> %s %s)", guard, b_pred);
+            hint = fmt_arena(arena, "(and %s %s)", hint, acc_hint);
+            if (explain_facts) {
+                fprintf(stdout,
+                        "[fact] %s:%u: conjoined inferred %s accumulator %s with loop invariant hint (step=%lld, delta=%lld, writes=[%u,%u]%s)\n",
+                        fn->name, line,
+                        ac->is_exact ? "exact" : "bounded",
+                        fn->locals[ac->acc_local].name,
+                        (long long)lp->step_const, (long long)ac->delta_k,
+                        ac->min_w, ac->max_w,
+                        ac->has_early_exit ? ", early-exit" : "");
+            }
+        }
+    }
+
+    char *hname = fmt_arena(arena, "_lch%u", (*sym_seq_p)++);
+    fprintf(df, "(define-fun %s () Bool %s)\n", hname, hint);
+    return hname;
+}
+
 int mir_func_may_fault(const MirFunc *fn) {
     if (!fn || fn->is_extern) return 1;
     if (fn->ret_type && (fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_FAULT))

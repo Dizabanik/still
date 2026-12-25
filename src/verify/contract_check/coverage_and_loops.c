@@ -103,7 +103,7 @@ void sal_push(ScalarArrList *l, ScalarArr sa) {
         l->cap = nc;
     }
     sa.elem_off = l->total_elems;
-    l->total_elems += (uint32_t)sa.len;
+    l->total_elems += sa.is_smt_arr ? 1u : (uint32_t)sa.len;
     l->items[l->count++] = sa;
 }
 
@@ -523,6 +523,182 @@ void record_contract_diag(Arena *arena, WkyContractDiag *diag_out,
     diag_out->hint = (hint && *hint) ? arena_strdup(arena, hint) : NULL;
 }
 
+static int ce_is_internal_sym(const char *s) {
+    if (!s || !s[0]) return 1;
+    if (s[0] == '_') return 1;
+    return 0;
+}
+
+static int ce_lookup_signed(const MirModule *mod, const MirFunc *fn, const char *sym,
+                            int *is_signed_out, uint32_t *width_out) {
+    *is_signed_out = 0;
+    *width_out = 64u;
+    if (!fn || !sym) return 0;
+    const char *name = sym;
+    if (!strncmp(name, "post_", 5)) name += 5;
+    if (!strcmp(name, "ret") && fn->ret_type) {
+        DxSort ds;
+        if (dx_sort_from_mir_type(fn->ret_type, 0, &ds) && ds.kind == DX_SORT_BV) {
+            *is_signed_out = ds.is_signed;
+            *width_out = ds.width;
+            return 1;
+        }
+        return 0;
+    }
+    for (uint32_t i = 0; i < fn->param_count; ++i) {
+        const char *pn = fn->params[i].name;
+        if (!pn) continue;
+        size_t pl = strlen(pn);
+        if (strncmp(name, pn, pl) != 0) continue;
+        const char *rest = name + pl;
+        const MirType *ty = fn->params[i].type;
+        while (*rest && ty) {
+            if (ty->kind == MIR_TY_VIEW_REF || ty->kind == MIR_TY_OWNER) ty = ty->inner;
+            if (!strncmp(rest, "__el", 4) && isdigit((unsigned char)rest[4])) {
+                rest += 4;
+                while (isdigit((unsigned char)*rest)) rest++;
+                if (ty->kind == MIR_TY_ARRAY || ty->kind == MIR_TY_VEC || ty->kind == MIR_TY_VIEW_SLICE)
+                    ty = ty->inner;
+                else return 0;
+            } else if (!strncmp(rest, "__", 2)) {
+                rest += 2;
+                const char *end = strstr(rest, "__");
+                size_t fl = end ? (size_t)(end - rest) : strlen(rest);
+                if (ty->kind != MIR_TY_STRUCT || !mod) return 0;
+                const MirStruct *st = mir_find_struct(mod, ty->name);
+                if (!st) return 0;
+                const MirType *ft = NULL;
+                for (uint32_t fi = 0; fi < st->field_count; ++fi) {
+                    if (strlen(st->fields[fi].name) == fl &&
+                        !strncmp(st->fields[fi].name, rest, fl)) {
+                        ft = st->fields[fi].type;
+                        break;
+                    }
+                }
+                ty = ft;
+                rest += fl;
+            } else {
+                return 0;
+            }
+        }
+        if (*rest == '\0' && ty) {
+            DxSort ds;
+            if (dx_sort_from_mir_type(ty, 0, &ds) && ds.kind == DX_SORT_BV) {
+                *is_signed_out = ds.is_signed;
+                *width_out = ds.width;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void ce_format_sym(const char *raw, char *out, size_t cap) {
+    int is_post = 0;
+    const char *p = raw;
+    if (!strncmp(p, "v_", 2)) p += 2;
+    if (!strncmp(p, "post_", 5)) { is_post = 1; p += 5; }
+    size_t pos = 0;
+    if (is_post) pos += (size_t)snprintf(out + pos, cap - pos, "post(");
+    while (*p && pos + 4 < cap) {
+        if (!strncmp(p, "__el", 4) && isdigit((unsigned char)p[4])) {
+            out[pos++] = '[';
+            p += 4;
+            while (isdigit((unsigned char)*p) && pos + 3 < cap) out[pos++] = *p++;
+            out[pos++] = ']';
+        } else if (!strncmp(p, "__", 2)) {
+            out[pos++] = '.';
+            p += 2;
+        } else {
+            out[pos++] = *p++;
+        }
+    }
+    if (is_post && pos + 2 < cap) out[pos++] = ')';
+    out[pos] = '\0';
+}
+
+static int format_human_counterexample(const MirModule *mod, const char *func_name,
+                                       const char *raw_ce, char *out, size_t cap) {
+    if (!raw_ce || !*raw_ce || !cap) return 0;
+    out[0] = '\0';
+    const MirFunc *fn = (mod && func_name) ? mir_find_func(mod, func_name) : NULL;
+    size_t pos = 0;
+    uint32_t count = 0;
+    const char *p = raw_ce;
+    while ((p = strstr(p, "(define-fun ")) != NULL && pos + 32 < cap && count < 12) {
+        p += 12;
+        while (*p == ' ') p++;
+        const char *ns = p;
+        while (*p && *p != ' ' && *p != ')' && *p != '(') p++;
+        size_t nlen = (size_t)(p - ns);
+        if (nlen == 0 || nlen >= 128) continue;
+        char sym[128];
+        memcpy(sym, ns, nlen);
+        sym[nlen] = '\0';
+        const char *bare = !strncmp(sym, "v_", 2) ? sym + 2 : sym;
+        if (ce_is_internal_sym(bare)) continue;
+        while (*p == ' ') p++;
+        if (strncmp(p, "()", 2) != 0) continue;
+        p += 2;
+        while (*p == ' ') p++;
+        /* Skip sort token (balanced parens or bare word). */
+        if (*p == '(') {
+            if (!strncmp(p, "(Array", 6)) continue;
+            int d = 0;
+            while (*p) {
+                if (*p == '(') d++;
+                else if (*p == ')') { d--; if (d == 0) { p++; break; } }
+                p++;
+            }
+        } else {
+            while (*p && *p != ' ') p++;
+        }
+        while (*p == ' ') p++;
+        char val[64] = "";
+        if (!strncmp(p, "#x", 2)) {
+            char *end = NULL;
+            unsigned long long uv = strtoull(p + 2, &end, 16);
+            int is_sgn = 0; uint32_t w = 64;
+            (void)ce_lookup_signed(mod, fn, bare, &is_sgn, &w);
+            if (is_sgn && w > 0 && w <= 64 && ((uv >> (w - 1u)) & 1ULL)) {
+                int64_t sv = (w == 64u) ? (int64_t)uv : (int64_t)(uv | ~((1ULL << w) - 1ULL));
+                snprintf(val, sizeof(val), "%lld", (long long)sv);
+            } else {
+                snprintf(val, sizeof(val), "%llu", uv);
+            }
+        } else if (!strncmp(p, "#b", 2)) {
+            char *end = NULL;
+            unsigned long long uv = strtoull(p + 2, &end, 2);
+            int is_sgn = 0; uint32_t w = 64;
+            (void)ce_lookup_signed(mod, fn, bare, &is_sgn, &w);
+            if (is_sgn && w > 0 && w <= 64 && ((uv >> (w - 1u)) & 1ULL)) {
+                int64_t sv = (w == 64u) ? (int64_t)uv : (int64_t)(uv | ~((1ULL << w) - 1ULL));
+                snprintf(val, sizeof(val), "%lld", (long long)sv);
+            } else {
+                snprintf(val, sizeof(val), "%llu", uv);
+            }
+        } else if (!strncmp(p, "true", 4) && (p[4] == ' ' || p[4] == ')' || p[4] == '\0')) {
+            snprintf(val, sizeof(val), "true");
+        } else if (!strncmp(p, "false", 5) && (p[5] == ' ' || p[5] == ')' || p[5] == '\0')) {
+            snprintf(val, sizeof(val), "false");
+        } else if (*p == '(' && p[1] == '-' && p[2] == ' ') {
+            unsigned long long uv = strtoull(p + 3, NULL, 10);
+            snprintf(val, sizeof(val), "-%llu", uv);
+        } else if (isdigit((unsigned char)*p)) {
+            unsigned long long uv = strtoull(p, NULL, 10);
+            snprintf(val, sizeof(val), "%llu", uv);
+        } else {
+            continue;
+        }
+        char nice[160];
+        ce_format_sym(sym, nice, sizeof(nice));
+        pos += (size_t)snprintf(out + pos, cap - pos, "%s%s = %s",
+                                count ? ", " : "", nice, val);
+        count++;
+    }
+    return count > 0;
+}
+
 void format_contract_error(char *err_buf, size_t err_cap,
                                   const MirModule *mod, const char *func_name,
                                   uint32_t line, uint32_t col,
@@ -544,9 +720,16 @@ void format_contract_error(char *err_buf, size_t err_cap,
         pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
                                 "%s: %s: %s", file, func_name, desc);
     }
-    if (ce && *ce && pos + 8 < err_cap)
-        pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
-                                " (counterexample, abstract solver model — not replayed: %s)", ce);
+    if (ce && *ce && pos + 8 < err_cap) {
+        char human[512];
+        if (format_human_counterexample(mod, func_name, ce, human, sizeof(human))) {
+            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
+                                    " (counterexample, abstract solver model: %s)", human);
+        } else {
+            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
+                                    " (counterexample, abstract solver model — not replayed: %s)", ce);
+        }
+    }
     if (trim_snip[0] && pos + 16 < err_cap)
         pos += (size_t)snprintf(err_buf + pos, err_cap - pos, "\n  | %s", trim_snip);
     if (hint && *hint && pos + 16 < err_cap)

@@ -26,6 +26,7 @@ typedef struct {
     const char *sym;
     DxSort sort;
     int valid;
+    int is_smt_arr;
 } SymVal;
 typedef struct {
     const char *pc;
@@ -61,7 +62,9 @@ typedef struct {
     uint64_t len;
     const char *name;
     const char *entry_elems[CONTRACT_SCALAR_ARR_MAX];
+    const char *entry_arr_sym;
     DxSort elem_sort;
+    int is_smt_arr;
     int is_param;
     int is_mut_param;
     int has_field_idx;
@@ -213,6 +216,12 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                 char out_hex[65]);
 int contract_arr_all_valid(const SymVal *astate, const ScalarArr *sa);
 int contract_scalar_arr_info(const MirType *t, uint64_t *len_out, DxSort *elem_sort_out);
+void emit_smt_arr_sort(FILE *f, DxSort elem_sort);
+void emit_smt_arr_zero(FILE *f, DxSort elem_sort);
+void push_arr_state_subst(Arena *arena, SubstVec *sv, const char *name,
+                          const SymVal *astate, const ScalarArr *sa);
+void push_arr_entry_subst(Arena *arena, SubstVec *sv, const char *name,
+                          const ScalarArr *sa);
 int contract_val_sort(const MirType *t, DxSort *out);
 uint32_t count_func_insts(const MirFunc *fn);
 int detect_natural_loops(Arena *arena, const MirModule *mod, const MirFunc *fn,
@@ -239,6 +248,13 @@ void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
                                          Obligation **obs_p, uint32_t *ob_cnt_p, uint32_t *ob_cap_p,
                                          const char **extra_bcond_out,
                                          const char **extra_econd_out);
+const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
+                                      FILE *df, uint32_t *sym_seq_p,
+                                      const NaturalLoop *lp,
+                                      SymVal canon_lo_val, SymVal canon_hi_val,
+                                      const SymVal *entry_state,
+                                      const SymVal *hdr_state,
+                                      uint32_t line, int explain_facts);
 int emit_local_inv(Arena *arena, const MirModule *mod, const MirFunc *fn,
                           FILE *df, Obligation **obs_p, uint32_t *ob_cnt_p, uint32_t *ob_cap_p,
                           const char *pc_sym, uint32_t lid, const MirType *ty,

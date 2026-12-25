@@ -442,16 +442,22 @@ static char *smt_build_subset_query_n(const SmtCmdVec *cmds, const char *logic,
         fwrite(copy.items[i].start, 1, copy.items[i].len, f);
         fputc('\n', f);
     }
-    fputs("(assert (and", f);
-    for (uint32_t i = 0; i < nprems; ++i) {
-        if (prems[i] && plens[i]) {
-            fputc(' ', f);
-            fwrite(prems[i], 1, plens[i], f);
+    if (nprems == 0) {
+        fputs("(assert (not ", f);
+        fwrite(goal, 1, gl, f);
+        fputs("))\n(check-sat)\n", f);
+    } else {
+        fputs("(assert (and", f);
+        for (uint32_t i = 0; i < nprems; ++i) {
+            if (prems[i] && plens[i]) {
+                fputc(' ', f);
+                fwrite(prems[i], 1, plens[i], f);
+            }
         }
+        fputs(" (not ", f);
+        fwrite(goal, 1, gl, f);
+        fputs(")))\n(check-sat)\n", f);
     }
-    fputs(" (not ", f);
-    fwrite(goal, 1, gl, f);
-    fputs(")))\n(check-sat)\n", f);
     fclose(f);
     free(copy.items);
     return out;
@@ -849,7 +855,7 @@ int parse_bv_const_u128(const char *s, size_t len, unsigned __int128 *val_out, u
         if (*q == '\0' && !strncmp(op, "bv", 2) && op[2] != '\0') {
             char *endp = NULL;
             unsigned long w = strtoul(n1, &endp, 10);
-            if (endp && *endp == '\0' && w >= 1ul && w <= 127ul) {
+            if (endp && *endp == '\0' && w >= 1ul && w <= 256ul) {
                 unsigned __int128 v = 0;
                 unsigned __int128 max_u128 = ~(unsigned __int128)0;
                 int digits_ok = 1;
@@ -859,7 +865,7 @@ int parse_bv_const_u128(const char *s, size_t len, unsigned __int128 *val_out, u
                     if (v > (max_u128 - dig) / 10u) { digits_ok = 0; break; }
                     v = v * 10u + dig;
                 }
-                if (digits_ok && v < pow2_u128((uint32_t)w)) {
+                if (digits_ok && (w >= 128ul || v < pow2_u128((uint32_t)w))) {
                     *val_out = v;
                     *width_out = (uint32_t)w;
                     ok = 1;
@@ -1163,6 +1169,240 @@ static const BvBoundEntry *bv_bound_find(const BvBoundSet *bs, const char *s, si
     return NULL;
 }
 
+static int find_pos_bvult_conjunct(const SmtCmdVec *cmds, const char *s, size_t len,
+                                   const char *var_tok, int depth,
+                                   const char **out_expr, size_t *out_len) {
+    if (depth > 16) return 0;
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1])) len--;
+    if (len < 3 || s[0] != '(') return 0;
+    char head[32] = "";
+    const char *a0 = NULL, *a1 = NULL;
+    size_t l0 = 0, l1 = 0;
+    int na = 0;
+    if (!parse_sexpr_head_args(s, len, head, sizeof(head), &a0, &l0, &a1, &l1, &na))
+        return 0;
+    if (!strcmp(head, "bvult") && na == 2) {
+        size_t vl = strlen(var_tok);
+        if (l0 == vl && !memcmp(a0, var_tok, vl)) {
+            *out_expr = s;
+            *out_len = len;
+            return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(head, "and")) {
+        const char *p = s + 1;
+        skip_ws_cmt(&p);
+        while (*p && !isspace((unsigned char)*p) && *p != ')') p++;
+        const char *end = s + len - 1;
+        while (p < end) {
+            skip_ws_cmt(&p);
+            if (p >= end || *p == ')') break;
+            const char *st = p;
+            if (!skip_sexpr(&p)) break;
+            if (find_pos_bvult_conjunct(cmds, st, (size_t)(p - st), var_tok, depth + 1, out_expr, out_len))
+                return 1;
+        }
+        return 0;
+    }
+    if (na == 0 && len < 128) {
+        return 0;
+    }
+    return 0;
+}
+
+static int find_bvult_for_var(const SmtCmdVec *cmds, const char *var_tok,
+                              const char **out_expr, size_t *out_len) {
+    /* First search direct asserts, then unwind 0-ary Bool define-funs referenced by asserts. */
+    for (uint32_t i = 0; i < cmds->count; ++i) {
+        if (cmds->items[i].kind != SCMD_ASSERT) continue;
+        if (find_pos_bvult_conjunct(cmds, cmds->items[i].body_start, cmds->items[i].body_len,
+                                    var_tok, 0, out_expr, out_len))
+            return 1;
+    }
+    /* Follow 0-ary Bool define-fun aliases in asserts (e.g. _e26 -> _linv23 -> _e14 -> _s13). */
+    for (uint32_t i = 0; i < cmds->count; ++i) {
+        if (cmds->items[i].kind != SCMD_DEF_FUN0) continue;
+        if (cmds->items[i].sort_len != 4 || memcmp(cmds->items[i].sort_start, "Bool", 4) != 0)
+            continue;
+        if (find_pos_bvult_conjunct(cmds, cmds->items[i].body_start, cmds->items[i].body_len,
+                                    var_tok, 0, out_expr, out_len)) {
+            /* Only accept if this define-fun is itself positively asserted (directly or via and-chain). */
+            const char *dname = cmds->items[i].name;
+            for (uint32_t j = 0; j < cmds->count; ++j) {
+                if (cmds->items[j].kind != SCMD_ASSERT) continue;
+                const char *ab = cmds->items[j].body_start;
+                size_t al = cmds->items[j].body_len;
+                /* Quick syntactic reachability check within 12 steps via queue. */
+                const char *q[32];
+                uint32_t qh = 0, qt = 0;
+                int hit = 0;
+                /* Walk top-level positive conjuncts of assert j and follow Bool def names. */
+                const char *stack_s[64];
+                size_t stack_l[64];
+                int sp = 0;
+                stack_s[sp] = ab; stack_l[sp] = al; sp++;
+                while (sp > 0 && qt < 32 && !hit) {
+                    const char *cs = stack_s[--sp];
+                    size_t cl = stack_l[sp];
+                    while (cl && isspace((unsigned char)*cs)) { cs++; cl--; }
+                    while (cl && isspace((unsigned char)cs[cl - 1])) cl--;
+                    if (cl == 0) continue;
+                    if (cs[0] == '(') {
+                        char hd[32] = "";
+                        const char *x0 = NULL, *x1 = NULL;
+                        size_t xl0 = 0, xl1 = 0;
+                        int na = 0;
+                        if (parse_sexpr_head_args(cs, cl, hd, sizeof(hd), &x0, &xl0, &x1, &xl1, &na) &&
+                            !strcmp(hd, "and")) {
+                            const char *p = cs + 1;
+                            skip_ws_cmt(&p);
+                            while (*p && !isspace((unsigned char)*p) && *p != ')') p++;
+                            const char *end = cs + cl - 1;
+                            while (p < end && sp < 64) {
+                                skip_ws_cmt(&p);
+                                if (p >= end || *p == ')') break;
+                                const char *st = p;
+                                if (!skip_sexpr(&p)) break;
+                                stack_s[sp] = st; stack_l[sp] = (size_t)(p - st); sp++;
+                            }
+                        }
+                    } else if (cl < 128) {
+                        if (cl == strlen(dname) && !memcmp(cs, dname, cl)) { hit = 1; break; }
+                        for (uint32_t k = 0; k < cmds->count; ++k) {
+                            if (cmds->items[k].kind == SCMD_DEF_FUN0 &&
+                                strlen(cmds->items[k].name) == cl &&
+                                !memcmp(cmds->items[k].name, cs, cl) &&
+                                cmds->items[k].sort_len == 4 &&
+                                !memcmp(cmds->items[k].sort_start, "Bool", 4)) {
+                                int dup = 0;
+                                for (uint32_t qi = 0; qi < qt; ++qi)
+                                    if (!strcmp(q[qi], cmds->items[k].name)) { dup = 1; break; }
+                                if (!dup && sp < 64 && qt < 32) {
+                                    q[qt++] = cmds->items[k].name;
+                                    stack_s[sp] = cmds->items[k].body_start;
+                                    stack_l[sp] = cmds->items[k].body_len;
+                                    sp++;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                (void)qh;
+                if (hit) {
+                    /* Re-bind out_expr to the exact asserted define-fun name if needed,
+                     * or better, return the full positive bvult conjunct which is valid
+                     * since dname itself is a positive conjunct of assert j! */
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void try_add_zext_mul_add1_cut(const SmtCmdVec *cmds, const char *logic,
+                                      uint32_t e,
+                                      const char *xs, size_t xsl,
+                                      const char *xy, size_t xyl,
+                                      CutList *cuts,
+                                      const char *cpc_sig_path, int require_external,
+                                      uint64_t deadline_ms) {
+    if (xsl == 0 || xsl >= 120 || xyl == 0 || xyl >= 120) return;
+    /* Find 0-ary define-fun `xs = (bvadd A (_ bv1 W))`. */
+    const char *body = NULL;
+    size_t blen = 0;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < cmds->count; ++i) {
+        if (cmds->items[i].kind != SCMD_DEF_FUN0) continue;
+        if (strlen(cmds->items[i].name) == xsl && !memcmp(cmds->items[i].name, xs, xsl)) {
+            body = cmds->items[i].body_start;
+            blen = cmds->items[i].body_len;
+            unsigned long sw = 0;
+            char stmp[64];
+            size_t sl = cmds->items[i].sort_len;
+            if (sl < sizeof(stmp)) {
+                memcpy(stmp, cmds->items[i].sort_start, sl);
+                stmp[sl] = '\0';
+                if (sscanf(stmp, "(_ BitVec %lu)", &sw) == 1 && sw >= 1ul && sw <= 64ul)
+                    w = (uint32_t)sw;
+            }
+            break;
+        }
+    }
+    if (!body || w == 0 || w + e > 128u) return;
+    char hd[32] = "";
+    const char *a0 = NULL, *a1 = NULL;
+    size_t l0 = 0, l1 = 0;
+    int na = 0;
+    if (!parse_sexpr_head_args(body, blen, hd, sizeof(hd), &a0, &l0, &a1, &l1, &na) ||
+        strcmp(hd, "bvadd") != 0 || na != 2 || l0 == 0 || l0 >= 96)
+        return;
+    unsigned __int128 cval = 0;
+    uint32_t cw = 0;
+    if (!parse_bv_const_u128(a1, l1, &cval, &cw) || cval != 1 || cw != w)
+        return;
+    char avar[96];
+    memcpy(avar, a0, l0);
+    avar[l0] = '\0';
+    const char *prem = NULL;
+    size_t pl = 0;
+    if (!find_bvult_for_var(cmds, avar, &prem, &pl))
+        return;
+    uint32_t tw = w + e;
+    char c0[384], c1[512];
+    snprintf(c0, sizeof(c0),
+             "(= ((_ zero_extend %u) %.*s) (bvadd ((_ zero_extend %u) %s) (_ bv1 %u)))",
+             e, (int)xsl, xs, e, avar, tw);
+    snprintf(c1, sizeof(c1),
+             "(= (bvmul (bvadd ((_ zero_extend %u) %s) (_ bv1 %u)) ((_ zero_extend %u) %.*s)) "
+             "(bvadd (bvmul ((_ zero_extend %u) %s) ((_ zero_extend %u) %.*s)) ((_ zero_extend %u) %.*s)))",
+             e, avar, tw, e, (int)xyl, xy,
+             e, avar, e, (int)xyl, xy, e, (int)xyl, xy);
+    char c2[640];
+    snprintf(c2, sizeof(c2),
+             "(let ((_wky_ca ((_ zero_extend %u) %.*s)) "
+             "(_wky_cb (bvadd ((_ zero_extend %u) %s) (_ bv1 %u))) "
+             "(_wky_cz ((_ zero_extend %u) %.*s))) "
+             "(=> (= _wky_ca _wky_cb) (= (bvmul _wky_ca _wky_cz) (bvmul _wky_cb _wky_cz))))",
+             e, (int)xsl, xs, e, avar, tw, e, (int)xyl, xy);
+    if (cut_list_has(cuts, c2)) return;
+    const char *p0[1] = { prem };
+    size_t pl0[1] = { pl };
+    int v0 = cut_list_has(cuts, c0) || certify_cut(cmds, logic, p0, pl0, 1u, c0, cpc_sig_path, require_external, deadline_ms);
+    if (v0) {
+        cut_list_add(cuts, c0);
+        if (certify_cut(cmds, logic, NULL, NULL, 0u, c1, cpc_sig_path, require_external, deadline_ms)) {
+            cut_list_add(cuts, c1);
+            /* Certify the universal congruence schema on fresh constants (avoids bit-blasting
+             * define-fun expansion of xs), valid for every instantiation (_wky_ca, _wky_cb, _wky_cz). */
+            char cg_q[320];
+            snprintf(cg_q, sizeof(cg_q),
+                     "(set-logic %s)\n"
+                     "(declare-const _wky_ca (_ BitVec %u))\n"
+                     "(declare-const _wky_cb (_ BitVec %u))\n"
+                     "(declare-const _wky_cz (_ BitVec %u))\n"
+                     "(assert (not (=> (= _wky_ca _wky_cb) (= (bvmul _wky_ca _wky_cz) (bvmul _wky_cb _wky_cz)))))\n"
+                     "(check-sat)\n",
+                     logic, tw, tw, tw);
+            uint64_t now = monotonic_ms_now();
+            if (now < deadline_ms) {
+                unsigned rem = (unsigned)(deadline_ms - now);
+                if (rem > 2000u) rem = 2000u;
+                char cerr[256] = "";
+                WkyAletheReport rep;
+                if (rem >= 150u &&
+                    wky_cvc5_cpc_prove_and_check_raw(cg_q, cpc_sig_path, require_external,
+                                                     rem, &rep, cerr, sizeof(cerr)) == WKY_ALETHE_OK) {
+                    cut_list_add(cuts, c2);
+                }
+            }
+        }
+    }
+}
+
 static void scan_expr_for_bv_cuts(const SmtCmdVec *cmds, const char *logic,
                                   const BvBoundSet *bs, const char *s, size_t len,
                                   int depth, CutList *cuts,
@@ -1182,6 +1422,10 @@ static void scan_expr_for_bv_cuts(const SmtCmdVec *cmds, const char *logic,
         size_t xl0 = 0, xl1 = 0;
         if (parse_zext_term(a0, l0, &e0, &x0, &xl0) &&
             parse_zext_term(a1, l1, &e1, &x1, &xl1) && e0 == e1) {
+            try_add_zext_mul_add1_cut(cmds, logic, e0, x0, xl0, x1, xl1,
+                                      cuts, cpc_sig_path, require_external, deadline_ms);
+            try_add_zext_mul_add1_cut(cmds, logic, e0, x1, xl1, x0, xl0,
+                                      cuts, cpc_sig_path, require_external, deadline_ms);
             const BvBoundEntry *b0 = bv_bound_find(bs, x0, xl0);
             const BvBoundEntry *b1 = bv_bound_find(bs, x1, xl1);
             if (b0 && b1 && b0->width == b1->width && b0->width + e0 <= 128u) {
@@ -1317,7 +1561,7 @@ char *smt_add_certified_bv_cuts(const char *src,
         else if (cmds.items[i].kind == SCMD_ASSERT)
             collect_bv_bounds(&cmds, cmds.items[i].body_start, cmds.items[i].body_len, 0, &bs);
     }
-    if ((strcmp(logic, "QF_BV") != 0 && strcmp(logic, "QF_UFBV") != 0) || bs.count == 0) {
+    if (strcmp(logic, "QF_BV") != 0 && strcmp(logic, "QF_UFBV") != 0) {
         free(bs.items);
         free(cmds.items);
         return NULL;

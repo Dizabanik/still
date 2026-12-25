@@ -791,12 +791,15 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(kw, "ensures")) {
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
 			attr_ens = parser_conjoin_expr(p->arena, attr_ens, raw);
+			attr_contract_v2 = 1;
 		} else if (!strcmp(kw, "ensures_ok")) {
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
 			attr_ens_ok = parser_conjoin_expr(p->arena, attr_ens_ok, raw);
+			attr_contract_v2 = 1;
 		} else if (!strcmp(kw, "ensures_err")) {
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
 			attr_ens_err = parser_conjoin_expr(p->arena, attr_ens_err, raw);
+			attr_contract_v2 = 1;
 		} else if (!strcmp(kw, "decreases")) {
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
 			if (raw && *raw) attr_dec = raw;

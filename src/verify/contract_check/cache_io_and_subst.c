@@ -337,8 +337,7 @@ int dx_refs_all_bound(const DxNode *n, const DxSubst *substs, uint32_t subst_cnt
 }
 
 int contract_scalar_arr_info(const MirType *t, uint64_t *len_out, DxSort *elem_sort_out) {
-    if (!t || t->kind != MIR_TY_ARRAY || !t->inner ||
-        t->array_len == 0 || t->array_len > CONTRACT_SCALAR_ARR_MAX)
+    if (!t || t->kind != MIR_TY_ARRAY || !t->inner || t->array_len == 0)
         return 0;
     DxSort es;
     if (!contract_val_sort(t->inner, &es) ||
@@ -350,9 +349,49 @@ int contract_scalar_arr_info(const MirType *t, uint64_t *len_out, DxSort *elem_s
 }
 
 int contract_arr_all_valid(const SymVal *astate, const ScalarArr *sa) {
+    if (sa->is_smt_arr) return astate[sa->elem_off].valid;
     for (uint64_t k = 0; k < sa->len; ++k)
         if (!astate[sa->elem_off + k].valid) return 0;
     return 1;
+}
+
+void emit_smt_arr_sort(FILE *f, DxSort elem_sort) {
+    fputs("(Array (_ BitVec 64) ", f);
+    dx_emit_sort(f, elem_sort);
+    fputc(')', f);
+}
+
+void emit_smt_arr_zero(FILE *f, DxSort elem_sort) {
+    fputs("((as const ", f);
+    emit_smt_arr_sort(f, elem_sort);
+    fputs(") ", f);
+    if (elem_sort.kind == DX_SORT_BV)
+        fprintf(f, "(_ bv0 %u)", elem_sort.width);
+    else if (elem_sort.kind == DX_SORT_BOOL)
+        fputs("false", f);
+    fputc(')', f);
+}
+
+void push_arr_state_subst(Arena *arena, SubstVec *sv, const char *name,
+                          const SymVal *astate, const ScalarArr *sa) {
+    if (sa->is_smt_arr) {
+        substvec_push(sv, name, astate[sa->elem_off].sym, sa->elem_sort);
+    } else {
+        substvec_push_arr(sv, name,
+                          clone_arr_state_syms(arena, astate, sa),
+                          sa->len, sa->elem_sort);
+    }
+}
+
+void push_arr_entry_subst(Arena *arena, SubstVec *sv, const char *name,
+                          const ScalarArr *sa) {
+    if (sa->is_smt_arr) {
+        substvec_push(sv, name, sa->entry_arr_sym, sa->elem_sort);
+    } else {
+        substvec_push_arr(sv, name,
+                          clone_arr_entry_syms(arena, sa),
+                          sa->len, sa->elem_sort);
+    }
 }
 
 const char *const *clone_arr_state_syms(Arena *arena, const SymVal *astate, const ScalarArr *sa) {
@@ -383,9 +422,7 @@ int build_loop_substs(Arena *arena, uint32_t lc,
         int sai = find_scalar_arr(sarrs, sa_count, lid);
         if (sai >= 0) {
             if (contract_arr_all_valid(astate, &sarrs[sai])) {
-                substvec_push_arr(sv_out, lp->lvars[k].name,
-                                  clone_arr_state_syms(arena, astate, &sarrs[sai]),
-                                  sarrs[sai].len, sarrs[sai].elem_sort);
+                push_arr_state_subst(arena, sv_out, lp->lvars[k].name, astate, &sarrs[sai]);
             }
             continue;
         }
@@ -402,10 +439,9 @@ int build_loop_substs(Arena *arena, uint32_t lc,
         for (uint32_t si = 0; si < sa_count; ++si) {
             if (!sarrs[si].has_field_idx || sarrs[si].local_id != lid) continue;
             if (!contract_arr_all_valid(astate, &sarrs[si])) continue;
-            substvec_push_arr(sv_out,
-                              fmt_arena(arena, "%s__%s", lp->lvars[k].name, sarrs[si].field_name),
-                              clone_arr_state_syms(arena, astate, &sarrs[si]),
-                              sarrs[si].len, sarrs[si].elem_sort);
+            push_arr_state_subst(arena, sv_out,
+                                 fmt_arena(arena, "%s__%s", lp->lvars[k].name, sarrs[si].field_name),
+                                 astate, &sarrs[si]);
         }
     }
     return dx_refs_all_bound(target_node, sv_out->subs, sv_out->count);

@@ -107,6 +107,7 @@ typedef struct {
     int is_const;
     unsigned __int128 cval;
     unsigned __int128 max_val;
+    uint32_t sbits;      /* exact signed range fit: [-2^(sbits-1), 2^(sbits-1)-1]; 0 = unknown/width */
 } B2ISort;
 typedef struct {
     char name[128];
@@ -134,9 +135,9 @@ typedef struct {
     B2IRangeAssert *rngs;
     uint32_t rcnt, rcap;
     char prefix[64];
-    int signed_widths[128];
-    int sdiv_widths[128];
-    int srem_widths[128];
+    int signed_widths[257];
+    int sdiv_widths[257];
+    int srem_widths[257];
     int signed_mode; /* 1 = centered [-2^(w-1), 2^(w-1)-1] bijection (pure signed queries) */
     int has_nonlinear;
     int has_array;

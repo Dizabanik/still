@@ -38,6 +38,27 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             int is_old = !strcmp(ident, "old");
             int is_post = !strcmp(ident, "post");
             if (!is_old && !is_post) {
+                if (!strcmp(ident, "wrap_add") || !strcmp(ident, "wrap_sub") || !strcmp(ident, "wrap_mul")) {
+                    dp->p++; /* '(' */
+                    DxNode *wa = dx_parse_or(dp);
+                    if (!wa || dp->failed || !dx_match(dp, ",")) {
+                        dx_fail(dp, "expected two arguments in wrap_add/wrap_sub/wrap_mul");
+                        return NULL;
+                    }
+                    DxNode *wb = dx_parse_or(dp);
+                    dx_skip_ws(dp);
+                    if (!wb || dp->failed || *dp->p != ')') {
+                        dx_fail(dp, "expected ')' closing wrap_add/wrap_sub/wrap_mul");
+                        return NULL;
+                    }
+                    dp->p++;
+                    DxNode *wn = dx_new(dp, DX_BINOP);
+                    wn->op = !strcmp(ident, "wrap_add") ? DOP_ADD : (!strcmp(ident, "wrap_sub") ? DOP_SUB : DOP_MUL);
+                    wn->lhs = wa;
+                    wn->rhs = wb;
+                    wn->is_wrap = 1;
+                    return wn;
+                }
                 const MirFunc *sf = dp->mod ? mir_find_func(dp->mod, ident) : NULL;
                 if (sf && sf->assurance.is_spec_fn) {
                     dp->p++; /* '(' */
@@ -698,8 +719,8 @@ DxSort effective_sort(const DxNode *n) {
     return n->sort;
 }
 
-void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
-                    const DxSubst *substs, uint32_t subst_count) {
+void dx_emit_smt_as_ex(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
+                       const DxSubst *substs, uint32_t subst_count, int in_bv_wrap) {
     if (!n) { fputs("false", f); return; }
     DxSort src = effective_sort(n);
     if (n->sort.kind == DX_SORT_LIT_INT) {
@@ -711,21 +732,26 @@ void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_pre
             } else {
                 DxNode tmp = *n;
                 tmp.sort = target;
-                dx_emit_smt(f, &tmp, var_prefix, substs, subst_count);
+                dx_emit_smt_ex(f, &tmp, var_prefix, substs, subst_count, in_bv_wrap);
             }
         } else {
-            dx_emit_smt(f, n, var_prefix, substs, subst_count);
+            dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, in_bv_wrap);
         }
         return;
     }
     if (target.kind == DX_SORT_BV && src.kind == DX_SORT_BV && target.width > src.width) {
         uint32_t diff = target.width - src.width;
         fprintf(f, "((_ %s %u) ", src.is_signed ? "sign_extend" : "zero_extend", diff);
-        dx_emit_smt(f, n, var_prefix, substs, subst_count);
+        dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, in_bv_wrap);
         fputc(')', f);
         return;
     }
-    dx_emit_smt(f, n, var_prefix, substs, subst_count);
+    dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, in_bv_wrap);
+}
+
+void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
+                    const DxSubst *substs, uint32_t subst_count) {
+    dx_emit_smt_as_ex(f, n, target, var_prefix, substs, subst_count, 1);
 }
 
 void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
@@ -763,11 +789,11 @@ void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
     if (s.kind == DX_SORT_BV && s.width > 0 && s.width < 66) {
         uint32_t diff = 66u - s.width;
         fprintf(f, "((_ %s %u) ", s.is_signed ? "sign_extend" : "zero_extend", diff);
-        dx_emit_smt(f, n, var_prefix, substs, subst_count);
+        dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, 1);
         fputc(')', f);
         return;
     }
-    dx_emit_smt(f, n, var_prefix, substs, subst_count);
+    dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, 1);
 }
 
 void dx_collect_all_refs(const DxNode *n, const char **out_names,
