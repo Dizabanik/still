@@ -17,6 +17,7 @@ Covers:
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -98,6 +99,146 @@ pub fn Price add_price(Price a, Price b) {
     r2 = run_still(td, "rc.wky", tighter, ["--verify-contracts", "--vc-cache-dir", str(cdir)])
     assert r2.returncode != 0 and "refinement" in r2.stderr, (r2.stdout, r2.stderr)
     print("  [ok] refinement types (init/assign/call/return, arithmetic decay, VC cache invalidation)")
+
+
+def test_refinement_runtime_checks(td: Path):
+    def fn_body(ir: str, fname: str) -> str:
+        m = re.search(rf"define[^\n]*@{re.escape(fname)}[^\n]*\{{", ir)
+        assert m, (fname, ir)
+        end = ir.find("\n}\n", m.start())
+        return ir[m.start():end]
+
+    # 1. Valid runtime execution at -O0 and -O3
+    ok_src = """
+type Price = u64 where it > 0 && it < 1000;
+fn Price priv_id(Price p) { return p; }
+pub fn Price bump_price(Price p) {
+    Price q = p + 1;
+    return priv_id(q);
+}
+pub fn i32 main() {
+    Price p = 42;
+    Price r = bump_price(p);
+    println("{r}");
+    return 0;
+}
+"""
+    okp = td / "rt_ok.wky"
+    okp.write_text(ok_src)
+    for opt in ["-O0", "-O3"]:
+        exe = td / f"rt_ok_{opt[1:]}"
+        rc = subprocess.run([str(STILL), opt, "-o", str(exe), str(okp)], capture_output=True, text=True, env=ENV)
+        assert rc.returncode == 0, (opt, rc.stdout, rc.stderr)
+        rr = subprocess.run([str(exe)], capture_output=True, text=True)
+        assert rr.returncode == 0 and rr.stdout.strip() == "43", (opt, rr.returncode, rr.stdout, rr.stderr)
+
+    # 2. Deterministic runtime traps in unverified builds at -O0 and -O3
+    traps = {
+        "rt_bad_loc": "type Price = u64 where it > 0;\npub fn i32 main() { Price a = 0; println(\"{a}\"); return 0; }\n",
+        "rt_bad_arg": "type Price = u64 where it > 0;\npub fn Price id_p(Price p) { return p; }\npub fn i32 main() { u64 z = 0; Price r = id_p(z); println(\"{r}\"); return 0; }\n",
+        "rt_bad_ret": "type Price = u64 where it > 0;\npub fn Price mk() { return 0; }\npub fn i32 main() { Price r = mk(); println(\"{r}\"); return 0; }\n",
+        "rt_bad_compound": "type Price = u64 where it > 0 && it < 100;\npub fn Price id_p(Price p) { return p; }\npub fn i32 main() { u64 x = 150; Price r = id_p(x); println(\"{r}\"); return 0; }\n",
+        "rt_bad_mut_call": "type Price = u64 where it > 0;\nfn void corrupt(mut u64 x) { x = 0; }\npub fn i32 main() { Price p = 5; corrupt(mut p); println(\"{p}\"); return 0; }\n",
+    }
+    for name, src in traps.items():
+        p = td / f"{name}.wky"
+        p.write_text(src)
+        for opt in ["-O0", "-O3"]:
+            exe = td / f"{name}_{opt[1:]}"
+            rc = subprocess.run([str(STILL), opt, "-o", str(exe), str(p)], capture_output=True, text=True, env=ENV)
+            assert rc.returncode == 0, (name, opt, rc.stdout, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            assert rr.returncode != 0 and "refinement predicate violated" in rr.stderr, (name, opt, rr.returncode, rr.stdout, rr.stderr)
+
+    # 3. Proof-gated elision at -O0: private verified helper elides ref_fail; pub and --draft keep it
+    elide_src = """
+type Price = u64 where it > 0;
+@no_abort
+fn Price priv_id(Price p) { return p; }
+@no_abort
+pub fn Price pub_id(Price p) { return priv_id(p); }
+"""
+    es = td / "rt_elide.wky"
+    es.write_text(elide_src)
+    v_ll, d_ll = td / "rt_v.ll", td / "rt_d.ll"
+    rv = subprocess.run([str(STILL), "-O0", "--verify-contracts", "--no-vc-cache", "--emit-mir-ir", str(v_ll), str(es)], capture_output=True, text=True, env=ENV)
+    assert rv.returncode == 0, (rv.stdout, rv.stderr)
+    rd = subprocess.run([str(STILL), "-O0", "--draft", "--emit-mir-ir", str(d_ll), str(es)], capture_output=True, text=True, env=ENV)
+    assert rd.returncode == 0, (rd.stdout, rd.stderr)
+    assert "ref_fail" not in fn_body(v_ll.read_text(), "priv_id")
+    assert "ref_fail" in fn_body(v_ll.read_text(), "pub_id")
+    assert "ref_fail" in fn_body(d_ll.read_text(), "priv_id")
+
+    # 4. @draft sibling keeps entry ref_fail in private verified helper; @draft callee NOT trusted
+    draft_sib = """
+type Price = u64 where it > 0;
+@no_abort
+fn Price priv_id(Price p) { return p; }
+@draft
+pub fn Price bad_caller(u64 x) { return priv_id(x); }
+"""
+    ds = td / "rt_draft_sib.wky"
+    ds.write_text(draft_sib)
+    dc_ll = td / "rt_dc.ll"
+    rdc = subprocess.run([str(STILL), "-O0", "--verify-contracts", "--no-vc-cache", "--emit-mir-ir", str(dc_ll), str(ds)], capture_output=True, text=True, env=ENV)
+    assert rdc.returncode == 0, (rdc.stdout, rdc.stderr)
+    assert "ref_fail" in fn_body(dc_ll.read_text(), "priv_id")
+
+    draft_ret = """
+type Price = u64 where it > 0;
+@draft
+fn Price bad_mk() { return 0; }
+@ensures(ret > 0)
+pub fn u64 caller() { Price p = bad_mk(); return p; }
+"""
+    rdr = run_still(td, "rt_draft_ret.wky", draft_ret, ["--verify-contracts", "--no-vc-cache"])
+    assert rdr.returncode != 0, (rdr.stdout, rdr.stderr)
+
+    # 5. Callee mut refinement propagation + Vir parity
+    mut_ok = """
+type Price = u64 where it > 0;
+@no_abort
+fn void bump(mut Price p) {
+    if (p < 1000) { p = p + 1; }
+}
+@no_abort
+@ensures(ret > 0)
+pub fn u64 caller(Price x) {
+    Price p = x;
+    bump(mut p);
+    return p;
+}
+"""
+    rmo = run_still(td, "rt_mut_ok.wky", mut_ok, ["--verify-contracts", "--no-vc-cache"])
+    assert rmo.returncode == 0, (rmo.stdout, rmo.stderr)
+    if HAS_STRICT:
+        rvir = run_still(td, "rt_elide.wky", elide_src, ["--vir-check"])
+        assert rvir.returncode == 0 and "vir: PASS" in rvir.stdout, (rvir.stdout, rvir.stderr)
+        rvir_dr = run_still(td, "rt_draft_ret.wky", draft_ret, ["--vir-check"])
+        assert rvir_dr.returncode != 0, (rvir_dr.stdout, rvir_dr.stderr)
+        rvir_mo = run_still(td, "rt_mut_ok.wky", mut_ok, ["--vir-check"])
+        assert rvir_mo.returncode == 0 and "vir: PASS" in rvir_mo.stdout, (rvir_mo.stdout, rvir_mo.stderr)
+
+    # 6. Verified public function still traps invalid external C callers
+    if shutil.which("cc"):
+        ep = td / "rt_ext_pub.wky"
+        ep.write_text("type Price = u64 where it > 0;\n@no_abort\npub fn Price pub_id(Price p) { return p; }\n")
+        obj = td / "rt_ext_pub.o"
+        assert subprocess.run([str(STILL), "--verify-contracts", "--no-vc-cache", "-O2", "-c", "-o", str(obj), str(ep)],
+                              capture_output=True, text=True, env=ENV).returncode == 0
+        c_bad = td / "rt_c_bad.c"
+        c_bad.write_text("#include <stdint.h>\nextern uint64_t pub_id(uint64_t);\nint main(void){ return (int)pub_id(0); }\n")
+        exe_bad = td / "rt_c_bad"
+        assert subprocess.run(["cc", str(c_bad), str(obj), "-o", str(exe_bad)], capture_output=True).returncode == 0
+        rb = subprocess.run([str(exe_bad)], capture_output=True, text=True)
+        assert rb.returncode != 0 and "refinement predicate violated" in rb.stderr, (rb.returncode, rb.stdout, rb.stderr)
+        c_ok = td / "rt_c_ok.c"
+        c_ok.write_text("#include <stdint.h>\nextern uint64_t pub_id(uint64_t);\nint main(void){ return pub_id(7) == 7 ? 0 : 1; }\n")
+        exe_ok = td / "rt_c_ok"
+        assert subprocess.run(["cc", str(c_ok), str(obj), "-o", str(exe_ok)], capture_output=True).returncode == 0
+        assert subprocess.run([str(exe_ok)], capture_output=True).returncode == 0
+
+    print("  [ok] refinement runtime checks (traps at -O0/-O3, elision, @draft isolation, callee ret/mut prop, C caller)")
 
 
 def test_accumulator_inference(td: Path):
@@ -248,6 +389,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wky-p3dx-") as d:
         td = Path(d)
         test_refinement_types(td)
+        test_refinement_runtime_checks(td)
         test_accumulator_inference(td)
         test_guarded_inference_both_verifiers(td)
         test_contract_v2_and_migration(td)

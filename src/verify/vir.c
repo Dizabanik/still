@@ -2046,6 +2046,18 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         ret_sym = vir_fmt(arena, "_cr%u", seq++);
                         strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", ret_sym, vir_sort_str(arena, mode, w, ib)));
                         vals[in->dst_local] = (VirVal){ .sym = ret_sym, .width = w, .is_signed = sgn, .is_bool = ib, .is_float = isf, .valid = 1 };
+                        if (rec_ok && callee && !callee->is_extern && !callee->assurance.is_draft &&
+                            callee->ret_refinement) {
+                            const char *rpred = NULL;
+                            if (!vir_build_ref_pred(arena, mod, callee->ret_refinement, &vals[in->dst_local],
+                                                    mode, &rpred, err_buf, err_cap)) {
+                                free(decls.items); free(obs.items); return 0;
+                            }
+                            if (rpred) {
+                                strarr_push(&decls, vir_fmt(arena, "(assert (=> %s %s))", pc, rpred));
+                                pc_assume |= VIR_ASSUME_REFINEMENT;
+                            }
+                        }
                     } else goto unsupp;
                 }
                 if (!is_ghost_proof) {
@@ -2101,6 +2113,18 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                             vir_scalar_info_ex(fn->locals[rl].type, &w, &sgn, &ib, &isf);
                             strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", hv, vir_sort_str(arena, mode, w, ib)));
                             vals[rl] = (VirVal){ .sym = hv, .width = w, .is_signed = sgn, .is_bool = ib, .is_float = isf, .valid = 1 };
+                            if (rec_ok && !callee->is_extern && !callee->assurance.is_draft &&
+                                callee->params[ai].refinement_name) {
+                                const char *rpred = NULL;
+                                if (!vir_build_ref_pred(arena, mod, callee->params[ai].refinement_name, &vals[rl],
+                                                        mode, &rpred, err_buf, err_cap)) {
+                                    free(decls.items); free(obs.items); return 0;
+                                }
+                                if (rpred) {
+                                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s %s))", pc, rpred));
+                                    pc_assume |= VIR_ASSUME_REFINEMENT;
+                                }
+                            }
                             DxNode *nd = arena_alloc(arena, sizeof(*nd)); memset(nd, 0, sizeof(*nd));
                             nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = hv; nd->sort = ds;
                             cs[csc++] = (DxSubst){ .name = vir_fmt(arena, "post_%s", callee->params[ai].name), .expr = nd };
@@ -3163,6 +3187,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     } else if (vir_scalar_info_ex(fn->locals[in->dst_local].type, &w, &s, &b, &isf)) {
                         env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_cr%u", seq++),
                                                        .width = w, .is_signed = s, .is_bool = b, .is_float = isf, .valid = 1 };
+                        if (!callee->is_extern && !callee->assurance.is_draft && callee->ret_refinement)
+                            assume |= VIR_ASSUME_REFINEMENT;
                     } else {
                         free(exp.items); snprintf(err_buf, err_cap, "vir-indep: non-scalar call return"); return 0;
                     }
@@ -3187,6 +3213,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                             uint32_t w = 0; int s = 0, b = 0, isf = 0;
                             vir_scalar_info_ex(fn->locals[rl].type, &w, &s, &b, &isf);
                             env[rl] = (VirVal){ .sym = hv, .width = w, .is_signed = s, .is_bool = b, .is_float = isf, .valid = 1 };
+                            if (!callee->is_extern && !callee->assurance.is_draft && callee->params[ai].refinement_name)
+                                assume |= VIR_ASSUME_REFINEMENT;
                         }
                     }
                 }

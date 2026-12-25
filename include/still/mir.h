@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 21u
+#define WKY_MIR_CHECKER_VERSION 22u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -406,8 +406,9 @@ typedef struct MirCallArg {
 
 /* Per-instruction proof flags (set ONLY by contract_check.c when discharged). */
 enum {
-    MIR_INSN_PROVED_TRAP_FREE = 1u << 0,
-    MIR_INSN_PROVED_REQUIRES  = 1u << 1
+    MIR_INSN_PROVED_TRAP_FREE  = 1u << 0,
+    MIR_INSN_PROVED_REQUIRES   = 1u << 1,
+    MIR_INSN_PROVED_REFINEMENT = 1u << 2
 };
 
 /* Numeric conversion policy in MIR_OP_CAST.int_imm. A plain cast is
@@ -556,6 +557,7 @@ struct MirFunc {
     int has_receiver;
     MirType *ret_type;
     const char *ret_refinement;
+    int ret_refinement_proved;
     MirParam *params;
     uint32_t param_count;
     MirLocal *locals;

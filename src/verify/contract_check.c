@@ -4981,6 +4981,17 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                        in->dst_local, fn->locals[in->dst_local].type, 0, 0,
                                        tfields, tf_count, fstate, 1, in->line, in->col, "call return");
                     }
+                    if (args_ok && recursion_ok && callee && !callee->is_extern &&
+                        !callee->assurance.is_draft && callee->ret_refinement && has_ret_sym &&
+                        (mod->verify_all || callee->assurance.is_no_abort ||
+                         callee->assurance.is_boundary || callee->assurance.is_spec_fn ||
+                         callee->assurance.is_proof_fn || callee->assurance.is_strong_fault_rollback ||
+                         callee->requires_expr || callee->ensures_expr ||
+                         callee->ensures_ok_expr || callee->ensures_err_expr || eff_no_abort)) {
+                        emit_refinement_cond(arena, mod, callee->ret_refinement, state[in->dst_local],
+                                             df, &obs, &ob_cnt, &ob_cap, pc_sym, 1,
+                                             in->line, in->col, "call return", err_buf, err_cap);
+                    }
                 }
 
                 /* 4. Havoc all `mut`/`out` arguments into fresh post-call symbols, bind `post_<param>`, and assume @inv! */
@@ -5051,6 +5062,18 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
                                            rl, fn->locals[rl].type, 0, 0, tfields, tf_count, fstate,
                                            1, in->line, in->col, "post-call mut/out");
+                        }
+                        if (args_ok && recursion_ok && callee && !callee->is_extern &&
+                            !callee->assurance.is_draft && ai < callee->param_count &&
+                            callee->params[ai].refinement_name && state[rl].valid &&
+                            (mod->verify_all || callee->assurance.is_no_abort ||
+                             callee->assurance.is_boundary || callee->assurance.is_spec_fn ||
+                             callee->assurance.is_proof_fn || callee->assurance.is_strong_fault_rollback ||
+                             callee->requires_expr || callee->ensures_expr ||
+                             callee->ensures_ok_expr || callee->ensures_err_expr || eff_no_abort)) {
+                            emit_refinement_cond(arena, mod, callee->params[ai].refinement_name, state[rl],
+                                                 df, &obs, &ob_cnt, &ob_cap, pc_sym, 1,
+                                                 in->line, in->col, "post-call mut/out", err_buf, err_cap);
                         }
                     } else {
                         state[rl].valid = 0;
@@ -6136,6 +6159,7 @@ static void apply_proved_flags(Arena *arena, MirModule *mod, MirFunc *fn,
         !wky_mir_func_requires_is_runtime_evaluable(arena, mod, fn)) {
         allow_trap_free = 0;
     }
+    fn->ret_refinement_proved = (allow_trap_free && !mod->draft_mode && !fn->assurance.is_draft) ? 1 : 0;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
@@ -6143,6 +6167,9 @@ static void apply_proved_flags(Arena *arena, MirModule *mod, MirFunc *fn,
             if (allow_trap_free && cand_proved && cand_proved[flat]) {
                 blk->insts[ii].proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
                 if (proved_cnt_out) (*proved_cnt_out)++;
+            }
+            if (allow_trap_free && !mod->draft_mode && !fn->assurance.is_draft) {
+                blk->insts[ii].proof_flags |= MIR_INSN_PROVED_REFINEMENT;
             }
             if (cand_proved_req && cand_proved_req[flat]) {
                 blk->insts[ii].proof_flags |= MIR_INSN_PROVED_REQUIRES;
@@ -6242,10 +6269,11 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
             ? ((fn->assurance.max_depth > 0) ? WKY_PROP_TRUSTED : WKY_PROP_NOT_APPLICABLE)
             : WKY_PROP_NOT_REQUESTED;
         fn->depth_bound_proved = 0;
+        fn->ret_refinement_proved = 0;
         for (uint32_t bi = 0; bi < fn->block_count; ++bi)
             for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii)
                 fn->blocks[bi].insts[ii].proof_flags &=
-                    ~(MIR_INSN_PROVED_TRAP_FREE | MIR_INSN_PROVED_REQUIRES);
+                    ~(MIR_INSN_PROVED_TRAP_FREE | MIR_INSN_PROVED_REQUIRES | MIR_INSN_PROVED_REFINEMENT);
     }
 
     int use_cache = (cache_opts ? cache_opts->enable_cache : 1);
@@ -6377,10 +6405,11 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                     rf->evidence.depth = WKY_PROP_NOT_REQUESTED;
                 }
                 rf->depth_bound_proved = 0;
+                rf->ret_refinement_proved = 0;
                 for (uint32_t bi = 0; bi < rf->block_count; ++bi)
                     for (uint32_t ii = 0; ii < rf->blocks[bi].inst_count; ++ii)
                         rf->blocks[bi].insts[ii].proof_flags &=
-                            ~(MIR_INSN_PROVED_TRAP_FREE | MIR_INSN_PROVED_REQUIRES);
+                            ~(MIR_INSN_PROVED_TRAP_FREE | MIR_INSN_PROVED_REQUIRES | MIR_INSN_PROVED_REFINEMENT);
             }
             record_func_contract_failure(fn, diag_out);
             clock_gettime(CLOCK_MONOTONIC, &t1);
