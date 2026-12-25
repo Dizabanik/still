@@ -13,6 +13,12 @@ ASTNode *parse_program(Parser *p) {
 			parser_synchronize(p);
 			continue;
 		}
+		if (p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text, "proof_only")) {
+			parser_advance(p);
+			if (p->cur.type == TOK_SEMICOLON) parser_advance(p);
+			prog->is_proof_only = 1;
+			continue;
+		}
 
 		int is_pub = 0;
 		if (p->cur.type == TOK_PUB) {

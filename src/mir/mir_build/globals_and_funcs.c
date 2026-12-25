@@ -267,6 +267,10 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->assurance.is_lemma = node->data.func.is_lemma;
     fn->assurance.is_spec_fn = node->data.func.is_spec_fn;
     fn->assurance.is_proof_fn = node->data.func.is_proof_fn;
+    fn->assurance.has_lemma_version = node->data.func.has_lemma_version;
+    fn->assurance.lemma_ver_major = node->data.func.lemma_ver_major;
+    fn->assurance.lemma_ver_minor = node->data.func.lemma_ver_minor;
+    fn->assurance.lemma_ver_patch = node->data.func.lemma_ver_patch;
     fn->assurance.is_contract_v2 = node->data.func.is_contract_v2;
     if (node->data.func.ret_type && node->data.func.ret_type->refinement_name)
         fn->ret_refinement = arena_strdup(arena, node->data.func.ret_type->refinement_name);
@@ -445,6 +449,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
     m->source_file = module_name ? arena_strdup(arena, module_name) : NULL;
     m->bounds_check_mode = 2; /* safe by default */
     if (!root) return m;
+    m->is_proof_only = root->is_proof_only;
 
     BuildMod bm;
     memset(&bm, 0, sizeof(bm));
@@ -665,7 +670,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
     }
 
     /* Pass 4: synthesize __wky_globals_init() if any mutable globals have non-constant initializers. */
-    if (runtime_init_cnt > 0 || bm.global_orbits) {
+    if (!m->is_proof_only && (runtime_init_cnt > 0 || bm.global_orbits)) {
         MirFunc *ginit = mir_add_func(m, "__wky_globals_init", mir_type_prim(m, MIR_TY_VOID), 0);
         BuildCtx gctx = { .arena = arena, .bm = &bm, .mod = m, .fn = ginit, .diags = diags, .in_unsafe = 1 };
         gctx.cur_bb = mir_add_block(m, ginit, "entry");

@@ -157,7 +157,35 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 return NULL;
             }
             dp->p++;
-            /* Also support trailing `[idx]` outside `old(arr)[i]` / `post(arr)[i]`. */
+            /* Also support trailing `.field` and `[idx]` outside `old(s).f[i]` / `post(s).f[i]`. */
+            while (dx_match(dp, ".")) {
+                dx_skip_ws(dp);
+                const char *fs = dp->p;
+                while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
+                size_t fl = (size_t)(dp->p - fs);
+                if (!fl) { dx_fail(dp, "expected field name after '.'"); return NULL; }
+                char *fn = arena_alloc(dp->arena, fl + 1);
+                memcpy(fn, fs, fl);
+                fn[fl] = '\0';
+                size_t cur_len = strlen(flat);
+                if (cur_len + 2 + fl < sizeof(flat))
+                    snprintf(flat + cur_len, sizeof(flat) - cur_len, "__%s", fn);
+                const MirType *ft = resolve_field_type(dp->mod, n->mir_type, fn);
+                DxNode *proj = dx_new(dp, DX_FIELD);
+                proj->lhs = n;
+                proj->field = fn;
+                proj->flat_sym = arena_strdup(dp->arena, flat);
+                proj->is_post = is_post;
+                proj->mir_type = ft;
+                if (ft && dx_sort_from_mir_type(ft, dp->force_math_int, &proj->sort)) {
+                    /* exact field sort */
+                } else {
+                    proj->sort = dp->force_math_int
+                                     ? (DxSort){ .kind = DX_SORT_INT }
+                                     : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                }
+                n = proj;
+            }
             while (dx_match(dp, "[")) {
                 DxNode *idx = dx_parse_or(dp);
                 if (!idx || !dx_match(dp, "]")) {

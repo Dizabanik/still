@@ -550,11 +550,37 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        FILE *card_out,
                                        char *err_buf, size_t err_cap) {
     for (const MirFunc *old_f = anchor_mod->funcs; old_f; old_f = old_f->next) {
-        if (!old_f->is_pub && !old_f->assurance.is_boundary) continue;
+        if (!old_f->is_pub && !old_f->assurance.is_boundary && !old_f->assurance.has_lemma_version) continue;
         const MirFunc *new_f = mir_find_func(new_mod, old_f->name);
         if (!new_f) {
-            snprintf(err_buf, err_cap, "[%s] exported boundary '%s' was removed", anchor_label, old_f->name);
+            snprintf(err_buf, err_cap, "[%s] exported boundary/lemma '%s' was removed", anchor_label, old_f->name);
             return WKY_DELTA_REJECTED;
+        }
+        if (old_f->assurance.has_lemma_version) {
+            if (!new_f->assurance.has_lemma_version) {
+                snprintf(err_buf, err_cap,
+                         "[%s] %s: dropped @lemma_version(\"%u.%u.%u\") on versioned lemma",
+                         anchor_label, old_f->name,
+                         old_f->assurance.lemma_ver_major,
+                         old_f->assurance.lemma_ver_minor,
+                         old_f->assurance.lemma_ver_patch);
+                return WKY_DELTA_REJECTED;
+            }
+            uint32_t om = old_f->assurance.lemma_ver_major, on = old_f->assurance.lemma_ver_minor, op = old_f->assurance.lemma_ver_patch;
+            uint32_t nm = new_f->assurance.lemma_ver_major, nn = new_f->assurance.lemma_ver_minor, np = new_f->assurance.lemma_ver_patch;
+            int downgraded = (nm < om) || (nm == om && nn < on) || (nm == om && nn == on && np < op);
+            if (downgraded) {
+                snprintf(err_buf, err_cap,
+                         "[%s] %s: @lemma_version downgraded (%u.%u.%u -> %u.%u.%u)",
+                         anchor_label, old_f->name, om, on, op, nm, nn, np);
+                return WKY_DELTA_REJECTED;
+            }
+            if (nm > om) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "breaking lemma major bump %u.%u.%u -> %u.%u.%u", om, on, op, nm, nn, np);
+                print_delta_card(card_out, anchor_label, new_f, new_mod->strict_cert, NULL, "false", "false", msg, 1);
+                continue;
+            }
         }
         char oh[65], nh[65];
         mir_hash_func(anchor_mod, old_f, oh);
@@ -799,6 +825,31 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                          "%s:%u:%u: [%s] %s: relax_outputs delta is NOT bidirectionally exact (old @ensures(%s) vs new @ensures(%s), counterexample: %s)\n  hint: preserve the original @ensures postcondition or declare the exact relaxation via `relax_outputs: ...;` in a .wdelta file",
                          fsrc, fln, fcl, anchor_label, old_f->name, q_old_s, q_new_s, ce);
             return st;
+        }
+        /* For same-major @lemma_version lemmas, enforce unconditional equivalence of
+         * the stated @ensures formula so rewriting `ensures a - b <= a` to `ensures true`
+         * or a wrapping formula is rejected even when @requires implies @ensures. */
+        if (old_f->assurance.has_lemma_version) {
+            DxNode b_true = { .kind = DX_BOOL, .uval = 1, .sort = { .kind = DX_SORT_BOOL } };
+            DxNode b_false = { .kind = DX_BOOL, .uval = 0, .sort = { .kind = DX_SORT_BOOL } };
+            ce[0] = '\0';
+            WkyDeltaStatus lst1 = check_equiv(
+                arena, new_mod->strict_cert, use_math_int, old_vars, old_pc, 1, new_ret_s, fvars, fcount,
+                &b_true, &b_true, q_new, q_old, embed_substs, embed_cnt,
+                has_project ? &proj_subst : NULL, 1, &b_false, ce, sizeof(ce), err_buf, err_cap);
+            if (lst1 == WKY_DELTA_OK) {
+                lst1 = check_equiv(
+                    arena, new_mod->strict_cert, use_math_int, old_vars, old_pc, 1, new_ret_s, fvars, fcount,
+                    &b_true, &b_true, q_old, q_new, embed_substs, embed_cnt,
+                    has_project ? &proj_subst : NULL, 1, &b_false, ce, sizeof(ce), err_buf, err_cap);
+            }
+            if (lst1 != WKY_DELTA_OK) {
+                if (lst1 == WKY_DELTA_REJECTED)
+                    snprintf(err_buf, err_cap,
+                             "%s:%u:%u: [%s] %s: same-major @lemma_version changed stated @ensures (%s -> %s, counterexample: %s)\n  hint: preserve the lemma statement or bump the major version",
+                             fsrc, fln, fcl, anchor_label, old_f->name, q_old_s, q_new_s, ce);
+                return lst1;
+            }
         }
         /* Outcome clauses (@ensures_ok / @ensures_err) must also preserve exact equivalence. */
         const char *oc_old[2] = { old_f->ensures_ok_expr, old_f->ensures_err_expr };

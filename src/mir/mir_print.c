@@ -318,6 +318,8 @@ static void print_func_sig_into(Buf *b, const MirFunc *fn) {
     if (a->is_noalloc) buf_printf(b, ",noalloc=1");
     if (a->is_secret) buf_printf(b, ",secret=1");
     if (a->is_lemma) buf_printf(b, ",lemma=1");
+    if (a->has_lemma_version)
+        buf_printf(b, ",lver=%u.%u.%u", a->lemma_ver_major, a->lemma_ver_minor, a->lemma_ver_patch);
     if (a->fuel) buf_printf(b, ",fuel=%d", a->fuel);
     if (a->max_depth) buf_printf(b, ",maxdepth=%llu", a->max_depth);
     if (a->max_stack_bytes) buf_printf(b, ",maxstack=%llu", a->max_stack_bytes);
@@ -468,12 +470,13 @@ char *mir_print_struct(Arena *arena, const MirStruct *s) {
 char *mir_print_module(Arena *arena, const MirModule *m) {
     Buf b;
     buf_init(&b, arena);
-    buf_printf(&b, "wky_mir v%u cpc=%s module %s pkg=%s spec=%d\n",
+    buf_printf(&b, "wky_mir v%u cpc=%s module %s pkg=%s spec=%d proof_only=%d\n",
                WKY_MIR_CHECKER_VERSION,
                WKY_CPC_TREE_SHA256,
                m->name ? m->name : "?",
                m->package_name ? m->package_name : "",
-               m->is_spec_package);
+               m->is_spec_package,
+               m->is_proof_only);
     /* Print structs in deterministic reverse-insert (declaration) order. */
     uint32_t sc = 0;
     for (MirStruct *s = m->structs; s; s = s->next) sc++;

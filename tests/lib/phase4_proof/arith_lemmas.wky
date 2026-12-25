@@ -1,0 +1,20 @@
+@proof_only;
+
+@lemma_version("1.0.0")
+spec fn bool in_window(u64 x, u64 cap) {
+    return x < cap;
+}
+
+@lemma_version("1.0.0")
+proof fn void lemma_sub_le(u64 a, u64 b)
+    requires b <= a
+    ensures a - b <= a
+{
+}
+
+@lemma_version("1.0.0")
+proof fn void lemma_mid_bounds(u64 lo, u64 hi)
+    requires lo < hi
+    ensures lo <= lo + (hi - lo) / 2 && lo + (hi - lo) / 2 < hi
+{
+}

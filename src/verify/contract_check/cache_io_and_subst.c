@@ -359,6 +359,14 @@ int build_loop_substs(Arena *arena, uint32_t lc,
                           fmt_arena(arena, "%s__%s", lp->lvars[k].name, tfields[fi].field_name),
                           fstate[fi].sym, tfields[fi].sort);
         }
+        for (uint32_t si = 0; si < sa_count; ++si) {
+            if (!sarrs[si].has_field_idx || sarrs[si].local_id != lid) continue;
+            if (!contract_arr_all_valid(astate, &sarrs[si])) continue;
+            substvec_push_arr(sv_out,
+                              fmt_arena(arena, "%s__%s", lp->lvars[k].name, sarrs[si].field_name),
+                              clone_arr_state_syms(arena, astate, &sarrs[si]),
+                              sarrs[si].len, sarrs[si].elem_sort);
+        }
     }
     return dx_refs_all_bound(target_node, sv_out->subs, sv_out->count);
 }

@@ -1,0 +1,43 @@
+@inv(len <= 8)
+struct Stack {
+    [8]i32 items;
+    u64 len;
+}
+
+spec fn i32 stack_at(Stack s, u64 i) {
+    return s.items[7 - i];
+}
+
+@lemma_version("1.0.0")
+proof fn void stack_prefix_lemma(u64 len, u64 probe)
+    requires len < 8 && probe < len
+    ensures probe != len && probe < len + 1
+{
+}
+
+@boundary
+@no_abort
+@requires(s.len < 8 && probe < s.len)
+@ensures(post(s).len == s.len + 1 && stack_at(post(s), s.len) == x && stack_at(post(s), probe) == stack_at(s, probe))
+pub fn void stack_push(mut Stack s, i32 x, u64 probe) {
+    ghost stack_prefix_lemma(s.len, probe);
+    s.items[7 - s.len] = x;
+    s.len = s.len + 1;
+}
+
+@boundary
+@no_abort
+@requires(s.len > 0 && idx < s.len)
+@ensures(ret == stack_at(s, idx))
+pub fn i32 stack_get(Stack s, u64 idx) {
+    return s.items[7 - idx];
+}
+
+@boundary
+@no_abort
+@requires(s.len < 8 && probe < s.len)
+@ensures(post(s).len == s.len + 1 && ret == x)
+pub fn i32 client_push_and_read(mut Stack s, i32 x, u64 probe) {
+    stack_push(mut s, x, probe);
+    return stack_get(s, s.len - 1);
+}

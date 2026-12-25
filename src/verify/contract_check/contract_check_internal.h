@@ -64,6 +64,9 @@ typedef struct {
     DxSort elem_sort;
     int is_param;
     int is_mut_param;
+    int has_field_idx;
+    uint32_t field_idx;
+    const char *field_name;
 } ScalarArr;
 typedef struct {
     ScalarArr *items;
@@ -255,6 +258,7 @@ int find_backedge_loop(const NaturalLoop *loops, uint32_t loop_cnt,
                               uint32_t src, uint32_t dst);
 int find_loop_by_hdr(const NaturalLoop *loops, uint32_t loop_cnt, uint32_t hdr);
 int find_scalar_arr(const ScalarArr *sarrs, uint32_t count, uint32_t local_id);
+int find_scalar_arr_field(const ScalarArr *sarrs, uint32_t count, uint32_t local_id, uint32_t field_idx);
 int find_tracked_field(const TrackedField *tfs, uint32_t count,
                               uint32_t local_id, uint32_t field_idx);
 int find_tracked_field_elem(const TrackedField *tfs, uint32_t count,

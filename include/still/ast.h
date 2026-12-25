@@ -180,6 +180,7 @@ struct ASTNode {
 	int arg_mode; // 0 = silent read/copy, 2 = mut, 3 = take, 4 = out
 	int is_pub;
 	int is_embedded;
+	int is_proof_only;
 	size_t declaration_offset;
 	const char *module_name;
 
@@ -243,6 +244,8 @@ struct ASTNode {
 			int is_lemma;
 			int is_spec_fn;
 			int is_proof_fn;
+			int has_lemma_version;
+			unsigned lemma_ver_major, lemma_ver_minor, lemma_ver_patch;
 			int is_contract_v2;
 			int fuel;
 			unsigned long long max_depth;

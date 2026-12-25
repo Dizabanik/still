@@ -202,6 +202,16 @@ static void emit_test_runner_if_needed(MirCodegen *cg) {
 }
 
 static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
+    if (cg->mir->is_proof_only) {
+        char *verify_err = NULL;
+        if (LLVMVerifyModule(cg->mod, LLVMReturnStatusAction, &verify_err)) {
+            set_err(err_buf, err_cap, verify_err);
+            LLVMDisposeMessage(verify_err);
+            return 0;
+        }
+        if (verify_err) LLVMDisposeMessage(verify_err);
+        return 1;
+    }
     declare_runtime_helpers(cg);
     define_struct_bodies(cg);
     define_enum_layouts(cg);

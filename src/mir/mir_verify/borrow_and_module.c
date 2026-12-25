@@ -240,6 +240,18 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "use `try_own(n)` / `try_heap(n)` or `bool ok = vec_try_reserve(v, n);`, or opt out with @abort_on_oom");
     }
     /* Transitive @noalloc enforcement: direct or transitive heap allocation is strictly forbidden. */
+    if (fn->assurance.has_lemma_version &&
+        !fn->assurance.is_proof_fn && !fn->assurance.is_spec_fn && !fn->assurance.is_lemma) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "`@lemma_version` is only permitted on `proof fn`, `spec fn`, or `@lemma` declarations",
+                     "mark the declaration as `proof fn`, `spec fn`, or `@lemma`");
+    }
+    if (m->is_proof_only &&
+        !fn->assurance.is_proof_fn && !fn->assurance.is_spec_fn) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "`@proof_only` module forbids executable/extern runtime functions",
+                     "convert to `proof fn` / `spec fn` or move into a runtime module");
+    }
     if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
         if (fn->assurance.has_unsafe) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
@@ -669,6 +681,11 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
                 check_cleanup_storage(m, e->variants[i].payload_types[j], e->line, e->name, diags);
             }
     for (const MirGlobal *g = m->globals; g; g = g->next) {
+        if (m->is_proof_only) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, g->line, g->name,
+                         "`@proof_only` module forbids module globals so the module remains 100% erasable",
+                         "remove module globals or move them into a runtime module");
+        }
         check_type_defined(m, g->type, g->line, g->name, diags, 0);
         check_cleanup_storage(m, g->type, g->line, g->name, diags);
         if (mir_type_has_destructor(m, g->type))

@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 22u
+#define WKY_MIR_CHECKER_VERSION 23u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -265,6 +265,10 @@ typedef struct MirAssurance {
     int is_lemma;
     int is_spec_fn;
     int is_proof_fn;
+    int has_lemma_version;
+    uint32_t lemma_ver_major;
+    uint32_t lemma_ver_minor;
+    uint32_t lemma_ver_patch;
     int is_contract_v2;
     int fuel;
     unsigned long long max_depth;
@@ -635,6 +639,7 @@ struct MirModule {
     const char *source_file;    /* primary .wky source path for diagnostics & Lean provenance */
     const char *package_name;
     int is_spec_package;
+    int is_proof_only;
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
     int verify_all;             /* treat all non-extern functions as @no_abort (+ @total unless @partial) */
     int explain_facts;          /* emit inferred-fact provenance diagnostics */

@@ -514,6 +514,28 @@ static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
             if (sv->sort.kind == DX_SORT_LIT_INT) {
                 resolve_lit_sort(sv, ds);
                 env[in->dst_local] = sv;
+            } else if (sv->kind == DX_INT && sv->sort.kind == DX_SORT_BV &&
+                       (ds.kind == DX_SORT_BV || ds.kind == DX_SORT_INT)) {
+                int src_neg = (sv->sort.is_signed &&
+                               sv->sort.width > 0 && sv->sort.width <= 64 &&
+                               ((sv->uval >> (sv->sort.width - 1u)) & 1ULL) != 0);
+                if (src_neg && ds.kind == DX_SORT_BV && !ds.is_signed) {
+                    dx_fail(dp, "spec fn casts negative constant to unsigned type");
+                    return NULL;
+                }
+                if (ds.kind == DX_SORT_BV && !src_neg && ds.width < 64u &&
+                    sv->uval > (ds.is_signed ? ((1ULL << (ds.width - 1u)) - 1ULL) : dx_mask_width(ds.width))) {
+                    dx_fail(dp, "spec fn constant cast overflows target type");
+                    return NULL;
+                }
+                if (src_neg && ds.kind == DX_SORT_INT) {
+                    dx_fail(dp, "spec fn negative constant cast to math Int unsupported");
+                    return NULL;
+                }
+                DxNode *c = dx_new(dp, DX_INT);
+                c->uval = sv->uval;
+                c->sort = ds;
+                env[in->dst_local] = c;
             } else if (dx_sorts_equal(sv->sort, ds) ||
                        (sv->sort.kind == DX_SORT_BV && ds.kind == DX_SORT_BV &&
                         ds.width >= sv->sort.width && !(sv->sort.is_signed && !ds.is_signed))) {

@@ -1,0 +1,29 @@
+struct SmallMap {
+    [4]i32 keys;
+    [4]i32 vals;
+    [4]bool present;
+}
+
+spec fn bool map_has(SmallMap m, i32 k) {
+    return (m.present[0] && m.keys[0] == k) ||
+           (m.present[1] && m.keys[1] == k) ||
+           (m.present[2] && m.keys[2] == k) ||
+           (m.present[3] && m.keys[3] == k);
+}
+
+spec fn i32 map_get(SmallMap m, i32 k) {
+    return (m.present[0] && m.keys[0] == k) ? m.vals[0] :
+           ((m.present[1] && m.keys[1] == k) ? m.vals[1] :
+           ((m.present[2] && m.keys[2] == k) ? m.vals[2] :
+           ((m.present[3] && m.keys[3] == k) ? m.vals[3] : 0)));
+}
+
+@boundary
+@no_abort
+@requires(other != k && (!m.present[0] || !m.present[1] || !m.present[2] || !m.present[3] || map_has(m, k)))
+@ensures(map_has(post(m), k) && map_get(post(m), k) == v && map_has(post(m), other) == map_has(m, other) && map_get(post(m), other) == map_get(m, other))
+pub fn void map_put_bad(mut SmallMap m, i32 k, i32 v, i32 other) {
+    m.keys[0] = k;
+    m.vals[0] = v;
+    m.present[0] = true;
+}

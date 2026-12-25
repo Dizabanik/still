@@ -109,7 +109,14 @@ void sal_push(ScalarArrList *l, ScalarArr sa) {
 
 int find_scalar_arr(const ScalarArr *sarrs, uint32_t count, uint32_t local_id) {
     for (uint32_t i = 0; i < count; ++i)
-        if (sarrs[i].local_id == local_id) return (int)i;
+        if (!sarrs[i].has_field_idx && sarrs[i].local_id == local_id) return (int)i;
+    return -1;
+}
+
+int find_scalar_arr_field(const ScalarArr *sarrs, uint32_t count, uint32_t local_id, uint32_t field_idx) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (sarrs[i].has_field_idx && sarrs[i].local_id == local_id &&
+            sarrs[i].field_idx == field_idx) return (int)i;
     return -1;
 }
 

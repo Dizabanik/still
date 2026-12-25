@@ -1,0 +1,26 @@
+struct Account {
+    i32 balance;
+    i32 tx_count;
+    [4]i32 log;
+}
+
+@boundary
+@strong_fault_rollback
+@no_abort
+@requires(a.balance >= 0 && amount > 0 && amount <= 1000 && a.tx_count >= 0 && a.tx_count < 4)
+@ensures_err(ret == 1 && post(a).balance == a.balance && post(a).tx_count == a.tx_count && post(a).log[0] == a.log[0] && post(a).log[1] == a.log[1] && post(a).log[2] == a.log[2] && post(a).log[3] == a.log[3])
+pub fn i32 account_withdraw_bad(mut Account a, i32 amount) {
+    i32 old_bal = a.balance;
+    i32 old_tx = a.tx_count;
+    errdefer {
+        a.balance = old_bal;
+        a.tx_count = old_tx;
+    }
+    a.log[old_tx] = amount;
+    a.tx_count = old_tx + 1;
+    if (a.balance < amount) {
+        return Err(1);
+    }
+    a.balance = old_bal - amount;
+    return 0;
+}

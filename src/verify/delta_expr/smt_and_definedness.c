@@ -38,8 +38,11 @@ void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
         DxSort idx_s = (n->rhs->sort.kind == DX_SORT_INT)
                            ? (DxSort){ .kind = DX_SORT_INT }
                            : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
-        const DxNode *arr_sub = (n->lhs && n->lhs->kind == DX_VAR && !n->lhs->is_raw_smt)
-                                    ? find_subst(n->lhs->name, substs, subst_count) : NULL;
+        const DxNode *arr_sub = NULL;
+        if (n->lhs && n->lhs->kind == DX_VAR && !n->lhs->is_raw_smt)
+            arr_sub = find_subst(n->lhs->name, substs, subst_count);
+        else if (n->lhs && n->lhs->kind == DX_FIELD && n->lhs->flat_sym)
+            arr_sub = find_subst(n->lhs->flat_sym, substs, subst_count);
         if (arr_sub && arr_sub->arr_elems && arr_sub->arr_len > 0) {
             if (n->rhs->kind == DX_INT && n->rhs->uval < arr_sub->arr_len) {
                 fputs(arr_sub->arr_elems[n->rhs->uval], f);

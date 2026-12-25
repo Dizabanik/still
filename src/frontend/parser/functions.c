@@ -258,6 +258,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	const char *attr_inv = NULL, *attr_dec = NULL, *attr_umod = NULL;
 	const char *attr_lsize = NULL, *attr_proof_shard = NULL;
 	int attr_secret = 0, attr_lemma = 0, attr_fuel = 0, attr_contract_v2 = 0;
+	int attr_has_lver = 0;
+	unsigned attr_lver_maj = 0, attr_lver_min = 0, attr_lver_pat = 0;
 	unsigned long long attr_max_stack = 0, attr_max_depth = 0;
 	int attr_has_lock_level = 0, attr_progress_class = 0;
 	unsigned attr_lock_level = 0;
@@ -305,6 +307,41 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(p->cur.text,"secret")) attr_secret=1;
 		else if (!strcmp(p->cur.text,"contract_v2")) attr_contract_v2=1;
 		else if (!strcmp(p->cur.text,"lemma")) attr_lemma=1;
+		else if (!strcmp(p->cur.text,"lemma_version")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			const char *vs = raw;
+			while (vs && (*vs == ' ' || *vs == '\t')) vs++;
+			int quoted = 0;
+			if (vs && *vs == '"') { quoted = 1; vs++; }
+			unsigned mj = 0, mn = 0, pt = 0;
+			int consumed = 0;
+			if (!vs || sscanf(vs, "%u.%u.%u%n", &mj, &mn, &pt, &consumed) != 3) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@lemma_version requires SemVer \"MAJOR.MINOR.PATCH\"");
+				return;
+			}
+			const char *tail = vs + consumed;
+			if (quoted) {
+				if (*tail != '"') {
+					parser_report_error_code(p, STILL_E_TYPE,
+						"@lemma_version closing quote missing");
+					return;
+				}
+				tail++;
+			}
+			while (*tail == ' ' || *tail == '\t') tail++;
+			if (*tail != '\0') {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@lemma_version has unexpected trailing characters");
+				return;
+			}
+			attr_has_lver = 1;
+			attr_lver_maj = mj;
+			attr_lver_min = mn;
+			attr_lver_pat = pt;
+			continue;
+		}
 		else if (!strcmp(p->cur.text,"fuel")) {
 			parser_advance(p);
 			char *raw = parser_capture_attr_expr(p);
@@ -810,6 +847,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_lemma = attr_lemma;
 	fn_node->data.func.is_spec_fn = is_spec_fn;
 	fn_node->data.func.is_proof_fn = is_proof_fn;
+	fn_node->data.func.has_lemma_version = attr_has_lver;
+	fn_node->data.func.lemma_ver_major = attr_lver_maj;
+	fn_node->data.func.lemma_ver_minor = attr_lver_min;
+	fn_node->data.func.lemma_ver_patch = attr_lver_pat;
 	fn_node->data.func.is_contract_v2 = attr_contract_v2;
 	fn_node->data.func.fuel = attr_fuel;
 	fn_node->data.func.max_depth = attr_max_depth;

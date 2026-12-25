@@ -1,0 +1,19 @@
+@inv(len <= 8)
+struct Stack {
+    [8]i32 items;
+    u64 len;
+}
+
+spec fn i32 stack_at(Stack s, u64 i) {
+    return s.items[i];
+}
+
+@boundary
+@no_abort
+@requires(s.len > 0 && s.len < 8 && probe < s.len)
+@ensures(post(s).len == s.len + 1 && stack_at(post(s), s.len) == x && stack_at(post(s), probe) == stack_at(s, probe))
+pub fn void stack_push_bad(mut Stack s, i32 x, u64 probe) {
+    s.items[0] = 0;
+    s.items[s.len] = x;
+    s.len = s.len + 1;
+}

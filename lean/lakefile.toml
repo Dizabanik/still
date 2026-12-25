@@ -2,3 +2,9 @@
 # but excluded from supported default Lake targets (Phase 1.5.A).
 name = "WhiskyProofs"
 version = "0.1.0"
+
+[[lean_lib]]
+name = "WhiskyVir"
+
+[[lean_lib]]
+name = "WhiskyProof"

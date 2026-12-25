@@ -1,0 +1,17 @@
+spec fn i32 ind(bool c) {
+    return c ? 1 : 0;
+}
+
+spec fn i32 count4(i32 x0, i32 x1, i32 x2, i32 x3, i32 v) {
+    return ind(x0 == v) + ind(x1 == v) + ind(x2 == v) + ind(x3 == v);
+}
+
+@boundary
+@no_abort
+@ensures(post(a)[0] <= post(a)[1] && post(a)[1] <= post(a)[2] && post(a)[2] <= post(a)[3] && count4(post(a)[0], post(a)[1], post(a)[2], post(a)[3], probe) == count4(a[0], a[1], a[2], a[3], probe))
+pub fn void sort4_overwrite_bad(mut [4]i32 a, i32 probe) {
+    i32 v = a[0];
+    a[1] = v;
+    a[2] = v;
+    a[3] = v;
+}
