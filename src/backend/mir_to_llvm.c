@@ -1904,6 +1904,8 @@ static LLVMValueRef eval_dx_llvm(MirCodegen *cg, LLVMValueRef ll_fn,
         if (!faddr) return LLVMConstNull(dx_sort_llvm_type(cg, n->sort));
         return LLVMBuildLoad2(cg->builder, dx_sort_llvm_type(cg, n->sort), faddr, n->field);
     }
+    case DX_INDEX:
+        return LLVMConstNull(dx_sort_llvm_type(cg, n->sort));
     case DX_UNOP: {
         LLVMValueRef v = eval_dx_llvm(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct, cur_struct_addr);
         if (n->op == DOP_NOT || n->op == DOP_BNOT) return LLVMBuildNot(cg->builder, v, "dx_not");

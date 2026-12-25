@@ -1756,6 +1756,8 @@ static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
         return 1;
     case DX_FIELD:
         return dx_node_runtime_evaluable(n->lhs, depth + 1);
+    case DX_INDEX:
+        return 0;
     case DX_UNOP:
         return dx_node_runtime_evaluable(n->lhs, depth + 1);
     case DX_BINOP:

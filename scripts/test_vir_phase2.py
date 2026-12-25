@@ -271,6 +271,104 @@ pub fn i32 rb_bad(mut i32 x, bool commit) {
 
     print("  [ok] live Vir M1 CPC/Ethos (BV/MATH_INT, calls+post/old, nested loops, break, gcd, rollback, timeout)")
 
+    # 4. Phase 2.2/2.5 M2 exit-gate workloads (QF_ABV arrays, prefix, permutation, @max_depth, sat witness):
+    # (a) Bounded stack push with prefix preservation + corrupted prefix refuted
+    push_ok = """
+@no_abort
+@requires(len < 4 && k < len)
+@ensures(post(arr)[len] == x && post(arr)[k] == old(arr)[k])
+pub fn void push_ok(mut [4]i32 arr, u64 len, i32 x, u64 k) {
+    arr[len] = x;
+}
+"""
+    r_po = run_still(td, "push_ok.wky", push_ok, ["--vir-check"])
+    assert r_po.returncode == 0 and "vir: PASS" in r_po.stdout, (r_po.stdout, r_po.stderr)
+
+    push_bad = """
+@no_abort
+@requires(len > 0 && len < 4 && k < len)
+@ensures(post(arr)[len] == x && post(arr)[k] == old(arr)[k])
+pub fn void push_bad(mut [4]i32 arr, u64 len, i32 x, u64 k) {
+    arr[0] = 0;
+    arr[len] = x;
+}
+"""
+    r_pb = run_still(td, "push_bad.wky", push_bad, ["--vir-check"])
+    assert r_pb.returncode != 0 and "refuted" in r_pb.stderr, (r_pb.stdout, r_pb.stderr)
+
+    # (b) In-place sort pair swap (ordering + exact permutation + frame preservation) vs overwrite bug
+    swap_ok = """
+@no_abort
+@requires(i < 4 && j < 4 && i != j && k < 4 && k != i && k != j)
+@ensures(post(arr)[i] <= post(arr)[j] && ((post(arr)[i] == old(arr)[i] && post(arr)[j] == old(arr)[j]) || (post(arr)[i] == old(arr)[j] && post(arr)[j] == old(arr)[i])) && post(arr)[k] == old(arr)[k])
+pub fn void sort_pair_ok(mut [4]i32 arr, u64 i, u64 j, u64 k) {
+    i32 a = arr[i];
+    i32 b = arr[j];
+    if (a > b) {
+        arr[i] = b;
+        arr[j] = a;
+    }
+}
+"""
+    r_so = run_still(td, "swap_ok.wky", swap_ok, ["--vir-check"])
+    assert r_so.returncode == 0 and "vir: PASS" in r_so.stdout, (r_so.stdout, r_so.stderr)
+
+    swap_bad = """
+@no_abort
+@requires(i < 4 && j < 4 && i != j)
+@ensures((post(arr)[i] == old(arr)[i] && post(arr)[j] == old(arr)[j]) || (post(arr)[i] == old(arr)[j] && post(arr)[j] == old(arr)[i]))
+pub fn void sort_pair_bad(mut [4]i32 arr, u64 i, u64 j) {
+    i32 a = arr[i];
+    i32 b = arr[j];
+    if (a > b) {
+        arr[j] = a;
+    }
+}
+"""
+    r_sb = run_still(td, "swap_bad.wky", swap_bad, ["--vir-check"])
+    assert r_sb.returncode != 0 and "refuted" in r_sb.stderr, (r_sb.stdout, r_sb.stderr)
+
+    # (c) Binary search midpoint + array bounds + OOB rejected
+    bs_ok = """
+@no_abort
+@requires(lo < hi && hi <= 16)
+pub fn i32 bs_probe(mut [16]i32 arr, u64 lo, u64 hi) {
+    u64 mid = lo + (hi - lo) / 2;
+    return arr[mid];
+}
+"""
+    r_bs = run_still(td, "bs_ok.wky", bs_ok, ["--vir-check"])
+    assert r_bs.returncode == 0 and "vir: PASS" in r_bs.stdout, (r_bs.stdout, r_bs.stderr)
+
+    oob_bad = """
+@no_abort
+pub fn void oob_bad(mut [4]i32 arr, u64 i) {
+    arr[i] = 1;
+}
+"""
+    r_oob = run_still(td, "oob_bad.wky", oob_bad, ["--vir-check"])
+    assert r_oob.returncode != 0 and "refuted" in r_oob.stderr, (r_oob.stdout, r_oob.stderr)
+
+    # (d) @max_depth call-depth limit enforcement
+    depth_bad = """
+fn u32 leaf() { return 1; }
+@max_depth(1)
+pub fn u32 too_deep() { return leaf(); }
+"""
+    r_db = run_still(td, "depth_bad.wky", depth_bad, ["--vir-check"])
+    assert r_db.returncode != 0 and "max_depth" in r_db.stderr, (r_db.stdout, r_db.stderr)
+
+    # (e) Contradictory precondition (§3.2) rejected as certified unsat
+    vac_bad = """
+@requires(x > 10 && x < 5)
+@ensures(ret == 0)
+pub fn i32 vacuous(i32 x) { return 0; }
+"""
+    r_vb = run_still(td, "vac_bad.wky", vac_bad, ["--vir-check"])
+    assert r_vb.returncode != 0 and "contradictory" in r_vb.stderr, (r_vb.stdout, r_vb.stderr)
+
+    print("  [ok] live Vir M2 QF_ABV (stack push/prefix, swap sort/perm/frame, bsearch lookup, OOB, @max_depth, vacuous @requires)")
+
 
 def test_lean_m0_soundness(td: Path):
     lean = shutil.which("lean", path=ENV["PATH"])
@@ -330,6 +428,31 @@ def test_lean_m0_soundness(td: Path):
             assert used <= allowed, f"disallowed axiom in: {line}"
     assert "sorryAx" not in r4.stdout and "ofReduceBool" not in r4.stdout, r4.stdout
     print("  [ok] Lean 4 SoundnessM1.lean compiled cleanly (0 warnings, standard 3 axioms only)")
+
+    m2 = ROOT / "lean" / "WhiskyVir" / "SoundnessM2.lean"
+    assert m2.is_file(), m2
+    olean2 = td / "SoundnessM2.olean"
+    r5 = subprocess.run([lean, str(m2), "-o", str(olean2)], cwd=str(ROOT), capture_output=True, text=True, env=ENV)
+    assert r5.returncode == 0, (r5.stdout, r5.stderr)
+    assert "warning" not in r5.stderr.lower(), r5.stderr
+    ax2 = td / "CheckAx2.lean"
+    ax2.write_text(
+        "import SoundnessM2\n"
+        "#print axioms WhiskyVir.M2.stack_push_preserves_prefix\n"
+        "#print axioms WhiskyVir.M2.corrupted_prefix_rejected\n"
+        "#print axioms WhiskyVir.M2.swap_sort_sound\n"
+        "#print axioms WhiskyVir.M2.overwrite_swap_rejected\n"
+        "#print axioms WhiskyVir.M2.bsearch_midpoint_in_bounds\n"
+    )
+    r6 = subprocess.run([lean, str(ax2)], capture_output=True, text=True, env=env)
+    assert r6.returncode == 0, (r6.stdout, r6.stderr)
+    for line in r6.stdout.splitlines():
+        if "depends on axioms:" in line:
+            inner = line.split("[", 1)[1].split("]", 1)[0].strip()
+            used = {x.strip() for x in inner.split(",") if x.strip()}
+            assert used <= allowed, f"disallowed axiom in: {line}"
+    assert "sorryAx" not in r6.stdout and "ofReduceBool" not in r6.stdout, r6.stdout
+    print("  [ok] Lean 4 SoundnessM2.lean compiled cleanly (0 warnings, standard 3 axioms only)")
 
 
 def main():

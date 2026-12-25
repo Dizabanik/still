@@ -52,6 +52,12 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
         emit_lean_val(f, n->lhs);
         fprintf(f, ".%s", n->field);
         break;
+    case DX_INDEX:
+        emit_lean_val(f, n->lhs);
+        fputc('[', f);
+        emit_lean_val(f, n->rhs);
+        fputc(']', f);
+        break;
     case DX_UNOP:
         if (n->op == DOP_NOT) { fputs("(!", f); emit_lean_val(f, n->lhs); fputc(')', f); }
         else if (n->op == DOP_BNOT) { fputs("(~~~", f); emit_lean_val(f, n->lhs); fputc(')', f); }

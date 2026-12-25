@@ -37,7 +37,9 @@ typedef enum {
     VIR_OB_REQUIRES,
     VIR_OB_INV_INIT,
     VIR_OB_INV_PRESERVE,
-    VIR_OB_TERMINATION
+    VIR_OB_TERMINATION,
+    VIR_OB_BOUNDS,
+    VIR_OB_DEPTH
 } VirObKind;
 
 typedef enum {
@@ -100,10 +102,12 @@ typedef struct {
 typedef struct {
     const char *name;
     VirArithMode mode;
+    int uses_arrays;
     uint32_t ssa_count;
     char mir_sha256[65];
     const char **decls;         /* SMT-LIB2 declarations & define-funs */
     uint32_t decl_count;
+    uint32_t req_decl_count;    /* prefix of decls covering params + range + @requires */
     VirObligation *obs;
     uint32_t ob_count;
 } VirFunc;

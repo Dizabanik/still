@@ -258,12 +258,63 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 }
                 n = proj;
             }
+            while (dx_match(dp, "[")) {
+                DxNode *idx = dx_parse_or(dp);
+                if (!idx || !dx_match(dp, "]")) {
+                    dx_fail(dp, "expected ']' closing index expression");
+                    return NULL;
+                }
+                const MirType *et = (n->mir_type &&
+                                     (n->mir_type->kind == MIR_TY_ARRAY ||
+                                      n->mir_type->kind == MIR_TY_VEC ||
+                                      n->mir_type->kind == MIR_TY_VIEW_SLICE))
+                                        ? n->mir_type->inner : NULL;
+                if (!et) {
+                    dx_fail(dp, "index '[...]' requires an array, slice, or vec");
+                    return NULL;
+                }
+                DxNode *ix = dx_new(dp, DX_INDEX);
+                ix->lhs = n;
+                ix->rhs = idx;
+                ix->is_post = is_post;
+                ix->mir_type = et;
+                if (!dx_sort_from_mir_type(et, dp->force_math_int, &ix->sort))
+                    ix->sort = dp->force_math_int ? (DxSort){ .kind = DX_SORT_INT }
+                                                  : (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 1 };
+                n = ix;
+            }
             dx_skip_ws(dp);
             if (*dp->p != ')') {
                 dx_fail(dp, "expected ')' closing old(...)/post(...)");
                 return NULL;
             }
             dp->p++;
+            /* Also support trailing `[idx]` outside `old(arr)[i]` / `post(arr)[i]`. */
+            while (dx_match(dp, "[")) {
+                DxNode *idx = dx_parse_or(dp);
+                if (!idx || !dx_match(dp, "]")) {
+                    dx_fail(dp, "expected ']' closing index expression");
+                    return NULL;
+                }
+                const MirType *et = (n->mir_type &&
+                                     (n->mir_type->kind == MIR_TY_ARRAY ||
+                                      n->mir_type->kind == MIR_TY_VEC ||
+                                      n->mir_type->kind == MIR_TY_VIEW_SLICE))
+                                        ? n->mir_type->inner : NULL;
+                if (!et) {
+                    dx_fail(dp, "index '[...]' requires an array, slice, or vec");
+                    return NULL;
+                }
+                DxNode *ix = dx_new(dp, DX_INDEX);
+                ix->lhs = n;
+                ix->rhs = idx;
+                ix->is_post = is_post;
+                ix->mir_type = et;
+                if (!dx_sort_from_mir_type(et, dp->force_math_int, &ix->sort))
+                    ix->sort = dp->force_math_int ? (DxSort){ .kind = DX_SORT_INT }
+                                                  : (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 1 };
+                n = ix;
+            }
             return n;
         }
         if (!strcmp(ident, "true") || !strcmp(ident, "false")) {
@@ -311,6 +362,30 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                                  : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
             }
             n = proj;
+        }
+        while (dx_match(dp, "[")) {
+            DxNode *idx = dx_parse_or(dp);
+            if (!idx || !dx_match(dp, "]")) {
+                dx_fail(dp, "expected ']' closing index expression");
+                return NULL;
+            }
+            const MirType *et = (n->mir_type &&
+                                 (n->mir_type->kind == MIR_TY_ARRAY ||
+                                  n->mir_type->kind == MIR_TY_VEC ||
+                                  n->mir_type->kind == MIR_TY_VIEW_SLICE))
+                                    ? n->mir_type->inner : NULL;
+            if (!et) {
+                dx_fail(dp, "index '[...]' requires an array, slice, or vec");
+                return NULL;
+            }
+            DxNode *ix = dx_new(dp, DX_INDEX);
+            ix->lhs = n;
+            ix->rhs = idx;
+            ix->mir_type = et;
+            if (!dx_sort_from_mir_type(et, dp->force_math_int, &ix->sort))
+                ix->sort = dp->force_math_int ? (DxSort){ .kind = DX_SORT_INT }
+                                              : (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 1 };
+            n = ix;
         }
         return n;
     }
@@ -490,6 +565,19 @@ static int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap
     case DX_INT:
     case DX_VAR:
     case DX_FIELD:
+        return 1;
+    case DX_INDEX:
+        if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
+        if (!dx_typecheck(n->rhs, force_math_int, err, err_cap)) return 0;
+        if (n->rhs->sort.kind == DX_SORT_BOOL || n->rhs->sort.kind == DX_SORT_FLOAT) {
+            snprintf(err, err_cap, "array index must be an integer expression");
+            return 0;
+        }
+        if (n->rhs->sort.kind == DX_SORT_LIT_INT) {
+            resolve_lit_sort(n->rhs, force_math_int
+                                         ? (DxSort){ .kind = DX_SORT_INT }
+                                         : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 });
+        }
         return 1;
     case DX_UNOP:
         if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
@@ -768,10 +856,26 @@ void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
         }
         const DxNode *sub = find_subst(n->name, substs, subst_count);
         if (sub) {
-            dx_emit_smt_as(f, sub, effective_sort(n), var_prefix, NULL, 0);
+            if (n->mir_type && (n->mir_type->kind == MIR_TY_ARRAY ||
+                                n->mir_type->kind == MIR_TY_VEC ||
+                                n->mir_type->kind == MIR_TY_VIEW_SLICE))
+                fputs(sub->name, f);
+            else
+                dx_emit_smt_as(f, sub, effective_sort(n), var_prefix, NULL, 0);
         } else {
             fprintf(f, "%s%s", pfx, n->name);
         }
+        break;
+    }
+    case DX_INDEX: {
+        DxSort idx_s = (n->rhs->sort.kind == DX_SORT_INT)
+                           ? (DxSort){ .kind = DX_SORT_INT }
+                           : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        fputs("(select ", f);
+        dx_emit_smt(f, n->lhs, var_prefix, substs, subst_count);
+        fputc(' ', f);
+        dx_emit_smt_as(f, n->rhs, idx_s, var_prefix, substs, subst_count);
+        fputc(')', f);
         break;
     }
     case DX_FIELD: {

@@ -29,6 +29,7 @@ typedef enum {
     DX_INT,
     DX_VAR,
     DX_FIELD,
+    DX_INDEX,
     DX_UNOP,
     DX_BINOP
 } DxKind;
