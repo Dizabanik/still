@@ -166,6 +166,34 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
     fputs(" = true)", f);
 }
 
+static int lean_dx_all_bound(const DxNode *n, const DxVar *vars, uint32_t vc, const char **bad_out) {
+    if (!n) return 1;
+    switch (n->kind) {
+    case DX_BOOL:
+    case DX_INT:
+        return 1;
+    case DX_VAR:
+        for (uint32_t i = 0; i < vc; ++i) {
+            if (vars[i].name && n->name && !strcmp(vars[i].name, n->name)) return 1;
+        }
+        if (bad_out) *bad_out = n->name ? n->name : "?";
+        return 0;
+    case DX_UNOP:
+        return lean_dx_all_bound(n->lhs, vars, vc, bad_out);
+    case DX_FIELD:
+        return lean_dx_all_bound(n->lhs, vars, vc, bad_out);
+    case DX_INDEX:
+    case DX_BINOP:
+        return lean_dx_all_bound(n->lhs, vars, vc, bad_out) &&
+               lean_dx_all_bound(n->rhs, vars, vc, bad_out);
+    case DX_ITE:
+        return lean_dx_all_bound(n->cond, vars, vc, bad_out) &&
+               lean_dx_all_bound(n->lhs, vars, vc, bad_out) &&
+               lean_dx_all_bound(n->rhs, vars, vc, bad_out);
+    }
+    return 0;
+}
+
 static int lean_scalar_supported(const MirType *t) {
     if (!t) return 1;
     switch (t->kind) {
@@ -263,6 +291,17 @@ int wky_emit_lean_challenge(Arena *arena,
             (has_ok && !dx_parse_and_check(arena, spec_mod, fn->ensures_ok_expr, ok_qvars, pc + 1, 0, 0, 1, &ok_n, NULL, &esc, err_buf, err_cap)) ||
             (has_err && !dx_parse_and_check(arena, spec_mod, fn->ensures_err_expr, err_qvars, pc + 1, 0, 0, 1, &err_n, NULL, &esc, err_buf, err_cap))) {
             fclose(mf); free(body);
+            return 0;
+        }
+        const char *unbound_v = NULL;
+        if (!lean_dx_all_bound(req_n, pvars, pc, &unbound_v) ||
+            !lean_dx_all_bound(ens_n, ok_qvars, pc + 1, &unbound_v) ||
+            (has_ok && !lean_dx_all_bound(ok_n, ok_qvars, pc + 1, &unbound_v)) ||
+            (has_err && !lean_dx_all_bound(err_n, err_qvars, pc + 1, &unbound_v))) {
+            fclose(mf); free(body);
+            snprintf(err_buf, err_cap,
+                     "lean-export: '%s' references unbound/post-state variable '%s' (e.g. mut/out post(...) in @ensures/@ensures_ok/@ensures_err) unsupported in Challenge.lean export (fail-closed)",
+                     fn->name, unbound_v ? unbound_v : "?");
             return 0;
         }
 
