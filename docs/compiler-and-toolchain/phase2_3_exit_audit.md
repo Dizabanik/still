@@ -76,9 +76,17 @@
    - Fixed-array scalarization caps at `VIR_SCALAR_ARR_MAX = 16` elements (`160649e`); larger arrays are not scalarized into `QF_BV`.
    - `Vir` models floats as opaque `BV` (matching `contract_check.c`) and rejects unmodeled `float <-> int` conversions fail-closed because `Ethos 0.3.0`'s `Cpc.eo` lexer fails on `QF_FP` (`(_ FloatingPoint 8 24)`).
    - `Vir` canonical `for`-loop synthesis is restricted to compiler-emitted `for` loops carrying `MIR_OP_LOOP_INDEX`; unannotated `while` loops still require explicit `@invariant(...)`.
-2. **15s `cvc5 1.5.0 CPC` / `Ethos 0.3.0` proof-production limits (fail-closed `[solver_limit]`):**
-   - `nested_mul` under 32-bit `QF_BV` generates a ~54 MB CPC proof and times out `Ethos` at 15s (certified cleanly in `0.67s` via `--vir-math-int` `QF_NIA`).
-   - `bsearch8` / `sort4` pass Z3 (`phase2-foundations`); raw `QF_ABV` / chained McCarthy read-over-write CPC proofs hit the 15s `Ethos` proof limit under `--strict-cert`.
+2. **Remaining `cvc5 1.5.0 CPC` / `Ethos 0.3.0` proof-production limits (improved with certified optimizations in [alethe_carcara.c](file:///Users/diz/projects/kawac/src/verify/alethe_carcara.c)):**
+   - **Fixed (uncommitted, pending commit):** Dead-definition pruning, zero-TCB certified antisymmetry equality cuts (`Cut + Weakening`, 2-conjunct minimal proof), and a strict-allowlist exact total-bijection `QF_BV -> QF_LIA/QF_NIA` accelerator (with unsigned + centered `signed_mode` + canonical `mul-no-overflow` identity rewrite + `WKY_NO_BV_TO_INT=1` opt-out; `SAT` always confirmed on raw `QF_BV`):
+     - `nested_mul` (`--vir-check` BV mode / `--strict-cert`): **`18.91s`/`18.94s` TIMEOUT → `0.84s`/`0.78s` PASS** (and **`2.23s`/`2.80s` PASS** even under `WKY_NO_BV_TO_INT=1` pure `QF_BV` + zero-TCB cuts).
+     - `bsearch8` (`--vir-check` / `--strict-cert`): **`20.94s`/`25.11s` → `3.44s`/`4.27s` PASS** (`6.1×`/`5.9×` faster; standalone `ob50` `15.29s`/`21.8 MB` → `0.45s`/`1.32 MB`).
+     - `mul_bound` (`u64 * u64`, `a, b <= 1000`): **`15.05s` TIMEOUT → `0.11s` PASS** (both `--vir-check` and `--strict-cert`).
+     - Signed `i32`/`i64` multiply (`-100..100`, `INT_MIN * -1`, `INT_MAX * 2`): **`15.00s` TIMEOUT → `0.03s–0.15s` PASS**.
+     - `sort4` (`mut [4]i32` sorting network): `7.79s`/`6.92s` → `7.77s`/`6.93s` PASS (comparison-only, unchanged).
+   - **Still limited / honest TCB note:**
+     - `mul_bound` (`u64 * u64` overflow) still hits 15s when `WKY_NO_BV_TO_INT=1` forces raw bit-blasted `QF_BV`.
+     - The exact `QF_BV -> QF_LIA/QF_NIA` translator is in the same C encoding TCB as `mir_to_smt2` (strictly allowlisted, differential-fuzzed 150/150 unsigned + 150/150 signed against Z3 `QF_BV`; raw `QF_BV` + zero-TCB cuts remain selectable via `WKY_NO_BV_TO_INT=1`).
+     - Queries outside the allowlist (bitwise ops, `bvsdiv`/`bvsrem`, arrays, UFs, or `_wky_`-prefixed symbols) fall back directly to raw `QF_BV` + zero-TCB antisymmetry cuts.
 3. **`lean_export.c` scope:**
    - Supports scalar types and scalar `@ensures_ok` / `@ensures_err` as Lean 4 `Except <err> <ok>` predicates (`dececa7`).
    - Struct return/parameter types and contracts referencing unbound or `mut`/`out` `post(...)` / `old(...)` variables fail closed (`9fbf4de`).

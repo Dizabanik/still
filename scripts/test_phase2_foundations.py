@@ -431,6 +431,40 @@ pub fn u32 nested_mul(u32 n, u32 m) {
     r_nm = run_still(td, "nested_mul.wky", nested_mul, ["--vir-check", "--vir-math-int"])
     assert r_nm.returncode == 0 and "vir: PASS" in r_nm.stdout, (r_nm.stdout, r_nm.stderr)
 
+    # 3a3. Default BV mode CPC proof optimizations: nested_mul (both default B2I and pure QF_BV+cuts),
+    #      64-bit mul overflow bounds, signed i32/i64 centered-mod mul, _wky_ guard, and timeout honesty.
+    r_nm_bv = run_still(td, "nested_mul.wky", nested_mul, ["--vir-check"])
+    assert r_nm_bv.returncode == 0 and "vir: PASS" in r_nm_bv.stdout, (r_nm_bv.stdout, r_nm_bv.stderr)
+    r_nm_sc = run_still(td, "nested_mul.wky", nested_mul, ["--verify-contracts", "--strict-cert", "--no-vc-cache"])
+    assert r_nm_sc.returncode == 0, (r_nm_sc.stdout, r_nm_sc.stderr)
+    env_nob2i = dict(ENV, WKY_NO_BV_TO_INT="1")
+    r_nm_raw = subprocess.run([str(STILL), "--vir-check", str(td / "nested_mul.wky")],
+                              capture_output=True, text=True, env=env_nob2i)
+    assert r_nm_raw.returncode == 0 and "vir: PASS" in r_nm_raw.stdout, (r_nm_raw.stdout, r_nm_raw.stderr)
+    r_nm_raw_sc = subprocess.run([str(STILL), "--verify-contracts", "--strict-cert", "--no-vc-cache",
+                                  str(td / "nested_mul.wky")],
+                                 capture_output=True, text=True, env=env_nob2i)
+    assert r_nm_raw_sc.returncode == 0, (r_nm_raw_sc.stdout, r_nm_raw_sc.stderr)
+
+    for label, src, expect_ok, flags, extra in [
+        ("mul_u64_ok", "@no_abort @requires(a <= 1000 && b <= 1000) @ensures(ret <= 1000000)\npub fn u64 f(u64 a, u64 b) { return a * b; }\n", True, ["--vir-check"], {}),
+        ("mul_u64_sc", "@no_abort @requires(a <= 1000 && b <= 1000) @ensures(ret <= 1000000)\npub fn u64 f(u64 a, u64 b) { return a * b; }\n", True, ["--verify-contracts", "--strict-cert", "--no-vc-cache"], {}),
+        ("mul_u64_bad_ens", "@no_abort @requires(a <= 1000 && b <= 1000) @ensures(ret < 1000000)\npub fn u64 f(u64 a, u64 b) { return a * b; }\n", False, ["--vir-check"], {}),
+        ("mul_u64_bad_ovf", "@no_abort @requires(a <= 4294967296 && b <= 4294967296)\npub fn u64 f(u64 a, u64 b) { return a * b; }\n", False, ["--vir-check"], {}),
+        ("smul_i32_ok", "@no_abort @requires(a >= -100 && a <= 100 && b >= -100 && b <= 100) @ensures(ret >= -10000 && ret <= 10000)\npub fn i32 f(i32 a, i32 b) { return a * b; }\n", True, ["--vir-check"], {}),
+        ("smul_i64_ok", "@no_abort @requires(a >= -100 && a <= 100 && b >= -100 && b <= 100) @ensures(ret >= -10000 && ret <= 10000)\npub fn i64 f(i64 a, i64 b) { return a * b; }\n", True, ["--vir-check"], {}),
+        ("smul_i32_ovf", "@no_abort @requires(a == -2147483647 - 1 && b == -1)\npub fn i32 f(i32 a, i32 b) { return a * b; }\n", False, ["--vir-check"], {}),
+        ("smul_i64_ovf", "@no_abort @requires(a == 9223372036854775807 && b == 2)\npub fn i64 f(i64 a, i64 b) { return a * b; }\n", False, ["--vir-check"], {}),
+        ("smul_antisym_ok", "@no_abort @requires(i <= n && !(i < n) && i >= 0 && m >= 0 && i <= 100 && m <= 100) @ensures(ret == n * m)\npub fn i32 f(i32 i, i32 n, i32 m) { return i * m; }\n", True, ["--verify-contracts", "--strict-cert", "--no-vc-cache"], {}),
+        ("smul_antisym_bad", "@no_abort @requires(i <= n && i >= 0 && m >= 0 && i <= 100 && m <= 100) @ensures(ret == n * m)\npub fn i32 f(i32 i, i32 n, i32 m) { return i * m; }\n", False, ["--verify-contracts", "--strict-cert", "--no-vc-cache"], {}),
+        ("wky_prefix_ok", "@no_abort @requires(_wky_s32 <= 10 && m <= 10) @ensures(ret <= 100)\npub fn u32 f(u32 _wky_s32, u32 m) { return _wky_s32 * m; }\n", True, ["--verify-contracts", "--strict-cert", "--no-vc-cache"], {}),
+        ("timeout_10ms", "@no_abort @requires(a <= 1000 && b <= 1000) @ensures(ret <= 1000000)\npub fn u64 f(u64 a, u64 b) { return a * b; }\n", False, ["--vir-check"], {"WKY_CVC5_TLIMIT_MS": "10"}),
+    ]:
+        qp = td / f"{label}.wky"
+        qp.write_text(src)
+        rr = subprocess.run([str(STILL)] + flags + [str(qp)], capture_output=True, text=True, env=dict(ENV, **extra))
+        assert (rr.returncode == 0) == expect_ok, (label, expect_ok, rr.returncode, rr.stdout, rr.stderr)
+
     # 3b. Scalar 4-element sorting network with exact 24-way bijection permutation
     perm24 = " || ".join(
         "(" + " && ".join(f"post(o{i}) == a{p[i]}" for i in range(4)) + ")"
