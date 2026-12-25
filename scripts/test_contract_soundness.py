@@ -870,6 +870,189 @@ pub fn i32 main() { return 0; }
     rvp = run_still(td, "vp_bad.wky", vp_bad, ["--check"])
     assert rvp.returncode != 0 and "vec_pop" in rvp.stderr, rvp.stderr
 
+    # 8e-2. Pre-Phase-2 adversarial regressions (Requirement #5):
+    # (a) Recursive entry-measure mutation — assert termination rejection specifically
+    #     (no overflow possible since n < 1000, no @inv involved).
+    rec_mut_raise = """
+@total
+@requires(n < 1000)
+@decreases(n)
+pub fn u32 rec_mut_raise(mut u32 n) {
+    if (n == 0 || n >= 990) { return 0; }
+    n = n + 2;
+    return rec_mut_raise(mut n);
+}
+pub fn i32 main() { return 0; }
+"""
+    r_rmr = run_still(td, "rec_mut_raise.wky", rec_mut_raise, ["--verify-contracts", "--check"])
+    assert r_rmr.returncode != 0 and "does not strictly decrease @decreases" in r_rmr.stderr, r_rmr.stderr
+
+    rec_shadow = """
+@total
+@requires(n < 1000)
+@decreases(n)
+pub fn u32 rec_shadow(u32 n) {
+    if (n == 0 || n >= 990) { return 0; }
+    n = n + 1;
+    return rec_shadow(n - 1);
+}
+pub fn i32 main() { return 0; }
+"""
+    r_rs = run_still(td, "rec_shadow.wky", rec_shadow, ["--verify-contracts", "--check"])
+    assert r_rs.returncode != 0 and "does not strictly decrease @decreases" in r_rs.stderr, r_rs.stderr
+
+    rec_mut_struct = """
+struct CtrR { u32 n; }
+@total
+@requires(c.n < 1000)
+@decreases(c.n)
+pub fn u32 rec_s(mut CtrR c) {
+    if (c.n == 0 || c.n >= 990) { return 0; }
+    c.n = c.n + 5;
+    return rec_s(mut c);
+}
+pub fn i32 main() { return 0; }
+"""
+    r_rms = run_still(td, "rec_mut_struct.wky", rec_mut_struct, ["--verify-contracts", "--check"])
+    assert r_rms.returncode != 0 and "does not strictly decrease @decreases" in r_rms.stderr, r_rms.stderr
+
+    # (b) Indirect global invariant violations: `with (mut ...)`, nested, helper, and global array element
+    glob_with = """
+@inv(x > 0)
+struct PosG { u32 x; }
+PosG g_pos = PosG { x: 1 };
+@no_abort
+@ensures(ret > 0)
+pub fn u32 with_global_lie() {
+    with (mut g_pos as p) {
+        p.x = 0;
+    }
+    return g_pos.x;
+}
+pub fn i32 main() { return 0; }
+"""
+    r_gw = run_still(td, "glob_with.wky", glob_with, ["--verify-contracts", "--check"])
+    assert r_gw.returncode != 0 and "with (mut" in r_gw.stderr, r_gw.stderr
+
+    glob_with_nested = """
+@inv(x > 0)
+struct PosGN { u32 x; }
+struct WrapGN { PosGN inner; }
+WrapGN g_w = WrapGN { inner: PosGN { x: 1 } };
+@no_abort
+pub fn u32 nested_global_break() {
+    with (mut g_w as w) {
+        w.inner.x = 0;
+    }
+    return g_w.inner.x;
+}
+pub fn i32 main() { return 0; }
+"""
+    r_gwn = run_still(td, "glob_with_nested.wky", glob_with_nested, ["--verify-contracts", "--check"])
+    assert r_gwn.returncode != 0 and "with (mut" in r_gwn.stderr, r_gwn.stderr
+
+    glob_arr_inv = """
+@inv(x > 0)
+struct PosGA { u32 x; }
+[2]PosGA g_arr = { PosGA { x: 1 }, PosGA { x: 2 } };
+@no_abort
+pub fn u32 break_garr() {
+    g_arr[0].x = 0;
+    return g_arr[0].x;
+}
+pub fn i32 main() { return 0; }
+"""
+    r_ga = run_still(td, "glob_arr_inv.wky", glob_arr_inv, ["--verify-contracts", "--check"])
+    assert r_ga.returncode != 0 and "invariant" in r_ga.stderr, r_ga.stderr
+
+    glob_with_helper = """
+@inv(x > 0)
+struct PosGH { u32 x; }
+PosGH g_pos_h = PosGH { x: 1 };
+fn void break_pos(mut PosGH p) {
+    p.x = 0;
+}
+@no_abort
+pub fn u32 sneaky_global_break() {
+    break_pos(mut g_pos_h);
+    return g_pos_h.x;
+}
+pub fn i32 main() { return 0; }
+"""
+    r_gwh = run_still(td, "glob_with_helper.wky", glob_with_helper, ["--verify-contracts", "--check"])
+    assert r_gwh.returncode != 0 and "invariant" in r_gwh.stderr, r_gwh.stderr
+
+    # (c) Passing controls for legal mutable borrowing + nested alias fail-closed
+    legal_mut = """
+@inv(x > 0)
+struct PosOK { u32 x; }
+@no_abort
+pub fn void inc_pos(mut PosOK p) {
+    if (p.x < 1000) {
+        p.x = p.x + 1;
+    }
+}
+@boundary
+@no_abort
+@requires(i != j && i < 16 && j < 16)
+pub fn i32 pair_ok(mut [16]i32 arr, u64 i, u64 j) {
+    with (mut arr.pair(i, j) as p) {
+        i32 tmp = *p;
+        *p = tmp;
+    }
+    return arr[i];
+}
+@no_abort
+pub fn i32 local_with_ok(mut i32 v) {
+    with (mut v as r) {
+        *r = 42;
+    }
+    return v;
+}
+pub fn i32 main() { return 0; }
+"""
+    r_lm = run_still(td, "legal_mut.wky", legal_mut, ["--verify-contracts", "--check"])
+    assert r_lm.returncode == 0, r_lm.stderr
+
+    nested_alias = """
+@no_abort
+pub fn i32 nested_loan_bad(mut i32 v) {
+    with (mut v as r1) {
+        with (mut r1 as r2) {
+            *r2 = 7;
+        }
+    }
+    return v;
+}
+pub fn i32 main() { return 0; }
+"""
+    r_na = run_still(td, "nested_alias.wky", nested_alias, ["--verify-contracts", "--check"])
+    assert r_na.returncode != 0 and "with (mut" in r_na.stderr, r_na.stderr
+
+    # (d) Stale checker-version VC cache shard cannot satisfy v11 verification
+    cache_v = td / "vc_ver_check"
+    lm_path = td / "legal_mut.wky"
+    r_c1 = subprocess.run(
+        [str(STILL), "--verify-contracts", f"--vc-cache-dir={cache_v}", "--vc-cache-stats", "--check", str(lm_path)],
+        capture_output=True, text=True, env=ENV,
+    )
+    assert r_c1.returncode == 0 and "writes=" in r_c1.stdout, r_c1.stdout
+    shards = list(cache_v.glob("*.wvc"))
+    assert shards, "expected VC cache shards to be written"
+    txt = shards[0].read_text()
+    assert "checker_ver=11\n" in txt, txt
+    # Simulate a validly-MAC'd older v10 shard dropped in cache -> MUST fail closed on checker_ver!
+    import hashlib
+    key_hex = shards[0].stem
+    payload_v10 = txt.split("mac=", 1)[0].replace("checker_ver=11\n", "checker_ver=10\n", 1)
+    mac_v10 = hashlib.sha256((payload_v10 + key_hex).encode()).hexdigest()
+    shards[0].write_text(payload_v10 + f"mac={mac_v10}\n")
+    r_c2 = subprocess.run(
+        [str(STILL), "--verify-contracts", f"--vc-cache-dir={cache_v}", "--check", str(lm_path)],
+        capture_output=True, text=True, env=ENV,
+    )
+    assert r_c2.returncode != 0 and "integrity FAILED" in r_c2.stderr, (r_c2.returncode, r_c2.stderr)
+
     # 8f. Coverage matrix completeness: every MIR_OP_* in include/still/mir.h must appear in coverage-matrix.md!
     mir_h = (ROOT / "include" / "still" / "mir.h").read_text()
     m_enum = re.search(r"typedef enum \{(.*?)\}\s*MirOpcode;", mir_h, re.S)

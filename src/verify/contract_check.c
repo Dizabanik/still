@@ -35,7 +35,7 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_FREE,           "free",           WKY_COV_VERIFIED, "ownership live check (mir_ownership)", "none" },
     { MIR_OP_DROP,           "drop",           WKY_COV_VERIFIED, "destructor call-graph edges (@no_abort/@total)", "none" },
     { MIR_OP_LOAN_READ,      "loan_read",      WKY_COV_VERIFIED, "borrow/origin rules (mir_origins)", "read-only alias" },
-    { MIR_OP_LOAN_MUT,       "loan_mut",       WKY_COV_VERIFIED, "exclusive borrow (mir_origins)", "exclusive alias" },
+    { MIR_OP_LOAN_MUT,       "loan_mut",       WKY_COV_VERIFIED, "exclusive borrow (mir_origins); fail-closed on unresolved/nested/global/@inv borrow", "havocs borrowed local/fields; tracks loan across CFG" },
     { MIR_OP_END_LOAN,       "end_loan",       WKY_COV_VERIFIED, "none", "loan released" },
     { MIR_OP_SUBVIEW,        "subview",        WKY_COV_VERIFIED, "origin bounds (mir_origins)", "fresh opaque view" },
     { MIR_OP_ORIGIN_JOIN,    "origin_join",    WKY_COV_VERIFIED, "origin monotone join (mir_origins)", "none" },
@@ -217,6 +217,7 @@ typedef struct {
     const char *cond;
     SymVal *exit_state;
     SymVal *exit_fields;
+    unsigned char *exit_mut_loan;
 } EdgeState;
 
 typedef enum {
@@ -2533,6 +2534,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         if (lc) memset(state, 0, sizeof(*state) * lc);
         SymVal *fstate = tf_count ? arena_alloc(arena, sizeof(*fstate) * tf_count) : NULL;
         if (tf_count) memset(fstate, 0, sizeof(*fstate) * tf_count);
+        unsigned char *mut_loan = lc ? arena_alloc(arena, sizeof(*mut_loan) * lc) : NULL;
+        if (lc) memset(mut_loan, 0, lc);
 
         const char *pc_sym = "true";
         if (bi == 0) {
@@ -2575,6 +2578,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             pc_sym = in_edges[bi][0].cond;
             if (lc) memcpy(state, in_edges[bi][0].exit_state, sizeof(*state) * lc);
             if (tf_count) memcpy(fstate, in_edges[bi][0].exit_fields, sizeof(*fstate) * tf_count);
+            if (lc && in_edges[bi][0].exit_mut_loan) memcpy(mut_loan, in_edges[bi][0].exit_mut_loan, lc);
         } else {
             uint32_t ec = in_cnt[bi];
             char *pc_name = fmt_arena(arena, "_pc_b%u", bi);
@@ -2606,6 +2610,18 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     for (uint32_t ei = 0; ei + 1 < ec; ++ei) fputc(')', df);
                     fputs(")\n", df);
                     state[li] = (SymVal){ .sym = mname, .sort = first.sort, .valid = 1 };
+                }
+            }
+            if (lc) {
+                for (uint32_t li = 0; li < lc; ++li) {
+                    unsigned char any_loan = 0;
+                    for (uint32_t ei = 0; ei < ec; ++ei) {
+                        if (in_edges[bi][ei].exit_mut_loan && in_edges[bi][ei].exit_mut_loan[li]) {
+                            any_loan = 1;
+                            break;
+                        }
+                    }
+                    mut_loan[li] = any_loan;
                 }
             }
             for (uint32_t fi = 0; fi < tf_count; ++fi) {
@@ -2853,9 +2869,12 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             }
 
             switch (in->op) {
-            case MIR_OP_NOP:
             case MIR_OP_END_LOAN:
             case MIR_OP_END_SCOPE:
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    mut_loan[in->dst_local] = 0;
+                break;
+            case MIR_OP_NOP:
             case MIR_OP_ORIGIN_JOIN:
             case MIR_OP_LOOP_INDEX:
             case MIR_OP_GHOST:
@@ -2997,6 +3016,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     /* Propagate tracked fields on whole-struct copy/move. */
                     if (in->has_src_path && in->src_path.proj_count == 0 &&
                         in->src_path.root_local < lc) {
+                        mut_loan[in->dst_local] = mut_loan[in->src_path.root_local];
                         for (uint32_t fi = 0; fi < tf_count; ++fi) {
                             if (tfields[fi].local_id != in->dst_local) continue;
                             int si = find_tracked_field(tfields, tf_count,
@@ -3005,6 +3025,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             if (si >= 0) fstate[fi] = fstate[si];
                             else fstate[fi].valid = 0;
                         }
+                    } else {
+                        mut_loan[in->dst_local] = 0;
                     }
                 }
                 break;
@@ -3104,6 +3126,15 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             else fstate[fi].valid = 0;
                         }
                     }
+                }
+                if (in->has_dst_path && in->dst_path.root_local < lc &&
+                    fn->locals[in->dst_path.root_local].is_global &&
+                    mir_type_has_inv(mod, fn->locals[in->dst_path.root_local].type)) {
+                    emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
+                                   in->dst_path.root_local,
+                                   fn->locals[in->dst_path.root_local].type,
+                                   0, 0, tfields, tf_count, fstate, 0,
+                                   in->line, in->col, "global store");
                 }
                 break;
 
@@ -3411,6 +3442,54 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                 fstate[tfi].valid = 0;
                             }
                         }
+                    } else if (in->dst_path.proj_count == 2 &&
+                               in->dst_path.projs[0].kind == MIR_PROJ_INDEX &&
+                               in->dst_path.projs[1].kind == MIR_PROJ_FIELD) {
+                        if (in->dst_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
+                            in->dst_path.projs[0].index_expr.value >= 0) {
+                            uint64_t ei = (uint64_t)in->dst_path.projs[0].index_expr.value;
+                            int tfi = find_tracked_field_elem(tfields, tf_count, gl,
+                                                              in->dst_path.projs[1].field_index, 1, ei);
+                            if (tfi >= 0) {
+                                if (in->has_src_path && in->src_path.proj_count == 0 &&
+                                    in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
+                                    const char *c = coerce_sym_bv(arena, state[in->src_path.root_local],
+                                                                  tfields[tfi].sort);
+                                    fstate[tfi] = c ? (SymVal){ .sym = c, .sort = tfields[tfi].sort, .valid = 1 }
+                                                    : (SymVal){ .valid = 0 };
+                                } else {
+                                    fstate[tfi].valid = 0;
+                                }
+                            }
+                        } else {
+                            for (uint32_t fi = 0; fi < tf_count; ++fi)
+                                if (tfields[fi].local_id == gl && tfields[fi].has_elem_idx &&
+                                    tfields[fi].field_idx == in->dst_path.projs[1].field_index)
+                                    fstate[fi].valid = 0;
+                        }
+                    } else if (in->dst_path.proj_count == 1 &&
+                               in->dst_path.projs[0].kind == MIR_PROJ_INDEX) {
+                        if (in->dst_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
+                            in->dst_path.projs[0].index_expr.value >= 0 &&
+                            in->has_src_path && in->src_path.proj_count == 0 &&
+                            in->src_path.root_local < lc) {
+                            uint64_t ei = (uint64_t)in->dst_path.projs[0].index_expr.value;
+                            for (uint32_t fi = 0; fi < tf_count; ++fi) {
+                                if (tfields[fi].local_id != gl ||
+                                    !tfields[fi].has_elem_idx || tfields[fi].elem_idx != ei) continue;
+                                int si = find_tracked_field(tfields, tf_count,
+                                                            in->src_path.root_local,
+                                                            tfields[fi].field_idx);
+                                if (si >= 0) fstate[fi] = fstate[si];
+                                else fstate[fi].valid = 0;
+                            }
+                        } else {
+                            for (uint32_t fi = 0; fi < tf_count; ++fi)
+                                if (tfields[fi].local_id == gl) fstate[fi].valid = 0;
+                        }
+                    } else {
+                        for (uint32_t fi = 0; fi < tf_count; ++fi)
+                            if (tfields[fi].local_id == gl) fstate[fi].valid = 0;
                     }
                     emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
                                    gl, fn->locals[gl].type, 0, 0, tfields, tf_count, fstate,
@@ -3920,7 +3999,89 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (in->dst_local < lc) state[in->dst_local].valid = 0;
                 break;
 
+            case MIR_OP_FIELD_MOVE:
+                if (in->has_src_path && in->src_path.root_local < lc) {
+                    uint32_t rl = in->src_path.root_local;
+                    if (fn->locals[rl].is_global || mir_type_has_inv(mod, fn->locals[rl].type)) {
+                        PUSH_OB_EX(pc_sym, "false", in->line, in->col, "invariant", "field move",
+                                   fmt_arena(arena,
+                                             "partial field move on %s '%s' is not yet modeled under verified contracts (fail-closed)",
+                                             fn->locals[rl].is_global ? "global" : "@inv struct",
+                                             fn->locals[rl].name ? fn->locals[rl].name : "?"),
+                                   "move or copy the whole value or avoid moving fields out of global/@inv values");
+                    }
+                    state[rl].valid = 0;
+                    for (uint32_t fi = 0; fi < tf_count; ++fi)
+                        if (tfields[fi].local_id == rl) fstate[fi].valid = 0;
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    state[in->dst_local].valid = 0;
+                    mut_loan[in->dst_local] = 0;
+                }
+                break;
+
+            case MIR_OP_SUBVIEW: {
+                int is_mut_subview = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc &&
+                                      fn->locals[in->dst_local].type &&
+                                      fn->locals[in->dst_local].type->access == MIR_ORIGIN_MUT);
+                if (!is_mut_subview) {
+                    if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                        state[in->dst_local].valid = 0;
+                        mut_loan[in->dst_local] = 0;
+                    }
+                    break;
+                }
+                /* Fall through semantically to mutable loan handling! */
+            }
+            /* fallthrough */
+            case MIR_OP_LOAN_MUT:
+                if (!in->has_src_path || in->src_path.root_local >= lc) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "invariant", "with (mut ...) origin",
+                               "mutable borrow has missing or unresolved origin (fail-closed)",
+                               "borrow a named local directly without unresolved aliasing");
+                    for (uint32_t li = 0; li < lc; ++li) state[li].valid = 0;
+                    for (uint32_t fi = 0; fi < tf_count; ++fi) fstate[fi].valid = 0;
+                } else {
+                    uint32_t rl = in->src_path.root_local;
+                    if (fn->locals[rl].is_global || mir_type_has_inv(mod, fn->locals[rl].type) || mut_loan[rl]) {
+                        PUSH_OB_EX(pc_sym, "false", in->line, in->col, "invariant", "with (mut ...) alias",
+                                   fmt_arena(arena,
+                                             "mutable borrow projection (`with (mut ...)`) on %s '%s' is not yet modeled under verified contracts (fail-closed)",
+                                             mut_loan[rl] ? "nested mutable loan" :
+                                             fn->locals[rl].is_global ? "global" : "@inv struct",
+                                             fn->locals[rl].name ? fn->locals[rl].name : "?"),
+                                   "mutate the value directly or via a helper taking `mut` until Phase 2.3 open/closed invariants land");
+                    }
+                    state[rl].valid = 0;
+                    for (uint32_t fi = 0; fi < tf_count; ++fi)
+                        if (tfields[fi].local_id == rl) fstate[fi].valid = 0;
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    state[in->dst_local].valid = 0;
+                    mut_loan[in->dst_local] = 1;
+                    for (uint32_t fi = 0; fi < tf_count; ++fi)
+                        if (tfields[fi].local_id == in->dst_local) fstate[fi].valid = 0;
+                }
+                break;
+
             case MIR_OP_MUT_PAIR:
+                if (!in->has_src_path || in->src_path.root_local >= lc) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "invariant", "arr.pair origin",
+                               "arr.pair(i, j) has missing or unresolved origin (fail-closed)",
+                               "invoke arr.pair on a concrete local/parameter array");
+                    for (uint32_t li = 0; li < lc; ++li) state[li].valid = 0;
+                    for (uint32_t fi = 0; fi < tf_count; ++fi) fstate[fi].valid = 0;
+                } else {
+                    uint32_t rl = in->src_path.root_local;
+                    if (fn->locals[rl].is_global || mir_type_has_inv(mod, fn->locals[rl].type) || mut_loan[rl]) {
+                        PUSH_OB_EX(pc_sym, "false", in->line, in->col, "invariant", "arr.pair alias",
+                                   "arr.pair(i, j) on global, @inv array, or nested mutable loan is not yet modeled (fail-closed)",
+                                   "use a plain local/parameter array without @inv until Phase 2.3");
+                    }
+                    state[rl].valid = 0;
+                    for (uint32_t fi = 0; fi < tf_count; ++fi)
+                        if (tfields[fi].local_id == rl) fstate[fi].valid = 0;
+                }
                 if (check_no_abort && in->has_src2_path) {
                     MirPath jp = mir_path_local((uint32_t)in->int_imm);
                     SymVal iv = in->src2_path.root_local < lc ? state[in->src2_path.root_local] : (SymVal){0};
@@ -3947,6 +4108,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
                     state[in->dst_local].valid = 0;
+                    mut_loan[in->dst_local] = 1;
                 }
                 break;
 
@@ -4031,8 +4193,10 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     in_edges[dst_b] = ne;
                     in_cap[dst_b] = nc;
                 }
+                unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
+                if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = bcond, .exit_state = bstate, .exit_fields = bfstate
+                    .from_bb = bi, .cond = bcond, .exit_state = bstate, .exit_fields = bfstate, .exit_mut_loan = mlsnap
                 };
             }
 
@@ -4076,8 +4240,10 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     in_edges[dst_b] = ne;
                     in_cap[dst_b] = nc;
                 }
+                unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
+                if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = econd, .exit_state = estate, .exit_fields = efstate
+                    .from_bb = bi, .cond = econd, .exit_state = estate, .exit_fields = efstate, .exit_mut_loan = mlsnap
                 };
             }
             continue;
@@ -4281,8 +4447,10 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (lc) memcpy(snap, state, sizeof(*snap) * lc);
                 SymVal *fsnap = tf_count ? arena_alloc(arena, sizeof(*fsnap) * tf_count) : NULL;
                 if (tf_count) memcpy(fsnap, fstate, sizeof(*fsnap) * tf_count);
+                unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
+                if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = pc_sym, .exit_state = snap, .exit_fields = fsnap
+                    .from_bb = bi, .cond = pc_sym, .exit_state = snap, .exit_fields = fsnap, .exit_mut_loan = mlsnap
                 };
             }
         } else if (t->kind == MIR_TERM_COND_BR) {
@@ -4323,8 +4491,10 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (lc) memcpy(snap, state, sizeof(*snap) * lc);
                 SymVal *fsnap = tf_count ? arena_alloc(arena, sizeof(*fsnap) * tf_count) : NULL;
                 if (tf_count) memcpy(fsnap, fstate, sizeof(*fsnap) * tf_count);
+                unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
+                if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = conds[k], .exit_state = snap, .exit_fields = fsnap
+                    .from_bb = bi, .cond = conds[k], .exit_state = snap, .exit_fields = fsnap, .exit_mut_loan = mlsnap
                 };
             }
         }

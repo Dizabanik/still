@@ -30,7 +30,7 @@ Status meanings:
 | `MIR_OP_FREE` | `verified` | ownership live check (`mir_ownership`) | none |
 | `MIR_OP_DROP` | `verified` | destructor call-graph edges (`@no_abort`/`@total`) | none |
 | `MIR_OP_LOAN_READ` | `verified` | borrow/origin rules (`mir_origins`) | read-only alias |
-| `MIR_OP_LOAN_MUT` | `verified` | exclusive borrow (`mir_origins`) | exclusive alias |
+| `MIR_OP_LOAN_MUT` | `verified` | exclusive borrow (`mir_origins`); fail-closed on unresolved/nested/global/`@inv` borrow | havocs borrowed local/fields; tracks loan across CFG |
 | `MIR_OP_END_LOAN` | `verified` | none | loan released |
 | `MIR_OP_SUBVIEW` | `verified` | origin bounds (`mir_origins`) | fresh opaque view |
 | `MIR_OP_ORIGIN_JOIN` | `verified` | origin monotone join (`mir_origins`) | none |
