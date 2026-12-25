@@ -241,8 +241,8 @@ typedef struct {
     uint32_t exit_bb;      /* for LOOP_CANONICAL */
     uint32_t iv_local;     /* for LOOP_CANONICAL */
     uint32_t hi_local;     /* for LOOP_CANONICAL */
-    MirSubOp cmp_op;       /* MIR_CMP_LT or MIR_CMP_LE */
-    int64_t step_const;    /* positive step constant (> 0) */
+    MirSubOp cmp_op;       /* MIR_CMP_LT, MIR_CMP_LE, MIR_CMP_GT, or MIR_CMP_GE */
+    int64_t step_const;    /* non-zero step constant (>0 ascending, <0 countdown) */
     int is_canon_total_ok; /* 1 if LOOP_ANNOTATED is also canonical counted */
     unsigned char *in_loop;   /* [block_count] */
     unsigned char *mod_locals;/* [local_count] */
@@ -825,7 +825,8 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
         if ((in->op == MIR_OP_COPY || in->op == MIR_OP_LOAD) &&
             in->has_src_path && in->src_path.proj_count == 0) continue;
         if (in->op == MIR_OP_CMP && in->dst_local == cond_l &&
-            (in->sub_op == MIR_CMP_LT || in->sub_op == MIR_CMP_LE) &&
+            (in->sub_op == MIR_CMP_LT || in->sub_op == MIR_CMP_LE ||
+             in->sub_op == MIR_CMP_GT || in->sub_op == MIR_CMP_GE) &&
             in->has_src_path && in->src_path.proj_count == 0 &&
             in->has_src2_path && in->src2_path.proj_count == 0 &&
             in->src_path.root_local == iv &&
@@ -843,7 +844,9 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
     uint32_t exit_bb = hb->term.else_target;
     if (!lp->in_loop[body_bb] || lp->in_loop[exit_bb]) return 0;
 
-    /* 3. Verify step_bb does `iv = iv + step_c` (step_c > 0) and body never writes iv. */
+    /* 3. Verify step_bb does `iv = iv +/- step_c` (non-zero, matching comparison direction)
+     *    and body never writes iv. */
+    int expect_asc = (cmp_op == MIR_CMP_LT || cmp_op == MIR_CMP_LE);
     const MirBlock *sb = &fn->blocks[step_bb];
     if (sb->term.kind != MIR_TERM_BR || sb->term.target != hdr_bb) return 0;
     int64_t step_c = 0;
@@ -855,20 +858,24 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
             in->op == MIR_OP_END_SCOPE) continue;
         if (in->op == MIR_OP_CONST_INT) continue;
         if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
-            in->sub_op == MIR_BIN_ADD &&
+            (in->sub_op == MIR_BIN_ADD || in->sub_op == MIR_BIN_SUB) &&
             in->has_src_path && in->src_path.proj_count == 0 &&
             in->src_path.root_local == iv &&
             in->has_src2_path && in->src2_path.proj_count == 0) {
             uint32_t c_lid = in->src2_path.root_local;
             int found_c = 0;
+            int64_t raw_c = 0;
             for (int k = (int)ii - 1; k >= 0; --k) {
                 if (sb->insts[k].op == MIR_OP_CONST_INT && sb->insts[k].dst_local == c_lid) {
-                    step_c = sb->insts[k].int_imm;
+                    raw_c = sb->insts[k].int_imm;
                     found_c = 1;
                     break;
                 }
             }
-            if (!found_c || step_c <= 0) return 0;
+            if (!found_c || raw_c == 0 || raw_c == INT64_MIN) return 0;
+            step_c = (in->sub_op == MIR_BIN_SUB) ? -raw_c : raw_c;
+            if (expect_asc && step_c <= 0) return 0;
+            if (!expect_asc && step_c >= 0) return 0;
             step_res_local = in->dst_local;
             continue;
         }
@@ -888,7 +895,7 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
         }
         return 0;
     }
-    if (!stored_iv || step_c <= 0) return 0;
+    if (!stored_iv || step_c == 0) return 0;
 
     for (uint32_t bi = 0; bi < nb; ++bi) {
         if (!lp->in_loop[bi] || bi == hdr_bb || bi == step_bb) continue;
@@ -2134,7 +2141,8 @@ static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFun
         if (ivs.kind == DX_SORT_BV && ivs.width > 0 && ivs.width < 66) {
             const char *ext = ivs.is_signed ? "sign_extend" : "zero_extend";
             uint32_t d = 66u - ivs.width;
-            BE_PUSH_OB(fmt_arena(arena, "(bvsgt ((_ %s %u) %s) ((_ %s %u) %s))",
+            BE_PUSH_OB(fmt_arena(arena, "(%s ((_ %s %u) %s) ((_ %s %u) %s))",
+                                 blp->step_const < 0 ? "bvslt" : "bvsgt",
                                  ext, d, state[blp->iv_local].sym, ext, d, blp->canon_iv_entry_sym),
                        "termination", "iv increases without wraparound",
                        "counted loop induction variable may wrap around under @total",
@@ -2374,6 +2382,385 @@ static void emit_refinement_cond(Arena *arena, const MirModule *mod,
             };
         }
     }
+}
+
+static const char *bv_ext132(Arena *arena, const char *sym, DxSort s) {
+    uint32_t w = (s.kind == DX_SORT_BV && s.width) ? s.width : 64u;
+    if (w >= 132u) return sym;
+    return fmt_arena(arena, "((_ %s %u) %s)",
+                     s.is_signed ? "sign_extend" : "zero_extend",
+                     132u - w, sym);
+}
+
+static const char *bv132_scale(Arena *arena, const char *count_s, int64_t coeff) {
+    if (coeff == 0) return "(_ bv0 132)";
+    if (coeff == 1) return count_s;
+    if (coeff == -1) return fmt_arena(arena, "(bvneg %s)", count_s);
+    uint64_t mag = (coeff < 0) ? (uint64_t)(-(coeff + 1)) + 1ULL : (uint64_t)coeff;
+    const char *prod = fmt_arena(arena, "(bvmul %s (_ bv%llu 132))", count_s, (unsigned long long)mag);
+    return (coeff < 0) ? fmt_arena(arena, "(bvneg %s)", prod) : prod;
+}
+
+typedef struct {
+    uint32_t acc_local;
+    DxSort acc_sort;
+    int64_t delta_k;
+    uint32_t min_w;
+    uint32_t max_w;
+    int is_exact;
+    int has_early_exit;
+} InferredCanonAcc;
+
+static uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoop *lp,
+                                      const SymVal *entry_state,
+                                      InferredCanonAcc *out_accs, uint32_t max_accs) {
+    uint32_t nb = fn->block_count, lc = fn->local_count;
+    if (lp->body_bb >= nb || lp->step_bb >= nb || lp->hdr_bb >= nb) return 0;
+    if (lp->step_const == 0 || lp->step_const == INT64_MIN) return 0;
+
+    /* Collect blocks inside loop body reachable from body_bb without entering hdr_bb/step_bb/exit_bb. */
+    unsigned char *in_body = arena_alloc(arena, nb);
+    memset(in_body, 0, nb);
+    uint32_t *queue = arena_alloc(arena, sizeof(*queue) * nb);
+    uint32_t qh = 0, qt = 0;
+    int has_early_exit = 0;
+    if (lp->body_bb != lp->step_bb && lp->body_bb != lp->hdr_bb && lp->body_bb != lp->exit_bb) {
+        in_body[lp->body_bb] = 1;
+        queue[qt++] = lp->body_bb;
+    }
+    while (qh < qt) {
+        uint32_t b = queue[qh++];
+        const MirTerm *bt = &fn->blocks[b].term;
+        uint32_t succs[2]; uint32_t sc = 0;
+        if (bt->kind == MIR_TERM_BR && bt->target < nb) succs[sc++] = bt->target;
+        else if (bt->kind == MIR_TERM_COND_BR) {
+            if (bt->target < nb) succs[sc++] = bt->target;
+            if (bt->else_target < nb && bt->else_target != bt->target) succs[sc++] = bt->else_target;
+        }
+        for (uint32_t i = 0; i < sc; ++i) {
+            uint32_t s = succs[i];
+            if (s == lp->exit_bb) { has_early_exit = 1; continue; }
+            if (s == lp->step_bb) continue;
+            if (!lp->in_loop[s]) {
+                /* Allow break-trampoline blocks (e.g. `if (cond) { break; }` jumping to for_exit)
+                 * as long as they contain no writes and branch straight to exit_bb. */
+                const MirBlock *sb = &fn->blocks[s];
+                int pure_break = (sb->term.kind == MIR_TERM_BR && sb->term.target == lp->exit_bb);
+                for (uint32_t si = 0; pure_break && si < sb->inst_count; ++si) {
+                    MirOpcode sop = sb->insts[si].op;
+                    if (!sb->insts[si].is_ghost && sop != MIR_OP_NOP &&
+                        sop != MIR_OP_END_SCOPE && sop != MIR_OP_END_LOAN && sop != MIR_OP_DROP)
+                        pure_break = 0;
+                }
+                if (pure_break) { has_early_exit = 1; continue; }
+                return 0;
+            }
+            if (s == lp->hdr_bb) return 0; /* unexpected exit/inner-header */
+            if (!in_body[s]) { in_body[s] = 1; queue[qt++] = s; }
+        }
+    }
+    uint32_t body_n = qt;
+    if (body_n == 0) return 0;
+
+    /* Topological sort of body DAG (bail safely if body contains any inner cycle). */
+    uint32_t *indeg = arena_alloc(arena, sizeof(*indeg) * nb);
+    memset(indeg, 0, sizeof(*indeg) * nb);
+    for (uint32_t b = 0; b < nb; ++b) {
+        if (!in_body[b]) continue;
+        const MirTerm *bt = &fn->blocks[b].term;
+        if (bt->kind == MIR_TERM_BR && bt->target < nb && in_body[bt->target])
+            indeg[bt->target]++;
+        else if (bt->kind == MIR_TERM_COND_BR) {
+            if (bt->target < nb && in_body[bt->target]) indeg[bt->target]++;
+            if (bt->else_target < nb && bt->else_target != bt->target && in_body[bt->else_target])
+                indeg[bt->else_target]++;
+        }
+    }
+    uint32_t *topo = arena_alloc(arena, sizeof(*topo) * body_n);
+    uint32_t th = 0, tt = 0;
+    for (uint32_t b = 0; b < nb; ++b)
+        if (in_body[b] && indeg[b] == 0) topo[tt++] = b;
+    while (th < tt) {
+        uint32_t b = topo[th++];
+        const MirTerm *bt = &fn->blocks[b].term;
+        uint32_t succs[2]; uint32_t sc = 0;
+        if (bt->kind == MIR_TERM_BR && bt->target < nb) succs[sc++] = bt->target;
+        else if (bt->kind == MIR_TERM_COND_BR) {
+            if (bt->target < nb) succs[sc++] = bt->target;
+            if (bt->else_target < nb && bt->else_target != bt->target) succs[sc++] = bt->else_target;
+        }
+        for (uint32_t i = 0; i < sc; ++i) {
+            uint32_t s = succs[i];
+            if (in_body[s] && --indeg[s] == 0) topo[tt++] = s;
+        }
+    }
+    if (tt != body_n) return 0; /* inner cycle present inside body */
+
+    int64_t *cvals = lc ? arena_alloc(arena, sizeof(*cvals) * lc) : NULL;
+    unsigned char *cvalid = lc ? arena_alloc(arena, lc) : NULL;
+    uint32_t *min_w = arena_alloc(arena, sizeof(*min_w) * nb);
+    uint32_t *max_w = arena_alloc(arena, sizeof(*max_w) * nb);
+    unsigned char *seen_b = arena_alloc(arena, nb);
+    uint32_t found = 0;
+
+    for (uint32_t acc = 0; acc < lc && found < max_accs; ++acc) {
+        if (acc == lp->iv_local || !lp->mod_locals[acc] || !entry_state[acc].valid) continue;
+        DxSort acc_s;
+        if (!bv_int_sort(fn->locals[acc].type, &acc_s) || acc_s.kind != DX_SORT_BV) continue;
+        int bad_write = 0;
+        for (uint32_t lb = 0; lb < nb && !bad_write; ++lb) {
+            if (!lp->in_loop[lb] || in_body[lb]) continue;
+            for (uint32_t ii = 0; ii < fn->blocks[lb].inst_count; ++ii) {
+                if (!fn->blocks[lb].insts[ii].is_ghost && inst_writes_local(&fn->blocks[lb].insts[ii], acc)) {
+                    bad_write = 1; break;
+                }
+            }
+        }
+        if (bad_write) continue;
+
+        int has_delta = 0;
+        int64_t delta_k = 0;
+        int ok = 1;
+        uint32_t *w_in_blk = arena_alloc(arena, sizeof(*w_in_blk) * nb);
+        memset(w_in_blk, 0, sizeof(*w_in_blk) * nb);
+
+        for (uint32_t ti = 0; ti < body_n && ok; ++ti) {
+            uint32_t b = topo[ti];
+            const MirBlock *blk = &fn->blocks[b];
+            if (lc) memset(cvalid, 0, lc);
+            uint32_t tmp_res = MIR_NO_LOCAL;
+            int64_t tmp_delta = 0;
+            for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                const MirInst *in = &blk->insts[ii];
+                if (in->is_ghost) continue;
+                if (in->op == MIR_OP_CONST_INT && in->dst_local < lc) {
+                    cvalid[in->dst_local] = 1;
+                    cvals[in->dst_local] = in->int_imm;
+                    continue;
+                }
+                if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
+                    (in->sub_op == MIR_BIN_ADD || in->sub_op == MIR_BIN_SUB) &&
+                    in->has_src_path && in->has_src2_path &&
+                    in->src_path.proj_count == 0 && in->src2_path.proj_count == 0) {
+                    uint32_t r1 = in->src_path.root_local, r2 = in->src2_path.root_local;
+                    int match = 0;
+                    int64_t k = 0;
+                    if (r1 == acc && r2 < lc && cvalid[r2]) {
+                        k = (in->sub_op == MIR_BIN_SUB) ? -cvals[r2] : cvals[r2];
+                        match = (cvals[r2] != INT64_MIN && k != 0);
+                    } else if (in->sub_op == MIR_BIN_ADD && r2 == acc && r1 < lc && cvalid[r1]) {
+                        k = cvals[r1];
+                        match = (k != INT64_MIN && k != 0);
+                    }
+                    if (match) {
+                        if (!has_delta) { has_delta = 1; delta_k = k; }
+                        else if (delta_k != k) { ok = 0; break; }
+                        tmp_res = in->dst_local;
+                        tmp_delta = k;
+                        if (in->dst_local == acc) { w_in_blk[b]++; tmp_res = MIR_NO_LOCAL; }
+                        continue;
+                    }
+                }
+                if (inst_writes_local(in, acc)) {
+                    if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_STORE) &&
+                        in->has_src_path && in->src_path.proj_count == 0 &&
+                        in->src_path.root_local == tmp_res && tmp_res != MIR_NO_LOCAL &&
+                        tmp_delta == delta_k) {
+                        w_in_blk[b]++;
+                        tmp_res = MIR_NO_LOCAL;
+                    } else {
+                        ok = 0; break;
+                    }
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && in->op != MIR_OP_CONST_INT)
+                    cvalid[in->dst_local] = 0;
+            }
+        }
+        if (!ok || !has_delta || delta_k == 0) continue;
+
+        /* DP over body DAG for exact (min_w, max_w) writes per iteration reaching step_bb. */
+        memset(seen_b, 0, nb);
+        min_w[lp->body_bb] = w_in_blk[lp->body_bb];
+        max_w[lp->body_bb] = w_in_blk[lp->body_bb];
+        seen_b[lp->body_bb] = 1;
+        for (uint32_t ti = 0; ti < body_n; ++ti) {
+            uint32_t b = topo[ti];
+            if (!seen_b[b]) continue;
+            const MirTerm *bt = &fn->blocks[b].term;
+            uint32_t succs[2]; uint32_t sc = 0;
+            if (bt->kind == MIR_TERM_BR && bt->target < nb) succs[sc++] = bt->target;
+            else if (bt->kind == MIR_TERM_COND_BR) {
+                if (bt->target < nb) succs[sc++] = bt->target;
+                if (bt->else_target < nb && bt->else_target != bt->target) succs[sc++] = bt->else_target;
+            }
+            for (uint32_t i = 0; i < sc; ++i) {
+                uint32_t s = succs[i];
+                if (!in_body[s]) continue;
+                uint32_t cand_mn = min_w[b] + w_in_blk[s];
+                uint32_t cand_mx = max_w[b] + w_in_blk[s];
+                if (!seen_b[s]) { min_w[s] = cand_mn; max_w[s] = cand_mx; seen_b[s] = 1; }
+                else {
+                    if (cand_mn < min_w[s]) min_w[s] = cand_mn;
+                    if (cand_mx > max_w[s]) max_w[s] = cand_mx;
+                }
+            }
+        }
+        int step_reached = 0;
+        uint32_t mn = 0, mx = 0;
+        for (uint32_t b = 0; b < nb; ++b) {
+            if (!in_body[b] || !seen_b[b]) continue;
+            const MirTerm *bt = &fn->blocks[b].term;
+            int hits_step = (bt->kind == MIR_TERM_BR && bt->target == lp->step_bb) ||
+                            (bt->kind == MIR_TERM_COND_BR &&
+                             (bt->target == lp->step_bb || bt->else_target == lp->step_bb));
+            if (!hits_step) continue;
+            if (!step_reached) { mn = min_w[b]; mx = max_w[b]; step_reached = 1; }
+            else {
+                if (min_w[b] < mn) mn = min_w[b];
+                if (max_w[b] > mx) mx = max_w[b];
+            }
+        }
+        if (!step_reached) {
+            /* All paths break early; still sound using max over all body blocks! */
+            for (uint32_t b = 0; b < nb; ++b) {
+                if (in_body[b] && seen_b[b] && max_w[b] > mx) mx = max_w[b];
+            }
+            if (mx == 0) continue;
+            mn = 0;
+        }
+        if (mx == 0 || mx > 16u) continue;
+        /* Avoid 64-bit signed overflow in mx * delta_k. */
+        int64_t check_prod = 0;
+        if (__builtin_mul_overflow((int64_t)mx, delta_k, &check_prod)) continue;
+        out_accs[found++] = (InferredCanonAcc){
+            .acc_local = acc,
+            .acc_sort = acc_s,
+            .delta_k = delta_k,
+            .min_w = mn,
+            .max_w = mx,
+            .is_exact = (step_reached && mn == mx && !has_early_exit),
+            .has_early_exit = has_early_exit || !step_reached
+        };
+    }
+    return found;
+}
+
+static void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
+                                         const NaturalLoop *lp,
+                                         const char *lo_s, const char *hi_s, DxSort iv_sort,
+                                         const SymVal *entry_state,
+                                         const SymVal *bstate, const SymVal *estate,
+                                         const InferredCanonAcc *accs, uint32_t acc_cnt,
+                                         const char *pc_sym, uint32_t line, uint32_t col,
+                                         int explain_facts,
+                                         Obligation **obs_p, uint32_t *ob_cnt_p, uint32_t *ob_cap_p,
+                                         const char **extra_bcond_out,
+                                         const char **extra_econd_out) {
+    *extra_bcond_out = NULL;
+    *extra_econd_out = NULL;
+    if (acc_cnt == 0) return;
+
+    int asc = (lp->step_const > 0);
+    uint64_t step_abs = asc ? (uint64_t)lp->step_const : (uint64_t)(-(lp->step_const + 1)) + 1ULL;
+    const char *lo132 = bv_ext132(arena, lo_s, iv_sort);
+    const char *hi132 = bv_ext132(arena, hi_s, iv_sort);
+    const char *ivb132 = bv_ext132(arena, bstate[lp->iv_local].sym, iv_sort);
+    const char *step132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)step_abs);
+
+    const char *has_trips = asc
+        ? fmt_arena(arena, "(%s %s %s)", lp->cmp_op == MIR_CMP_LT ? "bvslt" : "bvsle", lo132, hi132)
+        : fmt_arena(arena, "(%s %s %s)", lp->cmp_op == MIR_CMP_GT ? "bvsgt" : "bvsge", lo132, hi132);
+    const char *span = asc
+        ? fmt_arena(arena, "(bvsub %s %s)", hi132, lo132)
+        : fmt_arena(arena, "(bvsub %s %s)", lo132, hi132);
+    const char *idx_diff = asc
+        ? fmt_arena(arena, "(bvsub %s %s)", ivb132, lo132)
+        : fmt_arena(arena, "(bvsub %s %s)", lo132, ivb132);
+    int is_strict = (lp->cmp_op == MIR_CMP_LT || lp->cmp_op == MIR_CMP_GT);
+    const char *pos_trips = NULL;
+    const char *idx_expr = NULL;
+    if (step_abs == 1ULL) {
+        pos_trips = is_strict ? span : fmt_arena(arena, "(bvadd %s (_ bv1 132))", span);
+        idx_expr = idx_diff;
+    } else {
+        const char *num = is_strict ? fmt_arena(arena, "(bvsub %s (_ bv1 132))", span) : span;
+        pos_trips = fmt_arena(arena, "(bvadd (bvudiv %s %s) (_ bv1 132))", num, step132);
+        idx_expr = fmt_arena(arena, "(bvudiv %s %s)", idx_diff, step132);
+    }
+    const char *trips = fmt_arena(arena, "(ite %s %s (_ bv0 132))", has_trips, pos_trips);
+
+    const char *bc = NULL;
+    const char *ec = NULL;
+    if (step_abs > 1ULL) {
+        bc = fmt_arena(arena, "(= (bvurem %s %s) (_ bv0 132))", idx_diff, step132);
+    }
+
+    for (uint32_t k = 0; k < acc_cnt; ++k) {
+        const InferredCanonAcc *ac = &accs[k];
+        if (!bstate[ac->acc_local].valid || !estate[ac->acc_local].valid) continue;
+        const char *a0 = bv_ext132(arena, entry_state[ac->acc_local].sym, ac->acc_sort);
+        const char *ab = bv_ext132(arena, bstate[ac->acc_local].sym, ac->acc_sort);
+        const char *ax = bv_ext132(arena, estate[ac->acc_local].sym, ac->acc_sort);
+        int64_t mn_d = (int64_t)ac->min_w * ac->delta_k;
+        int64_t mx_d = (int64_t)ac->max_w * ac->delta_k;
+
+        uint64_t amax = ac->acc_sort.is_signed
+            ? ((ac->acc_sort.width >= 64) ? (uint64_t)INT64_MAX : ((1ULL << (ac->acc_sort.width - 1u)) - 1ULL))
+            : ((ac->acc_sort.width >= 64) ? ~0ULL : ((1ULL << ac->acc_sort.width) - 1ULL));
+        const char *max_lit = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)amax);
+        const char *min_lit = ac->acc_sort.is_signed
+            ? fmt_arena(arena, "(bvneg (_ bv%llu 132))",
+                        (unsigned long long)((ac->acc_sort.width >= 64) ? (1ULL << 63) : (1ULL << (ac->acc_sort.width - 1u))))
+            : "(_ bv0 132)";
+
+        const char *end_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mn_d));
+        const char *end_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mx_d));
+        const char *range_ob = fmt_arena(arena, "(and (bvsge %s %s) (and (bvsle %s %s) (and (bvsge %s %s) (bvsle %s %s))))",
+                                         end_mn, min_lit, end_mn, max_lit, end_mx, min_lit, end_mx, max_lit);
+        if (*ob_cnt_p == *ob_cap_p) {
+            uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+            Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+            if (no) { *obs_p = no; *ob_cap_p = nc; }
+        }
+        if (*ob_cnt_p < *ob_cap_p) {
+            (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                .pc = pc_sym, .cond = range_ob, .line = line, .col = col,
+                .kind = "overflow", .expr = fn->locals[ac->acc_local].name,
+                .desc = fmt_arena(arena, "inferred loop accumulator '%s' may overflow/underflow",
+                                  fn->locals[ac->acc_local].name),
+                .hint = "bound loop trip count so the accumulator stays within its type range"
+            };
+        }
+
+        const char *b_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mn_d));
+        const char *b_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mx_d));
+        const char *b_pred = ac->is_exact
+            ? fmt_arena(arena, "(= %s %s)", ab, b_mx)
+            : (mx_d > 0
+                   ? fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ab, b_mn, ab, b_mx)
+                   : fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ab, b_mx, ab, b_mn));
+        const char *e_lo = ac->has_early_exit ? a0 : end_mn;
+        const char *e_pred = ac->is_exact
+            ? fmt_arena(arena, "(= %s %s)", ax, end_mx)
+            : (mx_d > 0
+                   ? fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ax, e_lo, ax, end_mx)
+                   : fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ax, end_mx, ax, e_lo));
+        bc = bc ? fmt_arena(arena, "(and %s %s)", bc, b_pred) : b_pred;
+        ec = ec ? fmt_arena(arena, "(and %s %s)", ec, e_pred) : e_pred;
+
+        if (explain_facts) {
+            fprintf(stdout,
+                    "[fact] %s:%u: inferred %s accumulator %s (step=%lld, delta=%lld, writes=[%u,%u]%s) (source: loop-accumulator inference)\n",
+                    fn->name, line,
+                    ac->is_exact ? "exact" : "bounded",
+                    fn->locals[ac->acc_local].name,
+                    (long long)lp->step_const, (long long)ac->delta_k,
+                    ac->min_w, ac->max_w,
+                    ac->has_early_exit ? ", early-exit" : "");
+        }
+    }
+    *extra_bcond_out = bc;
+    *extra_econd_out = ec;
 }
 
 static int mir_func_may_fault(const MirFunc *fn) {
@@ -4466,16 +4853,25 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                       "ensure loop start and upper bound are modeled integer expressions");
                 return WKY_CONTRACT_UNSUPPORTED_LOOP;
             }
+            int asc = (lp->step_const > 0);
             const char *le_op = iv_sort.is_signed ? "bvsle" : "bvule";
             const char *cmp_op_s = (lp->cmp_op == MIR_CMP_LT)
                                        ? (iv_sort.is_signed ? "bvslt" : "bvult")
-                                       : le_op;
+                                   : (lp->cmp_op == MIR_CMP_LE)
+                                       ? le_op
+                                   : (lp->cmp_op == MIR_CMP_GT)
+                                       ? (iv_sort.is_signed ? "bvsgt" : "bvugt")
+                                       : (iv_sort.is_signed ? "bvsge" : "bvuge");
 
-            /* 1. Body edge: havoc all mod_locals & tracked fields; assume lo <= iv_body (<|<=) hi. */
+            /* 1. Body & Exit states: havoc mod_locals & tracked fields. */
             SymVal *bstate = lc ? arena_alloc(arena, sizeof(*bstate) * lc) : NULL;
             if (lc) memcpy(bstate, state, sizeof(*bstate) * lc);
             SymVal *bfstate = tf_count ? arena_alloc(arena, sizeof(*bfstate) * tf_count) : NULL;
             if (tf_count) memcpy(bfstate, fstate, sizeof(*bfstate) * tf_count);
+            SymVal *estate = lc ? arena_alloc(arena, sizeof(*estate) * lc) : NULL;
+            if (lc) memcpy(estate, state, sizeof(*estate) * lc);
+            SymVal *efstate = tf_count ? arena_alloc(arena, sizeof(*efstate) * tf_count) : NULL;
+            if (tf_count) memcpy(efstate, fstate, sizeof(*efstate) * tf_count);
             for (uint32_t li = 0; li < lc; ++li) {
                 if (!lp->mod_locals[li]) continue;
                 DxSort ls;
@@ -4486,8 +4882,14 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     dx_emit_sort(df, ls);
                     fputs(")\n", df);
                     bstate[li] = (SymVal){ .sym = lv, .sort = ls, .valid = 1 };
+                    char *lx = fmt_arena(arena, "_lx%u", sym_seq++);
+                    fprintf(df, "(declare-const %s ", lx);
+                    dx_emit_sort(df, ls);
+                    fputs(")\n", df);
+                    estate[li] = (SymVal){ .sym = lx, .sort = ls, .valid = 1 };
                 } else {
                     bstate[li].valid = 0;
+                    estate[li].valid = 0;
                 }
             }
             for (uint32_t fi = 0; fi < tf_count; ++fi) {
@@ -4497,97 +4899,36 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     dx_emit_sort(df, tfields[fi].sort);
                     fputs(")\n", df);
                     bfstate[fi] = (SymVal){ .sym = lfv, .sort = tfields[fi].sort, .valid = 1 };
+                    char *lfx = fmt_arena(arena, "_lfx%u", sym_seq++);
+                    fprintf(df, "(declare-const %s ", lfx);
+                    dx_emit_sort(df, tfields[fi].sort);
+                    fputs(")\n", df);
+                    efstate[fi] = (SymVal){ .sym = lfx, .sort = tfields[fi].sort, .valid = 1 };
                 }
             }
             lp->canon_iv_entry_sym = bstate[iv].sym;
-            /* Phase 3 DX: automatic checked unit-accumulator inference for canonical `for (i = lo; i < hi; i += 1)` loops. */
-            char *extra_bcond = NULL;
-            char *extra_econd = NULL;
-            if (lp->step_const == 1 && lp->cmp_op == MIR_CMP_LT && lp->body_bb < nb) {
-                const MirBlock *bb_blk = &fn->blocks[lp->body_bb];
-                if (bb_blk->term.kind == MIR_TERM_BR && bb_blk->term.target == lp->step_bb) {
-                    unsigned char *is_one = lc ? arena_alloc(arena, lc) : NULL;
-                    if (is_one) memset(is_one, 0, lc);
-                    for (uint32_t bi_k = 0; bi_k < bb_blk->inst_count; ++bi_k) {
-                        const MirInst *bi_in = &bb_blk->insts[bi_k];
-                        if (bi_in->op == MIR_OP_CONST_INT && bi_in->int_imm == 1 && bi_in->dst_local < lc)
-                            is_one[bi_in->dst_local] = 1;
-                    }
-                    for (uint32_t acc = 0; acc < lc; ++acc) {
-                        if (acc == iv || !lp->mod_locals[acc] || !state[acc].valid) continue;
-                        DxSort acc_s;
-                        if (!bv_int_sort(fn->locals[acc].type, &acc_s)) continue;
-                        if (acc_s.width != iv_sort.width || acc_s.is_signed != iv_sort.is_signed) continue;
-                        int other_write = 0;
-                        for (uint32_t lb = 0; lb < nb && !other_write; ++lb) {
-                            if (!lp->in_loop[lb] || lb == lp->body_bb) continue;
-                            for (uint32_t ii_k = 0; ii_k < fn->blocks[lb].inst_count; ++ii_k) {
-                                if (!fn->blocks[lb].insts[ii_k].is_ghost &&
-                                    inst_writes_local(&fn->blocks[lb].insts[ii_k], acc)) {
-                                    other_write = 1; break;
-                                }
-                            }
-                        }
-                        if (other_write) continue;
-                        int add_ok = 0, write_cnt = 0;
-                        uint32_t tmp_add = MIR_NO_LOCAL;
-                        for (uint32_t ii_k = 0; ii_k < bb_blk->inst_count; ++ii_k) {
-                            const MirInst *bi_in = &bb_blk->insts[ii_k];
-                            if (bi_in->is_ghost) continue;
-                            if ((bi_in->op == MIR_OP_CHECKED_BINOP || bi_in->op == MIR_OP_WRAP_BINOP) &&
-                                bi_in->sub_op == MIR_BIN_ADD && bi_in->has_src_path && bi_in->has_src2_path &&
-                                bi_in->src_path.proj_count == 0 && bi_in->src2_path.proj_count == 0) {
-                                uint32_t r1 = bi_in->src_path.root_local, r2 = bi_in->src2_path.root_local;
-                                if ((r1 == acc && r2 < lc && is_one[r2]) || (r2 == acc && r1 < lc && is_one[r1])) {
-                                    add_ok = 1;
-                                    tmp_add = bi_in->dst_local;
-                                    if (bi_in->dst_local == acc) write_cnt++;
-                                    continue;
-                                }
-                            }
-                            if (inst_writes_local(bi_in, acc)) {
-                                if ((bi_in->op == MIR_OP_COPY || bi_in->op == MIR_OP_MOVE || bi_in->op == MIR_OP_STORE) &&
-                                    bi_in->has_src_path && bi_in->src_path.proj_count == 0 &&
-                                    bi_in->src_path.root_local == tmp_add && tmp_add != MIR_NO_LOCAL) {
-                                    write_cnt++;
-                                } else {
-                                    add_ok = 0; write_cnt = 99; break;
-                                }
-                            }
-                        }
-                        if (!add_ok || write_cnt != 1 || !bstate[acc].valid) continue;
-                        uint64_t amax = acc_s.is_signed
-                                            ? ((acc_s.width >= 64) ? (uint64_t)INT64_MAX : ((1ULL << (acc_s.width - 1u)) - 1ULL))
-                                            : ((acc_s.width >= 64) ? ~0ULL : ((1ULL << acc_s.width) - 1ULL));
-                        const char *span = fmt_arena(arena, "(bvsub %s %s)", hi_s, lo_s);
-                        const char *max_lit = fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)amax, acc_s.width);
-                        const char *ovf_cond = fmt_arena(arena, "(=> (%s %s %s) (%s %s (bvsub %s %s)))",
-                                                         le_op, lo_s, hi_s, le_op, span, max_lit, state[acc].sym);
-                        PUSH_OB_EX(pc_sym, ovf_cond, t->line ? t->line : fn->line, t->col,
-                                   "overflow", fn->locals[acc].name,
-                                   fmt_arena(arena, "inferred loop accumulator '%s' may overflow", fn->locals[acc].name),
-                                   "bound loop trip count so `acc + (hi - lo) <= MAX`");
-                        char *bacc = fmt_arena(arena, "(= %s (bvadd %s (bvsub %s %s)))",
-                                               bstate[acc].sym, state[acc].sym, bstate[iv].sym, lo_s);
-                        extra_bcond = extra_bcond ? fmt_arena(arena, "(and %s %s)", extra_bcond, bacc) : bacc;
-                        extra_econd = fmt_arena(arena, "%u", acc); /* remember inferred acc */
-                        if (mod->explain_facts) {
-                            fprintf(stdout,
-                                    "[fact] %s:%u: inferred accumulator %s == %s + (%s - %s) (source: loop-accumulator inference)\n",
-                                    fn->name, t->line ? t->line : fn->line,
-                                    fn->locals[acc].name, fn->locals[acc].name, fn->locals[iv].name, lo_s);
-                        }
-                        break;
-                    }
-                }
-            }
+
+            /* Generalized multi-accumulator inference: arbitrary step/delta, `<`/`<=`/`>`/`>=`,
+             * countdown loops, mixed widths, multi-block `if`/`else` & early-exit DAG bounds. */
+            InferredCanonAcc inf_accs[16];
+            uint32_t inf_acc_cnt = infer_canon_loop_accs(arena, fn, lp, state, inf_accs, 16);
+            const char *extra_bcond = NULL, *extra_econd = NULL;
+            emit_canon_loop_acc_formulas(arena, fn, lp, lo_s, hi_s, iv_sort,
+                                         state, bstate, estate, inf_accs, inf_acc_cnt,
+                                         pc_sym, t->line ? t->line : fn->line, t->col,
+                                         mod->explain_facts, &obs, &ob_cnt, &ob_cap,
+                                         &extra_bcond, &extra_econd);
+
+            const char *iv_bound_b = asc
+                ? fmt_arena(arena, "(%s %s %s)", le_op, lo_s, bstate[iv].sym)
+                : fmt_arena(arena, "(%s %s %s)", le_op, bstate[iv].sym, lo_s);
             char *bcond = fmt_arena(arena, "_lind%u", sym_seq++);
             if (extra_bcond) {
-                fprintf(df, "(define-fun %s () Bool (and %s (and (%s %s %s) (and (%s %s %s) %s))))\n",
-                        bcond, pc_sym, le_op, lo_s, bstate[iv].sym, cmp_op_s, bstate[iv].sym, hi_s, extra_bcond);
+                fprintf(df, "(define-fun %s () Bool (and %s (and %s (and (%s %s %s) %s))))\n",
+                        bcond, pc_sym, iv_bound_b, cmp_op_s, bstate[iv].sym, hi_s, extra_bcond);
             } else {
-                fprintf(df, "(define-fun %s () Bool (and %s (and (%s %s %s) (%s %s %s))))\n",
-                        bcond, pc_sym, le_op, lo_s, bstate[iv].sym, cmp_op_s, bstate[iv].sym, hi_s);
+                fprintf(df, "(define-fun %s () Bool (and %s (and %s (%s %s %s))))\n",
+                        bcond, pc_sym, iv_bound_b, cmp_op_s, bstate[iv].sym, hi_s);
             }
             {
                 uint32_t dst_b = lp->body_bb;
@@ -4605,43 +4946,10 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 };
             }
 
-            /* 2. Exit edge: havoc all mod_locals & tracked fields; assume !(iv_exit (<|<=) hi). */
-            SymVal *estate = lc ? arena_alloc(arena, sizeof(*estate) * lc) : NULL;
-            if (lc) memcpy(estate, state, sizeof(*estate) * lc);
-            SymVal *efstate = tf_count ? arena_alloc(arena, sizeof(*efstate) * tf_count) : NULL;
-            if (tf_count) memcpy(efstate, fstate, sizeof(*efstate) * tf_count);
-            for (uint32_t li = 0; li < lc; ++li) {
-                if (!lp->mod_locals[li]) continue;
-                DxSort ls;
-                if (contract_val_sort(fn->locals[li].type, &ls) &&
-                    (ls.kind == DX_SORT_BV || ls.kind == DX_SORT_BOOL || ls.kind == DX_SORT_FLOAT)) {
-                    char *lv = fmt_arena(arena, "_lx%u", sym_seq++);
-                    fprintf(df, "(declare-const %s ", lv);
-                    dx_emit_sort(df, ls);
-                    fputs(")\n", df);
-                    estate[li] = (SymVal){ .sym = lv, .sort = ls, .valid = 1 };
-                } else {
-                    estate[li].valid = 0;
-                }
-            }
-            for (uint32_t fi = 0; fi < tf_count; ++fi) {
-                if (tfields[fi].local_id < lc && lp->mod_locals[tfields[fi].local_id]) {
-                    char *lfv = fmt_arena(arena, "_lfx%u", sym_seq++);
-                    fprintf(df, "(declare-const %s ", lfv);
-                    dx_emit_sort(df, tfields[fi].sort);
-                    fputs(")\n", df);
-                    efstate[fi] = (SymVal){ .sym = lfv, .sort = tfields[fi].sort, .valid = 1 };
-                }
-            }
             char *econd = fmt_arena(arena, "_lexit%u", sym_seq++);
             if (extra_econd) {
-                uint32_t acc_id = (uint32_t)strtoul(extra_econd, NULL, 10);
-                const char *span = fmt_arena(arena, "(bvsub %s %s)", hi_s, lo_s);
-                const char *eacc_eq = fmt_arena(arena, "(= %s (ite (%s %s %s) (bvadd %s %s) %s))",
-                                                estate[acc_id].sym, le_op, lo_s, hi_s,
-                                                state[acc_id].sym, span, state[acc_id].sym);
                 fprintf(df, "(define-fun %s () Bool (and %s (and (not (%s %s %s)) %s)))\n",
-                        econd, pc_sym, cmp_op_s, estate[iv].sym, hi_s, eacc_eq);
+                        econd, pc_sym, cmp_op_s, estate[iv].sym, hi_s, extra_econd);
             } else {
                 fprintf(df, "(define-fun %s () Bool (and %s (not (%s %s %s))))\n",
                         econd, pc_sym, cmp_op_s, estate[iv].sym, hi_s);

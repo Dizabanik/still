@@ -4049,8 +4049,6 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         if (n->data.for_stmt.init && !n->data.for_stmt.init->next &&
             n->data.for_stmt.init->type == NODE_VAR_DECL &&
             n->data.for_stmt.cond && n->data.for_stmt.cond->type == NODE_BINARY_OP &&
-            (n->data.for_stmt.cond->data.bin_op.op == TOK_LANGLE ||
-             n->data.for_stmt.cond->data.bin_op.op == TOK_LEQ) &&
             n->data.for_stmt.cond->data.bin_op.left &&
             n->data.for_stmt.cond->data.bin_op.left->type == NODE_VAR_REF &&
             n->data.for_stmt.step && n->data.for_stmt.step->type == NODE_ASSIGN &&
@@ -4058,10 +4056,15 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             n->data.for_stmt.step->data.assign.target->type == NODE_VAR_REF &&
             n->data.for_stmt.step->data.assign.value &&
             n->data.for_stmt.step->data.assign.value->type == NODE_BINARY_OP &&
-            n->data.for_stmt.step->data.assign.value->data.bin_op.op == TOK_PLUS &&
             n->data.for_stmt.step->data.assign.value->data.bin_op.right &&
             n->data.for_stmt.step->data.assign.value->data.bin_op.right->type == NODE_LITERAL &&
-            n->data.for_stmt.step->data.assign.value->data.bin_op.right->data.literal.i64_val > 0) {
+            n->data.for_stmt.step->data.assign.value->data.bin_op.right->data.literal.i64_val > 0 &&
+            (((n->data.for_stmt.cond->data.bin_op.op == TOK_LANGLE ||
+               n->data.for_stmt.cond->data.bin_op.op == TOK_LEQ) &&
+              n->data.for_stmt.step->data.assign.value->data.bin_op.op == TOK_PLUS) ||
+             ((n->data.for_stmt.cond->data.bin_op.op == TOK_RANGLE ||
+               n->data.for_stmt.cond->data.bin_op.op == TOK_REQ) &&
+              n->data.for_stmt.step->data.assign.value->data.bin_op.op == TOK_MINUS))) {
             const char *cand = n->data.for_stmt.init->data.var_decl.name;
             if (!strcmp(cand, n->data.for_stmt.cond->data.bin_op.left->data.var_ref.name) &&
                 !strcmp(cand, n->data.for_stmt.step->data.assign.target->data.var_ref.name) &&

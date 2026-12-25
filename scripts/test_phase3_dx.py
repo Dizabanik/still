@@ -130,7 +130,28 @@ pub fn u64 count_ovf(u64 n) {
 """
     r_ovf = run_still(td, "acc_ovf.wky", acc_ovf, ["--verify-contracts", "--no-vc-cache"])
     assert r_ovf.returncode != 0 and "overflow" in r_ovf.stderr, (r_ovf.stdout, r_ovf.stderr)
-    print("  [ok] automatic checked loop-accumulator inference + --explain-facts + overflow rejection")
+
+    # Generalized DAG inference: multi-acc + arbitrary step/delta, <=, mixed width,
+    # conditional `if` (count_even), diamond `if/else`, countdown `>`/`>=`, and early `break`.
+    gen_cases = [
+        ("acc_multi_a.wky", "@total @no_abort @ensures(result == 15)\npub fn u64 f() { u64 a = 0; u64 b = 10; for (u64 i = 0; i < 10; i += 2) { a += 3; b -= 1; } return a; }\n", True),
+        ("acc_multi_b.wky", "@total @no_abort @ensures(result == 5)\npub fn u64 f() { u64 a = 0; u64 b = 10; for (u64 i = 0; i < 10; i += 2) { a += 3; b -= 1; } return b; }\n", True),
+        ("acc_le.wky", "@total @no_abort @ensures(result == 6)\npub fn u64 f() { u64 a = 0; for (u64 i = 0; i <= 5; i += 1) { a += 1; } return a; }\n", True),
+        ("acc_mix_ok.wky", "@total @no_abort @requires(n <= 200) @ensures(result == n)\npub fn u64 f(u64 n) { u8 acc = 0; for (u64 i = 0; i < n; i += 1) { acc += 1; } return (u64)acc; }\n", True),
+        ("acc_mix_bad.wky", "@total @no_abort\npub fn u8 f(u64 n) { u8 acc = 0; for (u64 i = 0; i < n; i += 1) { acc += 1; } return acc; }\n", False),
+        ("acc_if_ok.wky", "@total @no_abort @ensures(result <= n)\npub fn u64 f(u64 n) { u64 hits = 0; for (u64 i = 0; i < n; i += 1) { if ((i & 1) == 0) { hits += 1; } } return hits; }\n", True),
+        ("acc_if_bad.wky", "@total @no_abort @ensures(result == n)\npub fn u64 f(u64 n) { u64 hits = 0; for (u64 i = 0; i < n; i += 1) { if ((i & 1) == 0) { hits += 1; } } return hits; }\n", False),
+        ("acc_diamond.wky", "@total @no_abort @ensures(result == n)\npub fn u64 f(u64 n) { u64 a = 0; for (u64 i = 0; i < n; i += 1) { if ((i & 1) == 0) { a += 1; } else { a += 1; } } return a; }\n", True),
+        ("acc_cd_gt.wky", "@total @no_abort @ensures(result == 20)\npub fn i32 f() { i32 acc = 0; for (i32 i = 10; i > 0; i -= 1) { acc += 2; } return acc; }\n", True),
+        ("acc_cd_ge.wky", "@total @no_abort @ensures(result == 6)\npub fn i32 f() { i32 acc = 0; for (i32 i = 5; i >= 0; i -= 1) { acc += 1; } return acc; }\n", True),
+        ("acc_brk_ok.wky", "@total @no_abort @ensures(result <= n)\npub fn u64 f(u64 n) { u64 acc = 0; for (u64 i = 0; i < n; i += 1) { if (i == 5) { break; } acc += 1; } return acc; }\n", True),
+        ("acc_brk_bad.wky", "@total @no_abort @ensures(result == n)\npub fn u64 f(u64 n) { u64 acc = 0; for (u64 i = 0; i < n; i += 1) { if (i == 5) { break; } acc += 1; } return acc; }\n", False),
+    ]
+    for name, src, expect_ok in gen_cases:
+        rg = run_still(td, name, src, ["--verify-contracts", "--no-vc-cache"])
+        assert (rg.returncode == 0) == expect_ok, (name, expect_ok, rg.returncode, rg.stdout, rg.stderr)
+
+    print("  [ok] automatic checked loop-accumulator inference (generalized DAG) + --explain-facts + overflow rejection")
 
 
 def test_guarded_inference_both_verifiers(td: Path):
