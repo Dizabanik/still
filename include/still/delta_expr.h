@@ -52,6 +52,8 @@ typedef struct DxNode {
     const char *flat_sym; /* for DX_FIELD: a__b (or post_a__b when is_post) */
     int is_raw_smt;       /* emit `name` verbatim without var_prefix (for SSA subs) */
     int is_post;          /* 1 if inside `post(...)` (exit-state of mut/out param/field) */
+    const char *const *arr_elems; /* non-NULL for scalarized fixed-size arrays in Vir/QF_BV */
+    uint64_t arr_len;
     struct DxNode *lhs;
     struct DxNode *rhs;
     DxSort sort;

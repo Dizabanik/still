@@ -240,7 +240,148 @@ pub fn u64 bsearch4([4]i32 a, i32 target)
     r_bsb = run_still(td, "bsearch4_bad.wky", bsearch4_bad, ["--vir-check"])
     assert r_bsb.returncode != 0 and "[false_claim]" in r_bsb.stderr, (r_bsb.stdout, r_bsb.stderr)
 
-    # 3. 4-element sorting network with full sortedness + exact 24-way bijection permutation
+    # 2b. Full 8-element Iterative Binary Search (`bsearch8` on `[8]i32`) via pure QF_BV scalarization
+    bsearch8 = """
+@total
+@no_abort
+pub fn u64 bsearch8([8]i32 a, i32 target)
+    requires a[0] <= a[1] && a[1] <= a[2] && a[2] <= a[3] && a[3] <= a[4] && a[4] <= a[5] && a[5] <= a[6] && a[6] <= a[7]
+    ensures (ret < 8 && a[ret] == target) || (ret == 8 && a[0] != target && a[1] != target && a[2] != target && a[3] != target && a[4] != target && a[5] != target && a[6] != target && a[7] != target)
+{
+    u64 lo = 0;
+    u64 hi = 8;
+    while (lo < hi)
+        invariant lo <= hi && hi <= 8 && (0 >= lo || a[0] < target) && (1 >= lo || a[1] < target) && (2 >= lo || a[2] < target) && (3 >= lo || a[3] < target) && (4 >= lo || a[4] < target) && (5 >= lo || a[5] < target) && (6 >= lo || a[6] < target) && (7 >= lo || a[7] < target) && (hi > 0 || a[0] > target) && (hi > 1 || a[1] > target) && (hi > 2 || a[2] > target) && (hi > 3 || a[3] > target) && (hi > 4 || a[4] > target) && (hi > 5 || a[5] > target) && (hi > 6 || a[6] > target) && (hi > 7 || a[7] > target)
+        decreases hi - lo
+    {
+        u64 mid = lo + (hi - lo) / 2;
+        if (a[mid] == target) {
+            return mid;
+        }
+        if (a[mid] < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return 8;
+}
+"""
+    r_bs8 = run_still(td, "bsearch8.wky", bsearch8, ["--vir-check"])
+    assert r_bs8.returncode == 0 and "vir: PASS" in r_bs8.stdout, (r_bs8.stdout, r_bs8.stderr)
+
+    # 3. True in-place `mut [4]i32` sorting network with swaps inside `if` branches + exact 24-way permutation
+    perm24_arr = " || ".join(
+        "(" + " && ".join(f"post(a)[{i}] == old(a)[{p[i]}]" for i in range(4)) + ")"
+        for p in itertools.permutations(range(4))
+    )
+    sort4_arr = f"""
+@total
+@no_abort
+pub fn i32 sort4(mut [4]i32 a)
+    ensures post(a)[0] <= post(a)[1] && post(a)[1] <= post(a)[2] && post(a)[2] <= post(a)[3]
+    ensures ({perm24_arr})
+{{
+    if (a[0] > a[1]) {{ i32 t = a[0]; a[0] = a[1]; a[1] = t; }}
+    if (a[2] > a[3]) {{ i32 t = a[2]; a[2] = a[3]; a[3] = t; }}
+    if (a[0] > a[2]) {{ i32 t = a[0]; a[0] = a[2]; a[2] = t; }}
+    if (a[1] > a[3]) {{ i32 t = a[1]; a[1] = a[3]; a[3] = t; }}
+    if (a[1] > a[2]) {{ i32 t = a[1]; a[1] = a[2]; a[2] = t; }}
+    return 0;
+}}
+"""
+    r_sa = run_still(td, "sort4_arr.wky", sort4_arr, ["--vir-check"])
+    assert r_sa.returncode == 0 and "vir: PASS" in r_sa.stdout, (r_sa.stdout, r_sa.stderr)
+
+    sort4_arr_dup = f"""
+@total
+@no_abort
+pub fn i32 sort4_arr_dup(mut [4]i32 a)
+    ensures post(a)[0] <= post(a)[1] && post(a)[1] <= post(a)[2] && post(a)[2] <= post(a)[3]
+    ensures ({perm24_arr})
+{{
+    a[0] = 0; a[1] = 0; a[2] = 0; a[3] = 0;
+    return 0;
+}}
+"""
+    r_sad = run_still(td, "sort4_arr_dup.wky", sort4_arr_dup, ["--vir-check"])
+    assert r_sad.returncode != 0 and "[false_claim]" in r_sad.stderr, (r_sad.stdout, r_sad.stderr)
+
+    # 3a. Same scalarized fixed-array parity under Z3 `--verify-contracts` + dynamic index write + caller post(a)
+    r_bs8_cc = run_still(td, "bsearch8.wky", bsearch8, ["--verify-contracts", "--no-vc-cache"])
+    assert r_bs8_cc.returncode == 0, (r_bs8_cc.stdout, r_bs8_cc.stderr)
+    r_sa_cc = run_still(td, "sort4_arr.wky", sort4_arr, ["--verify-contracts", "--no-vc-cache"])
+    assert r_sa_cc.returncode == 0, (r_sa_cc.stdout, r_sa_cc.stderr)
+    r_sad_cc = run_still(td, "sort4_arr_dup.wky", sort4_arr_dup, ["--verify-contracts", "--no-vc-cache"])
+    assert r_sad_cc.returncode != 0 and "[false_claim]" in r_sad_cc.stderr, (r_sad_cc.stdout, r_sad_cc.stderr)
+
+    dyn_arr = """
+@no_abort
+@requires(idx < 4)
+@ensures(post(a)[idx] == val)
+pub fn i32 write_at(mut [4]i32 a, u64 idx, i32 val) {
+    a[idx] = val;
+    return 0;
+}
+"""
+    dyn_oob = """
+@no_abort
+@requires(idx <= 4)
+@ensures(post(a)[0] == old(a)[0])
+pub fn i32 write_oob(mut [4]i32 a, u64 idx, i32 val) {
+    a[idx] = val;
+    return 0;
+}
+"""
+    r_da = run_still(td, "write_at.wky", dyn_arr, ["--verify-contracts", "--no-vc-cache"])
+    assert r_da.returncode == 0, (r_da.stdout, r_da.stderr)
+    r_da_v = run_still(td, "write_at.wky", dyn_arr, ["--vir-check"])
+    assert r_da_v.returncode == 0 and "vir: PASS" in r_da_v.stdout, (r_da_v.stdout, r_da_v.stderr)
+    r_do = run_still(td, "write_oob.wky", dyn_oob, ["--verify-contracts", "--no-vc-cache"])
+    assert r_do.returncode != 0 and "[missing_fact]" in r_do.stderr, (r_do.stdout, r_do.stderr)
+    r_do_v = run_still(td, "write_oob.wky", dyn_oob, ["--vir-check"])
+    assert r_do_v.returncode != 0 and "[false_claim]" in r_do_v.stderr, (r_do_v.stdout, r_do_v.stderr)
+
+    # 3a2. Caller propagation of post(mut [4]i32) + QF_NIA certified nested_mul under --vir-math-int
+    call_arr = sort4_arr + """
+@no_abort
+@ensures(post(arr)[0] <= post(arr)[1] && post(arr)[1] <= post(arr)[2] && post(arr)[2] <= post(arr)[3])
+pub fn i32 sort4_wrapper(mut [4]i32 arr) {
+    i32 r = sort4(mut arr);
+    return r;
+}
+"""
+    r_ca = run_still(td, "sort4_wrapper.wky", call_arr, ["--verify-contracts", "--no-vc-cache"])
+    assert r_ca.returncode == 0, (r_ca.stdout, r_ca.stderr)
+
+    nested_mul = """
+@boundary
+@requires(n <= 100 && m <= 100)
+@ensures(ret == n * m)
+pub fn u32 nested_mul(u32 n, u32 m) {
+    u32 total = 0;
+    u32 i = 0;
+    while (i < n)
+    @invariant(i <= n && total == i * m)
+    @decreases(n - i)
+    {
+        u32 j = 0;
+        while (j < m)
+        @invariant(j <= m && total == i * m + j)
+        @decreases(m - j)
+        {
+            total = total + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+"""
+    r_nm = run_still(td, "nested_mul.wky", nested_mul, ["--vir-check", "--vir-math-int"])
+    assert r_nm.returncode == 0 and "vir: PASS" in r_nm.stdout, (r_nm.stdout, r_nm.stderr)
+
+    # 3b. Scalar 4-element sorting network with exact 24-way bijection permutation
     perm24 = " || ".join(
         "(" + " && ".join(f"post(o{i}) == a{p[i]}" for i in range(4)) + ")"
         for p in itertools.permutations(range(4))
@@ -280,7 +421,7 @@ pub fn i32 sort4_dup(i32 a0, i32 a1, i32 a2, i32 a3, mut i32 o0, mut i32 o1, mut
     r_sd = run_still(td, "sort4_dup.wky", sort4_dup, ["--vir-check"])
     assert r_sd.returncode != 0 and "[false_claim]" in r_sd.stderr, (r_sd.stdout, r_sd.stderr)
 
-    print("  [ok] math_int (QF_LIA) correspondence, iterative bsearch4 (QF_ABV), sort4_perm (exact 24-way bijection)")
+    print("  [ok] math_int (QF_LIA), bsearch4/bsearch8 (QF_BV scalarized), in-place sort4_arr + sort4_perm (exact 24-way bijection)")
 
 
 def main():

@@ -158,13 +158,17 @@ void vir_compute_func_mir_sha256(Arena *arena, const MirFunc *fn, char out_hex[6
     free(buf);
 }
 
+#define VIR_SCALAR_ARR_MAX 16u
+
 typedef struct {
     const char *sym;
     uint32_t width;
     int is_signed;
     int is_bool;
     int is_array;
+    int is_scalar_arr;
     uint64_t array_len;
+    const char *elems[VIR_SCALAR_ARR_MAX];
     int valid;
 } VirVal;
 
@@ -504,13 +508,21 @@ static int vir_op_is_math_int_ok(MirOpcode op, MirSubOp sub) {
     return 1;
 }
 
-static int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
-                           int include_all_locals,
-                           const char *ret_sym, int has_ret,
-                           const char *const *post_syms,
-                           VirArithMode mode,
-                           DxVar **vars_out, uint32_t *vc_out,
-                           DxSubst **subs_out, uint32_t *sc_out) {
+static const char *const *vir_clone_elems(Arena *arena, const VirVal *v) {
+    if (!v || !v->is_scalar_arr || v->array_len == 0 || v->array_len > VIR_SCALAR_ARR_MAX) return NULL;
+    const char **cp = arena_alloc(arena, sizeof(*cp) * v->array_len);
+    for (uint64_t k = 0; k < v->array_len; ++k) cp[k] = v->elems[k];
+    return cp;
+}
+
+static int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                              int include_all_locals,
+                              const char *ret_sym, int has_ret,
+                              const char *const *post_syms,
+                              const VirVal *post_vals,
+                              VirArithMode mode,
+                              DxVar **vars_out, uint32_t *vc_out,
+                              DxSubst **subs_out, uint32_t *sc_out) {
     uint32_t lc = fn->local_count;
     uint32_t cap = fn->param_count * 2u + (include_all_locals ? lc : 0u) + (has_ret ? 1u : 0u) + 4u;
     DxVar *vars = arena_alloc(arena, sizeof(*vars) * cap);
@@ -527,12 +539,20 @@ static int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
             DxNode *nd = arena_alloc(arena, sizeof(*nd));
             memset(nd, 0, sizeof(*nd));
             nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = vals[lid].sym; nd->sort = ds;
+            if (vals[lid].is_scalar_arr) {
+                nd->arr_elems = vir_clone_elems(arena, &vals[lid]);
+                nd->arr_len = vals[lid].array_len;
+            }
             subs[sc++] = (DxSubst){ .name = fn->params[pi].name, .expr = nd };
         }
         if (post_syms && post_syms[pi]) {
             DxNode *nd = arena_alloc(arena, sizeof(*nd));
             memset(nd, 0, sizeof(*nd));
             nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = post_syms[pi]; nd->sort = ds;
+            if (post_vals && lid < lc && post_vals[lid].is_scalar_arr) {
+                nd->arr_elems = vir_clone_elems(arena, &post_vals[lid]);
+                nd->arr_len = post_vals[lid].array_len;
+            }
             subs[sc++] = (DxSubst){ .name = vir_fmt(arena, "post_%s", fn->params[pi].name), .expr = nd };
         }
     }
@@ -549,6 +569,10 @@ static int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
             DxNode *nd = arena_alloc(arena, sizeof(*nd));
             memset(nd, 0, sizeof(*nd));
             nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = vals[li].sym; nd->sort = ds;
+            if (vals[li].is_scalar_arr) {
+                nd->arr_elems = vir_clone_elems(arena, &vals[li]);
+                nd->arr_len = vals[li].array_len;
+            }
             subs[sc++] = (DxSubst){ .name = loc->name, .expr = nd };
         }
     }
@@ -565,6 +589,17 @@ static int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
     *vars_out = vars; *vc_out = vc;
     *subs_out = subs; *sc_out = sc;
     return 1;
+}
+
+static int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                           int include_all_locals,
+                           const char *ret_sym, int has_ret,
+                           const char *const *post_syms,
+                           VirArithMode mode,
+                           DxVar **vars_out, uint32_t *vc_out,
+                           DxSubst **subs_out, uint32_t *sc_out) {
+    return build_env_subst_ex(arena, fn, vals, include_all_locals, ret_sym, has_ret,
+                              post_syms, NULL, mode, vars_out, vc_out, subs_out, sc_out);
 }
 
 static char *vir_dx_to_str(Arena *arena, const DxNode *n, const DxSubst *subs, uint32_t sc) {
@@ -701,7 +736,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                          fn->locals[li].name ? fn->locals[li].name : "?");
                 return 0;
             }
-            uses_arrays = 1;
+            if (al > VIR_SCALAR_ARR_MAX) uses_arrays = 1;
         } else if (!vir_scalar_info(fn->locals[li].type, &w, &sgn, &ib)) {
             snprintf(err_buf, err_cap, "vir: non-scalar local '%s' unsupported in M2 subset",
                      fn->locals[li].name ? fn->locals[li].name : "?");
@@ -759,7 +794,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
     vir_compute_func_mir_sha256(arena, fn, mir_sha);
     StrArr decls = {0};
     VirObVec obs = {0};
-    uint32_t seq = 0;
+    uint32_t seq = 0, aseq = 0;
     uint32_t base_assume = fn->requires_expr ? VIR_ASSUME_REQUIRES : VIR_ASSUME_NONE;
 
     VirVal *entry_vals = lc ? arena_alloc(arena, sizeof(*entry_vals) * lc) : NULL;
@@ -768,9 +803,20 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
         uint32_t lid = fn->params[pi].local_id, w = 0; int sgn = 0, ib = 0; uint64_t al = 0;
         const char *ps = vir_fmt(arena, "v_%s", fn->params[pi].name);
         if (lid < lc && vir_array_info(fn->params[pi].type, &al, &w, &sgn, &ib)) {
-            entry_vals[lid] = (VirVal){ .sym = ps, .width = w, .is_signed = sgn, .is_bool = ib,
-                                        .is_array = 1, .array_len = al, .valid = 1 };
-            strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", ps, vir_arr_sort_str(arena, w, ib)));
+            if (al <= VIR_SCALAR_ARR_MAX) {
+                VirVal av = { .sym = ps, .width = w, .is_signed = sgn, .is_bool = ib,
+                              .is_array = 1, .is_scalar_arr = 1, .array_len = al, .valid = 1 };
+                for (uint64_t k = 0; k < al; ++k) {
+                    av.elems[k] = vir_fmt(arena, "%s__el%llu", ps, (unsigned long long)k);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)",
+                                                av.elems[k], vir_sort_str(arena, mode, w, ib)));
+                }
+                entry_vals[lid] = av;
+            } else {
+                entry_vals[lid] = (VirVal){ .sym = ps, .width = w, .is_signed = sgn, .is_bool = ib,
+                                            .is_array = 1, .array_len = al, .valid = 1 };
+                strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", ps, vir_arr_sort_str(arena, w, ib)));
+            }
             continue;
         }
         if (lid >= lc || !vir_scalar_info(fn->params[pi].type, &w, &sgn, &ib)) {
@@ -893,6 +939,29 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 if (!all_ok) continue;
                 if (same) {
                     vals[li] = first;
+                } else if (first.is_scalar_arr) {
+                    VirVal mv = first;
+                    mv.sym = vir_fmt(arena, "_s%u", seq++);
+                    for (uint64_t k = 0; k < first.array_len; ++k) {
+                        int esame = 1;
+                        for (uint32_t e = 1; e < ec; ++e)
+                            if (strcmp(in_edges[bi][e].vals[li].elems[k], first.elems[k]) != 0) { esame = 0; break; }
+                        if (esame) { mv.elems[k] = first.elems[k]; continue; }
+                        const char *en = vir_fmt(arena, "_ae%u", aseq++);
+                        char *mb = NULL; size_t msz = 0;
+                        FILE *mf = open_memstream(&mb, &msz);
+                        fprintf(mf, "(define-fun %s () %s ", en, vir_sort_str(arena, mode, first.width, first.is_bool));
+                        for (uint32_t e = 0; e + 1 < ec; ++e)
+                            fprintf(mf, "(ite %s %s ", in_edges[bi][e].pc, in_edges[bi][e].vals[li].elems[k]);
+                        fputs(in_edges[bi][ec - 1].vals[li].elems[k], mf);
+                        for (uint32_t e = 0; e + 1 < ec; ++e) fputc(')', mf);
+                        fputc(')', mf);
+                        fclose(mf);
+                        strarr_push(&decls, arena_strdup(arena, mb));
+                        free(mb);
+                        mv.elems[k] = en;
+                    }
+                    vals[li] = mv;
                 } else {
                     const char *mn = vir_fmt(arena, "_s%u", seq++);
                     char *mb = NULL; size_t msz = 0;
@@ -949,6 +1018,17 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 int is_arr = vir_array_info(fn->locals[li].type, &alen, &w, &sgn, &ib);
                 if (!is_arr) vir_scalar_info(fn->locals[li].type, &w, &sgn, &ib);
                 const char *hv = vir_fmt(arena, "_lhv%u", seq++);
+                if (is_arr && alen <= VIR_SCALAR_ARR_MAX) {
+                    VirVal av = { .sym = hv, .width = w, .is_signed = sgn, .is_bool = ib,
+                                  .is_array = 1, .is_scalar_arr = 1, .array_len = alen, .valid = 1 };
+                    for (uint64_t k = 0; k < alen; ++k) {
+                        av.elems[k] = vir_fmt(arena, "%s__el%llu", hv, (unsigned long long)k);
+                        strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)",
+                                                    av.elems[k], vir_sort_str(arena, mode, w, ib)));
+                    }
+                    vals[li] = av;
+                    continue;
+                }
                 strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", hv,
                                             is_arr ? vir_arr_sort_str(arena, w, ib)
                                                    : vir_sort_str(arena, mode, w, ib)));
@@ -1020,10 +1100,33 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                        in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_vals, vals,
                        vir_fmt(arena, "(bvult %s (_ bv%llu 64))", idx64, (unsigned long long)vals[al].array_len),
                        pc_assume);
-                const char *rs = vir_fmt(arena, "_s%u", seq++);
-                strarr_push(&decls, vir_fmt(arena, "(define-fun %s () %s (select %s %s))",
-                                            rs, vir_sort_str(arena, mode, vals[al].width, vals[al].is_bool),
-                                            vals[al].sym, idx64));
+                const char *rs = NULL;
+                if (vals[al].is_scalar_arr) {
+                    const MirSymExpr *ix = &in->src_path.projs[0].index_expr;
+                    if (ix->kind == MIR_SYM_CONST && ix->value >= 0 && (uint64_t)ix->value < vals[al].array_len) {
+                        rs = vals[al].elems[(uint64_t)ix->value];
+                    } else {
+                        rs = vir_fmt(arena, "_s%u", seq++);
+                        char *eb = NULL; size_t esz = 0;
+                        FILE *ef = open_memstream(&eb, &esz);
+                        fprintf(ef, "(define-fun %s () %s ", rs,
+                                vir_sort_str(arena, mode, vals[al].width, vals[al].is_bool));
+                        for (uint64_t k = 0; k + 1 < vals[al].array_len; ++k)
+                            fprintf(ef, "(ite (= %s (_ bv%llu 64)) %s ",
+                                    idx64, (unsigned long long)k, vals[al].elems[k]);
+                        fputs(vals[al].elems[vals[al].array_len - 1], ef);
+                        for (uint64_t k = 0; k + 1 < vals[al].array_len; ++k) fputc(')', ef);
+                        fputc(')', ef);
+                        fclose(ef);
+                        strarr_push(&decls, arena_strdup(arena, eb));
+                        free(eb);
+                    }
+                } else {
+                    rs = vir_fmt(arena, "_s%u", seq++);
+                    strarr_push(&decls, vir_fmt(arena, "(define-fun %s () %s (select %s %s))",
+                                                rs, vir_sort_str(arena, mode, vals[al].width, vals[al].is_bool),
+                                                vals[al].sym, idx64));
+                }
                 vals[in->dst_local] = (VirVal){ .sym = rs, .width = vals[al].width,
                                                 .is_signed = vals[al].is_signed, .is_bool = vals[al].is_bool, .valid = 1 };
                 continue;
@@ -1042,10 +1145,27 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                        vir_fmt(arena, "(bvult %s (_ bv%llu 64))", idx64, (unsigned long long)vals[al].array_len),
                        pc_assume);
                 const char *ns = vir_fmt(arena, "_s%u", seq++);
-                strarr_push(&decls, vir_fmt(arena, "(define-fun %s () %s (store %s %s %s))",
-                                            ns, vir_arr_sort_str(arena, vals[al].width, vals[al].is_bool),
-                                            vals[al].sym, idx64, vals[in->src_path.root_local].sym));
-                vals[al].sym = ns;
+                if (vals[al].is_scalar_arr) {
+                    const MirSymExpr *ix = &in->dst_path.projs[0].index_expr;
+                    const char *vsym = vals[in->src_path.root_local].sym;
+                    if (ix->kind == MIR_SYM_CONST && ix->value >= 0 && (uint64_t)ix->value < vals[al].array_len) {
+                        vals[al].elems[(uint64_t)ix->value] = vsym;
+                    } else {
+                        for (uint64_t k = 0; k < vals[al].array_len; ++k) {
+                            const char *en = vir_fmt(arena, "_ae%u", aseq++);
+                            strarr_push(&decls, vir_fmt(arena, "(define-fun %s () %s (ite (= %s (_ bv%llu 64)) %s %s))",
+                                                        en, vir_sort_str(arena, mode, vals[al].width, vals[al].is_bool),
+                                                        idx64, (unsigned long long)k, vsym, vals[al].elems[k]));
+                            vals[al].elems[k] = en;
+                        }
+                    }
+                    vals[al].sym = ns;
+                } else {
+                    strarr_push(&decls, vir_fmt(arena, "(define-fun %s () %s (store %s %s %s))",
+                                                ns, vir_arr_sort_str(arena, vals[al].width, vals[al].is_bool),
+                                                vals[al].sym, idx64, vals[in->src_path.root_local].sym));
+                    vals[al].sym = ns;
+                }
                 continue;
             }
 
@@ -1443,7 +1563,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         post_syms[pi] = vals[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, mode, &ev, &evc, &es, &esc);
+                build_env_subst_ex(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, vals, mode, &ev, &evc, &es, &esc);
                 DxNode *ens = (fn->contracts_ast_mode == (mode == VIR_ARITH_MATH_INT) && fn->ens_ast)
                                   ? fn->ens_ast : NULL;
                 int esc_err = 0;
@@ -1480,7 +1600,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         post_syms[pi] = vals[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, mode, &ev, &evc, &es, &esc);
+                build_env_subst_ex(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, vals, mode, &ev, &evc, &es, &esc);
                 DxNode *ens_ok = NULL; int esc_err = 0;
                 if (!dx_parse_and_check(arena, mod, fn->ensures_ok_expr, ev, evc,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_ok, NULL, &esc_err, err_buf, err_cap)) {
@@ -1521,7 +1641,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         post_syms[pi] = vals[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, mode, &ev, &evc, &es, &esc);
+                build_env_subst_ex(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, vals, mode, &ev, &evc, &es, &esc);
                 DxNode *ens_err = NULL; int esc_err = 0;
                 if (!dx_parse_and_check(arena, mod, fn->ensures_err_expr, ev, evc,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_err, NULL, &esc_err, err_buf, err_cap)) {
@@ -1763,9 +1883,15 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
         uint32_t lid = fn->params[pi].local_id, w = 0; int s = 0, b = 0; uint64_t al = 0;
         if (lid < lc && vir_array_info(fn->params[pi].type, &al, &w, &s, &b)) {
-            entry_env[lid] = (VirVal){ .sym = vir_fmt(arena, "v_%s", fn->params[pi].name),
-                                       .width = w, .is_signed = s, .is_bool = b,
-                                       .is_array = 1, .array_len = al, .valid = 1 };
+            const char *ps = vir_fmt(arena, "v_%s", fn->params[pi].name);
+            VirVal av = { .sym = ps, .width = w, .is_signed = s, .is_bool = b,
+                          .is_array = 1, .is_scalar_arr = (al <= VIR_SCALAR_ARR_MAX),
+                          .array_len = al, .valid = 1 };
+            if (av.is_scalar_arr) {
+                for (uint64_t k = 0; k < al; ++k)
+                    av.elems[k] = vir_fmt(arena, "%s__el%llu", ps, (unsigned long long)k);
+            }
+            entry_env[lid] = av;
             continue;
         }
         if (lid >= lc || !vir_scalar_info(fn->params[pi].type, &w, &s, &b)) {
@@ -1823,7 +1949,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
     memset(pcnt, 0, sizeof(*pcnt) * nb);
     memset(pcap, 0, sizeof(*pcap) * nb);
 
-    uint32_t seq = 0;
+    uint32_t seq = 0, aseq = 0;
 
     for (uint32_t oi = 0; oi < n_ord; ++oi) {
         uint32_t bi = order[oi];
@@ -1857,9 +1983,23 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     if (strcmp(ev.sym, f.sym) != 0) same = 0;
                 }
                 if (!ok) continue;
-                env[li] = same ? f : (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
-                                               .width = f.width, .is_signed = f.is_signed, .is_bool = f.is_bool,
-                                               .is_array = f.is_array, .array_len = f.array_len, .valid = 1 };
+                if (same) {
+                    env[li] = f;
+                } else if (f.is_scalar_arr) {
+                    VirVal mv = f;
+                    mv.sym = vir_fmt(arena, "_s%u", seq++);
+                    for (uint64_t k = 0; k < f.array_len; ++k) {
+                        int esame = 1;
+                        for (uint32_t e = 1; e < pcnt[bi]; ++e)
+                            if (strcmp(preds[bi][e].vals[li].elems[k], f.elems[k]) != 0) { esame = 0; break; }
+                        mv.elems[k] = esame ? f.elems[k] : vir_fmt(arena, "_ae%u", aseq++);
+                    }
+                    env[li] = mv;
+                } else {
+                    env[li] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
+                                        .width = f.width, .is_signed = f.is_signed, .is_bool = f.is_bool,
+                                        .is_array = f.is_array, .array_len = f.array_len, .valid = 1 };
+                }
             }
         }
 
@@ -1892,9 +2032,15 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 uint32_t w = 0; int s = 0, b = 0; uint64_t alen = 0;
                 int is_arr = vir_array_info(fn->locals[li].type, &alen, &w, &s, &b);
                 if (!is_arr) vir_scalar_info(fn->locals[li].type, &w, &s, &b);
-                env[li] = (VirVal){ .sym = vir_fmt(arena, "_lhv%u", seq++),
-                                    .width = w, .is_signed = s, .is_bool = b,
-                                    .is_array = is_arr, .array_len = alen, .valid = 1 };
+                const char *hv = vir_fmt(arena, "_lhv%u", seq++);
+                VirVal av = { .sym = hv, .width = w, .is_signed = s, .is_bool = b,
+                              .is_array = is_arr, .is_scalar_arr = (is_arr && alen <= VIR_SCALAR_ARR_MAX),
+                              .array_len = alen, .valid = 1 };
+                if (av.is_scalar_arr) {
+                    for (uint64_t k = 0; k < alen; ++k)
+                        av.elems[k] = vir_fmt(arena, "%s__el%llu", hv, (unsigned long long)k);
+                }
+                env[li] = av;
             }
             pc = vir_fmt(arena, "_linv%u", seq++);
             assume |= VIR_ASSUME_LOOP_INV;
@@ -1942,9 +2088,17 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
                        in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env,
                        vir_fmt(arena, "(bvult %s (_ bv%llu 64))", idx64, (unsigned long long)env[al].array_len), assume);
-                env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
-                                               .width = env[al].width, .is_signed = env[al].is_signed,
-                                               .is_bool = env[al].is_bool, .valid = 1 };
+                if (env[al].is_scalar_arr && in->src_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
+                    in->src_path.projs[0].index_expr.value >= 0 &&
+                    (uint64_t)in->src_path.projs[0].index_expr.value < env[al].array_len) {
+                    env[in->dst_local] = (VirVal){ .sym = env[al].elems[(uint64_t)in->src_path.projs[0].index_expr.value],
+                                                   .width = env[al].width, .is_signed = env[al].is_signed,
+                                                   .is_bool = env[al].is_bool, .valid = 1 };
+                } else {
+                    env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
+                                                   .width = env[al].width, .is_signed = env[al].is_signed,
+                                                   .is_bool = env[al].is_bool, .valid = 1 };
+                }
                 continue;
             }
             if (idx_st) {
@@ -1960,7 +2114,16 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
                        in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env,
                        vir_fmt(arena, "(bvult %s (_ bv%llu 64))", idx64, (unsigned long long)env[al].array_len), assume);
-                env[al].sym = vir_fmt(arena, "_s%u", seq++);
+                const char *ns = vir_fmt(arena, "_s%u", seq++);
+                if (env[al].is_scalar_arr) {
+                    const MirSymExpr *ix = &in->dst_path.projs[0].index_expr;
+                    if (ix->kind == MIR_SYM_CONST && ix->value >= 0 && (uint64_t)ix->value < env[al].array_len)
+                        env[al].elems[(uint64_t)ix->value] = env[in->src_path.root_local].sym;
+                    else
+                        for (uint64_t k = 0; k < env[al].array_len; ++k)
+                            env[al].elems[k] = vir_fmt(arena, "_ae%u", aseq++);
+                }
+                env[al].sym = ns;
                 continue;
             }
             if (in->op == MIR_OP_NOP || in->op == MIR_OP_END_SCOPE) continue;
@@ -2154,7 +2317,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         post_syms[pi] = env[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst(arena, fn, entry_env, 0, rsym, vr, post_syms, mode, &ev, &evc, &es, &esc);
+                build_env_subst_ex(arena, fn, entry_env, 0, rsym, vr, post_syms, env, mode, &ev, &evc, &es, &esc);
                 DxNode *ens = (fn->contracts_ast_mode == (mode == VIR_ARITH_MATH_INT) && fn->ens_ast)
                                   ? fn->ens_ast : NULL;
                 int esc_err = 0;
@@ -2190,7 +2353,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         post_syms[pi] = env[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst(arena, fn, entry_env, 0, rsym, vr, post_syms, mode, &ev, &evc, &es, &esc);
+                build_env_subst_ex(arena, fn, entry_env, 0, rsym, vr, post_syms, env, mode, &ev, &evc, &es, &esc);
                 DxNode *ens_ok = NULL; int esc_err = 0;
                 if (!dx_parse_and_check(arena, mod, fn->ensures_ok_expr, ev, evc,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_ok, NULL, &esc_err, err_buf, err_cap)) {
@@ -2228,7 +2391,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         post_syms[pi] = env[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst(arena, fn, entry_env, 0, rsym, vr, post_syms, mode, &ev, &evc, &es, &esc);
+                build_env_subst_ex(arena, fn, entry_env, 0, rsym, vr, post_syms, env, mode, &ev, &evc, &es, &esc);
                 DxNode *ens_err = NULL; int esc_err = 0;
                 if (!dx_parse_and_check(arena, mod, fn->ensures_err_expr, ev, evc,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_err, NULL, &esc_err, err_buf, err_cap)) {
@@ -2419,13 +2582,25 @@ VirValidateStatus vir_validate_manifest(const VirObligation *expected,
     return VIR_VAL_OK;
 }
 
+static const char *vir_select_logic(const VirFunc *vf, const char *extra_pred) {
+    if (vf->mode != VIR_ARITH_MATH_INT)
+        return vf->uses_arrays ? "QF_ABV" : "QF_BV";
+    if (extra_pred && (strstr(extra_pred, "(* ") || strstr(extra_pred, "(div ") || strstr(extra_pred, "(mod ")))
+        return "QF_NIA";
+    for (uint32_t i = 0; i < vf->decl_count; ++i) {
+        const char *d = vf->decls[i];
+        if (d && (strstr(d, "(* ") || strstr(d, "(div ") || strstr(d, "(mod ")))
+            return "QF_NIA";
+    }
+    return "QF_LIA";
+}
+
 char *vir_emit_smt2_obligation(Arena *arena, const VirFunc *vf, const VirObligation *ob) {
     char *buf = NULL;
     size_t sz = 0;
     FILE *f = open_memstream(&buf, &sz);
     if (!f) return arena_strdup(arena, "");
-    fprintf(f, "(set-logic %s)\n",
-            vf->mode == VIR_ARITH_MATH_INT ? "QF_LIA" : (vf->uses_arrays ? "QF_ABV" : "QF_BV"));
+    fprintf(f, "(set-logic %s)\n", vir_select_logic(vf, ob->predicate));
     uint32_t dlim = vf->decl_count;
     if (ob->assumption_mask == VIR_ASSUME_NONE && ob->inst_idx >= 1000u && vf->req_decl_count > 0)
         dlim = vf->req_decl_count - 1u; /* check @requires definedness BEFORE asserting @requires */
@@ -2458,8 +2633,7 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
         char *buf = NULL; size_t sz = 0;
         FILE *sf = open_memstream(&buf, &sz);
         if (sf) {
-            fprintf(sf, "(set-logic %s)\n",
-                    vf.mode == VIR_ARITH_MATH_INT ? "QF_LIA" : (vf.uses_arrays ? "QF_ABV" : "QF_BV"));
+            fprintf(sf, "(set-logic %s)\n", vir_select_logic(&vf, NULL));
             for (uint32_t i = 0; i < vf.req_decl_count; ++i)
                 fprintf(sf, "%s\n", vf.decls[i]);
             fputs("(check-sat)\n", sf);

@@ -896,6 +896,28 @@ void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
         DxSort idx_s = (n->rhs->sort.kind == DX_SORT_INT)
                            ? (DxSort){ .kind = DX_SORT_INT }
                            : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        const DxNode *arr_sub = (n->lhs && n->lhs->kind == DX_VAR && !n->lhs->is_raw_smt)
+                                    ? find_subst(n->lhs->name, substs, subst_count) : NULL;
+        if (arr_sub && arr_sub->arr_elems && arr_sub->arr_len > 0) {
+            if (n->rhs->kind == DX_INT && n->rhs->uval < arr_sub->arr_len) {
+                fputs(arr_sub->arr_elems[n->rhs->uval], f);
+                break;
+            }
+            char *ibuf = NULL; size_t isz = 0;
+            FILE *imf = open_memstream(&ibuf, &isz);
+            dx_emit_smt_as(imf, n->rhs, idx_s, var_prefix, substs, subst_count);
+            fclose(imf);
+            for (uint64_t k = 0; k + 1 < arr_sub->arr_len; ++k) {
+                if (idx_s.kind == DX_SORT_INT)
+                    fprintf(f, "(ite (= %s %llu) %s ", ibuf, (unsigned long long)k, arr_sub->arr_elems[k]);
+                else
+                    fprintf(f, "(ite (= %s (_ bv%llu 64)) %s ", ibuf, (unsigned long long)k, arr_sub->arr_elems[k]);
+            }
+            fputs(arr_sub->arr_elems[arr_sub->arr_len - 1], f);
+            for (uint64_t k = 0; k + 1 < arr_sub->arr_len; ++k) fputc(')', f);
+            free(ibuf);
+            break;
+        }
         fputs("(select ", f);
         dx_emit_smt(f, n->lhs, var_prefix, substs, subst_count);
         fputc(' ', f);
@@ -1100,6 +1122,12 @@ static char *dx_fmt_arena(Arena *arena, const char *fmt, ...) {
 
 static void dx_push_def(Arena *arena, DxDefinedOb **arr, uint32_t *cnt, uint32_t *cap,
                         const char *pred, const char *kind, const char *desc, const char *guard) {
+    const char *eff_g = (guard && guard[0]) ? guard : "true";
+    for (uint32_t i = 0; i < *cnt; ++i) {
+        if (!strcmp((*arr)[i].smt_pred, pred) && !strcmp((*arr)[i].guard_smt, eff_g) &&
+            !strcmp((*arr)[i].kind, kind))
+            return;
+    }
     if (*cnt == *cap) {
         uint32_t nc = *cap ? *cap * 2 : 8;
         DxDefinedOb *g = arena_alloc(arena, sizeof(*g) * nc);
@@ -1109,7 +1137,7 @@ static void dx_push_def(Arena *arena, DxDefinedOb **arr, uint32_t *cnt, uint32_t
     }
     (*arr)[(*cnt)++] = (DxDefinedOb){
         .smt_pred = pred, .kind = kind, .desc = desc,
-        .guard_smt = (guard && guard[0]) ? guard : "true"
+        .guard_smt = eff_g
     };
 }
 

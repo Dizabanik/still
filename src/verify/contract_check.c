@@ -138,6 +138,45 @@ static void tfl_push(TrackedFieldList *l, TrackedField tf) {
     l->items[l->count++] = tf;
 }
 
+#define CONTRACT_SCALAR_ARR_MAX 16u
+
+typedef struct {
+    uint32_t local_id;
+    uint32_t elem_off;
+    uint64_t len;
+    const char *name;
+    const char *entry_elems[CONTRACT_SCALAR_ARR_MAX];
+    DxSort elem_sort;
+    int is_param;
+    int is_mut_param;
+} ScalarArr;
+
+typedef struct {
+    ScalarArr *items;
+    uint32_t count;
+    uint32_t cap;
+    uint32_t total_elems;
+} ScalarArrList;
+
+static void sal_push(ScalarArrList *l, ScalarArr sa) {
+    if (l->count == l->cap) {
+        uint32_t nc = l->cap ? l->cap * 2 : 8;
+        ScalarArr *ni = realloc(l->items, sizeof(*ni) * nc);
+        if (!ni) abort();
+        l->items = ni;
+        l->cap = nc;
+    }
+    sa.elem_off = l->total_elems;
+    l->total_elems += (uint32_t)sa.len;
+    l->items[l->count++] = sa;
+}
+
+static int find_scalar_arr(const ScalarArr *sarrs, uint32_t count, uint32_t local_id) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (sarrs[i].local_id == local_id) return (int)i;
+    return -1;
+}
+
 typedef struct {
     const char **items;
     uint32_t count;
@@ -208,6 +247,24 @@ static void substvec_push(SubstVec *v, const char *name, const char *raw_smt, Dx
     v->subs[idx] = (DxSubst){ .name = name, .expr = &v->nodes[idx] };
 }
 
+static void substvec_push_arr(SubstVec *v, const char *name,
+                              const char *const *elems, uint64_t len, DxSort elem_sort) {
+    if (v->count == v->cap) {
+        uint32_t nc = v->cap ? v->cap * 2 : 64;
+        DxSubst *ns = realloc(v->subs, sizeof(*ns) * nc);
+        DxNode *nn = realloc(v->nodes, sizeof(*nn) * nc);
+        if (!ns || !nn) abort();
+        for (uint32_t i = 0; i < v->count; ++i) ns[i].expr = &nn[i];
+        v->subs = ns;
+        v->nodes = nn;
+        v->cap = nc;
+    }
+    uint32_t idx = v->count++;
+    v->nodes[idx] = (DxNode){ .kind = DX_VAR, .name = name, .is_raw_smt = 1, .sort = elem_sort,
+                              .arr_elems = elems, .arr_len = len };
+    v->subs[idx] = (DxSubst){ .name = name, .expr = &v->nodes[idx] };
+}
+
 static void substvec_free(SubstVec *v) {
     free(v->subs); free(v->nodes);
     v->subs = NULL; v->nodes = NULL; v->count = 0; v->cap = 0;
@@ -218,6 +275,7 @@ typedef struct {
     const char *cond;
     SymVal *exit_state;
     SymVal *exit_fields;
+    SymVal *exit_arrs;
     unsigned char *exit_mut_loan;
 } EdgeState;
 
@@ -1776,17 +1834,59 @@ static int dx_refs_all_bound(const DxNode *n, const DxSubst *substs, uint32_t su
     return ok;
 }
 
+static int contract_scalar_arr_info(const MirType *t, uint64_t *len_out, DxSort *elem_sort_out) {
+    if (!t || t->kind != MIR_TY_ARRAY || !t->inner ||
+        t->array_len == 0 || t->array_len > CONTRACT_SCALAR_ARR_MAX)
+        return 0;
+    DxSort es;
+    if (!contract_val_sort(t->inner, &es) ||
+        (es.kind != DX_SORT_BV && es.kind != DX_SORT_BOOL && es.kind != DX_SORT_FLOAT))
+        return 0;
+    if (len_out) *len_out = t->array_len;
+    if (elem_sort_out) *elem_sort_out = es;
+    return 1;
+}
+
+static int contract_arr_all_valid(const SymVal *astate, const ScalarArr *sa) {
+    for (uint64_t k = 0; k < sa->len; ++k)
+        if (!astate[sa->elem_off + k].valid) return 0;
+    return 1;
+}
+
+static const char *const *clone_arr_state_syms(Arena *arena, const SymVal *astate, const ScalarArr *sa) {
+    const char **cp = arena_alloc(arena, sizeof(*cp) * sa->len);
+    for (uint64_t k = 0; k < sa->len; ++k) cp[k] = astate[sa->elem_off + k].sym;
+    return cp;
+}
+
+static const char *const *clone_arr_entry_syms(Arena *arena, const ScalarArr *sa) {
+    const char **cp = arena_alloc(arena, sizeof(*cp) * sa->len);
+    for (uint64_t k = 0; k < sa->len; ++k) cp[k] = sa->entry_elems[k];
+    return cp;
+}
+
 static int build_loop_substs(Arena *arena, uint32_t lc,
                              const NaturalLoop *lp,
                              const SymVal *state,
                              const TrackedField *tfields, uint32_t tf_count,
                              const SymVal *fstate,
+                             const ScalarArr *sarrs, uint32_t sa_count,
+                             const SymVal *astate,
                              const DxNode *target_node,
                              SubstVec *sv_out) {
     sv_out->count = 0;
     for (uint32_t k = 0; k < lp->lvar_cnt; ++k) {
         uint32_t lid = lp->lvar_local_ids[k];
         if (lid >= lc) continue;
+        int sai = find_scalar_arr(sarrs, sa_count, lid);
+        if (sai >= 0) {
+            if (contract_arr_all_valid(astate, &sarrs[sai])) {
+                substvec_push_arr(sv_out, lp->lvars[k].name,
+                                  clone_arr_state_syms(arena, astate, &sarrs[sai]),
+                                  sarrs[sai].len, sarrs[sai].elem_sort);
+            }
+            continue;
+        }
         if (state[lid].valid) {
             const char *cs = coerce_sym_bv(arena, state[lid], lp->lvars[k].sort);
             if (cs) substvec_push(sv_out, lp->lvars[k].name, cs, lp->lvars[k].sort);
@@ -2032,12 +2132,37 @@ static int emit_local_inv(Arena *arena, const MirModule *mod, const MirFunc *fn,
     return all_ok;
 }
 
+static const char *resolve_sym_idx64(Arena *arena, uint32_t lc, const SymVal *state,
+                                     const MirSymExpr *ix) {
+    if (!ix) return NULL;
+    if (ix->kind == MIR_SYM_CONST && ix->value >= 0)
+        return fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)ix->value);
+    if ((ix->kind == MIR_SYM_LOCAL || ix->kind == MIR_SYM_AFFINE) &&
+        ix->local_id < lc && state[ix->local_id].valid) {
+        DxSort u64s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        const char *isym = coerce_sym_bv(arena, state[ix->local_id], u64s);
+        if (!isym) return NULL;
+        if (ix->kind == MIR_SYM_AFFINE) {
+            if (ix->scale != 1)
+                isym = fmt_arena(arena, "(bvmul %s (_ bv%llu 64))",
+                                 isym, (unsigned long long)(uint64_t)ix->scale);
+            if (ix->value != 0)
+                isym = fmt_arena(arena, "(bvadd %s (_ bv%llu 64))",
+                                 isym, (unsigned long long)(uint64_t)ix->value);
+        }
+        return isym;
+    }
+    return NULL;
+}
+
 static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                 FILE *df, Obligation **obs_p, uint32_t *ob_cnt_p, uint32_t *ob_cap_p,
                                 const char *pc_sym, const NaturalLoop *blp,
                                 const SymVal *state,
                                 const TrackedField *tfields, uint32_t tf_count,
                                 const SymVal *fstate,
+                                const ScalarArr *sarrs, uint32_t sa_count,
+                                const SymVal *astate,
                                 int check_total, uint32_t bln, uint32_t col,
                                 char *err_buf, size_t err_cap) {
     uint32_t lc = fn->local_count;
@@ -2056,7 +2181,7 @@ static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFun
     if (blp->kind == LOOP_ANNOTATED) {
         SubstVec bsv = {0};
         if (build_loop_substs(arena, lc, blp, state, tfields, tf_count, fstate,
-                              blp->inv_node, &bsv)) {
+                              sarrs, sa_count, astate, blp->inv_node, &bsv)) {
             DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
             dx_collect_definedness(arena, blp->inv_node, "v_", bsv.subs, bsv.count, "true", &ldefs, &ldcnt);
             for (uint32_t di = 0; di < ldcnt; ++di) {
@@ -2102,7 +2227,7 @@ static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFun
                 SubstVec dsv = {0};
                 if (!blp->entry_dec_smt[di] ||
                     !build_loop_substs(arena, lc, blp, state, tfields, tf_count, fstate,
-                                       blp->dec_tuple.nodes[di], &dsv)) {
+                                       sarrs, sa_count, astate, blp->dec_tuple.nodes[di], &dsv)) {
                     ok_dec = 0;
                 } else {
                     back_smts[di] = dx_to_smt_measure66_str(arena, blp->dec_tuple.nodes[di],
@@ -2856,10 +2981,31 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
     uint32_t pc = fn->param_count;
     DxVarVec pvars_v = {0};
+    ScalarArrList sal = {0};
     int *pvar_valid = pc ? arena_alloc(arena, sizeof(int) * pc) : NULL;
     uint32_t *pvar_dx_idx = pc ? arena_alloc(arena, sizeof(uint32_t) * pc) : NULL;
     for (uint32_t i = 0; i < pc; ++i) {
         DxSort s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        uint64_t sal_len = 0; DxSort sal_es = {0};
+        if (contract_scalar_arr_info(fn->params[i].type, &sal_len, &sal_es)) {
+            pvar_valid[i] = 0;
+            pvar_dx_idx[i] = pvars_v.count;
+            dxvarvec_push(&pvars_v, (DxVar){ .name = fn->params[i].name, .sort = s, .mir_type = fn->params[i].type });
+            ScalarArr sa = {
+                .local_id = fn->params[i].local_id, .len = sal_len, .name = fn->params[i].name,
+                .elem_sort = sal_es, .is_param = 1,
+                .is_mut_param = (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT)
+            };
+            for (uint64_t k = 0; k < sal_len; ++k) {
+                char *es = fmt_arena(arena, "v_%s__el%llu", fn->params[i].name, (unsigned long long)k);
+                sa.entry_elems[k] = es;
+                fprintf(df, "(declare-const %s ", es);
+                dx_emit_sort(df, sal_es);
+                fputs(")\n", df);
+            }
+            sal_push(&sal, sa);
+            continue;
+        }
         if (!contract_val_sort(fn->params[i].type, &s)) {
             pvar_valid[i] = 0;
             pvar_dx_idx[i] = UINT32_MAX;
@@ -3040,6 +3186,24 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         const MirLocal *loc = &fn->locals[li];
         if (loc->is_param || !loc->type) continue;
         const MirType *lt = loc->type;
+        uint64_t sal_len = 0; DxSort sal_es = {0};
+        if (contract_scalar_arr_info(lt, &sal_len, &sal_es)) {
+            ScalarArr sa = {
+                .local_id = li, .len = sal_len, .name = loc->name,
+                .elem_sort = sal_es, .is_param = loc->is_global ? 1 : 0, .is_mut_param = 0
+            };
+            if (loc->is_global) {
+                for (uint64_t k = 0; k < sal_len; ++k) {
+                    char *es = fmt_arena(arena, "_gla%u_%llu", li, (unsigned long long)k);
+                    sa.entry_elems[k] = es;
+                    fprintf(df, "(declare-const %s ", es);
+                    dx_emit_sort(df, sal_es);
+                    fputs(")\n", df);
+                }
+            }
+            sal_push(&sal, sa);
+            continue;
+        }
         if (lt->kind == MIR_TY_ARRAY && lt->inner && lt->inner->kind == MIR_TY_STRUCT &&
             lt->array_len <= 64 && mir_type_has_inv(mod, lt)) {
             const MirStruct *st = mir_find_struct(mod, lt->inner->name);
@@ -3093,6 +3257,17 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     }
     TrackedField *tfields = tfl.items;
     uint32_t tf_count = tfl.count;
+    ScalarArr *sarrs = sal.items;
+    uint32_t sa_count = sal.count;
+    uint32_t sa_elems = sal.total_elems;
+
+    SubstVec req_sv = {0};
+    for (uint32_t si = 0; si < sa_count; ++si) {
+        if (!sarrs[si].is_param || !sarrs[si].name) continue;
+        substvec_push_arr(&req_sv, sarrs[si].name,
+                          clone_arr_entry_syms(arena, &sarrs[si]),
+                          sarrs[si].len, sarrs[si].elem_sort);
+    }
 
     size_t pre_req_decls_len = 0;
     size_t req_decls_len = 0;
@@ -3100,7 +3275,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         fflush(df);
         pre_req_decls_len = dsz;
         fputs("(assert ", df);
-        dx_emit_smt(df, req_node, "v_", NULL, 0);
+        dx_emit_smt(df, req_node, "v_", req_sv.subs, req_sv.count);
         fputs(")\n", df);
         fflush(df);
         req_decls_len = dsz;
@@ -3144,6 +3319,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         if (lc) memset(state, 0, sizeof(*state) * lc);
         SymVal *fstate = tf_count ? arena_alloc(arena, sizeof(*fstate) * tf_count) : NULL;
         if (tf_count) memset(fstate, 0, sizeof(*fstate) * tf_count);
+        SymVal *astate = sa_elems ? arena_alloc(arena, sizeof(*astate) * sa_elems) : NULL;
+        if (sa_elems) memset(astate, 0, sizeof(*astate) * sa_elems);
         unsigned char *mut_loan = lc ? arena_alloc(arena, sizeof(*mut_loan) * lc) : NULL;
         if (lc) memset(mut_loan, 0, lc);
 
@@ -3167,6 +3344,16 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     .sort = tfields[fi].sort,
                     .valid = 1
                 };
+            }
+            for (uint32_t si = 0; si < sa_count; ++si) {
+                if (!sarrs[si].is_param) continue;
+                for (uint64_t k = 0; k < sarrs[si].len; ++k) {
+                    astate[sarrs[si].elem_off + k] = (SymVal){
+                        .sym = sarrs[si].entry_elems[k],
+                        .sort = sarrs[si].elem_sort,
+                        .valid = 1
+                    };
+                }
             }
             /* Assume struct @inv on non-out params and globals at entry (checked at all callers/constructors). */
             for (uint32_t pi = 0; pi < pc; ++pi) {
@@ -3198,6 +3385,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             pc_sym = in_edges[bi][0].cond;
             if (lc) memcpy(state, in_edges[bi][0].exit_state, sizeof(*state) * lc);
             if (tf_count) memcpy(fstate, in_edges[bi][0].exit_fields, sizeof(*fstate) * tf_count);
+            if (sa_elems && in_edges[bi][0].exit_arrs) memcpy(astate, in_edges[bi][0].exit_arrs, sizeof(*astate) * sa_elems);
             if (lc && in_edges[bi][0].exit_mut_loan) memcpy(mut_loan, in_edges[bi][0].exit_mut_loan, lc);
         } else {
             uint32_t ec = in_cnt[bi];
@@ -3269,6 +3457,31 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     fstate[fi] = (SymVal){ .sym = mname, .sort = first.sort, .valid = 1 };
                 }
             }
+            for (uint32_t ai = 0; ai < sa_elems; ++ai) {
+                int all_valid = 1, all_same = 1;
+                SymVal first = in_edges[bi][0].exit_arrs[ai];
+                for (uint32_t ei = 0; ei < ec; ++ei) {
+                    SymVal ev = in_edges[bi][ei].exit_arrs[ai];
+                    if (!ev.valid) { all_valid = 0; break; }
+                    if (ev.sym != first.sym && strcmp(ev.sym, first.sym) != 0) all_same = 0;
+                    if (!dx_sorts_equal(ev.sort, first.sort)) { all_valid = 0; break; }
+                }
+                if (!all_valid) continue;
+                if (all_same) {
+                    astate[ai] = first;
+                } else {
+                    char *mname = fmt_arena(arena, "_am%u", sym_seq++);
+                    fprintf(df, "(define-fun %s () ", mname);
+                    dx_emit_sort(df, first.sort);
+                    fputc(' ', df);
+                    for (uint32_t ei = 0; ei + 1 < ec; ++ei)
+                        fprintf(df, "(ite %s %s ", in_edges[bi][ei].cond, in_edges[bi][ei].exit_arrs[ai].sym);
+                    fputs(in_edges[bi][ec - 1].exit_arrs[ai].sym, df);
+                    for (uint32_t ei = 0; ei + 1 < ec; ++ei) fputc(')', df);
+                    fputs(")\n", df);
+                    astate[ai] = (SymVal){ .sym = mname, .sort = first.sort, .valid = 1 };
+                }
+            }
         }
 
         /* Loop header handling:
@@ -3287,7 +3500,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             } else if (lp->kind == LOOP_ANNOTATED) {
                 uint32_t hdr_ln = blk->term.line ? blk->term.line : fn->line;
                 SubstVec pre_sv = {0};
-                if (build_loop_substs(arena, lc, lp, state, tfields, tf_count, fstate, lp->inv_node, &pre_sv)) {
+                if (build_loop_substs(arena, lc, lp, state, tfields, tf_count, fstate,
+                                      sarrs, sa_count, astate, lp->inv_node, &pre_sv)) {
                     DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
                     dx_collect_definedness(arena, lp->inv_node, "v_", pre_sv.subs, pre_sv.count, "true", &ldefs, &ldcnt);
                     for (uint32_t di = 0; di < ldcnt; ++di) {
@@ -3339,6 +3553,17 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         fstate[fi] = (SymVal){ .sym = lfv, .sort = tfields[fi].sort, .valid = 1 };
                     }
                 }
+                for (uint32_t si = 0; si < sa_count; ++si) {
+                    if (sarrs[si].local_id < lc && lp->mod_locals[sarrs[si].local_id]) {
+                        for (uint64_t k = 0; k < sarrs[si].len; ++k) {
+                            char *lav = fmt_arena(arena, "_lav%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", lav);
+                            dx_emit_sort(df, sarrs[si].elem_sort);
+                            fputs(")\n", df);
+                            astate[sarrs[si].elem_off + k] = (SymVal){ .sym = lav, .sort = sarrs[si].elem_sort, .valid = 1 };
+                        }
+                    }
+                }
                 for (uint32_t li = 0; li < lc; ++li) {
                     if (lp->mod_locals[li] && mir_type_has_inv(mod, fn->locals[li].type))
                         emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
@@ -3346,7 +3571,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                        1, hdr_ln, blk->term.col, "loop havoc");
                 }
                 SubstVec hdr_sv = {0};
-                if (build_loop_substs(arena, lc, lp, state, tfields, tf_count, fstate, lp->inv_node, &hdr_sv)) {
+                if (build_loop_substs(arena, lc, lp, state, tfields, tf_count, fstate,
+                                      sarrs, sa_count, astate, lp->inv_node, &hdr_sv)) {
                     char *inv_hdr = dx_to_smt_str(arena, lp->inv_node, hdr_sv.subs, hdr_sv.count);
                     char *hpc = fmt_arena(arena, "_linv%u", sym_seq++);
                     fprintf(df, "(define-fun %s () Bool (and %s %s))\n", hpc, pc_sym, inv_hdr);
@@ -3358,7 +3584,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     for (uint32_t di = 0; di < lp->dec_tuple.count; ++di) {
                         SubstVec dec_sv = {0};
                         if (build_loop_substs(arena, lc, lp, state, tfields, tf_count, fstate,
-                                              lp->dec_tuple.nodes[di], &dec_sv)) {
+                                              sarrs, sa_count, astate, lp->dec_tuple.nodes[di], &dec_sv)) {
                             lp->entry_dec_smt[di] = dx_to_smt_measure66_str(arena, lp->dec_tuple.nodes[di],
                                                                             dec_sv.subs, dec_sv.count);
                         } else {
@@ -3398,6 +3624,17 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         dx_emit_sort(df, tfields[fi].sort);
                         fputs(")\n", df);
                         fstate[fi] = (SymVal){ .sym = lfv, .sort = tfields[fi].sort, .valid = 1 };
+                    }
+                }
+                for (uint32_t si = 0; si < sa_count; ++si) {
+                    if (sarrs[si].local_id < lc && lp->mod_locals[sarrs[si].local_id]) {
+                        for (uint64_t k = 0; k < sarrs[si].len; ++k) {
+                            char *lav = fmt_arena(arena, "_lau%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", lav);
+                            dx_emit_sort(df, sarrs[si].elem_sort);
+                            fputs(")\n", df);
+                            astate[sarrs[si].elem_off + k] = (SymVal){ .sym = lav, .sort = sarrs[si].elem_sort, .valid = 1 };
+                        }
                     }
                 }
             }
@@ -3611,13 +3848,50 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     cand_proved[flat_i] = 1;
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
                     int tf_idx = -1;
+                    int sa_src = -1;
                     if (in->has_src_path && in->src_path.proj_count == 1 &&
                         in->src_path.projs[0].kind == MIR_PROJ_FIELD) {
                         tf_idx = find_tracked_field(tfields, tf_count,
                                                     in->src_path.root_local,
                                                     in->src_path.projs[0].field_index);
+                    } else if (in->has_src_path && in->src_path.proj_count == 1 &&
+                               in->src_path.projs[0].kind == MIR_PROJ_INDEX) {
+                        sa_src = find_scalar_arr(sarrs, sa_count, in->src_path.root_local);
                     }
-                    if (tf_idx >= 0 && fstate[tf_idx].valid) {
+                    if (sa_src >= 0) {
+                        const ScalarArr *sa = &sarrs[sa_src];
+                        const MirSymExpr *ix = &in->src_path.projs[0].index_expr;
+                        DxSort ds;
+                        int has_ds = contract_val_sort(fn->locals[in->dst_local].type, &ds);
+                        if (ix->kind == MIR_SYM_CONST && ix->value >= 0 && (uint64_t)ix->value < sa->len) {
+                            SymVal ev = astate[sa->elem_off + (uint64_t)ix->value];
+                            const char *c = (ev.valid && has_ds) ? coerce_sym_bv(arena, ev, ds) : NULL;
+                            state[in->dst_local] = c ? (SymVal){ .sym = c, .sort = ds, .valid = 1 }
+                                                     : (SymVal){ .valid = 0 };
+                        } else if (contract_arr_all_valid(astate, sa) && has_ds) {
+                            const char *isym = resolve_sym_idx64(arena, lc, state, ix);
+                            if (isym) {
+                                char *an = fmt_arena(arena, "_ar%u", sym_seq++);
+                                fprintf(df, "(define-fun %s () ", an);
+                                dx_emit_sort(df, sa->elem_sort);
+                                fputc(' ', df);
+                                for (uint64_t k = 0; k + 1 < sa->len; ++k)
+                                    fprintf(df, "(ite (= %s (_ bv%llu 64)) %s ",
+                                            isym, (unsigned long long)k, astate[sa->elem_off + k].sym);
+                                fputs(astate[sa->elem_off + sa->len - 1].sym, df);
+                                for (uint64_t k = 0; k + 1 < sa->len; ++k) fputc(')', df);
+                                fputs(")\n", df);
+                                SymVal av = { .sym = an, .sort = sa->elem_sort, .valid = 1 };
+                                const char *c = coerce_sym_bv(arena, av, ds);
+                                state[in->dst_local] = c ? (SymVal){ .sym = c, .sort = ds, .valid = 1 }
+                                                         : (SymVal){ .valid = 0 };
+                            } else {
+                                state[in->dst_local].valid = 0;
+                            }
+                        } else {
+                            state[in->dst_local].valid = 0;
+                        }
+                    } else if (tf_idx >= 0 && fstate[tf_idx].valid) {
                         DxSort ds;
                         SymVal sv = fstate[tf_idx];
                         if (contract_val_sort(fn->locals[in->dst_local].type, &ds)) {
@@ -3663,8 +3937,25 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             if (si >= 0) fstate[fi] = fstate[si];
                             else fstate[fi].valid = 0;
                         }
+                        int dsa = find_scalar_arr(sarrs, sa_count, in->dst_local);
+                        int ssa = find_scalar_arr(sarrs, sa_count, in->src_path.root_local);
+                        if (dsa >= 0) {
+                            if (ssa >= 0 && sarrs[dsa].len == sarrs[ssa].len &&
+                                dx_sorts_equal(sarrs[dsa].elem_sort, sarrs[ssa].elem_sort)) {
+                                for (uint64_t k = 0; k < sarrs[dsa].len; ++k)
+                                    astate[sarrs[dsa].elem_off + k] = astate[sarrs[ssa].elem_off + k];
+                            } else {
+                                for (uint64_t k = 0; k < sarrs[dsa].len; ++k)
+                                    astate[sarrs[dsa].elem_off + k].valid = 0;
+                            }
+                        }
                     } else {
                         mut_loan[in->dst_local] = 0;
+                        int dsa = find_scalar_arr(sarrs, sa_count, in->dst_local);
+                        if (dsa >= 0) {
+                            for (uint64_t k = 0; k < sarrs[dsa].len; ++k)
+                                astate[sarrs[dsa].elem_off + k].valid = 0;
+                        }
                     }
                 }
                 break;
@@ -3722,10 +4013,39 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                 } else if (in->has_dst_path && in->dst_path.proj_count == 1 &&
                            in->dst_path.projs[0].kind == MIR_PROJ_INDEX) {
-                    if (in->dst_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
-                        in->dst_path.projs[0].index_expr.value >= 0 &&
-                        in->has_src_path && in->src_path.proj_count == 0 &&
-                        in->src_path.root_local < lc) {
+                    int dsa = find_scalar_arr(sarrs, sa_count, in->dst_path.root_local);
+                    if (dsa >= 0) {
+                        const ScalarArr *sa = &sarrs[dsa];
+                        const MirSymExpr *ix = &in->dst_path.projs[0].index_expr;
+                        const char *vsym = NULL;
+                        if (in->has_src_path && in->src_path.proj_count == 0 &&
+                            in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
+                            vsym = coerce_sym_bv(arena, state[in->src_path.root_local], sa->elem_sort);
+                        }
+                        if (ix->kind == MIR_SYM_CONST && ix->value >= 0 && (uint64_t)ix->value < sa->len) {
+                            astate[sa->elem_off + (uint64_t)ix->value] =
+                                vsym ? (SymVal){ .sym = vsym, .sort = sa->elem_sort, .valid = 1 }
+                                     : (SymVal){ .valid = 0 };
+                        } else {
+                            const char *isym = vsym ? resolve_sym_idx64(arena, lc, state, ix) : NULL;
+                            for (uint64_t k = 0; k < sa->len; ++k) {
+                                SymVal prev = astate[sa->elem_off + k];
+                                if (isym && prev.valid) {
+                                    char *aw = fmt_arena(arena, "_aw%u", sym_seq++);
+                                    fprintf(df, "(define-fun %s () ", aw);
+                                    dx_emit_sort(df, sa->elem_sort);
+                                    fprintf(df, " (ite (= %s (_ bv%llu 64)) %s %s))\n",
+                                            isym, (unsigned long long)k, vsym, prev.sym);
+                                    astate[sa->elem_off + k] = (SymVal){ .sym = aw, .sort = sa->elem_sort, .valid = 1 };
+                                } else {
+                                    astate[sa->elem_off + k].valid = 0;
+                                }
+                            }
+                        }
+                    } else if (in->dst_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
+                               in->dst_path.projs[0].index_expr.value >= 0 &&
+                               in->has_src_path && in->src_path.proj_count == 0 &&
+                               in->src_path.root_local < lc) {
                         uint64_t ei = (uint64_t)in->dst_path.projs[0].index_expr.value;
                         for (uint32_t fi = 0; fi < tf_count; ++fi) {
                             if (tfields[fi].local_id != in->dst_path.root_local ||
@@ -3762,6 +4082,24 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                                         tfields[fi].field_idx);
                             if (si >= 0) fstate[fi] = fstate[si];
                             else fstate[fi].valid = 0;
+                        }
+                        int dsa = find_scalar_arr(sarrs, sa_count, dl);
+                        int ssa = find_scalar_arr(sarrs, sa_count, in->src_path.root_local);
+                        if (dsa >= 0) {
+                            if (ssa >= 0 && sarrs[dsa].len == sarrs[ssa].len &&
+                                dx_sorts_equal(sarrs[dsa].elem_sort, sarrs[ssa].elem_sort)) {
+                                for (uint64_t k = 0; k < sarrs[dsa].len; ++k)
+                                    astate[sarrs[dsa].elem_off + k] = astate[sarrs[ssa].elem_off + k];
+                            } else {
+                                for (uint64_t k = 0; k < sarrs[dsa].len; ++k)
+                                    astate[sarrs[dsa].elem_off + k].valid = 0;
+                            }
+                        }
+                    } else {
+                        int dsa = find_scalar_arr(sarrs, sa_count, dl);
+                        if (dsa >= 0) {
+                            for (uint64_t k = 0; k < sarrs[dsa].len; ++k)
+                                astate[sarrs[dsa].elem_off + k].valid = 0;
                         }
                     }
                 }
@@ -4107,7 +4445,35 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         }
                     } else if (in->dst_path.proj_count == 1 &&
                                in->dst_path.projs[0].kind == MIR_PROJ_INDEX) {
-                        if (in->dst_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
+                        int dsa = find_scalar_arr(sarrs, sa_count, gl);
+                        if (dsa >= 0) {
+                            const ScalarArr *sa = &sarrs[dsa];
+                            const MirSymExpr *ix = &in->dst_path.projs[0].index_expr;
+                            const char *vsym = (in->has_src_path && in->src_path.proj_count == 0 &&
+                                                in->src_path.root_local < lc && state[in->src_path.root_local].valid)
+                                                   ? coerce_sym_bv(arena, state[in->src_path.root_local], sa->elem_sort)
+                                                   : NULL;
+                            if (ix->kind == MIR_SYM_CONST && ix->value >= 0 && (uint64_t)ix->value < sa->len) {
+                                astate[sa->elem_off + (uint64_t)ix->value] =
+                                    vsym ? (SymVal){ .sym = vsym, .sort = sa->elem_sort, .valid = 1 }
+                                         : (SymVal){ .valid = 0 };
+                            } else {
+                                const char *isym = vsym ? resolve_sym_idx64(arena, lc, state, ix) : NULL;
+                                for (uint64_t k = 0; k < sa->len; ++k) {
+                                    SymVal prev = astate[sa->elem_off + k];
+                                    if (isym && prev.valid) {
+                                        char *aw = fmt_arena(arena, "_gaw%u", sym_seq++);
+                                        fprintf(df, "(define-fun %s () ", aw);
+                                        dx_emit_sort(df, sa->elem_sort);
+                                        fprintf(df, " (ite (= %s (_ bv%llu 64)) %s %s))\n",
+                                                isym, (unsigned long long)k, vsym, prev.sym);
+                                        astate[sa->elem_off + k] = (SymVal){ .sym = aw, .sort = sa->elem_sort, .valid = 1 };
+                                    } else {
+                                        astate[sa->elem_off + k].valid = 0;
+                                    }
+                                }
+                            }
+                        } else if (in->dst_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
                             in->dst_path.projs[0].index_expr.value >= 0 &&
                             in->has_src_path && in->src_path.proj_count == 0 &&
                             in->src_path.root_local < lc) {
@@ -4276,6 +4642,29 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         int is_out_p = (callee->params[ai].mode == MIR_MODE_OUT || in->args[ai].mode == MIR_MODE_OUT);
                         const MirPath *ap = &in->args[ai].path;
                         const MirType *pt = callee->params[ai].type;
+                        uint64_t pt_alen = 0; DxSort pt_aes = {0};
+                        if (contract_scalar_arr_info(pt, &pt_alen, &pt_aes)) {
+                            int asa = (ap->proj_count == 0 && ap->root_local < lc)
+                                          ? find_scalar_arr(sarrs, sa_count, ap->root_local) : -1;
+                            if (asa >= 0 && sarrs[asa].len == pt_alen &&
+                                dx_sorts_equal(sarrs[asa].elem_sort, pt_aes) &&
+                                contract_arr_all_valid(astate, &sarrs[asa])) {
+                                substvec_push_arr(&call_sv, callee->params[ai].name,
+                                                  clone_arr_state_syms(arena, astate, &sarrs[asa]),
+                                                  pt_alen, pt_aes);
+                            } else if (is_out_p) {
+                                const char **oels = arena_alloc(arena, sizeof(*oels) * pt_alen);
+                                for (uint64_t k = 0; k < pt_alen; ++k) {
+                                    char *ou = fmt_arena(arena, "_outae%u", sym_seq++);
+                                    fprintf(df, "(declare-const %s ", ou);
+                                    dx_emit_sort(df, pt_aes);
+                                    fputs(")\n", df);
+                                    oels[k] = ou;
+                                }
+                                substvec_push_arr(&call_sv, callee->params[ai].name, oels, pt_alen, pt_aes);
+                            }
+                            continue;
+                        }
                         if (pt && pt->kind == MIR_TY_STRUCT) {
                             if (ap->proj_count == 0 && ap->root_local < lc) {
                                 for (uint32_t fi = 0; fi < tf_count; ++fi) {
@@ -4493,6 +4882,16 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         fputs(")\n", df);
                         fstate[fi] = (SymVal){ .sym = fhv, .sort = tfields[fi].sort, .valid = 1 };
                     }
+                    int rdsa = find_scalar_arr(sarrs, sa_count, in->dst_local);
+                    if (rdsa >= 0) {
+                        for (uint64_t k = 0; k < sarrs[rdsa].len; ++k) {
+                            char *ahv = fmt_arena(arena, "_rah%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", ahv);
+                            dx_emit_sort(df, sarrs[rdsa].elem_sort);
+                            fputs(")\n", df);
+                            astate[sarrs[rdsa].elem_off + k] = (SymVal){ .sym = ahv, .sort = sarrs[rdsa].elem_sort, .valid = 1 };
+                        }
+                    }
                     if (mir_type_has_inv(mod, fn->locals[in->dst_local].type)) {
                         emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
                                        in->dst_local, fn->locals[in->dst_local].type, 0, 0,
@@ -4529,7 +4928,9 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             dx_emit_sort(df, ms);
                             fputs(")\n", df);
                             state[rl] = (SymVal){ .sym = hv, .sort = ms, .valid = 1 };
-                            if (pname && (!callee->params[ai].type || callee->params[ai].type->kind != MIR_TY_STRUCT))
+                            if (pname && (!callee->params[ai].type ||
+                                          (callee->params[ai].type->kind != MIR_TY_STRUCT &&
+                                           !contract_scalar_arr_info(callee->params[ai].type, NULL, NULL))))
                                 substvec_push(&call_sv, fmt_arena(arena, "post_%s", pname), hv, ms);
                         } else {
                             state[rl].valid = 0;
@@ -4546,6 +4947,21 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                 substvec_push(&call_sv,
                                               fmt_arena(arena, "post_%s__%s", pname, tfields[fi].field_name),
                                               fhv, tfields[fi].sort);
+                        }
+                        int asa = find_scalar_arr(sarrs, sa_count, rl);
+                        if (asa >= 0) {
+                            const char **pels = arena_alloc(arena, sizeof(*pels) * sarrs[asa].len);
+                            for (uint64_t k = 0; k < sarrs[asa].len; ++k) {
+                                char *ahv = fmt_arena(arena, "_ahv%u", sym_seq++);
+                                fprintf(df, "(declare-const %s ", ahv);
+                                dx_emit_sort(df, sarrs[asa].elem_sort);
+                                fputs(")\n", df);
+                                astate[sarrs[asa].elem_off + k] = (SymVal){ .sym = ahv, .sort = sarrs[asa].elem_sort, .valid = 1 };
+                                pels[k] = ahv;
+                            }
+                            if (pname)
+                                substvec_push_arr(&call_sv, fmt_arena(arena, "post_%s", pname),
+                                                  pels, sarrs[asa].len, sarrs[asa].elem_sort);
                         }
                         if (mir_type_has_inv(mod, fn->locals[rl].type)) {
                             emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
@@ -4580,6 +4996,16 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             dx_emit_sort(df, tfields[fi].sort);
                             fputs(")\n", df);
                             fstate[fi] = (SymVal){ .sym = gfhv, .sort = tfields[fi].sort, .valid = 1 };
+                        }
+                        int gsa = find_scalar_arr(sarrs, sa_count, li);
+                        if (gsa >= 0) {
+                            for (uint64_t k = 0; k < sarrs[gsa].len; ++k) {
+                                char *gahv = fmt_arena(arena, "_gahv%u", sym_seq++);
+                                fprintf(df, "(declare-const %s ", gahv);
+                                dx_emit_sort(df, sarrs[gsa].elem_sort);
+                                fputs(")\n", df);
+                                astate[sarrs[gsa].elem_off + k] = (SymVal){ .sym = gahv, .sort = sarrs[gsa].elem_sort, .valid = 1 };
+                            }
                         }
                         if (mir_type_has_inv(mod, fn->locals[li].type)) {
                             (void)emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
@@ -4868,10 +5294,14 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             if (lc) memcpy(bstate, state, sizeof(*bstate) * lc);
             SymVal *bfstate = tf_count ? arena_alloc(arena, sizeof(*bfstate) * tf_count) : NULL;
             if (tf_count) memcpy(bfstate, fstate, sizeof(*bfstate) * tf_count);
+            SymVal *bastate = sa_elems ? arena_alloc(arena, sizeof(*bastate) * sa_elems) : NULL;
+            if (sa_elems) memcpy(bastate, astate, sizeof(*bastate) * sa_elems);
             SymVal *estate = lc ? arena_alloc(arena, sizeof(*estate) * lc) : NULL;
             if (lc) memcpy(estate, state, sizeof(*estate) * lc);
             SymVal *efstate = tf_count ? arena_alloc(arena, sizeof(*efstate) * tf_count) : NULL;
             if (tf_count) memcpy(efstate, fstate, sizeof(*efstate) * tf_count);
+            SymVal *eastate = sa_elems ? arena_alloc(arena, sizeof(*eastate) * sa_elems) : NULL;
+            if (sa_elems) memcpy(eastate, astate, sizeof(*eastate) * sa_elems);
             for (uint32_t li = 0; li < lc; ++li) {
                 if (!lp->mod_locals[li]) continue;
                 DxSort ls;
@@ -4904,6 +5334,22 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     dx_emit_sort(df, tfields[fi].sort);
                     fputs(")\n", df);
                     efstate[fi] = (SymVal){ .sym = lfx, .sort = tfields[fi].sort, .valid = 1 };
+                }
+            }
+            for (uint32_t si = 0; si < sa_count; ++si) {
+                if (sarrs[si].local_id < lc && lp->mod_locals[sarrs[si].local_id]) {
+                    for (uint64_t k = 0; k < sarrs[si].len; ++k) {
+                        char *lav = fmt_arena(arena, "_lav%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", lav);
+                        dx_emit_sort(df, sarrs[si].elem_sort);
+                        fputs(")\n", df);
+                        bastate[sarrs[si].elem_off + k] = (SymVal){ .sym = lav, .sort = sarrs[si].elem_sort, .valid = 1 };
+                        char *lax = fmt_arena(arena, "_lax%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", lax);
+                        dx_emit_sort(df, sarrs[si].elem_sort);
+                        fputs(")\n", df);
+                        eastate[sarrs[si].elem_off + k] = (SymVal){ .sym = lax, .sort = sarrs[si].elem_sort, .valid = 1 };
+                    }
                 }
             }
             lp->canon_iv_entry_sym = bstate[iv].sym;
@@ -4942,7 +5388,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
                 if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = bcond, .exit_state = bstate, .exit_fields = bfstate, .exit_mut_loan = mlsnap
+                    .from_bb = bi, .cond = bcond, .exit_state = bstate, .exit_fields = bfstate,
+                    .exit_arrs = bastate, .exit_mut_loan = mlsnap
                 };
             }
 
@@ -4966,7 +5413,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
                 if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = econd, .exit_state = estate, .exit_fields = efstate, .exit_mut_loan = mlsnap
+                    .from_bb = bi, .cond = econd, .exit_state = estate, .exit_fields = efstate,
+                    .exit_arrs = eastate, .exit_mut_loan = mlsnap
                 };
             }
             continue;
@@ -5061,6 +5509,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     if (fn->params[pi].mode != MIR_MODE_MUT && fn->params[pi].mode != MIR_MODE_OUT) continue;
                     uint32_t lid = fn->params[pi].local_id;
                     if (fn->params[pi].type && fn->params[pi].type->kind == MIR_TY_STRUCT) continue;
+                    if (contract_scalar_arr_info(fn->params[pi].type, NULL, NULL)) continue;
                     DxSort psort;
                     if (!contract_val_sort(fn->params[pi].type, &psort)) continue;
                     const char *psym = (lid < lc && state[lid].valid) ? coerce_sym_bv(arena, state[lid], psort) : NULL;
@@ -5086,6 +5535,25 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     substvec_push(&rsv,
                                   fmt_arena(arena, "post_%s__%s", tfields[fi].param_name, tfields[fi].field_name),
                                   fsym, tfields[fi].sort);
+                }
+                for (uint32_t si = 0; si < sa_count; ++si) {
+                    if (!sarrs[si].is_param || !sarrs[si].name) continue;
+                    substvec_push_arr(&rsv, sarrs[si].name,
+                                      clone_arr_entry_syms(arena, &sarrs[si]),
+                                      sarrs[si].len, sarrs[si].elem_sort);
+                    if (!sarrs[si].is_mut_param) continue;
+                    const char **pels = arena_alloc(arena, sizeof(*pels) * sarrs[si].len);
+                    for (uint64_t k = 0; k < sarrs[si].len; ++k) {
+                        SymVal ev = astate[sarrs[si].elem_off + k];
+                        if (ev.valid) { pels[k] = ev.sym; continue; }
+                        char *pu = fmt_arena(arena, "_post_eae%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", pu);
+                        dx_emit_sort(df, sarrs[si].elem_sort);
+                        fputs(")\n", df);
+                        pels[k] = pu;
+                    }
+                    substvec_push_arr(&rsv, fmt_arena(arena, "post_%s", sarrs[si].name),
+                                      pels, sarrs[si].len, sarrs[si].elem_sort);
                 }
                 if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
                     DxDefinedOb *edefs = NULL; uint32_t edcnt = 0;
@@ -5178,6 +5646,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     if (fn->params[pi].mode != MIR_MODE_MUT && fn->params[pi].mode != MIR_MODE_OUT) continue;
                     uint32_t lid = fn->params[pi].local_id;
                     if (fn->params[pi].type && fn->params[pi].type->kind == MIR_TY_STRUCT) continue;
+                    if (contract_scalar_arr_info(fn->params[pi].type, NULL, NULL)) continue;
                     DxSort psort;
                     if (!contract_val_sort(fn->params[pi].type, &psort)) continue;
                     const char *psym = NULL;
@@ -5205,6 +5674,25 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     substvec_push(&rsv,
                                   fmt_arena(arena, "post_%s__%s", tfields[fi].param_name, tfields[fi].field_name),
                                   fsym, tfields[fi].sort);
+                }
+                for (uint32_t si = 0; si < sa_count; ++si) {
+                    if (!sarrs[si].is_param || !sarrs[si].name) continue;
+                    substvec_push_arr(&rsv, sarrs[si].name,
+                                      clone_arr_entry_syms(arena, &sarrs[si]),
+                                      sarrs[si].len, sarrs[si].elem_sort);
+                    if (!sarrs[si].is_mut_param) continue;
+                    const char **pels = arena_alloc(arena, sizeof(*pels) * sarrs[si].len);
+                    for (uint64_t k = 0; k < sarrs[si].len; ++k) {
+                        SymVal ev = astate[sarrs[si].elem_off + k];
+                        if (ev.valid) { pels[k] = ev.sym; continue; }
+                        char *pu = fmt_arena(arena, "_post_ae%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", pu);
+                        dx_emit_sort(df, sarrs[si].elem_sort);
+                        fputs(")\n", df);
+                        pels[k] = pu;
+                    }
+                    substvec_push_arr(&rsv, fmt_arena(arena, "post_%s", sarrs[si].name),
+                                      pels, sarrs[si].len, sarrs[si].elem_sort);
                 }
 
                 const DxNode *p_nodes[2] = { ens_node, ens_ok_node };
@@ -5275,6 +5763,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 uint32_t bln = t->line ? t->line : fn->line;
                 check_loop_backedge(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap,
                                     pc_sym, blp, state, tfields, tf_count, fstate,
+                                    sarrs, sa_count, astate,
                                     check_total, bln, t->col, err_buf, err_cap);
             } else {
                 uint32_t dst_b = t->target;
@@ -5289,10 +5778,13 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (lc) memcpy(snap, state, sizeof(*snap) * lc);
                 SymVal *fsnap = tf_count ? arena_alloc(arena, sizeof(*fsnap) * tf_count) : NULL;
                 if (tf_count) memcpy(fsnap, fstate, sizeof(*fsnap) * tf_count);
+                SymVal *asnap = sa_elems ? arena_alloc(arena, sizeof(*asnap) * sa_elems) : NULL;
+                if (sa_elems) memcpy(asnap, astate, sizeof(*asnap) * sa_elems);
                 unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
                 if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = pc_sym, .exit_state = snap, .exit_fields = fsnap, .exit_mut_loan = mlsnap
+                    .from_bb = bi, .cond = pc_sym, .exit_state = snap, .exit_fields = fsnap,
+                    .exit_arrs = asnap, .exit_mut_loan = mlsnap
                 };
             }
         } else if (t->kind == MIR_TERM_COND_BR) {
@@ -5319,6 +5811,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     uint32_t bln = t->line ? t->line : fn->line;
                     check_loop_backedge(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap,
                                         conds[k], blp, state, tfields, tf_count, fstate,
+                                        sarrs, sa_count, astate,
                                         check_total, bln, t->col, err_buf, err_cap);
                     continue;
                 }
@@ -5333,10 +5826,13 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (lc) memcpy(snap, state, sizeof(*snap) * lc);
                 SymVal *fsnap = tf_count ? arena_alloc(arena, sizeof(*fsnap) * tf_count) : NULL;
                 if (tf_count) memcpy(fsnap, fstate, sizeof(*fsnap) * tf_count);
+                SymVal *asnap = sa_elems ? arena_alloc(arena, sizeof(*asnap) * sa_elems) : NULL;
+                if (sa_elems) memcpy(asnap, astate, sizeof(*asnap) * sa_elems);
                 unsigned char *mlsnap = lc ? arena_alloc(arena, lc) : NULL;
                 if (lc) memcpy(mlsnap, mut_loan, lc);
                 in_edges[dst_b][in_cnt[dst_b]++] = (EdgeState){
-                    .from_bb = bi, .cond = conds[k], .exit_state = snap, .exit_fields = fsnap, .exit_mut_loan = mlsnap
+                    .from_bb = bi, .cond = conds[k], .exit_state = snap, .exit_fields = fsnap,
+                    .exit_arrs = asnap, .exit_mut_loan = mlsnap
                 };
             }
         }
@@ -5426,7 +5922,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     /* Shared spec well-definedness check for @requires (checked BEFORE asserting @requires). */
     if (req_node && pre_req_decls_len > 0) {
         DxDefinedOb *rdefs = NULL; uint32_t rdcnt = 0;
-        dx_collect_definedness(arena, req_node, "v_", NULL, 0, "true", &rdefs, &rdcnt);
+        dx_collect_definedness(arena, req_node, "v_", req_sv.subs, req_sv.count, "true", &rdefs, &rdcnt);
         if (rdcnt > 0) {
             Obligation *robs = arena_alloc(arena, sizeof(*robs) * rdcnt);
             for (uint32_t di = 0; di < rdcnt; ++di) {
@@ -5445,7 +5941,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                                        fn->name, obs_checked_out, proof_digest_out,
                                                        diag_out, err_buf, err_cap);
             if (rst != WKY_CONTRACT_OK) {
-                free(tfl.items); free(fvars_v.items); free(pvars_v.items);
+                substvec_free(&req_sv); free(sal.items); free(tfl.items); free(fvars_v.items); free(pvars_v.items);
                 strvec_free(&uf_names); free(decls); free(obs);
                 return rst;
             }
@@ -5496,7 +5992,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                                      "requires", fn->requires_expr, NULL,
                                      "remove contradictory constraints in @requires(...) so at least one valid input exists");
-                free(tfl.items); free(fvars_v.items); free(pvars_v.items);
+                substvec_free(&req_sv); free(sal.items); free(tfl.items); free(fvars_v.items); free(pvars_v.items);
                 strvec_free(&uf_names); free(decls); free(obs);
                 return WKY_CONTRACT_VIOLATED;
             }
@@ -5507,7 +6003,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                                      "solver", serr, NULL,
                                      "simplify @requires(...) or verify solver configuration");
-                free(tfl.items); free(fvars_v.items); free(pvars_v.items);
+                substvec_free(&req_sv); free(sal.items); free(tfl.items); free(fvars_v.items); free(pvars_v.items);
                 strvec_free(&uf_names); free(decls); free(obs);
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
@@ -5517,6 +6013,8 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     WkyContractStatus st = run_obligations_z3(arena, mod, decls, obs, ob_cnt,
                                               fn->name, obs_checked_out, proof_digest_out,
                                               diag_out, err_buf, err_cap);
+    substvec_free(&req_sv);
+    free(sal.items);
     free(tfl.items);
     free(fvars_v.items);
     free(pvars_v.items);
