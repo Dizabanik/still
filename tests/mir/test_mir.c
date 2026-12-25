@@ -930,21 +930,27 @@ static void test_asm_gate_x86_and_arm64(void) {
         }
     }
 
-    /* Part 2: bounded recursion with @decreases + @max_depth passes stack check */
+    /* Part 2: bounded recursion with @decreases + @max_depth passes stack check ONLY when depth_bound_proved */
     {
         MirModule *rm = mir_module_new(&a, "rec");
         MirFunc *rf = mir_add_func(rm, "fact", mir_type_prim(rm, MIR_TY_U64), 1);
         rf->assurance.is_boundary = 1;
         rf->decreases_expr = "n";
         rf->assurance.max_depth = 8;
+        rf->depth_bound_proved = 0;
         const char *rec_asm =
             "0000000000000000 <_fact>:\n"
             "   0: a9be7bfd stp x29, x30, [sp, #-32]!\n"
             "   4: 94000000 bl 0 <_fact>\n"
             "   8: d65f03c0 ret\n";
+        assert(wky_asm_gate_check_text(&a, rec_asm, WKY_ASM_ARCH_ARM64, rm, 512, 0, &rep, err, sizeof(err)) == WKY_ASM_RECURSION);
+        rf->depth_bound_proved = 1;
         assert(wky_asm_gate_check_text(&a, rec_asm, WKY_ASM_ARCH_ARM64, rm, 512, 0, &rep, err, sizeof(err)) == WKY_ASM_OK);
         assert(rep.worst_stack_bytes == 256); /* 32 * 8 */
         assert(wky_asm_gate_check_text(&a, rec_asm, WKY_ASM_ARCH_ARM64, rm, 128, 0, &rep, err, sizeof(err)) == WKY_ASM_STACK_EXCEEDED);
+        /* Overflow check: huge max_depth * frame_bytes must fail closed instead of wrapping uint64_t */
+        rf->assurance.max_depth = UINT64_MAX;
+        assert(wky_asm_gate_check_text(&a, rec_asm, WKY_ASM_ARCH_ARM64, rm, UINT64_MAX, 0, &rep, err, sizeof(err)) == WKY_ASM_STACK_EXCEEDED);
     }
 
     arena_free(&a);

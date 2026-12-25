@@ -103,6 +103,7 @@ typedef struct {
     const char *name;
     VirArithMode mode;
     int uses_arrays;
+    int depth_bound_proved;
     uint32_t ssa_count;
     char mir_sha256[65];
     const char **decls;         /* SMT-LIB2 declarations & define-funs */

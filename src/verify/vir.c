@@ -699,27 +699,35 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             return 0;
         }
     }
+    int depth_acyclic = 1;
     if (fn->assurance.max_depth > 0) {
         uint32_t nf = 0; for (const MirFunc *f = mod->funcs; f; f = f->next) nf++;
         const MirFunc **stk = calloc(nf ? nf + 1 : 1, sizeof(*stk));
         unsigned long long dmax = 0;
-        int acyclic = vir_static_call_depth(mod, fn, stk, 0, &dmax);
+        depth_acyclic = vir_static_call_depth(mod, fn, stk, 0, &dmax);
         free(stk);
-        if (acyclic && dmax > fn->assurance.max_depth) {
+        if (depth_acyclic && dmax > fn->assurance.max_depth) {
             snprintf(err_buf, err_cap,
                      "vir: '%s' static call depth %llu exceeds @max_depth(%llu)",
                      fn->name, dmax, fn->assurance.max_depth);
             return 0;
         }
-        if (!acyclic && (!fn->decreases_expr || !fn->decreases_expr[0])) {
+        if (!depth_acyclic && (!fn->decreases_expr || !fn->decreases_expr[0] ||
+                               strchr(fn->decreases_expr, ',') != NULL)) {
             snprintf(err_buf, err_cap,
-                     "vir: '%s' recursive @max_depth(%llu) requires @decreases(...)",
+                     "vir: '%s' recursive @max_depth(%llu) requires a single integer @decreases(...)",
                      fn->name, fn->assurance.max_depth);
             return 0;
         }
-        if (!acyclic && fn->assurance.max_depth < 2u) {
+        if (!depth_acyclic && fn->assurance.max_depth < 2u) {
             snprintf(err_buf, err_cap,
                      "vir: '%s' recursive @max_depth(%llu) requires at least 2 live frames",
+                     fn->name, fn->assurance.max_depth);
+            return 0;
+        }
+        if (!depth_acyclic && fn->assurance.max_depth > (1ULL << 62)) {
+            snprintf(err_buf, err_cap,
+                     "vir: '%s' recursive @max_depth(%llu) exceeds 62-bit measure bound",
                      fn->name, fn->assurance.max_depth);
             return 0;
         }
@@ -800,6 +808,16 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             return 0;
         }
         fn_entry_dec = vir_dx_to_measure_str(arena, mode, dn, ds, dsc);
+    }
+    if (!depth_acyclic && fn->assurance.max_depth > 0 && fn_entry_dec) {
+        unsigned long long kb = fn->assurance.max_depth;
+        const char *pred = (mode == VIR_ARITH_MATH_INT)
+            ? vir_fmt(arena, "(and (<= 0 %s) (< %s %llu))", fn_entry_dec, fn_entry_dec, kb)
+            : vir_fmt(arena, "(and (bvsge %s (_ bv0 66)) (bvslt %s (_ bv%llu 66)))", fn_entry_dec, fn_entry_dec, kb);
+        add_ob(arena, &obs, fn, mir_sha, 0, 0, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+               fn->line, fn->col, VIR_OB_DEPTH,
+               vir_fmt(arena, "max_depth=%llu,measure=%s", kb, fn->decreases_expr),
+               "true", entry_vals, entry_vals, pred, base_assume);
     }
 
     VirEdge **in_edges = arena_alloc(arena, sizeof(*in_edges) * nb);
@@ -1645,17 +1663,21 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             return 0;
         }
     }
+    int depth_acyclic = 1;
     if (fn->assurance.max_depth > 0) {
         uint32_t nf = 0; for (const MirFunc *f = mod->funcs; f; f = f->next) nf++;
         const MirFunc **stk = calloc(nf ? nf + 1 : 1, sizeof(*stk));
         unsigned long long dmax = 0;
-        int acyclic = vir_static_call_depth(mod, fn, stk, 0, &dmax);
+        depth_acyclic = vir_static_call_depth(mod, fn, stk, 0, &dmax);
         free(stk);
-        if (acyclic && dmax > fn->assurance.max_depth) {
+        if (depth_acyclic && dmax > fn->assurance.max_depth) {
             snprintf(err_buf, err_cap, "vir-indep: max_depth exceeded"); return 0;
         }
-        if (!acyclic && (!fn->decreases_expr || !fn->decreases_expr[0])) {
-            snprintf(err_buf, err_cap, "vir-indep: recursive max_depth missing decreases"); return 0;
+        if (!depth_acyclic && (!fn->decreases_expr || !fn->decreases_expr[0] ||
+                               strchr(fn->decreases_expr, ',') != NULL ||
+                               fn->assurance.max_depth < 2u ||
+                               fn->assurance.max_depth > (1ULL << 62))) {
+            snprintf(err_buf, err_cap, "vir-indep: recursive max_depth invalid"); return 0;
         }
     }
     VirLoop *loops = NULL; uint32_t lcnt = 0;
@@ -1701,6 +1723,18 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
         fn_entry_dec = vir_dx_to_measure_str(arena, mode, dn, ds, dsc);
     }
 
+    VirObVec exp = {0};
+    if (!depth_acyclic && fn->assurance.max_depth > 0 && fn_entry_dec) {
+        unsigned long long kb = fn->assurance.max_depth;
+        const char *pred = (mode == VIR_ARITH_MATH_INT)
+            ? vir_fmt(arena, "(and (<= 0 %s) (< %s %llu))", fn_entry_dec, fn_entry_dec, kb)
+            : vir_fmt(arena, "(and (bvsge %s (_ bv0 66)) (bvslt %s (_ bv%llu 66)))", fn_entry_dec, fn_entry_dec, kb);
+        add_ob(arena, &exp, fn, mir_sha, 0, 0, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+               fn->line, fn->col, VIR_OB_DEPTH,
+               vir_fmt(arena, "max_depth=%llu,measure=%s", kb, fn->decreases_expr),
+               "true", entry_env, entry_env, pred, base_assume);
+    }
+
     VirEdge **preds = arena_alloc(arena, sizeof(*preds) * nb);
     uint32_t *pcnt = arena_alloc(arena, sizeof(*pcnt) * nb);
     uint32_t *pcap = arena_alloc(arena, sizeof(*pcap) * nb);
@@ -1708,7 +1742,6 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
     memset(pcnt, 0, sizeof(*pcnt) * nb);
     memset(pcap, 0, sizeof(*pcap) * nb);
 
-    VirObVec exp = {0};
     uint32_t seq = 0;
 
     for (uint32_t oi = 0; oi < n_ord; ++oi) {
@@ -2373,6 +2406,8 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
 
     vs = vir_validate_manifest(expected, expected_cnt, vf.obs, vf.ob_count,
                                vf.mir_sha256, 1, err_buf, err_cap);
+    if (vs == VIR_VAL_OK && fn->assurance.max_depth > 0)
+        vf.depth_bound_proved = 1;
     if (out_vf) *out_vf = vf;
     return vs == VIR_VAL_OK;
 }

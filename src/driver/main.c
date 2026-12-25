@@ -1301,11 +1301,13 @@ int main(int argc, char **argv) {
 			VirFunc vf = {0};
 			char verr[1024] = "";
 			if (!vir_verify_func_strict(&a, mir, fn, vmode, cpc_sig_path, &vf, verr, sizeof(verr))) {
+				for (MirFunc *rf = mir->funcs; rf; rf = rf->next) rf->depth_bound_proved = 0;
 				fprintf(stderr, "still: vir check FAILED: %s\n", verr);
 				free(expanded);
 				arena_free(&a);
 				return 1;
 			}
+			if (vf.depth_bound_proved) fn->depth_bound_proved = 1;
 			vir_funcs++;
 			vir_obs += vf.ob_count;
 		}

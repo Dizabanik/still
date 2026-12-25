@@ -584,7 +584,8 @@ static const char *classify_diag_category(const char *kind, const char *expr, co
     }
     if (!strcmp(kind, "requires") || !strcmp(kind, "overflow") || !strcmp(kind, "underflow") ||
         !strcmp(kind, "div0") || !strcmp(kind, "shift") || !strcmp(kind, "bounds") ||
-        !strcmp(kind, "invariant") || !strcmp(kind, "termination") || !strcmp(kind, "cast"))
+        !strcmp(kind, "invariant") || !strcmp(kind, "termination") || !strcmp(kind, "cast") ||
+        !strcmp(kind, "depth"))
         return "missing_fact";
     return "false_claim";
 }
@@ -1463,6 +1464,7 @@ static int vc_cache_try_load(const char *cache_dir, const char *key_hex,
                              uint32_t total_insts,
                              unsigned char *cand_proved,
                              unsigned char *cand_proved_req,
+                             int *cand_depth_proved,
                              char proof_digest_out[65],
                              char *err_buf, size_t err_cap) {
     char path[1024];
@@ -1526,6 +1528,8 @@ static int vc_cache_try_load(const char *cache_dir, const char *key_hex,
     const char *expect_mode = mod->strict_cert ? "cvc5_cpc_ethos" : "z3_qfbv";
     int saw_hdr = 0, saw_key = 0, saw_mode = 0, saw_ver = 0, saw_cpc = 0;
     int saw_status = 0, saw_func = 0, saw_insts = 0, saw_mask = 0, saw_req_mask = 0, saw_proof = 0;
+    int saw_depth = 0;
+    if (cand_depth_proved) *cand_depth_proved = 0;
     uint32_t expected_mask_bytes = (total_insts + 7u) / 8u;
     if (cand_proved && total_insts) memset(cand_proved, 0, total_insts);
     if (cand_proved_req && total_insts) memset(cand_proved_req, 0, total_insts);
@@ -1534,8 +1538,12 @@ static int vc_cache_try_load(const char *cache_dir, const char *key_hex,
     while (*cur) {
         char *nl = strchr(cur, '\n');
         if (nl) *nl = '\0';
-        if (!strcmp(cur, "wky_vc_shard v2")) {
+        if (!strcmp(cur, "wky_vc_shard v3")) {
             saw_hdr = 1;
+        } else if (!strncmp(cur, "depth_proved=", 13)) {
+            if (cand_depth_proved) *cand_depth_proved = (strcmp(cur + 13, "1") == 0);
+            if (strcmp(cur + 13, "0") != 0 && strcmp(cur + 13, "1") != 0) goto tamper;
+            saw_depth = 1;
         } else if (!strncmp(cur, "key=", 4)) {
             if (strcmp(cur + 4, key_hex) != 0) goto tamper;
             saw_key = 1;
@@ -1601,7 +1609,7 @@ static int vc_cache_try_load(const char *cache_dir, const char *key_hex,
 
     free(raw);
     if (!saw_hdr || !saw_key || !saw_mode || !saw_ver || !saw_cpc ||
-        !saw_status || !saw_func || !saw_insts || !saw_mask || !saw_req_mask || !saw_proof) {
+        !saw_status || !saw_func || !saw_insts || !saw_mask || !saw_req_mask || !saw_proof || !saw_depth) {
         snprintf(err_buf, err_cap, "VC cache shard integrity FAILED (incomplete fields in '%s')", path);
         return -1;
     }
@@ -1619,6 +1627,7 @@ static int vc_cache_save(const char *cache_dir, const char *key_hex,
                          uint32_t total_insts,
                          const unsigned char *cand_proved,
                          const unsigned char *cand_proved_req,
+                         int depth_proved,
                          const char proof_digest[65]) {
     if (!vc_mkdir_p(cache_dir)) return 0;
     const char *mode_s = mod->strict_cert ? "cvc5_cpc_ethos" : "z3_qfbv";
@@ -1652,7 +1661,7 @@ static int vc_cache_save(const char *cache_dir, const char *key_hex,
     FILE *pf = open_memstream(&payload, &psz);
     if (!pf) { free(mask_hex); free(req_hex); return 0; }
     fprintf(pf,
-            "wky_vc_shard v2\n"
+            "wky_vc_shard v3\n"
             "key=%s\n"
             "mode=%s\n"
             "checker_ver=%u\n"
@@ -1662,9 +1671,10 @@ static int vc_cache_save(const char *cache_dir, const char *key_hex,
             "total_insts=%u\n"
             "trap_free_hex=%s\n"
             "req_free_hex=%s\n"
+            "depth_proved=%d\n"
             "proof_digest=%s\n",
             key_hex, mode_s, WKY_MIR_CHECKER_VERSION, WKY_CPC_TREE_SHA256,
-            fn->name, total_insts, mask_hex, req_hex, proof_digest);
+            fn->name, total_insts, mask_hex, req_hex, depth_proved ? 1 : 0, proof_digest);
     fclose(pf);
     free(mask_hex);
     free(req_hex);
@@ -2142,19 +2152,73 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
         if (df) { fputs(smt, df); fclose(df); }
     }
 
+    /* Tighten logic from QF_UFBV to QF_BV when no UFs, floats, arrays, or Ints appear;
+     * avoids exponential UF+BV proof-production blowup in cvc5 1.5.0 CPC. */
+    const char *decls_body = decls_and_defs;
+    const char *eff_logic_hdr = NULL;
+    if (!strncmp(decls_and_defs, "(set-logic QF_UFBV)\n", 20) &&
+        !strstr(decls_and_defs + 20, "(declare-fun ") &&
+        !strstr(decls_and_defs + 20, "FloatingPoint") &&
+        !strstr(decls_and_defs + 20, "Array") &&
+        !strstr(decls_and_defs + 20, " Int") &&
+        !strstr(decls_and_defs + 20, "fp.")) {
+        eff_logic_hdr = "(set-logic QF_BV)\n";
+        decls_body = decls_and_defs + 20;
+    }
+
     if (mod->strict_cert) {
-        WkyAletheReport arep;
-        char aerr[512] = "";
-        WkyAletheStatus ast = wky_cvc5_cpc_prove_and_check(arena, smt, NULL, 1, &arep, aerr, sizeof(aerr));
-        free(smt);
-        if (ast == WKY_ALETHE_OK) return WKY_CONTRACT_OK;
-        if (ast != WKY_ALETHE_SAT) {
+        /* Prove each obligation individually with cvc5 1.5.0 CPC -> Ethos 0.3.0:
+         * wide `(assert (or ...))` disjunctions cause exponential DSL-rewrite
+         * proof blowup in cvc5 CPC, whereas individual VCs finish in milliseconds. */
+        for (uint32_t i = 0; i < ob_count; ++i) {
+            char *osmt = NULL;
+            size_t osz = 0;
+            FILE *of = open_memstream(&osmt, &osz);
+            if (!of) {
+                free(smt);
+                snprintf(err_buf, err_cap, "open_memstream failed");
+                return WKY_CONTRACT_SOLVER_ERROR;
+            }
+            if (eff_logic_hdr) fputs(eff_logic_hdr, of);
+            fputs(decls_body, of);
+            fprintf(of, "(assert (and %s (not %s)))\n(check-sat)\n", obs[i].pc, obs[i].cond);
+            fclose(of);
+            WkyAletheReport arep;
+            char aerr[512] = "";
+            WkyAletheStatus ast = wky_cvc5_cpc_prove_and_check(arena, osmt, NULL, 1, &arep, aerr, sizeof(aerr));
+            free(osmt);
+            if (ast == WKY_ALETHE_OK) continue;
+            if (ast == WKY_ALETHE_SAT) {
+                char ce[512] = "";
+                char *msmt = NULL; size_t msz = 0;
+                FILE *mf = open_memstream(&msmt, &msz);
+                if (mf) {
+                    fputs(decls_and_defs, mf);
+                    fprintf(mf, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
+                            obs[i].pc, obs[i].cond);
+                    fclose(mf);
+                    char zerr[256] = "";
+                    (void)wky_z3_check_smt(msmt, ce, sizeof(ce), zerr, sizeof(zerr));
+                    free(msmt);
+                }
+                free(smt);
+                format_contract_error(err_buf, err_cap, mod, func_name,
+                                      obs[i].line, obs[i].col, obs[i].desc, ce, obs[i].hint);
+                record_contract_diag(arena, diag_out, mod, func_name,
+                                     obs[i].line, obs[i].col,
+                                     obs[i].kind, obs[i].expr ? obs[i].expr : obs[i].desc,
+                                     ce, obs[i].hint);
+                return WKY_CONTRACT_VIOLATED;
+            }
+            free(smt);
             snprintf(err_buf, err_cap, "%s: --strict-cert certified cvc5 CPC->Ethos check failed: %s",
                      func_name, aerr);
             record_contract_diag(arena, diag_out, mod, func_name, 0, 0, "solver", aerr, NULL,
                                  "ensure cvc5 1.5.0, ethos 0.3.0, and pinned Cpc.eo are intact");
             return WKY_CONTRACT_SOLVER_ERROR;
         }
+        free(smt);
+        return WKY_CONTRACT_OK;
     } else {
         WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, err_buf, err_cap);
         free(smt);
@@ -2192,6 +2256,32 @@ static WkyContractStatus run_obligations_z3(Arena *arena,
     return WKY_CONTRACT_SOLVER_ERROR;
 }
 
+static int cc_static_call_depth(const MirModule *mod, const MirFunc *fn,
+                                const MirFunc **stack, uint32_t depth,
+                                unsigned long long *max_out) {
+    for (uint32_t i = 0; i < depth; ++i)
+        if (stack[i] == fn) return 0;
+    stack[depth] = fn;
+    unsigned long long cur = 1;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
+            const MirInst *in = &fn->blocks[bi].insts[ii];
+            if (in->op == MIR_OP_CALL_INDIRECT) return -1;
+            if (in->op != MIR_OP_CALL || !in->callee_name) continue;
+            const MirFunc *c = mir_find_func(mod, in->callee_name);
+            if (!c) continue;
+            unsigned long long sub = 0;
+            int rc = cc_static_call_depth(mod, c, stack, depth + 1, &sub);
+            if (rc <= 0) return rc;
+            unsigned long long cand = 0;
+            if (__builtin_add_overflow(sub, 1ULL, &cand)) return -1;
+            if (cand > cur) cur = cand;
+        }
+    }
+    *max_out = cur;
+    return 1;
+}
+
 static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           MirFunc *fn,
                                           const ContractCallGraph *cg,
@@ -2200,6 +2290,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           int eff_total,
                                           unsigned char *cand_proved,
                                           unsigned char *cand_proved_req,
+                                          int *cand_depth_proved,
                                           const uint32_t *inst_off,
                                           uint32_t *obs_checked_out,
                                           char proof_digest_out[65],
@@ -2356,6 +2447,7 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             return WKY_CONTRACT_VIOLATED;
         }
     }
+    if (cand_depth_proved) *cand_depth_proved = 0;
 
     DxVarVec fvars_v = {0};
     /* Dynamically collect all flattened field/post symbols (never truncates). */
@@ -4636,6 +4728,86 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     }
     fclose(df);
 
+    if (cand_depth_proved && fn->assurance.max_depth > 0) {
+        int in_rec_cc = (cg && fn_idx >= 0 &&
+                         (cg->self_loop[fn_idx] || cg->scc_size[cg->scc_id[fn_idx]] > 1));
+        if (in_rec_cc) {
+            if (fn->assurance.max_depth < 2u || !fn->decreases_expr || fn_dec_tuple.count != 1) {
+                PUSH_OB_EX("true", "false", fn->line, fn->col, "depth",
+                           fn->decreases_expr ? fn->decreases_expr : "@max_depth",
+                           fmt_arena(arena,
+                                     "recursive @max_depth(%llu) on '%s' requires >= 2 frames and a single integer @decreases(...) measure (fail-closed)",
+                                     (unsigned long long)fn->assurance.max_depth, fn->name),
+                           "provide a single non-negative integer @decreases(...) measure and @max_depth(K >= 2)");
+            } else if (!fn_dec_smts || !fn_dec_smts[0]) {
+                PUSH_OB_EX("true", "false", fn->line, fn->col, "depth", fn->decreases_expr,
+                           fmt_arena(arena,
+                                     "recursive @max_depth(%llu) measure '%s' on '%s' references unmodeled entry parameters",
+                                     (unsigned long long)fn->assurance.max_depth, fn->decreases_expr, fn->name),
+                           "express @decreases(...) over tracked integer parameters");
+            } else {
+                int scc_ok = 1;
+                uint32_t sid = cg->scc_id[fn_idx];
+                for (uint32_t u = 0; u < cg->nf; ++u) {
+                    if (cg->scc_id[u] != sid) continue;
+                    const MirFunc *pf = cg->fns[u];
+                    if (!pf->decreases_expr || !pf->decreases_expr[0] || strchr(pf->decreases_expr, ',') != NULL) {
+                        scc_ok = 0;
+                        PUSH_OB_EX("true", "false", pf->line, pf->col, "depth", "@max_depth",
+                                   fmt_arena(arena,
+                                             "mutual recursion peer '%s' in @max_depth(%llu) cycle lacks a single integer @decreases(...)",
+                                             pf->name, (unsigned long long)fn->assurance.max_depth),
+                                   "annotate every function in the recursive SCC with a single integer @decreases(...)");
+                    }
+                }
+                if (scc_ok) {
+                    unsigned long long k_bound = fn->assurance.max_depth;
+                    if (k_bound > (1ULL << 62)) {
+                        PUSH_OB_EX("true", "false", fn->line, fn->col, "depth", "@max_depth",
+                                   "recursive @max_depth exceeds verifiable 62-bit measure bound",
+                                   "choose a smaller @max_depth constant");
+                    } else {
+                        const char *pred = fmt_arena(arena,
+                                                     "(and (bvsge %s (_ bv0 66)) (bvslt %s (_ bv%llu 66)))",
+                                                     fn_dec_smts[0], fn_dec_smts[0], k_bound);
+                        PUSH_OB_EX("true", pred, fn->line, fn->col, "depth",
+                                   fmt_arena(arena, "0 <= %s && %s < %llu", fn->decreases_expr, fn->decreases_expr, k_bound),
+                                   fmt_arena(arena,
+                                             "recursive @max_depth(%llu) on '%s' is not established by @requires (entry measure '%s' may reach >= %llu)",
+                                             k_bound, fn->name, fn->decreases_expr, k_bound),
+                                   fmt_arena(arena, "add `@requires(%s < %llu)` (or increase @max_depth)",
+                                             fn->decreases_expr, k_bound));
+                        *cand_depth_proved = 1;
+                    }
+                }
+            }
+        } else {
+            uint32_t nf = cg ? cg->nf : 1;
+            const MirFunc **stk = calloc(nf + 4u, sizeof(*stk));
+            unsigned long long dmax = 0;
+            int arc = stk ? cc_static_call_depth(mod, fn, stk, 0, &dmax) : -1;
+            free(stk);
+            if (arc < 0) {
+                PUSH_OB_EX("true", "false", fn->line, fn->col, "depth", "@max_depth",
+                           fmt_arena(arena, "cannot establish @max_depth(%llu) on '%s' due to indirect call or depth overflow",
+                                     (unsigned long long)fn->assurance.max_depth, fn->name),
+                           "remove indirect calls inside @max_depth functions");
+            } else if (arc == 0) {
+                PUSH_OB_EX("true", "false", fn->line, fn->col, "depth", "@max_depth",
+                           fmt_arena(arena, "cannot establish @max_depth(%llu) on '%s' because it calls into a recursive cycle",
+                                     (unsigned long long)fn->assurance.max_depth, fn->name),
+                           "bound the recursive callee or annotate this entry with a proved @decreases measure");
+            } else if (dmax > fn->assurance.max_depth) {
+                PUSH_OB_EX("true", "false", fn->line, fn->col, "depth", "@max_depth",
+                           fmt_arena(arena, "static call depth %llu of '%s' exceeds @max_depth(%llu)",
+                                     dmax, fn->name, (unsigned long long)fn->assurance.max_depth),
+                           "reduce nested call depth or increase @max_depth");
+            } else {
+                *cand_depth_proved = 1;
+            }
+        }
+    }
+
     WkyContractStatus st = run_obligations_z3(arena, mod, decls, obs, ob_cnt,
                                               fn->name, obs_checked_out, proof_digest_out,
                                               diag_out, err_buf, err_cap);
@@ -4708,6 +4880,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
     /* Always clear any stale per-instruction proof flags before verification. */
     for (MirFunc *fn = mod->funcs; fn; fn = fn->next) {
         fn->is_verified = 0;
+        fn->depth_bound_proved = 0;
         for (uint32_t bi = 0; bi < fn->block_count; ++bi)
             for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii)
                 fn->blocks[bi].insts[ii].proof_flags &=
@@ -4771,13 +4944,15 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         if (cand_proved) memset(cand_proved, 0, total_insts);
         unsigned char *cand_proved_req = total_insts ? arena_alloc(arena, total_insts) : NULL;
         if (cand_proved_req) memset(cand_proved_req, 0, total_insts);
+        int cand_depth_proved = 0;
 
         char key_hex[65] = "";
         if (use_cache) {
             char hit_proof[65] = "";
             compute_func_vc_key(arena, mod, fn, &cg, (int)fi, eff_no_abort, eff_total, in_rec, key_hex);
             int cr = vc_cache_try_load(cache_dir, key_hex, mod, fn,
-                                       total_insts, cand_proved, cand_proved_req, hit_proof, err_buf, err_cap);
+                                       total_insts, cand_proved, cand_proved_req,
+                                       &cand_depth_proved, hit_proof, err_buf, err_cap);
             if (cr < 0) {
                 stats.cache_tampered++;
                 record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
@@ -4811,6 +4986,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                 if (pin_ok) {
                     stats.cache_hits++;
                     fn->is_verified = 1;
+                    fn->depth_bound_proved = cand_depth_proved;
                     apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],
                                        cand_proved, cand_proved_req, inst_off, &stats.insns_proved_trap_free);
                     continue;
@@ -4822,13 +4998,15 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         char proof_digest[65] = "";
         WkyContractStatus st = verify_func_body(arena, mod, fn, &cg, (int)fi,
                                                 eff_no_abort, eff_total,
-                                                cand_proved, cand_proved_req, inst_off,
+                                                cand_proved, cand_proved_req,
+                                                &cand_depth_proved, inst_off,
                                                 &stats.obligations_checked,
                                                 proof_digest, diag_out, err_buf, err_cap);
         if (st != WKY_CONTRACT_OK) {
             /* Fail-closed: clear any flags set on earlier functions in this module too. */
             for (MirFunc *rf = mod->funcs; rf; rf = rf->next) {
                 rf->is_verified = 0;
+                rf->depth_bound_proved = 0;
                 for (uint32_t bi = 0; bi < rf->block_count; ++bi)
                     for (uint32_t ii = 0; ii < rf->blocks[bi].inst_count; ++ii)
                         rf->blocks[bi].insts[ii].proof_flags &=
@@ -4841,11 +5019,12 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
             return st;
         }
         fn->is_verified = 1;
+        fn->depth_bound_proved = cand_depth_proved;
         apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],
                            cand_proved, cand_proved_req, inst_off, &stats.insns_proved_trap_free);
         if (use_cache && key_hex[0]) {
             if (vc_cache_save(cache_dir, key_hex, mod, fn, total_insts,
-                              cand_proved, cand_proved_req, proof_digest))
+                              cand_proved, cand_proved_req, cand_depth_proved, proof_digest))
                 stats.cache_writes++;
         }
     }

@@ -69,6 +69,14 @@ static const char *norm_sym(const char *s) {
     return (s && s[0] == '_' && s[1] != '_') ? s + 1 : s;
 }
 
+static const char *strip_proven_sym(const char *s) {
+    if (!s) return s;
+    if (strncmp(s, "l___wky_proven_", 15) == 0) return s + 15;
+    if (strncmp(s, "___wky_proven_", 14) == 0)  return s + 14;
+    if (strncmp(s, "__wky_proven_", 13) == 0)   return s + 13;
+    return s;
+}
+
 static char *trim_s(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
     size_t n = strlen(s);
@@ -1352,28 +1360,43 @@ static AsmFunc *find_trap_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
 static WkyAsmStatus calc_stack_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
                                    const MirModule *mir,
                                    unsigned char *vis, uint64_t *memo,
+                                   const AsmFunc **stack, uint32_t depth, uint32_t stack_cap,
+                                   int *hit_cycle_out,
                                    uint64_t *out_bytes,
                                    char *err_buf, size_t err_cap) {
     uint32_t idx = (uint32_t)(cur - funcs);
     if (vis[idx] == 2) { *out_bytes = memo[idx]; return WKY_ASM_OK; }
     if (vis[idx] == 1) {
-        const MirFunc *mf = mir ? mir_find_func(mir, cur->name) : NULL;
-        if (mf && mf->decreases_expr && mf->assurance.max_depth > 0) {
-            if (mf->assurance.max_depth < 2u) {
-                snprintf(err_buf, err_cap,
-                         "recursive function '%s' cannot fit within @max_depth(%llu) (requires >= 2 live frames)",
-                         cur->name, (unsigned long long)mf->assurance.max_depth);
-                return WKY_ASM_RECURSION;
-            }
-            /* Bounded recursion tied to `@decreases` + `@max_depth(K)`:
-             * caller already accounts for its own frame once, so the back-edge
-             * contributes the remaining (max_depth - 1) frames. */
-            *out_bytes = cur->frame_bytes * (mf->assurance.max_depth - 1u);
-            return WKY_ASM_OK;
+        if (hit_cycle_out) *hit_cycle_out = 1;
+        const MirFunc *mf = mir ? mir_find_func(mir, strip_proven_sym(cur->name)) : NULL;
+        if (!mf || !mf->decreases_expr || mf->assurance.max_depth < 2u) {
+            snprintf(err_buf, err_cap,
+                     "unbounded recursion cycle through '%s' (requires proved @decreases + @max_depth >= 2)",
+                     cur->name);
+            return WKY_ASM_RECURSION;
         }
-        snprintf(err_buf, err_cap,
-                 "unbounded recursion cycle through '%s' (requires @decreases + @max_depth)", cur->name);
-        return WKY_ASM_RECURSION;
+        if (!mf->depth_bound_proved) {
+            snprintf(err_buf, err_cap,
+                     "unproved recursive @max_depth(%llu) on '%s' (entry depth obligation must be discharged by verifier)",
+                     (unsigned long long)mf->assurance.max_depth, cur->name);
+            return WKY_ASM_RECURSION;
+        }
+        uint64_t max_cycle_frame = cur->frame_bytes;
+        for (uint32_t p = depth; p > 0; --p) {
+            const AsmFunc *sf = stack[p - 1];
+            if (sf->frame_bytes > max_cycle_frame) max_cycle_frame = sf->frame_bytes;
+            if (sf == cur) break;
+        }
+        uint64_t extra = 0;
+        if (__builtin_mul_overflow(max_cycle_frame, (uint64_t)(mf->assurance.max_depth - 1u), &extra)) {
+            snprintf(err_buf, err_cap,
+                     "stack accounting overflow computing @max_depth(%llu) * %llu bytes for '%s'",
+                     (unsigned long long)mf->assurance.max_depth,
+                     (unsigned long long)max_cycle_frame, cur->name);
+            return WKY_ASM_STACK_EXCEEDED;
+        }
+        *out_bytes = extra;
+        return WKY_ASM_OK;
     }
     if (cur->has_dyn_alloca) {
         snprintf(err_buf, err_cap, "'%s' performs dynamic stack allocation (alloca/VLA) forbidden under @no_abort", cur->name);
@@ -1383,19 +1406,51 @@ static WkyAsmStatus calc_stack_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
         snprintf(err_buf, err_cap, "'%s' performs indirect call without static stack ceiling", cur->name);
         return WKY_ASM_INDIRECT_CALL;
     }
+    if (depth >= stack_cap) {
+        snprintf(err_buf, err_cap, "call depth exceeds stack-gate analysis limit at '%s'", cur->name);
+        return WKY_ASM_RECURSION;
+    }
     vis[idx] = 1;
-    uint64_t max_sub = 0;
+    stack[depth] = cur;
+    uint64_t max_acyclic_sub = 0;
+    uint64_t max_cycle_sub = 0;
+    int local_cycle = 0;
     for (uint32_t i = 0; i < cur->callee_count; ++i) {
         AsmFunc *c = find_asm_func(funcs, count, cur->callees[i]);
         if (!c) continue;
         uint64_t sub = 0;
-        WkyAsmStatus st = calc_stack_dfs(funcs, count, c, mir, vis, memo, &sub, err_buf, err_cap);
+        int child_cycle = 0;
+        WkyAsmStatus st = calc_stack_dfs(funcs, count, c, mir, vis, memo,
+                                         stack, depth + 1, stack_cap, &child_cycle,
+                                         &sub, err_buf, err_cap);
         if (st != WKY_ASM_OK) return st;
-        if (sub > max_sub) max_sub = sub;
+        if (child_cycle) {
+            local_cycle = 1;
+            if (sub > max_cycle_sub) max_cycle_sub = sub;
+        } else {
+            if (sub > max_acyclic_sub) max_acyclic_sub = sub;
+        }
     }
-    vis[idx] = 2;
-    memo[idx] = cur->frame_bytes + max_sub;
-    *out_bytes = memo[idx];
+    uint64_t sub_total = 0;
+    if (__builtin_add_overflow(max_acyclic_sub, max_cycle_sub, &sub_total)) {
+        vis[idx] = 0;
+        snprintf(err_buf, err_cap, "stack accounting overflow combining nested/cleanup and cycle frames in '%s'", cur->name);
+        return WKY_ASM_STACK_EXCEEDED;
+    }
+    uint64_t total = 0;
+    if (__builtin_add_overflow(cur->frame_bytes, sub_total, &total)) {
+        vis[idx] = 0;
+        snprintf(err_buf, err_cap, "stack accounting overflow adding frame bytes for '%s'", cur->name);
+        return WKY_ASM_STACK_EXCEEDED;
+    }
+    if (local_cycle) {
+        vis[idx] = 0;
+        if (hit_cycle_out) *hit_cycle_out = 1;
+    } else {
+        vis[idx] = 2;
+        memo[idx] = total;
+    }
+    *out_bytes = total;
     return WKY_ASM_OK;
 }
 
@@ -1768,11 +1823,8 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
 
     for (uint32_t i = 0; i < fc; ++i) {
         AsmFunc *af = &funcs[i];
-        int is_proven_sym = (strncmp(af->name, "__wky_proven_", 13) == 0) ||
-                            (strncmp(af->name, "___wky_proven_", 14) == 0);
-        const char *base_name = (strncmp(af->name, "___wky_proven_", 14) == 0) ? af->name + 14
-                              : (strncmp(af->name, "__wky_proven_", 13) == 0)  ? af->name + 13
-                              : af->name;
+        const char *base_name = strip_proven_sym(af->name);
+        int is_proven_sym = (base_name != af->name);
         const MirFunc *mf = mir ? mir_find_func(mir, base_name) : NULL;
         int has_inv_param = 0;
         if (mir && mf) {
@@ -1848,7 +1900,10 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                                        err_buf, err_cap);
             }
             uint64_t total_stack = 0;
-            WkyAsmStatus ss = calc_stack_dfs(funcs, fc, af, mir, vis, memo, &total_stack, err_buf, err_cap);
+            uint32_t stack_cap = fc ? fc + 1u : 1u;
+            const AsmFunc **dfs_stk = arena_alloc(arena, sizeof(*dfs_stk) * stack_cap);
+            int hc = 0;
+            WkyAsmStatus ss = calc_stack_dfs(funcs, fc, af, mir, vis, memo, dfs_stk, 0, stack_cap, &hc, &total_stack, err_buf, err_cap);
             if (ss != WKY_ASM_OK)
                 return asm_enrich_fail(mir, mf, af, report_out, ss,
                                        "avoid dynamic alloca, indirect calls, or unbounded recursion under @no_abort",

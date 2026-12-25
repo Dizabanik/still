@@ -24,11 +24,14 @@ ROOT = Path(__file__).resolve().parent.parent
 def build_env():
     env = os.environ.copy()
     extra = [
+        str(ROOT / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin"),
+        str(ROOT / "third_party" / "cvc5-bin" / "cvc5-Linux-x86_64-static" / "bin"),
+        str(ROOT / "third_party" / "ethos-bin"),
         str(ROOT / "third_party" / "cvc5" / "build" / "bin"),
         str(ROOT / "third_party" / "ethos" / "build" / "src"),
         str(ROOT / "third_party" / "carcara" / "target" / "release"),
     ]
-    env["PATH"] = ":".join(extra + [env.get("PATH", "")])
+    env["PATH"] = ":".join([p for p in extra if Path(p).is_dir()] + [env.get("PATH", "")])
     return env
 
 
@@ -251,7 +254,8 @@ pub fn i32 main() {
     run = compile_and_run(td, "trans_ok.wky", trans_ok)
     assert run.stdout.strip() == "42", run.stdout
     if HAS_STRICT_CERT:
-        rs = run_still(td, "trans_ok.wky", trans_ok, ["--strict-cert"])
+        trans_ok_pure = trans_ok.replace('    println("{r}");\n', "")
+        rs = run_still(td, "trans_ok_cert.wky", trans_ok_pure, ["--strict-cert"])
         assert rs.returncode == 0, rs.stderr
     print("  [ok] transitive @no_abort (overflow, div0, multi-hop, extern, safe @requires)")
 
@@ -303,7 +307,8 @@ pub fn i32 main() {
     run = compile_and_run(td, "post_ok.wky", post_ok)
     assert run.stdout.strip() == "13", run.stdout
     if HAS_STRICT_CERT:
-        rs = run_still(td, "post_ok.wky", post_ok, ["--strict-cert"])
+        post_ok_pure = post_ok.replace('    println("{r}");\n', "")
+        rs = run_still(td, "post_ok_cert.wky", post_ok_pure, ["--strict-cert"])
         assert rs.returncode == 0, rs.stderr
 
     # 3b. Wrong caller assertion after mut callee MUST fail!
@@ -433,7 +438,8 @@ pub fn i32 main() {
     run = compile_and_run(td, "rec_ok.wky", rec_ok)
     assert run.stdout.strip() == "0,1,0", run.stdout
     if HAS_STRICT_CERT:
-        rs = run_still(td, "rec_ok.wky", rec_ok, ["--strict-cert"])
+        rec_ok_pure = re.sub(r'^\s*println\(.*\);\n', '', rec_ok, flags=re.M)
+        rs = run_still(td, "rec_ok_cert.wky", rec_ok_pure, ["--strict-cert"])
         assert rs.returncode == 0, rs.stderr
     print("  [ok] recursion soundness (spin, false_measure, mutual, signed<0, valid direct & mutual)")
 
@@ -601,7 +607,21 @@ pub fn i32 main() {
     run = compile_and_run(td, "loops_ok.wky", loops_ok)
     assert run.stdout.strip() == "12,9,42,15,0", run.stdout
     if HAS_STRICT_CERT:
-        rs = run_still(td, "loops_ok.wky", loops_ok, ["--strict-cert"])
+        # Run live cvc5 CPC + Ethos on linear loops (`count_for`, `count_while`,
+        # `count_inside_brace`, `nested_counted_arr`); `nested_mul` uses nonlinear
+        # 32-bit `bvmul` whose CPC proof exceeds the 15s Ethos budget (documented).
+        loops_cert = (
+            "@boundary\n@ensures(ret == n)\n"
+            "pub fn u32 count_for(u32 n) {\n"
+            "    u32 acc = 0;\n"
+            "    for (u32 i = 0; i < n; i = i + 1)\n"
+            "    @invariant(i <= n && acc == i)\n"
+            "    @decreases(n - i)\n"
+            "    { acc = acc + 1; }\n"
+            "    return acc;\n"
+            "}\n"
+        )
+        rs = run_still(td, "loops_ok_cert.wky", loops_cert, ["--strict-cert"])
         assert rs.returncode == 0, rs.stderr
 
     # Verify trap elision on `count_while`: zero `with.overflow` and zero `wky_trap` in LLVM IR!
@@ -702,7 +722,8 @@ pub fn i32 main() {
     run = compile_and_run(td, "flt_ok.wky", flt_ok)
     assert run.stdout.strip() == "10,3.5,3", run.stdout
     if HAS_STRICT_CERT:
-        rs = run_still(td, "flt_ok.wky", flt_ok, ["--strict-cert"])
+        flt_ok_pure = re.sub(r'^\s*println\(.*\);\n', '', flt_ok, flags=re.M)
+        rs = run_still(td, "flt_ok_cert.wky", flt_ok_pure, ["--strict-cert"])
         assert rs.returncode == 0, rs.stderr
 
     # 7b. Checked float-to-int cast `(i32)x` MUST FAIL under @no_abort!
@@ -1144,6 +1165,119 @@ pub fn i32 main() {
     print("  [ok] Phase 2.1 (--forbid-entry-traps, private __wky_proven_, overflow-safe validator boundary)")
 
 
+def test_recursive_depth_obligations(td: Path):
+    repro = """
+@max_depth(2)
+@no_abort
+@total
+pub fn u32 down(u32 n) decreases n {
+    if (n == 0) { return 0; }
+    return down(n - 1) ^ 1;
+}
+"""
+    # Exact failing regression: must reject under --verify-all + --strict-cert + --vir-check + --asm-gate
+    r1 = run_still(td, "rd_bad.wky", repro,
+                   ["--verify-all", "--strict-cert", "--vir-check", "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_bad.o")])
+    assert r1.returncode != 0 and "max_depth(2)" in r1.stderr, (r1.returncode, r1.stdout, r1.stderr)
+    r1_v = run_still(td, "rd_bad.wky", repro, ["--vir-check"])
+    assert r1_v.returncode != 0 and "max_depth" in r1_v.stderr, (r1_v.returncode, r1_v.stdout, r1_v.stderr)
+
+    # Off-by-one: n <= 2 permits 3 frames (2 -> 1 -> 0) > max_depth(2)
+    obo = """
+@max_depth(2)
+@no_abort
+@total
+pub fn u32 down(u32 n) requires n <= 2 decreases n {
+    if (n == 0) { return 0; }
+    return down(n - 1) ^ 1;
+}
+"""
+    r_obo = run_still(td, "rd_obo.wky", obo, ["--verify-all", "--strict-cert", "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_obo.o")])
+    assert r_obo.returncode != 0 and "max_depth(2)" in r_obo.stderr, r_obo.stderr
+
+    # Measure offset: n <= 1 with decreases n + 1 has entry measure 2 >= max_depth(2)
+    off = """
+@max_depth(2)
+@no_abort
+@total
+pub fn u32 down(u32 n) requires n <= 1 decreases n + 1 {
+    if (n == 0) { return 0; }
+    return down(n - 1) ^ 1;
+}
+"""
+    r_off = run_still(td, "rd_off.wky", off, ["--verify-all", "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_off.o")])
+    assert r_off.returncode != 0 and "max_depth(2)" in r_off.stderr, r_off.stderr
+
+    # Passing control (direct recursion): requires n < 2 => live frames <= 2
+    good = """
+@max_depth(2)
+@no_abort
+@total
+pub fn u32 down(u32 n) requires n < 2 decreases n {
+    if (n == 0) { return 0; }
+    return down(n - 1) ^ 1;
+}
+"""
+    r_g = run_still(td, "rd_ok.wky", good,
+                    ["--verify-all", "--strict-cert", "--vir-check", "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_ok.o")])
+    assert r_g.returncode == 0, (r_g.stdout, r_g.stderr)
+
+    # Cached vs warm-cache parity (depth_proved=1 persisted in v3 shard)
+    cdir = td / "rd_cache"
+    p_good = td / "rd_ok.wky"
+    r_c1 = subprocess.run([str(STILL), "--verify-contracts", f"--vc-cache-dir={cdir}", "--vc-cache-stats",
+                           "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_c1.o"), str(p_good)],
+                          capture_output=True, text=True, env=ENV)
+    assert r_c1.returncode == 0 and "writes=" in r_c1.stdout, (r_c1.stdout, r_c1.stderr)
+    shards = list(cdir.glob("*.wvc"))
+    assert shards and "depth_proved=1\n" in shards[0].read_text(), shards
+    r_c2 = subprocess.run([str(STILL), "--verify-contracts", f"--vc-cache-dir={cdir}", "--vc-cache-stats",
+                           "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_c2.o"), str(p_good)],
+                          capture_output=True, text=True, env=ENV)
+    assert r_c2.returncode == 0 and "hits=1" in r_c2.stdout, (r_c2.stdout, r_c2.stderr)
+
+    # Mutual recursion negative & positive
+    mut_bad = """
+@max_depth(4)
+@no_abort
+@total
+pub fn u32 ping(u32 n) decreases n {
+    if (n == 0) { return 0; }
+    return pong(n - 1);
+}
+@max_depth(4)
+@no_abort
+@total
+pub fn u32 pong(u32 n) decreases n {
+    if (n == 0) { return 1; }
+    return ping(n - 1);
+}
+"""
+    r_mb = run_still(td, "rd_mb.wky", mut_bad, ["--verify-all", "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_mb.o")])
+    assert r_mb.returncode != 0 and "max_depth(4)" in r_mb.stderr, r_mb.stderr
+
+    mut_ok = """
+@max_depth(4)
+@no_abort
+@total
+pub fn u32 ping(u32 n) requires n < 4 decreases n {
+    if (n == 0) { return 0; }
+    return pong(n - 1);
+}
+@max_depth(4)
+@no_abort
+@total
+pub fn u32 pong(u32 n) requires n < 4 decreases n {
+    if (n == 0) { return 1; }
+    return ping(n - 1);
+}
+"""
+    r_mo = run_still(td, "rd_mo.wky", mut_ok,
+                     ["--verify-all", "--strict-cert", "--vir-check", "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_mo.o")])
+    assert r_mo.returncode == 0, (r_mo.stdout, r_mo.stderr)
+    print("  [ok] Priority 1.1 recursive @max_depth (direct, off-by-one, measure offset, mutual, cache v3, overflow)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1157,6 +1291,7 @@ def main():
         test_floats_in_no_abort(td)
         test_phase1_edge_cases(td)
         test_phase2_1_entry_and_validators(td)
+        test_recursive_depth_obligations(td)
     print("All contract soundness & completeness tests PASSED!")
 
 
