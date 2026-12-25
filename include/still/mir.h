@@ -502,6 +502,28 @@ struct MirParam {
     MirAccessMode mode;
 };
 
+/* Distinct per-property verification statuses (never collapsed to a single bool). */
+typedef enum {
+    WKY_PROP_NOT_REQUESTED = 0,
+    WKY_PROP_NOT_APPLICABLE = 1,
+    WKY_PROP_VERIFIED = 2,
+    WKY_PROP_TRUSTED = 3,
+    WKY_PROP_UNSUPPORTED = 4,
+    WKY_PROP_UNRESOLVED = 5,
+    WKY_PROP_FAILED = 6
+} WkyPropStatus;
+
+typedef struct WkyFuncEvidence {
+    WkyPropStatus no_abort;
+    WkyPropStatus total;
+    WkyPropStatus fallible_alloc;
+    WkyPropStatus contracts;
+    WkyPropStatus depth;
+    WkyPropStatus concurrency;
+    WkyPropStatus vir_cpc;
+    WkyPropStatus asm_gate;
+} WkyFuncEvidence;
+
 struct MirFunc {
     const char *name;
     const char *file;
@@ -536,7 +558,7 @@ struct MirFunc {
     int has_explicit_from;
     MirHoldsDep *holds_deps;
     uint32_t holds_dep_count;
-    /* Formal contract clauses (canonical raw expressions for SMT/delta-check) */
+        /* Formal contract clauses (canonical raw expressions for SMT/delta-check) */
     const char *requires_expr;
     const char *ensures_expr;
     const char *ensures_ok_expr;
@@ -544,7 +566,7 @@ struct MirFunc {
     const char *inv_expr;
     const char *decreases_expr;
     const char *unique_mod_expr; /* "OkEq" or observer expr over `ret` */
-    int is_verified;            /* transient flag set when contract_check verifies this function */
+    WkyFuncEvidence evidence;   /* per-property verification evidence (replaces sole is_verified) */
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */
     /* Per-function inferred/verified facts for diagnostics */
     struct MirFunc *next;
@@ -609,6 +631,8 @@ struct MirModule {
     uint32_t enum_count;
     MirFunc *funcs;
     uint32_t func_count;
+    uint32_t generic_func_template_count;
+    uint32_t generic_struct_template_count;
     uint32_t next_type_id;
     int has_build_error;
     MirDiagCode build_err_code;
@@ -681,6 +705,7 @@ int mir_type_is_copy(const MirModule *m, const MirType *t);
 int mir_type_contains_owner(const MirModule *m, const MirType *t);
 int mir_types_equal(const MirType *a, const MirType *b);
 const char *mir_type_kind_name(MirTypeKind kind);
+const char *wky_prop_status_str(WkyPropStatus status);
 
 MirFunc *mir_add_func(MirModule *m, const char *name, MirType *ret_type, uint32_t line);
 MirFunc *mir_find_func(const MirModule *m, const char *name);
@@ -740,7 +765,7 @@ int mir_check_ownership(const MirModule *m, const MirFunc *fn, MirDiagList *diag
 int mir_check_origins(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
 int mir_check_raw_captures(const MirModule *m, MirDiagList *diags);
 int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags);
-int mir_verify_module(const MirModule *m, MirDiagList *diags);
+int mir_verify_module(MirModule *m, MirDiagList *diags);
 /* Run AFTER mir_verify_module: converts live/partial/maybe-moved END_SCOPE
  * and RET/FAULT_RET exits into deterministic MIR_OP_DROP instructions. */
 void mir_elaborate_drops(MirModule *m);

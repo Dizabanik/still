@@ -4890,6 +4890,67 @@ static void apply_proved_flags(Arena *arena, MirModule *mod, MirFunc *fn,
     }
 }
 
+static void set_func_contract_evidence(MirFunc *fn, int eff_no_abort, int eff_total, int depth_proved) {
+    int check_no_abort = eff_no_abort || fn->assurance.is_no_abort || fn->assurance.is_boundary;
+    int check_total = eff_total || fn->assurance.is_total;
+    int has_contract = (fn->requires_expr || fn->ensures_expr ||
+                        fn->ensures_ok_expr || fn->ensures_err_expr ||
+                        fn->assurance.is_strong_fault_rollback);
+    if (fn->is_extern) {
+        fn->evidence.contracts = has_contract ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED;
+        fn->evidence.no_abort = fn->assurance.is_no_abort ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED;
+        fn->evidence.total = fn->assurance.is_total ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED;
+        fn->evidence.depth = (fn->assurance.max_depth > 0) ? WKY_PROP_TRUSTED : WKY_PROP_NOT_APPLICABLE;
+        return;
+    }
+    if (!check_no_abort) {
+        fn->evidence.no_abort = WKY_PROP_NOT_REQUESTED;
+    } else if (fn->evidence.fallible_alloc == WKY_PROP_FAILED) {
+        fn->evidence.no_abort = WKY_PROP_FAILED;
+    } else if (fn->evidence.fallible_alloc == WKY_PROP_UNRESOLVED) {
+        fn->evidence.no_abort = WKY_PROP_UNRESOLVED;
+    } else if (fn->assurance.is_abort_on_oom) {
+        fn->evidence.no_abort = WKY_PROP_TRUSTED;
+    } else {
+        fn->evidence.no_abort = WKY_PROP_VERIFIED;
+    }
+    if (fn->assurance.is_partial) {
+        fn->evidence.total = WKY_PROP_NOT_APPLICABLE;
+    } else if (check_total) {
+        fn->evidence.total = WKY_PROP_VERIFIED;
+    } else {
+        fn->evidence.total = WKY_PROP_NOT_REQUESTED;
+    }
+    fn->evidence.contracts = has_contract ? WKY_PROP_VERIFIED : WKY_PROP_NOT_APPLICABLE;
+    if (fn->assurance.max_depth > 0) {
+        fn->evidence.depth = depth_proved ? WKY_PROP_VERIFIED : WKY_PROP_UNRESOLVED;
+    } else {
+        fn->evidence.depth = WKY_PROP_NOT_APPLICABLE;
+    }
+}
+
+static void record_func_contract_failure(MirFunc *fn, const WkyContractDiag *diag) {
+    WkyPropStatus fs = WKY_PROP_FAILED;
+    if (diag && diag->category) {
+        if (!strcmp(diag->category, "unsupported_semantics")) fs = WKY_PROP_UNSUPPORTED;
+        else if (!strcmp(diag->category, "solver_limit") ||
+                 !strcmp(diag->category, "invalid_certificate")) fs = WKY_PROP_UNRESOLVED;
+    }
+    const char *k = (diag && diag->kind) ? diag->kind : "";
+    if (!strcmp(k, "depth")) fn->evidence.depth = fs;
+    else if (!strcmp(k, "termination") || !strcmp(k, "decreases")) fn->evidence.total = fs;
+    else if (!strcmp(k, "overflow") || !strcmp(k, "div0") || !strcmp(k, "bounds") ||
+             !strcmp(k, "cast") || !strcmp(k, "shift") || !strcmp(k, "alloc") ||
+             !strcmp(k, "trap")) fn->evidence.no_abort = fs;
+    else fn->evidence.contracts = fs;
+}
+
+static int func_any_prop_eq(const WkyFuncEvidence *e, WkyPropStatus s) {
+    return e->no_abort == s || e->total == s || e->fallible_alloc == s ||
+           e->contracts == s || e->depth == s || e->concurrency == s ||
+           e->vir_cpc == s || e->asm_gate == s;
+}
+
 WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                                                  MirModule *mod,
                                                  int verify_all_contracted,
@@ -4906,7 +4967,19 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
 
     /* Always clear any stale per-instruction proof flags before verification. */
     for (MirFunc *fn = mod->funcs; fn; fn = fn->next) {
-        fn->is_verified = 0;
+        fn->evidence.no_abort = fn->is_extern
+            ? (fn->assurance.is_no_abort ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED)
+            : WKY_PROP_NOT_REQUESTED;
+        fn->evidence.total = fn->is_extern
+            ? (fn->assurance.is_total ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED)
+            : WKY_PROP_NOT_REQUESTED;
+        fn->evidence.contracts = fn->is_extern
+            ? ((fn->requires_expr || fn->ensures_expr || fn->ensures_ok_expr || fn->ensures_err_expr)
+                   ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED)
+            : WKY_PROP_NOT_REQUESTED;
+        fn->evidence.depth = fn->is_extern
+            ? ((fn->assurance.max_depth > 0) ? WKY_PROP_TRUSTED : WKY_PROP_NOT_APPLICABLE)
+            : WKY_PROP_NOT_REQUESTED;
         fn->depth_bound_proved = 0;
         for (uint32_t bi = 0; bi < fn->block_count; ++bi)
             for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii)
@@ -4985,6 +5058,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                 record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                                      "cache", key_hex, NULL,
                                      "delete corrupted shard or run with --no-vc-cache");
+                record_func_contract_failure(fn, diag_out);
                 if (stats_out) *stats_out = stats;
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
@@ -5004,6 +5078,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                         snprintf(err_buf, err_cap, "--strict-cert Cpc.eo pin verification FAILED: %s", pin_err);
                         record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                                              "pin", "Cpc.eo SHA-256 tree pin", NULL, pin_err);
+                        record_func_contract_failure(fn, diag_out);
                         if (stats_out) *stats_out = stats;
                         return WKY_CONTRACT_SOLVER_ERROR;
                     } else {
@@ -5012,7 +5087,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                 }
                 if (pin_ok) {
                     stats.cache_hits++;
-                    fn->is_verified = 1;
+                    set_func_contract_evidence(fn, eff_no_abort, eff_total, cand_depth_proved);
                     fn->depth_bound_proved = cand_depth_proved;
                     apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],
                                        cand_proved, cand_proved_req, inst_off, &stats.insns_proved_trap_free);
@@ -5032,20 +5107,26 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         if (st != WKY_CONTRACT_OK) {
             /* Fail-closed: clear any flags set on earlier functions in this module too. */
             for (MirFunc *rf = mod->funcs; rf; rf = rf->next) {
-                rf->is_verified = 0;
+                if (!rf->is_extern) {
+                    rf->evidence.no_abort = WKY_PROP_NOT_REQUESTED;
+                    rf->evidence.total = WKY_PROP_NOT_REQUESTED;
+                    rf->evidence.contracts = WKY_PROP_NOT_REQUESTED;
+                    rf->evidence.depth = WKY_PROP_NOT_REQUESTED;
+                }
                 rf->depth_bound_proved = 0;
                 for (uint32_t bi = 0; bi < rf->block_count; ++bi)
                     for (uint32_t ii = 0; ii < rf->blocks[bi].inst_count; ++ii)
                         rf->blocks[bi].insts[ii].proof_flags &=
                             ~(MIR_INSN_PROVED_TRAP_FREE | MIR_INSN_PROVED_REQUIRES);
             }
+            record_func_contract_failure(fn, diag_out);
             clock_gettime(CLOCK_MONOTONIC, &t1);
             stats.elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
                                (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
             if (stats_out) *stats_out = stats;
             return st;
         }
-        fn->is_verified = 1;
+        set_func_contract_evidence(fn, eff_no_abort, eff_total, cand_depth_proved);
         fn->depth_bound_proved = cand_depth_proved;
         apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],
                            cand_proved, cand_proved_req, inst_off, &stats.insns_proved_trap_free);
@@ -5067,19 +5148,58 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
 void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
     if (!out || !mod) return;
     uint32_t verified = 0, extern_cnt = 0, unverified = 0;
+    uint32_t unsupported = 0, unresolved = 0, failed = 0;
+    int incomplete_generic = (mod->generic_func_template_count > 0 ||
+                              mod->generic_struct_template_count > 0);
     if (json) fputs("{\"type\":\"verify_inventory\",\"functions\":[", out);
     int first = 1;
     for (const MirFunc *fn = mod->funcs; fn; fn = fn->next) {
         if (fn->block_count == 0 && !fn->is_extern) continue;
+        const WkyFuncEvidence *ev = &fn->evidence;
         const char *status = "unverified";
         const char *reason = "not_contracted";
         if (fn->is_extern) {
-            status = "trusted_extern";
-            reason = (fn->requires_expr || fn->ensures_expr) ? "extern_contracted" : "extern_uncontracted";
-            extern_cnt++;
-        } else if (fn->is_verified) {
+            int contracted = (fn->requires_expr || fn->ensures_expr ||
+                              fn->ensures_ok_expr || fn->ensures_err_expr);
+            if (contracted || ev->contracts == WKY_PROP_TRUSTED || ev->no_abort == WKY_PROP_TRUSTED) {
+                status = "trusted_extern";
+                reason = contracted ? "extern_contracted" : "extern_annotated";
+                extern_cnt++;
+            } else {
+                status = "unresolved";
+                reason = "extern_uncontracted";
+                unresolved++;
+            }
+        } else if (func_any_prop_eq(ev, WKY_PROP_FAILED)) {
+            status = "failed";
+            reason = "property_failed";
+            failed++;
+        } else if (func_any_prop_eq(ev, WKY_PROP_UNSUPPORTED)) {
+            status = "unsupported";
+            reason = "unsupported_semantics";
+            unsupported++;
+        } else if (func_any_prop_eq(ev, WKY_PROP_UNRESOLVED)) {
+            status = "unresolved";
+            reason = "property_unresolved";
+            unresolved++;
+        } else if (ev->no_abort == WKY_PROP_VERIFIED && ev->total == WKY_PROP_VERIFIED) {
             status = "verified";
-            reason = fn->assurance.is_partial ? "verified_partial" : "verified_total_no_abort";
+            reason = "verified_total_no_abort";
+            verified++;
+        } else if (ev->no_abort == WKY_PROP_VERIFIED &&
+                   (ev->total == WKY_PROP_NOT_APPLICABLE || fn->assurance.is_partial)) {
+            status = "verified";
+            reason = "verified_partial";
+            verified++;
+        } else if (ev->vir_cpc == WKY_PROP_VERIFIED) {
+            status = "verified";
+            reason = "verified_vir_cpc";
+            verified++;
+        } else if (ev->no_abort == WKY_PROP_VERIFIED || ev->total == WKY_PROP_VERIFIED ||
+                   ev->contracts == WKY_PROP_VERIFIED || ev->depth == WKY_PROP_VERIFIED ||
+                   ev->asm_gate == WKY_PROP_VERIFIED || ev->concurrency == WKY_PROP_VERIFIED) {
+            status = "verified";
+            reason = "verified_subset";
             verified++;
         } else {
             if (fn->assurance.is_draft) reason = "draft";
@@ -5096,18 +5216,53 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
             still_diag_json_string(out, status);
             fputs(",\"reason\":", out);
             still_diag_json_string(out, reason);
-            fprintf(out, ",\"line\":%u}", fn->line);
+            fprintf(out,
+                    ",\"line\":%u,\"evidence\":{\"no_abort\":\"%s\",\"total\":\"%s\","
+                    "\"fallible_alloc\":\"%s\",\"contracts\":\"%s\",\"depth\":\"%s\","
+                    "\"concurrency\":\"%s\",\"vir_cpc\":\"%s\",\"asm_gate\":\"%s\"}}",
+                    fn->line,
+                    wky_prop_status_str(ev->no_abort),
+                    wky_prop_status_str(ev->total),
+                    wky_prop_status_str(ev->fallible_alloc),
+                    wky_prop_status_str(ev->contracts),
+                    wky_prop_status_str(ev->depth),
+                    wky_prop_status_str(ev->concurrency),
+                    wky_prop_status_str(ev->vir_cpc),
+                    wky_prop_status_str(ev->asm_gate));
         } else {
-            fprintf(out, "inventory: %-14s %-24s (%s, line %u)\n",
-                    status, fn->name ? fn->name : "?", reason, fn->line);
+            fprintf(out,
+                    "inventory: %-14s %-24s (%s, line %u) "
+                    "[no_abort=%s total=%s alloc=%s contracts=%s depth=%s conc=%s vir=%s asm=%s]\n",
+                    status, fn->name ? fn->name : "?", reason, fn->line,
+                    wky_prop_status_str(ev->no_abort),
+                    wky_prop_status_str(ev->total),
+                    wky_prop_status_str(ev->fallible_alloc),
+                    wky_prop_status_str(ev->contracts),
+                    wky_prop_status_str(ev->depth),
+                    wky_prop_status_str(ev->concurrency),
+                    wky_prop_status_str(ev->vir_cpc),
+                    wky_prop_status_str(ev->asm_gate));
         }
     }
     if (json) {
-        fprintf(out, "],\"verified\":%u,\"trusted_extern\":%u,\"unverified\":%u}\n",
-                verified, extern_cnt, unverified);
+        fprintf(out,
+                "],\"verified\":%u,\"trusted_extern\":%u,\"unverified\":%u,"
+                "\"unsupported\":%u,\"unresolved\":%u,\"failed\":%u,"
+                "\"generic_func_templates\":%u,\"generic_struct_templates\":%u,"
+                "\"incomplete_generic_coverage\":%s}\n",
+                verified, extern_cnt, unverified, unsupported, unresolved, failed,
+                mod->generic_func_template_count, mod->generic_struct_template_count,
+                incomplete_generic ? "true" : "false");
     } else {
-        fprintf(out, "inventory summary: verified=%u trusted_extern=%u unverified=%u\n",
-                verified, extern_cnt, unverified);
+        fprintf(out,
+                "inventory summary: verified=%u trusted_extern=%u unverified=%u "
+                "unsupported=%u unresolved=%u failed=%u\n",
+                verified, extern_cnt, unverified, unsupported, unresolved, failed);
+        if (incomplete_generic) {
+            fprintf(out,
+                    "inventory generic templates: funcs=%u structs=%u (incomplete_generic_coverage=true)\n",
+                    mod->generic_func_template_count, mod->generic_struct_template_count);
+        }
     }
 }
 

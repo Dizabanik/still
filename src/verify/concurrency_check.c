@@ -2078,8 +2078,25 @@ static void enrich_conc_error(const MirModule *mod, const MirFunc *fn,
     }
 }
 
+static int func_has_concurrency_surface(const MirFunc *fn) {
+    if (!fn) return 0;
+    if (fn->assurance.linearizable_state || fn->assurance.progress_class != WKY_PROG_NONE ||
+        fn->assurance.has_lock_level || fn->assurance.is_secret)
+        return 1;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
+            MirOpcode op = fn->blocks[bi].insts[ii].op;
+            if (op == MIR_OP_LOCK_ACQUIRE || op == MIR_OP_LOCK_RELEASE ||
+                op == MIR_OP_ATOMIC_LOAD || op == MIR_OP_ATOMIC_STORE ||
+                op == MIR_OP_ATOMIC_CAS || op == MIR_OP_SEND)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 WkyConcStatus wky_concurrency_verify_module(Arena *arena,
-                                            const MirModule *mod,
+                                            MirModule *mod,
                                             WkyConcReport *report_out,
                                             char *err_buf, size_t err_cap) {
     WkyConcReport rep;
@@ -2089,11 +2106,14 @@ WkyConcStatus wky_concurrency_verify_module(Arena *arena,
         return WKY_CONC_OK;
     }
 
+    for (MirFunc *fn = mod->funcs; fn; fn = fn->next)
+        fn->evidence.concurrency = WKY_PROP_NOT_APPLICABLE;
+
     uint32_t fn_count = 0;
     for (const MirFunc *fn = mod->funcs; fn; fn = fn->next) fn_count++;
     FnLockSummary *sums = fn_count ? arena_alloc(arena, sizeof(*sums) * fn_count) : NULL;
     uint32_t idx = 0;
-    for (const MirFunc *fn = mod->funcs; fn; fn = fn->next, ++idx) {
+    for (MirFunc *fn = mod->funcs; fn; fn = fn->next, ++idx) {
         memset(&sums[idx], 0, sizeof(sums[idx]));
         sums[idx].fn = fn;
     }
@@ -2101,33 +2121,39 @@ WkyConcStatus wky_concurrency_verify_module(Arena *arena,
     for (uint32_t i = 0; i < fn_count; ++i) {
         WkyConcStatus st = compute_lock_summary_dfs(mod, sums, fn_count, &sums[i], err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            ((MirFunc *)sums[i].fn)->evidence.concurrency = WKY_PROP_FAILED;
             enrich_conc_error(mod, sums[i].fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }
     }
 
-    for (const MirFunc *fn = mod->funcs; fn; fn = fn->next) {
+    for (MirFunc *fn = mod->funcs; fn; fn = fn->next) {
         if (fn->is_extern) continue;
         rep.funcs_checked++;
         WkyConcStatus st = check_func_locks_and_lin(arena, fn, sums, fn_count, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            fn->evidence.concurrency = WKY_PROP_FAILED;
             enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }
         st = check_lock_and_wait_free(arena, mod, fn, sums, fn_count, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            fn->evidence.concurrency = WKY_PROP_FAILED;
             enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }
         st = check_sharded_func(arena, mod, fn, sums, fn_count, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
+            fn->evidence.concurrency = WKY_PROP_FAILED;
             enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
             if (report_out) *report_out = rep;
             return st;
         }
+        if (func_has_concurrency_surface(fn))
+            fn->evidence.concurrency = WKY_PROP_VERIFIED;
     }
 
     if (report_out) *report_out = rep;

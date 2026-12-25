@@ -52,7 +52,7 @@ typedef struct {
  *   6. @progress(wait_free) & @progress(lock_free): zero locks, CAS-guarded back-edges,
  *      disguised spinlock rejection, weak-memory ordering check (no Relaxed linearize). */
 WkyConcStatus wky_concurrency_verify_module(Arena *arena,
-                                            const MirModule *mod,
+                                            MirModule *mod,
                                             WkyConcReport *report_out,
                                             char *err_buf, size_t err_cap);
 

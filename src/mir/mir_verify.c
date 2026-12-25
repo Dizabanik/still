@@ -306,6 +306,36 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
     return 0;
 }
 
+static int has_unknown_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+    if (!fn || !taint_visited_add(visited, fn)) return 0;
+    if (fn->is_extern)
+        return !(fn->assurance.is_noalloc || fn->assurance.is_fallible_alloc);
+    if (fn->assurance.has_unverified_ffi) return 1;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_CALL_INDIRECT) return 1;
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                if (!callee || has_unknown_alloc_dfs(m, callee, visited)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mir_func_has_unknown_alloc(const MirModule *m, const MirFunc *fn) {
+    TaintVisited visited;
+    visited.items = visited.inline_buf;
+    visited.count = 0;
+    visited.cap = 256;
+    visited.heap_owned = 0;
+    int hit = has_unknown_alloc_dfs(m, fn, &visited);
+    if (visited.heap_owned) free(visited.items);
+    return hit;
+}
+
 static int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn) {
     TaintVisited visited;
     visited.items = visited.inline_buf;
@@ -1363,7 +1393,7 @@ int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     return ok_own && ok_org;
 }
 
-int mir_verify_module(const MirModule *m, MirDiagList *diags) {
+int mir_verify_module(MirModule *m, MirDiagList *diags) {
     int ok = 1;
     if (m->has_build_error) {
         mir_diag_add_span(diags, m->build_err_code ? m->build_err_code : MIR_ERR_STRUCTURAL,
@@ -1406,6 +1436,26 @@ int mir_verify_module(const MirModule *m, MirDiagList *diags) {
     if (diags && diags->count != before_cleanup) ok = 0;
     for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
         if (!mir_verify_func(m, fn, diags)) ok = 0;
+        if (fn->is_extern) {
+            fn->evidence.fallible_alloc = (fn->assurance.is_fallible_alloc || fn->assurance.is_noalloc)
+                                              ? WKY_PROP_TRUSTED
+                                              : WKY_PROP_UNRESOLVED;
+        } else if (fn->assurance.is_abort_on_oom) {
+            fn->evidence.fallible_alloc = WKY_PROP_NOT_APPLICABLE;
+        } else {
+            int req_fallible = (fn->assurance.is_fallible_alloc ||
+                                fn->assurance.is_no_abort ||
+                                m->verify_all);
+            if (!req_fallible) {
+                fn->evidence.fallible_alloc = WKY_PROP_NOT_REQUESTED;
+            } else if (mir_func_has_trapping_alloc(m, fn)) {
+                fn->evidence.fallible_alloc = WKY_PROP_FAILED;
+            } else if (mir_func_has_unknown_alloc(m, fn)) {
+                fn->evidence.fallible_alloc = WKY_PROP_UNRESOLVED;
+            } else {
+                fn->evidence.fallible_alloc = WKY_PROP_VERIFIED;
+            }
+        }
     }
     if (ok && !mir_check_raw_captures(m, diags)) ok = 0;
     return ok;

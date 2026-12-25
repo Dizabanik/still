@@ -642,6 +642,19 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     return "unknown";
 }
 
+const char *wky_prop_status_str(WkyPropStatus status) {
+    switch (status) {
+    case WKY_PROP_NOT_REQUESTED:  return "not_requested";
+    case WKY_PROP_NOT_APPLICABLE: return "not_applicable";
+    case WKY_PROP_VERIFIED:       return "verified";
+    case WKY_PROP_TRUSTED:        return "trusted";
+    case WKY_PROP_UNSUPPORTED:    return "unsupported";
+    case WKY_PROP_UNRESOLVED:     return "unresolved";
+    case WKY_PROP_FAILED:         return "failed";
+    }
+    return "unresolved";
+}
+
 MirFunc *mir_add_func(MirModule *m, const char *name, MirType *ret_type, uint32_t line) {
     MirFunc *fn = arena_alloc(m->arena, sizeof(*fn));
     memset(fn, 0, sizeof(*fn));

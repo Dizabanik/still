@@ -283,12 +283,150 @@ pub fn u32 d_fn(u32 x)
     print("  [ok] Phase 3.3 bare clauses, struct/loop invariant, D3 result alias, Vir & delta_check parity, strict `uses`")
 
 
+def test_priority_2_3_evidence_inventory(td: Path):
+    # 1. Full pipeline: --verify-contracts --vir-check --asm-gate --emit-mir-obj --verify-inventory --diag-json
+    obj_path = td / "ev_full.o"
+    ev_src = """
+@no_abort
+@total
+@max_depth(2)
+@requires(x < 100)
+@ensures(result == x + 1)
+pub fn u32 inc_ev(u32 x) {
+    return x + 1;
+}
+fn u32 helper_unverified(u32 x) {
+    return x;
+}
+"""
+    r_full = run_still(td, "ev_full.wky", ev_src, [
+        "--verify-contracts", "--vir-check", "--asm-gate",
+        "--emit-mir-obj", str(obj_path), "--verify-inventory", "--diag-json",
+        "--no-vc-cache",
+    ])
+    assert r_full.returncode == 0, (r_full.stdout, r_full.stderr)
+    inv_lines = [ln for ln in r_full.stdout.splitlines() if ln.strip().startswith("{")]
+    assert len(inv_lines) == 1, r_full.stdout
+    inv = json.loads(inv_lines[0])
+    by_name = {f["name"]: f for f in inv["functions"]}
+    # Confirm inventory printed AFTER vir: PASS
+    assert r_full.stdout.index("vir: PASS") < r_full.stdout.index('{"type":"verify_inventory"'), r_full.stdout
+    inc = by_name["inc_ev"]
+    assert inc["status"] == "verified" and inc["reason"] == "verified_total_no_abort", inc
+    ev = inc["evidence"]
+    assert ev["no_abort"] == "verified" and ev["total"] == "verified", ev
+    assert ev["fallible_alloc"] == "verified" and ev["contracts"] == "verified", ev
+    assert ev["depth"] == "verified" and ev["vir_cpc"] == "verified" and ev["asm_gate"] == "verified", ev
+    assert ev["concurrency"] == "not_applicable", ev
+    hlp = by_name["helper_unverified"]
+    assert hlp["evidence"]["no_abort"] == "not_requested" and hlp["evidence"]["vir_cpc"] == "verified", hlp
+    assert hlp["evidence"]["asm_gate"] == "not_applicable", hlp
+
+    # 1b. Failing vir_check reports vir_cpc="failed" (and clears depth_bound_proved -> unresolved!)
+    ev_vfail = """
+@no_abort
+@total
+@max_depth(2)
+@requires(x < 100)
+@ensures(result == x + 1)
+pub fn u32 inc_vf(u32 x) {
+    return x + 1;
+}
+fn u32 helper_ovf(u32 x) {
+    return x + 1;
+}
+"""
+    r_vf = run_still(td, "ev_vf.wky", ev_vfail, [
+        "--verify-contracts", "--vir-check", "--verify-inventory", "--diag-json", "--no-vc-cache",
+    ])
+    assert r_vf.returncode != 0
+    inv_vf = json.loads([ln for ln in r_vf.stdout.splitlines() if ln.strip().startswith("{")][-1])
+    vf_by = {f["name"]: f for f in inv_vf["functions"]}
+    assert vf_by["helper_ovf"]["evidence"]["vir_cpc"] == "failed", vf_by
+    assert vf_by["inc_vf"]["evidence"]["depth"] == "unresolved", vf_by
+    assert inv_vf["failed"] == 1 and inv_vf["verified"] == 0, inv_vf
+
+    # 2. Cached vs --no-vc-cache produce identical evidence on inc_ev
+    cdir = td / "vcc"
+    ev_only = """
+@no_abort
+@total
+@max_depth(2)
+@requires(x < 100)
+@ensures(result == x + 1)
+pub fn u32 inc_c(u32 x) {
+    return x + 1;
+}
+"""
+    r_w = run_still(td, "ev_c.wky", ev_only, ["--verify-contracts", "--verify-inventory", "--diag-json", "--vc-cache-dir", str(cdir)])
+    r_h = run_still(td, "ev_c.wky", ev_only, ["--verify-contracts", "--verify-inventory", "--diag-json", "--vc-cache-dir", str(cdir)])
+    assert r_w.returncode == 0 and r_h.returncode == 0, (r_w.stderr, r_h.stderr)
+    assert json.loads(r_w.stdout) == json.loads(r_h.stdout), (r_w.stdout, r_h.stdout)
+
+    # 3. Failing trapping alloc reports fallible_alloc="failed" (never verified)
+    r_af = run_still(td, "ev_af.wky", "pub fn void a() { owner<i64> x = own(1); }\n",
+                     ["--verify-all", "--verify-inventory", "--diag-json", "--no-vc-cache"])
+    assert r_af.returncode != 0
+    inv_af = json.loads([ln for ln in r_af.stdout.splitlines() if ln.strip().startswith("{")][-1])
+    assert inv_af["failed"] == 1 and inv_af["verified"] == 0, inv_af
+    assert inv_af["functions"][0]["evidence"]["fallible_alloc"] == "failed", inv_af
+
+    # 4. Failing contract reports failed (never verified)
+    r_cf = run_still(td, "ev_cf.wky", "pub fn u32 bad(u32 x) { return x + 1; }\n",
+                     ["--verify-all", "--verify-inventory", "--diag-json", "--no-vc-cache"])
+    assert r_cf.returncode != 0
+    inv_cf = json.loads([ln for ln in r_cf.stdout.splitlines() if ln.strip().startswith("{")][-1])
+    assert inv_cf["failed"] == 1 and inv_cf["verified"] == 0, inv_cf
+    assert inv_cf["functions"][0]["evidence"]["no_abort"] == "failed", inv_cf
+
+    # 5. Extern distinction: contracted extern -> trusted_extern; uncontracted extern -> unresolved
+    ext_src = """
+@no_abort
+@ensures(result == x)
+extern "c" fn u32 ext_ok(u32 x);
+extern "c" fn u32 ext_raw(u32 x);
+"""
+    r_ex = run_still(td, "ev_ext.wky", ext_src, ["--verify-contracts", "--verify-inventory", "--diag-json", "--no-vc-cache"])
+    assert r_ex.returncode == 0, (r_ex.stdout, r_ex.stderr)
+    inv_ex = json.loads(r_ex.stdout)
+    ex_by = {f["name"]: f for f in inv_ex["functions"]}
+    assert ex_by["ext_ok"]["status"] == "trusted_extern" and ex_by["ext_ok"]["evidence"]["contracts"] == "trusted", ex_by
+    assert ex_by["ext_raw"]["status"] == "unresolved" and ex_by["ext_raw"]["evidence"]["contracts"] == "unresolved", ex_by
+    assert inv_ex["trusted_extern"] == 1 and inv_ex["unresolved"] == 1 and inv_ex["verified"] == 0, inv_ex
+
+    # 6. @abort_on_oom reports fallible_alloc=not_applicable, no_abort=trusted (never falsely verified!)
+    oom_src = """
+@no_abort
+@abort_on_oom
+pub fn void oom_ok() { owner<i64> x = own(1); }
+"""
+    r_oom = run_still(td, "ev_oom.wky", oom_src, ["--verify-contracts", "--verify-inventory", "--diag-json", "--no-vc-cache"])
+    assert r_oom.returncode == 0, (r_oom.stdout, r_oom.stderr)
+    inv_oom = json.loads(r_oom.stdout)
+    om = inv_oom["functions"][0]
+    assert om["evidence"]["fallible_alloc"] == "not_applicable", om
+    assert om["evidence"]["no_abort"] == "trusted", om
+
+    # 7. Generic templates in lib/std/algo.wky & lib/std/vec.wky report incomplete_generic_coverage=true
+    for std_rel in ["lib/std/algo.wky", "lib/std/vec.wky"]:
+        r_std = subprocess.run(
+            [str(STILL), "--verify-all", "--no-vc-cache", "--diag-json", str(ROOT / std_rel)],
+            capture_output=True, text=True, env=ENV,
+        )
+        assert r_std.returncode == 0, (std_rel, r_std.stdout, r_std.stderr)
+        inv_std = json.loads(r_std.stdout)
+        assert inv_std["generic_func_templates"] > 0 and inv_std["incomplete_generic_coverage"] is True, (std_rel, inv_std)
+
+    print("  [ok] Priority 2.3 per-property evidence, final ordering, extern distinction, @abort_on_oom, generic templates")
+
+
 def main():
     print("Running Phase 3 workflow/diagnostics/syntax suite...")
     with tempfile.TemporaryDirectory(prefix="wky-p3w-") as d:
         td = Path(d)
         test_phase3_1_verify_all_and_inventory(td)
         test_phase3_3_bare_clauses_and_result(td)
+        test_priority_2_3_evidence_inventory(td)
     print("Phase 3 workflow tests PASSED!")
 
 

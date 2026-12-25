@@ -450,6 +450,15 @@ struct ASTNode {
 			ASTNode *args;    // NODE_VAR_DECL chain: name + data_type
 			int is_variadic;
 			int is_c_abi;
+			int is_no_abort;
+			int is_total;
+			int is_noalloc;
+			int is_fallible_alloc;
+			unsigned long long max_depth;
+			char *requires_expr;
+			char *ensures_expr;
+			char *ensures_ok_expr;
+			char *ensures_err_expr;
 		} extern_fn;
 		struct {
 			char *asm_template;   // instruction string(s)

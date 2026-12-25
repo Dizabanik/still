@@ -1142,6 +1142,8 @@ int main(int argc, char **argv) {
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 	mir->verify_all = verify_all;
 	mir->explain_facts = explain_facts;
+	mir->generic_func_template_count = (uint32_t)p.generic_function_count;
+	mir->generic_struct_template_count = (uint32_t)p.generic_struct_count;
 	int ok = need_verify ? mir_verify_module(mir, &diags) : (diags.count == 0);
 	if (emit_mir) {
 		char hash[65];
@@ -1171,6 +1173,7 @@ int main(int argc, char **argv) {
 				if (d->note) fprintf(stderr, "  hint: %s\n", d->note);
 			}
 		}
+		if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
 		free(expanded);
 		arena_free(&a);
 		return 1;
@@ -1198,6 +1201,7 @@ int main(int argc, char **argv) {
 					print_source_line_snippet(stderr, cf, crep.sec_line, crep.sec_col ? crep.sec_col : 1u);
 				}
 			}
+			if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
 			free(expanded);
 			arena_free(&a);
 			return 1;
@@ -1278,6 +1282,7 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "still: contract verification FAILED (%d) [%s]: %s\n",
 				        (int)cs, cdiag.category ? cdiag.category : "verify", cerr);
 			}
+			if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
 			free(expanded);
 			arena_free(&a);
 			return 1;
@@ -1289,9 +1294,6 @@ int main(int argc, char **argv) {
 			       cstats.obligations_checked, cstats.elapsed_ms);
 		}
 	}
-	if (verify_inventory || verify_all) {
-		wky_verify_print_inventory(stdout, mir, json_diagnostics);
-	}
 	if (vir_check) {
 		uint32_t vir_funcs = 0, vir_obs = 0;
 		VirArithMode vmode = vir_math_int ? VIR_ARITH_MATH_INT : VIR_ARITH_BV;
@@ -1301,13 +1303,26 @@ int main(int argc, char **argv) {
 			VirFunc vf = {0};
 			char verr[1024] = "";
 			if (!vir_verify_func_strict(&a, mir, fn, vmode, cpc_sig_path, &vf, verr, sizeof(verr))) {
-				for (MirFunc *rf = mir->funcs; rf; rf = rf->next) rf->depth_bound_proved = 0;
+				for (MirFunc *rf = mir->funcs; rf; rf = rf->next) {
+					rf->depth_bound_proved = 0;
+					if (rf->evidence.depth == WKY_PROP_VERIFIED && rf->assurance.max_depth > 0)
+						rf->evidence.depth = WKY_PROP_UNRESOLVED;
+				}
+				if (strstr(verr, "[unsupported_semantics]")) fn->evidence.vir_cpc = WKY_PROP_UNSUPPORTED;
+				else if (strstr(verr, "[solver_limit]") || strstr(verr, "[invalid_certificate]"))
+					fn->evidence.vir_cpc = WKY_PROP_UNRESOLVED;
+				else fn->evidence.vir_cpc = WKY_PROP_FAILED;
 				fprintf(stderr, "still: vir check FAILED: %s\n", verr);
+				if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
 				free(expanded);
 				arena_free(&a);
 				return 1;
 			}
-			if (vf.depth_bound_proved) fn->depth_bound_proved = 1;
+			fn->evidence.vir_cpc = WKY_PROP_VERIFIED;
+			if (vf.depth_bound_proved) {
+				fn->depth_bound_proved = 1;
+				fn->evidence.depth = WKY_PROP_VERIFIED;
+			}
 			vir_funcs++;
 			vir_obs += vf.ob_count;
 		}
@@ -1457,6 +1472,10 @@ int main(int argc, char **argv) {
 				                                           max_stack_bytes, check_ct, &rep,
 				                                           aerr, sizeof(aerr));
 				if (ast != WKY_ASM_OK) {
+					if (rep.err_func) {
+						MirFunc *ef = mir_find_func(mir, rep.err_func);
+						if (ef) ef->evidence.asm_gate = WKY_PROP_FAILED;
+					}
 					if (json_diagnostics) {
 						emit_verify_diag_json("asm_gate", "E0009",
 						                      rep.err_file ? rep.err_file : src_path,
@@ -1466,15 +1485,25 @@ int main(int argc, char **argv) {
 					} else {
 						fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)ast, aerr);
 					}
+					if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
 					LLVMDisposeModule(lmod);
 					LLVMContextDispose(lctx);
 					free(expanded);
 					arena_free(&a);
 					return 1;
 				}
+				for (MirFunc *mf = mir->funcs; mf; mf = mf->next) {
+					if (mf->is_extern) { mf->evidence.asm_gate = WKY_PROP_NOT_APPLICABLE; continue; }
+					int checked = (mf->assurance.is_boundary || mf->assurance.is_no_abort ||
+					               mf->assurance.is_secret || check_ct);
+					mf->evidence.asm_gate = checked ? WKY_PROP_VERIFIED : WKY_PROP_NOT_APPLICABLE;
+				}
 			}
 			LLVMDisposeModule(lmod);
 			LLVMContextDispose(lctx);
+		}
+		if (verify_inventory || verify_all) {
+			wky_verify_print_inventory(stdout, mir, json_diagnostics);
 		}
 		free(expanded);
 		arena_free(&a);
@@ -1610,6 +1639,9 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	if (check_only) {
+		if (verify_inventory || verify_all) {
+			wky_verify_print_inventory(stdout, mir, json_diagnostics);
+		}
 		free(expanded);
 		arena_free(&a);
 		return 0;
@@ -1625,6 +1657,10 @@ int main(int argc, char **argv) {
 		                                           max_stack_bytes, check_ct, &rep,
 		                                           aerr, sizeof(aerr));
 		if (ast != WKY_ASM_OK) {
+			if (rep.err_func) {
+				MirFunc *ef = mir_find_func(mir, rep.err_func);
+				if (ef) ef->evidence.asm_gate = WKY_PROP_FAILED;
+			}
 			if (json_diagnostics) {
 				emit_verify_diag_json("asm_gate", "E0009",
 				                      rep.err_file ? rep.err_file : src_path,
@@ -1634,10 +1670,17 @@ int main(int argc, char **argv) {
 			} else {
 				fprintf(stderr, "still: asm-gate FAILED (%d): %s\n", (int)ast, aerr);
 			}
+			if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
 			if (temp_obj_path) { unlink(temp_obj_path); rmdir(temp_dir_buf); }
 			free(expanded);
 			arena_free(&a);
 			return 1;
+		}
+		for (MirFunc *mf = mir->funcs; mf; mf = mf->next) {
+			if (mf->is_extern) { mf->evidence.asm_gate = WKY_PROP_NOT_APPLICABLE; continue; }
+			int checked = (mf->assurance.is_boundary || mf->assurance.is_no_abort ||
+			               mf->assurance.is_secret || check_ct);
+			mf->evidence.asm_gate = checked ? WKY_PROP_VERIFIED : WKY_PROP_NOT_APPLICABLE;
 		}
 	}
 
@@ -1656,6 +1699,9 @@ int main(int argc, char **argv) {
 		else if (emit_bc) printf("[Whisky] Wrote '%s'\n",emit_bc);
 		else if (emit_ir) printf("[Whisky] Wrote '%s'\n",emit_ir);
 		else printf("[Whisky] Wrote output.bc\n");
+		if (verify_inventory || verify_all) {
+			wky_verify_print_inventory(stdout, mir, json_diagnostics);
+		}
 		free(expanded);
 		arena_free(&a);
 		return 0;
@@ -1676,6 +1722,9 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	printf("[Whisky] Built '%s'\n", out_name);
+	if (verify_inventory || verify_all) {
+		wky_verify_print_inventory(stdout, mir, json_diagnostics);
+	}
 	free(expanded);
 	arena_free(&a);
 	return 0;

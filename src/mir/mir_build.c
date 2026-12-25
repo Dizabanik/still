@@ -4984,6 +4984,19 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             fn->is_variadic = n->data.extern_fn.is_variadic;
             fn->is_c_abi = n->data.extern_fn.is_c_abi;
             fn->is_pub = n->is_pub;
+            fn->assurance.is_no_abort = n->data.extern_fn.is_no_abort;
+            fn->assurance.is_total = n->data.extern_fn.is_total;
+            fn->assurance.is_noalloc = n->data.extern_fn.is_noalloc;
+            fn->assurance.is_fallible_alloc = n->data.extern_fn.is_fallible_alloc;
+            fn->assurance.max_depth = n->data.extern_fn.max_depth;
+            if (n->data.extern_fn.requires_expr)
+                fn->requires_expr = arena_strdup(arena, n->data.extern_fn.requires_expr);
+            if (n->data.extern_fn.ensures_expr)
+                fn->ensures_expr = arena_strdup(arena, n->data.extern_fn.ensures_expr);
+            if (n->data.extern_fn.ensures_ok_expr)
+                fn->ensures_ok_expr = arena_strdup(arena, n->data.extern_fn.ensures_ok_expr);
+            if (n->data.extern_fn.ensures_err_expr)
+                fn->ensures_err_expr = arena_strdup(arena, n->data.extern_fn.ensures_err_expr);
             fn->assurance.has_unverified_ffi = 1;
             fn->assurance.effect_mask |= WKY_EFF_FFI;
             for (ASTNode *arg = n->data.extern_fn.args; arg; arg = arg->next) {

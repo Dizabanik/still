@@ -25,6 +25,7 @@ ASTNode *parse_program(Parser *p) {
 			p->cur.type == TOK_ATTRIBUTE) {
 			// Attribute placement does not depend on declaration visibility.
 			int attributed_struct = 0;
+			int attributed_extern = 0;
 			if (p->cur.type == TOK_ATTRIBUTE) {
 				Lexer la = *p->lexer;
 				Token nt = lexer_next(&la);
@@ -51,16 +52,52 @@ ASTNode *parse_program(Parser *p) {
 					}
 				}
 				if (nt.type == TOK_PUB) nt = lexer_next(&la);
-				if (nt.type == TOK_IDENTIFIER &&
-				    (!strcmp(nt.text, "view") || !strcmp(nt.text, "unique") || !strcmp(nt.text, "resource")))
-					nt = lexer_next(&la);
-				attributed_struct = nt.type == TOK_STRUCT;
+				if (nt.type == TOK_EXTERN) {
+					attributed_extern = 1;
+				} else {
+					if (nt.type == TOK_IDENTIFIER &&
+					    (!strcmp(nt.text, "view") || !strcmp(nt.text, "unique") || !strcmp(nt.text, "resource")))
+						nt = lexer_next(&la);
+					attributed_struct = nt.type == TOK_STRUCT;
+				}
 			}
-			if (!attributed_struct)
+			if (attributed_extern)
+				goto parse_extern_decl;
+			else if (!attributed_struct)
 				parser_function(p, &tail, NULL, is_pub);
 			else
 				goto parse_soa_struct;
 		} else if (p->cur.type == TOK_EXTERN) {
+		parse_extern_decl:;
+			int ext_no_abort = 0, ext_total = 0, ext_noalloc = 0, ext_fallible_alloc = 0;
+			unsigned long long ext_max_depth = 0;
+			char *ext_req = NULL, *ext_ens = NULL, *ext_ens_ok = NULL, *ext_ens_err = NULL;
+			while (p->cur.type == TOK_ATTRIBUTE) {
+				if (!strcmp(p->cur.text, "no_abort")) { ext_no_abort = 1; parser_advance(p); }
+				else if (!strcmp(p->cur.text, "total")) { ext_total = 1; parser_advance(p); }
+				else if (!strcmp(p->cur.text, "noalloc")) { ext_noalloc = 1; parser_advance(p); }
+				else if (!strcmp(p->cur.text, "fallible_alloc")) { ext_fallible_alloc = 1; parser_advance(p); }
+				else if (!strcmp(p->cur.text, "requires")) {
+					parser_advance(p); ext_req = parser_capture_attr_expr(p);
+				} else if (!strcmp(p->cur.text, "ensures")) {
+					parser_advance(p); ext_ens = parser_capture_attr_expr(p);
+				} else if (!strcmp(p->cur.text, "ensures_ok")) {
+					parser_advance(p); ext_ens_ok = parser_capture_attr_expr(p);
+				} else if (!strcmp(p->cur.text, "ensures_err")) {
+					parser_advance(p); ext_ens_err = parser_capture_attr_expr(p);
+				} else if (!strcmp(p->cur.text, "max_depth")) {
+					parser_advance(p);
+					char *raw = parser_capture_attr_expr(p);
+					if (!raw || sscanf(raw, "%llu", &ext_max_depth) != 1 || ext_max_depth == 0) {
+						parser_report_error_code(p, STILL_E_TYPE, "@max_depth requires a positive integer");
+						break;
+					}
+				} else {
+					parser_report_error(p, "unsupported attribute on extern declaration");
+					break;
+				}
+			}
+			if (p->cur.type == TOK_PUB) { is_pub = 1; parser_advance(p); }
 			Token declaration = p->cur;
 			// extern "c" fn ret name(args...);  -- a C symbol declaration.
 			// The linker resolves the symbol. By-value records get an ABI
@@ -150,6 +187,15 @@ ASTNode *parse_program(Parser *p) {
 			node->data.extern_fn.args = args_head;
 			node->data.extern_fn.is_variadic = is_variadic;
 			node->data.extern_fn.is_c_abi = c_abi;
+			node->data.extern_fn.is_no_abort = ext_no_abort;
+			node->data.extern_fn.is_total = ext_total;
+			node->data.extern_fn.is_noalloc = ext_noalloc;
+			node->data.extern_fn.is_fallible_alloc = ext_fallible_alloc;
+			node->data.extern_fn.max_depth = ext_max_depth;
+			node->data.extern_fn.requires_expr = ext_req;
+			node->data.extern_fn.ensures_expr = ext_ens;
+			node->data.extern_fn.ensures_ok_expr = ext_ens_ok;
+			node->data.extern_fn.ensures_err_expr = ext_ens_err;
 			*tail = node;
 			tail = &node->next;
 
