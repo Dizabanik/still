@@ -182,6 +182,15 @@ static int holds_deps_equal(const MirFunc *a, const MirFunc *b) {
     return 1;
 }
 
+static int delta_func_may_fault(const MirFunc *fn) {
+    if (!fn) return 0;
+    if (fn->ret_type && (fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_FAULT))
+        return 1;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi)
+        if (fn->blocks[bi].term.kind == MIR_TERM_FAULT_RET) return 1;
+    return 0;
+}
+
 static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
                                  const MirModule *new_m, const MirFunc *new_f,
                                  char *issues, size_t cap, int *weakened) {
@@ -258,6 +267,16 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
     if ((nt & ~ot) & WKY_TAINT_ABORT_ON_OOM) ADD_ISSUE("introduced transitive @abort_on_oom; ");
     if (!from_deps_equal(old_f, new_f)) ADD_ISSUE("changed from(...) origin contract; ");
     if (!holds_deps_equal(old_f, new_f)) ADD_ISSUE("changed holds(...) origin contract; ");
+    if (!delta_func_may_fault(old_f) && delta_func_may_fault(new_f))
+        ADD_ISSUE("introduced new error/fault return path; ");
+    if (old_f->param_count == new_f->param_count) {
+        for (uint32_t i = 0; i < old_f->param_count; ++i) {
+            if (old_f->params[i].mode != new_f->params[i].mode)
+                ADD_ISSUE("changed param '%s' access/aliasing mode (%d -> %d); ",
+                          old_f->params[i].name ? old_f->params[i].name : "?",
+                          (int)old_f->params[i].mode, (int)new_f->params[i].mode);
+        }
+    }
     /* Phase 4: Concurrency assurance weakening detection */
     if (oa->has_lock_level && (!na->has_lock_level || na->lock_level > oa->lock_level))
         ADD_ISSUE("raised/dropped @lock_level (%u -> %u); ",

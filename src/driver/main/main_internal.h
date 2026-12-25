@@ -24,6 +24,7 @@
 #include "still/package.h"
 #include "still/parser.h"
 #include "still/qed_leaf.h"
+#include "still/release_manifest.h"
 #include "still/spec_binder.h"
 #include "still/vir.h"
 #include "support/sha256.h"

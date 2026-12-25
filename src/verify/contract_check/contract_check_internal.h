@@ -322,6 +322,7 @@ int vc_cache_try_load(const char *cache_dir, const char *key_hex,
                              char proof_digest_out[65],
                              char *err_buf, size_t err_cap);
 int vc_mkdir_p(const char *path);
+const char *vc_host_abi_id(const MirModule *mod);
 WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           MirFunc *fn,
                                           const ContractCallGraph *cg,

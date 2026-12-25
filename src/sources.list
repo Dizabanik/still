@@ -86,6 +86,7 @@ src/verify/lean_export.c
 src/verify/mesi_meter.c
 src/verify/qed_leaf/qed_leaf_run.c
 src/verify/qed_leaf/source_prefilter.c
+src/verify/release_manifest.c
 src/verify/spec_binder.c
 src/verify/vir/indep_arith_pred.c
 src/verify/vir/vir_extract_expected.c

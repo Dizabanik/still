@@ -68,7 +68,13 @@ int vc_cache_try_load(const char *cache_dir, const char *key_hex,
     /* Parse and cross-check every pinned field. */
     raw[payload_len] = '\0';
     const char *expect_mode = mod->strict_cert ? "cvc5_cpc_ethos" : "z3_qfbv";
-    int saw_hdr = 0, saw_key = 0, saw_mode = 0, saw_ver = 0, saw_cpc = 0;
+    const char *expect_abi = vc_host_abi_id(mod);
+    int expect_draft = (mod->draft_mode || fn->assurance.is_draft) ? 1 : 0;
+    int expect_vall = mod->verify_all ? 1 : 0;
+    uint32_t expect_taint = mir_func_taint_mask(mod, fn);
+    uint32_t expect_eff = mir_func_effect_mask(mod, fn);
+    int saw_hdr = 0, saw_key = 0, saw_mode = 0, saw_ver = 0, saw_cpc = 0, saw_cpc_sig = 0;
+    int saw_edition = 0, saw_abi = 0, saw_draft = 0, saw_vall = 0, saw_taint = 0, saw_eff = 0;
     int saw_status = 0, saw_func = 0, saw_insts = 0, saw_mask = 0, saw_req_mask = 0, saw_proof = 0;
     int saw_depth = 0;
     if (cand_depth_proved) *cand_depth_proved = 0;
@@ -80,8 +86,29 @@ int vc_cache_try_load(const char *cache_dir, const char *key_hex,
     while (*cur) {
         char *nl = strchr(cur, '\n');
         if (nl) *nl = '\0';
-        if (!strcmp(cur, "wky_vc_shard v3")) {
+        if (!strcmp(cur, "wky_vc_shard v4")) {
             saw_hdr = 1;
+        } else if (!strncmp(cur, "edition=", 8)) {
+            if (strcmp(cur + 8, WKY_SEMANTIC_EDITION) != 0) goto tamper;
+            saw_edition = 1;
+        } else if (!strncmp(cur, "abi=", 4)) {
+            if (strcmp(cur + 4, expect_abi) != 0) goto tamper;
+            saw_abi = 1;
+        } else if (!strncmp(cur, "draft=", 6)) {
+            if ((int)strtol(cur + 6, NULL, 10) != expect_draft) goto tamper;
+            saw_draft = 1;
+        } else if (!strncmp(cur, "verify_all=", 11)) {
+            if ((int)strtol(cur + 11, NULL, 10) != expect_vall) goto tamper;
+            saw_vall = 1;
+        } else if (!strncmp(cur, "fn_taint=", 9)) {
+            if ((uint32_t)strtoul(cur + 9, NULL, 0) != expect_taint) goto tamper;
+            saw_taint = 1;
+        } else if (!strncmp(cur, "fn_eff=", 7)) {
+            if ((uint32_t)strtoul(cur + 7, NULL, 0) != expect_eff) goto tamper;
+            saw_eff = 1;
+        } else if (!strncmp(cur, "cpc_sig=", 8)) {
+            if (strcmp(cur + 8, WKY_CPC_SIG_SHA256) != 0) goto tamper;
+            saw_cpc_sig = 1;
         } else if (!strncmp(cur, "depth_proved=", 13)) {
             if (cand_depth_proved) *cand_depth_proved = (strcmp(cur + 13, "1") == 0);
             if (strcmp(cur + 13, "0") != 0 && strcmp(cur + 13, "1") != 0) goto tamper;
@@ -150,7 +177,8 @@ int vc_cache_try_load(const char *cache_dir, const char *key_hex,
     }
 
     free(raw);
-    if (!saw_hdr || !saw_key || !saw_mode || !saw_ver || !saw_cpc ||
+    if (!saw_hdr || !saw_key || !saw_mode || !saw_ver || !saw_cpc || !saw_cpc_sig ||
+        !saw_edition || !saw_abi || !saw_draft || !saw_vall || !saw_taint || !saw_eff ||
         !saw_status || !saw_func || !saw_insts || !saw_mask || !saw_req_mask || !saw_proof || !saw_depth) {
         snprintf(err_buf, err_cap, "VC cache shard integrity FAILED (incomplete fields in '%s')", path);
         return -1;
@@ -203,10 +231,17 @@ int vc_cache_save(const char *cache_dir, const char *key_hex,
     FILE *pf = open_memstream(&payload, &psz);
     if (!pf) { free(mask_hex); free(req_hex); return 0; }
     fprintf(pf,
-            "wky_vc_shard v3\n"
+            "wky_vc_shard v4\n"
             "key=%s\n"
             "mode=%s\n"
+            "edition=%s\n"
+            "abi=%s\n"
+            "draft=%d\n"
+            "verify_all=%d\n"
+            "fn_taint=0x%x\n"
+            "fn_eff=0x%x\n"
             "checker_ver=%u\n"
+            "cpc_sig=%s\n"
             "cpc_tree=%s\n"
             "status=OK\n"
             "func=%s\n"
@@ -215,7 +250,12 @@ int vc_cache_save(const char *cache_dir, const char *key_hex,
             "req_free_hex=%s\n"
             "depth_proved=%d\n"
             "proof_digest=%s\n",
-            key_hex, mode_s, WKY_MIR_CHECKER_VERSION, WKY_CPC_TREE_SHA256,
+            key_hex, mode_s, WKY_SEMANTIC_EDITION, vc_host_abi_id(mod),
+            (mod->draft_mode || fn->assurance.is_draft) ? 1 : 0,
+            mod->verify_all ? 1 : 0,
+            mir_func_taint_mask(mod, fn),
+            mir_func_effect_mask(mod, fn),
+            WKY_MIR_CHECKER_VERSION, WKY_CPC_SIG_SHA256, WKY_CPC_TREE_SHA256,
             fn->name, total_insts, mask_hex, req_hex, depth_proved ? 1 : 0, proof_digest);
     fclose(pf);
     free(mask_hex);

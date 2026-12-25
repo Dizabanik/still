@@ -16,6 +16,9 @@ int main(int argc, char **argv) {
 	int build_mir = 0;
 	const char *manifest_path = NULL;
 	int strict_cert = 0;
+	int release_mode = 0;
+	const char *release_policy_path = NULL;
+	const char *emit_release_manifest = NULL;
 	int draft_mode = 0;
 	int verify_contracts = 0;
 	int verify_all = 0;
@@ -136,6 +139,12 @@ int main(int argc, char **argv) {
             manifest_path = argv[++i];
         } else if (strcmp(argv[i], "--strict-cert") == 0) {
             strict_cert = 1;
+        } else if (strcmp(argv[i], "--release") == 0) {
+            release_mode = 1;
+        } else if (strcmp(argv[i], "--release-policy") == 0 && i + 1 < argc) {
+            release_policy_path = argv[++i];
+        } else if (strcmp(argv[i], "--emit-release-manifest") == 0 && i + 1 < argc) {
+            emit_release_manifest = argv[++i];
         } else if (strcmp(argv[i], "--draft") == 0) {
             draft_mode = 1;
         } else if (strcmp(argv[i], "--verify-contracts") == 0) {
@@ -473,6 +482,23 @@ int main(int argc, char **argv) {
 		usage(argv[0]);
 		return 2;
     }
+    if (release_mode) {
+        if (draft_mode) {
+            fprintf(stderr, "still: --draft is development-only and forbidden with --release\n");
+            return 2;
+        }
+        if (bounds_check_mode < 0) {
+            fprintf(stderr, "still: --bounds-check=never is forbidden with --release\n");
+            return 2;
+        }
+        strict_cert = 1;
+        verify_all = 1;
+        verify_contracts = 1;
+        forbid_entry_traps = 1;
+        asm_gate = 1;
+        check_concurrency = 1;
+        vc_cache_enable = 0;
+    }
     if ((shared || archive) && (!link_exe || !out_name || (shared && archive) ||
         (archive && (link_input_count || link_flag_count)))) {
         fprintf(stderr,"still: select one library mode with -o; static archives take only the Whisky object\n");
@@ -621,7 +647,23 @@ int main(int argc, char **argv) {
 		return mrc;
 	}
 	mir->strict_cert = strict_cert;
+	mir->release_mode = release_mode;
 	mir->draft_mode = draft_mode;
+	WkyReleasePolicy release_policy = {0};
+	const WkyReleasePolicy *release_policy_ptr = NULL;
+	if (release_policy_path) {
+		char rperr[512] = "";
+		if (!wky_release_policy_load(&a, release_policy_path, &release_policy, rperr, sizeof(rperr))) {
+			fprintf(stderr, "still: invalid release policy: %s\n", rperr);
+			free(expanded);
+			arena_free(&a);
+			return 2;
+		}
+		release_policy_ptr = &release_policy;
+	}
+	WkyContractCacheStats last_cstats = {0};
+	int conc_checked = 0;
+	int asm_checked = 0;
 	mir->forbid_entry_traps = forbid_entry_traps;
 	mir->sanitize_thread = sanitize_thread;
 	mir->today_iso = today_iso;
@@ -636,7 +678,7 @@ int main(int argc, char **argv) {
 	}
 
 	int need_verify = want_default_build || check_mir || emit_mir_ir || emit_mir_obj ||
-	                  strict_cert || verify_contracts || vir_check || check_genesis || genesis_file ||
+	                  strict_cert || release_mode || verify_contracts || vir_check || check_genesis || genesis_file ||
 	                  asm_gate || anchor_base || anchor_release || check_concurrency ||
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 	mir->verify_all = verify_all;
@@ -712,6 +754,7 @@ int main(int argc, char **argv) {
 			       crep.lock_free_funcs_checked, crep.wait_free_funcs_checked,
 			       crep.cpc_ethos_certified);
 		}
+		conc_checked = 1;
 	}
 	if (meter_mesi_func) {
 		WkyMesiReport mrep;
@@ -786,6 +829,7 @@ int main(int argc, char **argv) {
 			arena_free(&a);
 			return 1;
 		}
+		last_cstats = cstats;
 		if (vc_cache_stats) {
 			printf("vc-cache: hits=%u misses=%u writes=%u funcs=%u proved_insns=%u obligations=%u elapsed_ms=%.2f\n",
 			       cstats.cache_hits, cstats.cache_misses, cstats.cache_writes,
@@ -858,13 +902,18 @@ int main(int argc, char **argv) {
 			WkyDeltaStatus ds = wky_delta_verify_anchor(&a, labels[ai], amod, mir, dptr,
 			                                            stdout, derr, sizeof(derr));
 			if (ds != WKY_DELTA_OK) {
+				int is_unknown = (ds == WKY_DELTA_ESCALATE_AUDIT || ds == WKY_DELTA_SOLVER_ERROR);
+				const char *dcat = is_unknown ? "unknown_compatibility" : "breaking_delta";
 				if (json_diagnostics) {
 					uint32_t dl = 0, dc = 0;
 					parse_loc_prefix(derr, &dl, &dc);
-					emit_verify_diag_json("delta", "E0009", src_path, dl, dc, NULL, derr,
-					                      NULL, NULL, NULL, 0, 0, NULL);
+					emit_verify_diag_json_ex("delta", dcat, "E0009", src_path, dl, dc, NULL, derr,
+					                         NULL, is_unknown ? "manual compatibility review required" : NULL,
+					                         NULL, 0, 0, NULL);
 				} else {
-					fprintf(stderr, "still: delta check FAILED (%d): %s\n", (int)ds, derr);
+					fprintf(stderr, "still: delta check FAILED (%d) [%s]: %s%s\n",
+					        (int)ds, dcat, derr,
+					        is_unknown ? " (UNKNOWN compatibility — manual review required)" : "");
 				}
 				free(expanded);
 				arena_free(&a);
@@ -998,9 +1047,41 @@ int main(int argc, char **argv) {
 					               mf->assurance.is_secret || check_ct);
 					mf->evidence.asm_gate = checked ? WKY_PROP_VERIFIED : WKY_PROP_NOT_APPLICABLE;
 				}
+				asm_checked = 1;
 			}
 			LLVMDisposeModule(lmod);
 			LLVMContextDispose(lctx);
+		}
+		if (release_mode || release_policy_ptr || emit_release_manifest) {
+			WkyReleaseOpts ropts = {
+				.still_version = STILL_VERSION,
+				.source_file = src_path,
+				.source_sha256 = source_hash_hex,
+				.artifact_path = emit_mir_obj,
+				.target_triple = NULL,
+				.manifest_out_path = emit_release_manifest,
+				.opt_level = opt_level,
+				.release_mode = release_mode,
+				.has_package = has_active_pkg,
+				.package = has_active_pkg ? &active_pkg : NULL,
+				.spec_mir_sha256 = spec_mir_hash,
+				.policy = release_policy_ptr,
+				.cache_stats = &last_cstats,
+				.cache_enabled = (vc_cache_enable && !strict_cert && !release_mode),
+				.concurrency_checked = conc_checked,
+				.asm_gate_checked = asm_checked,
+			};
+			char rm_sha[65] = "", rm_err[1024] = "";
+			WkyReleaseStatus rst = wky_release_enforce_and_emit(&a, mir, &ropts, rm_sha, rm_err, sizeof(rm_err));
+			if (rst != WKY_REL_OK) {
+				if (emit_mir_obj && release_mode) unlink(emit_mir_obj);
+				fprintf(stderr, "still: release policy FAILED (%d): %s\n", (int)rst, rm_err);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			if (emit_release_manifest && rm_sha[0])
+				printf("release-manifest: %s (sha256=%s)\n", emit_release_manifest, rm_sha);
 		}
 		if (verify_inventory || verify_all) {
 			wky_verify_print_inventory(stdout, mir, json_diagnostics);
@@ -1139,6 +1220,36 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	if (check_only) {
+		if (release_mode || release_policy_ptr || emit_release_manifest) {
+			WkyReleaseOpts ropts = {
+				.still_version = STILL_VERSION,
+				.source_file = src_path,
+				.source_sha256 = source_hash_hex,
+				.artifact_path = NULL,
+				.target_triple = target_triple,
+				.manifest_out_path = emit_release_manifest,
+				.opt_level = opt_level,
+				.release_mode = release_mode,
+				.has_package = has_active_pkg,
+				.package = has_active_pkg ? &active_pkg : NULL,
+				.spec_mir_sha256 = spec_mir_hash,
+				.policy = release_policy_ptr,
+				.cache_stats = &last_cstats,
+				.cache_enabled = (vc_cache_enable && !strict_cert && !release_mode),
+				.concurrency_checked = conc_checked,
+				.asm_gate_checked = asm_checked,
+			};
+			char rm_sha[65] = "", rm_err[1024] = "";
+			WkyReleaseStatus rst = wky_release_enforce_and_emit(&a, mir, &ropts, rm_sha, rm_err, sizeof(rm_err));
+			if (rst != WKY_REL_OK) {
+				fprintf(stderr, "still: release policy FAILED (%d): %s\n", (int)rst, rm_err);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			if (emit_release_manifest && rm_sha[0])
+				printf("release-manifest: %s (sha256=%s)\n", emit_release_manifest, rm_sha);
+		}
 		if (verify_inventory || verify_all) {
 			wky_verify_print_inventory(stdout, mir, json_diagnostics);
 		}
@@ -1182,6 +1293,7 @@ int main(int argc, char **argv) {
 			               mf->assurance.is_secret || check_ct);
 			mf->evidence.asm_gate = checked ? WKY_PROP_VERIFIED : WKY_PROP_NOT_APPLICABLE;
 		}
+		asm_checked = 1;
 	}
 
 	if (emit_deps) {
@@ -1195,6 +1307,38 @@ int main(int argc, char **argv) {
 	}
 
 	if (!link_exe) {
+		const char *art_out = obj_for_compiler ? obj_for_compiler : (emit_bc ? emit_bc : emit_ir);
+		if (release_mode || release_policy_ptr || emit_release_manifest) {
+			WkyReleaseOpts ropts = {
+				.still_version = STILL_VERSION,
+				.source_file = src_path,
+				.source_sha256 = source_hash_hex,
+				.artifact_path = art_out,
+				.target_triple = target_triple,
+				.manifest_out_path = emit_release_manifest,
+				.opt_level = opt_level,
+				.release_mode = release_mode,
+				.has_package = has_active_pkg,
+				.package = has_active_pkg ? &active_pkg : NULL,
+				.spec_mir_sha256 = spec_mir_hash,
+				.policy = release_policy_ptr,
+				.cache_stats = &last_cstats,
+				.cache_enabled = (vc_cache_enable && !strict_cert && !release_mode),
+				.concurrency_checked = conc_checked,
+				.asm_gate_checked = asm_checked,
+			};
+			char rm_sha[65] = "", rm_err[1024] = "";
+			WkyReleaseStatus rst = wky_release_enforce_and_emit(&a, mir, &ropts, rm_sha, rm_err, sizeof(rm_err));
+			if (rst != WKY_REL_OK) {
+				if (art_out && release_mode) unlink(art_out);
+				fprintf(stderr, "still: release policy FAILED (%d): %s\n", (int)rst, rm_err);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			if (emit_release_manifest && rm_sha[0])
+				printf("release-manifest: %s (sha256=%s)\n", emit_release_manifest, rm_sha);
+		}
 		if (obj_for_compiler) printf("[Whisky] Wrote '%s'\n",obj_for_compiler);
 		else if (emit_bc) printf("[Whisky] Wrote '%s'\n",emit_bc);
 		else if (emit_ir) printf("[Whisky] Wrote '%s'\n",emit_ir);
@@ -1220,6 +1364,37 @@ int main(int argc, char **argv) {
 		free(expanded);
 		arena_free(&a);
 		return 2;
+	}
+	if (release_mode || release_policy_ptr || emit_release_manifest) {
+		WkyReleaseOpts ropts = {
+			.still_version = STILL_VERSION,
+			.source_file = src_path,
+			.source_sha256 = source_hash_hex,
+			.artifact_path = out_name,
+			.target_triple = target_triple,
+			.manifest_out_path = emit_release_manifest,
+			.opt_level = opt_level,
+			.release_mode = release_mode,
+			.has_package = has_active_pkg,
+			.package = has_active_pkg ? &active_pkg : NULL,
+			.spec_mir_sha256 = spec_mir_hash,
+			.policy = release_policy_ptr,
+			.cache_stats = &last_cstats,
+			.cache_enabled = (vc_cache_enable && !strict_cert && !release_mode),
+			.concurrency_checked = conc_checked,
+			.asm_gate_checked = asm_checked,
+		};
+		char rm_sha[65] = "", rm_err[1024] = "";
+		WkyReleaseStatus rst = wky_release_enforce_and_emit(&a, mir, &ropts, rm_sha, rm_err, sizeof(rm_err));
+		if (rst != WKY_REL_OK) {
+			if (out_name && release_mode) unlink(out_name);
+			fprintf(stderr, "still: release policy FAILED (%d): %s\n", (int)rst, rm_err);
+			free(expanded);
+			arena_free(&a);
+			return 1;
+		}
+		if (emit_release_manifest && rm_sha[0])
+			printf("release-manifest: %s (sha256=%s)\n", emit_release_manifest, rm_sha);
 	}
 	printf("[Whisky] Built '%s'\n", out_name);
 	if (verify_inventory || verify_all) {

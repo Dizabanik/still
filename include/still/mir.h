@@ -9,7 +9,8 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 23u
+#define WKY_MIR_CHECKER_VERSION 24u
+#define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -591,6 +592,7 @@ struct MirFunc {
     DxNode *ens_err_ast;
     int contracts_ast_mode;     /* -1 uncompiled, 0 BV, 1 math_int */
     WkyFuncEvidence evidence;   /* per-property verification evidence (replaces sole is_verified) */
+    char proof_digest[65];      /* SHA-256 of verification evidence (empty if unverified) */
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */
     /* Per-function inferred/verified facts for diagnostics */
     struct MirFunc *next;
@@ -641,6 +643,8 @@ struct MirModule {
     int is_spec_package;
     int is_proof_only;
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
+    int release_mode;           /* --release: strict_cert + verify_all + no cache + full policy gate */
+    const char *target_abi;     /* optional target triple/ABI identity pinned into cache & manifest */
     int verify_all;             /* treat all non-extern functions as @no_abort (+ @total unless @partial) */
     int explain_facts;          /* emit inferred-fact provenance diagnostics */
     int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */

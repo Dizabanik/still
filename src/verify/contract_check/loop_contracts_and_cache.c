@@ -549,8 +549,38 @@ static void collect_spec_refs_in_expr(Arena *arena, const MirModule *mod, const 
     }
 }
 
+/* Compute canonical ABI identity for VC cache & manifest binding. */
+const char *vc_host_abi_id(const MirModule *mod) {
+    if (mod && mod->target_abi && mod->target_abi[0]) return mod->target_abi;
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  define WKY_ARCH_TAG "arm64"
+#elif defined(__x86_64__) || defined(_M_X64)
+#  define WKY_ARCH_TAG "x86_64"
+#else
+#  define WKY_ARCH_TAG "other"
+#endif
+#if defined(__APPLE__)
+#  define WKY_OS_TAG "darwin"
+#elif defined(__linux__)
+#  define WKY_OS_TAG "linux"
+#else
+#  define WKY_OS_TAG "other"
+#endif
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#  define WKY_END_TAG "be"
+#else
+#  define WKY_END_TAG "le"
+#endif
+    return WKY_ARCH_TAG "-" WKY_OS_TAG "-lp64-" WKY_END_TAG;
+#undef WKY_ARCH_TAG
+#undef WKY_OS_TAG
+#undef WKY_END_TAG
+}
+
 /* Compute per-function Merkle VC cache key:
- *   SHA-256( header[checker_ver, mode, draft, eff_no_abort, eff_total, scc_members, cpc_sig, cpc_tree, solver_id]
+ *   SHA-256( header[checker_ver, edition, abi, mode, solver, draft, verify_all, strict_cert,
+ *                   forbid_entry_traps, bounds_mode, pkg, is_spec, is_proof_only,
+ *                   eff_no_abort, eff_total, in_rec, fn_taint, fn_eff, cpc_sig, cpc_tree]
  *          + fn normalized MIR body (no line/col, no proof_flags)
  *          + sorted direct callee SIGNATURES & CONTRACTS ONLY (NEVER opaque callee bodies!)
  *          + full bodies ONLY for transparent `@fuel(N)` callees & referenced spec/logical_size fns
@@ -568,9 +598,21 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
     const char *mode_s = mod->strict_cert ? "cvc5_cpc_ethos" : "z3_qfbv";
     const char *solver_s = mod->strict_cert ? "cvc5-1.5.0+ethos-0.3.0" : "z3-bv";
     int is_draft = (mod->draft_mode || fn->assurance.is_draft) ? 1 : 0;
-    fprintf(f, "wky_vc_key v3\nchecker_ver=%u\nmode=%s\nsolver=%s\ndraft=%d\neff_no_abort=%d\neff_total=%d\nin_rec=%d\nbounds_mode=%d\ncpc_sig=%s\ncpc_tree=%s\n",
-            WKY_MIR_CHECKER_VERSION, mode_s, solver_s, is_draft,
+    uint32_t fn_taint = mir_func_taint_mask(mod, fn);
+    uint32_t fn_eff = mir_func_effect_mask(mod, fn);
+    fprintf(f,
+            "wky_vc_key v4\nchecker_ver=%u\nedition=%s\nabi=%s\nmode=%s\nsolver=%s\n"
+            "draft=%d\nverify_all=%d\nstrict_cert=%d\nforbid_entry_traps=%d\n"
+            "pkg=%s\nis_spec_pkg=%d\nis_proof_only=%d\n"
+            "eff_no_abort=%d\neff_total=%d\nin_rec=%d\nbounds_mode=%d\n"
+            "fn_taint=0x%x\nfn_eff=0x%x\ncpc_sig=%s\ncpc_tree=%s\n",
+            WKY_MIR_CHECKER_VERSION, WKY_SEMANTIC_EDITION, vc_host_abi_id(mod),
+            mode_s, solver_s, is_draft, mod->verify_all ? 1 : 0, mod->strict_cert ? 1 : 0,
+            mod->forbid_entry_traps ? 1 : 0,
+            mod->package_name ? mod->package_name : "",
+            mod->is_spec_package ? 1 : 0, mod->is_proof_only ? 1 : 0,
             eff_no_abort, eff_total, in_rec_cycle, mod->bounds_check_mode,
+            fn_taint, fn_eff,
             WKY_CPC_SIG_SHA256, WKY_CPC_TREE_SHA256);
 
     /* 1. Function's own normalized MIR body (line/col stripped by mir_print_func). */
