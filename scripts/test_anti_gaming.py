@@ -985,6 +985,111 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         ext_ir = (tmp / "ext1.ll").read_text()
         assert "declare void @ext_sink(i32" in ext_ir and "call void @ext_sink(i32" in ext_ir, ext_ir
 
+        # 21. Phase 2.5: @fallible_alloc rejects direct/transitive vec_push and shared(),
+        #     allows try_own + vec_try_reserve with live failure/cleanup, and asm-gate rejects
+        #     recursive @max_depth(1).
+        r = run_still(
+            ["--check-mir", "fallible_vec_push.wky"], tmp,
+            {
+                "fallible_vec_push.wky": (
+                    "@boundary\n@effects(alloc)\n@fallible_alloc\n"
+                    "pub fn f(i32 x) -> void {\n"
+                    "    vec(i32) v = vec_new();\n"
+                    "    vec_push(v, x);\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "vec_push" in r.stderr and "@fallible_alloc" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "fallible_vec_push_trans.wky"], tmp,
+            {
+                "fallible_vec_push_trans.wky": (
+                    "fn helper_push(mut vec(i32) v, i32 x) -> void { vec_push(v, x); }\n"
+                    "@boundary\n@effects(alloc)\n@fallible_alloc\n"
+                    "pub fn f(i32 x) -> void {\n"
+                    "    vec(i32) v = vec_new();\n"
+                    "    helper_push(mut v, x);\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "@fallible_alloc" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "fallible_shared.wky"], tmp,
+            {
+                "fallible_shared.wky": (
+                    "@boundary\n@effects(alloc)\n@fallible_alloc\n"
+                    "pub fn f(u64 x) -> void {\n"
+                    "    Shared<u64> s = shared(x);\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "@fallible_alloc" in r.stderr, r.stderr
+
+        r = run_still(
+            ["--check-mir", "fallible_unchecked_reserve.wky"], tmp,
+            {
+                "fallible_unchecked_reserve.wky": (
+                    "@boundary\n@effects(alloc)\n@fallible_alloc\n"
+                    "pub fn f(i64 n) -> void {\n"
+                    "    vec(i32) v = vec_new();\n"
+                    "    vec_reserve(v, n);\n"
+                    "}\n"
+                )
+            },
+        )
+        assert r.returncode != 0 and "@fallible_alloc" in r.stderr, r.stderr
+
+        # Positive live execution: vec_try_reserve fails cleanly on huge capacity without aborting
+        # and errdefer runs on fault exit.
+        live_oom_src = (
+            "@effects(alloc)\n@fallible_alloc\n"
+            "pub fn i32 try_grow(i64 req, mut i32 cleaned) {\n"
+            "    errdefer { cleaned = cleaned + 1; }\n"
+            "    vec(i32) v = vec_new();\n"
+            "    bool ok = vec_try_reserve(v, req);\n"
+            "    if (!ok) { return Err(1); }\n"
+            "    return 0;\n"
+            "}\n"
+            "pub fn i32 main() {\n"
+            "    i32 cleaned = 0;\n"
+            "    i32 r1 = try_grow(9223372036854775800, mut cleaned);\n"
+            "    i32 r2 = try_grow(4, mut cleaned);\n"
+            "    if (r1 == 1 && r2 == 0 && cleaned == 1) { return 0; }\n"
+            "    return 2;\n"
+            "}\n"
+        )
+        live_bin = tmp / "live_oom_bin"
+        r = run_still(["-o", str(live_bin), "live_oom.wky"], tmp, {"live_oom.wky": live_oom_src})
+        assert r.returncode == 0, f"live_oom build failed:\n{r.stderr}"
+        rr = subprocess.run([str(live_bin)], capture_output=True, text=True)
+        assert rr.returncode == 0, f"live_oom runtime failed rc={rr.returncode}: {rr.stdout} {rr.stderr}"
+
+        # Recursive @max_depth(1) must be rejected by --asm-gate (non-tail) and --vir-check (even tail-rec)
+        rec_d1_src = (
+            "@no_abort\n@requires(n < 100)\n@decreases(n)\n@max_depth(1)\n@max_stack(4096)\n"
+            "pub fn u32 bad_rec(u32 n) {\n"
+            "    if (n == 0) { return 0; }\n"
+            "    return 1 ^ bad_rec(n - 1);\n"
+            "}\n"
+        )
+        rec_obj = tmp / "rec_d1.o"
+        r = run_still(["-O0", "--verify-contracts", "--asm-gate", "--emit-mir-obj", str(rec_obj), "rec_d1.wky"], tmp, {"rec_d1.wky": rec_d1_src})
+        assert r.returncode != 0 and "max_depth" in r.stderr, (r.returncode, r.stdout, r.stderr)
+        rec_tail_src = (
+            "@no_abort\n@requires(n < 100)\n@decreases(n)\n@max_depth(1)\n"
+            "pub fn u32 bad_tail(u32 n) {\n"
+            "    if (n == 0) { return 0; }\n"
+            "    return bad_tail(n - 1);\n"
+            "}\n"
+        )
+        r = run_still(["--vir-check", "rec_tail.wky"], tmp, {"rec_tail.wky": rec_tail_src})
+        assert r.returncode != 0 and "max_depth" in r.stderr, (r.returncode, r.stdout, r.stderr)
+
     print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2-5 full regression suite)")
 
 

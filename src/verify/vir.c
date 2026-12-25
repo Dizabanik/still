@@ -717,6 +717,12 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                      fn->name, fn->assurance.max_depth);
             return 0;
         }
+        if (!acyclic && fn->assurance.max_depth < 2u) {
+            snprintf(err_buf, err_cap,
+                     "vir: '%s' recursive @max_depth(%llu) requires at least 2 live frames",
+                     fn->name, fn->assurance.max_depth);
+            return 0;
+        }
     }
 
     VirLoop *loops = NULL; uint32_t lcnt = 0;

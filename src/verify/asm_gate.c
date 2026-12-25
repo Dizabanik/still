@@ -1359,6 +1359,12 @@ static WkyAsmStatus calc_stack_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
     if (vis[idx] == 1) {
         const MirFunc *mf = mir ? mir_find_func(mir, cur->name) : NULL;
         if (mf && mf->decreases_expr && mf->assurance.max_depth > 0) {
+            if (mf->assurance.max_depth < 2u) {
+                snprintf(err_buf, err_cap,
+                         "recursive function '%s' cannot fit within @max_depth(%llu) (requires >= 2 live frames)",
+                         cur->name, (unsigned long long)mf->assurance.max_depth);
+                return WKY_ASM_RECURSION;
+            }
             /* Bounded recursion tied to `@decreases` + `@max_depth(K)`:
              * caller already accounts for its own frame once, so the back-edge
              * contributes the remaining (max_depth - 1) frames. */
