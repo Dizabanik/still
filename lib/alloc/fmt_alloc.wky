@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky alloc.fmt_alloc — allocating formatting conveniences built on core.fmt.
+import "../core/fmt.wky";
+import "allocator.wky";
+import "vec_buf.wky";
+
+pub enum FmtAllocErr {
+    InvalidFormat,
+    AllocFailed
+}
+
+// Formats using the exact core.fmt rules into an explicit provider-tracked AllocByteVec.
+pub fn result<AllocByteVec, FmtAllocErr> fmt_format_in(
+    u64 provider_id, mut CountingFailAdapter ad, []u8 pattern, u64 arg0, []u8 sarg
+) {
+    [1]u8 empty = {0};
+    FmtOutcome probe = match fmt_format_into(mut empty, pattern, arg0, sarg) {
+        Ok(o) => o,
+        Err(_) => { return err(FmtAllocErr.InvalidFormat); }
+    };
+    AllocByteVec out = byte_vec_new(provider_id);
+    if (probe.required == 0) { return ok(move(out)); }
+    match byte_vec_reserve_checked(mut out, probe.required, mut ad) {
+        Ok(_) => {},
+        Err(_) => {
+            byte_vec_destroy(take out, mut ad);
+            return err(FmtAllocErr.AllocFailed);
+        }
+    }
+    unsafe {
+        u8* raw = (u8*)out.ptr_addr;
+        [256]u8 chunk = {0};
+        u64 off = 0;
+        while (off < probe.required) {
+            u64 rem = probe.required - off;
+            u64 take_n = rem < 256 ? rem : 256;
+            match fmt_format_window(mut chunk, off, pattern, arg0, sarg) {
+                Ok(done) => {
+                    u64 copy_n = done.written < take_n ? done.written : take_n;
+                    for (u64 i = 0; i < copy_n; i += 1) { raw[off + i] = chunk[i]; }
+                    if (copy_n == 0) { break; }
+                    off += copy_n;
+                },
+                Err(_) => {
+                    byte_vec_destroy(take out, mut ad);
+                    return err(FmtAllocErr.InvalidFormat);
+                }
+            }
+        }
+        out.len = off;
+        return ok(move(out));
+    }
+}
+
+// Default-heap convenience wrapper built on the exact same fmt_format_in / core.fmt rules.
+pub fn result<AllocByteVec, FmtAllocErr> fmt_format([]u8 pattern, u64 arg0, []u8 sarg) {
+    CountingFailAdapter ad = adapter_init(1, 0, 0);
+    return fmt_format_in(1, mut ad, pattern, arg0, sarg);
+}

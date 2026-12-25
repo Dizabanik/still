@@ -52,7 +52,8 @@ char *parser_capture_bare_clause(Parser *p, int stop_at_semi, int (*is_clause_kw
 		}
 		const char *tx = p->cur.text ? p->cur.text : "";
 		size_t tl = strlen(tx);
-		int need_sp = (count > 0 && !is_tight_after(prev_ty) && !is_tight_before(p->cur.type));
+		int need_sp = (count > 0 && !is_tight_after(prev_ty) && !is_tight_before(p->cur.type) &&
+		               !(prev_ty == TOK_PLUS && p->cur.type == TOK_PLUS));
 		if (len + (size_t)need_sp + tl + 1 > cap) {
 			while (len + (size_t)need_sp + tl + 1 > cap) cap *= 2;
 			char *nb = realloc(buf, cap);

@@ -165,6 +165,27 @@ typedef struct {
     uint32_t *scc_size;
 } TarjanState;
 typedef struct {
+    int is_prefix_arr;         /* 0: DxNode forall; 1: canonical loop prefix array fact */
+    const char *pc_sym;
+    const DxNode *node;
+    const DxSubst *subs;
+    uint32_t sub_cnt;
+    const char *dst_exit_sym;
+    const char *dst_entry_sym;
+    const char *lo_sym;
+    const char *hi_excl_sym;
+    const char *guard_sym;     /* optional (e.g. non-wrapping hi for <=) */
+    int is_copy;
+    const char *src_entry_sym;
+    const char *val_sym;
+    DxSort elem_sort;
+} QuantAssum;
+typedef struct {
+    QuantAssum *items;
+    uint32_t count;
+    uint32_t cap;
+} QuantAssumVec;
+typedef struct {
     uint32_t acc_local;
     DxSort acc_sort;
     int64_t delta_k;
@@ -205,8 +226,21 @@ void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                 const SymVal *fstate,
                                 const ScalarArr *sarrs, uint32_t sa_count,
                                 const SymVal *astate,
+                                const QuantAssum *qas, uint32_t qa_cnt,
+                                const char *const *idx_terms, uint32_t idx_cnt,
+                                uint32_t *sym_seq_p,
                                 int check_total, uint32_t bln, uint32_t col,
                                 char *err_buf, size_t err_cap);
+void emit_quant_assums_at(Arena *arena, FILE *df,
+                          const QuantAssum *qas, uint32_t qa_cnt,
+                          const char *const *terms, uint32_t term_cnt,
+                          int expand_neighbors,
+                          char *err_buf, size_t err_cap);
+void collect_dx_index_terms(Arena *arena, const DxNode *n,
+                            const DxSubst *substs, uint32_t subst_cnt,
+                            StrVec *terms);
+void qavec_push(QuantAssumVec *v, QuantAssum qa);
+DxSubst *clone_substs_arena(Arena *arena, const DxSubst *src, uint32_t cnt);
 const char *const *clone_arr_entry_syms(Arena *arena, const ScalarArr *sa);
 const char *const *clone_arr_state_syms(Arena *arena, const SymVal *astate, const ScalarArr *sa);
 const char *coerce_sym_bv(Arena *arena, SymVal sv, DxSort target);

@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky alloc.arena — move-only scoped arena library owners built with `unique struct`.
+// Legacy built-in `arena` type remains rejected in wky_mir.
+import "../core/cursor.wky";
+import "allocator.wky";
+
+extern "c" fn void* malloc(u64 size);
+extern "c" fn void free(void* ptr);
+
+// -------------------------------------------------------------------------
+// 1. Fixed-Buffer Scoped Arena (inline metadata, zero heap spill)
+// -------------------------------------------------------------------------
+pub unique struct ArenaBuf {
+    pub u64 provider_id;
+    pub u64 generation;
+    pub u64 live_clients;
+    pub FixedCursor cur;
+    pub AllocStats stats;
+}
+
+@noalloc
+pub fn ArenaBuf arena_from_buffer(u64 provider_id, u64 base_addr, u64 capacity) {
+    AllocStats st = alloc_stats_zero();
+    st.reserved_bytes = capacity;
+    st.peak_reserved_bytes = capacity;
+    return ArenaBuf{
+        provider_id: provider_id,
+        generation: 1,
+        live_clients: 0,
+        cur: cursor_init(base_addr, capacity),
+        stats: st
+    };
+}
+
+@noalloc
+pub fn result<AllocHandle, AllocErr> arena_buf_alloc_aligned(
+    mut ArenaBuf ab, u64 count, u64 elem_size, u64 align
+) {
+    ab.stats.alloc_calls += 1;
+    CursorSpan sp = match cursor_alloc_aligned(mut ab.cur, count, elem_size, align) {
+        Ok(s) => s,
+        Err(ce) => {
+            ab.stats.fail_calls += 1;
+            return match ce {
+                CursorErr.InvalidAlignment => err(AllocErr.InvalidLayout),
+                CursorErr.SizeOverflow => err(AllocErr.SizeOverflow),
+                CursorErr.Exhausted => err(AllocErr.OutOfMemory)
+            };
+        }
+    };
+    ab.stats.live_bytes += sp.len;
+    ab.stats.consumed_bytes = ab.cur.cursor;
+    if (ab.stats.live_bytes > ab.stats.peak_live_bytes) {
+        ab.stats.peak_live_bytes = ab.stats.live_bytes;
+    }
+    ab.live_clients += 1;
+    return ok(AllocHandle{
+        provider_id: ab.provider_id,
+        generation: ab.generation,
+        ptr_addr: 0,
+        offset: sp.offset,
+        len: sp.len,
+        align: align,
+        valid: true
+    });
+}
+
+@noalloc
+pub fn result<i32, AllocErr> arena_buf_end_client(mut ArenaBuf ab, mut AllocHandle h) {
+    if (!h.valid) { return err(AllocErr.DoubleFree); }
+    if (h.provider_id != ab.provider_id || h.generation != ab.generation) {
+        return err(AllocErr.MismatchedProvider);
+    }
+    if (ab.live_clients > 0) { ab.live_clients -= 1; }
+    ab.stats.free_calls += 1;
+    h.valid = false;
+    return ok(0);
+}
+
+@noalloc
+pub fn result<i32, AllocErr> arena_buf_reset(mut ArenaBuf ab) {
+    if (ab.live_clients != 0) { return err(AllocErr.StillInUse); }
+    cursor_reset(mut ab.cur);
+    ab.stats.live_bytes = 0;
+    ab.stats.consumed_bytes = 0;
+    ab.generation += 1;
+    return ok(0);
+}
+
+// Disjoint scoped cross-task arena borrowing: splits an idle ArenaBuf into two
+// non-overlapping child ArenaBuf owners that may be passed to sibling tasks inside
+// a structured `tasks`/`parallel` scope. The parent stays locked (live_clients == 2)
+// until both children are returned via `arena_buf_reclaim_split` after scope join.
+pub unique struct ArenaBufPair {
+    pub ArenaBuf left;
+    pub ArenaBuf right;
+}
+
+@noalloc
+pub fn result<ArenaBufPair, AllocErr> arena_buf_split(mut ArenaBuf parent, u64 split_at) {
+    if (parent.live_clients != 0 || parent.cur.cursor != 0) {
+        return err(AllocErr.StillInUse);
+    }
+    if (split_at > parent.cur.capacity) {
+        return err(AllocErr.LimitExceeded);
+    }
+    u64 max_u64 = 18446744073709551615;
+    if (split_at > max_u64 - parent.cur.base_addr) {
+        return err(AllocErr.SizeOverflow);
+    }
+    u64 right_cap = parent.cur.capacity - split_at;
+    parent.live_clients = 2;
+    ArenaBuf left = arena_from_buffer(parent.provider_id, parent.cur.base_addr, split_at);
+    ArenaBuf right = arena_from_buffer(parent.provider_id, parent.cur.base_addr + split_at, right_cap);
+    left.generation = parent.generation;
+    right.generation = parent.generation;
+    return ok(ArenaBufPair{left: move(left), right: move(right)});
+}
+
+@noalloc
+pub fn result<i32, AllocErr> arena_buf_reclaim_split(
+    mut ArenaBuf parent, take ArenaBuf left, take ArenaBuf right
+) {
+    if (left.provider_id != parent.provider_id || right.provider_id != parent.provider_id ||
+        left.generation != parent.generation || right.generation != parent.generation) {
+        return err(AllocErr.MismatchedProvider);
+    }
+    if (left.live_clients != 0 || right.live_clients != 0 || parent.live_clients < 2) {
+        return err(AllocErr.StillInUse);
+    }
+    parent.stats.alloc_calls += left.stats.alloc_calls + right.stats.alloc_calls;
+    parent.stats.free_calls += left.stats.free_calls + right.stats.free_calls;
+    parent.stats.fail_calls += left.stats.fail_calls + right.stats.fail_calls;
+    parent.live_clients -= 2;
+    return ok(0);
+}
+
+// -------------------------------------------------------------------------
+// 2. Growable Scoped Arena (stable linked blocks, hard limit, reset reuse)
+// -------------------------------------------------------------------------
+// Stores up to 64 stable backing block pointers inline inside the owner struct
+// so block metadata never needs an extra hidden heap allocation and live blocks
+// are never relocated when growing.
+pub unique struct ArenaGrow {
+    pub u64 provider_id;
+    pub u64 generation;
+    pub u64 limit_bytes;       // hard limit on reserved_bytes (0 = unlimited)
+    pub u64 next_block_size;   // geometric growth capped at 1 MiB
+    pub u64 live_clients;
+    pub u64 block_count;
+    pub u64 cur_block;         // active block index (<= block_count)
+    pub [64]u64 block_ptrs;
+    pub [64]u64 block_caps;
+    pub [64]u64 block_curs;
+    pub AllocStats stats;
+}
+
+pub fn ArenaGrow arena_new_heap(u64 provider_id, u64 limit_bytes, u64 initial_block_bytes) {
+    u64 init_sz = initial_block_bytes >= 64 ? initial_block_bytes : 4096;
+    if (limit_bytes != 0 && init_sz > limit_bytes) { init_sz = limit_bytes; }
+    [64]u64 zeros = {0};
+    return ArenaGrow{
+        provider_id: provider_id,
+        generation: 1,
+        limit_bytes: limit_bytes,
+        next_block_size: init_sz,
+        live_clients: 0,
+        block_count: 0,
+        cur_block: 0,
+        block_ptrs: zeros,
+        block_caps: zeros,
+        block_curs: zeros,
+        stats: alloc_stats_zero()
+    };
+}
+
+fn result<u64, AllocErr> arena_try_in_block(
+    mut ArenaGrow a, u64 idx, u64 size, u64 align
+) {
+    u64 base = a.block_ptrs[idx];
+    u64 cap = a.block_caps[idx];
+    u64 cur = a.block_curs[idx];
+    u64 mask = align - 1;
+    u64 cur_mod = ((base & mask) + (cur & mask)) & mask;
+    u64 pad = cur_mod == 0 ? 0 : (align - cur_mod);
+    u64 remaining = cap - cur;
+    if (pad > remaining || size > remaining - pad) {
+        return err(AllocErr.OutOfMemory);
+    }
+    u64 off = cur + pad;
+    u64 end = off + size;
+    a.block_curs[idx] = end;
+    a.stats.consumed_bytes += pad + size;
+    a.stats.live_bytes += size;
+    if (a.stats.live_bytes > a.stats.peak_live_bytes) {
+        a.stats.peak_live_bytes = a.stats.live_bytes;
+    }
+    a.live_clients += 1;
+    return ok(base + off);
+}
+
+// Allocates `count * elem_size` bytes aligned to `align` from stable blocks.
+// Checks hard limit before calling parent malloc; failure leaves all existing
+// blocks, cursors, and live allocations completely intact.
+pub fn result<AllocHandle, AllocErr> arena_grow_alloc(
+    mut ArenaGrow a, u64 count, u64 elem_size, u64 align
+) {
+    u64 size = match alloc_checked_size(count, elem_size, align) {
+        Ok(s) => s,
+        Err(e) => { a.stats.fail_calls += 1; return err(e); }
+    };
+    if (align > 16) {
+        a.stats.fail_calls += 1;
+        return err(AllocErr.InvalidLayout);
+    }
+    a.stats.alloc_calls += 1;
+    if (size == 0) {
+        return ok(AllocHandle{
+            provider_id: a.provider_id, generation: a.generation,
+            ptr_addr: 0, offset: 0, len: 0, align: align, valid: true
+        });
+    }
+    // 1. Try current block, then any retained idle blocks after reset.
+    if (a.block_count > 0) {
+        u64 idx = a.cur_block;
+        while (idx < a.block_count) {
+            match arena_try_in_block(mut a, idx, size, align) {
+                Ok(addr) => {
+                    a.cur_block = idx;
+                    return ok(AllocHandle{
+                        provider_id: a.provider_id, generation: a.generation,
+                        ptr_addr: addr, offset: 0, len: size, align: align, valid: true
+                    });
+                },
+                Err(_) => { idx += 1; }
+            }
+        }
+    }
+    // 2. Acquire a new stable block within limit_bytes (include worst-case align slack).
+    if (a.block_count >= 64) {
+        a.stats.fail_calls += 1;
+        return err(AllocErr.LimitExceeded);
+    }
+    u64 max_u64 = 18446744073709551615;
+    if (size > max_u64 - align) {
+        a.stats.fail_calls += 1;
+        return err(AllocErr.SizeOverflow);
+    }
+    u64 min_need = size + (align - 1);
+    u64 want = a.next_block_size;
+    if (want < min_need) { want = min_need; }
+    if (a.limit_bytes != 0) {
+        if (a.stats.reserved_bytes >= a.limit_bytes) {
+            a.stats.fail_calls += 1;
+            return err(AllocErr.LimitExceeded);
+        }
+        u64 avail = a.limit_bytes - a.stats.reserved_bytes;
+        if (min_need > avail) {
+            a.stats.fail_calls += 1;
+            return err(AllocErr.LimitExceeded);
+        }
+        if (want > avail) { want = avail; }
+    }
+    unsafe {
+        void* raw = malloc(want);
+        if (raw == 0) {
+            a.stats.fail_calls += 1;
+            return err(AllocErr.OutOfMemory);
+        }
+        u64 slot = a.block_count;
+        a.block_ptrs[slot] = (u64)raw;
+        a.block_caps[slot] = want;
+        a.block_curs[slot] = 0;
+        a.block_count = slot + 1;
+        a.cur_block = slot;
+        a.stats.reserved_bytes += want;
+        if (a.stats.reserved_bytes > a.stats.peak_reserved_bytes) {
+            a.stats.peak_reserved_bytes = a.stats.reserved_bytes;
+        }
+        // Geometric growth capped at 1 MiB.
+        if (a.next_block_size < 1048576) {
+            u64 doubled = a.next_block_size * 2;
+            a.next_block_size = doubled <= 1048576 ? doubled : 1048576;
+        }
+        return match arena_try_in_block(mut a, slot, size, align) {
+            Ok(addr) => ok(AllocHandle{
+                provider_id: a.provider_id, generation: a.generation,
+                ptr_addr: addr, offset: 0, len: size, align: align, valid: true
+            }),
+            Err(e) => err(e)
+        };
+    }
+}
+
+pub fn result<i32, AllocErr> arena_grow_end_client(mut ArenaGrow a, mut AllocHandle h) {
+    if (!h.valid) { return err(AllocErr.DoubleFree); }
+    if (h.provider_id != a.provider_id || h.generation != a.generation) {
+        return err(AllocErr.MismatchedProvider);
+    }
+    if (a.live_clients > 0) { a.live_clients -= 1; }
+    a.stats.free_calls += 1;
+    h.valid = false;
+    return ok(0);
+}
+
+// Rewind all cursors, retain backing blocks for reuse, and start a fresh generation.
+pub fn result<i32, AllocErr> arena_grow_reset(mut ArenaGrow a) {
+    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+    for (u64 i = 0; i < a.block_count; i += 1) {
+        a.block_curs[i] = 0;
+    }
+    a.cur_block = 0;
+    a.stats.live_bytes = 0;
+    a.stats.consumed_bytes = 0;
+    a.generation += 1;
+    return ok(0);
+}
+
+// Return all backing blocks to the host allocator while keeping the arena usable.
+pub fn result<i32, AllocErr> arena_grow_reset_free_all(mut ArenaGrow a) {
+    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+    for (u64 i = 0; i < a.block_count; i += 1) {
+        u64 p = a.block_ptrs[i];
+        if (p != 0) {
+            unsafe { free((void*)p); }
+        }
+        a.block_ptrs[i] = 0;
+        a.block_caps[i] = 0;
+        a.block_curs[i] = 0;
+    }
+    a.block_count = 0;
+    a.cur_block = 0;
+    a.stats.live_bytes = 0;
+    a.stats.consumed_bytes = 0;
+    a.stats.reserved_bytes = 0;
+    a.generation += 1;
+    return ok(0);
+}
+
+// Consume arena owner and release all blocks deterministically.
+pub fn result<i32, AllocErr> arena_grow_destroy(take ArenaGrow a) {
+    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+    for (u64 i = 0; i < a.block_count; i += 1) {
+        u64 p = a.block_ptrs[i];
+        if (p != 0) {
+            unsafe { free((void*)p); }
+        }
+    }
+    return ok(0);
+}

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky core.cursor — zero-heap, zero-OS checked aligned bump cursor (Appendix G.4).
+// Pure safe metadata model used by fixed-buffer providers and growable arena blocks.
+
+pub enum CursorErr {
+    InvalidAlignment,
+    SizeOverflow,
+    Exhausted
+}
+
+pub struct CursorSpan {
+    pub u64 offset;
+    pub u64 len;
+    pub u64 pad;
+}
+
+pub struct FixedCursor {
+    pub u64 base_addr;
+    pub u64 capacity;
+    pub u64 cursor;
+    pub u64 live_bytes;
+    pub u64 peak_consumed;
+    pub u64 alloc_count;
+}
+
+@noalloc
+pub fn FixedCursor cursor_init(u64 base_addr, u64 capacity)
+    ensures return.base_addr == base_addr && return.capacity == capacity && return.cursor == 0
+{
+    return FixedCursor{
+        base_addr: base_addr,
+        capacity: capacity,
+        cursor: 0,
+        live_bytes: 0,
+        peak_consumed: 0,
+        alloc_count: 0
+    };
+}
+
+// Allocates `count * elem_size` bytes aligned to `align` from `base_addr + cursor`.
+// Overflow-free padding uses modular masking; failed requests leave `c` completely unchanged.
+@noalloc
+pub fn result<CursorSpan, CursorErr> cursor_alloc_aligned(
+    mut FixedCursor c, u64 count, u64 elem_size, u64 align
+) {
+    if (align == 0 || align > 4096 || (align & (align - 1)) != 0) {
+        return err(CursorErr.InvalidAlignment);
+    }
+    if (count == 0 || elem_size == 0) {
+        return ok(CursorSpan{offset: c.cursor, len: 0, pad: 0});
+    }
+    u64 max_u64 = 18446744073709551615;
+    if (count > max_u64 / elem_size) {
+        return err(CursorErr.SizeOverflow);
+    }
+    u64 size = count * elem_size;
+    if (c.cursor > c.capacity) {
+        return err(CursorErr.Exhausted);
+    }
+    u64 mask = align - 1;
+    // (base_addr + cursor) mod align computed with zero addition overflow (align <= 4096).
+    u64 cur_mod = ((c.base_addr & mask) + (c.cursor & mask)) & mask;
+    u64 pad = cur_mod == 0 ? 0 : (align - cur_mod);
+    u64 remaining = c.capacity - c.cursor;
+    if (pad > remaining || size > remaining - pad) {
+        return err(CursorErr.Exhausted);
+    }
+    u64 off = c.cursor + pad;
+    u64 end = off + size;
+    c.cursor = end;
+    c.live_bytes += size;
+    if (end > c.peak_consumed) {
+        c.peak_consumed = end;
+    }
+    c.alloc_count += 1;
+    return ok(CursorSpan{offset: off, len: size, pad: pad});
+}
+
+@noalloc
+pub fn void cursor_reset(mut FixedCursor c)
+    ensures c.cursor == 0 && c.live_bytes == 0 && c.capacity == old(c.capacity)
+{
+    c.cursor = 0;
+    c.live_bytes = 0;
+}
+
+@noalloc
+pub fn u64 cursor_used(FixedCursor c) {
+    return c.cursor;
+}
+
+@noalloc
+pub fn u64 cursor_remaining(FixedCursor c) {
+    if (c.cursor >= c.capacity) { return 0; }
+    return c.capacity - c.cursor;
+}

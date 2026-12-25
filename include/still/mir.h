@@ -81,7 +81,8 @@ typedef enum {
     MIR_TY_CALLBACK,     /* function pointer with explicit mode & from deps */
     MIR_TY_RAW_PTR,      /* unsafe-only raw pointer */
     MIR_TY_GHOST_SET,    /* ghost mathematical container */
-    MIR_TY_GHOST_MAP     /* ghost mathematical map */
+    MIR_TY_GHOST_MAP,    /* ghost mathematical map */
+    MIR_TY_SEQ           /* ghost mathematical sequence seq<T> */
 } MirTypeKind;
 
 typedef struct MirCallbackParam {

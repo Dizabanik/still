@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky alloc.allocator — explicit caller-chosen allocation contract and providers.
+// Separates storage ownership (unique struct) from allocation authority/accounting.
+import "../core/cursor.wky";
+
+extern "c" fn void* malloc(u64 size);
+extern "c" fn void free(void* ptr);
+
+pub enum AllocErr {
+    InvalidLayout,
+    SizeOverflow,
+    LimitExceeded,
+    OutOfMemory,
+    InvalidFree,
+    DoubleFree,
+    StillInUse,
+    MismatchedProvider
+}
+
+pub struct AllocStats {
+    pub u64 live_bytes;
+    pub u64 consumed_bytes;
+    pub u64 reserved_bytes;
+    pub u64 peak_live_bytes;
+    pub u64 peak_reserved_bytes;
+    pub u64 alloc_calls;
+    pub u64 free_calls;
+    pub u64 fail_calls;
+}
+
+pub fn AllocStats alloc_stats_zero() {
+    return AllocStats{
+        live_bytes: 0,
+        consumed_bytes: 0,
+        reserved_bytes: 0,
+        peak_live_bytes: 0,
+        peak_reserved_bytes: 0,
+        alloc_calls: 0,
+        free_calls: 0,
+        fail_calls: 0
+    };
+}
+
+// Logical allocation handle carrying provider identity, generation, layout, and extent.
+pub struct AllocHandle {
+    pub u64 provider_id;
+    pub u64 generation;
+    pub u64 ptr_addr;
+    pub u64 offset;
+    pub u64 len;
+    pub u64 align;
+    pub bool valid;
+}
+
+pub fn AllocHandle alloc_handle_empty() {
+    return AllocHandle{
+        provider_id: 0, generation: 0, ptr_addr: 0,
+        offset: 0, len: 0, align: 1, valid: false
+    };
+}
+
+@noalloc
+pub fn result<u64, AllocErr> alloc_checked_size(u64 count, u64 elem_size, u64 align) {
+    if (align == 0 || align > 4096 || (align & (align - 1)) != 0) {
+        return err(AllocErr.InvalidLayout);
+    }
+    if (count == 0 || elem_size == 0) { return ok(0); }
+    u64 max_u64 = 18446744073709551615;
+    if (count > max_u64 / elem_size) {
+        return err(AllocErr.SizeOverflow);
+    }
+    return ok(count * elem_size);
+}
+
+// -------------------------------------------------------------------------
+// 1. Counting and Failing Adapter (wraps any provider's request accounting)
+// -------------------------------------------------------------------------
+pub struct CountingFailAdapter {
+    pub u64 provider_id;
+    pub u64 fail_at_call;   // 1-indexed request to reject; 0 = disabled
+    pub u64 byte_budget;    // hard limit on live_bytes; 0 = unlimited
+    pub AllocStats stats;
+}
+
+pub fn CountingFailAdapter adapter_init(u64 provider_id, u64 fail_at_call, u64 byte_budget) {
+    return CountingFailAdapter{
+        provider_id: provider_id,
+        fail_at_call: fail_at_call,
+        byte_budget: byte_budget,
+        stats: alloc_stats_zero()
+    };
+}
+
+// Reserves `size` bytes logically before calling backing allocator; never publishes
+// storage or alters live_bytes on failure.
+pub fn result<i32, AllocErr> adapter_begin_alloc(mut CountingFailAdapter a, u64 size, u64 align) {
+    if (align == 0 || align > 4096 || (align & (align - 1)) != 0) {
+        a.stats.fail_calls += 1;
+        return err(AllocErr.InvalidLayout);
+    }
+    u64 next_call = a.stats.alloc_calls + 1;
+    if (a.fail_at_call != 0 && next_call == a.fail_at_call) {
+        a.stats.alloc_calls = next_call;
+        a.stats.fail_calls += 1;
+        return err(AllocErr.OutOfMemory);
+    }
+    u64 max_u64 = 18446744073709551615;
+    if (size > max_u64 - a.stats.live_bytes) {
+        a.stats.fail_calls += 1;
+        return err(AllocErr.SizeOverflow);
+    }
+    if (a.byte_budget != 0 && a.stats.live_bytes + size > a.byte_budget) {
+        a.stats.alloc_calls = next_call;
+        a.stats.fail_calls += 1;
+        return err(AllocErr.LimitExceeded);
+    }
+    a.stats.alloc_calls = next_call;
+    return ok(0);
+}
+
+pub fn void adapter_commit_alloc(mut CountingFailAdapter a, u64 payload, u64 consumed, u64 extra_reserved) {
+    a.stats.live_bytes += payload;
+    a.stats.consumed_bytes += consumed;
+    a.stats.reserved_bytes += extra_reserved;
+    if (a.stats.live_bytes > a.stats.peak_live_bytes) {
+        a.stats.peak_live_bytes = a.stats.live_bytes;
+    }
+    if (a.stats.reserved_bytes > a.stats.peak_reserved_bytes) {
+        a.stats.peak_reserved_bytes = a.stats.reserved_bytes;
+    }
+}
+
+pub fn void adapter_record_fail(mut CountingFailAdapter a) {
+    a.stats.fail_calls += 1;
+}
+
+pub fn void adapter_record_free(mut CountingFailAdapter a, u64 payload, u64 released_reserved) {
+    a.stats.free_calls += 1;
+    if (a.stats.live_bytes >= payload) { a.stats.live_bytes -= payload; }
+    else { a.stats.live_bytes = 0; }
+    if (a.stats.reserved_bytes >= released_reserved) { a.stats.reserved_bytes -= released_reserved; }
+    else { a.stats.reserved_bytes = 0; }
+}
+
+// -------------------------------------------------------------------------
+// 2. Heap Provider (isolated fallible host malloc/free with layout checks)
+// -------------------------------------------------------------------------
+pub unique struct HeapProvider {
+    pub u64 provider_id;
+    pub AllocStats stats;
+}
+
+pub fn HeapProvider heap_provider_init(u64 provider_id) {
+    return HeapProvider{provider_id: provider_id, stats: alloc_stats_zero()};
+}
+
+// Allocates zero-initialized byte block on host heap via fallible malloc.
+// Rejects alignment > 16 on standard host malloc (never silently under-aligns).
+pub fn result<AllocHandle, AllocErr> heap_alloc_bytes(
+    mut HeapProvider hp, u64 count, u64 elem_size, u64 align
+) {
+    if (align == 0 || align > 16 || (align & (align - 1)) != 0) {
+        hp.stats.fail_calls += 1;
+        return err(AllocErr.InvalidLayout);
+    }
+    u64 size = match alloc_checked_size(count, elem_size, align) {
+        Ok(s) => s,
+        Err(e) => { hp.stats.fail_calls += 1; return err(e); }
+    };
+    hp.stats.alloc_calls += 1;
+    if (size == 0) {
+        return ok(AllocHandle{
+            provider_id: hp.provider_id, generation: 1, ptr_addr: 0,
+            offset: 0, len: 0, align: align, valid: true
+        });
+    }
+    unsafe {
+        void* raw = malloc(size);
+        if (raw == 0) {
+            hp.stats.fail_calls += 1;
+            return err(AllocErr.OutOfMemory);
+        }
+        u8* bytes = (u8*)raw;
+        for (u64 i = 0; i < size; i += 1) { bytes[i] = 0; }
+        u64 addr = (u64)raw;
+        hp.stats.live_bytes += size;
+        hp.stats.consumed_bytes += size;
+        hp.stats.reserved_bytes += size;
+        if (hp.stats.live_bytes > hp.stats.peak_live_bytes) {
+            hp.stats.peak_live_bytes = hp.stats.live_bytes;
+        }
+        if (hp.stats.reserved_bytes > hp.stats.peak_reserved_bytes) {
+            hp.stats.peak_reserved_bytes = hp.stats.reserved_bytes;
+        }
+        return ok(AllocHandle{
+            provider_id: hp.provider_id, generation: 1, ptr_addr: addr,
+            offset: 0, len: size, align: align, valid: true
+        });
+    }
+}
+
+pub fn result<i32, AllocErr> heap_free_handle(mut HeapProvider hp, mut AllocHandle h) {
+    if (!h.valid) {
+        hp.stats.fail_calls += 1;
+        return err(AllocErr.DoubleFree);
+    }
+    if (h.provider_id != hp.provider_id) {
+        hp.stats.fail_calls += 1;
+        return err(AllocErr.MismatchedProvider);
+    }
+    if (h.len > 0 && h.ptr_addr != 0) {
+        unsafe {
+            free((void*)h.ptr_addr);
+        }
+        if (hp.stats.live_bytes >= h.len) { hp.stats.live_bytes -= h.len; }
+        if (hp.stats.reserved_bytes >= h.len) { hp.stats.reserved_bytes -= h.len; }
+    }
+    hp.stats.free_calls += 1;
+    h.valid = false;
+    h.ptr_addr = 0;
+    h.len = 0;
+    return ok(0);
+}
+
+// -------------------------------------------------------------------------
+// 3. Fixed-Buffer Provider (zero heap spill, backed by core.cursor)
+// -------------------------------------------------------------------------
+pub unique struct FixedBufProvider {
+    pub u64 provider_id;
+    pub u64 generation;
+    pub u64 active_clients;
+    pub FixedCursor cur;
+    pub AllocStats stats;
+}
+
+@noalloc
+pub fn FixedBufProvider fixed_provider_init(u64 provider_id, u64 base_addr, u64 capacity) {
+    AllocStats st = alloc_stats_zero();
+    st.reserved_bytes = capacity;
+    st.peak_reserved_bytes = capacity;
+    return FixedBufProvider{
+        provider_id: provider_id,
+        generation: 1,
+        active_clients: 0,
+        cur: cursor_init(base_addr, capacity),
+        stats: st
+    };
+}
+
+@noalloc
+pub fn result<AllocHandle, AllocErr> fixed_alloc_bytes(
+    mut FixedBufProvider fp, u64 count, u64 elem_size, u64 align
+) {
+    fp.stats.alloc_calls += 1;
+    CursorSpan sp = match cursor_alloc_aligned(mut fp.cur, count, elem_size, align) {
+        Ok(s) => s,
+        Err(ce) => {
+            fp.stats.fail_calls += 1;
+            return match ce {
+                CursorErr.InvalidAlignment => err(AllocErr.InvalidLayout),
+                CursorErr.SizeOverflow => err(AllocErr.SizeOverflow),
+                CursorErr.Exhausted => err(AllocErr.OutOfMemory)
+            };
+        }
+    };
+    fp.stats.live_bytes += sp.len;
+    fp.stats.consumed_bytes = fp.cur.cursor;
+    if (fp.stats.live_bytes > fp.stats.peak_live_bytes) {
+        fp.stats.peak_live_bytes = fp.stats.live_bytes;
+    }
+    fp.active_clients += 1;
+    return ok(AllocHandle{
+        provider_id: fp.provider_id,
+        generation: fp.generation,
+        ptr_addr: 0,
+        offset: sp.offset,
+        len: sp.len,
+        align: align,
+        valid: true
+    });
+}
+
+@noalloc
+pub fn result<i32, AllocErr> fixed_release_client(mut FixedBufProvider fp, mut AllocHandle h) {
+    if (!h.valid) { return err(AllocErr.DoubleFree); }
+    if (h.provider_id != fp.provider_id || h.generation != fp.generation) {
+        return err(AllocErr.MismatchedProvider);
+    }
+    if (fp.active_clients > 0) { fp.active_clients -= 1; }
+    if (fp.stats.live_bytes >= h.len) { fp.stats.live_bytes -= h.len; }
+    fp.stats.free_calls += 1;
+    h.valid = false;
+    return ok(0);
+}
+
+@noalloc
+pub fn result<i32, AllocErr> fixed_reset(mut FixedBufProvider fp) {
+    if (fp.active_clients != 0) {
+        return err(AllocErr.StillInUse);
+    }
+    cursor_reset(mut fp.cur);
+    fp.stats.live_bytes = 0;
+    fp.stats.consumed_bytes = 0;
+    fp.generation += 1;
+    return ok(0);
+}
+
+// -------------------------------------------------------------------------
+// 4. Same-Layout Slot Pool Provider (up to 64 slots, generation-checked)
+// -------------------------------------------------------------------------
+pub struct PoolHandle {
+    pub u64 provider_id;
+    pub u64 slot;
+    pub u64 generation;
+    pub u64 offset;
+    pub bool valid;
+}
+
+pub unique struct PoolProvider {
+    pub u64 provider_id;
+    pub u64 slot_count;
+    pub u64 slot_size;
+    pub [64]u8 occupied;
+    pub [64]u64 slot_gen;
+    pub AllocStats stats;
+}
+
+@noalloc
+pub fn result<PoolProvider, AllocErr> pool_init(u64 provider_id, u64 slot_count, u64 slot_size) {
+    if (slot_count == 0 || slot_count > 64 || slot_size == 0) {
+        return err(AllocErr.InvalidLayout);
+    }
+    u64 total = match alloc_checked_size(slot_count, slot_size, 1) {
+        Ok(s) => s,
+        Err(e) => { return err(e); }
+    };
+    AllocStats st = alloc_stats_zero();
+    st.reserved_bytes = total;
+    st.peak_reserved_bytes = total;
+    [64]u8 occ = {0};
+    [64]u64 gens = {0};
+    for (u64 i = 0; i < 64; i += 1) {
+        gens[i] = 1;
+    }
+    return ok(PoolProvider{
+        provider_id: provider_id,
+        slot_count: slot_count,
+        slot_size: slot_size,
+        occupied: occ,
+        slot_gen: gens,
+        stats: st
+    });
+}
+
+@noalloc
+pub fn result<PoolHandle, AllocErr> pool_alloc_slot(mut PoolProvider pool) {
+    pool.stats.alloc_calls += 1;
+    for (u64 i = 0; i < pool.slot_count; i += 1) {
+        if (pool.occupied[i] == 0) {
+            pool.occupied[i] = 1;
+            pool.stats.live_bytes += pool.slot_size;
+            pool.stats.consumed_bytes = pool.stats.live_bytes;
+            if (pool.stats.live_bytes > pool.stats.peak_live_bytes) {
+                pool.stats.peak_live_bytes = pool.stats.live_bytes;
+            }
+            return ok(PoolHandle{
+                provider_id: pool.provider_id,
+                slot: i,
+                generation: pool.slot_gen[i],
+                offset: i * pool.slot_size,
+                valid: true
+            });
+        }
+    }
+    pool.stats.fail_calls += 1;
+    return err(AllocErr.OutOfMemory);
+}
+
+@noalloc
+pub fn result<i32, AllocErr> pool_free_slot(mut PoolProvider pool, mut PoolHandle h) {
+    if (!h.valid) {
+        pool.stats.fail_calls += 1;
+        return err(AllocErr.DoubleFree);
+    }
+    if (h.provider_id != pool.provider_id || h.slot >= pool.slot_count) {
+        pool.stats.fail_calls += 1;
+        return err(AllocErr.MismatchedProvider);
+    }
+    if (pool.occupied[h.slot] == 0 || pool.slot_gen[h.slot] != h.generation) {
+        pool.stats.fail_calls += 1;
+        return err(AllocErr.DoubleFree);
+    }
+    pool.occupied[h.slot] = 0;
+    pool.slot_gen[h.slot] += 1;
+    if (pool.stats.live_bytes >= pool.slot_size) {
+        pool.stats.live_bytes -= pool.slot_size;
+    }
+    pool.stats.consumed_bytes = pool.stats.live_bytes;
+    pool.stats.free_calls += 1;
+    h.valid = false;
+    return ok(0);
+}
+
+// -------------------------------------------------------------------------
+// 5. Debug Adapter (tracks live sites, detects leaks/double-free/mismatch)
+// -------------------------------------------------------------------------
+pub unique struct DebugAdapter {
+    pub u64 provider_id;
+    pub [128]u8 active;
+    pub [128]u64 rec_addr;
+    pub [128]u64 rec_len;
+    pub [128]u64 rec_align;
+    pub [128]u64 rec_site;
+    pub u64 leak_count;
+    pub u64 invalid_frees;
+}
+
+@noalloc
+pub fn DebugAdapter debug_adapter_init(u64 provider_id) {
+    [128]u8 a = {0};
+    [128]u64 z = {0};
+    return DebugAdapter{
+        provider_id: provider_id,
+        active: a, rec_addr: z, rec_len: z, rec_align: z, rec_site: z,
+        leak_count: 0, invalid_frees: 0
+    };
+}
+
+@noalloc
+pub fn result<i32, AllocErr> debug_record_alloc(
+    mut DebugAdapter d, u64 addr, u64 len, u64 align, u64 site_id
+) {
+    for (u64 i = 0; i < 128; i += 1) {
+        if (d.active[i] == 0) {
+            d.active[i] = 1;
+            d.rec_addr[i] = addr;
+            d.rec_len[i] = len;
+            d.rec_align[i] = align;
+            d.rec_site[i] = site_id;
+            return ok(0);
+        }
+    }
+    return err(AllocErr.LimitExceeded);
+}
+
+@noalloc
+pub fn result<i32, AllocErr> debug_record_free(
+    mut DebugAdapter d, u64 addr, u64 len, u64 align
+) {
+    for (u64 i = 0; i < 128; i += 1) {
+        if (d.active[i] == 1 && d.rec_addr[i] == addr) {
+            if (d.rec_len[i] != len || d.rec_align[i] != align) {
+                d.invalid_frees += 1;
+                return err(AllocErr.InvalidFree);
+            }
+            d.active[i] = 0;
+            d.rec_addr[i] = 0;
+            d.rec_len[i] = 0;
+            d.rec_align[i] = 0;
+            d.rec_site[i] = 0;
+            return ok(0);
+        }
+    }
+    d.invalid_frees += 1;
+    return err(AllocErr.DoubleFree);
+}
+
+@noalloc
+pub fn u64 debug_check_leaks(mut DebugAdapter d) {
+    u64 leaks = 0;
+    for (u64 i = 0; i < 128; i += 1) {
+        if (d.active[i] == 1) { leaks += 1; }
+    }
+    d.leak_count = leaks;
+    return leaks;
+}

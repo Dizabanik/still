@@ -444,6 +444,7 @@ LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_MATH_REAL:
     case MIR_TY_GHOST_SET:
     case MIR_TY_GHOST_MAP:
+    case MIR_TY_SEQ:
         return LLVMVoidTypeInContext(cg->ctx);
     }
     return cg->i64_ty;

@@ -107,9 +107,9 @@ Type *parser_type(Parser *p) {
         parser_consume_type_end(p);
         goto handle_type_postfix;
     }
-	if (tok==TOK_IDENTIFIER && (!strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result")) &&
+	if (tok==TOK_IDENTIFIER && (!strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result") || !strcmp(p->cur.text,"seq")) &&
 	    lexer_peek(p->lexer).type==TOK_LANGLE) {
-		t->kind=!strcmp(p->cur.text,"option") ? TYPE_OPTION : TYPE_RESULT;
+		t->kind=!strcmp(p->cur.text,"option") ? TYPE_OPTION : (!strcmp(p->cur.text,"seq") ? TYPE_SEQ : TYPE_RESULT);
 		parser_advance(p); parser_advance(p);
 		t->inner=parser_type(p);
 		if (t->kind==TYPE_RESULT) { parser_consume(p,TOK_COMMA,"result requires success and error types"); t->error=parser_type(p); }

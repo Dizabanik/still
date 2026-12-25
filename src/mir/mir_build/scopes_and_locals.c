@@ -106,6 +106,12 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
                              t->array_len > 0 ? (uint64_t)t->array_len : 0);
         break;
     case TYPE_OPTION: res = mir_type_option(m, lower_type_bm(bm, t->inner, line, fn_name)); break;
+    case TYPE_SEQ: {
+        MirType *sq = mir_type_prim(m, MIR_TY_SEQ);
+        sq->inner = lower_type_bm(bm, t->inner, line, fn_name);
+        res = sq;
+        break;
+    }
     case TYPE_RESULT:
         res = mir_type_result(m, lower_type_bm(bm, t->inner, line, fn_name),
                               lower_type_bm(bm, t->error, line, fn_name));

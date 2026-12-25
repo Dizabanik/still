@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky core.testing — zero-heap deterministic PRNG, scripted fault injector, and minimizer.
+
+pub struct TestRng {
+    pub u64 state;
+}
+
+@noalloc
+pub fn TestRng rng_seed(u64 seed) {
+    return TestRng{state: seed};
+}
+
+// Xorshift64: reproducible across platforms, fast, zero overflow traps, zero OS entropy.
+@noalloc
+pub fn u64 rng_next_u64(mut TestRng rng) {
+    u64 x = rng.state;
+    if (x == 0) { x = 0x9E3779B97F4A7C15; }
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    rng.state = x;
+    return x;
+}
+
+@noalloc
+pub fn u64 rng_range_u64(mut TestRng rng, u64 bound) {
+    if (bound == 0) { return 0; }
+    return rng_next_u64(mut rng) % bound;
+}
+
+pub struct FaultScript {
+    pub u64 fail_at;   // 1-indexed call to fail; 0 = never fail
+    pub u64 calls;
+    pub u64 failures;
+}
+
+@noalloc
+pub fn FaultScript fault_script_init(u64 fail_at) {
+    return FaultScript{fail_at: fail_at, calls: 0, failures: 0};
+}
+
+@noalloc
+pub fn bool fault_script_should_fail(mut FaultScript fs) {
+    fs.calls += 1;
+    if (fs.fail_at != 0 && fs.calls == fs.fail_at) {
+        fs.failures += 1;
+        return true;
+    }
+    return false;
+}
+
+pub struct ShrinkResult {
+    pub bool found;
+    pub u64 value;
+    pub u64 steps;
+}
+
+// Binary-halving minimizer interface: takes an initial failing input and shrinks it
+// toward 0 by checking caller-supplied predicate callback `fails(x)`.
+pub fn ShrinkResult shrink_u64(u64 initial_fail, callback<bool, u64> fails) {
+    u64 best = initial_fail;
+    u64 lo = 0;
+    u64 hi = initial_fail;
+    u64 steps = 0;
+    bool zero_fails = false;
+    unsafe { zero_fails = fails(0); }
+    if (zero_fails) {
+        return ShrinkResult{found: true, value: 0, steps: 1};
+    }
+    while (lo + 1 < hi && steps < 128) {
+        u64 mid = lo + (hi - lo) / 2;
+        steps += 1;
+        bool mid_fails = false;
+        unsafe { mid_fails = fails(mid); }
+        if (mid_fails) {
+            best = mid;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return ShrinkResult{found: true, value: best, steps: steps};
+}

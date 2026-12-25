@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky core.mem — zero-heap, zero-OS slice memory primitives.
+// Only plain bytewise-valid values (u8 slices); never duplicates owning handles or enums.
+
+pub enum MemErr {
+    OutOfRange,
+    Overlap
+}
+
+// Copy `count` bytes from `src[src_off..]` to `dst[dst_off..]`.
+// Disjointness between `mut []u8 dst` and read-only `[]u8 src` is statically guaranteed
+// by Whisky's ownership/origin rules (`noalias` vs `readonly`).
+@noalloc
+pub fn result<u64, MemErr> mem_copy(mut []u8 dst, u64 dst_off, []u8 src, u64 src_off, u64 count) {
+    if (dst_off > dst.len || count > dst.len - dst_off) {
+        return err(MemErr.OutOfRange);
+    }
+    if (src_off > src.len || count > src.len - src_off) {
+        return err(MemErr.OutOfRange);
+    }
+    for (u64 i = 0; i < count; i += 1) {
+        dst[dst_off + i] = src[src_off + i];
+    }
+    return ok(count);
+}
+
+// Copy `count` bytes within a single buffer, permitting arbitrary overlap.
+// Behaves identically to reading the entire source snapshot before writing dst.
+@noalloc
+pub fn result<u64, MemErr> mem_move(mut []u8 buf, u64 dst_off, u64 src_off, u64 count) {
+    if (dst_off > buf.len || count > buf.len - dst_off) {
+        return err(MemErr.OutOfRange);
+    }
+    if (src_off > buf.len || count > buf.len - src_off) {
+        return err(MemErr.OutOfRange);
+    }
+    if (count == 0 || dst_off == src_off) { return ok(count); }
+    if (dst_off < src_off) {
+        for (u64 i = 0; i < count; i += 1) {
+            buf[dst_off + i] = buf[src_off + i];
+        }
+    } else {
+        u64 i = count;
+        while (i > 0) {
+            i -= 1;
+            buf[dst_off + i] = buf[src_off + i];
+        }
+    }
+    return ok(count);
+}
+
+@noalloc
+pub fn result<u64, MemErr> mem_fill(mut []u8 dst, u64 dst_off, u64 count, u8 byte_val) {
+    if (dst_off > dst.len || count > dst.len - dst_off) {
+        return err(MemErr.OutOfRange);
+    }
+    for (u64 i = 0; i < count; i += 1) {
+        dst[dst_off + i] = byte_val;
+    }
+    return ok(count);
+}
+
+@noalloc
+pub fn void mem_zero(mut []u8 dst) {
+    for (u64 i = 0; i < dst.len; i += 1) {
+        dst[i] = 0;
+    }
+}
+
+@noalloc
+pub fn bool mem_eq([]u8 a, []u8 b) {
+    if (a.len != b.len) { return false; }
+    for (u64 i = 0; i < a.len; i += 1) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+// Lexicographic unsigned byte comparison: -1 if a < b, 0 if equal, +1 if a > b.
+@noalloc
+pub fn i32 mem_cmp([]u8 a, []u8 b) {
+    u64 n = a.len < b.len ? a.len : b.len;
+    for (u64 i = 0; i < n; i += 1) {
+        if (a[i] < b[i]) { return -1; }
+        if (a[i] > b[i]) { return 1; }
+    }
+    if (a.len < b.len) { return -1; }
+    if (a.len > b.len) { return 1; }
+    return 0;
+}
+
+@noalloc
+pub fn option<u64> mem_find_byte([]u8 haystack, u8 needle) {
+    for (u64 i = 0; i < haystack.len; i += 1) {
+        if (haystack[i] == needle) { return some(i); }
+    }
+    return none();
+}

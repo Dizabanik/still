@@ -105,6 +105,11 @@ install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTA
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky lib/std/vec.wky lib/std/algo.wky
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
+install(FILES lib/core/bits.wky lib/core/cursor.wky lib/core/fmt.wky lib/core/mem.wky
+    lib/core/numeric.wky lib/core/proof.wky lib/core/testing.wky
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/core)
+install(FILES lib/alloc/allocator.wky lib/alloc/arena.wky lib/alloc/fmt_alloc.wky lib/alloc/vec_buf.wky
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/alloc)
 
 # Debug variant with runtime checks (bounds traps) -- mirrors `make debug`.
 add_executable(still_debug EXCLUDE_FROM_ALL
@@ -241,6 +246,10 @@ add_test(NAME phase6-concurrency COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase6_concurrency.py $<TARGET_FILE:still>)
 add_test(NAME pre-phase6-fixes COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_pre_phase6_fixes.py $<TARGET_FILE:still>)
+add_test(NAME quantifiers-and-diag COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_quantifiers_and_diag.py $<TARGET_FILE:still>)
+add_test(NAME phase7-stdlib COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase7_stdlib.py $<TARGET_FILE:still>)
 add_test(NAME trap-elision COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_trap_elision.py $<TARGET_FILE:still>)
 add_test(NAME contract-soundness COMMAND ${Python3_EXECUTABLE}

@@ -339,6 +339,69 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                             return WKY_CONC_LINEARIZABLE_VIOLATION;
                         }
                     }
+                } else if (sc_depth > 0 && ta_cnt > 0 &&
+                           in->op != MIR_OP_NOP && in->op != MIR_OP_END_LOAN &&
+                           in->op != MIR_OP_END_SCOPE && in->op != MIR_OP_DROP &&
+                           in->op != MIR_OP_GHOST && in->op != MIR_OP_ASSERT &&
+                           in->op != MIR_OP_ASSUME) {
+                    /* Parent thread may not conflict with any active child task borrow before join! */
+                    if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
+                         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE) &&
+                        in->has_dst_path) {
+                        for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
+                            if (mir_paths_may_overlap(&in->dst_path, &ta_buf[ti].path, NULL)) {
+                                rep->err_line = in->line; rep->err_col = in->col;
+                                rep->sec_line = ta_buf[ti].line;
+                                rep->sec_msg = "borrowed by active task spawned here";
+                                snprintf(err_buf, err_cap,
+                                         "concurrency: '%s' (line %u) mutates `%s` while borrowed by an active task before scope join",
+                                         fn->name, in->line,
+                                         in->dst_path.root_local < lc && fn->locals[in->dst_path.root_local].name
+                                             ? fn->locals[in->dst_path.root_local].name : "?");
+                                return WKY_CONC_LINEARIZABLE_VIOLATION;
+                            }
+                        }
+                    }
+                    if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
+                        for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                            int is_w = (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT);
+                            for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
+                                if ((is_w || ta_buf[ti].is_write) &&
+                                    mir_paths_may_overlap(&in->args[ai].path, &ta_buf[ti].path, NULL)) {
+                                    rep->err_line = in->line; rep->err_col = in->col;
+                                    rep->sec_line = ta_buf[ti].line;
+                                    rep->sec_msg = "borrowed by active task spawned here";
+                                    snprintf(err_buf, err_cap,
+                                             "concurrency: '%s' (line %u) accesses `%s` in call while borrowed by an active task before scope join",
+                                             fn->name, in->line,
+                                             in->args[ai].path.root_local < lc && fn->locals[in->args[ai].path.root_local].name
+                                                 ? fn->locals[in->args[ai].path.root_local].name : "?");
+                                    return WKY_CONC_LINEARIZABLE_VIOLATION;
+                                }
+                            }
+                        }
+                    }
+                    const MirPath *rpaths[2] = {
+                        in->has_src_path ? &in->src_path : NULL,
+                        in->has_src2_path ? &in->src2_path : NULL
+                    };
+                    for (int ri = 0; ri < 2; ++ri) {
+                        if (!rpaths[ri]) continue;
+                        for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
+                            if (ta_buf[ti].is_write &&
+                                mir_paths_may_overlap(rpaths[ri], &ta_buf[ti].path, NULL)) {
+                                rep->err_line = in->line; rep->err_col = in->col;
+                                rep->sec_line = ta_buf[ti].line;
+                                rep->sec_msg = "mutably borrowed by active task spawned here";
+                                snprintf(err_buf, err_cap,
+                                         "concurrency: '%s' (line %u) reads `%s` while mutably borrowed by an active task before scope join",
+                                         fn->name, in->line,
+                                         rpaths[ri]->root_local < lc && fn->locals[rpaths[ri]->root_local].name
+                                             ? fn->locals[rpaths[ri]->root_local].name : "?");
+                                return WKY_CONC_LINEARIZABLE_VIOLATION;
+                            }
+                        }
+                    }
                 }
                 /* @linearizable(State): reject unlocked non-atomic access to protected shared state! */
                 if (fn->assurance.linearizable_state && mask == 0 &&

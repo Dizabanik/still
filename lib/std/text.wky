@@ -195,3 +195,51 @@ pub fn result<Utf8String, TextErr> utf8_concat(Utf8String a, Utf8String b) {
     }
     return ok(Utf8String{bytes: move(buf), len: total});
 }
+
+// Zero-heap core UTF-8 operations over borrowed validated byte slices.
+@noalloc
+pub fn result<i64, TextErr> utf8_codepoint_count_bytes([]u8 raw) {
+    if (!is_valid_utf8(raw)) { return err(TextErr.InvalidUtf8); }
+    i64 count = 0;
+    for (u64 i = 0; i < raw.len; i += 1) {
+        if ((raw[i] & 192) != 128) {
+            count += 1;
+        }
+    }
+    return ok(count);
+}
+
+@noalloc
+pub fn bool utf8_is_char_boundary([]u8 raw, i64 idx) {
+    if (idx < 0 || (u64)idx > raw.len) { return false; }
+    if (idx == 0 || (u64)idx == raw.len) { return true; }
+    return (raw[idx] & 192) != 128;
+}
+
+@noalloc
+pub fn result<[]u8, TextErr> utf8_slice_checked([]u8 raw, i64 start, i64 end) from(raw) {
+    if (start < 0 || end < start || (u64)end > raw.len) {
+        return err(TextErr.OutOfRange);
+    }
+    if (!utf8_is_char_boundary(raw, start) || !utf8_is_char_boundary(raw, end)) {
+        return err(TextErr.InvalidUtf8);
+    }
+    return ok(raw[start..end]);
+}
+
+@noalloc
+pub fn result<i64, TextErr> utf8_concat_into(mut []u8 dst, []u8 a, []u8 b) {
+    if (!is_valid_utf8(a) || !is_valid_utf8(b)) {
+        return err(TextErr.InvalidUtf8);
+    }
+    if (a.len > dst.len || b.len > dst.len - a.len) {
+        return err(TextErr.OutOfRange);
+    }
+    for (u64 i = 0; i < a.len; i += 1) {
+        dst[i] = a[i];
+    }
+    for (u64 j = 0; j < b.len; j += 1) {
+        dst[a.len + j] = b[j];
+    }
+    return ok((i64)(a.len + b.len));
+}

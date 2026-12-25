@@ -416,6 +416,15 @@ static LLVMValueRef eval_dx_llvm_ex(MirCodegen *cg, LLVMValueRef ll_fn,
     }
     case DX_INDEX:
         return LLVMConstNull(dx_sort_llvm_type(cg, dx_eff_sort_rt(n)));
+    case DX_FORALL:
+    case DX_EXISTS:
+    case DX_SEQ_EMPTY:
+    case DX_SEQ_CONTENTS:
+    case DX_SEQ_LEN:
+    case DX_SEQ_SLICE:
+    case DX_SEQ_CONCAT:
+    case DX_SEQ_PUSH:
+        return LLVMConstNull(cg->i1_ty);
     case DX_ITE: {
         DxSort s = (!in_bv_wrap && dx_eff_sort_rt(n).kind == DX_SORT_BV)
                        ? dx_math_bv_sort(n) : dx_eff_sort_rt(n);

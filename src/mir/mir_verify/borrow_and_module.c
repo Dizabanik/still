@@ -252,6 +252,22 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "`@proof_only` module forbids executable/extern runtime functions",
                      "convert to `proof fn` / `spec fn` or move into a runtime module");
     }
+    if (!fn->assurance.is_spec_fn && !fn->assurance.is_proof_fn) {
+        if (fn->ret_type && fn->ret_type->kind == MIR_TY_SEQ)
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "ghost type `seq<T>` is only allowed in `spec fn`, `proof fn`, or contract expressions",
+                         "use a slice `[]T` or fixed array `[N]T` in runtime code");
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi)
+            if (fn->params[pi].type && fn->params[pi].type->kind == MIR_TY_SEQ)
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                             "ghost type `seq<T>` is only allowed in `spec fn`, `proof fn`, or contract expressions",
+                             "use a slice `[]T` or fixed array `[N]T` in runtime code");
+        for (uint32_t li = 0; li < fn->local_count; ++li)
+            if (fn->locals[li].type && fn->locals[li].type->kind == MIR_TY_SEQ)
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                             "ghost type `seq<T>` is only allowed in `spec fn`, `proof fn`, or contract expressions",
+                             "use a slice `[]T` or fixed array `[N]T` in runtime code");
+    }
     if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
         if (fn->assurance.has_unsafe) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,

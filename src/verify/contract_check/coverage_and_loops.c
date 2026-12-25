@@ -1,4 +1,5 @@
 #include "contract_check_internal.h"
+#include "still/mir_interp.h"
 
 
 /* =========================================================================
@@ -706,6 +707,99 @@ static int format_human_counterexample(const MirModule *mod, const char *func_na
     return count > 0;
 }
 
+static int try_replay_counterexample(const MirModule *mod, const char *func_name,
+                                     const char *ce, char *out, size_t cap) {
+    if (!mod || !func_name || !ce || !*ce || !out || !cap) return 0;
+    const MirFunc *fn = mir_find_func(mod, func_name);
+    if (!fn || fn->is_extern || !fn->block_count || fn->param_count > 16) return 0;
+    uint64_t args[16] = {0};
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        const MirType *pt = fn->params[pi].type;
+        if (!pt || fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT)
+            return 0;
+        switch (pt->kind) {
+        case MIR_TY_BOOL: case MIR_TY_CHAR:
+        case MIR_TY_I8: case MIR_TY_U8:
+        case MIR_TY_I16: case MIR_TY_U16:
+        case MIR_TY_I32: case MIR_TY_U32:
+        case MIR_TY_I64: case MIR_TY_U64:
+            break;
+        default:
+            return 0;
+        }
+        if (!fn->params[pi].name) return 0;
+        char needle[192];
+        snprintf(needle, sizeof(needle), "(define-fun v_%s ", fn->params[pi].name);
+        const char *hit = strstr(ce, needle);
+        if (!hit) continue;
+        const char *p = hit + strlen(needle);
+        while (*p == ' ') p++;
+        if (*p == '(') {
+            int d = 0;
+            while (*p) {
+                if (*p == '(') d++;
+                else if (*p == ')') { d--; if (d == 0) { p++; break; } }
+                p++;
+            }
+        }
+        while (*p == ' ') p++;
+        if (*p == '(') {
+            int d = 0;
+            while (*p) {
+                if (*p == '(') d++;
+                else if (*p == ')') { d--; if (d == 0) { p++; break; } }
+                p++;
+            }
+        } else {
+            while (*p && *p != ' ') p++;
+        }
+        while (*p == ' ') p++;
+        if (!strncmp(p, "#x", 2)) args[pi] = strtoull(p + 2, NULL, 16);
+        else if (!strncmp(p, "#b", 2)) args[pi] = strtoull(p + 2, NULL, 2);
+        else if (!strncmp(p, "true", 4)) args[pi] = 1ULL;
+        else if (!strncmp(p, "false", 5)) args[pi] = 0ULL;
+        else if (*p == '(' && p[1] == '-' && p[2] == ' ') args[pi] = (uint64_t)(-(int64_t)strtoull(p + 3, NULL, 10));
+        else if (isdigit((unsigned char)*p)) args[pi] = strtoull(p, NULL, 10);
+    }
+    uint64_t rv = 0;
+    char ierr[256] = "";
+    WkyInterpStatus st = mir_interp_call(mod, func_name, args, fn->param_count, 50000, &rv, ierr, sizeof(ierr));
+    if (st == WKY_INTERP_ERROR || st == WKY_INTERP_STEP_LIMIT) return 0;
+    char call_s[384];
+    size_t cp = (size_t)snprintf(call_s, sizeof(call_s), "%s(", func_name);
+    for (uint32_t pi = 0; pi < fn->param_count && cp + 32 < sizeof(call_s); ++pi) {
+        const MirType *pt = fn->params[pi].type;
+        if (pt->kind == MIR_TY_BOOL) {
+            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%s", pi ? ", " : "", args[pi] ? "true" : "false");
+        } else if (pt->kind == MIR_TY_I8 || pt->kind == MIR_TY_I16 ||
+                   pt->kind == MIR_TY_I32 || pt->kind == MIR_TY_I64) {
+            uint32_t w = pt->kind == MIR_TY_I8 ? 8u : (pt->kind == MIR_TY_I16 ? 16u : (pt->kind == MIR_TY_I32 ? 32u : 64u));
+            int64_t sv = (w == 64u) ? (int64_t)args[pi] : (int64_t)(args[pi] << (64u - w)) >> (64u - w);
+            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%lld", pi ? ", " : "", (long long)sv);
+        } else {
+            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%llu", pi ? ", " : "", (unsigned long long)args[pi]);
+        }
+    }
+    if (cp + 2 < sizeof(call_s)) snprintf(call_s + cp, sizeof(call_s) - cp, ")");
+    if (st == WKY_INTERP_TRAP_OVERFLOW) {
+        snprintf(out, cap, "replayed counterexample: %s overflows", call_s);
+        return 1;
+    }
+    if (st == WKY_INTERP_TRAP_DIV0) {
+        snprintf(out, cap, "replayed counterexample: %s divides by zero", call_s);
+        return 1;
+    }
+    if (st == WKY_INTERP_TRAP_SHIFT) {
+        snprintf(out, cap, "replayed counterexample: %s shifts out of range", call_s);
+        return 1;
+    }
+    if (st == WKY_INTERP_OK) {
+        snprintf(out, cap, "replayed counterexample: %s -> %llu", call_s, (unsigned long long)rv);
+        return 2;
+    }
+    return 0;
+}
+
 void format_contract_error(char *err_buf, size_t err_cap,
                                   const MirModule *mod, const char *func_name,
                                   uint32_t line, uint32_t col,
@@ -728,8 +822,19 @@ void format_contract_error(char *err_buf, size_t err_cap,
                                 "%s: %s: %s", file, func_name, desc);
     }
     if (ce && *ce && pos + 8 < err_cap) {
+        char replay[512] = "";
+        int rrc = try_replay_counterexample(mod, func_name, ce, replay, sizeof(replay));
         char human[512];
-        if (format_human_counterexample(mod, func_name, ce, human, sizeof(human))) {
+        int hok = format_human_counterexample(mod, func_name, ce, human, sizeof(human));
+        if (rrc == 1 && hok) {
+            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
+                                    " (%s; abstract solver model: %s)", replay, human);
+        } else if (rrc == 1) {
+            pos += (size_t)snprintf(err_buf + pos, err_cap - pos, " (%s)", replay);
+        } else if (rrc == 2 && hok) {
+            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
+                                    " (%s; abstract solver model: %s)", replay, human);
+        } else if (hok) {
             pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
                                     " (counterexample, abstract solver model: %s)", human);
         } else {

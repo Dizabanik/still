@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky alloc.vec_buf — fallible byte vector with explicit allocator accounting.
+// Failed growth preserves the existing allocation, prefix bytes, and ownership intact.
+import "allocator.wky";
+
+extern "c" fn void* malloc(u64 size);
+extern "c" fn void free(void* ptr);
+
+pub unique struct AllocByteVec {
+    pub u64 ptr_addr;
+    pub u64 len;
+    pub u64 cap;
+    pub u64 provider_id;
+}
+
+pub fn AllocByteVec byte_vec_new(u64 provider_id) {
+    return AllocByteVec{ptr_addr: 0, len: 0, cap: 0, provider_id: provider_id};
+}
+
+pub fn result<i32, AllocErr> byte_vec_reserve_checked(
+    mut AllocByteVec v, u64 additional, mut CountingFailAdapter ad
+) {
+    if (ad.provider_id != v.provider_id) { return err(AllocErr.MismatchedProvider); }
+    u64 max_u64 = 18446744073709551615;
+    if (additional > max_u64 - v.len) {
+        adapter_record_fail(mut ad);
+        return err(AllocErr.SizeOverflow);
+    }
+    u64 need = v.len + additional;
+    if (need <= v.cap) { return ok(0); }
+    u64 new_cap = v.cap == 0 ? 16 : v.cap * 2;
+    if (new_cap < need) { new_cap = need; }
+    match adapter_begin_alloc(mut ad, new_cap, 1) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    unsafe {
+        void* raw = malloc(new_cap);
+        if (raw == 0) {
+            adapter_record_fail(mut ad);
+            return err(AllocErr.OutOfMemory);
+        }
+        u8* dst = (u8*)raw;
+        if (v.ptr_addr != 0 && v.len > 0) {
+            u8* src = (u8*)v.ptr_addr;
+            for (u64 i = 0; i < v.len; i += 1) { dst[i] = src[i]; }
+        }
+        if (v.ptr_addr != 0) {
+            free((void*)v.ptr_addr);
+            adapter_record_free(mut ad, v.cap, v.cap);
+        }
+        v.ptr_addr = (u64)raw;
+        v.cap = new_cap;
+        adapter_commit_alloc(mut ad, new_cap, new_cap, new_cap);
+        return ok(0);
+    }
+}
+
+pub fn result<i32, AllocErr> byte_vec_push_checked(
+    mut AllocByteVec v, u8 value, mut CountingFailAdapter ad
+) {
+    match byte_vec_reserve_checked(mut v, 1, mut ad) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    unsafe {
+        u8* dst = (u8*)v.ptr_addr;
+        dst[v.len] = value;
+    }
+    v.len += 1;
+    return ok(0);
+}
+
+pub fn result<i32, AllocErr> byte_vec_append_checked(
+    mut AllocByteVec v, []u8 src, mut CountingFailAdapter ad
+) {
+    if (src.len == 0) { return ok(0); }
+    match byte_vec_reserve_checked(mut v, src.len, mut ad) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    unsafe {
+        u8* dst = (u8*)v.ptr_addr;
+        for (u64 i = 0; i < src.len; i += 1) {
+            dst[v.len + i] = src[i];
+        }
+    }
+    v.len += src.len;
+    return ok(0);
+}
+
+pub fn result<u8, AllocErr> byte_vec_get(AllocByteVec v, u64 idx) {
+    if (idx >= v.len || v.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+    unsafe {
+        u8* src = (u8*)v.ptr_addr;
+        return ok(src[idx]);
+    }
+}
+
+pub fn void byte_vec_destroy(take AllocByteVec v, mut CountingFailAdapter ad) {
+    if (v.ptr_addr != 0) {
+        unsafe { free((void*)v.ptr_addr); }
+        adapter_record_free(mut ad, v.cap, v.cap);
+    }
+}
+
+// -------------------------------------------------------------------------
+// Generic AllocVec(T) — fallible typed vector for copyable/trivially-relocatable T
+// with explicit provider accounting and strong failure preservation.
+// -------------------------------------------------------------------------
+pub unique struct AllocVec(T) {
+    pub u64 ptr_addr;
+    pub u64 len;
+    pub u64 cap;
+    pub u64 provider_id;
+}
+
+impl(T) AllocVec(T) {
+    pub fn AllocVec(T) new(u64 provider_id) {
+        return AllocVec(T){ptr_addr: 0, len: 0, cap: 0, provider_id: provider_id};
+    }
+}
+
+pub fn generic(T) result<i32, AllocErr> alloc_vec_reserve(
+    mut AllocVec(T) v, u64 additional, mut CountingFailAdapter ad
+) {
+    if (ad.provider_id != v.provider_id) { return err(AllocErr.MismatchedProvider); }
+    u64 elem_sz = sizeof(T);
+    if (elem_sz == 0) { return err(AllocErr.InvalidLayout); }
+    u64 max_u64 = 18446744073709551615;
+    if (additional > max_u64 - v.len) {
+        adapter_record_fail(mut ad);
+        return err(AllocErr.SizeOverflow);
+    }
+    u64 need = v.len + additional;
+    if (need <= v.cap) { return ok(0); }
+    u64 new_cap = v.cap == 0 ? 8 : (v.cap <= max_u64 / 2 ? v.cap * 2 : need);
+    if (new_cap < need) { new_cap = need; }
+    u64 new_bytes = match alloc_checked_size(new_cap, elem_sz, 1) {
+        Ok(b) => b,
+        Err(e) => { adapter_record_fail(mut ad); return err(e); }
+    };
+    u64 old_bytes = match alloc_checked_size(v.cap, elem_sz, 1) {
+        Ok(b) => b,
+        Err(e) => { adapter_record_fail(mut ad); return err(e); }
+    };
+    u64 copy_bytes = match alloc_checked_size(v.len, elem_sz, 1) {
+        Ok(b) => b,
+        Err(e) => { adapter_record_fail(mut ad); return err(e); }
+    };
+    match adapter_begin_alloc(mut ad, new_bytes, 1) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    unsafe {
+        void* raw = malloc(new_bytes);
+        if (raw == 0) {
+            adapter_record_fail(mut ad);
+            return err(AllocErr.OutOfMemory);
+        }
+        u8* dst = (u8*)raw;
+        if (v.ptr_addr != 0 && copy_bytes > 0) {
+            u8* src = (u8*)v.ptr_addr;
+            for (u64 i = 0; i < copy_bytes; i += 1) { dst[i] = src[i]; }
+        }
+        if (v.ptr_addr != 0) {
+            free((void*)v.ptr_addr);
+            adapter_record_free(mut ad, old_bytes, old_bytes);
+        }
+        v.ptr_addr = (u64)raw;
+        v.cap = new_cap;
+        adapter_commit_alloc(mut ad, new_bytes, new_bytes, new_bytes);
+        return ok(0);
+    }
+}
+
+pub fn generic(T) result<i32, AllocErr> alloc_vec_push(
+    mut AllocVec(T) v, T value, mut CountingFailAdapter ad
+) {
+    match alloc_vec_reserve(mut v, 1, mut ad) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    unsafe {
+        T* dst = (T*)v.ptr_addr;
+        dst[v.len] = value;
+    }
+    v.len += 1;
+    return ok(0);
+}
+
+pub fn generic(T) result<i32, AllocErr> alloc_vec_append(
+    mut AllocVec(T) v, []T src, mut CountingFailAdapter ad
+) {
+    if (src.len == 0) { return ok(0); }
+    match alloc_vec_reserve(mut v, src.len, mut ad) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    unsafe {
+        T* dst = (T*)v.ptr_addr;
+        for (u64 i = 0; i < src.len; i += 1) {
+            dst[v.len + i] = src[i];
+        }
+    }
+    v.len += src.len;
+    return ok(0);
+}
+
+pub fn generic(T) result<T, AllocErr> alloc_vec_get(AllocVec(T) v, u64 idx) {
+    if (idx >= v.len || v.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+    unsafe {
+        T* src = (T*)v.ptr_addr;
+        return ok(src[idx]);
+    }
+}
+
+pub fn generic(T) result<i32, AllocErr> alloc_vec_set(mut AllocVec(T) v, u64 idx, T value) {
+    if (idx >= v.len || v.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+    unsafe {
+        T* dst = (T*)v.ptr_addr;
+        dst[idx] = value;
+    }
+    return ok(0);
+}
+
+pub fn generic(T) result<T, AllocErr> alloc_vec_pop(mut AllocVec(T) v) {
+    if (v.len == 0 || v.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+    v.len -= 1;
+    unsafe {
+        T* src = (T*)v.ptr_addr;
+        return ok(src[v.len]);
+    }
+}
+
+pub fn generic(T) void alloc_vec_destroy(take AllocVec(T) v, mut CountingFailAdapter ad) {
+    if (v.ptr_addr != 0) {
+        u64 elem_sz = sizeof(T);
+        u64 old_bytes = v.cap * elem_sz;
+        unsafe { free((void*)v.ptr_addr); }
+        adapter_record_free(mut ad, old_bytes, old_bytes);
+    }
+}

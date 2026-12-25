@@ -28,6 +28,8 @@ static const char *lean_type_str(const MirType *t, char buf[64]) {
     }
 }
 
+static void emit_lean_prop(FILE *f, const DxNode *n);
+
 static void emit_lean_val(FILE *f, const DxNode *n) {
     if (!n) { fputs("0", f); return; }
     switch (n->kind) {
@@ -96,6 +98,62 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
         fputc(')', f);
         break;
     }
+    case DX_FORALL:
+    case DX_EXISTS:
+        fputs(n->kind == DX_FORALL ? "(∀ " : "(∃ ", f);
+        fputs(n->name ? n->name : "_i", f);
+        fputs(" : ", f);
+        if (n->cond && n->cond->sort.kind == DX_SORT_INT) fputs("Int", f);
+        else fputs("BitVec 64", f);
+        fputs(", (", f);
+        emit_lean_val(f, n->cond);
+        fputs(" ≤ ", f);
+        fputs(n->name ? n->name : "_i", f);
+        fputs(" ∧ ", f);
+        fputs(n->name ? n->name : "_i", f);
+        fputs(n->uval ? " ≤ " : " < ", f);
+        emit_lean_val(f, n->lhs);
+        fputs(n->kind == DX_FORALL ? ") → " : ") ∧ ", f);
+        emit_lean_prop(f, n->rhs);
+        fputc(')', f);
+        break;
+    case DX_SEQ_EMPTY:
+        fputs("[]", f);
+        break;
+    case DX_SEQ_CONTENTS:
+        emit_lean_val(f, n->lhs);
+        fputs(".toList", f);
+        break;
+    case DX_SEQ_LEN:
+        fputs("(List.length ", f);
+        emit_lean_val(f, n->lhs);
+        fputc(')', f);
+        break;
+    case DX_SEQ_SLICE:
+        fputs("(List.take (", f);
+        emit_lean_val(f, n->rhs);
+        fputs(" - ", f);
+        emit_lean_val(f, n->lhs);
+        fputs(") (List.drop ", f);
+        emit_lean_val(f, n->lhs);
+        fputc(' ', f);
+        emit_lean_val(f, n->cond);
+        fputs("))", f);
+        break;
+    case DX_SEQ_CONCAT:
+        fputc('(', f);
+        emit_lean_val(f, n->lhs);
+        fputs(" ++ ", f);
+        emit_lean_val(f, n->rhs);
+        fputc(')', f);
+        break;
+    case DX_SEQ_PUSH:
+        fputc('(', f);
+        emit_lean_val(f, n->lhs);
+        fputs(" ++ [", f);
+        emit_lean_val(f, n->rhs);
+        fputs("])", f);
+        break;
     }
 }
 
@@ -161,6 +219,25 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
         fputc(')', f);
         return;
     }
+    if (n->kind == DX_FORALL || n->kind == DX_EXISTS) {
+        fputs(n->kind == DX_FORALL ? "(∀ " : "(∃ ", f);
+        fputs(n->name ? n->name : "_i", f);
+        fputs(" : ", f);
+        if (n->cond && n->cond->sort.kind == DX_SORT_INT) fputs("Int", f);
+        else fputs("BitVec 64", f);
+        fputs(", (", f);
+        emit_lean_val(f, n->cond);
+        fputs(" ≤ ", f);
+        fputs(n->name ? n->name : "_i", f);
+        fputs(" ∧ ", f);
+        fputs(n->name ? n->name : "_i", f);
+        fputs(n->uval ? " ≤ " : " < ", f);
+        emit_lean_val(f, n->lhs);
+        fputs(n->kind == DX_FORALL ? ") → " : ") ∧ ", f);
+        emit_lean_prop(f, n->rhs);
+        fputc(')', f);
+        return;
+    }
     fputc('(', f);
     emit_lean_val(f, n);
     fputs(" = true)", f);
@@ -187,6 +264,32 @@ static int lean_dx_all_bound(const DxNode *n, const DxVar *vars, uint32_t vc, co
         return lean_dx_all_bound(n->lhs, vars, vc, bad_out) &&
                lean_dx_all_bound(n->rhs, vars, vc, bad_out);
     case DX_ITE:
+        return lean_dx_all_bound(n->cond, vars, vc, bad_out) &&
+               lean_dx_all_bound(n->lhs, vars, vc, bad_out) &&
+               lean_dx_all_bound(n->rhs, vars, vc, bad_out);
+    case DX_FORALL:
+    case DX_EXISTS: {
+        if (!lean_dx_all_bound(n->cond, vars, vc, bad_out) ||
+            !lean_dx_all_bound(n->lhs, vars, vc, bad_out))
+            return 0;
+        DxVar *nv = malloc(sizeof(*nv) * ((size_t)vc + 1u));
+        if (!nv) return 0;
+        if (vc) memcpy(nv, vars, sizeof(*nv) * vc);
+        nv[vc] = (DxVar){ .name = n->name };
+        int ok = lean_dx_all_bound(n->rhs, nv, vc + 1u, bad_out);
+        free(nv);
+        return ok;
+    }
+    case DX_SEQ_EMPTY:
+        return 1;
+    case DX_SEQ_CONTENTS:
+    case DX_SEQ_LEN:
+        return lean_dx_all_bound(n->lhs, vars, vc, bad_out);
+    case DX_SEQ_CONCAT:
+    case DX_SEQ_PUSH:
+        return lean_dx_all_bound(n->lhs, vars, vc, bad_out) &&
+               lean_dx_all_bound(n->rhs, vars, vc, bad_out);
+    case DX_SEQ_SLICE:
         return lean_dx_all_bound(n->cond, vars, vc, bad_out) &&
                lean_dx_all_bound(n->lhs, vars, vc, bad_out) &&
                lean_dx_all_bound(n->rhs, vars, vc, bad_out);

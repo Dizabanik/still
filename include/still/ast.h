@@ -42,7 +42,8 @@ typedef enum {
 	TYPE_VEC,
 	TYPE_HEAP,
 	TYPE_SHARED,
-	TYPE_ATOMIC_SHARED
+	TYPE_ATOMIC_SHARED,
+	TYPE_SEQ
 } TypeKind;
 
 typedef struct Type {

@@ -12,6 +12,12 @@ int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out) {
         *out = (DxSort){ .kind = DX_SORT_INT };
         return 1;
     }
+    if (ty->kind == MIR_TY_SEQ && ty->inner) {
+        DxSort es = { .kind = DX_SORT_BV, .width = 32, .is_signed = 1 };
+        (void)dx_sort_from_mir_type(ty->inner, force_math_int, &es);
+        *out = (DxSort){ .kind = DX_SORT_SEQ, .width = es.width ? es.width : 64u, .is_signed = es.is_signed };
+        return 1;
+    }
     uint32_t width = 0;
     int is_signed = 0;
     switch (ty->kind) {
@@ -543,6 +549,30 @@ static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
             } else {
                 dx_fail(dp, "spec fn contains narrowing/signedness-changing cast unsupported in contract unfolding");
                 return NULL;
+            }
+            break;
+        }
+        case MIR_OP_SLICE_LEN: {
+            if (in->dst_local >= lc || !in->has_src_path) {
+                dx_fail(dp, "spec fn invalid slice_len");
+                return NULL;
+            }
+            DxNode *sv = dx_build_spec_path_proj(dp, callee, env, &in->src_path);
+            if (!sv) return NULL;
+            if (sv->mir_type && sv->mir_type->kind == MIR_TY_ARRAY && sv->mir_type->array_len > 0) {
+                DxNode *ln = dx_new(dp, DX_INT);
+                ln->uval = sv->mir_type->array_len;
+                ln->sort = dp->force_math_int ? (DxSort){ .kind = DX_SORT_INT }
+                                              : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                env[in->dst_local] = ln;
+            } else {
+                DxNode *ln = dx_new(dp, DX_FIELD);
+                ln->lhs = sv;
+                ln->field = "len";
+                ln->flat_sym = sv->name ? sv->name : "slice__len";
+                ln->sort = dp->force_math_int ? (DxSort){ .kind = DX_SORT_INT }
+                                              : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                env[in->dst_local] = ln;
             }
             break;
         }

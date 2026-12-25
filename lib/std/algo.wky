@@ -330,3 +330,83 @@ pub fn generic(T, C) i64 std_algo_lower_bound_by([]T values, T key, C order) {
 pub fn generic(T) i64 std_algo_lower_bound([]T values, T key) {
     return std_algo_lower_bound_by(values, key, std_ascending(T){});
 }
+
+pub enum AlgoErr {
+    ScratchTooSmall
+}
+
+@noalloc
+pub fn generic(T, C) bool std_algo_is_sorted_by([]T values, C order) {
+    i64 length = values.len;
+    for (i64 i = 1; i < length; i += 1) {
+        if (order.before(values[i], values[i - 1])) { return false; }
+    }
+    return true;
+}
+
+@noalloc
+pub fn generic(T) bool std_algo_is_sorted([]T values) {
+    return std_algo_is_sorted_by(values, std_ascending(T){});
+}
+
+@noalloc
+pub fn generic(T, C) option<i64> std_algo_binary_search_by([]T values, T key, C order) {
+    i64 pos = std_algo_lower_bound_by(values, key, order);
+    if (pos < values.len && !order.before(values[pos], key) && !order.before(key, values[pos])) {
+        return some(pos);
+    }
+    return none();
+}
+
+@noalloc
+pub fn generic(T) option<i64> std_algo_binary_search([]T values, T key) {
+    return std_algo_binary_search_by(values, key, std_ascending(T){});
+}
+
+// Stable merge sort using caller-supplied scratch storage (zero heap allocations).
+// Disjointness between `mut []T values` and `mut []T scratch` is enforced by ownership.
+// If `scratch.len < values.len`, returns Err(AlgoErr.ScratchTooSmall) leaving `values` untouched.
+@noalloc
+pub fn generic(T, C) result<i32, AlgoErr> std_algo_mergesort_with_scratch_by(
+    mut []T values, mut []T scratch, C order
+) {
+    std_require_copyable_elements(values);
+    i64 length = values.len;
+    if (scratch.len < (u64)length) { return err(AlgoErr.ScratchTooSmall); }
+    if (length <= 24) {
+        std_algo_insert_range(mut values, 0, length, order);
+        return ok(0);
+    }
+    i64 ascending = 1;
+    while (ascending < length && !order.before(values[ascending], values[ascending - 1])) {
+        ascending += 1;
+    }
+    if (ascending == length) { return ok(0); }
+
+    for (i64 lo = 0; lo < length; ) {
+        i64 remaining = length - lo;
+        i64 hi = lo + (remaining < 24 ? remaining : 24);
+        std_algo_insert_range(mut values, lo, hi, order);
+        lo = hi;
+    }
+    i64 width = 24;
+    while (width < length) {
+        std_algo_merge_pass(mut scratch, values, width, order);
+        if (width >= length - width) {
+            for (i64 i = 0; i < length; i += 1) { values[i] = scratch[i]; }
+            return ok(0);
+        }
+        width *= 2;
+        std_algo_merge_pass(mut values, scratch, width, order);
+        if (width >= length - width) { return ok(0); }
+        width *= 2;
+    }
+    return ok(0);
+}
+
+@noalloc
+pub fn generic(T) result<i32, AlgoErr> std_algo_mergesort_with_scratch(
+    mut []T values, mut []T scratch
+) {
+    return std_algo_mergesort_with_scratch_by(mut values, mut scratch, std_ascending(T){});
+}

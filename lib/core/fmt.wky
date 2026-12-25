@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky core.fmt — zero-heap, zero-OS bounded formatter over caller-owned slices.
+// On InsufficientSpace, reports the exact written prefix and total required length.
+
+pub enum FmtErr {
+    InsufficientSpace,
+    InvalidFormat
+}
+
+pub struct FmtOutcome {
+    pub u64 written;
+    pub u64 required;
+    pub bool ok_fit;
+}
+
+pub struct FmtWriter {
+    pub u64 pos;
+    pub u64 required;
+    pub u64 skip;
+    pub bool overflowed;
+}
+
+@noalloc
+pub fn FmtWriter fmt_writer_init() {
+    return FmtWriter{pos: 0, required: 0, skip: 0, overflowed: false};
+}
+
+@noalloc
+pub fn FmtWriter fmt_writer_window(u64 start_offset) {
+    return FmtWriter{pos: 0, required: 0, skip: start_offset, overflowed: false};
+}
+
+@noalloc
+pub fn void fmt_write_byte(mut FmtWriter w, mut []u8 dst, u8 b) {
+    u64 max_u64 = 18446744073709551615;
+    u64 idx = w.required;
+    if (w.required < max_u64) { w.required += 1; }
+    if (idx < w.skip) { return; }
+    if (!w.overflowed && w.pos < dst.len) {
+        dst[w.pos] = b;
+        w.pos += 1;
+    } else {
+        w.overflowed = true;
+    }
+}
+
+@noalloc
+pub fn void fmt_write_bytes(mut FmtWriter w, mut []u8 dst, []u8 src) {
+    for (u64 i = 0; i < src.len; i += 1) {
+        fmt_write_byte(mut w, mut dst, src[i]);
+    }
+}
+
+@noalloc
+pub fn void fmt_write_bool(mut FmtWriter w, mut []u8 dst, bool v) {
+    if (v) {
+        fmt_write_byte(mut w, mut dst, 116); // t
+        fmt_write_byte(mut w, mut dst, 114); // r
+        fmt_write_byte(mut w, mut dst, 117); // u
+        fmt_write_byte(mut w, mut dst, 101); // e
+    } else {
+        fmt_write_byte(mut w, mut dst, 102); // f
+        fmt_write_byte(mut w, mut dst, 97);  // a
+        fmt_write_byte(mut w, mut dst, 108); // l
+        fmt_write_byte(mut w, mut dst, 115); // s
+        fmt_write_byte(mut w, mut dst, 101); // e
+    }
+}
+
+@noalloc
+pub fn void fmt_write_u64(mut FmtWriter w, mut []u8 dst, u64 value) {
+    if (value == 0) {
+        fmt_write_byte(mut w, mut dst, 48); // '0'
+        return;
+    }
+    [20]u8 tmp = {0};
+    u64 n = 0;
+    u64 v = value;
+    while (v > 0) {
+        u8 d = (u8)(v % 10);
+        tmp[n] = (u8)(48 + d);
+        n += 1;
+        v = v / 10;
+    }
+    while (n > 0) {
+        n -= 1;
+        fmt_write_byte(mut w, mut dst, tmp[n]);
+    }
+}
+
+@noalloc
+pub fn void fmt_write_i64(mut FmtWriter w, mut []u8 dst, i64 value) {
+    if (value < 0) {
+        fmt_write_byte(mut w, mut dst, 45); // '-'
+        i64 min_i64 = (-9223372036854775807) - 1;
+        if (value == min_i64) {
+            fmt_write_u64(mut w, mut dst, (u64)9223372036854775808);
+            return;
+        }
+        fmt_write_u64(mut w, mut dst, (u64)(-value));
+        return;
+    }
+    fmt_write_u64(mut w, mut dst, (u64)value);
+}
+
+@noalloc
+pub fn void fmt_write_hex_u64(mut FmtWriter w, mut []u8 dst, u64 value) {
+    if (value == 0) {
+        fmt_write_byte(mut w, mut dst, 48);
+        return;
+    }
+    [16]u8 tmp = {0};
+    u64 n = 0;
+    u64 v = value;
+    while (v > 0) {
+        u8 nib = (u8)(v & 15);
+        tmp[n] = nib < 10 ? (u8)(48 + nib) : (u8)(87 + nib); // '0'..'9', 'a'..'f'
+        n += 1;
+        v = v >> 4;
+    }
+    while (n > 0) {
+        n -= 1;
+        fmt_write_byte(mut w, mut dst, tmp[n]);
+    }
+}
+
+// Formats `pattern` into `dst` substituting `{u}` (arg0 as decimal u64), `{x}` (hex u64),
+// `{d}` (arg0 as signed i64), `{b}` (arg0 != 0 as bool), `{s}` (`sarg` bytes), or `{{`/`}}`.
+// Invalid placeholders return FmtErr.InvalidFormat.
+@noalloc
+pub fn result<FmtOutcome, FmtErr> fmt_format_window(
+    mut []u8 dst, u64 start_offset, []u8 pattern, u64 arg0, []u8 sarg
+) {
+    FmtWriter w = fmt_writer_window(start_offset);
+    u64 i = 0;
+    while (i < pattern.len) {
+        u8 ch = pattern[i];
+        if (ch == 123) { // '{'
+            if (i + 1 >= pattern.len) { return err(FmtErr.InvalidFormat); }
+            u8 nx = pattern[i + 1];
+            if (nx == 123) {
+                fmt_write_byte(mut w, mut dst, 123);
+                i += 2;
+            } else {
+                if (i + 2 >= pattern.len || pattern[i + 2] != 125) { // '}'
+                    return err(FmtErr.InvalidFormat);
+                }
+                if (nx == 117) { fmt_write_u64(mut w, mut dst, arg0); }          // 'u'
+                else if (nx == 120) { fmt_write_hex_u64(mut w, mut dst, arg0); } // 'x'
+                else if (nx == 100) { fmt_write_i64(mut w, mut dst, (i64)arg0); }// 'd'
+                else if (nx == 98) { fmt_write_bool(mut w, mut dst, arg0 != 0); }// 'b'
+                else if (nx == 115) { fmt_write_bytes(mut w, mut dst, sarg); }   // 's'
+                else { return err(FmtErr.InvalidFormat); }
+                i += 3;
+            }
+        } else if (ch == 125) { // '}'
+            if (i + 1 >= pattern.len || pattern[i + 1] != 125) {
+                return err(FmtErr.InvalidFormat);
+            }
+            fmt_write_byte(mut w, mut dst, 125);
+            i += 2;
+        } else {
+            fmt_write_byte(mut w, mut dst, ch);
+            i += 1;
+        }
+    }
+    return ok(FmtOutcome{written: w.pos, required: w.required, ok_fit: !w.overflowed});
+}
+
+@noalloc
+pub fn result<FmtOutcome, FmtErr> fmt_format_into(
+    mut []u8 dst, []u8 pattern, u64 arg0, []u8 sarg
+) {
+    return fmt_format_window(mut dst, 0, pattern, arg0, sarg);
+}
+
+@noalloc
+pub fn u64 fmt_measure_u64_pattern([]u8 pattern, u64 arg0, []u8 sarg) {
+    FmtWriter w = fmt_writer_window(0);
+    [1]u8 dummy = {0};
+    u64 i = 0;
+    while (i < pattern.len) {
+        u8 ch = pattern[i];
+        if (ch == 123) {
+            if (i + 1 >= pattern.len) { return 0; }
+            u8 nx = pattern[i + 1];
+            if (nx == 123) {
+                fmt_write_byte(mut w, mut dummy, 123);
+                i += 2;
+            } else {
+                if (i + 2 >= pattern.len || pattern[i + 2] != 125) { return 0; }
+                if (nx == 117) { fmt_write_u64(mut w, mut dummy, arg0); }
+                else if (nx == 120) { fmt_write_hex_u64(mut w, mut dummy, arg0); }
+                else if (nx == 100) { fmt_write_i64(mut w, mut dummy, (i64)arg0); }
+                else if (nx == 98) { fmt_write_bool(mut w, mut dummy, arg0 != 0); }
+                else if (nx == 115) { fmt_write_bytes(mut w, mut dummy, sarg); }
+                else { return 0; }
+                i += 3;
+            }
+        } else if (ch == 125) {
+            if (i + 1 >= pattern.len || pattern[i + 1] != 125) { return 0; }
+            fmt_write_byte(mut w, mut dummy, 125);
+            i += 2;
+        } else {
+            fmt_write_byte(mut w, mut dummy, ch);
+            i += 1;
+        }
+    }
+    return w.required;
+}

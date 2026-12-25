@@ -15,7 +15,8 @@ typedef enum {
     DX_SORT_BV,
     DX_SORT_INT,
     DX_SORT_LIT_INT,
-    DX_SORT_FLOAT
+    DX_SORT_FLOAT,
+    DX_SORT_SEQ
 } DxSortKind;
 
 typedef struct {
@@ -32,7 +33,15 @@ typedef enum {
     DX_INDEX,
     DX_ITE,
     DX_UNOP,
-    DX_BINOP
+    DX_BINOP,
+    DX_FORALL,
+    DX_EXISTS,
+    DX_SEQ_EMPTY,
+    DX_SEQ_CONTENTS,
+    DX_SEQ_LEN,
+    DX_SEQ_SLICE,
+    DX_SEQ_CONCAT,
+    DX_SEQ_PUSH
 } DxKind;
 
 typedef enum {
@@ -111,6 +120,83 @@ void dx_collect_fields(Arena *arena, const DxNode *n,
 /* Returns 1 if `n` contains any `post(...)` state projection. */
 int dx_has_post(const DxNode *n);
 
+/* Returns 1 if `n` contains any bounded `forall(...)` quantifier node. */
+int dx_has_forall(const DxNode *n);
+
+/* Returns 1 if `n` contains any bounded `exists(...)` quantifier node. */
+int dx_has_exists(const DxNode *n);
+
+/* Returns 1 if `n` references the return value or any post-state mut/out output. */
+int dx_mentions_any_output(const DxNode *n);
+int dx_mentions_any_output_ex(const DxNode *n, int ret_shadowed);
+
+/* Check whether a node contains a `forall` in a negative/non-top-level position. */
+int dx_forall_is_well_placed(const DxNode *n);
+
+/* Check whether a node contains an `exists` in a positive top-level/&&/|| position. */
+int dx_exists_is_well_placed(const DxNode *n);
+
+/* Skolemize top-level positive `exists(i in lo..hi) body` assumption(s) into fresh witnesses. */
+int dx_skolemize_exists_assume(Arena *arena, const DxNode *n,
+                               const char *var_prefix,
+                               const DxSubst *substs, uint32_t subst_count,
+                               const char *pc_sym,
+                               FILE *decl_f, uint32_t *seq_p,
+                               const char **ex_terms, uint32_t *ex_cnt, uint32_t ex_cap,
+                               char *err_buf, size_t err_cap);
+
+/* Expand top-level `exists(i in lo..hi) body` goal into a sound finite-witness disjunction. */
+int dx_emit_exists_witness_or(Arena *arena, const DxNode *n,
+                              const char *var_prefix,
+                              const DxSubst *substs, uint32_t subst_count,
+                              const char *const *terms, uint32_t term_count,
+                              char **out_cond_smt,
+                              char *err_buf, size_t err_cap);
+
+/* Emit SMT length (64-bit unsigned BV) or element at `idx_smt` for a DX_SORT_SEQ node. */
+void dx_emit_seq_len(FILE *f, const DxNode *n, const char *var_prefix,
+                     const DxSubst *substs, uint32_t subst_count);
+void dx_emit_seq_elem(FILE *f, const DxNode *n, const char *idx_smt,
+                      const char *var_prefix,
+                      const DxSubst *substs, uint32_t subst_count);
+
+typedef struct {
+    const char *smt_pred;       /* required well-definedness predicate */
+    const char *kind;           /* "div0" | "shift" | "bounds" */
+    const char *desc;           /* human-readable description */
+    const char *guard_smt;      /* short-circuit guard under which pred must hold */
+} DxDefinedOb;
+
+/* Collect Skolemized proof obligations for top-level positive `&&`/`forall` expressions.
+ * Declares fresh Skolem constants into `decl_f`, records them in `sk_terms_out` (up to `sk_cap`),
+ * and writes quantifier-free SMT proof condition(s) into `out_conds` (up to `out_cap`). */
+typedef struct {
+    const char *guard_smt;
+    const char *cond_smt;
+    const char *const *sk_vars;
+    uint32_t sk_count;
+} DxQuantOblig;
+
+int dx_skolemize_forall(Arena *arena, const DxNode *n,
+                        const char *var_prefix,
+                        const DxSubst *substs, uint32_t subst_count,
+                        FILE *decl_f, uint32_t *seq_p,
+                        const char *guard_smt,
+                        DxQuantOblig *out_obs, uint32_t *out_cnt, uint32_t out_cap,
+                        DxDefinedOb **def_arr, uint32_t *def_cnt, uint32_t *def_cap,
+                        const char **sk_terms, uint32_t *sk_cnt, uint32_t sk_cap,
+                        char *err_buf, size_t err_cap);
+
+/* Instantiate top-level `forall(i in lo..hi) body` assumption(s) over `terms[]`.
+ * Emits quantifier-free `(assert (=> ...))` facts directly into `decl_f`. */
+int dx_instantiate_forall_assume(Arena *arena, const DxNode *n,
+                                 const char *var_prefix,
+                                 const DxSubst *substs, uint32_t subst_count,
+                                 const char *pc_sym,
+                                 const char *const *terms, uint32_t term_count,
+                                 FILE *decl_f,
+                                 char *err_buf, size_t err_cap);
+
 /* Emit SMT-LIB2 expression for `n`. Applies optional `substs` (matched by `DX_VAR.name`)
  * and optional `var_prefix` (default "v_"). */
 void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
@@ -128,13 +214,6 @@ void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
 /* Collect every variable/field reference name (`DX_VAR.name` or `DX_FIELD.flat_sym`) in `n`. */
 void dx_collect_all_refs(const DxNode *n, const char **out_names,
                          uint32_t *count, uint32_t max);
-
-typedef struct {
-    const char *smt_pred;       /* required well-definedness predicate */
-    const char *kind;           /* "div0" | "shift" | "bounds" */
-    const char *desc;           /* human-readable description */
-    const char *guard_smt;      /* short-circuit guard under which pred must hold */
-} DxDefinedOb;
 
 /* Collect well-definedness proof obligations for partial specification operations
  * (division/modulo by zero, signed INT_MIN/-1, shift >= bitwidth, fixed-array OOB)

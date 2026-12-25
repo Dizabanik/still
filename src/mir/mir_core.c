@@ -662,6 +662,7 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_RAW_PTR: return "raw_ptr";
     case MIR_TY_GHOST_SET: return "Set";
     case MIR_TY_GHOST_MAP: return "Map";
+    case MIR_TY_SEQ: return "seq";
     }
     return "unknown";
 }

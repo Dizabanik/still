@@ -309,31 +309,155 @@ char *dx_to_smt_measure66_str(Arena *arena, const DxNode *n,
     return res;
 }
 
+static int dx_refs_all_bound_rec(const DxNode *n, const DxSubst *substs, uint32_t subst_cnt,
+                                 const char **bound, uint32_t bcnt) {
+    if (!n) return 1;
+    if (n->kind == DX_VAR && !n->is_raw_smt && n->name) {
+        for (uint32_t i = 0; i < bcnt; ++i)
+            if (!strcmp(bound[i], n->name)) return 1;
+        for (uint32_t s = 0; s < subst_cnt; ++s)
+            if (!strcmp(substs[s].name, n->name)) return 1;
+        return 0;
+    }
+    if (n->kind == DX_FIELD && n->flat_sym) {
+        for (uint32_t s = 0; s < subst_cnt; ++s)
+            if (!strcmp(substs[s].name, n->flat_sym)) return 1;
+        return 0;
+    }
+    if (n->kind == DX_FORALL || n->kind == DX_EXISTS) {
+        if (!dx_refs_all_bound_rec(n->cond, substs, subst_cnt, bound, bcnt)) return 0;
+        if (!dx_refs_all_bound_rec(n->lhs, substs, subst_cnt, bound, bcnt)) return 0;
+        if (bcnt >= 64u) return 0;
+        const char *nb[64];
+        if (bcnt) memcpy(nb, bound, sizeof(*nb) * bcnt);
+        nb[bcnt] = n->name;
+        return dx_refs_all_bound_rec(n->rhs, substs, subst_cnt, nb, bcnt + 1u);
+    }
+    return dx_refs_all_bound_rec(n->cond, substs, subst_cnt, bound, bcnt) &&
+           dx_refs_all_bound_rec(n->lhs, substs, subst_cnt, bound, bcnt) &&
+           dx_refs_all_bound_rec(n->rhs, substs, subst_cnt, bound, bcnt);
+}
+
 int dx_refs_all_bound(const DxNode *n, const DxSubst *substs, uint32_t subst_cnt) {
-    uint32_t cap = 64, cnt = 0;
-    const char **refs = malloc(sizeof(*refs) * cap);
-    if (!refs) return 0;
-    /* Collect all refs dynamically via helper closure (grow up to 4096). */
-    while (1) {
-        cnt = 0;
-        dx_collect_all_refs(n, refs, &cnt, cap);
-        if (cnt < cap) break;
-        if (cap >= 65536u) { free(refs); return 0; }
-        cap *= 2;
-        const char **nr = realloc(refs, sizeof(*nr) * cap);
-        if (!nr) { free(refs); return 0; }
-        refs = nr;
+    return dx_refs_all_bound_rec(n, substs, subst_cnt, NULL, 0);
+}
+
+void qavec_push(QuantAssumVec *v, QuantAssum qa) {
+    if (v->count == v->cap) {
+        uint32_t nc = v->cap ? v->cap * 2 : 8;
+        QuantAssum *ni = realloc(v->items, sizeof(*ni) * nc);
+        if (!ni) abort();
+        v->items = ni;
+        v->cap = nc;
     }
-    int ok = 1;
-    for (uint32_t r = 0; r < cnt; ++r) {
-        int found = 0;
-        for (uint32_t s = 0; s < subst_cnt; ++s) {
-            if (!strcmp(substs[s].name, refs[r])) { found = 1; break; }
+    v->items[v->count++] = qa;
+}
+
+DxSubst *clone_substs_arena(Arena *arena, const DxSubst *src, uint32_t cnt) {
+    if (!cnt) return NULL;
+    DxSubst *dst = arena_alloc(arena, sizeof(*dst) * cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        dst[i].name = src[i].name;
+        if (src[i].expr) {
+            DxNode *cp = arena_alloc(arena, sizeof(*cp));
+            *cp = *src[i].expr;
+            dst[i].expr = cp;
+        } else {
+            dst[i].expr = NULL;
         }
-        if (!found) { ok = 0; break; }
     }
-    free(refs);
-    return ok;
+    return dst;
+}
+
+static void collect_dx_idx_rec(Arena *arena, const DxNode *n,
+                               const DxSubst *substs, uint32_t subst_cnt,
+                               const char **bound, uint32_t bcnt,
+                               StrVec *terms) {
+    if (!n || terms->count >= 24u) return;
+    if (n->kind == DX_FORALL || n->kind == DX_EXISTS) {
+        collect_dx_idx_rec(arena, n->cond, substs, subst_cnt, bound, bcnt, terms);
+        collect_dx_idx_rec(arena, n->lhs, substs, subst_cnt, bound, bcnt, terms);
+        if (bcnt < 64u) {
+            const char *nb[64];
+            if (bcnt) memcpy(nb, bound, sizeof(*nb) * bcnt);
+            nb[bcnt] = n->name;
+            collect_dx_idx_rec(arena, n->rhs, substs, subst_cnt, nb, bcnt + 1u, terms);
+        }
+        return;
+    }
+    if (n->kind == DX_INDEX && n->rhs) {
+        int mentions_bound = 0;
+        if (bcnt > 0) {
+            const char *refs[32]; uint32_t rc = 0;
+            dx_collect_all_refs(n->rhs, refs, &rc, 32);
+            for (uint32_t r = 0; r < rc && !mentions_bound; ++r)
+                for (uint32_t b = 0; b < bcnt; ++b)
+                    if (!strcmp(refs[r], bound[b])) { mentions_bound = 1; break; }
+        }
+        if (!mentions_bound && n->rhs->sort.kind != DX_SORT_INT) {
+            char *buf = NULL; size_t sz = 0;
+            FILE *mf = open_memstream(&buf, &sz);
+            if (mf) {
+                DxSort u64s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                dx_emit_smt_as(mf, n->rhs, u64s, "v_", substs, subst_cnt);
+                fclose(mf);
+                strvec_push_unique(terms, arena_strdup(arena, buf));
+                free(buf);
+            }
+        }
+    }
+    collect_dx_idx_rec(arena, n->cond, substs, subst_cnt, bound, bcnt, terms);
+    collect_dx_idx_rec(arena, n->lhs, substs, subst_cnt, bound, bcnt, terms);
+    collect_dx_idx_rec(arena, n->rhs, substs, subst_cnt, bound, bcnt, terms);
+}
+
+void collect_dx_index_terms(Arena *arena, const DxNode *n,
+                            const DxSubst *substs, uint32_t subst_cnt,
+                            StrVec *terms) {
+    collect_dx_idx_rec(arena, n, substs, subst_cnt, NULL, 0, terms);
+}
+
+void emit_quant_assums_at(Arena *arena, FILE *df,
+                          const QuantAssum *qas, uint32_t qa_cnt,
+                          const char *const *terms, uint32_t term_cnt,
+                          int expand_neighbors,
+                          char *err_buf, size_t err_cap) {
+    if (!qa_cnt || !term_cnt) return;
+    StrVec exp = {0};
+    for (uint32_t i = 0; i < term_cnt && exp.count < 32u; ++i) {
+        if (!terms[i] || !terms[i][0]) continue;
+        strvec_push_unique(&exp, terms[i]);
+        if (expand_neighbors && i < 8u && exp.count + 2u <= 32u &&
+            strncmp(terms[i], "(_ bv", 5) != 0) {
+            strvec_push_unique(&exp, fmt_arena(arena, "(bvadd %s (_ bv1 64))", terms[i]));
+            strvec_push_unique(&exp, fmt_arena(arena, "(bvsub %s (_ bv1 64))", terms[i]));
+        }
+    }
+    for (uint32_t qi = 0; qi < qa_cnt; ++qi) {
+        const QuantAssum *qa = &qas[qi];
+        const char *pc = (qa->pc_sym && qa->pc_sym[0]) ? qa->pc_sym : "true";
+        if (qa->is_prefix_arr) {
+            const char *eff_pc = (qa->guard_sym && strcmp(qa->guard_sym, "true") != 0)
+                                     ? fmt_arena(arena, "(and %s %s)", pc, qa->guard_sym)
+                                     : pc;
+            for (uint32_t ti = 0; ti < exp.count; ++ti) {
+                const char *k = exp.items[ti];
+                const char *in_rng = fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
+                                               qa->lo_sym, k, k, qa->hi_excl_sym);
+                const char *rhs_v = qa->is_copy
+                                        ? fmt_arena(arena, "(select %s %s)", qa->src_entry_sym, k)
+                                        : qa->val_sym;
+                fprintf(df, "(assert (=> %s (= (select %s %s) (ite %s %s (select %s %s)))))\n",
+                        eff_pc, qa->dst_exit_sym, k, in_rng, rhs_v, qa->dst_entry_sym, k);
+            }
+        } else if (qa->node) {
+            (void)dx_instantiate_forall_assume(arena, qa->node, "v_",
+                                               qa->subs, qa->sub_cnt,
+                                               pc, exp.items, exp.count,
+                                               df, err_buf, err_cap);
+        }
+    }
+    strvec_free(&exp);
 }
 
 int contract_scalar_arr_info(const MirType *t, uint64_t *len_out, DxSort *elem_sort_out) {
@@ -460,6 +584,14 @@ static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
     case DX_FIELD:
         return dx_node_runtime_evaluable(n->lhs, depth + 1);
     case DX_INDEX:
+    case DX_FORALL:
+    case DX_EXISTS:
+    case DX_SEQ_EMPTY:
+    case DX_SEQ_CONTENTS:
+    case DX_SEQ_LEN:
+    case DX_SEQ_SLICE:
+    case DX_SEQ_CONCAT:
+    case DX_SEQ_PUSH:
         return 0;
     case DX_ITE:
         return dx_node_runtime_evaluable(n->cond, depth + 1) &&
@@ -724,6 +856,9 @@ void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                 const SymVal *fstate,
                                 const ScalarArr *sarrs, uint32_t sa_count,
                                 const SymVal *astate,
+                                const QuantAssum *qas, uint32_t qa_cnt,
+                                const char *const *idx_terms, uint32_t idx_cnt,
+                                uint32_t *sym_seq_p,
                                 int check_total, uint32_t bln, uint32_t col,
                                 char *err_buf, size_t err_cap) {
     uint32_t lc = fn->local_count;
@@ -746,28 +881,95 @@ void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFunc *fn,
         SubstVec bsv = {0};
         if (build_loop_substs(arena, lc, blp, state, tfields, tf_count, fstate,
                               sarrs, sa_count, astate, blp->inv_node, &bsv)) {
-            DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
-            dx_collect_definedness(arena, blp->inv_node, "v_", bsv.subs, bsv.count, "true", &ldefs, &ldcnt);
-            for (uint32_t di = 0; di < ldcnt; ++di) {
-                if (*ob_cnt_p == *ob_cap_p) {
-                    uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
-                    Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
-                    if (no) { *obs_p = no; *ob_cap_p = nc; }
+            if (dx_has_forall(blp->inv_node)) {
+                DxQuantOblig qobs[16]; uint32_t qcnt = 0;
+                DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0, ldcap = 0;
+                const char *sks[16]; uint32_t skc = 0;
+                char qerr[256] = "";
+                if (!dx_skolemize_forall(arena, blp->inv_node, "v_", bsv.subs, bsv.count,
+                                         df, sym_seq_p, "true", qobs, &qcnt, 16,
+                                         &ldefs, &ldcnt, &ldcap, sks, &skc, 16, qerr, sizeof(qerr))) {
+                    BE_PUSH_OB("false", "loop_invariant", blp->inv_expr,
+                               fmt_arena(arena, "invalid forall in loop @invariant(%s): %s", blp->inv_expr, qerr),
+                               "keep forall(...) at top level or inside '&&'");
+                } else {
+                    if (qa_cnt > 0) {
+                        StrVec all_t = {0};
+                        for (uint32_t si = 0; si < skc; ++si) strvec_push_unique(&all_t, sks[si]);
+                        for (uint32_t ti = 0; ti < idx_cnt; ++ti) strvec_push_unique(&all_t, idx_terms[ti]);
+                        collect_dx_index_terms(arena, blp->inv_node, bsv.subs, bsv.count, &all_t);
+                        emit_quant_assums_at(arena, df, qas, qa_cnt, all_t.items, all_t.count, 1, err_buf, err_cap);
+                        strvec_free(&all_t);
+                    }
+                    fflush(df);
+                    long _bep = ftell(df);
+                    size_t _dlen = (_bep > 0) ? (size_t)_bep : 0;
+                    for (uint32_t di = 0; di < ldcnt; ++di) {
+                        if (*ob_cnt_p == *ob_cap_p) {
+                            uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                            Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                            if (no) { *obs_p = no; *ob_cap_p = nc; }
+                        }
+                        const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
+                                              ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, ldefs[di].guard_smt);
+                        if (*ob_cnt_p < *ob_cap_p)
+                            (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                                .pc = gpc, .cond = ldefs[di].smt_pred, .line = bln, .col = col,
+                                .kind = ldefs[di].kind, .expr = blp->inv_expr,
+                                .desc = fmt_arena(arena, "%s (loop @invariant(%s))", ldefs[di].desc, blp->inv_expr),
+                                .hint = "guard division/modulo/shift/index inside loop @invariant(...)",
+                                .decl_len = _dlen
+                            };
+                    }
+                    for (uint32_t qi = 0; qi < qcnt; ++qi) {
+                        if (*ob_cnt_p == *ob_cap_p) {
+                            uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                            Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                            if (no) { *obs_p = no; *ob_cap_p = nc; }
+                        }
+                        const char *gpc = (!strcmp(qobs[qi].guard_smt, "true"))
+                                              ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, qobs[qi].guard_smt);
+                        if (*ob_cnt_p < *ob_cap_p)
+                            (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                                .pc = gpc, .cond = qobs[qi].cond_smt, .line = bln, .col = col,
+                                .kind = "loop_invariant", .expr = blp->inv_expr,
+                                .desc = fmt_arena(arena, "loop @invariant(%s) may not be preserved on back-edge", blp->inv_expr),
+                                .hint = "strengthen @invariant(...) or fix loop body mutations",
+                                .decl_len = _dlen
+                            };
+                    }
                 }
-                const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
-                                      ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, ldefs[di].guard_smt);
-                if (*ob_cnt_p < *ob_cap_p)
-                    (*obs_p)[(*ob_cnt_p)++] = (Obligation){
-                        .pc = gpc, .cond = ldefs[di].smt_pred, .line = bln, .col = col,
-                        .kind = ldefs[di].kind, .expr = blp->inv_expr,
-                        .desc = fmt_arena(arena, "%s (loop @invariant(%s))", ldefs[di].desc, blp->inv_expr),
-                        .hint = "guard division/modulo/shift/index inside loop @invariant(...)"
-                    };
+            } else {
+                if (qa_cnt > 0) {
+                    StrVec all_t = {0};
+                    for (uint32_t ti = 0; ti < idx_cnt; ++ti) strvec_push_unique(&all_t, idx_terms[ti]);
+                    collect_dx_index_terms(arena, blp->inv_node, bsv.subs, bsv.count, &all_t);
+                    emit_quant_assums_at(arena, df, qas, qa_cnt, all_t.items, all_t.count, 1, err_buf, err_cap);
+                    strvec_free(&all_t);
+                }
+                DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
+                dx_collect_definedness(arena, blp->inv_node, "v_", bsv.subs, bsv.count, "true", &ldefs, &ldcnt);
+                for (uint32_t di = 0; di < ldcnt; ++di) {
+                    if (*ob_cnt_p == *ob_cap_p) {
+                        uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                        Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                        if (no) { *obs_p = no; *ob_cap_p = nc; }
+                    }
+                    const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
+                                          ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, ldefs[di].guard_smt);
+                    if (*ob_cnt_p < *ob_cap_p)
+                        (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                            .pc = gpc, .cond = ldefs[di].smt_pred, .line = bln, .col = col,
+                            .kind = ldefs[di].kind, .expr = blp->inv_expr,
+                            .desc = fmt_arena(arena, "%s (loop @invariant(%s))", ldefs[di].desc, blp->inv_expr),
+                            .hint = "guard division/modulo/shift/index inside loop @invariant(...)"
+                        };
+                }
+                char *inv_b = dx_to_smt_str(arena, blp->inv_node, bsv.subs, bsv.count);
+                BE_PUSH_OB(inv_b, "loop_invariant", blp->inv_expr,
+                           fmt_arena(arena, "loop @invariant(%s) may not be preserved on back-edge", blp->inv_expr),
+                           "strengthen @invariant(...) or fix loop body mutations");
             }
-            char *inv_b = dx_to_smt_str(arena, blp->inv_node, bsv.subs, bsv.count);
-            BE_PUSH_OB(inv_b, "loop_invariant", blp->inv_expr,
-                       fmt_arena(arena, "loop @invariant(%s) may not be preserved on back-edge", blp->inv_expr),
-                       "strengthen @invariant(...) or fix loop body mutations");
         } else {
             BE_PUSH_OB("false", "loop_invariant", blp->inv_expr,
                        fmt_arena(arena, "loop @invariant(%s) references unmodeled state on back-edge", blp->inv_expr),
