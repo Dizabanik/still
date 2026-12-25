@@ -210,36 +210,67 @@ def test_vc_cache_and_latency_gate():
         hn, mn, wn, fn_, _ = parse_cache_stats(r_noc.stdout)
         assert (fn_, hn, mn, wn) == (300, 0, 300, 0), (fn_, hn, mn, wn)
 
-        # 5. Toggling --strict-cert MUST NOT reuse Z3 shards, AND warm 1-fn --strict-cert edit < 2.0s!
-        #    Verify on 300-fn module with --strict-cert cold -> 1-fn warm edit when cvc5+ethos are present!
+        # 5. --strict-cert MUST unconditionally disable VC cache reuse AND writes
+        #    (even when --vc-cache-dir or WKY_VC_CACHE_DIR points at a populated dir!)
+        #    until independently checked certificate replay exists.
         has_strict = bool(shutil.which("cvc5", path=env["PATH"]) and shutil.which("ethos", path=env["PATH"]))
         if has_strict:
             src.write_text(gen_300_func_module())
-            t_sc0 = time.perf_counter()
+            strict_cache = td / ".wky-cache" / "strict_should_stay_empty"
+            strict_env = dict(env, WKY_VC_CACHE_DIR=str(strict_cache))
+            t_sc_cold = time.perf_counter()
             r_sc_cold = subprocess.run([
                 str(STILL), "--strict-cert", "--vc-cache-stats",
                 f"--vc-cache-dir={cache_dir}", str(src),
-            ], env=env, capture_output=True, text=True)
-            t_sc_cold = time.perf_counter() - t_sc0
-            assert r_sc_cold.returncode == 0, f"--strict-cert 300-fn cold failed:\n{r_sc_cold.stderr}"
+            ], env=strict_env, capture_output=True, text=True)
+            t_sc_cold = time.perf_counter() - t_sc_cold
+            assert r_sc_cold.returncode == 0, f"--strict-cert 300-fn fresh failed:\n{r_sc_cold.stderr}"
             hsc, msc, wsc, fsc, _ = parse_cache_stats(r_sc_cold.stdout)
-            assert (fsc, hsc, msc, wsc) == (300, 0, 300, 300), (fsc, hsc, msc, wsc)
+            assert (fsc, hsc, msc, wsc) == (300, 0, 300, 0), (fsc, hsc, msc, wsc)
+            assert not strict_cache.exists() or not list(strict_cache.glob("*.wvc")), (
+                "--strict-cert must not write VC cache shards!"
+            )
 
-            src.write_text(gen_300_func_module(edit_leaf42_body=True, leading_blank_lines=20))
-            t_sc1 = time.perf_counter()
-            r_sc_inc = subprocess.run([
-                str(STILL), "--strict-cert", "--vc-cache-stats",
-                f"--vc-cache-dir={cache_dir}", "--emit-mir-obj", str(obj_warm), "-O2", str(src),
-            ], env=env, capture_output=True, text=True)
-            t_sc_inc = time.perf_counter() - t_sc1
-            assert r_sc_inc.returncode == 0, f"--strict-cert 1-fn warm edit failed:\n{r_sc_inc.stderr}"
-            hsi, msi, wsi, fsi, _ = parse_cache_stats(r_sc_inc.stdout)
-            assert (fsi, hsi, msi, wsi) == (300, 299, 1, 1), (fsi, hsi, msi, wsi)
-            assert t_sc_inc < 2.0, f"LATENCY REGRESSION: --strict-cert 1-fn edit took {t_sc_inc:.3f}s >= 2.0s!"
+            # Repeat on a small strict-cert module with a pre-existing shard in WKY_VC_CACHE_DIR
+            # and verify fresh independent checking (hits=0, writes=0, misses=2) & tampered-shard immunity.
+            small_src = td / "strict_small.wky"
+            small_src.write_text(
+                "@boundary\n@no_abort\n@requires(x >= 0 && x < 100)\n@ensures(ret == x + 1)\n"
+                "pub fn s1(i32 x) -> i32 { return x + 1; }\n"
+                "@boundary\n@no_abort\n@requires(y >= 0 && y < 100)\n@ensures(ret == y + 2)\n"
+                "pub fn s2(i32 y) -> i32 { return y + 2; }\n"
+            )
+            r_sc_p1 = subprocess.run([
+                str(STILL), "--verify-contracts", "--strict-cert", "--vc-cache-stats",
+                f"--vc-cache-dir={strict_cache}", str(small_src),
+            ], env=strict_env, capture_output=True, text=True)
+            assert r_sc_p1.returncode == 0, r_sc_p1.stderr
+            hp1, mp1, wp1, fp1, _ = parse_cache_stats(r_sc_p1.stdout)
+            assert (fp1, hp1, mp1, wp1) == (2, 0, 2, 0), (fp1, hp1, mp1, wp1)
+            assert not strict_cache.exists() or not list(strict_cache.glob("*.wvc")), (
+                "--strict-cert wrote cache shards on repeat!"
+            )
+
+            # Populate ordinary cache for small_src, tamper a shard, and confirm --strict-cert ignores it
+            # and still independently verifies fresh (zero cache reads/writes).
+            r_ord = subprocess.run([
+                str(STILL), "--verify-contracts", f"--vc-cache-dir={strict_cache}", str(small_src),
+            ], env=strict_env, capture_output=True, text=True)
+            assert r_ord.returncode == 0, r_ord.stderr
+            s_shards = list(strict_cache.glob("*.wvc"))
+            assert len(s_shards) == 2, s_shards
+            s_shards[0].write_text("CORRUPTED_Z3_SHARD\n")
+            r_sc_p2 = subprocess.run([
+                str(STILL), "--verify-contracts", "--strict-cert", "--vc-cache-stats",
+                f"--vc-cache-dir={strict_cache}", "--emit-mir-obj", str(obj_warm), "-O2", str(small_src),
+            ], env=strict_env, capture_output=True, text=True)
+            assert r_sc_p2.returncode == 0, r_sc_p2.stderr
+            hp2, mp2, wp2, fp2, _ = parse_cache_stats(r_sc_p2.stdout)
+            assert (fp2, hp2, mp2, wp2) == (2, 0, 2, 0), (fp2, hp2, mp2, wp2)
 
             print(
                 f"  [ok] 300-fn VC cache (Z3 cold={t_cold:.3f}s, 1-fn warm={t_inc:.3f}s [299h/1m], "
-                f"--strict-cert cold={t_sc_cold:.3f}s, 1-fn warm={t_sc_inc:.3f}s [299h/1m], "
+                f"--strict-cert 300-fn fresh={t_sc_cold:.3f}s [0h/300m/0w], zero strict cache reuse/writes, "
                 f"callee-contract inv [298h/2m], tamper fail-closed)"
             )
         else:

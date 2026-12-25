@@ -4576,6 +4576,10 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
     }
 
     int use_cache = (cache_opts ? cache_opts->enable_cache : 1);
+    /* Authoritative --strict-cert MUST unconditionally disable proof-cache reuse and
+     * writes across all entry points, env vars, and cache options until independently
+     * checked certificate replay exists. */
+    if (mod->strict_cert) use_cache = 0;
     const char *env_nocache = getenv("WKY_NO_VC_CACHE");
     if (env_nocache && env_nocache[0] == '1') use_cache = 0;
     const char *dump_vc = getenv("WKY_DUMP_VC_SMT");

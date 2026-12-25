@@ -202,8 +202,11 @@ WKY_DUMP_VC_SMT=increment.smt2 still --verify-contracts increment.wky
 
 The default cache is `.wky-cache/shards/`. Choose a directory with
 `--vc-cache-dir <dir>`. Stats show hits, misses, checked functions and
-proved instructions. When dumping SMT, Still skips cache reuse and
-writes the most recent emitted query to the specified file. Use a
+proved instructions. `--strict-cert` unconditionally disables VC cache
+reuse and writes across all entry points and environment variables until
+independently checked certificate replay exists. When dumping SMT, Still
+skips cache reuse and writes the most recent emitted query to the
+specified file. Use a
 small source fixture for the obligation you want to inspect. A file
 with multiple contracted functions can produce multiple queries to
 that same path.

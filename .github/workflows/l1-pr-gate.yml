@@ -70,7 +70,7 @@ jobs:
         env:
           WKY_NO_VC_CACHE: "1"
         run: |
-          ctest --test-dir build-l1 --output-on-failure -R '^(mir-core|mir-frontend|mir-codegen|anti-gaming|phase2-gates|part1-adversarial|phase3-stack|phase4-concurrency|trap-elision|diagnostics|latency-gate)$' -j 2
+          ctest --test-dir build-l1 --output-on-failure -R '^(mir-core|mir-frontend|mir-codegen|anti-gaming|phase2-gates|part1-adversarial|phase3-stack|phase4-concurrency|trap-elision|contract-soundness|diagnostics|latency-gate)$' -j 2
 
       - name: Verify Linux DIRECT_SYSCALL runtime floor (wky_floor.c) & TSan concurrency
         env:

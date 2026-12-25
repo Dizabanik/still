@@ -618,7 +618,9 @@ pub fn id_signed(i32 x) -> i32 {
         r1 = run([STILL, "--emit-lean-challenge", str(ch1), "--only-lean-shards", str(sf)], check=True)
         run([STILL, "--emit-lean-challenge", str(ch2), "--only-lean-shards", str(sf)], check=True)
         assert ch1.read_text() == ch2.read_text(), "Challenge.lean export is non-deterministic"
-        assert "CheckerVersionID: 10 cpc_tree=1ec032a5f706e5a1" in ch1.read_text(), ch1.read_text()
+        m_ver = re.search(r"#define\s+WKY_MIR_CHECKER_VERSION\s+(\d+)u?", (ROOT / "include" / "still" / "mir.h").read_text())
+        assert m_ver, "WKY_MIR_CHECKER_VERSION not found"
+        assert f"CheckerVersionID: {m_ver.group(1)} cpc_tree=1ec032a5f706e5a1" in ch1.read_text(), ch1.read_text()
         m = re.search(r"lean-challenge: ([0-9a-f]{64})", r1.stdout)
         assert m, r1.stdout
         digest = m.group(1)
