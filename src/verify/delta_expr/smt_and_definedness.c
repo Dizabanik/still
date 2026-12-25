@@ -1,19 +1,19 @@
 #include "delta_expr_internal.h"
 
-static uint32_t dx_lit_min_bits(uint64_t v) {
+uint32_t dx_lit_min_bits(uint64_t v) {
     uint32_t w = 1;
     while (w < 64u && (v >> w) != 0ULL) w++;
     return w;
 }
 
-static uint32_t dx_clamp_math_w(uint32_t w) {
+uint32_t dx_clamp_math_w(uint32_t w) {
     return w > 512u ? 512u : (w == 0 ? 1u : w);
 }
 
 /* Exact non-overflowing BV sort implementing D2 mathematical integer semantics
  * inside pure QF_BV (no wraparound on +, -, *, unary -, /, %, comparisons).
  * Explicit wrap_add/wrap_sub/wrap_mul and bitwise ops remain exact machine BV. */
-static DxSort dx_math_bv_sort(const DxNode *n) {
+DxSort dx_math_bv_sort(const DxNode *n) {
     if (!n) return (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
     if (n->kind == DX_INT) {
         if (n->sort.kind == DX_SORT_BV && n->sort.width) return n->sort;
@@ -122,7 +122,7 @@ static void dx_emit_smt_math_as(FILE *f, const DxNode *n, DxSort target,
     dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, 0);
 }
 
-static DxSort dx_math_cmp_sort(const DxNode *l, const DxNode *r) {
+DxSort dx_math_cmp_sort(const DxNode *l, const DxNode *r) {
     DxSort ls = dx_math_bv_sort(l);
     DxSort rs = dx_math_bv_sort(r);
     if (ls.kind != DX_SORT_BV) return rs;
@@ -735,9 +735,10 @@ int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
                           : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
     if (fn->ret_type && fn->ret_type->kind != MIR_TY_VOID)
         (void)dx_sort_from_mir_type(fn->ret_type, force_math_int, &ret_sort);
-    DxVar *qvars = arena_alloc(arena, sizeof(*qvars) * (dx_pc + 1u));
+    DxVar *qvars = arena_alloc(arena, sizeof(*qvars) * (dx_pc + 2u));
     if (dx_pc) memcpy(qvars, pvars, sizeof(*qvars) * dx_pc);
     qvars[dx_pc] = (DxVar){ .name = "ret", .sort = ret_sort, .mir_type = fn->ret_type };
+    qvars[dx_pc + 1u] = (DxVar){ .name = "return", .sort = ret_sort, .mir_type = fn->ret_type };
 
     DxNode *req_n = NULL, *ens_n = NULL, *ok_n = NULL, *err_n = NULL;
     int esc = 0;
@@ -747,15 +748,15 @@ int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
                                force_math_int, 0, 1, 0, &req_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_expr && fn->ensures_expr[0] &&
-        !dx_parse_and_check_v2(arena, mod, fn->ensures_expr, qvars, dx_pc + 1u,
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_expr, qvars, dx_pc + 2u,
                                force_math_int, 0, 1, v2, &ens_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_ok_expr && fn->ensures_ok_expr[0] &&
-        !dx_parse_and_check_v2(arena, mod, fn->ensures_ok_expr, qvars, dx_pc + 1u,
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_ok_expr, qvars, dx_pc + 2u,
                                force_math_int, 0, 1, v2, &ok_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_err_expr && fn->ensures_err_expr[0] &&
-        !dx_parse_and_check_v2(arena, mod, fn->ensures_err_expr, qvars, dx_pc + 1u,
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_err_expr, qvars, dx_pc + 2u,
                                force_math_int, 0, 1, v2, &err_n, NULL, &esc, err_buf, err_cap))
         return 0;
     fn->req_ast = req_n;

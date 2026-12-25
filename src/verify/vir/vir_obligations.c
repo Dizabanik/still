@@ -11,7 +11,7 @@ int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
     uint32_t lc = fn->local_count;
     uint32_t cap = fn->param_count * (2u + VIR_SCALAR_ARR_MAX * 2u) +
                    (include_all_locals ? lc * (1u + VIR_SCALAR_ARR_MAX) : 0u) +
-                   (has_ret ? 1u : 0u) + 8u;
+                   (has_ret ? 2u : 0u) + 8u;
     DxVar *vars = arena_alloc(arena, sizeof(*vars) * cap);
     DxSubst *subs = arena_alloc(arena, sizeof(*subs) * cap);
     uint32_t vc = 0, sc = 0;
@@ -105,11 +105,16 @@ int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
     if (has_ret && fn->ret_type && fn->ret_type->kind != MIR_TY_VOID) {
         DxSort rs;
         if (dx_sort_from_mir_type(fn->ret_type, force_int, &rs)) {
-            vars[vc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = fn->ret_type };
+            int p_has_ret = 0;
+            for (uint32_t pi2 = 0; pi2 < fn->param_count; ++pi2)
+                if (fn->params[pi2].name && !strcmp(fn->params[pi2].name, "ret")) p_has_ret = 1;
+            if (!p_has_ret) vars[vc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = fn->ret_type };
+            vars[vc++] = (DxVar){ .name = "return", .sort = rs, .mir_type = fn->ret_type };
             DxNode *nd = arena_alloc(arena, sizeof(*nd));
             memset(nd, 0, sizeof(*nd));
             nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = ret_sym; nd->sort = rs;
-            subs[sc++] = (DxSubst){ .name = "ret", .expr = nd };
+            if (!p_has_ret) subs[sc++] = (DxSubst){ .name = "ret", .expr = nd };
+            subs[sc++] = (DxSubst){ .name = "return", .expr = nd };
         }
     }
     *vars_out = vars; *vc_out = vc;

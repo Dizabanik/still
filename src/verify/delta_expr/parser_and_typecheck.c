@@ -99,11 +99,16 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             char *tident = arena_alloc(dp->arena, tlen + 1);
             memcpy(tident, ts, tlen);
             tident[tlen] = '\0';
-            if (is_post && !strcmp(tident, "ret")) {
-                dx_fail(dp, "post(...) applies to mut/out parameters, not 'ret'");
+            if (!strcmp(tident, "return")) {
+                dx_fail(dp, is_post ? "post(...) applies to mut/out parameters, not 'return'"
+                                    : "old(...) applies to parameters, not 'return'");
                 return NULL;
             }
             const DxVar *dv = find_var(dp, tident);
+            if (is_post && !strcmp(tident, "ret") && (!dv || !dv->is_mut_param)) {
+                dx_fail(dp, "post(...) applies to mut/out parameters, not 'ret'");
+                return NULL;
+            }
             if (!dv) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "identifier '%s' in %s(...) is not a parameter of this boundary",
@@ -240,10 +245,29 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             n->sort = (DxSort){ .kind = DX_SORT_BOOL };
             return n;
         }
-        const DxVar *dv = find_var(dp, ident);
-        if (!dv && !strcmp(ident, "result")) {
-            dv = find_var(dp, "ret");
-            if (dv) ident = "ret";
+        const DxVar *dv = NULL;
+        if (!strcmp(ident, "return")) {
+            /* D3 canonical return-value binding (freeing `ret` and avoiding `result<T, E>`). */
+            dv = find_var(dp, "return");
+            if (!dv) {
+                for (uint32_t vi = dp->var_count; vi > 0; --vi) {
+                    if (dp->vars[vi - 1].name && !strcmp(dp->vars[vi - 1].name, "ret")) {
+                        dv = &dp->vars[vi - 1];
+                        ident = "ret";
+                        break;
+                    }
+                }
+            }
+        } else {
+            dv = find_var(dp, ident);
+            if (!dv && !strcmp(ident, "result")) {
+                dv = find_var(dp, "return");
+                if (dv) ident = "return";
+                else {
+                    dv = find_var(dp, "ret");
+                    if (dv) ident = "ret";
+                }
+            }
         }
         if (!dv) {
             char msg[256];

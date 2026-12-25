@@ -536,7 +536,7 @@ static int ce_lookup_signed(const MirModule *mod, const MirFunc *fn, const char 
     if (!fn || !sym) return 0;
     const char *name = sym;
     if (!strncmp(name, "post_", 5)) name += 5;
-    if (!strcmp(name, "ret") && fn->ret_type) {
+    if ((!strcmp(name, "ret") || !strcmp(name, "return")) && fn->ret_type) {
         DxSort ds;
         if (dx_sort_from_mir_type(fn->ret_type, 0, &ds) && ds.kind == DX_SORT_BV) {
             *is_signed_out = ds.is_signed;

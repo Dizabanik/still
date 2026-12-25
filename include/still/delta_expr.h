@@ -159,4 +159,11 @@ WkyZ3Status wky_z3_check_smt(const char *smt_source,
 /* Check structural equality of two DxSort values. */
 int dx_sorts_equal(DxSort a, DxSort b);
 
+/* Canonical D2 non-overflowing math-int BV sort computation shared by SMT emission
+ * and runtime checked-entry/invariant/refinement codegen so guards never drift. */
+uint32_t dx_lit_min_bits(uint64_t v);
+uint32_t dx_clamp_math_w(uint32_t w);
+DxSort dx_math_bv_sort(const DxNode *n);
+DxSort dx_math_cmp_sort(const DxNode *l, const DxNode *r);
+
 #endif

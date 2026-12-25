@@ -450,6 +450,8 @@ int build_loop_substs(Arena *arena, uint32_t lc,
 static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
     if (!n || depth > 64) return 0;
     if (n->is_post) return 0;
+    if (n->sort.kind == DX_SORT_BV && !n->is_wrap && dx_math_bv_sort(n).width >= 512u)
+        return 0;
     switch (n->kind) {
     case DX_BOOL:
     case DX_INT:
@@ -466,6 +468,15 @@ static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
     case DX_UNOP:
         return dx_node_runtime_evaluable(n->lhs, depth + 1);
     case DX_BINOP:
+        if (!n->is_wrap && n->op >= DOP_EQ && n->op <= DOP_GE &&
+            n->lhs && n->rhs &&
+            (n->lhs->sort.kind == DX_SORT_BV || n->rhs->sort.kind == DX_SORT_BV) &&
+            dx_math_cmp_sort(n->lhs, n->rhs).width >= 512u)
+            return 0;
+        if (!n->is_wrap && (n->op == DOP_DIV || n->op == DOP_MOD || n->op == DOP_MUL)) {
+            DxSort ms = dx_math_bv_sort(n);
+            if (ms.kind == DX_SORT_BV && ms.width > 128u) return 0;
+        }
         return dx_node_runtime_evaluable(n->lhs, depth + 1) &&
                dx_node_runtime_evaluable(n->rhs, depth + 1);
     }

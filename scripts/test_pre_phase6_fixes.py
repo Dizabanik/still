@@ -9,6 +9,7 @@
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,37 @@ def expect_fail(td, name, src, needle=None, strict=False):
     if needle is not None:
         assert needle in r.stderr, f"{name} missing {needle!r} in stderr:\n{r.stderr}"
     return r.stderr
+
+
+def run_c_caller_case(td: pathlib.Path, name: str, wky_src: str, c_src: str, opt: str,
+                      expect_trap=None, expect_stdout=None, expect_rc=0, extra_flags=()):
+    wf = td / f"{name}_{opt[1:]}.wky"
+    of = td / f"{name}_{opt[1:]}.o"
+    cf = td / f"{name}_{opt[1:]}.c"
+    exe = td / f"{name}_{opt[1:]}.bin"
+    wf.write_text(wky_src)
+    cf.write_text(c_src)
+    cmd = [str(STILL), "--verify-contracts", "--no-vc-cache", *extra_flags,
+           opt, "--emit-mir-obj", str(of), str(wf)]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=ENV)
+    assert r.returncode == 0, f"{name} {opt} compile failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    cc = subprocess.run(["cc", opt, str(cf), str(of), "-o", str(exe)], capture_output=True, text=True)
+    assert cc.returncode == 0, f"{name} {opt} link failed:\n{cc.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    if expect_trap is not None:
+        assert run.returncode != -signal.SIGSEGV, f"{name} {opt} SEGFAULTED!"
+        assert run.returncode != 0, f"{name} {opt} failed to trap! stdout={run.stdout!r}"
+        assert expect_trap in run.stderr, (
+            f"{name} {opt} wrong trap (rc={run.returncode}): {run.stderr!r}"
+        )
+    else:
+        assert run.returncode == expect_rc, (
+            f"{name} {opt} bad rc={run.returncode} want={expect_rc} stderr={run.stderr!r}"
+        )
+        if expect_stdout is not None:
+            assert run.stdout == expect_stdout, (
+                f"{name} {opt} bad stdout={run.stdout!r} want={expect_stdout!r}"
+            )
 
 
 def main():
@@ -286,6 +318,294 @@ def main():
             err = expect_fail(td, name, src, expected, strict=False)
             assert "#x" not in err and "define-fun" not in err, err
         print("  [ok] human-readable counterexamples (u32, signed i32, bool, struct field, array element)")
+
+        # 7. Mut field / array / element havoc soundness regressions
+        expect_fail(
+            td, "havoc_mut_s_big",
+            "struct S { [17]u32 big; }\n"
+            "fn void clobber(mut [17]u32 a) { a[0] = 999; }\n"
+            "fn void test(mut S s) requires s.big[0] == 1 ensures s.big[0] == 1 { clobber(mut s.big); }\n",
+            "postcondition", strict=False,
+        )
+        expect_fail(
+            td, "havoc_mut_s_small",
+            "struct S { [4]u32 small; }\n"
+            "fn void clobber(mut [4]u32 a) { a[0] = 999; }\n"
+            "fn void test(mut S s) requires s.small[0] == 1 ensures s.small[0] == 1 { clobber(mut s.small); }\n",
+            "postcondition", strict=False,
+        )
+        expect_fail(
+            td, "havoc_mut_arr_elem",
+            "fn void clobber(mut u32 x) { x = 999; }\n"
+            "fn void test(mut [17]u32 a) requires a[0] == 1 ensures a[0] == 1 { clobber(mut a[0]); }\n",
+            "postcondition", strict=False,
+        )
+        expect_ok(
+            td, "havoc_mut_s_big_post_ok",
+            "struct S { [17]u32 big; u32 keep; }\n"
+            "fn void set0(mut [17]u32 a) ensures a[0] == 42 { a[0] = 42; }\n"
+            "fn void test(mut S s) requires s.keep == 7 ensures s.big[0] == 42 && s.keep == 7 { set0(mut s.big); }\n",
+            strict=False,
+        )
+        expect_ok(
+            td, "havoc_mut_s_small_post_ok",
+            "struct S { [4]u32 small; u32 keep; }\n"
+            "fn void set0(mut [4]u32 a) ensures a[0] == 42 { a[0] = 42; }\n"
+            "fn void test(mut S s) requires s.keep == 7 ensures s.small[0] == 42 && s.keep == 7 { set0(mut s.small); }\n",
+            strict=False,
+        )
+        expect_fail(
+            td, "havoc_mut_nested_struct",
+            "struct Inner { u32 x; }\n"
+            "struct Outer { Inner inner; }\n"
+            "fn void clobber(mut Inner i) { i.x = 999; }\n"
+            "fn void test(mut Outer o) requires o.inner.x == 1 ensures o.inner.x == 1 { clobber(mut o.inner); }\n",
+            strict=False,
+        )
+        print("  [ok] mut struct array / element / nested-struct call havoc soundness")
+
+        # 8. Live C-caller runtime-guard tests matching D2 math-int semantics (-O0 and -O3)
+        wky_sum_na = (
+            "@no_abort pub fn u32 read_sum(u32 a, u32 b) requires a + b <= 10 {\n"
+            "    [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10};\n"
+            "    return arr[a + b];\n"
+            "}\n"
+        )
+        # Verify @no_abort actually elided body overflow/bounds traps while keeping the D2 entry guard.
+        ir_wf = td / "read_sum_na.wky"
+        ir_ll = td / "read_sum_na.ll"
+        ir_wf.write_text(wky_sum_na)
+        ir_r = subprocess.run(
+            [str(STILL), "--verify-contracts", "--no-vc-cache", "-O3",
+             "--emit-mir-ir", str(ir_ll), str(ir_wf)],
+            capture_output=True, text=True, env=ENV,
+        )
+        assert ir_r.returncode == 0, ir_r.stderr
+        ir_txt = ir_ll.read_text()
+        fn_pos = ir_txt.find("define i32 @read_sum(")
+        assert fn_pos >= 0, "missing @read_sum in IR"
+        fn_end = ir_txt.find("\n}\n", fn_pos)
+        fn_ir = ir_txt[fn_pos:fn_end]
+        assert "with.overflow" not in fn_ir and "@wky_trap" not in fn_ir, fn_ir
+        assert "add nuw i33" in fn_ir and "@__wky_precond_trap" in fn_ir, fn_ir
+
+        for opt in ("-O0", "-O3"):
+            run_c_caller_case(
+                td, "rt_u32_sum_ok", wky_sum_na,
+                '#include <stdio.h>\n#include <stdint.h>\n'
+                'extern uint32_t read_sum(uint32_t, uint32_t);\n'
+                'int main(){ printf("%u\\n", read_sum(3u, 4u)); return 0; }\n',
+                opt, expect_stdout="7\n",
+            )
+            run_c_caller_case(
+                td, "rt_u32_sum_wrap1", wky_sum_na,
+                '#include <stdint.h>\nextern uint32_t read_sum(uint32_t, uint32_t);\n'
+                'int main(){ return (int)read_sum(0xFFFFFFFFu, 1u); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_u32_sum_wrap2", wky_sum_na,
+                '#include <stdint.h>\nextern uint32_t read_sum(uint32_t, uint32_t);\n'
+                'int main(){ return (int)read_sum(0xFFFFFFFFu, 2u); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_u64_sum_wrap",
+                "@no_abort pub fn u64 read_u64(u64 a, u64 b) requires a + b <= 10 {\n"
+                "    [11]u64 arr = {0,1,2,3,4,5,6,7,8,9,10};\n"
+                "    return arr[a + b];\n"
+                "}\n",
+                '#include <stdint.h>\nextern uint64_t read_u64(uint64_t, uint64_t);\n'
+                'int main(){ return (int)read_u64(UINT64_MAX, 1ULL); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_i32_add_wrap",
+                "pub fn i32 f_i32(i32 a, i32 b) requires a + b <= 10 { return 1; }\n",
+                '#include <stdint.h>\nextern int32_t f_i32(int32_t, int32_t);\n'
+                'int main(){ return f_i32(INT32_MAX, 1); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_i32_sub_wrap",
+                "pub fn i32 f_i32s(i32 a, i32 b) requires a - b >= 0 { return 1; }\n",
+                '#include <stdint.h>\nextern int32_t f_i32s(int32_t, int32_t);\n'
+                'int main(){ return f_i32s(INT32_MIN, 1); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_u32_mul_wrap",
+                "pub fn u32 f_mul(u32 a, u32 b) requires a * b <= 10 { return 1; }\n",
+                '#include <stdint.h>\nextern uint32_t f_mul(uint32_t, uint32_t);\n'
+                'int main(){ return (int)f_mul(65536u, 65536u); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_u32_sub_neg_trap",
+                "pub fn u32 f_usub1(u32 a, u32 b) requires a - b >= 0 && a - b <= 10 { return 1; }\n",
+                '#include <stdint.h>\nextern uint32_t f_usub1(uint32_t, uint32_t);\n'
+                'int main(){ return (int)f_usub1(0u, 1u); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_u32_sub_neg_ok",
+                "pub fn u32 f_usub2(u32 a, u32 b) requires a - b <= 10 { return 42; }\n",
+                '#include <stdio.h>\n#include <stdint.h>\n'
+                'extern uint32_t f_usub2(uint32_t, uint32_t);\n'
+                'int main(){ printf("%u\\n", f_usub2(0u, 1u)); return 0; }\n',
+                opt, expect_stdout="42\n",
+            )
+            run_c_caller_case(
+                td, "rt_sub_lt_add_mix_ok",
+                "pub fn u32 f_smix(u32 a, u32 b, u32 c, u32 d) requires (a - b) < (c + d) { return 7; }\n",
+                '#include <stdio.h>\n#include <stdint.h>\n'
+                'extern uint32_t f_smix(uint32_t, uint32_t, uint32_t, uint32_t);\n'
+                'int main(){ printf("%u %u\\n", f_smix(10u, 0u, 0xFFFFFFFFu, 1u), f_smix(0u, 1u, 0u, 0u)); return 0; }\n',
+                opt, expect_stdout="7 7\n",
+            )
+            run_c_caller_case(
+                td, "rt_sub_lt_add_mix_trap",
+                "pub fn u32 f_smix2(u32 a, u32 b, u32 c, u32 d) requires (a - b) < (c + d) { return 7; }\n",
+                '#include <stdint.h>\n'
+                'extern uint32_t f_smix2(uint32_t, uint32_t, uint32_t, uint32_t);\n'
+                'int main(){ return (int)f_smix2(0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0u); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_wrap_add_body_traps",
+                "pub fn u32 f_wrap(u32 a, u32 b) requires wrap_add(a, b) <= 10 {\n"
+                "    [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10};\n"
+                "    return arr[a + b];\n"
+                "}\n",
+                '#include <stdint.h>\nextern uint32_t f_wrap(uint32_t, uint32_t);\n'
+                'int main(){ return (int)f_wrap(0xFFFFFFFFu, 1u); }\n',
+                opt, expect_trap="Whisky: trap:",
+            )
+            run_c_caller_case(
+                td, "rt_pow2",
+                "pub fn u64 f_pow2(u64 cap) requires cap > 0 && (cap & (cap - 1)) == 0 { return cap; }\n",
+                '#include <stdio.h>\n#include <stdint.h>\n'
+                'extern uint64_t f_pow2(uint64_t);\n'
+                'int main(){ printf("%llu\\n", (unsigned long long)f_pow2(8ULL)); return 0; }\n',
+                opt, expect_stdout="8\n",
+            )
+            run_c_caller_case(
+                td, "rt_pow2_bad",
+                "pub fn u64 f_pow2b(u64 cap) requires cap > 0 && (cap & (cap - 1)) == 0 { return cap; }\n",
+                '#include <stdint.h>\nextern uint64_t f_pow2b(uint64_t);\n'
+                'int main(){ return (int)f_pow2b(6ULL); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_neg_i32_min",
+                "pub fn i32 f_neg(i32 x) requires -x >= 0 { return 9; }\n",
+                '#include <stdio.h>\n#include <stdint.h>\n'
+                'extern int32_t f_neg(int32_t);\n'
+                'int main(){ printf("%d\\n", f_neg(INT32_MIN)); return 0; }\n',
+                opt, expect_stdout="9\n",
+            )
+            run_c_caller_case(
+                td, "rt_div64_guarded_trap",
+                "pub fn i64 f_dg64(i64 a, i64 d) requires d != 0 && !(a == -9223372036854775807 - 1 && d == -1) && a / d <= 10 { return 9; }\n",
+                '#include <stdint.h>\nextern int64_t f_dg64(int64_t, int64_t);\n'
+                'int main(){ return (int)f_dg64(INT64_MIN, -1LL); }\n',
+                opt, expect_trap="precondition violated",
+            )
+            run_c_caller_case(
+                td, "rt_struct_inv_ptr_ok",
+                "@inv(lo + len <= 10)\npub struct Span { u32 lo; u32 len; }\n"
+                "@no_abort pub fn u32 use_span(mut Span s) { [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10}; return arr[s.lo + s.len]; }\n",
+                '#include <stdio.h>\n#include <stdint.h>\n'
+                'typedef struct { uint32_t lo; uint32_t len; } Span;\n'
+                'extern uint32_t use_span(Span*);\n'
+                'int main(){ Span s = {3u, 5u}; printf("%u\\n", use_span(&s)); return 0; }\n',
+                opt, expect_stdout="8\n",
+            )
+            run_c_caller_case(
+                td, "rt_struct_inv_ptr_wrap",
+                "@inv(lo + len <= 10)\npub struct Span { u32 lo; u32 len; }\n"
+                "@no_abort pub fn u32 use_span(mut Span s) { [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10}; return arr[s.lo + s.len]; }\n",
+                '#include <stdint.h>\n'
+                'typedef struct { uint32_t lo; uint32_t len; } Span;\n'
+                'extern uint32_t use_span(Span*);\n'
+                'int main(){ Span s = {0xFFFFFFFFu, 1u}; return (int)use_span(&s); }\n',
+                opt, expect_trap="struct invariant violated",
+            )
+            run_c_caller_case(
+                td, "rt_refinement_wrap",
+                "type Small = u32 where it + 1 <= 10;\n"
+                "pub fn u32 use_small(Small x) { [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10}; return arr[x + 1]; }\n",
+                '#include <stdint.h>\nextern uint32_t use_small(uint32_t);\n'
+                'int main(){ return (int)use_small(0xFFFFFFFFu); }\n',
+                opt, expect_trap="refinement predicate violated",
+            )
+            run_c_caller_case(
+                td, "rt_wide_req_keeps_body_traps",
+                "pub fn u64 f_wide(u64 a, u64 b, u64 c) "
+                "requires (a == 1 && b == 1 && c == 1) || (a <= 2 && b <= 2 && c <= 2 && a * b * c <= 10) {\n"
+                "    [11]u64 arr = {0,1,2,3,4,5,6,7,8,9,10};\n"
+                "    return arr[a * b * c];\n"
+                "}\n",
+                '#include <stdint.h>\nextern uint64_t f_wide(uint64_t, uint64_t, uint64_t);\n'
+                'int main(){ return (int)f_wide(1ULL<<32, 1ULL<<32, 1ULL); }\n',
+                opt, expect_trap="Whisky: trap:",
+            )
+            run_c_caller_case(
+                td, "rt_arr17_exec",
+                "pub fn u32 set_and_read(mut [17]u32 a, u64 i) requires i < 17 { a[i] = 77; return a[i]; }\n",
+                '#include <stdio.h>\n#include <stdint.h>\n'
+                'extern uint32_t set_and_read(uint32_t*, uint64_t);\n'
+                'int main(){ uint32_t a[17]={0}; printf("%u %u\\n", set_and_read(a, 16), a[16]); return 0; }\n',
+                opt, expect_stdout="77 77\n",
+            )
+        print("  [ok] live C-caller D2 runtime-guard matrix (-O0 and -O3) + @no_abort trap elision")
+
+        # 9. D3 canonical `return` keyword in postconditions (including param literally named `ret`)
+        expect_ok(
+            td, "d3_return_bare",
+            "fn u32 inc(u32 x) requires x < 10 ensures return == x + 1 { return x + 1; }\n",
+            strict=True,
+        )
+        expect_ok(
+            td, "d3_return_param_named_ret",
+            "fn u32 f(u32 ret) requires ret < 10 ensures return == ret + 1 { return ret + 1; }\n",
+            strict=True,
+        )
+        expect_fail(
+            td, "d3_return_param_named_ret_bad",
+            "fn u32 f(u32 ret) requires ret < 10 ensures return == ret { return ret + 1; }\n",
+            "postcondition", strict=False,
+        )
+        expect_ok(
+            td, "d3_return_ok_err",
+            "fn i32 f(u32 x) requires x < 10 ensures_ok return == 0 ensures_err return == 1 {\n"
+            "    if (x == 0) { return Err(1); }\n"
+            "    return 0;\n"
+            "}\n",
+            strict=False,
+        )
+        expect_ok(
+            td, "d3_return_callee_summary",
+            "fn u32 add1(u32 x) requires x < 10 ensures return == x + 1 { return x + 1; }\n"
+            "fn u32 add2(u32 x) requires x < 9 ensures return == x + 2 { return add1(add1(x)); }\n",
+            strict=True,
+        )
+        expect_fail(
+            td, "d3_return_in_requires_rej",
+            "fn u32 f(u32 x) requires return == x { return x; }\n",
+            "not a parameter", strict=False,
+        )
+        expect_fail(
+            td, "d3_post_return_rej",
+            "fn u32 f(u32 x) ensures post(return) == x { return x; }\n",
+            "not 'return'", strict=False,
+        )
+        expect_fail(
+            td, "d3_old_return_rej",
+            "fn u32 f(u32 x) ensures old(return) == x { return x; }\n",
+            "not 'return'", strict=False,
+        )
+        print("  [ok] D3 canonical `return` in postconditions (collision-free with param `ret`)")
 
     print(f"ALL pre-Phase-6 regression checks passed (strict_cert={HAS_STRICT})")
 

@@ -921,8 +921,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     pre_args[ai] = vals[in->args[ai].path.root_local];
                 }
                 /* Build callee pre-state substitution (scalars, scalarized arrays, flattened structs). */
-                DxVar *cv = arena_alloc(arena, sizeof(DxVar) * (callee->param_count + 2));
-                DxSubst *cs = arena_alloc(arena, sizeof(DxSubst) * (callee->param_count * (2u + VIR_SCALAR_ARR_MAX * 2u) + 4u));
+                DxVar *cv = arena_alloc(arena, sizeof(DxVar) * (callee->param_count + 4));
+                DxSubst *cs = arena_alloc(arena, sizeof(DxSubst) * (callee->param_count * (2u + VIR_SCALAR_ARR_MAX * 2u) + 6u));
                 uint32_t cvc = 0, csc = 0;
                 for (uint32_t ai = 0; ai < callee->param_count; ++ai) {
                     DxSort ds;
@@ -1122,10 +1122,15 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     if (ret_sym && callee->ret_type && callee->ret_type->kind != MIR_TY_VOID) {
                         DxSort rs;
                         dx_sort_from_mir_type(callee->ret_type, mode == VIR_ARITH_MATH_INT, &rs);
-                        cv[cvc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = callee->ret_type };
+                        int cp_has_ret = 0;
+                        for (uint32_t pi2 = 0; pi2 < callee->param_count; ++pi2)
+                            if (callee->params[pi2].name && !strcmp(callee->params[pi2].name, "ret")) cp_has_ret = 1;
+                        if (!cp_has_ret) cv[cvc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = callee->ret_type };
+                        cv[cvc++] = (DxVar){ .name = "return", .sort = rs, .mir_type = callee->ret_type };
                         DxNode *nd = arena_alloc(arena, sizeof(*nd)); memset(nd, 0, sizeof(*nd));
                         nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = ret_sym; nd->sort = rs;
-                        cs[csc++] = (DxSubst){ .name = "ret", .expr = nd };
+                        if (!cp_has_ret) cs[csc++] = (DxSubst){ .name = "ret", .expr = nd };
+                        cs[csc++] = (DxSubst){ .name = "return", .expr = nd };
                     }
                     DxNode *en = NULL; int esc = 0;
                     if (!dx_parse_and_check(arena, mod, callee->ensures_expr, cv, cvc,
@@ -1140,10 +1145,15 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     if (!callee->ensures_expr && ret_sym && callee->ret_type && callee->ret_type->kind != MIR_TY_VOID) {
                         DxSort rs;
                         dx_sort_from_mir_type(callee->ret_type, mode == VIR_ARITH_MATH_INT, &rs);
-                        cv[cvc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = callee->ret_type };
+                        int cp_has_ret = 0;
+                        for (uint32_t pi2 = 0; pi2 < callee->param_count; ++pi2)
+                            if (callee->params[pi2].name && !strcmp(callee->params[pi2].name, "ret")) cp_has_ret = 1;
+                        if (!cp_has_ret) cv[cvc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = callee->ret_type };
+                        cv[cvc++] = (DxVar){ .name = "return", .sort = rs, .mir_type = callee->ret_type };
                         DxNode *nd = arena_alloc(arena, sizeof(*nd)); memset(nd, 0, sizeof(*nd));
                         nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = ret_sym; nd->sort = rs;
-                        cs[csc++] = (DxSubst){ .name = "ret", .expr = nd };
+                        if (!cp_has_ret) cs[csc++] = (DxSubst){ .name = "ret", .expr = nd };
+                        cs[csc++] = (DxSubst){ .name = "return", .expr = nd };
                     }
                     DxNode *okn = NULL; int esc = 0;
                     if (!dx_parse_and_check(arena, mod, callee->ensures_ok_expr, cv, cvc,
