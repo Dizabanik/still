@@ -2035,6 +2035,24 @@ static void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFun
         SubstVec bsv = {0};
         if (build_loop_substs(arena, lc, blp, state, tfields, tf_count, fstate,
                               blp->inv_node, &bsv)) {
+            DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
+            dx_collect_definedness(arena, blp->inv_node, "v_", bsv.subs, bsv.count, "true", &ldefs, &ldcnt);
+            for (uint32_t di = 0; di < ldcnt; ++di) {
+                if (*ob_cnt_p == *ob_cap_p) {
+                    uint32_t nc = *ob_cap_p ? *ob_cap_p * 2 : 32;
+                    Obligation *no = realloc(*obs_p, sizeof(*no) * nc);
+                    if (no) { *obs_p = no; *ob_cap_p = nc; }
+                }
+                const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
+                                      ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, ldefs[di].guard_smt);
+                if (*ob_cnt_p < *ob_cap_p)
+                    (*obs_p)[(*ob_cnt_p)++] = (Obligation){
+                        .pc = gpc, .cond = ldefs[di].smt_pred, .line = bln, .col = col,
+                        .kind = ldefs[di].kind, .expr = blp->inv_expr,
+                        .desc = fmt_arena(arena, "%s (loop @invariant(%s))", ldefs[di].desc, blp->inv_expr),
+                        .hint = "guard division/modulo/shift/index inside loop @invariant(...)"
+                    };
+            }
             char *inv_b = dx_to_smt_str(arena, blp->inv_node, bsv.subs, bsv.count);
             BE_PUSH_OB(inv_b, "loop_invariant", blp->inv_expr,
                        fmt_arena(arena, "loop @invariant(%s) may not be preserved on back-edge", blp->inv_expr),
@@ -2391,52 +2409,26 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
     DxNode *req_node = NULL, *ens_node = NULL, *ens_ok_node = NULL, *ens_err_node = NULL;
     DecTuple fn_dec_tuple = {0};
-    if (fn->requires_expr) {
-        int esc = 0;
-        if (!dx_parse_and_check(arena, mod, fn->requires_expr, pvars, dx_pc, 0, 0, 1,
-                                &req_node, NULL, &esc, err_buf, err_cap)) {
+    if (fn->requires_expr || fn->ensures_expr || fn->ensures_ok_expr || fn->ensures_err_expr) {
+        if (!dx_compile_func_contracts(arena, mod, fn, 0, err_buf, err_cap)) {
             free(pvars_v.items); fclose(df); free(decls);
+            const char *ck = fn->requires_expr ? "requires" : "ensures";
+            const char *ce = fn->requires_expr ? fn->requires_expr
+                                               : (fn->ensures_expr ? fn->ensures_expr : "");
             record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
-                                 "requires", fn->requires_expr, NULL, err_buf);
+                                 ck, ce, NULL, err_buf);
             return WKY_CONTRACT_VIOLATED;
         }
-        if (dx_has_post(req_node)) {
+        req_node = fn->req_ast;
+        ens_node = fn->ens_ast;
+        ens_ok_node = fn->ens_ok_ast;
+        ens_err_node = fn->ens_err_ast;
+        if (req_node && dx_has_post(req_node)) {
             free(pvars_v.items); fclose(df); free(decls);
             snprintf(err_buf, err_cap, "%s: post(...) is only allowed in @ensures(...), not @requires(...)",
                      fn->name);
             return WKY_CONTRACT_VIOLATED;
         }
-    }
-    if (fn->ensures_expr || fn->ensures_ok_expr || fn->ensures_err_expr) {
-        DxVarVec qv = {0};
-        for (uint32_t i = 0; i < dx_pc; ++i) dxvarvec_push(&qv, pvars[i]);
-        dxvarvec_push(&qv, (DxVar){ .name = "ret", .sort = ret_sort, .mir_type = fn->ret_type });
-        int esc = 0;
-        if (fn->ensures_expr &&
-            !dx_parse_and_check(arena, mod, fn->ensures_expr, qv.items, qv.count, 0, 0, 1,
-                                &ens_node, NULL, &esc, err_buf, err_cap)) {
-            free(qv.items); free(pvars_v.items); fclose(df); free(decls);
-            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
-                                 "ensures", fn->ensures_expr, NULL, err_buf);
-            return WKY_CONTRACT_VIOLATED;
-        }
-        if (fn->ensures_ok_expr &&
-            !dx_parse_and_check(arena, mod, fn->ensures_ok_expr, qv.items, qv.count, 0, 0, 1,
-                                &ens_ok_node, NULL, &esc, err_buf, err_cap)) {
-            free(qv.items); free(pvars_v.items); fclose(df); free(decls);
-            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
-                                 "ensures_ok", fn->ensures_ok_expr, NULL, err_buf);
-            return WKY_CONTRACT_VIOLATED;
-        }
-        if (fn->ensures_err_expr &&
-            !dx_parse_and_check(arena, mod, fn->ensures_err_expr, qv.items, qv.count, 0, 0, 1,
-                                &ens_err_node, NULL, &esc, err_buf, err_cap)) {
-            free(qv.items); free(pvars_v.items); fclose(df); free(decls);
-            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
-                                 "ensures_err", fn->ensures_err_expr, NULL, err_buf);
-            return WKY_CONTRACT_VIOLATED;
-        }
-        free(qv.items);
     }
     if (fn->decreases_expr) {
         if (!parse_decreases_tuple(arena, mod, fn->decreases_expr, pvars, dx_pc,
@@ -2630,10 +2622,16 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     TrackedField *tfields = tfl.items;
     uint32_t tf_count = tfl.count;
 
+    size_t pre_req_decls_len = 0;
+    size_t req_decls_len = 0;
     if (req_node) {
+        fflush(df);
+        pre_req_decls_len = dsz;
         fputs("(assert ", df);
         dx_emit_smt(df, req_node, "v_", NULL, 0);
         fputs(")\n", df);
+        fflush(df);
+        req_decls_len = dsz;
     }
     const char **fn_dec_smts = NULL;
     if (fn_dec_tuple.count > 0) {
@@ -2711,6 +2709,10 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                    li, fn->locals[li].type, 0, 0,
                                    tfields, tf_count, fstate, 1, fn->line, fn->col, "global entry");
                 }
+            }
+            if (req_node) {
+                fflush(df);
+                req_decls_len = dsz;
             }
         } else if (in_cnt[bi] == 0) {
             continue; /* unreachable */
@@ -2808,6 +2810,15 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 uint32_t hdr_ln = blk->term.line ? blk->term.line : fn->line;
                 SubstVec pre_sv = {0};
                 if (build_loop_substs(arena, lc, lp, state, tfields, tf_count, fstate, lp->inv_node, &pre_sv)) {
+                    DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
+                    dx_collect_definedness(arena, lp->inv_node, "v_", pre_sv.subs, pre_sv.count, "true", &ldefs, &ldcnt);
+                    for (uint32_t di = 0; di < ldcnt; ++di) {
+                        const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
+                                              ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, ldefs[di].guard_smt);
+                        PUSH_OB_EX(gpc, ldefs[di].smt_pred, hdr_ln, blk->term.col, ldefs[di].kind, lp->inv_expr,
+                                   fmt_arena(arena, "%s (loop @invariant(%s))", ldefs[di].desc, lp->inv_expr),
+                                   "guard division/modulo/shift/index inside loop @invariant(...)");
+                    }
                     char *inv_pre = dx_to_smt_str(arena, lp->inv_node, pre_sv.subs, pre_sv.count);
                     PUSH_OB_EX(pc_sym, inv_pre, hdr_ln, blk->term.col, "loop_invariant", lp->inv_expr,
                                fmt_arena(arena, "loop @invariant(%s) may not hold on loop entry", lp->inv_expr),
@@ -4538,6 +4549,16 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                   fsym, tfields[fi].sort);
                 }
                 if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
+                    DxDefinedOb *edefs = NULL; uint32_t edcnt = 0;
+                    dx_collect_definedness(arena, ens_err_node, "v_", rsv.subs, rsv.count, "true", &edefs, &edcnt);
+                    for (uint32_t di = 0; di < edcnt; ++di) {
+                        const char *gpc = (!strcmp(edefs[di].guard_smt, "true"))
+                                              ? pc_sym
+                                              : fmt_arena(arena, "(and %s %s)", pc_sym, edefs[di].guard_smt);
+                        PUSH_OB_EX(gpc, edefs[di].smt_pred, t->line, t->col, edefs[di].kind, fn->ensures_err_expr,
+                                   fmt_arena(arena, "%s (@ensures_err(%s))", edefs[di].desc, fn->ensures_err_expr),
+                                   "guard division/modulo/shift/index inside @ensures_err(...)");
+                    }
                     char *es = dx_to_smt_str(arena, ens_err_node, rsv.subs, rsv.count);
                     PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures_err", fn->ensures_err_expr,
                                fmt_arena(arena, "error postcondition @ensures_err(%s) may be violated", fn->ensures_err_expr),
@@ -4562,6 +4583,15 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                    "match the Err(...) value type with the function signature");
                     } else {
                         substvec_push(&rsv, "ret", rs, ret_sort);
+                        DxDefinedOb *edefs = NULL; uint32_t edcnt = 0;
+                        dx_collect_definedness(arena, ens_err_node, "v_", rsv.subs, rsv.count, "true", &edefs, &edcnt);
+                        for (uint32_t di = 0; di < edcnt; ++di) {
+                            const char *gpc = (!strcmp(edefs[di].guard_smt, "true"))
+                                                  ? pc_sym : fmt_arena(arena, "(and %s %s)", pc_sym, edefs[di].guard_smt);
+                            PUSH_OB_EX(gpc, edefs[di].smt_pred, t->line, t->col, edefs[di].kind, fn->ensures_err_expr,
+                                       fmt_arena(arena, "%s (@ensures_err(%s))", edefs[di].desc, fn->ensures_err_expr),
+                                       "guard division/modulo/shift/index inside @ensures_err(...)");
+                        }
                         char *es = dx_to_smt_str(arena, ens_err_node, rsv.subs, rsv.count);
                         PUSH_OB_EX(pc_sym, es, t->line, t->col, "ensures_err", fn->ensures_err_expr,
                                    fmt_arena(arena, "error postcondition @ensures_err(%s) may be violated", fn->ensures_err_expr),
@@ -4656,6 +4686,18 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 for (int pi_e = 0; pi_e < 2; ++pi_e) {
                     if (!p_nodes[pi_e]) continue;
+                    {
+                        DxDefinedOb *defs = NULL; uint32_t dcnt = 0;
+                        dx_collect_definedness(arena, p_nodes[pi_e], "v_", rsv.subs, rsv.count, "true", &defs, &dcnt);
+                        for (uint32_t di = 0; di < dcnt; ++di) {
+                            const char *gpc = (!strcmp(defs[di].guard_smt, "true"))
+                                                  ? pc_sym
+                                                  : fmt_arena(arena, "(and %s %s)", pc_sym, defs[di].guard_smt);
+                            PUSH_OB_EX(gpc, defs[di].smt_pred, t->line, t->col, defs[di].kind, p_exprs[pi_e],
+                                       fmt_arena(arena, "%s (%s)", defs[di].desc, p_exprs[pi_e]),
+                                       "guard division/modulo/shift/index inside the specification expression");
+                        }
+                    }
                     if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID) {
                         char *es = dx_to_smt_str(arena, p_nodes[pi_e], rsv.subs, rsv.count);
                         PUSH_OB_EX(pc_sym, es, t->line, t->col, p_kinds[pi_e], p_exprs[pi_e],
@@ -4831,6 +4873,97 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                            "reduce nested call depth or increase @max_depth");
             } else {
                 *cand_depth_proved = 1;
+            }
+        }
+    }
+
+    /* Shared spec well-definedness check for @requires (checked BEFORE asserting @requires). */
+    if (req_node && pre_req_decls_len > 0) {
+        DxDefinedOb *rdefs = NULL; uint32_t rdcnt = 0;
+        dx_collect_definedness(arena, req_node, "v_", NULL, 0, "true", &rdefs, &rdcnt);
+        if (rdcnt > 0) {
+            Obligation *robs = arena_alloc(arena, sizeof(*robs) * rdcnt);
+            for (uint32_t di = 0; di < rdcnt; ++di) {
+                robs[di] = (Obligation){
+                    .pc = rdefs[di].guard_smt, .cond = rdefs[di].smt_pred,
+                    .line = fn->line, .col = fn->col,
+                    .kind = rdefs[di].kind, .expr = fn->requires_expr,
+                    .desc = fmt_arena(arena, "%s (@requires(%s))", rdefs[di].desc, fn->requires_expr),
+                    .hint = "guard division/modulo/shift/index inside @requires(...) using short-circuit `&&`"
+                };
+            }
+            char *pre_req = arena_alloc(arena, pre_req_decls_len + 1u);
+            memcpy(pre_req, decls, pre_req_decls_len);
+            pre_req[pre_req_decls_len] = '\0';
+            WkyContractStatus rst = run_obligations_z3(arena, mod, pre_req, robs, rdcnt,
+                                                       fn->name, obs_checked_out, proof_digest_out,
+                                                       diag_out, err_buf, err_cap);
+            if (rst != WKY_CONTRACT_OK) {
+                free(tfl.items); free(fvars_v.items); free(pvars_v.items);
+                strvec_free(&uf_names); free(decls); free(obs);
+                return rst;
+            }
+        }
+    }
+    /* Shared contradictory/vacuous @requires check (matching Vir). */
+    if (req_node && req_decls_len > 0) {
+        char *rraw = malloc(req_decls_len + 1u);
+        char *rsmt = malloc(req_decls_len + 32u);
+        if (rraw && rsmt) {
+            memcpy(rraw, decls, req_decls_len);
+            rraw[req_decls_len] = '\0';
+            const char *hdr = "";
+            const char *body = rraw;
+            size_t blen = req_decls_len;
+            if (!strncmp(rraw, "(set-logic QF_UFBV)\n", 20) &&
+                !strstr(rraw + 20, "(declare-fun ") &&
+                !strstr(rraw + 20, "FloatingPoint") &&
+                !strstr(rraw + 20, "Array") &&
+                !strstr(rraw + 20, " Int") &&
+                !strstr(rraw + 20, "fp.")) {
+                hdr = "(set-logic QF_BV)\n";
+                body = rraw + 20;
+                blen = req_decls_len - 20;
+            }
+            size_t hlen = strlen(hdr);
+            memcpy(rsmt, hdr, hlen);
+            memcpy(rsmt + hlen, body, blen);
+            memcpy(rsmt + hlen + blen, "(check-sat)\n", 13);
+            free(rraw);
+            int is_unsat = 0, is_sat = 0;
+            char serr[512] = "";
+            if (mod->strict_cert) {
+                WkyAletheReport srep = {0};
+                WkyAletheStatus sst = wky_cvc5_cpc_prove_and_check(arena, rsmt, NULL, 1, &srep, serr, sizeof(serr));
+                is_unsat = (sst == WKY_ALETHE_OK);
+                is_sat = (sst == WKY_ALETHE_SAT);
+            } else {
+                WkyZ3Status zs = wky_z3_check_smt(rsmt, NULL, 0, serr, sizeof(serr));
+                is_unsat = (zs == WKY_Z3_UNSAT);
+                is_sat = (zs == WKY_Z3_SAT);
+            }
+            free(rsmt);
+            if (is_unsat) {
+                snprintf(err_buf, err_cap,
+                         "%s: contradictory/unsatisfiable @requires(%s) [contradictory_assumptions]",
+                         fn->name, fn->requires_expr);
+                record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                     "requires", fn->requires_expr, NULL,
+                                     "remove contradictory constraints in @requires(...) so at least one valid input exists");
+                free(tfl.items); free(fvars_v.items); free(pvars_v.items);
+                strvec_free(&uf_names); free(decls); free(obs);
+                return WKY_CONTRACT_VIOLATED;
+            }
+            if (!is_sat) {
+                snprintf(err_buf, err_cap,
+                         "%s: could not verify @requires(%s) satisfiability (fail-closed): %s",
+                         fn->name, fn->requires_expr, serr);
+                record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                     "solver", serr, NULL,
+                                     "simplify @requires(...) or verify solver configuration");
+                free(tfl.items); free(fvars_v.items); free(pvars_v.items);
+                strvec_free(&uf_names); free(decls); free(obs);
+                return WKY_CONTRACT_SOLVER_ERROR;
             }
         }
     }

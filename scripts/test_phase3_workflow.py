@@ -420,6 +420,63 @@ pub fn void oom_ok() { owner<i64> x = own(1); }
     print("  [ok] Priority 2.3 per-property evidence, final ordering, extern distinction, @abort_on_oom, generic templates")
 
 
+def test_priority_2_4_unified_vacuity_and_definedness(td: Path):
+    # 1. Contradictory/vacuous @requires rejected in contract_check (Z3 + --strict-cert) AND --vir-check
+    vac_cases = [
+        ("vac_false", "@no_abort\n@requires(false)\n@ensures(ret == 0)\npub fn u32 f(u32 x) { return x; }\n"),
+        ("vac_range", "@no_abort\n@requires(x > 10 && x < 5)\n@ensures(ret == 0)\npub fn u32 f(u32 x) { return x; }\n"),
+    ]
+    for name, src in vac_cases:
+        rz = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache"])
+        assert rz.returncode != 0 and "contradictory_assumptions" in rz.stderr, (name, rz.stderr)
+        rs = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--strict-cert", "--no-vc-cache"])
+        assert rs.returncode != 0 and "contradictory_assumptions" in rs.stderr, (name, rs.stderr)
+        rv = run_still(td, f"{name}.wky", src, ["--vir-check"])
+        assert rv.returncode != 0 and "contradictory_assumptions" in rv.stderr, (name, rv.stderr)
+
+    # 2. Contradictory @requires against struct invariant rejected in contract_check
+    vac_inv = """
+struct Pos {
+    u32 v;
+    invariant v > 0;
+}
+@no_abort
+@requires(p.v == 0)
+pub fn u32 bad_p(Pos p) { return p.v; }
+"""
+    r_vi = run_still(td, "vac_inv.wky", vac_inv, ["--verify-contracts", "--no-vc-cache"])
+    assert r_vi.returncode != 0 and "contradictory_assumptions" in r_vi.stderr, r_vi.stderr
+
+    # 3. Specification definedness: unguarded div0, signed INT_MIN/-1, and shift >= width rejected in BOTH verifiers
+    def_bad = [
+        ("def_div0_req", "@no_abort\n@requires(a / d > 0)\npub fn u32 f(u32 a, u32 d) { return a; }\n"),
+        ("def_shift_req", "@no_abort\n@requires((x << k) == 0)\npub fn u32 f(u32 x, u32 k) { return x; }\n"),
+        ("def_sdiv_req", "@no_abort\n@requires(d != 0 && a / d > 0)\npub fn i32 f(i32 a, i32 d) { return a; }\n"),
+        ("def_div0_ens", "@no_abort\n@ensures(ret == a / d)\npub fn u32 f(u32 a, u32 d) { return 0; }\n"),
+        ("def_div0_inv", "@no_abort\npub fn u32 f(u32 a, u32 d) { while (false) invariant a / d > 0 { } return 0; }\n"),
+    ]
+    for name, src in def_bad:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache"])
+        assert rc.returncode != 0, (name, "contract_check", rc.stdout, rc.stderr)
+        rv = run_still(td, f"{name}.wky", src, ["--vir-check"])
+        assert rv.returncode != 0, (name, "vir", rv.stdout, rv.stderr)
+
+    # 4. Short-circuit guarded specifications PASS in BOTH contract_check (--strict-cert) AND --vir-check
+    def_ok = [
+        ("def_ok_div", "@no_abort\n@requires(d != 0 && a / d > 0)\npub fn u32 f(u32 a, u32 d) { return a / d; }\n"),
+        ("def_ok_or", "@no_abort\n@requires(d == 0 || a / d > 0)\npub fn u32 f(u32 a, u32 d) { return a; }\n"),
+        ("def_ok_shl", "@no_abort\n@requires(k < 32 && (x << k) >= 0)\npub fn u32 f(u32 x, u32 k) { return x << k; }\n"),
+        ("def_ok_sdiv", "@no_abort\n@requires(d != 0 && !(a == -2147483648 && d == -1) && a / d >= 0)\n@ensures(ret == a / d)\npub fn i32 f(i32 a, i32 d) { return a / d; }\n"),
+    ]
+    for name, src in def_ok:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--strict-cert", "--no-vc-cache"])
+        assert rc.returncode == 0, (name, "contract_check", rc.stdout, rc.stderr)
+        rv = run_still(td, f"{name}.wky", src, ["--vir-check"])
+        assert rv.returncode == 0, (name, "vir", rv.stdout, rv.stderr)
+
+    print("  [ok] Priority 2.4 unified vacuity & spec definedness (contract_check + --strict-cert + Vir)")
+
+
 def main():
     print("Running Phase 3 workflow/diagnostics/syntax suite...")
     with tempfile.TemporaryDirectory(prefix="wky-p3w-") as d:
@@ -427,6 +484,7 @@ def main():
         test_phase3_1_verify_all_and_inventory(td)
         test_phase3_3_bare_clauses_and_result(td)
         test_priority_2_3_evidence_inventory(td)
+        test_priority_2_4_unified_vacuity_and_definedness(td)
     print("Phase 3 workflow tests PASSED!")
 
 

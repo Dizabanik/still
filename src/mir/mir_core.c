@@ -138,6 +138,7 @@ MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view, int is_un
     s->is_view = is_view ? 1 : 0;
     s->is_unique = is_unique ? 1 : 0;
     s->struct_id = ++m->struct_count;
+    s->inv_ast_mode = -1;
     if (field_count) {
         s->fields = arena_alloc(m->arena, sizeof(*fields) * field_count);
         for (uint32_t i = 0; i < field_count; ++i) {
@@ -661,6 +662,7 @@ MirFunc *mir_add_func(MirModule *m, const char *name, MirType *ret_type, uint32_
     fn->name = name ? arena_strdup(m->arena, name) : "anon_fn";
     fn->ret_type = ret_type ? ret_type : mir_type_prim(m, MIR_TY_VOID);
     fn->line = line;
+    fn->contracts_ast_mode = -1;
     fn->next = m->funcs;
     m->funcs = fn;
     m->func_count++;
@@ -720,6 +722,7 @@ uint32_t mir_add_block(MirModule *m, MirFunc *fn, const char *label) {
     memset(b, 0, sizeof(*b));
     b->id = id;
     b->label = label ? arena_strdup(m->arena, label) : "bb";
+    b->loop_ast_mode = -1;
     return id;
 }
 

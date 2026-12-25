@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -1045,4 +1046,205 @@ WkyZ3Status wky_z3_check_smt(const char *smt_source,
     }
     snprintf(err_buf, err_cap, "z3 did not return unsat/sat (fail-closed): %.200s", out);
     return WKY_Z3_ERROR;
+}
+
+static char *dx_smt_to_arena(Arena *arena, const DxNode *n, const char *var_prefix,
+                             const DxSubst *substs, uint32_t subst_count,
+                             const DxSort *as_sort) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *f = open_memstream(&buf, &sz);
+    if (!f) return arena_strdup(arena, "false");
+    if (as_sort) dx_emit_smt_as(f, n, *as_sort, var_prefix, substs, subst_count);
+    else dx_emit_smt(f, n, var_prefix, substs, subst_count);
+    fclose(f);
+    char *out = arena_strdup(arena, buf ? buf : "false");
+    free(buf);
+    return out;
+}
+
+static char *dx_fmt_arena(Arena *arena, const char *fmt, ...) {
+    char stack[512];
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(stack, sizeof(stack), fmt, ap);
+    va_end(ap);
+    if (n < 0) { va_end(ap2); return arena_strdup(arena, ""); }
+    if ((size_t)n < sizeof(stack)) { va_end(ap2); return arena_strdup(arena, stack); }
+    char *buf = arena_alloc(arena, (size_t)n + 1);
+    vsnprintf(buf, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    return buf;
+}
+
+static void dx_push_def(Arena *arena, DxDefinedOb **arr, uint32_t *cnt, uint32_t *cap,
+                        const char *pred, const char *kind, const char *desc, const char *guard) {
+    if (*cnt == *cap) {
+        uint32_t nc = *cap ? *cap * 2 : 8;
+        DxDefinedOb *g = arena_alloc(arena, sizeof(*g) * nc);
+        if (*cnt) memcpy(g, *arr, sizeof(*g) * (*cnt));
+        *arr = g;
+        *cap = nc;
+    }
+    (*arr)[(*cnt)++] = (DxDefinedOb){
+        .smt_pred = pred, .kind = kind, .desc = desc,
+        .guard_smt = (guard && guard[0]) ? guard : "true"
+    };
+}
+
+static void dx_walk_definedness(Arena *arena, const DxNode *n,
+                                const char *var_prefix,
+                                const DxSubst *substs, uint32_t subst_count,
+                                const char *guard,
+                                DxDefinedOb **arr, uint32_t *cnt, uint32_t *cap) {
+    if (!n) return;
+    if (n->kind == DX_BINOP && n->op == DOP_AND) {
+        dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, guard, arr, cnt, cap);
+        char *ls = dx_smt_to_arena(arena, n->lhs, var_prefix, substs, subst_count, NULL);
+        char *rg = (!strcmp(guard, "true")) ? ls : dx_fmt_arena(arena, "(and %s %s)", guard, ls);
+        dx_walk_definedness(arena, n->rhs, var_prefix, substs, subst_count, rg, arr, cnt, cap);
+        return;
+    }
+    if (n->kind == DX_BINOP && n->op == DOP_OR) {
+        dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, guard, arr, cnt, cap);
+        char *ls = dx_smt_to_arena(arena, n->lhs, var_prefix, substs, subst_count, NULL);
+        char *n_ls = dx_fmt_arena(arena, "(not %s)", ls);
+        char *rg = (!strcmp(guard, "true")) ? n_ls : dx_fmt_arena(arena, "(and %s %s)", guard, n_ls);
+        dx_walk_definedness(arena, n->rhs, var_prefix, substs, subst_count, rg, arr, cnt, cap);
+        return;
+    }
+    if (n->lhs) dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, guard, arr, cnt, cap);
+    if (n->rhs) dx_walk_definedness(arena, n->rhs, var_prefix, substs, subst_count, guard, arr, cnt, cap);
+
+    if (n->kind == DX_BINOP && (n->op == DOP_DIV || n->op == DOP_MOD)) {
+        DxSort cs = effective_sort(n);
+        if (cs.kind == DX_SORT_INT) {
+            char *rs = dx_smt_to_arena(arena, n->rhs, var_prefix, substs, subst_count, &cs);
+            dx_push_def(arena, arr, cnt, cap,
+                        dx_fmt_arena(arena, "(distinct %s 0)", rs),
+                        "div0", "division/modulo divisor in specification may be zero", guard);
+        } else if (cs.kind == DX_SORT_BV) {
+            uint32_t w = cs.width ? cs.width : 64u;
+            char *rs = dx_smt_to_arena(arena, n->rhs, var_prefix, substs, subst_count, &cs);
+            dx_push_def(arena, arr, cnt, cap,
+                        dx_fmt_arena(arena, "(distinct %s (_ bv0 %u))", rs, w),
+                        "div0", "division/modulo divisor in specification may be zero", guard);
+            if (cs.is_signed) {
+                char *ls = dx_smt_to_arena(arena, n->lhs, var_prefix, substs, subst_count, &cs);
+                uint64_t imin = (w >= 64u) ? (1ULL << 63) : (1ULL << (w - 1u));
+                uint64_t neg1 = (w >= 64u) ? ~0ULL : ((1ULL << w) - 1ULL);
+                dx_push_def(arena, arr, cnt, cap,
+                            dx_fmt_arena(arena, "(not (and (= %s (_ bv%llu %u)) (= %s (_ bv%llu %u))))",
+                                         ls, (unsigned long long)imin, w,
+                                         rs, (unsigned long long)neg1, w),
+                            "div0", "signed INT_MIN / -1 or INT_MIN % -1 in specification may overflow", guard);
+            }
+        }
+    } else if (n->kind == DX_BINOP && (n->op == DOP_SHL || n->op == DOP_SHR)) {
+        DxSort ls = effective_sort(n->lhs);
+        DxSort rs = effective_sort(n->rhs);
+        uint32_t w = (ls.kind == DX_SORT_BV && ls.width) ? ls.width : 64u;
+        if (rs.kind == DX_SORT_INT) {
+            char *rs_s = dx_smt_to_arena(arena, n->rhs, var_prefix, substs, subst_count, &rs);
+            dx_push_def(arena, arr, cnt, cap,
+                        dx_fmt_arena(arena, "(and (<= 0 %s) (< %s %u))", rs_s, rs_s, w),
+                        "shift", "shift count in specification may be out of range", guard);
+        } else if (rs.kind == DX_SORT_BV) {
+            uint32_t rw = rs.width ? rs.width : 64u;
+            DxSort target = (ls.kind == DX_SORT_BV && ls.width > rw) ? ls : rs;
+            uint32_t tw = target.width ? target.width : 64u;
+            char *rs_s = dx_smt_to_arena(arena, n->rhs, var_prefix, substs, subst_count, &target);
+            dx_push_def(arena, arr, cnt, cap,
+                        dx_fmt_arena(arena, "(bvult %s (_ bv%u %u))", rs_s, w, tw),
+                        "shift", "shift count in specification may be >= bit width", guard);
+        }
+    } else if (n->kind == DX_INDEX) {
+        if (n->lhs && n->lhs->mir_type &&
+            n->lhs->mir_type->kind == MIR_TY_ARRAY && n->lhs->mir_type->array_len > 0) {
+            uint64_t len = n->lhs->mir_type->array_len;
+            DxSort is = effective_sort(n->rhs);
+            if (is.kind == DX_SORT_INT) {
+                char *is_s = dx_smt_to_arena(arena, n->rhs, var_prefix, substs, subst_count, &is);
+                dx_push_def(arena, arr, cnt, cap,
+                            dx_fmt_arena(arena, "(and (<= 0 %s) (< %s %llu))",
+                                         is_s, is_s, (unsigned long long)len),
+                            "bounds", "array index in specification may be out of bounds", guard);
+            } else {
+                DxSort idx64 = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                char *is_s = dx_smt_to_arena(arena, n->rhs, var_prefix, substs, subst_count, &idx64);
+                dx_push_def(arena, arr, cnt, cap,
+                            dx_fmt_arena(arena, "(bvult %s (_ bv%llu 64))",
+                                         is_s, (unsigned long long)len),
+                            "bounds", "array index in specification may be out of bounds", guard);
+            }
+        }
+    }
+}
+
+int dx_collect_definedness(Arena *arena, const DxNode *n,
+                           const char *var_prefix,
+                           const DxSubst *substs, uint32_t subst_count,
+                           const char *guard_smt,
+                           DxDefinedOb **obs_out, uint32_t *count_out) {
+    DxDefinedOb *arr = NULL;
+    uint32_t cnt = 0, cap = 0;
+    dx_walk_definedness(arena, n, var_prefix, substs, subst_count,
+                        (guard_smt && guard_smt[0]) ? guard_smt : "true",
+                        &arr, &cnt, &cap);
+    if (obs_out) *obs_out = arr;
+    if (count_out) *count_out = cnt;
+    return 1;
+}
+
+int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
+                              int force_math_int, char *err_buf, size_t err_cap) {
+    if (!fn) return 1;
+    int mode = force_math_int ? 1 : 0;
+    if (fn->contracts_ast_mode == mode) return 1;
+    uint32_t pc = fn->param_count;
+    DxVar *pvars = pc ? arena_alloc(arena, sizeof(*pvars) * pc) : NULL;
+    uint32_t dx_pc = 0;
+    for (uint32_t i = 0; i < pc; ++i) {
+        DxSort s;
+        if (!dx_sort_from_mir_type(fn->params[i].type, force_math_int, &s)) continue;
+        pvars[dx_pc++] = (DxVar){
+            .name = fn->params[i].name,
+            .sort = s,
+            .mir_type = fn->params[i].type
+        };
+    }
+    DxSort ret_sort = force_math_int
+                          ? (DxSort){ .kind = DX_SORT_INT }
+                          : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+    if (fn->ret_type && fn->ret_type->kind != MIR_TY_VOID)
+        (void)dx_sort_from_mir_type(fn->ret_type, force_math_int, &ret_sort);
+    DxVar *qvars = arena_alloc(arena, sizeof(*qvars) * (dx_pc + 1u));
+    if (dx_pc) memcpy(qvars, pvars, sizeof(*qvars) * dx_pc);
+    qvars[dx_pc] = (DxVar){ .name = "ret", .sort = ret_sort, .mir_type = fn->ret_type };
+
+    DxNode *req_n = NULL, *ens_n = NULL, *ok_n = NULL, *err_n = NULL;
+    int esc = 0;
+    if (fn->requires_expr && fn->requires_expr[0] &&
+        !dx_parse_and_check(arena, mod, fn->requires_expr, pvars, dx_pc,
+                            force_math_int, 0, 1, &req_n, NULL, &esc, err_buf, err_cap))
+        return 0;
+    if (fn->ensures_expr && fn->ensures_expr[0] &&
+        !dx_parse_and_check(arena, mod, fn->ensures_expr, qvars, dx_pc + 1u,
+                            force_math_int, 0, 1, &ens_n, NULL, &esc, err_buf, err_cap))
+        return 0;
+    if (fn->ensures_ok_expr && fn->ensures_ok_expr[0] &&
+        !dx_parse_and_check(arena, mod, fn->ensures_ok_expr, qvars, dx_pc + 1u,
+                            force_math_int, 0, 1, &ok_n, NULL, &esc, err_buf, err_cap))
+        return 0;
+    if (fn->ensures_err_expr && fn->ensures_err_expr[0] &&
+        !dx_parse_and_check(arena, mod, fn->ensures_err_expr, qvars, dx_pc + 1u,
+                            force_math_int, 0, 1, &err_n, NULL, &esc, err_buf, err_cap))
+        return 0;
+    fn->req_ast = req_n;
+    fn->ens_ast = ens_n;
+    fn->ens_ok_ast = ok_n;
+    fn->ens_err_ast = err_n;
+    fn->contracts_ast_mode = mode;
+    return 1;
 }

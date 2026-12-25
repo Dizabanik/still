@@ -786,11 +786,22 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
     if (fn->requires_expr && fn->requires_expr[0]) {
         DxVar *rv = NULL; DxSubst *rs = NULL; uint32_t rvc = 0, rsc = 0;
         build_env_subst(arena, fn, entry_vals, 0, NULL, 0, NULL, mode, &rv, &rvc, &rs, &rsc);
-        DxNode *req = NULL; int esc = 0;
-        if (!dx_parse_and_check(arena, mod, fn->requires_expr, rv, rvc,
-                                mode == VIR_ARITH_MATH_INT, 0, 1, &req, NULL, &esc, err_buf, err_cap)) {
+        DxNode *req = (fn->contracts_ast_mode == (mode == VIR_ARITH_MATH_INT) && fn->req_ast)
+                          ? fn->req_ast : NULL;
+        int esc = 0;
+        if (!req && !dx_parse_and_check(arena, mod, fn->requires_expr, rv, rvc,
+                                        mode == VIR_ARITH_MATH_INT, 0, 1, &req, NULL, &esc, err_buf, err_cap)) {
             free(decls.items); free(obs.items);
             return 0;
+        }
+        DxDefinedOb *rdefs = NULL; uint32_t rdcnt = 0;
+        dx_collect_definedness(arena, req, "v_", rs, rsc, "true", &rdefs, &rdcnt);
+        for (uint32_t di = 0; di < rdcnt; ++di) {
+            VirObKind dk = !strcmp(rdefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                         : (!strcmp(rdefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+            add_ob(arena, &obs, fn, mir_sha, 0, 1000u + di, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+                   fn->line, fn->col, dk, vir_fmt(arena, "req_def=%u", di),
+                   rdefs[di].guard_smt, entry_vals, entry_vals, rdefs[di].smt_pred, VIR_ASSUME_NONE);
         }
         strarr_push(&decls, vir_fmt(arena, "(assert %s)", vir_dx_to_str(arena, req, rs, rsc)));
     }
@@ -906,6 +917,17 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             if (!dx_parse_and_check(arena, mod, lp->inv_expr, iv, ivc,
                                     mode == VIR_ARITH_MATH_INT, 0, 1, &inv_n, NULL, &esc, err_buf, err_cap)) {
                 free(decls.items); free(obs.items); return 0;
+            }
+            DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
+            dx_collect_definedness(arena, inv_n, "v_", is, isc, "true", &ldefs, &ldcnt);
+            for (uint32_t di = 0; di < ldcnt; ++di) {
+                VirObKind dk = !strcmp(ldefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                             : (!strcmp(ldefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
+                                      ? pc : vir_fmt(arena, "(and %s %s)", pc, ldefs[di].guard_smt);
+                add_ob(arena, &obs, fn, mir_sha, bi, 500u + di, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+                       blk->term.line, blk->term.col, dk, vir_fmt(arena, "inv_def=%u", di),
+                       gpc, entry_vals, vals, ldefs[di].smt_pred, pc_assume);
             }
             add_ob(arena, &obs, fn, mir_sha, bi, 0, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
                    blk->term.line, blk->term.col, VIR_OB_INV_INIT, lp->inv_expr, pc,
@@ -1395,10 +1417,23 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
                 build_env_subst(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, mode, &ev, &evc, &es, &esc);
-                DxNode *ens = NULL; int esc_err = 0;
-                if (!dx_parse_and_check(arena, mod, fn->ensures_expr, ev, evc,
-                                        mode == VIR_ARITH_MATH_INT, 0, 1, &ens, NULL, &esc_err, err_buf, err_cap)) {
+                DxNode *ens = (fn->contracts_ast_mode == (mode == VIR_ARITH_MATH_INT) && fn->ens_ast)
+                                  ? fn->ens_ast : NULL;
+                int esc_err = 0;
+                if (!ens && !dx_parse_and_check(arena, mod, fn->ensures_expr, ev, evc,
+                                                mode == VIR_ARITH_MATH_INT, 0, 1, &ens, NULL, &esc_err, err_buf, err_cap)) {
                     free(decls.items); free(obs.items); return 0;
+                }
+                DxDefinedOb *edefs = NULL; uint32_t edcnt = 0;
+                dx_collect_definedness(arena, ens, "v_", es, esc, "true", &edefs, &edcnt);
+                for (uint32_t di = 0; di < edcnt; ++di) {
+                    VirObKind dk = !strcmp(edefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                                 : (!strcmp(edefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                    const char *gpc = (!strcmp(edefs[di].guard_smt, "true"))
+                                          ? pc : vir_fmt(arena, "(and %s %s)", pc, edefs[di].guard_smt);
+                    add_ob(arena, &obs, fn, mir_sha, bi, blk->inst_count + 100u + di, MIR_OP_NOP, MIR_BIN_ADD,
+                           0, 0, t->line, t->col, dk, vir_fmt(arena, "ens_def=%u", di),
+                           gpc, entry_vals, vals, edefs[di].smt_pred, pc_assume);
                 }
                 const char *opsig = valid_ret ? vir_fmt(arena, "ret=%s", rsym) : "ret=void";
                 add_ob(arena, &obs, fn, mir_sha, bi, blk->inst_count, MIR_OP_NOP, MIR_BIN_ADD,
@@ -1724,6 +1759,25 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
     }
 
     VirObVec exp = {0};
+    if (fn->requires_expr && fn->requires_expr[0]) {
+        DxVar *rv = NULL; DxSubst *rs = NULL; uint32_t rvc = 0, rsc = 0;
+        build_env_subst(arena, fn, entry_env, 0, NULL, 0, NULL, mode, &rv, &rvc, &rs, &rsc);
+        DxNode *req = (fn->contracts_ast_mode == (mode == VIR_ARITH_MATH_INT) && fn->req_ast)
+                          ? fn->req_ast : NULL;
+        int esc = 0;
+        if (!req && !dx_parse_and_check(arena, mod, fn->requires_expr, rv, rvc,
+                                        mode == VIR_ARITH_MATH_INT, 0, 1, &req, NULL, &esc, err_buf, err_cap))
+            return 0;
+        DxDefinedOb *rdefs = NULL; uint32_t rdcnt = 0;
+        dx_collect_definedness(arena, req, "v_", rs, rsc, "true", &rdefs, &rdcnt);
+        for (uint32_t di = 0; di < rdcnt; ++di) {
+            VirObKind dk = !strcmp(rdefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                         : (!strcmp(rdefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+            add_ob(arena, &exp, fn, mir_sha, 0, 1000u + di, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+                   fn->line, fn->col, dk, vir_fmt(arena, "req_def=%u", di),
+                   rdefs[di].guard_smt, entry_env, entry_env, rdefs[di].smt_pred, VIR_ASSUME_NONE);
+        }
+    }
     if (!depth_acyclic && fn->assurance.max_depth > 0 && fn_entry_dec) {
         unsigned long long kb = fn->assurance.max_depth;
         const char *pred = (mode == VIR_ARITH_MATH_INT)
@@ -1791,6 +1845,17 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             if (!dx_parse_and_check(arena, mod, lp->inv_expr, iv, ivc,
                                     mode == VIR_ARITH_MATH_INT, 0, 1, &in_, NULL, &esc, err_buf, err_cap)) {
                 free(exp.items); return 0;
+            }
+            DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0;
+            dx_collect_definedness(arena, in_, "v_", is, isc, "true", &ldefs, &ldcnt);
+            for (uint32_t di = 0; di < ldcnt; ++di) {
+                VirObKind dk = !strcmp(ldefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                             : (!strcmp(ldefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                const char *gpc = (!strcmp(ldefs[di].guard_smt, "true"))
+                                      ? pc : vir_fmt(arena, "(and %s %s)", pc, ldefs[di].guard_smt);
+                add_ob(arena, &exp, fn, mir_sha, bi, 500u + di, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+                       blk->term.line, blk->term.col, dk, vir_fmt(arena, "inv_def=%u", di),
+                       gpc, entry_env, env, ldefs[di].smt_pred, assume);
             }
             add_ob(arena, &exp, fn, mir_sha, bi, 0, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
                    blk->term.line, blk->term.col, VIR_OB_INV_INIT, lp->inv_expr, pc,
@@ -2061,10 +2126,23 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
                 build_env_subst(arena, fn, entry_env, 0, rsym, vr, post_syms, mode, &ev, &evc, &es, &esc);
-                DxNode *ens = NULL; int esc_err = 0;
-                if (!dx_parse_and_check(arena, mod, fn->ensures_expr, ev, evc,
-                                        mode == VIR_ARITH_MATH_INT, 0, 1, &ens, NULL, &esc_err, err_buf, err_cap)) {
+                DxNode *ens = (fn->contracts_ast_mode == (mode == VIR_ARITH_MATH_INT) && fn->ens_ast)
+                                  ? fn->ens_ast : NULL;
+                int esc_err = 0;
+                if (!ens && !dx_parse_and_check(arena, mod, fn->ensures_expr, ev, evc,
+                                                mode == VIR_ARITH_MATH_INT, 0, 1, &ens, NULL, &esc_err, err_buf, err_cap)) {
                     free(exp.items); return 0;
+                }
+                DxDefinedOb *edefs = NULL; uint32_t edcnt = 0;
+                dx_collect_definedness(arena, ens, "v_", es, esc, "true", &edefs, &edcnt);
+                for (uint32_t di = 0; di < edcnt; ++di) {
+                    VirObKind dk = !strcmp(edefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                                 : (!strcmp(edefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                    const char *gpc = (!strcmp(edefs[di].guard_smt, "true"))
+                                          ? pc : vir_fmt(arena, "(and %s %s)", pc, edefs[di].guard_smt);
+                    add_ob(arena, &exp, fn, mir_sha, bi, blk->inst_count + 100u + di, MIR_OP_NOP, MIR_BIN_ADD,
+                           0, 0, t->line, t->col, dk, vir_fmt(arena, "ens_def=%u", di),
+                           gpc, entry_env, env, edefs[di].smt_pred, assume);
                 }
                 add_ob(arena, &exp, fn, mir_sha, bi, blk->inst_count, MIR_OP_NOP, MIR_BIN_ADD,
                        vr ? env[t->ret_path.root_local].width : 0,
@@ -2319,7 +2397,10 @@ char *vir_emit_smt2_obligation(Arena *arena, const VirFunc *vf, const VirObligat
     if (!f) return arena_strdup(arena, "");
     fprintf(f, "(set-logic %s)\n",
             vf->mode == VIR_ARITH_MATH_INT ? "QF_LIA" : (vf->uses_arrays ? "QF_ABV" : "QF_BV"));
-    for (uint32_t i = 0; i < vf->decl_count; ++i)
+    uint32_t dlim = vf->decl_count;
+    if (ob->assumption_mask == VIR_ASSUME_NONE && ob->inst_idx >= 1000u && vf->req_decl_count > 0)
+        dlim = vf->req_decl_count - 1u; /* check @requires definedness BEFORE asserting @requires */
+    for (uint32_t i = 0; i < dlim; ++i)
         fprintf(f, "%s\n", vf->decls[i]);
     fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n", ob->path_cond, ob->predicate);
     fclose(f);

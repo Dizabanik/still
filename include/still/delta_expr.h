@@ -116,6 +116,28 @@ void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
 void dx_collect_all_refs(const DxNode *n, const char **out_names,
                          uint32_t *count, uint32_t max);
 
+typedef struct {
+    const char *smt_pred;       /* required well-definedness predicate */
+    const char *kind;           /* "div0" | "shift" | "bounds" */
+    const char *desc;           /* human-readable description */
+    const char *guard_smt;      /* short-circuit guard under which pred must hold */
+} DxDefinedOb;
+
+/* Collect well-definedness proof obligations for partial specification operations
+ * (division/modulo by zero, signed INT_MIN/-1, shift >= bitwidth, fixed-array OOB)
+ * respecting short-circuit `&&` / `||` guards. Returns 1 on success. */
+int dx_collect_definedness(Arena *arena, const DxNode *n,
+                           const char *var_prefix,
+                           const DxSubst *substs, uint32_t subst_count,
+                           const char *guard_smt,
+                           DxDefinedOb **obs_out, uint32_t *count_out);
+
+/* Compile and cache canonical typed DxNode* contract ASTs onto MirFunc
+ * (`req_ast`, `ens_ast`, `ens_ok_ast`, `ens_err_ast`) once per arithmetic mode
+ * (0 = fixed-width BV, 1 = math_int). Returns 1 on success. */
+int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
+                              int force_math_int, char *err_buf, size_t err_cap);
+
 /* Launch Z3 (`z3 -T:10 -smt2`) on `smt_source`. Fail-closed on error/unknown/timeout. */
 WkyZ3Status wky_z3_check_smt(const char *smt_source,
                              char *counterexample, size_t ce_cap,

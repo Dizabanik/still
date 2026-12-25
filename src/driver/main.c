@@ -1302,6 +1302,7 @@ int main(int argc, char **argv) {
 			if (fn->name && strcmp(fn->name, "__wky_globals_init") == 0) continue;
 			VirFunc vf = {0};
 			char verr[1024] = "";
+			(void)dx_compile_func_contracts(&a, mir, fn, vmode == VIR_ARITH_MATH_INT, verr, sizeof(verr));
 			if (!vir_verify_func_strict(&a, mir, fn, vmode, cpc_sig_path, &vf, verr, sizeof(verr))) {
 				for (MirFunc *rf = mir->funcs; rf; rf = rf->next) {
 					rf->depth_bound_proved = 0;

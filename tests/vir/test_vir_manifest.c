@@ -66,12 +66,12 @@ int main(void) {
     char err[512] = "";
     VirFunc vf = {0};
     assert(vir_lower_func(&arena, mod, fn, VIR_ARITH_BV, &vf, err, sizeof(err)));
-    assert(vf.ob_count == 3); /* div0 + int_min_div + ensures */
+    assert(vf.ob_count == 5); /* div0 + int_min_div + 2x @ensures(a/b) definedness + ensures */
 
     VirObligation *exp = NULL;
     uint32_t exp_cnt = 0;
     assert(vir_extract_expected_obligations(&arena, mod, fn, VIR_ARITH_BV, &exp, &exp_cnt, err, sizeof(err)));
-    assert(exp_cnt == 3);
+    assert(exp_cnt == 5);
 
     /* 0. Baseline valid manifest accepted (both pre-discharge and post-discharge). */
     assert(vir_validate_manifest(exp, exp_cnt, vf.obs, vf.ob_count, vf.mir_sha256, 0, err, sizeof(err)) == VIR_VAL_OK);

@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 14u
+#define WKY_MIR_CHECKER_VERSION 15u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -29,6 +29,7 @@ typedef struct MirOrigin MirOrigin;
 typedef struct MirOriginSet MirOriginSet;
 typedef struct MirDiagnostic MirDiagnostic;
 typedef struct MirDiagList MirDiagList;
+typedef struct DxNode DxNode;
 
 /* --- Access modes & origins --- */
 typedef enum {
@@ -121,6 +122,8 @@ struct MirStruct {
     int is_view;                /* strictly read-only origin-bearing aggregate */
     int is_unique;              /* `unique struct` / `resource struct`: move-only deterministic ownership */
     const char *inv_expr;       /* optional `@inv(...)` refined-type invariant */
+    DxNode *inv_ast;            /* canonical typed invariant AST */
+    int inv_ast_mode;           /* -1 uncompiled, 0 BV, 1 math_int */
     int is_opaque;              /* opaque handle module */
     int is_c_layout;
     int is_packed;
@@ -474,6 +477,9 @@ struct MirBlock {
     const char *label;
     const char *loop_invariant_expr;
     const char *loop_decreases_expr;
+    DxNode *loop_inv_ast;       /* canonical typed loop invariant AST */
+    DxNode *loop_dec_ast;       /* canonical typed loop decreases AST */
+    int loop_ast_mode;          /* -1 uncompiled, 0 BV, 1 math_int */
     MirInst *insts;
     uint32_t inst_count;
     uint32_t inst_cap;
@@ -566,6 +572,12 @@ struct MirFunc {
     const char *inv_expr;
     const char *decreases_expr;
     const char *unique_mod_expr; /* "OkEq" or observer expr over `ret` */
+    /* Canonical typed contract ASTs compiled once per arithmetic mode. */
+    DxNode *req_ast;
+    DxNode *ens_ast;
+    DxNode *ens_ok_ast;
+    DxNode *ens_err_ast;
+    int contracts_ast_mode;     /* -1 uncompiled, 0 BV, 1 math_int */
     WkyFuncEvidence evidence;   /* per-property verification evidence (replaces sole is_verified) */
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */
     /* Per-function inferred/verified facts for diagnostics */
