@@ -1,0 +1,8 @@
+{
+  "kind": "run",
+  "optimizations": [0, 2, 3],
+  "flags": ["--no-vc-cache", "--bounds-check=safe"],
+  "stdout": "6\n",
+  "stderr": "",
+  "exit": 0
+}

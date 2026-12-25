@@ -1,0 +1,10 @@
+fn void swap_pair(mut u32 a, mut u32 b) {
+    u32 t = a;
+    a = b;
+    b = t;
+}
+pub fn i32 main() {
+    u32 x = 1;
+    swap_pair(mut x, mut x);
+    return 0;
+}

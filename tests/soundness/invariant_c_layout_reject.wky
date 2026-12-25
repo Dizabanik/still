@@ -1,0 +1,7 @@
+@inv(v <= 4)
+@c_layout
+struct RawInv { u64 v; }
+pub fn i32 main() {
+    RawInv r = { v: 1 };
+    return (i32)r.v;
+}

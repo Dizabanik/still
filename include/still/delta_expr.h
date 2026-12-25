@@ -14,7 +14,8 @@ typedef enum {
     DX_SORT_BOOL,
     DX_SORT_BV,
     DX_SORT_INT,
-    DX_SORT_LIT_INT
+    DX_SORT_LIT_INT,
+    DX_SORT_FLOAT
 } DxSortKind;
 
 typedef struct {
@@ -104,6 +105,15 @@ void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
 /* Emit `n` coerced to `target` sort (handles BV width widening and literal coercion). */
 void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_prefix,
                     const DxSubst *substs, uint32_t subst_count);
+
+/* Emit `n` as a 66-bit signed bit-vector for well-founded @decreases(...) termination
+ * measures without unsigned/signed wraparound on `+`/`-`. */
+void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
+                           const DxSubst *substs, uint32_t subst_count);
+
+/* Collect every variable/field reference name (`DX_VAR.name` or `DX_FIELD.flat_sym`) in `n`. */
+void dx_collect_all_refs(const DxNode *n, const char **out_names,
+                         uint32_t *count, uint32_t max);
 
 /* Launch Z3 (`z3 -T:10 -smt2`) on `smt_source`. Fail-closed on error/unknown/timeout. */
 WkyZ3Status wky_z3_check_smt(const char *smt_source,

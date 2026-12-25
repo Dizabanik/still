@@ -1,0 +1,4 @@
+@boundary
+@decreases(n)
+pub fn u32 up(u32 n) { return up(n | 1); }
+pub fn i32 main() { return 0; }

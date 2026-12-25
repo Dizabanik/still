@@ -55,6 +55,7 @@ typedef struct {
     uint32_t insn_count;
     uint32_t insn_cap;
     int has_trap;
+    int has_precond_trap;
     const char *trap_detail;
     int has_dyn_alloca;
     int has_indirect;
@@ -73,6 +74,11 @@ static char *trim_s(char *s) {
     size_t n = strlen(s);
     while (n && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
     return s;
+}
+
+static int is_precond_trap_callee(const char *sym) {
+    if (!sym) return 0;
+    return !strcmp(sym, "__wky_precond_trap") || !strcmp(sym, "___wky_precond_trap");
 }
 
 static int is_trap_callee(const char *sym) {
@@ -1504,6 +1510,8 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             if (is_trap_callee(rtgt)) {
                 cur->has_trap = 1;
                 cur->trap_detail = rtgt;
+            } else if (is_precond_trap_callee(rtgt)) {
+                cur->has_precond_trap = 1;
             } else if (is_ct_unsafe_helper(rtgt)) {
                 cur->has_ct_viol = 1;
                 cur->ct_detail = rtgt;
@@ -1610,6 +1618,8 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                     if (is_trap_callee(tgt)) {
                         cur->has_trap = 1;
                         cur->trap_detail = tgt;
+                    } else if (is_precond_trap_callee(tgt)) {
+                        cur->has_precond_trap = 1;
                     } else if (is_ct_unsafe_helper(tgt)) {
                         cur->has_ct_viol = 1;
                         cur->ct_detail = tgt;
@@ -1710,6 +1720,8 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                         if (is_trap_callee(tgt)) {
                             cur->has_trap = 1;
                             cur->trap_detail = tgt;
+                        } else if (is_precond_trap_callee(tgt)) {
+                            cur->has_precond_trap = 1;
                         } else if (is_ct_unsafe_helper(tgt)) {
                             cur->has_ct_viol = 1;
                             cur->ct_detail = tgt;
@@ -1750,7 +1762,23 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
 
     for (uint32_t i = 0; i < fc; ++i) {
         AsmFunc *af = &funcs[i];
-        const MirFunc *mf = mir ? mir_find_func(mir, af->name) : NULL;
+        int is_proven_sym = (strncmp(af->name, "__wky_proven_", 13) == 0) ||
+                            (strncmp(af->name, "___wky_proven_", 14) == 0);
+        const char *base_name = (strncmp(af->name, "___wky_proven_", 14) == 0) ? af->name + 14
+                              : (strncmp(af->name, "__wky_proven_", 13) == 0)  ? af->name + 13
+                              : af->name;
+        const MirFunc *mf = mir ? mir_find_func(mir, base_name) : NULL;
+        int has_inv_param = 0;
+        if (mir && mf) {
+            for (uint32_t pi = 0; pi < mf->param_count; ++pi) {
+                if (mf->params[pi].mode != MIR_MODE_OUT && mir_type_has_inv(mir, mf->params[pi].type)) {
+                    has_inv_param = 1;
+                    break;
+                }
+            }
+        }
+        int allows_precond_trap = (!is_proven_sym && mf &&
+                                   ((mf->requires_expr && mf->requires_expr[0]) || has_inv_param));
         int must_check_trap = mir ? (mf && (mf->assurance.is_boundary || mf->assurance.is_no_abort)) : 1;
         int must_check_ct = check_ct_all || (mf && mf->assurance.is_secret);
         uint64_t limit = (mf && mf->assurance.max_stack_bytes) ? mf->assurance.max_stack_bytes : default_max_stack;
@@ -1759,10 +1787,10 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
         if (!must_check_trap && !must_check_ct) continue;
         checked++;
 
-        if (must_check_trap && af->has_trap) {
+        if (must_check_trap && (af->has_trap || (af->has_precond_trap && !allows_precond_trap))) {
             snprintf(err_buf, err_cap,
                      "asm-gate: '%s' contains reachable trap '%s' (forbidden under @no_abort)",
-                     af->name, af->trap_detail ? af->trap_detail : "trap");
+                     af->name, af->has_trap ? (af->trap_detail ? af->trap_detail : "trap") : "__wky_precond_trap");
             return asm_enrich_fail(mir, mf, af, report_out, WKY_ASM_TRAP_FOUND,
                                    "prove safety via --verify-contracts / @requires(...) so trap elision removes the trap",
                                    err_buf, err_cap);

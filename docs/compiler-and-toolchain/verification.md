@@ -163,11 +163,34 @@ Combine both flags to include other annotated functions. An explicit
 MIR artifact command such as `--emit-mir-ir` needs `--verify-contracts`
 if you also want to prove those contracts.
 
-The checker can mark particular operations as proved trap-free. LLVM
-lowering can use those facts to omit the associated checks.
-`--draft` keeps these checks during development and skips automatic body
-contract checking. The MIR safety verifier still runs. Strict mode
-rejects `--draft`.
+The checker can mark particular operations as proved trap-free
+(`MIR_INSN_PROVED_TRAP_FREE`) and call sites as having proved callee
+preconditions (`MIR_INSN_PROVED_REQUIRES`). LLVM lowering can use those
+facts to omit the associated runtime checks inside the private
+`__wky_proven_<name>` body. Exported, address-taken, and unproved callers
+enter the public `<name>` wrapper, which checks runtime-evaluable
+`@requires(...)` and non-`out` struct `@inv(...)` constraints (trapping
+deterministically with `SIGABRT` on violation) before tail-calling
+`__wky_proven_<name>`. Functions whose preconditions or parameter
+invariants are not runtime-evaluable keep all runtime traps intact if
+exported or address-taken. `--draft` keeps all runtime checks during
+development and skips automatic body contract checking. The MIR safety
+verifier still runs. Strict mode rejects `--draft`.
+
+## Assumption source audit
+
+Every assumption emitted into the contract verifier's SMT-LIB2 `QF_UFBV`
+queries comes from one of the sources below:
+
+| Assumption source | Where enforced | Notes |
+| --- | --- | --- |
+| Entry `@requires(...)` | Checked at every verified caller and at the runtime `<name>` entry wrapper | External C callers and indirect callbacks cannot bypass runtime-evaluable preconditions; non-runtime-evaluable preconditions disable trap elision on exported/address-taken functions. |
+| Callee `@ensures(...)` (including `post(...)`) | Verified when checking the callee body; suppressed if recursion termination fails | Never assumed across an unproved recursive edge, preventing circular self-proofs. |
+| Struct `@inv(...)` | Checked at `MIR_OP_FINISH_STRUCT`, `MIR_OP_GLOBAL_STORE`, `MIR_OP_CALL`, loop entry/back-edge, and return/fault exits | Non-opaque `@c_layout`/`@c_union` structs with `@inv` are rejected; opaque `@c_layout` handles keep `@inv` as an abstract boundary contract. |
+| Branch conditions and loop bounds | Path-condition definitions derived from `MIR_TERM_COND_BR` and canonical counted `for` loops | Inductive loops require explicit `@invariant(...)` (and `@decreases(...)` under `@total`); unannotated loops fail closed inside verified functions. |
+| Unsigned remainder bound (`bvurem`) | Emitted as `(assert (=> (distinct b 0) (bvult (bvurem a b) b)))` | Standard Euclidean remainder tautology (`BitVec.umod_lt` in Lean stdlib), avoiding 32/64-bit divider bit-blasting timeouts (e.g. `gcd`). |
+| `MIR_OP_ASSUME` | Internal MIR marker only | Not exposed as a user source construct. |
+| `extern`, `unsafe`, `@asm_verified`, `@draft` | Rejected under `@no_abort` / `@total` / `--strict-cert` unless audited | See the [MIR opcode coverage matrix](coverage-matrix.md) for all 56 opcodes. |
 
 ### Inspect or repeat a solver check
 

@@ -1,0 +1,5 @@
+@boundary
+pub fn u32 oob([4]u32 a, u64 i) {
+    return a[i];
+}
+pub fn i32 main() { return 0; }

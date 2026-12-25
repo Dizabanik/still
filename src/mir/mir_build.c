@@ -1595,7 +1595,7 @@ static uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_
                 }
             }
         }
-        if (ms->destructor) {
+        if (ms->destructor || mir_struct_has_inv(ctx->mod, ms)) {
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_FINISH_STRUCT, .line = line, .dst_local = MIR_NO_LOCAL,
                 .has_src_path = 1, .src_path = mir_path_local(dst)
@@ -3997,6 +3997,12 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         uint32_t hdr = mir_add_block(ctx->mod, ctx->fn, "while_hdr");
         uint32_t body = mir_add_block(ctx->mod, ctx->fn, "while_body");
         uint32_t exit_bb = mir_add_block(ctx->mod, ctx->fn, "while_exit");
+        if (n->data.while_stmt.invariant_expr)
+            ctx->fn->blocks[hdr].loop_invariant_expr =
+                arena_strdup(ctx->arena, n->data.while_stmt.invariant_expr);
+        if (n->data.while_stmt.decreases_expr)
+            ctx->fn->blocks[hdr].loop_decreases_expr =
+                arena_strdup(ctx->arena, n->data.while_stmt.decreases_expr);
         ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
         ctx->cur_bb = hdr;
         uint32_t cond_raw = lower_expr(ctx, n->data.while_stmt.cond);
@@ -4051,6 +4057,12 @@ static void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         uint32_t body = mir_add_block(ctx->mod, ctx->fn, "for_body");
         uint32_t step = mir_add_block(ctx->mod, ctx->fn, "for_step");
         uint32_t exit_bb = mir_add_block(ctx->mod, ctx->fn, "for_exit");
+        if (n->data.for_stmt.invariant_expr)
+            ctx->fn->blocks[hdr].loop_invariant_expr =
+                arena_strdup(ctx->arena, n->data.for_stmt.invariant_expr);
+        if (n->data.for_stmt.decreases_expr)
+            ctx->fn->blocks[hdr].loop_decreases_expr =
+                arena_strdup(ctx->arena, n->data.for_stmt.decreases_expr);
         if (ind_name) {
             uint32_t ind_id = lookup_local(ctx, ind_name);
             if (ind_id != MIR_NO_LOCAL)

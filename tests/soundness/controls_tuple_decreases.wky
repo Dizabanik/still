@@ -1,0 +1,14 @@
+@boundary
+@requires(m <= 3 && n <= 4)
+@ensures(ret <= m * 5 + n)
+@decreases(m, n)
+pub fn u32 lex_down(u32 m, u32 n) {
+    if (m == 0 && n == 0) { return 0; }
+    if (n == 0) { return 1 + lex_down(m - 1, 4); }
+    return 1 + lex_down(m, n - 1);
+}
+pub fn i32 main() {
+    u32 r = lex_down(2, 3);
+    println("{r}");
+    return 0;
+}

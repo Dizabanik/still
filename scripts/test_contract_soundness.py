@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""Adversarial soundness & completeness tests for Whisky's contract verifier:
+  1. Unverified callers calling @requires(...) + @no_abort callees (and &fn bypass)
+  2. Transitive @no_abort and @total across helpers, externs, and indirect calls
+  3. Caller using callee's post(c) guarantee on mut/out scalar & struct arguments
+  4. Direct & mutual recursion soundness and well-founded @decreases(...)
+  5. @total termination enforcement (including standalone @total without @boundary)
+  6. Inductive while/for/nested loops with @invariant(...) and @decreases(...)
+  7. Floating-point (f32/f64) parameters/ops in @no_abort functions + checked vs lossy casts
+"""
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+STILL = Path(sys.argv[1]).resolve()
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def build_env():
+    env = os.environ.copy()
+    extra = [
+        str(ROOT / "third_party" / "cvc5" / "build" / "bin"),
+        str(ROOT / "third_party" / "ethos" / "build" / "src"),
+        str(ROOT / "third_party" / "carcara" / "target" / "release"),
+    ]
+    env["PATH"] = ":".join(extra + [env.get("PATH", "")])
+    return env
+
+
+ENV = build_env()
+HAS_STRICT_CERT = bool(shutil.which("cvc5", path=ENV["PATH"]) and shutil.which("ethos", path=ENV["PATH"]))
+
+
+def run_still(td: Path, name: str, src: str, flags: list[str]) -> subprocess.CompletedProcess:
+    p = td / name
+    p.write_text(src)
+    return subprocess.run(
+        [str(STILL), "--no-vc-cache"] + flags + [str(p)],
+        capture_output=True, text=True, env=ENV,
+    )
+
+
+def compile_and_run(td: Path, name: str, src: str, extra_flags: list[str] | None = None) -> subprocess.CompletedProcess:
+    p = td / name
+    p.write_text(src)
+    out = td / (p.stem + ".bin")
+    flags = ["--no-vc-cache", "-o", str(out)] + (extra_flags or [])
+    r = subprocess.run([str(STILL)] + flags + [str(p)], capture_output=True, text=True, env=ENV)
+    assert r.returncode == 0, f"compile failed for {name}:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    run = subprocess.run([str(out)], capture_output=True, text=True)
+    assert run.returncode == 0, f"runtime failed for {name} (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
+    return run
+
+
+def test_unchecked_callers_and_requires(td: Path):
+    # 1a. Exact repro: unannotated main() calling @requires(i < 4) @no_abort get(100000000)
+    bad_main = """
+@requires(i < 4)
+@no_abort
+pub fn u32 get(u64 i) {
+    [4]u32 a = {1, 2, 3, 4};
+    return a[i];
+}
+pub fn i32 main() {
+    u32 v = get(100000000);
+    println("{v}");
+    return 0;
+}
+"""
+    for flags in [["--check"], ["--verify-contracts"], ["-o", str(td / "bad_main.bin")]]:
+        r = run_still(td, "bad_main.wky", bad_main, flags)
+        assert r.returncode != 0 and "@requires(i < 4)" in r.stderr, (flags, r.stdout, r.stderr)
+
+    # 1b. Unguarded variable passed from unannotated helper
+    bad_var = """
+@requires(i < 4)
+@no_abort
+pub fn u32 get(u64 i) {
+    [4]u32 a = {1, 2, 3, 4};
+    return a[i];
+}
+pub fn u32 call_unchecked(u64 idx) { return get(idx); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "bad_var.wky", bad_var, ["--check"])
+    assert r.returncode != 0 and "@requires(i < 4)" in r.stderr, r.stderr
+
+    # 1c. Taking function pointer `&get` routes through the checked entry wrapper!
+    #     Valid arg succeeds; out-of-domain arg traps deterministically with SIGABRT.
+    #     Note: calling a callback requires `unsafe` in Whisky, and `@no_abort` rejects indirect calls.
+    fnptr_checked = """
+@requires(i < 4)
+@no_abort
+pub fn u32 get(u64 i) {
+    [4]u32 a = {10, 20, 30, 40};
+    return a[i];
+}
+pub fn u32 via_fp(u64 x) {
+    callback<u32, u64> fp = &get;
+    unsafe { return fp(x); }
+}
+"""
+    p_fp = td / "fnptr_checked.wky"
+    p_fp.write_text(fnptr_checked)
+    obj_fp = td / "fnptr_checked.o"
+    r_fp = subprocess.run(
+        [str(STILL), "--no-vc-cache", "--verify-contracts", "--emit-mir-obj", str(obj_fp), "-O2", str(p_fp)],
+        capture_output=True, text=True, env=ENV,
+    )
+    assert r_fp.returncode == 0, f"fnptr_checked compile failed:\n{r_fp.stderr}"
+    drv_fp = td / "drv_fp.c"
+    drv_fp.write_text(
+        "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n"
+        "extern uint32_t get(uint64_t);\n"
+        "extern uint32_t via_fp(uint64_t);\n"
+        "int main(int argc, char **argv) {\n"
+        "  if (argc > 1 && !strcmp(argv[1], \"c_bad\")) return (int)get(100000000ULL);\n"
+        "  if (argc > 1 && !strcmp(argv[1], \"fp_bad\")) return (int)via_fp(100000000ULL);\n"
+        "  assert(get(2ULL) == 30u);\n"
+        "  assert(via_fp(2ULL) == 30u);\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    exe_fp = td / "drv_fp"
+    rc_fp = subprocess.run(["clang", "-O2", str(drv_fp), str(obj_fp), "-o", str(exe_fp)], capture_output=True, text=True)
+    assert rc_fp.returncode == 0, rc_fp.stderr
+    assert subprocess.run([str(exe_fp)], capture_output=True).returncode == 0
+    for bad_mode in ("c_bad", "fp_bad"):
+        tr = subprocess.run([str(exe_fp), bad_mode], capture_output=True)
+        assert tr.returncode == -signal.SIGABRT, (bad_mode, tr.returncode)
+
+    # 1d. Unannotated loop mutating index -> calling get(k) fails, get(2) and guarded get(k) pass!
+    bad_loop_call = """
+@requires(i < 4)
+@no_abort
+pub fn u32 get(u64 i) {
+    [4]u32 a = {1, 2, 3, 4};
+    return a[i];
+}
+pub fn i32 main() {
+    u64 k = 0;
+    while (k < 10) { k = k + 1; }
+    u32 v = get(k);
+    return (i32)v;
+}
+"""
+    r = run_still(td, "bad_loop_call.wky", bad_loop_call, ["--check"])
+    assert r.returncode != 0 and "@requires(i < 4)" in r.stderr, r.stderr
+
+    # 1e. Safe guarded caller compiles, runs natively, and elides bounds check in `get`
+    good_main = """
+@requires(i < 4)
+@no_abort
+pub fn u32 get(u64 i) {
+    [4]u32 a = {10, 20, 30, 40};
+    return a[i];
+}
+pub fn u32 safe_pick(u64 x) {
+    if (x < 4) { return get(x); }
+    return 0;
+}
+pub fn i32 main() {
+    u64 k = 0;
+    while (k < 3) { k = k + 1; }
+    u32 a = get(2);
+    u32 b = safe_pick(1);
+    u32 c = safe_pick(99);
+    u32 d = 0;
+    if (k < 4) { d = get(k); }
+    println("{a},{b},{c},{d}");
+    return 0;
+}
+"""
+    run = compile_and_run(td, "good_main.wky", good_main)
+    assert run.stdout.strip() == "30,20,0,40", run.stdout
+    print("  [ok] unchecked caller @requires enforcement + &fn bypass blocked + guarded execution")
+
+
+def test_transitive_no_abort(td: Path):
+    # 2a. Exact repro: overflow in helper called by @no_abort
+    ov_helper = """
+fn u32 helper(u32 x) { return x + 1; }
+@no_abort
+pub fn u32 f(u32 x) { return helper(x); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "ov_helper.wky", ov_helper, ["--check"])
+    assert r.returncode != 0 and "overflow" in r.stderr, r.stderr
+
+    # 2b. Exact repro: div-by-zero in helper called by @no_abort
+    div_helper = """
+fn u32 helper(u32 a, u32 b) { return a / b; }
+@no_abort
+pub fn u32 f(u32 x) { return helper(x, 0); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "div_helper.wky", div_helper, ["--check"])
+    assert r.returncode != 0 and "division/modulo by zero" in r.stderr, r.stderr
+
+    # 2c. Multi-hop transitive chain f -> g -> h where h overflows
+    chain_bad = """
+fn u32 h(u32 z) { return z + 1; }
+fn u32 g(u32 y) { return h(y); }
+@no_abort
+pub fn u32 f(u32 x) { return g(x); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "chain_bad.wky", chain_bad, ["--check"])
+    assert r.returncode != 0 and "overflow" in r.stderr, r.stderr
+
+    # 2d. @no_abort calling unverified extern C function (even inside unsafe) MUST fail
+    ext_bad = """
+extern "c" fn u32 mystery_c(u32 x);
+@no_abort
+pub fn u32 f(u32 x) { unsafe { return mystery_c(x); } }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "ext_bad.wky", ext_bad, ["--check"])
+    assert r.returncode != 0 and "unverified extern" in r.stderr, r.stderr
+
+    # 2d2. @no_abort calling indirect callback (even inside unsafe) MUST fail
+    cb_bad = """
+fn u32 boom(u32 x) { return x + 1; }
+@no_abort
+pub fn u32 invoke_cb(u32 x) {
+    callback<u32, u32> cb = &boom;
+    unsafe { return cb(x); }
+}
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "cb_bad.wky", cb_bad, ["--check"])
+    assert r.returncode != 0 and "indirect" in r.stderr, r.stderr
+
+    # 2e. Safe transitive helper with @requires passes (both Z3 and --strict-cert)
+    trans_ok = """
+@requires(b != 0)
+fn u32 helper(u32 a, u32 b) { return a / b; }
+@no_abort
+pub fn u32 f(u32 x) { return helper(x, 2); }
+pub fn i32 main() {
+    u32 r = f(84);
+    println("{r}");
+    return 0;
+}
+"""
+    run = compile_and_run(td, "trans_ok.wky", trans_ok)
+    assert run.stdout.strip() == "42", run.stdout
+    if HAS_STRICT_CERT:
+        rs = run_still(td, "trans_ok.wky", trans_ok, ["--strict-cert"])
+        assert rs.returncode == 0, rs.stderr
+    print("  [ok] transitive @no_abort (overflow, div0, multi-hop, extern, safe @requires)")
+
+
+def test_post_mut_out_propagation(td: Path):
+    # 3a. void callee with @ensures(post(c) == c + 1) + struct field + out param
+    post_ok = """
+struct Counter { u32 val; }
+
+@boundary
+@requires(c < 100)
+@ensures(post(c) == c + 1)
+pub fn void inc(mut u32 c) {
+    c = c + 1;
+}
+
+@boundary
+@requires(x < 100)
+@ensures(post(dst) == x + 1)
+pub fn void init_next(u32 x, out u32 dst) {
+    dst = x + 1;
+}
+
+@boundary
+@requires(s.val < 100)
+@ensures(post(s.val) == s.val + 1)
+pub fn void inc_counter(mut Counter s) {
+    s.val = s.val + 1;
+}
+
+@boundary
+@requires(x < 50)
+@ensures(ret == x + 3)
+pub fn u32 test_all_post(u32 x) {
+    u32 v = 0;
+    init_next(x, out v);
+    inc(mut v);
+    Counter c = Counter { val: v };
+    inc_counter(mut c);
+    return c.val;
+}
+
+pub fn i32 main() {
+    u32 r = test_all_post(10);
+    println("{r}");
+    return 0;
+}
+"""
+    run = compile_and_run(td, "post_ok.wky", post_ok)
+    assert run.stdout.strip() == "13", run.stdout
+    if HAS_STRICT_CERT:
+        rs = run_still(td, "post_ok.wky", post_ok, ["--strict-cert"])
+        assert rs.returncode == 0, rs.stderr
+
+    # 3b. Wrong caller assertion after mut callee MUST fail!
+    post_bad = """
+@boundary
+@requires(c < 100)
+@ensures(post(c) == c + 1)
+pub fn void inc(mut u32 c) { c = c + 1; }
+
+@boundary
+@requires(x < 50)
+@ensures(ret == x + 2)
+pub fn u32 wrong_caller(u32 x) {
+    u32 v = x;
+    inc(mut v);
+    return v;
+}
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "post_bad.wky", post_bad, ["--check"])
+    assert r.returncode != 0 and "postcondition" in r.stderr, r.stderr
+    print("  [ok] callee post(c) propagation (mut scalar, out scalar, mut struct field, negative)")
+
+
+def test_recursion_and_decreases(td: Path):
+    # 4a. Exact repro: spin(n) without @decreases
+    rec1 = """
+@boundary
+@ensures(ret == 1)
+pub fn u32 spin(u32 n) { u32 r = spin(n); return r; }
+pub fn i32 main() { return 0; }
+"""
+    for fl in [["--check"], ["--verify-contracts"]]:
+        r = run_still(td, "rec1.wky", rec1, fl)
+        assert r.returncode != 0 and "@decreases" in r.stderr, (fl, r.stderr)
+
+    # 4b. spin(n) WITH @decreases(n) MUST STILL FAIL!
+    rec2 = """
+@boundary
+@decreases(n)
+@ensures(ret == 1)
+pub fn u32 spin(u32 n) { u32 r = spin(n); return r; }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "rec2.wky", rec2, ["--check"])
+    assert r.returncode != 0 and "does not strictly decrease" in r.stderr, r.stderr
+
+    # 4c. Exact repro: false_measure.wky
+    rec3 = """
+@boundary
+@decreases(n)
+pub fn u32 up(u32 n) { return up(n | 1); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "rec3.wky", rec3, ["--check"])
+    assert r.returncode != 0 and "does not strictly decrease" in r.stderr, r.stderr
+
+    # 4d. Exact repro: mutual_recursion.wky (without AND with non-decreasing @decreases)
+    rec4 = """
+@boundary
+pub fn u32 ping(u32 n) { return pong(n); }
+@boundary
+pub fn u32 pong(u32 n) { return ping(n); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "rec4.wky", rec4, ["--check"])
+    assert r.returncode != 0 and "@decreases" in r.stderr, r.stderr
+
+    rec4b = """
+@boundary
+@decreases(n)
+pub fn u32 ping(u32 n) { return pong(n); }
+@boundary
+@decreases(n)
+pub fn u32 pong(u32 n) { return ping(n); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "rec4b.wky", rec4b, ["--check"])
+    assert r.returncode != 0 and "does not strictly decrease" in r.stderr, r.stderr
+
+    # 4e. Signed negative @decreases(n) without n >= 0 MUST FAIL
+    rec5 = """
+@boundary
+@decreases(n)
+@requires(n >= -100)
+pub fn i32 bad_signed(i32 n) {
+    if (n <= -100) { return 0; }
+    return bad_signed(n - 1);
+}
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "rec5.wky", rec5, ["--check"])
+    assert r.returncode != 0 and "negative" in r.stderr, r.stderr
+
+    # 4f. Legitimate direct & mutual well-founded recursion PASS (Z3 + --strict-cert) and execute!
+    rec_ok = """
+@boundary
+@decreases(n)
+@ensures(ret == 0)
+pub fn u32 countdown(u32 n) {
+    if (n == 0) { return 0; }
+    return countdown(n - 1);
+}
+
+@boundary
+@decreases(n)
+pub fn u32 is_even(u32 n) {
+    if (n == 0) { return 1; }
+    return is_odd(n - 1);
+}
+
+@boundary
+@decreases(n)
+pub fn u32 is_odd(u32 n) {
+    if (n == 0) { return 0; }
+    return is_even(n - 1);
+}
+
+pub fn i32 main() {
+    u32 a = countdown(5);
+    u32 b = is_even(8);
+    u32 c = is_odd(8);
+    println("{a},{b},{c}");
+    return 0;
+}
+"""
+    run = compile_and_run(td, "rec_ok.wky", rec_ok)
+    assert run.stdout.strip() == "0,1,0", run.stdout
+    if HAS_STRICT_CERT:
+        rs = run_still(td, "rec_ok.wky", rec_ok, ["--strict-cert"])
+        assert rs.returncode == 0, rs.stderr
+    print("  [ok] recursion soundness (spin, false_measure, mutual, signed<0, valid direct & mutual)")
+
+
+def test_total_soundness(td: Path):
+    # 5a. Exact repro: standalone @total with while (true) {}
+    tot1 = """
+@total
+pub fn void forever() { while (true) { } }
+pub fn i32 main() { return 0; }
+"""
+    for fl in [["--check"], ["--verify-contracts"], ["-o", str(td / "tot1.bin")]]:
+        r = run_still(td, "tot1.wky", tot1, fl)
+        assert r.returncode != 0, (fl, r.stdout, r.stderr)
+
+    # 5b. @total with @invariant(true) but NO @decreases
+    tot2 = """
+@total
+pub fn void forever2() { while (true) @invariant(true) { } }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "tot2.wky", tot2, ["--check"])
+    assert r.returncode != 0 and "@decreases" in r.stderr, r.stderr
+
+    # 5c. @total with non-decreasing @decreases(0)
+    tot3 = """
+@total
+pub fn void forever3() { while (true) @invariant(true) @decreases(0) { } }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "tot3.wky", tot3, ["--check"])
+    assert r.returncode != 0 and "does not strictly decrease" in r.stderr, r.stderr
+
+    # 5d. Transitive @total: @total calling unannotated diverging helper
+    tot4 = """
+fn void div_helper() { while (true) { } }
+@total
+pub fn void outer() { div_helper(); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "tot4.wky", tot4, ["--check"])
+    assert r.returncode != 0 and "loop detected" in r.stderr, r.stderr
+
+    # 5e. @total calling @boundary @partial helper MUST fail
+    tot5 = """
+@boundary
+@partial
+pub fn u32 part(u32 x) { return x; }
+@total
+pub fn u32 caller(u32 x) { return part(x); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "tot5.wky", tot5, ["--check"])
+    assert r.returncode != 0 and "@partial" in r.stderr, r.stderr
+
+    # 5f. @total with @decreases-only while loop (default @invariant(true)) PASSES!
+    tot_ok = """
+@total
+pub fn u32 count_down(u32 n) {
+    u32 i = 0;
+    while (i < n) @decreases(n - i) {
+        i = i + 1;
+    }
+    return i;
+}
+pub fn i32 main() {
+    u32 r = count_down(7);
+    println("{r}");
+    return 0;
+}
+"""
+    run = compile_and_run(td, "tot_ok.wky", tot_ok)
+    assert run.stdout.strip() == "7", run.stdout
+    print("  [ok] @total soundness (infinite loop, missing/fake @decreases, transitive, @partial, valid)")
+
+
+def test_inductive_and_nested_loops(td: Path):
+    # 6a. Counting while loop proving @ensures(ret == n), nested while loops proving ret == n * m,
+    #     for-loop with @invariant, inside-brace @invariant, AND nested canonical counted for-loops!
+    loops_ok = """
+@boundary
+@ensures(ret == n)
+pub fn u32 count_while(u32 n) {
+    u32 i = 0;
+    while (i < n)
+    @invariant(i <= n)
+    @decreases(n - i)
+    {
+        i = i + 1;
+    }
+    return i;
+}
+
+@boundary
+@ensures(ret == n)
+pub fn u32 count_inside_brace(u32 n) {
+    u32 i = 0;
+    while (i < n) {
+        @invariant(i <= n)
+        @decreases(n - i)
+        i = i + 1;
+    }
+    return i;
+}
+
+@boundary
+@requires(n <= 100 && m <= 100)
+@ensures(ret == n * m)
+pub fn u32 nested_mul(u32 n, u32 m) {
+    u32 total = 0;
+    u32 i = 0;
+    while (i < n)
+    @invariant(i <= n && total == i * m)
+    @decreases(n - i)
+    {
+        u32 j = 0;
+        while (j < m)
+        @invariant(j <= m && total == i * m + j)
+        @decreases(m - j)
+        {
+            total = total + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+@boundary
+@ensures(ret == n)
+pub fn u32 count_for(u32 n) {
+    u32 acc = 0;
+    for (u32 i = 0; i < n; i = i + 1)
+    @invariant(i <= n && acc == i)
+    @decreases(n - i)
+    {
+        acc = acc + 1;
+    }
+    return acc;
+}
+
+@boundary
+pub fn u32 nested_counted_arr([4]u32 a) {
+    u32 s = 0;
+    for (u32 i = 0; i < 4; i = i + 1) {
+        for (u32 j = 0; j < 4; j = j + 1) {
+            u32 x = a[i] ^ a[j];
+            s = s ^ x;
+        }
+    }
+    return s;
+}
+
+pub fn i32 main() {
+    u32 a = count_while(12);
+    u32 b = count_inside_brace(9);
+    u32 c = nested_mul(6, 7);
+    u32 d = count_for(15);
+    [4]u32 arr = {1, 2, 3, 4};
+    u32 e = nested_counted_arr(arr);
+    println("{a},{b},{c},{d},{e}");
+    return 0;
+}
+"""
+    run = compile_and_run(td, "loops_ok.wky", loops_ok)
+    assert run.stdout.strip() == "12,9,42,15,0", run.stdout
+    if HAS_STRICT_CERT:
+        rs = run_still(td, "loops_ok.wky", loops_ok, ["--strict-cert"])
+        assert rs.returncode == 0, rs.stderr
+
+    # Verify trap elision on `count_while`: zero `with.overflow` and zero `wky_trap` in LLVM IR!
+    ir_path = td / "count_while.ll"
+    count_only = """
+@boundary
+@ensures(ret == n)
+pub fn u32 count_while(u32 n) {
+    u32 i = 0;
+    while (i < n)
+    @invariant(i <= n)
+    @decreases(n - i)
+    {
+        i = i + 1;
+    }
+    return i;
+}
+"""
+    r_ir = run_still(td, "count_only.wky", count_only, ["--verify-contracts", "--emit-mir-ir", str(ir_path), "-O0"])
+    assert r_ir.returncode == 0, r_ir.stderr
+    ir_txt = ir_path.read_text()
+    assert "with.overflow" not in ir_txt and "@wky_trap" not in ir_txt and "add nuw" in ir_txt, ir_txt
+
+    # 6b. Negative loop tests: weak inv, false init, broken preservation, unannotated while
+    neg_cases = [
+        ("weak_inv.wky", """
+@boundary
+@ensures(ret == n)
+pub fn u32 f(u32 n) {
+    u32 i = 0;
+    while (i < n) @invariant(true) @decreases(n - i) { i = i + 1; }
+    return i;
+}
+""", "postcondition"),
+        ("bad_init.wky", """
+@boundary
+@requires(n < 100)
+pub fn u32 f(u32 n) {
+    u32 i = n + 1;
+    while (i < n) @invariant(i <= n) @decreases(n - i) { i = i + 1; }
+    return i;
+}
+""", "loop entry"),
+        ("bad_pres.wky", """
+@boundary
+@requires(n < 100)
+pub fn u32 f(u32 n) {
+    u32 i = 0;
+    while (i < n) @invariant(i <= n) @decreases(n - i) { i = i + 2; }
+    return i;
+}
+""", "not be preserved"),
+        ("unannot_while.wky", """
+@no_abort
+pub fn u32 f(u32 n) {
+    u32 i = 0;
+    while (i < n) { i = i + 1; }
+    return i;
+}
+""", "loop detected"),
+    ]
+    for fnm, src, needle in neg_cases:
+        r = run_still(td, fnm, src, ["--check"])
+        assert r.returncode != 0 and needle in r.stderr, (fnm, needle, r.stderr)
+    print("  [ok] inductive while/for/nested loops + trap elision + negative invariant/decreases checks")
+
+
+def test_floats_in_no_abort(td: Path):
+    # 7a. f64/f32 arithmetic, [4]f64 array indexing with @requires, and lossy_i32 cast PASS!
+    flt_ok = """
+@no_abort
+pub fn f64 fma_like(f64 a, f64 b) {
+    f64 t = a + b * 2.0;
+    if (t > 10.0) { return t - 1.0; }
+    return t / 2.0;
+}
+
+@no_abort
+@requires(i < 4)
+pub fn f64 get_f64([4]f64 arr, u64 i) {
+    return arr[i];
+}
+
+@no_abort
+pub fn i32 safe_trunc(f64 x) {
+    return lossy_i32(x);
+}
+
+pub fn i32 main() {
+    f64 a = fma_like(3.0, 4.0);
+    [4]f64 arr = {1.5, 2.5, 3.5, 4.5};
+    f64 b = get_f64(arr, 2);
+    i32 c = safe_trunc(b);
+    println("{a},{b},{c}");
+    return 0;
+}
+"""
+    run = compile_and_run(td, "flt_ok.wky", flt_ok)
+    assert run.stdout.strip() == "10,3.5,3", run.stdout
+    if HAS_STRICT_CERT:
+        rs = run_still(td, "flt_ok.wky", flt_ok, ["--strict-cert"])
+        assert rs.returncode == 0, rs.stderr
+
+    # 7b. Checked float-to-int cast `(i32)x` MUST FAIL under @no_abort!
+    flt_bad_cast = """
+@no_abort
+pub fn i32 bad_cast(f64 x) { return (i32)x; }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "flt_bad_cast.wky", flt_bad_cast, ["--check"])
+    assert r.returncode != 0 and "numeric conversion" in r.stderr, r.stderr
+
+    # 7c. Integer overflow inside a float-taking @no_abort function MUST STILL FAIL!
+    flt_bad_int = """
+@no_abort
+pub fn f64 bad_int(f64 x, i32 a, i32 b) { return x + (f64)(a + b); }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "flt_bad_int.wky", flt_bad_int, ["--check"])
+    assert r.returncode != 0 and "overflow" in r.stderr, r.stderr
+
+    # 7d. Float arithmetic/comparison in BV @requires MUST be rejected cleanly (not mis-modeled as BV)
+    flt_bad_req = """
+@no_abort
+@requires(a < b)
+pub fn f64 bad_req(f64 a, f64 b) { return a + b; }
+pub fn i32 main() { return 0; }
+"""
+    r = run_still(td, "flt_bad_req.wky", flt_bad_req, ["--check"])
+    assert r.returncode != 0 and "floating-point" in r.stderr, r.stderr
+    print("  [ok] floats in @no_abort (f64 ops, [4]f64 bounds, lossy_i32, checked cast & int-ov rejected)")
+
+
+def test_phase1_edge_cases(td: Path):
+    # 8a. H2 call-chain diagnostic (f -> g -> h) + implicit destructor edge under @no_abort/@total
+    chain_src = """
+fn u32 leaf_h(u32 z) { return z + 1; }
+fn u32 mid_g(u32 y) { return leaf_h(y); }
+@no_abort
+pub fn u32 root_f(u32 x) { return mid_g(x); }
+pub fn i32 main() { return 0; }
+"""
+    rc = run_still(td, "chain_diag.wky", chain_src, ["--check"])
+    assert rc.returncode != 0 and "root_f -> mid_g -> leaf_h" in rc.stderr, rc.stderr
+
+    dtor_src = """
+unique struct Boom { u32 v; }
+impl Boom {
+    fn void drop(mut self) {
+        while (true) { }
+    }
+}
+@total
+pub fn u32 use_boom() {
+    Boom b = Boom { v: 1 };
+    return b.v;
+}
+pub fn i32 main() { return 0; }
+"""
+    rd = run_still(td, "dtor_total.wky", dtor_src, ["--check"])
+    assert rd.returncode != 0, f"expected destructor loop to fail @total:\n{rd.stderr}"
+
+    # 8b. Dynamic capacities: > 32 parameters and > 64 callees (no silent cap truncation!)
+    pnames = ", ".join(f"u32 p{i}" for i in range(40))
+    psums = " + ".join(f"(p{i} & 1)" for i in range(40))
+    many_params = f"""
+@boundary
+@no_abort
+pub fn u32 sum40({pnames}) {{
+    return {psums};
+}}
+pub fn i32 main() {{
+    u32 r = sum40({", ".join(["1"] * 40)});
+    println("{{r}}");
+    return 0;
+}}
+"""
+    run_mp = compile_and_run(td, "many_params.wky", many_params, ["--verify-contracts"])
+    assert run_mp.stdout.strip() == "40", run_mp.stdout
+
+    callees = "\n".join(f"fn u32 c{i}(u32 x) {{ return x & 1; }}" for i in range(70))
+    bad_callee = "fn u32 c69_boom(u32 x) { return x + 1; }\n"
+    calls = " + ".join(f"c{i}(x)" for i in range(70))
+    many_callees = f"""
+{callees}
+{bad_callee}
+@no_abort
+pub fn u32 fanout(u32 x) {{
+    u32 s = {calls};
+    return s + c69_boom(x);
+}}
+pub fn i32 main() {{ return 0; }}
+"""
+    rmc = run_still(td, "many_callees.wky", many_callees, ["--check"])
+    assert rmc.returncode != 0 and "overflow" in rmc.stderr, rmc.stderr
+
+    # 8c. External C caller passing invalid nested struct @inv traps cleanly!
+    inv_c_src = """
+@inv(v <= 10)
+struct Inner { u64 v; }
+struct Outer { Inner item; }
+@boundary
+pub fn u64 read_outer(Outer o) { return o.item.v; }
+"""
+    p_inv = td / "inv_nested_c.wky"
+    p_inv.write_text(inv_c_src)
+    obj_inv = td / "inv_nested_c.o"
+    ri = subprocess.run(
+        [str(STILL), "--no-vc-cache", "--verify-contracts", "--emit-mir-obj", str(obj_inv), "-O2", str(p_inv)],
+        capture_output=True, text=True, env=ENV,
+    )
+    assert ri.returncode == 0, ri.stderr
+    drv_inv = td / "drv_inv.c"
+    drv_inv.write_text(
+        "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n"
+        "typedef struct { uint64_t v; } Inner;\n"
+        "typedef struct { Inner item; } Outer;\n"
+        "extern uint64_t read_outer(Outer o);\n"
+        "int main(int argc, char **argv) {\n"
+        "  Outer good = { { 7 } };\n"
+        "  Outer bad  = { { 99 } };\n"
+        "  if (argc > 1 && !strcmp(argv[1], \"bad\")) return (int)read_outer(bad);\n"
+        "  assert(read_outer(good) == 7);\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    exe_inv = td / "drv_inv"
+    assert subprocess.run(["clang", "-O2", str(drv_inv), str(obj_inv), "-o", str(exe_inv)], capture_output=True).returncode == 0
+    assert subprocess.run([str(exe_inv)], capture_output=True).returncode == 0
+    tb = subprocess.run([str(exe_inv), "bad"], capture_output=True)
+    assert tb.returncode == -signal.SIGABRT, tb.returncode
+
+    # 8d. Opaque @c_layout struct with @inv MUST still be accepted (used for FFI handles).
+    opaque_src = """
+@inv(x >= 0)
+@c_layout
+struct Handle;
+pub fn i32 main() { return 0; }
+"""
+    ro = run_still(td, "opaque_inv.wky", opaque_src, ["--check"])
+    assert ro.returncode == 0, ro.stderr
+
+    # 8e. Coverage matrix completeness: every MIR_OP_* in include/still/mir.h must appear in coverage-matrix.md!
+    mir_h = (ROOT / "include" / "still" / "mir.h").read_text()
+    m_enum = re.search(r"typedef enum \{(.*?)\}\s*MirOpcode;", mir_h, re.S)
+    assert m_enum, "MirOpcode enum not found in include/still/mir.h"
+    ops = [
+        op for op in re.findall(r"\b(MIR_OP_[A-Z0-9_]+)\b", m_enum.group(1))
+        if op != "MIR_OP_COUNT"
+    ]
+    assert len(ops) >= 56, ops
+    cov_md = (ROOT / "docs" / "compiler-and-toolchain" / "coverage-matrix.md").read_text()
+    cc_c = (ROOT / "src" / "verify" / "contract_check.c").read_text()
+    m_cov = re.search(r"static const WkyMirOpCoverage k_mir_cov\[\] = \{(.*?)\};", cc_c, re.S)
+    assert m_cov, "k_mir_cov[] not found in src/verify/contract_check.c"
+    cov_ops = re.findall(r"\{\s*(MIR_OP_[A-Z0-9_]+)\s*,", m_cov.group(1))
+    assert cov_ops == ops, f"k_mir_cov[] order/set mismatch:\nexpected={ops}\nactual={cov_ops}"
+    for op in ops:
+        assert f"`{op}`" in cov_md, f"missing {op} in docs/compiler-and-toolchain/coverage-matrix.md"
+    print(f"  [ok] Phase 1 edge cases (call chain, dtor edge, 40 params, 70 callees, nested @inv C trap, opaque @inv, {len(ops)} opcode matrix rows)")
+
+
+def main():
+    print("Running contract soundness & completeness test suite...")
+    with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
+        td = Path(d)
+        test_unchecked_callers_and_requires(td)
+        test_transitive_no_abort(td)
+        test_post_mut_out_propagation(td)
+        test_recursion_and_decreases(td)
+        test_total_soundness(td)
+        test_inductive_and_nested_loops(td)
+        test_floats_in_no_abort(td)
+        test_phase1_edge_cases(td)
+    print("All contract soundness & completeness tests PASSED!")
+
+
+if __name__ == "__main__":
+    main()

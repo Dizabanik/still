@@ -1,0 +1,5 @@
+extern "c" fn u32 mystery_ffi(u32 x);
+fn u32 helper(u32 x) { unsafe { return mystery_ffi(x); } }
+@no_abort
+pub fn u32 f(u32 x) { return helper(x); }
+pub fn i32 main() { return 0; }

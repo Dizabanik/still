@@ -1,0 +1,11 @@
+@requires(i < 4)
+@no_abort
+pub fn u32 get(u64 i) {
+    [4]u32 a = {1, 2, 3, 4};
+    return a[i];
+}
+pub fn i32 main() {
+    u32 v = get(100000000);
+    println("{v}");
+    return 0;
+}

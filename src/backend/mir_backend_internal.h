@@ -76,6 +76,7 @@ typedef struct MirCodegen {
     LLVMTypeRef i32_ty;
     LLVMTypeRef i64_ty;
     LLVMValueRef trap_fn;
+    LLVMValueRef precond_trap_fn;
     LLVMValueRef null_cb_trap_fn;
     LLVMValueRef abort_fn;
     LLVMValueRef calloc_fn;

@@ -1,0 +1,5 @@
+@boundary
+pub fn u64 bad_midpoint(u64 bid, u64 ask) {
+    return bid + (ask - bid) / 2;
+}
+pub fn i32 main() { return 0; }

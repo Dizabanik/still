@@ -9,7 +9,7 @@ int parser_effective_parameter_mode(const ASTNode *param, const Type *type) {
 
 /* Capture raw balanced text inside `@attr(...)` straight from the lexer buffer
  * so SMT/delta-check parses the exact source contract expression. */
-static char *parser_capture_attr_expr(Parser *p) {
+char *parser_capture_attr_expr(Parser *p) {
 	if (p->cur.type != TOK_LPAREN) {
 		parser_report_error(p, "Expected '(' after attribute name");
 		return NULL;

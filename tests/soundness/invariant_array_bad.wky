@@ -1,0 +1,7 @@
+@inv(len <= 4)
+struct S { u64 len; }
+pub fn i32 main() {
+    [2]S arr = { S { len: 1 }, S { len: 99 } };
+    println("{arr[0].len}");
+    return 0;
+}

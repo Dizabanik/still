@@ -1,0 +1,77 @@
+# MIR Opcode Coverage Matrix
+
+Every `MirOpcode` in `include/still/mir.h` (excluding the `MIR_OP_COUNT`
+sentinel) has a matching row in `k_mir_cov[]` inside
+`src/verify/contract_check.c` (enforced at compile time by `_Static_assert`)
+and in this table (checked by `scripts/test_contract_soundness.py`).
+
+Status meanings:
+
+- `verified` — modeled or conservatively havoced with all safety obligations
+  checked by `contract_check.c`, `mir_ownership.c`, `mir_origins.c`,
+  `mir_verify.c`, or `concurrency_check.c`.
+- `rejected_in_verified` — hard-rejected inside `@no_abort`, `@total`,
+  `@boundary`, and `--strict-cert` functions.
+- `erased` — verification-only marker erased before LLVM lowering.
+
+| Opcode | Status | Safety & Contract Obligations | Verification Semantics |
+| --- | --- | --- | --- |
+| `MIR_OP_NOP` | `verified` | none | no state change |
+| `MIR_OP_CONST_INT` | `verified` | none | exact bit-vector literal |
+| `MIR_OP_CONST_FLOAT` | `verified` | none (float BV math forbidden) | opaque IEEE-width sort |
+| `MIR_OP_CONST_BOOL` | `verified` | none | exact `Bool` literal |
+| `MIR_OP_CONST_NULL` | `verified` | none | zero-initialized scalar/struct fields |
+| `MIR_OP_CONST_STR` | `verified` | none | static origin, unmodeled bytes |
+| `MIR_OP_COPY` | `verified` | array index bounds on src/dst paths | value/field copy |
+| `MIR_OP_MOVE` | `verified` | ownership move + bounds on paths | value/field transfer |
+| `MIR_OP_FIELD_MOVE` | `verified` | partial move + bounds | unmodeled/field value |
+| `MIR_OP_REINIT` | `verified` | bounds on dst path | updated local/field state |
+| `MIR_OP_ALLOC` | `verified` | `@fallible_alloc`/`@noalloc`/`@space` (`mir_verify`) | fresh opaque handle |
+| `MIR_OP_FREE` | `verified` | ownership live check (`mir_ownership`) | none |
+| `MIR_OP_DROP` | `verified` | destructor call-graph edges (`@no_abort`/`@total`) | none |
+| `MIR_OP_LOAN_READ` | `verified` | borrow/origin rules (`mir_origins`) | read-only alias |
+| `MIR_OP_LOAN_MUT` | `verified` | exclusive borrow (`mir_origins`) | exclusive alias |
+| `MIR_OP_END_LOAN` | `verified` | none | loan released |
+| `MIR_OP_SUBVIEW` | `verified` | origin bounds (`mir_origins`) | fresh opaque view |
+| `MIR_OP_ORIGIN_JOIN` | `verified` | origin monotone join (`mir_origins`) | none |
+| `MIR_OP_VEC_NEW` | `verified` | `@noalloc` (`mir_verify`) | empty vec |
+| `MIR_OP_VEC_PUSH` | `verified` | `@noalloc`/`@fallible_alloc` | opaque updated vec |
+| `MIR_OP_VEC_POP` | `verified` | runtime empty trap when unproved | fresh opaque elem |
+| `MIR_OP_VEC_RESERVE` | `verified` | forbid trapping reserve under `@no_abort`/`@strong_fault_rollback` | opaque bool |
+| `MIR_OP_VEC_CAPACITY` | `verified` | none | fresh opaque `i64` |
+| `MIR_OP_LOAD` | `verified` | array index bounds on src path | loaded local/field/element |
+| `MIR_OP_STORE` | `verified` | array index bounds on dst path | updated local/field/element |
+| `MIR_OP_CHECKED_BINOP` | `verified` | overflow/underflow/div0/`INT_MIN % -1` (int); none (float) | exact BV op; `BitVec.umod_lt` tautology; opaque float |
+| `MIR_OP_WRAP_BINOP` | `verified` | shift count `< bit width` | exact wrapping/bitwise BV op |
+| `MIR_OP_UNOP` | `verified` | none (BV/`Bool`/opaque float) | exact BV/`Bool` unop; opaque float |
+| `MIR_OP_CMP` | `verified` | none (BV/`Bool`/opaque float) | exact BV/`Bool` cmp; opaque `Bool` for float |
+| `MIR_OP_CAST` | `verified` | range fits on checked casts (fail closed on float-to-int) | exact BV cast; opaque float cast |
+| `MIR_OP_FUNC_ADDR` | `verified` | reject non-runtime-evaluable `@requires`/`@inv` targets | points to checked entry wrapper |
+| `MIR_OP_SIZEOF` | `verified` | none | fresh opaque integer |
+| `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | fresh opaque enum |
+| `MIR_OP_ENUM_TAG` | `verified` | none | fresh opaque tag |
+| `MIR_OP_ENUM_PAYLOAD` | `verified` | none | fresh opaque payload |
+| `MIR_OP_SLICE_LEN` | `verified` | none | fresh opaque `i64` |
+| `MIR_OP_SLICE_SUB` | `verified` | bounds check retained in runtime | fresh opaque slice |
+| `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
+| `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out`, assume `@ensures` w/ `post()` & `@inv` |
+| `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |
+| `MIR_OP_SEND` | `verified` | `@secret`/origin==empty (`mir_verify`/`mir_origins`) | none |
+| `MIR_OP_GLOBAL_STORE` | `verified` | global `@inv` after store | updated global state |
+| `MIR_OP_LOOP_INDEX` | `verified` | canonical counted loop rules | induction var entry snapshot |
+| `MIR_OP_GHOST` | `erased` | none (erased before LLVM) | none |
+| `MIR_OP_ASSERT` | `erased` | verification marker | none |
+| `MIR_OP_ASSUME` | `erased` | internal marker only (never user-writable) | none |
+| `MIR_OP_LINEARIZE` | `erased` | checked by `concurrency_check.c` | none |
+| `MIR_OP_FAULT_CREATE` | `verified` | non-zero code on `fault_ret` | fresh opaque fault |
+| `MIR_OP_END_SCOPE` | `verified` | none (drops elaborated explicitly) | none |
+| `MIR_OP_MUT_PAIR` | `verified` | `i != j` disjointness under `@no_abort` | none |
+| `MIR_OP_LOCK_ACQUIRE` | `verified` | lock-level ordering (`concurrency_check.c`) | none |
+| `MIR_OP_LOCK_RELEASE` | `verified` | lock balance (`concurrency_check.c`) | none |
+| `MIR_OP_ATOMIC_LOAD` | `verified` | memory order rules (`concurrency_check.c`) | fresh opaque value |
+| `MIR_OP_ATOMIC_STORE` | `verified` | memory order rules (`concurrency_check.c`) | none |
+| `MIR_OP_ATOMIC_CAS` | `verified` | canonical lock-free CAS rules (`concurrency_check.c`) | fresh opaque bool |
+| `MIR_OP_FINISH_STRUCT` | `verified` | check struct `@inv` (including nested fields) | destructor flag / verified `@inv` |
+
+See [Contracts and verification](verification.md#assumption-source-audit) for
+the full list of assumptions accepted by the contract verifier.

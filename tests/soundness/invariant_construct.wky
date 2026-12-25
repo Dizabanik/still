@@ -1,0 +1,4 @@
+@inv(len <= 4)
+struct S { u64 len; }
+pub fn u64 get(S s) { return s.len; }
+pub fn i32 main() { S s = { len: 100 }; u64 v = get(s); println("{v}"); return 0; }

@@ -1,0 +1,9 @@
+@boundary
+@requires(m <= 3 && n <= 4)
+@decreases(m, n)
+pub fn u32 lex_bad(u32 m, u32 n) {
+    if (m == 0 && n == 0) { return 0; }
+    if (n == 0) { return lex_bad(m, 4); }
+    return lex_bad(m, n - 1);
+}
+pub fn i32 main() { return 0; }

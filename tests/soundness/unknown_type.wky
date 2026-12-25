@@ -1,0 +1,4 @@
+pub fn i32 main() {
+    nosuchtype x = 1;
+    return 0;
+}

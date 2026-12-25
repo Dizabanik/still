@@ -1,0 +1,7 @@
+@inv(len <= 4)
+struct S { u64 len; }
+S bad_global = { len: 100 };
+pub fn i32 main() {
+    println("{bad_global.len}");
+    return 0;
+}

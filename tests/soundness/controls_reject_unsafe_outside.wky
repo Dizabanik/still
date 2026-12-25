@@ -1,0 +1,6 @@
+@unsafe
+fn void dangerous() {}
+pub fn i32 main() {
+    dangerous();
+    return 0;
+}

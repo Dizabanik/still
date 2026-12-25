@@ -1,0 +1,6 @@
+{
+  "kind": "reject",
+  "optimizations": [0, 2, 3],
+  "flags": ["--no-vc-cache", "--bounds-check=safe"],
+  "diagnostic": "array index may be out of bounds under @no_abort"
+}

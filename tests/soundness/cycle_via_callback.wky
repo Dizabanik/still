@@ -1,0 +1,5 @@
+@total
+pub fn u32 step(callback<u32, u32> cb, u32 x) {
+    unsafe { return cb(x); }
+}
+pub fn i32 main() { return 0; }

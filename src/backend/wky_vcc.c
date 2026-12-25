@@ -504,9 +504,168 @@ typedef struct {
     uint32_t cond;
 } A64BrFixup;
 
-static int compile_func_arm64(const MirFunc *fn, const WkyVccConfig *cfg,
-                              ByteBuf *text,
+static int vcc_func_has_entry_precond(const MirModule *mod, const MirFunc *fn) {
+    if (!fn) return 0;
+    if (fn->requires_expr && fn->requires_expr[0]) return 1;
+    if (mod) {
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].mode == MIR_MODE_OUT) continue;
+            if (mir_type_has_inv(mod, fn->params[pi].type)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int vcc_dx_simple_supported(const DxNode *n, int depth) {
+    if (!n || depth >= 12) return 0;
+    switch (n->kind) {
+    case DX_BOOL:
+    case DX_INT:
+    case DX_VAR:
+        return 1;
+    case DX_UNOP:
+        return (n->op == DOP_NOT || n->op == DOP_BNOT || n->op == DOP_NEG) &&
+               vcc_dx_simple_supported(n->lhs, depth + 1);
+    case DX_BINOP:
+        if (n->op == DOP_DIV || n->op == DOP_MOD || n->op == DOP_SHL || n->op == DOP_SHR)
+            return 0;
+        return vcc_dx_simple_supported(n->lhs, depth + 1) &&
+               vcc_dx_simple_supported(n->rhs, depth + 1);
+    case DX_FIELD:
+        return 0;
+    }
+    return 0;
+}
+
+static int vcc_parse_simple_requires(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                                     DxNode **out) {
+    *out = NULL;
+    if (!mod || !fn || fn->assurance.is_asm_verified ||
+        !fn->requires_expr || !fn->requires_expr[0])
+        return 0;
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        if (fn->params[pi].mode != MIR_MODE_OUT && mir_type_has_inv(mod, fn->params[pi].type))
+            return 0;
+    }
+    DxVar *vars = fn->param_count ? arena_alloc(arena, sizeof(*vars) * fn->param_count) : NULL;
+    uint32_t vc = 0;
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        DxSort ps;
+        if (!dx_sort_from_mir_type(fn->params[pi].type, 0, &ps)) continue;
+        if (ps.kind != DX_SORT_BV && ps.kind != DX_SORT_BOOL) continue;
+        vars[vc++] = (DxVar){ .name = fn->params[pi].name, .sort = ps, .mir_type = fn->params[pi].type };
+    }
+    int esc = 0;
+    char err[256] = "";
+    if (!dx_parse_and_check(arena, mod, fn->requires_expr, vars, vc, 0, 0, 1,
+                            out, NULL, &esc, err, sizeof(err)))
+        return 0;
+    if (!vcc_dx_simple_supported(*out, 0)) { *out = NULL; return 0; }
+    return 1;
+}
+
+static void a64_extend_dx(ByteBuf *b, uint32_t reg, DxSort from, DxSort to) {
+    if (to.kind != DX_SORT_BV || from.kind != DX_SORT_BV) return;
+    if (from.width == 32 && to.width == 64 && from.is_signed) bb_u32(b, a64_sxtw_x(reg, reg));
+    else if (from.width == 32 && to.width == 64 && !from.is_signed) bb_u32(b, a64_mov_r(0, reg, reg));
+    else if (from.width == 16 && to.width > 16) bb_u32(b, from.is_signed ? a64_sxth_x(reg, reg) : a64_uxth(reg, reg));
+    else if (from.width == 8 && to.width > 8) bb_u32(b, from.is_signed ? a64_sxtb_x(reg, reg) : a64_uxtb(reg, reg));
+}
+
+/* Evaluates `n` into x8/w8 using scratch slots [sp, #(tmp_base + depth)*8]. */
+static void vcc_emit_dx_arm64(ByteBuf *b, const MirFunc *fn, const DxNode *n,
+                              uint32_t tmp_base, uint32_t depth) {
+    switch (n->kind) {
+    case DX_BOOL:
+        bb_u32(b, a64_movz_x(8, n->uval ? 1u : 0u, 0));
+        return;
+    case DX_INT:
+        a64_emit_imm64(b, 8, n->uval);
+        return;
+    case DX_VAR:
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].name && !strcmp(fn->params[pi].name, n->name)) {
+                a64_load_local(b, fn, fn->params[pi].local_id, 8);
+                return;
+            }
+        }
+        bb_u32(b, a64_movz_x(8, 0, 0));
+        return;
+    case DX_UNOP:
+        vcc_emit_dx_arm64(b, fn, n->lhs, tmp_base, depth);
+        if (n->op == DOP_NOT) {
+            bb_u32(b, a64_movz_x(9, 1, 0));
+            bb_u32(b, a64_eor(0, 8, 8, 9));
+        } else if (n->op == DOP_BNOT) {
+            uint32_t sf = (n->sort.kind == DX_SORT_BV && n->sort.width > 32) ? 1u : 0u;
+            bb_u32(b, (sf << 31) | 0x2a2003e0u | (8u << 16) | 8u); /* mvn x8/w8, x8/w8 */
+        } else {
+            uint32_t sf = (n->sort.kind == DX_SORT_BV && n->sort.width > 32) ? 1u : 0u;
+            bb_u32(b, a64_sub(sf, 8, 31, 8));
+        }
+        return;
+    case DX_BINOP: {
+        if (n->op == DOP_AND || n->op == DOP_OR) {
+            int is_and = (n->op == DOP_AND);
+            vcc_emit_dx_arm64(b, fn, n->lhs, tmp_base, depth);
+            size_t br_off = b->len;
+            bb_u32(b, 0);
+            vcc_emit_dx_arm64(b, fn, n->rhs, tmp_base, depth);
+            int32_t rel = (int32_t)(((int64_t)b->len - (int64_t)br_off) / 4);
+            bb_patch_u32(b, br_off, is_and ? a64_cbz(0, 8, rel) : a64_cbnz(0, 8, rel));
+            return;
+        }
+        vcc_emit_dx_arm64(b, fn, n->lhs, tmp_base, depth);
+        bb_u32(b, a64_str_x_sp(8, (tmp_base + depth) * 8u));
+        vcc_emit_dx_arm64(b, fn, n->rhs, tmp_base, depth + 1);
+        bb_u32(b, a64_mov_r(1, 9, 8)); /* r9 = rhs */
+        bb_u32(b, a64_ldr_x_sp(8, (tmp_base + depth) * 8u)); /* r8 = lhs */
+        if (n->op >= DOP_EQ && n->op <= DOP_GE) {
+            if (n->lhs->sort.kind == DX_SORT_BOOL && n->rhs->sort.kind == DX_SORT_BOOL) {
+                bb_u32(b, a64_cmp(0, 8, 9));
+                bb_u32(b, a64_cset(8, n->op == DOP_EQ ? 0u : 1u));
+                return;
+            }
+            uint32_t cw = n->lhs->sort.width > n->rhs->sort.width ? n->lhs->sort.width : n->rhs->sort.width;
+            int sgn = n->lhs->sort.is_signed || n->rhs->sort.is_signed;
+            DxSort cs = { .kind = DX_SORT_BV, .width = cw, .is_signed = sgn };
+            a64_extend_dx(b, 8, n->lhs->sort, cs);
+            a64_extend_dx(b, 9, n->rhs->sort, cs);
+            uint32_t sf = (cw > 32) ? 1u : 0u;
+            bb_u32(b, a64_cmp(sf, 8, 9));
+            uint32_t cond =
+                n->op == DOP_EQ ? 0u :
+                n->op == DOP_NE ? 1u :
+                n->op == DOP_LT ? (sgn ? 11u : 3u) :
+                n->op == DOP_LE ? (sgn ? 13u : 9u) :
+                n->op == DOP_GT ? (sgn ? 12u : 8u) :
+                                  (sgn ? 10u : 2u);
+            bb_u32(b, a64_cset(8, cond));
+            return;
+        }
+        a64_extend_dx(b, 8, n->lhs->sort, n->sort);
+        a64_extend_dx(b, 9, n->rhs->sort, n->sort);
+        uint32_t sf = (n->sort.kind == DX_SORT_BV && n->sort.width > 32) ? 1u : 0u;
+        switch (n->op) {
+        case DOP_ADD:  bb_u32(b, a64_add(sf, 8, 8, 9)); break;
+        case DOP_SUB:  bb_u32(b, a64_sub(sf, 8, 8, 9)); break;
+        case DOP_MUL:  bb_u32(b, a64_mul(sf, 8, 8, 9)); break;
+        case DOP_BOR:  bb_u32(b, a64_orr(sf, 8, 8, 9)); break;
+        case DOP_BXOR: bb_u32(b, a64_eor(sf, 8, 8, 9)); break;
+        case DOP_BAND: bb_u32(b, a64_and(sf, 8, 8, 9)); break;
+        default: break;
+        }
+        return;
+    }
+    case DX_FIELD:
+        return;
+    }
+}
+
+static int compile_func_arm64(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                              const WkyVccConfig *cfg, ByteBuf *text,
                               CallFixup **call_fixups, size_t *call_fixup_cnt, size_t *call_fixup_cap,
+                              int *used_precond_trap,
                               char *err_buf, size_t err_cap) {
     if (fn->assurance.is_asm_verified) {
         if (!fn->assurance.asm_verified_arch || strcmp(fn->assurance.asm_verified_arch, "arm64") != 0) {
@@ -542,12 +701,23 @@ static int compile_func_arm64(const MirFunc *fn, const WkyVccConfig *cfg,
         return 0;
     }
 
-    int has_calls = func_has_calls(fn);
+    int want_elide = cfg->proved_no_abort && !fn->assurance.is_draft &&
+                     (fn->assurance.is_no_abort || fn->assurance.is_boundary);
+    DxNode *req_guard = NULL;
+    int elide_traps = want_elide;
+    if (want_elide && vcc_func_has_entry_precond(mod, fn)) {
+        if (fn->local_count + 16u <= 480u && ((fn->local_count + 16u) * 8u + 15u) <= 4080u &&
+            vcc_parse_simple_requires(arena, mod, fn, &req_guard)) {
+            elide_traps = 1;
+        } else {
+            elide_traps = 0;
+        }
+    }
+    int has_calls = func_has_calls(fn) || (req_guard != NULL);
     int is_secret = fn->assurance.is_secret;
-    int elide_traps = cfg->proved_no_abort && !fn->assurance.is_draft &&
-                      (fn->assurance.is_no_abort || fn->assurance.is_boundary);
     uint32_t lc = fn->local_count;
-    uint32_t frame = (lc == 0) ? 0u : ((lc * 8u + 15u) & ~15u);
+    uint32_t total_slots = lc + (req_guard ? 16u : 0u);
+    uint32_t frame = (total_slots == 0) ? 0u : ((total_slots * 8u + 15u) & ~15u);
     if (frame > 4080u) {
         snprintf(err_buf, err_cap, "wky-vcc(arm64): '%s' frame %u > 4080 bytes", fn->name, frame);
         return 0;
@@ -569,6 +739,18 @@ static int compile_func_arm64(const MirFunc *fn, const WkyVccConfig *cfg,
     /* Spill incoming register parameters x0..x7 into their local stack slots [sp, #8*lid]. */
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
         bb_u32(text, a64_str_x_sp(pi, fn->params[pi].local_id * 8u));
+    }
+
+    if (req_guard) {
+        vcc_emit_dx_arm64(text, fn, req_guard, lc, 0);
+        bb_u32(text, a64_cbnz(0, 8, 2));
+        if (*call_fixup_cnt == *call_fixup_cap) {
+            *call_fixup_cap = *call_fixup_cap ? *call_fixup_cap * 2 : 16;
+            *call_fixups = realloc(*call_fixups, sizeof(**call_fixups) * (*call_fixup_cap));
+        }
+        (*call_fixups)[(*call_fixup_cnt)++] = (CallFixup){ text->len, "__wky_precond_trap" };
+        bb_u32(text, a64_bl(0));
+        if (used_precond_trap) *used_precond_trap = 1;
     }
 
     size_t *bb_offs = calloc(fn->block_count ? fn->block_count : 1, sizeof(*bb_offs));
@@ -1078,9 +1260,121 @@ typedef struct {
     uint32_t target_bb;
 } X86BrFixup;
 
-static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
-                               ByteBuf *text,
+static void x86_extend_dx(ByteBuf *b, uint8_t reg, DxSort from, DxSort to) {
+    if (to.kind != DX_SORT_BV || from.kind != DX_SORT_BV) return;
+    if (from.width == 32 && to.width == 64) {
+        if (from.is_signed) {
+            x86_rex(b, 1, reg >= 8, 0, reg >= 8);
+            bb_u8(b, 0x63u); bb_u8(b, (uint8_t)(0xc0u | ((reg & 7u) << 3) | (reg & 7u))); /* movsxd */
+        } else {
+            x86_mov_rr(b, 0, reg, reg);
+        }
+    } else if (from.width == 16 && to.width > 16) {
+        x86_rex(b, 1, reg >= 8, 0, reg >= 8);
+        bb_u8(b, 0x0fu); bb_u8(b, from.is_signed ? 0xbfu : 0xb7u);
+        bb_u8(b, (uint8_t)(0xc0u | ((reg & 7u) << 3) | (reg & 7u)));
+    } else if (from.width == 8 && to.width > 8) {
+        x86_rex(b, 1, reg >= 8, 0, reg >= 8);
+        bb_u8(b, 0x0fu); bb_u8(b, from.is_signed ? 0xbeu : 0xb6u);
+        bb_u8(b, (uint8_t)(0xc0u | ((reg & 7u) << 3) | (reg & 7u)));
+    }
+}
+
+/* Evaluates `n` into rax (result in al for Bool). Uses push/pop so rbp-relative locals never move. */
+static void vcc_emit_dx_x86_64(ByteBuf *b, const MirFunc *fn, const DxNode *n) {
+    switch (n->kind) {
+    case DX_BOOL:
+        x86_mov_imm64(b, 0, n->uval ? 1ULL : 0ULL);
+        return;
+    case DX_INT:
+        x86_mov_imm64(b, 0, n->uval);
+        return;
+    case DX_VAR:
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].name && !strcmp(fn->params[pi].name, n->name)) {
+                x86_load_local(b, fn, fn->params[pi].local_id, 0);
+                return;
+            }
+        }
+        x86_xor_rr(b, 0);
+        return;
+    case DX_UNOP:
+        vcc_emit_dx_x86_64(b, fn, n->lhs);
+        if (n->op == DOP_NOT) {
+            bb_u8(b, 0x34u); bb_u8(b, 0x01u); /* xor al, 1 */
+            bb_u8(b, 0x48u); bb_u8(b, 0x0fu); bb_u8(b, 0xb6u); bb_u8(b, 0xc0u); /* movzx rax, al */
+        } else {
+            int w = (n->sort.kind == DX_SORT_BV && n->sort.width > 32) ? 1 : 0;
+            if (w) bb_u8(b, 0x48u);
+            bb_u8(b, 0xf7u);
+            bb_u8(b, n->op == DOP_BNOT ? 0xd0u : 0xd8u); /* not / neg rax|eax */
+        }
+        return;
+    case DX_BINOP: {
+        if (n->op == DOP_AND || n->op == DOP_OR) {
+            int is_and = (n->op == DOP_AND);
+            vcc_emit_dx_x86_64(b, fn, n->lhs);
+            bb_u8(b, 0x84u); bb_u8(b, 0xc0u); /* test al, al */
+            bb_u8(b, 0x0fu); bb_u8(b, is_and ? 0x84u : 0x85u); /* je / jne rel32 */
+            size_t d_off = b->len;
+            bb_u32(b, 0);
+            vcc_emit_dx_x86_64(b, fn, n->rhs);
+            int32_t rel = (int32_t)((int64_t)b->len - (int64_t)(d_off + 4));
+            bb_patch_u32(b, d_off, (uint32_t)rel);
+            return;
+        }
+        vcc_emit_dx_x86_64(b, fn, n->lhs);
+        bb_u8(b, 0x50u); /* push rax (lhs) */
+        vcc_emit_dx_x86_64(b, fn, n->rhs);
+        x86_mov_rr(b, 1, 1, 0); /* rcx = rhs */
+        bb_u8(b, 0x58u);        /* pop rax (lhs) */
+        if (n->op >= DOP_EQ && n->op <= DOP_GE) {
+            if (n->lhs->sort.kind == DX_SORT_BOOL && n->rhs->sort.kind == DX_SORT_BOOL) {
+                x86_alu_rr(b, 0x39u, 0, 0, 1);
+                bb_u8(b, 0x0fu); bb_u8(b, n->op == DOP_EQ ? 0x94u : 0x95u); bb_u8(b, 0xc0u);
+                bb_u8(b, 0x48u); bb_u8(b, 0x0fu); bb_u8(b, 0xb6u); bb_u8(b, 0xc0u);
+                return;
+            }
+            uint32_t cw = n->lhs->sort.width > n->rhs->sort.width ? n->lhs->sort.width : n->rhs->sort.width;
+            int sgn = n->lhs->sort.is_signed || n->rhs->sort.is_signed;
+            DxSort cs = { .kind = DX_SORT_BV, .width = cw, .is_signed = sgn };
+            x86_extend_dx(b, 0, n->lhs->sort, cs);
+            x86_extend_dx(b, 1, n->rhs->sort, cs);
+            x86_alu_rr(b, 0x39u, cw > 32 ? 1 : 0, 0, 1);
+            uint8_t setop =
+                n->op == DOP_EQ ? 0x94u :
+                n->op == DOP_NE ? 0x95u :
+                n->op == DOP_LT ? (sgn ? 0x9cu : 0x92u) :
+                n->op == DOP_LE ? (sgn ? 0x9eu : 0x96u) :
+                n->op == DOP_GT ? (sgn ? 0x9fu : 0x97u) :
+                                  (sgn ? 0x9du : 0x93u);
+            bb_u8(b, 0x0fu); bb_u8(b, setop); bb_u8(b, 0xc0u);
+            bb_u8(b, 0x48u); bb_u8(b, 0x0fu); bb_u8(b, 0xb6u); bb_u8(b, 0xc0u);
+            return;
+        }
+        x86_extend_dx(b, 0, n->lhs->sort, n->sort);
+        x86_extend_dx(b, 1, n->rhs->sort, n->sort);
+        int w = (n->sort.kind == DX_SORT_BV && n->sort.width > 32) ? 1 : 0;
+        switch (n->op) {
+        case DOP_ADD:  x86_alu_rr(b, 0x01u, w, 0, 1); break;
+        case DOP_SUB:  x86_alu_rr(b, 0x29u, w, 0, 1); break;
+        case DOP_MUL:  x86_imul_rr(b, w, 0, 1); break;
+        case DOP_BOR:  x86_alu_rr(b, 0x09u, w, 0, 1); break;
+        case DOP_BXOR: x86_alu_rr(b, 0x31u, w, 0, 1); break;
+        case DOP_BAND: x86_alu_rr(b, 0x21u, w, 0, 1); break;
+        default: break;
+        }
+        return;
+    }
+    case DX_FIELD:
+        return;
+    }
+}
+
+static int compile_func_x86_64(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                               const WkyVccConfig *cfg, ByteBuf *text,
                                CallFixup **call_fixups, size_t *call_fixup_cnt, size_t *call_fixup_cap,
+                               int *used_precond_trap,
                                char *err_buf, size_t err_cap) {
     if (fn->assurance.is_asm_verified) {
         if (!fn->assurance.asm_verified_arch || strcmp(fn->assurance.asm_verified_arch, "x86_64") != 0) {
@@ -1113,8 +1407,14 @@ static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
     }
 
     int is_secret = fn->assurance.is_secret;
-    int elide_traps = cfg->proved_no_abort && !fn->assurance.is_draft &&
-                      (fn->assurance.is_no_abort || fn->assurance.is_boundary);
+    int want_elide = cfg->proved_no_abort && !fn->assurance.is_draft &&
+                     (fn->assurance.is_no_abort || fn->assurance.is_boundary);
+    DxNode *req_guard = NULL;
+    int elide_traps = want_elide;
+    if (want_elide && vcc_func_has_entry_precond(mod, fn)) {
+        if (vcc_parse_simple_requires(arena, mod, fn, &req_guard)) elide_traps = 1;
+        else elide_traps = 0;
+    }
     uint32_t lc = fn->local_count;
     uint32_t frame = (lc == 0) ? 0u : ((lc * 8u + 15u) & ~15u);
 
@@ -1134,6 +1434,20 @@ static int compile_func_x86_64(const MirFunc *fn, const WkyVccConfig *cfg,
     /* Spill SysV register arguments into local stack slots [rbp - 8*(lid+1)]. */
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
         x86_store_rbp(text, X86_ARG_REGS[pi], -8 * (int32_t)(fn->params[pi].local_id + 1));
+    }
+
+    if (req_guard) {
+        vcc_emit_dx_x86_64(text, fn, req_guard);
+        bb_u8(text, 0x84u); bb_u8(text, 0xc0u); /* test al, al */
+        bb_u8(text, 0x75u); bb_u8(text, 0x05u); /* jne +5 (skip call rel32) */
+        bb_u8(text, 0xe8u);
+        if (*call_fixup_cnt == *call_fixup_cap) {
+            *call_fixup_cap = *call_fixup_cap ? *call_fixup_cap * 2 : 16;
+            *call_fixups = realloc(*call_fixups, sizeof(**call_fixups) * (*call_fixup_cap));
+        }
+        (*call_fixups)[(*call_fixup_cnt)++] = (CallFixup){ text->len, "__wky_precond_trap" };
+        bb_u32(text, 0);
+        if (used_precond_trap) *used_precond_trap = 1;
     }
 
     size_t *bb_offs = calloc(fn->block_count ? fn->block_count : 1, sizeof(*bb_offs));
@@ -2337,6 +2651,15 @@ static int emit_lean_translation_cert(const char *path, Arena *arena, const MirM
 
     for (uint32_t i = 0; i < fc; ++i) {
         const MirFunc *fn = funcs[i].fn;
+        if (!fn) {
+            fprintf(f, "def %s_emitted_bytes : List UInt8 := [", funcs[i].name);
+            for (size_t k = 0; k < funcs[i].text_size; ++k) {
+                if (k) fputs(", ", f);
+                fprintf(f, "0x%02x", (unsigned)text->data[funcs[i].text_off + k]);
+            }
+            fputs("]\n\n", f);
+            continue;
+        }
         fprintf(f, "-- wky-src: %s:%u:%u fn=%s\n",
                 mod->source_file ? mod->source_file : "<wky>",
                 fn->line, fn->col ? fn->col : 1u, fn->name);
@@ -2927,18 +3250,21 @@ int wky_vcc_emit_module(Arena *arena,
     ByteBuf text;
     bb_init(&text);
 
-    uint32_t fcap = mod->func_count ? mod->func_count : 1;
+    uint32_t fcap = mod->func_count + 2;
     EmittedFunc *efuncs = calloc(fcap, sizeof(*efuncs));
     uint32_t ecount = 0;
 
     CallFixup *call_fixups = NULL;
     size_t call_fixup_cnt = 0, call_fixup_cap = 0;
+    int used_precond_trap = 0;
 
     for (const MirFunc *fn = mod->funcs; fn; fn = fn->next) {
         if (fn->is_extern) continue;
         if (cfg->only_certified && !fn->assurance.is_certified_binary && !fn->assurance.is_asm_verified)
             continue;
-        int fn_proved_no_abort = cfg->proved_no_abort && (fn->assurance.is_no_abort || fn->assurance.is_boundary);
+        int fn_proved_no_abort = cfg->proved_no_abort && !fn->assurance.is_draft &&
+                                 !vcc_func_has_entry_precond(mod, fn) &&
+                                 (fn->assurance.is_no_abort || fn->assurance.is_boundary);
         char unproved_reason[256] = "";
         int certifiable = func_lean_cert_diagnose(fn, cfg->arch, fn_proved_no_abort,
                                                   unproved_reason, sizeof(unproved_reason));
@@ -2957,8 +3283,8 @@ int wky_vcc_emit_module(Arena *arena,
         }
         size_t start_off = text.len;
         int ok = (cfg->arch == WKY_VCC_ARCH_ARM64)
-            ? compile_func_arm64(fn, cfg, &text, &call_fixups, &call_fixup_cnt, &call_fixup_cap, err_buf, err_cap)
-            : compile_func_x86_64(fn, cfg, &text, &call_fixups, &call_fixup_cnt, &call_fixup_cap, err_buf, err_cap);
+            ? compile_func_arm64(arena, mod, fn, cfg, &text, &call_fixups, &call_fixup_cnt, &call_fixup_cap, &used_precond_trap, err_buf, err_cap)
+            : compile_func_x86_64(arena, mod, fn, cfg, &text, &call_fixups, &call_fixup_cnt, &call_fixup_cap, &used_precond_trap, err_buf, err_cap);
         if (!ok) {
             free(efuncs); free(call_fixups); bb_free(&text);
             return 0;
@@ -2974,6 +3300,27 @@ int wky_vcc_emit_module(Arena *arena,
         rep.funcs_emitted++;
         if (fn->assurance.is_asm_verified) rep.asm_verified_emitted++;
         if (fn->assurance.is_secret) rep.secret_funcs_emitted++;
+    }
+
+    if (used_precond_trap) {
+        while (text.len & 15u) {
+            if (cfg->arch == WKY_VCC_ARCH_ARM64) bb_u32(&text, 0xd503201fu);
+            else bb_u8(&text, 0x90u);
+        }
+        size_t tstart = text.len;
+        if (cfg->arch == WKY_VCC_ARCH_ARM64) {
+            bb_u32(&text, a64_brk1());
+        } else {
+            bb_u8(&text, 0x0fu); bb_u8(&text, 0x0bu); /* ud2 */
+        }
+        efuncs[ecount++] = (EmittedFunc){
+            .fn = NULL,
+            .name = "__wky_precond_trap",
+            .is_global = 0,
+            .text_off = tstart,
+            .text_size = text.len - tstart,
+            .lean_certifiable = 0
+        };
     }
 
     if (ecount == 0) {

@@ -622,6 +622,7 @@ static void transfer_origin_block(Arena *arena, const MirModule *m, const MirFun
         switch (in->op) {
         case MIR_OP_NOP:
         case MIR_OP_FINISH_STRUCT:
+        case MIR_OP_COUNT:
         case MIR_OP_CONST_INT:
         case MIR_OP_CONST_FLOAT:
         case MIR_OP_CONST_BOOL:

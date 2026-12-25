@@ -148,7 +148,7 @@ def test_vc_cache_and_latency_gate():
         assert t_inc < 2.0, f"LATENCY REGRESSION: warm 1-fn edit took {t_inc:.3f}s >= 2.0s ceiling!"
         # Confirm cached functions STILL got full Part 1 trap elision (add nsw, zero with.overflow/wky_trap)!
         ir_warm = ll_warm.read_text()
-        assert "add nsw i32" in ir_warm, "cached functions lost add nsw flag!"
+        assert ("add nsw i32" in ir_warm or "add nuw nsw i32" in ir_warm), "cached functions lost add nsw flag!"
         assert "with.overflow" not in ir_warm and "@wky_trap" not in ir_warm, "cached functions lost trap elision!"
 
         # 3. Callee @ensures edit invalidates BOTH callee (leaf_42) AND its caller (caller_42)!
@@ -345,21 +345,22 @@ def test_vc_cache_edge_cases():
             str(STILL), "--verify-contracts", "--vc-cache-stats",
             f"--vc-cache-dir={spec_cache}", str(spec_src),
         ], env=env, capture_output=True, text=True)
-        assert rs1.returncode == 0 and parse_cache_stats(rs1.stdout)[:2] == (0, 1), rs1.stderr
-        # Edit @fuel(1) helper body -> MUST invalidate call_spec!
+        # Transitive @no_abort verifies both `helper_spec` and `call_spec` (2 cold misses).
+        assert rs1.returncode == 0 and parse_cache_stats(rs1.stdout)[:2] == (0, 2), (rs1.stdout, rs1.stderr)
+        # Edit @fuel(1) helper body -> MUST invalidate BOTH helper_spec and call_spec!
         spec_src.write_text(spec_tmpl.format(ls_body="x", sp_body="a + 0"))
         rs2 = subprocess.run([
             str(STILL), "--verify-contracts", "--vc-cache-stats",
             f"--vc-cache-dir={spec_cache}", str(spec_src),
         ], env=env, capture_output=True, text=True)
-        assert rs2.returncode == 0 and parse_cache_stats(rs2.stdout)[:2] == (0, 1), rs2.stderr
-        # Edit @logical_size helper body -> MUST invalidate call_spec!
+        assert rs2.returncode == 0 and parse_cache_stats(rs2.stdout)[:2] == (0, 2), (rs2.stdout, rs2.stderr)
+        # Edit @logical_size helper body -> helper_spec hits cache, call_spec MUST miss!
         spec_src.write_text(spec_tmpl.format(ls_body="x + 1", sp_body="a + 0"))
         rs3 = subprocess.run([
             str(STILL), "--verify-contracts", "--vc-cache-stats",
             f"--vc-cache-dir={spec_cache}", str(spec_src),
         ], env=env, capture_output=True, text=True)
-        assert rs3.returncode == 0 and parse_cache_stats(rs3.stdout)[:2] == (0, 1), rs3.stderr
+        assert rs3.returncode == 0 and parse_cache_stats(rs3.stdout)[:2] == (1, 1), (rs3.stdout, rs3.stderr)
 
         print(f"  [ok] VC cache edge cases (>70-insn bitset [{mi.group(1)} insns, {len(mh.group(1))} hex chars], nested struct @inv inv, @fuel/@logical_size body inv)")
 

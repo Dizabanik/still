@@ -1,0 +1,5 @@
+@inv(len <= 4)
+struct S { u64 len; }
+@boundary
+pub fn void grow(mut S s) { s.len = 100; }
+pub fn i32 main() { return 0; }

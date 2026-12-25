@@ -287,9 +287,11 @@ static void emit_verify_diag_json(const char *category, const char *code_str,
 
 static int mir_module_has_contract_annotations(const MirModule *m) {
 	if (!m) return 0;
+	if (mir_module_has_inv(m)) return 1;
 	for (MirFunc *f = m->funcs; f; f = f->next) {
 		if (f->is_extern || !f->blocks) continue;
 		if (f->assurance.is_no_abort || f->assurance.is_boundary ||
+		    f->assurance.is_total || f->decreases_expr ||
 		    f->requires_expr || f->ensures_expr || f->inv_expr ||
 		    f->assurance.has_space_bounds || f->assurance.is_strong_fault_rollback)
 			return 1;

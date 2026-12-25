@@ -1,0 +1,3 @@
+@total
+pub fn void forever() { while (true) { } }
+pub fn i32 main() { return 0; }

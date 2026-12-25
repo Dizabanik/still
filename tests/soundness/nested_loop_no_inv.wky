@@ -1,0 +1,15 @@
+@no_abort
+pub fn u32 nested(u32 n) {
+    u32 i = 0;
+    u32 s = 0;
+    while (i < n) {
+        u32 j = 0;
+        while (j < n) {
+            s = s + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return s;
+}
+pub fn i32 main() { return 0; }

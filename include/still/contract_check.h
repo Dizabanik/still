@@ -56,6 +56,24 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                                                  WkyContractDiag *diag_out,
                                                  char *err_buf, size_t err_cap);
 
+typedef enum {
+    WKY_COV_VERIFIED = 0,
+    WKY_COV_ERASED = 1,
+    WKY_COV_REJECTED_IN_VERIFIED = 2
+} WkyCovStatus;
+
+typedef struct {
+    MirOpcode op;
+    const char *name;
+    WkyCovStatus status;
+    const char *obligations;
+    const char *assumptions;
+} WkyMirOpCoverage;
+
+const WkyMirOpCoverage *wky_mir_opcode_coverage(MirOpcode op);
+uint32_t wky_mir_opcode_coverage_count(void);
+int wky_mir_func_requires_is_runtime_evaluable(Arena *arena, const MirModule *mod, const MirFunc *fn);
+
 WkyContractStatus wky_verify_module_contracts(Arena *arena,
                                               MirModule *mod,
                                               int verify_all_contracted,

@@ -1,0 +1,4 @@
+fn u32 helper(u32 x) { return x + 1; }
+@no_abort
+pub fn u32 f(u32 x) { return helper(x); }
+pub fn i32 main() { return 0; }

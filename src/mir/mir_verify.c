@@ -597,11 +597,49 @@ static void check_c_signature(const MirModule *m, const MirFunc *fn, MirDiagList
                      "variadic C calls with ABI adapters require a fixed-signature wrapper", NULL);
 }
 
+static void check_type_defined(const MirModule *m, const MirType *t, uint32_t line,
+                               const char *who, MirDiagList *diags, unsigned depth) {
+    if (!t || depth > 64) return;
+    switch (t->kind) {
+    case MIR_TY_STRUCT:
+        if (t->name && !mir_find_struct(m, t->name) && !mir_find_enum(m, t->name)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "unknown type '%s'", t->name);
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, who ? who : "<module>", msg,
+                         "declare the struct/enum/type alias or check spelling (use `let` for type inference)");
+        }
+        break;
+    case MIR_TY_ENUM:
+        if (t->name && !mir_find_enum(m, t->name)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "unknown type '%s'", t->name);
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, who ? who : "<module>", msg,
+                         "declare the enum or check spelling");
+        }
+        break;
+    case MIR_TY_CALLBACK:
+        check_type_defined(m, t->cb_ret, line, who, diags, depth + 1);
+        for (uint32_t i = 0; i < t->cb_param_count; ++i)
+            check_type_defined(m, t->cb_params[i].type, line, who, diags, depth + 1);
+        break;
+    default:
+        if (t->inner) check_type_defined(m, t->inner, line, who, diags, depth + 1);
+        if (t->error) check_type_defined(m, t->error, line, who, diags, depth + 1);
+        break;
+    }
+}
+
 static int check_struct_laws(const MirModule *m, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     for (const MirStruct *s = m->structs; s; s = s->next) {
+        if (s->inv_expr && s->inv_expr[0] && !s->is_opaque && (s->is_c_layout || s->is_c_union)) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, s->line, s->name,
+                         "non-opaque @c_layout/@c_union struct cannot carry @inv(...) (C layout constructors bypass invariant checking)",
+                         "make the struct a Whisky struct (drop @c_layout/@c_union) or an opaque handle");
+        }
         for (uint32_t i = 0; i < s->field_count; ++i) {
             const MirType *ft = s->fields[i].type;
+            check_type_defined(m, ft, s->fields[i].line, s->name, diags, 0);
             if (s->is_c_layout && !is_c_value_type(m, ft, 0, 0))
                 mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->fields[i].line, s->name,
                              "@c_layout fields must be named C scalars, pointers, callbacks, arrays or complete @c_layout records", NULL);
@@ -994,6 +1032,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
     }
     for (uint32_t i = 0; i < fn->local_count; ++i) {
         const MirType *lt = fn->locals[i].type;
+        check_type_defined(m, lt, (uint32_t)fn->locals[i].decl_line, fn->name, diags, 0);
         check_cleanup_storage(m, lt, (uint32_t)fn->locals[i].decl_line, fn->name, diags);
         if ((fn->is_extern || fn->is_c_abi) && fn->locals[i].is_param && mir_type_has_destructor(m, lt))
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, (uint32_t)fn->locals[i].decl_line, fn->name,
@@ -1016,6 +1055,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          NULL);
         }
     }
+    check_type_defined(m, fn->ret_type, fn->line, fn->name, diags, 0);
     check_cleanup_storage(m, fn->ret_type, fn->line, fn->name, diags);
     if ((fn->is_extern || fn->is_c_abi) && mir_type_has_destructor(m, fn->ret_type))
         mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
@@ -1042,6 +1082,10 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                              "`@noalloc` function cannot allocate heap memory",
                              "remove heap allocation or drop @noalloc");
             }
+            if (in->op == MIR_OP_FUNC_ADDR && in->callee_name) {
+                /* Runtime-evaluable @requires/@inv route via checked entry wrapper;
+                 * non-evaluable preconditions are rejected by contract_check.c. */
+            }
             if (in->dst_local != MIR_NO_LOCAL && in->dst_local >= fn->local_count) {
                 mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
                              "instruction dst_local out of range", NULL);
@@ -1051,9 +1095,10 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             if (in->op == MIR_OP_FINISH_STRUCT) {
                 const MirType *type = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
                 const MirStruct *s = type && type->kind == MIR_TY_STRUCT ? mir_find_struct(m, type->name) : NULL;
-                if (!s || !s->destructor || in->dst_local != MIR_NO_LOCAL || in->src_path.proj_count)
+                if (!s || (!s->destructor && !mir_struct_has_inv(m, s)) ||
+                    in->dst_local != MIR_NO_LOCAL || in->src_path.proj_count)
                     mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
-                                 "invalid destructor activation", NULL);
+                                 "invalid destructor or invariant activation", NULL);
             }
             if (in->has_src_path && (in->op == MIR_OP_MOVE || in->op == MIR_OP_FIELD_MOVE ||
                                      in->op == MIR_OP_DROP || in->op == MIR_OP_FREE))
@@ -1293,9 +1338,12 @@ int mir_verify_module(const MirModule *m, MirDiagList *diags) {
     }
     for (const MirEnum *e = m->enums; e; e = e->next)
         for (uint32_t i = 0; i < e->variant_count; ++i)
-            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j) {
+                check_type_defined(m, e->variants[i].payload_types[j], e->line, e->name, diags, 0);
                 check_cleanup_storage(m, e->variants[i].payload_types[j], e->line, e->name, diags);
+            }
     for (const MirGlobal *g = m->globals; g; g = g->next) {
+        check_type_defined(m, g->type, g->line, g->name, diags, 0);
         check_cleanup_storage(m, g->type, g->line, g->name, diags);
         if (mir_type_has_destructor(m, g->type))
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, g->line, g->name,

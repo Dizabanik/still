@@ -1,0 +1,14 @@
+@inv(len <= 4)
+struct S { u64 len; }
+@boundary
+pub fn u64 temp_break_and_fix(mut S s) {
+    s.len = 100;
+    s.len = 3;
+    return s.len;
+}
+pub fn i32 main() {
+    S s = { len: 2 };
+    u64 v = temp_break_and_fix(mut s);
+    println("{v}");
+    return 0;
+}

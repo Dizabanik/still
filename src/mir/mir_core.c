@@ -383,6 +383,56 @@ int mir_type_drops_struct(const MirModule *m, const MirType *type, const MirStru
     return type_has_destructor(m, type, s, parents, 0);
 }
 
+static int type_has_inv_depth(const MirModule *m, const MirType *t, uint32_t depth);
+
+static int struct_has_inv_depth(const MirModule *m, const MirStruct *s, uint32_t depth) {
+    if (!m || !s || depth > 64) return 0;
+    if (s->inv_expr && s->inv_expr[0] && !s->is_opaque) return 1;
+    for (uint32_t i = 0; i < s->field_count; ++i) {
+        if (type_has_inv_depth(m, s->fields[i].type, depth + 1)) return 1;
+    }
+    return 0;
+}
+
+static int type_has_inv_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!m || !t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_STRUCT: {
+        const MirStruct *s = mir_find_struct(m, t->name);
+        return struct_has_inv_depth(m, s, depth + 1);
+    }
+    case MIR_TY_ARRAY:
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+    case MIR_TY_VEC:
+    case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_OPTION:
+        return type_has_inv_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_has_inv_depth(m, t->inner, depth + 1) ||
+               type_has_inv_depth(m, t->error, depth + 1);
+    default:
+        return 0;
+    }
+}
+
+int mir_struct_has_inv(const MirModule *m, const MirStruct *s) {
+    return struct_has_inv_depth(m, s, 0);
+}
+
+int mir_type_has_inv(const MirModule *m, const MirType *type) {
+    return type_has_inv_depth(m, type, 0);
+}
+
+int mir_module_has_inv(const MirModule *m) {
+    if (!m) return 0;
+    for (const MirStruct *s = m->structs; s; s = s->next) {
+        if (s->inv_expr && s->inv_expr[0] && !s->is_opaque) return 1;
+    }
+    return 0;
+}
+
 static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint32_t depth) {
     if (!t || depth > 64) return 0;
     switch (t->kind) {

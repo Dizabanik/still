@@ -286,6 +286,8 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
             break;
+        case MIR_OP_COUNT:
+            break;
         case MIR_OP_NOP:
         case MIR_OP_CONST_INT:
         case MIR_OP_CONST_FLOAT:

@@ -93,6 +93,20 @@ pub fn add_one_loop(mut [64]i32 dst, [64]i32 src) -> void {
 """
 
 
+def extract_fn_ir(ir: str, fn_name: str) -> str:
+    lines = []
+    inside = False
+    for ln in ir.splitlines():
+        if ln.startswith("define ") and f"@{fn_name}(" in ln:
+            inside = True
+        if inside:
+            lines.append(ln)
+            if ln == "}":
+                break
+    assert lines, f"function @{fn_name} not found in IR:\n{ir}"
+    return "\n".join(lines)
+
+
 def test_proved_ir_and_vectorization():
     env = tool_env()
     with tempfile.TemporaryDirectory(prefix="wky-p1-proved-") as d:
@@ -104,7 +118,8 @@ def test_proved_ir_and_vectorization():
         obj3 = td / "proved_O3.o"
         cache_dir = td / "cache"
 
-        # 1. Proved -O0 IR: check noalias, add nsw, add nuw, zero with.overflow, zero wky_trap/abort
+        # 1. Proved -O0 IR: check zero traps & nsw/nuw inside every __wky_proven_* body
+        #    and single-entry @add_one_loop, while exported wrappers enforce @requires!
         r0 = run_cmd([
             str(STILL), "--verify-contracts", "--vc-cache-dir", str(cache_dir),
             "--emit-mir-ir", str(ll0), "-O0", str(src),
@@ -112,14 +127,35 @@ def test_proved_ir_and_vectorization():
         assert r0.returncode == 0, f"proved -O0 failed:\n{r0.stderr}"
         ir0 = ll0.read_text()
         assert "with.overflow" not in ir0, f"proved -O0 still has with.overflow:\n{ir0}"
-        assert "@wky_trap" not in ir0 and "@abort" not in ir0, f"proved -O0 still has traps:\n{ir0}"
-        assert "%aoob" not in ir0 and "%sdiv_ov" not in ir0 and "%sh_oob" not in ir0 and "%pair_eq" not in ir0, ir0
-        assert "add nsw i32" in ir0, f"missing signed add nsw:\n{ir0}"
-        assert "add nuw i32" in ir0, f"missing unsigned add nuw:\n{ir0}"
-        assert "add nsw i64" in ir0, f"missing loop induction add nsw i64:\n{ir0}"
-        assert "sdiv i32" in ir0 and "srem i32" in ir0, f"missing direct sdiv/srem:\n{ir0}"
-        loop_hdr = [ln for ln in ir0.splitlines() if "define " in ln and "@add_one_loop(" in ln][0]
+        proven_bodies = [
+            "__wky_proven_inc_proved",
+            "__wky_proven_uadd_proved",
+            "__wky_proven_sdiv_proved",
+            "__wky_proven_srem_proved",
+            "__wky_proven_shl_proved",
+            "__wky_proven_pair_proved",
+            "add_one_loop",
+        ]
+        for pname in proven_bodies:
+            body_ir = extract_fn_ir(ir0, pname)
+            assert "@wky_trap" not in body_ir and "@abort" not in body_ir, (
+                f"proved body @{pname} still contains trap:\n{body_ir}"
+            )
+            assert "%aoob" not in body_ir and "%sdiv_ov" not in body_ir and "%sh_oob" not in body_ir and "%pair_eq" not in body_ir, (
+                f"proved body @{pname} still contains runtime guard:\n{body_ir}"
+            )
+        assert "add nsw i32" in extract_fn_ir(ir0, "__wky_proven_inc_proved"), ir0
+        assert "add nuw i32" in extract_fn_ir(ir0, "__wky_proven_uadd_proved"), ir0
+        assert "sdiv i32" in extract_fn_ir(ir0, "__wky_proven_sdiv_proved"), ir0
+        assert "srem i32" in extract_fn_ir(ir0, "__wky_proven_srem_proved"), ir0
+        loop0 = extract_fn_ir(ir0, "add_one_loop")
+        assert "add nsw i64" in loop0, f"missing loop induction add nsw i64:\n{loop0}"
+        loop_hdr = loop0.splitlines()[0]
         assert "noalias" in loop_hdr and "readonly" in loop_hdr, f"missing noalias/readonly: {loop_hdr}"
+        # Checked wrappers MUST call @__wky_precond_trap on invalid precondition and tail-call @__wky_proven_*.
+        for wname in ("inc_proved", "uadd_proved", "sdiv_proved", "srem_proved", "shl_proved", "pair_proved"):
+            wir = extract_fn_ir(ir0, wname)
+            assert "@__wky_precond_trap(" in wir and "@wky_trap()" not in wir and f"@__wky_proven_{wname}(" in wir, wir
 
         # 2. Proved -O3 IR + --strict-cert (when cvc5+ethos present, else --verify-contracts) + --asm-gate!
         has_strict = bool(shutil.which("cvc5", path=env["PATH"]) and shutil.which("ethos", path=env["PATH"]))
@@ -131,39 +167,47 @@ def test_proved_ir_and_vectorization():
         ], env=env)
         assert r3.returncode == 0, f"proved -O3 {cert_flag} --asm-gate failed:\n{r3.stderr}"
         ir3 = ll3.read_text()
-        assert "with.overflow" not in ir3 and "@wky_trap" not in ir3 and "@abort" not in ir3, ir3
+        assert "with.overflow" not in ir3, ir3
+        loop_ir = extract_fn_ir(ir3, "add_one_loop")
+        assert "@wky_trap" not in loop_ir and "@abort" not in loop_ir, loop_ir
         # Confirm -O3 vectorized add_one_loop into SIMD (<4 x i32> / <8 x i32>)!
-        in_loop_fn = False
-        loop_ir_lines = []
-        for ln in ir3.splitlines():
-            if ln.startswith("define ") and "@add_one_loop(" in ln:
-                in_loop_fn = True
-            if in_loop_fn:
-                loop_ir_lines.append(ln)
-                if ln == "}":
-                    break
-        loop_ir = "\n".join(loop_ir_lines)
         assert ("<4 x i32>" in loop_ir or "<8 x i32>" in loop_ir or "<16 x i32>" in loop_ir), (
             f"expected -O3 loop vectorization in add_one_loop:\n{loop_ir}"
         )
         assert "add nuw nsw" in loop_ir or "add nsw" in loop_ir, f"expected nsw in -O3 loop:\n{loop_ir}"
 
-        # 3. Live execution of proved functions via C harness
+        # 3. Live execution of proved functions + deterministic SIGABRT on invalid public calls!
         harness = td / "run.c"
         harness.write_text(
-            "#include <assert.h>\n#include <stdint.h>\n"
+            "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n"
             "extern int32_t inc_proved(int32_t);\n"
             "extern uint32_t uadd_proved(uint32_t, uint32_t);\n"
             "extern int32_t sdiv_proved(int32_t, int32_t);\n"
             "extern int32_t srem_proved(int32_t, int32_t);\n"
             "extern uint64_t shl_proved(uint64_t, uint64_t);\n"
+            "extern int32_t pair_proved(int32_t *arr, uint64_t i, uint64_t j);\n"
             "extern void add_one_loop(int32_t *dst, const int32_t *src);\n"
-            "int main(void) {\n"
+            "int main(int argc, char **argv) {\n"
+            "  if (argc > 1) {\n"
+            "    const char *c = argv[1];\n"
+            "    int32_t arr[16] = {0};\n"
+            "    if (!strcmp(c, \"inc_ov\")) return inc_proved(2147483647);\n"
+            "    if (!strcmp(c, \"uadd_ov\")) return (int)uadd_proved(4294967295u, 1u);\n"
+            "    if (!strcmp(c, \"sdiv_min\")) return sdiv_proved(-2147483647 - 1, -1);\n"
+            "    if (!strcmp(c, \"srem_min\")) return srem_proved(-2147483647 - 1, -1);\n"
+            "    if (!strcmp(c, \"sdiv_zero\")) return sdiv_proved(10, 0);\n"
+            "    if (!strcmp(c, \"shl_oob\")) return (int)shl_proved(1ULL, 64ULL);\n"
+            "    if (!strcmp(c, \"pair_eq\")) return pair_proved(arr, 2, 2);\n"
+            "    if (!strcmp(c, \"pair_oob\")) return pair_proved(arr, 16, 0);\n"
+            "    return 99;\n"
+            "  }\n"
             "  assert(inc_proved(41) == 42);\n"
             "  assert(uadd_proved(300, 400) == 700);\n"
             "  assert(sdiv_proved(-2147483647 - 1, 2) == -1073741824);\n"
             "  assert(srem_proved(-2147483647 - 1, 2) == 0);\n"
             "  assert(shl_proved(3, 4) == 48);\n"
+            "  int32_t p[16]; for (int i = 0; i < 16; ++i) p[i] = i + 10;\n"
+            "  assert(pair_proved(p, 3, 5) == 13);\n"
             "  int32_t src[64], dst[64];\n"
             "  for (int i = 0; i < 64; ++i) { src[i] = (i * 17) | (1 << 20); dst[i] = 0; }\n"
             "  add_one_loop(dst, src);\n"
@@ -176,7 +220,12 @@ def test_proved_ir_and_vectorization():
         assert rc.returncode == 0, rc.stderr
         rr = run_cmd([str(exe)])
         assert rr.returncode == 0, rr.stderr
-        print("  [ok] proved @no_abort IR (noalias, add nsw/nuw, zero traps, -O3 SIMD vectorized, --strict-cert + live run)")
+        for bad_case in ("inc_ov", "uadd_ov", "sdiv_min", "srem_min", "sdiv_zero", "shl_oob", "pair_eq", "pair_oob"):
+            tr = run_cmd([str(exe), bad_case])
+            assert tr.returncode == -signal.SIGABRT, (
+                f"checked wrapper {bad_case}: expected SIGABRT ({-signal.SIGABRT}), got {tr.returncode}"
+            )
+        print("  [ok] proved __wky_proven_* IR (zero traps, nsw/nuw, -O3 SIMD) + checked entry traps on invalid public calls")
 
 
 def test_fail_closed_draft_and_unverified():

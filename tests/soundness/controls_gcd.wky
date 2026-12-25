@@ -1,0 +1,11 @@
+@boundary
+@decreases(b)
+pub fn u32 gcd(u32 a, u32 b) {
+    if (b == 0) { return a; }
+    return gcd(b, a % b);
+}
+pub fn i32 main() {
+    u32 g = gcd(48, 18);
+    println("{g}");
+    return 0;
+}

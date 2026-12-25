@@ -143,6 +143,7 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_ATOMIC_LOAD:   return "atomic_load";
     case MIR_OP_ATOMIC_STORE:  return "atomic_store";
     case MIR_OP_ATOMIC_CAS:    return "atomic_cas";
+    case MIR_OP_COUNT:         break;
     }
     return "?";
 }
@@ -358,6 +359,10 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         buf_printf(b, "  bb%u(%s):\n", blk->id, blk->label);
+        if (blk->loop_invariant_expr)
+            buf_printf(b, "    @invariant(%s);\n", blk->loop_invariant_expr);
+        if (blk->loop_decreases_expr)
+            buf_printf(b, "    @decreases(%s);\n", blk->loop_decreases_expr);
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             buf_printf(b, "    ");

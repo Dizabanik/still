@@ -1,0 +1,9 @@
+@no_abort
+pub fn f64 mix_f64(f64 a, f64 b) {
+    return a + b * 2.0;
+}
+pub fn i32 main() {
+    f64 r = mix_f64(1.5, 2.0);
+    println("{r}");
+    return 0;
+}

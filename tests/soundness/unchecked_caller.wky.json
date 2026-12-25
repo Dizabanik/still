@@ -1,0 +1,6 @@
+{
+  "kind": "reject",
+  "optimizations": [0, 2, 3],
+  "flags": ["--no-vc-cache", "--bounds-check=safe"],
+  "diagnostic": "callee 'get' @requires\\(i < 4\\) may be violated"
+}

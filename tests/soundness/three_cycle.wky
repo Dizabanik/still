@@ -1,0 +1,7 @@
+@boundary
+pub fn u32 a(u32 n) { return b(n); }
+@boundary
+pub fn u32 b(u32 n) { return c(n); }
+@boundary
+pub fn u32 c(u32 n) { return a(n); }
+pub fn i32 main() { return 0; }

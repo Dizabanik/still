@@ -26,16 +26,64 @@ ASTNode *parser_if_statement(Parser *p) {
 		return node;
 	}
 
+static void parser_parse_loop_contracts(Parser *p, const char **inv_out, const char **dec_out) {
+		while (!p->had_error && p->cur.type == TOK_ATTRIBUTE) {
+			if (p->cur.text && !strcmp(p->cur.text, "invariant")) {
+				parser_advance(p);
+				char *expr = parser_capture_attr_expr(p);
+				if (expr && *expr) {
+					if (*inv_out) {
+						size_t n = strlen(*inv_out) + strlen(expr) + 10;
+						char *joined = arena_alloc(p->arena, n);
+						snprintf(joined, n, "(%s) && (%s)", *inv_out, expr);
+						*inv_out = joined;
+					} else {
+						*inv_out = expr;
+					}
+				}
+			} else if (p->cur.text && !strcmp(p->cur.text, "decreases")) {
+				parser_advance(p);
+				char *expr = parser_capture_attr_expr(p);
+				if (expr && *expr) *dec_out = expr;
+			} else {
+				parser_report_error(p, "Unknown loop attribute '@%s' (expected @invariant or @decreases)",
+				                    p->cur.text ? p->cur.text : "");
+				break;
+			}
+		}
+	}
+
+static ASTNode *parser_loop_body(Parser *p, const char **inv_out, const char **dec_out) {
+		parser_parse_loop_contracts(p, inv_out, dec_out);
+		int saved_declarations = p->decl_count;
+		parser_consume(p, TOK_LBRACE, "Expected '{'");
+		parser_parse_loop_contracts(p, inv_out, dec_out);
+		ASTNode *block = arena_alloc(p->arena, sizeof(ASTNode));
+		block->type = NODE_BLOCK;
+		ASTNode **tail = &block->data.block.stmts;
+		while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+			*tail = parser_statement(p);
+			while (*tail)
+				tail = &(*tail)->next;
+		}
+		parser_consume(p, TOK_RBRACE, "Expected '}'");
+		p->decl_count = saved_declarations;
+		return block;
+	}
+
 ASTNode *parser_while_statement(Parser *p) {
 		parser_advance(p);
 		parser_consume(p, TOK_LPAREN, "(");
 		ASTNode *cond = parser_expr(p);
 		parser_consume(p, TOK_RPAREN, ")");
-		ASTNode *body = parser_block(p);
+		const char *inv_expr = NULL, *dec_expr = NULL;
+		ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
 		ASTNode *loop = arena_alloc(p->arena, sizeof(ASTNode));
 		loop->type = NODE_WHILE;
 		loop->data.while_stmt.cond = cond;
 		loop->data.while_stmt.body = body;
+		loop->data.while_stmt.invariant_expr = inv_expr;
+		loop->data.while_stmt.decreases_expr = dec_expr;
 		return loop;
 	}
 
@@ -78,7 +126,8 @@ ASTNode *parser_for_statement(Parser *p) {
 			ASTNode *iter_expr = parser_expr(p);
 			if (has_paren)
 				parser_consume(p, TOK_RPAREN, "Expected ')'");
-			ASTNode *body = parser_block(p);
+			const char *inv_expr = NULL, *dec_expr = NULL;
+			ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
 
 			if (iter_expr && iter_expr->type == NODE_RANGE) {
 				ASTNode *start = iter_expr->data.range.left;
@@ -150,6 +199,8 @@ ASTNode *parser_for_statement(Parser *p) {
 				loop->data.for_stmt.cond = cond;
 				loop->data.for_stmt.step = step;
 				loop->data.for_stmt.body = body;
+				loop->data.for_stmt.invariant_expr = inv_expr;
+				loop->data.for_stmt.decreases_expr = dec_expr;
 				return loop;
 			} else {
 				ASTNode *batch = arena_alloc(p->arena, sizeof(ASTNode));
@@ -182,7 +233,8 @@ ASTNode *parser_for_statement(Parser *p) {
 			step = parser_expr_stmt_tail(p, parser_expr(p), 0);
 		parser_consume(p, TOK_RPAREN, ")");
 
-		ASTNode *body = parser_block(p);
+		const char *inv_expr = NULL, *dec_expr = NULL;
+		ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
 
 		ASTNode *loop = arena_alloc(p->arena, sizeof(ASTNode));
 		loop->type = NODE_FOR;
@@ -190,6 +242,8 @@ ASTNode *parser_for_statement(Parser *p) {
 		loop->data.for_stmt.cond = cond;
 		loop->data.for_stmt.step = step;
 		loop->data.for_stmt.body = body;
+		loop->data.for_stmt.invariant_expr = inv_expr;
+		loop->data.for_stmt.decreases_expr = dec_expr;
 		return loop;
 	}
 

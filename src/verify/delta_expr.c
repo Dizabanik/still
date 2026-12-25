@@ -34,6 +34,19 @@ int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out) {
     case MIR_TY_U32:  width = 32; is_signed = 0; break;
     case MIR_TY_U64:  width = 64; is_signed = 0; break;
     case MIR_TY_CHAR: width = 8; is_signed = 0; break;
+    case MIR_TY_F16:
+    case MIR_TY_BF16:
+        if (force_math_int) return 0;
+        *out = (DxSort){ .kind = DX_SORT_FLOAT, .width = 16, .is_signed = 1 };
+        return 1;
+    case MIR_TY_F32:
+        if (force_math_int) return 0;
+        *out = (DxSort){ .kind = DX_SORT_FLOAT, .width = 32, .is_signed = 1 };
+        return 1;
+    case MIR_TY_F64:
+        if (force_math_int) return 0;
+        *out = (DxSort){ .kind = DX_SORT_FLOAT, .width = 64, .is_signed = 1 };
+        return 1;
     default:
         /* Struct/opaque/slice/ref values may be used through field projections (x.len). */
         if (ty->kind == MIR_TY_STRUCT || ty->kind == MIR_TY_VIEW_REF ||
@@ -413,6 +426,10 @@ static DxNode *dx_parse_or(DxParser *dp) {
 
 static int unify_int_sorts(DxSort a, DxSort b, int force_math_int, DxSort *out,
                            char *err, size_t err_cap) {
+    if (a.kind == DX_SORT_FLOAT || b.kind == DX_SORT_FLOAT) {
+        snprintf(err, err_cap, "floating-point arithmetic/comparisons are not modeled in BV contract expressions");
+        return 0;
+    }
     if (a.kind == DX_SORT_BOOL || b.kind == DX_SORT_BOOL) {
         snprintf(err, err_cap, "cannot mix Bool with integer operand");
         return 0;
@@ -483,6 +500,10 @@ static int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap
             }
             n->sort = (DxSort){ .kind = DX_SORT_BOOL };
             return 1;
+        }
+        if (n->lhs->sort.kind == DX_SORT_FLOAT) {
+            snprintf(err, err_cap, "floating-point unary ops are not modeled in BV contract expressions");
+            return 0;
         }
         if (n->lhs->sort.kind == DX_SORT_BOOL) {
             snprintf(err, err_cap, "unary arithmetic/bitwise op requires integer operand");
@@ -671,6 +692,57 @@ void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_pre
         return;
     }
     dx_emit_smt(f, n, var_prefix, substs, subst_count);
+}
+
+void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
+                           const DxSubst *substs, uint32_t subst_count) {
+    if (!n) { fputs("(_ bv0 66)", f); return; }
+    if (n->kind == DX_INT) {
+        fprintf(f, "(_ bv%llu 66)", (unsigned long long)n->uval);
+        return;
+    }
+    if (n->kind == DX_UNOP && n->op == DOP_NEG) {
+        fputs("(bvneg ", f);
+        dx_emit_smt_measure66(f, n->lhs, var_prefix, substs, subst_count);
+        fputc(')', f);
+        return;
+    }
+    if (n->kind == DX_BINOP && (n->op == DOP_ADD || n->op == DOP_SUB)) {
+        fprintf(f, "(%s ", n->op == DOP_ADD ? "bvadd" : "bvsub");
+        dx_emit_smt_measure66(f, n->lhs, var_prefix, substs, subst_count);
+        fputc(' ', f);
+        dx_emit_smt_measure66(f, n->rhs, var_prefix, substs, subst_count);
+        fputc(')', f);
+        return;
+    }
+    DxSort s = effective_sort(n);
+    if (s.kind == DX_SORT_BV && s.width > 0 && s.width < 66) {
+        uint32_t diff = 66u - s.width;
+        fprintf(f, "((_ %s %u) ", s.is_signed ? "sign_extend" : "zero_extend", diff);
+        dx_emit_smt(f, n, var_prefix, substs, subst_count);
+        fputc(')', f);
+        return;
+    }
+    dx_emit_smt(f, n, var_prefix, substs, subst_count);
+}
+
+void dx_collect_all_refs(const DxNode *n, const char **out_names,
+                         uint32_t *count, uint32_t max) {
+    if (!n) return;
+    if (n->kind == DX_VAR && !n->is_raw_smt && n->name) {
+        for (uint32_t i = 0; i < *count; ++i)
+            if (!strcmp(out_names[i], n->name)) return;
+        if (*count < max) out_names[(*count)++] = n->name;
+        return;
+    }
+    if (n->kind == DX_FIELD && n->flat_sym) {
+        for (uint32_t i = 0; i < *count; ++i)
+            if (!strcmp(out_names[i], n->flat_sym)) return;
+        if (*count < max) out_names[(*count)++] = n->flat_sym;
+        return;
+    }
+    dx_collect_all_refs(n->lhs, out_names, count, max);
+    dx_collect_all_refs(n->rhs, out_names, count, max);
 }
 
 void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,

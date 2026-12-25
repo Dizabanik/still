@@ -5,6 +5,8 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "backend/mir_backend_internal.h"
+#include "still/contract_check.h"
+#include "still/delta_expr.h"
 #include "support/sha256.h"
 #include "wky_runtime_bc.h"
 #include <llvm-c/Analysis.h>
@@ -1730,8 +1732,383 @@ static void emit_main_wrapper(MirCodegen *cg, const MirFunc *fn) {
         : coerce_val(cg, result, cg->i32_ty, is_signed_mir_type(fn->ret_type)));
 }
 
-static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, size_t err_cap) {
+static LLVMValueRef get_wky_precond_trap_fn(MirCodegen *cg) {
+    if (cg->precond_trap_fn) return cg->precond_trap_fn;
+    LLVMValueRef ab = LLVMGetNamedFunction(cg->mod, "abort");
+    if (!ab) {
+        LLVMTypeRef aft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
+        ab = LLVMAddFunction(cg->mod, "abort", aft);
+        unsigned nr = LLVMGetEnumAttributeKindForName("noreturn", 8);
+        LLVMAddAttributeAtIndex(ab, LLVMAttributeFunctionIndex,
+                                LLVMCreateEnumAttribute(cg->ctx, nr, 0));
+    }
+    LLVMTypeRef pts[2] = { cg->ptr_ty, cg->i64_ty };
+    LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), pts, 2, 0);
+    cg->precond_trap_fn = LLVMAddFunction(cg->mod, "__wky_precond_trap", ft);
+    LLVMSetLinkage(cg->precond_trap_fn, LLVMInternalLinkage);
+    unsigned nr = LLVMGetEnumAttributeKindForName("noreturn", 8);
+    unsigned ni = LLVMGetEnumAttributeKindForName("noinline", 8);
+    unsigned cold = LLVMGetEnumAttributeKindForName("cold", 4);
+    unsigned nw = LLVMGetEnumAttributeKindForName("nounwind", 8);
+    LLVMAddAttributeAtIndex(cg->precond_trap_fn, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(cg->ctx, nr, 0));
+    LLVMAddAttributeAtIndex(cg->precond_trap_fn, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(cg->ctx, ni, 0));
+    if (cold) LLVMAddAttributeAtIndex(cg->precond_trap_fn, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(cg->ctx, cold, 0));
+    LLVMAddAttributeAtIndex(cg->precond_trap_fn, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(cg->ctx, nw, 0));
+    LLVMBasicBlockRef saved_bb = LLVMGetInsertBlock(cg->builder);
+    LLVMMetadataRef saved_dl = LLVMGetCurrentDebugLocation2(cg->builder);
+    LLVMSetCurrentDebugLocation2(cg->builder, NULL);
+    LLVMPositionBuilderAtEnd(cg->builder, LLVMAppendBasicBlockInContext(cg->ctx, cg->precond_trap_fn, "entry"));
+    LLVMValueRef wfn = LLVMGetNamedFunction(cg->mod, "write");
+    if (!wfn) {
+        LLVMTypeRef wps[3] = { cg->i32_ty, cg->ptr_ty, cg->i64_ty };
+        wfn = LLVMAddFunction(cg->mod, "write", LLVMFunctionType(cg->i64_ty, wps, 3, 0));
+    }
+    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(wfn), wfn,
+                   (LLVMValueRef[]){ LLVMConstInt(cg->i32_ty, 2, 0),
+                                     LLVMGetParam(cg->precond_trap_fn, 0),
+                                     LLVMGetParam(cg->precond_trap_fn, 1) },
+                   3, "");
+    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(ab), ab, NULL, 0, "");
+    LLVMBuildUnreachable(cg->builder);
+    if (saved_bb) LLVMPositionBuilderAtEnd(cg->builder, saved_bb);
+    if (saved_dl) LLVMSetCurrentDebugLocation2(cg->builder, saved_dl);
+    return cg->precond_trap_fn;
+}
+
+static void emit_precond_trap_if(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef cond, const char *msg) {
+    LLVMValueRef pfn = get_wky_precond_trap_fn(cg);
+    LLVMBasicBlockRef fail_bb = LLVMAppendBasicBlockInContext(cg->ctx, fn, "req_trap");
+    LLVMBasicBlockRef ok_bb = LLVMAppendBasicBlockInContext(cg->ctx, fn, "req_ok");
+    LLVMBuildCondBr(cg->builder, cond, fail_bb, ok_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, fail_bb);
+    const char *m = (msg && *msg) ? msg : "Whisky: trap: precondition violated\n";
+    size_t mlen = strlen(m);
+    LLVMValueRef ms = make_const_cstr(cg, m, mlen);
+    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(pfn), pfn,
+                   (LLVMValueRef[]){ ms, LLVMConstInt(cg->i64_ty, mlen, 0) }, 2, "");
+    LLVMBuildUnreachable(cg->builder);
+    LLVMPositionBuilderAtEnd(cg->builder, ok_bb);
+}
+
+static int fn_has_inv_param_llvm(const MirModule *mod, const MirFunc *fn) {
+    if (!mod || !fn) return 0;
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        if (fn->params[pi].mode == MIR_MODE_OUT) continue;
+        if (mir_type_has_inv(mod, fn->params[pi].type)) return 1;
+    }
+    return 0;
+}
+
+static int mir_func_needs_checked_entry(Arena *arena, const MirModule *mod, const MirFunc *fn) {
+    if (!mod || !fn || fn->is_extern || !mod->contracts_verified ||
+        mod->draft_mode || fn->assurance.is_draft)
+        return 0;
+    int has_check = (fn->requires_expr && fn->requires_expr[0]) || fn_has_inv_param_llvm(mod, fn);
+    if (!has_check) return 0;
+    return wky_mir_func_requires_is_runtime_evaluable(arena, mod, fn);
+}
+
+static char *make_proven_func_name(Arena *arena, const char *name) {
+    size_t len = strlen(name) + sizeof("__wky_proven_");
+    char *out = arena_alloc(arena, len);
+    snprintf(out, len, "__wky_proven_%s", name);
+    return out;
+}
+
+static LLVMTypeRef dx_sort_llvm_type(MirCodegen *cg, DxSort s) {
+    if (s.kind == DX_SORT_BOOL) return cg->i1_ty;
+    if (s.kind == DX_SORT_BV && s.width > 0) return LLVMIntTypeInContext(cg->ctx, s.width);
+    return cg->i64_ty;
+}
+
+static LLVMValueRef resolve_dx_struct_addr(MirCodegen *cg, const DxNode *n,
+                                           const MirFunc *fn,
+                                           LLVMValueRef *param_addrs,
+                                           const MirType **ty_out) {
+    if (!n) return NULL;
+    if (n->kind == DX_VAR) {
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].name && !strcmp(fn->params[pi].name, n->name)) {
+                const MirType *pt = fn->params[pi].type;
+                LLVMValueRef addr = param_addrs[pi];
+                if (pt && (pt->kind == MIR_TY_VIEW_REF || pt->kind == MIR_TY_OWNER || pt->kind == MIR_TY_HEAP)) {
+                    addr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "dx_deref");
+                    pt = pt->inner;
+                }
+                if (ty_out) *ty_out = pt;
+                return addr;
+            }
+        }
+        return NULL;
+    }
+    if (n->kind == DX_FIELD) {
+        const MirType *base_ty = NULL;
+        LLVMValueRef base = resolve_dx_struct_addr(cg, n->lhs, fn, param_addrs, &base_ty);
+        if (!base || !base_ty || base_ty->kind != MIR_TY_STRUCT || !base_ty->name) return NULL;
+        const MirStruct *ms = mir_find_struct(cg->mir, base_ty->name);
+        MirStructLayout *lay = wky_cg_struct_layout(cg, base_ty->name);
+        if (!ms || !lay) return NULL;
+        for (uint32_t fi = 0; fi < ms->field_count; ++fi) {
+            if (ms->fields[fi].name && !strcmp(ms->fields[fi].name, n->field)) {
+                const MirType *ft = ms->fields[fi].type;
+                LLVMValueRef faddr = LLVMBuildStructGEP2(cg->builder, lay->llvm_ty, base,
+                                                         lay->llvm_field_indices[fi], n->field);
+                if (ft && (ft->kind == MIR_TY_VIEW_REF || ft->kind == MIR_TY_OWNER || ft->kind == MIR_TY_HEAP)) {
+                    faddr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, faddr, "dx_fderef");
+                    ft = ft->inner;
+                }
+                if (ty_out) *ty_out = ft;
+                return faddr;
+            }
+        }
+    }
+    return NULL;
+}
+
+static LLVMValueRef eval_dx_llvm(MirCodegen *cg, LLVMValueRef ll_fn,
+                                 const DxNode *n, const MirFunc *fn,
+                                 LLVMValueRef *param_addrs,
+                                 const MirStruct *cur_struct,
+                                 LLVMValueRef cur_struct_addr) {
+    if (!n) return LLVMConstNull(cg->i1_ty);
+    switch (n->kind) {
+    case DX_BOOL:
+        return LLVMConstInt(cg->i1_ty, n->uval ? 1 : 0, 0);
+    case DX_INT:
+        return LLVMConstInt(dx_sort_llvm_type(cg, n->sort), n->uval, 0);
+    case DX_VAR: {
+        if (cur_struct && cur_struct_addr) {
+            MirStructLayout *lay = wky_cg_struct_layout(cg, cur_struct->name);
+            if (lay) {
+                for (uint32_t fi = 0; fi < cur_struct->field_count; ++fi) {
+                    if (cur_struct->fields[fi].name && !strcmp(cur_struct->fields[fi].name, n->name)) {
+                        LLVMValueRef faddr = LLVMBuildStructGEP2(cg->builder, lay->llvm_ty,
+                                                                 cur_struct_addr,
+                                                                 lay->llvm_field_indices[fi], n->name);
+                        return LLVMBuildLoad2(cg->builder, dx_sort_llvm_type(cg, n->sort), faddr, n->name);
+                    }
+                }
+            }
+        }
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].name && !strcmp(fn->params[pi].name, n->name)) {
+                return LLVMBuildLoad2(cg->builder, dx_sort_llvm_type(cg, n->sort),
+                                      param_addrs[pi], n->name);
+            }
+        }
+        return LLVMConstNull(dx_sort_llvm_type(cg, n->sort));
+    }
+    case DX_FIELD: {
+        const MirType *ft = NULL;
+        LLVMValueRef faddr = resolve_dx_struct_addr(cg, n, fn, param_addrs, &ft);
+        if (!faddr) return LLVMConstNull(dx_sort_llvm_type(cg, n->sort));
+        return LLVMBuildLoad2(cg->builder, dx_sort_llvm_type(cg, n->sort), faddr, n->field);
+    }
+    case DX_UNOP: {
+        LLVMValueRef v = eval_dx_llvm(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct, cur_struct_addr);
+        if (n->op == DOP_NOT || n->op == DOP_BNOT) return LLVMBuildNot(cg->builder, v, "dx_not");
+        return LLVMBuildNeg(cg->builder, v, "dx_neg");
+    }
+    case DX_BINOP: {
+        if (n->op == DOP_AND || n->op == DOP_OR) {
+            LLVMValueRef lv = eval_dx_llvm(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct, cur_struct_addr);
+            LLVMBasicBlockRef lhs_bb = LLVMGetInsertBlock(cg->builder);
+            LLVMBasicBlockRef rhs_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "dx_rhs");
+            LLVMBasicBlockRef merge_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "dx_merge");
+            if (n->op == DOP_AND) LLVMBuildCondBr(cg->builder, lv, rhs_bb, merge_bb);
+            else LLVMBuildCondBr(cg->builder, lv, merge_bb, rhs_bb);
+            LLVMPositionBuilderAtEnd(cg->builder, rhs_bb);
+            LLVMValueRef rv = eval_dx_llvm(cg, ll_fn, n->rhs, fn, param_addrs, cur_struct, cur_struct_addr);
+            LLVMBasicBlockRef rhs_end = LLVMGetInsertBlock(cg->builder);
+            LLVMBuildBr(cg->builder, merge_bb);
+            LLVMPositionBuilderAtEnd(cg->builder, merge_bb);
+            LLVMValueRef phi = LLVMBuildPhi(cg->builder, cg->i1_ty, "dx_sc");
+            LLVMValueRef short_v = LLVMConstInt(cg->i1_ty, n->op == DOP_AND ? 0 : 1, 0);
+            LLVMValueRef vals[2] = { short_v, rv };
+            LLVMBasicBlockRef bbs[2] = { lhs_bb, rhs_end };
+            LLVMAddIncoming(phi, vals, bbs, 2);
+            return phi;
+        }
+        LLVMValueRef lv = eval_dx_llvm(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct, cur_struct_addr);
+        LLVMValueRef rv = eval_dx_llvm(cg, ll_fn, n->rhs, fn, param_addrs, cur_struct, cur_struct_addr);
+        if (n->op >= DOP_EQ && n->op <= DOP_GE) {
+            if (n->lhs->sort.kind == DX_SORT_BOOL && n->rhs->sort.kind == DX_SORT_BOOL) {
+                return LLVMBuildICmp(cg->builder, n->op == DOP_EQ ? LLVMIntEQ : LLVMIntNE, lv, rv, "dx_bcmp");
+            }
+            unsigned lw = LLVMGetIntTypeWidth(LLVMTypeOf(lv));
+            unsigned rw = LLVMGetIntTypeWidth(LLVMTypeOf(rv));
+            unsigned cw = lw > rw ? lw : rw;
+            LLVMTypeRef cty = LLVMIntTypeInContext(cg->ctx, cw);
+            int sgn = n->lhs->sort.is_signed || n->rhs->sort.is_signed;
+            lv = coerce_val(cg, lv, cty, n->lhs->sort.is_signed);
+            rv = coerce_val(cg, rv, cty, n->rhs->sort.is_signed);
+            LLVMIntPredicate pred =
+                n->op == DOP_EQ ? LLVMIntEQ :
+                n->op == DOP_NE ? LLVMIntNE :
+                n->op == DOP_LT ? (sgn ? LLVMIntSLT : LLVMIntULT) :
+                n->op == DOP_LE ? (sgn ? LLVMIntSLE : LLVMIntULE) :
+                n->op == DOP_GT ? (sgn ? LLVMIntSGT : LLVMIntUGT) :
+                                  (sgn ? LLVMIntSGE : LLVMIntUGE);
+            return LLVMBuildICmp(cg->builder, pred, lv, rv, "dx_cmp");
+        }
+        LLVMTypeRef rty = dx_sort_llvm_type(cg, n->sort);
+        int sgn = n->sort.is_signed;
+        lv = coerce_val(cg, lv, rty, n->lhs->sort.is_signed);
+        rv = coerce_val(cg, rv, rty, n->rhs->sort.is_signed);
+        switch (n->op) {
+        case DOP_ADD:  return LLVMBuildAdd(cg->builder, lv, rv, "dx_add");
+        case DOP_SUB:  return LLVMBuildSub(cg->builder, lv, rv, "dx_sub");
+        case DOP_MUL:  return LLVMBuildMul(cg->builder, lv, rv, "dx_mul");
+        case DOP_BOR:  return LLVMBuildOr(cg->builder, lv, rv, "dx_or");
+        case DOP_BXOR: return LLVMBuildXor(cg->builder, lv, rv, "dx_xor");
+        case DOP_BAND: return LLVMBuildAnd(cg->builder, lv, rv, "dx_and");
+        case DOP_DIV:
+        case DOP_MOD: {
+            LLVMValueRef trap_c = LLVMBuildICmp(cg->builder, LLVMIntEQ, rv, LLVMConstNull(rty), "dx_div0");
+            if (sgn) {
+                unsigned bw = LLVMGetIntTypeWidth(rty);
+                uint64_t min_u = (bw >= 64) ? (1ULL << 63) : (1ULL << (bw - 1));
+                LLVMValueRef is_min = LLVMBuildICmp(cg->builder, LLVMIntEQ, lv, LLVMConstInt(rty, min_u, 0), "dx_min");
+                LLVMValueRef is_m1 = LLVMBuildICmp(cg->builder, LLVMIntEQ, rv, LLVMConstAllOnes(rty), "dx_m1");
+                trap_c = LLVMBuildOr(cg->builder, trap_c, LLVMBuildAnd(cg->builder, is_min, is_m1, "dx_dov"), "dx_dt");
+            }
+            emit_precond_trap_if(cg, ll_fn, trap_c, "Whisky: trap: invalid arithmetic in precondition\n");
+            if (n->op == DOP_DIV) return sgn ? LLVMBuildSDiv(cg->builder, lv, rv, "dx_sdiv") : LLVMBuildUDiv(cg->builder, lv, rv, "dx_udiv");
+            return sgn ? LLVMBuildSRem(cg->builder, lv, rv, "dx_srem") : LLVMBuildURem(cg->builder, lv, rv, "dx_urem");
+        }
+        case DOP_SHL:
+        case DOP_SHR: {
+            unsigned bw = LLVMGetIntTypeWidth(rty);
+            LLVMValueRef soob = LLVMBuildICmp(cg->builder, LLVMIntUGE, rv, LLVMConstInt(rty, bw, 0), "dx_soob");
+            emit_precond_trap_if(cg, ll_fn, soob, "Whisky: trap: shift out of range in precondition\n");
+            if (n->op == DOP_SHL) return LLVMBuildShl(cg->builder, lv, rv, "dx_shl");
+            return sgn ? LLVMBuildAShr(cg->builder, lv, rv, "dx_ashr") : LLVMBuildLShr(cg->builder, lv, rv, "dx_lshr");
+        }
+        default: break;
+        }
+        return LLVMConstNull(rty);
+    }
+    }
+    return LLVMConstNull(cg->i1_ty);
+}
+
+static void emit_struct_inv_entry_checks(MirCodegen *cg, LLVMValueRef ll_fn,
+                                         const MirFunc *fn, LLVMValueRef *param_addrs,
+                                         LLVMValueRef addr, const MirType *ty, int depth) {
+    if (!ty || depth > 32 || !mir_type_has_inv(cg->mir, ty)) return;
+    if (ty->kind == MIR_TY_VIEW_REF || ty->kind == MIR_TY_OWNER || ty->kind == MIR_TY_HEAP) {
+        LLVMValueRef inner_p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "inv_deref");
+        emit_struct_inv_entry_checks(cg, ll_fn, fn, param_addrs, inner_p, ty->inner, depth + 1);
+        return;
+    }
+    if (ty->kind != MIR_TY_STRUCT || !ty->name) return;
+    const MirStruct *ms = mir_find_struct(cg->mir, ty->name);
+    if (!ms || ms->is_opaque) return;
+    if (ms->inv_expr && ms->inv_expr[0]) {
+        uint32_t vc = 0;
+        DxVar *vars = ms->field_count ? arena_alloc(cg->arena, sizeof(*vars) * ms->field_count) : NULL;
+        for (uint32_t fi = 0; fi < ms->field_count; ++fi) {
+            DxSort fs;
+            if (!dx_sort_from_mir_type(ms->fields[fi].type, 0, &fs)) continue;
+            if (fs.kind != DX_SORT_BV && fs.kind != DX_SORT_BOOL && fs.kind != DX_SORT_FLOAT) continue;
+            vars[vc++] = (DxVar){ .name = ms->fields[fi].name, .sort = fs, .mir_type = ms->fields[fi].type };
+        }
+        DxNode *inv_n = NULL;
+        int esc = 0;
+        char err[256] = "";
+        if (dx_parse_and_check(cg->arena, cg->mir, ms->inv_expr, vars, vc, 0, 0, 1,
+                               &inv_n, NULL, &esc, err, sizeof(err))) {
+            LLVMValueRef ok = eval_dx_llvm(cg, ll_fn, inv_n, fn, param_addrs, ms, addr);
+            emit_precond_trap_if(cg, ll_fn, LLVMBuildNot(cg->builder, ok, "inv_fail"),
+                                 "Whisky: trap: struct invariant violated\n");
+        } else {
+            emit_precond_trap_if(cg, ll_fn, LLVMConstInt(cg->i1_ty, 1, 0),
+                                 "Whisky: trap: uncheckable struct invariant\n");
+        }
+    }
+    MirStructLayout *lay = wky_cg_struct_layout(cg, ms->name);
+    if (!lay) return;
+    for (uint32_t fi = 0; fi < ms->field_count; ++fi) {
+        if (mir_type_has_inv(cg->mir, ms->fields[fi].type)) {
+            LLVMValueRef faddr = LLVMBuildStructGEP2(cg->builder, lay->llvm_ty, addr,
+                                                     lay->llvm_field_indices[fi], ms->fields[fi].name);
+            emit_struct_inv_entry_checks(cg, ll_fn, fn, param_addrs, faddr,
+                                         ms->fields[fi].type, depth + 1);
+        }
+    }
+}
+
+static int emit_checked_entry_wrapper(MirCodegen *cg, const MirFunc *fn, LLVMValueRef proven_fn,
+                                      char *err_buf, size_t err_cap) {
     LLVMValueRef ll_fn = LLVMGetNamedFunction(cg->mod, fn->name);
+    if (!ll_fn) return 1;
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "entry");
+    LLVMPositionBuilderAtEnd(cg->builder, entry);
+    LLVMSetCurrentDebugLocation2(cg->builder, NULL);
+
+    if (!strcmp(fn->name, "main") && !main_needs_wrapper(fn) && LLVMCountParams(ll_fn) == 2)
+        capture_process_arguments(cg, ll_fn);
+
+    LLVMValueRef *raw_params = fn->param_count ? calloc(fn->param_count, sizeof(*raw_params)) : NULL;
+    LLVMValueRef *param_addrs = fn->param_count ? calloc(fn->param_count, sizeof(*param_addrs)) : NULL;
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        raw_params[pi] = LLVMGetParam(ll_fn, pi);
+        if (pass_by_ptr(fn->params[pi].type, fn->params[pi].mode)) {
+            param_addrs[pi] = raw_params[pi];
+        } else {
+            LLVMTypeRef pt = wky_cg_lower_type(cg, fn->params[pi].type);
+            param_addrs[pi] = build_entry_alloca(cg, ll_fn, pt, fn->params[pi].type, fn->params[pi].name);
+            if (LLVMGetTypeKind(pt) != LLVMVoidTypeKind)
+                LLVMBuildStore(cg->builder, raw_params[pi], param_addrs[pi]);
+        }
+    }
+
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        if (fn->params[pi].mode == MIR_MODE_OUT) continue;
+        if (mir_type_has_inv(cg->mir, fn->params[pi].type))
+            emit_struct_inv_entry_checks(cg, ll_fn, fn, param_addrs,
+                                         param_addrs[pi], fn->params[pi].type, 0);
+    }
+
+    if (fn->requires_expr && fn->requires_expr[0]) {
+        DxVar *vars = fn->param_count ? arena_alloc(cg->arena, sizeof(*vars) * fn->param_count) : NULL;
+        uint32_t vc = 0;
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            DxSort ps;
+            if (!dx_sort_from_mir_type(fn->params[pi].type, 0, &ps)) continue;
+            if (ps.kind != DX_SORT_BV && ps.kind != DX_SORT_BOOL && ps.kind != DX_SORT_FLOAT) continue;
+            vars[vc++] = (DxVar){ .name = fn->params[pi].name, .sort = ps, .mir_type = fn->params[pi].type };
+        }
+        DxNode *req_n = NULL;
+        int esc = 0;
+        char perr[256] = "";
+        if (!dx_parse_and_check(cg->arena, cg->mir, fn->requires_expr, vars, vc, 0, 0, 1,
+                                &req_n, NULL, &esc, perr, sizeof(perr))) {
+            free(param_addrs);
+            free(raw_params);
+            snprintf(err_buf, err_cap, "cannot emit runtime check for '%s' @requires(%s): %s",
+                     fn->name, fn->requires_expr, perr);
+            return 0;
+        }
+        LLVMValueRef ok = eval_dx_llvm(cg, ll_fn, req_n, fn, param_addrs, NULL, NULL);
+        emit_precond_trap_if(cg, ll_fn, LLVMBuildNot(cg->builder, ok, "req_fail"),
+                             "Whisky: trap: precondition violated\n");
+    }
+
+    LLVMValueRef call = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(proven_fn),
+                                       proven_fn, raw_params, fn->param_count, "");
+    if (!fn->assurance.is_secret) LLVMSetTailCall(call, 1);
+    LLVMTypeRef rt = LLVMGetReturnType(LLVMGlobalGetValueType(proven_fn));
+    if (LLVMGetTypeKind(rt) == LLVMVoidTypeKind) LLVMBuildRetVoid(cg->builder);
+    else LLVMBuildRet(cg->builder, call);
+
+    free(param_addrs);
+    free(raw_params);
+    return 1;
+}
+
+static int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
+                           int capture_args, char *err_buf, size_t err_cap) {
     if (!ll_fn || fn->is_extern) return 1;
     wky_mir_di_attach_func(cg, ll_fn, fn);
     LLVMBasicBlockRef *bbs = calloc(fn->block_count, sizeof(*bbs));
@@ -1741,7 +2118,7 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
     wky_mir_di_set_loc(cg, ll_fn, fn->line, fn->col);
 
     /* If main() captures CLI args for std.process.arg_count/arg_at, store them first. */
-    if (!strcmp(fn->name, "main") && !main_needs_wrapper(fn) && LLVMCountParams(ll_fn) == 2)
+    if (capture_args && !strcmp(fn->name, "main") && !main_needs_wrapper(fn) && LLVMCountParams(ll_fn) == 2)
         capture_process_arguments(cg, ll_fn);
 
     LLVMValueRef *param_vals = fn->param_count ? calloc(fn->param_count, sizeof(*param_vals)) : NULL;
@@ -1812,6 +2189,7 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
             case MIR_OP_ASSERT:
             case MIR_OP_ASSUME:
             case MIR_OP_LINEARIZE:
+            case MIR_OP_COUNT:
                 break;
 
             case MIR_OP_CONST_INT:
@@ -1872,10 +2250,12 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
             case MIR_OP_FINISH_STRUCT: {
                 const MirType *type = NULL;
                 LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &type, ll_fn);
-                MirStructLayout *lay = wky_cg_struct_layout(cg, type->name);
-                LLVMValueRef flag = LLVMBuildStructGEP2(cg->builder, lay->llvm_ty, addr,
-                                                        lay->destructor_flag_index, "cleanup_flag");
-                LLVMBuildStore(cg->builder, LLVMConstInt(cg->i8_ty, 1, 0), flag);
+                MirStructLayout *lay = (type && type->name) ? wky_cg_struct_layout(cg, type->name) : NULL;
+                if (lay && lay->ms && lay->ms->destructor) {
+                    LLVMValueRef flag = LLVMBuildStructGEP2(cg->builder, lay->llvm_ty, addr,
+                                                            lay->destructor_flag_index, "cleanup_flag");
+                    LLVMBuildStore(cg->builder, LLVMConstInt(cg->i8_ty, 1, 0), flag);
+                }
                 break;
             }
 
@@ -2585,7 +2965,13 @@ static int lower_func_body(MirCodegen *cg, const MirFunc *fn, char *err_buf, siz
                 const MirType *cb_ty = NULL;
                 LLVMValueRef fn_val = NULL;
                 if (callee) {
-                    fn_val = LLVMGetNamedFunction(cg->mod, callee->name);
+                    LLVMValueRef proven_val = NULL;
+                    if (cg->mir->contracts_verified && !cg->mir->draft_mode &&
+                        !fn->assurance.is_draft && (in->proof_flags & MIR_INSN_PROVED_REQUIRES)) {
+                        char *pname = make_proven_func_name(cg->arena, callee->name);
+                        proven_val = LLVMGetNamedFunction(cg->mod, pname);
+                    }
+                    fn_val = proven_val ? proven_val : LLVMGetNamedFunction(cg->mod, callee->name);
                 } else {
                     cb_ty = (in->has_src_path && in->src_path.root_local < fn->local_count)
                                 ? fn->locals[in->src_path.root_local].type : NULL;
@@ -3060,11 +3446,25 @@ static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
         LLVMSetLinkage(ll_fn, (fn->is_pub || fn->is_extern || !strcmp(fn->name, "main"))
                                   ? LLVMExternalLinkage : LLVMInternalLinkage);
         attach_param_attrs(cg, ll_fn, fn);
+        if (mir_func_needs_checked_entry(cg->arena, cg->mir, fn)) {
+            char *pname = make_proven_func_name(cg->arena, fn->name);
+            LLVMValueRef p_fn = LLVMAddFunction(cg->mod, pname, ft);
+            LLVMSetLinkage(p_fn, LLVMPrivateLinkage);
+            attach_param_attrs(cg, p_fn, fn);
+        }
     }
     synthesize_std_helpers(cg);
 
     for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) {
-        if (!lower_func_body(cg, fn, err_buf, err_cap)) return 0;
+        if (mir_func_needs_checked_entry(cg->arena, cg->mir, fn)) {
+            char *pname = make_proven_func_name(cg->arena, fn->name);
+            LLVMValueRef p_fn = LLVMGetNamedFunction(cg->mod, pname);
+            if (!lower_func_body(cg, fn, p_fn, 0, err_buf, err_cap)) return 0;
+            if (!emit_checked_entry_wrapper(cg, fn, p_fn, err_buf, err_cap)) return 0;
+        } else {
+            LLVMValueRef ll_fn = LLVMGetNamedFunction(cg->mod, fn->name);
+            if (!lower_func_body(cg, fn, ll_fn, 1, err_buf, err_cap)) return 0;
+        }
     }
 
     const MirFunc *main_fn = mir_find_func(cg->mir, "main");

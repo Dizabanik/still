@@ -1,0 +1,9 @@
+@inv(v <= 10)
+struct Inner { u64 v; }
+struct Outer { Inner item; }
+pub fn i32 main() {
+    Inner bad = { v: 20 };
+    Outer o = { item: bad };
+    println("{o.item.v}");
+    return 0;
+}

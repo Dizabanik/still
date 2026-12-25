@@ -375,12 +375,16 @@ struct ASTNode {
 		} if_stmt;
 		struct {
 			ASTNode *cond, *body;
+			const char *invariant_expr;
+			const char *decreases_expr;
 		} while_stmt;
 		struct {
 			ASTNode *init;   // may be NULL
 			ASTNode *cond;   // may be NULL = true
 			ASTNode *step;   // may be NULL; expression statement (e.g. `i += 1`)
 			ASTNode *body;
+			const char *invariant_expr;
+			const char *decreases_expr;
 		} for_stmt;
 		struct {
 			ASTNode *value;      // switched-on expression

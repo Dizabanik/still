@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 9u
+#define WKY_MIR_CHECKER_VERSION 10u
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
 
@@ -361,7 +361,8 @@ typedef enum {
     MIR_OP_ATOMIC_LOAD,         /* atomic load from src_path with mem_order -> dst_local */
     MIR_OP_ATOMIC_STORE,        /* atomic store src_path into dst_path with mem_order */
     MIR_OP_ATOMIC_CAS,          /* atomic CAS on dst_path (expected=src_path, desired=src2_path) -> bool dst_local */
-    MIR_OP_FINISH_STRUCT        /* src_path is a completed struct with a destructor */
+    MIR_OP_FINISH_STRUCT,       /* src_path is a completed struct with a destructor or @inv */
+    MIR_OP_COUNT
 } MirOpcode;
 
 typedef enum {
@@ -398,7 +399,8 @@ typedef struct MirCallArg {
 
 /* Per-instruction proof flags (set ONLY by contract_check.c when discharged). */
 enum {
-    MIR_INSN_PROVED_TRAP_FREE = 1u << 0
+    MIR_INSN_PROVED_TRAP_FREE = 1u << 0,
+    MIR_INSN_PROVED_REQUIRES  = 1u << 1
 };
 
 /* Numeric conversion policy in MIR_OP_CAST.int_imm. A plain cast is
@@ -469,6 +471,8 @@ typedef struct MirTerm {
 struct MirBlock {
     uint32_t id;
     const char *label;
+    const char *loop_invariant_expr;
+    const char *loop_decreases_expr;
     MirInst *insts;
     uint32_t inst_count;
     uint32_t inst_cap;
@@ -657,6 +661,9 @@ int mir_type_is_unique(const MirModule *m, const MirType *t);
 int mir_type_has_heap_drop(const MirModule *m, const MirType *t);
 int mir_type_has_destructor(const MirModule *m, const MirType *t);
 int mir_type_drops_struct(const MirModule *m, const MirType *type, const MirStruct *s);
+int mir_struct_has_inv(const MirModule *m, const MirStruct *s);
+int mir_type_has_inv(const MirModule *m, const MirType *type);
+int mir_module_has_inv(const MirModule *m);
 int mir_func_may_drop_struct(const MirModule *m, const MirFunc *fn, const MirStruct *s);
 const MirType *mir_resolve_path_type(const MirModule *m, const MirFunc *fn, const MirPath *path);
 int mir_type_is_shared(const MirModule *m, const MirType *t);

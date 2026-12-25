@@ -1,0 +1,5 @@
+@boundary
+pub fn u32 ping(u32 n) { return pong(n); }
+@boundary
+pub fn u32 pong(u32 n) { return ping(n); }
+pub fn i32 main() { return 0; }

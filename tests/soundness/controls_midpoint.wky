@@ -1,0 +1,11 @@
+@boundary
+@requires(bid <= ask)
+@ensures(ret >= bid && ret <= ask)
+pub fn u64 midpoint(u64 bid, u64 ask) {
+    return bid + (ask - bid) / 2;
+}
+pub fn i32 main() {
+    u64 m = midpoint(10, 20);
+    println("{m}");
+    return 0;
+}
