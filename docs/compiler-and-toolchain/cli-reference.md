@@ -15,7 +15,6 @@ still [options] --manifest path/to/wky.toml
 | Prove source contracts | `still --verify-contracts source.wky` |
 | Generate a Lean challenge from source | `still --emit-lean-challenge Challenge.lean spec.wky` |
 | Check an existing Lean challenge and solution | `still --qed-leaf --qed-challenge Challenge.lean --qed-candidate Solution.lean` |
-| Verify the binding between an existing object and certificate | `still --vcc-verify-obj unit.o --vcc-verify-cert Cert.lean` |
 
 Regular builds and source verification use MIR. Use `--check-mir`
 for the verifier alone. `--build-mir` is a compatibility spelling for

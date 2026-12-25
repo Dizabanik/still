@@ -3,7 +3,6 @@ src/backend/mir_c_abi.c
 src/backend/mir_debug.c
 src/backend/mir_report.c
 src/backend/mir_to_llvm.c
-src/backend/wky_vcc.c
 src/driver/format.c
 src/driver/imports.c
 src/driver/main.c

@@ -36,7 +36,7 @@ Status meanings:
 | `MIR_OP_ORIGIN_JOIN` | `verified` | origin monotone join (`mir_origins`) | none |
 | `MIR_OP_VEC_NEW` | `verified` | `@noalloc` (`mir_verify`) | empty vec |
 | `MIR_OP_VEC_PUSH` | `verified` | `@noalloc`/`@fallible_alloc` | opaque updated vec |
-| `MIR_OP_VEC_POP` | `verified` | runtime empty trap when unproved | fresh opaque elem |
+| `MIR_OP_VEC_POP` | `rejected_in_verified` (under `@no_abort`) | non-empty proof required (fail-closed under `@no_abort`) | fresh opaque elem outside `@no_abort` |
 | `MIR_OP_VEC_RESERVE` | `verified` | forbid trapping reserve under `@no_abort`/`@strong_fault_rollback` | opaque bool |
 | `MIR_OP_VEC_CAPACITY` | `verified` | none | fresh opaque `i64` |
 | `MIR_OP_LOAD` | `verified` | array index bounds on src path | loaded local/field/element |
@@ -46,15 +46,15 @@ Status meanings:
 | `MIR_OP_UNOP` | `verified` | none (BV/`Bool`/opaque float) | exact BV/`Bool` unop; opaque float |
 | `MIR_OP_CMP` | `verified` | none (BV/`Bool`/opaque float) | exact BV/`Bool` cmp; opaque `Bool` for float |
 | `MIR_OP_CAST` | `verified` | range fits on checked casts (fail closed on float-to-int) | exact BV cast; opaque float cast |
-| `MIR_OP_FUNC_ADDR` | `verified` | reject non-runtime-evaluable `@requires`/`@inv` targets | points to checked entry wrapper |
+| `MIR_OP_FUNC_ADDR` | `verified` | reject non-runtime-evaluable `@requires`/param `@inv` targets | points to checked entry wrapper |
 | `MIR_OP_SIZEOF` | `verified` | none | fresh opaque integer |
 | `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | fresh opaque enum |
 | `MIR_OP_ENUM_TAG` | `verified` | none | fresh opaque tag |
 | `MIR_OP_ENUM_PAYLOAD` | `verified` | none | fresh opaque payload |
 | `MIR_OP_SLICE_LEN` | `verified` | none | fresh opaque `i64` |
-| `MIR_OP_SLICE_SUB` | `verified` | bounds check retained in runtime | fresh opaque slice |
+| `MIR_OP_SLICE_SUB` | `rejected_in_verified` (under `@no_abort`) | slice range proof required (fail-closed under `@no_abort`) | fresh opaque slice outside `@no_abort` |
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
-| `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out`, assume `@ensures` w/ `post()` & `@inv` |
+| `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out` & globals (unless `pure`), assume `@ensures` w/ `post()` & `@inv` |
 | `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |
 | `MIR_OP_SEND` | `verified` | `@secret`/origin==empty (`mir_verify`/`mir_origins`) | none |
 | `MIR_OP_GLOBAL_STORE` | `verified` | global `@inv` after store | updated global state |

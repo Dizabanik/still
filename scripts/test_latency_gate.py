@@ -371,11 +371,26 @@ def test_lean_beam_warm_vs_cold():
     if not shutil.which("lake") or not beam_sh.is_file():
         print("  [skip] lake / lean-beam not installed")
         return
-    # Measure clean cold lake build (in a copy so we don't mutate lean/.lake)
+    # Measure clean cold lake build on a tiny standalone Lean project (no dependency on retired WkyVcc).
     with tempfile.TemporaryDirectory(prefix="wky-lean-beam-test-") as d:
         td = Path(d)
         proj = td / "lean"
-        shutil.copytree(lean_root, proj, ignore=shutil.ignore_patterns(".lake"))
+        proj.mkdir()
+        (proj / "lean-toolchain").write_text((lean_root / "lean-toolchain").read_text())
+        (proj / "lakefile.toml").write_text(
+            'name = "BeamSample"\nversion = "0.1.0"\ndefaultTargets = ["BeamSample"]\n\n'
+            '[[lean_lib]]\nname = "BeamSample"\n'
+        )
+        (proj / "BeamSample.lean").write_text(
+            "import BeamSample.Core\n"
+        )
+        (proj / "BeamSample").mkdir()
+        (proj / "BeamSample" / "Core.lean").write_text(
+            "namespace BeamSample\n"
+            "theorem add_comm_bv (a b : BitVec 64) : a + b = b + a := BitVec.add_comm a b\n"
+            "theorem zero_add_bv (a : BitVec 64) : (0 : BitVec 64) + a = a := BitVec.zero_add a\n"
+            "end BeamSample\n"
+        )
         t0 = time.perf_counter()
         r_cold = subprocess.run(["lake", "build"], cwd=proj, capture_output=True, text=True)
         t_cold = time.perf_counter() - t0
@@ -386,10 +401,10 @@ def test_lean_beam_warm_vs_cold():
         try:
             rs = subprocess.run([str(beam_sh), "start"], env=env, capture_output=True, text=True)
             assert rs.returncode == 0, (rs.stdout, rs.stderr)
-            r1 = subprocess.run([str(beam_sh), "sync", "WkyVcc/Verify.lean"], env=env, capture_output=True, text=True)
+            r1 = subprocess.run([str(beam_sh), "sync", "BeamSample/Core.lean"], env=env, capture_output=True, text=True)
             assert r1.returncode == 0 and json.loads(r1.stdout).get("ok") is True, (r1.stdout, r1.stderr)
             t1 = time.perf_counter()
-            r2 = subprocess.run([str(beam_sh), "sync", "WkyVcc/Verify.lean"], env=env, capture_output=True, text=True)
+            r2 = subprocess.run([str(beam_sh), "sync", "BeamSample/Core.lean"], env=env, capture_output=True, text=True)
             t_warm = time.perf_counter() - t1
             assert r2.returncode == 0 and json.loads(r2.stdout).get("ok") is True, (r2.stdout, r2.stderr)
             assert t_warm < t_cold, f"expected warm lean-beam ({t_warm:.3f}s) < cold lake build ({t_cold:.3f}s)"

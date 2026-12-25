@@ -3,8 +3,7 @@
 Still compiles Whisky through typed MIR by default. MIR instructions make
 calls, branches and accesses to parts of a value explicit. The verifier
 uses that information to track owners and the storage behind borrowed views.
-The regular native build lowers verified MIR to LLVM. The direct
-`wky-vcc` emitter consumes a smaller scalar subset.
+The regular native build lowers verified MIR to LLVM 21.
 
 ## Check and build a program
 
@@ -110,7 +109,5 @@ on that path just as they are for inherent methods.
 
 Emit LLVM IR to inspect the lowering and checks for a native build.
 Emit an object and run `--asm-gate` when you need instruction-level
-evidence, such as a stack budget or a scan for traps. Use
-`--vcc-obj` with `--vcc-emit-lean` for a translation certificate on the
-direct emitter's supported subset.
+evidence, such as a stack budget or a scan for traps.
 [Review safety and proof evidence](reviewing-safety.md)

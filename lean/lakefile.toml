@@ -1,6 +1,4 @@
-name = "WkyVcc"
+# VCC Lean models (lean/WkyVcc/) are retained in the repository for history
+# but excluded from supported default Lake targets (Phase 1.5.A).
+name = "WhiskyProofs"
 version = "0.1.0"
-defaultTargets = ["WkyVcc"]
-
-[[lean_lib]]
-name = "WkyVcc"

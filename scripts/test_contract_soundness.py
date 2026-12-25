@@ -844,7 +844,33 @@ pub fn i32 main() { return 0; }
     ro = run_still(td, "opaque_inv.wky", opaque_src, ["--check"])
     assert ro.returncode == 0, ro.stderr
 
-    # 8e. Coverage matrix completeness: every MIR_OP_* in include/still/mir.h must appear in coverage-matrix.md!
+    # 8e. Phase 1.5.C soundness closures: global clobbering across call + vec_pop/slice_sub under @no_abort
+    glob_clobber = """
+u64 g_count = 0;
+fn void bump_g() { g_count = 99; }
+@no_abort
+@ensures(ret == 1)
+pub fn u64 stale_global() {
+    g_count = 1;
+    bump_g();
+    return g_count;
+}
+pub fn i32 main() { return 0; }
+"""
+    rg = run_still(td, "glob_clobber.wky", glob_clobber, ["--verify-contracts", "--check"])
+    assert rg.returncode != 0 and "postcondition" in rg.stderr, rg.stderr
+
+    vp_bad = """
+@no_abort
+pub fn i32 pop_bad(mut vec(i32) v) {
+    return vec_pop(v);
+}
+pub fn i32 main() { return 0; }
+"""
+    rvp = run_still(td, "vp_bad.wky", vp_bad, ["--check"])
+    assert rvp.returncode != 0 and "vec_pop" in rvp.stderr, rvp.stderr
+
+    # 8f. Coverage matrix completeness: every MIR_OP_* in include/still/mir.h must appear in coverage-matrix.md!
     mir_h = (ROOT / "include" / "still" / "mir.h").read_text()
     m_enum = re.search(r"typedef enum \{(.*?)\}\s*MirOpcode;", mir_h, re.S)
     assert m_enum, "MirOpcode enum not found in include/still/mir.h"

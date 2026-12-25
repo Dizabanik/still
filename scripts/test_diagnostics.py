@@ -322,21 +322,6 @@ def test_surface4_lean_provenance_and_con_agua():
         ch_txt = ch.read_text()
         assert f"-- wky-src: {spec_f}:2:" in ch_txt and "fn=inc_shard" in ch_txt, ch_txt
 
-        # Verify wky-vcc Cert.lean also embeds `-- wky-src:`
-        vcc_f = td / "vcc_fn.wky"
-        vcc_f.write_text(
-            "@certified_binary\n"
-            "@boundary\n"
-            "pub fn add_vcc(u64 a, u64 b) -> u64 {\n"
-            "    return a ^ b;\n"
-            "}\n"
-        )
-        vcc_o = td / "vcc_fn.o"
-        vcc_cert = td / "CertVcc.lean"
-        run([STILL, "--vcc-obj", str(vcc_o), "--vcc-emit-lean", str(vcc_cert), str(vcc_f)], check=True)
-        vc_txt = vcc_cert.read_text()
-        assert f"-- wky-src: {vcc_f}:1:" in vc_txt and "fn=add_vcc" in vc_txt, vc_txt
-
         # 4b. L0 failure surfaces [wky-src: ...] in text AND exact .wky location in --diag-json
         bad_sorry = td / "BadSorry.lean"
         bad_sorry.write_text(

@@ -69,8 +69,5 @@ jobs:
           test -x "$WKY_CON_AGUA_BIN" || { echo "FATAL: con-agua binary missing at $WKY_CON_AGUA_BIN" >&2; exit 1; }
           LEAN_BIN_DIR="$(lean --print-prefix)/bin"
           export PATH="$LEAN_BIN_DIR:$PATH"
-          cd lean && lake build && cd ..
-          python3 scripts/test_phase5_vcc.py build-l2/still
-          python3 scripts/test_vcc_isa_lockstep.py build-l2/still
           python3 scripts/test_diagnostics.py build-l2/still | tee build-l2/l2-diagnostics.log
           grep -q "live L2 3-runtime con-agua --compare" build-l2/l2-diagnostics.log

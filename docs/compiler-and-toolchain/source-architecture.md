@@ -13,7 +13,6 @@ return before loading Whisky source.
 | Interface conformance and method specialization | [`interfaces.c`](../../src/frontend/parser/interfaces.c), [`specialization.c`](../../src/frontend/parser/specialization.c) |
 | MIR lowering and verification | [`src/mir`](../../src/mir) |
 | LLVM code generation, C ABI and debug info | [`mir_to_llvm.c`](../../src/backend/mir_to_llvm.c), [`mir_c_abi.c`](../../src/backend/mir_c_abi.c), [`mir_debug.c`](../../src/backend/mir_debug.c) |
-| Direct scalar native emitter | [`wky_vcc.c`](../../src/backend/wky_vcc.c) |
 | Solver, specification and object checks | [`src/verify`](../../src/verify) |
 | Runtime libraries | [`src/runtime`](../../src/runtime) |
 | Shared interfaces and support | [`include/still`](../../include/still), [`src/support`](../../src/support) |
@@ -39,10 +38,11 @@ canonical hash are separate files in the MIR directory.
 `contract_check.c` builds solver obligations from the modeled bodies.
 `lean_export.c` exports specification obligations for Lean.
 `mir_drop.c` resolves scope cleanup before native lowering.
-`mir_to_llvm.c` lowers and optimizes the regular native build.
-`wky_vcc.c` emits a narrower scalar subset directly and can write
-a Lean translation certificate. CMake embeds the I/O runtime from
-`src/runtime/wky_runtime.c` for the default LLVM build.
+`mir_to_llvm.c` lowers and optimizes the supported LLVM 21 native build.
+CMake embeds the I/O runtime from
+`src/runtime/wky_runtime.c` for the default LLVM build. The legacy
+`wky_vcc.c` emitter is retained in the repository for history only and
+is excluded from supported builds.
 [Verification commands](verification.md)
 
 ## Change a compiler stage

@@ -291,7 +291,7 @@ def test_fail_closed_draft_and_unverified():
 
 def test_int_min_div_mod_traps():
     """Verify signed INT_MIN/-1 and INT_MIN%-1 across i8/i16/i32/i64 hit wky_trap (SIGABRT),
-    NEVER LLVM UB or SIGFPE, matching mir_interp and wky-vcc identically."""
+    NEVER LLVM UB or SIGFPE, matching mir_interp identically."""
     env = tool_env()
     with tempfile.TemporaryDirectory(prefix="wky-p1-divmin-") as d:
         td = Path(d)
@@ -372,40 +372,20 @@ def test_int_min_div_mod_traps():
                 ir_r = run_cmd([str(STILL), "--interp-func", case, "--interp-args", iargs, str(src)], env=env)
                 assert ir_r.returncode >= 10 and "interp: TRAP" in ir_r.stderr, (case, ir_r.returncode, ir_r.stderr)
 
-        # Cross-check wky-vcc traps identically on d32/m32/d64/m64!
-        vcc_src = td / "vcc_div.wky"
-        vcc_src.write_text(
-            "pub fn d32(i32 a, i32 b) -> i32 { return a / b; }\n"
-            "pub fn m32(i32 a, i32 b) -> i32 { return a % b; }\n"
-            "pub fn d64(i64 a, i64 b) -> i64 { return a / b; }\n"
-            "pub fn m64(i64 a, i64 b) -> i64 { return a % b; }\n"
-        )
-        vobj = td / "vcc_div.o"
-        rv = run_cmd([str(STILL), "--vcc-obj", str(vobj), str(vcc_src)], env=env)
-        assert rv.returncode == 0, rv.stderr
-        vdrv = td / "vdrv.c"
-        vdrv.write_text(
-            "#include <stdint.h>\n#include <string.h>\n"
-            "extern int32_t d32(int32_t, int32_t);\n"
-            "extern int32_t m32(int32_t, int32_t);\n"
-            "extern int64_t d64(int64_t, int64_t);\n"
-            "extern int64_t m64(int64_t, int64_t);\n"
-            "int main(int argc, char **argv) {\n"
-            "  if (!strcmp(argv[1], \"d32\")) return (int)d32(-2147483647 - 1, -1);\n"
-            "  if (!strcmp(argv[1], \"m32\")) return (int)m32(-2147483647 - 1, -1);\n"
-            "  if (!strcmp(argv[1], \"d64\")) return (int)d64(-9223372036854775807LL - 1LL, -1);\n"
-            "  if (!strcmp(argv[1], \"m64\")) return (int)m64(-9223372036854775807LL - 1LL, -1);\n"
-            "  return 0;\n"
-            "}\n"
-        )
-        vexe = td / "vdrv"
-        assert run_cmd(["clang", "-O0", str(vdrv), str(vobj), "-o", str(vexe)]).returncode == 0
-        for case in ("d32", "m32", "d64", "m64"):
-            vt = run_cmd([str(vexe), case])
-            assert vt.returncode < 0 and vt.returncode != -signal.SIGFPE, (
-                f"wky-vcc {case} should hit hardware trap, got {vt.returncode}"
-            )
-        print("  [ok] signed INT_MIN/-1 & INT_MIN%-1 (i8/i16/i32/i64) + shift>=64 hit wky_trap (-O0/-O3, mir_interp, wky-vcc)")
+        print("  [ok] signed INT_MIN/-1 & INT_MIN%-1 (i8/i16/i32/i64) + shift>=64 hit wky_trap (-O0/-O3, mir_interp)")
+        # Confirm retired legacy --vcc-* flags are rejected clearly with exit code 2.
+        for legacy_flag in (
+            ["--vcc-obj", str(td / "no.o")],
+            ["--vcc-arch", "arm64"],
+            ["--vcc-format", "elf"],
+            ["--vcc-emit-lean", str(td / "no.lean")],
+            ["--vcc-only-certified"],
+            ["--vcc-verify-obj", str(td / "no.o")],
+            ["--vcc-verify-cert", str(td / "no.lean")],
+        ):
+            rr = run_cmd([str(STILL)] + legacy_flag + [str(src)], env=env)
+            assert rr.returncode == 2 and "retired" in rr.stderr, (legacy_flag, rr.returncode, rr.stderr)
+        print("  [ok] legacy --vcc-* flags rejected cleanly (rc=2)")
 
 
 def main():

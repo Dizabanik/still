@@ -269,28 +269,24 @@ and [genesis fixtures](../../scripts/test_phase2.py).
 | What you need | Source command | What it produces |
 | --- | --- | --- |
 | A specification to prove | `still --emit-lean-challenge Challenge.lean spec.wky` | Digest-locked Lean predicates for supported preconditions, postconditions and specification obligations. By default it selects boundaries and functions marked `@proof_shard(lean)`. Add `--only-lean-shards` to select just the marked functions. |
-| A certificate for emitted machine code | `still --vcc-obj unit.o --vcc-emit-lean Cert.lean unit.wky` | A native object and a Lean translation certificate for supported functions. `--vcc-emit-lean` requests the certificate alongside the object. |
 
 To prove a challenge, provide a separate Lean implementation and proof,
-then run the release check below on the two files. For an emitted
-translation certificate, check both the Lean proof and its binding to
-the emitted object. [ISA models](../../lean/WkyVcc) · [Artifact checks](#check-existing-artifacts)
+then run the release check below on the two files.
+[Artifact checks](#check-existing-artifacts)
 
 ## Inspect native output
 
 - `--asm-gate` with `-c --emit-obj <object>` inspects the emitted
-  object. Use `-O3` for the post-optimization workflow. The gate also
-  works with `--vcc-obj`. `--max-stack-bytes N` overrides the default
-  65536-byte stack budget. `--check-ct` requests an instruction scan across
-  checked symbols. `--check-dit` also requests the architecture's DIT or
-  fence checks. The gate relies on a compatible disassembler.
+  object. Use `-O3` for the post-optimization workflow. `--max-stack-bytes N`
+  overrides the default 65536-byte stack budget. `--check-ct` requests an
+  instruction scan across checked symbols. `--check-dit` also requests the
+  architecture's DIT or fence checks. The gate relies on a compatible
+  disassembler.
 - `--interp-func <name> --interp-args <csv>` evaluates an integer call with
   the MIR interpreter. It is useful for comparing supported integer code
   against native output.
-- `--vcc-obj <object>` emits supported scalar MIR directly, without using
-  the LLVM backend for that object. `--vcc-arch` selects `arm64` or
-  `x86_64`. `--vcc-format` selects `elf` or ARM64-only `macho`.
-  `--vcc-only-certified` limits emission to marked functions.
+- The legacy VCC backend (`--vcc-*`) has been retired and is rejected by
+  the CLI; LLVM 21 is the supported backend.
 
 ## Check existing artifacts
 
@@ -299,18 +295,13 @@ These commands consume existing proof files, Lean modules or native objects dire
 | Command | What it checks |
 | --- | --- |
 | `still --qed-leaf ...` | An existing Lean challenge and candidate, with checks determined by the selected tier and available tools. |
-| `still --vcc-verify-obj unit.o --vcc-verify-cert Cert.lean` | The object text digest and per-symbol bytes against the certificate file. This command reads the Lean file as data. |
-| `lean -DwarningAsError=true Cert.lean` | The certificate's Lean declarations and proofs. Put the compiled ISA model modules on `LEAN_PATH`, following the [VCC fixture setup](../../scripts/test_phase5_vcc.py). |
 | `still --asm-gate-obj <object>` | Machine-code constraints using an existing object, without source annotations. |
 | `still --check-alethe <proof>` | An Alethe proof. Use `--alethe-problem <smt2>` and `--require-carcara` for a mandatory external Carcara check. |
 | `still --check-cpc <proof>` | A CPC proof. Use `--cpc-problem <smt2>`, `--cpc-sig <file>` and `--require-ethos` for the external Ethos check. |
 
-For a VCC certificate, run both the object binding check and Lean. The
-binding check connects the certificate to the object you have. Lean
-checks the proof over the certificate's modeled instructions.
-To audit an already compiled `Cert.olean` module, put its directory and
-the compiled model modules on `LEAN_PATH`, then run
-`lean --run scripts/wky_lean_env_audit.lean Cert` from the checkout.
+To audit an already compiled Lean module, put its directory and any
+imported modules on `LEAN_PATH`, then run
+`lean --run scripts/wky_lean_env_audit.lean <Module>` from the checkout.
 
 ## Run a Lean release check
 

@@ -41,7 +41,7 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_ORIGIN_JOIN,    "origin_join",    WKY_COV_VERIFIED, "origin monotone join (mir_origins)", "none" },
     { MIR_OP_VEC_NEW,        "vec_new",        WKY_COV_VERIFIED, "@noalloc (mir_verify)", "empty vec" },
     { MIR_OP_VEC_PUSH,       "vec_push",       WKY_COV_VERIFIED, "@noalloc/@fallible_alloc", "opaque updated vec" },
-    { MIR_OP_VEC_POP,        "vec_pop",        WKY_COV_VERIFIED, "runtime empty trap when unproved", "fresh opaque elem" },
+    { MIR_OP_VEC_POP,        "vec_pop",        WKY_COV_VERIFIED, "non-empty proof required (fail-closed under @no_abort)", "fresh opaque elem outside @no_abort" },
     { MIR_OP_VEC_RESERVE,    "vec_reserve",    WKY_COV_VERIFIED, "forbid trapping reserve under @no_abort/@strong_fault_rollback", "opaque bool" },
     { MIR_OP_VEC_CAPACITY,   "vec_capacity",   WKY_COV_VERIFIED, "none", "fresh opaque i64" },
     { MIR_OP_LOAD,           "load",           WKY_COV_VERIFIED, "array index bounds on src path", "loaded local/field/element" },
@@ -51,15 +51,15 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_UNOP,           "unop",           WKY_COV_VERIFIED, "none (BV/Bool/opaque float)", "exact BV/Bool unop; opaque float" },
     { MIR_OP_CMP,            "cmp",            WKY_COV_VERIFIED, "none (BV/Bool/opaque float)", "exact BV/Bool cmp; opaque Bool for float" },
     { MIR_OP_CAST,           "cast",           WKY_COV_VERIFIED, "range fits on checked casts (fail closed on float->int)", "exact BV cast; opaque float cast" },
-    { MIR_OP_FUNC_ADDR,      "func_addr",      WKY_COV_VERIFIED, "reject non-runtime-evaluable @requires/@inv targets", "points to checked entry" },
+    { MIR_OP_FUNC_ADDR,      "func_addr",      WKY_COV_VERIFIED, "reject non-runtime-evaluable @requires/param @inv targets", "points to checked entry wrapper" },
     { MIR_OP_SIZEOF,         "sizeof",         WKY_COV_VERIFIED, "none", "fresh opaque integer" },
     { MIR_OP_ENUM_CONSTRUCT, "enum_construct", WKY_COV_VERIFIED, "none", "fresh opaque enum" },
     { MIR_OP_ENUM_TAG,       "enum_tag",       WKY_COV_VERIFIED, "none", "fresh opaque tag" },
     { MIR_OP_ENUM_PAYLOAD,   "enum_payload",   WKY_COV_VERIFIED, "none", "fresh opaque payload" },
     { MIR_OP_SLICE_LEN,      "slice_len",      WKY_COV_VERIFIED, "none", "fresh opaque i64" },
-    { MIR_OP_SLICE_SUB,      "slice_sub",      WKY_COV_VERIFIED, "bounds check retained in runtime", "fresh opaque slice" },
+    { MIR_OP_SLICE_SUB,      "slice_sub",      WKY_COV_VERIFIED, "slice range proof required (fail-closed under @no_abort)", "fresh opaque slice outside @no_abort" },
     { MIR_OP_INTRINSIC,      "intrinsic",      WKY_COV_VERIFIED, "none (saturating/math intrinsics)", "fresh opaque result" },
-    { MIR_OP_CALL,           "call",           WKY_COV_VERIFIED, "callee @requires, arg @inv, SCC @decreases, extern/@partial bans", "havoc mut/out, assume @ensures w/ post() & @inv" },
+    { MIR_OP_CALL,           "call",           WKY_COV_VERIFIED, "callee @requires, arg & global @inv, SCC @decreases, extern/@partial bans", "havoc mut/out & globals (unless pure), assume @ensures w/ post() & @inv" },
     { MIR_OP_CALL_INDIRECT,  "call_indirect",  WKY_COV_REJECTED_IN_VERIFIED, "callback contract type not yet designed", "none" },
     { MIR_OP_SEND,           "send",           WKY_COV_VERIFIED, "@secret/origin==empty (mir_verify/mir_origins)", "none" },
     { MIR_OP_GLOBAL_STORE,   "global_store",   WKY_COV_VERIFIED, "global @inv after store", "updated global state" },
@@ -1314,9 +1314,9 @@ static void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFun
     const char *mode_s = mod->strict_cert ? "cvc5_cpc_ethos" : "z3_qfbv";
     const char *solver_s = mod->strict_cert ? "cvc5-1.5.0+ethos-0.3.0" : "z3-bv";
     int is_draft = (mod->draft_mode || fn->assurance.is_draft) ? 1 : 0;
-    fprintf(f, "wky_vc_key v3\nchecker_ver=%u\nmode=%s\nsolver=%s\ndraft=%d\neff_no_abort=%d\neff_total=%d\nin_rec=%d\ncpc_sig=%s\ncpc_tree=%s\n",
+    fprintf(f, "wky_vc_key v3\nchecker_ver=%u\nmode=%s\nsolver=%s\ndraft=%d\neff_no_abort=%d\neff_total=%d\nin_rec=%d\nbounds_mode=%d\ncpc_sig=%s\ncpc_tree=%s\n",
             WKY_MIR_CHECKER_VERSION, mode_s, solver_s, is_draft,
-            eff_no_abort, eff_total, in_rec_cycle,
+            eff_no_abort, eff_total, in_rec_cycle, mod->bounds_check_mode,
             WKY_CPC_SIG_SHA256, WKY_CPC_TREE_SHA256);
 
     /* 1. Function's own normalized MIR body (line/col stripped by mir_print_func). */
@@ -1701,7 +1701,8 @@ static int dx_refs_all_bound(const DxNode *n, const DxSubst *substs, uint32_t su
     while (1) {
         cnt = 0;
         dx_collect_all_refs(n, refs, &cnt, cap);
-        if (cnt < cap || cap >= 65536u) break;
+        if (cnt < cap) break;
+        if (cap >= 65536u) { free(refs); return 0; }
         cap *= 2;
         const char **nr = realloc(refs, sizeof(*nr) * cap);
         if (!nr) { free(refs); return 0; }
@@ -2320,13 +2321,22 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             dx_collect_fields(arena, ens_node, tmp, &fc, fcap);
             for (uint32_t di = 0; di < fn_dec_tuple.count; ++di)
                 dx_collect_fields(arena, fn_dec_tuple.nodes[di], tmp, &fc, fcap);
-            if (fc < fcap || fcap >= 65536u) {
+            if (fc < fcap) {
                 for (uint32_t i = 0; i < fc; ++i) dxvarvec_push(&fvars_v, tmp[i]);
                 break;
             }
+            if (fcap >= 65536u) {
+                free(tmp); free(pvars_v.items); fclose(df); free(decls);
+                snprintf(err_buf, err_cap, "%s: contract references exceed field collection limit (fail-closed)", fn->name);
+                return WKY_CONTRACT_SOLVER_ERROR;
+            }
             fcap *= 2;
             DxVar *nt = realloc(tmp, sizeof(*nt) * fcap);
-            if (!nt) break;
+            if (!nt) {
+                free(tmp); free(pvars_v.items); fclose(df); free(decls);
+                snprintf(err_buf, err_cap, "%s: out of memory collecting contract fields (fail-closed)", fn->name);
+                return WKY_CONTRACT_SOLVER_ERROR;
+            }
             tmp = nt;
         }
         free(tmp);
@@ -3411,8 +3421,18 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             case MIR_OP_FUNC_ADDR:
                 if (in->callee_name) {
                     const MirFunc *target = mir_find_func(mod, in->callee_name);
+                    int t_has_inv_param = 0;
+                    if (target) {
+                        for (uint32_t pi = 0; pi < target->param_count; ++pi) {
+                            if (target->params[pi].mode != MIR_MODE_OUT &&
+                                mir_type_has_inv(mod, target->params[pi].type)) {
+                                t_has_inv_param = 1;
+                                break;
+                            }
+                        }
+                    }
                     if (target && !target->is_extern &&
-                        (target->requires_expr || mir_type_has_inv(mod, target->ret_type)) &&
+                        (target->requires_expr || t_has_inv_param) &&
                         !wky_mir_func_requires_is_runtime_evaluable(arena, mod, target)) {
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "requires", target->name,
                                    fmt_arena(arena, "cannot take function pointer to '%s': precondition/invariant is not runtime-evaluable",
@@ -3814,6 +3834,38 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                 }
 
+                /* 4b. Conservatively havoc ALL global locals & tracked global fields across calls
+                 *     (unless callee is pure), then re-assume their @inv. */
+                if (!callee || !callee->assurance.is_pure) {
+                    for (uint32_t li = 0; li < lc; ++li) {
+                        if (!fn->locals[li].is_global) continue;
+                        DxSort gs;
+                        if (contract_val_sort(fn->locals[li].type, &gs) &&
+                            (gs.kind == DX_SORT_BV || gs.kind == DX_SORT_BOOL || gs.kind == DX_SORT_FLOAT)) {
+                            char *ghv = fmt_arena(arena, "_ghv%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", ghv);
+                            dx_emit_sort(df, gs);
+                            fputs(")\n", df);
+                            state[li] = (SymVal){ .sym = ghv, .sort = gs, .valid = 1 };
+                        } else {
+                            state[li].valid = 0;
+                        }
+                        for (uint32_t fi = 0; fi < tf_count; ++fi) {
+                            if (tfields[fi].local_id != li) continue;
+                            char *gfhv = fmt_arena(arena, "_gfhv%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", gfhv);
+                            dx_emit_sort(df, tfields[fi].sort);
+                            fputs(")\n", df);
+                            fstate[fi] = (SymVal){ .sym = gfhv, .sort = tfields[fi].sort, .valid = 1 };
+                        }
+                        if (mir_type_has_inv(mod, fn->locals[li].type)) {
+                            (void)emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
+                                                 li, fn->locals[li].type, 0, 0, tfields, tf_count, fstate,
+                                                 1, in->line, in->col, "post-call global");
+                        }
+                    }
+                }
+
                 /* 5. Assume callee @ensures(...) for BOTH void and non-void callees (including post(...)!).
                  *    NEVER assume @ensures if recursion check failed (prevents circular proof cheating!). */
                 if (args_ok && recursion_ok && callee && callee->ensures_expr) {
@@ -3837,6 +3889,26 @@ static WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 substvec_free(&call_sv);
                 break;
             }
+
+            case MIR_OP_VEC_POP:
+                if (check_no_abort) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "bounds", "vec_pop non-empty",
+                               "vec_pop may trap on empty Vec under @no_abort (non-empty proof not yet modeled)",
+                               "use std_vec_pop returning option<T> or verify outside @no_abort");
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    state[in->dst_local].valid = 0;
+                break;
+
+            case MIR_OP_SLICE_SUB:
+                if (check_no_abort) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "bounds", "slice range in bounds",
+                               "subslice operation may trap out of bounds under @no_abort (slice range proof not yet modeled)",
+                               "avoid unchecked subslicing inside @no_abort until Phase 2 slice range proofs land");
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    state[in->dst_local].valid = 0;
+                break;
 
             case MIR_OP_VEC_RESERVE:
                 if ((check_no_abort && in->dst_local == MIR_NO_LOCAL) ||
