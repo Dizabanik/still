@@ -207,7 +207,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		n->data.asm_block.constraints = constraints;
 		return n;
 	}
-	if (p->cur.type == TOK_LET) {
+	if (p->cur.type == TOK_AUTO) {
 		Lexer temp = *p->lexer;
 		Token t1 = lexer_next(&temp);
 		if (t1.type == TOK_LBRACE) {
@@ -243,7 +243,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		Lexer saved_lex = *p->lexer;
 		parser_advance(p);
 		int g_cstyle = parser_is_c_style_declaration(p);
-		if (p->cur.type != TOK_ERROR && (p->cur.type == TOK_LET || g_cstyle)) {
+		if (p->cur.type != TOK_ERROR && (p->cur.type == TOK_AUTO || g_cstyle)) {
 			ASTNode *g = parser_variables_statement(p, stmt_line, g_cstyle);
 			for (ASTNode *it = g; it; it = it->next)
 				it->data.var_decl.is_ghost = 1;
@@ -265,7 +265,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		Lexer saved_lex = *p->lexer;
 		parser_advance(p);
 		int l_cstyle = parser_is_c_style_declaration(p);
-		if (p->cur.type != TOK_ERROR && (p->cur.type == TOK_LET || l_cstyle)) {
+		if (p->cur.type != TOK_ERROR && (p->cur.type == TOK_AUTO || l_cstyle)) {
 			ASTNode *lv = parser_variables_statement(p, stmt_line, l_cstyle);
 			for (ASTNode *it = lv; it; it = it->next)
 				it->data.var_decl.is_local_stack_only = 1;
@@ -274,7 +274,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		*p = saved;
 		*p->lexer = saved_lex;
 	}
-	if (p->cur.type == TOK_LET || p->cur.type == TOK_CONST ||
+	if (p->cur.type == TOK_AUTO || p->cur.type == TOK_CONST ||
 		p->cur.type == TOK_ORBIT || is_c_style_decl) { return parser_variables_statement(p, stmt_line, is_c_style_decl); }
 	if (p->cur.type == TOK_RETURN) {
 		parser_advance(p);

@@ -7,9 +7,9 @@ import stdc;
 @unsafe
 
 fn i32 main() {
-    let n = std.process.arg_count();
+    auto n = std.process.arg_count();
     if (n < 1) { std.process.exit(1); }
-    let first = std.process.arg_at(0);
+    auto first = std.process.arg_at(0);
     stdc.printf("argv0 ok=%d count=%d\n", 1, n);
     return 0;
 }

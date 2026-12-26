@@ -1,8 +1,8 @@
 fn<T> T identity(T value) { return value; }
 fn<T> T inner(T value) { return value+1; }
 fn<T> T outer(T value) {
-    let first=inner(value);
-    let second=inner(first);
+    auto first=inner(value);
+    auto second=inner(first);
     return second+1;
 }
 fn<T> T recursive(T value,i32 remaining) {
@@ -19,7 +19,7 @@ fn<T> T sliced([]T values) {
 i32 ticks=0;
 fn i32 tick() { ticks+=1; return ticks; }
 fn i64 tail_return(i64 value) {
-    let smaller=identity((u8)2);
+    auto smaller=identity((u8)2);
     return value+(i64)smaller;
 }
 fn main() {

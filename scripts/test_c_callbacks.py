@@ -46,14 +46,14 @@ import "binding.wky";
 struct Holder<T> { callback<T, T> call; }
 Item stored = {value:42};
 fn main() {
-    let tripler = &triple;
+    auto tripler = &triple;
     callback<i64, i64> f = tripler;
     Holder<i64> held = {call:tripler};
     if (f == 0) { return 1; }
     unsafe {
-        let picked = c_choose();
-        let selected = item_selector(picked, f);
-        let item = c_item(Item{value:35,read:&read_item});
+        auto picked = c_choose();
+        auto selected = item_selector(picked, f);
+        auto item = c_item(Item{value:35,read:&read_item});
         if (f(5) != 15 || c_apply(tripler, 5) != 16 || picked(7) != 14
             || c_raw_choose()(11) != 22 || selected(11) != 33 || c_zero(&half) != 1.0
             || item.value != 42 || item.read((Item*)&stored) != 49 || held.call(8) != 24) { return 2; }
@@ -61,7 +61,7 @@ fn main() {
     return 0;
 }
 fn callback<i64, i64> item_selector(callback<i64, i64> first, callback<i64, i64> second) {
-    let selected = first == second ? first : second;
+    auto selected = first == second ? first : second;
     return selected;
 }
 """
@@ -118,14 +118,14 @@ def verify(still, cc, work):
         ("fn main() { callback<i32, i32> f = 0; return f(0); }", b"requires an unsafe block"),
         ("fn main() { callback<i32, i32> f = 0; unsafe { return f(); } }", b"requires 1 arguments"),
         ("fn main() { callback<i32, i32> f = 0; unsafe { return f(value:1); } }", b"positional arguments"),
-        ("fn main() { callback<i32, i32> f = 0; unsafe { let next = f + 1; } }", b"only equality"),
-        ("fn main() { callback<i32, i32> f = 0; let x = *f; }", b"cannot be dereferenced"),
+        ("fn main() { callback<i32, i32> f = 0; unsafe { auto next = f + 1; } }", b"only equality"),
+        ("fn main() { callback<i32, i32> f = 0; auto x = *f; }", b"cannot be dereferenced"),
         ("fn main() { callback<i32, i32> f = 0; callback<i64, i32> g = f; }", b"matching signatures"),
         ("struct Plain { i32 x; } fn main() { callback<Plain, i32> f = 0; }", b"complete @c_layout records"),
         ("@c_layout struct Opaque; fn main() { callback<i32, Opaque> f = 0; }", b"complete @c_layout records"),
         ("fn void takes(callback<i32, i32> f) {} fn main() { [1]i32 buffer = {1}; takes(buffer); }",
          b"matching signatures"),
-        ("fn main() { callback<i32, i32> f = 0; callback<i64, i32> g = 0; let h = true ? f : g; }",
+        ("fn main() { callback<i32, i32> f = 0; callback<i64, i32> g = 0; auto h = true ? f : g; }",
          b"callback branches require matching signatures"),
         ("fn main() { i32 local = 1; callback<void, i32*> f = 0; unsafe { f(&local); } }",
          b"local address may escape through <indirect call>"),
@@ -270,16 +270,16 @@ fn i64 use_buffer() {
 i32 g_total = 0;
 
 fn main() {
-    let narrow_cb = &wky_narrow;
-    let pair_cb = &wky_pair;
+    auto narrow_cb = &wky_narrow;
+    auto pair_cb = &wky_pair;
     unsafe {
         if (narrow_cb(true, -2, 5, 10, 7) != 20) { return 1; }
         if (narrow_cb(false, -2, 5, 10, 7) != 12) { return 2; }
         if (c_call_narrow(narrow_cb, true, -3, 10, 20, 4) != 31) { return 3; }
-        let picked = c_choose_narrow();
+        auto picked = c_choose_narrow();
         if (picked(true, -1, 2, 3, 4) != 8) { return 4; }
-        let meta = c_meta_choose();
-        let alt = meta(true);
+        auto meta = c_meta_choose();
+        auto alt = meta(true);
         if (alt(false, 3, 0, 5, 0) != 15) { return 10; }
         Pair res = c_call_pair(pair_cb, Pair{a: 5, b: 12, c: 1.5}, Num{d: 2.25});
         if (res.a != 7 || res.b != 9 || res.c != 3.75) { return 5; }

@@ -55,7 +55,7 @@ fn i32 main() {
 
     stdc.printf("Char: %c, Bool: %d, Mil: %d\n", c, ok, ret);
 
-    let x = 10;
+    auto x = 10;
     if(x >= 11) {
     return 42;
     }

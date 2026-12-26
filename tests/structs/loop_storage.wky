@@ -9,7 +9,7 @@ fn main() {
     [2]Cell cells = {};
     i32 total = 0;
     {
-        let view = mut_view(cells);
+        auto view = mut_view(cells);
         for (i64 i=0; i<10; i+=1) { total += view[i % 2].add(1); }
         for (i64 i=0; i<0; i+=1) { total += view[i].add(1); }
         for (i64 i=0; i<10; i+=1) {

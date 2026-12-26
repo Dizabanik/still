@@ -125,8 +125,8 @@ ASTNode *parser_for_statement(Parser *p) {
 				parser_advance(p); // eat '('
 			int iter_mode = 0;
 			Type *iter_type = NULL;
-			if (p->cur.type == TOK_LET) {
-				parser_advance(p); // optional 'let'
+			if (p->cur.type == TOK_AUTO) {
+				parser_advance(p); // optional 'auto'
 			} else if (p->cur.type == TOK_MUT) {
 				iter_mode = 2;
 				parser_advance(p);

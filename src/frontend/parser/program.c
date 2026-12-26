@@ -782,7 +782,7 @@ parse_soa_struct:;
 			p->cur_module = saved_mod;
 		} else {
 			int is_global_decl = p->cur.type == TOK_CONST ||
-				p->cur.type == TOK_ORBIT || p->cur.type == TOK_LET ||
+				p->cur.type == TOK_ORBIT || p->cur.type == TOK_AUTO ||
 				parser_is_c_style_declaration(p);
 
 			if (is_global_decl) {

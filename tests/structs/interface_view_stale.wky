@@ -10,6 +10,6 @@ fn view<Readable> make_view() {
 }
 
 fn main() {
-    let view = make_view();
+    auto view = make_view();
     return view.read();
 }

@@ -9,7 +9,7 @@ import stdc;
 chan<i32> pipe = make_chan(1);
 @unsafe
 fn i32 main() {
-    let t = brew {
+    auto t = brew {
         pipe <- 1;
         pipe <- 2;
         drop(7);

@@ -29,7 +29,7 @@ def main():
         raw = r'''import stdc;
 // import "missing-comment.wky"; untouched comment ż
 @nocapture unsafe fn i32 read(i32* p){return *p;}
-unsafe fn main(){let text="import \"missing-string.wky\"; ż\x00Z";
+unsafe fn main(){auto text="import \"missing-string.wky\"; ż\x00Z";
 i32 x=41; stdc.printf("%d %d %d\n",read(&x),text.len,(i32)'\x41');
 if(x==41){println("yes");}else{println("no");}return 0;}
 '''.encode()
@@ -56,9 +56,9 @@ if(x==41){println("yes");}else{println("no");}return 0;}
                 outputs.append(executed.stdout)
             # Length is a byte count, including NUL and both bytes of the UTF-8 character.
             assert outputs == [b'41 33 65\nyes\n'] * 2, outputs
-        for case in ('fn main( {', 'fn main(){ let s="unterminated; }',
-                     'fn main(){ let s="escape' + '\\', "fn main(){ let c='",
-                     "fn main(){ let c='" + '\\', '@', '@9', '@unfinished',
+        for case in ('fn main( {', 'fn main(){ auto s="unterminated; }',
+                     'fn main(){ auto s="escape' + '\\', "fn main(){ auto c='",
+                     "fn main(){ auto c='" + '\\', '@', '@9', '@unfinished',
                      '#[unfinished', '#[unsafe]\nfn main(){return 0;}',
                      '# reserved\nfn main(){return 0;}'):
             bad = root / 'syntax.wky'
@@ -96,26 +96,26 @@ if(x==41){println("yes");}else{println("no");}return 0;}
         # Explicit types must precede names in every declaration context.
         # Colons used for struct labels and renames remain covered above.
         invalid_declarations = (
-            'let value:int=10; fn int main(){return value;}',
+            'auto value:int=10; fn int main(){return value;}',
             'const value:int=10; fn int main(){return value;}',
-            'fn int main(){let value:int=10;return value;}',
-            'fn int main(){let value:owner<i64>=own(1);return 0;}',
-            'fn int main(){let value:ref<i64>;return 0;}',
-            'fn int main(){let value:arena=arena();return 0;}',
-            'fn int main(){let value:chan<i64>=make_chan(1);return 0;}',
+            'fn int main(){auto value:int=10;return value;}',
+            'fn int main(){auto value:owner<i64>=own(1);return 0;}',
+            'fn int main(){auto value:ref<i64>;return 0;}',
+            'fn int main(){auto value:arena=arena();return 0;}',
+            'fn int main(){auto value:chan<i64>=make_chan(1);return 0;}',
             'fn int main(){const value:int=10;return value;}',
             'fn int main(){orbit value:int:=10;return value;}',
-            'fn int main(){let int value=10;return value;}',
-            'fn int main(){let owner<i64> value=own(1);return 0;}',
-            'fn int main(){let ref<i64> value;return 0;}',
-            'fn int main(){let [2]int value;return 0;}',
-            'fn int main(){let (int,int) value=(1,2);return 0;}',
-            'fn int main(){let value;return 0;}',
+            'fn int main(){auto int value=10;return value;}',
+            'fn int main(){auto owner<i64> value=own(1);return 0;}',
+            'fn int main(){auto ref<i64> value;return 0;}',
+            'fn int main(){auto [2]int value;return 0;}',
+            'fn int main(){auto (int,int) value=(1,2);return 0;}',
+            'fn int main(){auto value;return 0;}',
             'fn int read(value:int){return value;} fn int main(){return read(10);}',
             'extern fn int read(value:int); fn int main(){return 0;}',
             'fn int main(){filter{press error=10;}dregs(error:int){return error;}return 0;}',
-            'fn int main(){let (first:int,second)=(1,2);return first;}',
-            'struct Point{int x;} fn int main(){let {x:renamed:int}=Point{x:10};return renamed;}',
+            'fn int main(){auto (first:int,second)=(1,2);return first;}',
+            'struct Point{int x;} fn int main(){auto {x:renamed:int}=Point{x:10};return renamed;}',
         )
         for body in invalid_declarations:
             source.write_text(body)
@@ -152,7 +152,7 @@ fn int main(){
         for opt in (0, 2, 3):
             builds = []
             for inferred in (False, True):
-                declarations = ''.join(f'    {"let" if inferred else kind} {name}={value};\n'
+                declarations = ''.join(f'    {"auto" if inferred else kind} {name}={value};\n'
                                        for kind, name, value in bindings)
                 source.write_text(prefix + declarations + suffix)
                 compiled = run(f'-O{opt}', source, '-o', root / 'declarations')

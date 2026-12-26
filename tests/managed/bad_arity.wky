@@ -1,1 +1,1 @@
-fn main() { [2]i64 values = {1, 2}; let view = read_view(values, values); return 0; }
+fn main() { [2]i64 values = {1, 2}; auto view = read_view(values, values); return 0; }

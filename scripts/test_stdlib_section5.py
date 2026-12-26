@@ -286,7 +286,7 @@ fn main() {{
     vec<f64> other = vec_new();
     vec_push(sq, 1.0);
     vec_push(other, 2.0);
-    let _ = matmul_into(mut sq, 1, 1, sq, 1, 1, other, 1, 1);
+    auto _ = matmul_into(mut sq, 1, 1, sq, 1, 1, other, 1, 1);
     return 0;
 }}
 """)

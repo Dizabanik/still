@@ -21,7 +21,7 @@ fn int main() {
     stdc.printf("%d\n", max(3, 7));
     stdc.printf("%d\n", max(9, 2));
 
-    let s = 5 < 10 ? "yes" : "no";
+    auto s = 5 < 10 ? "yes" : "no";
     stdc.printf("%s\n", s);
 
     // Nested: `1 ? 2 : 0 ? 3 : 4` == 1 ? 2 : (0 ? 3 : 4) == 2

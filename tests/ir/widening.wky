@@ -10,7 +10,7 @@ import stdc;
 
 fn i32 main() {
     u16 u = 65535;
-    let w = u + 1;
+    auto w = u + 1;
     printf("%d\n", w);
     return 0;
 }

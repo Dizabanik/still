@@ -89,8 +89,8 @@ import "cpp-bindings.wky";
 fn main() {
     Packet original = {tag:7,pos:Position{x:10}};
     unsafe {
-        let changed = c_packet(original, -5);
-        let cpp = cpp_packet(CppPacket{count:17,scale:3.5});
+        auto changed = c_packet(original, -5);
+        auto cpp = cpp_packet(CppPacket{count:17,scale:3.5});
         Link link = c_link(Link{value:17});
         if (changed.tag != 7 || changed.pos.x != 5 || changed.pos.lanes[1][2] != 37
             || sizeof(Packet) != 29 || original.pos.x != 10
@@ -144,7 +144,7 @@ import "handle.wky";
 fn main() {
     unsafe {
         Context* handle = get_context();
-        let wrapped = pass_envelope(Envelope{context:handle});
+        auto wrapped = pass_envelope(Envelope{context:handle});
         return handle != 0 && wrapped.context == handle && get_value(wrapped.context) == 42 ? 0 : 1;
     }
 }
@@ -152,10 +152,10 @@ fn main() {
     for level in (0, 3):
         run([still, f"-O{level}", "opaque.wky", "--link-object", "handle.o", "-o", "opaque"], work)
         assert not run([work / "opaque"], work)
-    for body in ("Context value;", "let size = sizeof(Context);",
-                 "unsafe { Context* ptr = (Context*)0; let x = *ptr; }",
-                 "unsafe { Context* ptr = (Context*)0; let x = ptr + 1; }",
-                 "unsafe { Context* ptr = (Context*)0; let x = ptr[0]; }"):
+    for body in ("Context value;", "auto size = sizeof(Context);",
+                 "unsafe { Context* ptr = (Context*)0; auto x = *ptr; }",
+                 "unsafe { Context* ptr = (Context*)0; auto x = ptr + 1; }",
+                 "unsafe { Context* ptr = (Context*)0; auto x = ptr[0]; }"):
         (work / "bad-handle.wky").write_text(f'@c_layout struct Context; fn main() {{ {body} return 0; }}')
         rejected = invoke([str(still), "--check", "bad-handle.wky"], work, 45)
         assert rejected.returncode == 1 and b"opaque C struct 'Context' requires a pointer" in rejected.stderr, rejected

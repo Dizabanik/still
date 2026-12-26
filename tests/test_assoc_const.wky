@@ -11,20 +11,20 @@ impl Mat4 {
 @unsafe
 
 fn int main() {
-    let dim = Mat4.DIM;
-    let eps = Mat4.EPSILON;
-    let scale = Mat4.SCALE;
+    auto dim = Mat4.DIM;
+    auto eps = Mat4.EPSILON;
+    auto scale = Mat4.SCALE;
 
     stdc.printf("dim: %d, scale: %d\n", dim, scale);
     stdc.printf("eps: %.3f\n", eps);
 
     // Array dimension using associated constant
     [Mat4.DIM]i32 buf = {};
-    for (let i = 0; i < Mat4.DIM; i += 1) {
+    for (auto i = 0; i < Mat4.DIM; i += 1) {
         buf[i] = (i + 1) * Mat4.SCALE;
     }
 
-    for (let j = 0; j < Mat4.DIM; j += 1) {
+    for (auto j = 0; j < Mat4.DIM; j += 1) {
         stdc.printf("buf[%d] = %d\n", j, buf[j]);
     }
 

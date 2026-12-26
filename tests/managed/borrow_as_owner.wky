@@ -1,2 +1,2 @@
 fn void take_value(take owner<i64> p) {}
-fn main() { owner<i64> a = own(1); let borrowed = &a[0]; take_value(take borrowed); return 0; }
+fn main() { owner<i64> a = own(1); auto borrowed = &a[0]; take_value(take borrowed); return 0; }

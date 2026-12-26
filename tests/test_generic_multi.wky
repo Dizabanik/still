@@ -57,19 +57,19 @@ impl Triple<X, Y, Z> {
 
 fn int main() {
     // 1. Multi-parameter struct with associated function constructor
-    let p1 = Pair<i32, i64>.new(42, (i64)100);
+    auto p1 = Pair<i32, i64>.new(42, (i64)100);
     stdc.printf("p1: %d %lld\n", p1.get_first(), p1.get_second());
 
     // 2. Chained method calls & swapped types
-    let p2 = p1.swap();
+    auto p2 = p1.swap();
     stdc.printf("p2 swapped: %lld %d\n", p2.get_first(), p2.get_second());
 
     // 3. Different type combination
-    let p3 = Pair<i32, f64>.new(7, 3.14);
+    auto p3 = Pair<i32, f64>.new(7, 3.14);
     stdc.printf("p3: %d %.2f\n", p3.first, p3.second);
 
     // 4. Three-parameter generic struct
-    let t = Triple<i32, i32, i32>.make(1, 2, 3);
+    auto t = Triple<i32, i32, i32>.make(1, 2, 3);
     stdc.printf("triple: %d %d %d\n", t.get_x(), t.get_y(), t.get_z());
 
     return 0;

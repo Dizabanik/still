@@ -17,7 +17,7 @@ fn i32 main() {
     stdc.printf("arr: %d %d %d\n", arr[0], arr[1], arr[2]);
 
     // Compound assignment
-    let x = 100;
+    auto x = 100;
     x += 50;
     x -= 20;
     x *= 2;

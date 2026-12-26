@@ -36,7 +36,7 @@ fn main() {
         tickets.push(take first);
         tickets.push(Ticket{id: 3});
         tickets.reserve(32);
-        let last = tickets.pop();
+        auto last = tickets.pop();
         match move(last) { Some(value) => { release(value); }, None => {}, }
     }
     println("{drops}");
@@ -167,11 +167,11 @@ def main():
             ("vec(i32) v = vec_new();", "error"),
             ("const vec<i32> v = std.vec.new(); v.push(1);", "immutable binding or view"),
             ("[2]i32 a = {}; vec_push(a, 42);", "requires a vec"),
-            ("vec<i32> v = std.vec.new(); v.push(1); let borrowed = v.get(0);"
+            ("vec<i32> v = std.vec.new(); v.push(1); auto borrowed = v.get(0);"
              " v.reserve(100); return match borrowed {Some(x) => *x, None => 0};", "holds read-only origin"),
-            ("vec<i32> v = std.vec.new(); v.push(1); let borrowed = v.view();"
+            ("vec<i32> v = std.vec.new(); v.push(1); auto borrowed = v.view();"
              " std.algo.sort(mut v); return borrowed[0];", "holds read-only origin"),
-            ("vec<i32> v = std.vec.new(); v.push(1); let borrowed = v.view();"
+            ("vec<i32> v = std.vec.new(); v.push(1); auto borrowed = v.view();"
              " v.pop(); return borrowed[0];", "holds read-only origin"),
             ("vec<i32> v = std.vec.new(); v.push(v[0]);", "overlapping its target"),
             ("vec<owner<i32>> v = std.vec.new(); v.push(own(1));"

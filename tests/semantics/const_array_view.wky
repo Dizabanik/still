@@ -1,1 +1,1 @@
-fn main() { const [2]i32 values={1,2}; let view=mut_view(values); return 0; }
+fn main() { const [2]i32 values={1,2}; auto view=mut_view(values); return 0; }

@@ -54,10 +54,10 @@ fn void describe_shape(Shape s) {
 @unsafe
 
 fn i32 main() {
-    let c = Shape.Circle(5.0);
-    let r = Shape.Rect(3.0, 4.0);
-    let p = Shape.Point;
-    let c2 = Circle(2.5);
+    auto c = Shape.Circle(5.0);
+    auto r = Shape.Rect(3.0, 4.0);
+    auto p = Shape.Point;
+    auto c2 = Circle(2.5);
 
     describe_shape(c);
     describe_shape(r);
@@ -69,12 +69,12 @@ fn i32 main() {
     stdc.printf("area(p) = %.2f\n", area(p));
     stdc.printf("area(c2) = %.2f\n", area(c2));
 
-    let s1 = Status.Ok(200);
-    let s2 = Status.Err(404);
+    auto s1 = Status.Ok(200);
+    auto s2 = Status.Err(404);
     print_status(s1);
     print_status(s2);
 
-    let status_val = match s1 {
+    auto status_val = match s1 {
         Ok(val) => val * 2,
         Err(err) => err,
         else => 0

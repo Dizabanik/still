@@ -1,1 +1,1 @@
-fn main() { let a=brew { defer drop(2); drop(1); }; return 0; }
+fn main() { auto a=brew { defer drop(2); drop(1); }; return 0; }

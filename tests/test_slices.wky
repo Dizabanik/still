@@ -5,7 +5,7 @@ import stdc;
 
 fn i32 sum([]i32 xs) {
     i32 acc = 0;
-    for (let k = 0; k < ((i32)xs.len); k += 1) {
+    for (auto k = 0; k < ((i32)xs.len); k += 1) {
         acc += xs[k];
     }
     return acc;
@@ -15,7 +15,7 @@ fn i32 sum([]i32 xs) {
 
 fn f64 avg([]f64 xs) {
     f64 acc = 0.0;
-    for (let k = 0; k < ((i32)xs.len); k += 1) {
+    for (auto k = 0; k < ((i32)xs.len); k += 1) {
         acc += xs[k];
     }
     return acc / ((f64)xs.len);
@@ -47,7 +47,7 @@ fn i32 main() {
 
     // Mutate the array through an exclusive view before reading it again.
     {
-        let writable = mut_view(nums);
+        auto writable = mut_view(nums);
         writable[0] = 99;
     }
     []i32 view = nums;

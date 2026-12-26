@@ -83,7 +83,7 @@ fn i32 main() {
         Err(payload) => { println("t6: caught code={payload.code}"); }
     }
 
-    let base = 100;
+    auto base = 100;
     match relay(base + 23, base / 10) {
         Ok(_) => {}
         Err(payload) => { println("t7: runtime payload {payload.code} {payload.line}"); }

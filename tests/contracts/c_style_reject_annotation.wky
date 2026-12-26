@@ -1,4 +1,4 @@
 fn int main() {
-    let number: int = 10;
+    auto number: int = 10;
     return number;
 }

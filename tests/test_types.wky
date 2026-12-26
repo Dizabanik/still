@@ -4,8 +4,8 @@ import stdc;
 @unsafe
 
 fn i32 sum(int* arr, i32 n) {
-    let s = 0;
-    for (let k = 0; k < n; k += 1) {
+    auto s = 0;
+    for (auto k = 0; k < n; k += 1) {
         s += arr[k];
     }
     return s;
@@ -14,25 +14,25 @@ fn i32 sum(int* arr, i32 n) {
 @unsafe
 
 fn i32 main() {
-    let a = 5;
-    let b = 0;
-    let both = (a > 3) && (b > 1);
-    let neg = !(a > 3);
-    let flag = a > b;
+    auto a = 5;
+    auto b = 0;
+    auto both = (a > 3) && (b > 1);
+    auto neg = !(a > 3);
+    auto flag = a > b;
     stdc.printf("%d %d %d\n", both, neg, flag);
-    let mixed = flag + 10;
+    auto mixed = flag + 10;
     stdc.printf("%d\n", mixed);
     if (!b) { stdc.printf("bang-int works\n"); }
 
     i32 i = -5;
-    let u = lossy_u32(i); // explicitly preserve the two's-complement bit pattern
-    let f = (f64)i;
-    let back = (i32)f;
+    auto u = lossy_u32(i); // explicitly preserve the two's-complement bit pattern
+    auto f = (f64)i;
+    auto back = (i32)f;
     stdc.printf("%u %f %d\n", u, f, back);
-    let t = 1 < 2;
-    let as_i = (i32)t;
+    auto t = 1 < 2;
+    auto as_i = (i32)t;
     stdc.printf("bool->int=%d\n", as_i);
-    let b2 = (bool)42;
+    auto b2 = (bool)42;
     if (b2) { stdc.printf("(bool)42 is true\n"); }
 
     [4]i32 xs = {1, 2, 3, 4};

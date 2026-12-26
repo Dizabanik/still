@@ -643,7 +643,7 @@ void check_type_defined(const MirModule *m, const MirType *t, uint32_t line,
             char msg[256];
             snprintf(msg, sizeof(msg), "unknown type '%s'", t->name);
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, who ? who : "<module>", msg,
-                         "declare the struct/enum/type alias or check spelling (use `let` for type inference)");
+                         "declare the struct/enum/type alias or check spelling (use `auto` for type inference)");
         }
         break;
     case MIR_TY_ENUM:

@@ -1,13 +1,13 @@
 struct Point { int x; int y; }
-let global_inferred = 3;
+auto global_inferred = 3;
 
 fn i32 main() {
     int explicit = 5;
-    let number = 10;
+    auto number = 10;
     number += explicit;
-    let flag = true;
-    let text = "Whisky";
-    let fraction = 1.5;
+    auto flag = true;
+    auto text = "Whisky";
+    auto fraction = 1.5;
     println("{number} {global_inferred} {flag} {text} {fraction:.1f}");
     const int extra = 2;
     orbit int projected := number + extra;
@@ -17,7 +17,7 @@ fn i32 main() {
     original[0] = 11;
     owner<i64> copied = own(1);
     copied[0] = original[0];
-    let moved = move(original);
+    auto moved = move(original);
     []i64 borrowed = read_view(moved);
     copied[0] = 13;
     println("{moved[0]} {borrowed[0]} {copied[0]}");
@@ -26,11 +26,11 @@ fn i32 main() {
     item[0] = 7;
     []i64 item_view = read_view(item);
     [2]i64 values = {17, 19};
-    let slice = values[0..2];
-    let pair = (number, borrowed);
-    let (first, second) = pair;
-    let point = Point {x: 23, y: 29};
-    let Point {x, y: renamed} = point;
+    auto slice = values[0..2];
+    auto pair = (number, borrowed);
+    auto (first, second) = pair;
+    auto point = Point {x: 23, y: 29};
+    auto Point {x, y: renamed} = point;
     println("{item_view[0]} {slice[0] + slice[1]} {first} {second[0]} {x} {renamed}");
     return 0;
 }

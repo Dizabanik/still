@@ -3,12 +3,12 @@ fn main() {
     vec_push(values, 42);
     vec_push(values, 7);
     {
-        let items = mut_view(values);
+        auto items = mut_view(values);
         items[0] += items[1];
     }
     []i64 view = read_view(values);
     println("{view[0]} {view.len}");
-    let moved = move(values);
+    auto moved = move(values);
     [2]i64 copied = {moved[0], moved[1]};
     copied[0] = 3;
     println("{moved[0]} {copied[0]}");

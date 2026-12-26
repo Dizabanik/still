@@ -46,7 +46,7 @@
     {
       "id": "nested-generic",
       "kind": "run",
-      "source": "struct Box<T>{T value;}\nimpl Box<T>{fn T get(self){return self.value;} }\nfn main(){Box<i32> inner={value:7};Box<Box<i32>> outer={value:inner};let restored=outer.get();println(\"{restored.get()}\");return 0;}\n",
+      "source": "struct Box<T>{T value;}\nimpl Box<T>{fn T get(self){return self.value;} }\nfn main(){Box<i32> inner={value:7};Box<Box<i32>> outer={value:inner};auto restored=outer.get();println(\"{restored.get()}\");return 0;}\n",
       "stdout": "7\n"
     },
     {
@@ -136,7 +136,7 @@
     {
       "id": "private-direct-field",
       "kind": "reject",
-      "source": "import \"lib.wky\"; fn main(){let x=create();println(\"{x.hidden}\");return 0;}\n",
+      "source": "import \"lib.wky\"; fn main(){auto x=create();println(\"{x.hidden}\");return 0;}\n",
       "diagnostic": "private",
       "libraries": {
         "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}\npub fn Secret create(){return Secret{hidden:42,shown:7};}\nimpl Secret{fn i32 hidden_value(self){return self.hidden;} }\n"
@@ -154,7 +154,7 @@
     {
       "id": "private-destructuring",
       "kind": "reject",
-      "source": "import \"lib.wky\"; fn main(){let {hidden}=create();println(\"{hidden}\");return 0;}\n",
+      "source": "import \"lib.wky\"; fn main(){auto {hidden}=create();println(\"{hidden}\");return 0;}\n",
       "diagnostic": "private",
       "libraries": {
         "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}\npub fn Secret create(){return Secret{hidden:42,shown:7};}\nimpl Secret{fn i32 hidden_value(self){return self.hidden;} }\n"
@@ -163,7 +163,7 @@
     {
       "id": "private-method",
       "kind": "reject",
-      "source": "import \"lib.wky\"; fn main(){let x=create();println(\"{x.hidden_value()}\");return 0;}\n",
+      "source": "import \"lib.wky\"; fn main(){auto x=create();println(\"{x.hidden_value()}\");return 0;}\n",
       "diagnostic": "private",
       "libraries": {
         "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}\npub fn Secret create(){return Secret{hidden:42,shown:7};}\nimpl Secret{fn i32 hidden_value(self){return self.hidden;} }\n"
@@ -172,7 +172,7 @@
     {
       "id": "private-promoted-field",
       "kind": "reject",
-      "source": "import \"lib.wky\"; fn main(){let x=wrap();println(\"{x.hidden}\");return 0;}\n",
+      "source": "import \"lib.wky\"; fn main(){auto x=wrap();println(\"{x.hidden}\");return 0;}\n",
       "diagnostic": "private",
       "libraries": {
         "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}\npub fn Secret create(){return Secret{hidden:42,shown:7};}\nimpl Secret{fn i32 hidden_value(self){return self.hidden;} }\npub struct Wrapper{pub Secret;}\npub fn Wrapper wrap(){return Wrapper{Secret:create()};}\n"
@@ -181,7 +181,7 @@
     {
       "id": "private-promoted-method",
       "kind": "reject",
-      "source": "import \"lib.wky\"; fn main(){let x=wrap();println(\"{x.hidden_value()}\");return 0;}\n",
+      "source": "import \"lib.wky\"; fn main(){auto x=wrap();println(\"{x.hidden_value()}\");return 0;}\n",
       "diagnostic": "private",
       "libraries": {
         "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}\npub fn Secret create(){return Secret{hidden:42,shown:7};}\nimpl Secret{fn i32 hidden_value(self){return self.hidden;} }\npub struct Wrapper{pub Secret;}\npub fn Wrapper wrap(){return Wrapper{Secret:create()};}\n"
@@ -379,7 +379,7 @@
     {
       "id": "generic-expression-argument-limit",
       "kind": "reject",
-      "source": "struct Box<T>{T value;} fn main(){let x=Box<i32,i32,i32,i32,i32,i32,i32,i32,i32>{value:1};return x.value;}\n",
+      "source": "struct Box<T>{T value;} fn main(){auto x=Box<i32,i32,i32,i32,i32,i32,i32,i32,i32>{value:1};return x.value;}\n",
       "diagnostic": "8 type arguments"
     },
     {
@@ -415,13 +415,13 @@
     {
       "id": "tuple-literal-limit",
       "kind": "reject",
-      "source": "fn main(){let values=(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16);return 0;}\n",
+      "source": "fn main(){auto values=(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16);return 0;}\n",
       "diagnostic": "16 elements"
     },
     {
       "id": "destructuring-limit",
       "kind": "reject",
-      "source": "struct Large{i32 field0;i32 field1;i32 field2;i32 field3;i32 field4;i32 field5;i32 field6;i32 field7;i32 field8;i32 field9;i32 field10;i32 field11;i32 field12;i32 field13;i32 field14;i32 field15;i32 field16;i32 field17;i32 field18;i32 field19;i32 field20;i32 field21;i32 field22;i32 field23;i32 field24;i32 field25;i32 field26;i32 field27;i32 field28;i32 field29;i32 field30;i32 field31;i32 field32;} fn main(){Large value={};let {field0,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10,field11,field12,field13,field14,field15,field16,field17,field18,field19,field20,field21,field22,field23,field24,field25,field26,field27,field28,field29,field30,field31,field32}=value;return 0;}\n",
+      "source": "struct Large{i32 field0;i32 field1;i32 field2;i32 field3;i32 field4;i32 field5;i32 field6;i32 field7;i32 field8;i32 field9;i32 field10;i32 field11;i32 field12;i32 field13;i32 field14;i32 field15;i32 field16;i32 field17;i32 field18;i32 field19;i32 field20;i32 field21;i32 field22;i32 field23;i32 field24;i32 field25;i32 field26;i32 field27;i32 field28;i32 field29;i32 field30;i32 field31;i32 field32;} fn main(){Large value={};auto {field0,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10,field11,field12,field13,field14,field15,field16,field17,field18,field19,field20,field21,field22,field23,field24,field25,field26,field27,field28,field29,field30,field31,field32}=value;return 0;}\n",
       "diagnostic": "32 bindings"
     },
     {
@@ -544,7 +544,7 @@
     {
       "id": "index-getter-overload-return-shapes",
       "kind": "run",
-      "source": "struct Grid{i32 value;} impl Grid{fn i32 self_index(self,i32 key){return self.value+key;} fn str self_index(self,i64 key){return key==1 && self.value==7 ? \"one\" : \"other\";}} fn main(){Grid grid={value:7};let number=grid[1];let word=grid[(i64)1];println(\"{number} {word}\");return 0;}\n",
+      "source": "struct Grid{i32 value;} impl Grid{fn i32 self_index(self,i32 key){return self.value+key;} fn str self_index(self,i64 key){return key==1 && self.value==7 ? \"one\" : \"other\";}} fn main(){Grid grid={value:7};auto number=grid[1];auto word=grid[(i64)1];println(\"{number} {word}\");return 0;}\n",
       "stdout": "8 one\n"
     },
     {
@@ -556,13 +556,13 @@
     {
       "id": "borrowed-pointer-reassignment",
       "kind": "reject",
-      "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*){let pointer=self;unsafe{pointer=(Cell*)0;}return pointer.value;}} fn main(){Cell cell={value:7};return cell.read();}\n",
+      "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*){auto pointer=self;unsafe{pointer=(Cell*)0;}return pointer.value;}} fn main(){Cell cell={value:7};return cell.read();}\n",
       "diagnostic": "borrowed pointer or slice element type must match and access cannot be strengthened"
     },
     {
       "id": "borrowed-pointer-branch",
       "kind": "reject",
-      "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*,bool choose,Cell* raw){let pointer=choose ? self : raw;return pointer.value;}} fn main(){return 0;}\n",
+      "source": "struct Cell{i32 value;} impl Cell{fn i32 read(self*,bool choose,Cell* raw){auto pointer=choose ? self : raw;return pointer.value;}} fn main(){return 0;}\n",
       "diagnostic": "borrowed pointer.*(keep its borrow|element type must match)"
     },
     {
@@ -628,7 +628,7 @@
     {
       "id": "conditional-interface-associated-types",
       "kind": "run",
-      "source": "interface Readable {\n    alias Item;\n    fn Readable::Item read(self*);\n    fn (Readable::Item, i32) pair(self*);\n}\nstruct Value { i64 number; }\nimpl Value : Readable {\n    alias Item = i64;\n    fn Value::Item read(self*) { return self.number; }\n    fn (i64, i32) pair(self*) { return (self.number, 2); }\n}\nstruct Wrap<T> { T source; }\nimpl Wrap<T> : Readable where T: Readable {\n    alias Item = T::Item;\n    fn T::Item read(self*) { return self.source.read(); }\n    fn (T::Item, i32) pair(self*) { return self.source.pair(); }\n}\nfn Wrap<Wrap<Value>>::Item identity(Wrap<Wrap<Value>>::Item x) { return x; }\nfn main() {\n    Wrap<Wrap<Value>> outer={source:Wrap<Value>{source:Value{number:42}}};\n    Wrap<Wrap<Value>>::Item value = outer.read();\n    let pair=outer.pair();\n    println(\"{identity(value)} {pair.0} {pair.1}\");\n    return 0;\n}\n",
+      "source": "interface Readable {\n    alias Item;\n    fn Readable::Item read(self*);\n    fn (Readable::Item, i32) pair(self*);\n}\nstruct Value { i64 number; }\nimpl Value : Readable {\n    alias Item = i64;\n    fn Value::Item read(self*) { return self.number; }\n    fn (i64, i32) pair(self*) { return (self.number, 2); }\n}\nstruct Wrap<T> { T source; }\nimpl Wrap<T> : Readable where T: Readable {\n    alias Item = T::Item;\n    fn T::Item read(self*) { return self.source.read(); }\n    fn (T::Item, i32) pair(self*) { return self.source.pair(); }\n}\nfn Wrap<Wrap<Value>>::Item identity(Wrap<Wrap<Value>>::Item x) { return x; }\nfn main() {\n    Wrap<Wrap<Value>> outer={source:Wrap<Value>{source:Value{number:42}}};\n    Wrap<Wrap<Value>>::Item value = outer.read();\n    auto pair=outer.pair();\n    println(\"{identity(value)} {pair.0} {pair.1}\");\n    return 0;\n}\n",
       "stdout": "42 42 2\n"
     },
     {
@@ -694,7 +694,7 @@
     {
       "id": "resource-cleanup-through-structs",
       "kind": "run",
-      "source": "i32 trace;\nunsafe fn void cleanup(u8* p) {\n    trace = trace * 10 + (i32)*p;\n    stdc.free(p);\n}\nunsafe fn resource make(u8 n) {\n    u8* p = (u8*)stdc.malloc((u64)1);\n    *p = n;\n    return adopt_resource(p, cleanup);\n}\nstruct File { resource handle; }\nfn result<i32, i32> fail_with_file() {\n    unsafe {\n        resource handle = make((u8)3);\n        File file = {handle:move(handle)};\n        return err((i32)*resource_address(file.handle));\n    }\n}\nfn main() {\n    result<i32, i32> error = fail_with_file();\n    i32 code = match error { Ok(value) => value, Err(value) => value };\n    println(\"{code} {trace}\");\n    unsafe {\n        owner<File> files=own(1);\n        files[0].handle=make((u8)4);\n        files[0].handle=make((u8)5);\n        let other=move(files[0].handle);\n        println(\"{trace} {allocated(files[0].handle)}\");\n        files[0].handle=make((u8)6);\n        release(other);\n    }\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\nunsafe fn void cleanup(u8* p) {\n    trace = trace * 10 + (i32)*p;\n    stdc.free(p);\n}\nunsafe fn resource make(u8 n) {\n    u8* p = (u8*)stdc.malloc((u64)1);\n    *p = n;\n    return adopt_resource(p, cleanup);\n}\nstruct File { resource handle; }\nfn result<i32, i32> fail_with_file() {\n    unsafe {\n        resource handle = make((u8)3);\n        File file = {handle:move(handle)};\n        return err((i32)*resource_address(file.handle));\n    }\n}\nfn main() {\n    result<i32, i32> error = fail_with_file();\n    i32 code = match error { Ok(value) => value, Err(value) => value };\n    println(\"{code} {trace}\");\n    unsafe {\n        owner<File> files=own(1);\n        files[0].handle=make((u8)4);\n        files[0].handle=make((u8)5);\n        auto other=move(files[0].handle);\n        println(\"{trace} {allocated(files[0].handle)}\");\n        files[0].handle=make((u8)6);\n        release(other);\n    }\n    println(\"{trace}\");\n    return 0;\n}\n",
       "stdout": "3 3\n34 false\n3456\n"
     },
     {
@@ -742,7 +742,7 @@
     {
       "id": "generic-function-multiple-interface-bounds",
       "kind": "run",
-      "source": "interface Reader { alias Item; fn Reader::Item read(self*); }\ninterface Named { fn i32 id(self); }\nstruct Cell { i64 value; }\nimpl Cell : Reader { alias Item = i64; fn i64 read(self*) { return self.value; } }\nimpl Cell : Named { fn i32 id(self) { return self.value > 0 ? 7 : 0; } }\nstruct Box<T> { T value; }\nfn<T> T::Item read_box(Box<T> box) where T: Reader + Named {\n    return box.value.read() + (i64)box.value.id();\n}\nfn<A,B> Box<B> take_second(A first, Box<B> second) { if (first == first) { return second; } return second; }\nfn main() {\n    Box<Cell> box={value:Cell{value:35}};\n    let total=read_box(take_second(second:box, first:1));\n    println(\"{total}\");\n    return 0;\n}\n",
+      "source": "interface Reader { alias Item; fn Reader::Item read(self*); }\ninterface Named { fn i32 id(self); }\nstruct Cell { i64 value; }\nimpl Cell : Reader { alias Item = i64; fn i64 read(self*) { return self.value; } }\nimpl Cell : Named { fn i32 id(self) { return self.value > 0 ? 7 : 0; } }\nstruct Box<T> { T value; }\nfn<T> T::Item read_box(Box<T> box) where T: Reader + Named {\n    return box.value.read() + (i64)box.value.id();\n}\nfn<A,B> Box<B> take_second(A first, Box<B> second) { if (first == first) { return second; } return second; }\nfn main() {\n    Box<Cell> box={value:Cell{value:35}};\n    auto total=read_box(take_second(second:box, first:1));\n    println(\"{total}\");\n    return 0;\n}\n",
       "stdout": "42\n"
     },
     {
@@ -784,7 +784,7 @@
     {
       "id": "dynamic-interface-reject-nonconformance",
       "kind": "reject",
-      "source": "interface Readable { fn i32 read(self*); } struct Small {i32 number;} fn main(){let x=box_interface(Readable, Small{number:9});return 0;}\n",
+      "source": "interface Readable { fn i32 read(self*); } struct Small {i32 number;} fn main(){auto x=box_interface(Readable, Small{number:9});return 0;}\n",
       "diagnostic": "does not implement 'Readable'"
     },
     {
@@ -796,7 +796,7 @@
     {
       "id": "dynamic-view-reject-immutable-stack-value",
       "kind": "reject",
-      "source": "interface Reader { fn i32 get(self*); } struct Cell {i32 value;} impl Cell : Reader {fn i32 get(self*){return self.value;}} fn main(){const Cell cell={};let reader=borrow_interface(Reader,cell);return 0;}\n",
+      "source": "interface Reader { fn i32 get(self*); } struct Cell {i32 value;} impl Cell : Reader {fn i32 get(self*){return self.value;}} fn main(){const Cell cell={};auto reader=borrow_interface(Reader,cell);return 0;}\n",
       "diagnostic": "requires a mutable struct binding"
     },
     {
@@ -820,7 +820,7 @@
     {
       "id": "struct-lifecycle-early-error-replace-move",
       "kind": "run",
-      "source": "i32 trace;\nstruct File { i32 id; }\nimpl File {\n    @construct\n    fn File make(i32 id) { return File{id:id}; }\n    @destroy\n    fn void close(self*) { trace = trace * 10 + self.id; }\n}\nstruct Pair<T> { T first; T second; }\nfn result<i32,i32> fail() {\n    Pair<File> files = {first:File.make(1),second:File.make(2)};\n    println(\"{files.first.id}\");\n    return err(0);\n}\nfn main() {\n    let outcome = fail();\n    i32 code = match outcome { Ok(number)=>number, Err(number)=>number };\n    File file = File.make(3);\n    file = File.make(4);\n    File moved = move(file);\n    release(moved);\n    println(\"{code} {trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\nstruct File { i32 id; }\nimpl File {\n    @construct\n    fn File make(i32 id) { return File{id:id}; }\n    @destroy\n    fn void close(self*) { trace = trace * 10 + self.id; }\n}\nstruct Pair<T> { T first; T second; }\nfn result<i32,i32> fail() {\n    Pair<File> files = {first:File.make(1),second:File.make(2)};\n    println(\"{files.first.id}\");\n    return err(0);\n}\nfn main() {\n    auto outcome = fail();\n    i32 code = match outcome { Ok(number)=>number, Err(number)=>number };\n    File file = File.make(3);\n    file = File.make(4);\n    File moved = move(file);\n    release(moved);\n    println(\"{code} {trace}\");\n    return 0;\n}\n",
       "stdout": "1\n0 2134\n"
     },
     {
@@ -832,7 +832,7 @@
     {
       "id": "generic-destructor-after-conditional-move",
       "kind": "run",
-      "source": "i32 drops;\ni32 sum;\nstruct Marker<T> { T id; }\nimpl Marker<T> { @destroy fn void finish(self*) { drops += 1; sum += (i32)self.id; } }\nfn void exercise(bool consume) {\n    Marker<i32> marker = {id: 0};\n    if (consume) { let moved = move(marker); release(moved); }\n}\nfn main() {\n    exercise(true);\n    exercise(false);\n    {\n        vec<Marker<i64>> values = vec_new();\n        vec_push(values, Marker<i64>{id:7});\n        vec_push(values, Marker<i64>{id:8});\n    }\n    println(\"{drops} {sum}\");\n    return 0;\n}\n",
+      "source": "i32 drops;\ni32 sum;\nstruct Marker<T> { T id; }\nimpl Marker<T> { @destroy fn void finish(self*) { drops += 1; sum += (i32)self.id; } }\nfn void exercise(bool consume) {\n    Marker<i32> marker = {id: 0};\n    if (consume) { auto moved = move(marker); release(moved); }\n}\nfn main() {\n    exercise(true);\n    exercise(false);\n    {\n        vec<Marker<i64>> values = vec_new();\n        vec_push(values, Marker<i64>{id:7});\n        vec_push(values, Marker<i64>{id:8});\n    }\n    println(\"{drops} {sum}\");\n    return 0;\n}\n",
       "stdout": "4 15\n"
     },
     {
@@ -958,7 +958,7 @@
     {
       "id": "dynamic-view-associated-alias-const-generic",
       "kind": "run",
-      "source": "i32 trace;\nalias Wide = i64;\nstruct Wrap<T> { T value; }\nstruct Token { i32 id; }\nimpl Token { @destroy fn void drop_tok(self*) { trace = trace * 10 + self.id; } }\ninterface Accum {\n    alias Out;\n    fn Accum::Out push(self*, Accum::Out delta, Token tok);\n    fn Accum::Out push(self*, i32 delta);\n}\nstruct Acc { i64 total; }\nimpl Acc : Accum {\n    alias Out = Wrap<Wide>;\n    fn Wrap<Wide> push(self*, Wrap<Wide> delta, Token tok) {\n        self.total += delta.value + (i64)tok.id;\n        return Wrap<Wide>{ value: self.total };\n    }\n    fn Wrap<Wide> push(self*, i32 delta) {\n        self.total += (i64)delta;\n        return Wrap<Wide>{ value: self.total };\n    }\n}\nfn i64 pick(view<Accum, Wrap<i64>> v, i32 x) { return v.push(x).value; }\nfn i64 pick(i32 x) { return (i64)x; }\nfn<T> i64 gen_push(view<Accum, Wrap<T>> v, i32 x) { return (i64)v.push(x).value; }\nfn result<i64, i32> may_fail(bool bad) {\n    if (bad) { return err(7); }\n    return ok((i64)3);\n}\nfn result<i64, i32> try_arg(view<Accum, Wrap<Wide>> v) {\n    let got = v.push(Wrap<Wide>{ value: try(may_fail(true)) }, Token{ id: 5 });\n    return ok(got.value);\n}\nfn main() {\n    Acc acc = { total: 10 };\n    const view<Accum, Wrap<Wide>> cv = borrow_interface(Accum, acc);\n    view<Accum, Wrap<Wide>> alias_v = borrow_interface(Accum, acc);\n    i64 a = cv.push(Wrap<Wide>{ value: 5 }, Token{ id: 1 }).value;\n    acc.total += 2;\n    i64 b = pick(alias_v, 3);\n    i64 c = gen_push(cv, 4);\n    let failed = try_arg(cv);\n    i32 err_code = match failed { Ok(x) => (i32)x, Err(e) => e };\n    i32 caught = 0;\n    filter {\n        let _ = cv.push(Wrap<Wide>{ value: 1 }, Token{ id: 2 });\n        press code = 9;\n    } dregs (i32 code) { caught = code; }\n    println(\"{a} {b} {c} {err_code} {caught} {trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\nalias Wide = i64;\nstruct Wrap<T> { T value; }\nstruct Token { i32 id; }\nimpl Token { @destroy fn void drop_tok(self*) { trace = trace * 10 + self.id; } }\ninterface Accum {\n    alias Out;\n    fn Accum::Out push(self*, Accum::Out delta, Token tok);\n    fn Accum::Out push(self*, i32 delta);\n}\nstruct Acc { i64 total; }\nimpl Acc : Accum {\n    alias Out = Wrap<Wide>;\n    fn Wrap<Wide> push(self*, Wrap<Wide> delta, Token tok) {\n        self.total += delta.value + (i64)tok.id;\n        return Wrap<Wide>{ value: self.total };\n    }\n    fn Wrap<Wide> push(self*, i32 delta) {\n        self.total += (i64)delta;\n        return Wrap<Wide>{ value: self.total };\n    }\n}\nfn i64 pick(view<Accum, Wrap<i64>> v, i32 x) { return v.push(x).value; }\nfn i64 pick(i32 x) { return (i64)x; }\nfn<T> i64 gen_push(view<Accum, Wrap<T>> v, i32 x) { return (i64)v.push(x).value; }\nfn result<i64, i32> may_fail(bool bad) {\n    if (bad) { return err(7); }\n    return ok((i64)3);\n}\nfn result<i64, i32> try_arg(view<Accum, Wrap<Wide>> v) {\n    auto got = v.push(Wrap<Wide>{ value: try(may_fail(true)) }, Token{ id: 5 });\n    return ok(got.value);\n}\nfn main() {\n    Acc acc = { total: 10 };\n    const view<Accum, Wrap<Wide>> cv = borrow_interface(Accum, acc);\n    view<Accum, Wrap<Wide>> alias_v = borrow_interface(Accum, acc);\n    i64 a = cv.push(Wrap<Wide>{ value: 5 }, Token{ id: 1 }).value;\n    acc.total += 2;\n    i64 b = pick(alias_v, 3);\n    i64 c = gen_push(cv, 4);\n    auto failed = try_arg(cv);\n    i32 err_code = match failed { Ok(x) => (i32)x, Err(e) => e };\n    i32 caught = 0;\n    filter {\n        auto _ = cv.push(Wrap<Wide>{ value: 1 }, Token{ id: 2 });\n        press code = 9;\n    } dregs (i32 code) { caught = code; }\n    println(\"{a} {b} {c} {err_code} {caught} {trace}\");\n    return 0;\n}\n",
       "stdout": "16 21 25 7 9 12\n"
     },
     {
@@ -970,31 +970,31 @@
     {
       "id": "dynamic-view-reject-raw-pointer",
       "kind": "reject",
-      "source": "interface Reader { fn i32 get(self*); }\nstruct Inner { i32 n; }\nimpl Inner : Reader { fn i32 get(self*) { return self.n; } }\nstruct Outer { Inner inner; }\nfn main() { Outer o = {}; unsafe { Outer* p = &o; let v = borrow_interface(Reader, p.inner); } return 0; }\n",
+      "source": "interface Reader { fn i32 get(self*); }\nstruct Inner { i32 n; }\nimpl Inner : Reader { fn i32 get(self*) { return self.n; } }\nstruct Outer { Inner inner; }\nfn main() { Outer o = {}; unsafe { Outer* p = &o; auto v = borrow_interface(Reader, p.inner); } return 0; }\n",
       "diagnostic": "cannot borrow through a raw pointer"
     },
     {
       "id": "dynamic-view-reject-slice-element",
       "kind": "reject",
-      "source": "interface Reader { fn i32 get(self*); }\nstruct Cell { i32 n; }\nimpl Cell : Reader { fn i32 get(self*) { return self.n; } }\nfn main() { [2]Cell arr = {}; []Cell s = arr[0..2]; let v = borrow_interface(Reader, s[0]); return 0; }\n",
+      "source": "interface Reader { fn i32 get(self*); }\nstruct Cell { i32 n; }\nimpl Cell : Reader { fn i32 get(self*) { return self.n; } }\nfn main() { [2]Cell arr = {}; []Cell s = arr[0..2]; auto v = borrow_interface(Reader, s[0]); return 0; }\n",
       "diagnostic": "borrow_interface requires a mutable struct binding"
     },
     {
       "id": "dynamic-view-reject-const-subobject",
       "kind": "reject",
-      "source": "interface Reader { fn i32 get(self*); }\nstruct Inner { i32 n; }\nimpl Inner : Reader { fn i32 get(self*) { return self.n; } }\nstruct Outer { Inner inner; }\nfn main() { const Outer o = {}; let v = borrow_interface(Reader, o.inner); return 0; }\n",
+      "source": "interface Reader { fn i32 get(self*); }\nstruct Inner { i32 n; }\nimpl Inner : Reader { fn i32 get(self*) { return self.n; } }\nstruct Outer { Inner inner; }\nfn main() { const Outer o = {}; auto v = borrow_interface(Reader, o.inner); return 0; }\n",
       "diagnostic": "borrow_interface requires a mutable struct binding"
     },
     {
       "id": "dynamic-view-reject-packed-subobject",
       "kind": "reject",
-      "source": "interface Reader { fn i64 get(self*); }\n@c_layout struct Inner { i64 n; }\nimpl Inner : Reader { fn i64 get(self*) { return self.n; } }\n@c_layout @packed struct Outer { u8 tag; Inner inner; }\nfn main() { Outer o = {}; let _v = borrow_interface(Reader, o.inner); return 0; }\n",
+      "source": "interface Reader { fn i64 get(self*); }\n@c_layout struct Inner { i64 n; }\nimpl Inner : Reader { fn i64 get(self*) { return self.n; } }\n@c_layout @packed struct Outer { u8 tag; Inner inner; }\nfn main() { Outer o = {}; auto _v = borrow_interface(Reader, o.inner); return 0; }\n",
       "diagnostic": "packed field cannot supply an aligned interface view"
     },
     {
       "id": "dynamic-interface-reject-unsafe-method",
       "kind": "reject",
-      "source": "interface Bad { unsafe fn i32 read(self*); }\nstruct Cell { i32 n; }\nimpl Cell : Bad { unsafe fn i32 read(self*) { return self.n; } }\nfn main() { Cell c = {}; let _v = borrow_interface(Bad, c); return 0; }\n",
+      "source": "interface Bad { unsafe fn i32 read(self*); }\nstruct Cell { i32 n; }\nimpl Cell : Bad { unsafe fn i32 read(self*) { return self.n; } }\nfn main() { Cell c = {}; auto _v = borrow_interface(Bad, c); return 0; }\n",
       "diagnostic": "requires safe borrowed self\\* methods"
     },
     {

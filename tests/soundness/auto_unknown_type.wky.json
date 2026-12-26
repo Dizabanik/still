@@ -2,5 +2,5 @@
   "kind": "reject",
   "optimizations": [0, 2, 3],
   "flags": ["--no-vc-cache", "--bounds-check=safe"],
-  "diagnostic": "unknown type 'auto'"
+  "diagnostic": "unknown type 'let'"
 }

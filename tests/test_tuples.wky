@@ -29,23 +29,23 @@ fn (i32, i32, i32) split3(i32 n) {
 
 fn int main() {
     // Tuple literal and indexing with .0, .1
-    let t = (10, 20);
+    auto t = (10, 20);
     stdc.printf("tuple indexing: %d %d\n", t.0, t.1);
     stdc.printf("tuple underscore: %d %d\n", t._0, t._1);
 
     // Multi-return function call and destructuring
-    let (q, r) = divmod(23, 5);
+    auto (q, r) = divmod(23, 5);
     stdc.printf("divmod: %d %d\n", q, r);
 
-    let (mn, mx) = minmax(100, 42);
+    auto (mn, mx) = minmax(100, 42);
     stdc.printf("minmax: %d %d\n", mn, mx);
 
     // Tuple passed to function
-    let s = sum_pair((15, 25));
+    auto s = sum_pair((15, 25));
     stdc.printf("sum: %d\n", s);
 
     // 3-tuple destructuring
-    let (a, b, c) = split3(7);
+    auto (a, b, c) = split3(7);
     stdc.printf("split3: %d %d %d\n", a, b, c);
 
     // Explicit typed tuple declaration

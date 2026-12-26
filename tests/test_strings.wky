@@ -6,9 +6,9 @@ import stdc;
 @unsafe
 
 fn int main() {
-    let a = "apple";
-    let same = "apple";
-    let b = "banana";
+    auto a = "apple";
+    auto same = "apple";
+    auto b = "banana";
 
     if (a == same) {
         stdc.printf("eq\n");

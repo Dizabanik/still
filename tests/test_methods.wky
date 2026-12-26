@@ -59,8 +59,8 @@ fn f64 mag2(Vec v) {
 
 fn i32 main() {
     // 1. Value receiver + shorthand literal: local names feed fields.
-    let x = 3.0;
-    let y = 4.0;
+    auto x = 3.0;
+    auto y = 4.0;
     Vec a = { x, y };
     printf("1: %.1f\n", a.mag2());
 

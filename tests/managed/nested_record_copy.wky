@@ -1,6 +1,6 @@
 struct Record { owner<i64> child; }
 fn main() {
     owner<Record> root = own(1);
-    let duplicate = root[0];
+    auto duplicate = root[0];
     return 0;
 }

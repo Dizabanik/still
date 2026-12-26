@@ -133,7 +133,7 @@ pub fn result<i32, IoErr> mem_write_all(mut MemWriter w, mut []u8 dst, []u8 data
 
 @noalloc
 pub fn result<i32, IoErr> mem_flush(mut MemWriter w) {
-    let _u = w.pos;
+    auto _u = w.pos;
     return ok(0);
 }
 

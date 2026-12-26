@@ -11,7 +11,7 @@ fn Pair make(i64 n) {
 fn i64 consume(take Pair pair) { return pair.first[0] + pair.others[0][0] + pair.tag; }
 fn main() {
     Pair first = make(11);
-    let view = &first.first[1];
+    auto view = &first.first[1];
     Pair copy = make(11);
     copy.first[0] = 29;
     println("{first.first[0]} {copy.first[0]} {view[0]}");
@@ -23,7 +23,7 @@ fn main() {
     moved = move(fresh);
     println("{moved.tag} {moved.first[0]}");
     [0]owner<i64> empty = {};
-    let transferred = move(empty);
+    auto transferred = move(empty);
     release(transferred);
     return 0;
 }

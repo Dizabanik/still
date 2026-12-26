@@ -208,7 +208,7 @@ fn bad() -> i32 {
     )
     expect_err(
         "mutable_borrow_through_readonly_slice",
-        "fn bad([]i32 view) -> void { let element = &view[0]; }\n",
+        "fn bad([]i32 view) -> void { auto element = &view[0]; }\n",
         "cannot create a mutable borrow of an immutable binding or view",
     )
     expect_err(

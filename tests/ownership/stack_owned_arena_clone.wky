@@ -1,6 +1,6 @@
 struct Region { arena storage; }
 fn main() {
     Region region={storage:arena()};
-    let copy=clone(region);
+    auto copy=clone(region);
     return 0;
 }

@@ -1,6 +1,6 @@
 fn main() {
     owner<owner<i64>> root = own(1);
     root[0] = own(1);
-    let duplicate = root[0];
+    auto duplicate = root[0];
     return 0;
 }

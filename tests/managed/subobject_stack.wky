@@ -1,1 +1,1 @@
-fn main() { i64 value = 42; let borrowed = &value; return (i32)borrowed[1]; }
+fn main() { i64 value = 42; auto borrowed = &value; return (i32)borrowed[1]; }

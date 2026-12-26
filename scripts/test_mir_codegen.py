@@ -356,8 +356,8 @@ fn read(bool pass) -> result<i32, i32> {
     return ok(values[0]);
 }
 pub fn entry() -> i32 {
-    let a = match read(true) { Ok(number) => number, Err(code) => -code };
-    let b = match read(false) { Ok(number) => number, Err(code) => -code };
+    auto a = match read(true) { Ok(number) => number, Err(code) => -code };
+    auto b = match read(false) { Ok(number) => number, Err(code) => -code };
     return a - b;
 }
 """,
@@ -379,8 +379,8 @@ fn read(bool pass) -> option<i32> {
     return some(values[0]);
 }
 pub fn entry() -> i32 {
-    let a = match read(true) { Some(number) => number, None => -1 };
-    let b = match read(false) { Some(number) => number, None => -1 };
+    auto a = match read(true) { Some(number) => number, None => -1 };
+    auto b = match read(false) { Some(number) => number, None => -1 };
     return a - b;
 }
 """,

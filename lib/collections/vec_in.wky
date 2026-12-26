@@ -9,7 +9,7 @@ extern "c" fn void* wky_col_ctx_alloc(void* ctx, u64 bytes, u64 alignment);
 extern "c" fn void wky_col_ctx_free(void* ctx, void* ptr, u64 bytes, u64 alignment);
 
 pub fn<T> AllocVec<T> alloc_vec_new_in(mut AllocCtx ctx, T sample) from(ctx) {
-    let _unused = sample;
+    auto _unused = sample;
     return AllocVec<T>{ptr_addr: 0, len: 0, cap: 0, provider_id: ctx.provider_id};
 }
 

@@ -23,13 +23,13 @@ fn main() {
         [1]i64 signed_values = {signed_owner[0]};
         [1]u8 byte_values = {byte_owner[0]};
         println("{inspected(signed_values, Status.Some(3))} {inspected(byte_values, Status.None)}");
-        let moved_signed=transferred(move(signed_owner));
-        let moved_byte=transferred(move(byte_owner));
+        auto moved_signed=transferred(move(signed_owner));
+        auto moved_byte=transferred(move(byte_owner));
         println("{moved_signed[0]} {moved_byte[0]}");
         i64 cleaned_signed = match cleanup((i64)-5) { Ok(value) => value, Err(error) => error + 1 };
         u8 cleaned_byte = match cleanup((u8)6) { Ok(value) => value, Err(error) => error + 1 };
         println("{cleaned_signed} {cleaned_byte}");
-        let record=Signed<u8>{negative:-100,value:(u8)7};
+        auto record=Signed<u8>{negative:-100,value:(u8)7};
         println("{record.sum()}");
     }
     return 0;

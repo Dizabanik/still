@@ -7,7 +7,7 @@ fn main() {
     second[0] = 17;
     rows[0].value = Payload.Both(move(first), move(second));
     rows[1].value = Payload.Scalar({1, 2, 3, 4, 5, 6, 7, 8});
-    let payload = move(rows[0].value);
+    auto payload = move(rows[0].value);
     println("{match move(payload) { One(x)=>x[0], Both(x,y)=>x[0]+y[0], Scalar(x)=>0, Empty=>0 }}");
     rows[0].value = Payload.Empty;
     return 0;

@@ -4,7 +4,7 @@ fn main() {
     match fail() {
         Ok(number) => {},
         Err(error) => {
-            let moved = move(error);
+            auto moved = move(error);
             println("{error.data[0]}");
         }
     }

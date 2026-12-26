@@ -78,7 +78,7 @@ fn main() {
     vec_push(vec, 5);
     str text = "hi";
     callback<i32, i32> fn_ptr = &cb_id;
-    let _ = (color, maybe, res, text, fn_ptr);
+    auto _ = (color, maybe, res, text, fn_ptr);
     release(list);
     release(owned);
     release(vec);

@@ -573,8 +573,8 @@ Token lexer_next(Lexer *l) {
 			TokenType type = TOK_IDENTIFIER;
 			if (strcmp(text, "fn") == 0)
 				type = TOK_FN;
-			else if (strcmp(text, "let") == 0)
-				type = TOK_LET;
+			else if (strcmp(text, "auto") == 0)
+				type = TOK_AUTO;
 			else if (strcmp(text, "const") == 0)
 				type = TOK_CONST;
 			else if (strcmp(text, "extern") == 0)

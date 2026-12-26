@@ -1,13 +1,13 @@
 fn i64 reassigned(bool release_first) {
     owner<i64> root = own(1);
-    if (release_first) { release(root); } else { let other = move(root); }
+    if (release_first) { release(root); } else { auto other = move(root); }
     root = own(1);
     root[0] = 127;
     return root[0];
 }
 
 fn main() {
-    let result = reassigned(true);
+    auto result = reassigned(true);
     if (result != reassigned(false)) { return 1; }
     println("{result}");
     return 0;

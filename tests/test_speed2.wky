@@ -32,24 +32,24 @@ extern "c" fn f64 sqrt(f64 x);
 fn i32 main() {
     printf("fib=%lld sq=%lld\n", ((i64)F10), ((i64)SQ));
 
-    let a = max_of(3, 9);
-    let b = max_of(1.5f32, 2.5f32);
+    auto a = max_of(3, 9);
+    auto b = max_of(1.5f32, 2.5f32);
     printf("max=%d %.1f\n", ((i32)a), ((f64)b));
 
     Particles ps = {};
-    for (let i = 0; i < 4; i += 1) {
+    for (auto i = 0; i < 4; i += 1) {
         ps.x[i] = ((f32)i);
         ps.y[i] = 10.0f32;
     }
     // Both spellings hit the same per-field storage:
     ps[0].x = ps[0].x + ps[0].y; // rewrite -> ps.x[0]
-    let v = ps[0].x + ps[2].y;
+    auto v = ps[0].x + ps[2].y;
     printf("soa=%.1f\n", ((f64)v));
 
     // unchecked: in-bounds loop compiles without checks even at --debug
-    let sum = 0;
+    auto sum = 0;
     unchecked {
-        for (let i = 0; i < 4; i += 1) { sum += ((i32)ps.x[i]); }
+        for (auto i = 0; i < 4; i += 1) { sum += ((i32)ps.x[i]); }
     }
     printf("sum=%d\n", ((i32)sum));
 

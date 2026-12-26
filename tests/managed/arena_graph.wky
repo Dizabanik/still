@@ -2,7 +2,7 @@ struct Node { i64 value; ref<Node> next; }
 fn i64 read(ref<i64> p) { return p[0]; }
 fn void consume(owner<i64> p) { println("consume {p[0]}"); }
 fn main() {
-    let a = arena();
+    auto a = arena();
     ref<Node> x = arena_new(a, 1);
     ref<Node> y = arena_new(a, 1);
     x[0].value = 8;
@@ -11,7 +11,7 @@ fn main() {
     y[0].next = x;
     println("{x[0].next[0].value}");
     remove(y);
-    let old = x[0].next;
+    auto old = x[0].next;
     try_stable(old) { println("bad"); } else { println("stale"); }
     owner<i64> b = own(1);
     b[0] = 4;

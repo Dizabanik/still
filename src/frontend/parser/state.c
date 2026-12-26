@@ -60,7 +60,7 @@ void parser_synchronize(Parser *p) {
 			return;
 		switch (p->cur.type) {
 		case TOK_FN:
-		case TOK_LET:
+		case TOK_AUTO:
 		case TOK_CONST:
 		case TOK_EXTERN:
 		case TOK_ASM:

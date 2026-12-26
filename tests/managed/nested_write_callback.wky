@@ -5,7 +5,7 @@ fn owner<i64> remove_then_return(ref<Record> r) {
     return move(result);
 }
 fn main() {
-    let region = arena();
+    auto region = arena();
     ref<Record> r = arena_new(region, 1);
     r[0].child = remove_then_return(r);
     return 0;

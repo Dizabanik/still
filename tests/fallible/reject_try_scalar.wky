@@ -1,1 +1,1 @@
-fn main() { let x=try(1); return x; }
+fn main() { auto x=try(1); return x; }

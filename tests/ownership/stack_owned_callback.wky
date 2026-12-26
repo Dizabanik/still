@@ -6,7 +6,7 @@ fn Item replace() {
 }
 fn main() {
     object = own(1);
-    let checked = mut_view(object);
+    auto checked = mut_view(object);
     checked[0] = replace();
     return 0;
 }

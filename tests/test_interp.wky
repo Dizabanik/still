@@ -9,11 +9,11 @@ fn i32 compute(i32 x, i32 y) {
 }
 
 fn i32 main() {
-    let acc = 42;
-    let words = 100;
-    let val = 3.14159;
-    let s = "wky";
-    let u = User { .id = 7, .score = 99 };
+    auto acc = 42;
+    auto words = 100;
+    auto val = 3.14159;
+    auto s = "wky";
+    auto u = User { .id = 7, .score = 99 };
 
     println("acc={acc} words={words}");
     println("val={val:.2f}");

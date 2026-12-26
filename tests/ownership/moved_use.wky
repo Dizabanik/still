@@ -1,1 +1,1 @@
-fn main() { owner<i64> a=own(1); let b=move(a); return a[0]; }
+fn main() { owner<i64> a=own(1); auto b=move(a); return a[0]; }

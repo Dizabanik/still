@@ -3,13 +3,13 @@ fn main() {
         owner<owner<i64>> a = own(2);
         a[0] = own(2);
         a[0][0] = 47;
-        let borrowed = ref_of(a[0]);
+        auto borrowed = ref_of(a[0]);
         owner<i64> other = own(1);
         other[0] = 53;
         a[0] = move(other);
         try_stable(borrowed) { println("unexpected"); } else { println("replaced"); }
         println("{a[0][0]} {allocated(other)}");
-        let taken = move(a[0]);
+        auto taken = move(a[0]);
         a[1] = move(taken);
         println("{allocated(a[0])} {a[1][0]}");
         owner<i64> empty = try_own(0);

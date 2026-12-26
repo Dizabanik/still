@@ -2,7 +2,7 @@ fn main() {
     owner<i64> first = own(1), second = own(2);
     first[0] = 5;
     second[1] = 9;
-    let moved_first = move(first), moved_second = move(second);
+    auto moved_first = move(first), moved_second = move(second);
     println("{moved_first[0]} {moved_second[1]}");
     release(moved_first);
     release(moved_second);

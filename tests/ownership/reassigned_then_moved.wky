@@ -1,6 +1,6 @@
 fn main() {
     owner<i64> root = own(1);
     root = own(1);
-    let other = move(root);
+    auto other = move(root);
     return root[0];
 }

@@ -6,7 +6,7 @@ impl Cell : Readable {
 
 fn main() {
     owner<Cell> cells = own(1);
-    let empty = cells + 1;
-    let unused = borrow_interface(Readable, empty);
+    auto empty = cells + 1;
+    auto unused = borrow_interface(Readable, empty);
     return 0;
 }

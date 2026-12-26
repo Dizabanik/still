@@ -23,7 +23,7 @@ void parser_register_dependencies(Parser *p, ASTNode *expr,
 }
 
 ASTNode *parser_destructuring_let(Parser *p) {
-	parser_consume(p, TOK_LET, "Expected 'let'");
+	parser_consume(p, TOK_AUTO, "Expected 'auto'");
 	char *named_struct = NULL;
 	int is_tuple = 0;
 
@@ -33,11 +33,11 @@ ASTNode *parser_destructuring_let(Parser *p) {
 	} else if (p->cur.type == TOK_IDENTIFIER) {
 		named_struct = p->cur.text;
 		parser_advance(p);
-		parser_consume(p, TOK_LBRACE, "Expected '{' after struct name in destructuring let");
+		parser_consume(p, TOK_LBRACE, "Expected '{' after struct name in destructuring auto");
 	} else if (p->cur.type == TOK_LBRACE) {
 		parser_advance(p);
 	} else {
-		parser_report_error(p, "Expected '{' or '(' after 'let'");
+		parser_report_error(p, "Expected '{' or '(' after 'auto'");
 		return NULL;
 	}
 
@@ -93,9 +93,9 @@ ASTNode *parser_destructuring_let(Parser *p) {
 		parser_consume(p, TOK_RBRACE, "Expected '}' in struct destructuring");
 	}
 
-	parser_consume(p, TOK_ASSIGN, "Expected '=' in destructuring let");
+	parser_consume(p, TOK_ASSIGN, "Expected '=' in destructuring auto");
 	ASTNode *rhs = parser_expr(p);
-	parser_consume(p, TOK_SEMICOLON, "Expected ';' after destructuring let");
+	parser_consume(p, TOK_SEMICOLON, "Expected ';' after destructuring auto");
 
 	static int s_destruct_id = 0;
 	char tmp_name[64];
@@ -492,7 +492,7 @@ ASTNode *parser_expr_stmt_tail(Parser *p, ASTNode *expr,
 ASTNode *parser_variables_statement(Parser *p, int stmt_line, int is_c_style_decl) {
 		int is_orbit = (p->cur.type == TOK_ORBIT);
 		int is_const = (p->cur.type == TOK_CONST);
-		int is_let = (p->cur.type == TOK_LET);
+		int is_let = (p->cur.type == TOK_AUTO);
 
 		Type *type = NULL;
 		if (is_c_style_decl) {

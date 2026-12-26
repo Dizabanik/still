@@ -6,8 +6,8 @@ fn main() {
     println("{derived}");
     update(mut x);
     println("{derived}");
-    { let x = 99; println("{derived} {x}"); }
-    { let p = mut_view(x); p[0] = 7; }
+    { auto x = 99; println("{derived} {x}"); }
+    { auto p = mut_view(x); p[0] = 7; }
     println("{derived}");
     return 0;
 }

@@ -13,8 +13,8 @@ u32 counter = 42;
 [4]i32 table = {1, 2, 3, 4};
 
 // Runtime-initialized global: forces a wky_globals_init body.
-let g_runtime = 99;
-let g_call = compute();
+auto g_runtime = 99;
+auto g_call = compute();
 
 struct Bean {
     u32 mass;

@@ -4,7 +4,7 @@ fn result<i64, i32> check(i64 x) {
 }
 
 fn result<i64, i32> relay(i64 x) {
-    let value = try(check(x));
+    auto value = try(check(x));
     return ok(value);
 }
 

@@ -71,7 +71,7 @@ fn void test_break_continue_defer() {
 @unsafe
 
 fn i32 main() {
-    let ret = test_return_order();
+    auto ret = test_return_order();
     stdc.printf("test_return_order returned %d\n", ret);
 
     test_block_scope();

@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='wky-check-') as directory:
     source = root / 'input.wky'
     for body, status in [
         ('fn main() { owner<i64> a = own(2); a[1]=42; return 0; }', 0),
-        ('fn main() { owner<i64> a = own(2); let b=a; return 0; }', 1),
+        ('fn main() { owner<i64> a = own(2); auto b=a; return 0; }', 1),
         ('fn main() { return missing; }', 1),
         ('fn main( {', 1),
     ]:

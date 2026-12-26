@@ -35,7 +35,7 @@ fn int main() {
     classify(42);
 
     // break exits the switch only; continue skips to the loop's step.
-    for (let i = 0; i < 6; i += 1) {
+    for (auto i = 0; i < 6; i += 1) {
         switch (i) {
             case 2:
                 stdc.printf("two ");

@@ -1,1 +1,1 @@
-fn main() { let x = 2, y; return x; }
+fn main() { auto x = 2, y; return x; }

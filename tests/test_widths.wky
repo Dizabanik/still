@@ -13,11 +13,11 @@ fn i32 main() {
     printf("%d %d\n", f, ((i32)f));
 
     u16 w = 65535;
-    let promoted = ((i32)w) + 1; // widen unsigned by ITS own sign
+    auto promoted = ((i32)w) + 1; // widen unsigned by ITS own sign
     printf("%d\n", promoted);
 
     u64 m = 255;
-    let inv = ~m;             // all-ones at u64 width
+    auto inv = ~m;             // all-ones at u64 width
     printf("%llu\n", inv);
 
     u32 h = 0xDEADBEEF;       // radix literals
@@ -28,7 +28,7 @@ fn i32 main() {
     printf("%d\n", wrap);
 
     i8 n = -5;
-    let wide = n + ((i64)0);  // signed narrow widens by sign
+    auto wide = n + ((i64)0);  // signed narrow widens by sign
     printf("%lld\n", wide);
     return 0;
 }

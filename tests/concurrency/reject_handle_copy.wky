@@ -1,1 +1,1 @@
-fn main() { let a=brew { drop(1); }; let b=a; return 0; }
+fn main() { auto a=brew { drop(1); }; auto b=a; return 0; }

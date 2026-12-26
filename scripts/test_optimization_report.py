@@ -61,8 +61,8 @@ pub fn i64 dynamic_raw(i64 index) {
         source.write_text('''import "lib\\"ż.wky";
 fn main() {
     [4]i64 arr={10,20,37,40};
-    let p=proved_read(arr, 2);
-    let d=dynamic_raw(2);
+    auto p=proved_read(arr, 2);
+    auto d=dynamic_raw(2);
     println("{p} {d}");
     return 0;
 }

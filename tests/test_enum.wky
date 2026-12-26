@@ -7,7 +7,7 @@ enum Size { SMALL = 4, BIG = 64 };
 @unsafe
 
 fn int main() {
-    let x = Roast_MEDIUM;
+    auto x = Roast_MEDIUM;
     const i32 n = Roast_DARK;
     [Size_BIG]i32 arr;
     arr[0] = Brew_FILTER;

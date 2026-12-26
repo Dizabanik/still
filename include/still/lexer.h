@@ -9,7 +9,7 @@ typedef enum {
 	TOK_ERROR,
 	// Keywords
 	TOK_FN,
-	TOK_LET,
+	TOK_AUTO,
 	TOK_CONST,
 	TOK_EXTERN,
 	TOK_ASM,

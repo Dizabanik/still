@@ -53,7 +53,7 @@ fn i32 main() {
     stdc.printf("sum5=%d\n", sum5);
 
     // 7. Mutation through slice
-    { let writable = mut_view(arr); writable[1] = 777; }
+    { auto writable = mut_view(arr); writable[1] = 777; }
     []i32 updated = arr[1..4];
     stdc.printf("arr[1]=%d s1[0]=%d\n", arr[1], updated[0]);
 

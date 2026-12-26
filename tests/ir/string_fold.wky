@@ -7,8 +7,8 @@ import stdc;
 @unsafe
 
 fn i32 main() {
-    let a = "wky";
-    let b = "coffee";
+    auto a = "wky";
+    auto b = "coffee";
     if (a < b) {
         printf("%lld %lld\n", a.len, b.len);
     }

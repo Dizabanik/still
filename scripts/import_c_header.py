@@ -14,7 +14,7 @@ import tempfile
 GENERATOR_VERSION = "4"
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 RESERVED = frozenset("""
-    fn let const extern asm mut enum pub match pure struct impl orbit brew sip drip drop
+    fn auto const extern asm mut enum pub match pure struct impl orbit brew sip drip drop
     set batch defer filter dregs press alias grind import sizeof return if else while for
     break continue switch case default in true false void bool char i8 i16 i32 i64 u8 u16
     u32 u64 f16 bf16 f32 f64 float double int str main

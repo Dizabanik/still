@@ -1,14 +1,14 @@
 fn void choose(take owner<i64> a, i32 pick) {
-    if (pick==0) { let moved = move(a); println("left {moved[0]}"); return; }
+    if (pick==0) { auto moved = move(a); println("left {moved[0]}"); return; }
     println("right {a[0]}");
 }
 fn main() {
     owner<i64> a = own(1); a[0] = 7;
     []i64 view = read_view(a);
     println("borrow {view[0]}");
-    { let a = move(a); println("shadow {a[0]}"); }
+    { auto a = move(a); println("shadow {a[0]}"); }
     owner<i64> b = own(1); b[0] = 12;
-    while (true) { let moved = move(b); println("break {moved[0]}"); break; }
+    while (true) { auto moved = move(b); println("break {moved[0]}"); break; }
     owner<i64> x = own(1); x[0] = 21; choose(take x,0);
     owner<i64> y = own(1); y[0] = 34; choose(take y,1);
     for (owner<i64> value = own(2); true;) { break; }

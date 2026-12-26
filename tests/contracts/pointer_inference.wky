@@ -3,8 +3,8 @@
     i32 x = 3;
     i32 copied;
     {
-        let p = (i32*)&x;
-        let q = identity(p);
+        auto p = (i32*)&x;
+        auto q = identity(p);
         *q = 11;
         copied = *q;
     }

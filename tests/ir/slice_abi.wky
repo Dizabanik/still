@@ -6,8 +6,8 @@
 import stdc;
 
 pub unsafe fn i64 total([]i32 xs) {
-    let acc = 0;
-    for (let k = 0; k < ((i32)xs.len); k += 1) {
+    auto acc = 0;
+    for (auto k = 0; k < ((i32)xs.len); k += 1) {
         acc += xs[k];
     }
     return ((i64)acc);

@@ -14,7 +14,7 @@ REMOVED_FEATURES = {
         b"legacy `chan<T>` type has been removed",
     ),
     "descriptor_view": (
-        "pub fn main() -> i32 { owner<i32> a = own(1); let v = ref_of(a); return 0; }",
+        "pub fn main() -> i32 { owner<i32> a = own(1); auto v = ref_of(a); return 0; }",
         b"legacy builtin 'ref_of' has been removed",
     ),
     "dynamic_interface": (
@@ -31,7 +31,7 @@ pub fn main() -> i32 { return 0; }
         b"descriptor types have been removed",
     ),
     "legacy_set": (
-        "pub fn main() -> i32 { let values = set {1, 2}; return 0; }",
+        "pub fn main() -> i32 { auto values = set {1, 2}; return 0; }",
         b"type has been removed; use `vec<T>` or fixed arrays",
     ),
     "legacy_error_handler": (

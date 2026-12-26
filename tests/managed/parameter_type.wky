@@ -1,2 +1,2 @@
 fn void read(ref<u8> p) {}
-fn main() { i64 a = 1; let p = &a; read(p); return 0; }
+fn main() { i64 a = 1; auto p = &a; read(p); return 0; }

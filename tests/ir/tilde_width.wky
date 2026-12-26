@@ -9,7 +9,7 @@ import stdc;
 
 fn i32 main() {
     u64 m = 255;
-    let inv = ~m;
+    auto inv = ~m;
     printf("%llu\n", inv);
     return 0;
 }

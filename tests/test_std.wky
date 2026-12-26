@@ -13,7 +13,7 @@ fn char* classify(int n) {
 
 fn i32 main() {
     stdc.printf("%s\n", classify(7));
-    let bytes = "roast";
+    auto bytes = "roast";
     if (stdc.strlen(bytes) == 5) {
         std.io.puts("len ok\n");
     } else {

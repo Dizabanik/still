@@ -1,7 +1,7 @@
 struct Node { i64 value; owner<Node> child; }
 fn main() {
     owner<Node> root = own(1);
-    let removed = ref_of(root);
+    auto removed = ref_of(root);
     root = own(1);
     try_stable(removed) { println("unexpected"); } else { println("replaced"); }
     root = move(root);
@@ -11,9 +11,9 @@ fn main() {
         head[0].child = move(root);
         root = move(head);
     }
-    let copy = clone(root);
+    auto copy = clone(root);
     i64 sum=0;
-    let current=ref_of(copy);
+    auto current=ref_of(copy);
     while (allocated(current)) {
         sum+=current[0].value;
         current=ref_of(current[0].child);

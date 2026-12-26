@@ -1,7 +1,7 @@
 fn main() {
     owner<owner<i64>> root = own(1);
     root[0] = own(1);
-    let leaf = ref_of(root[0]);
+    auto leaf = ref_of(root[0]);
     stable(leaf) { release(root); }
     return 0;
 }

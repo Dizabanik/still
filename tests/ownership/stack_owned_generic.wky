@@ -8,13 +8,13 @@ fn<T> T transferred(take T value) {
 fn main() {
     First first={data:own(1),tag:7};
     first.data[0]=31;
-    let moved=transferred(take first);
+    auto moved=transferred(take first);
     println("{moved.tag} {moved.data[0]}");
 
     Second second={tag:11,data:{own(1),own(1)}};
     second.data[0][0]=23;
     second.data[1][0]=37;
-    let other=transferred(take second);
+    auto other=transferred(take second);
     println("{other.tag} {other.data[0][0]} {other.data[1][0]}");
     return 0;
 }

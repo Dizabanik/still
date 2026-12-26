@@ -35,8 +35,8 @@ int parser_peek_is_struct_literal(Parser *p) {
 				return 1; // Found comma at top level -> Struct
 			if (t.type == TOK_SEMICOLON)
 				return 0; // Found semicolon -> Block
-			// If we see keywords like 'return', 'let', 'while', it's a block
-			if (t.type == TOK_RETURN || t.type == TOK_LET ||
+			// If we see keywords like 'return', 'auto', 'while', it's a block
+			if (t.type == TOK_RETURN || t.type == TOK_AUTO ||
 				t.type == TOK_WHILE)
 				return 0;
 		}
