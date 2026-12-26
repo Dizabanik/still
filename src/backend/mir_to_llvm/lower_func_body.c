@@ -461,6 +461,14 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                         LLVMValueRef dp = NULL, ln = NULL;
                         extract_slice_ptr_len(cg, addr, sty, &dp, &ln);
                         LLVMBuildStore(cg->builder, dp, slots[in->dst_local]);
+                    } else if (!strcmp(in->callee_name, "__wky_make_slice") && in->arg_count == 2 && in->dst_local != MIR_NO_LOCAL) {
+                        LLVMValueRef dp = coerce_val(cg, load_path(cg, fn, slots, &in->args[0].path, ll_fn), cg->ptr_ty, 0);
+                        LLVMValueRef ln = coerce_val(cg, load_path(cg, fn, slots, &in->args[1].path, ll_fn), cg->i64_ty, 1);
+                        LLVMTypeRef st = wky_cg_slice_type(cg);
+                        LLVMValueRef sl = LLVMConstNull(st);
+                        sl = LLVMBuildInsertValue(cg->builder, sl, dp, 0, "ms_p");
+                        sl = LLVMBuildInsertValue(cg->builder, sl, ln, 1, "ms_l");
+                        LLVMBuildStore(cg->builder, sl, slots[in->dst_local]);
                     } else if (!strcmp(in->callee_name, "__wky_print_view") && in->arg_count >= 1) {
                         const MirType *sty = NULL;
                         LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->args[0].path, &sty, ll_fn);

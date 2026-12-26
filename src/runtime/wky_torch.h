@@ -147,6 +147,10 @@ WkyTensor *wky_tensor_cat(WkyTensor *const *tensors, int64_t count, int64_t dim)
 WkyTensor *wky_tensor_stack(WkyTensor *const *tensors, int64_t count, int64_t dim);
 WkyTensor *wky_tensor_index_int(WkyTensor *a, int64_t idx);
 WkyTensor *wky_tensor_index_select(WkyTensor *a, int64_t dim, WkyTensor *index);
+WkyTensor *wky_tensor_tril(WkyTensor *a, int64_t diagonal);
+WkyTensor *wky_tensor_triu(WkyTensor *a, int64_t diagonal);
+WkyTensor *wky_tensor_std(WkyTensor *a);
+WkyTensor *wky_tensor_std_dim(WkyTensor *a, int64_t dim, int32_t keepdim);
 
 /* Unified `ein` engine (supports axis contraction, permute, transpose, and `(h,d)` merges/splits) */
 WkyTensor *wky_tensor_ein1(const char *equation, WkyTensor *a,
@@ -193,6 +197,8 @@ WkyModule *wky_module_new(void);
 WkyModule *wky_module_retain(WkyModule *m);
 void wky_module_free(WkyModule *m);
 void wky_module_register_param(WkyModule *m, const char *name, WkyTensor *p);
+void wky_module_register_buffer(WkyModule *m, const char *name, WkyTensor *t);
+void wky_module_register_cache(WkyModule *m, const char *name, WkyTensor *t);
 void wky_module_register_submodule(WkyModule *m, const char *name, WkyModule *sub);
 void wky_module_train(WkyModule *m);
 void wky_module_eval(WkyModule *m);
@@ -202,9 +208,20 @@ void wky_module_to(WkyModule *m, int32_t device, int32_t dtype);
 void wky_module_zero_grad(WkyModule *m);
 WkyTensor *wky_module_forward(WkyModule *m, WkyTensor *x);
 WkyTensor *wky_module_get_param(WkyModule *m, const char *name);
+WkyTensor *wky_module_get_buffer(WkyModule *m, const char *name);
+WkyTensor *wky_module_get_cache(WkyModule *m, const char *name);
+void wky_module_set_buffer(WkyModule *m, const char *name, WkyTensor *t);
+void wky_module_set_cache(WkyModule *m, const char *name, WkyTensor *t);
 WkyModule *wky_module_get_submodule(WkyModule *m, const char *name);
 void wky_module_set_meta_i64(WkyModule *m, const char *name, int64_t val);
 int64_t wky_module_get_meta_i64(const WkyModule *m, const char *name);
+void wky_module_set_meta_f64(WkyModule *m, const char *name, double val);
+double wky_module_get_meta_f64(const WkyModule *m, const char *name);
+void wky_module_set_meta_bool(WkyModule *m, const char *name, int32_t val);
+int32_t wky_module_get_meta_bool(const WkyModule *m, const char *name);
+void wky_module_set_meta_str(WkyModule *m, const char *name, const char *data, int64_t len);
+const char *wky_module_get_meta_str(const WkyModule *m, const char *name);
+int64_t wky_module_get_meta_str_len(const WkyModule *m, const char *name);
 int64_t wky_module_param_count(const WkyModule *m);
 void wky_module_save_safetensors(const WkyModule *m, const char *path);
 void wky_module_load_safetensors(WkyModule *m, const char *path);
@@ -215,6 +232,12 @@ WkyModule *wky_nn_embedding(int64_t num_embeddings, int64_t embedding_dim);
 WkyModule *wky_nn_layernorm(int64_t normalized_dim, double eps);
 WkyModule *wky_nn_rmsnorm(int64_t normalized_dim, double eps);
 WkyModule *wky_nn_dropout(double p);
+WkyModule *wky_nn_relu(void);
+WkyModule *wky_nn_gelu(void);
+WkyModule *wky_nn_silu(void);
+WkyModule *wky_nn_tanh(void);
+WkyModule *wky_nn_sigmoid(void);
+WkyModule *wky_nn_identity(void);
 
 /* torch.optim */
 WkyOptim *wky_optim_sgd(WkyModule *m, double lr, double momentum, double weight_decay);

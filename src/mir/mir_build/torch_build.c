@@ -604,28 +604,72 @@ int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, ui
     ASTNode *md = ctx->active_model->decl;
     uint32_t self_id = lookup_local(ctx, "self");
     if (self_id == MIR_NO_LOCAL) return 0;
+    MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+    MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+    MirType *i32t = mir_type_prim(ctx->mod, MIR_TY_I32);
+    MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
+    MirType *f64t = mir_type_prim(ctx->mod, MIR_TY_F64);
+    MirType *boolt = mir_type_prim(ctx->mod, MIR_TY_BOOL);
     for (ASTNode *f = md->data.model_decl.fields; f; f = f->next) {
         if (f->data.var_decl.name && !strcmp(f->data.var_decl.name, name)) {
+            int fk = f->data.var_decl.model_field_kind;
             MirType *ft = f->data_type ? lower_type(ctx, f->data_type, line)
                                        : mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
-            MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
-            MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
             MirType *ats[2] = { mt, pt };
             uint32_t ls[2] = { self_id, emit_cstr(ctx, name, line) };
-            const char *fnm = (ft->kind == MIR_TY_TENSOR) ? "wky_module_get_param" : "wky_module_get_submodule";
+            const char *fnm = (fk == 2) ? "wky_module_get_buffer"
+                            : (fk == 3) ? "wky_module_get_cache"
+                            : (fk == 1 || ft->kind == MIR_TY_TENSOR) ? "wky_module_get_param"
+                            : "wky_module_get_submodule";
             *out_id = torch_emit_call(ctx, fnm, ft, 2, ats, NULL, ls, line);
             return 1;
         }
     }
     for (ASTNode *pr = md->data.model_decl.params; pr; pr = pr->next) {
         if (pr->data.var_decl.name && !strcmp(pr->data.var_decl.name, name)) {
-            MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
-            MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
-            MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
             MirType *ats[2] = { mt, pt };
             uint32_t ls[2] = { self_id, emit_cstr(ctx, name, line) };
-            uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_i64", i64t, 2, ats, NULL, ls, line);
             MirType *pty = lower_type(ctx, pr->data_type, line);
+            if (pty->kind == MIR_TY_BOOL) {
+                uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_bool", i32t, 2, ats, NULL, ls, line);
+                *out_id = ensure_bool(ctx, raw, line);
+                return 1;
+            }
+            if (is_float_type(pty)) {
+                uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_f64", f64t, 2, ats, NULL, ls, line);
+                if (pty->kind != MIR_TY_F64) {
+                    uint32_t c = new_temp(ctx, pty, line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_CAST, .line = line, .dst_local = c, .cast_type = pty,
+                        .has_src_path = 1, .src_path = mir_path_local(raw)
+                    });
+                    *out_id = c;
+                } else {
+                    *out_id = raw;
+                }
+                return 1;
+            }
+            if (is_byte_slice_type(pty) ||
+                (pty->kind == MIR_TY_RAW_PTR && pty->inner &&
+                 (pty->inner->kind == MIR_TY_U8 || pty->inner->kind == MIR_TY_I8 || pty->inner->kind == MIR_TY_CHAR))) {
+                uint32_t sp = torch_emit_call(ctx, "wky_module_get_meta_str", pt, 2, ats, NULL, ls, line);
+                if (pty->kind == MIR_TY_RAW_PTR) {
+                    *out_id = sp;
+                    return 1;
+                }
+                uint32_t sl = torch_emit_call(ctx, "wky_module_get_meta_str_len", i64t, 2, ats, NULL, ls, line);
+                uint32_t out_s = new_temp(ctx, pty, line);
+                MirCallArg *margs = arena_alloc(ctx->arena, sizeof(*margs) * 2);
+                margs[0] = (MirCallArg){ .path = mir_path_local(sp), .mode = MIR_MODE_COPY };
+                margs[1] = (MirCallArg){ .path = mir_path_local(sl), .mode = MIR_MODE_COPY };
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_INTRINSIC, .line = line, .dst_local = out_s,
+                    .callee_name = "__wky_make_slice", .args = margs, .arg_count = 2
+                });
+                *out_id = out_s;
+                return 1;
+            }
+            uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_i64", i64t, 2, ats, NULL, ls, line);
             if (pty->kind != MIR_TY_I64) {
                 uint32_t c = new_temp(ctx, pty, line);
                 mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
@@ -638,6 +682,53 @@ int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, ui
             }
             return 1;
         }
+    }
+    if (!strcmp(name, "training")) {
+        MirType *ats[1] = { mt };
+        uint32_t ls[1] = { self_id };
+        uint32_t raw = torch_emit_call(ctx, "wky_module_is_training", i32t, 1, ats, NULL, ls, line);
+        *out_id = ensure_bool(ctx, raw, line);
+        (void)boolt;
+        return 1;
+    }
+    return 0;
+}
+
+int torch_try_lower_model_assign(BuildCtx *ctx, ASTNode *target, ASTNode *value, uint32_t line) {
+    if (!ctx->active_model || !target || target->type != NODE_VAR_REF || !target->data.var_ref.name)
+        return 0;
+    const char *name = target->data.var_ref.name;
+    if (lookup_local(ctx, name) != MIR_NO_LOCAL) return 0;
+    ASTNode *md = ctx->active_model->decl;
+    for (ASTNode *f = md->data.model_decl.fields; f; f = f->next) {
+        if (!f->data.var_decl.name || strcmp(f->data.var_decl.name, name) != 0) continue;
+        int fk = f->data.var_decl.model_field_kind;
+        if (fk == 2 || fk == 3) {
+            uint32_t self_id = lookup_local(ctx, "self");
+            MirType *tt = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+            MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+            MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+            MirType *vt = mir_type_prim(ctx->mod, MIR_TY_VOID);
+            uint32_t val = lower_expr_as(ctx, value, tt);
+            if (val == MIR_NO_LOCAL) return 1;
+            MirType *ats[3] = { mt, pt, tt };
+            uint32_t ls[3] = { self_id, emit_cstr(ctx, name, line), val };
+            torch_emit_call(ctx, fk == 2 ? "wky_module_set_buffer" : "wky_module_set_cache",
+                            vt, 3, ats, NULL, ls, line);
+            return 1;
+        }
+        if (fk == 1 || (f->data_type && f->data_type->kind == TYPE_TENSOR)) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "cannot assign to model param '%s' in method; only 'buffer' and 'cache' fields may be reassigned",
+                     name);
+            mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name, msg);
+            return 1;
+        }
+        char msg[192];
+        snprintf(msg, sizeof(msg), "cannot reassign model submodule field '%s' in method", name);
+        mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name, msg);
+        return 1;
     }
     return 0;
 }
@@ -659,12 +750,59 @@ void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList 
     ctx.cur_bb = mir_add_block(bm->mod, fn, "entry");
     uint32_t self_id = torch_emit_call(&ctx, "wky_module_new", mod_ty, 0, NULL, NULL, NULL, line);
     MirType *pt = mir_type_prim(bm->mod, MIR_TY_RAW_PTR);
+    MirType *i32t = mir_type_prim(bm->mod, MIR_TY_I32);
     MirType *i64t = mir_type_prim(bm->mod, MIR_TY_I64);
+    MirType *f64t = mir_type_prim(bm->mod, MIR_TY_F64);
     MirType *vt = mir_type_prim(bm->mod, MIR_TY_VOID);
     for (ASTNode *pr = md->data.model_decl.params; pr; pr = pr->next) {
         uint32_t pid = lookup_local(&ctx, pr->data.var_decl.name);
         MirType *pty = fn->locals[pid].type;
-        if (is_int_type(pty)) {
+        if (pty->kind == MIR_TY_BOOL) {
+            uint32_t b32 = new_temp(&ctx, i32t, line);
+            mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                .op = MIR_OP_CAST, .line = line, .dst_local = b32, .cast_type = i32t,
+                .has_src_path = 1, .src_path = mir_path_local(pid)
+            });
+            MirType *ats[3] = { mod_ty, pt, i32t };
+            uint32_t ls[3] = { self_id, emit_cstr(&ctx, pr->data.var_decl.name, line), b32 };
+            torch_emit_call(&ctx, "wky_module_set_meta_bool", vt, 3, ats, NULL, ls, line);
+        } else if (is_float_type(pty)) {
+            uint32_t d64 = pid;
+            if (pty->kind != MIR_TY_F64) {
+                d64 = new_temp(&ctx, f64t, line);
+                mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                    .op = MIR_OP_CAST, .line = line, .dst_local = d64, .cast_type = f64t,
+                    .has_src_path = 1, .src_path = mir_path_local(pid)
+                });
+            }
+            MirType *ats[3] = { mod_ty, pt, f64t };
+            uint32_t ls[3] = { self_id, emit_cstr(&ctx, pr->data.var_decl.name, line), d64 };
+            torch_emit_call(&ctx, "wky_module_set_meta_f64", vt, 3, ats, NULL, ls, line);
+        } else if (is_byte_slice_type(pty)) {
+            uint32_t dp = new_temp(&ctx, pt, line);
+            MirCallArg *da = arena_alloc(bm->arena, sizeof(*da));
+            da[0] = (MirCallArg){ .path = mir_path_local(pid), .mode = MIR_MODE_COPY };
+            mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                .op = MIR_OP_INTRINSIC, .line = line, .dst_local = dp,
+                .callee_name = "__wky_slice_data", .args = da, .arg_count = 1
+            });
+            uint32_t ln = new_temp(&ctx, i64t, line);
+            mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                .op = MIR_OP_SLICE_LEN, .line = line, .dst_local = ln,
+                .has_src_path = 1, .src_path = mir_path_local(pid)
+            });
+            MirType *ats[4] = { mod_ty, pt, pt, i64t };
+            uint32_t ls[4] = { self_id, emit_cstr(&ctx, pr->data.var_decl.name, line), dp, ln };
+            torch_emit_call(&ctx, "wky_module_set_meta_str", vt, 4, ats, NULL, ls, line);
+        } else if (pty->kind == MIR_TY_RAW_PTR && pty->inner &&
+                   (pty->inner->kind == MIR_TY_U8 || pty->inner->kind == MIR_TY_I8 || pty->inner->kind == MIR_TY_CHAR)) {
+            MirType *sl_ats[1] = { pt };
+            uint32_t sl_ls[1] = { pid };
+            uint32_t ln = torch_emit_call(&ctx, "strlen", i64t, 1, sl_ats, NULL, sl_ls, line);
+            MirType *ats[4] = { mod_ty, pt, pt, i64t };
+            uint32_t ls[4] = { self_id, emit_cstr(&ctx, pr->data.var_decl.name, line), pid, ln };
+            torch_emit_call(&ctx, "wky_module_set_meta_str", vt, 4, ats, NULL, ls, line);
+        } else if (is_int_type(pty)) {
             uint32_t c64 = pid;
             if (pty->kind != MIR_TY_I64) {
                 c64 = new_temp(&ctx, i64t, line);
@@ -682,7 +820,18 @@ void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList 
         uint32_t fv = lower_expr(&ctx, f->data.var_decl.init);
         if (fv == MIR_NO_LOCAL) continue;
         MirType *ft = fn->locals[fv].type;
-        if (ft && ft->kind == MIR_TY_TENSOR) {
+        int fk = f->data.var_decl.model_field_kind;
+        if (fk != 0 && (!ft || ft->kind != MIR_TY_TENSOR)) {
+            mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(f->line), ctor_name,
+                                   "model 'param'/'buffer'/'cache' field initializer must evaluate to a tensor");
+            continue;
+        }
+        if (fk == 2 || fk == 3) {
+            MirType *ats[3] = { mod_ty, pt, ft };
+            uint32_t ls[3] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line), fv };
+            torch_emit_call(&ctx, fk == 2 ? "wky_module_register_buffer" : "wky_module_register_cache",
+                            vt, 3, ats, NULL, ls, line);
+        } else if (fk == 1 || (ft && ft->kind == MIR_TY_TENSOR)) {
             MirType *ats[3] = { mod_ty, pt, ft };
             uint32_t ls[3] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line), fv };
             torch_emit_call(&ctx, "wky_module_register_param", vt, 3, ats, NULL, ls, line);
@@ -1289,6 +1438,12 @@ static uint32_t lower_torch_ns_call(BuildCtx *ctx, const char *full_ns, const ch
             MirType *ats[1] = { f64t }; uint32_t ls[1] = { pn ? lower_expr_as(ctx, pn, f64t) : emit_f64(ctx, 0.5, line) };
             return torch_emit_call(ctx, "wky_nn_dropout", mt, 1, ats, NULL, ls, line);
         }
+        if (!strcmp(fnm, "ReLU"))     return torch_emit_call(ctx, "wky_nn_relu", mt, 0, NULL, NULL, NULL, line);
+        if (!strcmp(fnm, "GELU"))     return torch_emit_call(ctx, "wky_nn_gelu", mt, 0, NULL, NULL, NULL, line);
+        if (!strcmp(fnm, "SiLU"))     return torch_emit_call(ctx, "wky_nn_silu", mt, 0, NULL, NULL, NULL, line);
+        if (!strcmp(fnm, "Tanh"))     return torch_emit_call(ctx, "wky_nn_tanh", mt, 0, NULL, NULL, NULL, line);
+        if (!strcmp(fnm, "Sigmoid"))  return torch_emit_call(ctx, "wky_nn_sigmoid", mt, 0, NULL, NULL, NULL, line);
+        if (!strcmp(fnm, "Identity")) return torch_emit_call(ctx, "wky_nn_identity", mt, 0, NULL, NULL, NULL, line);
     }
     if (!strcmp(full_ns, "torch.nn.functional")) {
         if (!strcmp(fnm, "relu") || !strcmp(fnm, "gelu") || !strcmp(fnm, "silu") ||
@@ -1467,6 +1622,27 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
                 MirType *ats[2] = { tt, i64t };
                 uint32_t ls[2] = { self, dn ? lower_expr_as(ctx, dn, i64t) : emit_i64(ctx, -1, line) };
                 *out_id = torch_emit_call(ctx, sym, tt, 2, ats, NULL, ls, line);
+                return 1;
+            }
+            if (!strcmp(mem, "tril") || !strcmp(mem, "triu")) {
+                ASTNode *dn = find_named_arg(args, "diagonal"); if (!dn) dn = find_pos_arg(args, 0);
+                char sym[64]; snprintf(sym, sizeof(sym), "wky_tensor_%s", mem);
+                MirType *ats[2] = { tt, i64t };
+                uint32_t ls[2] = { self, dn ? lower_expr_as(ctx, dn, i64t) : emit_i64(ctx, 0, line) };
+                *out_id = torch_emit_call(ctx, sym, tt, 2, ats, NULL, ls, line);
+                return 1;
+            }
+            if (!strcmp(mem, "std")) {
+                ASTNode *dn = find_named_arg(args, "dim"); if (!dn) dn = find_pos_arg(args, 0);
+                if (!dn) {
+                    MirType *ats[1] = { tt }; uint32_t ls[1] = { self };
+                    *out_id = torch_emit_call(ctx, "wky_tensor_std", tt, 1, ats, NULL, ls, line);
+                } else {
+                    ASTNode *kn = find_named_arg(args, "keepdim");
+                    MirType *ats[3] = { tt, i64t, i32t };
+                    uint32_t ls[3] = { self, lower_expr_as(ctx, dn, i64t), kn ? lower_expr_as(ctx, kn, i32t) : emit_i32(ctx, 0, line) };
+                    *out_id = torch_emit_call(ctx, "wky_tensor_std_dim", tt, 3, ats, NULL, ls, line);
+                }
                 return 1;
             }
             if (!strcmp(mem, "sum") || !strcmp(mem, "mean") || !strcmp(mem, "max") || !strcmp(mem, "min")) {

@@ -230,13 +230,26 @@ void parser_materialize_program(Parser *p, ASTNode *program) {
                 if (method->type == NODE_FUNC_DECL) parser_materialize_body(p, method);
         } else if (node->type == NODE_MODEL_DECL) {
             int saved = p->decl_count;
+            int has_training = 0;
             for (ASTNode *pr = node->data.model_decl.params; pr; pr = pr->next) {
+                if (pr->data.var_decl.name && !strcmp(pr->data.var_decl.name, "training")) has_training = 1;
                 PARSER_GROW(p, decls, p->decl_count + 1);
                 p->decls[p->decl_count++] = (ParserDeclaration){pr->data.var_decl.name, pr};
             }
             for (ASTNode *f = node->data.model_decl.fields; f; f = f->next) {
+                if (f->data.var_decl.name && !strcmp(f->data.var_decl.name, "training")) has_training = 1;
                 PARSER_GROW(p, decls, p->decl_count + 1);
                 p->decls[p->decl_count++] = (ParserDeclaration){f->data.var_decl.name, f};
+            }
+            if (!has_training) {
+                ASTNode *tr = arena_alloc(p->arena, sizeof(*tr));
+                tr->type = NODE_VAR_DECL;
+                tr->line = node->line;
+                tr->data.var_decl.name = arena_strdup(p->arena, "training");
+                tr->data_type = arena_alloc(p->arena, sizeof(Type));
+                tr->data_type->kind = TYPE_BOOL;
+                PARSER_GROW(p, decls, p->decl_count + 1);
+                p->decls[p->decl_count++] = (ParserDeclaration){tr->data.var_decl.name, tr};
             }
             for (ASTNode *method = node->data.model_decl.methods; method && !p->had_error; method = method->next)
                 if (method->type == NODE_FUNC_DECL) parser_materialize_body(p, method);

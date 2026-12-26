@@ -347,6 +347,7 @@ struct ASTNode {
 			ASTNode *field_default;
 			void *default_tokens; // parser input for specializing a generic field default
 			ASTNode *default_expr; // default parameter value (e.g. `u64 hidden = 512`)
+			int model_field_kind;  // 0 = auto/submodule, 1 = param, 2 = buffer, 3 = cache
 		} var_decl;
 		struct {
 			struct ASTNode *target;

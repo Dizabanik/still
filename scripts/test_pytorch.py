@@ -603,6 +603,140 @@ fn i32 main() {{
     print(f"  [PASS] @kernel MishNet training ({l0:.4f} -> {l1:.4f}) + full ein attention vs torch.einsum (err={max_err:.2e})")
 
 
+def test_model_meta_and_buffers(still, tmp):
+    ckpt = os.path.join(tmp, "buffers_meta.safetensors")
+    code = f"""
+import torch;
+import torch.nn as nn;
+import torch.optim as optim;
+
+default device = cpu, dtype = bf16;
+
+model MetaBufNet(u64 dim = 4, f64 gain = 1.5, f32 shift = 0.25f32, bool use_shift = true, []u8 tag = "v2") {{
+    param  scale = torch.ones(dim, dtype: f32);
+    buffer mean  = torch.zeros(dim, dtype: f32);
+    buffer mask  = torch.ones(dim, dim, dtype: bool).tril();
+    cache  freqs = torch.ones(dim, dtype: f32) * 2.0;
+
+    forward(x) {{
+        if (training) {{
+            mean = 0.9 * mean + 0.1 * x.mean(dim: 0);
+            freqs = freqs + 1.0;
+        }}
+        auto y = x * scale;
+        if (use_shift) {{
+            y = y + (shift * gain);
+        }}
+        return y - mean;
+    }}
+
+    i64 info_dim() {{ return (i64)dim; }}
+    f64 info_gain() {{ return gain; }}
+    f32 info_shift() {{ return shift; }}
+    bool info_use() {{ return use_shift; }}
+    []u8 info_tag() {{ return tag; }}
+    i32 mean_dtype() {{ return mean.dtype; }}
+    i32 mask_dtype() {{ return mask.dtype; }}
+    i32 freqs_rg() {{ return freqs.requires_grad; }}
+    f64 mean0() {{ return mean[0].item(); }}
+    f64 freqs0() {{ return freqs[0].item(); }}
+    f64 scale0() {{ return scale[0].item(); }}
+    f64 mask_sum() {{ return mask.to(dtype: f32).sum().item(); }}
+}}
+
+fn i32 main() {{
+    auto m = MetaBufNet();
+    println("meta_def={{m.info_dim()}},{{m.info_gain()}},{{m.info_shift()}},{{m.info_use()}},{{m.info_tag()}}");
+    auto m2 = MetaBufNet(4, 2.5, 0.5f32, false, "custom");
+    println("meta_ovr={{m2.info_dim()}},{{m2.info_gain()}},{{m2.info_shift()}},{{m2.info_use()}},{{m2.info_tag()}}");
+    println("dtypes={{m.mean_dtype()}},{{m.mask_dtype()}},{{m.freqs_rg()}},{{m.param_count()}},{{m.mask_sum()}}");
+
+    // Check explicit dtype: f32 won over default bf16!
+    auto x = torch.ones(2, 4, dtype: f32) * 10.0;
+    auto opt = optim.SGD(m, lr: 0.1);
+    auto loss = opt.step {{
+        m(x).sum()
+    }};
+    println("after_train={{m.mean0()}},{{m.freqs0()}},{{m.scale0()}},{{m.freqs_rg()}},{{loss.item()}}");
+
+    // Inside infer, training is false so buffer mean & cache freqs MUST NOT update!
+    infer (m) {{
+        auto out = m(x);
+        println("infer_n={{out.numel()}}");
+    }}
+    println("after_infer={{m.mean0()}},{{m.freqs0()}},{{m.scale0()}}");
+
+    // Save safetensors: must contain scale, mean, mask; must NOT contain freqs.
+    m.save("{ckpt}");
+
+    // Reload into a fresh model (whose cache freqs starts at 2.0) — must restore scale/mean/mask, leave freqs=2.0!
+    auto m3 = MetaBufNet();
+    m3.load("{ckpt}");
+    println("reloaded={{m3.mean0()}},{{m3.freqs0()}},{{m3.scale0()}},{{m3.mask_sum()}}");
+
+    // Device-only move without dtype: must preserve each param/buffer/cache's own dtype even under default bf16!
+    m3.to(device: cpu);
+    println("moved_dev_only={{m3.mean_dtype()}},{{m3.mask_dtype()}}");
+
+    // Explicit dtype move converts tensors while keeping non-grad buffers/caches non-grad.
+    m3.to(device: cpu, dtype: f64);
+    println("moved_dt={{m3.mean_dtype()}},{{m3.freqs_rg()}}");
+    return 0;
+}}
+"""
+    out = compile_and_run(still, code, tmp, "meta_and_buffers")
+    kv = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+    assert kv["meta_def"] == "4,1.5,0.25,true,v2", kv
+    assert kv["meta_ovr"] == "4,2.5,0.5,false,custom", kv
+    # WKY_DTYPE_F32=0, WKY_DTYPE_BOOL=9, freqs_rg=0, param_count=4 (scale only!), tril(4x4)=10
+    assert kv["dtypes"] == "0,9,0,4,10", kv
+    m0, f0, s0, frg, _ = map(float, kv["after_train"].split(","))
+    assert abs(m0 - 1.0) < 1e-5, f"expected buffer mean[0]==1.0, got {m0}"
+    assert abs(f0 - 3.0) < 1e-5, f"expected cache freqs[0]==3.0, got {f0}"
+    assert abs(s0 - (-1.0)) < 1e-4, f"expected param scale[0]==-1.0 after SGD(lr=0.1, grad=20), got {s0}"
+    assert frg == 0.0, f"cache must never require grad, got {frg}"
+    m0i, f0i, s0i = map(float, kv["after_infer"].split(","))
+    assert abs(m0i - 1.0) < 1e-5 and abs(f0i - 3.0) < 1e-5 and abs(s0i - s0) < 1e-5, kv["after_infer"]
+
+    st = load_file(ckpt)
+    assert set(st.keys()) == {"scale", "mean", "mask"}, f"unexpected safetensors keys: {set(st.keys())}"
+    assert st["scale"].dtype == torch.float32
+    assert st["mean"].dtype == torch.float32
+    assert st["mask"].dtype == torch.bool
+    assert abs(float(st["mean"][0]) - 1.0) < 1e-5
+    assert torch.equal(st["mask"], torch.ones(4, 4, dtype=torch.bool).tril())
+
+    rm0, rf0, rs0, rmask = map(float, kv["reloaded"].split(","))
+    assert abs(rm0 - 1.0) < 1e-5 and abs(rf0 - 2.0) < 1e-5 and abs(rs0 - s0) < 1e-5 and rmask == 10.0, kv["reloaded"]
+    assert kv["moved_dev_only"] == "0,9", kv["moved_dev_only"]
+    # WKY_DTYPE_F64=1, requires_grad=0
+    assert kv["moved_dt"] == "1,0", kv["moved_dt"]
+
+    # Negative test: assigning to a `param` inside forward MUST fail at compile time!
+    bad_param_assign = """
+import torch;
+model BadParam(u64 dim = 4) {
+    param scale = torch.ones(dim);
+    forward(x) {
+        scale = x;
+        return scale;
+    }
+}
+fn i32 main() {
+    auto b = BadParam();
+    auto y = b(torch.ones(4));
+    return (i32)y.numel();
+}
+"""
+    p_bad = os.path.join(tmp, "bad_param_assign.wky")
+    with open(p_bad, "w") as f:
+        f.write(bad_param_assign)
+    r = subprocess.run([still, "--emit-obj", "-o", os.path.join(tmp, "bad_param_assign.o"), p_bad],
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "cannot assign to model param" in (r.stdout + r.stderr), (r.returncode, r.stdout, r.stderr)
+    print("  [PASS] typed model metadata (i64/f64/f32/bool/str) + param/buffer/cache + safetensors + dtype override")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--still", required=True)
@@ -617,6 +751,7 @@ def main():
         test_shape_verifier_rejections(args.still, tmp)
         test_devices_and_bf16(args.still, tmp)
         test_model_with_kernel_and_leak_stress(args.still, tmp)
+        test_model_meta_and_buffers(args.still, tmp)
     print("ALL PYTORCH INTEGRATION TESTS PASSED!")
 
 

@@ -549,20 +549,33 @@ void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub) {
     ASTNode *methods_head = NULL, **methods_tail = &methods_head;
     while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
         int m_pub = is_pub;
-        if (parser_is_ident_like(p->cur.type) && lexer_peek(p->lexer).type == TOK_ASSIGN) {
+        int fkind = 0;
+        if (p->cur.type == TOK_IDENTIFIER &&
+            (!strcmp(p->cur.text, "param") || !strcmp(p->cur.text, "buffer") || !strcmp(p->cur.text, "cache"))) {
+            Lexer la = *p->lexer;
+            Token n1 = lexer_next(&la);
+            Token n2 = lexer_next(&la);
+            if (parser_is_ident_like(n1.type) && n2.type == TOK_ASSIGN) {
+                fkind = !strcmp(p->cur.text, "param") ? 1 : (!strcmp(p->cur.text, "buffer") ? 2 : 3);
+                parser_advance(p);
+            }
+        }
+        if (fkind || (parser_is_ident_like(p->cur.type) && lexer_peek(p->lexer).type == TOK_ASSIGN)) {
             char *fname = arena_strdup(p->arena, p->cur.text);
             int fline = p->cur.line;
             parser_advance(p);
             parser_advance(p); /* '=' */
             ASTNode *init = parser_expr(p);
             parser_consume(p, TOK_SEMICOLON, "Expected ';' after model field initializer");
-            Type *ft = init ? parser_deduce_node_type(p, init) : NULL;
+            Type *ft = fkind ? parser_torch_make_type(p, TYPE_TENSOR, NULL)
+                             : (init ? parser_deduce_node_type(p, init) : NULL);
             if (!ft) ft = parser_torch_make_type(p, TYPE_NN_MODULE, NULL);
             ASTNode *f = arena_alloc(p->arena, sizeof(ASTNode));
             f->type = NODE_VAR_DECL;
             f->line = fline;
             f->data.var_decl.name = fname;
             f->data.var_decl.init = init;
+            f->data.var_decl.model_field_kind = fkind;
             f->data_type = ft;
             *fields_tail = f;
             fields_tail = &f->next;

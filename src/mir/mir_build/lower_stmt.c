@@ -580,6 +580,8 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         }
         if (simd_try_lower_assign(ctx, target, n->data.assign.value, line))
             break;
+        if (torch_try_lower_model_assign(ctx, target, n->data.assign.value, line))
+            break;
         MirPath dst;
         int has_dst = lower_path(ctx, n->data.assign.target, &dst);
         if (!has_dst) {

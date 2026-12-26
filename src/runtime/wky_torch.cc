@@ -537,7 +537,13 @@ enum WkyModKind {
     WKY_MOD_EMBEDDING,
     WKY_MOD_LAYERNORM,
     WKY_MOD_RMSNORM,
-    WKY_MOD_DROPOUT
+    WKY_MOD_DROPOUT,
+    WKY_MOD_RELU,
+    WKY_MOD_GELU,
+    WKY_MOD_SILU,
+    WKY_MOD_TANH,
+    WKY_MOD_SIGMOID,
+    WKY_MOD_IDENTITY
 };
 
 struct WkyModule {
@@ -547,11 +553,18 @@ struct WkyModule {
     int64_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0;
     double d0 = 1e-5;
     std::vector<std::pair<std::string, WkyTensor *>> params;
+    std::vector<std::pair<std::string, WkyTensor *>> buffers;
+    std::vector<std::pair<std::string, WkyTensor *>> caches;
     std::vector<std::pair<std::string, WkyModule *>> submodules;
     std::vector<std::pair<std::string, int64_t>> meta_i64;
+    std::vector<std::pair<std::string, double>> meta_f64;
+    std::vector<std::pair<std::string, int32_t>> meta_bool;
+    std::vector<std::pair<std::string, std::string>> meta_str;
 
     ~WkyModule() {
         for (auto &kv : params) wky_tensor_free(kv.second);
+        for (auto &kv : buffers) wky_tensor_free(kv.second);
+        for (auto &kv : caches) wky_tensor_free(kv.second);
         for (auto &kv : submodules) wky_module_free(kv.second);
     }
 };
@@ -568,6 +581,26 @@ static void collect_module_params(const WkyModule *m, const std::string &prefix,
         if (!kv.second) continue;
         std::string pfx = prefix.empty() ? kv.first : (prefix + "." + kv.first);
         collect_module_params(kv.second, pfx, out);
+    }
+}
+
+static void collect_module_state(const WkyModule *m, const std::string &prefix,
+                                 std::vector<std::pair<std::string, torch::Tensor>> &out) {
+    if (!m) return;
+    for (const auto &kv : m->params) {
+        if (!kv.second) continue;
+        std::string nm = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+        out.emplace_back(std::move(nm), kv.second->t);
+    }
+    for (const auto &kv : m->buffers) {
+        if (!kv.second) continue;
+        std::string nm = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+        out.emplace_back(std::move(nm), kv.second->t);
+    }
+    for (const auto &kv : m->submodules) {
+        if (!kv.second) continue;
+        std::string pfx = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+        collect_module_state(kv.second, pfx, out);
     }
 }
 
@@ -804,6 +837,12 @@ WkyTensor *wky_tensor_index_int(WkyTensor *a, int64_t idx) { return wrap_t(a->t.
 WkyTensor *wky_tensor_index_select(WkyTensor *a, int64_t dim, WkyTensor *idx) {
     return wrap_t(torch::index_select(a->t, dim, idx->t.to(torch::kInt64)));
 }
+WkyTensor *wky_tensor_tril(WkyTensor *a, int64_t diagonal) { return wrap_t(torch::tril(a->t, diagonal)); }
+WkyTensor *wky_tensor_triu(WkyTensor *a, int64_t diagonal) { return wrap_t(torch::triu(a->t, diagonal)); }
+WkyTensor *wky_tensor_std(WkyTensor *a) { return wrap_t(torch::std(a->t)); }
+WkyTensor *wky_tensor_std_dim(WkyTensor *a, int64_t dim, int32_t kd) {
+    return wrap_t(torch::std(a->t, {dim}, true, kd != 0));
+}
 
 /* Unified `ein` engine */
 WkyTensor *wky_tensor_ein1(const char *equation, WkyTensor *a,
@@ -931,11 +970,62 @@ void wky_module_free(WkyModule *m) {
     if (!m) return;
     if (m->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete m;
 }
+static WkyTensor *make_detached_buffer_copy(WkyTensor *t) {
+    torch::NoGradGuard ng;
+    auto nt = t->t.detach().clone();
+    nt.set_requires_grad(false);
+    return wrap_t(std::move(nt));
+}
 void wky_module_register_param(WkyModule *m, const char *name, WkyTensor *p) {
-    if (m && p) m->params.emplace_back(name ? name : "p", wky_tensor_retain(p));
+    if (!m || !p) return;
+    if (p->t.is_floating_point() || p->t.is_complex()) p->t.set_requires_grad(true);
+    std::string nm = name ? name : "p";
+    for (auto &kv : m->params) {
+        if (kv.first == nm) {
+            wky_tensor_free(kv.second);
+            kv.second = wky_tensor_retain(p);
+            return;
+        }
+    }
+    m->params.emplace_back(std::move(nm), wky_tensor_retain(p));
+}
+void wky_module_register_buffer(WkyModule *m, const char *name, WkyTensor *t) {
+    if (!m || !t) return;
+    std::string nm = name ? name : "b";
+    WkyTensor *copy = make_detached_buffer_copy(t);
+    for (auto &kv : m->buffers) {
+        if (kv.first == nm) {
+            wky_tensor_free(kv.second);
+            kv.second = copy;
+            return;
+        }
+    }
+    m->buffers.emplace_back(std::move(nm), copy);
+}
+void wky_module_register_cache(WkyModule *m, const char *name, WkyTensor *t) {
+    if (!m || !t) return;
+    std::string nm = name ? name : "c";
+    WkyTensor *copy = make_detached_buffer_copy(t);
+    for (auto &kv : m->caches) {
+        if (kv.first == nm) {
+            wky_tensor_free(kv.second);
+            kv.second = copy;
+            return;
+        }
+    }
+    m->caches.emplace_back(std::move(nm), copy);
 }
 void wky_module_register_submodule(WkyModule *m, const char *name, WkyModule *sub) {
-    if (m && sub) m->submodules.emplace_back(name ? name : "sub", wky_module_retain(sub));
+    if (!m || !sub) return;
+    std::string nm = name ? name : "sub";
+    for (auto &kv : m->submodules) {
+        if (kv.first == nm) {
+            wky_module_free(kv.second);
+            kv.second = wky_module_retain(sub);
+            return;
+        }
+    }
+    m->submodules.emplace_back(std::move(nm), wky_module_retain(sub));
 }
 void wky_module_train(WkyModule *m) { wky_module_set_training(m, 1); }
 void wky_module_eval(WkyModule *m)  { wky_module_set_training(m, 0); }
@@ -947,12 +1037,29 @@ void wky_module_set_training(WkyModule *m, int32_t tr) {
 }
 void wky_module_to(WkyModule *m, int32_t dev, int32_t dt) {
     if (!m) return;
-    auto opts = make_opts(dev, dt);
+    torch::NoGradGuard ng;
+    auto convert_t = [&](const torch::Tensor &t) {
+        auto target_dev = (dev < 0) ? t.device() : to_torch_device(dev);
+        auto target_dt  = (dt < 0)  ? t.scalar_type() : to_torch_dtype(dt);
+        return t.detach().to(torch::TensorOptions().device(target_dev).dtype(target_dt));
+    };
     for (auto &kv : m->params) {
         bool rg = kv.second->t.requires_grad();
-        auto nt = kv.second->t.detach().to(opts);
+        auto nt = convert_t(kv.second->t);
         nt.set_requires_grad(rg);
         kv.second->t = std::move(nt);
+    }
+    for (auto &kv : m->buffers) {
+        auto nt = convert_t(kv.second->t);
+        nt.set_requires_grad(false);
+        wky_tensor_free(kv.second);
+        kv.second = wrap_t(std::move(nt));
+    }
+    for (auto &kv : m->caches) {
+        auto nt = convert_t(kv.second->t);
+        nt.set_requires_grad(false);
+        wky_tensor_free(kv.second);
+        kv.second = wrap_t(std::move(nt));
     }
     for (auto &kv : m->submodules) wky_module_to(kv.second, dev, dt);
 }
@@ -965,6 +1072,44 @@ WkyTensor *wky_module_get_param(WkyModule *m, const char *name) {
     if (!m || !name) return nullptr;
     for (auto &kv : m->params) if (kv.first == name) return wky_tensor_retain(kv.second);
     return nullptr;
+}
+WkyTensor *wky_module_get_buffer(WkyModule *m, const char *name) {
+    if (!m || !name) return nullptr;
+    for (auto &kv : m->buffers) if (kv.first == name) return wky_tensor_retain(kv.second);
+    return nullptr;
+}
+WkyTensor *wky_module_get_cache(WkyModule *m, const char *name) {
+    if (!m || !name) return nullptr;
+    for (auto &kv : m->caches) if (kv.first == name) return wky_tensor_retain(kv.second);
+    return nullptr;
+}
+void wky_module_set_buffer(WkyModule *m, const char *name, WkyTensor *t) {
+    if (!m || !name || !t) return;
+    torch::NoGradGuard ng;
+    for (auto &kv : m->buffers) {
+        if (kv.first == name) {
+            auto nt = t->t.detach().clone();
+            nt.set_requires_grad(false);
+            wky_tensor_free(kv.second);
+            kv.second = wrap_t(std::move(nt));
+            return;
+        }
+    }
+    wky_module_register_buffer(m, name, t);
+}
+void wky_module_set_cache(WkyModule *m, const char *name, WkyTensor *t) {
+    if (!m || !name || !t) return;
+    torch::NoGradGuard ng;
+    for (auto &kv : m->caches) {
+        if (kv.first == name) {
+            auto nt = t->t.detach().clone();
+            nt.set_requires_grad(false);
+            wky_tensor_free(kv.second);
+            kv.second = wrap_t(std::move(nt));
+            return;
+        }
+    }
+    wky_module_register_cache(m, name, t);
 }
 WkyModule *wky_module_get_submodule(WkyModule *m, const char *name) {
     if (!m || !name) return nullptr;
@@ -979,6 +1124,43 @@ void wky_module_set_meta_i64(WkyModule *m, const char *name, int64_t val) {
 int64_t wky_module_get_meta_i64(const WkyModule *m, const char *name) {
     if (!m || !name) return 0;
     for (const auto &kv : m->meta_i64) if (kv.first == name) return kv.second;
+    return 0;
+}
+void wky_module_set_meta_f64(WkyModule *m, const char *name, double val) {
+    if (!m || !name) return;
+    for (auto &kv : m->meta_f64) if (kv.first == name) { kv.second = val; return; }
+    m->meta_f64.emplace_back(name, val);
+}
+double wky_module_get_meta_f64(const WkyModule *m, const char *name) {
+    if (!m || !name) return 0.0;
+    for (const auto &kv : m->meta_f64) if (kv.first == name) return kv.second;
+    return 0.0;
+}
+void wky_module_set_meta_bool(WkyModule *m, const char *name, int32_t val) {
+    if (!m || !name) return;
+    int32_t b = val ? 1 : 0;
+    for (auto &kv : m->meta_bool) if (kv.first == name) { kv.second = b; return; }
+    m->meta_bool.emplace_back(name, b);
+}
+int32_t wky_module_get_meta_bool(const WkyModule *m, const char *name) {
+    if (!m || !name) return 0;
+    for (const auto &kv : m->meta_bool) if (kv.first == name) return kv.second;
+    return 0;
+}
+void wky_module_set_meta_str(WkyModule *m, const char *name, const char *data, int64_t len) {
+    if (!m || !name) return;
+    std::string val = (data && len > 0) ? std::string(data, static_cast<size_t>(len)) : std::string();
+    for (auto &kv : m->meta_str) if (kv.first == name) { kv.second = std::move(val); return; }
+    m->meta_str.emplace_back(name, std::move(val));
+}
+const char *wky_module_get_meta_str(const WkyModule *m, const char *name) {
+    if (!m || !name) return "";
+    for (const auto &kv : m->meta_str) if (kv.first == name) return kv.second.c_str();
+    return "";
+}
+int64_t wky_module_get_meta_str_len(const WkyModule *m, const char *name) {
+    if (!m || !name) return 0;
+    for (const auto &kv : m->meta_str) if (kv.first == name) return static_cast<int64_t>(kv.second.size());
     return 0;
 }
 int64_t wky_module_param_count(const WkyModule *m) {
@@ -1015,6 +1197,18 @@ WkyTensor *wky_module_forward(WkyModule *m, WkyTensor *x) {
     }
     case WKY_MOD_DROPOUT:
         return wrap_t(torch::dropout(x->t, m->d0, m->training));
+    case WKY_MOD_RELU:
+        return wrap_t(torch::relu(x->t));
+    case WKY_MOD_GELU:
+        return wrap_t(torch::gelu(x->t));
+    case WKY_MOD_SILU:
+        return wrap_t(torch::silu(x->t));
+    case WKY_MOD_TANH:
+        return wrap_t(torch::tanh(x->t));
+    case WKY_MOD_SIGMOID:
+        return wrap_t(torch::sigmoid(x->t));
+    case WKY_MOD_IDENTITY:
+        return wrap_t(x->t);
     default:
         wky_torch_fatal("cannot call generic forward() on composite module without user forward");
     }
@@ -1023,14 +1217,14 @@ WkyTensor *wky_module_forward(WkyModule *m, WkyTensor *x) {
 void wky_module_save_safetensors(const WkyModule *m, const char *path) {
     if (!m || !path) wky_torch_fatal("invalid args to save_safetensors");
     std::vector<std::pair<std::string, torch::Tensor>> all;
-    collect_module_params(m, "", all);
+    collect_module_state(m, "", all);
     save_safetensors_file(path, all);
 }
 void wky_module_load_safetensors(WkyModule *m, const char *path) {
     if (!m || !path) wky_torch_fatal("invalid args to load_safetensors");
     auto map = load_safetensors_file(path);
     std::vector<std::pair<std::string, torch::Tensor>> all;
-    collect_module_params(m, "", all);
+    collect_module_state(m, "", all);
     torch::NoGradGuard ng;
     for (auto &kv : all) {
         auto it = map.find(kv.first);
@@ -1110,6 +1304,17 @@ WkyModule *wky_nn_dropout(double p) {
     m->d0 = p;
     return m;
 }
+static WkyModule *make_simple_mod(WkyModKind k) {
+    auto *m = new WkyModule();
+    m->kind = k;
+    return m;
+}
+WkyModule *wky_nn_relu(void)     { return make_simple_mod(WKY_MOD_RELU); }
+WkyModule *wky_nn_gelu(void)     { return make_simple_mod(WKY_MOD_GELU); }
+WkyModule *wky_nn_silu(void)     { return make_simple_mod(WKY_MOD_SILU); }
+WkyModule *wky_nn_tanh(void)     { return make_simple_mod(WKY_MOD_TANH); }
+WkyModule *wky_nn_sigmoid(void)  { return make_simple_mod(WKY_MOD_SIGMOID); }
+WkyModule *wky_nn_identity(void) { return make_simple_mod(WKY_MOD_IDENTITY); }
 
 /* Optimizers */
 static std::vector<torch::Tensor> gather_opt_params(WkyModule *m) {

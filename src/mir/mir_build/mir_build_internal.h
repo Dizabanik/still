@@ -228,6 +228,7 @@ void torch_register_model(BuildMod *bm, ASTNode *n);
 void torch_emit_default_init(BuildCtx *ctx, uint32_t line);
 void torch_emit_infer_restore(BuildCtx *ctx, InferGuardEntry *ig);
 int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, uint32_t *out_id);
+int torch_try_lower_model_assign(BuildCtx *ctx, ASTNode *target, ASTNode *value, uint32_t line);
 int torch_try_lower_expr(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, uint32_t *out_id);
 int torch_try_lower_stmt(BuildCtx *ctx, ASTNode *n);
 int torch_try_lower_binop(BuildCtx *ctx, ASTNode *n, int op, uint32_t l, MirType *lt,
