@@ -125,26 +125,48 @@ int tool_on_path(const char *name) {
     return find_tool_on_path(name, NULL, 0);
 }
 
-static int run_cmd_capture(char *const argv[], char *out, size_t out_cap, int *exit_code) {
+static int spawn_capture(char *const argv[], pid_t *pid, int *read_fd) {
+    // Serialize setup and spawn so parallel proof workers cannot inherit each other's pipes.
+    static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
     int pipefd[2];
-    if (pipe(pipefd) != 0) return 0;
+    pthread_mutex_lock(&spawn_lock);
+    if (pipe(pipefd) != 0) {
+        pthread_mutex_unlock(&spawn_lock);
+        return 0;
+    }
+
     posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
-    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
-    pid_t pid;
-    int sr = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
+    int sr = fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    if (!sr) sr = fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+    if (!sr) sr = posix_spawn_file_actions_init(&fa);
+    if (!sr) {
+        sr = posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+        if (!sr) sr = posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
+        if (!sr) sr = posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+        if (!sr) sr = posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+        if (!sr) sr = posix_spawnp(pid, argv[0], &fa, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&fa);
+    }
     close(pipefd[1]);
-    if (sr != 0) { close(pipefd[0]); return 0; }
+    pthread_mutex_unlock(&spawn_lock);
+    if (sr != 0) {
+        close(pipefd[0]);
+        return 0;
+    }
+    *read_fd = pipefd[0];
+    return 1;
+}
+
+static int run_cmd_capture(char *const argv[], char *out, size_t out_cap, int *exit_code) {
+    int fd;
+    pid_t pid;
+    if (!spawn_capture(argv, &pid, &fd)) return 0;
     size_t total = 0;
     ssize_t n;
-    while (total + 1 < out_cap && (n = read(pipefd[0], out + total, out_cap - 1 - total)) > 0)
+    while (total + 1 < out_cap && (n = read(fd, out + total, out_cap - 1 - total)) > 0)
         total += (size_t)n;
     out[total] = '\0';
-    close(pipefd[0]);
+    close(fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (exit_code) *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -411,26 +433,16 @@ int run_cmd_capture_dyn_timeout(char *const argv[], unsigned timeout_ms,
                                        char **out_ptr, int *exit_code, int *timed_out) {
     *out_ptr = NULL;
     if (timed_out) *timed_out = 0;
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return 0;
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
-    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+    int fd;
     pid_t pid;
-    int sr = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(pipefd[1]);
-    if (sr != 0) { close(pipefd[0]); return 0; }
+    if (!spawn_capture(argv, &pid, &fd)) return 0;
 
-    int fl = fcntl(pipefd[0], F_GETFL, 0);
-    if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 
     size_t cap = 65536, total = 0;
     char *buf = malloc(cap);
-    if (!buf) { kill(pid, SIGKILL); close(pipefd[0]); waitpid(pid, NULL, 0); return 0; }
+    if (!buf) { kill(pid, SIGKILL); close(fd); waitpid(pid, NULL, 0); return 0; }
 
     struct timespec ts_start;
     clock_gettime(CLOCK_MONOTONIC, &ts_start);
@@ -449,7 +461,7 @@ int run_cmd_capture_dyn_timeout(char *const argv[], unsigned timeout_ms,
             }
             wait_ms = (int)((int64_t)timeout_ms - elapsed);
         }
-        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN | POLLHUP };
+        struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLHUP };
         int pr = poll(&pfd, 1, wait_ms);
         if (pr == 0) {
             did_timeout = 1;
@@ -460,13 +472,13 @@ int run_cmd_capture_dyn_timeout(char *const argv[], unsigned timeout_ms,
             if (errno == EINTR) continue;
             break;
         }
-        ssize_t n = read(pipefd[0], buf + total, cap - 1 - total);
+        ssize_t n = read(fd, buf + total, cap - 1 - total);
         if (n > 0) {
             total += (size_t)n;
             if (total + 1 >= cap) {
                 cap *= 2;
                 char *nb = realloc(buf, cap);
-                if (!nb) { kill(pid, SIGKILL); free(buf); close(pipefd[0]); waitpid(pid, NULL, 0); return 0; }
+                if (!nb) { kill(pid, SIGKILL); free(buf); close(fd); waitpid(pid, NULL, 0); return 0; }
                 buf = nb;
             }
         } else if (n == 0) {
@@ -476,7 +488,7 @@ int run_cmd_capture_dyn_timeout(char *const argv[], unsigned timeout_ms,
         }
     }
     buf[total] = '\0';
-    close(pipefd[0]);
+    close(fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (timed_out) *timed_out = did_timeout;

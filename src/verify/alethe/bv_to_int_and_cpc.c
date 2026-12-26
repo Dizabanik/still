@@ -1246,6 +1246,21 @@ WkyAletheStatus wky_cvc5_cpc_prove_and_check(Arena *arena,
     if (tlimit_ms >= 500u && has_exp) {
         cut_smt = smt_add_certified_antisym_cuts(work, cpc_sig_path,
                                                  require_external, deadline_ms);
+        // An equality from opposing bounds can make the expensive terms identical.
+        // Try that proof before spending time certifying bit-width cuts.
+        if (cut_smt && monotonic_ms_now() + 3000u < deadline_ms) {
+            WkyAletheReport equality_report = {0};
+            char equality_err[256];
+            WkyAletheStatus status = wky_cvc5_cpc_prove_and_check_raw(
+                cut_smt, cpc_sig_path, require_external, 500u,
+                &equality_report, equality_err, sizeof(equality_err));
+            if (status == WKY_ALETHE_OK) {
+                if (report_out) *report_out = equality_report;
+                free(cut_smt);
+                free(pruned);
+                return status;
+            }
+        }
         bv_cut_smt = smt_add_certified_bv_cuts(cut_smt ? cut_smt : work, cpc_sig_path,
                                                require_external, deadline_ms);
     }
