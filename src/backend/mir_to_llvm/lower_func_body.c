@@ -46,8 +46,12 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                         }
                     } else {
                         slots[i] = build_entry_alloca(cg, ll_fn, lt, l->type, l->name);
-                        if (LLVMGetTypeKind(lt) != LLVMVoidTypeKind)
+                        if (LLVMGetTypeKind(lt) != LLVMVoidTypeKind) {
+                            if (mir_type_is_torch_handle(l->type) && fn->params[pi].mode != MIR_MODE_TAKE &&
+                                fn->params[pi].mode != MIR_MODE_MUT)
+                                pv = emit_torch_retain(cg, pv, l->type);
                             LLVMBuildStore(cg->builder, pv, slots[i]);
+                        }
                     }
                     wky_mir_di_declare_local(cg, ll_fn, slots[i], l, pi + 1u);
                     break;
@@ -1489,8 +1493,8 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                         uint32_t rroot = t->ret_path.root_local;
                         int unowned = (t->ret_path.proj_count > 0) ||
                                       (rroot < fn->local_count &&
-                                       ((fn->locals[rroot].is_param && fn->locals[rroot].param_mode != MIR_MODE_TAKE) ||
-                                        fn->locals[rroot].is_global));
+                                       (fn->locals[rroot].is_global || fn->locals[rroot].is_ref_slot ||
+                                        (fn->locals[rroot].is_param && fn->locals[rroot].param_mode == MIR_MODE_MUT)));
                         if (unowned)
                             rv = emit_torch_retain(cg, rv, fn->ret_type);
                     }

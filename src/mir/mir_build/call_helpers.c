@@ -457,6 +457,28 @@ MirType *deduce_ast_type(BuildCtx *ctx, ASTNode *n, uint32_t line) {
         if (id != MIR_NO_LOCAL && ctx->fn->locals[id].type)
             return ctx->fn->locals[id].type;
     }
+    if (n->type == NODE_MEMBER_ACCESS && n->data.member_access.object) {
+        MirType *ot = deduce_ast_type(ctx, n->data.member_access.object, line);
+        if (ot && ot->kind == MIR_TY_NN_MODULE) {
+            if (n->data.member_access.member && !strcmp(n->data.member_access.member, "len"))
+                return mir_type_prim(ctx->mod, MIR_TY_I64);
+            return mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+        }
+        if (ot && ot->kind == MIR_TY_TENSOR && n->data.member_access.member) {
+            if (!strcmp(n->data.member_access.member, "grad"))
+                return mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+            if (!strcmp(n->data.member_access.member, "ndim") || !strcmp(n->data.member_access.member, "numel"))
+                return mir_type_prim(ctx->mod, MIR_TY_I64);
+            return mir_type_prim(ctx->mod, MIR_TY_I32);
+        }
+    }
+    if (n->type == NODE_INDEX && n->data.index.object) {
+        MirType *ot = deduce_ast_type(ctx, n->data.index.object, line);
+        if (ot && ot->kind == MIR_TY_NN_MODULE)
+            return mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+        if (ot && ot->kind == MIR_TY_TENSOR)
+            return mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+    }
     MirPath p;
     if (lower_path(ctx, n, &p)) {
         MirType *pt = mir_path_type(ctx, &p);

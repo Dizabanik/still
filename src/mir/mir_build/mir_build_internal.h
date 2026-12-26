@@ -35,6 +35,7 @@ typedef struct TorchAliasEntry {
 typedef struct TorchModelEntry {
     const char *name;
     ASTNode *decl;
+    struct TorchModelEntry *base;
     struct TorchModelEntry *next;
 } TorchModelEntry;
 typedef struct TorchKernelEntry {
@@ -54,6 +55,12 @@ typedef struct InferGuardEntry {
     uint32_t line;
     struct InferGuardEntry *next;
 } InferGuardEntry;
+typedef struct HookGuardEntry {
+    uint32_t group_local;
+    uint32_t scope_depth;
+    uint32_t line;
+    struct HookGuardEntry *next;
+} HookGuardEntry;
 typedef struct {
     Arena *arena;
     MirModule *mod;
@@ -62,6 +69,7 @@ typedef struct {
     OverloadEntry *overloads;
     struct LocalBind *global_orbits;
     uint32_t overload_seq;
+    uint32_t hook_seq;
     TorchAliasEntry *torch_aliases;
     TorchModelEntry *torch_models;
     TorchKernelEntry *torch_kernels;
@@ -132,6 +140,7 @@ typedef struct {
     TaskScopeEntry *task_scopes;
     LockGuardEntry *lock_guards;
     InferGuardEntry *infer_guards;
+    HookGuardEntry *hook_guards;
     TorchModelEntry *active_model;
     MirDiagList *diags;
     uint32_t temp_seq;
@@ -227,6 +236,9 @@ void torch_register_default(BuildMod *bm, ASTNode *n);
 void torch_register_model(BuildMod *bm, ASTNode *n);
 void torch_emit_default_init(BuildCtx *ctx, uint32_t line);
 void torch_emit_infer_restore(BuildCtx *ctx, InferGuardEntry *ig);
+void torch_emit_hook_restore(BuildCtx *ctx, HookGuardEntry *hg);
+int torch_try_lower_for_module_list(BuildCtx *ctx, ASTNode *n, uint32_t line);
+void torch_link_model_bases(BuildMod *bm);
 int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, uint32_t *out_id);
 int torch_try_lower_model_assign(BuildCtx *ctx, ASTNode *target, ASTNode *value, uint32_t line);
 int torch_try_lower_expr(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, uint32_t *out_id);

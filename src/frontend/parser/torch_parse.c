@@ -26,6 +26,48 @@ int parser_is_model_name(Parser *p, const char *name) {
     return 0;
 }
 
+ASTNode *parser_find_model_decl(Parser *p, const char *name) {
+    if (!p || !p->program || !name) return NULL;
+    for (ASTNode *n = p->program->next; n; n = n->next) {
+        if (n->type == NODE_MODEL_DECL && n->data.model_decl.name &&
+            !strcmp(n->data.model_decl.name, name))
+            return n;
+    }
+    return NULL;
+}
+
+ASTNode *parser_model_find_field(Parser *p, const char *model_name, const char *field_name) {
+    const char *cur = model_name;
+    int guard = 0;
+    while (cur && guard++ < 16) {
+        ASTNode *md = parser_find_model_decl(p, cur);
+        if (!md) return NULL;
+        for (ASTNode *f = md->data.model_decl.fields; f; f = f->next) {
+            if (f->data.var_decl.name && !strcmp(f->data.var_decl.name, field_name))
+                return f;
+        }
+        cur = md->data.model_decl.base_name;
+    }
+    return NULL;
+}
+
+int parser_model_has_method(Parser *p, const char *model_name, const char *method_name, const char **owner_out) {
+    const char *cur = model_name;
+    int guard = 0;
+    while (cur && guard++ < 16) {
+        if (!strcmp(cur, "__builtin__")) return 0;
+        ASTNode *md = parser_find_model_decl(p, cur);
+        if (!md) return 0;
+        char *mm = parser_qualified_name(p, cur, "__", method_name);
+        if (parser_fn_sig_known(p, mm)) {
+            if (owner_out) *owner_out = cur;
+            return 1;
+        }
+        cur = md->data.model_decl.base_name;
+    }
+    return 0;
+}
+
 ASTNode *parser_torch_import(Parser *p) {
     int line = p->cur.line;
     char full[256];
@@ -380,7 +422,106 @@ ASTNode *parser_infer_stmt(Parser *p) {
     return n;
 }
 
-static ASTNode *parse_model_method(Parser *p, char *model_name, int is_pub) {
+ASTNode *parser_hook_stmt(Parser *p) {
+    int line = p->cur.line;
+    p->uses_torch = 1;
+    parser_advance(p); /* consume contextual 'hook' */
+    int hkind = 0;
+    if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "before")) hkind = 0;
+    else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "after")) hkind = 1;
+    else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "grad")) hkind = 2;
+    else {
+        parser_report_error_code(p, STILL_E_PARSE, "Expected 'before', 'after', or 'grad' after 'hook'");
+        return NULL;
+    }
+    parser_advance(p);
+
+    /* Parse target expression (postfix chain without consuming trailing `(` param list!). */
+    ASTNode *target = parser_primary(p);
+    int is_wildcard = 0;
+    while (!p->had_error) {
+        if (p->cur.type == TOK_DOT) {
+            parser_advance(p);
+            ASTNode *mem = arena_alloc(p->arena, sizeof(ASTNode));
+            mem->type = NODE_MEMBER_ACCESS;
+            mem->line = p->prev.line;
+            mem->data.member_access.object = target;
+            mem->data.member_access.member = arena_strdup(p->arena, p->cur.text);
+            if (parser_is_ident_like(p->cur.type)) parser_advance(p);
+            else parser_consume(p, TOK_IDENTIFIER, "Expected member name in hook target");
+            target = mem;
+        } else if (p->cur.type == TOK_LBRACKET) {
+            Lexer la = *p->lexer;
+            Token t1 = lexer_next(&la);
+            Token t2 = lexer_next(&la);
+            if (t1.type == TOK_STAR && t2.type == TOK_RBRACKET) {
+                parser_advance(p); /* '[' */
+                parser_advance(p); /* '*' */
+                parser_advance(p); /* ']' */
+                is_wildcard = 1;
+                break;
+            }
+            parser_advance(p); /* '[' */
+            ASTNode *idx_e = parser_expr(p);
+            parser_consume(p, TOK_RBRACKET, "Expected ']' in hook target");
+            ASTNode *ix = arena_alloc(p->arena, sizeof(ASTNode));
+            ix->type = NODE_INDEX;
+            ix->line = p->prev.line;
+            ix->data.index.object = target;
+            ix->data.index.index = idx_e;
+            target = ix;
+        } else {
+            break;
+        }
+    }
+
+    ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
+    n->type = NODE_HOOK_STMT;
+    n->line = line;
+    n->data.hook_stmt.hook_kind = hkind;
+    n->data.hook_stmt.target = target;
+    n->data.hook_stmt.is_wildcard = is_wildcard;
+
+    parser_consume(p, TOK_LPAREN, "Expected '(' for hook parameter list");
+    int pc = 0;
+    while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+        if (pc >= 3) {
+            parser_report_error_code(p, STILL_E_ARITY, "hook accepts at most 3 parameters");
+            break;
+        }
+        n->data.hook_stmt.params[pc++] = arena_strdup(p->arena, p->cur.text);
+        parser_consume(p, TOK_IDENTIFIER, "Expected hook parameter name");
+        if (p->cur.type == TOK_COMMA) parser_advance(p);
+        else break;
+    }
+    n->data.hook_stmt.param_count = pc;
+    parser_consume(p, TOK_RPAREN, "Expected ')' after hook parameters");
+
+    int expected_min = is_wildcard ? 2 : 1;
+    if (pc < expected_min)
+        parser_report_error_code(p, STILL_E_ARITY, "hook has too few parameters");
+
+    int saved_decls = p->decl_count;
+    for (int i = 0; i < pc; ++i) {
+        ASTNode *pd = arena_alloc(p->arena, sizeof(ASTNode));
+        pd->type = NODE_VAR_DECL;
+        pd->line = line;
+        pd->data.var_decl.name = n->data.hook_stmt.params[i];
+        if (is_wildcard && i == 0) {
+            pd->data_type = arena_alloc(p->arena, sizeof(Type));
+            pd->data_type->kind = TYPE_I64;
+        } else {
+            pd->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+        }
+        if (PARSER_GROW(p, decls, p->decl_count + 1))
+            p->decls[p->decl_count++] = (ParserDeclaration){ pd->data.var_decl.name, pd };
+    }
+    n->data.hook_stmt.body = parser_block(p);
+    p->decl_count = saved_decls;
+    return n;
+}
+
+static ASTNode *parse_model_method(Parser *p, char *model_name, int is_pub, int is_override) {
     int line = p->cur.line;
     int is_kernel = 0;
     while (p->cur.type == TOK_ATTRIBUTE) {
@@ -388,6 +529,7 @@ static ASTNode *parse_model_method(Parser *p, char *model_name, int is_pub) {
         else { parser_report_error_code(p, STILL_E_TYPE, "unsupported attribute '@%s' on model method", p->cur.text); return NULL; }
     }
     if (p->cur.type == TOK_PUB) { is_pub = 1; parser_advance(p); }
+    if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "override")) { is_override = 1; parser_advance(p); }
     if (p->cur.type == TOK_FN) parser_advance(p);
 
     Type *ret_type = NULL;
@@ -458,6 +600,7 @@ static ASTNode *parse_model_method(Parser *p, char *model_name, int is_pub) {
     fn->data.func.ret_type = ret_type;
     fn->data.func.args = args_head;
     fn->data.func.is_kernel = is_kernel;
+    fn->data.func.is_override = is_override;
     fn->data.func.has_receiver = 1;
 
     int np = 0;
@@ -519,6 +662,49 @@ void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub) {
         parser_consume(p, TOK_RPAREN, "Expected ')' after model parameters");
     }
 
+    char *base_name = NULL;
+    ASTNode *base_args = NULL;
+    int base_is_builtin = 0;
+    char *base_builtin_alias = NULL;
+    char *base_builtin_fn = NULL;
+    if (p->cur.type == TOK_COLON) {
+        parser_advance(p);
+        char *b0 = arena_strdup(p->arena, p->cur.text);
+        parser_consume(p, TOK_IDENTIFIER, "Expected base model name after ':'");
+        if (p->cur.type == TOK_DOT) {
+            parser_advance(p);
+            base_is_builtin = 1;
+            base_builtin_alias = b0;
+            base_builtin_fn = arena_strdup(p->arena, p->cur.text);
+            parser_consume(p, TOK_IDENTIFIER, "Expected module name after '.' in base model");
+            base_name = arena_strdup(p->arena, "__builtin__");
+        } else {
+            base_name = b0;
+        }
+        if (p->cur.type == TOK_LPAREN) {
+            parser_advance(p);
+            ASTNode **btail = &base_args;
+            while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+                ASTNode *arg = NULL;
+                if ((parser_is_ident_like(p->cur.type) || p->cur.type == TOK_BATCH) &&
+                    lexer_peek(p->lexer).type == TOK_COLON) {
+                    char *label = arena_strdup(p->arena, p->cur.text);
+                    parser_advance(p);
+                    parser_advance(p);
+                    arg = parser_expr(p);
+                    if (arg) { arg->has_arg_label = 1; arg->arg_label = label; }
+                } else {
+                    arg = parser_expr(p);
+                }
+                *btail = arg;
+                if (arg) btail = &(*btail)->next;
+                if (p->cur.type == TOK_COMMA) parser_advance(p);
+                else break;
+            }
+            parser_consume(p, TOK_RPAREN, "Expected ')' after base model arguments");
+        }
+    }
+
     if (PARSER_GROW(p, model_names, p->model_count + 1)) {
         p->model_names[p->model_count++] = mname;
     }
@@ -543,12 +729,26 @@ void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub) {
             p->decls[p->decl_count++].node = pr;
         }
     }
+    if (base_name && !base_is_builtin) {
+        ASTNode *bd = parser_find_model_decl(p, base_name);
+        if (bd) {
+            for (ASTNode *bf = bd->data.model_decl.fields; bf; bf = bf->next) {
+                if (PARSER_GROW(p, decls, p->decl_count + 1))
+                    p->decls[p->decl_count++] = (ParserDeclaration){ bf->data.var_decl.name, bf };
+            }
+        }
+    }
 
     parser_consume(p, TOK_LBRACE, "Expected '{' to open model body");
     ASTNode *fields_head = NULL, **fields_tail = &fields_head;
     ASTNode *methods_head = NULL, **methods_tail = &methods_head;
     while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
         int m_pub = is_pub;
+        int is_override = 0;
+        if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "override")) {
+            is_override = 1;
+            parser_advance(p);
+        }
         int fkind = 0;
         if (p->cur.type == TOK_IDENTIFIER &&
             (!strcmp(p->cur.text, "param") || !strcmp(p->cur.text, "buffer") || !strcmp(p->cur.text, "cache"))) {
@@ -565,10 +765,75 @@ void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub) {
             int fline = p->cur.line;
             parser_advance(p);
             parser_advance(p); /* '=' */
-            ASTNode *init = parser_expr(p);
+            ASTNode *init = NULL;
+            Type *elem_type = NULL;
+            /* Check `blocks = [for i in lo..hi: expr];` */
+            if (!fkind && p->cur.type == TOK_LBRACKET && lexer_peek(p->lexer).type == TOK_FOR) {
+                fkind = 5;
+                parser_advance(p); /* '[' */
+                parser_advance(p); /* 'for' */
+                char *ivar = arena_strdup(p->arena, p->cur.text);
+                parser_consume(p, TOK_IDENTIFIER, "Expected comprehension loop variable");
+                parser_consume(p, TOK_IN, "Expected 'in' in model list comprehension");
+                ASTNode *lo_e = NULL, *hi_e = NULL;
+                ASTNode *rng = parser_expr(p);
+                if (rng && rng->type == NODE_RANGE) {
+                    lo_e = rng->data.range.left;
+                    hi_e = rng->data.range.right;
+                } else {
+                    parser_report_error_code(p, STILL_E_PARSE, "Expected range 'lo..hi' in model list comprehension");
+                }
+                parser_consume(p, TOK_COLON, "Expected ':' in model list comprehension");
+                int comp_decls = p->decl_count;
+                ASTNode *ivd = arena_alloc(p->arena, sizeof(ASTNode));
+                ivd->type = NODE_VAR_DECL;
+                ivd->data.var_decl.name = ivar;
+                ivd->data_type = arena_alloc(p->arena, sizeof(Type));
+                ivd->data_type->kind = TYPE_I64;
+                if (PARSER_GROW(p, decls, p->decl_count + 1))
+                    p->decls[p->decl_count++] = (ParserDeclaration){ ivar, ivd };
+                ASTNode *elem_e = parser_expr(p);
+                elem_type = elem_e ? parser_deduce_node_type(p, elem_e) : NULL;
+                p->decl_count = comp_decls;
+                parser_consume(p, TOK_RBRACKET, "Expected ']' after model list comprehension");
+                init = arena_alloc(p->arena, sizeof(ASTNode));
+                init->type = NODE_MODEL_LIST_COMP;
+                init->line = fline;
+                init->data.model_list_comp.var_name = ivar;
+                init->data.model_list_comp.lo_expr = lo_e;
+                init->data.model_list_comp.hi_expr = hi_e;
+                init->data.model_list_comp.elem_expr = elem_e;
+            } else if (!fkind && p->cur.type == TOK_LBRACE) {
+                /* ModuleDict: `heads = { cls: nn.Linear(...), box: nn.Linear(...) };` */
+                fkind = 6;
+                parser_advance(p); /* '{' */
+                init = arena_alloc(p->arena, sizeof(ASTNode));
+                init->type = NODE_STRUCT_LITERAL;
+                init->line = fline;
+                StructInitItem **itail = &init->data.struct_lit.items;
+                while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+                    char *kname = arena_strdup(p->arena, p->cur.text);
+                    if (parser_is_ident_like(p->cur.type)) parser_advance(p);
+                    else parser_consume(p, TOK_IDENTIFIER, "Expected key name in model dict");
+                    parser_consume(p, TOK_COLON, "Expected ':' after model dict key");
+                    ASTNode *val_e = parser_expr(p);
+                    StructInitItem *it = arena_alloc(p->arena, sizeof(*it));
+                    it->field_name = kname;
+                    it->value = val_e;
+                    *itail = it;
+                    itail = &it->next;
+                    if (p->cur.type == TOK_COMMA) parser_advance(p);
+                    else break;
+                }
+                parser_consume(p, TOK_RBRACE, "Expected '}' after model dict");
+            } else {
+                init = parser_expr(p);
+                if (!fkind && init && init->type == NODE_STRUCT_LITERAL) fkind = 4; /* Sequential list `[a, b, c]` */
+            }
             parser_consume(p, TOK_SEMICOLON, "Expected ';' after model field initializer");
-            Type *ft = fkind ? parser_torch_make_type(p, TYPE_TENSOR, NULL)
-                             : (init ? parser_deduce_node_type(p, init) : NULL);
+            Type *ft = (fkind >= 1 && fkind <= 3) ? parser_torch_make_type(p, TYPE_TENSOR, NULL)
+                     : (fkind >= 4) ? parser_torch_make_type(p, TYPE_NN_MODULE, NULL)
+                     : (init ? parser_deduce_node_type(p, init) : NULL);
             if (!ft) ft = parser_torch_make_type(p, TYPE_NN_MODULE, NULL);
             ASTNode *f = arena_alloc(p->arena, sizeof(ASTNode));
             f->type = NODE_VAR_DECL;
@@ -576,6 +841,8 @@ void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub) {
             f->data.var_decl.name = fname;
             f->data.var_decl.init = init;
             f->data.var_decl.model_field_kind = fkind;
+            f->data.var_decl.is_override = is_override;
+            f->data.var_decl.model_elem_type = elem_type;
             f->data_type = ft;
             *fields_tail = f;
             fields_tail = &f->next;
@@ -584,7 +851,7 @@ void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub) {
                 p->decls[p->decl_count++].node = f;
             }
         } else {
-            ASTNode *m = parse_model_method(p, mname, m_pub);
+            ASTNode *m = parse_model_method(p, mname, m_pub, is_override);
             if (m) {
                 *methods_tail = m;
                 methods_tail = &m->next;
@@ -603,6 +870,11 @@ void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub) {
     decl->data.model_decl.params = params_head;
     decl->data.model_decl.fields = fields_head;
     decl->data.model_decl.methods = methods_head;
+    decl->data.model_decl.base_name = base_name;
+    decl->data.model_decl.base_args = base_args;
+    decl->data.model_decl.base_is_builtin = base_is_builtin;
+    decl->data.model_decl.base_builtin_alias = base_builtin_alias;
+    decl->data.model_decl.base_builtin_fn = base_builtin_fn;
     **tail = decl;
     *tail = &decl->next;
 }

@@ -47,6 +47,21 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 		Type *it = parser_deduce_node_type(p, n->data.index.index);
 		if (object && object->kind == TYPE_TENSOR)
 			return parser_torch_make_type(p, TYPE_TENSOR, NULL);
+		if (object && object->kind == TYPE_NN_MODULE) {
+			if (n->data.index.object->type == NODE_VAR_REF) {
+				ASTNode *fd = parser_find_decl(p, n->data.index.object->data.var_ref.name);
+				if (fd && fd->type == NODE_VAR_DECL && fd->data.var_decl.model_elem_type)
+					return fd->data.var_decl.model_elem_type;
+			} else if (n->data.index.object->type == NODE_MEMBER_ACCESS &&
+			           n->data.index.object->data.member_access.object) {
+				Type *ot = parser_deduce_node_type(p, n->data.index.object->data.member_access.object);
+				if (ot && ot->kind == TYPE_NN_MODULE && ot->name) {
+					ASTNode *fd = parser_model_find_field(p, ot->name, n->data.index.object->data.member_access.member);
+					if (fd && fd->data.var_decl.model_elem_type) return fd->data.var_decl.model_elem_type;
+				}
+			}
+			return parser_torch_make_type(p, TYPE_NN_MODULE, NULL);
+		}
 		if (object && object->kind == TYPE_SIMD && it && it->kind == TYPE_SIMD)
 			return parser_simd_make_type(p, object->inner->kind, it->array_len, it->is_native_simd, 0);
 		if (object && (object->kind == TYPE_SLICE || object->kind == TYPE_ARRAY || object->kind == TYPE_VEC) &&
@@ -219,8 +234,26 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 			if (ot && ot->kind == TYPE_OPTIM && mem && !strcmp(mem, "step")) {
 				return parser_torch_make_type(p, TYPE_TENSOR, NULL);
 			}
-			if (ot && ot->kind == TYPE_NN_MODULE && mem && !strcmp(mem, "forward")) {
-				return parser_torch_make_type(p, TYPE_TENSOR, NULL);
+			if (ot && ot->kind == TYPE_NN_MODULE) {
+				if (mem && !strcmp(mem, "forward"))
+					return parser_torch_make_type(p, TYPE_TENSOR, NULL);
+				if (mem && (!strcmp(mem, "param_count") || !strcmp(mem, "child_count"))) {
+					Type *it = arena_alloc(p->arena, sizeof(Type));
+					it->kind = TYPE_I64;
+					return it;
+				}
+				if (mem && (!strcmp(mem, "save") || !strcmp(mem, "load") || !strcmp(mem, "load_base") ||
+				            !strcmp(mem, "train") || !strcmp(mem, "eval") || !strcmp(mem, "zero_grad") ||
+				            !strcmp(mem, "to"))) {
+					Type *vt = arena_alloc(p->arena, sizeof(Type));
+					vt->kind = TYPE_VOID;
+					return vt;
+				}
+			}
+			if (callee->data.member_access.object->type == NODE_MEMBER_ACCESS) {
+				Type *ct = parser_deduce_node_type(p, callee->data.member_access.object);
+				if (ct && ct->kind == TYPE_NN_MODULE)
+					return parser_torch_make_type(p, TYPE_TENSOR, NULL);
 			}
 		}
 	}
@@ -256,6 +289,25 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 					t->kind = TYPE_I32;
 					return t;
 				}
+			}
+			if (ot->kind == TYPE_NN_MODULE && n->data.member_access.member) {
+				const char *m = n->data.member_access.member;
+				if (!strcmp(m, "len")) {
+					Type *t = arena_alloc(p->arena, sizeof(Type));
+					t->kind = TYPE_I64;
+					return t;
+				}
+				if (!strcmp(m, "save") || !strcmp(m, "load") || !strcmp(m, "load_base") ||
+				    !strcmp(m, "train") || !strcmp(m, "eval") || !strcmp(m, "zero_grad") ||
+				    !strcmp(m, "param_count") || !strcmp(m, "child_count") ||
+				    !strcmp(m, "to") || !strcmp(m, "forward")) {
+					return NULL;
+				}
+				if (ot->name && parser_is_model_name(p, ot->name)) {
+					ASTNode *fd = parser_model_find_field(p, ot->name, m);
+					return (fd && fd->data_type) ? fd->data_type : NULL;
+				}
+				return parser_torch_make_type(p, TYPE_NN_MODULE, NULL);
 			}
 			if (ot->kind == TYPE_STRUCT && n->data.member_access.member) {
 				return parser_find_field_type(p, ot, n->data.member_access.member);

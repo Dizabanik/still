@@ -422,16 +422,27 @@ void emit_errdefers_lifo(BuildCtx *ctx) {
 }
 
 void emit_defers_down_to(BuildCtx *ctx, uint32_t min_depth) {
-    if (ctx->in_defer || (!ctx->defers && !ctx->task_scopes && !ctx->lock_guards && !ctx->infer_guards)) return;
+    if (ctx->in_defer || (!ctx->defers && !ctx->task_scopes && !ctx->lock_guards && !ctx->infer_guards && !ctx->hook_guards)) return;
     ctx->in_defer = 1;
     DeferEntry *de = ctx->defers;
     TaskScopeEntry *te = ctx->task_scopes;
     LockGuardEntry *lg = ctx->lock_guards;
     InferGuardEntry *ig = ctx->infer_guards;
+    HookGuardEntry *hg = ctx->hook_guards;
     while ((de && de->scope_depth >= min_depth) ||
            (te && te->scope_depth >= min_depth) ||
            (lg && lg->scope_depth >= min_depth) ||
-           (ig && ig->scope_depth >= min_depth)) {
+           (ig && ig->scope_depth >= min_depth) ||
+           (hg && hg->scope_depth >= min_depth)) {
+        if (hg && hg->scope_depth >= min_depth &&
+            (!de || hg->scope_depth >= de->scope_depth) &&
+            (!te || hg->scope_depth >= te->scope_depth) &&
+            (!lg || hg->scope_depth >= lg->scope_depth) &&
+            (!ig || hg->scope_depth >= ig->scope_depth)) {
+            torch_emit_hook_restore(ctx, hg);
+            hg = hg->next;
+            continue;
+        }
         if (ig && ig->scope_depth >= min_depth &&
             (!de || ig->scope_depth >= de->scope_depth) &&
             (!te || ig->scope_depth >= te->scope_depth) &&

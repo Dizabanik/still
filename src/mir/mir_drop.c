@@ -21,8 +21,12 @@ typedef enum {
 static int needs_drop(const MirModule *m, const MirFunc *fn, uint32_t id) {
     if (id >= fn->local_count) return 0;
     const MirLocal *l = &fn->locals[id];
-    if (l->is_ghost || l->is_global) return 0;
-    if (l->is_param && l->param_mode != MIR_MODE_TAKE) return 0;
+    if (l->is_ghost || l->is_global || l->is_ref_slot) return 0;
+    if (l->is_param && l->param_mode != MIR_MODE_TAKE) {
+        if (l->param_mode != MIR_MODE_MUT && mir_type_is_torch_handle(l->type))
+            return 1;
+        return 0;
+    }
     return mir_type_has_heap_drop(m, l->type);
 }
 

@@ -737,6 +737,298 @@ fn i32 main() {
     print("  [PASS] typed model metadata (i64/f64/f32/bool/str) + param/buffer/cache + safetensors + dtype override")
 
 
+def test_model_lists_and_dicts(still, tmp):
+    ckpt = os.path.join(tmp, "encoder.safetensors")
+    code = f"""
+import torch;
+import torch.nn as nn;
+import torch.nn.functional as F;
+import torch.optim as optim;
+
+model Block(u64 dim) {{
+    fc = nn.Linear(dim, dim);
+    forward(x) {{ return F.relu(fc(x)); }}
+}}
+
+model Encoder(u64 depth, u64 dim) {{
+    stem   = [nn.Linear(8, dim), nn.ReLU(), nn.LayerNorm(dim)];
+    blocks = [for i in 0..depth: Block(dim)];
+    heads  = {{ cls: nn.Linear(dim, 3), box: nn.Linear(dim, 4) }};
+
+    forward(x) {{
+        x = stem(x);
+        for (b in blocks) {{ x = b(x); }}
+        return heads.cls(x);
+    }}
+
+    tensor forward_box(tensor x) {{
+        x = stem(x);
+        for (b in blocks) {{ x = b(x); }}
+        return heads.box(x);
+    }}
+
+    i64 num_blocks() {{ return blocks.len; }}
+    tensor run_block0(tensor x) {{ return blocks[0](x); }}
+}}
+
+fn i32 main() {{
+    torch.manual_seed(11);
+    auto enc = Encoder(3, 6);
+    println("info={{enc.num_blocks()}},{{enc.param_count()}}");
+    auto x = torch.randn(4, 8);
+    auto cls_out = enc(x);
+    auto box_out = enc.forward_box(x);
+    auto b0 = enc.run_block0(torch.ones(2, 6));
+    println("shapes={{cls_out.size(0)}}x{{cls_out.size(1)}},{{box_out.size(0)}}x{{box_out.size(1)}},{{b0.size(1)}}");
+
+    auto opt = optim.AdamW(enc, lr: 5e-2);
+    auto y = torch.tensor([0, 1, 2, 1]);
+    f64 l0 = 0.0;
+    f64 l1 = 0.0;
+    for (step in 0..60) {{
+        auto loss = opt.step {{ F.cross_entropy(enc(x), y) }};
+        if (step == 0) {{ l0 = loss.item(); }}
+        l1 = loss.item();
+    }}
+    println("train={{l0}},{{l1}}");
+    enc.save("{ckpt}");
+    return 0;
+}}
+"""
+    out = compile_and_run(still, code, tmp, "model_lists_dicts")
+    kv = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+    # stem: Linear(8,6) (48+6=54) + LayerNorm(6) (6+6=12) = 66
+    # blocks: 3 * (6*6+6) = 126
+    # heads: cls (6*3+3=21) + box (6*4+4=28) = 49 -> total = 241
+    assert kv["info"] == "3,241", kv["info"]
+    assert kv["shapes"] == "4x3,4x4,6", kv["shapes"]
+    l0, l1 = map(float, kv["train"].split(","))
+    assert l1 < l0 * 0.25, f"Encoder did not train: {l0} -> {l1}"
+    st = load_file(ckpt)
+    expected_keys = {
+        "stem.0.weight", "stem.0.bias", "stem.2.weight", "stem.2.bias",
+        "blocks.0.fc.weight", "blocks.0.fc.bias",
+        "blocks.1.fc.weight", "blocks.1.fc.bias",
+        "blocks.2.fc.weight", "blocks.2.fc.bias",
+        "heads.cls.weight", "heads.cls.bias",
+        "heads.box.weight", "heads.box.bias",
+    }
+    assert set(st.keys()) == expected_keys, f"checkpoint keys mismatch: {set(st.keys()) ^ expected_keys}"
+    print(f"  [PASS] model Sequential/ModuleList/ModuleDict + PyTorch checkpoint keys ({l0:.4f} -> {l1:.4f})")
+
+
+def test_model_inheritance_and_override(still, tmp):
+    lin_ckpt = os.path.join(tmp, "base_lin.safetensors")
+    w = torch.tensor([[1.0, 2.0, 3.0, 4.0], [-1.0, 0.5, 1.5, -0.5], [2.0, -1.0, 0.0, 1.0]])
+    b = torch.tensor([0.25, -0.5, 0.75])
+    save_file({"weight": w, "bias": b}, lin_ckpt)
+
+    base_ckpt = os.path.join(tmp, "base_net.safetensors")
+    code = f"""
+import torch;
+import torch.nn as nn;
+import torch.nn.functional as F;
+
+model LoRALinear(u64 ins, u64 outs, u64 rank = 2) : nn.Linear(ins, outs) {{
+    down = nn.Linear(ins, rank, bias: false);
+    up   = nn.Linear(rank, outs, bias: false);
+
+    override forward(x) {{
+        return super.forward(x) + up(down(x));
+    }}
+
+    tensor base_only(tensor x) {{ return super.forward(x); }}
+}}
+
+model BaseNet(u64 dim = 4) {{
+    trunk = nn.Linear(4, dim);
+    fc    = nn.Linear(dim, 5);
+    forward(x) {{ return fc(F.relu(trunk(x))); }}
+    f32 tag() {{ return 42.0f32; }}
+}}
+
+model Finetune(u64 classes) : BaseNet(4) {{
+    override fc = nn.Linear(4, classes);
+}}
+
+fn i32 main() {{
+    torch.manual_seed(3);
+    auto lora = LoRALinear(4, 3, 2);
+    lora.load_base("{lin_ckpt}");
+    auto x = torch.tensor([[1.0, -1.0, 2.0, 0.5]]);
+    auto bo = lora.base_only(x);
+    auto lo = lora(x);
+    auto diff = (lo - bo).abs().sum().item();
+    println("lora_base={{bo[0][0].item()}},{{bo[0][1].item()}},{{bo[0][2].item()}},{{diff}}");
+
+    auto bn = BaseNet(4);
+    bn.save("{base_ckpt}");
+    auto ft = Finetune(2);
+    ft.load_base("{base_ckpt}");
+    auto ft_out = ft(x);
+    auto bn_out = bn(x);
+    println("ft={{ft_out.size(0)}}x{{ft_out.size(1)}},{{bn_out.size(1)}},{{ft.tag()}}");
+    return 0;
+}}
+"""
+    out = compile_and_run(still, code, tmp, "model_inheritance")
+    kv = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+    exp_bo = F.linear(torch.tensor([[1.0, -1.0, 2.0, 0.5]]), w, b)[0]
+    got_vals = [float(s) for s in kv["lora_base"].split(",")]
+    for i in range(3):
+        assert abs(got_vals[i] - float(exp_bo[i])) < 1e-5, (got_vals, exp_bo)
+    assert got_vals[3] > 1e-5, f"LoRA adapter should contribute non-zero delta, got {got_vals[3]}"
+    assert kv["ft"] == "1x2,5,42", kv["ft"]
+
+    # Negative override checks!
+    bad_cases = [
+        ("missing_override_method", """
+import torch; import torch.nn as nn;
+model M(u64 d) : nn.Linear(d, d) {
+    forward(x) { return x; }
+}
+fn i32 main() { return 0; }
+""", "without 'override'"),
+        ("missing_override_field", """
+import torch; import torch.nn as nn;
+model B() { fc = nn.Linear(4, 4); forward(x) { return fc(x); } }
+model D() : B() { fc = nn.Linear(4, 2); }
+fn i32 main() { return 0; }
+""", "without 'override'"),
+        ("misspelled_override_method", """
+import torch; import torch.nn as nn;
+model M(u64 d) : nn.Linear(d, d) {
+    override foward(x) { return x; }
+}
+fn i32 main() { return 0; }
+""", "no such method"),
+        ("bogus_override_field", """
+import torch; import torch.nn as nn;
+model B() { fc = nn.Linear(4, 4); forward(x) { return fc(x); } }
+model D() : B() { override nope = nn.Linear(4, 2); }
+fn i32 main() { return 0; }
+""", "no such field"),
+    ]
+    for name, src, needle in bad_cases:
+        p = os.path.join(tmp, f"{name}.wky")
+        with open(p, "w") as f:
+            f.write(src)
+        r = subprocess.run([still, "--emit-obj", "-o", os.path.join(tmp, f"{name}.o"), p],
+                           capture_output=True, text=True)
+        assert r.returncode != 0 and needle in (r.stdout + r.stderr), (name, r.returncode, r.stdout, r.stderr)
+    print("  [PASS] model inheritance (builtin nn.Linear + user BaseNet) + override/super/load_base + 4 negative checks")
+
+
+def test_scoped_hooks(still, tmp):
+    code = """
+import torch;
+import torch.nn as nn;
+import torch.nn.functional as F;
+
+model ConvNet() {
+    layer4 = nn.Conv2d(1, 2, 1, bias: false);
+    blocks = [for i in 0..3: nn.Linear(4, 4)];
+    forward(x) { return layer4(x); }
+    tensor run_blocks(tensor x) {
+        for (b in blocks) { x = b(x); }
+        return x;
+    }
+}
+
+fn tensor grad_cam(ConvNet net, tensor img, i64 label) {
+    auto feats = torch.zeros(0);
+    auto grads = torch.zeros(0);
+    hook after net.layer4 (x, out) { feats = out; }
+    hook grad  net.layer4 (g)      { grads = g; }
+
+    net(img)[0, label].sum().backward();
+    auto w = grads.mean(dim: [2, 3], keepdim: true);
+    return F.relu((w * feats).sum(dim: 1));
+}
+
+fn f64 tensor_hook_early_return(tensor x) {
+    {
+        hook grad x (g) { return g * 4.0; }
+        auto y = (x * 3.0).sum();
+        y.backward();
+        return x.grad.sum().item();
+    }
+}
+
+fn i32 main() {
+    torch.manual_seed(5);
+    auto net = ConvNet();
+    auto img = torch.ones(1, 1, 2, 2);
+    auto cam = grad_cam(net, img, 0);
+    println("cam={cam.size(0)}x{cam.size(1)}x{cam.size(2)},{cam.sum().item()}");
+
+    // Wildcard [*] hook capturing layer index and std()!
+    [3]f64 stats = {0.0, 0.0, 0.0};
+    {
+        hook after net.blocks[*] (i, x, out) {
+            stats[i] = out.std().item();
+        }
+        auto z = net.run_blocks(torch.randn(2, 4));
+        println("wc_z={z.size(1)}");
+    }
+    println("wc={stats[0] > 0.0},{stats[1] > 0.0},{stats[2] > 0.0}");
+
+    // Before/after replacement hooks MUST stop firing after scope exit!
+    auto lin = nn.Linear(2, 2, bias: false);
+    auto tx = torch.tensor([[1.0, 2.0]]);
+    auto base = lin(tx).sum().item();
+    f64 inside = 0.0;
+    {
+        hook before lin (inp) { return inp * 2.0; }
+        hook after  lin (inp, out) { return out * 3.0; }
+        inside = lin(tx).sum().item();
+    }
+    auto after_exit = lin(tx).sum().item();
+    println("rep={base},{inside},{after_exit}");
+
+    // Full backward hook (g_in, g_out) replacing input grad + tensor hook early-return cleanup!
+    auto x2 = torch.tensor([[1.0, 2.0]]);
+    x2.requires_grad_(1);
+    f64 g2_in = 0.0;
+    {
+        hook grad lin (g_in, g_out) {
+            g2_in = g_out.sum().item();
+            return g_in * 5.0;
+        }
+        auto l2 = lin(x2).sum();
+        l2.backward();
+    }
+    auto x2_ref = torch.tensor([[1.0, 2.0]]);
+    x2_ref.requires_grad_(1);
+    lin(x2_ref).sum().backward();
+    println("g2={g2_in},{x2.grad.sum().item()},{x2_ref.grad.sum().item()}");
+
+    // Tensor hook inside early return + verify it does NOT fire afterwards!
+    auto xt = torch.tensor([1.0, 2.0]);
+    xt.requires_grad_(1);
+    auto inside_t = tensor_hook_early_return(xt);
+    xt.zero_grad();
+    (xt * 3.0).sum().backward();
+    auto outside_t = xt.grad.sum().item();
+    println("thk={inside_t},{outside_t}");
+    return 0;
+}
+"""
+    out = compile_and_run(still, code, tmp, "scoped_hooks")
+    kv = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+    assert kv["cam"].startswith("1x2x2,"), kv["cam"]
+    assert kv["wc"] == "true,true,true", kv["wc"]
+    b, ins, aft = map(float, kv["rep"].split(","))
+    assert abs(ins - b * 6.0) < 1e-4, f"expected before*2 + after*3 = 6x: base={b} inside={ins}"
+    assert abs(aft - b) < 1e-5, f"hook leaked past scope exit: base={b} after={aft}"
+    g2_out, g2_scaled, g2_ref = map(float, kv["g2"].split(","))
+    assert abs(g2_out - 2.0) < 1e-5, f"expected g_out.sum()==2.0, got {g2_out}"
+    assert abs(g2_scaled - g2_ref * 5.0) < 1e-4, f"expected 5x scaled g_in: {g2_scaled} vs {g2_ref}"
+    in_t, out_t = map(float, kv["thk"].split(","))
+    assert abs(in_t - 24.0) < 1e-5 and abs(out_t - 6.0) < 1e-5, f"tensor hook mismatch: inside={in_t} outside={out_t}"
+    print("  [PASS] scoped hooks (before/after/grad/full-bwd/tensor/wildcard [*]/early-return cleanup + grad_cam)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--still", required=True)
@@ -752,6 +1044,9 @@ def main():
         test_devices_and_bf16(args.still, tmp)
         test_model_with_kernel_and_leak_stress(args.still, tmp)
         test_model_meta_and_buffers(args.still, tmp)
+        test_model_lists_and_dicts(args.still, tmp)
+        test_model_inheritance_and_override(args.still, tmp)
+        test_scoped_hooks(args.still, tmp)
     print("ALL PYTORCH INTEGRATION TESTS PASSED!")
 
 

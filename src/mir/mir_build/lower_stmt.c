@@ -9,6 +9,7 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         LocalBind *saved = ctx->binds;
         ErrDeferEntry *saved_ed = ctx->errdefers;
         DeferEntry *saved_d = ctx->defers;
+        HookGuardEntry *saved_hg = ctx->hook_guards;
         uint32_t depth = ++ctx->scope_depth;
         for (ASTNode *s = n->data.block.stmts; s; s = s->next) {
             lower_stmt(ctx, s);
@@ -29,6 +30,7 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         ctx->binds = saved;
         ctx->errdefers = saved_ed;
         ctx->defers = saved_d;
+        ctx->hook_guards = saved_hg;
         break;
     }
     case NODE_DEFER: {
@@ -1006,6 +1008,16 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                 ctx->task_scopes = saved_par_ts;
             }
         } else {
+            /* `for (b in blocks)` on a model ModuleList */
+            if (torch_try_lower_for_module_list(ctx, n, line)) {
+                emit_defers_down_to(ctx, depth);
+                if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                    emit_scope_drops_down_to(ctx, depth, line);
+                ctx->scope_depth--;
+                ctx->binds = saved;
+                ctx->defers = saved_d;
+                break;
+            }
             /* `for ([mut|take] [Type] elem in [mut|take] arr_or_slice_or_vec)` */
             int iter_mode = n->data.batch.iter_mode;
             MirPath cp;

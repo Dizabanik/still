@@ -355,8 +355,29 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					expr = sh;
 					continue;
 				}
-				// SIMD index-list shuffle: v[3, 2, 1, 0] or (a, b)[0, 4, 1, 5]
+				// Tensor multi-axis indexing: img[0, label] -> img[0][label]
 				if (p->cur.type == TOK_COMMA) {
+					Type *et = parser_deduce_node_type(p, expr);
+					if (et && et->kind == TYPE_TENSOR) {
+						ASTNode *cur_e = expr;
+						ASTNode *cur_i = idx;
+						for (;;) {
+							ASTNode *ix = arena_alloc(p->arena, sizeof(ASTNode));
+							ix->type = NODE_INDEX;
+							ix->line = p->prev.line;
+							ix->data.index.object = cur_e;
+							ix->data.index.index = cur_i;
+							ix->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+							cur_e = ix;
+							if (p->cur.type != TOK_COMMA) break;
+							parser_advance(p);
+							cur_i = parser_expr(p);
+						}
+						parser_consume(p, TOK_RBRACKET, "Expected ']' after tensor indices");
+						expr = cur_e;
+						continue;
+					}
+					// SIMD index-list shuffle: v[3, 2, 1, 0] or (a, b)[0, 4, 1, 5]
 					ASTNode *sh = arena_alloc(p->arena, sizeof(ASTNode));
 					sh->type = NODE_SIMD_SHUFFLE;
 					sh->line = p->cur.line;
@@ -613,10 +634,16 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						struct_name = recv_t->name;
 						is_method_call = 1;
 					} else {
-						char *mm = parser_qualified_name(p, recv_t->name, "__", method_name);
-						if (parser_fn_sig_known(p, mm)) {
-							struct_name = recv_t->name;
+						const char *owner = NULL;
+						if (parser_model_has_method(p, recv_t->name, method_name, &owner) && owner) {
+							struct_name = (char *)owner;
 							is_method_call = 1;
+						} else {
+							char *mm = parser_qualified_name(p, recv_t->name, "__", method_name);
+							if (parser_fn_sig_known(p, mm)) {
+								struct_name = recv_t->name;
+								is_method_call = 1;
+							}
 						}
 					}
 				}
@@ -807,7 +834,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                 expr = call;
                 continue;
             }
-            if (callee_type && callee_type->kind == TYPE_NN_MODULE) {
+            if (!is_method_call && callee_type && callee_type->kind == TYPE_NN_MODULE) {
                 if (callee_type->name && parser_is_model_name(p, callee_type->name)) {
                     char *fwd = parser_qualified_name(p, callee_type->name, "__", "forward");
                     ASTNode *fwd_callee = arena_alloc(p->arena, sizeof(ASTNode));

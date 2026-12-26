@@ -599,78 +599,601 @@ static uint32_t lower_torch_tensor_ctor(BuildCtx *ctx, ASTNode *args, uint32_t l
     return torch_emit_call(ctx, fnm, ret_ty, 5, ats, NULL, ls, line);
 }
 
+static uint32_t lower_torch_ns_call(BuildCtx *ctx, const char *full_ns, const char *fnm,
+                                    ASTNode *args, uint32_t line, int *handled);
+
+static ASTNode *find_model_field_in_chain(const BuildMod *bm, const TorchModelEntry *tm,
+                                          const char *name, const TorchModelEntry **owner_out) {
+    const TorchModelEntry *cur = tm;
+    int guard = 0;
+    while (cur && cur->decl && guard++ < 16) {
+        for (ASTNode *f = cur->decl->data.model_decl.fields; f; f = f->next) {
+            if (f->data.var_decl.name && !strcmp(f->data.var_decl.name, name)) {
+                if (owner_out) *owner_out = cur;
+                return f;
+            }
+        }
+        cur = cur->base;
+    }
+    (void)bm;
+    return NULL;
+}
+
+static ASTNode *find_model_param_in_chain(const TorchModelEntry *tm, const char *name) {
+    const TorchModelEntry *cur = tm;
+    int guard = 0;
+    while (cur && cur->decl && guard++ < 16) {
+        for (ASTNode *pr = cur->decl->data.model_decl.params; pr; pr = pr->next) {
+            if (pr->data.var_decl.name && !strcmp(pr->data.var_decl.name, name))
+                return pr;
+        }
+        cur = cur->base;
+    }
+    return NULL;
+}
+
+static int model_chain_has_field(const BuildMod *bm, const TorchModelEntry *tm, const char *name) {
+    if (!tm || !name) return 0;
+    if (tm->decl && tm->decl->data.model_decl.base_is_builtin) {
+        if (!strcmp(name, "weight") || !strcmp(name, "bias")) return 1;
+    }
+    return find_model_field_in_chain(bm, tm, name, NULL) != NULL;
+}
+
+static int base_has_field(const BuildMod *bm, const TorchModelEntry *tm, const char *name) {
+    if (!tm || !tm->decl || !name) return 0;
+    if (tm->decl->data.model_decl.base_is_builtin)
+        return !strcmp(name, "weight") || !strcmp(name, "bias");
+    if (tm->base) return model_chain_has_field(bm, tm->base, name);
+    return 0;
+}
+
+static const TorchModelEntry *find_method_owner_in_chain(const BuildMod *bm,
+                                                         const TorchModelEntry *tm,
+                                                         const char *method_name) {
+    const TorchModelEntry *cur = tm;
+    int guard = 0;
+    while (cur && cur->decl && guard++ < 16) {
+        char mnm[256];
+        snprintf(mnm, sizeof(mnm), "%s__%s", cur->name, method_name);
+        if (mir_find_func(bm->mod, mnm)) return cur;
+        cur = cur->base;
+    }
+    return NULL;
+}
+
+static int base_has_method(const BuildMod *bm, const TorchModelEntry *tm, const char *mname) {
+    if (!tm || !tm->decl || !mname) return 0;
+    if (tm->decl->data.model_decl.base_is_builtin)
+        return !strcmp(mname, "forward");
+    if (tm->base) return find_method_owner_in_chain(bm, tm->base, mname) != NULL;
+    return 0;
+}
+
+void torch_link_model_bases(BuildMod *bm) {
+    for (TorchModelEntry *tm = bm->torch_models; tm; tm = tm->next) {
+        ASTNode *md = tm->decl;
+        if (!md || !md->data.model_decl.base_name || md->data.model_decl.base_is_builtin) continue;
+        TorchModelEntry *b = torch_find_model(bm, md->data.model_decl.base_name);
+        if (!b) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "model '%s' inherits from unknown base model '%s'",
+                     tm->name, md->data.model_decl.base_name);
+            mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(md->line), tm->name, msg);
+            continue;
+        }
+        tm->base = b;
+    }
+    for (TorchModelEntry *tm = bm->torch_models; tm; tm = tm->next) {
+        ASTNode *md = tm->decl;
+        if (!md) continue;
+        /* Cycle detection */
+        TorchModelEntry *slow = tm, *fast = tm;
+        while (fast && fast->base && fast->base->base) {
+            slow = slow->base;
+            fast = fast->base->base;
+            if (slow == fast) {
+                mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(md->line), tm->name,
+                                       "cyclic model inheritance detected");
+                tm->base = NULL;
+                break;
+            }
+        }
+        int has_base = (md->data.model_decl.base_name != NULL);
+        for (ASTNode *f = md->data.model_decl.fields; f; f = f->next) {
+            const char *fnm = f->data.var_decl.name;
+            int exists = has_base && base_has_field(bm, tm, fnm);
+            if (exists && !f->data.var_decl.is_override) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "model '%s' shadows base field '%s' without 'override'",
+                         tm->name, fnm);
+                mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(f->line), tm->name, msg);
+            } else if (!exists && f->data.var_decl.is_override) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "model '%s' marks field '%s' as 'override', but base has no such field",
+                         tm->name, fnm);
+                mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(f->line), tm->name, msg);
+            }
+        }
+        for (ASTNode *m = md->data.model_decl.methods; m; m = m->next) {
+            if (m->type != NODE_FUNC_DECL || !m->data.func.name) continue;
+            const char *d = strstr(m->data.func.name, "__");
+            const char *mnm = d ? d + 2 : m->data.func.name;
+            int exists = has_base && base_has_method(bm, tm, mnm);
+            if (exists && !m->data.func.is_override) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "model '%s' shadows base method '%s' without 'override'",
+                         tm->name, mnm);
+                mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(m->line), tm->name, msg);
+            } else if (!exists && m->data.func.is_override) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "model '%s' marks method '%s' as 'override', but base has no such method",
+                         tm->name, mnm);
+                mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(m->line), tm->name, msg);
+            }
+        }
+    }
+    /* Pre-declare all model constructor signatures so any model ctor can call any other regardless of list order! */
+    for (TorchModelEntry *tm = bm->torch_models; tm; tm = tm->next) {
+        ASTNode *md = tm->decl;
+        if (!md) continue;
+        uint32_t line = resolve_src_line(md->line);
+        char ctor_name[192];
+        snprintf(ctor_name, sizeof(ctor_name), "%s__new", tm->name);
+        if (mir_find_func(bm->mod, ctor_name)) continue;
+        MirType *mod_ty = mir_type_torch_handle(bm->mod, MIR_TY_NN_MODULE, tm->name);
+        MirFunc *fn = mir_add_func(bm->mod, ctor_name, mod_ty, line);
+        for (ASTNode *pr = md->data.model_decl.params; pr; pr = pr->next) {
+            MirType *pty = lower_type_bm(bm, pr->data_type, line, ctor_name);
+            (void)mir_add_local(bm->mod, fn, pr->data.var_decl.name, pty, 1, MIR_MODE_COPY, (int)line);
+        }
+    }
+}
+
+void torch_emit_hook_restore(BuildCtx *ctx, HookGuardEntry *hg) {
+    if (!hg) return;
+    MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+    MirType *vt = mir_type_prim(ctx->mod, MIR_TY_VOID);
+    MirType *ats[1] = { pt };
+    uint32_t ls[1] = { hg->group_local };
+    torch_emit_call(ctx, "wky_hook_group_release", vt, 1, ats, NULL, ls, hg->line);
+}
+
+static void collect_hook_caps_rec(BuildCtx *ctx, ASTNode *n,
+                                  const char **cap_names, uint32_t *cap_ids, MirType **cap_tys, int *cap_cnt,
+                                  const char **excl, int *excl_cnt) {
+    if (!n) return;
+    switch (n->type) {
+    case NODE_VAR_REF: {
+        const char *nm = n->data.var_ref.name;
+        if (!nm) return;
+        for (int i = 0; i < *excl_cnt; ++i) if (!strcmp(excl[i], nm)) return;
+        for (int i = 0; i < *cap_cnt; ++i) if (!strcmp(cap_names[i], nm)) return;
+        uint32_t lid = lookup_local(ctx, nm);
+        if (lid != MIR_NO_LOCAL && lid < ctx->fn->local_count && *cap_cnt < 32) {
+            cap_names[*cap_cnt] = nm;
+            cap_ids[*cap_cnt] = lid;
+            cap_tys[*cap_cnt] = ctx->fn->locals[lid].type;
+            (*cap_cnt)++;
+        }
+        return;
+    }
+    case NODE_VAR_DECL:
+    case NODE_CONST_DECL:
+        collect_hook_caps_rec(ctx, n->data.var_decl.init, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        if (n->data.var_decl.name && *excl_cnt < 64) excl[(*excl_cnt)++] = n->data.var_decl.name;
+        return;
+    case NODE_BLOCK:
+    case NODE_UNSAFE_BLOCK:
+    case NODE_UNCHECKED_BLOCK: {
+        int saved_ex = *excl_cnt;
+        for (ASTNode *s = n->data.block.stmts; s; s = s->next)
+            collect_hook_caps_rec(ctx, s, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        *excl_cnt = saved_ex;
+        return;
+    }
+    case NODE_ASSIGN:
+        collect_hook_caps_rec(ctx, n->data.assign.target, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.assign.value, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_BINARY_OP:
+        collect_hook_caps_rec(ctx, n->data.bin_op.left, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.bin_op.right, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_TERNARY:
+        collect_hook_caps_rec(ctx, n->data.ternary.cond, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.ternary.then_expr, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.ternary.else_expr, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_CALL:
+        collect_hook_caps_rec(ctx, n->data.call.callee, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        for (ASTNode *a = n->data.call.args; a; a = a->next)
+            collect_hook_caps_rec(ctx, a, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_MEMBER_ACCESS:
+        collect_hook_caps_rec(ctx, n->data.member_access.object, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_INDEX:
+        collect_hook_caps_rec(ctx, n->data.index.object, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.index.index, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_DEREF:
+    case NODE_AMP:
+        collect_hook_caps_rec(ctx, n->data.deref.expr, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_CAST:
+        collect_hook_caps_rec(ctx, n->data.cast.val, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_RETURN:
+        collect_hook_caps_rec(ctx, n->data.ret_stmt.expr, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_IF:
+        collect_hook_caps_rec(ctx, n->data.if_stmt.cond, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.if_stmt.then_block, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.if_stmt.else_block, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_WHILE:
+        collect_hook_caps_rec(ctx, n->data.while_stmt.cond, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.while_stmt.body, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_STRUCT_LITERAL:
+        for (StructInitItem *it = n->data.struct_lit.items; it; it = it->next)
+            collect_hook_caps_rec(ctx, it->value, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_FOR: {
+        int saved_ex = *excl_cnt;
+        collect_hook_caps_rec(ctx, n->data.for_stmt.init, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.for_stmt.cond, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.for_stmt.step, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.for_stmt.body, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        *excl_cnt = saved_ex;
+        return;
+    }
+    case NODE_EIN:
+        collect_hook_caps_rec(ctx, n->data.ein_stmt.rhs1, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.ein_stmt.rhs2, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_STEP_BLOCK:
+        collect_hook_caps_rec(ctx, n->data.step_block.optim, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.step_block.body, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_INFER:
+        for (ASTNode *m = n->data.infer_stmt.models; m; m = m->next)
+            collect_hook_caps_rec(ctx, m, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        collect_hook_caps_rec(ctx, n->data.infer_stmt.body, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        return;
+    case NODE_BATCH: {
+        int saved_ex = *excl_cnt;
+        collect_hook_caps_rec(ctx, n->data.batch.collection, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        if (n->data.batch.iterator_var && *excl_cnt < 64) excl[(*excl_cnt)++] = n->data.batch.iterator_var;
+        collect_hook_caps_rec(ctx, n->data.batch.body, cap_names, cap_ids, cap_tys, cap_cnt, excl, excl_cnt);
+        *excl_cnt = saved_ex;
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+static void lower_hook_stmt(BuildCtx *ctx, ASTNode *n, uint32_t line) {
+    MirType *tt   = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+    MirType *mt   = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+    MirType *pt   = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+    MirType *i32t = mir_type_prim(ctx->mod, MIR_TY_I32);
+    MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
+    MirType *vt   = mir_type_prim(ctx->mod, MIR_TY_VOID);
+
+    int hkind = n->data.hook_stmt.hook_kind;
+    int is_wc = n->data.hook_stmt.is_wildcard;
+    int pc    = n->data.hook_stmt.param_count;
+    int tensor_arity = pc - (is_wc ? 1 : 0);
+    if (tensor_arity < 1) tensor_arity = 1;
+    if (tensor_arity > 2) tensor_arity = 2;
+
+    MirType *target_ty = deduce_ast_type(ctx, n->data.hook_stmt.target, line);
+    uint32_t target_loc = lower_expr(ctx, n->data.hook_stmt.target);
+    if (target_loc == MIR_NO_LOCAL) return;
+
+    const char *cap_names[32];
+    uint32_t cap_ids[32];
+    MirType *cap_tys[32];
+    int cap_cnt = 0;
+    const char *excl[64];
+    int excl_cnt = 0;
+    for (int i = 0; i < pc && excl_cnt < 64; ++i)
+        if (n->data.hook_stmt.params[i]) excl[excl_cnt++] = n->data.hook_stmt.params[i];
+    collect_hook_caps_rec(ctx, n->data.hook_stmt.body, cap_names, cap_ids, cap_tys, &cap_cnt, excl, &excl_cnt);
+
+    uint32_t hid = ++ctx->bm->hook_seq;
+    char env_sname[64];
+    snprintf(env_sname, sizeof(env_sname), "$$hook_env_%u", hid);
+    uint32_t env_ptr_loc = MIR_NO_LOCAL;
+    MirType *env_struct_ty = NULL;
+    if (cap_cnt > 0) {
+        MirField *efields = arena_alloc(ctx->arena, sizeof(*efields) * (size_t)cap_cnt);
+        for (int i = 0; i < cap_cnt; ++i) {
+            char fn[16];
+            snprintf(fn, sizeof(fn), "c%d", i);
+            efields[i] = (MirField){ .name = arena_strdup(ctx->arena, fn), .type = pt, .line = line };
+        }
+        (void)mir_add_struct(ctx->mod, env_sname, 0, 0, efields, (uint32_t)cap_cnt);
+        env_struct_ty = mir_type_struct(ctx->mod, env_sname, 0);
+        uint32_t env_loc = new_temp(ctx, env_struct_ty, line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_CONST_NULL, .line = line, .dst_local = env_loc, .is_static_origin = 1
+        });
+        for (int i = 0; i < cap_cnt; ++i) {
+            uint32_t addr_t = new_temp(ctx, pt, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = addr_t,
+                .has_src_path = 1, .src_path = mir_path_local(cap_ids[i]),
+                .address_of_storage = 1
+            });
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(env_loc), (uint32_t)i),
+                .has_src_path = 1, .src_path = mir_path_local(addr_t), .has_dst_overwrite = 1
+            });
+        }
+        env_ptr_loc = new_temp(ctx, pt, line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = env_ptr_loc,
+            .has_src_path = 1, .src_path = mir_path_local(env_loc),
+            .address_of_storage = 1
+        });
+    } else {
+        env_ptr_loc = emit_null_ptr(ctx, line);
+    }
+
+    char hfname[64];
+    snprintf(hfname, sizeof(hfname), "__wky_hook_%u", hid);
+    MirFunc *hfn = mir_add_func(ctx->mod, hfname, tt, line);
+    uint32_t p_env = mir_add_local(ctx->mod, hfn, "env", pt, 1, MIR_MODE_COPY, (int)line);
+    uint32_t p_idx = mir_add_local(ctx->mod, hfn, "idx", i64t, 1, MIR_MODE_COPY, (int)line);
+    uint32_t p_t0  = mir_add_local(ctx->mod, hfn, "t0", tt, 1, MIR_MODE_COPY, (int)line);
+    uint32_t p_t1  = (tensor_arity == 2) ? mir_add_local(ctx->mod, hfn, "t1", tt, 1, MIR_MODE_COPY, (int)line) : MIR_NO_LOCAL;
+
+    BuildCtx hctx = {
+        .arena = ctx->arena, .bm = ctx->bm, .mod = ctx->mod, .fn = hfn,
+        .diags = ctx->diags, .module_name = ctx->module_name,
+        .active_model = ctx->active_model, .in_unsafe = 1
+    };
+    hctx.cur_bb = mir_add_block(ctx->mod, hfn, "entry");
+    if (is_wc) {
+        bind_local(&hctx, n->data.hook_stmt.params[0], p_idx);
+        bind_local(&hctx, n->data.hook_stmt.params[1], p_t0);
+        if (tensor_arity == 2 && p_t1 != MIR_NO_LOCAL) bind_local(&hctx, n->data.hook_stmt.params[2], p_t1);
+    } else {
+        bind_local(&hctx, n->data.hook_stmt.params[0], p_t0);
+        if (tensor_arity == 2 && p_t1 != MIR_NO_LOCAL) bind_local(&hctx, n->data.hook_stmt.params[1], p_t1);
+    }
+    if (cap_cnt > 0 && env_struct_ty) {
+        MirType *ep_ty = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+        ep_ty->inner = env_struct_ty;
+        hfn->locals[p_env].type = ep_ty;
+        for (int i = 0; i < cap_cnt; ++i) {
+            uint32_t cp = new_temp(&hctx, pt, line);
+            MirPath fp = mir_path_field(ctx->arena, mir_path_deref(ctx->arena, mir_path_local(p_env)), (uint32_t)i);
+            mir_emit(ctx->mod, hfn, hctx.cur_bb, (MirInst){
+                .op = MIR_OP_LOAD, .line = line, .dst_local = cp, .has_src_path = 1, .src_path = fp
+            });
+            uint32_t cap_l = mir_add_local(ctx->mod, hfn, cap_names[i], cap_tys[i], 0, MIR_MODE_MUT, (int)line);
+            hfn->locals[cap_l].is_ref_slot = 1;
+            mir_emit(ctx->mod, hfn, hctx.cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = cap_l,
+                .has_src_path = 1, .src_path = mir_path_local(cp)
+            });
+            bind_local(&hctx, cap_names[i], cap_l);
+        }
+    }
+    lower_stmt(&hctx, n->data.hook_stmt.body);
+    if (hfn->blocks[hctx.cur_bb].term.kind == MIR_TERM_NONE) {
+        uint32_t nul = emit_null_tensor(&hctx, line);
+        hfn->blocks[hctx.cur_bb].term = (MirTerm){
+            .kind = MIR_TERM_RET, .line = line, .has_ret_path = 1, .ret_path = mir_path_local(nul)
+        };
+    }
+
+    uint32_t fn_ptr_loc = new_temp(ctx, pt, line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_FUNC_ADDR, .line = line, .dst_local = fn_ptr_loc, .callee_name = hfn->name
+    });
+    uint32_t hg_loc = torch_emit_call(ctx, "wky_hook_group_new", pt, 0, NULL, NULL, NULL, line);
+    if (target_ty && target_ty->kind == MIR_TY_TENSOR) {
+        if (hkind != 2 || is_wc || tensor_arity != 1) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "tensor hooks only support 'hook grad t (g) { ... }'");
+            return;
+        }
+        MirType *ats[5] = { pt, tt, i64t, pt, pt };
+        uint32_t ls[5] = { hg_loc, target_loc, emit_i64(ctx, 0, line), fn_ptr_loc, env_ptr_loc };
+        torch_emit_call(ctx, "wky_hook_group_add_tensor_hook", vt, 5, ats, NULL, ls, line);
+    } else if (is_wc) {
+        MirType *cats[1] = { mt }; uint32_t cls[1] = { target_loc };
+        uint32_t cnt_l = torch_emit_call(ctx, "wky_module_child_count", i64t, 1, cats, NULL, cls, line);
+        uint32_t idx_l = emit_i64(ctx, 0, line);
+        uint32_t hdr = mir_add_block(ctx->mod, ctx->fn, "hk_hdr");
+        uint32_t body_bb = mir_add_block(ctx->mod, ctx->fn, "hk_body");
+        uint32_t done_bb = mir_add_block(ctx->mod, ctx->fn, "hk_done");
+        ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+        ctx->cur_bb = hdr;
+        uint32_t cond = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+        mir_emit(ctx->mod, ctx->fn, hdr, (MirInst){
+            .op = MIR_OP_CMP, .sub_op = MIR_CMP_LT, .line = line, .dst_local = cond,
+            .has_src_path = 1, .src_path = mir_path_local(idx_l),
+            .has_src2_path = 1, .src2_path = mir_path_local(cnt_l)
+        });
+        ctx->fn->blocks[hdr].term = (MirTerm){
+            .kind = MIR_TERM_COND_BR, .line = line, .cond_local = cond, .target = body_bb, .else_target = done_bb
+        };
+        ctx->cur_bb = body_bb;
+        MirType *gats[2] = { mt, i64t }; uint32_t gls[2] = { target_loc, idx_l };
+        uint32_t ch = torch_emit_call(ctx, "wky_module_get_child_at", mt, 2, gats, NULL, gls, line);
+        MirType *ats[7] = { pt, mt, i32t, i32t, i64t, pt, pt };
+        uint32_t ls[7] = { hg_loc, ch, emit_i32(ctx, hkind, line), emit_i32(ctx, tensor_arity, line), idx_l, fn_ptr_loc, env_ptr_loc };
+        torch_emit_call(ctx, "wky_hook_group_add_module_hook", vt, 7, ats, NULL, ls, line);
+        uint32_t one = emit_i64(ctx, 1, line);
+        uint32_t nxt = new_temp(ctx, i64t, line);
+        mir_emit(ctx->mod, ctx->fn, body_bb, (MirInst){
+            .op = MIR_OP_WRAP_BINOP, .sub_op = MIR_BIN_ADD, .line = line, .dst_local = nxt,
+            .has_src_path = 1, .src_path = mir_path_local(idx_l),
+            .has_src2_path = 1, .src2_path = mir_path_local(one)
+        });
+        mir_emit(ctx->mod, ctx->fn, body_bb, (MirInst){
+            .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+            .has_dst_path = 1, .dst_path = mir_path_local(idx_l),
+            .has_src_path = 1, .src_path = mir_path_local(nxt), .has_dst_overwrite = 1
+        });
+        ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+        ctx->cur_bb = done_bb;
+    } else {
+        MirType *ats[7] = { pt, mt, i32t, i32t, i64t, pt, pt };
+        uint32_t ls[7] = { hg_loc, target_loc, emit_i32(ctx, hkind, line), emit_i32(ctx, tensor_arity, line),
+                           emit_i64(ctx, 0, line), fn_ptr_loc, env_ptr_loc };
+        torch_emit_call(ctx, "wky_hook_group_add_module_hook", vt, 7, ats, NULL, ls, line);
+    }
+
+    HookGuardEntry *hg = arena_alloc(ctx->arena, sizeof(*hg));
+    hg->group_local = hg_loc;
+    hg->scope_depth = ctx->scope_depth;
+    hg->line = line;
+    hg->next = ctx->hook_guards;
+    ctx->hook_guards = hg;
+}
+
+int torch_try_lower_for_module_list(BuildCtx *ctx, ASTNode *n, uint32_t line) {
+    if (!n || n->type != NODE_BATCH || !n->data.batch.collection) return 0;
+    MirType *ct = deduce_ast_type(ctx, n->data.batch.collection, line);
+    if (!ct || ct->kind != MIR_TY_NN_MODULE) return 0;
+    MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+    MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
+    uint32_t col_l = lower_expr_as(ctx, n->data.batch.collection, mt);
+    MirType *cats[1] = { mt }; uint32_t cls[1] = { col_l };
+    uint32_t len_l = torch_emit_call(ctx, "wky_module_child_count", i64t, 1, cats, NULL, cls, line);
+    uint32_t idx_l = emit_i64(ctx, 0, line);
+    uint32_t hdr = mir_add_block(ctx->mod, ctx->fn, "ml_hdr");
+    uint32_t body_bb = mir_add_block(ctx->mod, ctx->fn, "ml_body");
+    uint32_t step_bb = mir_add_block(ctx->mod, ctx->fn, "ml_step");
+    uint32_t done_bb = mir_add_block(ctx->mod, ctx->fn, "ml_done");
+    ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+    ctx->cur_bb = hdr;
+    uint32_t cond = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+    mir_emit(ctx->mod, ctx->fn, hdr, (MirInst){
+        .op = MIR_OP_CMP, .sub_op = MIR_CMP_LT, .line = line, .dst_local = cond,
+        .has_src_path = 1, .src_path = mir_path_local(idx_l),
+        .has_src2_path = 1, .src2_path = mir_path_local(len_l)
+    });
+    ctx->fn->blocks[hdr].term = (MirTerm){
+        .kind = MIR_TERM_COND_BR, .line = line, .cond_local = cond, .target = body_bb, .else_target = done_bb
+    };
+    int old_loop = ctx->has_loop;
+    uint32_t old_b = ctx->break_bb, old_c = ctx->continue_bb, old_ld = ctx->loop_scope_depth;
+    ctx->has_loop = 1; ctx->break_bb = done_bb; ctx->continue_bb = step_bb;
+    ctx->loop_scope_depth = ctx->scope_depth + 1;
+    ctx->cur_bb = body_bb;
+    uint32_t body_depth = ++ctx->scope_depth;
+    LocalBind *saved_b = ctx->binds;
+    if (n->data.batch.iterator_var) {
+        MirType *ety = n->data.batch.iter_type ? lower_type(ctx, n->data.batch.iter_type, line) : mt;
+        MirType *gats[2] = { mt, i64t }; uint32_t gls[2] = { col_l, idx_l };
+        uint32_t el = torch_emit_call(ctx, "wky_module_get_child_at", ety, 2, gats, NULL, gls, line);
+        bind_local(ctx, n->data.batch.iterator_var, el);
+    }
+    lower_stmt(ctx, n->data.batch.body);
+    if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+        emit_defers_down_to(ctx, body_depth);
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+            emit_scope_drops_down_to(ctx, body_depth, line);
+        ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = step_bb };
+    }
+    ctx->binds = saved_b;
+    ctx->scope_depth--;
+    ctx->cur_bb = step_bb;
+    uint32_t one = emit_i64(ctx, 1, line);
+    uint32_t nxt = new_temp(ctx, i64t, line);
+    mir_emit(ctx->mod, ctx->fn, step_bb, (MirInst){
+        .op = MIR_OP_WRAP_BINOP, .sub_op = MIR_BIN_ADD, .line = line, .dst_local = nxt,
+        .has_src_path = 1, .src_path = mir_path_local(idx_l),
+        .has_src2_path = 1, .src2_path = mir_path_local(one)
+    });
+    mir_emit(ctx->mod, ctx->fn, step_bb, (MirInst){
+        .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+        .has_dst_path = 1, .dst_path = mir_path_local(idx_l),
+        .has_src_path = 1, .src_path = mir_path_local(nxt), .has_dst_overwrite = 1
+    });
+    ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+    ctx->has_loop = old_loop; ctx->break_bb = old_b; ctx->continue_bb = old_c;
+    ctx->loop_scope_depth = old_ld;
+    ctx->cur_bb = done_bb;
+    return 1;
+}
+
+static uint32_t emit_model_ctor_call(BuildCtx *ctx, const TorchModelEntry *tm,
+                                     ASTNode *args, uint32_t line) {
+    char ctor_name[192];
+    snprintf(ctor_name, sizeof(ctor_name), "%s__new", tm->name);
+    MirFunc *ctor = mir_find_func(ctx->mod, ctor_name);
+    if (!ctor) return MIR_NO_LOCAL;
+    uint32_t pc = ctor->param_count;
+    uint32_t *arg_locs = pc ? arena_alloc(ctx->arena, sizeof(*arg_locs) * pc) : NULL;
+    MirType **arg_tys = pc ? arena_alloc(ctx->arena, sizeof(*arg_tys) * pc) : NULL;
+    uint32_t pi = 0;
+    for (ASTNode *pr = tm->decl->data.model_decl.params; pr && pi < pc; pr = pr->next, ++pi) {
+        ASTNode *supplied = find_named_arg(args, pr->data.var_decl.name);
+        if (!supplied) supplied = find_pos_arg(args, (int)pi);
+        if (!supplied) supplied = pr->data.var_decl.default_expr;
+        if (!supplied) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "missing required model constructor argument");
+            return MIR_NO_LOCAL;
+        }
+        arg_tys[pi] = ctor->params[pi].type;
+        arg_locs[pi] = lower_expr_as(ctx, supplied, arg_tys[pi]);
+    }
+    return torch_emit_call(ctx, ctor_name, ctor->ret_type, pc, arg_tys, NULL, arg_locs, line);
+}
+
 int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, uint32_t *out_id) {
     if (!ctx->active_model || !name) return 0;
-    ASTNode *md = ctx->active_model->decl;
     uint32_t self_id = lookup_local(ctx, "self");
     if (self_id == MIR_NO_LOCAL) return 0;
+    if (!strcmp(name, "super") && ctx->active_model->decl &&
+        ctx->active_model->decl->data.model_decl.base_name) {
+        *out_id = self_id;
+        return 1;
+    }
     MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
     MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
     MirType *i32t = mir_type_prim(ctx->mod, MIR_TY_I32);
     MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
     MirType *f64t = mir_type_prim(ctx->mod, MIR_TY_F64);
     MirType *boolt = mir_type_prim(ctx->mod, MIR_TY_BOOL);
-    for (ASTNode *f = md->data.model_decl.fields; f; f = f->next) {
-        if (f->data.var_decl.name && !strcmp(f->data.var_decl.name, name)) {
-            int fk = f->data.var_decl.model_field_kind;
-            MirType *ft = f->data_type ? lower_type(ctx, f->data_type, line)
-                                       : mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
-            MirType *ats[2] = { mt, pt };
-            uint32_t ls[2] = { self_id, emit_cstr(ctx, name, line) };
-            const char *fnm = (fk == 2) ? "wky_module_get_buffer"
-                            : (fk == 3) ? "wky_module_get_cache"
-                            : (fk == 1 || ft->kind == MIR_TY_TENSOR) ? "wky_module_get_param"
-                            : "wky_module_get_submodule";
-            *out_id = torch_emit_call(ctx, fnm, ft, 2, ats, NULL, ls, line);
+    ASTNode *f = find_model_field_in_chain(ctx->bm, ctx->active_model, name, NULL);
+    if (f) {
+        int fk = f->data.var_decl.model_field_kind;
+        MirType *ft = f->data_type ? lower_type(ctx, f->data_type, line) : mt;
+        MirType *ats[2] = { mt, pt };
+        uint32_t ls[2] = { self_id, emit_cstr(ctx, name, line) };
+        const char *fnm = (fk == 2) ? "wky_module_get_buffer"
+                        : (fk == 3) ? "wky_module_get_cache"
+                        : (fk == 1 || ft->kind == MIR_TY_TENSOR) ? "wky_module_get_param"
+                        : "wky_module_get_submodule";
+        *out_id = torch_emit_call(ctx, fnm, ft, 2, ats, NULL, ls, line);
+        return 1;
+    }
+    ASTNode *pr = find_model_param_in_chain(ctx->active_model, name);
+    if (pr) {
+        MirType *ats[2] = { mt, pt };
+        uint32_t ls[2] = { self_id, emit_cstr(ctx, name, line) };
+        MirType *pty = lower_type(ctx, pr->data_type, line);
+        if (pty->kind == MIR_TY_BOOL) {
+            uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_bool", i32t, 2, ats, NULL, ls, line);
+            *out_id = ensure_bool(ctx, raw, line);
             return 1;
         }
-    }
-    for (ASTNode *pr = md->data.model_decl.params; pr; pr = pr->next) {
-        if (pr->data.var_decl.name && !strcmp(pr->data.var_decl.name, name)) {
-            MirType *ats[2] = { mt, pt };
-            uint32_t ls[2] = { self_id, emit_cstr(ctx, name, line) };
-            MirType *pty = lower_type(ctx, pr->data_type, line);
-            if (pty->kind == MIR_TY_BOOL) {
-                uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_bool", i32t, 2, ats, NULL, ls, line);
-                *out_id = ensure_bool(ctx, raw, line);
-                return 1;
-            }
-            if (is_float_type(pty)) {
-                uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_f64", f64t, 2, ats, NULL, ls, line);
-                if (pty->kind != MIR_TY_F64) {
-                    uint32_t c = new_temp(ctx, pty, line);
-                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                        .op = MIR_OP_CAST, .line = line, .dst_local = c, .cast_type = pty,
-                        .has_src_path = 1, .src_path = mir_path_local(raw)
-                    });
-                    *out_id = c;
-                } else {
-                    *out_id = raw;
-                }
-                return 1;
-            }
-            if (is_byte_slice_type(pty) ||
-                (pty->kind == MIR_TY_RAW_PTR && pty->inner &&
-                 (pty->inner->kind == MIR_TY_U8 || pty->inner->kind == MIR_TY_I8 || pty->inner->kind == MIR_TY_CHAR))) {
-                uint32_t sp = torch_emit_call(ctx, "wky_module_get_meta_str", pt, 2, ats, NULL, ls, line);
-                if (pty->kind == MIR_TY_RAW_PTR) {
-                    *out_id = sp;
-                    return 1;
-                }
-                uint32_t sl = torch_emit_call(ctx, "wky_module_get_meta_str_len", i64t, 2, ats, NULL, ls, line);
-                uint32_t out_s = new_temp(ctx, pty, line);
-                MirCallArg *margs = arena_alloc(ctx->arena, sizeof(*margs) * 2);
-                margs[0] = (MirCallArg){ .path = mir_path_local(sp), .mode = MIR_MODE_COPY };
-                margs[1] = (MirCallArg){ .path = mir_path_local(sl), .mode = MIR_MODE_COPY };
-                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                    .op = MIR_OP_INTRINSIC, .line = line, .dst_local = out_s,
-                    .callee_name = "__wky_make_slice", .args = margs, .arg_count = 2
-                });
-                *out_id = out_s;
-                return 1;
-            }
-            uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_i64", i64t, 2, ats, NULL, ls, line);
-            if (pty->kind != MIR_TY_I64) {
+        if (is_float_type(pty)) {
+            uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_f64", f64t, 2, ats, NULL, ls, line);
+            if (pty->kind != MIR_TY_F64) {
                 uint32_t c = new_temp(ctx, pty, line);
                 mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                     .op = MIR_OP_CAST, .line = line, .dst_local = c, .cast_type = pty,
@@ -682,6 +1205,38 @@ int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, ui
             }
             return 1;
         }
+        if (is_byte_slice_type(pty) ||
+            (pty->kind == MIR_TY_RAW_PTR && pty->inner &&
+             (pty->inner->kind == MIR_TY_U8 || pty->inner->kind == MIR_TY_I8 || pty->inner->kind == MIR_TY_CHAR))) {
+            uint32_t sp = torch_emit_call(ctx, "wky_module_get_meta_str", pt, 2, ats, NULL, ls, line);
+            if (pty->kind == MIR_TY_RAW_PTR) {
+                *out_id = sp;
+                return 1;
+            }
+            uint32_t sl = torch_emit_call(ctx, "wky_module_get_meta_str_len", i64t, 2, ats, NULL, ls, line);
+            uint32_t out_s = new_temp(ctx, pty, line);
+            MirCallArg *margs = arena_alloc(ctx->arena, sizeof(*margs) * 2);
+            margs[0] = (MirCallArg){ .path = mir_path_local(sp), .mode = MIR_MODE_COPY };
+            margs[1] = (MirCallArg){ .path = mir_path_local(sl), .mode = MIR_MODE_COPY };
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_INTRINSIC, .line = line, .dst_local = out_s,
+                .callee_name = "__wky_make_slice", .args = margs, .arg_count = 2
+            });
+            *out_id = out_s;
+            return 1;
+        }
+        uint32_t raw = torch_emit_call(ctx, "wky_module_get_meta_i64", i64t, 2, ats, NULL, ls, line);
+        if (pty->kind != MIR_TY_I64) {
+            uint32_t c = new_temp(ctx, pty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CAST, .line = line, .dst_local = c, .cast_type = pty,
+                .has_src_path = 1, .src_path = mir_path_local(raw)
+            });
+            *out_id = c;
+        } else {
+            *out_id = raw;
+        }
+        return 1;
     }
     if (!strcmp(name, "training")) {
         MirType *ats[1] = { mt };
@@ -699,38 +1254,35 @@ int torch_try_lower_model_assign(BuildCtx *ctx, ASTNode *target, ASTNode *value,
         return 0;
     const char *name = target->data.var_ref.name;
     if (lookup_local(ctx, name) != MIR_NO_LOCAL) return 0;
-    ASTNode *md = ctx->active_model->decl;
-    for (ASTNode *f = md->data.model_decl.fields; f; f = f->next) {
-        if (!f->data.var_decl.name || strcmp(f->data.var_decl.name, name) != 0) continue;
-        int fk = f->data.var_decl.model_field_kind;
-        if (fk == 2 || fk == 3) {
-            uint32_t self_id = lookup_local(ctx, "self");
-            MirType *tt = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
-            MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
-            MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
-            MirType *vt = mir_type_prim(ctx->mod, MIR_TY_VOID);
-            uint32_t val = lower_expr_as(ctx, value, tt);
-            if (val == MIR_NO_LOCAL) return 1;
-            MirType *ats[3] = { mt, pt, tt };
-            uint32_t ls[3] = { self_id, emit_cstr(ctx, name, line), val };
-            torch_emit_call(ctx, fk == 2 ? "wky_module_set_buffer" : "wky_module_set_cache",
-                            vt, 3, ats, NULL, ls, line);
-            return 1;
-        }
-        if (fk == 1 || (f->data_type && f->data_type->kind == TYPE_TENSOR)) {
-            char msg[192];
-            snprintf(msg, sizeof(msg),
-                     "cannot assign to model param '%s' in method; only 'buffer' and 'cache' fields may be reassigned",
-                     name);
-            mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name, msg);
-            return 1;
-        }
+    ASTNode *f = find_model_field_in_chain(ctx->bm, ctx->active_model, name, NULL);
+    if (!f) return 0;
+    int fk = f->data.var_decl.model_field_kind;
+    if (fk == 2 || fk == 3) {
+        uint32_t self_id = lookup_local(ctx, "self");
+        MirType *tt = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+        MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+        MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+        MirType *vt = mir_type_prim(ctx->mod, MIR_TY_VOID);
+        uint32_t val = lower_expr_as(ctx, value, tt);
+        if (val == MIR_NO_LOCAL) return 1;
+        MirType *ats[3] = { mt, pt, tt };
+        uint32_t ls[3] = { self_id, emit_cstr(ctx, name, line), val };
+        torch_emit_call(ctx, fk == 2 ? "wky_module_set_buffer" : "wky_module_set_cache",
+                        vt, 3, ats, NULL, ls, line);
+        return 1;
+    }
+    if (fk == 1 || (f->data_type && f->data_type->kind == TYPE_TENSOR)) {
         char msg[192];
-        snprintf(msg, sizeof(msg), "cannot reassign model submodule field '%s' in method", name);
+        snprintf(msg, sizeof(msg),
+                 "cannot assign to model param '%s' in method; only 'buffer' and 'cache' fields may be reassigned",
+                 name);
         mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name, msg);
         return 1;
     }
-    return 0;
+    char msg[192];
+    snprintf(msg, sizeof(msg), "cannot reassign model submodule field '%s' in method", name);
+    mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name, msg);
+    return 1;
 }
 
 void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList *diags) {
@@ -739,21 +1291,46 @@ void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList 
     char ctor_name[192];
     snprintf(ctor_name, sizeof(ctor_name), "%s__new", tm->name);
     MirType *mod_ty = mir_type_torch_handle(bm->mod, MIR_TY_NN_MODULE, tm->name);
-    MirFunc *fn = mir_add_func(bm->mod, ctor_name, mod_ty, line);
+    MirFunc *fn = mir_find_func(bm->mod, ctor_name);
     BuildCtx ctx = { .arena = bm->arena, .bm = bm, .mod = bm->mod, .fn = fn, .diags = diags,
                      .module_name = md->module_name };
-    for (ASTNode *pr = md->data.model_decl.params; pr; pr = pr->next) {
-        MirType *pty = lower_type_bm(bm, pr->data_type, line, ctor_name);
-        uint32_t pid = mir_add_local(bm->mod, fn, pr->data.var_decl.name, pty, 1, MIR_MODE_COPY, (int)line);
-        bind_local(&ctx, pr->data.var_decl.name, pid);
+    if (!fn) {
+        fn = mir_add_func(bm->mod, ctor_name, mod_ty, line);
+        ctx.fn = fn;
+        for (ASTNode *pr = md->data.model_decl.params; pr; pr = pr->next) {
+            MirType *pty = lower_type_bm(bm, pr->data_type, line, ctor_name);
+            uint32_t pid = mir_add_local(bm->mod, fn, pr->data.var_decl.name, pty, 1, MIR_MODE_COPY, (int)line);
+            bind_local(&ctx, pr->data.var_decl.name, pid);
+        }
+    } else {
+        uint32_t pi = 0;
+        for (ASTNode *pr = md->data.model_decl.params; pr && pi < fn->param_count; pr = pr->next, ++pi)
+            bind_local(&ctx, pr->data.var_decl.name, pi);
     }
     ctx.cur_bb = mir_add_block(bm->mod, fn, "entry");
-    uint32_t self_id = torch_emit_call(&ctx, "wky_module_new", mod_ty, 0, NULL, NULL, NULL, line);
     MirType *pt = mir_type_prim(bm->mod, MIR_TY_RAW_PTR);
     MirType *i32t = mir_type_prim(bm->mod, MIR_TY_I32);
     MirType *i64t = mir_type_prim(bm->mod, MIR_TY_I64);
     MirType *f64t = mir_type_prim(bm->mod, MIR_TY_F64);
     MirType *vt = mir_type_prim(bm->mod, MIR_TY_VOID);
+    uint32_t self_id = MIR_NO_LOCAL;
+    if (md->data.model_decl.base_is_builtin) {
+        const char *full_ns = torch_resolve_alias(bm, md->data.model_decl.base_builtin_alias);
+        if (!full_ns) full_ns = "torch.nn";
+        int handled = 0;
+        self_id = lower_torch_ns_call(&ctx, full_ns, md->data.model_decl.base_builtin_fn,
+                                      md->data.model_decl.base_args, line, &handled);
+        if (!handled || self_id == MIR_NO_LOCAL) {
+            mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, line, ctor_name,
+                                   "unknown built-in base model in inheritance clause");
+            return;
+        }
+    } else if (tm->base) {
+        self_id = emit_model_ctor_call(&ctx, tm->base, md->data.model_decl.base_args, line);
+        if (self_id == MIR_NO_LOCAL) return;
+    } else {
+        self_id = torch_emit_call(&ctx, "wky_module_new", mod_ty, 0, NULL, NULL, NULL, line);
+    }
     for (ASTNode *pr = md->data.model_decl.params; pr; pr = pr->next) {
         uint32_t pid = lookup_local(&ctx, pr->data.var_decl.name);
         MirType *pty = fn->locals[pid].type;
@@ -817,10 +1394,104 @@ void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList 
         }
     }
     for (ASTNode *f = md->data.model_decl.fields; f; f = f->next) {
+        int fk = f->data.var_decl.model_field_kind;
+        if (f->data.var_decl.is_override) {
+            MirType *oats[2] = { mod_ty, pt };
+            uint32_t ols[2] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line) };
+            torch_emit_call(&ctx, "wky_module_mark_overridden", vt, 2, oats, NULL, ols, line);
+        }
+        MirType *sub_mod_ty = mir_type_torch_handle(bm->mod, MIR_TY_NN_MODULE, NULL);
+        if (fk == 4 && f->data.var_decl.init && f->data.var_decl.init->type == NODE_STRUCT_LITERAL) {
+            uint32_t seq_m = torch_emit_call(&ctx, "wky_module_new", sub_mod_ty, 0, NULL, NULL, NULL, line);
+            int64_t idx = 0;
+            for (StructInitItem *it = f->data.var_decl.init->data.struct_lit.items; it; it = it->next, ++idx) {
+                uint32_t ev = lower_expr_as(&ctx, it->value, sub_mod_ty);
+                if (ev == MIR_NO_LOCAL) continue;
+                MirType *ats[3] = { sub_mod_ty, i64t, sub_mod_ty };
+                uint32_t ls[3] = { seq_m, emit_i64(&ctx, idx, line), ev };
+                torch_emit_call(&ctx, "wky_module_register_submodule_idx", vt, 3, ats, NULL, ls, line);
+            }
+            MirType *ats[3] = { mod_ty, pt, sub_mod_ty };
+            uint32_t ls[3] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line), seq_m };
+            torch_emit_call(&ctx, "wky_module_register_submodule", vt, 3, ats, NULL, ls, line);
+            continue;
+        }
+        if (fk == 5 && f->data.var_decl.init && f->data.var_decl.init->type == NODE_MODEL_LIST_COMP) {
+            ASTNode *lc = f->data.var_decl.init;
+            uint32_t list_m = torch_emit_call(&ctx, "wky_module_new", sub_mod_ty, 0, NULL, NULL, NULL, line);
+            uint32_t lo_v = lc->data.model_list_comp.lo_expr
+                                ? lower_expr_as(&ctx, lc->data.model_list_comp.lo_expr, i64t)
+                                : emit_i64(&ctx, 0, line);
+            uint32_t hi_v = lower_expr_as(&ctx, lc->data.model_list_comp.hi_expr, i64t);
+            uint32_t i_loc = new_temp(&ctx, i64t, line);
+            mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                .op = MIR_OP_COPY, .line = line, .dst_local = i_loc,
+                .has_src_path = 1, .src_path = mir_path_local(lo_v)
+            });
+            uint32_t hdr = mir_add_block(bm->mod, fn, "lc_hdr");
+            uint32_t body_bb = mir_add_block(bm->mod, fn, "lc_body");
+            uint32_t done_bb = mir_add_block(bm->mod, fn, "lc_done");
+            fn->blocks[ctx.cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+            ctx.cur_bb = hdr;
+            uint32_t cond = new_temp(&ctx, mir_type_prim(bm->mod, MIR_TY_BOOL), line);
+            mir_emit(bm->mod, fn, hdr, (MirInst){
+                .op = MIR_OP_CMP, .sub_op = MIR_CMP_LT, .line = line, .dst_local = cond,
+                .has_src_path = 1, .src_path = mir_path_local(i_loc),
+                .has_src2_path = 1, .src2_path = mir_path_local(hi_v)
+            });
+            fn->blocks[hdr].term = (MirTerm){
+                .kind = MIR_TERM_COND_BR, .line = line, .cond_local = cond, .target = body_bb, .else_target = done_bb
+            };
+            ctx.cur_bb = body_bb;
+            LocalBind *saved_b = ctx.binds;
+            bind_local(&ctx, lc->data.model_list_comp.var_name, i_loc);
+            uint32_t ev = lower_expr_as(&ctx, lc->data.model_list_comp.elem_expr, sub_mod_ty);
+            ctx.binds = saved_b;
+            uint32_t rel = new_temp(&ctx, i64t, line);
+            mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                .op = MIR_OP_WRAP_BINOP, .sub_op = MIR_BIN_SUB, .line = line, .dst_local = rel,
+                .has_src_path = 1, .src_path = mir_path_local(i_loc),
+                .has_src2_path = 1, .src2_path = mir_path_local(lo_v)
+            });
+            MirType *rats[3] = { sub_mod_ty, i64t, sub_mod_ty };
+            uint32_t rls[3] = { list_m, rel, ev };
+            torch_emit_call(&ctx, "wky_module_register_submodule_idx", vt, 3, rats, NULL, rls, line);
+            uint32_t one = emit_i64(&ctx, 1, line);
+            uint32_t nxt = new_temp(&ctx, i64t, line);
+            mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                .op = MIR_OP_WRAP_BINOP, .sub_op = MIR_BIN_ADD, .line = line, .dst_local = nxt,
+                .has_src_path = 1, .src_path = mir_path_local(i_loc),
+                .has_src2_path = 1, .src2_path = mir_path_local(one)
+            });
+            mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_local(i_loc),
+                .has_src_path = 1, .src_path = mir_path_local(nxt), .has_dst_overwrite = 1
+            });
+            fn->blocks[ctx.cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+            ctx.cur_bb = done_bb;
+            MirType *ats[3] = { mod_ty, pt, sub_mod_ty };
+            uint32_t ls[3] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line), list_m };
+            torch_emit_call(&ctx, "wky_module_register_submodule", vt, 3, ats, NULL, ls, line);
+            continue;
+        }
+        if (fk == 6 && f->data.var_decl.init && f->data.var_decl.init->type == NODE_STRUCT_LITERAL) {
+            uint32_t dict_m = torch_emit_call(&ctx, "wky_module_new", sub_mod_ty, 0, NULL, NULL, NULL, line);
+            for (StructInitItem *it = f->data.var_decl.init->data.struct_lit.items; it; it = it->next) {
+                uint32_t ev = lower_expr_as(&ctx, it->value, sub_mod_ty);
+                if (ev == MIR_NO_LOCAL) continue;
+                MirType *ats[3] = { sub_mod_ty, pt, sub_mod_ty };
+                uint32_t ls[3] = { dict_m, emit_cstr(&ctx, it->field_name, line), ev };
+                torch_emit_call(&ctx, "wky_module_register_submodule", vt, 3, ats, NULL, ls, line);
+            }
+            MirType *ats[3] = { mod_ty, pt, sub_mod_ty };
+            uint32_t ls[3] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line), dict_m };
+            torch_emit_call(&ctx, "wky_module_register_submodule", vt, 3, ats, NULL, ls, line);
+            continue;
+        }
         uint32_t fv = lower_expr(&ctx, f->data.var_decl.init);
         if (fv == MIR_NO_LOCAL) continue;
         MirType *ft = fn->locals[fv].type;
-        int fk = f->data.var_decl.model_field_kind;
         if (fk != 0 && (!ft || ft->kind != MIR_TY_TENSOR)) {
             mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(f->line), ctor_name,
                                    "model 'param'/'buffer'/'cache' field initializer must evaluate to a tensor");
@@ -836,10 +1507,22 @@ void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList 
             uint32_t ls[3] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line), fv };
             torch_emit_call(&ctx, "wky_module_register_param", vt, 3, ats, NULL, ls, line);
         } else {
-            MirType *ats[3] = { mod_ty, pt, mir_type_torch_handle(bm->mod, MIR_TY_NN_MODULE, NULL) };
+            MirType *ats[3] = { mod_ty, pt, sub_mod_ty };
             uint32_t ls[3] = { self_id, emit_cstr(&ctx, f->data.var_decl.name, line), fv };
             torch_emit_call(&ctx, "wky_module_register_submodule", vt, 3, ats, NULL, ls, line);
         }
+    }
+    char fwd_name[192];
+    snprintf(fwd_name, sizeof(fwd_name), "%s__forward", tm->name);
+    MirFunc *fwd_fn = mir_find_func(bm->mod, fwd_name);
+    if (fwd_fn && fwd_fn->param_count == 2) {
+        uint32_t fp = new_temp(&ctx, pt, line);
+        mir_emit(bm->mod, fn, ctx.cur_bb, (MirInst){
+            .op = MIR_OP_FUNC_ADDR, .line = line, .dst_local = fp, .callee_name = fwd_fn->name
+        });
+        MirType *fats[2] = { mod_ty, pt };
+        uint32_t fls[2] = { self_id, fp };
+        torch_emit_call(&ctx, "wky_module_set_forward_fn", vt, 2, fats, NULL, fls, line);
     }
     fn->blocks[ctx.cur_bb].term = (MirTerm){
         .kind = MIR_TERM_RET, .line = line, .has_ret_path = 1, .ret_path = mir_path_local(self_id)
@@ -1014,6 +1697,10 @@ int torch_try_lower_stmt(BuildCtx *ctx, ASTNode *n) {
     }
     if (n->type == NODE_EIN) {
         (void)lower_ein_stmt(ctx, n);
+        return 1;
+    }
+    if (n->type == NODE_HOOK_STMT) {
+        lower_hook_stmt(ctx, n, line);
         return 1;
     }
     if (n->type == NODE_INFER) {
@@ -1199,6 +1886,41 @@ int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *o
     const char *mem = n->data.member_access.member;
     ASTNode *obj = n->data.member_access.object;
     MirType *ot = deduce_ast_type(ctx, obj, line);
+    if (ot && ot->kind == MIR_TY_NN_MODULE) {
+        MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+        MirType *pt = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+        MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
+        uint32_t ol = lower_expr(ctx, obj);
+        if (!strcmp(mem, "len")) {
+            MirType *ats[1] = { mt };
+            uint32_t ls[1] = { ol };
+            *out_id = torch_emit_call(ctx, "wky_module_child_count", i64t, 1, ats, NULL, ls, line);
+            return 1;
+        }
+        MirType *ret_ty = mt;
+        const char *fnm = "wky_module_get_submodule";
+        if (ot->name && !strcmp(ot->name, "__builtin__") && !strcmp(mem, "weight")) {
+            ret_ty = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+            fnm = "wky_module_get_param";
+        } else if (ot->name) {
+            TorchModelEntry *tm = torch_find_model(ctx->bm, ot->name);
+            if (tm) {
+                ASTNode *fd = find_model_field_in_chain(ctx->bm, tm, mem, NULL);
+                if (fd) {
+                    int fk = fd->data.var_decl.model_field_kind;
+                    ret_ty = fd->data_type ? lower_type(ctx, fd->data_type, line) : mt;
+                    fnm = (fk == 2) ? "wky_module_get_buffer"
+                        : (fk == 3) ? "wky_module_get_cache"
+                        : (fk == 1 || ret_ty->kind == MIR_TY_TENSOR) ? "wky_module_get_param"
+                        : "wky_module_get_submodule";
+                }
+            }
+        }
+        MirType *ats[2] = { mt, pt };
+        uint32_t ls[2] = { ol, emit_cstr(ctx, mem, line) };
+        *out_id = torch_emit_call(ctx, fnm, ret_ty, 2, ats, NULL, ls, line);
+        return 1;
+    }
     if (!ot || ot->kind != MIR_TY_TENSOR) return 0;
     if (!strcmp(mem, "ndim") || !strcmp(mem, "numel") || !strcmp(mem, "device") ||
         !strcmp(mem, "dtype") || !strcmp(mem, "requires_grad")) {
@@ -1227,6 +1949,21 @@ int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *o
 int torch_try_lower_index(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id) {
     if (!n || n->type != NODE_INDEX) return 0;
     MirType *ot = deduce_ast_type(ctx, n->data.index.object, line);
+    if (ot && ot->kind == MIR_TY_NN_MODULE) {
+        MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+        MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
+        uint32_t ol = lower_expr(ctx, n->data.index.object);
+        uint32_t il = lower_expr_as(ctx, n->data.index.index, i64t);
+        MirType *ats[2] = { mt, i64t };
+        uint32_t ls[2] = { ol, il };
+        MirType *ret_ty = mt;
+        if (n->data.index.object->type == NODE_VAR_REF && ctx->active_model) {
+            ASTNode *fd = find_model_field_in_chain(ctx->bm, ctx->active_model, n->data.index.object->data.var_ref.name, NULL);
+            if (fd && fd->data.var_decl.model_elem_type) ret_ty = lower_type(ctx, fd->data.var_decl.model_elem_type, line);
+        }
+        *out_id = torch_emit_call(ctx, "wky_module_get_child_at", ret_ty, 2, ats, NULL, ls, line);
+        return 1;
+    }
     if (!ot || ot->kind != MIR_TY_TENSOR) return 0;
     MirType *tt = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
     MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
@@ -1651,6 +2388,25 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
                     char sym[64]; snprintf(sym, sizeof(sym), "wky_tensor_%s", mem);
                     MirType *ats[1] = { tt }; uint32_t ls[1] = { self };
                     *out_id = torch_emit_call(ctx, sym, tt, 1, ats, NULL, ls, line);
+                } else if (dn->type == NODE_STRUCT_LITERAL && (!strcmp(mem, "sum") || !strcmp(mem, "mean"))) {
+                    uint32_t dvals[8]; int cnt = 0;
+                    for (StructInitItem *it = dn->data.struct_lit.items; it && cnt < 8; it = it->next)
+                        dvals[cnt++] = lower_expr_as(ctx, it->value, i64t);
+                    MirType *at = mir_type_array(ctx->mod, i64t, (uint64_t)(cnt > 0 ? cnt : 1));
+                    uint32_t arr = new_temp(ctx, at, line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){ .op = MIR_OP_CONST_NULL, .line = line, .dst_local = arr, .is_static_origin = 1 });
+                    for (int i = 0; i < cnt; ++i) {
+                        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                            .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                            .has_dst_path = 1, .dst_path = mir_path_index(ctx->arena, mir_path_local(arr), mir_sym_const(i)),
+                            .has_src_path = 1, .src_path = mir_path_local(dvals[i]), .has_dst_overwrite = 1
+                        });
+                    }
+                    ASTNode *kn = find_named_arg(args, "keepdim");
+                    char sym[64]; snprintf(sym, sizeof(sym), "wky_tensor_%s_dims", mem);
+                    MirType *ats[4] = { tt, pt, i64t, i32t };
+                    uint32_t ls[4] = { self, arr, emit_i64(ctx, cnt, line), kn ? lower_expr_as(ctx, kn, i32t) : emit_i32(ctx, 0, line) };
+                    *out_id = torch_emit_call(ctx, sym, tt, 4, ats, NULL, ls, line);
                 } else {
                     ASTNode *kn = find_named_arg(args, "keepdim");
                     char sym[64]; snprintf(sym, sizeof(sym), "wky_tensor_%s_dim", mem);
@@ -1728,9 +2484,44 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
             }
         }
         if (ot && ot->kind == MIR_TY_NN_MODULE) {
+            /* Handle `super.forward(x)` / `super.method(...)` directly against the base model! */
+            if (ctx->active_model && callee->data.member_access.object->type == NODE_VAR_REF &&
+                !strcmp(callee->data.member_access.object->data.var_ref.name, "super")) {
+                uint32_t self_id = lookup_local(ctx, "self");
+                if (ctx->active_model->decl->data.model_decl.base_is_builtin && !strcmp(mem, "forward")) {
+                    MirType *ats[2] = { mt, tt };
+                    uint32_t ls[2] = { self_id, lower_expr_as(ctx, find_pos_arg(args, 0), tt) };
+                    *out_id = torch_emit_call(ctx, "wky_module_call_builtin_forward", tt, 2, ats, NULL, ls, line);
+                    return 1;
+                }
+                if (ctx->active_model->base) {
+                    const TorchModelEntry *owner = find_method_owner_in_chain(ctx->bm, ctx->active_model->base, mem);
+                    if (owner) {
+                        char mnm[256];
+                        snprintf(mnm, sizeof(mnm), "%s__%s", owner->name, mem);
+                        MirFunc *bf = mir_find_func(ctx->mod, mnm);
+                        if (bf) {
+                            uint32_t pc = bf->param_count;
+                            MirType **ats = arena_alloc(ctx->arena, sizeof(*ats) * pc);
+                            uint32_t *ls = arena_alloc(ctx->arena, sizeof(*ls) * pc);
+                            ats[0] = bf->params[0].type;
+                            ls[0] = self_id;
+                            uint32_t pi = 1;
+                            for (ASTNode *a = args; a && pi < pc; a = a->next, ++pi) {
+                                ats[pi] = bf->params[pi].type;
+                                ls[pi] = lower_expr_as(ctx, a, ats[pi]);
+                            }
+                            *out_id = torch_emit_call(ctx, bf->name, bf->ret_type, pc, ats, NULL, ls, line);
+                            return 1;
+                        }
+                    }
+                }
+            }
             uint32_t self = lower_expr(ctx, callee->data.member_access.object);
-            if (!strcmp(mem, "save") || !strcmp(mem, "load")) {
-                const char *sym = !strcmp(mem, "save") ? "wky_module_save_safetensors" : "wky_module_load_safetensors";
+            if (!strcmp(mem, "save") || !strcmp(mem, "load") || !strcmp(mem, "load_base")) {
+                const char *sym = !strcmp(mem, "save") ? "wky_module_save_safetensors"
+                                : (!strcmp(mem, "load") ? "wky_module_load_safetensors"
+                                   : "wky_module_load_base_safetensors");
                 MirType *ats[2] = { mt, pt };
                 uint32_t ls[2] = { self, lower_expr(ctx, find_pos_arg(args, 0)) };
                 *out_id = torch_emit_call(ctx, sym, vt, 2, ats, NULL, ls, line);
@@ -1742,9 +2533,10 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
                 *out_id = torch_emit_call(ctx, sym, vt, 1, ats, NULL, ls, line);
                 return 1;
             }
-            if (!strcmp(mem, "param_count")) {
+            if (!strcmp(mem, "param_count") || !strcmp(mem, "child_count")) {
+                char sym[64]; snprintf(sym, sizeof(sym), "wky_module_%s", mem);
                 MirType *ats[1] = { mt }; uint32_t ls[1] = { self };
-                *out_id = torch_emit_call(ctx, "wky_module_param_count", i64t, 1, ats, NULL, ls, line);
+                *out_id = torch_emit_call(ctx, sym, i64t, 1, ats, NULL, ls, line);
                 return 1;
             }
             if (!strcmp(mem, "to")) {
@@ -1758,7 +2550,7 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
             if (!strcmp(mem, "forward")) {
                 MirType *ats[2] = { mt, tt };
                 uint32_t ls[2] = { self, lower_expr_as(ctx, find_pos_arg(args, 0), tt) };
-                *out_id = torch_emit_call(ctx, "wky_module_forward", tt, 2, ats, NULL, ls, line);
+                *out_id = torch_emit_call(ctx, "wky_module_call_forward", tt, 2, ats, NULL, ls, line);
                 return 1;
             }
         }
@@ -1773,17 +2565,67 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
         }
     }
 
-    /* 3. Calling a builtin nn.Module handle directly: `fc1(x)` -> `wky_module_forward(fc1, x)` */
+    /* 3. Calling a builtin nn.Module or Sequential list field directly (`stem(x)` unrolled at compile time!). */
     if (callee->type == NODE_VAR_REF || callee->type == NODE_MEMBER_ACCESS) {
         MirType *ct = deduce_ast_type(ctx, callee, line);
         if (ct && ct->kind == MIR_TY_NN_MODULE && !(ct->name && torch_find_model(ctx->bm, ct->name))) {
             MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
             MirType *tt = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+            MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
             uint32_t self = lower_expr(ctx, callee);
             uint32_t x = lower_expr_as(ctx, find_pos_arg(args, 0), tt);
+            ASTNode *seq_decl = NULL;
+            if (callee->type == NODE_VAR_REF && ctx->active_model) {
+                seq_decl = find_model_field_in_chain(ctx->bm, ctx->active_model, callee->data.var_ref.name, NULL);
+            } else if (callee->type == NODE_MEMBER_ACCESS && callee->data.member_access.object) {
+                MirType *ot = deduce_ast_type(ctx, callee->data.member_access.object, line);
+                if (ot && ot->kind == MIR_TY_NN_MODULE && ot->name) {
+                    TorchModelEntry *tm = torch_find_model(ctx->bm, ot->name);
+                    if (tm) seq_decl = find_model_field_in_chain(ctx->bm, tm, callee->data.member_access.member, NULL);
+                }
+            }
+            if (seq_decl && seq_decl->data.var_decl.model_field_kind == 4 &&
+                seq_decl->data.var_decl.init && seq_decl->data.var_decl.init->type == NODE_STRUCT_LITERAL) {
+                uint32_t cur = x;
+                int64_t idx = 0;
+                for (StructInitItem *it = seq_decl->data.var_decl.init->data.struct_lit.items; it; it = it->next, ++idx) {
+                    MirType *gats[2] = { mt, i64t };
+                    uint32_t gls[2] = { self, emit_i64(ctx, idx, line) };
+                    uint32_t ch = torch_emit_call(ctx, "wky_module_get_child_at", mt, 2, gats, NULL, gls, line);
+                    MirType *fats[2] = { mt, tt };
+                    uint32_t fls[2] = { ch, cur };
+                    cur = torch_emit_call(ctx, "wky_module_call_forward", tt, 2, fats, NULL, fls, line);
+                }
+                *out_id = cur;
+                return 1;
+            }
             MirType *ats[2] = { mt, tt }; uint32_t ls[2] = { self, x };
-            *out_id = torch_emit_call(ctx, "wky_module_forward", tt, 2, ats, NULL, ls, line);
+            *out_id = torch_emit_call(ctx, "wky_module_call_forward", tt, 2, ats, NULL, ls, line);
             return 1;
+        }
+    }
+
+    /* 3b. Route 1-arg custom `Model__forward(m, x)` calls through `wky_module_call_forward` so hooks run! */
+    if (callee->type == NODE_VAR_REF && callee->data.var_ref.name) {
+        const char *cn = callee->data.var_ref.name;
+        size_t clen = strlen(cn);
+        if (clen > 9 && !strcmp(cn + clen - 9, "__forward") && count_pos_args(args) == 2) {
+            char mname[128];
+            size_t ml = clen - 9;
+            if (ml < sizeof(mname)) {
+                memcpy(mname, cn, ml);
+                mname[ml] = '\0';
+                if (torch_find_model(ctx->bm, mname)) {
+                    MirType *mt = mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+                    MirType *tt = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+                    uint32_t m_l = lower_expr_as(ctx, find_pos_arg(args, 0), mt);
+                    uint32_t x_l = lower_expr_as(ctx, find_pos_arg(args, 1), tt);
+                    MirType *ats[2] = { mt, tt };
+                    uint32_t ls[2] = { m_l, x_l };
+                    *out_id = torch_emit_call(ctx, "wky_module_call_forward", tt, 2, ats, NULL, ls, line);
+                    return 1;
+                }
+            }
         }
     }
 
@@ -1798,26 +2640,8 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
                 memcpy(mname, cn, ml);
                 mname[ml] = '\0';
                 TorchModelEntry *tm = torch_find_model(ctx->bm, mname);
-                MirFunc *ctor = mir_find_func(ctx->mod, cn);
-                if (tm && ctor) {
-                    uint32_t pc = ctor->param_count;
-                    uint32_t *arg_locs = pc ? arena_alloc(ctx->arena, sizeof(*arg_locs) * pc) : NULL;
-                    MirType **arg_tys = pc ? arena_alloc(ctx->arena, sizeof(*arg_tys) * pc) : NULL;
-                    uint32_t pi = 0;
-                    for (ASTNode *pr = tm->decl->data.model_decl.params; pr && pi < pc; pr = pr->next, ++pi) {
-                        ASTNode *supplied = find_named_arg(args, pr->data.var_decl.name);
-                        if (!supplied) supplied = find_pos_arg(args, (int)pi);
-                        if (!supplied) supplied = pr->data.var_decl.default_expr;
-                        if (!supplied) {
-                            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                                   "missing required model constructor argument");
-                            *out_id = MIR_NO_LOCAL;
-                            return 1;
-                        }
-                        arg_tys[pi] = ctor->params[pi].type;
-                        arg_locs[pi] = lower_expr_as(ctx, supplied, arg_tys[pi]);
-                    }
-                    *out_id = torch_emit_call(ctx, cn, ctor->ret_type, pc, arg_tys, NULL, arg_locs, line);
+                if (tm) {
+                    *out_id = emit_model_ctor_call(ctx, tm, args, line);
                     return 1;
                 }
             }

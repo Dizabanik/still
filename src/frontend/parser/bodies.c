@@ -236,10 +236,38 @@ void parser_materialize_program(Parser *p, ASTNode *program) {
                 PARSER_GROW(p, decls, p->decl_count + 1);
                 p->decls[p->decl_count++] = (ParserDeclaration){pr->data.var_decl.name, pr};
             }
+            /* Inherit fields from base model chain (derived fields override in order). */
+            ASTNode *chain[16];
+            int chain_n = 0;
+            const char *cur_base = node->data.model_decl.base_name;
+            while (cur_base && chain_n < 16) {
+                ASTNode *bd = parser_find_model_decl(p, cur_base);
+                if (!bd) break;
+                chain[chain_n++] = bd;
+                cur_base = bd->data.model_decl.base_name;
+            }
+            for (int ci = chain_n - 1; ci >= 0; --ci) {
+                for (ASTNode *f = chain[ci]->data.model_decl.fields; f; f = f->next) {
+                    if (f->data.var_decl.name && !strcmp(f->data.var_decl.name, "training")) has_training = 1;
+                    PARSER_GROW(p, decls, p->decl_count + 1);
+                    p->decls[p->decl_count++] = (ParserDeclaration){f->data.var_decl.name, f};
+                }
+            }
             for (ASTNode *f = node->data.model_decl.fields; f; f = f->next) {
                 if (f->data.var_decl.name && !strcmp(f->data.var_decl.name, "training")) has_training = 1;
                 PARSER_GROW(p, decls, p->decl_count + 1);
                 p->decls[p->decl_count++] = (ParserDeclaration){f->data.var_decl.name, f};
+            }
+            if (node->data.model_decl.base_name) {
+                ASTNode *sup = arena_alloc(p->arena, sizeof(*sup));
+                sup->type = NODE_VAR_DECL;
+                sup->line = node->line;
+                sup->data.var_decl.name = arena_strdup(p->arena, "super");
+                sup->data_type = parser_torch_make_type(
+                    p, TYPE_NN_MODULE,
+                    node->data.model_decl.base_is_builtin ? "__builtin__" : node->data.model_decl.base_name);
+                PARSER_GROW(p, decls, p->decl_count + 1);
+                p->decls[p->decl_count++] = (ParserDeclaration){sup->data.var_decl.name, sup};
             }
             if (!has_training) {
                 ASTNode *tr = arena_alloc(p->arena, sizeof(*tr));

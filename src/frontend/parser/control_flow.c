@@ -251,8 +251,36 @@ ASTNode *parser_for_statement(Parser *p) {
 			ASTNode *iter_expr = parser_expr(p);
 			if (has_paren)
 				parser_consume(p, TOK_RPAREN, "Expected ')'");
+			int batch_outer_decls = p->decl_count;
+			if (iter_expr && iter_expr->type != NODE_RANGE && !iter_type) {
+				Type *col_t = parser_deduce_node_type(p, iter_expr);
+				if (col_t && col_t->kind == TYPE_NN_MODULE) {
+					Type *elem_t = NULL;
+					if (iter_expr->type == NODE_VAR_REF) {
+						ASTNode *fd = parser_find_decl(p, iter_expr->data.var_ref.name);
+						if (fd && fd->type == NODE_VAR_DECL && fd->data.var_decl.model_elem_type)
+							elem_t = fd->data.var_decl.model_elem_type;
+					} else if (iter_expr->type == NODE_MEMBER_ACCESS && iter_expr->data.member_access.object) {
+						Type *ot = parser_deduce_node_type(p, iter_expr->data.member_access.object);
+						if (ot && ot->kind == TYPE_NN_MODULE && ot->name) {
+							ASTNode *fd = parser_model_find_field(p, ot->name, iter_expr->data.member_access.member);
+							if (fd && fd->data.var_decl.model_elem_type) elem_t = fd->data.var_decl.model_elem_type;
+						}
+					}
+					if (!elem_t) elem_t = parser_torch_make_type(p, TYPE_NN_MODULE, NULL);
+					iter_type = elem_t;
+					ASTNode *bdecl = arena_alloc(p->arena, sizeof(ASTNode));
+					bdecl->type = NODE_VAR_DECL;
+					bdecl->line = p->prev.line;
+					bdecl->data.var_decl.name = iter;
+					bdecl->data_type = elem_t;
+					if (PARSER_GROW(p, decls, p->decl_count + 1))
+						p->decls[p->decl_count++] = (ParserDeclaration){ iter, bdecl };
+				}
+			}
 			const char *inv_expr = NULL, *dec_expr = NULL;
 			ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
+			p->decl_count = batch_outer_decls;
 
 			if (iter_expr && iter_expr->type == NODE_RANGE) {
 				if (iter_mode != 0) {

@@ -712,7 +712,8 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
         }
     }
 
-    /* Pass 2b: synthesize PyTorch model constructors and @kernel autodiff loops before lowering bodies. */
+    /* Pass 2b: link model inheritance + validate overrides, synthesize constructors and @kernel autodiff loops. */
+    torch_link_model_bases(&bm);
     for (TorchModelEntry *tm = bm.torch_models; tm; tm = tm->next)
         torch_synthesize_model_ctor(&bm, tm, diags);
     for (uint32_t i = 0; i < body_count; ++i) {

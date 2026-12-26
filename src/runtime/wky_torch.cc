@@ -15,10 +15,12 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -546,16 +548,39 @@ enum WkyModKind {
     WKY_MOD_IDENTITY
 };
 
+struct WkyHookEntry {
+    uint64_t id = 0;
+    int32_t kind = 0;   /* 0=before, 1=after, 2=grad */
+    int32_t arity = 1;  /* for grad: 1=(g_out), 2=(g_in, g_out) */
+    int64_t idx = 0;
+    void *fn = nullptr;
+    void *env = nullptr;
+    std::shared_ptr<std::atomic<bool>> active;
+};
+
+struct WkyGradHookState {
+    std::vector<WkyHookEntry> hooks;
+    torch::Tensor g_out;
+};
+
+static std::atomic<uint64_t> g_next_hook_id{1};
+static std::atomic<int64_t> g_next_grad_state_id{1};
+static std::mutex g_grad_state_mu;
+static std::unordered_map<int64_t, std::shared_ptr<WkyGradHookState>> g_grad_states;
+
 struct WkyModule {
     std::atomic<int64_t> refs{1};
     WkyModKind kind = WKY_MOD_USER;
     bool training = true;
     int64_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0;
     double d0 = 1e-5;
+    WkyForwardFn forward_fn = nullptr;
     std::vector<std::pair<std::string, WkyTensor *>> params;
     std::vector<std::pair<std::string, WkyTensor *>> buffers;
     std::vector<std::pair<std::string, WkyTensor *>> caches;
     std::vector<std::pair<std::string, WkyModule *>> submodules;
+    std::vector<std::string> overridden_names;
+    std::vector<WkyHookEntry> hooks;
     std::vector<std::pair<std::string, int64_t>> meta_i64;
     std::vector<std::pair<std::string, double>> meta_f64;
     std::vector<std::pair<std::string, int32_t>> meta_bool;
@@ -567,6 +592,31 @@ struct WkyModule {
         for (auto &kv : caches) wky_tensor_free(kv.second);
         for (auto &kv : submodules) wky_module_free(kv.second);
     }
+};
+
+struct WkyHookGroup {
+    std::vector<std::pair<WkyModule *, uint64_t>> mod_hooks;
+    std::vector<std::shared_ptr<std::atomic<bool>>> tensor_flags;
+    std::vector<int64_t> grad_state_ids;
+    void release_all() {
+        for (auto &f : tensor_flags) f->store(false, std::memory_order_release);
+        tensor_flags.clear();
+        for (auto &mh : mod_hooks) {
+            WkyModule *m = mh.first;
+            uint64_t id = mh.second;
+            m->hooks.erase(std::remove_if(m->hooks.begin(), m->hooks.end(),
+                                          [id](const WkyHookEntry &e) { return e.id == id; }),
+                           m->hooks.end());
+            wky_module_free(m);
+        }
+        mod_hooks.clear();
+        if (!grad_state_ids.empty()) {
+            std::lock_guard<std::mutex> lk(g_grad_state_mu);
+            for (int64_t sid : grad_state_ids) g_grad_states.erase(sid);
+            grad_state_ids.clear();
+        }
+    }
+    ~WkyHookGroup() { release_all(); }
 };
 
 static void collect_module_params(const WkyModule *m, const std::string &prefix,
@@ -603,6 +653,117 @@ static void collect_module_state(const WkyModule *m, const std::string &prefix,
         collect_module_state(kv.second, pfx, out);
     }
 }
+
+static bool is_overridden_name(const WkyModule *m, const std::string &name) {
+    for (const auto &s : m->overridden_names) if (s == name) return true;
+    return false;
+}
+
+static void collect_module_base_state(const WkyModule *m, const std::string &prefix,
+                                      std::vector<std::pair<std::string, torch::Tensor>> &out) {
+    if (!m) return;
+    for (const auto &kv : m->params) {
+        if (!kv.second || is_overridden_name(m, kv.first)) continue;
+        std::string nm = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+        out.emplace_back(std::move(nm), kv.second->t);
+    }
+    for (const auto &kv : m->buffers) {
+        if (!kv.second || is_overridden_name(m, kv.first)) continue;
+        std::string nm = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+        out.emplace_back(std::move(nm), kv.second->t);
+    }
+    for (const auto &kv : m->submodules) {
+        if (!kv.second || is_overridden_name(m, kv.first)) continue;
+        std::string pfx = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+        collect_module_base_state(kv.second, pfx, out);
+    }
+}
+
+static torch::Tensor run_grad1_hooks_on_tensor(const std::vector<WkyHookEntry> &hooks,
+                                               torch::Tensor g_out) {
+    torch::Tensor cur = std::move(g_out);
+    for (const auto &h : hooks) {
+        if (h.kind != 2 || h.arity != 1 || !h.fn) continue;
+        if (h.active && !h.active->load(std::memory_order_acquire)) continue;
+        WkyTensor *gt = new WkyTensor(cur);
+        WkyTensor *rep = reinterpret_cast<WkyHookGrad1Fn>(h.fn)(h.env, h.idx, gt);
+        if (rep) {
+            cur = rep->t;
+            wky_tensor_free(rep);
+        }
+        wky_tensor_free(gt);
+    }
+    return cur;
+}
+
+class WkyGradOutHookFn : public torch::autograd::Function<WkyGradOutHookFn> {
+public:
+    static torch::Tensor forward(torch::autograd::AutogradContext *ctx,
+                                 torch::Tensor out, int64_t state_id, int64_t has_in) {
+        ctx->saved_data["sid"] = state_id;
+        ctx->saved_data["has_in"] = has_in;
+        return out;
+    }
+    static torch::autograd::variable_list backward(torch::autograd::AutogradContext *ctx,
+                                                   torch::autograd::variable_list grad_outputs) {
+        int64_t sid = ctx->saved_data["sid"].toInt();
+        bool has_in = ctx->saved_data["has_in"].toInt() != 0;
+        std::shared_ptr<WkyGradHookState> st;
+        {
+            std::lock_guard<std::mutex> lk(g_grad_state_mu);
+            auto it = g_grad_states.find(sid);
+            if (it != g_grad_states.end()) {
+                st = it->second;
+                if (!has_in) g_grad_states.erase(it);
+            }
+        }
+        torch::Tensor g = grad_outputs[0];
+        if (st) {
+            g = run_grad1_hooks_on_tensor(st->hooks, g);
+            if (has_in) st->g_out = g.detach();
+        }
+        return { g, torch::Tensor(), torch::Tensor() };
+    }
+};
+
+class WkyGradInHookFn : public torch::autograd::Function<WkyGradInHookFn> {
+public:
+    static torch::Tensor forward(torch::autograd::AutogradContext *ctx,
+                                 torch::Tensor x, int64_t state_id) {
+        ctx->saved_data["sid"] = state_id;
+        return x;
+    }
+    static torch::autograd::variable_list backward(torch::autograd::AutogradContext *ctx,
+                                                   torch::autograd::variable_list grad_outputs) {
+        int64_t sid = ctx->saved_data["sid"].toInt();
+        std::shared_ptr<WkyGradHookState> st;
+        {
+            std::lock_guard<std::mutex> lk(g_grad_state_mu);
+            auto it = g_grad_states.find(sid);
+            if (it != g_grad_states.end()) {
+                st = it->second;
+                g_grad_states.erase(it);
+            }
+        }
+        torch::Tensor g_in = grad_outputs[0];
+        if (st && st->g_out.defined()) {
+            for (const auto &h : st->hooks) {
+                if (h.kind != 2 || h.arity != 2 || !h.fn) continue;
+                if (h.active && !h.active->load(std::memory_order_acquire)) continue;
+                WkyTensor *it_w = new WkyTensor(g_in);
+                WkyTensor *ot_w = new WkyTensor(st->g_out);
+                WkyTensor *rep = reinterpret_cast<WkyHookGrad2Fn>(h.fn)(h.env, h.idx, it_w, ot_w);
+                if (rep) {
+                    g_in = rep->t;
+                    wky_tensor_free(rep);
+                }
+                wky_tensor_free(it_w);
+                wky_tensor_free(ot_w);
+            }
+        }
+        return { g_in, torch::Tensor() };
+    }
+};
 
 struct WkyOptim {
     std::atomic<int64_t> refs{1};
@@ -801,8 +962,14 @@ WkyTensor *wky_tensor_ge(WkyTensor *a, WkyTensor *b)     { return wrap_t(torch::
 /* Reductions */
 WkyTensor *wky_tensor_sum(WkyTensor *a)  { return wrap_t(a->t.sum()); }
 WkyTensor *wky_tensor_sum_dim(WkyTensor *a, int64_t dim, int32_t kd) { return wrap_t(a->t.sum(dim, kd != 0)); }
+WkyTensor *wky_tensor_sum_dims(WkyTensor *a, const int64_t *dims, int64_t ndim, int32_t kd) {
+    return wrap_t(a->t.sum(dims_vec(dims, ndim), kd != 0));
+}
 WkyTensor *wky_tensor_mean(WkyTensor *a) { return wrap_t(a->t.mean()); }
 WkyTensor *wky_tensor_mean_dim(WkyTensor *a, int64_t dim, int32_t kd) { return wrap_t(a->t.mean(dim, kd != 0)); }
+WkyTensor *wky_tensor_mean_dims(WkyTensor *a, const int64_t *dims, int64_t ndim, int32_t kd) {
+    return wrap_t(a->t.mean(dims_vec(dims, ndim), kd != 0));
+}
 WkyTensor *wky_tensor_max(WkyTensor *a)  { return wrap_t(a->t.max()); }
 WkyTensor *wky_tensor_max_dim(WkyTensor *a, int64_t dim, int32_t kd) { return wrap_t(std::get<0>(a->t.max(dim, kd != 0))); }
 WkyTensor *wky_tensor_min(WkyTensor *a)  { return wrap_t(a->t.min()); }
@@ -1027,6 +1194,10 @@ void wky_module_register_submodule(WkyModule *m, const char *name, WkyModule *su
     }
     m->submodules.emplace_back(std::move(nm), wky_module_retain(sub));
 }
+void wky_module_register_submodule_idx(WkyModule *m, int64_t idx, WkyModule *sub) {
+    std::string nm = std::to_string(idx);
+    wky_module_register_submodule(m, nm.c_str(), sub);
+}
 void wky_module_train(WkyModule *m) { wky_module_set_training(m, 1); }
 void wky_module_eval(WkyModule *m)  { wky_module_set_training(m, 0); }
 int32_t wky_module_is_training(const WkyModule *m) { return (m && m->training) ? 1 : 0; }
@@ -1170,7 +1341,7 @@ int64_t wky_module_param_count(const WkyModule *m) {
     for (auto &kv : all) total += kv.second.numel();
     return total;
 }
-WkyTensor *wky_module_forward(WkyModule *m, WkyTensor *x) {
+static WkyTensor *module_builtin_forward(WkyModule *m, WkyTensor *x) {
     if (!m || !x) wky_torch_fatal("null module or input in forward");
     switch (m->kind) {
     case WKY_MOD_LINEAR: {
@@ -1214,6 +1385,105 @@ WkyTensor *wky_module_forward(WkyModule *m, WkyTensor *x) {
     }
 }
 
+WkyTensor *wky_module_call_builtin_forward(WkyModule *m, WkyTensor *x) {
+    return module_builtin_forward(m, x);
+}
+
+void wky_module_set_forward_fn(WkyModule *m, WkyForwardFn fn) {
+    if (m) m->forward_fn = fn;
+}
+
+int64_t wky_module_child_count(const WkyModule *m) {
+    return m ? static_cast<int64_t>(m->submodules.size()) : 0;
+}
+
+WkyModule *wky_module_get_child_at(WkyModule *m, int64_t idx) {
+    if (!m || idx < 0 || static_cast<size_t>(idx) >= m->submodules.size())
+        wky_torch_fatal("module list index out of bounds");
+    return wky_module_retain(m->submodules[static_cast<size_t>(idx)].second);
+}
+
+void wky_module_mark_overridden(WkyModule *m, const char *name) {
+    if (!m || !name) return;
+    std::string nm(name);
+    if (!is_overridden_name(m, nm)) m->overridden_names.push_back(std::move(nm));
+}
+
+WkyTensor *wky_module_forward(WkyModule *m, WkyTensor *x) {
+    return wky_module_call_forward(m, x);
+}
+
+WkyTensor *wky_module_call_forward(WkyModule *m, WkyTensor *x) {
+    if (!m || !x) wky_torch_fatal("null module or input in forward");
+    WkyTensor *cur_x = wky_tensor_retain(x);
+    std::vector<WkyHookEntry> grad_hooks;
+    bool need_grad2 = false;
+    if (!m->hooks.empty()) {
+        std::vector<WkyHookEntry> snapshot = m->hooks;
+        for (const auto &h : snapshot) {
+            if (h.active && !h.active->load(std::memory_order_acquire)) continue;
+            if (h.kind == 0 && h.fn) {
+                WkyTensor *rep = reinterpret_cast<WkyHookBeforeFn>(h.fn)(h.env, h.idx, cur_x);
+                if (rep) {
+                    wky_tensor_free(cur_x);
+                    cur_x = rep;
+                }
+            } else if (h.kind == 2 && h.fn) {
+                grad_hooks.push_back(h);
+                if (h.arity == 2) need_grad2 = true;
+            }
+        }
+    }
+    int64_t grad_sid = 0;
+    bool attach_in = false;
+    if (!grad_hooks.empty() && torch::GradMode::is_enabled()) {
+        attach_in = need_grad2 && cur_x->t.requires_grad();
+        if (attach_in) {
+            grad_sid = g_next_grad_state_id.fetch_add(1, std::memory_order_relaxed);
+            auto st = std::make_shared<WkyGradHookState>();
+            st->hooks = grad_hooks;
+            {
+                std::lock_guard<std::mutex> lk(g_grad_state_mu);
+                g_grad_states[grad_sid] = st;
+            }
+            WkyTensor *wx = wrap_t(WkyGradInHookFn::apply(cur_x->t, grad_sid));
+            wky_tensor_free(cur_x);
+            cur_x = wx;
+        }
+    }
+    WkyTensor *out = m->forward_fn ? m->forward_fn(m, cur_x) : module_builtin_forward(m, cur_x);
+    if (!m->hooks.empty()) {
+        std::vector<WkyHookEntry> snapshot = m->hooks;
+        for (const auto &h : snapshot) {
+            if (h.active && !h.active->load(std::memory_order_acquire)) continue;
+            if (h.kind == 1 && h.fn) {
+                WkyTensor *rep = reinterpret_cast<WkyHookAfterFn>(h.fn)(h.env, h.idx, cur_x, out);
+                if (rep) {
+                    wky_tensor_free(out);
+                    out = rep;
+                }
+            }
+        }
+    }
+    if (!grad_hooks.empty() && torch::GradMode::is_enabled() && out->t.requires_grad()) {
+        if (!attach_in) {
+            grad_sid = g_next_grad_state_id.fetch_add(1, std::memory_order_relaxed);
+            auto st = std::make_shared<WkyGradHookState>();
+            st->hooks = grad_hooks;
+            std::lock_guard<std::mutex> lk(g_grad_state_mu);
+            g_grad_states[grad_sid] = st;
+        }
+        WkyTensor *wo = wrap_t(WkyGradOutHookFn::apply(out->t, grad_sid, attach_in ? 1 : 0));
+        wky_tensor_free(out);
+        out = wo;
+    } else if (attach_in) {
+        std::lock_guard<std::mutex> lk(g_grad_state_mu);
+        g_grad_states.erase(grad_sid);
+    }
+    wky_tensor_free(cur_x);
+    return out;
+}
+
 void wky_module_save_safetensors(const WkyModule *m, const char *path) {
     if (!m || !path) wky_torch_fatal("invalid args to save_safetensors");
     std::vector<std::pair<std::string, torch::Tensor>> all;
@@ -1231,6 +1501,63 @@ void wky_module_load_safetensors(WkyModule *m, const char *path) {
         if (it == map.end()) wky_torch_fatal("missing key in safetensors file: " + kv.first);
         kv.second.copy_(it->second.to(kv.second.device(), kv.second.scalar_type()));
     }
+}
+void wky_module_load_base_safetensors(WkyModule *m, const char *path) {
+    if (!m || !path) wky_torch_fatal("invalid args to load_base_safetensors");
+    auto map = load_safetensors_file(path);
+    std::vector<std::pair<std::string, torch::Tensor>> all;
+    collect_module_base_state(m, "", all);
+    torch::NoGradGuard ng;
+    size_t loaded = 0;
+    for (auto &kv : all) {
+        auto it = map.find(kv.first);
+        if (it == map.end()) continue;
+        kv.second.copy_(it->second.to(kv.second.device(), kv.second.scalar_type()));
+        ++loaded;
+    }
+    if (!all.empty() && loaded == 0)
+        wky_torch_fatal("load_base found zero matching non-overridden keys in: " + std::string(path));
+}
+
+WkyHookGroup *wky_hook_group_new(void) {
+    return new WkyHookGroup();
+}
+void wky_hook_group_add_module_hook(WkyHookGroup *g, WkyModule *m, int32_t kind, int32_t arity,
+                                    int64_t idx, void *fn, void *env) {
+    if (!g || !m || !fn) return;
+    WkyHookEntry e;
+    e.id = g_next_hook_id.fetch_add(1, std::memory_order_relaxed);
+    e.kind = kind;
+    e.arity = arity;
+    e.idx = idx;
+    e.fn = fn;
+    e.env = env;
+    e.active = std::make_shared<std::atomic<bool>>(true);
+    m->hooks.push_back(e);
+    g->mod_hooks.emplace_back(wky_module_retain(m), e.id);
+    g->tensor_flags.push_back(e.active);
+}
+void wky_hook_group_add_tensor_hook(WkyHookGroup *g, WkyTensor *t, int64_t idx,
+                                    WkyHookGrad1Fn fn, void *env) {
+    if (!g || !t || !fn || !t->t.requires_grad()) return;
+    auto active = std::make_shared<std::atomic<bool>>(true);
+    g->tensor_flags.push_back(active);
+    t->t.register_hook([active, idx, fn, env](const torch::Tensor &grad) -> torch::Tensor {
+        if (!active->load(std::memory_order_acquire)) return grad;
+        WkyTensor *gt = new WkyTensor(grad);
+        WkyTensor *rep = fn(env, idx, gt);
+        torch::Tensor out = grad;
+        if (rep) {
+            out = rep->t;
+            wky_tensor_free(rep);
+        }
+        wky_tensor_free(gt);
+        return out;
+    });
+}
+void wky_hook_group_release(WkyHookGroup *g) {
+    if (!g) return;
+    delete g;
 }
 
 WkyModule *wky_nn_linear(int64_t in_f, int64_t out_f, int32_t bias) {

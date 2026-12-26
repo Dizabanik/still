@@ -185,7 +185,9 @@ typedef enum {
 	NODE_EIN,
 	NODE_INFER,
 	NODE_STEP_BLOCK,
-	NODE_FOR_DATA
+	NODE_FOR_DATA,
+	NODE_MODEL_LIST_COMP,
+	NODE_HOOK_STMT
 } NodeType;
 
 typedef struct ASTNode ASTNode;
@@ -297,6 +299,7 @@ struct ASTNode {
 			const char *asm_verified_arch;  /* "arm64" or "x86_64" */
 			const char *asm_verified_hex;   /* normalized lowercase hex machine bytes */
 			int is_kernel;                  /* @kernel scalar function auto-fused over tensors */
+			int is_override;                /* model method marked `override` */
 		} func;
 		struct {
 			char *name;
@@ -347,7 +350,9 @@ struct ASTNode {
 			ASTNode *field_default;
 			void *default_tokens; // parser input for specializing a generic field default
 			ASTNode *default_expr; // default parameter value (e.g. `u64 hidden = 512`)
-			int model_field_kind;  // 0 = auto/submodule, 1 = param, 2 = buffer, 3 = cache
+			int model_field_kind;  // 0 = auto/submodule, 1 = param, 2 = buffer, 3 = cache, 4 = seq list, 5 = list comp, 6 = module dict
+			int is_override;       // model field marked `override`
+			Type *model_elem_type; // element module type for `blocks = [for i in 0..n: Block(dim)]`
 		} var_decl;
 		struct {
 			struct ASTNode *target;
@@ -594,6 +599,11 @@ struct ASTNode {
 			ASTNode *params;
 			ASTNode *fields;
 			ASTNode *methods;
+			char *base_name;
+			ASTNode *base_args;
+			int base_is_builtin;
+			char *base_builtin_alias;
+			char *base_builtin_fn;
 		} model_decl;
 		struct {
 			char *lhs_name;
@@ -618,6 +628,20 @@ struct ASTNode {
 			ASTNode *loader;
 			ASTNode *body;
 		} for_data;
+		struct {
+			char *var_name;
+			ASTNode *lo_expr;
+			ASTNode *hi_expr;
+			ASTNode *elem_expr;
+		} model_list_comp;
+		struct {
+			int hook_kind; /* 0=before, 1=after, 2=grad */
+			ASTNode *target;
+			int is_wildcard;
+			char *params[3];
+			int param_count;
+			ASTNode *body;
+		} hook_stmt;
 	} data;
 
 	ASTNode *next;

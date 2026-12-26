@@ -83,6 +83,12 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "infer") &&
 	    lexer_peek(p->lexer).type == TOK_LPAREN)
 		return parser_infer_stmt(p);
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "hook")) {
+		Token nx = lexer_peek(p->lexer);
+		if (nx.type == TOK_IDENTIFIER &&
+		    (!strcmp(nx.text, "before") || !strcmp(nx.text, "after") || !strcmp(nx.text, "grad")))
+			return parser_hook_stmt(p);
+	}
 
 	int is_c_style_decl = parser_is_c_style_declaration(p);
 	if (is_c_style_decl && parser_keyword(p, "type")) {

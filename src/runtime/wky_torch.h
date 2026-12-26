@@ -14,6 +14,13 @@ typedef struct WkyTensor WkyTensor;
 typedef struct WkyModule WkyModule;
 typedef struct WkyOptim WkyOptim;
 typedef struct WkyDataLoader WkyDataLoader;
+typedef struct WkyHookGroup WkyHookGroup;
+
+typedef WkyTensor *(*WkyForwardFn)(WkyModule *self, WkyTensor *x);
+typedef WkyTensor *(*WkyHookBeforeFn)(void *env, int64_t idx, WkyTensor *x);
+typedef WkyTensor *(*WkyHookAfterFn)(void *env, int64_t idx, WkyTensor *x, WkyTensor *out);
+typedef WkyTensor *(*WkyHookGrad1Fn)(void *env, int64_t idx, WkyTensor *g_out);
+typedef WkyTensor *(*WkyHookGrad2Fn)(void *env, int64_t idx, WkyTensor *g_in, WkyTensor *g_out);
 
 typedef enum {
     WKY_DEV_CPU  = 0,
@@ -127,8 +134,10 @@ WkyTensor *wky_tensor_ge(WkyTensor *a, WkyTensor *b);
 /* Reductions */
 WkyTensor *wky_tensor_sum(WkyTensor *a);
 WkyTensor *wky_tensor_sum_dim(WkyTensor *a, int64_t dim, int32_t keepdim);
+WkyTensor *wky_tensor_sum_dims(WkyTensor *a, const int64_t *dims, int64_t ndim, int32_t keepdim);
 WkyTensor *wky_tensor_mean(WkyTensor *a);
 WkyTensor *wky_tensor_mean_dim(WkyTensor *a, int64_t dim, int32_t keepdim);
+WkyTensor *wky_tensor_mean_dims(WkyTensor *a, const int64_t *dims, int64_t ndim, int32_t keepdim);
 WkyTensor *wky_tensor_max(WkyTensor *a);
 WkyTensor *wky_tensor_max_dim(WkyTensor *a, int64_t dim, int32_t keepdim);
 WkyTensor *wky_tensor_min(WkyTensor *a);
@@ -200,6 +209,7 @@ void wky_module_register_param(WkyModule *m, const char *name, WkyTensor *p);
 void wky_module_register_buffer(WkyModule *m, const char *name, WkyTensor *t);
 void wky_module_register_cache(WkyModule *m, const char *name, WkyTensor *t);
 void wky_module_register_submodule(WkyModule *m, const char *name, WkyModule *sub);
+void wky_module_register_submodule_idx(WkyModule *m, int64_t idx, WkyModule *sub);
 void wky_module_train(WkyModule *m);
 void wky_module_eval(WkyModule *m);
 int32_t wky_module_is_training(const WkyModule *m);
@@ -207,6 +217,12 @@ void wky_module_set_training(WkyModule *m, int32_t training);
 void wky_module_to(WkyModule *m, int32_t device, int32_t dtype);
 void wky_module_zero_grad(WkyModule *m);
 WkyTensor *wky_module_forward(WkyModule *m, WkyTensor *x);
+WkyTensor *wky_module_call_forward(WkyModule *m, WkyTensor *x);
+WkyTensor *wky_module_call_builtin_forward(WkyModule *m, WkyTensor *x);
+void wky_module_set_forward_fn(WkyModule *m, WkyForwardFn fn);
+int64_t wky_module_child_count(const WkyModule *m);
+WkyModule *wky_module_get_child_at(WkyModule *m, int64_t idx);
+void wky_module_mark_overridden(WkyModule *m, const char *name);
 WkyTensor *wky_module_get_param(WkyModule *m, const char *name);
 WkyTensor *wky_module_get_buffer(WkyModule *m, const char *name);
 WkyTensor *wky_module_get_cache(WkyModule *m, const char *name);
@@ -225,6 +241,15 @@ int64_t wky_module_get_meta_str_len(const WkyModule *m, const char *name);
 int64_t wky_module_param_count(const WkyModule *m);
 void wky_module_save_safetensors(const WkyModule *m, const char *path);
 void wky_module_load_safetensors(WkyModule *m, const char *path);
+void wky_module_load_base_safetensors(WkyModule *m, const char *path);
+
+/* Scoped hooks (`hook before|after|grad ... { ... }`) */
+WkyHookGroup *wky_hook_group_new(void);
+void wky_hook_group_add_module_hook(WkyHookGroup *g, WkyModule *m, int32_t kind, int32_t arity,
+                                    int64_t idx, void *fn, void *env);
+void wky_hook_group_add_tensor_hook(WkyHookGroup *g, WkyTensor *t, int64_t idx,
+                                    WkyHookGrad1Fn fn, void *env);
+void wky_hook_group_release(WkyHookGroup *g);
 
 WkyModule *wky_nn_linear(int64_t in_features, int64_t out_features, int32_t bias);
 WkyModule *wky_nn_conv2d(int64_t in_ch, int64_t out_ch, int64_t kernel, int64_t stride, int64_t padding, int32_t bias);
