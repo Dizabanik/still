@@ -121,6 +121,8 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
     case TYPE_NN_MODULE:
     case TYPE_OPTIM:
     case TYPE_DATALOADER:
+    case TYPE_LR_SCHEDULER:
+    case TYPE_GRAD_SCALER:
         res = torch_lower_type_bm(bm, t);
         break;
     case TYPE_RESULT:

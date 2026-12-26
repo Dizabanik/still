@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Real LibTorch 2.x C ABI runtime + HuggingFace safetensors I/O for Whisky. */
-#include "wky_torch.h"
+#include "wky_torch_internal.h"
 
 #include <torch/torch.h>
 #include <torch/autograd.h>
@@ -545,7 +545,8 @@ enum WkyModKind {
     WKY_MOD_SILU,
     WKY_MOD_TANH,
     WKY_MOD_SIGMOID,
-    WKY_MOD_IDENTITY
+    WKY_MOD_IDENTITY,
+    WKY_MOD_EXT
 };
 
 struct WkyHookEntry {
@@ -575,6 +576,7 @@ struct WkyModule {
     int64_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0;
     double d0 = 1e-5;
     WkyForwardFn forward_fn = nullptr;
+    std::shared_ptr<WkyExtMod> ext;
     std::vector<std::pair<std::string, WkyTensor *>> params;
     std::vector<std::pair<std::string, WkyTensor *>> buffers;
     std::vector<std::pair<std::string, WkyTensor *>> caches;
@@ -1208,6 +1210,17 @@ void wky_module_set_training(WkyModule *m, int32_t tr) {
 }
 void wky_module_to(WkyModule *m, int32_t dev, int32_t dt) {
     if (!m) return;
+    if (m->ext) {
+        if (m->ext->on_to_raw(m, dev, dt)) return;
+        if (dev >= 0 || dt >= 0) {
+            const torch::Tensor *ref = !m->params.empty() ? &m->params[0].second->t
+                                     : (!m->buffers.empty() ? &m->buffers[0].second->t : nullptr);
+            auto cur_dev = dev >= 0 ? to_torch_device(dev) : (ref ? ref->device() : torch::Device(torch::kCPU));
+            auto cur_dt  = dt  >= 0 ? to_torch_dtype(dt)   : (ref ? ref->scalar_type() : torch::kFloat32);
+            m->ext->on_to(m, cur_dev, cur_dt);
+        }
+        return;
+    }
     torch::NoGradGuard ng;
     auto convert_t = [&](const torch::Tensor &t) {
         auto target_dev = (dev < 0) ? t.device() : to_torch_device(dev);
@@ -1380,6 +1393,9 @@ static WkyTensor *module_builtin_forward(WkyModule *m, WkyTensor *x) {
         return wrap_t(torch::sigmoid(x->t));
     case WKY_MOD_IDENTITY:
         return wrap_t(x->t);
+    case WKY_MOD_EXT:
+        if (!m->ext) wky_torch_fatal("extended module missing implementation");
+        return wrap_t(m->ext->forward(x->t, m->training));
     default:
         wky_torch_fatal("cannot call generic forward() on composite module without user forward");
     }
@@ -1758,3 +1774,84 @@ int32_t wky_dataloader_next(WkyDataLoader *dl, WkyTensor **out_x, WkyTensor **ou
 }
 
 } // extern "C"
+
+namespace wky_rt {
+[[noreturn]] void fatal(const std::string &msg) { wky_torch_fatal(msg); }
+WkyTensor *wrap(torch::Tensor t) { return wrap_t(std::move(t)); }
+torch::Tensor &tensor(WkyTensor *t) {
+    if (!t) wky_torch_fatal("null tensor handle");
+    return t->t;
+}
+const torch::Tensor &tensor(const WkyTensor *t) {
+    if (!t) wky_torch_fatal("null tensor handle");
+    return t->t;
+}
+torch::Dtype to_dtype(int32_t dt) { return to_torch_dtype(dt); }
+torch::Device to_device(int32_t dev) { return to_torch_device(dev); }
+torch::TensorOptions make_opts(int32_t dev, int32_t dt) { return ::make_opts(dev, dt); }
+std::vector<int64_t> dims_vec(const int64_t *dims, int64_t ndim) { return ::dims_vec(dims, ndim); }
+WkyModule *new_ext_module(std::shared_ptr<WkyExtMod> ext) {
+    auto *m = new WkyModule();
+    m->kind = WKY_MOD_EXT;
+    m->ext = std::move(ext);
+    return m;
+}
+void mod_bind_param(WkyModule *m, const std::string &name, const torch::Tensor &t) {
+    for (auto &kv : m->params) {
+        if (kv.first == name) {
+            wky_tensor_free(kv.second);
+            kv.second = wrap_t(t);
+            return;
+        }
+    }
+    m->params.emplace_back(name, wrap_t(t));
+}
+void mod_bind_buffer(WkyModule *m, const std::string &name, const torch::Tensor &t) {
+    for (auto &kv : m->buffers) {
+        if (kv.first == name) {
+            wky_tensor_free(kv.second);
+            kv.second = wrap_t(t);
+            return;
+        }
+    }
+    m->buffers.emplace_back(name, wrap_t(t));
+}
+torch::Tensor mod_get_param_tensor(const WkyModule *m, const std::string &name) {
+    for (const auto &kv : m->params) if (kv.first == name) return kv.second->t;
+    return torch::Tensor();
+}
+torch::Tensor mod_get_buffer_tensor(const WkyModule *m, const std::string &name) {
+    for (const auto &kv : m->buffers) if (kv.first == name) return kv.second->t;
+    return torch::Tensor();
+}
+void mod_set_buffer_tensor(WkyModule *m, const std::string &name, torch::Tensor t) {
+    for (auto &kv : m->buffers) {
+        if (kv.first == name) {
+            wky_tensor_free(kv.second);
+            kv.second = wrap_t(std::move(t));
+            return;
+        }
+    }
+    m->buffers.emplace_back(name, wrap_t(std::move(t)));
+}
+std::vector<torch::Tensor> gather_opt_params(WkyModule *m) { return ::gather_opt_params(m); }
+WkyOptim *make_optim(std::vector<torch::Tensor> params, std::unique_ptr<torch::optim::Optimizer> opt) {
+    auto *o = new WkyOptim();
+    o->param_vec = std::move(params);
+    o->opt = std::move(opt);
+    return o;
+}
+std::vector<torch::Tensor> &optim_params(WkyOptim *o) { return o->param_vec; }
+torch::optim::Optimizer *optim_raw(WkyOptim *o) { return o->opt.get(); }
+void optim_set_lr(WkyOptim *o, double lr) {
+    if (!o || !o->opt) return;
+    for (auto &pg : o->opt->param_groups()) pg.options().set_lr(lr);
+}
+double optim_get_lr(const WkyOptim *o) {
+    if (!o || !o->opt || o->opt->param_groups().empty()) return 0.0;
+    return o->opt->param_groups()[0].options().get_lr();
+}
+std::shared_ptr<WkyExtMod> mod_get_ext(const WkyModule *m) { return m ? m->ext : nullptr; }
+int32_t get_default_dev() { return g_default_device; }
+int32_t get_default_dt() { return g_default_dtype; }
+} // namespace wky_rt

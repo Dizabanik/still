@@ -204,7 +204,10 @@ if(STILL_WITH_TORCH)
     endif()
     find_package(Torch QUIET)
     if(Torch_FOUND)
-        add_library(wky_torch SHARED src/runtime/wky_torch.cc)
+        add_library(wky_torch SHARED
+            src/runtime/wky_torch.cc
+            src/runtime/wky_torch_layers.cc
+            src/runtime/wky_torch_ops.cc)
         target_include_directories(wky_torch PUBLIC src/runtime)
         target_include_directories(wky_torch SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
         target_link_libraries(wky_torch PRIVATE ${TORCH_LIBRARIES})

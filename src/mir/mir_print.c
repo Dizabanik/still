@@ -227,6 +227,10 @@ static void print_type(Buf *b, const MirType *t) {
         buf_printf(b, "optim"); break;
     case MIR_TY_DATALOADER:
         buf_printf(b, "dataloader"); break;
+    case MIR_TY_LR_SCHEDULER:
+        buf_printf(b, "lr_scheduler"); break;
+    case MIR_TY_GRAD_SCALER:
+        buf_printf(b, "grad_scaler"); break;
     case MIR_TY_OPTION:
         buf_printf(b, "option<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_RESULT:

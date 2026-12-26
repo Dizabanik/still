@@ -459,11 +459,8 @@ MirType *deduce_ast_type(BuildCtx *ctx, ASTNode *n, uint32_t line) {
     }
     if (n->type == NODE_MEMBER_ACCESS && n->data.member_access.object) {
         MirType *ot = deduce_ast_type(ctx, n->data.member_access.object, line);
-        if (ot && ot->kind == MIR_TY_NN_MODULE) {
-            if (n->data.member_access.member && !strcmp(n->data.member_access.member, "len"))
-                return mir_type_prim(ctx->mod, MIR_TY_I64);
-            return mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
-        }
+        if (ot && ot->kind == MIR_TY_NN_MODULE)
+            return torch_deduce_module_member_type(ctx, ot, n->data.member_access.member, line);
         if (ot && ot->kind == MIR_TY_TENSOR && n->data.member_access.member) {
             if (!strcmp(n->data.member_access.member, "grad"))
                 return mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);

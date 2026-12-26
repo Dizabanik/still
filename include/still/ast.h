@@ -50,7 +50,9 @@ typedef enum {
 	TYPE_TENSOR,
 	TYPE_NN_MODULE,
 	TYPE_OPTIM,
-	TYPE_DATALOADER
+	TYPE_DATALOADER,
+	TYPE_LR_SCHEDULER,
+	TYPE_GRAD_SCALER
 } TypeKind;
 
 typedef struct Type {

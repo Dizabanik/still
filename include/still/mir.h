@@ -88,7 +88,9 @@ typedef enum {
     MIR_TY_TENSOR,       /* refcounted LibTorch tensor handle */
     MIR_TY_NN_MODULE,    /* refcounted LibTorch nn::Module / model handle */
     MIR_TY_OPTIM,        /* refcounted LibTorch Optimizer handle */
-    MIR_TY_DATALOADER    /* refcounted LibTorch DataLoader handle */
+    MIR_TY_DATALOADER,   /* refcounted LibTorch DataLoader handle */
+    MIR_TY_LR_SCHEDULER, /* refcounted LibTorch LR scheduler handle */
+    MIR_TY_GRAD_SCALER   /* refcounted LibTorch AMP GradScaler handle */
 } MirTypeKind;
 
 typedef struct MirCallbackParam {

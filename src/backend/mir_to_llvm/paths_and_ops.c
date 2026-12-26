@@ -306,6 +306,8 @@ LLVMValueRef emit_torch_retain(MirCodegen *cg, LLVMValueRef ptr_val, const MirTy
     const char *nm = (ty->kind == MIR_TY_TENSOR) ? "wky_tensor_retain"
                    : (ty->kind == MIR_TY_NN_MODULE) ? "wky_module_retain"
                    : (ty->kind == MIR_TY_OPTIM) ? "wky_optim_retain"
+                   : (ty->kind == MIR_TY_LR_SCHEDULER) ? "wky_sched_retain"
+                   : (ty->kind == MIR_TY_GRAD_SCALER) ? "wky_scaler_retain"
                    : "wky_dataloader_retain";
     LLVMValueRef fn = LLVMGetNamedFunction(cg->mod, nm);
     if (!fn) {
@@ -320,6 +322,8 @@ void emit_torch_free(MirCodegen *cg, LLVMValueRef ptr_val, const MirType *ty) {
     const char *nm = (ty->kind == MIR_TY_TENSOR) ? "wky_tensor_free"
                    : (ty->kind == MIR_TY_NN_MODULE) ? "wky_module_free"
                    : (ty->kind == MIR_TY_OPTIM) ? "wky_optim_free"
+                   : (ty->kind == MIR_TY_LR_SCHEDULER) ? "wky_sched_free"
+                   : (ty->kind == MIR_TY_GRAD_SCALER) ? "wky_scaler_free"
                    : "wky_dataloader_free";
     LLVMValueRef fn = LLVMGetNamedFunction(cg->mod, nm);
     if (!fn) {
@@ -336,7 +340,9 @@ void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
     case MIR_TY_TENSOR:
     case MIR_TY_NN_MODULE:
     case MIR_TY_OPTIM:
-    case MIR_TY_DATALOADER: {
+    case MIR_TY_DATALOADER:
+    case MIR_TY_LR_SCHEDULER:
+    case MIR_TY_GRAD_SCALER: {
         LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "tdrop_p");
         emit_torch_free(cg, p, ty);
         LLVMBuildStore(cg->builder, LLVMConstNull(cg->ptr_ty), addr);

@@ -1047,6 +1047,8 @@ def main():
         test_model_lists_and_dicts(args.still, tmp)
         test_model_inheritance_and_override(args.still, tmp)
         test_scoped_hooks(args.still, tmp)
+        from test_pytorch_full import run_all_full_tests
+        run_all_full_tests(args.still, tmp)
     print("ALL PYTORCH INTEGRATION TESTS PASSED!")
 
 

@@ -285,4 +285,6 @@ int32_t wky_dataloader_next(WkyDataLoader *dl, WkyTensor **out_x, WkyTensor **ou
 }
 #endif
 
+#include "wky_torch_full.h"
+
 #endif /* WKY_TORCH_H */

@@ -107,7 +107,8 @@ MirType *mir_type_torch_handle(MirModule *m, MirTypeKind kind, const char *name)
 
 int mir_type_is_torch_handle(const MirType *t) {
     return t && (t->kind == MIR_TY_TENSOR || t->kind == MIR_TY_NN_MODULE ||
-                 t->kind == MIR_TY_OPTIM || t->kind == MIR_TY_DATALOADER);
+                 t->kind == MIR_TY_OPTIM || t->kind == MIR_TY_DATALOADER ||
+                 t->kind == MIR_TY_LR_SCHEDULER || t->kind == MIR_TY_GRAD_SCALER);
 }
 
 static const char *g_wky_simd_target_feature = NULL;
@@ -387,6 +388,8 @@ static int type_has_heap_drop_depth(const MirModule *m, const MirType *t, uint32
     case MIR_TY_NN_MODULE:
     case MIR_TY_OPTIM:
     case MIR_TY_DATALOADER:
+    case MIR_TY_LR_SCHEDULER:
+    case MIR_TY_GRAD_SCALER:
         return 1;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -675,6 +678,8 @@ int mir_types_equal(const MirType *a, const MirType *b) {
         return !strcmp(a->name, b->name);
     case MIR_TY_OPTIM:
     case MIR_TY_DATALOADER:
+    case MIR_TY_LR_SCHEDULER:
+    case MIR_TY_GRAD_SCALER:
         return 1;
     case MIR_TY_RESULT:
         return mir_types_equal(a->inner, b->inner) && mir_types_equal(a->error, b->error);
@@ -742,6 +747,8 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_NN_MODULE: return "nn_module";
     case MIR_TY_OPTIM: return "optim";
     case MIR_TY_DATALOADER: return "dataloader";
+    case MIR_TY_LR_SCHEDULER: return "lr_scheduler";
+    case MIR_TY_GRAD_SCALER: return "grad_scaler";
     }
     return "unknown";
 }

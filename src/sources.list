@@ -50,6 +50,7 @@ src/mir/mir_build/match_and_index.c
 src/mir/mir_build/scopes_and_locals.c
 src/mir/mir_build/simd_build.c
 src/mir/mir_build/torch_build.c
+src/mir/mir_build/torch_build_full.c
 src/mir/mir_build/torch_kernel.c
 src/mir/mir_core.c
 src/mir/mir_disjoint.c

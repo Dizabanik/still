@@ -55,7 +55,8 @@ int wky_types_same(Type *a, Type *b) {
 			if (!a->name || !b->name) return 1;
 			return strcmp(a->name, b->name) == 0;
 		}
-		if (a->kind == TYPE_OPTIM || a->kind == TYPE_DATALOADER)
+		if (a->kind == TYPE_OPTIM || a->kind == TYPE_DATALOADER ||
+		    a->kind == TYPE_LR_SCHEDULER || a->kind == TYPE_GRAD_SCALER)
 			return 1;
 		a = a->inner;
 		b = b->inner;

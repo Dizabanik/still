@@ -239,6 +239,11 @@ void torch_emit_infer_restore(BuildCtx *ctx, InferGuardEntry *ig);
 void torch_emit_hook_restore(BuildCtx *ctx, HookGuardEntry *hg);
 int torch_try_lower_for_module_list(BuildCtx *ctx, ASTNode *n, uint32_t line);
 void torch_link_model_bases(BuildMod *bm);
+int torch_extract_ns_call(const BuildMod *bm, ASTNode *callee, char *ns_buf, size_t ns_cap, const char **fn_out);
+uint32_t torch_lower_ns_call_full(BuildCtx *ctx, const char *ns, const char *fnm,
+                                  ASTNode *args, uint32_t line, int *handled);
+uint32_t torch_lower_method_full(BuildCtx *ctx, const MirType *ot, uint32_t self,
+                                 const char *mem, ASTNode *args, uint32_t line, int *handled);
 int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, uint32_t *out_id);
 int torch_try_lower_model_assign(BuildCtx *ctx, ASTNode *target, ASTNode *value, uint32_t line);
 int torch_try_lower_expr(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, uint32_t *out_id);
@@ -248,6 +253,7 @@ int torch_try_lower_binop(BuildCtx *ctx, ASTNode *n, int op, uint32_t l, MirType
 int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
                          uint32_t line, uint32_t *out_id);
 int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+MirType *torch_deduce_module_member_type(BuildCtx *ctx, const MirType *ot, const char *mem, uint32_t line);
 int torch_try_lower_index(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
 void torch_check_var_shape(BuildCtx *ctx, uint32_t var_id, const MirType *decl_ty,
                            const char *var_name, uint32_t line);

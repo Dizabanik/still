@@ -67,6 +67,8 @@ MirType *torch_lower_type_bm(BuildMod *bm, const Type *t) {
     MirTypeKind k = (t->kind == TYPE_TENSOR) ? MIR_TY_TENSOR
                   : (t->kind == TYPE_NN_MODULE) ? MIR_TY_NN_MODULE
                   : (t->kind == TYPE_OPTIM) ? MIR_TY_OPTIM
+                  : (t->kind == TYPE_LR_SCHEDULER) ? MIR_TY_LR_SCHEDULER
+                  : (t->kind == TYPE_GRAD_SCALER) ? MIR_TY_GRAD_SCALER
                   : MIR_TY_DATALOADER;
     MirType *res = mir_type_torch_handle(m, k, t->name);
     if (k == MIR_TY_TENSOR && t->has_tensor_shape) {
@@ -327,7 +329,7 @@ static int pack_dims_into_array(BuildCtx *ctx, ASTNode *args, int max_pos,
         return 1;
     }
     ASTNode *first = find_pos_arg(args, 0);
-    if (pos_n == 1 && first && first->type == NODE_STRUCT_LITERAL) {
+    if (first && first->type == NODE_STRUCT_LITERAL && (pos_n == 1 || max_pos == 1)) {
         int r = 0;
         uint32_t dvals[8];
         for (StructInitItem *it = first->data.struct_lit.items; it && r < 8; it = it->next) {
@@ -351,7 +353,7 @@ static int pack_dims_into_array(BuildCtx *ctx, ASTNode *args, int max_pos,
         if (rank_out) *rank_out = r;
         return 1;
     }
-    if (pos_n == 1 && first && first->type == NODE_VAR_REF) {
+    if ((pos_n == 1 || max_pos == 1) && first && first->type == NODE_VAR_REF) {
         uint32_t lid = lookup_local(ctx, first->data.var_ref.name);
         if (lid != MIR_NO_LOCAL) {
             MirType *lt = ctx->fn->locals[lid].type;
@@ -1881,6 +1883,25 @@ int torch_try_lower_binop(BuildCtx *ctx, ASTNode *n, int op, uint32_t l, MirType
     return 0;
 }
 
+MirType *torch_deduce_module_member_type(BuildCtx *ctx, const MirType *ot, const char *mem, uint32_t line) {
+    if (!mem) return mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+    if (!strcmp(mem, "len")) return mir_type_prim(ctx->mod, MIR_TY_I64);
+    if (ot && ot->name) {
+        TorchModelEntry *tm = torch_find_model(ctx->bm, ot->name);
+        if (tm) {
+            ASTNode *fd = find_model_field_in_chain(ctx->bm, tm, mem, NULL);
+            if (fd && fd->data_type) return lower_type(ctx, fd->data_type, line);
+            if (fd && fd->data.var_decl.model_field_kind >= 1 && fd->data.var_decl.model_field_kind <= 3)
+                return mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+        }
+    }
+    if (!strcmp(mem, "weight") || !strcmp(mem, "bias") ||
+        !strcmp(mem, "running_mean") || !strcmp(mem, "running_var") ||
+        !strcmp(mem, "num_batches_tracked"))
+        return mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+    return mir_type_torch_handle(ctx->mod, MIR_TY_NN_MODULE, NULL);
+}
+
 int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id) {
     if (!n || n->type != NODE_MEMBER_ACCESS || !n->data.member_access.member) return 0;
     const char *mem = n->data.member_access.member;
@@ -1899,9 +1920,14 @@ int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *o
         }
         MirType *ret_ty = mt;
         const char *fnm = "wky_module_get_submodule";
-        if (ot->name && !strcmp(ot->name, "__builtin__") && !strcmp(mem, "weight")) {
+        int is_builtin_param = (!strcmp(mem, "weight") || !strcmp(mem, "bias"));
+        int is_builtin_buf = (!strcmp(mem, "running_mean") || !strcmp(mem, "running_var") ||
+                              !strcmp(mem, "num_batches_tracked"));
+        int resolved_user_field = 0;
+        if (ot->name && !strcmp(ot->name, "__builtin__") && is_builtin_param) {
             ret_ty = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
             fnm = "wky_module_get_param";
+            resolved_user_field = 1;
         } else if (ot->name) {
             TorchModelEntry *tm = torch_find_model(ctx->bm, ot->name);
             if (tm) {
@@ -1913,7 +1939,17 @@ int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *o
                         : (fk == 3) ? "wky_module_get_cache"
                         : (fk == 1 || ret_ty->kind == MIR_TY_TENSOR) ? "wky_module_get_param"
                         : "wky_module_get_submodule";
+                    resolved_user_field = 1;
                 }
+            }
+        }
+        if (!resolved_user_field) {
+            if (is_builtin_param) {
+                ret_ty = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+                fnm = "wky_module_get_param";
+            } else if (is_builtin_buf) {
+                ret_ty = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+                fnm = "wky_module_get_buffer";
             }
         }
         MirType *ats[2] = { mt, pt };
@@ -2147,7 +2183,23 @@ static uint32_t lower_torch_ns_call(BuildCtx *ctx, const char *full_ns, const ch
         if (!strcmp(fnm, "Conv2d")) {
             ASTNode *sn = find_named_arg(args, "stride");
             ASTNode *pn = find_named_arg(args, "padding");
+            ASTNode *dn = find_named_arg(args, "dilation");
+            ASTNode *gn = find_named_arg(args, "groups");
             ASTNode *bn = find_named_arg(args, "bias");
+            if (dn || gn) {
+                MirType *ats[8] = { i64t, i64t, i64t, i64t, i64t, i64t, i64t, i32t };
+                uint32_t ls[8] = {
+                    lower_expr_as(ctx, find_pos_arg(args, 0), i64t),
+                    lower_expr_as(ctx, find_pos_arg(args, 1), i64t),
+                    lower_expr_as(ctx, find_pos_arg(args, 2), i64t),
+                    sn ? lower_expr_as(ctx, sn, i64t) : emit_i64(ctx, 1, line),
+                    pn ? lower_expr_as(ctx, pn, i64t) : emit_i64(ctx, 0, line),
+                    dn ? lower_expr_as(ctx, dn, i64t) : emit_i64(ctx, 1, line),
+                    gn ? lower_expr_as(ctx, gn, i64t) : emit_i64(ctx, 1, line),
+                    bn ? lower_expr_as(ctx, bn, i32t) : emit_i32(ctx, 1, line)
+                };
+                return torch_emit_call(ctx, "wky_nn_conv2d_ex", mt, 8, ats, NULL, ls, line);
+            }
             MirType *ats[6] = { i64t, i64t, i64t, i64t, i64t, i32t };
             uint32_t ls[6] = {
                 lower_expr_as(ctx, find_pos_arg(args, 0), i64t),
@@ -2276,7 +2328,7 @@ static uint32_t lower_torch_ns_call(BuildCtx *ctx, const char *full_ns, const ch
         }
     }
     *handled = 0;
-    return MIR_NO_LOCAL;
+    return torch_lower_ns_call_full(ctx, full_ns, fnm, args, line, handled);
 }
 
 int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
@@ -2285,15 +2337,13 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
     ASTNode *callee = n->data.call.callee;
     ASTNode *args = n->data.call.args;
 
-    /* 1. Qualified torch.* / nn.* / F.* / optim.* calls */
-    if (callee->type == NODE_MEMBER_ACCESS && callee->data.member_access.object &&
-        callee->data.member_access.object->type == NODE_VAR_REF) {
-        const char *base = callee->data.member_access.object->data.var_ref.name;
-        const char *mem  = callee->data.member_access.member;
-        const char *full = torch_resolve_alias(ctx->bm, base);
-        if (full && mem) {
+    /* 1. Qualified torch.* / torch.linalg.* / torch.fft.* / nn.* / nn.init.* / nn.utils.* / F.* / optim.* / optim.lr_scheduler.* / torch.amp.* */
+    {
+        char full_ns[256];
+        const char *mem = NULL;
+        if (torch_extract_ns_call(ctx->bm, callee, full_ns, sizeof(full_ns), &mem)) {
             int handled = 0;
-            uint32_t res = lower_torch_ns_call(ctx, full, mem, args, line, &handled);
+            uint32_t res = lower_torch_ns_call(ctx, full_ns, mem, args, line, &handled);
             if (handled) { *out_id = res; return 1; }
         }
     }
@@ -2562,6 +2612,14 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
                 *out_id = torch_emit_call(ctx, sym, vt, 1, ats, NULL, ls, line);
                 return 1;
             }
+        }
+        if (ot && (ot->kind == MIR_TY_TENSOR || ot->kind == MIR_TY_NN_MODULE ||
+                   ot->kind == MIR_TY_OPTIM || ot->kind == MIR_TY_LR_SCHEDULER ||
+                   ot->kind == MIR_TY_GRAD_SCALER)) {
+            uint32_t self = lower_expr(ctx, callee->data.member_access.object);
+            int handled = 0;
+            uint32_t res = torch_lower_method_full(ctx, ot, self, mem, args, line, &handled);
+            if (handled) { *out_id = res; return 1; }
         }
     }
 
