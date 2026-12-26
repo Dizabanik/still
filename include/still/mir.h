@@ -82,7 +82,9 @@ typedef enum {
     MIR_TY_RAW_PTR,      /* unsafe-only raw pointer */
     MIR_TY_GHOST_SET,    /* ghost mathematical container */
     MIR_TY_GHOST_MAP,    /* ghost mathematical map */
-    MIR_TY_SEQ           /* ghost mathematical sequence seq<T> */
+    MIR_TY_SEQ,          /* ghost mathematical sequence seq<T> */
+    MIR_TY_SIMD,         /* fixed/native-width SIMD lane vector <L x T> */
+    MIR_TY_SIMD_MASK     /* SIMD predicate vector <L x i1> */
 } MirTypeKind;
 
 typedef struct MirCallbackParam {
@@ -96,7 +98,8 @@ struct MirType {
     int is_view;                /* 1 if directly or transitively origin-bearing */
     int is_secret;              /* 1 if Secret<T> tainted */
     const char *name;           /* STRUCT / ENUM / FAULT tag name */
-    uint64_t array_len;         /* for MIR_TY_ARRAY */
+    uint64_t array_len;         /* for MIR_TY_ARRAY / MIR_TY_SIMD / MIR_TY_SIMD_MASK */
+    int is_native_simd;         /* 1 if originally spelled xN / maskN */
     MirType *inner;             /* element / pointee / ok payload */
     MirType *error;             /* err payload for RESULT */
     /* For MIR_TY_CALLBACK */
@@ -386,8 +389,39 @@ typedef enum {
     MIR_OP_REQUEST_CANCEL,      /* trigger cooperative cancellation with i32 code src_path */
     MIR_OP_CHAN_RECV,           /* blocking cancel-aware recv on default channel -> u64 dst_local */
     MIR_OP_FREEZE,              /* deeply freeze sendable value src_path -> AtomicShared<T> dst_local */
+    /* First-class safe SIMD */
+    MIR_OP_SIMD_SPLAT,          /* broadcast scalar src_path -> SIMD dst_local */
+    MIR_OP_SIMD_IOTA,           /* iota start..start+L -> SIMD dst_local (int_imm=start) */
+    MIR_OP_SIMD_LOAD,           /* checked load L lanes from slice/array src_path at offset src2_path */
+    MIR_OP_SIMD_MASKED_LOAD,    /* masked load L lanes (zero passthru) from src_path at src2_path, mask=args[0] */
+    MIR_OP_SIMD_STORE,          /* checked store SIMD src_path into slice/array dst_path at src2_path */
+    MIR_OP_SIMD_MASKED_STORE,   /* masked store SIMD src_path into slice/array dst_path under mask src2_path */
+    MIR_OP_SIMD_BINOP,          /* lane-wise binop sub_op (int_imm: 0=chk,1=wrap,2=sat) */
+    MIR_OP_SIMD_CMP,            /* lane-wise cmp sub_op -> mask dst_local */
+    MIR_OP_SIMD_UNOP,           /* lane-wise unop sub_op (NEG/BNOT/NOT) */
+    MIR_OP_SIMD_SELECT,         /* blend mask=args[0] ? src_path : src2_path */
+    MIR_OP_SIMD_WIDE,           /* widen lanes (u8->u16, i8->i16, ..., f32->f64) */
+    MIR_OP_SIMD_NARROW,         /* narrow lanes (int_imm: 0=checked, 1=saturating) */
+    MIR_OP_SIMD_SHUFFLE,        /* constant permutation (simd_lanes[0..simd_lane_count]), optional src2_path */
+    MIR_OP_SIMD_TBL,            /* lane-wise table lookup src_path[src2_path] (SIMD index, bounds-checked) */
+    MIR_OP_SIMD_GATHER,         /* lane-wise checked gather from slice/array src_path[src2_path] */
+    MIR_OP_SIMD_SCATTER,        /* lane-wise checked scatter dst_path[src_path] = src2_path (ascending lanes) */
+    MIR_OP_SIMD_REDUCE,         /* reduction sub_op (MIR_SIMD_RED_*) on src_path -> scalar dst_local */
+    MIR_OP_SIMD_UNZIP,          /* deinterleave int_imm(2/3) component variant_index from src_path at src2_path */
+    MIR_OP_SIMD_TARGET_INTRIN,  /* target-gated intrinsic callee_name (@target required) */
     MIR_OP_COUNT
 } MirOpcode;
+
+typedef enum {
+    MIR_SIMD_RED_SUM = 0,
+    MIR_SIMD_RED_MAX,
+    MIR_SIMD_RED_MIN,
+    MIR_SIMD_RED_ANY,
+    MIR_SIMD_RED_ALL,
+    MIR_SIMD_RED_FIRST,
+    MIR_SIMD_RED_COUNT,
+    MIR_SIMD_RED_BITS
+} MirSimdRedOp;
 
 typedef enum {
     MIR_BIN_ADD = 0,
@@ -467,6 +501,8 @@ struct MirInst {
     const char *callee_name;    /* for MIR_OP_CALL */
     MirCallArg *args;
     uint32_t arg_count;
+    int32_t *simd_lanes;        /* constant shuffle permutation indices */
+    uint32_t simd_lane_count;
     MirFact *fact;              /* for MIR_OP_ASSUME */
 };
 
@@ -609,6 +645,7 @@ struct MirFunc {
     WkyFuncEvidence evidence;   /* per-property verification evidence (replaces sole is_verified) */
     char proof_digest[65];      /* SHA-256 of verification evidence (empty if unverified) */
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */
+    const char *target_feature; /* @target("avx2"|"avx512f"|"neon"|"sse4.2") */
     /* Per-function inferred/verified facts for diagnostics */
     struct MirFunc *next;
 };
@@ -660,6 +697,8 @@ struct MirModule {
     int strict_cert;            /* enforce hard anti-gaming rules in mir_verify */
     int release_mode;           /* --release: strict_cert + verify_all + no cache + full policy gate */
     const char *target_abi;     /* optional target triple/ABI identity pinned into cache & manifest */
+    const char *target_simd_feature; /* optional --simd-target override (neon|sse4.2|avx2|avx512f) */
+    uint32_t target_simd_bytes; /* resolved native vector byte width (16, 32, or 64) */
     int verify_all;             /* treat all non-extern functions as @no_abort (+ @total unless @partial) */
     int explain_facts;          /* emit inferred-fact provenance diagnostics */
     int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
@@ -728,6 +767,12 @@ MirType *mir_type_view_ref(MirModule *m, MirOriginAccess access, MirType *inner)
 MirType *mir_type_view_slice(MirModule *m, MirOriginAccess access, MirType *inner);
 MirType *mir_type_vec(MirModule *m, MirType *inner);
 MirType *mir_type_array(MirModule *m, MirType *inner, uint64_t len);
+MirType *mir_type_simd(MirModule *m, MirType *elem, uint64_t lanes, int is_native);
+MirType *mir_type_simd_mask(MirModule *m, uint64_t lanes, int is_native);
+uint32_t wky_simd_native_bytes(const char *target_feature, const char *target_triple);
+void wky_set_simd_target_feature(const char *feat);
+const char *wky_get_simd_target_feature(void);
+int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags);
 MirType *mir_type_option(MirModule *m, MirType *inner);
 MirType *mir_type_result(MirModule *m, MirType *ok, MirType *err);
 MirType *mir_type_fault(MirModule *m, const char *kind_name);

@@ -16,8 +16,13 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 		return n->data_type;
 	}
     if (n->type == NODE_TERNARY) {
+        Type *cond = parser_deduce_node_type(p,n->data.ternary.cond);
         Type *left = parser_deduce_node_type(p,n->data.ternary.then_expr);
         Type *right = parser_deduce_node_type(p,n->data.ternary.else_expr);
+        if (cond && cond->kind == TYPE_SIMD_MASK) {
+            if (left && left->kind == TYPE_SIMD) return left;
+            if (right && right->kind == TYPE_SIMD) return right;
+        }
         if (left && left->kind == TYPE_CALLBACK && wky_types_same(left,right)) return left;
     }
     if (n->type == NODE_AMP && n->data.deref.expr && n->data.deref.expr->type == NODE_VAR_REF) {
@@ -37,9 +42,29 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
             return n->data_type = callback;
         }
     }
-	if (n->type==NODE_INDEX || n->type==NODE_DEREF) {
-		Type *object=parser_deduce_node_type(p,n->type==NODE_INDEX ? n->data.index.object : n->data.deref.expr);
+	if (n->type == NODE_INDEX) {
+		Type *object = parser_deduce_node_type(p, n->data.index.object);
+		Type *it = parser_deduce_node_type(p, n->data.index.index);
+		if (object && object->kind == TYPE_SIMD && it && it->kind == TYPE_SIMD)
+			return parser_simd_make_type(p, object->inner->kind, it->array_len, it->is_native_simd, 0);
+		if (object && (object->kind == TYPE_SLICE || object->kind == TYPE_ARRAY || object->kind == TYPE_VEC) &&
+		    it && it->kind == TYPE_SIMD && object->inner)
+			return parser_simd_make_type(p, object->inner->kind, it->array_len, it->is_native_simd, 0);
 		return object ? object->inner : NULL;
+	}
+	if (n->type == NODE_DEREF) {
+		Type *object = parser_deduce_node_type(p, n->data.deref.expr);
+		return object ? object->inner : NULL;
+	}
+	if (n->type == NODE_SIMD_SHUFFLE) {
+		Type *ot = parser_deduce_node_type(p, n->data.simd_shuffle.target);
+		if (ot && ot->kind == TYPE_SIMD && ot->inner) {
+			long out_lanes = n->data.simd_shuffle.is_slice
+			    ? (n->data.simd_shuffle.slice_step == 2 ? ot->array_len / 2 : ot->array_len)
+			    : (n->data.simd_shuffle.is_lambda ? ot->array_len : n->data.simd_shuffle.index_count);
+			return parser_simd_make_type(p, ot->inner->kind, out_lanes, ot->is_native_simd && out_lanes == 0, 0);
+		}
+		return NULL;
 	}
 	if (n->type == NODE_STRING_LIT) {
 		Type *st = arena_alloc(p->arena, sizeof(Type));
@@ -52,6 +77,16 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 	if (n->type == NODE_BINARY_OP) {
 		Type *lt = parser_deduce_node_type(p, n->data.bin_op.left);
 		Type *rt = parser_deduce_node_type(p, n->data.bin_op.right);
+		int op = n->data.bin_op.op;
+		int is_cmp = (op == TOK_ISEQ || op == TOK_NOTEQ || op == TOK_LANGLE ||
+		              op == TOK_RANGLE || op == TOK_LEQ || op == TOK_REQ);
+		if (is_cmp && ((lt && lt->kind == TYPE_SIMD) || (rt && rt->kind == TYPE_SIMD))) {
+			Type *vt = (lt && lt->kind == TYPE_SIMD) ? lt : rt;
+			return parser_simd_make_type(p, TYPE_BOOL, vt->array_len, vt->is_native_simd, 1);
+		}
+		if (lt && lt->kind == TYPE_SIMD) return lt;
+		if (rt && rt->kind == TYPE_SIMD) return rt;
+		if (lt && lt->kind == TYPE_SIMD_MASK) return lt;
 		return parser_unify_types(p,lt,rt);
 	}
 	if (n->type == NODE_CALL) {
@@ -65,6 +100,31 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 			if (!strcmp(name,"some")) {
 				Type *inner=parser_deduce_node_type(p,n->data.call.args);
 				if (inner) { Type *result=arena_alloc(p->arena,sizeof(*result)); result->kind=TYPE_OPTION; result->inner=inner; return result; }
+			}
+			if (!strcmp(name, "wide") && n->data.call.args && !n->data.call.args->next) {
+				Type *src = parser_deduce_node_type(p, n->data.call.args);
+				if (src && src->kind == TYPE_SIMD && src->inner) {
+					TypeKind wk = src->inner->kind;
+					if (wk == TYPE_U8) wk = TYPE_U16;
+					else if (wk == TYPE_I8) wk = TYPE_I16;
+					else if (wk == TYPE_U16) wk = TYPE_U32;
+					else if (wk == TYPE_I16) wk = TYPE_I32;
+					else if (wk == TYPE_U32) wk = TYPE_U64;
+					else if (wk == TYPE_I32) wk = TYPE_I64;
+					else if (wk == TYPE_F32) wk = TYPE_F64;
+					return parser_simd_make_type(p, wk, src->array_len, src->is_native_simd, 0);
+				}
+			}
+			if ((!strcmp(name, "narrow") || !strcmp(name, "narrow_sat")) &&
+			    callee->data_type && n->data.call.args && !n->data.call.args->next) {
+				Type *src = parser_deduce_node_type(p, n->data.call.args);
+				if (src && src->kind == TYPE_SIMD)
+					return parser_simd_make_type(p, callee->data_type->kind, src->array_len, src->is_native_simd, 0);
+			}
+			if ((!strcmp(name, "unzip2") || !strcmp(name, "unzip3")) && callee->data_type) {
+				int k = !strcmp(name, "unzip3") ? 3 : 2;
+				Type *ts[3] = { callee->data_type, callee->data_type, callee->data_type };
+				return parser_get_or_create_tuple_type(p, ts, k);
 			}
 			if ((!strcmp(name, "read_ref") || !strcmp(name, "read_view") || !strcmp(name, "mut_view")) &&
 			    n->data.call.args && !n->data.call.args->next) {
@@ -105,6 +165,10 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 				Type *t = arena_alloc(p->arena, sizeof(Type));
 				t->kind = TYPE_I64;
 				return t;
+			}
+			if ((ot->kind == TYPE_SIMD) && n->data.member_access.member &&
+			    (!strcmp(n->data.member_access.member, "lo") || !strcmp(n->data.member_access.member, "hi"))) {
+				return parser_simd_make_type(p, ot->inner->kind, ot->array_len / 2, ot->is_native_simd, 0);
 			}
 			if (ot->kind == TYPE_STRUCT && n->data.member_access.member) {
 				return parser_find_field_type(p, ot, n->data.member_access.member);

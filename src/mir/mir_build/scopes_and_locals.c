@@ -113,6 +113,10 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
         res = sq;
         break;
     }
+    case TYPE_SIMD:
+    case TYPE_SIMD_MASK:
+        res = simd_lower_type_bm(bm, t, line, fn_name);
+        break;
     case TYPE_RESULT:
         res = mir_type_result(m, lower_type_bm(bm, t->inner, line, fn_name),
                               lower_type_bm(bm, t->error, line, fn_name));
@@ -189,6 +193,8 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
 }
 
 MirType *lower_type(BuildCtx *ctx, const Type *t, uint32_t line) {
+    if (t && (t->kind == TYPE_SIMD || t->kind == TYPE_SIMD_MASK))
+        return simd_lower_type(ctx, t, line);
     return lower_type_bm(ctx->bm, t, line, ctx->fn ? ctx->fn->name : "<module>");
 }
 

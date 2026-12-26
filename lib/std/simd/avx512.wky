@@ -1,0 +1,16 @@
+#module std.simd.avx512;
+
+@target("avx512f")
+pub fn u8x64 vpaddb(u8x64 a, u8x64 b) {
+    return std.simd.avx512.vpaddb(a, b);
+}
+
+@target("avx512f")
+pub fn u64x8 vpopcntq(u64x8 a) {
+    return std.simd.avx512.vpopcntq(a);
+}
+
+@target("avx512f")
+pub fn u64 movemask_epi8(mask64 m) {
+    return std.simd.avx512.movemask_epi8(m);
+}

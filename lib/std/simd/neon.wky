@@ -1,0 +1,21 @@
+#module std.simd.neon;
+
+@target("neon")
+pub fn u8x16 tbl1(u8x16 tbl, u8x16 idx) {
+    return std.simd.neon.tbl1(tbl, idx);
+}
+
+@target("neon")
+pub fn u8x16 saddq(u8x16 a, u8x16 b) {
+    return std.simd.neon.saddq(a, b);
+}
+
+@target("neon")
+pub fn u8 addv_u8(u8x16 a) {
+    return std.simd.neon.addv_u8(a);
+}
+
+@target("neon")
+pub fn u8x16 zip1_u8(u8x16 a, u8x16 b) {
+    return std.simd.neon.zip1_u8(a, b);
+}

@@ -704,6 +704,37 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_ASSERT:
         case MIR_OP_LINEARIZE:
             break;
+
+        case MIR_OP_SIMD_SPLAT:
+        case MIR_OP_SIMD_IOTA:
+        case MIR_OP_SIMD_LOAD:
+        case MIR_OP_SIMD_MASKED_LOAD:
+        case MIR_OP_SIMD_STORE:
+        case MIR_OP_SIMD_MASKED_STORE:
+        case MIR_OP_SIMD_BINOP:
+        case MIR_OP_SIMD_CMP:
+        case MIR_OP_SIMD_UNOP:
+        case MIR_OP_SIMD_SELECT:
+        case MIR_OP_SIMD_WIDE:
+        case MIR_OP_SIMD_NARROW:
+        case MIR_OP_SIMD_SHUFFLE:
+        case MIR_OP_SIMD_TBL:
+        case MIR_OP_SIMD_GATHER:
+        case MIR_OP_SIMD_SCATTER:
+        case MIR_OP_SIMD_REDUCE:
+        case MIR_OP_SIMD_UNZIP:
+        case MIR_OP_SIMD_TARGET_INTRIN:
+            if (in->has_src_path && emit_diags)
+                check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+            if (in->has_src2_path && emit_diags)
+                check_require_live_col(fn, env, &in->src2_path, in->line, in->col, diags);
+            if (in->has_dst_path && emit_diags)
+                check_require_live_col(fn, env, &in->dst_path, in->line, in->col, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
         }
     }
 

@@ -5,6 +5,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     uint32_t line = resolve_src_line(n->line);
     MirType *ty = n->data_type ? lower_type(ctx, n->data_type, line)
                                : (expected_ty ? expected_ty : mir_type_prim(ctx->mod, MIR_TY_I32));
+    uint32_t simd_id = MIR_NO_LOCAL;
+    if (simd_try_lower_expr_as(ctx, n, expected_ty, &simd_id)) return simd_id;
 
     switch (n->type) {
     case NODE_LITERAL: {
@@ -268,6 +270,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         return dst;
     }
     case NODE_MEMBER_ACCESS: {
+        uint32_t simd_mem = MIR_NO_LOCAL;
+        if (simd_try_lower_member(ctx, n, line, &simd_mem)) return simd_mem;
         /* Handle `.len` and `.data` on slices / arrays / Vecs */
         const char *mem = n->data.member_access.member;
         if (mem && (!strcmp(mem, "len") || !strcmp(mem, "data"))) {
@@ -342,6 +346,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     }
     case NODE_INDEX:
     case NODE_DEREF: {
+        uint32_t simd_idx = MIR_NO_LOCAL;
+        if (n->type == NODE_INDEX && simd_try_lower_index(ctx, n, line, &simd_idx)) return simd_idx;
         if (n->type == NODE_INDEX && n->data.index.overload_name) {
             ASTNode object = *n->data.index.object;
             ASTNode key = *n->data.index.index;
@@ -574,10 +580,15 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         MirType *lt = (l != MIR_NO_LOCAL && l < ctx->fn->local_count) ? ctx->fn->locals[l].type : NULL;
         ASTNode *rhs = n->data.bin_op.right;
         MirType *literal_hint = NULL;
-        if (rhs && rhs->type == NODE_LITERAL && is_int_type(lt) &&
-            is_int_type(lower_type(ctx, rhs->data_type, line))) literal_hint = lt;
+        if (rhs && rhs->type == NODE_LITERAL && lt && lt->kind == MIR_TY_SIMD && lt->inner)
+            literal_hint = lt->inner;
+        else if (rhs && rhs->type == NODE_LITERAL && is_int_type(lt) &&
+                 is_int_type(lower_type(ctx, rhs->data_type, line)))
+            literal_hint = lt;
         uint32_t r = lower_expr_as(ctx, rhs, literal_hint);
         MirType *rt = (r != MIR_NO_LOCAL && r < ctx->fn->local_count) ? ctx->fn->locals[r].type : NULL;
+        uint32_t simd_bin = MIR_NO_LOCAL;
+        if (simd_try_lower_binop(ctx, n, op, l, lt, r, rt, line, &simd_bin)) return simd_bin;
         if (op == TOK_PLUS_PIPE || op == TOK_MINUS_PIPE || op == TOK_STAR_PIPE) {
             MirType *common = promote_numeric(ctx->mod, lt, rt);
             if (!common || !is_int_type(common)) {
@@ -755,6 +766,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         return dst;
     }
     case NODE_TERNARY: {
+        uint32_t simd_sel = MIR_NO_LOCAL;
+        if (simd_try_lower_ternary(ctx, n, line, &simd_sel)) return simd_sel;
         uint32_t cond_raw = lower_expr(ctx, n->data.ternary.cond);
         uint32_t cond = ensure_bool(ctx, cond_raw, line);
         MirType *res_ty = n->data_type ? lower_type(ctx, n->data_type, line)
@@ -815,6 +828,10 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         if (src == MIR_NO_LOCAL) return MIR_NO_LOCAL;
         if (ty->kind == MIR_TY_BOOL && src != MIR_NO_LOCAL)
             return ensure_bool(ctx, src, line);
+        if (ty->kind == MIR_TY_SIMD && ctx->fn->locals[src].type &&
+            ctx->fn->locals[src].type->kind != MIR_TY_SIMD &&
+            (is_int_type(ctx->fn->locals[src].type) || is_float_type(ctx->fn->locals[src].type)))
+            return simd_splat_value(ctx, src, ty, line);
         if (requires_checked_conversion(ctx->fn->locals[src].type, ty))
             return checked_conversion(ctx, mir_path_local(src), ty, line);
         uint32_t dst = new_temp(ctx, ty, line);
@@ -831,6 +848,11 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         if (callee && callee->type == NODE_MEMBER_ACCESS && extract_member_chain(callee, qual, sizeof(qual))) {
             if (!strncmp(qual, "stdc.", 5)) {
                 resolved_builtin_fn = ensure_stdc_fn(ctx->mod, qual + 5);
+            } else if (!strncmp(qual, "std.simd.", 9)) {
+                char *flat = arena_strdup(ctx->arena, qual);
+                for (char *q = flat; *q; ++q) if (*q == '.') *q = '_';
+                uint32_t simd_call = MIR_NO_LOCAL;
+                if (simd_try_lower_call(ctx, flat, n, expected_ty, line, &simd_call)) return simd_call;
             } else if (!strncmp(qual, "std.", 4)) {
                 resolved_builtin_fn = ensure_std_fn(ctx->mod, qual);
                 if (!resolved_builtin_fn) {
@@ -899,6 +921,10 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         }
         if (cname && !strncmp(cname, "__wky_", 6) && !resolved_builtin_fn) {
             resolved_builtin_fn = ensure_runtime_print_fn(ctx->mod, cname);
+        }
+        {
+            uint32_t simd_call = MIR_NO_LOCAL;
+            if (simd_try_lower_call(ctx, cname, n, expected_ty, line, &simd_call)) return simd_call;
         }
         if (cname && !strcmp(cname, "printf") && !mir_find_func(ctx->mod, "printf")) {
             resolved_builtin_fn = ensure_stdc_fn(ctx->mod, "printf");
@@ -2066,6 +2092,11 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             .op = MIR_OP_NOP, .line = line, .dst_local = dst
         });
         return dst;
+    }
+    case NODE_SIMD_SHUFFLE: {
+        uint32_t simd_sh = MIR_NO_LOCAL;
+        (void)simd_try_lower_shuffle(ctx, n, line, &simd_sh);
+        return simd_sh;
     }
     case NODE_MATCH:
         return lower_match_common(ctx, n, expected_ty, 1);

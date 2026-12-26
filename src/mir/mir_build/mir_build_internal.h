@@ -167,3 +167,21 @@ int tok_to_subop(int op, int *is_cmp, int *is_wrap);
 int validate_callback_type(const MirModule *m, const MirType *t);
 MirFunc *ensure_runtime_extern(BuildCtx *ctx, const char *name, MirType *ret,
                                uint32_t argc, MirType **arg_tys, uint32_t line);
+/* simd_build.c */
+uint32_t simd_elem_bytes(const MirType *t);
+uint32_t simd_resolve_lanes(const MirModule *m, const MirFunc *fn, const MirType *elem,
+                            uint64_t lanes, int is_native);
+MirType *simd_lower_type(BuildCtx *ctx, const Type *t, uint32_t line);
+MirType *simd_lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *fn_name);
+uint32_t simd_splat_value(BuildCtx *ctx, uint32_t scalar_id, MirType *vec_ty, uint32_t line);
+int simd_try_lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, uint32_t *out_id);
+int simd_try_lower_binop(BuildCtx *ctx, ASTNode *n, int op, uint32_t l, MirType *lt,
+                         uint32_t r, MirType *rt, uint32_t line, uint32_t *out_id);
+int simd_try_lower_assign(BuildCtx *ctx, ASTNode *target, ASTNode *value, uint32_t line);
+void simd_lower_for(BuildCtx *ctx, ASTNode *n, uint32_t line);
+int simd_try_lower_call(BuildCtx *ctx, const char *cname, ASTNode *n, MirType *expected_ty,
+                        uint32_t line, uint32_t *out_id);
+int simd_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+int simd_try_lower_index(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+int simd_try_lower_shuffle(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+int simd_try_lower_ternary(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);

@@ -243,6 +243,8 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->is_nocapture = node->data.func.is_nocapture;
     fn->has_receiver = node->data.func.has_receiver;
     fn->is_noalloc = node->data.func.is_noalloc;
+    fn->target_feature = node->data.func.target_feature
+        ? arena_strdup(arena, node->data.func.target_feature) : NULL;
     fn->assurance.is_pure = node->data.func.is_pure;
     fn->assurance.is_partial = node->data.func.is_partial;
     fn->assurance.has_unsafe = node->data.func.is_unsafe;
@@ -451,6 +453,9 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
     MirModule *m = mir_module_new(arena, module_name);
     m->source_file = module_name ? arena_strdup(arena, module_name) : NULL;
     m->bounds_check_mode = 2; /* safe by default */
+    m->target_simd_feature = wky_get_simd_target_feature()
+        ? arena_strdup(arena, wky_get_simd_target_feature()) : NULL;
+    m->target_simd_bytes = wky_simd_native_bytes(m->target_simd_feature, m->target_abi);
     if (!root) return m;
     m->is_proof_only = root->is_proof_only;
 

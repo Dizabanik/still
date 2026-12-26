@@ -123,3 +123,7 @@ uint64_t wky_cg_type_align(MirCodegen *cg, const MirType *t);
 uint64_t wky_cg_type_size(MirCodegen *cg, const MirType *t);
 LLVMTypeRef wky_cg_vec_type(MirCodegen *cg);
 void zero_if_owning(MirCodegen *cg, LLVMValueRef addr, const MirType *ty);
+int lower_simd_inst(MirCodegen *cg, const MirFunc *fn, LLVMValueRef *slots,
+                    const MirInst *in, LLVMValueRef ll_fn,
+                    char *err_buf, size_t err_cap);
+const char *wky_llvm_features_for_simd(const char *triple, const char *feat);

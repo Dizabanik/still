@@ -128,7 +128,26 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
             case MIR_OP_REQUEST_CANCEL:
             case MIR_OP_CHAN_RECV:
             case MIR_OP_FREEZE:
-                return 0; /* Multi-threaded / OS-sync ops unsupported in single-thread mir_interp. */
+            case MIR_OP_SIMD_SPLAT:
+            case MIR_OP_SIMD_IOTA:
+            case MIR_OP_SIMD_LOAD:
+            case MIR_OP_SIMD_MASKED_LOAD:
+            case MIR_OP_SIMD_STORE:
+            case MIR_OP_SIMD_MASKED_STORE:
+            case MIR_OP_SIMD_BINOP:
+            case MIR_OP_SIMD_CMP:
+            case MIR_OP_SIMD_UNOP:
+            case MIR_OP_SIMD_SELECT:
+            case MIR_OP_SIMD_WIDE:
+            case MIR_OP_SIMD_NARROW:
+            case MIR_OP_SIMD_SHUFFLE:
+            case MIR_OP_SIMD_TBL:
+            case MIR_OP_SIMD_GATHER:
+            case MIR_OP_SIMD_SCATTER:
+            case MIR_OP_SIMD_REDUCE:
+            case MIR_OP_SIMD_UNZIP:
+            case MIR_OP_SIMD_TARGET_INTRIN:
+                return 0; /* Multi-threaded / OS-sync / SIMD ops unsupported in scalar mir_interp. */
 
             case MIR_OP_CONST_INT:
             case MIR_OP_CONST_BOOL:

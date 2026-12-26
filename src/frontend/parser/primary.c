@@ -212,6 +212,18 @@ ASTNode *parser_primary(Parser *p) {
 			call->data_type = en_t;
 			return call;
 		}
+		if ((!strcmp(id_name, "narrow") || !strcmp(id_name, "narrow_sat") ||
+		     !strcmp(id_name, "unzip2") || !strcmp(id_name, "unzip3")) &&
+		    lexer_peek(p->lexer).type == TOK_LANGLE) {
+			parser_advance(p); // eat builtin name
+			parser_consume(p, TOK_LANGLE, "Expected '<'");
+			Type *targ = parser_type(p);
+			parser_consume_type_end(p);
+			n->type = NODE_VAR_REF;
+			n->data.var_ref.name = id_name;
+			n->data_type = targ;
+			return n;
+		}
 		int is_gen = 0;
 		for (int gi = 0; gi < p->generic_struct_count; gi++) {
 			if (strcmp(p->generic_structs[gi].name, id_name) == 0) {

@@ -268,6 +268,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	const char *attr_linearizable = NULL, *attr_shard_struct = NULL;
 	int attr_certified_binary = 0, attr_asm_verified = 0;
 	const char *attr_asm_arch = NULL, *attr_asm_hex = NULL;
+	const char *attr_target_feature = NULL;
 	while (p->cur.type == TOK_ATTRIBUTE) {
 		if (strcmp(p->cur.text, "test") == 0)
 			attr_is_test = 1;
@@ -306,7 +307,25 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(p->cur.text,"unique_mod")) {
 			parser_advance(p); attr_umod = parser_capture_attr_expr(p); continue;
 		} else if (!strcmp(p->cur.text,"secret")) attr_secret=1;
-		else if (!strcmp(p->cur.text,"contract_v2")) attr_contract_v2=1;
+		else if (!strcmp(p->cur.text,"target")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			const char *s = raw;
+			while (s && (*s == ' ' || *s == '\t')) s++;
+			if (s && *s == '"') s++;
+			size_t len = s ? strlen(s) : 0;
+			while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '"')) len--;
+			if (!s || len == 0) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@target requires a feature string (\"neon\", \"sse4.2\", \"avx2\", \"avx512f\")");
+				return;
+			}
+			char *feat = arena_alloc(p->arena, len + 1);
+			memcpy(feat, s, len);
+			feat[len] = '\0';
+			attr_target_feature = feat;
+			continue;
+		} else if (!strcmp(p->cur.text,"contract_v2")) attr_contract_v2=1;
 		else if (!strcmp(p->cur.text,"lemma")) attr_lemma=1;
 		else if (!strcmp(p->cur.text,"lemma_version")) {
 			parser_advance(p);
@@ -843,6 +862,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_noalloc = attr_noalloc;
 	fn_node->data.func.is_nocapture = attr_nocapture;
 	fn_node->data.func.fp_permissions = fp_permissions;
+	fn_node->data.func.target_feature = attr_target_feature;
 	fn_node->data.func.is_boundary = attr_boundary;
 	fn_node->data.func.is_draft = attr_draft;
 	fn_node->data.func.is_total = attr_total;

@@ -232,6 +232,8 @@ install(FILES
     lib/std/process.wky lib/std/log.wky lib/std/sync.wky lib/std/thread.wky
     lib/std/net.wky lib/std/http.wky
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
+install(FILES lib/std/simd/neon.wky lib/std/simd/avx2.wky lib/std/simd/avx512.wky
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std/simd)
 install(FILES lib/core/bits.wky lib/core/cursor.wky lib/core/fmt.wky lib/core/mem.wky
     lib/core/numeric.wky lib/core/proof.wky lib/core/testing.wky
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/core)
@@ -295,6 +297,7 @@ add_executable(mir_core_test
     src/mir/mir_print.c
     src/mir/mir_verify/cleanup_and_bounds.c
     src/mir/mir_verify/borrow_and_module.c
+    src/mir/mir_verify/simd_verify.c
     src/verify/asm_gate/parse_disasm.c
     src/verify/asm_gate/ct_cfg_and_stack.c
     src/verify/asm_gate/asm_gate_run.c
@@ -342,6 +345,7 @@ add_executable(vir_manifest_test
     src/mir/mir_print.c
     src/mir/mir_verify/cleanup_and_bounds.c
     src/mir/mir_verify/borrow_and_module.c
+    src/mir/mir_verify/simd_verify.c
     src/verify/concurrency_check/lock_hierarchy.c
     src/verify/concurrency_check/lockfree_and_waitfree.c
     src/verify/concurrency_check/sharded_verify.c
@@ -399,6 +403,8 @@ add_test(NAME phase9-services COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase9_services.py $<TARGET_FILE:still>)
 add_test(NAME phase10-net-sync-http COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase10_net_sync_http.py $<TARGET_FILE:still>)
+add_test(NAME simd COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_simd.py $<TARGET_FILE:still>)
 add_executable(kama_adapter_test
     tests/runtime/kama_adapter.c
     src/runtime/wky_col_alloc.c

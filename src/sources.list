@@ -5,6 +5,7 @@ src/backend/mir_to_llvm/entry_wrappers.c
 src/backend/mir_to_llvm/lower_func_body.c
 src/backend/mir_to_llvm/module_link.c
 src/backend/mir_to_llvm/paths_and_ops.c
+src/backend/mir_to_llvm/simd_lower.c
 src/backend/mir_to_llvm/types_layout.c
 src/driver/format.c
 src/driver/imports.c
@@ -46,6 +47,7 @@ src/mir/mir_build/lower_expr.c
 src/mir/mir_build/lower_stmt.c
 src/mir/mir_build/match_and_index.c
 src/mir/mir_build/scopes_and_locals.c
+src/mir/mir_build/simd_build.c
 src/mir/mir_core.c
 src/mir/mir_disjoint.c
 src/mir/mir_drop.c
@@ -58,6 +60,7 @@ src/mir/mir_ownership.c
 src/mir/mir_print.c
 src/mir/mir_verify/borrow_and_module.c
 src/mir/mir_verify/cleanup_and_bounds.c
+src/mir/mir_verify/simd_verify.c
 src/support/arena.c
 src/support/diagnostics.c
 src/support/sha256.c

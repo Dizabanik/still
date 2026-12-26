@@ -79,6 +79,25 @@ Status meanings:
 | `MIR_OP_REQUEST_CANCEL` | `verified` | cooperative cancellation request (`concurrency_check.c`) | havoc shared state |
 | `MIR_OP_CHAN_RECV` | `verified` | forbidden under lock / `@total` (`concurrency_check.c`) | havoc shared state; fresh opaque `u64` |
 | `MIR_OP_FREEZE` | `verified` | origin==empty & `Send`/freezable check (`mir_origins`) | fresh immutable `AtomicShared<T>` |
+| `MIR_OP_SIMD_SPLAT` | `verified` | none | splatted SIMD vector |
+| `MIR_OP_SIMD_IOTA` | `verified` | constant lane range (`mir_build`) | iota SIMD vector |
+| `MIR_OP_SIMD_LOAD` | `verified` | lane bounds check (`simd_verify.c`) | loaded SIMD vector |
+| `MIR_OP_SIMD_MASKED_LOAD` | `verified` | zero passthru masked by live lanes | masked SIMD vector |
+| `MIR_OP_SIMD_STORE` | `verified` | lane bounds check (`simd_verify.c`) | none |
+| `MIR_OP_SIMD_MASKED_STORE` | `verified` | active lane bounds check (`simd_verify.c`) | none |
+| `MIR_OP_SIMD_BINOP` | `verified` | per-lane overflow/shift/div interval proof (`simd_verify.c`) | lane-wise SIMD result |
+| `MIR_OP_SIMD_CMP` | `verified` | none | SIMD mask vector |
+| `MIR_OP_SIMD_UNOP` | `verified` | none | lane-wise SIMD result |
+| `MIR_OP_SIMD_SELECT` | `verified` | none (branchless blend) | blended SIMD vector |
+| `MIR_OP_SIMD_WIDE` | `verified` | none (exact widening) | widened SIMD vector |
+| `MIR_OP_SIMD_NARROW` | `verified` | per-lane range proof or saturating (`simd_verify.c`) | narrowed SIMD vector |
+| `MIR_OP_SIMD_SHUFFLE` | `verified` | compile-time lane index bounds (`mir_build`) | shuffled SIMD vector |
+| `MIR_OP_SIMD_TBL` | `verified` | per-lane table index proof (`simd_verify.c`) | table-lookup SIMD vector |
+| `MIR_OP_SIMD_GATHER` | `verified` | per-lane gather bounds check (`simd_verify.c`) | gathered SIMD vector |
+| `MIR_OP_SIMD_SCATTER` | `verified` | per-lane scatter bounds check (`simd_verify.c`) | none |
+| `MIR_OP_SIMD_REDUCE` | `verified` | ordered float reduction (no reassoc) | reduced scalar |
+| `MIR_OP_SIMD_UNZIP` | `verified` | interleaved load bounds proof (`simd_verify.c`) | deinterleaved SIMD vector |
+| `MIR_OP_SIMD_TARGET_INTRIN` | `verified` | `@target` feature gate (`simd_verify.c`) | target intrinsic result |
 
 See [Contracts and verification](verification.md#assumption-source-audit) for
 the full list of assumptions accepted by the contract verifier.

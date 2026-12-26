@@ -777,6 +777,12 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
         else if (triple && (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5)))
             LLVMAddTargetDependentFunctionAttr(ll_fn, "target-features",
                                                "-avx512f,-avx512bw,-avx512cd,-avx512dq,-avx512vl");
+    } else {
+        const char *feat = (fn->target_feature && fn->target_feature[0])
+                               ? fn->target_feature : cg->mir->target_simd_feature;
+        const char *ll_feat = wky_llvm_features_for_simd(LLVMGetTarget(cg->mod), feat);
+        if (ll_feat && ll_feat[0])
+            LLVMAddTargetDependentFunctionAttr(ll_fn, "target-features", ll_feat);
     }
 }
 

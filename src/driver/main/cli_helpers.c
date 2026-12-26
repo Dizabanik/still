@@ -398,6 +398,7 @@ void usage(const char *prog) {
            "  --release-policy <toml>    optional release policy file (stack/effects/extern allowlist/owner)\n"
            "  --emit-release-manifest <f> write artifact-bound JSON release manifest (wky_release_manifest_v1)\n"
            "  --draft                    draft mode: keep all runtime traps and forbid trap elision / nsw / nuw\n"
+           "  --simd-target=<feat>       set native SIMD width/target (neon|sse4.2|avx2|avx512f)\n"
            "  --verify-contracts         prove @requires/@ensures, @no_abort, and callee preconditions via Z3\n"
            "  --verify-all               verify every non-extern function as @no_abort + @total (unless @partial)\n"
            "  --verify-inventory         print verified / trusted_extern / unverified inventory\n"

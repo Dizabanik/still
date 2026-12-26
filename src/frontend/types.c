@@ -35,6 +35,10 @@ int wky_types_same(Type *a, Type *b) {
 		}
 		if (a->kind == TYPE_ARRAY && a->array_len != b->array_len)
 			return 0;
+		if (a->kind == TYPE_SIMD && (a->array_len != b->array_len || a->is_native_simd != b->is_native_simd))
+			return 0;
+		if (a->kind == TYPE_SIMD_MASK && (a->array_len != b->array_len || a->is_native_simd != b->is_native_simd))
+			return 0;
 		a = a->inner;
 		b = b->inner;
 	}

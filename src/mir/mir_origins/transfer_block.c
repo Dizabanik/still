@@ -644,6 +644,31 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_REQUEST_CANCEL:
             break;
 
+        case MIR_OP_SIMD_SPLAT:
+        case MIR_OP_SIMD_IOTA:
+        case MIR_OP_SIMD_LOAD:
+        case MIR_OP_SIMD_MASKED_LOAD:
+        case MIR_OP_SIMD_STORE:
+        case MIR_OP_SIMD_MASKED_STORE:
+        case MIR_OP_SIMD_BINOP:
+        case MIR_OP_SIMD_CMP:
+        case MIR_OP_SIMD_UNOP:
+        case MIR_OP_SIMD_SELECT:
+        case MIR_OP_SIMD_WIDE:
+        case MIR_OP_SIMD_NARROW:
+        case MIR_OP_SIMD_SHUFFLE:
+        case MIR_OP_SIMD_TBL:
+        case MIR_OP_SIMD_GATHER:
+        case MIR_OP_SIMD_SCATTER:
+        case MIR_OP_SIMD_REDUCE:
+        case MIR_OP_SIMD_UNZIP:
+        case MIR_OP_SIMD_TARGET_INTRIN:
+            if (in->dst_local != MIR_NO_LOCAL) {
+                mir_origin_set_init(&env->ref_origin[in->dst_local]);
+                mir_origin_set_init(&env->elem_origin[in->dst_local]);
+            }
+            break;
+
         case MIR_OP_FREEZE:
             if (in->has_src_path && emit_diags) {
                 MirOriginSet src_os;

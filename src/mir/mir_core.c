@@ -83,6 +83,43 @@ MirType *mir_type_array(MirModule *m, MirType *inner, uint64_t len) {
     return t;
 }
 
+MirType *mir_type_simd(MirModule *m, MirType *elem, uint64_t lanes, int is_native) {
+    MirType *t = alloc_type(m, MIR_TY_SIMD);
+    t->inner = elem;
+    t->array_len = lanes;
+    t->is_native_simd = is_native ? 1 : 0;
+    t->is_secret = elem ? elem->is_secret : 0;
+    return t;
+}
+
+MirType *mir_type_simd_mask(MirModule *m, uint64_t lanes, int is_native) {
+    MirType *t = alloc_type(m, MIR_TY_SIMD_MASK);
+    t->array_len = lanes;
+    t->is_native_simd = is_native ? 1 : 0;
+    return t;
+}
+
+static const char *g_wky_simd_target_feature = NULL;
+
+void wky_set_simd_target_feature(const char *feat) {
+    g_wky_simd_target_feature = (feat && feat[0]) ? feat : NULL;
+}
+
+const char *wky_get_simd_target_feature(void) {
+    return g_wky_simd_target_feature;
+}
+
+uint32_t wky_simd_native_bytes(const char *target_feature, const char *target_triple) {
+    if (target_feature && target_feature[0]) {
+        if (strstr(target_feature, "avx512")) return 64u;
+        if (strstr(target_feature, "avx2")) return 32u;
+        if (strstr(target_feature, "neon") || strstr(target_feature, "sse")) return 16u;
+    }
+    if (target_triple && (strstr(target_triple, "x86_64") || strstr(target_triple, "amd64")))
+        return 16u;
+    return 16u;
+}
+
 MirType *mir_type_option(MirModule *m, MirType *inner) {
     MirType *t = alloc_type(m, MIR_TY_OPTION);
     t->inner = inner;
@@ -603,6 +640,10 @@ int mir_types_equal(const MirType *a, const MirType *b) {
         return mir_types_equal(a->inner, b->inner);
     case MIR_TY_ARRAY:
         return a->array_len == b->array_len && mir_types_equal(a->inner, b->inner);
+    case MIR_TY_SIMD:
+        return a->array_len == b->array_len && mir_types_equal(a->inner, b->inner);
+    case MIR_TY_SIMD_MASK:
+        return a->array_len == b->array_len;
     case MIR_TY_RESULT:
         return mir_types_equal(a->inner, b->inner) && mir_types_equal(a->error, b->error);
     case MIR_TY_STRUCT:
@@ -663,6 +704,8 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_GHOST_SET: return "Set";
     case MIR_TY_GHOST_MAP: return "Map";
     case MIR_TY_SEQ: return "seq";
+    case MIR_TY_SIMD: return "simd";
+    case MIR_TY_SIMD_MASK: return "mask";
     }
     return "unknown";
 }

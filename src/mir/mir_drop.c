@@ -81,6 +81,26 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
         if (in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < fn->local_count)
             st[in->src_path.root_local] = DS_MOVED;
         break;
+    case MIR_OP_SIMD_SPLAT:
+    case MIR_OP_SIMD_IOTA:
+    case MIR_OP_SIMD_LOAD:
+    case MIR_OP_SIMD_MASKED_LOAD:
+    case MIR_OP_SIMD_STORE:
+    case MIR_OP_SIMD_MASKED_STORE:
+    case MIR_OP_SIMD_BINOP:
+    case MIR_OP_SIMD_CMP:
+    case MIR_OP_SIMD_UNOP:
+    case MIR_OP_SIMD_SELECT:
+    case MIR_OP_SIMD_WIDE:
+    case MIR_OP_SIMD_NARROW:
+    case MIR_OP_SIMD_SHUFFLE:
+    case MIR_OP_SIMD_TBL:
+    case MIR_OP_SIMD_GATHER:
+    case MIR_OP_SIMD_SCATTER:
+    case MIR_OP_SIMD_REDUCE:
+    case MIR_OP_SIMD_UNZIP:
+    case MIR_OP_SIMD_TARGET_INTRIN:
+        break;
     case MIR_OP_VEC_PUSH:
         if (in->has_src_path && needs_drop(m, fn, in->src_path.root_local) &&
             in->src_path.proj_count == 0)

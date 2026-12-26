@@ -1,0 +1,11 @@
+#module std.simd.avx2;
+
+@target("avx2")
+pub fn u8x32 pshufb(u8x32 tbl, u8x32 idx) {
+    return std.simd.avx2.pshufb(tbl, idx);
+}
+
+@target("avx2")
+pub fn u32 movemask_epi8(u8x32 a) {
+    return std.simd.avx2.movemask_epi8(a);
+}

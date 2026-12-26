@@ -147,6 +147,10 @@ int main(int argc, char **argv) {
             emit_release_manifest = argv[++i];
         } else if (strcmp(argv[i], "--draft") == 0) {
             draft_mode = 1;
+        } else if (strncmp(argv[i], "--simd-target=", 14) == 0) {
+            wky_set_simd_target_feature(argv[i] + 14);
+        } else if (strcmp(argv[i], "--simd-target") == 0 && i + 1 < argc) {
+            wky_set_simd_target_feature(argv[++i]);
         } else if (strcmp(argv[i], "--verify-contracts") == 0) {
             verify_contracts = 1;
         } else if (strcmp(argv[i], "--verify-all") == 0) {

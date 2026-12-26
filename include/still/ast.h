@@ -43,7 +43,9 @@ typedef enum {
 	TYPE_HEAP,
 	TYPE_SHARED,
 	TYPE_ATOMIC_SHARED,
-	TYPE_SEQ
+	TYPE_SEQ,
+	TYPE_SIMD,
+	TYPE_SIMD_MASK
 } TypeKind;
 
 typedef struct Type {
@@ -57,7 +59,8 @@ typedef struct Type {
 	struct Type *inner; // For set<T>, T* or [N]T; the element type of []T
 	struct Type *error; // Error payload of result<T, E>
 	char *name;			// For struct/alias/enum names
-	long array_len;		// For [N]T fixed-size arrays
+	long array_len;		// For [N]T fixed-size arrays or SIMD lane count
+	int is_native_simd; // 1 for `xN` / `maskN` native target-width vectors
 	const char *array_len_param; // Symbolic comptime param N in [N]T
 	int is_const_param;     // 1 when this Type carries a comptime integer value
 	long const_val;         // Concrete integer value for comptime param N
@@ -163,7 +166,9 @@ typedef enum {
 	NODE_WITH_MUT,
 	NODE_TASKS,
 	NODE_GO,
-	NODE_LOCK
+	NODE_LOCK,
+	NODE_SIMD_SHUFFLE,
+	NODE_FOR_SIMD
 } NodeType;
 
 typedef struct ASTNode ASTNode;
@@ -210,6 +215,7 @@ struct ASTNode {
 			int is_noalloc;
 			int is_nocapture;
 			unsigned fp_permissions; // 1 contraction, 2 reassociation, 4 finite-only
+			const char *target_feature; // @target("avx2"|"avx512f"|"neon"|"sse4.2")
 			void *body_tokens; // declaration pass: saved parser input for lazy generic bodies
             char **type_params;
             TypeRequirement *requirements;
@@ -538,6 +544,25 @@ struct ASTNode {
 		struct {
 			ASTNode *call;
 		} go_stmt;
+		struct {
+			ASTNode *target;
+			ASTNode *target2;       /* optional second vector for (a, b)[...] */
+			int is_slice;           /* 1 for v[::-1], v[::2], v[1::2] */
+			int slice_start;        /* 0 or 1 */
+			int slice_step;         /* -1 or 2 */
+			int is_lambda;          /* 1 for v[i => expr] */
+			char *lambda_param;
+			ASTNode *lambda_body;
+			int32_t indices[64];
+			int index_count;
+		} simd_shuffle;
+		struct {
+			Type *vec_type;
+			char *chunk_name;
+			char *live_name;
+			ASTNode *src_expr;
+			ASTNode *body;
+		} for_simd;
 	} data;
 
 	ASTNode *next;

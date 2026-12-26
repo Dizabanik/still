@@ -403,7 +403,8 @@ ASTNode *parser_expr_stmt_tail(Parser *p, ASTNode *expr,
 
 		// Validate LHS is an L-Value
 		if (expr->type != NODE_VAR_REF && expr->type != NODE_MEMBER_ACCESS &&
-			expr->type != NODE_INDEX && expr->type != NODE_DEREF) {
+			expr->type != NODE_INDEX && expr->type != NODE_SLICE_INDEX &&
+			expr->type != NODE_DEREF) {
 			parser_report_error(p,
 						 "Invalid assignment target. Must be variable, field, "
 						 "element or dereference.");

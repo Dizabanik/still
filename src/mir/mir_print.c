@@ -150,6 +150,25 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_REQUEST_CANCEL: return "request_cancel";
     case MIR_OP_CHAN_RECV:     return "chan_recv";
     case MIR_OP_FREEZE:        return "freeze";
+    case MIR_OP_SIMD_SPLAT:    return "simd_splat";
+    case MIR_OP_SIMD_IOTA:     return "simd_iota";
+    case MIR_OP_SIMD_LOAD:     return "simd_load";
+    case MIR_OP_SIMD_MASKED_LOAD: return "simd_masked_load";
+    case MIR_OP_SIMD_STORE:    return "simd_store";
+    case MIR_OP_SIMD_MASKED_STORE: return "simd_masked_store";
+    case MIR_OP_SIMD_BINOP:    return "simd_binop";
+    case MIR_OP_SIMD_CMP:      return "simd_cmp";
+    case MIR_OP_SIMD_UNOP:     return "simd_unop";
+    case MIR_OP_SIMD_SELECT:   return "simd_select";
+    case MIR_OP_SIMD_WIDE:     return "simd_wide";
+    case MIR_OP_SIMD_NARROW:   return "simd_narrow";
+    case MIR_OP_SIMD_SHUFFLE:  return "simd_shuffle";
+    case MIR_OP_SIMD_TBL:      return "simd_tbl";
+    case MIR_OP_SIMD_GATHER:   return "simd_gather";
+    case MIR_OP_SIMD_SCATTER:  return "simd_scatter";
+    case MIR_OP_SIMD_REDUCE:   return "simd_reduce";
+    case MIR_OP_SIMD_UNZIP:    return "simd_unzip";
+    case MIR_OP_SIMD_TARGET_INTRIN: return "simd_target_intrin";
     case MIR_OP_COUNT:         break;
     }
     return "?";
@@ -196,6 +215,10 @@ static void print_type(Buf *b, const MirType *t) {
         buf_printf(b, "vec<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_ARRAY:
         buf_printf(b, "[%llu]", (unsigned long long)t->array_len); print_type(b, t->inner); break;
+    case MIR_TY_SIMD:
+        print_type(b, t->inner); buf_printf(b, "x%llu", (unsigned long long)t->array_len); break;
+    case MIR_TY_SIMD_MASK:
+        buf_printf(b, "mask%llu", (unsigned long long)t->array_len); break;
     case MIR_TY_OPTION:
         buf_printf(b, "option<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_RESULT:

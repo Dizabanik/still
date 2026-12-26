@@ -267,12 +267,36 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			switch (op) {
 			case TOK_LANGLE: case TOK_RANGLE: case TOK_LEQ:
 			case TOK_REQ: case TOK_ISEQ: case TOK_NOTEQ:
-			case TOK_ANDAND: case TOK_OROR:
-				bin->data_type = parser_bool_result_type(p);
+			case TOK_ANDAND: case TOK_OROR: {
+				Type *lbt = parser_deduce_node_type(p, lhs);
+				Type *rbt = parser_deduce_node_type(p, rhs);
+				if ((lbt && lbt->kind == TYPE_SIMD) || (rbt && rbt->kind == TYPE_SIMD)) {
+					Type *vt = (lbt && lbt->kind == TYPE_SIMD) ? lbt : rbt;
+					bin->data_type = parser_simd_make_type(p, TYPE_BOOL, vt->array_len, vt->is_native_simd, 1);
+				} else if ((lbt && lbt->kind == TYPE_SIMD_MASK) || (rbt && rbt->kind == TYPE_SIMD_MASK)) {
+					Type *mt = (lbt && lbt->kind == TYPE_SIMD_MASK) ? lbt : rbt;
+					bin->data_type = parser_simd_make_type(p, TYPE_BOOL, mt->array_len, mt->is_native_simd, 1);
+				} else {
+					bin->data_type = parser_bool_result_type(p);
+				}
 				break;
+			}
 			default:
 				{
 					Type *base_type=parser_deduce_node_type(p,lhs);
+					Type *rhs_type=parser_deduce_node_type(p,rhs);
+					if (base_type && base_type->kind == TYPE_SIMD) {
+						bin->data_type = base_type;
+						break;
+					}
+					if (rhs_type && rhs_type->kind == TYPE_SIMD) {
+						bin->data_type = rhs_type;
+						break;
+					}
+					if (base_type && base_type->kind == TYPE_SIMD_MASK) {
+						bin->data_type = base_type;
+						break;
+					}
 					if (op==TOK_PLUS && base_type && (base_type->kind==TYPE_OWNER || base_type->kind==TYPE_REF)) {
 						Type *view=arena_alloc(p->arena,sizeof(*view)); *view=*base_type; view->kind=TYPE_REF;
 						bin->data_type=view;

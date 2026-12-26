@@ -111,6 +111,11 @@ static uint64_t type_align_depth(MirCodegen *cg, const MirType *t, int depth) {
     }
     case MIR_TY_ARRAY:
         return type_align_depth(cg, t->inner, depth + 1);
+    case MIR_TY_SIMD:
+    case MIR_TY_SIMD_MASK: {
+        LLVMTypeRef vt = wky_cg_lower_type(cg, t);
+        return LLVMTypeIsSized(vt) ? LLVMABIAlignmentOfType(cg->target_data, vt) : 16;
+    }
     case MIR_TY_OPTION:
         return type_align_depth(cg, t->inner, depth + 1);
     case MIR_TY_RESULT: {
@@ -151,6 +156,11 @@ static uint64_t type_size_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_VEC: return 24;
     case MIR_TY_ARRAY:
         return t->array_len * type_size_depth(cg, t->inner, depth + 1);
+    case MIR_TY_SIMD:
+    case MIR_TY_SIMD_MASK: {
+        LLVMTypeRef vt = wky_cg_lower_type(cg, t);
+        return LLVMTypeIsSized(vt) ? LLVMABISizeOfType(cg->target_data, vt) : 0;
+    }
     case MIR_TY_ENUM: {
         MirEnumLayout *el = wky_cg_enum_layout(cg, t->name);
         if (el) return LLVMABISizeOfType(cg->target_data, el->llvm_ty);
@@ -418,6 +428,16 @@ LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t) {
         LLVMTypeRef elem = wky_cg_lower_type(cg, t->inner);
         if (LLVMGetTypeKind(elem) == LLVMVoidTypeKind) elem = cg->i8_ty;
         return LLVMArrayType2(elem, t->array_len);
+    }
+    case MIR_TY_SIMD: {
+        LLVMTypeRef elem = wky_cg_lower_type(cg, t->inner);
+        if (LLVMGetTypeKind(elem) == LLVMVoidTypeKind) elem = cg->i8_ty;
+        unsigned lanes = (unsigned)(t->array_len > 0 ? t->array_len : 4u);
+        return LLVMVectorType(elem, lanes);
+    }
+    case MIR_TY_SIMD_MASK: {
+        unsigned lanes = (unsigned)(t->array_len > 0 ? t->array_len : 4u);
+        return LLVMVectorType(cg->i1_ty, lanes);
     }
     case MIR_TY_STRUCT:
         define_struct_body(cg, mir_find_struct(cg->mir, t->name));

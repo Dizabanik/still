@@ -70,6 +70,9 @@ EnumVariant *parser_find_enum_variant_in_parser(Parser *p, const char *enum_name
 const char *parser_find_enum_name_by_variant(Parser *p, const char *variant_name);
 Type *parser_type(Parser *p);
 void parser_consume_type_end(Parser *p);
+int parser_parse_simd_type_name(const char *name, TypeKind *elem_out, long *lanes_out,
+                                int *is_native_out, int *is_mask_out);
+Type *parser_simd_make_type(Parser *p, TypeKind elem, long lanes, int is_native, int is_mask);
 Type *parser_bool_result_type(Parser *p);
 ASTNode *parser_try_unary_op_overload(Parser *p, int op, ASTNode *operand);
 ASTNode *parser_try_op_overload(Parser *p, int op, ASTNode *lhs,

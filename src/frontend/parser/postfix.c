@@ -199,6 +199,11 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						pt->inner = obj_t->inner;
 						member->data_type = pt;
 					}
+				} else if (obj_t && obj_t->kind == TYPE_SIMD && obj_t->inner &&
+				           (!strcmp(member->data.member_access.member, "lo") ||
+				            !strcmp(member->data.member_access.member, "hi"))) {
+					member->data_type = parser_simd_make_type(
+						p, obj_t->inner->kind, obj_t->array_len / 2, obj_t->is_native_simd, 0);
 				}
 			}
 			if (p->cur.type != TOK_LPAREN) member = parser_field_access(p, member);
@@ -243,6 +248,57 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			ASTNode *start_node = NULL;
 			ASTNode *end_node = NULL;
 
+			// SIMD shuffle lambda: v[i => i ^ 1]
+			if (p->cur.type == TOK_IDENTIFIER && lexer_peek(p->lexer).type == TOK_FAT_ARROW) {
+				char *lparam = p->cur.text;
+				parser_advance(p); // param
+				parser_advance(p); // '=>'
+				ASTNode *lbody = parser_expr(p);
+				parser_consume(p, TOK_RBRACKET, "Expected ']' after shuffle lambda");
+				ASTNode *sh = arena_alloc(p->arena, sizeof(ASTNode));
+				sh->type = NODE_SIMD_SHUFFLE;
+				sh->line = p->cur.line;
+				sh->data.simd_shuffle.target = expr;
+				sh->data.simd_shuffle.is_lambda = 1;
+				sh->data.simd_shuffle.lambda_param = lparam;
+				sh->data.simd_shuffle.lambda_body = lbody;
+				sh->data_type = parser_deduce_node_type(p, sh);
+				expr = sh;
+				continue;
+			}
+
+			// SIMD Python-slice shuffle: v[::-1], v[::2]
+			if (p->cur.type == TOK_COLON && lexer_peek(p->lexer).type == TOK_COLON) {
+				parser_advance(p);
+				parser_advance(p);
+				ASTNode *step_expr = parser_expr(p);
+				long step_val = 0;
+				if (step_expr && step_expr->type == NODE_LITERAL) {
+					step_val = (long)step_expr->data.literal.i64_val;
+				} else if (step_expr && step_expr->type == NODE_BINARY_OP &&
+				           step_expr->data.bin_op.op == TOK_MINUS &&
+				           step_expr->data.bin_op.left && step_expr->data.bin_op.left->type == NODE_LITERAL &&
+				           step_expr->data.bin_op.right && step_expr->data.bin_op.right->type == NODE_LITERAL) {
+					step_val = (long)(step_expr->data.bin_op.left->data.literal.i64_val -
+					                  step_expr->data.bin_op.right->data.literal.i64_val);
+				} else {
+					parser_report_error_code(p, STILL_E_TYPE, "SIMD slice step must be a constant integer (-1 or 2)");
+				}
+				parser_consume(p, TOK_RBRACKET, "Expected ']' after SIMD slice shuffle");
+				if (step_val != -1 && step_val != 2)
+					parser_report_error_code(p, STILL_E_TYPE, "SIMD slice step must be -1 or 2");
+				ASTNode *sh = arena_alloc(p->arena, sizeof(ASTNode));
+				sh->type = NODE_SIMD_SHUFFLE;
+				sh->line = p->cur.line;
+				sh->data.simd_shuffle.target = expr;
+				sh->data.simd_shuffle.is_slice = 1;
+				sh->data.simd_shuffle.slice_start = 0;
+				sh->data.simd_shuffle.slice_step = (int)step_val;
+				sh->data_type = parser_deduce_node_type(p, sh);
+				expr = sh;
+				continue;
+			}
+
 			if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ) {
 				is_slice = 1;
 				is_inclusive = (p->cur.type == TOK_DOTDOTEQ);
@@ -252,6 +308,66 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				}
 			} else {
 				idx = parser_expr(p);
+				// SIMD Python-slice shuffle with start: v[1::2]
+				if (p->cur.type == TOK_COLON && lexer_peek(p->lexer).type == TOK_COLON) {
+					parser_advance(p);
+					parser_advance(p);
+					ASTNode *step_expr = parser_expr(p);
+					long start_val = (idx && idx->type == NODE_LITERAL) ? (long)idx->data.literal.i64_val : -1;
+					long step_val = (step_expr && step_expr->type == NODE_LITERAL) ? (long)step_expr->data.literal.i64_val : 0;
+					parser_consume(p, TOK_RBRACKET, "Expected ']' after SIMD slice shuffle");
+					if (start_val < 0 || start_val > 1 || step_val != 2)
+						parser_report_error_code(p, STILL_E_TYPE, "SIMD slice shuffle expects [::-1], [::2], or [1::2]");
+					ASTNode *sh = arena_alloc(p->arena, sizeof(ASTNode));
+					sh->type = NODE_SIMD_SHUFFLE;
+					sh->line = p->cur.line;
+					sh->data.simd_shuffle.target = expr;
+					sh->data.simd_shuffle.is_slice = 1;
+					sh->data.simd_shuffle.slice_start = (int)start_val;
+					sh->data.simd_shuffle.slice_step = (int)step_val;
+					sh->data_type = parser_deduce_node_type(p, sh);
+					expr = sh;
+					continue;
+				}
+				// SIMD index-list shuffle: v[3, 2, 1, 0] or (a, b)[0, 4, 1, 5]
+				if (p->cur.type == TOK_COMMA) {
+					ASTNode *sh = arena_alloc(p->arena, sizeof(ASTNode));
+					sh->type = NODE_SIMD_SHUFFLE;
+					sh->line = p->cur.line;
+					if (expr->type == NODE_STRUCT_LITERAL && expr->data.struct_lit.items &&
+					    expr->data.struct_lit.items->next && !expr->data.struct_lit.items->next->next &&
+					    expr->data.struct_lit.items->field_name &&
+					    !strcmp(expr->data.struct_lit.items->field_name, "_0") &&
+					    expr->data.struct_lit.items->next->field_name &&
+					    !strcmp(expr->data.struct_lit.items->next->field_name, "_1")) {
+						sh->data.simd_shuffle.target = expr->data.struct_lit.items->value;
+						sh->data.simd_shuffle.target2 = expr->data.struct_lit.items->next->value;
+					} else {
+						sh->data.simd_shuffle.target = expr;
+					}
+					int ic = 0;
+					ASTNode *cur_idx = idx;
+					for (;;) {
+						if (ic >= 64) {
+							parser_report_error_code(p, STILL_E_ARITY, "SIMD shuffle supports up to 64 lanes");
+							break;
+						}
+						if (!cur_idx || cur_idx->type != NODE_LITERAL) {
+							parser_report_error_code(p, STILL_E_TYPE, "SIMD shuffle lane index must be a constant integer");
+							sh->data.simd_shuffle.indices[ic++] = 0;
+						} else {
+							sh->data.simd_shuffle.indices[ic++] = (int32_t)cur_idx->data.literal.i64_val;
+						}
+						if (p->cur.type != TOK_COMMA) break;
+						parser_advance(p);
+						cur_idx = parser_expr(p);
+					}
+					sh->data.simd_shuffle.index_count = ic;
+					parser_consume(p, TOK_RBRACKET, "Expected ']' after SIMD shuffle indices");
+					sh->data_type = parser_deduce_node_type(p, sh);
+					expr = sh;
+					continue;
+				}
 				if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ) {
 					is_slice = 1;
 					is_inclusive = (p->cur.type == TOK_DOTDOTEQ);
@@ -546,6 +662,24 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						self_obj->next = head;
 						head = self_obj;
 					}
+				} else if (receiver && receiver->kind == TYPE_SIMD) {
+					if (!strcmp(method_name, "sum")) name = "simd_sum";
+					else if (!strcmp(method_name, "max")) name = "simd_max";
+					else if (!strcmp(method_name, "min")) name = "simd_min";
+					if (name) {
+						self_obj->next = head;
+						head = self_obj;
+					}
+				} else if (receiver && receiver->kind == TYPE_SIMD_MASK) {
+					if (!strcmp(method_name, "any")) name = "simd_mask_any";
+					else if (!strcmp(method_name, "all")) name = "simd_mask_all";
+					else if (!strcmp(method_name, "first")) name = "simd_mask_first";
+					else if (!strcmp(method_name, "count")) name = "simd_mask_count";
+					else if (!strcmp(method_name, "bits")) name = "simd_mask_bits";
+					if (name) {
+						self_obj->next = head;
+						head = self_obj;
+					}
 				} else if (receiver && receiver->kind == TYPE_STRUCT && receiver->name &&
 				           !strcmp(method_name, "entry") &&
 				           (!strcmp(receiver->name, "MapU64") ||
@@ -580,6 +714,17 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						if (!strcmp(module, "vec")) {
 							if (!strcmp(method_name, "new")) name = "vec_new";
 							if (!strcmp(method_name, "with_capacity")) name = "vec_with_capacity";
+						}
+					} else if (root && root->type == NODE_MEMBER_ACCESS &&
+					           root->data.member_access.object &&
+					           root->data.member_access.object->type == NODE_VAR_REF &&
+					           !strcmp(root->data.member_access.object->data.var_ref.name, "std") &&
+					           !strcmp(root->data.member_access.member, "simd") &&
+					           !parser_find_decl(p, "std")) {
+						const char *arch = self_obj->data.member_access.member;
+						if (!strcmp(arch, "neon") || !strcmp(arch, "avx512") || !strcmp(arch, "avx2")) {
+							char *pfx = parser_qualified_name(p, "std_simd", "_", arch);
+							name = parser_qualified_name(p, pfx, "_", method_name);
 						}
 					}
 				}
@@ -763,6 +908,26 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                             (arg->kind==TYPE_OWNER || arg->kind==TYPE_REF)) mt->kind=TYPE_OWNER;
 						call->data_type = mt;
 					}
+				} else if (!strcmp(name, "simd_sum") || !strcmp(name, "simd_max") || !strcmp(name, "simd_min")) {
+					if (arg && arg->kind == TYPE_SIMD && arg->inner) call->data_type = arg->inner;
+				} else if (!strcmp(name, "simd_mask_any") || !strcmp(name, "simd_mask_all")) {
+					call->data_type = parser_bool_result_type(p);
+				} else if (!strcmp(name, "simd_mask_first")) {
+					Type *mt = arena_alloc(p->arena, sizeof(Type));
+					mt->kind = TYPE_I64;
+					call->data_type = mt;
+				} else if (!strcmp(name, "simd_mask_count") || !strcmp(name, "simd_mask_bits")) {
+					Type *mt = arena_alloc(p->arena, sizeof(Type));
+					mt->kind = TYPE_U64;
+					call->data_type = mt;
+				} else if (!strcmp(name, "wide") && arg && arg->kind == TYPE_SIMD && arg->inner) {
+					call->data_type = parser_deduce_node_type(p, call);
+				} else if ((!strcmp(name, "narrow") || !strcmp(name, "narrow_sat")) && std_call->data_type && arg && arg->kind == TYPE_SIMD) {
+					call->data_type = parser_simd_make_type(p, std_call->data_type->kind, arg->array_len, arg->is_native_simd, 0);
+				} else if ((!strcmp(name, "unzip2") || !strcmp(name, "unzip3")) && std_call->data_type) {
+					int k = !strcmp(name, "unzip3") ? 3 : 2;
+					Type *ts[3] = { std_call->data_type, std_call->data_type, std_call->data_type };
+					call->data_type = parser_get_or_create_tuple_type(p, ts, k);
 				} else if (!strcmp(name, "mem_len") || !strcmp(name, "mem_metric") || !strcmp(name,"mem_capacity") ||
 					!strcmp(name,"try_resize") || !strcmp(name,"resize") ||
 					!strcmp(name, "allocated") || !strcmp(name, "ref_overlaps") || !strcmp(name, "arena")) {

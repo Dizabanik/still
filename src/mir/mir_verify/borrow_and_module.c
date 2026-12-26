@@ -663,11 +663,12 @@ int mir_verify_func(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     if (fn->is_extern) return 1;
     int ok_own = mir_check_ownership(m, fn, diags);
     int ok_org = mir_check_origins(m, fn, diags);
+    int ok_simd = mir_verify_simd_func((MirModule *)m, (MirFunc *)fn, diags);
     if (diags && fn->file) {
         for (MirDiagnostic *d = prev_tail ? prev_tail->next : diags->head; d; d = d->next)
             if (!d->file) d->file = fn->file;
     }
-    return ok_own && ok_org;
+    return ok_own && ok_org && ok_simd;
 }
 
 int mir_verify_module(MirModule *m, MirDiagList *diags) {

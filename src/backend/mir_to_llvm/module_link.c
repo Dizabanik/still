@@ -303,6 +303,20 @@ static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
     return 1;
 }
 
+const char *wky_llvm_features_for_simd(const char *triple, const char *feat) {
+    if (!feat || !feat[0]) return "";
+    int is_x86 = triple && (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5));
+    int is_arm = triple && (!strncmp(triple, "arm64", 5) || !strncmp(triple, "aarch64", 7));
+    if (is_x86) {
+        if (strstr(feat, "avx512")) return "+avx512f,+avx512bw,+avx512dq,+avx512vl";
+        if (strstr(feat, "avx2")) return "+avx2";
+        if (strstr(feat, "sse")) return "+sse4.2,+ssse3";
+    } else if (is_arm) {
+        if (strstr(feat, "neon")) return "+neon";
+    }
+    return "";
+}
+
 LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
                               const char *target_triple,
                               char *err_buf, size_t err_cap) {
@@ -320,7 +334,8 @@ LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
         return NULL;
     }
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-        target, triple, "generic", "", LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
+        target, triple, "generic", wky_llvm_features_for_simd(triple, m->target_simd_feature),
+        LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
     LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(m->name ? m->name : "wky_mir", ctx);
     LLVMSetTarget(mod, triple);
@@ -367,7 +382,8 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
                                  opt_level == 1 ? LLVMCodeGenLevelLess :
                                  opt_level == 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-        target, triple, "generic", "", cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
+        target, triple, "generic", wky_llvm_features_for_simd(triple, wky_get_simd_target_feature()),
+        cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
     if (opt_level > 0 && !getenv("STILL_NO_OPT")) {
         const char *pipe = opt_level == 1 ? "default<O1>" :
                            opt_level == 2 ? "default<O2>" : "default<O3>";
@@ -425,7 +441,8 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
                                  opt_level == 1 ? LLVMCodeGenLevelLess :
                                  opt_level == 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-        target, triple, "generic", "", cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
+        target, triple, "generic", wky_llvm_features_for_simd(triple, m->target_simd_feature),
+        cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
     LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
     LLVMContextRef ctx = LLVMContextCreate();
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(m->name ? m->name : "wky_mir", ctx);

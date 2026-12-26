@@ -70,7 +70,26 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_CANCEL_CHECK,   "cancel_check",   WKY_COV_VERIFIED, "cooperative cancellation point (concurrency_check.c)", "havoc shared state; fresh opaque bool" },
     { MIR_OP_REQUEST_CANCEL, "request_cancel", WKY_COV_VERIFIED, "cooperative cancellation request (concurrency_check.c)", "havoc shared state" },
     { MIR_OP_CHAN_RECV,      "chan_recv",      WKY_COV_VERIFIED, "forbidden under lock / @total (concurrency_check.c)", "havoc shared state; fresh opaque u64" },
-    { MIR_OP_FREEZE,         "freeze",         WKY_COV_VERIFIED, "origin==empty & Send/freezable check (mir_origins)", "fresh immutable AtomicShared<T>" }
+    { MIR_OP_FREEZE,         "freeze",         WKY_COV_VERIFIED, "origin==empty & Send/freezable check (mir_origins)", "fresh immutable AtomicShared<T>" },
+    { MIR_OP_SIMD_SPLAT,        "simd_splat",        WKY_COV_VERIFIED, "none", "splatted SIMD vector" },
+    { MIR_OP_SIMD_IOTA,         "simd_iota",         WKY_COV_VERIFIED, "constant lane range (mir_build)", "iota SIMD vector" },
+    { MIR_OP_SIMD_LOAD,         "simd_load",         WKY_COV_VERIFIED, "lane bounds check (simd_verify.c)", "loaded SIMD vector" },
+    { MIR_OP_SIMD_MASKED_LOAD,  "simd_masked_load",  WKY_COV_VERIFIED, "zero passthru masked by live lanes", "masked SIMD vector" },
+    { MIR_OP_SIMD_STORE,        "simd_store",        WKY_COV_VERIFIED, "lane bounds check (simd_verify.c)", "none" },
+    { MIR_OP_SIMD_MASKED_STORE, "simd_masked_store", WKY_COV_VERIFIED, "active lane bounds check (simd_verify.c)", "none" },
+    { MIR_OP_SIMD_BINOP,        "simd_binop",        WKY_COV_VERIFIED, "per-lane overflow/shift/div interval proof (simd_verify.c)", "lane-wise SIMD result" },
+    { MIR_OP_SIMD_CMP,          "simd_cmp",          WKY_COV_VERIFIED, "none", "SIMD mask vector" },
+    { MIR_OP_SIMD_UNOP,         "simd_unop",         WKY_COV_VERIFIED, "none", "lane-wise SIMD result" },
+    { MIR_OP_SIMD_SELECT,       "simd_select",       WKY_COV_VERIFIED, "none (branchless blend)", "blended SIMD vector" },
+    { MIR_OP_SIMD_WIDE,         "simd_wide",         WKY_COV_VERIFIED, "none (exact widening)", "widened SIMD vector" },
+    { MIR_OP_SIMD_NARROW,       "simd_narrow",       WKY_COV_VERIFIED, "per-lane range proof or saturating (simd_verify.c)", "narrowed SIMD vector" },
+    { MIR_OP_SIMD_SHUFFLE,      "simd_shuffle",      WKY_COV_VERIFIED, "compile-time lane index bounds (mir_build)", "shuffled SIMD vector" },
+    { MIR_OP_SIMD_TBL,          "simd_tbl",          WKY_COV_VERIFIED, "per-lane table index proof (simd_verify.c)", "table-lookup SIMD vector" },
+    { MIR_OP_SIMD_GATHER,       "simd_gather",       WKY_COV_VERIFIED, "per-lane gather bounds check (simd_verify.c)", "gathered SIMD vector" },
+    { MIR_OP_SIMD_SCATTER,      "simd_scatter",      WKY_COV_VERIFIED, "per-lane scatter bounds check (simd_verify.c)", "none" },
+    { MIR_OP_SIMD_REDUCE,       "simd_reduce",       WKY_COV_VERIFIED, "ordered float reduction (no reassoc)", "reduced scalar" },
+    { MIR_OP_SIMD_UNZIP,        "simd_unzip",        WKY_COV_VERIFIED, "interleaved load bounds proof (simd_verify.c)", "deinterleaved SIMD vector" },
+    { MIR_OP_SIMD_TARGET_INTRIN,"simd_target_intrin",WKY_COV_VERIFIED, "@target feature gate (simd_verify.c)", "target intrinsic result" }
 };
 _Static_assert(sizeof(k_mir_cov) / sizeof(k_mir_cov[0]) == MIR_OP_COUNT,
                "k_mir_cov must contain exactly one entry for every MirOpcode");

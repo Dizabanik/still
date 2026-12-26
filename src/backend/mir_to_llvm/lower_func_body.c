@@ -978,7 +978,8 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     LLVMTypeRef src_ty = wky_cg_lower_type(cg, smt);
                     LLVMValueRef v = LLVMGetTypeKind(src_ty) == LLVMVoidTypeKind ? LLVMConstNull(cg->i8_ty) :
                         LLVMBuildLoad2(cg->builder, src_ty, addr, "cast_source");
-                    LLVMBuildStore(cg->builder, emit_numeric_conversion(cg, ll_fn, v, smt, dmt, (int)in->int_imm),
+                    int cast_policy = proved_tf ? MIR_CAST_PLAIN : (int)in->int_imm;
+                    LLVMBuildStore(cg->builder, emit_numeric_conversion(cg, ll_fn, v, smt, dmt, cast_policy),
                                    slots[in->dst_local]);
                 }
                 break;
@@ -1275,6 +1276,30 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 if (in->dst_local != MIR_NO_LOCAL) LLVMBuildStore(cg->builder, arc, slots[in->dst_local]);
                 break;
             }
+            case MIR_OP_SIMD_SPLAT:
+            case MIR_OP_SIMD_IOTA:
+            case MIR_OP_SIMD_LOAD:
+            case MIR_OP_SIMD_MASKED_LOAD:
+            case MIR_OP_SIMD_STORE:
+            case MIR_OP_SIMD_MASKED_STORE:
+            case MIR_OP_SIMD_BINOP:
+            case MIR_OP_SIMD_CMP:
+            case MIR_OP_SIMD_UNOP:
+            case MIR_OP_SIMD_SELECT:
+            case MIR_OP_SIMD_WIDE:
+            case MIR_OP_SIMD_NARROW:
+            case MIR_OP_SIMD_SHUFFLE:
+            case MIR_OP_SIMD_TBL:
+            case MIR_OP_SIMD_GATHER:
+            case MIR_OP_SIMD_SCATTER:
+            case MIR_OP_SIMD_REDUCE:
+            case MIR_OP_SIMD_UNZIP:
+            case MIR_OP_SIMD_TARGET_INTRIN:
+                if (!lower_simd_inst(cg, fn, slots, in, ll_fn, err_buf, err_cap)) {
+                    free(slots);
+                    return 0;
+                }
+                break;
             case MIR_OP_TASK_SPAWN: {
                 const MirFunc *callee = in->callee_name ? mir_find_func(cg->mir, in->callee_name) : NULL;
                 LLVMValueRef target_ll = (callee && callee->name) ? LLVMGetNamedFunction(cg->mod, callee->name) : NULL;

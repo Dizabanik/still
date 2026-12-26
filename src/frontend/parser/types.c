@@ -48,6 +48,80 @@ static long parser_array_len_ex(Parser *p, const char **sym_out) {
 	return 0;
 }
 
+int parser_parse_simd_type_name(const char *name, TypeKind *elem_out, long *lanes_out,
+                                int *is_native_out, int *is_mask_out) {
+	if (!name || !name[0]) return 0;
+	if (!strncmp(name, "mask", 4) && name[4] != '\0') {
+		if (!strcmp(name + 4, "N")) {
+			if (elem_out) *elem_out = TYPE_BOOL;
+			if (lanes_out) *lanes_out = 0;
+			if (is_native_out) *is_native_out = 1;
+			if (is_mask_out) *is_mask_out = 1;
+			return 1;
+		}
+		char *end = NULL;
+		long l = strtol(name + 4, &end, 10);
+		if (end && *end == '\0' && (l == 2 || l == 4 || l == 8 || l == 16 || l == 32 || l == 64)) {
+			if (elem_out) *elem_out = TYPE_BOOL;
+			if (lanes_out) *lanes_out = l;
+			if (is_native_out) *is_native_out = 0;
+			if (is_mask_out) *is_mask_out = 1;
+			return 1;
+		}
+		return 0;
+	}
+	TypeKind ek = TYPE_VOID;
+	const char *rest = NULL;
+	if (!strncmp(name, "i8x", 3))       { ek = TYPE_I8;  rest = name + 3; }
+	else if (!strncmp(name, "u8x", 3))  { ek = TYPE_U8;  rest = name + 3; }
+	else if (!strncmp(name, "i16x", 4)) { ek = TYPE_I16; rest = name + 4; }
+	else if (!strncmp(name, "u16x", 4)) { ek = TYPE_U16; rest = name + 4; }
+	else if (!strncmp(name, "i32x", 4)) { ek = TYPE_I32; rest = name + 4; }
+	else if (!strncmp(name, "u32x", 4)) { ek = TYPE_U32; rest = name + 4; }
+	else if (!strncmp(name, "i64x", 4)) { ek = TYPE_I64; rest = name + 4; }
+	else if (!strncmp(name, "u64x", 4)) { ek = TYPE_U64; rest = name + 4; }
+	else if (!strncmp(name, "f32x", 4)) { ek = TYPE_F32; rest = name + 4; }
+	else if (!strncmp(name, "f64x", 4)) { ek = TYPE_F64; rest = name + 4; }
+	else return 0;
+	if (!strcmp(rest, "N")) {
+		if (elem_out) *elem_out = ek;
+		if (lanes_out) *lanes_out = 0;
+		if (is_native_out) *is_native_out = 1;
+		if (is_mask_out) *is_mask_out = 0;
+		return 1;
+	}
+	char *end = NULL;
+	long l = strtol(rest, &end, 10);
+	if (end && *end == '\0' && (l == 2 || l == 4 || l == 8 || l == 16 || l == 32 || l == 64)) {
+		if (elem_out) *elem_out = ek;
+		if (lanes_out) *lanes_out = l;
+		if (is_native_out) *is_native_out = 0;
+		if (is_mask_out) *is_mask_out = 0;
+		return 1;
+	}
+	return 0;
+}
+
+Type *parser_simd_make_type(Parser *p, TypeKind elem, long lanes, int is_native, int is_mask) {
+	Type *t = arena_alloc(p->arena, sizeof(Type));
+	if (is_mask) {
+		t->kind = TYPE_SIMD_MASK;
+		t->array_len = lanes;
+		t->is_native_simd = is_native;
+		return t;
+	}
+	Type *et = arena_alloc(p->arena, sizeof(Type));
+	et->kind = elem;
+	et->is_signed = (elem == TYPE_I8 || elem == TYPE_I16 || elem == TYPE_I32 ||
+	                 elem == TYPE_I64 || elem == TYPE_F32 || elem == TYPE_F64);
+	t->kind = TYPE_SIMD;
+	t->inner = et;
+	t->array_len = lanes;
+	t->is_native_simd = is_native;
+	t->is_signed = et->is_signed;
+	return t;
+}
+
 static long parser_array_len(Parser *p) {
 	return parser_array_len_ex(p, NULL);
 }
@@ -392,14 +466,21 @@ Type *parser_type(Parser *p) {
                 *t = *p->type_bindings[parameter];
             else
                 *t = (Type){.kind = TYPE_STRUCT, .name = sname};
-        } else if (parser_is_enum_name(p, sname)) {
+		} else if (parser_is_enum_name(p, sname)) {
 			t->kind = TYPE_ENUM;
 			t->name = sname;
 		} else {
-			t->kind = TYPE_STRUCT;
-			t->name = sname;
-			for (int ai = p->alias_count - 1; ai >= 0; --ai)
-				if (!strcmp(p->aliases[ai].name, sname)) { *t = *p->aliases[ai].type; break; }
+			TypeKind simd_ek;
+			long simd_lanes = 0;
+			int simd_native = 0, simd_mask = 0;
+			if (parser_parse_simd_type_name(sname, &simd_ek, &simd_lanes, &simd_native, &simd_mask)) {
+				*t = *parser_simd_make_type(p, simd_ek, simd_lanes, simd_native, simd_mask);
+			} else {
+				t->kind = TYPE_STRUCT;
+				t->name = sname;
+				for (int ai = p->alias_count - 1; ai >= 0; --ai)
+					if (!strcmp(p->aliases[ai].name, sname)) { *t = *p->aliases[ai].type; break; }
+			}
 		}
 	} else {
 		parser_report_error(p, "Expected type");
