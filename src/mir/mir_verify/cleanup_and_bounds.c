@@ -170,7 +170,9 @@ static uint32_t taint_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *v
     if (!fn || !taint_visited_add(visited, fn)) return 0;
     uint32_t t = 0;
     if (fn->assurance.is_draft) t |= WKY_TAINT_DRAFT;
-    if (fn->assurance.has_unverified_ffi || fn->is_extern) t |= WKY_TAINT_UNVERIFIED_FFI;
+    if ((fn->assurance.has_unverified_ffi || fn->is_extern) &&
+        !(m && m->release_mode && fn->is_runtime_builtin))
+        t |= WKY_TAINT_UNVERIFIED_FFI;
     if (fn->assurance.has_unsafe || fn->is_unsafe) t |= WKY_TAINT_UNSAFE;
     if (fn->assurance.is_abort_on_oom) t |= WKY_TAINT_ABORT_ON_OOM;
     if (!m) return t;
@@ -239,6 +241,9 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
                 e |= WKY_EFF_ALLOC;
             else if (in->op == MIR_OP_CALL_INDIRECT || writes_external_memory(m, fn, in))
                 e |= WKY_EFF_FFI;
+            else if (in->op == MIR_OP_INTRINSIC && in->callee_name &&
+                     !strcmp(in->callee_name, "__wky_print_view"))
+                e |= WKY_EFF_STDOUT;
             else if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
                 if (callee) e |= effect_dfs(m, callee, visited);
@@ -308,7 +313,8 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
 static int has_unknown_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
     if (fn->is_extern)
-        return !(fn->assurance.is_noalloc || fn->assurance.is_fallible_alloc);
+        return !(fn->assurance.is_noalloc || fn->assurance.is_fallible_alloc ||
+                 (m->release_mode && fn->is_runtime_builtin));
     if (fn->assurance.has_unverified_ffi) return 1;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];

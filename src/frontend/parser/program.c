@@ -139,7 +139,17 @@ ASTNode *parse_program(Parser *p) {
 				parser_advance(p);
 			}
 			int c_abi = p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text,"c_abi");
-			if (c_abi) parser_advance(p);
+			if (c_abi) {
+				parser_advance(p);
+			} else if (p->cur.type == TOK_AT) {
+				/* After the "c" string the lexer treats @ as a matrix operator. */
+				Token attr = lexer_peek(p->lexer);
+				if (attr.type == TOK_IDENTIFIER && !strcmp(attr.text, "c_abi")) {
+					c_abi = 1;
+					parser_advance(p);
+					parser_advance(p);
+				}
+			}
 			parser_consume(p, TOK_FN, "Expected 'fn' after extern");
 
 			Type *ret_type = NULL;

@@ -419,6 +419,21 @@ pub fn i32 add_two_checked(i32 a) {
     rr_ex = subprocess.run([str(exe_bin)], capture_output=True, text=True, env=ENV)
     assert rr_ex.returncode == 0, (rr_ex.returncode, rr_ex.stderr)
 
+    hello_src = td / "release_hello.wky"
+    hello_src.write_text('pub fn i32 main() { str message = "hi"; println(message); return 0; }\n')
+    hello_bin = td / "release_hello"
+    hello_manifest = td / "release_hello.json"
+    hello = run(["--release", "--emit-release-manifest", str(hello_manifest),
+                 "-o", str(hello_bin), str(hello_src)])
+    assert hello.returncode == 0, (hello.stdout, hello.stderr)
+    hello_result = subprocess.run([str(hello_bin)], capture_output=True, text=True, env=ENV, check=True)
+    assert hello_result.stdout == "hi\n", hello_result
+    hello_evidence = json.loads(hello_manifest.read_text())
+    assert "__wky_print_str" in hello_evidence["trust_ledger"]["trusted_externs"], hello_evidence
+    hello_denied = run(["--release", "--release-policy", str(eff_pol),
+                        "-o", str(td / "denied_hello"), str(hello_src)])
+    assert hello_denied.returncode != 0 and "allow_effects" in hello_denied.stderr, hello_denied
+
     # 4. Separate metrics snapshot (build vs artifact vs verifier)
     metrics = {
         "release_build_ms": round(t_rel_clean * 1000.0, 2),

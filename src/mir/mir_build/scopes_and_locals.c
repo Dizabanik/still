@@ -862,6 +862,7 @@ MirFunc *ensure_runtime_print_fn(MirModule *m, const char *name) {
         return NULL;
     }
     fn->is_extern = 1;
+    fn->is_runtime_builtin = 1;
     fn->assurance.effect_mask |= WKY_EFF_STDOUT;
     m->uses_print = 1;
     return fn;

@@ -2339,10 +2339,12 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 const MirFunc *callee = in->callee_name ? mir_find_func(mod, in->callee_name) : NULL;
                 int callee_idx = (callee && !callee->is_extern) ? cg_find_func(cg, callee->name) : -1;
                 int is_rec_edge = cg_is_recursive_edge(cg, fn_idx, callee_idx);
+                int release_runtime = mod->release_mode && callee && callee->is_runtime_builtin;
 
                 /* Transitive @no_abort / @total checks on extern, @partial, @abort_on_oom, @draft callees. */
                 if (check_no_abort && callee) {
-                    if (callee->is_extern && !callee->is_stdc_builtin && !callee->assurance.is_no_abort) {
+                    if (callee->is_extern && !callee->is_stdc_builtin && !release_runtime &&
+                        !callee->assurance.is_no_abort) {
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "no_abort", callee->name,
                                    na_chain
                                        ? fmt_arena(arena, "@no_abort function cannot call unverified extern function '%s' (call chain: %s -> %s)",
@@ -2361,7 +2363,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                 }
                 if (check_total && callee) {
-                    if (callee->is_extern && !callee->is_stdc_builtin && !callee->assurance.is_total) {
+                    if (callee->is_extern && !callee->is_stdc_builtin && !release_runtime &&
+                        !callee->assurance.is_total) {
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "termination", callee->name,
                                    tot_chain
                                        ? fmt_arena(arena, "@total function cannot call unverified extern function '%s' (call chain: %s -> %s)",

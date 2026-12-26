@@ -34,6 +34,17 @@ thread_local int32_t g_default_dtype  = WKY_DTYPE_F32;
     std::abort();
 }
 
+template <typename Operation>
+auto torch_at(const char *site, Operation op) -> decltype(op()) {
+    try {
+        return op();
+    } catch (const c10::Error &error) {
+        wky_torch_fatal(std::string(site) + ": " + error.what_without_backtrace());
+    } catch (const std::exception &error) {
+        wky_torch_fatal(std::string(site) + ": " + error.what());
+    }
+}
+
 torch::Dtype to_torch_dtype(int32_t dt) {
     switch (dt) {
     case WKY_DTYPE_F32:  return torch::kFloat32;
@@ -932,12 +943,25 @@ void wky_tensor_check_shape(const WkyTensor *t, const int64_t *dims, int64_t ndi
     }
 }
 
+void wky_tensor_check_shared_dim(const WkyTensor *first, int64_t first_axis,
+                                 const WkyTensor *other, int64_t other_axis,
+                                 const char *symbol, const char *site) {
+    int64_t expected = first->t.size(first_axis);
+    int64_t actual = other->t.size(other_axis);
+    if (expected != actual)
+        wky_torch_fatal(std::string(site) + ": tensor shape mismatch for dimension '" + symbol +
+                        "': expected " + std::to_string(expected) + ", got " + std::to_string(actual));
+}
+
 /* Arithmetic & `@` matmul */
 WkyTensor *wky_tensor_add(WkyTensor *a, WkyTensor *b)    { return wrap_t(torch::add(a->t, b->t)); }
 WkyTensor *wky_tensor_sub(WkyTensor *a, WkyTensor *b)    { return wrap_t(torch::sub(a->t, b->t)); }
 WkyTensor *wky_tensor_mul(WkyTensor *a, WkyTensor *b)    { return wrap_t(torch::mul(a->t, b->t)); }
 WkyTensor *wky_tensor_div(WkyTensor *a, WkyTensor *b)    { return wrap_t(torch::div(a->t, b->t)); }
 WkyTensor *wky_tensor_matmul(WkyTensor *a, WkyTensor *b) { return wrap_t(torch::matmul(a->t, b->t)); }
+WkyTensor *wky_tensor_matmul_at(WkyTensor *a, WkyTensor *b, const char *site) {
+    return torch_at(site, [&] { return wky_tensor_matmul(a, b); });
+}
 WkyTensor *wky_tensor_add_scalar(WkyTensor *a, double s) { return wrap_t(a->t + s); }
 WkyTensor *wky_tensor_sub_scalar(WkyTensor *a, double s) { return wrap_t(a->t - s); }
 WkyTensor *wky_tensor_rsub_scalar(double s, WkyTensor *a){ return wrap_t(s - a->t); }
@@ -1003,6 +1027,9 @@ WkyTensor *wky_tensor_stack(WkyTensor *const *ts, int64_t count, int64_t dim) {
     return wrap_t(torch::stack(v, dim));
 }
 WkyTensor *wky_tensor_index_int(WkyTensor *a, int64_t idx) { return wrap_t(a->t.select(0, idx)); }
+WkyTensor *wky_tensor_index_int_at(WkyTensor *a, int64_t idx, const char *site) {
+    return torch_at(site, [&] { return wky_tensor_index_int(a, idx); });
+}
 WkyTensor *wky_tensor_index_select(WkyTensor *a, int64_t dim, WkyTensor *idx) {
     return wrap_t(torch::index_select(a->t, dim, idx->t.to(torch::kInt64)));
 }

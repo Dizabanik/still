@@ -255,6 +255,7 @@ int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
 int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
 MirType *torch_deduce_module_member_type(BuildCtx *ctx, const MirType *ot, const char *mem, uint32_t line);
 int torch_try_lower_index(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+void torch_check_param_shapes(BuildCtx *ctx);
 void torch_check_var_shape(BuildCtx *ctx, uint32_t var_id, const MirType *decl_ty,
                            const char *var_name, uint32_t line);
 void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList *diags);

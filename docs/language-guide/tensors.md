@@ -16,6 +16,11 @@ enabled. `still --torch-ldflags` prints link options for code that links
 Whisky tensor objects separately. Keep the matching LibTorch shared
 libraries available at runtime.
 
+On Linux, a CUDA build of Torch needs a matching CUDA toolkit to configure.
+If the optional runtime cannot be configured, Still builds without it.
+See `CMakeFiles/torch-probe.log` in the build directory for the reason.
+`-DSTILL_WITH_TORCH=OFF` skips Torch discovery.
+
 ## Shapes at a call
 
 ```wky
@@ -46,6 +51,13 @@ sizes. In the model member signature
 `tensor[B, 4] forward(tensor[B, 16] x)`, the repeated `B` relates the
 input and output even when the batch size is unknown. Use a
 shape tuple with `tensor[s]` when you already have the dimensions together.
+
+Still rejects a call when the known argument shapes disagree with the
+parameter shapes. For dynamic arguments, it checks rank and literal
+extents on entry to the function or model method. Equal symbols in
+parameter shapes must have equal extents within the same call.
+Runtime matmul and tensor subscript errors report the Whisky source
+location of the operation.
 
 Use `ein` when an equation is easier to read by naming its axes. For
 appropriate rank-two inputs, `ein scores[i,j] = query[i,d] * key[j,d];`

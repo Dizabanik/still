@@ -252,6 +252,14 @@ to record evidence tied to the emitted artifact's digest. Start with the
 [release fixtures](../../scripts/test_phase5_release.py) for a policy and
 examples that the gate rejects.
 
+Release builds trust the compiler-generated printing and LibTorch
+runtime calls. The manifest lists those dependencies, and effect limits
+still apply to calls that reach them. Verification covers the Whisky
+code under these runtime assumptions. LibTorch can still report runtime
+errors for operations whose input constraints depend on runtime values.
+Compiler-generated raw-pointer bridges, such as the loops for
+`@kernel`, are still subject to strict release checks.
+
 For a separate object review, use `--asm-gate` while emitting an object or
 `--asm-gate-obj file.o` on an existing object. A compatible disassembler
 is required. `--max-stack-bytes N` overrides the default 65536-byte budget.

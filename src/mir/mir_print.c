@@ -358,6 +358,7 @@ static void print_func_sig_into(Buf *b, const MirFunc *fn) {
                (unsigned long long)a->space_c1, (unsigned long long)a->space_c2,
                (unsigned long long)a->space_c0, a->effect_mask);
     if (a->is_noalloc) buf_printf(b, ",noalloc=1");
+    if (fn->is_runtime_builtin) buf_printf(b, ",runtime_builtin=1");
     if (a->is_secret) buf_printf(b, ",secret=1");
     if (a->is_lemma) buf_printf(b, ",lemma=1");
     if (a->has_lemma_version)
@@ -420,6 +421,8 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
             if (in->op == MIR_OP_CALL || in->op == MIR_OP_FUNC_ADDR || in->op == MIR_OP_INTRINSIC ||
                 in->op == MIR_OP_ALLOC)
                 buf_printf(b, " %s", in->callee_name ? in->callee_name : "?");
+            if (in->tensor_signature)
+                buf_printf(b, " shape_signature=%s", in->tensor_signature->name);
             if (in->op == MIR_OP_CONST_STR)
                 buf_printf(b, " len=%zu", in->str_len);
             if (in->op == MIR_OP_ENUM_CONSTRUCT || in->op == MIR_OP_ENUM_PAYLOAD)

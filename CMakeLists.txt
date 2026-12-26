@@ -91,7 +91,7 @@ target_include_directories(still PRIVATE ${CMAKE_BINARY_DIR}/generated include s
 target_compile_definitions(still PRIVATE STILL_VERSION="${STILL_VERSION}")
 target_compile_options(still PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS}
 	$<$<CONFIG:Release>:-O3>)
-target_link_libraries(still PRIVATE ${LLVM_LIBS})
+target_link_libraries(still PRIVATE ${LLVM_LIBS} m)
 set_target_properties(still PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}" INSTALL_RPATH "${LLVM_LIBDIR}")
 install(TARGETS still RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 add_library(wky_runtime STATIC src/runtime/wky_runtime.c)
@@ -202,8 +202,39 @@ if(STILL_WITH_TORCH)
     if(_WKY_PY_TORCH_RC EQUAL 0 AND _WKY_PY_TORCH_PREFIX)
         list(PREPEND CMAKE_PREFIX_PATH "${_WKY_PY_TORCH_PREFIX}")
     endif()
-    find_package(Torch QUIET)
-    if(Torch_FOUND)
+    set(_WKY_TORCH_USABLE TRUE)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # A CUDA-enabled TorchConfig can issue FATAL_ERROR when its toolkit is
+        # missing. Probe it in a separate configure so Torch remains optional.
+        set(_WKY_TORCH_PROBE_ARGS)
+        foreach(_var IN ITEMS CMAKE_PREFIX_PATH CMAKE_TOOLCHAIN_FILE
+                CMAKE_C_COMPILER CMAKE_CXX_COMPILER CMAKE_CUDA_COMPILER
+                CMAKE_FIND_ROOT_PATH CMAKE_MAKE_PROGRAM
+                Torch_DIR Torch_ROOT CUDAToolkit_ROOT CUDA_TOOLKIT_ROOT_DIR)
+            if(DEFINED ${_var})
+                string(REPLACE ";" "\\;" _value "${${_var}}")
+                list(APPEND _WKY_TORCH_PROBE_ARGS "-D${_var}=${_value}")
+            endif()
+        endforeach()
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" --fresh -G "${CMAKE_GENERATOR}"
+                -S "${CMAKE_CURRENT_SOURCE_DIR}/cmake/probe-torch"
+                -B "${CMAKE_BINARY_DIR}/CMakeFiles/torch-probe"
+                ${_WKY_TORCH_PROBE_ARGS}
+            RESULT_VARIABLE _WKY_TORCH_PROBE_RESULT
+            OUTPUT_VARIABLE _WKY_TORCH_PROBE_OUTPUT
+            ERROR_VARIABLE _WKY_TORCH_PROBE_ERROR)
+        if(NOT _WKY_TORCH_PROBE_RESULT STREQUAL "0")
+            set(_WKY_TORCH_USABLE FALSE)
+            file(WRITE "${CMAKE_BINARY_DIR}/CMakeFiles/torch-probe.log"
+                "${_WKY_TORCH_PROBE_OUTPUT}\n${_WKY_TORCH_PROBE_ERROR}")
+            message(STATUS "LibTorch could not be configured; see CMakeFiles/torch-probe.log")
+        endif()
+    endif()
+    if(_WKY_TORCH_USABLE)
+        find_package(Torch CONFIG QUIET)
+    endif()
+    if(_WKY_TORCH_USABLE AND Torch_FOUND)
         add_library(wky_torch SHARED
             src/runtime/wky_torch.cc
             src/runtime/wky_torch_layers.cc
@@ -222,7 +253,7 @@ if(STILL_WITH_TORCH)
         set(WKY_TORCH_LIB_DIR "${CMAKE_BINARY_DIR}")
         message(STATUS "Whisky PyTorch integration enabled (LibTorch at ${TORCH_INSTALL_PREFIX})")
     else()
-        message(STATUS "LibTorch not found; building still without wky_torch runtime")
+        message(STATUS "Building still without the optional wky_torch runtime")
     endif()
 endif()
 target_compile_definitions(still PRIVATE
@@ -300,7 +331,7 @@ add_executable(still_debug EXCLUDE_FROM_ALL
 target_include_directories(still_debug PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
 target_compile_options(still_debug PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS} -g -O0)
 target_compile_definitions(still_debug PRIVATE STILL_DEBUG=1 STILL_VERSION="${STILL_VERSION}")
-target_link_libraries(still_debug PRIVATE ${LLVM_LIBS})
+target_link_libraries(still_debug PRIVATE ${LLVM_LIBS} m)
 set_target_properties(still_debug PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}")
 
 if(BUILD_TESTING)
@@ -594,7 +625,7 @@ add_custom_target(bench-semantics-verify
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     USES_TERMINAL DEPENDS still)
 
-if(STILL_WITH_TORCH)
+if(WKY_TORCH_AVAILABLE)
     add_test(NAME pytorch
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_pytorch.py
             --still $<TARGET_FILE:still>)

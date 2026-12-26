@@ -357,7 +357,8 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
             else
                 unresolved++;
             if (enforce) {
-                int allowed = (pol && pol->allow_trusted_extern &&
+                int allowed = (opts->release_mode && fn->is_runtime_builtin) ||
+                              (pol && pol->allow_trusted_extern &&
                                (pol->approved_extern_count == 0 || rm_is_extern_approved(pol, fn->name)));
                 if (!allowed) {
                     snprintf(msg, sizeof(msg), "unlisted extern/FFI dependency '%s'", fn->name ? fn->name : "?");

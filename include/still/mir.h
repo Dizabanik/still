@@ -511,6 +511,7 @@ struct MirInst {
     WkyMemOrder mem_order;      /* for ATOMIC_LOAD / ATOMIC_STORE / ATOMIC_CAS */
     MirType *cast_type;
     const char *callee_name;    /* for MIR_OP_CALL */
+    const MirFunc *tensor_signature; /* Known Whisky signature for Torch forward dispatch. */
     MirCallArg *args;
     uint32_t arg_count;
     int32_t *simd_lanes;        /* constant shuffle permutation indices */
@@ -621,6 +622,7 @@ struct MirFunc {
     MirAssurance assurance;
     int is_nocapture;
     int is_stdc_builtin;
+    int is_runtime_builtin;     /* Compiler-generated extern trusted by release policy. */
     int has_receiver;
     MirType *ret_type;
     const char *ret_refinement;

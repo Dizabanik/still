@@ -445,6 +445,7 @@ static void lower_function_body(BuildMod *bm, OverloadEntry *oe, MirDiagList *di
     for (uint32_t i = 0; i < fn->param_count; ++i)
         bind_local(&ctx, fn->params[i].name, fn->params[i].local_id);
     ctx.cur_bb = mir_add_block(bm->mod, fn, "entry");
+    torch_check_param_shapes(&ctx);
     if (fn->name && !strcmp(fn->name, "main"))
         torch_emit_default_init(&ctx, fn->line);
     lower_stmt(&ctx, node->data.func.body);

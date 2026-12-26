@@ -482,6 +482,108 @@ fn i32 main() { return 0; }
     print("  [PASS] all 7 compile-time shape & @kernel rejections")
 
 
+def check_torch_runtime_error(still, code, tmp, name, line, message):
+    src = os.path.join(tmp, f"{name}.wky")
+    exe = os.path.join(tmp, name)
+    with open(src, "w", encoding="utf-8") as f:
+        f.write(code)
+    run_cmd([still, src, "-o", exe], cwd=tmp)
+    error = run_cmd([exe], cwd=tmp, expect_ok=False)
+    assert f"{name}.wky:{line}:" in error.stderr and message in error.stderr, error.stderr
+    assert "Whisky torch error:" in error.stderr and "terminate called" not in error.stderr, error.stderr
+    assert not error.stdout, error.stdout
+
+
+def test_parameter_shapes(still, tmp):
+    check_rejected(still, """import torch;
+fn u64 count(tensor[2, 3] input) { return input.numel(); }
+pub fn i32 main() { println("{count(torch.ones(5, 5))}"); return 0; }
+""", tmp, "parameter_extent", "tensor argument shape mismatch")
+
+    check_rejected(still, """import torch;
+fn u64 count(tensor[2, 3] input) { return input.numel(); }
+pub fn i32 main() { println("{count(torch.ones(6))}"); return 0; }
+""", tmp, "parameter_rank", "tensor argument rank mismatch")
+
+    pair = """import torch;
+fn u64 count(tensor[B, 3] a, tensor[B, 3] b) {
+    println("entered count");
+    return a.numel() + b.numel();
+}
+"""
+    check_rejected(still, pair + """
+pub fn i32 main() { println("{count(torch.ones(5, 3), torch.ones(7, 3))}"); return 0; }
+""", tmp, "parameter_shared_static", "dimension 'B' is 5 and 7")
+    dynamic_pair = pair + """
+pub fn i32 main() {
+    i64 n = 5; i64 m = 7;
+    println("{count(torch.ones(n, 3), torch.ones(m, 3))}");
+    return 0;
+}
+"""
+    check_torch_runtime_error(still, dynamic_pair, tmp, "parameter_shared_runtime", 2, "dimension 'B': expected 5, got 7")
+    good_pair = dynamic_pair.replace("torch.ones(m, 3)", "torch.ones(n, 3)")
+    assert compile_and_run(still, good_pair, tmp, "parameter_shared_valid").splitlines() == ["entered count", "30"]
+
+    model = """import torch;
+model Filter {
+    tensor[2, 3] forward(tensor[2, 3] input) { return input; }
+    u64 compare(tensor[B, 3] a, tensor[B, 3] b) { return a.numel() + b.numel(); }
+}
+"""
+    for name, expr, message in (
+        ("parameter_forward", "net(torch.ones(5, 5))", "Filter__forward"),
+        ("parameter_forward_member", "net.forward(torch.ones(5, 5))", "Filter__forward"),
+        ("parameter_model_shared", "net.compare(torch.ones(5, 3), torch.ones(7, 3))", "dimension 'B' is 5 and 7"),
+    ):
+        check_rejected(still, model + f"""
+pub fn i32 main() {{ auto net = Filter(); auto output = {expr}; return 0; }}
+""", tmp, name, message)
+    check_torch_runtime_error(still, model + """
+pub fn i32 main() { auto net = Filter(); i64 n = 5; auto output = net(torch.ones(n, 3)); return 0; }
+""", tmp, "parameter_forward_runtime", 3, "expected 2, got 5")
+
+    check_torch_runtime_error(still, """import torch;
+fn u64 count(tensor[N, N] input) { return input.numel(); }
+pub fn i32 main() { i64 n = 2; println("{count(torch.ones(n, 3))}"); return 0; }
+""", tmp, "parameter_square_runtime", 2, "dimension 'N': expected 2, got 3")
+    print("  [PASS] tensor parameter rank, fixed extents, and shared dimensions")
+
+
+def test_torch_runtime_diagnostics(still, tmp):
+    for name, expr in (("operator", "a @ b"), ("function", "torch.matmul(a, b)")):
+        check_torch_runtime_error(still, f"""import torch;
+pub fn i32 main() {{
+    i64 n = 4;
+    auto a = torch.ones(2, n); auto b = torch.ones(3, 2);
+    auto c = {expr};
+    println("{{c.numel()}}"); return 0;
+}}
+""", tmp, f"matmul_diagnostic_{name}", 5, "shapes cannot be multiplied")
+    check_torch_runtime_error(still, """import torch;
+pub fn i32 main() {
+    auto a = torch.ones(3);
+    println("{a[3].item()}");
+    return 0;
+}
+""", tmp, "index_diagnostic", 4, "out of range")
+    print("  [PASS] LibTorch matmul and index errors retain Whisky source locations")
+
+
+def test_release_torch(still, tmp):
+    out = compile_and_run(still, """import torch;
+pub fn i32 main() {
+    auto a = torch.ones(2, 3);
+    auto b = torch.ones(3, 2);
+    ein product[i, j] = a[i, k] * b[k, j];
+    println("{product.sum().item()}");
+    return 0;
+}
+""", tmp, "release_torch", extra=["--release"])
+    assert out.strip() == "12", out
+    print("  [PASS] compiler-generated Torch calls are trusted in release builds")
+
+
 def test_devices_and_bf16(still, tmp):
     code_bf16 = """
 import torch;
@@ -1041,6 +1143,9 @@ def main():
         test_ein_attention_and_ops(args.still, tmp)
         test_kernel_autodiff(args.still, tmp)
         test_shape_verifier_rejections(args.still, tmp)
+        test_parameter_shapes(args.still, tmp)
+        test_torch_runtime_diagnostics(args.still, tmp)
+        test_release_torch(args.still, tmp)
         test_devices_and_bf16(args.still, tmp)
         test_model_with_kernel_and_leak_stress(args.still, tmp)
         test_model_meta_and_buffers(args.still, tmp)

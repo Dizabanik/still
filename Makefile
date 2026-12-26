@@ -26,6 +26,7 @@ CFLAGS += $(OPT_FLAGS) -Wall -Wno-unused-parameter $(CPU_FLAGS) -funroll-loops \
           -std=c11 $(shell $(LLVM_CONFIG) --cflags) -MMD -MP
 LDFLAGS += $(shell $(LLVM_CONFIG) --ldflags --link-shared --libs --system-libs \
              core executionengine analysis native passes coroutines bitwriter bitreader linker)
+LDLIBS += -lm
 
 # Same manifest as CMake. Object paths mirror the source tree, so equal leaf
 # names in different stages cannot collide. Runtime C files are embedded only.
@@ -48,7 +49,7 @@ $(BUILD_DIR)/src/driver/imports.o: $(BUILD_DIR)/wky_stdlib.h
 $(OBJS): VERSION
 
 $(TARGET): $(OBJS)
-	$(LD) $(OBJS) -o $@ $(LDFLAGS)
+	$(LD) $(OBJS) -o $@ $(LDFLAGS) $(LDLIBS)
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(@D)

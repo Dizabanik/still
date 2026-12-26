@@ -101,6 +101,9 @@ int32_t wky_tensor_copy_f64(const WkyTensor *t, double *out, int64_t max_elems);
 int32_t wky_tensor_allclose(const WkyTensor *a, const WkyTensor *b, double rtol, double atol);
 void wky_tensor_print(const WkyTensor *t);
 void wky_tensor_check_shape(const WkyTensor *t, const int64_t *dims, int64_t ndim, const char *ctx);
+void wky_tensor_check_shared_dim(const WkyTensor *first, int64_t first_axis,
+                                 const WkyTensor *other, int64_t other_axis,
+                                 const char *symbol, const char *site);
 
 /* Arithmetic, `@` matmul, comparisons, math */
 WkyTensor *wky_tensor_add(WkyTensor *a, WkyTensor *b);
@@ -108,6 +111,7 @@ WkyTensor *wky_tensor_sub(WkyTensor *a, WkyTensor *b);
 WkyTensor *wky_tensor_mul(WkyTensor *a, WkyTensor *b);
 WkyTensor *wky_tensor_div(WkyTensor *a, WkyTensor *b);
 WkyTensor *wky_tensor_matmul(WkyTensor *a, WkyTensor *b);
+WkyTensor *wky_tensor_matmul_at(WkyTensor *a, WkyTensor *b, const char *site);
 WkyTensor *wky_tensor_add_scalar(WkyTensor *a, double s);
 WkyTensor *wky_tensor_sub_scalar(WkyTensor *a, double s);
 WkyTensor *wky_tensor_rsub_scalar(double s, WkyTensor *a);
@@ -155,6 +159,7 @@ WkyTensor *wky_tensor_flatten(WkyTensor *a, int64_t start_dim, int64_t end_dim);
 WkyTensor *wky_tensor_cat(WkyTensor *const *tensors, int64_t count, int64_t dim);
 WkyTensor *wky_tensor_stack(WkyTensor *const *tensors, int64_t count, int64_t dim);
 WkyTensor *wky_tensor_index_int(WkyTensor *a, int64_t idx);
+WkyTensor *wky_tensor_index_int_at(WkyTensor *a, int64_t idx, const char *site);
 WkyTensor *wky_tensor_index_select(WkyTensor *a, int64_t dim, WkyTensor *index);
 WkyTensor *wky_tensor_tril(WkyTensor *a, int64_t diagonal);
 WkyTensor *wky_tensor_triu(WkyTensor *a, int64_t diagonal);

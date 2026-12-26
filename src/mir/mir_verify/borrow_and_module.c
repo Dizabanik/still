@@ -720,7 +720,8 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
     for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
         if (!mir_verify_func(m, fn, diags)) ok = 0;
         if (fn->is_extern) {
-            fn->evidence.fallible_alloc = (fn->assurance.is_fallible_alloc || fn->assurance.is_noalloc)
+            fn->evidence.fallible_alloc = (fn->assurance.is_fallible_alloc || fn->assurance.is_noalloc ||
+                                           (m->release_mode && fn->is_runtime_builtin))
                                               ? WKY_PROP_TRUSTED
                                               : WKY_PROP_UNRESOLVED;
         } else if (fn->assurance.is_abort_on_oom) {

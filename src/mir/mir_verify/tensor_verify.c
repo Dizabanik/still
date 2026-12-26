@@ -16,7 +16,7 @@ static TensorShape shape_from_type(const MirType *t) {
     memset(&s, 0, sizeof(s));
     if (!t || t->kind != MIR_TY_TENSOR || !t->has_tensor_shape || t->shape_tuple_var)
         return s;
-    if (t->shape_rank <= 0 || t->shape_rank > 8) return s;
+    if (t->shape_rank < 0 || t->shape_rank > 8) return s;
     s.valid = 1;
     s.rank = t->shape_rank;
     for (int i = 0; i < s.rank; ++i) {
@@ -86,6 +86,10 @@ static int check_matmul(const TensorShape *a, const TensorShape *b,
                         TensorShape *out, char *msg, size_t msg_cap) {
     memset(out, 0, sizeof(*out));
     if (!a->valid || !b->valid) return 1;
+    if (!a->rank || !b->rank) {
+        snprintf(msg, msg_cap, "tensor matmul shape mismatch: both operands must have rank at least one");
+        return 0;
+    }
     if (a->rank == 1 && b->rank == 1) {
         if (a->dims[0] >= 0 && b->dims[0] >= 0 && a->dims[0] != b->dims[0]) {
             snprintf(msg, msg_cap,
@@ -303,7 +307,95 @@ static int verify_ein_call(const char *eq, const TensorShape *sa, const TensorSh
     return 1;
 }
 
-static int verify_func_tensors(const MirFunc *fn, MirDiagList *diags) {
+typedef struct {
+    const char *name;
+    int64_t size;
+} CallShapeBinding;
+
+static int verify_call_tensor_shapes(const MirModule *m, const MirFunc *fn, const MirInst *in,
+                                     const TensorShape *shapes, MirDiagList *diags) {
+    const MirFunc *callee = in->tensor_signature ? in->tensor_signature : mir_find_func(m, in->callee_name);
+    if (!callee || callee->is_extern || callee->param_count != in->arg_count) return 1;
+    CallShapeBinding *bindings = NULL;
+    size_t binding_count = 0;
+    int ok = 1;
+    for (uint32_t i = 0; i < in->arg_count; ++i) {
+        if (callee->params[i].mode == MIR_MODE_OUT) continue;
+        TensorShape expected = shape_from_type(callee->params[i].type);
+        if (!expected.valid) continue;
+        const MirPath *path = &in->args[i].path;
+        if (path->root_local >= fn->local_count) continue;
+        TensorShape actual = path->proj_count
+            ? shape_from_type(mir_resolve_path_type(m, fn, path)) : shapes[path->root_local];
+        if (!actual.valid) continue;
+        int axis;
+        int64_t need, got;
+        char msg[256];
+        if (!shapes_exact_match(&expected, &actual, &axis, &need, &got)) {
+            if (axis < 0)
+                snprintf(msg, sizeof(msg), "tensor argument rank mismatch calling '%s' for '%s': expected %lld, got %lld",
+                         callee->name, callee->params[i].name, (long long)need, (long long)got);
+            else
+                snprintf(msg, sizeof(msg), "tensor argument shape mismatch calling '%s' for '%s' at axis %d: expected %lld, got %lld",
+                         callee->name, callee->params[i].name, axis, (long long)need, (long long)got);
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name, msg, NULL);
+            ok = 0;
+            continue;
+        }
+        for (axis = 0; axis < expected.rank; ++axis) {
+            const char *sym = expected.syms[axis];
+            got = actual.dims[axis];
+            if (!sym || got < 0) continue;
+            if (!bindings) {
+                bindings = calloc((size_t)in->arg_count * 8, sizeof(*bindings));
+                if (!bindings) {
+                    mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                                 "out of memory checking tensor argument shapes", NULL);
+                    return 0;
+                }
+            }
+            size_t j = 0;
+            while (j < binding_count && strcmp(bindings[j].name, sym)) ++j;
+            if (j == binding_count) {
+                bindings[binding_count++] = (CallShapeBinding){sym, got};
+            } else if (bindings[j].size != got) {
+                snprintf(msg, sizeof(msg), "tensor argument shape mismatch calling '%s': dimension '%s' is %lld and %lld",
+                         callee->name, sym, (long long)bindings[j].size, (long long)got);
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name, msg, NULL);
+                ok = 0;
+            }
+        }
+    }
+    free(bindings);
+    return ok;
+}
+
+static int call_arg_changes_tensor(const MirFunc *fn, const MirCallArg *arg) {
+    uint32_t local = arg->path.root_local;
+    return (arg->mode == MIR_MODE_MUT || arg->mode == MIR_MODE_OUT) &&
+           local < fn->local_count && !arg->path.proj_count &&
+           fn->locals[local].type && fn->locals[local].type->kind == MIR_TY_TENSOR;
+}
+
+static void find_reassigned_tensors(const MirFunc *fn, unsigned char *reassigned) {
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *block = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < block->inst_count; ++ii) {
+            const MirInst *in = &block->insts[ii];
+            uint32_t loc = in->dst_path.root_local;
+            if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) && in->has_dst_path &&
+                !in->dst_path.proj_count && loc < fn->local_count &&
+                fn->locals[loc].type && fn->locals[loc].type->kind == MIR_TY_TENSOR)
+                reassigned[loc] = 1;
+            if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT)
+                for (uint32_t ai = 0; ai < in->arg_count; ++ai)
+                    if (call_arg_changes_tensor(fn, &in->args[ai]))
+                        reassigned[in->args[ai].path.root_local] = 1;
+        }
+    }
+}
+
+static int verify_func_tensors(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     if (!fn || fn->is_extern || !fn->local_count || !fn->block_count) return 1;
     int has_tensor = (fn->ret_type && fn->ret_type->kind == MIR_TY_TENSOR);
     for (uint32_t i = 0; i < fn->local_count && !has_tensor; ++i)
@@ -314,7 +406,15 @@ static int verify_func_tensors(const MirFunc *fn, MirDiagList *diags) {
     int ok = 1;
     TensorShape *shapes = calloc(fn->local_count, sizeof(*shapes));
     const char **str_consts = calloc(fn->local_count, sizeof(*str_consts));
-    if (!shapes || !str_consts) { free(shapes); free(str_consts); return 1; }
+    unsigned char *reassigned = calloc(fn->local_count, 1);
+    if (!shapes || !str_consts || !reassigned) {
+        free(shapes);
+        free(str_consts);
+        free(reassigned);
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name, "out of memory checking tensor shapes", NULL);
+        return 0;
+    }
+    find_reassigned_tensors(fn, reassigned);
 
     for (uint32_t i = 0; i < fn->local_count; ++i)
         shapes[i] = shape_from_type(fn->locals[i].type);
@@ -322,6 +422,11 @@ static int verify_func_tensors(const MirFunc *fn, MirDiagList *diags) {
     TensorShape ret_exp = shape_from_type(fn->ret_type);
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
+        // A reassigned tensor may have arrived along any predecessor.
+        // Keep only shape facts established in this block for such locals.
+        if (bi != 0)
+            for (uint32_t i = 0; i < fn->local_count; ++i)
+                if (reassigned[i]) shapes[i].valid = 0;
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_CONST_STR && in->dst_local < fn->local_count) {
@@ -344,7 +449,7 @@ static int verify_func_tensors(const MirFunc *fn, MirDiagList *diags) {
                                  fn->locals[in->dst_local].name, bad_ax, (long long)ed, (long long)gd);
                     mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name, msg, NULL);
                     ok = 0;
-                } else if (src_s.valid) {
+                } else {
                     shapes[in->dst_local] = src_s;
                 }
                 continue;
@@ -365,14 +470,16 @@ static int verify_func_tensors(const MirFunc *fn, MirDiagList *diags) {
                                  fn->locals[in->dst_path.root_local].name, bad_ax, (long long)ed, (long long)gd);
                     mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name, msg, NULL);
                     ok = 0;
-                } else if (src_s.valid) {
+                } else {
                     shapes[in->dst_path.root_local] = src_s;
                 }
                 continue;
             }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const char *cn = in->callee_name;
-                if (!strcmp(cn, "wky_tensor_matmul") && in->arg_count == 2) {
+                if (!verify_call_tensor_shapes(m, fn, in, shapes, diags)) ok = 0;
+                if ((!strcmp(cn, "wky_tensor_matmul") && in->arg_count == 2) ||
+                    (!strcmp(cn, "wky_tensor_matmul_at") && in->arg_count == 3)) {
                     TensorShape out; char msg[256] = "";
                     const TensorShape *sa = &shapes[in->args[0].path.root_local];
                     const TensorShape *sb = &shapes[in->args[1].path.root_local];
@@ -432,6 +539,10 @@ static int verify_func_tensors(const MirFunc *fn, MirDiagList *diags) {
                         shapes[in->dst_local] = shapes[in->args[sidx].path.root_local];
                 }
             }
+            if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT)
+                for (uint32_t ai = 0; ai < in->arg_count; ++ai)
+                    if (call_arg_changes_tensor(fn, &in->args[ai]))
+                        shapes[in->args[ai].path.root_local].valid = 0;
         }
         if (blk->term.kind == MIR_TERM_RET && blk->term.has_ret_path &&
             blk->term.ret_path.proj_count == 0 && blk->term.ret_path.root_local < fn->local_count &&
@@ -453,6 +564,7 @@ static int verify_func_tensors(const MirFunc *fn, MirDiagList *diags) {
     }
     free(shapes);
     free(str_consts);
+    free(reassigned);
     return ok;
 }
 
@@ -460,7 +572,7 @@ int mir_verify_tensor_shapes(MirModule *m, MirDiagList *diags) {
     if (!m || !m->uses_torch) return 1;
     int ok = 1;
     for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
-        if (!verify_func_tensors(fn, diags)) ok = 0;
+        if (!verify_func_tensors(m, fn, diags)) ok = 0;
     }
     return ok;
 }
