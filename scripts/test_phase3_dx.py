@@ -365,7 +365,7 @@ pub fn void bump(mut u32 x) {
 def test_generic_instantiation_controls(td: Path):
     # Safe instantiation passes AND reports incomplete_generic_coverage=true
     gen_ok = """
-fn generic(T) T id_g(T x) { return x; }
+fn<T> T id_g(T x) { return x; }
 pub fn u32 use_u32(u32 a) { return id_g(a); }
 pub fn u8 use_u8(u8 b) { return id_g(b); }
 """
@@ -376,7 +376,7 @@ pub fn u8 use_u8(u8 b) { return id_g(b); }
 
     # Overflowing instantiation fails independently under --verify-all
     gen_bad = """
-fn generic(T) T inc_g(T x) { return x + 1; }
+fn<T> T inc_g(T x) { return x + 1; }
 pub fn u8 use_u8(u8 b) { return inc_g(b); }
 """
     rb = run_still(td, "gen_bad.wky", gen_bad, ["--verify-all", "--no-vc-cache"])

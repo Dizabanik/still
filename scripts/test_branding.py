@@ -74,7 +74,7 @@ fn main() {
     option<i32> maybe = some(9);
     result<i32, i32> res = ok(11);
     owner<i32> owned = own(2);
-    vec(i32) vec = vec_new();
+    vec<i32> vec = vec_new();
     vec_push(vec, 5);
     str text = "hi";
     callback<i32, i32> fn_ptr = &cb_id;

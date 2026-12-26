@@ -22,3 +22,9 @@
 [submodule "third_party/cvc5"]
 	path = third_party/cvc5
 	url = https://github.com/cvc5/cvc5.git
+[submodule "third_party/kama"]
+	path = third_party/kama
+	url = https://github.com/Dizabanik/kama.git
+[submodule "third_party/abseil-cpp"]
+	path = third_party/abseil-cpp
+	url = https://github.com/abseil/abseil-cpp.git

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sorts over exclusive slices. A comparator supplies before(self, left, right).
 
-struct std_ascending(T) {}
+struct std_ascending<T> {}
 
-impl std_ascending(T) {
+impl std_ascending<T> {
     fn bool before(self, T left, T right) { return left < right; }
 }
 
-fn generic(T, C) void std_algo_insert_range(mut []T values, i64 begin, i64 end, C order) {
+fn<T, C> void std_algo_insert_range(mut []T values, i64 begin, i64 end, C order) {
     for (i64 i = begin + 1; i < end; i += 1) {
         T key = values[i];
         i64 j = i;
@@ -19,7 +19,7 @@ fn generic(T, C) void std_algo_insert_range(mut []T values, i64 begin, i64 end, 
     }
 }
 
-fn generic(T, C) void std_algo_sift(mut []T values, i64 base, i64 count, i64 root, C order) {
+fn<T, C> void std_algo_sift(mut []T values, i64 base, i64 count, i64 root, C order) {
     T value = values[base + root];
     while (root < count / 2) {
         i64 child = 2 * root + 1;
@@ -33,7 +33,7 @@ fn generic(T, C) void std_algo_sift(mut []T values, i64 base, i64 count, i64 roo
     values[base + root] = value;
 }
 
-fn generic(T, C) void std_algo_heap_range(mut []T values, i64 begin, i64 end, C order) {
+fn<T, C> void std_algo_heap_range(mut []T values, i64 begin, i64 end, C order) {
     i64 count = end - begin;
     for (i64 parent = count / 2; parent > 0; parent -= 1) {
         std_algo_sift(mut values, begin, count, parent - 1, order);
@@ -46,7 +46,7 @@ fn generic(T, C) void std_algo_heap_range(mut []T values, i64 begin, i64 end, C 
     }
 }
 
-fn generic(T, C) i64 std_algo_partition(mut []T values, i64 begin, i64 end, C order) {
+fn<T, C> i64 std_algo_partition(mut []T values, i64 begin, i64 end, C order) {
     // Median-of-three pivot. Keep a value copy so swapping positions cannot move the pivot.
     T first = values[begin];
     T mid = values[begin + (end - begin) / 2];
@@ -76,7 +76,7 @@ fn generic(T, C) i64 std_algo_partition(mut []T values, i64 begin, i64 end, C or
 
 // A branchless partition for small elements. The write index never
 // exceeds the scan index, so both accesses stay inside the checked slice.
-fn generic(T, C) i64 std_algo_partition_small(mut []T values, i64 begin, i64 end, C order) {
+fn<T, C> i64 std_algo_partition_small(mut []T values, i64 begin, i64 end, C order) {
     i64 last = end - 1;
     i64 middle = begin + (end - begin) / 2;
     i64 index = middle;
@@ -101,7 +101,7 @@ fn generic(T, C) i64 std_algo_partition_small(mut []T values, i64 begin, i64 end
     return split;
 }
 
-fn generic(T, C) void std_algo_quick_range(mut []T values, i64 begin, i64 end, i64 budget, C order) {
+fn<T, C> void std_algo_quick_range(mut []T values, i64 begin, i64 end, i64 budget, C order) {
     i64 lo = begin;
     i64 hi = end;
     i64 depth = budget;
@@ -143,7 +143,7 @@ fn generic(T, C) void std_algo_quick_range(mut []T values, i64 begin, i64 end, i
 }
 
 @noalloc
-pub fn generic(T, C) void std_algo_sort_by(mut []T values, C order) {
+pub fn<T, C> void std_algo_sort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
     i64 length = values.len;
     if (length > 24) {
@@ -172,44 +172,44 @@ pub fn generic(T, C) void std_algo_sort_by(mut []T values, C order) {
 }
 
 @noalloc
-pub fn generic(T) void std_algo_sort(mut []T values) {
-    std_algo_sort_by(mut values, std_ascending(T){});
+pub fn<T> void std_algo_sort(mut []T values) {
+    std_algo_sort_by(mut values, std_ascending<T>{});
 }
 
 @noalloc
-pub fn generic(T, C) void std_algo_quicksort_by(mut []T values, C order) {
+pub fn<T, C> void std_algo_quicksort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
     std_algo_quick_range(mut values, 0, values.len, -1, order);
 }
 
 @noalloc
-pub fn generic(T) void std_algo_quicksort(mut []T values) {
-    std_algo_quicksort_by(mut values, std_ascending(T){});
+pub fn<T> void std_algo_quicksort(mut []T values) {
+    std_algo_quicksort_by(mut values, std_ascending<T>{});
 }
 
 @noalloc
-pub fn generic(T, C) void std_algo_heapsort_by(mut []T values, C order) {
+pub fn<T, C> void std_algo_heapsort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
     std_algo_heap_range(mut values, 0, values.len, order);
 }
 
 @noalloc
-pub fn generic(T) void std_algo_heapsort(mut []T values) {
-    std_algo_heapsort_by(mut values, std_ascending(T){});
+pub fn<T> void std_algo_heapsort(mut []T values) {
+    std_algo_heapsort_by(mut values, std_ascending<T>{});
 }
 
 @noalloc
-pub fn generic(T, C) void std_algo_insertionsort_by(mut []T values, C order) {
+pub fn<T, C> void std_algo_insertionsort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
     std_algo_insert_range(mut values, 0, values.len, order);
 }
 
 @noalloc
-pub fn generic(T) void std_algo_insertionsort(mut []T values) {
-    std_algo_insertionsort_by(mut values, std_ascending(T){});
+pub fn<T> void std_algo_insertionsort(mut []T values) {
+    std_algo_insertionsort_by(mut values, std_ascending<T>{});
 }
 
-fn generic(T, C) void std_algo_merge_runs(mut []T dest, i64 begin, i64 end, []T left, []T right, C order) {
+fn<T, C> void std_algo_merge_runs(mut []T dest, i64 begin, i64 end, []T left, []T right, C order) {
     i64 front = begin;
     i64 back = end;
     i64 lhead = 0;
@@ -259,7 +259,7 @@ fn generic(T, C) void std_algo_merge_runs(mut []T dest, i64 begin, i64 end, []T 
     }
 }
 
-fn generic(T, C) void std_algo_merge_pass(mut []T dest, []T source, i64 width, C order) {
+fn<T, C> void std_algo_merge_pass(mut []T dest, []T source, i64 width, C order) {
     i64 length = source.len;
     i64 base = 0;
     while (base < length) {
@@ -276,7 +276,7 @@ fn generic(T, C) void std_algo_merge_pass(mut []T dest, []T source, i64 width, C
     }
 }
 
-pub fn generic(T, C) void std_algo_mergesort_by(mut []T values, C order) {
+pub fn<T, C> void std_algo_mergesort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
     i64 length = values.len;
     if (length <= 24) { std_algo_insert_range(mut values, 0, length, order); return; }
@@ -287,7 +287,7 @@ pub fn generic(T, C) void std_algo_mergesort_by(mut []T values, C order) {
     }
     if (ascending == length) { return; }
 
-    vec(T) scratch = vec_with_capacity(length);
+    vec<T> scratch = vec_with_capacity(length);
     for (i64 i = 0; i < length; i += 1) {
         T copy = values[i];
         vec_push(scratch, copy);
@@ -313,11 +313,11 @@ pub fn generic(T, C) void std_algo_mergesort_by(mut []T values, C order) {
     }
 }
 
-pub fn generic(T) void std_algo_mergesort(mut []T values) {
-    std_algo_mergesort_by(mut values, std_ascending(T){});
+pub fn<T> void std_algo_mergesort(mut []T values) {
+    std_algo_mergesort_by(mut values, std_ascending<T>{});
 }
 
-pub fn generic(T, C) i64 std_algo_lower_bound_by([]T values, T key, C order) {
+pub fn<T, C> i64 std_algo_lower_bound_by([]T values, T key, C order) {
     i64 lo = 0;
     i64 hi = values.len;
     while (lo < hi) {
@@ -327,8 +327,8 @@ pub fn generic(T, C) i64 std_algo_lower_bound_by([]T values, T key, C order) {
     return lo;
 }
 
-pub fn generic(T) i64 std_algo_lower_bound([]T values, T key) {
-    return std_algo_lower_bound_by(values, key, std_ascending(T){});
+pub fn<T> i64 std_algo_lower_bound([]T values, T key) {
+    return std_algo_lower_bound_by(values, key, std_ascending<T>{});
 }
 
 pub enum AlgoErr {
@@ -336,7 +336,7 @@ pub enum AlgoErr {
 }
 
 @noalloc
-pub fn generic(T, C) bool std_algo_is_sorted_by([]T values, C order) {
+pub fn<T, C> bool std_algo_is_sorted_by([]T values, C order) {
     i64 length = values.len;
     for (i64 i = 1; i < length; i += 1) {
         if (order.before(values[i], values[i - 1])) { return false; }
@@ -345,12 +345,12 @@ pub fn generic(T, C) bool std_algo_is_sorted_by([]T values, C order) {
 }
 
 @noalloc
-pub fn generic(T) bool std_algo_is_sorted([]T values) {
-    return std_algo_is_sorted_by(values, std_ascending(T){});
+pub fn<T> bool std_algo_is_sorted([]T values) {
+    return std_algo_is_sorted_by(values, std_ascending<T>{});
 }
 
 @noalloc
-pub fn generic(T, C) option<i64> std_algo_binary_search_by([]T values, T key, C order) {
+pub fn<T, C> option<i64> std_algo_binary_search_by([]T values, T key, C order) {
     i64 pos = std_algo_lower_bound_by(values, key, order);
     if (pos < values.len && !order.before(values[pos], key) && !order.before(key, values[pos])) {
         return some(pos);
@@ -359,15 +359,15 @@ pub fn generic(T, C) option<i64> std_algo_binary_search_by([]T values, T key, C 
 }
 
 @noalloc
-pub fn generic(T) option<i64> std_algo_binary_search([]T values, T key) {
-    return std_algo_binary_search_by(values, key, std_ascending(T){});
+pub fn<T> option<i64> std_algo_binary_search([]T values, T key) {
+    return std_algo_binary_search_by(values, key, std_ascending<T>{});
 }
 
 // Stable merge sort using caller-supplied scratch storage (zero heap allocations).
 // Disjointness between `mut []T values` and `mut []T scratch` is enforced by ownership.
 // If `scratch.len < values.len`, returns Err(AlgoErr.ScratchTooSmall) leaving `values` untouched.
 @noalloc
-pub fn generic(T, C) result<i32, AlgoErr> std_algo_mergesort_with_scratch_by(
+pub fn<T, C> result<i32, AlgoErr> std_algo_mergesort_with_scratch_by(
     mut []T values, mut []T scratch, C order
 ) {
     std_require_copyable_elements(values);
@@ -405,8 +405,8 @@ pub fn generic(T, C) result<i32, AlgoErr> std_algo_mergesort_with_scratch_by(
 }
 
 @noalloc
-pub fn generic(T) result<i32, AlgoErr> std_algo_mergesort_with_scratch(
+pub fn<T> result<i32, AlgoErr> std_algo_mergesort_with_scratch(
     mut []T values, mut []T scratch
 ) {
-    return std_algo_mergesort_with_scratch_by(mut values, mut scratch, std_ascending(T){});
+    return std_algo_mergesort_with_scratch_by(mut values, mut scratch, std_ascending<T>{});
 }

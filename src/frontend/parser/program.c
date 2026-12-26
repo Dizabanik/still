@@ -296,9 +296,10 @@ parse_soa_struct:;
 			char *type_param = NULL;
 			char *type_params[8];
 			int type_param_count = 0;
-			if (p->cur.type == TOK_LPAREN) {
+			if (p->cur.type == TOK_LANGLE) {
 				parser_advance(p);
-				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
+				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
 					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type parameters"); break; }
@@ -308,7 +309,7 @@ parse_soa_struct:;
 					else
 						break;
 				}
-				parser_consume(p, TOK_RPAREN, "Expected ')' after type parameter(s)");
+				parser_consume_type_end(p);
 				if (type_param_count > 0)
 					type_param = type_params[0];
 			}
@@ -504,9 +505,10 @@ parse_soa_struct:;
 			parser_advance(p);
 			char *type_params[8];
 			int type_param_count = 0;
-			if (p->cur.type == TOK_LPAREN) {
+			if (p->cur.type == TOK_LANGLE) {
 				parser_advance(p);
-				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
+				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
 					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic impls support up to 8 type parameters"); break; }
@@ -516,15 +518,16 @@ parse_soa_struct:;
 					else
 						break;
 				}
-				parser_consume(p, TOK_RPAREN, "Expected ')' after type parameter(s)");
+				parser_consume_type_end(p);
 			}
 			char *sname = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Impl struct name");
-			if (p->cur.type == TOK_LPAREN) {
+			if (p->cur.type == TOK_LANGLE) {
 				parser_advance(p);
 				int count2 = 0;
 				char *params2[8];
-				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
+				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
 					if (count2 == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic impls support up to 8 type parameters"); break; }
@@ -534,7 +537,7 @@ parse_soa_struct:;
 					else
 						break;
 				}
-				parser_consume(p, TOK_RPAREN, "Expected ')' after type parameter(s)");
+				parser_consume_type_end(p);
 				if (type_param_count == 0) {
 					type_param_count = count2;
 					for (int i = 0; i < count2; i++)

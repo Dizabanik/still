@@ -47,13 +47,13 @@ pub fn main() -> i32 {
         expect_exit=55,
     )
 
-    # 2. vec(i32) push past initial cap (8 -> 16 -> 32) + pop + sum
+    # 2. vec<i32> push past initial cap (8 -> 16 -> 32) + pop + sum
     # Push 0..19 (sum = 190), pop last (19), remaining sum = 171
     compile_and_run(
         "vec_grow_and_pop",
         """
 pub fn main() -> i32 {
-    vec(i32) v = vec_new();
+    vec<i32> v = vec_new();
     for (i32 i = 0; i < 20; i = i + 1) {
         vec_push(v, i);
     }
@@ -113,7 +113,7 @@ fn swap_elem(mut i32 a, mut i32 b) -> void {
     b = t;
 }
 pub fn main() -> i32 {
-    vec(i32) v = vec_new();
+    vec<i32> v = vec_new();
     vec_push(v, 10);
     vec_push(v, 42);
     i32 i = 0;
@@ -198,7 +198,7 @@ import std.vec;
 import std.algo;
 
 pub fn entry() -> i32 {
-    vec(i32) values = std.vec.with_capacity(128);
+    vec<i32> values = std.vec.with_capacity(128);
     for (i32 i = 127; i >= 0; i -= 1) { values.push(i); }
     std.algo.sort(mut values);
     []i32 view = values.view();
@@ -247,15 +247,15 @@ pub fn entry() -> i32 {
     run_leak_check(
         "autodrop_returned_vec",
         """
-fn make_vec() -> vec(i32) {
-    vec(i32) v = vec_new();
+fn make_vec() -> vec<i32> {
+    vec<i32> v = vec_new();
     for (i32 i = 0; i < 12; i = i + 1) {
         vec_push(v, i);
     }
     return v;
 }
 pub fn entry() -> i32 {
-    vec(i32) v = make_vec();
+    vec<i32> v = make_vec();
     return v[11];
 }
 """,

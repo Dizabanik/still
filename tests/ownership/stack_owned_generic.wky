@@ -1,7 +1,7 @@
 unique struct First { owner<i64> data; i64 tag; }
 unique struct Second { i64 tag; [2]owner<i64> data; }
 
-fn generic(T) T transferred(take T value) {
+fn<T> T transferred(take T value) {
     return move(value);
 }
 

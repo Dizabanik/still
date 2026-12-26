@@ -173,7 +173,7 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
         break;
     case TYPE_SET:
         mir_record_build_error(m, MIR_ERR_STRUCTURAL, line, fn_name,
-                               "legacy `set<T>` type has been removed; use `vec(T)` or fixed arrays");
+                               "legacy `set<T>` type has been removed; use `vec<T>` or fixed arrays");
         res = mir_type_prim(m, MIR_TY_I64);
         break;
     case TYPE_HANDLE:

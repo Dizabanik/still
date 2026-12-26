@@ -398,7 +398,7 @@ pub fn i32 add_two_checked(i32 a) {
 
     # Generic template with forbid_incomplete_generics = true must fail closed
     gen_src = td / "gen_tmpl.wky"
-    gen_src.write_text("struct Box(T) { T v; }\n@boundary\n@no_abort\n@total\npub fn i32 f(i32 x) { return x; }\n")
+    gen_src.write_text("struct Box<T> { T v; }\n@boundary\n@no_abort\n@total\npub fn i32 f(i32 x) { return x; }\n")
     r_gn = run(["--release", "--release-policy", str(pol), "--emit-mir-obj", str(td / "gen.o"), str(gen_src)])
     assert r_gn.returncode != 0 and "incomplete generic coverage" in r_gn.stderr, (r_gn.stdout, r_gn.stderr)
 

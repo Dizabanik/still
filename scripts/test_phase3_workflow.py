@@ -98,34 +98,34 @@ pub fn void bad_spin() {
 
     # Priority 1.2: trapping allocations MUST fail under --verify-all / --strict-cert / @no_abort
     for label, src in [
-        ("alloc_vec_push", "pub fn void append(mut vec(i32) v, i32 x) { vec_push(v, x); }\n"),
+        ("alloc_vec_push", "pub fn void append(mut vec<i32> v, i32 x) { vec_push(v, x); }\n"),
         ("alloc_own", "pub fn void alloc() { owner<i64> x = own(1); }\n"),
         ("alloc_heap", "pub fn void alloc() { Heap<i64> x = heap(1); }\n"),
         ("alloc_shared", "pub fn void alloc() { Shared<i64> x = shared(1); }\n"),
-        ("alloc_vec_reserve", "pub fn void rsv(mut vec(i32) v, i64 n) { vec_reserve(v, n); }\n"),
-        ("alloc_trans", "fn void push_h(mut vec(i32) v, i32 x) { vec_push(v, x); }\npub fn void f(mut vec(i32) v, i32 x) { push_h(mut v, x); }\n"),
+        ("alloc_vec_reserve", "pub fn void rsv(mut vec<i32> v, i64 n) { vec_reserve(v, n); }\n"),
+        ("alloc_trans", "fn void push_h(mut vec<i32> v, i32 x) { vec_push(v, x); }\npub fn void f(mut vec<i32> v, i32 x) { push_h(mut v, x); }\n"),
     ]:
         ra = run_still(td, f"{label}.wky", src, ["--verify-all", "--strict-cert", "--no-vc-cache"])
         assert ra.returncode != 0, (label, ra.returncode, ra.stdout, ra.stderr)
 
     # Transitive @no_abort caller reaching unannotated trapping helper
     trans_alloc = """
-fn void hidden_push(mut vec(i32) v, i32 x) { vec_push(v, x); }
+fn void hidden_push(mut vec<i32> v, i32 x) { vec_push(v, x); }
 @no_abort
-pub fn void entry(mut vec(i32) v, i32 x) { hidden_push(mut v, x); }
+pub fn void entry(mut vec<i32> v, i32 x) { hidden_push(mut v, x); }
 """
     r_ta = run_still(td, "trans_alloc.wky", trans_alloc, ["--verify-contracts", "--no-vc-cache"])
     assert r_ta.returncode != 0 and ("vec_push" in r_ta.stderr or "allocation" in r_ta.stderr), r_ta.stderr
 
     # Passing controls: fallible `try_own`, `try_heap`, `vec_try_reserve`, and `vec_new` pass --verify-all --strict-cert
     alloc_ok = """
-pub fn bool try_rsv(mut vec(i32) v, i64 n) {
+pub fn bool try_rsv(mut vec<i32> v, i64 n) {
     return vec_try_reserve(v, n);
 }
 pub fn void try_buf() {
     owner<u8> p = try_own(16);
     Heap<u8> h = try_heap(8);
-    vec(i32) empty = vec_new();
+    vec<i32> empty = vec_new();
 }
 """
     r_ao = run_still(td, "alloc_ok.wky", alloc_ok, ["--verify-all", "--strict-cert", "--no-vc-cache"])

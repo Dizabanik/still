@@ -21,9 +21,9 @@ def corpus(functions,depth=0,managed=False):
         'fn i64 input() { str text=std.process.arg_at(1); i64 value=0; '
         'for (i64 i=0;i<text.len;i+=1) { value=value*10+(i64)text[i]-48; } return value; }\n']
     if managed:
-        parts.append('struct Box(T) { T value; }\n'
-                     'struct Row(T) { Box(ref<T>) boxed; }\n'
-                     'impl Row(T) { fn T first(self*) { return self.boxed.value[0]; } }\n')
+        parts.append('struct Box<T> { T value; }\n'
+                     'struct Row<T> { Box<ref<T>> boxed; }\n'
+                     'impl Row<T> { fn T first(self*) { return self.boxed.value[0]; } }\n')
     if depth:
         parts.append('fn T level_0(T x) { return x; }\n')
         for i in range(1,depth+1):
@@ -38,7 +38,7 @@ def corpus(functions,depth=0,managed=False):
     ref<i64> view=ref_of(rows[0]);
     const ref<i64> fixed=view;
     [2]ref<i64> views={{}}; views[0]=view; views[1]=fixed;
-    Row(i64) row={{boxed:Box(ref<i64>){{value:view}}}};
+    Row<i64> row={{boxed:Box<ref<i64>>{{value:view}}}};
     stable(view) {{
         view[0]=x+{i}; view[1]=x*{i+1};
         return row.first()+views[1][1];
@@ -63,14 +63,14 @@ def interface_corpus(functions):
     parts = ['''interface Measure { fn i64 read(self*); }
 struct Value { i64 number; }
 impl Value : Measure { fn i64 read(self*) { return self.number; } }
-struct Box(T) { T value; }
-fn generic(T) i64 read_static(Box(T) item) where T: Measure { return item.value.read(); }
+struct Box<T> { T value; }
+fn<T> i64 read_static(Box<T> item) where T: Measure { return item.value.read(); }
 fn i64 read_dynamic(dyn<Measure> value) { return value.read(); }
 fn main() {
     i64 total = 0;
 ''']
     for i in range(functions):
-        parts.append(f'    total += read_static(Box(Value){{value:Value{{number:{SEED+i}}}}});\n')
+        parts.append(f'    total += read_static(Box<Value>{{value:Value{{number:{SEED+i}}}}});\n')
         parts.append(f'    total += read_dynamic(box_interface(Measure,Value{{number:{i}}}));\n')
     parts.append('    println("{total}"); return 0; }\n')
     expected = functions * SEED + functions * (functions - 1)

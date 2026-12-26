@@ -17,7 +17,7 @@ struct Ticket { i32 id; }
 impl Ticket { @destroy fn void finish(self*) { drops += self.id; } }
 
 fn main() {
-    vec(i64) values = std.vec.with_capacity(4);
+    vec<i64> values = std.vec.with_capacity(4);
     println("{values.empty()} {values.len()} {values.capacity()}");
     println("{match values.pop() { Some(value) => value, None => -1 }}");
     values.push(65537);
@@ -31,7 +31,7 @@ fn main() {
     std.algo.sort(mut values);
     println("{values.len()} {std.algo.lower_bound(values.view(), (i64)10)} {values[0]}");
     {
-        vec(Ticket) tickets = std.vec.with_capacity(1);
+        vec<Ticket> tickets = std.vec.with_capacity(1);
         Ticket first = {id: 2};
         tickets.push(take first);
         tickets.push(Ticket{id: 3});
@@ -59,7 +59,7 @@ fn main() {
     i64 length = input(1);
     i64 pattern = input(2);
     i64 algorithm = input(3);
-    vec(i64) values = std.vec.with_capacity(length);
+    vec<i64> values = std.vec.with_capacity(length);
     for (i64 i = 0; i < length; i += 1) {
         i64 value = (i * 331) % 691 - 345;
         if (pattern == 1) { value = i; }
@@ -105,13 +105,13 @@ fn main() {
                          Record{key: 2, sequence: 2}, Record{key: 0, sequence: 3}};
     std.algo.sort(mut records);
     println("{records[0].key} {records[3].key}");
-    vec(Record) larger = std.vec.with_capacity(73);
+    vec<Record> larger = std.vec.with_capacity(73);
     for (i32 i = 0; i < 73; i += 1) { larger.push(Record{key: i % 3, sequence: i}); }
     std.algo.mergesort_by(mut larger, ByKey{descending: true});
     for (i64 i = 0; i < larger.len(); i += 1) {
         println("{larger[i].key} {larger[i].sequence}");
     }
-    vec(WideRecord) wide = std.vec.with_capacity(89);
+    vec<WideRecord> wide = std.vec.with_capacity(89);
     for (i64 i = 0; i < 89; i += 1) {
         wide.push(WideRecord{key: (i * 37) % 89, sequence: i, first: 3 * i, second: -i});
     }
@@ -164,17 +164,17 @@ def main():
 
         rejected = [
             ("Vec<i32> v = vec_new();", "error"),
-            ("vec<i32> v = vec_new();", "error"),
-            ("const vec(i32) v = std.vec.new(); v.push(1);", "immutable binding or view"),
+            ("vec(i32) v = vec_new();", "error"),
+            ("const vec<i32> v = std.vec.new(); v.push(1);", "immutable binding or view"),
             ("[2]i32 a = {}; vec_push(a, 42);", "requires a vec"),
-            ("vec(i32) v = std.vec.new(); v.push(1); let borrowed = v.get(0);"
+            ("vec<i32> v = std.vec.new(); v.push(1); let borrowed = v.get(0);"
              " v.reserve(100); return match borrowed {Some(x) => *x, None => 0};", "holds read-only origin"),
-            ("vec(i32) v = std.vec.new(); v.push(1); let borrowed = v.view();"
+            ("vec<i32> v = std.vec.new(); v.push(1); let borrowed = v.view();"
              " std.algo.sort(mut v); return borrowed[0];", "holds read-only origin"),
-            ("vec(i32) v = std.vec.new(); v.push(1); let borrowed = v.view();"
+            ("vec<i32> v = std.vec.new(); v.push(1); let borrowed = v.view();"
              " v.pop(); return borrowed[0];", "holds read-only origin"),
-            ("vec(i32) v = std.vec.new(); v.push(v[0]);", "overlapping its target"),
-            ("vec(owner<i32>) v = std.vec.new(); v.push(own(1));"
+            ("vec<i32> v = std.vec.new(); v.push(v[0]);", "overlapping its target"),
+            ("vec<owner<i32>> v = std.vec.new(); v.push(own(1));"
              " std.algo.sort(mut v);", "copyable element types"),
         ]
         for body, diagnostic in rejected:
@@ -184,9 +184,9 @@ def main():
             assert result.returncode == 1 and diagnostic.encode() in result.stderr, (body, result)
 
         for declaration, diagnostic in [
-            ("fn void f(vec(i32) v) { vec_push(v, 42); }", "immutable binding or view"),
-            ("@noalloc fn void f(mut vec(i32) v) { v.try_reserve(42); }", "allocates heap memory"),
-            ("fn option<ref<i32>> f() { vec(i32) v = std.vec.new(); return v.get(0); }", "returned view"),
+            ("fn void f(vec<i32> v) { vec_push(v, 42); }", "immutable binding or view"),
+            ("@noalloc fn void f(mut vec<i32> v) { v.try_reserve(42); }", "allocates heap memory"),
+            ("fn option<ref<i32>> f() { vec<i32> v = std.vec.new(); return v.get(0); }", "returned view"),
         ]:
             fixture = work / "reject.wky"
             fixture.write_text("import std.vec;\n" + declaration)

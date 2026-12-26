@@ -391,7 +391,7 @@ pub fn i32 ghost_erased(i32 x) {
         ("ghost_leak_ret", "pub fn i32 f(i32 x) { ghost i32 g = x; return g; }"),
         ("ghost_leak_call", "fn void sink(i32 v) {} pub fn i32 f(i32 x) { ghost i32 g = x; sink(g); return 0; }"),
         ("ghost_impure", "fn i32 imp() { return 1; } pub fn i32 f() { ghost i32 g = imp(); return 0; }"),
-        ("ghost_noncopy", "pub fn i32 f() { ghost vec(i32) v = vec_new(); return 0; }"),
+        ("ghost_noncopy", "pub fn i32 f() { ghost vec<i32> v = vec_new(); return 0; }"),
     ]:
         rg = run_still(td, f"{label}.wky", body, ["--check-mir"])
         assert rg.returncode != 0 and "ghost" in rg.stderr, (label, rg.returncode, rg.stdout, rg.stderr)

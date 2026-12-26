@@ -1,4 +1,4 @@
-fn generic(T) i64 length(T values) {
+fn<T> i64 length(T values) {
     return values.len;
 }
 

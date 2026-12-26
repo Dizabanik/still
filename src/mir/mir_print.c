@@ -193,7 +193,7 @@ static void print_type(Buf *b, const MirType *t) {
     case MIR_TY_VIEW_SLICE:
         buf_printf(b, "%s slice<", access_name(t->access)); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VEC:
-        buf_printf(b, "vec("); print_type(b, t->inner); buf_printf(b, ")"); break;
+        buf_printf(b, "vec<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_ARRAY:
         buf_printf(b, "[%llu]", (unsigned long long)t->array_len); print_type(b, t->inner); break;
     case MIR_TY_OPTION:

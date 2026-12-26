@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky collections.ordered_map — ordered map backed by Abseil absl::btree_map
+// (isolated C++17 archive member; all allocations routed through AllocCtx).
+import "contracts.wky";
+
+extern "c" fn i32 wky_absl_btree_map_create(void* ctx, void** out_map);
+extern "c" fn i32 wky_absl_btree_map_destroy(void* map, void* ctx);
+extern "c" fn u64 wky_absl_btree_map_count(void* map);
+extern "c" fn i32 wky_absl_btree_map_clear(void* map, void* ctx);
+extern "c" fn i32 wky_absl_btree_map_put(void* map, void* ctx, u64 key, u64 val, i32* out_replaced);
+extern "c" fn i32 wky_absl_btree_map_get(void* map, u64 key, u64* out_val);
+extern "c" fn i32 wky_absl_btree_map_contains(void* map, u64 key);
+extern "c" fn i32 wky_absl_btree_map_delete(void* map, void* ctx, u64 key);
+extern "c" fn i32 wky_absl_btree_map_lower_bound(void* map, u64 min_key, u64* out_key, u64* out_val);
+extern "c" fn i32 wky_absl_btree_map_iter_next(void* map, i32* io_started, u64* io_last_key, u64* out_key, u64* out_val);
+
+pub struct OrderedEntryU64 {
+    pub u64 key;
+    pub u64 val;
+}
+
+pub struct OrderedMapCursor {
+    pub i32 started;
+    pub u64 last_key;
+}
+
+pub fn OrderedMapCursor ordered_map_cursor_begin() {
+    return OrderedMapCursor{started: 0, last_key: 0};
+}
+
+pub unique struct OrderedMapU64 {
+    pub u64 handle;
+    pub u64 provider_id;
+}
+
+pub fn result<OrderedMapU64, MapErr> ordered_map_new(mut AllocCtx ctx) {
+    unsafe {
+        void* m = 0;
+        i32 rc = wky_absl_btree_map_create((void*)ctx.handle, &m);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(OrderedMapU64{handle: (u64)m, provider_id: ctx.provider_id});
+    }
+}
+
+pub fn u64 ordered_map_count(OrderedMapU64 m) {
+    unsafe { return wky_absl_btree_map_count((void*)m.handle); }
+}
+
+pub fn result<bool, MapErr> ordered_map_put(mut OrderedMapU64 m, mut AllocCtx ctx, u64 key, u64 val) {
+    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    i32 replaced = 0;
+    unsafe {
+        i32 rc = wky_absl_btree_map_put((void*)m.handle, (void*)ctx.handle, key, val, &replaced);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(replaced != 0);
+    }
+}
+
+pub fn result<u64, MapErr> ordered_map_get(OrderedMapU64 m, u64 key) {
+    u64 out = 0;
+    unsafe {
+        i32 rc = wky_absl_btree_map_get((void*)m.handle, key, &out);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(out);
+    }
+}
+
+pub fn bool ordered_map_contains(OrderedMapU64 m, u64 key) {
+    unsafe { return wky_absl_btree_map_contains((void*)m.handle, key) != 0; }
+}
+
+pub fn result<i32, MapErr> ordered_map_delete(mut OrderedMapU64 m, mut AllocCtx ctx, u64 key) {
+    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_btree_map_delete((void*)m.handle, (void*)ctx.handle, key);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<OrderedEntryU64, MapErr> ordered_map_lower_bound(OrderedMapU64 m, u64 min_key) {
+    u64 k = 0;
+    u64 v = 0;
+    unsafe {
+        i32 rc = wky_absl_btree_map_lower_bound((void*)m.handle, min_key, &k, &v);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(OrderedEntryU64{key: k, val: v});
+    }
+}
+
+pub fn result<OrderedEntryU64, MapErr> ordered_map_iter_next(
+    OrderedMapU64 m, mut OrderedMapCursor cur
+) {
+    u64 k = 0;
+    u64 v = 0;
+    i32 st = cur.started;
+    u64 lk = cur.last_key;
+    unsafe {
+        i32 rc = wky_absl_btree_map_iter_next((void*)m.handle, &st, &lk, &k, &v);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        cur.started = st;
+        cur.last_key = lk;
+        return ok(OrderedEntryU64{key: k, val: v});
+    }
+}
+
+pub fn result<i32, MapErr> ordered_map_clear(mut OrderedMapU64 m, mut AllocCtx ctx) {
+    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_btree_map_clear((void*)m.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<i32, MapErr> ordered_map_destroy(take OrderedMapU64 m, mut AllocCtx ctx) {
+    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_btree_map_destroy((void*)m.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}

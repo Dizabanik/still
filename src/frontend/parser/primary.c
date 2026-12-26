@@ -147,9 +147,11 @@ ASTNode *parser_primary(Parser *p) {
             ASTNode *binding = parser_find_decl(p,p->cur.text);
             int bound_value = binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL);
             int generic_type = 0;
-            if (next.type == TOK_LPAREN)
+            if (next.type == TOK_LANGLE) {
+                if (!strcmp(p->cur.text, "vec")) generic_type = 1;
                 for (int i = 0; i < p->generic_struct_count; ++i)
                     if (!strcmp(p->generic_structs[i].name,p->cur.text)) { generic_type=1; break; }
+            }
 			if (!bound_value && (next.type == TOK_RPAREN || next.type == TOK_STAR || generic_type || parser_peek_projection(p)))
 				t_val = parser_type(p);
 			else
@@ -217,16 +219,17 @@ ASTNode *parser_primary(Parser *p) {
 				break;
 			}
 		}
-		if (is_gen && lexer_peek(p->lexer).type == TOK_LPAREN) {
+		if (is_gen && lexer_peek(p->lexer).type == TOK_LANGLE) {
 			Lexer temp = *p->lexer;
-			lexer_next(&temp); // eat '('
+			lexer_next(&temp); // eat '<'
 			Token t = lexer_next(&temp);
-			if (parser_is_type_token(t.type) || t.type == TOK_LPAREN) {
+			if (parser_is_type_token(t.type) || t.type == TOK_LPAREN || t.type == TOK_LBRACKET) {
 				parser_advance(p); // eat generic struct name
-				parser_consume(p, TOK_LPAREN, "Expected '(' after generic struct name");
+				parser_consume(p, TOK_LANGLE, "Expected '<' after generic struct name");
 				Type *concretes[8];
 				int concrete_count = 0;
-				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
+				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
 					if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
 					concretes[concrete_count++] = parser_type(p);
 					if (p->cur.type == TOK_COMMA)
@@ -234,7 +237,7 @@ ASTNode *parser_primary(Parser *p) {
 					else
 						break;
 				}
-				parser_consume(p, TOK_RPAREN, "Expected ')' after generic type arguments");
+				parser_consume_type_end(p);
 				Type *instance = parser_apply_type(p, id_name, concretes, concrete_count);
 				n->type = NODE_VAR_REF;
 				n->data.var_ref.name = instance->name;

@@ -53,15 +53,15 @@ def expect_err(name: str, src: str, needle: str):
 
 
 def main():
-    # 1. view struct (silent read-only!) + vec(TokenView) + single-input inferred from(src)
+    # 1. view struct (silent read-only!) + vec<TokenView> + single-input inferred from(src)
     lex_src = """
 view struct TokenView {
     []u8 text;
     u32 line;
 }
 
-pub fn lex([]u8 src) -> vec(TokenView) {
-    vec(TokenView) out = vec_new();
+pub fn lex([]u8 src) -> vec<TokenView> {
+    vec<TokenView> out = vec_new();
     []u8 tok = read_view(src);
     vec_push(out, TokenView{text: tok, line: 1});
     return out;
@@ -114,13 +114,13 @@ impl Cell : Inspect {
 interface Mark {}
 struct Token { i32 id; }
 impl Token : Mark {}
-struct Wrap(T) { T value; }
-impl Wrap(T) { fn void accept(self*, owner<i32> value) {} }
-impl Wrap(T) specialize where T: Mark {
+struct Wrap<T> { T value; }
+impl Wrap<T> { fn void accept(self*, owner<i32> value) {} }
+impl Wrap<T> specialize where T: Mark {
     fn void accept(self*, take owner<i32> value) { release(value); }
 }
 fn main() {
-    Wrap(Token) wrapped = {};
+    Wrap<Token> wrapped = {};
     owner<i32> value = own(1);
     wrapped.accept(value);
     return 0;
@@ -139,7 +139,7 @@ fn main() {
         "inline_holds_ok",
         """
 view struct TokenView { []u8 text; }
-fn collect([]u8 src, mut vec(TokenView) out holds(src)) -> void {
+fn collect([]u8 src, mut vec<TokenView> out holds(src)) -> void {
     []u8 v = read_view(src);
     vec_push(out, TokenView{text: v});
 }
@@ -149,7 +149,7 @@ fn collect([]u8 src, mut vec(TokenView) out holds(src)) -> void {
         "clause_holds_ok",
         """
 view struct TokenView { []u8 text; }
-fn collect([]u8 src, mut vec(TokenView) out) -> void holds(out <- src) {
+fn collect([]u8 src, mut vec<TokenView> out) -> void holds(out <- src) {
     []u8 v = read_view(src);
     vec_push(out, TokenView{text: v});
 }
@@ -159,7 +159,7 @@ fn collect([]u8 src, mut vec(TokenView) out) -> void holds(out <- src) {
         "missing_holds_bad",
         """
 view struct TokenView { []u8 text; }
-fn collect([]u8 src, mut vec(TokenView) out) -> void {
+fn collect([]u8 src, mut vec<TokenView> out) -> void {
     []u8 v = read_view(src);
     vec_push(out, TokenView{text: v});
 }
@@ -173,12 +173,12 @@ fn collect([]u8 src, mut vec(TokenView) out) -> void {
         """
 view struct TokenView { []u8 text; }
 fn caller(take Heap<u8> src) -> void {
-    vec(TokenView) out = vec_new();
+    vec<TokenView> out = vec_new();
     collect(src, mut out);
     release(src);
     TokenView popped = vec_pop(out);
 }
-fn collect(Heap<u8> src, mut vec(TokenView) out holds(src)) -> void {
+fn collect(Heap<u8> src, mut vec<TokenView> out holds(src)) -> void {
     []u8 v = read_view(src);
     vec_push(out, TokenView{text: v});
 }

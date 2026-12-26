@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky collections.ordered_set — ordered set backed by Abseil absl::btree_set
+// (isolated C++17 archive member; all allocations routed through AllocCtx).
+import "contracts.wky";
+
+extern "c" fn i32 wky_absl_btree_set_create(void* ctx, void** out_set);
+extern "c" fn i32 wky_absl_btree_set_destroy(void* st, void* ctx);
+extern "c" fn u64 wky_absl_btree_set_count(void* st);
+extern "c" fn i32 wky_absl_btree_set_clear(void* st, void* ctx);
+extern "c" fn i32 wky_absl_btree_set_insert(void* st, void* ctx, u64 key, i32* out_inserted);
+extern "c" fn i32 wky_absl_btree_set_contains(void* st, u64 key);
+extern "c" fn i32 wky_absl_btree_set_delete(void* st, void* ctx, u64 key);
+extern "c" fn i32 wky_absl_btree_set_iter_next(void* st, i32* io_started, u64* io_last_key, u64* out_key);
+
+pub struct OrderedSetCursor {
+    pub i32 started;
+    pub u64 last_key;
+}
+
+pub fn OrderedSetCursor ordered_set_cursor_begin() {
+    return OrderedSetCursor{started: 0, last_key: 0};
+}
+
+pub unique struct OrderedSetU64 {
+    pub u64 handle;
+    pub u64 provider_id;
+}
+
+pub fn result<OrderedSetU64, MapErr> ordered_set_new(mut AllocCtx ctx) {
+    unsafe {
+        void* st = 0;
+        i32 rc = wky_absl_btree_set_create((void*)ctx.handle, &st);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(OrderedSetU64{handle: (u64)st, provider_id: ctx.provider_id});
+    }
+}
+
+pub fn u64 ordered_set_count(OrderedSetU64 st) {
+    unsafe { return wky_absl_btree_set_count((void*)st.handle); }
+}
+
+pub fn result<bool, MapErr> ordered_set_insert(mut OrderedSetU64 st, mut AllocCtx ctx, u64 key) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    i32 inserted = 0;
+    unsafe {
+        i32 rc = wky_absl_btree_set_insert((void*)st.handle, (void*)ctx.handle, key, &inserted);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(inserted != 0);
+    }
+}
+
+pub fn bool ordered_set_contains(OrderedSetU64 st, u64 key) {
+    unsafe { return wky_absl_btree_set_contains((void*)st.handle, key) != 0; }
+}
+
+pub fn result<i32, MapErr> ordered_set_delete(mut OrderedSetU64 st, mut AllocCtx ctx, u64 key) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_btree_set_delete((void*)st.handle, (void*)ctx.handle, key);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<u64, MapErr> ordered_set_iter_next(
+    OrderedSetU64 st, mut OrderedSetCursor cur
+) {
+    u64 k = 0;
+    i32 started = cur.started;
+    u64 lk = cur.last_key;
+    unsafe {
+        i32 rc = wky_absl_btree_set_iter_next((void*)st.handle, &started, &lk, &k);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        cur.started = started;
+        cur.last_key = lk;
+        return ok(k);
+    }
+}
+
+pub fn result<i32, MapErr> ordered_set_clear(mut OrderedSetU64 st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_btree_set_clear((void*)st.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<i32, MapErr> ordered_set_destroy(take OrderedSetU64 st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_btree_set_destroy((void*)st.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}

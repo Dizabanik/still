@@ -14,7 +14,7 @@ const SQ = comptime fib(7) + fib(5);
 
 // --- 2.2 generics: T is monomorphized per call site ---
 @unsafe
-fn generic(T) T max_of(T a, T b) {
+fn<T> T max_of(T a, T b) {
     if (a > b) { return a; }
     return b;
 }

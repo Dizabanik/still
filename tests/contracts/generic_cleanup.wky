@@ -1,17 +1,17 @@
 enum Status { Some(i32), None }
-fn generic(T) T inspected([]T borrowed, Status status) {
+fn<T> T inspected([]T borrowed, Status status) {
     return match status { Some(extra) => borrowed[0] + (T)extra, None => borrowed[0] };
 }
-fn generic(T) owner<T> transferred(take owner<T> value) { return move(value); }
+fn<T> owner<T> transferred(take owner<T> value) { return move(value); }
 
-fn generic(T) result<T, T> cleanup(T value) {
+fn<T> result<T, T> cleanup(T value) {
     owner<T> temporary = own(1);
     temporary[0] = value;
     errdefer { println("deferred {temporary[0]}"); }
     return err(temporary[0]);
 }
-struct Signed(T) { i32 negative; T value; }
-impl(T) Signed(T) {
+struct Signed<T> { i32 negative; T value; }
+impl<T> Signed<T> {
     fn i64 sum(self) { return (i64)self.negative+(i64)self.value; }
 }
 fn main() {
@@ -29,7 +29,7 @@ fn main() {
         i64 cleaned_signed = match cleanup((i64)-5) { Ok(value) => value, Err(error) => error + 1 };
         u8 cleaned_byte = match cleanup((u8)6) { Ok(value) => value, Err(error) => error + 1 };
         println("{cleaned_signed} {cleaned_byte}");
-        let record=Signed(u8){negative:-100,value:(u8)7};
+        let record=Signed<u8>{negative:-100,value:(u8)7};
         println("{record.sum()}");
     }
     return 0;

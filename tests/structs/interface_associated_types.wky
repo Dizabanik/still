@@ -14,7 +14,7 @@ fn i64 read(view<Reader, i64> reader) {
     return reader.get(offset: 2) + reader.get(3.0);
 }
 
-fn generic(T) T generic_read(view<Reader, T> reader) {
+fn<T> T generic_read(view<Reader, T> reader) {
     return reader.get(4);
 }
 

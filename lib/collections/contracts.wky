@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky collections.contracts — shared errors, allocator context, and capacity math.
+// Hash maps/sets use Kama (C11); ordered_map/ordered_set/small_vec use Abseil (C++17);
+// deque/pqueue use native Whisky.
+
+extern "c" fn void* wky_col_ctx_create(u64 provider_id, u64 fail_at_call, u64 byte_budget);
+extern "c" fn void wky_col_ctx_destroy(void* ctx);
+extern "c" fn void wky_col_ctx_set_fault(void* ctx, u64 fail_at_call, u64 byte_budget);
+extern "c" fn u64 wky_col_ctx_live_bytes(void* ctx);
+extern "c" fn u64 wky_col_ctx_reserved_bytes(void* ctx);
+extern "c" fn u64 wky_col_ctx_peak_live_bytes(void* ctx);
+extern "c" fn u64 wky_col_ctx_alloc_calls(void* ctx);
+extern "c" fn u64 wky_col_ctx_free_calls(void* ctx);
+extern "c" fn u64 wky_col_ctx_fail_calls(void* ctx);
+
+pub enum MapErr {
+    NotFound,
+    InvalidArg,
+    SizeOverflow,
+    LimitExceeded,
+    OutOfMemory,
+    MismatchedProvider,
+    Duplicate,
+    Reentered,
+    BufferTooSmall
+}
+
+pub unique struct AllocCtx {
+    pub u64 handle;
+    pub u64 provider_id;
+}
+
+pub fn result<AllocCtx, MapErr> col_ctx_new(u64 provider_id, u64 fail_at_call, u64 byte_budget) {
+    unsafe {
+        void* p = wky_col_ctx_create(provider_id, fail_at_call, byte_budget);
+        if (p == 0) { return err(MapErr.OutOfMemory); }
+        return ok(AllocCtx{handle: (u64)p, provider_id: provider_id});
+    }
+}
+
+pub fn void col_ctx_set_fault(mut AllocCtx ctx, u64 fail_at_call, u64 byte_budget) {
+    unsafe { wky_col_ctx_set_fault((void*)ctx.handle, fail_at_call, byte_budget); }
+}
+
+pub fn u64 col_ctx_live_bytes(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_live_bytes((void*)ctx.handle); }
+}
+
+pub fn u64 col_ctx_reserved_bytes(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_reserved_bytes((void*)ctx.handle); }
+}
+
+pub fn u64 col_ctx_peak_live_bytes(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_peak_live_bytes((void*)ctx.handle); }
+}
+
+pub fn u64 col_ctx_alloc_calls(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_alloc_calls((void*)ctx.handle); }
+}
+
+pub fn u64 col_ctx_free_calls(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_free_calls((void*)ctx.handle); }
+}
+
+pub fn u64 col_ctx_fail_calls(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_fail_calls((void*)ctx.handle); }
+}
+
+pub fn void col_ctx_destroy(take AllocCtx ctx) {
+    unsafe { wky_col_ctx_destroy((void*)ctx.handle); }
+}
+
+@noalloc
+pub fn MapErr map_err_from_code(i32 code) {
+    if (code == 1) { return MapErr.NotFound; }
+    if (code == 2) { return MapErr.InvalidArg; }
+    if (code == 3) { return MapErr.SizeOverflow; }
+    if (code == 4) { return MapErr.LimitExceeded; }
+    if (code == 5) { return MapErr.OutOfMemory; }
+    if (code == 6) { return MapErr.MismatchedProvider; }
+    if (code == 7) { return MapErr.Duplicate; }
+    if (code == 8) { return MapErr.Reentered; }
+    if (code == 9) { return MapErr.BufferTooSmall; }
+    return MapErr.InvalidArg;
+}
+
+@noalloc
+pub fn result<u64, MapErr> collections_pow2_cap(u64 need) {
+    u64 cap = 8;
+    u64 max_u64 = 18446744073709551615;
+    while (cap < need) {
+        if (cap > max_u64 / 2) {
+            return err(MapErr.SizeOverflow);
+        }
+        cap = cap * 2;
+    }
+    return ok(cap);
+}
+
+@noalloc
+pub fn result<u64, MapErr> collections_table_cap_for(u64 entries) {
+    u64 cap = 16;
+    u64 max_u64 = 18446744073709551615;
+    while ((cap / 100) * 85 + ((cap % 100) * 85) / 100 < entries) {
+        if (cap > max_u64 / 2 || cap > 4294967295) {
+            return err(MapErr.SizeOverflow);
+        }
+        cap = cap * 2;
+    }
+    return ok(cap);
+}

@@ -10,8 +10,8 @@ impl Small : Counter {
     }
 }
 
-struct Large(T) { [4]T values; }
-impl Large(T) : Counter {
+struct Large<T> { [4]T values; }
+impl Large<T> : Counter {
     fn i32 add(self*, i32 delta) {
         self.values[3] += (T)delta;
         return (i32)self.values[3];
@@ -20,7 +20,7 @@ impl Large(T) : Counter {
 
 struct Slot { view<Counter> counter; }
 
-fn generic(T) view<Counter> erase(ref<T> value) where T: Counter {
+fn<T> view<Counter> erase(ref<T> value) where T: Counter {
     return borrow_interface(Counter, value);
 }
 
@@ -29,7 +29,7 @@ fn main() {
     small[0].number = 31;
     small[1].number = 7;
     arena storage = arena();
-    ref<Large(i64)> large = arena_new(storage, 1);
+    ref<Large<i64>> large = arena_new(storage, 1);
     large[0].values[3] = 15;
     owner<Slot> slots = own(2);
 

@@ -273,7 +273,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                         if (elem_os.items[k].access == MIR_ORIGIN_MUT) {
                             mir_diag_add_span(diags, MIR_ERR_ORIGIN_BOUNDARY, in->line, in->col, sl, sc,
                                               "mutable borrow created here", fn->name,
-                                              "vec(mut Elem) is forbidden; `view` collections are strictly read-only",
+                                              "vec<mut Elem> is forbidden; `view` collections are strictly read-only",
                                               "store indices or use `with (mut v[i] as e)` / `v.pair(i, j)` for mutation");
                         }
                         /* Self-invalidating push check (also catches indirect mut borrow of target Vec!). */

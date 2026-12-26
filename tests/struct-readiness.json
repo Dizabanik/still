@@ -34,19 +34,19 @@
     {
       "id": "generic-impl",
       "kind": "run",
-      "source": "struct Box(T) {T value;}\nimpl Box(T) {fn T get(self){return self.value;} }\nfn main(){Box(i32) a={value:7};Box(i64) b={value:(i64)11};println(\"{a.get()} {b.get()}\");return 0;}\n",
+      "source": "struct Box<T> {T value;}\nimpl Box<T> {fn T get(self){return self.value;} }\nfn main(){Box<i32> a={value:7};Box<i64> b={value:(i64)11};println(\"{a.get()} {b.get()}\");return 0;}\n",
       "stdout": "7 11\n"
     },
     {
       "id": "multiple-generic-parameters",
       "kind": "run",
-      "source": "struct Pair(A,B) {A first;B second;}\nimpl(A,B) Pair(A,B) {fn A first_value(self){return self.first;} fn B second_value(self){return self.second;} }\nfn main(){Pair(i32,i64) p={first:7,second:(i64)11};println(\"{p.first_value()} {p.second_value()}\");return 0;}\n",
+      "source": "struct Pair<A,B> {A first;B second;}\nimpl<A,B> Pair<A,B> {fn A first_value(self){return self.first;} fn B second_value(self){return self.second;} }\nfn main(){Pair<i32,i64> p={first:7,second:(i64)11};println(\"{p.first_value()} {p.second_value()}\");return 0;}\n",
       "stdout": "7 11\n"
     },
     {
       "id": "nested-generic",
       "kind": "run",
-      "source": "struct Box(T){T value;}\nimpl Box(T){fn T get(self){return self.value;} }\nfn main(){Box(i32) inner={value:7};Box(Box(i32)) outer={value:inner};let restored=outer.get();println(\"{restored.get()}\");return 0;}\n",
+      "source": "struct Box<T>{T value;}\nimpl Box<T>{fn T get(self){return self.value;} }\nfn main(){Box<i32> inner={value:7};Box<Box<i32>> outer={value:inner};let restored=outer.get();println(\"{restored.get()}\");return 0;}\n",
       "stdout": "7\n"
     },
     {
@@ -232,7 +232,7 @@
     {
       "id": "borrowed-generic-mutation",
       "kind": "run",
-      "source": "struct Box(T){T value;} impl Box(T){fn void set(self*,T x){self.value=x;}} fn main(){Box(i32) b={value:3};b.set(7);println(\"{b.value}\");return 0;}",
+      "source": "struct Box<T>{T value;} impl Box<T>{fn void set(self*,T x){self.value=x;}} fn main(){Box<i32> b={value:3};b.set(7);println(\"{b.value}\");return 0;}",
       "stdout": "7\n"
     },
     {
@@ -268,37 +268,37 @@
     {
       "id": "recursive-generic-pointer",
       "kind": "run",
-      "source": "struct Link(T){T value;Link(T)* next;} fn main(){unsafe{Link(i32) a={value:7,next:0};Link(i32) b={value:11,next:&a};println(\"{b.next->value} {b.value}\");}return 0;}",
+      "source": "struct Link<T>{T value;Link<T>* next;} fn main(){unsafe{Link<i32> a={value:7,next:0};Link<i32> b={value:11,next:&a};println(\"{b.next->value} {b.value}\");}return 0;}",
       "stdout": "7 11\n"
     },
     {
       "id": "recursive-unused-generic-value",
       "kind": "reject",
-      "source": "struct Bad(T){Bad(T) value;} fn main(){return 0;}",
+      "source": "struct Bad<T>{Bad<T> value;} fn main(){return 0;}",
       "diagnostic": "recursive|finite"
     },
     {
       "id": "duplicate-unused-generic-field",
       "kind": "reject",
-      "source": "struct Box(T){T value;T value;} fn main(){return 0;}",
+      "source": "struct Box<T>{T value;T value;} fn main(){return 0;}",
       "diagnostic": "duplicate"
     },
     {
       "id": "duplicate-unused-generic-method",
       "kind": "reject",
-      "source": "struct Box(T){T value;} impl Box(T){fn T get(self){return self.value;}fn T get(self){return self.value;}} fn main(){return 0;}",
+      "source": "struct Box<T>{T value;} impl Box<T>{fn T get(self){return self.value;}fn T get(self){return self.value;}} fn main(){return 0;}",
       "diagnostic": "duplicate"
     },
     {
       "id": "missing-generic-argument",
       "kind": "reject",
-      "source": "struct Pair(A,B){A first;B second;}fn main(){Pair(i32) p={};return 0;}",
+      "source": "struct Pair<A,B>{A first;B second;}fn main(){Pair<i32> p={};return 0;}",
       "diagnostic": "E0004.*type arguments"
     },
     {
       "id": "extra-generic-argument",
       "kind": "reject",
-      "source": "struct Box(T){T value;}fn main(){Box(i32,i64) b={};return 0;}",
+      "source": "struct Box<T>{T value;}fn main(){Box<i32,i64> b={};return 0;}",
       "diagnostic": "E0004.*type arguments"
     },
     {
@@ -367,43 +367,43 @@
     {
       "id": "generic-parameter-limit",
       "kind": "reject",
-      "source": "struct Large(A,B,C,D,E,F,G,H,I){A value;} fn main(){return 0;}\n",
+      "source": "struct Large<A,B,C,D,E,F,G,H,I>{A value;} fn main(){return 0;}\n",
       "diagnostic": "8 type parameters"
     },
     {
       "id": "generic-argument-limit",
       "kind": "reject",
-      "source": "struct Box(T){T value;} fn main(){Box(i32,i32,i32,i32,i32,i32,i32,i32,i32) x={};return x.value;}\n",
+      "source": "struct Box<T>{T value;} fn main(){Box<i32,i32,i32,i32,i32,i32,i32,i32,i32> x={};return x.value;}\n",
       "diagnostic": "8 type arguments"
     },
     {
       "id": "generic-expression-argument-limit",
       "kind": "reject",
-      "source": "struct Box(T){T value;} fn main(){let x=Box(i32,i32,i32,i32,i32,i32,i32,i32,i32){value:1};return x.value;}\n",
+      "source": "struct Box<T>{T value;} fn main(){let x=Box<i32,i32,i32,i32,i32,i32,i32,i32,i32>{value:1};return x.value;}\n",
       "diagnostic": "8 type arguments"
     },
     {
       "id": "generic-duplicate-parameter",
       "kind": "reject",
-      "source": "struct Box(T,T){T value;} fn main(){return 0;}\n",
+      "source": "struct Box<T,T>{T value;} fn main(){return 0;}\n",
       "diagnostic": "duplicate type parameter"
     },
     {
       "id": "generic-duplicate-renamed-impl",
       "kind": "reject",
-      "source": "struct Box(T){T value;} impl Box(T){fn T get(self){return self.value;}} impl Box(U){fn U get(self){return self.value;}} fn main(){return 0;}\n",
+      "source": "struct Box<T>{T value;} impl Box<T>{fn T get(self){return self.value;}} impl Box<U>{fn U get(self){return self.value;}} fn main(){return 0;}\n",
       "diagnostic": "duplicate"
     },
     {
       "id": "generic-impl-arity-existing-instance",
       "kind": "reject",
-      "source": "struct Box(T){T value;} Box(i32) box={value:1}; impl Box(T,U){fn T get(self){return self.value;}} fn main(){return box.value;}\n",
+      "source": "struct Box<T>{T value;} Box<i32> box={value:1}; impl Box<T,U>{fn T get(self){return self.value;}} fn main(){return box.value;}\n",
       "diagnostic": "type parameters must match"
     },
     {
       "id": "generic-impl-reordered-parameters",
       "kind": "reject",
-      "source": "struct Pair(A,B){A a;B b;} impl(A,B) Pair(B,A){fn A get(self){return self.a;}} fn main(){return 0;}\n",
+      "source": "struct Pair<A,B>{A a;B b;} impl<A,B> Pair<B,A>{fn A get(self){return self.a;}} fn main(){return 0;}\n",
       "diagnostic": "must match.*in order"
     },
     {
@@ -433,7 +433,7 @@
     {
       "id": "long-generic-instance-symbols",
       "kind": "run",
-      "source": "struct LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{i32 value;} struct RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{i32 value;}\nstruct GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG(A,B){A first;B second;}\nimpl GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG(A,B){fn i32 total(self){return self.first.value+self.second.value;}}\nfn main(){GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG(LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB) pair={first:LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{value:7},second:RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{value:11}};println(\"{pair.total()}\");return 0;}\n",
+      "source": "struct LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{i32 value;} struct RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{i32 value;}\nstruct GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG<A,B>{A first;B second;}\nimpl GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG<A,B>{fn i32 total(self){return self.first.value+self.second.value;}}\nfn main(){GenericGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG<LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB> pair={first:LeftAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{value:7},second:RightBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{value:11}};println(\"{pair.total()}\");return 0;}\n",
       "stdout": "18\n"
     },
     {
@@ -457,46 +457,46 @@
     {
       "id": "growing-generic-template-registry",
       "kind": "run",
-      "source": "struct Box0(T){T value;}struct Box1(T){T value;}struct Box2(T){T value;}struct Box3(T){T value;}struct Box4(T){T value;}struct Box5(T){T value;}struct Box6(T){T value;}struct Box7(T){T value;}struct Box8(T){T value;}struct Box9(T){T value;}struct Box10(T){T value;}struct Box11(T){T value;}struct Box12(T){T value;}struct Box13(T){T value;}struct Box14(T){T value;}struct Box15(T){T value;}struct Box16(T){T value;}struct Box17(T){T value;}struct Box18(T){T value;}struct Box19(T){T value;}struct Box20(T){T value;}struct Box21(T){T value;}struct Box22(T){T value;}struct Box23(T){T value;}struct Box24(T){T value;}struct Box25(T){T value;}struct Box26(T){T value;}struct Box27(T){T value;}struct Box28(T){T value;}struct Box29(T){T value;}struct Box30(T){T value;}struct Box31(T){T value;}struct Box32(T){T value;}struct Box33(T){T value;}struct Box34(T){T value;}struct Box35(T){T value;}struct Box36(T){T value;}struct Box37(T){T value;}struct Box38(T){T value;}struct Box39(T){T value;}struct Box40(T){T value;}struct Box41(T){T value;}struct Box42(T){T value;}struct Box43(T){T value;}struct Box44(T){T value;}struct Box45(T){T value;}struct Box46(T){T value;}struct Box47(T){T value;}struct Box48(T){T value;}struct Box49(T){T value;}struct Box50(T){T value;}struct Box51(T){T value;}struct Box52(T){T value;}struct Box53(T){T value;}struct Box54(T){T value;}struct Box55(T){T value;}struct Box56(T){T value;}struct Box57(T){T value;}struct Box58(T){T value;}struct Box59(T){T value;}struct Box60(T){T value;}struct Box61(T){T value;}struct Box62(T){T value;}struct Box63(T){T value;}struct Box64(T){T value;}struct Box65(T){T value;}struct Box66(T){T value;}struct Box67(T){T value;}struct Box68(T){T value;}struct Box69(T){T value;}fn main(){Box0(i32) a={value:7};Box69(i32) b={value:11};println(\"{a.value} {b.value}\");return 0;}\n",
+      "source": "struct Box0<T>{T value;}struct Box1<T>{T value;}struct Box2<T>{T value;}struct Box3<T>{T value;}struct Box4<T>{T value;}struct Box5<T>{T value;}struct Box6<T>{T value;}struct Box7<T>{T value;}struct Box8<T>{T value;}struct Box9<T>{T value;}struct Box10<T>{T value;}struct Box11<T>{T value;}struct Box12<T>{T value;}struct Box13<T>{T value;}struct Box14<T>{T value;}struct Box15<T>{T value;}struct Box16<T>{T value;}struct Box17<T>{T value;}struct Box18<T>{T value;}struct Box19<T>{T value;}struct Box20<T>{T value;}struct Box21<T>{T value;}struct Box22<T>{T value;}struct Box23<T>{T value;}struct Box24<T>{T value;}struct Box25<T>{T value;}struct Box26<T>{T value;}struct Box27<T>{T value;}struct Box28<T>{T value;}struct Box29<T>{T value;}struct Box30<T>{T value;}struct Box31<T>{T value;}struct Box32<T>{T value;}struct Box33<T>{T value;}struct Box34<T>{T value;}struct Box35<T>{T value;}struct Box36<T>{T value;}struct Box37<T>{T value;}struct Box38<T>{T value;}struct Box39<T>{T value;}struct Box40<T>{T value;}struct Box41<T>{T value;}struct Box42<T>{T value;}struct Box43<T>{T value;}struct Box44<T>{T value;}struct Box45<T>{T value;}struct Box46<T>{T value;}struct Box47<T>{T value;}struct Box48<T>{T value;}struct Box49<T>{T value;}struct Box50<T>{T value;}struct Box51<T>{T value;}struct Box52<T>{T value;}struct Box53<T>{T value;}struct Box54<T>{T value;}struct Box55<T>{T value;}struct Box56<T>{T value;}struct Box57<T>{T value;}struct Box58<T>{T value;}struct Box59<T>{T value;}struct Box60<T>{T value;}struct Box61<T>{T value;}struct Box62<T>{T value;}struct Box63<T>{T value;}struct Box64<T>{T value;}struct Box65<T>{T value;}struct Box66<T>{T value;}struct Box67<T>{T value;}struct Box68<T>{T value;}struct Box69<T>{T value;}fn main(){Box0<i32> a={value:7};Box69<i32> b={value:11};println(\"{a.value} {b.value}\");return 0;}\n",
       "stdout": "7 11\n"
     },
     {
       "id": "growing-generic-instance-registry",
       "kind": "run",
-      "source": "struct Box(T){T value;} struct Batch{Box([1]i32) item1;Box([2]i32) item2;Box([3]i32) item3;Box([4]i32) item4;Box([5]i32) item5;Box([6]i32) item6;Box([7]i32) item7;Box([8]i32) item8;Box([9]i32) item9;Box([10]i32) item10;Box([11]i32) item11;Box([12]i32) item12;Box([13]i32) item13;Box([14]i32) item14;Box([15]i32) item15;Box([16]i32) item16;Box([17]i32) item17;Box([18]i32) item18;Box([19]i32) item19;Box([20]i32) item20;Box([21]i32) item21;Box([22]i32) item22;Box([23]i32) item23;Box([24]i32) item24;Box([25]i32) item25;Box([26]i32) item26;Box([27]i32) item27;Box([28]i32) item28;Box([29]i32) item29;Box([30]i32) item30;Box([31]i32) item31;Box([32]i32) item32;Box([33]i32) item33;Box([34]i32) item34;Box([35]i32) item35;Box([36]i32) item36;Box([37]i32) item37;Box([38]i32) item38;Box([39]i32) item39;Box([40]i32) item40;Box([41]i32) item41;Box([42]i32) item42;Box([43]i32) item43;Box([44]i32) item44;Box([45]i32) item45;Box([46]i32) item46;Box([47]i32) item47;Box([48]i32) item48;Box([49]i32) item49;Box([50]i32) item50;Box([51]i32) item51;Box([52]i32) item52;Box([53]i32) item53;Box([54]i32) item54;Box([55]i32) item55;Box([56]i32) item56;Box([57]i32) item57;Box([58]i32) item58;Box([59]i32) item59;Box([60]i32) item60;Box([61]i32) item61;Box([62]i32) item62;Box([63]i32) item63;Box([64]i32) item64;Box([65]i32) item65;Box([66]i32) item66;Box([67]i32) item67;Box([68]i32) item68;Box([69]i32) item69;Box([70]i32) item70;Box([71]i32) item71;Box([72]i32) item72;Box([73]i32) item73;Box([74]i32) item74;Box([75]i32) item75;Box([76]i32) item76;Box([77]i32) item77;Box([78]i32) item78;Box([79]i32) item79;Box([80]i32) item80;Box([81]i32) item81;Box([82]i32) item82;Box([83]i32) item83;Box([84]i32) item84;Box([85]i32) item85;Box([86]i32) item86;Box([87]i32) item87;Box([88]i32) item88;Box([89]i32) item89;Box([90]i32) item90;Box([91]i32) item91;Box([92]i32) item92;Box([93]i32) item93;Box([94]i32) item94;Box([95]i32) item95;Box([96]i32) item96;} fn main(){Batch values={};values.item1.value[0]=7;values.item96.value[95]=11;println(\"{values.item1.value[0]} {values.item96.value[95]}\");return 0;}\n",
+      "source": "struct Box<T>{T value;} struct Batch{Box<[1]i32> item1;Box<[2]i32> item2;Box<[3]i32> item3;Box<[4]i32> item4;Box<[5]i32> item5;Box<[6]i32> item6;Box<[7]i32> item7;Box<[8]i32> item8;Box<[9]i32> item9;Box<[10]i32> item10;Box<[11]i32> item11;Box<[12]i32> item12;Box<[13]i32> item13;Box<[14]i32> item14;Box<[15]i32> item15;Box<[16]i32> item16;Box<[17]i32> item17;Box<[18]i32> item18;Box<[19]i32> item19;Box<[20]i32> item20;Box<[21]i32> item21;Box<[22]i32> item22;Box<[23]i32> item23;Box<[24]i32> item24;Box<[25]i32> item25;Box<[26]i32> item26;Box<[27]i32> item27;Box<[28]i32> item28;Box<[29]i32> item29;Box<[30]i32> item30;Box<[31]i32> item31;Box<[32]i32> item32;Box<[33]i32> item33;Box<[34]i32> item34;Box<[35]i32> item35;Box<[36]i32> item36;Box<[37]i32> item37;Box<[38]i32> item38;Box<[39]i32> item39;Box<[40]i32> item40;Box<[41]i32> item41;Box<[42]i32> item42;Box<[43]i32> item43;Box<[44]i32> item44;Box<[45]i32> item45;Box<[46]i32> item46;Box<[47]i32> item47;Box<[48]i32> item48;Box<[49]i32> item49;Box<[50]i32> item50;Box<[51]i32> item51;Box<[52]i32> item52;Box<[53]i32> item53;Box<[54]i32> item54;Box<[55]i32> item55;Box<[56]i32> item56;Box<[57]i32> item57;Box<[58]i32> item58;Box<[59]i32> item59;Box<[60]i32> item60;Box<[61]i32> item61;Box<[62]i32> item62;Box<[63]i32> item63;Box<[64]i32> item64;Box<[65]i32> item65;Box<[66]i32> item66;Box<[67]i32> item67;Box<[68]i32> item68;Box<[69]i32> item69;Box<[70]i32> item70;Box<[71]i32> item71;Box<[72]i32> item72;Box<[73]i32> item73;Box<[74]i32> item74;Box<[75]i32> item75;Box<[76]i32> item76;Box<[77]i32> item77;Box<[78]i32> item78;Box<[79]i32> item79;Box<[80]i32> item80;Box<[81]i32> item81;Box<[82]i32> item82;Box<[83]i32> item83;Box<[84]i32> item84;Box<[85]i32> item85;Box<[86]i32> item86;Box<[87]i32> item87;Box<[88]i32> item88;Box<[89]i32> item89;Box<[90]i32> item90;Box<[91]i32> item91;Box<[92]i32> item92;Box<[93]i32> item93;Box<[94]i32> item94;Box<[95]i32> item95;Box<[96]i32> item96;} fn main(){Batch values={};values.item1.value[0]=7;values.item96.value[95]=11;println(\"{values.item1.value[0]} {values.item96.value[95]}\");return 0;}\n",
       "stdout": "7 11\n"
     },
     {
       "id": "generic-associated-constants",
       "kind": "run",
-      "source": "struct Box(T){T value;} impl Box(T){const SEED=7;fn T get(self){return self.value;}} fn first(){Box(i32) value={value:Box(i32).SEED};return value.get();} fn second(){Box(i32) value={value:Box(i32).SEED+4};return value.get();} fn main(){Box(i64) wide={value:(i64)Box(i64).SEED};println(\"{first()} {second()} {wide.get()}\");return 0;}\n",
+      "source": "struct Box<T>{T value;} impl Box<T>{const SEED=7;fn T get(self){return self.value;}} fn first(){Box<i32> value={value:Box<i32>.SEED};return value.get();} fn second(){Box<i32> value={value:Box<i32>.SEED+4};return value.get();} fn main(){Box<i64> wide={value:(i64)Box<i64>.SEED};println(\"{first()} {second()} {wide.get()}\");return 0;}\n",
       "stdout": "7 11 7\n"
     },
     {
       "id": "generic-associated-constant-in-method",
       "kind": "run",
-      "source": "struct Box(T){T value;} impl Box(T){const OFFSET=3;fn T add(self){return self.value+(T)Box.OFFSET;}} fn main(){Box(i32) a={value:7};Box(i64) b={value:(i64)11};println(\"{a.add()} {b.add()}\");return 0;}\n",
+      "source": "struct Box<T>{T value;} impl Box<T>{const OFFSET=3;fn T add(self){return self.value+(T)Box.OFFSET;}} fn main(){Box<i32> a={value:7};Box<i64> b={value:(i64)11};println(\"{a.add()} {b.add()}\");return 0;}\n",
       "stdout": "10 14\n"
     },
     {
       "id": "generic-private-associated-constant",
       "kind": "reject",
       "libraries": {
-        "lib.wky": "pub struct Box(T){pub T value;} impl Box(T){const HIDDEN=7;}\n"
+        "lib.wky": "pub struct Box<T>{pub T value;} impl Box<T>{const HIDDEN=7;}\n"
       },
-      "source": "import \"lib.wky\"; fn main(){return Box(i32).HIDDEN;}\n",
+      "source": "import \"lib.wky\"; fn main(){return Box<i32>.HIDDEN;}\n",
       "diagnostic": "private"
     },
     {
       "id": "generic-impl-before-struct",
       "kind": "run",
-      "source": "impl Box(T){fn T get(self){return self.value;}} struct Box(T){T value;} Box(i32) global={value:7};fn main(){println(\"{global.get()}\");return 0;}\n",
+      "source": "impl Box<T>{fn T get(self){return self.value;}} struct Box<T>{T value;} Box<i32> global={value:7};fn main(){println(\"{global.get()}\");return 0;}\n",
       "stdout": "7\n"
     },
     {
       "id": "generic-impl-arity-before-struct",
       "kind": "reject",
-      "source": "impl Box(T,U){fn U get(self){return (U)1;}} struct Box(T){T value;} Box(i32) global={value:7};fn main(){return global.value;}\n",
+      "source": "impl Box<T,U>{fn U get(self){return (U)1;}} struct Box<T>{T value;} Box<i32> global={value:7};fn main(){return global.value;}\n",
       "diagnostic": "type parameters must match"
     },
     {
@@ -592,55 +592,55 @@
     {
       "id": "generic-dependent-fields-and-methods",
       "kind": "run",
-      "source": "struct Packet(Element) { Box(Element) item; (Element, i32) pair; }\nstruct Box(T) { T value; }\nimpl Box(Value) { fn Value get(self) { return self.value; } fn void set(self*, Value value) holds(self <- value) { self.value = value; } }\nimpl Packet(U) {\n    fn Box(U) read(self) { return self.item; }\n    fn void set(self*, U value) holds(self <- value) { self.item.set(value); }\n}\nfn main() {\n    Packet(i64) packet = {item: Box(i64){value:(i64)7}, pair:((i64)2, 4)};\n    Packet(str) text = {item:Box(str){value:\"Whisky\"}, pair:(\"nested\", 3)};\n    packet.set((i64)11);\n    println(\"{packet.read().get()} {packet.pair.0} {text.read().get()} {text.pair.0}\");\n    return 0;\n}\n",
+      "source": "struct Packet<Element> { Box<Element> item; (Element, i32) pair; }\nstruct Box<T> { T value; }\nimpl Box<Value> { fn Value get(self) { return self.value; } fn void set(self*, Value value) holds(self <- value) { self.value = value; } }\nimpl Packet<U> {\n    fn Box<U> read(self) { return self.item; }\n    fn void set(self*, U value) holds(self <- value) { self.item.set(value); }\n}\nfn main() {\n    Packet<i64> packet = {item: Box<i64>{value:(i64)7}, pair:((i64)2, 4)};\n    Packet<str> text = {item:Box<str>{value:\"Whisky\"}, pair:(\"nested\", 3)};\n    packet.set((i64)11);\n    println(\"{packet.read().get()} {packet.pair.0} {text.read().get()} {text.pair.0}\");\n    return 0;\n}\n",
       "stdout": "11 2 Whisky nested\n"
     },
     {
       "id": "generic-swapped-layout",
       "kind": "run",
-      "source": "struct Pair(A,B){A first;B second;}\nimpl(X,Y) Pair(X,Y) {\n    fn Pair(Y,X) swap(self) { return Pair(Y,X){first:self.second,second:self.first}; }\n    fn original(self) Pair(X,Y) { return self; }\n}\nfn main() {\n    Pair(i32,str) p={first:7,second:\"wide\"};\n    Pair(str,i32) q=p.original().swap();\n    println(\"{q.first} {q.second} {sizeof(p)==sizeof(q)}\");\n    return 0;\n}\n",
+      "source": "struct Pair<A,B>{A first;B second;}\nimpl<X,Y> Pair<X,Y> {\n    fn Pair<Y,X> swap(self) { return Pair<Y,X>{first:self.second,second:self.first}; }\n    fn original(self) Pair<X,Y> { return self; }\n}\nfn main() {\n    Pair<i32,str> p={first:7,second:\"wide\"};\n    Pair<str,i32> q=p.original().swap();\n    println(\"{q.first} {q.second} {sizeof(p)==sizeof(q)}\");\n    return 0;\n}\n",
       "stdout": "wide 7 true\n"
     },
     {
       "id": "generic-dependent-default",
       "kind": "run",
-      "source": "struct Box(T){T value;}\nstruct Nest(Item){Box(Item) box = Box(Item){value:(Item)6};}\nfn main(){Nest(i64) n={};println(\"{n.box.value}\");return 0;}\n",
+      "source": "struct Box<T>{T value;}\nstruct Nest<Item>{Box<Item> box = Box<Item>{value:(Item)6};}\nfn main(){Nest<i64> n={};println(\"{n.box.value}\");return 0;}\n",
       "stdout": "6\n"
     },
     {
       "id": "generic-instance-key-identity",
       "kind": "run",
-      "source": "struct Box(Value){Value field;}\nstruct i32_ptr { i32 number; }\nstruct Box__i32 { i32 other; }\nstruct $tuple(T){T item; }\nimpl $tuple(T){fn T get(self){return self.item;}}\nfn main(){Box(i32_ptr) wrapped={field:i32_ptr{number:17}};Box(i32*) pointer = {field: 0};Box(i32) ordinary={field:7};Box__i32 user={other:11};$tuple(i32) dollar={item:13};(i32,i32) pair=(19,23);println(\"{wrapped.field.number} {!pointer.field} {ordinary.field} {user.other} {dollar.get()} {pair.1}\");return 0;}\n",
+      "source": "struct Box<Value>{Value field;}\nstruct i32_ptr { i32 number; }\nstruct Box__i32 { i32 other; }\nstruct $tuple<T>{T item; }\nimpl $tuple<T>{fn T get(self){return self.item;}}\nfn main(){Box<i32_ptr> wrapped={field:i32_ptr{number:17}};Box<i32*> pointer = {field: 0};Box<i32> ordinary={field:7};Box__i32 user={other:11};$tuple<i32> dollar={item:13};(i32,i32) pair=(19,23);println(\"{wrapped.field.number} {!pointer.field} {ordinary.field} {user.other} {dollar.get()} {pair.1}\");return 0;}\n",
       "stdout": "17 true 7 11 13 23\n"
     },
     {
       "id": "recursive-dependent-value-layout",
       "kind": "reject",
-      "source": "struct Box(T){T value;} struct Node(A){Box(Node(A)) node;} fn main(){Node(i32) value={};return 0;}\n",
+      "source": "struct Box<T>{T value;} struct Node<A>{Box<Node<A>> node;} fn main(){Node<i32> value={};return 0;}\n",
       "diagnostic": "recursive value layout"
     },
     {
       "id": "expanding-dependent-pointer",
       "kind": "reject",
-      "source": "struct Box(T){T value;} struct Node(T){Node(Box(T))* next;} fn main(){Node(i32) value={};return 0;}\n",
+      "source": "struct Box<T>{T value;} struct Node<T>{Node<Box<T>>* next;} fn main(){Node<i32> value={};return 0;}\n",
       "diagnostic": "specialization.*finite limit"
     },
     {
       "id": "conditional-interface-associated-types",
       "kind": "run",
-      "source": "interface Readable {\n    alias Item;\n    fn Readable::Item read(self*);\n    fn (Readable::Item, i32) pair(self*);\n}\nstruct Value { i64 number; }\nimpl Value : Readable {\n    alias Item = i64;\n    fn Value::Item read(self*) { return self.number; }\n    fn (i64, i32) pair(self*) { return (self.number, 2); }\n}\nstruct Wrap(T) { T source; }\nimpl Wrap(T) : Readable where T: Readable {\n    alias Item = T::Item;\n    fn T::Item read(self*) { return self.source.read(); }\n    fn (T::Item, i32) pair(self*) { return self.source.pair(); }\n}\nfn Wrap(Wrap(Value))::Item identity(Wrap(Wrap(Value))::Item x) { return x; }\nfn main() {\n    Wrap(Wrap(Value)) outer={source:Wrap(Value){source:Value{number:42}}};\n    Wrap(Wrap(Value))::Item value = outer.read();\n    let pair=outer.pair();\n    println(\"{identity(value)} {pair.0} {pair.1}\");\n    return 0;\n}\n",
+      "source": "interface Readable {\n    alias Item;\n    fn Readable::Item read(self*);\n    fn (Readable::Item, i32) pair(self*);\n}\nstruct Value { i64 number; }\nimpl Value : Readable {\n    alias Item = i64;\n    fn Value::Item read(self*) { return self.number; }\n    fn (i64, i32) pair(self*) { return (self.number, 2); }\n}\nstruct Wrap<T> { T source; }\nimpl Wrap<T> : Readable where T: Readable {\n    alias Item = T::Item;\n    fn T::Item read(self*) { return self.source.read(); }\n    fn (T::Item, i32) pair(self*) { return self.source.pair(); }\n}\nfn Wrap<Wrap<Value>>::Item identity(Wrap<Wrap<Value>>::Item x) { return x; }\nfn main() {\n    Wrap<Wrap<Value>> outer={source:Wrap<Value>{source:Value{number:42}}};\n    Wrap<Wrap<Value>>::Item value = outer.read();\n    let pair=outer.pair();\n    println(\"{identity(value)} {pair.0} {pair.1}\");\n    return 0;\n}\n",
       "stdout": "42 42 2\n"
     },
     {
       "id": "conditional-impl-absent",
       "kind": "reject",
-      "source": "interface Key { fn i32 get(self); } struct Box(T) { T item; } impl Box(T) where T: Key { fn i32 read(self) { return self.item.get(); } } fn main() { Box(i32) box={item:7}; return box.read(); }\n",
+      "source": "interface Key { fn i32 get(self); } struct Box<T> { T item; } impl Box<T> where T: Key { fn i32 read(self) { return self.item.get(); } } fn main() { Box<i32> box={item:7}; return box.read(); }\n",
       "diagnostic": "(cannot find function|no method|undefined function).*read"
     },
     {
       "id": "conditional-impl-overlap",
       "kind": "reject",
-      "source": "interface A {} interface B {} interface C {} struct Value {} impl Value : A {} impl Value : B {} struct Box(T) { T item; } impl Box(T) : C where T: A {} impl Box(T) : C where T: B {} impl Box(T) where T: C { fn i32 read(self) { return 1; } } fn main() { Box(Value) box={}; return box.read(); }\n",
+      "source": "interface A {} interface B {} interface C {} struct Value {} impl Value : A {} impl Value : B {} struct Box<T> { T item; } impl Box<T> : C where T: A {} impl Box<T> : C where T: B {} impl Box<T> where T: C { fn i32 read(self) { return 1; } } fn main() { Box<Value> box={}; return box.read(); }\n",
       "diagnostic": "overlapping implementations of 'C'"
     },
     {
@@ -664,7 +664,7 @@
     {
       "id": "interface-repeated-generic-conformance",
       "kind": "reject",
-      "source": "interface Reader {} struct Box(T) { T item; } impl Box(T) : Reader {} impl Box(U) : Reader {} fn main(){return 0;}\n",
+      "source": "interface Reader {} struct Box<T> { T item; } impl Box<T> : Reader {} impl Box<U> : Reader {} fn main(){return 0;}\n",
       "diagnostic": "overlapping implementations of 'Reader'"
     },
     {
@@ -673,7 +673,7 @@
       "libraries": {
         "lib.wky": "interface Hidden {} pub struct Item {} impl Item : Hidden {}\n"
       },
-      "source": "import \"lib.wky\"; struct Box(T) { T item; } impl Box(T) where T: Hidden {} fn main(){return 0;}\n",
+      "source": "import \"lib.wky\"; struct Box<T> { T item; } impl Box<T> where T: Hidden {} fn main(){return 0;}\n",
       "diagnostic": "private interface constraint 'Hidden'"
     },
     {
@@ -682,13 +682,13 @@
       "libraries": {
         "lib.wky": "pub interface Readable { alias Item; fn Readable::Item read(self); } pub struct Cell { pub i32 value; } impl Cell : Readable { alias Item=i32; pub fn i32 read(self){return self.value;} }\n"
       },
-      "source": "import \"lib.wky\"; struct Lift(T) { T value; } impl Lift(T) where T: Readable { fn T::Item read(self){return self.value.read();} } fn main(){Lift(Cell) cell={value:Cell{value:24}}; Cell::Item v=cell.read();println(\"{v}\");return 0;}\n",
+      "source": "import \"lib.wky\"; struct Lift<T> { T value; } impl Lift<T> where T: Readable { fn T::Item read(self){return self.value.read();} } fn main(){Lift<Cell> cell={value:Cell{value:24}}; Cell::Item v=cell.read();println(\"{v}\");return 0;}\n",
       "stdout": "24\n"
     },
     {
       "id": "generic-unknown-unused-type-application",
       "kind": "reject",
-      "source": "struct Unused(T) { Missing(T)* member; } fn main(){return 0;}\n",
+      "source": "struct Unused<T> { Missing<T>* member; } fn main(){return 0;}\n",
       "diagnostic": "unknown generic struct 'Missing'"
     },
     {
@@ -736,37 +736,37 @@
     {
       "id": "generic-parameter-shadows-alias",
       "kind": "run",
-      "source": "alias Item = i32; struct Box(Item){Item value;} impl Box(Item){fn Item get(self){return self.value;}} fn main(){Box(str) name={value:\"Whisky\"};Item number=7;println(\"{name.get()} {number}\");return 0;}\n",
+      "source": "alias Item = i32; struct Box<Item>{Item value;} impl Box<Item>{fn Item get(self){return self.value;}} fn main(){Box<str> name={value:\"Whisky\"};Item number=7;println(\"{name.get()} {number}\");return 0;}\n",
       "stdout": "Whisky 7\n"
     },
     {
       "id": "generic-function-multiple-interface-bounds",
       "kind": "run",
-      "source": "interface Reader { alias Item; fn Reader::Item read(self*); }\ninterface Named { fn i32 id(self); }\nstruct Cell { i64 value; }\nimpl Cell : Reader { alias Item = i64; fn i64 read(self*) { return self.value; } }\nimpl Cell : Named { fn i32 id(self) { return self.value > 0 ? 7 : 0; } }\nstruct Box(T) { T value; }\nfn generic(T) T::Item read_box(Box(T) box) where T: Reader + Named {\n    return box.value.read() + (i64)box.value.id();\n}\nfn generic(A,B) Box(B) take_second(A first, Box(B) second) { if (first == first) { return second; } return second; }\nfn main() {\n    Box(Cell) box={value:Cell{value:35}};\n    let total=read_box(take_second(second:box, first:1));\n    println(\"{total}\");\n    return 0;\n}\n",
+      "source": "interface Reader { alias Item; fn Reader::Item read(self*); }\ninterface Named { fn i32 id(self); }\nstruct Cell { i64 value; }\nimpl Cell : Reader { alias Item = i64; fn i64 read(self*) { return self.value; } }\nimpl Cell : Named { fn i32 id(self) { return self.value > 0 ? 7 : 0; } }\nstruct Box<T> { T value; }\nfn<T> T::Item read_box(Box<T> box) where T: Reader + Named {\n    return box.value.read() + (i64)box.value.id();\n}\nfn<A,B> Box<B> take_second(A first, Box<B> second) { if (first == first) { return second; } return second; }\nfn main() {\n    Box<Cell> box={value:Cell{value:35}};\n    let total=read_box(take_second(second:box, first:1));\n    println(\"{total}\");\n    return 0;\n}\n",
       "stdout": "42\n"
     },
     {
       "id": "generic-function-unsatisfied-bound",
       "kind": "reject",
-      "source": "interface Readable {} interface Writable {} struct Cell {} impl Cell : Readable {} fn generic(T) i32 f(T value) where T: Readable + Writable {return 1;} fn main(){Cell x={};return f(x);}\n",
+      "source": "interface Readable {} interface Writable {} struct Cell {} impl Cell : Readable {} fn<T> i32 f(T value) where T: Readable + Writable {return 1;} fn main(){Cell x={};return f(x);}\n",
       "diagnostic": "do not satisfy its interface constraints"
     },
     {
       "id": "specialized-inherent-impl",
       "kind": "run",
-      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box(T) { T value; bool active = true; }\nimpl Box(T) {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box(T) specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box(T) specialize where T: Reader + Fast {\n    fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box(Cell) typed = {};\n    Box(i64) ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
+      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box<T> { T value; bool active = true; }\nimpl Box<T> {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box<T> specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box<T> specialize where T: Reader + Fast {\n    fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box<Cell> typed = {};\n    Box<i64> ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
       "stdout": "3 1\n"
     },
     {
       "id": "incomparable-specializations",
       "kind": "reject",
-      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box(T) { T value; bool active = true; }\nimpl Box(T) {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box(T) specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box(T) specialize where T: Fast {\n    fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box(Cell) typed = {};\n    Box(i64) ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
+      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box<T> { T value; bool active = true; }\nimpl Box<T> {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box<T> specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box<T> specialize where T: Fast {\n    fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box<Cell> typed = {};\n    Box<i64> ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
       "diagnostic": "duplicate function definition.*__tag"
     },
     {
       "id": "specialized-method-visibility",
       "kind": "reject",
-      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box(T) { T value; bool active = true; }\nimpl Box(T) {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box(T) specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box(T) specialize where T: Reader + Fast {\n    pub fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box(Cell) typed = {};\n    Box(i64) ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
+      "source": "interface Reader {}\ninterface Fast {}\nstruct Cell { i32 number; }\nimpl Cell : Reader {}\nimpl Cell : Fast {}\nstruct Box<T> { T value; bool active = true; }\nimpl Box<T> {\n    fn i32 tag(self*) { return self.active ? 1 : 0; }\n}\nimpl Box<T> specialize where T: Reader {\n    fn i32 tag(self*) { return self.active ? 2 : 0; }\n}\nimpl Box<T> specialize where T: Reader + Fast {\n    pub fn i32 tag(self*) { return self.active ? 3 : 0; }\n}\nfn main() {\n    Box<Cell> typed = {};\n    Box<i64> ordinary = {};\n    println(\"{typed.tag()} {ordinary.tag()}\");\n    return 0;\n}\n",
       "diagnostic": "specialized method must preserve"
     },
     {
@@ -820,19 +820,19 @@
     {
       "id": "struct-lifecycle-early-error-replace-move",
       "kind": "run",
-      "source": "i32 trace;\nstruct File { i32 id; }\nimpl File {\n    @construct\n    fn File make(i32 id) { return File{id:id}; }\n    @destroy\n    fn void close(self*) { trace = trace * 10 + self.id; }\n}\nstruct Pair(T) { T first; T second; }\nfn result<i32,i32> fail() {\n    Pair(File) files = {first:File.make(1),second:File.make(2)};\n    println(\"{files.first.id}\");\n    return err(0);\n}\nfn main() {\n    let outcome = fail();\n    i32 code = match outcome { Ok(number)=>number, Err(number)=>number };\n    File file = File.make(3);\n    file = File.make(4);\n    File moved = move(file);\n    release(moved);\n    println(\"{code} {trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\nstruct File { i32 id; }\nimpl File {\n    @construct\n    fn File make(i32 id) { return File{id:id}; }\n    @destroy\n    fn void close(self*) { trace = trace * 10 + self.id; }\n}\nstruct Pair<T> { T first; T second; }\nfn result<i32,i32> fail() {\n    Pair<File> files = {first:File.make(1),second:File.make(2)};\n    println(\"{files.first.id}\");\n    return err(0);\n}\nfn main() {\n    let outcome = fail();\n    i32 code = match outcome { Ok(number)=>number, Err(number)=>number };\n    File file = File.make(3);\n    file = File.make(4);\n    File moved = move(file);\n    release(moved);\n    println(\"{code} {trace}\");\n    return 0;\n}\n",
       "stdout": "1\n0 2134\n"
     },
     {
       "id": "generic-destructor-without-method-lookup",
       "kind": "run",
-      "source": "i32 trace;\nstruct Marker(T) { T id; }\nimpl Marker(T) { @destroy fn void finish(self*) { trace += (i32)self.id; } }\nfn main(){\n   { Marker(i64) one={id:19}; println(\"{one.id}\"); }\n   println(\"{trace}\");\n   return 0;\n}\n",
+      "source": "i32 trace;\nstruct Marker<T> { T id; }\nimpl Marker<T> { @destroy fn void finish(self*) { trace += (i32)self.id; } }\nfn main(){\n   { Marker<i64> one={id:19}; println(\"{one.id}\"); }\n   println(\"{trace}\");\n   return 0;\n}\n",
       "stdout": "19\n19\n"
     },
     {
       "id": "generic-destructor-after-conditional-move",
       "kind": "run",
-      "source": "i32 drops;\ni32 sum;\nstruct Marker(T) { T id; }\nimpl Marker(T) { @destroy fn void finish(self*) { drops += 1; sum += (i32)self.id; } }\nfn void exercise(bool consume) {\n    Marker(i32) marker = {id: 0};\n    if (consume) { let moved = move(marker); release(moved); }\n}\nfn main() {\n    exercise(true);\n    exercise(false);\n    {\n        vec(Marker(i64)) values = vec_new();\n        vec_push(values, Marker(i64){id:7});\n        vec_push(values, Marker(i64){id:8});\n    }\n    println(\"{drops} {sum}\");\n    return 0;\n}\n",
+      "source": "i32 drops;\ni32 sum;\nstruct Marker<T> { T id; }\nimpl Marker<T> { @destroy fn void finish(self*) { drops += 1; sum += (i32)self.id; } }\nfn void exercise(bool consume) {\n    Marker<i32> marker = {id: 0};\n    if (consume) { let moved = move(marker); release(moved); }\n}\nfn main() {\n    exercise(true);\n    exercise(false);\n    {\n        vec<Marker<i64>> values = vec_new();\n        vec_push(values, Marker<i64>{id:7});\n        vec_push(values, Marker<i64>{id:8});\n    }\n    println(\"{drops} {sum}\");\n    return 0;\n}\n",
       "stdout": "4 15\n"
     },
     {
@@ -862,7 +862,7 @@
     {
       "id": "lifecycle-managed-allocation-and-erasure",
       "kind": "run",
-      "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn generic(T) i32 read_owned(take T value) where T: Readable {\n    return value.read();\n}\nfn main() {\n    {\n        vec(Cell) cells = vec_new();\n        vec_push(cells, Cell{id:1});\n        vec_push(cells, Cell{id:3});\n        cells[0] = Cell{id:2};\n        Cell kept = vec_pop(cells);\n        Cell removed = vec_pop(cells);\n        release(removed);\n        vec_push(cells, move(kept));\n        vec_push(cells, Cell{id:4});\n        Cell tail = vec_pop(cells);\n        release(tail);\n    }\n    { Cell scoped = {id:5}; }\n    Cell last = {id:6};\n    println(\"{read_owned(take last)}\");\n    println(\"{trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\ninterface Readable { fn i32 read(self*); }\nstruct Cell { i32 id; }\nimpl Cell : Readable {\n    fn i32 read(self*) { return self.id; }\n}\nimpl Cell {\n    @destroy fn void finish(self*) { trace = trace * 10 + self.id; }\n}\nfn<T> i32 read_owned(take T value) where T: Readable {\n    return value.read();\n}\nfn main() {\n    {\n        vec<Cell> cells = vec_new();\n        vec_push(cells, Cell{id:1});\n        vec_push(cells, Cell{id:3});\n        cells[0] = Cell{id:2};\n        Cell kept = vec_pop(cells);\n        Cell removed = vec_pop(cells);\n        release(removed);\n        vec_push(cells, move(kept));\n        vec_push(cells, Cell{id:4});\n        Cell tail = vec_pop(cells);\n        release(tail);\n    }\n    { Cell scoped = {id:5}; }\n    Cell last = {id:6};\n    println(\"{read_owned(take last)}\");\n    println(\"{trace}\");\n    return 0;\n}\n",
       "stdout": "6\n124356\n"
     },
     {
@@ -958,7 +958,7 @@
     {
       "id": "dynamic-view-associated-alias-const-generic",
       "kind": "run",
-      "source": "i32 trace;\nalias Wide = i64;\nstruct Wrap(T) { T value; }\nstruct Token { i32 id; }\nimpl Token { @destroy fn void drop_tok(self*) { trace = trace * 10 + self.id; } }\ninterface Accum {\n    alias Out;\n    fn Accum::Out push(self*, Accum::Out delta, Token tok);\n    fn Accum::Out push(self*, i32 delta);\n}\nstruct Acc { i64 total; }\nimpl Acc : Accum {\n    alias Out = Wrap(Wide);\n    fn Wrap(Wide) push(self*, Wrap(Wide) delta, Token tok) {\n        self.total += delta.value + (i64)tok.id;\n        return Wrap(Wide){ value: self.total };\n    }\n    fn Wrap(Wide) push(self*, i32 delta) {\n        self.total += (i64)delta;\n        return Wrap(Wide){ value: self.total };\n    }\n}\nfn i64 pick(view<Accum, Wrap(i64)> v, i32 x) { return v.push(x).value; }\nfn i64 pick(i32 x) { return (i64)x; }\nfn generic(T) i64 gen_push(view<Accum, Wrap(T)> v, i32 x) { return (i64)v.push(x).value; }\nfn result<i64, i32> may_fail(bool bad) {\n    if (bad) { return err(7); }\n    return ok((i64)3);\n}\nfn result<i64, i32> try_arg(view<Accum, Wrap(Wide)> v) {\n    let got = v.push(Wrap(Wide){ value: try(may_fail(true)) }, Token{ id: 5 });\n    return ok(got.value);\n}\nfn main() {\n    Acc acc = { total: 10 };\n    const view<Accum, Wrap(Wide)> cv = borrow_interface(Accum, acc);\n    view<Accum, Wrap(Wide)> alias_v = borrow_interface(Accum, acc);\n    i64 a = cv.push(Wrap(Wide){ value: 5 }, Token{ id: 1 }).value;\n    acc.total += 2;\n    i64 b = pick(alias_v, 3);\n    i64 c = gen_push(cv, 4);\n    let failed = try_arg(cv);\n    i32 err_code = match failed { Ok(x) => (i32)x, Err(e) => e };\n    i32 caught = 0;\n    filter {\n        let _ = cv.push(Wrap(Wide){ value: 1 }, Token{ id: 2 });\n        press code = 9;\n    } dregs (i32 code) { caught = code; }\n    println(\"{a} {b} {c} {err_code} {caught} {trace}\");\n    return 0;\n}\n",
+      "source": "i32 trace;\nalias Wide = i64;\nstruct Wrap<T> { T value; }\nstruct Token { i32 id; }\nimpl Token { @destroy fn void drop_tok(self*) { trace = trace * 10 + self.id; } }\ninterface Accum {\n    alias Out;\n    fn Accum::Out push(self*, Accum::Out delta, Token tok);\n    fn Accum::Out push(self*, i32 delta);\n}\nstruct Acc { i64 total; }\nimpl Acc : Accum {\n    alias Out = Wrap<Wide>;\n    fn Wrap<Wide> push(self*, Wrap<Wide> delta, Token tok) {\n        self.total += delta.value + (i64)tok.id;\n        return Wrap<Wide>{ value: self.total };\n    }\n    fn Wrap<Wide> push(self*, i32 delta) {\n        self.total += (i64)delta;\n        return Wrap<Wide>{ value: self.total };\n    }\n}\nfn i64 pick(view<Accum, Wrap<i64>> v, i32 x) { return v.push(x).value; }\nfn i64 pick(i32 x) { return (i64)x; }\nfn<T> i64 gen_push(view<Accum, Wrap<T>> v, i32 x) { return (i64)v.push(x).value; }\nfn result<i64, i32> may_fail(bool bad) {\n    if (bad) { return err(7); }\n    return ok((i64)3);\n}\nfn result<i64, i32> try_arg(view<Accum, Wrap<Wide>> v) {\n    let got = v.push(Wrap<Wide>{ value: try(may_fail(true)) }, Token{ id: 5 });\n    return ok(got.value);\n}\nfn main() {\n    Acc acc = { total: 10 };\n    const view<Accum, Wrap<Wide>> cv = borrow_interface(Accum, acc);\n    view<Accum, Wrap<Wide>> alias_v = borrow_interface(Accum, acc);\n    i64 a = cv.push(Wrap<Wide>{ value: 5 }, Token{ id: 1 }).value;\n    acc.total += 2;\n    i64 b = pick(alias_v, 3);\n    i64 c = gen_push(cv, 4);\n    let failed = try_arg(cv);\n    i32 err_code = match failed { Ok(x) => (i32)x, Err(e) => e };\n    i32 caught = 0;\n    filter {\n        let _ = cv.push(Wrap<Wide>{ value: 1 }, Token{ id: 2 });\n        press code = 9;\n    } dregs (i32 code) { caught = code; }\n    println(\"{a} {b} {c} {err_code} {caught} {trace}\");\n    return 0;\n}\n",
       "stdout": "16 21 25 7 9 12\n"
     },
     {

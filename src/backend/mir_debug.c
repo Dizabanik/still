@@ -100,7 +100,7 @@ static const char *di_type_display(MirCodegen *cg, const MirType *t, int depth) 
         const char *in = di_type_display(cg, t->inner, depth + 1);
         size_t n = strlen(in) + 8;
         char *b = arena_alloc(cg->arena, n);
-        snprintf(b, n, "vec(%s)", in);
+        snprintf(b, n, "vec<%s>", in);
         return b;
     }
     case MIR_TY_OPTION: {

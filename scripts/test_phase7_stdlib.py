@@ -464,9 +464,9 @@ pub fn i32 main() {{
     byte_vec_destroy(take formatted, mut fad);
     if (fad.stats.live_bytes != 0) {{ return 68; }}
 
-    // 8. Generic AllocVec(T): u32, struct Point, pop, set, append, fault injection
+    // 8. Generic AllocVec<T>: u32, struct Point, pop, set, append, fault injection
     CountingFailAdapter uad = adapter_init(80, 0, 0);
-    AllocVec(u32) uv = AllocVec(u32).new(80);
+    AllocVec<u32> uv = AllocVec<u32>.new(80);
     [3]u32 more = {{100, 200, 300}};
     match alloc_vec_push(mut uv, (u32)11, mut uad) {{ Ok(_) => {{}}, Err(_) => {{ return 70; }} }}
     match alloc_vec_append(mut uv, more, mut uad) {{ Ok(_) => {{}}, Err(_) => {{ return 71; }} }}
@@ -477,9 +477,9 @@ pub fn i32 main() {{
     alloc_vec_destroy(take uv, mut uad);
     if (uad.stats.live_bytes != 0 || uad.stats.reserved_bytes != 0) {{ return 78; }}
 
-    // Fault-inject AllocVec(u64) growth failure preserving prefix
+    // Fault-inject AllocVec<u64> growth failure preserving prefix
     CountingFailAdapter ufad = adapter_init(81, 2, 0);
-    AllocVec(u64) fv = AllocVec(u64).new(81);
+    AllocVec<u64> fv = AllocVec<u64>.new(81);
     for (u64 i = 0; i < 8; i += 1) {{
         match alloc_vec_push(mut fv, i * 10, mut ufad) {{ Ok(_) => {{}}, Err(_) => {{ return 79; }} }}
     }}

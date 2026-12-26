@@ -883,7 +883,7 @@ pub fn i32 main() { return 0; }
 
     vp_bad = """
 @no_abort
-pub fn i32 pop_bad(mut vec(i32) v) {
+pub fn i32 pop_bad(mut vec<i32> v) {
     return vec_pop(v);
 }
 pub fn i32 main() { return 0; }

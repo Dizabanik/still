@@ -1,17 +1,17 @@
-fn generic(T) T identity(T value) { return value; }
-fn generic(T) T inner(T value) { return value+1; }
-fn generic(T) T outer(T value) {
+fn<T> T identity(T value) { return value; }
+fn<T> T inner(T value) { return value+1; }
+fn<T> T outer(T value) {
     let first=inner(value);
     let second=inner(first);
     return second+1;
 }
-fn generic(T) T recursive(T value,i32 remaining) {
+fn<T> T recursive(T value,i32 remaining) {
     if (remaining==0) { return value; }
     return recursive(value+1,remaining-1);
 }
-fn generic(T) T combine(T a,T b,T c) { return a*100+b*10+c; }
-fn generic(T) T fixed([3]T values) { return values[0]+values[1]+values[2]; }
-fn generic(T) T sliced([]T values) {
+fn<T> T combine(T a,T b,T c) { return a*100+b*10+c; }
+fn<T> T fixed([3]T values) { return values[0]+values[1]+values[2]; }
+fn<T> T sliced([]T values) {
     T total=0;
     for (i64 i=0;i<values.len;i+=1) { total+=values[i]; }
     return total;

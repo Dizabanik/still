@@ -68,3 +68,24 @@ main_c_sha256 = "41254aadb5622fc83d43c9a709a1a26f2751408faae147fc2f1505207dcd182
 lean_env_audit_path = "scripts/wky_lean_env_audit.lean"
 lean_env_audit_sha256 = "af6ca717009c68cf1eb03e83706de30182c3522153d86c09911c6a84848427b7"
 codeowners_path = ".github/CODEOWNERS"
+
+[kama]
+repo = "https://github.com/Dizabanik/kama.git"
+commit = "e838e2a4a1b0ea20f98007fbae4b1a2e723ae97d"
+license = "MIT"
+kama_h_sha256 = "6ae41c90cadf942cde3f64c387c939a91e8c7115bf75ed8aa9264f5944e9a577"
+kama_conc_h_sha256 = "5ab0f49ee04ae5abbb45c7fe3586f03ca5b836c6401b02ddc54fdc43f3453f1d"
+license_sha256 = "e631812cc4d87984987d5cf7d90d432564c684e3ffdb87c001c801b922eb8a51"
+adapter_contract = "wky_kama_adapter_v2"
+options = "copy_keys=1,hash_policy=full,seed_policy=explicit_deterministic,concurrency=external"
+
+[abseil-cpp]
+repo = "https://github.com/abseil/abseil-cpp.git"
+commit = "c8713eceb8a95713b52c067c735ef4dd8cdba460"
+license = "Apache-2.0"
+license_sha256 = "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747"
+btree_map_h_sha256 = "2c79d7c11dfd5bbc0256be93c2a06dd8db82251edcada38968bb5381fc16acf5"
+btree_set_h_sha256 = "fda9f8b5ee7aef0c2d108cf18cfd104804770850296fbb692471fe36c8da5d7b"
+inlined_vector_h_sha256 = "eed47bb3ee45bd9f16005fefe2cbe4045702961ae58a60210e9fb6eeb6d46c1a"
+adapter_contract = "wky_absl_adapter_v1"
+containers = "btree_map,btree_set,inlined_vector"

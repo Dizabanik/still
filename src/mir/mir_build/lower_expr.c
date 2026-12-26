@@ -838,7 +838,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                       !strcmp(cname, "borrow_interface") || !strcmp(cname, "box_interface"))) {
             char msg[256];
             snprintf(msg, sizeof(msg),
-                     "legacy builtin '%s' has been removed in wky_mir; use static `unique struct`, slices/views, or `vec(T)`",
+                     "legacy builtin '%s' has been removed in wky_mir; use static `unique struct`, slices/views, or `vec<T>`",
                      cname);
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
             return MIR_NO_LOCAL;
@@ -955,7 +955,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                           : ((ty->kind == MIR_TY_VEC) ? ty : mir_type_vec(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_U8)));
             if (sized && (!expected_ty || expected_ty->kind != MIR_TY_VEC) && ty->kind != MIR_TY_VEC) {
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                       "vec.with_capacity needs an expected vec(element) type");
+                                       "vec.with_capacity needs an expected vec<element> type");
                 return MIR_NO_LOCAL;
             }
             uint32_t dst = new_temp(ctx, vt, line);
@@ -1972,7 +1972,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     case NODE_SET_LITERAL:
     case NODE_SET_POUR:
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "legacy `set`/`pour` syntax has been removed; use `vec(T)`");
+                               "legacy `set`/`pour` syntax has been removed; use `vec<T>`");
         return MIR_NO_LOCAL;
     case NODE_FILTER:
     case NODE_PRESS:

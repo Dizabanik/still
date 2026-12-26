@@ -82,6 +82,8 @@ def main():
     ap = argparse.ArgumentParser(description="Verify Whisky L1/L2 perimeter pins")
     ap.add_argument("--strict", action="store_true", help="Fail if Cpc.eo is absent on disk")
     ap.add_argument("--require-con-agua", action="store_true", help="Fail if third_party/con-agua is absent")
+    ap.add_argument("--require-kama", action="store_true", help="Fail if third_party/kama is absent")
+    ap.add_argument("--require-abseil", action="store_true", help="Fail if third_party/abseil-cpp is absent")
     args = ap.parse_args()
 
     lock_path = ROOT / "scripts" / "verify_tools.lock"
@@ -162,9 +164,48 @@ def main():
     else:
         ca_status = "skipped (not present)"
 
+    # 7. Verify Kama submodule header/license hashes when present (or --require-kama)
+    kama_lock = lock.get("kama")
+    kama_dir = ROOT / "third_party" / "kama"
+    if kama_lock and kama_dir.is_dir():
+        for fname, key in [
+            ("kama.h", "kama_h_sha256"),
+            ("kama_conc.h", "kama_conc_h_sha256"),
+            ("LICENSE", "license_sha256"),
+        ]:
+            fp = kama_dir / fname
+            assert fp.is_file(), f"missing {fp}"
+            ah = sha256_file(fp)
+            assert ah == kama_lock[key], f"TAMPERED kama/{fname}: actual={ah} expected={kama_lock[key]}"
+        kama_status = f"verified (commit={kama_lock['commit'][:12]}, kama.h={kama_lock['kama_h_sha256'][:16]}...)"
+    elif args.require_kama:
+        sys.exit(f"FAIL: required third_party/kama missing at {kama_dir}")
+    else:
+        kama_status = "skipped (not present)"
+
+    # 8. Verify Abseil submodule header/license hashes when present (or --require-abseil)
+    absl_lock = lock.get("abseil-cpp")
+    absl_dir = ROOT / "third_party" / "abseil-cpp"
+    if absl_lock and absl_dir.is_dir():
+        for rel, key in [
+            ("LICENSE", "license_sha256"),
+            ("absl/container/btree_map.h", "btree_map_h_sha256"),
+            ("absl/container/btree_set.h", "btree_set_h_sha256"),
+            ("absl/container/inlined_vector.h", "inlined_vector_h_sha256"),
+        ]:
+            fp = absl_dir / rel
+            assert fp.is_file(), f"missing {fp}"
+            ah = sha256_file(fp)
+            assert ah == absl_lock[key], f"TAMPERED abseil-cpp/{rel}: actual={ah} expected={absl_lock[key]}"
+        absl_status = f"verified (commit={absl_lock['commit'][:12]}, btree_map.h={absl_lock['btree_map_h_sha256'][:16]}...)"
+    elif args.require_abseil:
+        sys.exit(f"FAIL: required third_party/abseil-cpp missing at {absl_dir}")
+    else:
+        absl_status = "skipped (not present)"
+
     print(
         f"verify_pins: PASS (lock={sha256_file(lock_path)[:16]}..., "
-        f"env_audit={actual_audit[:16]}..., cpc={cpc_status}, con_agua={ca_status}, codeowners=locked)"
+        f"env_audit={actual_audit[:16]}..., cpc={cpc_status}, con_agua={ca_status}, kama={kama_status}, abseil={absl_status}, codeowners=locked)"
     )
 
 

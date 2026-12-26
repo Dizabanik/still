@@ -69,6 +69,7 @@ int parser_is_enum_name(Parser *p, const char *name);
 EnumVariant *parser_find_enum_variant_in_parser(Parser *p, const char *enum_name, const char *variant_name);
 const char *parser_find_enum_name_by_variant(Parser *p, const char *variant_name);
 Type *parser_type(Parser *p);
+void parser_consume_type_end(Parser *p);
 Type *parser_bool_result_type(Parser *p);
 ASTNode *parser_try_unary_op_overload(Parser *p, int op, ASTNode *operand);
 ASTNode *parser_try_op_overload(Parser *p, int op, ASTNode *lhs,

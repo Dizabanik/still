@@ -874,7 +874,7 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
     case NODE_SET_LITERAL:
     case NODE_SET_POUR:
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "legacy `set`/`pour` syntax has been removed; use `vec(T)`");
+                               "legacy `set`/`pour` syntax has been removed; use `vec<T>`");
         break;
     default:
         if (n->type == NODE_CALL && n->data.call.is_ghost) {

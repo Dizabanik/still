@@ -32,6 +32,52 @@ pub fn ArenaBuf arena_from_buffer(u64 provider_id, u64 base_addr, u64 capacity) 
     };
 }
 
+// Zero-copy ArenaBuf carved directly over a caller-owned mutable byte slice (Appendix G.2).
+@noalloc
+pub fn ArenaBuf arena_buf_from_slice(u64 provider_id, mut []u8 storage) {
+    u64 cap = (u64)storage.len;
+    u64 addr = 0;
+    if (cap > 0) {
+        unsafe { addr = (u64)storage.data; }
+    }
+    return arena_from_buffer(provider_id, addr, cap);
+}
+
+// Carves a bounded child ArenaBuf from a parent ArenaBuf (Appendix G.2/G.5).
+// Parent stays locked while the child is live; reclaim returns accounting to parent.
+@noalloc
+pub fn result<ArenaBuf, AllocErr> arena_new_child_from_buf(
+    mut ArenaBuf parent, u64 child_provider_id, u64 limit_bytes, u64 align
+) {
+    AllocHandle sp = match arena_buf_alloc_aligned(mut parent, limit_bytes, 1, align) {
+        Ok(h) => h,
+        Err(e) => { return err(e); }
+    };
+    u64 base = parent.cur.base_addr + sp.offset;
+    ArenaBuf child = arena_from_buffer(child_provider_id, base, sp.len);
+    child.generation = parent.generation;
+    return ok(child);
+}
+
+@noalloc
+pub fn result<i32, AllocErr> arena_reclaim_child_buf(
+    mut ArenaBuf parent, take ArenaBuf child, u64 child_offset, u64 child_align
+) {
+    if (child.live_clients != 0 || child.generation != parent.generation) {
+        return err(AllocErr.StillInUse);
+    }
+    AllocHandle h = AllocHandle{
+        provider_id: parent.provider_id,
+        generation: parent.generation,
+        ptr_addr: 0,
+        offset: child_offset,
+        len: child.cur.capacity,
+        align: child_align,
+        valid: true
+    };
+    return arena_buf_end_client(mut parent, mut h);
+}
+
 @noalloc
 pub fn result<AllocHandle, AllocErr> arena_buf_alloc_aligned(
     mut ArenaBuf ab, u64 count, u64 elem_size, u64 align
@@ -344,6 +390,160 @@ pub fn result<i32, AllocErr> arena_grow_destroy(take ArenaGrow a) {
         u64 p = a.block_ptrs[i];
         if (p != 0) {
             unsafe { free((void*)p); }
+        }
+    }
+    return ok(0);
+}
+
+// Parent-adapter-accounted variants (Appendix G.2/G.4): every backing block is
+// charged against `parent` (enforcing parent byte_budget and fault injection) and
+// released back to `parent` on reset_free_all / destroy.
+pub fn result<AllocHandle, AllocErr> arena_grow_alloc_in(
+    mut ArenaGrow a, u64 count, u64 elem_size, u64 align, mut CountingFailAdapter parent
+) {
+    u64 size = match alloc_checked_size(count, elem_size, align) {
+        Ok(s) => s,
+        Err(e) => { a.stats.fail_calls += 1; adapter_record_fail(mut parent); return err(e); }
+    };
+    if (align > 16) {
+        a.stats.fail_calls += 1;
+        adapter_record_fail(mut parent);
+        return err(AllocErr.InvalidLayout);
+    }
+    a.stats.alloc_calls += 1;
+    if (size == 0) {
+        return ok(AllocHandle{
+            provider_id: a.provider_id, generation: a.generation,
+            ptr_addr: 0, offset: 0, len: 0, align: align, valid: true
+        });
+    }
+    if (a.block_count > 0) {
+        u64 idx = a.cur_block;
+        while (idx < a.block_count) {
+            match arena_try_in_block(mut a, idx, size, align) {
+                Ok(addr) => {
+                    a.cur_block = idx;
+                    return ok(AllocHandle{
+                        provider_id: a.provider_id, generation: a.generation,
+                        ptr_addr: addr, offset: 0, len: size, align: align, valid: true
+                    });
+                },
+                Err(_) => { idx += 1; }
+            }
+        }
+    }
+    if (a.block_count >= 64) {
+        a.stats.fail_calls += 1;
+        adapter_record_fail(mut parent);
+        return err(AllocErr.LimitExceeded);
+    }
+    u64 max_u64 = 18446744073709551615;
+    if (size > max_u64 - align) {
+        a.stats.fail_calls += 1;
+        adapter_record_fail(mut parent);
+        return err(AllocErr.SizeOverflow);
+    }
+    u64 min_need = size + (align - 1);
+    u64 want = a.next_block_size;
+    if (want < min_need) { want = min_need; }
+    if (a.limit_bytes != 0) {
+        if (a.stats.reserved_bytes >= a.limit_bytes) {
+            a.stats.fail_calls += 1;
+            adapter_record_fail(mut parent);
+            return err(AllocErr.LimitExceeded);
+        }
+        u64 avail = a.limit_bytes - a.stats.reserved_bytes;
+        if (min_need > avail) {
+            a.stats.fail_calls += 1;
+            adapter_record_fail(mut parent);
+            return err(AllocErr.LimitExceeded);
+        }
+        if (want > avail) { want = avail; }
+    }
+    if (parent.byte_budget != 0) {
+        if (parent.stats.live_bytes >= parent.byte_budget) {
+            a.stats.fail_calls += 1;
+            adapter_record_fail(mut parent);
+            return err(AllocErr.LimitExceeded);
+        }
+        u64 p_avail = parent.byte_budget - parent.stats.live_bytes;
+        if (min_need > p_avail) {
+            a.stats.fail_calls += 1;
+            adapter_record_fail(mut parent);
+            return err(AllocErr.LimitExceeded);
+        }
+        if (want > p_avail) { want = p_avail; }
+    }
+    match adapter_begin_alloc(mut parent, want, align) {
+        Ok(_) => {},
+        Err(e) => { a.stats.fail_calls += 1; return err(e); }
+    }
+    unsafe {
+        void* raw = malloc(want);
+        if (raw == 0) {
+            a.stats.fail_calls += 1;
+            adapter_record_fail(mut parent);
+            return err(AllocErr.OutOfMemory);
+        }
+        u64 slot = a.block_count;
+        a.block_ptrs[slot] = (u64)raw;
+        a.block_caps[slot] = want;
+        a.block_curs[slot] = 0;
+        a.block_count = slot + 1;
+        a.cur_block = slot;
+        a.stats.reserved_bytes += want;
+        if (a.stats.reserved_bytes > a.stats.peak_reserved_bytes) {
+            a.stats.peak_reserved_bytes = a.stats.reserved_bytes;
+        }
+        adapter_commit_alloc(mut parent, want, want, want);
+        if (a.next_block_size < 1048576) {
+            u64 doubled = a.next_block_size * 2;
+            a.next_block_size = doubled <= 1048576 ? doubled : 1048576;
+        }
+        return match arena_try_in_block(mut a, slot, size, align) {
+            Ok(addr) => ok(AllocHandle{
+                provider_id: a.provider_id, generation: a.generation,
+                ptr_addr: addr, offset: 0, len: size, align: align, valid: true
+            }),
+            Err(e) => err(e)
+        };
+    }
+}
+
+pub fn result<i32, AllocErr> arena_grow_reset_free_all_in(
+    mut ArenaGrow a, mut CountingFailAdapter parent
+) {
+    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+    for (u64 i = 0; i < a.block_count; i += 1) {
+        u64 p = a.block_ptrs[i];
+        u64 c = a.block_caps[i];
+        if (p != 0) {
+            unsafe { free((void*)p); }
+            adapter_record_free(mut parent, c, c);
+        }
+        a.block_ptrs[i] = 0;
+        a.block_caps[i] = 0;
+        a.block_curs[i] = 0;
+    }
+    a.block_count = 0;
+    a.cur_block = 0;
+    a.stats.live_bytes = 0;
+    a.stats.consumed_bytes = 0;
+    a.stats.reserved_bytes = 0;
+    a.generation += 1;
+    return ok(0);
+}
+
+pub fn result<i32, AllocErr> arena_grow_destroy_in(
+    take ArenaGrow a, mut CountingFailAdapter parent
+) {
+    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+    for (u64 i = 0; i < a.block_count; i += 1) {
+        u64 p = a.block_ptrs[i];
+        u64 c = a.block_caps[i];
+        if (p != 0) {
+            unsafe { free((void*)p); }
+            adapter_record_free(mut parent, c, c);
         }
     }
     return ok(0);

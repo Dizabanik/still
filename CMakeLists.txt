@@ -14,7 +14,7 @@ if(NOT STILL_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$")
     message(FATAL_ERROR "VERSION must contain a semantic version")
 endif()
 string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" STILL_CORE_VERSION "${STILL_VERSION}")
-project(still VERSION "${STILL_CORE_VERSION}" LANGUAGES C)
+project(still VERSION "${STILL_CORE_VERSION}" LANGUAGES C CXX)
 option(STILL_NATIVE_CPU "Optimize the compiler and embedded runtimes for this CPU" ON)
 include(GNUInstallDirs)
 include(CTest)
@@ -100,8 +100,96 @@ set_target_properties(wky_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(wky_runtime PRIVATE -O2)
 target_link_libraries(wky_runtime PUBLIC m)
 install(TARGETS wky_runtime ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+set(WKY_COLLECTIONS_MANIFEST ${CMAKE_BINARY_DIR}/generated/wky_collections_manifest.json)
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/kama/kama.h")
+    message(FATAL_ERROR "Missing third_party/kama submodule. Run: git submodule update --init --recursive")
+endif()
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/abseil-cpp/absl/container/btree_map.h")
+    message(FATAL_ERROR "Missing third_party/abseil-cpp submodule. Run: git submodule update --init --recursive")
+endif()
+
+# Neutral C11 allocator context shared by both Kama (C) and Abseil (C++) adapters.
+add_library(wky_col_alloc STATIC src/runtime/wky_col_alloc.c)
+target_include_directories(wky_col_alloc PUBLIC src/runtime)
+set_target_properties(wky_col_alloc PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(wky_col_alloc PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
+if(STILL_NATIVE_CPU)
+    target_compile_options(wky_col_alloc PRIVATE -march=native)
+endif()
+
+# Kama C11 adapters — strictly compiled with the C compiler as independent archive members.
+add_library(wky_kama STATIC
+    src/runtime/wky_kama_u64_map.c
+    src/runtime/wky_kama_u64_set.c
+    src/runtime/wky_kama_bytes_map.c
+    src/runtime/wky_kama_bytes_set.c
+    src/runtime/wky_kama_f64_map.c
+    src/runtime/wky_kama_owned_map.c)
+target_include_directories(wky_kama PRIVATE src/runtime third_party/kama)
+target_include_directories(wky_kama INTERFACE src/runtime)
+target_link_libraries(wky_kama PUBLIC wky_col_alloc)
+set_target_properties(wky_kama PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(wky_kama PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
+if(STILL_NATIVE_CPU)
+    target_compile_options(wky_kama PRIVATE -march=native)
+endif()
+
+# Abseil C++17 adapters — ONLY these .cc units use the C++ compiler, as independent archive members.
+add_library(wky_absl STATIC
+    src/runtime/wky_absl_btree_map.cc
+    src/runtime/wky_absl_btree_set.cc
+    src/runtime/wky_absl_inlined_vec.cc
+    third_party/abseil-cpp/absl/container/internal/btree.cc
+    third_party/abseil-cpp/absl/base/throw_delegate.cc
+    third_party/abseil-cpp/absl/base/internal/raw_logging.cc)
+target_include_directories(wky_absl PRIVATE src/runtime third_party/abseil-cpp)
+target_include_directories(wky_absl INTERFACE src/runtime)
+target_link_libraries(wky_absl PUBLIC wky_col_alloc)
+set_target_properties(wky_absl PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_compile_options(wky_absl PRIVATE -Wall -Wextra -Werror -O2 -DNDEBUG -fexceptions -ffunction-sections -fdata-sections)
+if(STILL_NATIVE_CPU)
+    target_compile_options(wky_absl PRIVATE -march=native)
+endif()
+
+install(TARGETS wky_col_alloc wky_kama wky_absl ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+file(WRITE ${WKY_COLLECTIONS_MANIFEST}
+"{\n"
+"  \"profile\": \"production\",\n"
+"  \"hash_backend\": {\n"
+"    \"name\": \"kama\",\n"
+"    \"language\": \"C11\",\n"
+"    \"revision\": \"e838e2a4a1b0ea20f98007fbae4b1a2e723ae97d\",\n"
+"    \"license\": \"MIT\",\n"
+"    \"adapter_contract\": \"wky_kama_adapter_v2\",\n"
+"    \"containers\": [\"map_u64\", \"set_u64\", \"bytes_map\", \"bytes_set\", \"f64_map\", \"owned_map_u64\"],\n"
+"    \"options\": {\n"
+"      \"copy_keys\": 1,\n"
+"      \"hash_policy\": \"full\",\n"
+"      \"seed_policy\": \"explicit_deterministic\",\n"
+"      \"concurrency\": \"external\"\n"
+"    }\n"
+"  },\n"
+"  \"ordered_and_inline_backend\": {\n"
+"    \"name\": \"abseil-cpp\",\n"
+"    \"language\": \"C++17\",\n"
+"    \"revision\": \"c8713eceb8a95713b52c067c735ef4dd8cdba460\",\n"
+"    \"license\": \"Apache-2.0\",\n"
+"    \"adapter_contract\": \"wky_absl_adapter_v1\",\n"
+"    \"containers\": [\"ordered_map\", \"ordered_set\", \"small_vec\"],\n"
+"    \"no_external_libabsl\": true,\n"
+"    \"support_sources\": [\"btree.cc\", \"throw_delegate.cc\", \"raw_logging.cc\"],\n"
+"    \"custom_allocator_forwarded\": true\n"
+"  },\n"
+"  \"native_whisky\": [\"deque\", \"pqueue\"]\n"
+"}\n")
+install(FILES ${WKY_COLLECTIONS_MANIFEST} DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/collections)
+
 install(PROGRAMS scripts/import_c_header.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME still-import-header)
 install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still)
+install(FILES third_party/kama/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still RENAME kama.LICENSE)
+install(FILES third_party/abseil-cpp/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still RENAME abseil.LICENSE)
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky lib/std/vec.wky lib/std/algo.wky
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
@@ -110,6 +198,16 @@ install(FILES lib/core/bits.wky lib/core/cursor.wky lib/core/fmt.wky lib/core/me
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/core)
 install(FILES lib/alloc/allocator.wky lib/alloc/arena.wky lib/alloc/fmt_alloc.wky lib/alloc/vec_buf.wky
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/alloc)
+install(FILES
+    lib/collections/contracts.wky
+    lib/collections/map.wky
+    lib/collections/set.wky
+    lib/collections/ordered_map.wky
+    lib/collections/ordered_set.wky
+    lib/collections/small_vec.wky
+    lib/collections/deque.wky
+    lib/collections/pqueue.wky
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/collections)
 
 # Debug variant with runtime checks (bounds traps) -- mirrors `make debug`.
 add_executable(still_debug EXCLUDE_FROM_ALL
@@ -250,6 +348,39 @@ add_test(NAME quantifiers-and-diag COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_quantifiers_and_diag.py $<TARGET_FILE:still>)
 add_test(NAME phase7-stdlib COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase7_stdlib.py $<TARGET_FILE:still>)
+add_test(NAME phase8-collections COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase8_collections.py $<TARGET_FILE:still>
+    --manifest ${WKY_COLLECTIONS_MANIFEST})
+add_executable(kama_adapter_test
+    tests/runtime/kama_adapter.c
+    src/runtime/wky_col_alloc.c
+    src/runtime/wky_kama_u64_map.c
+    src/runtime/wky_kama_u64_set.c
+    src/runtime/wky_kama_bytes_map.c
+    src/runtime/wky_kama_bytes_set.c
+    src/runtime/wky_kama_f64_map.c
+    src/runtime/wky_kama_owned_map.c)
+target_include_directories(kama_adapter_test PRIVATE src/runtime third_party/kama)
+target_compile_options(kama_adapter_test PRIVATE -UNDEBUG -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
+target_link_options(kama_adapter_test PRIVATE -fsanitize=address,undefined)
+add_test(NAME kama-adapter COMMAND kama_adapter_test)
+
+add_executable(absl_adapter_test
+    tests/runtime/absl_adapter.cc
+    src/runtime/wky_col_alloc.c
+    src/runtime/wky_absl_btree_map.cc
+    src/runtime/wky_absl_btree_set.cc
+    src/runtime/wky_absl_inlined_vec.cc
+    third_party/abseil-cpp/absl/container/internal/btree.cc
+    third_party/abseil-cpp/absl/base/throw_delegate.cc
+    third_party/abseil-cpp/absl/base/internal/raw_logging.cc)
+set_target_properties(absl_adapter_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(absl_adapter_test PRIVATE src/runtime third_party/abseil-cpp)
+target_compile_options(absl_adapter_test PRIVATE -UNDEBUG -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
+set_source_files_properties(tests/runtime/absl_adapter.cc src/runtime/wky_absl_btree_map.cc src/runtime/wky_absl_btree_set.cc src/runtime/wky_absl_inlined_vec.cc third_party/abseil-cpp/absl/base/throw_delegate.cc
+    PROPERTIES COMPILE_OPTIONS "-fexceptions")
+target_link_options(absl_adapter_test PRIVATE -fsanitize=address,undefined)
+add_test(NAME absl-adapter COMMAND absl_adapter_test)
 add_test(NAME trap-elision COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_trap_elision.py $<TARGET_FILE:still>)
 add_test(NAME contract-soundness COMMAND ${Python3_EXECUTABLE}

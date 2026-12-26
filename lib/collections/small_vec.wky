@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky collections.small_vec — inline-buffer + spill vector backed by Abseil absl::InlinedVector
+// (isolated C++17 archive member; stores 128 bytes = 8 x 16B aligned slots inline inside the
+// pinned handle before spilling to AllocCtx).
+import "contracts.wky";
+
+extern "c" fn i32 wky_absl_small_vec_create(void* ctx, u64 elem_size, void** out_vec);
+extern "c" fn i32 wky_absl_small_vec_destroy(void* v, void* ctx);
+extern "c" fn u64 wky_absl_small_vec_len(void* v);
+extern "c" fn u64 wky_absl_small_vec_cap(void* v);
+extern "c" fn i32 wky_absl_small_vec_is_spilled(void* v);
+extern "c" fn i32 wky_absl_small_vec_reserve(void* v, void* ctx, u64 total_elems);
+extern "c" fn i32 wky_absl_small_vec_push(void* v, void* ctx, void* elem);
+extern "c" fn i32 wky_absl_small_vec_get(void* v, u64 idx, void* out_elem);
+extern "c" fn i32 wky_absl_small_vec_set(void* v, u64 idx, void* elem);
+extern "c" fn i32 wky_absl_small_vec_pop(void* v, void* out_elem);
+extern "c" fn void wky_absl_small_vec_clear(void* v);
+
+pub unique struct SmallVec<T> {
+    pub u64 handle;
+    pub u64 provider_id;
+}
+
+pub fn<T> result<SmallVec<T>, MapErr> small_vec_new(mut AllocCtx ctx, T sample) {
+    u64 esz = (u64)sizeof(sample);
+    unsafe {
+        void* v = 0;
+        i32 rc = wky_absl_small_vec_create((void*)ctx.handle, esz, &v);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(SmallVec<T>{handle: (u64)v, provider_id: ctx.provider_id});
+    }
+}
+
+pub fn<T> u64 small_vec_len(SmallVec<T> sv) {
+    unsafe { return wky_absl_small_vec_len((void*)sv.handle); }
+}
+
+pub fn<T> u64 small_vec_cap(SmallVec<T> sv) {
+    unsafe { return wky_absl_small_vec_cap((void*)sv.handle); }
+}
+
+pub fn<T> bool small_vec_is_spilled(SmallVec<T> sv) {
+    unsafe { return wky_absl_small_vec_is_spilled((void*)sv.handle) != 0; }
+}
+
+pub fn<T> result<i32, MapErr> small_vec_reserve(mut SmallVec<T> sv, mut AllocCtx ctx, u64 total_elems) {
+    if (sv.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_small_vec_reserve((void*)sv.handle, (void*)ctx.handle, total_elems);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn<T> result<i32, MapErr> small_vec_push(mut SmallVec<T> sv, mut AllocCtx ctx, T value) {
+    if (sv.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    T tmp = value;
+    unsafe {
+        i32 rc = wky_absl_small_vec_push((void*)sv.handle, (void*)ctx.handle, (void*)&tmp);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn<T> result<T, MapErr> small_vec_get(SmallVec<T> sv, u64 idx, T zero_val) {
+    T out = zero_val;
+    unsafe {
+        i32 rc = wky_absl_small_vec_get((void*)sv.handle, idx, (void*)&out);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(out);
+    }
+}
+
+pub fn<T> result<i32, MapErr> small_vec_set(mut SmallVec<T> sv, u64 idx, T value) {
+    T tmp = value;
+    unsafe {
+        i32 rc = wky_absl_small_vec_set((void*)sv.handle, idx, (void*)&tmp);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn<T> result<T, MapErr> small_vec_pop(mut SmallVec<T> sv, T zero_val) {
+    T out = zero_val;
+    unsafe {
+        i32 rc = wky_absl_small_vec_pop((void*)sv.handle, (void*)&out);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(out);
+    }
+}
+
+pub fn<T> void small_vec_clear(mut SmallVec<T> sv) {
+    unsafe { wky_absl_small_vec_clear((void*)sv.handle); }
+}
+
+pub fn<T> result<i32, MapErr> small_vec_destroy(take SmallVec<T> sv, mut AllocCtx ctx) {
+    if (sv.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_absl_small_vec_destroy((void*)sv.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}

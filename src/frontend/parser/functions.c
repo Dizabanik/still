@@ -477,9 +477,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 
     char **parameters = NULL;
     int parameter_count = 0;
-    if (!prefix && parser_keyword(p, "generic")) {
+    if (!prefix && p->cur.type == TOK_LANGLE) {
         parser_advance(p);
-        parser_consume(p, TOK_LPAREN, "Expected '(' after generic");
         parameters = arena_alloc(p->arena, 8 * sizeof(*parameters));
         do {
             if (p->cur.type == TOK_COMMA) parser_advance(p);
@@ -493,7 +492,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
                 if (!strcmp(parameters[i], name)) parser_report_error_code(p, STILL_E_SCOPE, "duplicate type parameter '%s'", name);
             parameters[parameter_count++] = name;
         } while (!p->had_error && p->cur.type == TOK_COMMA);
-        parser_consume(p, TOK_RPAREN, "Expected ')' after generic parameters");
+        parser_consume_type_end(p);
         p->type_parameters = parameters;
         p->type_parameter_count = parameter_count;
     }
@@ -682,7 +681,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		arg->data_type = arg_type;
 		*args_tail = arg;
 		args_tail = &arg->next;
-		/* Optional parameter-inline `holds(src1, src2)` (e.g., `mut vec(TokenView) out holds(src)`). */
+		/* Optional parameter-inline `holds(src1, src2)` (e.g., `mut vec<TokenView> out holds(src)`). */
 		if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "holds") &&
 		    lexer_peek(p->lexer).type == TOK_LPAREN) {
 			parser_advance(p);

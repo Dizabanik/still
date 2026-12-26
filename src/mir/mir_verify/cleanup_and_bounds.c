@@ -83,7 +83,7 @@ void check_cleanup_storage(const MirModule *m, const MirType *type, uint32_t lin
                                   const char *name, MirDiagList *diags) {
     if (has_untracked_cleanup_storage(m, type, 0))
         mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, name,
-                     "this storage cannot track destruction of its elements", "use vec(T) or an inline array");
+                     "this storage cannot track destruction of its elements", "use vec<T> or an inline array");
 }
 
 void check_cleanup_partial_move(const MirModule *m, const MirFunc *fn, const MirPath *path,

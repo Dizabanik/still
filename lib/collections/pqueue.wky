@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky collections.pqueue — native generic binary heap PQueue<T> over AllocVec<T>.
+// Supports both default min-heap (via `<`) and custom comparator `before(self, left, right)`.
+// Allocation failure on reserve/push leaves the heap and multiset completely unchanged.
+import "../alloc/allocator.wky";
+import "../alloc/vec_buf.wky";
+
+pub struct pq_min_order<T> {}
+
+impl<T> pq_min_order<T> {
+    pub fn bool before(self, T left, T right) { return left < right; }
+}
+
+pub unique struct PQueue<T> {
+    pub AllocVec<T> buf;
+}
+
+impl<T> PQueue<T> {
+    pub fn PQueue<T> new(u64 provider_id) {
+        return PQueue<T>{buf: AllocVec<T>.new(provider_id)};
+    }
+}
+
+pub fn<T> u64 pqueue_len(PQueue<T> pq) {
+    return pq.buf.len;
+}
+
+pub fn<T> result<i32, AllocErr> pqueue_reserve(
+    mut PQueue<T> pq, u64 additional, mut CountingFailAdapter ad
+) {
+    return alloc_vec_reserve(mut pq.buf, additional, mut ad);
+}
+
+pub fn<T> result<T, AllocErr> pqueue_peek(PQueue<T> pq) {
+    return alloc_vec_get(pq.buf, 0);
+}
+
+pub fn<T, C> result<i32, AllocErr> pqueue_push_by(
+    mut PQueue<T> pq, T value, C order, mut CountingFailAdapter ad
+) {
+    match alloc_vec_reserve(mut pq.buf, 1, mut ad) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    u64 idx = pq.buf.len;
+    unsafe {
+        T* data = (T*)pq.buf.ptr_addr;
+        data[idx] = value;
+        pq.buf.len = idx + 1;
+        while (idx > 0) {
+            u64 parent = (idx - 1) / 2;
+            if (!order.before(data[idx], data[parent])) { break; }
+            T tmp = data[parent];
+            data[parent] = data[idx];
+            data[idx] = tmp;
+            idx = parent;
+        }
+    }
+    return ok(0);
+}
+
+pub fn<T, C> result<T, AllocErr> pqueue_pop_by(mut PQueue<T> pq, C order) {
+    if (pq.buf.len == 0 || pq.buf.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+    unsafe {
+        T* data = (T*)pq.buf.ptr_addr;
+        T top = data[0];
+        u64 last_idx = pq.buf.len - 1;
+        pq.buf.len = last_idx;
+        if (last_idx > 0) {
+            T moved = data[last_idx];
+            u64 root = 0;
+            while (root < last_idx / 2) {
+                u64 child = 2 * root + 1;
+                if (child + 1 < last_idx && order.before(data[child + 1], data[child])) {
+                    child += 1;
+                }
+                if (!order.before(data[child], moved)) { break; }
+                data[root] = data[child];
+                root = child;
+            }
+            data[root] = moved;
+        }
+        return ok(top);
+    }
+}
+
+pub fn<T> result<i32, AllocErr> pqueue_push(
+    mut PQueue<T> pq, T value, mut CountingFailAdapter ad
+) {
+    return pqueue_push_by(mut pq, value, pq_min_order<T>{}, mut ad);
+}
+
+pub fn<T> result<T, AllocErr> pqueue_pop(mut PQueue<T> pq) {
+    return pqueue_pop_by(mut pq, pq_min_order<T>{});
+}
+
+pub fn<T> void pqueue_destroy(take PQueue<T> pq, mut CountingFailAdapter ad) {
+    alloc_vec_destroy(take pq.buf, mut ad);
+}

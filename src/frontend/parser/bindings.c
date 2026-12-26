@@ -239,9 +239,8 @@ static int parser_generic_type_decl_follows(Parser *p, TokenType opening) {
 			Token after = lexer_next(&look);
 			// Named struct instances share parse_type's postfix handling.
 			return after.type == TOK_IDENTIFIER ||
-				(opening == TOK_LPAREN &&
-				 (after.type == TOK_STAR || after.type == TOK_AMP || after.type == TOK_LBRACKET ||
-				  (after.type == TOK_COLON && lexer_peek(&look).type == TOK_COLON)));
+				after.type == TOK_STAR || after.type == TOK_AMP || after.type == TOK_LBRACKET ||
+				(after.type == TOK_COLON && lexer_peek(&look).type == TOK_COLON);
 		}
 	}
 }
@@ -302,15 +301,15 @@ int parser_is_c_style_declaration(Parser *p) {
 		(!strcmp(p->cur.text, "owner") || !strcmp(p->cur.text, "ref") ||
 		 !strcmp(p->cur.text, "Heap") ||
 		 !strcmp(p->cur.text, "Shared") || !strcmp(p->cur.text, "AtomicShared") ||
-		 !strcmp(p->cur.text, "Secret") ||
+		 !strcmp(p->cur.text, "Secret") || !strcmp(p->cur.text, "vec") ||
+		 !strcmp(p->cur.text, "seq") ||
 		 !strcmp(p->cur.text, "chan") || !strcmp(p->cur.text,"dyn") || !strcmp(p->cur.text,"view") ||
 		 !strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result") || !strcmp(p->cur.text,"callback")))
 		return parser_generic_type_decl_follows(p, TOK_LANGLE);
-	if (next.type == TOK_LPAREN) {
-		if (!strcmp(p->cur.text, "vec")) return parser_generic_type_decl_follows(p, TOK_LPAREN);
+	if (next.type == TOK_LANGLE) {
 		for (int i = 0; i < p->generic_struct_count; i++)
 			if (!strcmp(p->generic_structs[i].name, p->cur.text))
-				return parser_generic_type_decl_follows(p, TOK_LPAREN);
+				return parser_generic_type_decl_follows(p, TOK_LANGLE);
 	}
 	if (next.type == TOK_LBRACKET) {
 		Lexer look = *p->lexer;

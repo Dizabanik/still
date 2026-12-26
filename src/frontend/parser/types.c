@@ -1,7 +1,6 @@
 #include "internal.h"
 
 static long parser_array_len(Parser *p);
-static void parser_consume_type_end(Parser *p);
 static int parser_type_is_signed_k(Type *t);
 
 // Array length in `[N]T`: a literal or a const identifier. Const lookup
@@ -42,7 +41,7 @@ static long parser_array_len(Parser *p) {
 	return 0;
 }
 
-static void parser_consume_type_end(Parser *p) {
+void parser_consume_type_end(Parser *p) {
 	// A closing generic delimiter may share a lexer token with the next
 	// delimiter or assignment: owner<ref<T>> and owner<T>=own(...).
 	if (p->cur.type == TOK_SHR || p->cur.type == TOK_REQ) {
@@ -153,12 +152,12 @@ Type *parser_type(Parser *p) {
 		return t;
 	}
 	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }
-	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "vec") && lexer_peek(p->lexer).type == TOK_LPAREN) {
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "vec") && lexer_peek(p->lexer).type == TOK_LANGLE) {
 		t->kind = TYPE_VEC;
 		parser_advance(p);
 		parser_advance(p);
 		t->inner = parser_type(p);
-		parser_consume(p, TOK_RPAREN, "Expected ')' after vec element type");
+		parser_consume_type_end(p);
 		goto handle_type_postfix;
 	}
 	if (tok == TOK_IDENTIFIER &&
@@ -285,12 +284,13 @@ Type *parser_type(Parser *p) {
 	} else if (tok == TOK_IDENTIFIER) {
 		char *sname = p->cur.text;
         int parameter = parser_type_parameter_index(p, sname);
-        if (lexer_peek(p->lexer).type == TOK_LPAREN) {
+        if (lexer_peek(p->lexer).type == TOK_LANGLE) {
 			parser_advance(p); // 'Pair'
-			parser_consume(p, TOK_LPAREN, "Expected '(' after generic struct name");
+			parser_consume(p, TOK_LANGLE, "Expected '<' after generic struct name");
 			Type *concretes[8];
 			int concrete_count = 0;
-			while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+			while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
+			       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
 				if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
 				concretes[concrete_count++] = parser_type(p);
 				if (p->cur.type == TOK_COMMA) {
@@ -299,7 +299,7 @@ Type *parser_type(Parser *p) {
 					break;
 				}
 			}
-			parser_consume(p, TOK_RPAREN, "Expected ')' after generic type argument(s)");
+			parser_consume_type_end(p);
             *t = *parser_apply_type(p, sname, concretes, concrete_count);
             goto handle_type_postfix;
         } else if (parameter >= 0) {

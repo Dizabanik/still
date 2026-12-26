@@ -43,12 +43,12 @@ import "binding.wky";
 @c_abi pub fn i64 triple(i64 value) { return value * 3; }
 @c_abi pub fn f64 half() { return 0.5; }
 @c_abi pub unsafe fn i64 read_item(Item* item) { return item.value + 7; }
-struct Holder(T) { callback<T, T> call; }
+struct Holder<T> { callback<T, T> call; }
 Item stored = {value:42};
 fn main() {
     let tripler = &triple;
     callback<i64, i64> f = tripler;
-    Holder(i64) held = {call:tripler};
+    Holder<i64> held = {call:tripler};
     if (f == 0) { return 1; }
     unsafe {
         let picked = c_choose();

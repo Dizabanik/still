@@ -194,7 +194,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ("@boundary\n@abort_on_oom\npub fn f() -> void {}\n", "@abort_on_oom"),
             ("@experiment(expires = \"2020-01-01\")\npub fn f() -> void {}\n", "expired on 2020-01-01"),
             ("@boundary\n@effects(alloc)\npub fn f() -> owner<u8> { return own(4); }\n", "@fallible_alloc"),
-            ("@boundary\npub fn f() -> void { vec(u8) v = vec_new(); }\n", "@effects(pure)"),
+            ("@boundary\npub fn f() -> void { vec<u8> v = vec_new(); }\n", "@effects(pure)"),
         ]
         for idx, (src, needle) in enumerate(strict_cases):
             r = run_still(["--strict-cert", "--today", "2026-12-19", "c.wky"], tmp, {"c.wky": src})
@@ -994,7 +994,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
                 "fallible_vec_push.wky": (
                     "@boundary\n@effects(alloc)\n@fallible_alloc\n"
                     "pub fn f(i32 x) -> void {\n"
-                    "    vec(i32) v = vec_new();\n"
+                    "    vec<i32> v = vec_new();\n"
                     "    vec_push(v, x);\n"
                     "}\n"
                 )
@@ -1006,10 +1006,10 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ["--check-mir", "fallible_vec_push_trans.wky"], tmp,
             {
                 "fallible_vec_push_trans.wky": (
-                    "fn helper_push(mut vec(i32) v, i32 x) -> void { vec_push(v, x); }\n"
+                    "fn helper_push(mut vec<i32> v, i32 x) -> void { vec_push(v, x); }\n"
                     "@boundary\n@effects(alloc)\n@fallible_alloc\n"
                     "pub fn f(i32 x) -> void {\n"
-                    "    vec(i32) v = vec_new();\n"
+                    "    vec<i32> v = vec_new();\n"
                     "    helper_push(mut v, x);\n"
                     "}\n"
                 )
@@ -1036,7 +1036,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
                 "fallible_unchecked_reserve.wky": (
                     "@boundary\n@effects(alloc)\n@fallible_alloc\n"
                     "pub fn f(i64 n) -> void {\n"
-                    "    vec(i32) v = vec_new();\n"
+                    "    vec<i32> v = vec_new();\n"
                     "    vec_reserve(v, n);\n"
                     "}\n"
                 )
@@ -1050,7 +1050,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             "@effects(alloc)\n@fallible_alloc\n"
             "pub fn i32 try_grow(i64 req, mut i32 cleaned) {\n"
             "    errdefer { cleaned = cleaned + 1; }\n"
-            "    vec(i32) v = vec_new();\n"
+            "    vec<i32> v = vec_new();\n"
             "    bool ok = vec_try_reserve(v, req);\n"
             "    if (!ok) { return Err(1); }\n"
             "    return 0;\n"

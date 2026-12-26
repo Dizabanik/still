@@ -35,6 +35,88 @@ pub fn result<u64, NumericErr> checked_byte_count(u64 count, u64 elem_size) {
     return checked_mul_u64(count, elem_size);
 }
 
+@noalloc
+pub fn result<u64, NumericErr> checked_next_power_of_two_u64(u64 x) {
+    if (x <= 1) { return ok(1); }
+    u64 max_pow2 = 9223372036854775808;
+    if (x > max_pow2) { return err(NumericErr.Overflow); }
+    u64 p = 1;
+    while (p < x) { p = p * 2; }
+    return ok(p);
+}
+
+@noalloc
+pub fn result<u64, NumericErr> align_down_u64(u64 val, u64 align) {
+    if (align == 0 || (align & (align - 1)) != 0) { return err(NumericErr.InvalidAlignment); }
+    return ok(val & (~(align - 1)));
+}
+
+@noalloc
+pub fn u64 sat_add_u64(u64 a, u64 b) {
+    u64 max_u64 = 18446744073709551615;
+    return a > max_u64 - b ? max_u64 : a + b;
+}
+
+@noalloc
+pub fn u64 sat_sub_u64(u64 a, u64 b) {
+    return a < b ? 0 : a - b;
+}
+
+@noalloc
+pub fn u64 wrap_add_u64(u64 a, u64 b) {
+    u64 max_u64 = 18446744073709551615;
+    if (a > max_u64 - b) { return a - (max_u64 - b) - 1; }
+    return a + b;
+}
+
+@noalloc
+pub fn u64 wrap_sub_u64(u64 a, u64 b) {
+    u64 max_u64 = 18446744073709551615;
+    if (a < b) { return (max_u64 - (b - a)) + 1; }
+    return a - b;
+}
+
+@noalloc
+pub fn u64 wrap_mul_u64(u64 a, u64 b) {
+    u64 a_lo = a & 0xFFFFFFFF;
+    u64 a_hi = a >> 32;
+    u64 b_lo = b & 0xFFFFFFFF;
+    u64 b_hi = b >> 32;
+    u64 lo = a_lo * b_lo;
+    u64 cross = wrap_add_u64(a_hi * b_lo, a_lo * b_hi);
+    return wrap_add_u64(lo, (cross & 0xFFFFFFFF) << 32);
+}
+
+@noalloc
+pub fn u64 midpoint_u64(u64 a, u64 b) {
+    return a <= b ? a + (b - a) / 2 : b + (a - b) / 2;
+}
+
+@noalloc
+pub fn u64 clamp_u64(u64 x, u64 lo, u64 hi) {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+@noalloc
+pub fn i64 sign_i64(i64 x) {
+    if (x < 0) { return -1; }
+    if (x > 0) { return 1; }
+    return 0;
+}
+
+@noalloc
+pub fn result<i64, NumericErr> floor_div_i64(i64 a, i64 b) {
+    i64 min_i64 = (-9223372036854775807) - 1;
+    if (b == 0) { return err(NumericErr.DivByZero); }
+    if (a == min_i64 && b == -1) { return err(NumericErr.Overflow); }
+    i64 q = a / b;
+    i64 r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) { q = q - 1; }
+    return ok(q);
+}
+
 // Exact ceiling division: ceil(num / den), never overflows num + den - 1.
 @noalloc
 pub fn result<u64, NumericErr> ceil_div_u64(u64 num, u64 den) {

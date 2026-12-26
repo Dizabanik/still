@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky collections.set — production hash sets backed by Kama (C11, per-type archive members).
+// Zero-copy slice key forwarding (`key.data`): handles arbitrary byte lengths up to UINT32_MAX.
+import "contracts.wky";
+
+extern "c" fn i32 wky_kama_u64_set_create(void* ctx, u64 initial_entries, u64 seed, void** out_set);
+extern "c" fn i32 wky_kama_u64_set_destroy(void* st, void* ctx);
+extern "c" fn u64 wky_kama_u64_set_count(void* st);
+extern "c" fn i32 wky_kama_u64_set_reserve(void* st, void* ctx, u64 entries);
+extern "c" fn i32 wky_kama_u64_set_clear(void* st, void* ctx);
+extern "c" fn i32 wky_kama_u64_set_insert(void* st, void* ctx, u64 key, i32* out_inserted);
+extern "c" fn i32 wky_kama_u64_set_contains(void* st, u64 key);
+extern "c" fn i32 wky_kama_u64_set_delete(void* st, void* ctx, u64 key);
+extern "c" fn i32 wky_kama_u64_set_iter_next(void* st, u64* io_cursor, u64* out_key);
+
+extern "c" fn i32 wky_kama_bytes_set_create(void* ctx, u64 initial_entries, u64 seed, void** out_set);
+extern "c" fn i32 wky_kama_bytes_set_destroy(void* st, void* ctx);
+extern "c" fn u64 wky_kama_bytes_set_count(void* st);
+extern "c" fn i32 wky_kama_bytes_set_reserve(void* st, void* ctx, u64 entries);
+extern "c" fn i32 wky_kama_bytes_set_clear(void* st, void* ctx);
+extern "c" fn i32 wky_kama_bytes_set_insert(void* st, void* ctx, u8* key, u64 key_len, i32* out_inserted);
+extern "c" fn i32 wky_kama_bytes_set_contains(void* st, u8* key, u64 key_len);
+extern "c" fn i32 wky_kama_bytes_set_delete(void* st, void* ctx, u8* key, u64 key_len);
+
+pub unique struct SetU64 {
+    pub u64 handle;
+    pub u64 provider_id;
+}
+
+pub fn result<SetU64, MapErr> set_u64_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) {
+    unsafe {
+        void* st = 0;
+        i32 rc = wky_kama_u64_set_create((void*)ctx.handle, initial_entries, seed, &st);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(SetU64{handle: (u64)st, provider_id: ctx.provider_id});
+    }
+}
+
+pub fn result<bool, MapErr> set_u64_insert(mut SetU64 st, mut AllocCtx ctx, u64 key) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    i32 inserted = 0;
+    unsafe {
+        i32 rc = wky_kama_u64_set_insert((void*)st.handle, (void*)ctx.handle, key, &inserted);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(inserted != 0);
+    }
+}
+
+pub fn bool set_u64_contains(SetU64 st, u64 key) {
+    unsafe { return wky_kama_u64_set_contains((void*)st.handle, key) != 0; }
+}
+
+pub fn result<i32, MapErr> set_u64_delete(mut SetU64 st, mut AllocCtx ctx, u64 key) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_kama_u64_set_delete((void*)st.handle, (void*)ctx.handle, key);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<i32, MapErr> set_u64_reserve(mut SetU64 st, mut AllocCtx ctx, u64 entries) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_kama_u64_set_reserve((void*)st.handle, (void*)ctx.handle, entries);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<i32, MapErr> set_u64_clear(mut SetU64 st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_kama_u64_set_clear((void*)st.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<u64, MapErr> set_u64_iter_next(SetU64 st, mut u64 cursor) {
+    u64 k = 0;
+    unsafe {
+        i32 rc = wky_kama_u64_set_iter_next((void*)st.handle, &cursor, &k);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(k);
+    }
+}
+
+pub fn u64 set_u64_count(SetU64 st) {
+    unsafe { return wky_kama_u64_set_count((void*)st.handle); }
+}
+
+pub fn result<i32, MapErr> set_u64_destroy(take SetU64 st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_kama_u64_set_destroy((void*)st.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+// --- BytesSet (copy_keys=1, KAMA_HASH_FULL, zero-copy key.data for any length up to UINT32_MAX) ---
+pub unique struct BytesSet {
+    pub u64 handle;
+    pub u64 provider_id;
+}
+
+pub fn result<BytesSet, MapErr> bytes_set_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) {
+    unsafe {
+        void* st = 0;
+        i32 rc = wky_kama_bytes_set_create((void*)ctx.handle, initial_entries, seed, &st);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(BytesSet{handle: (u64)st, provider_id: ctx.provider_id});
+    }
+}
+
+pub fn result<bool, MapErr> bytes_set_insert(mut BytesSet st, mut AllocCtx ctx, []u8 key) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    i32 inserted = 0;
+    unsafe {
+        u8* ptr = key.len > 0 ? key.data : (u8*)0;
+        i32 rc = wky_kama_bytes_set_insert((void*)st.handle, (void*)ctx.handle, ptr, (u64)key.len, &inserted);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(inserted != 0);
+    }
+}
+
+pub fn bool bytes_set_contains(BytesSet st, []u8 key) {
+    unsafe {
+        u8* ptr = key.len > 0 ? key.data : (u8*)0;
+        return wky_kama_bytes_set_contains((void*)st.handle, ptr, (u64)key.len) != 0;
+    }
+}
+
+pub fn result<i32, MapErr> bytes_set_delete(mut BytesSet st, mut AllocCtx ctx, []u8 key) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        u8* ptr = key.len > 0 ? key.data : (u8*)0;
+        i32 rc = wky_kama_bytes_set_delete((void*)st.handle, (void*)ctx.handle, ptr, (u64)key.len);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<i32, MapErr> bytes_set_reserve(mut BytesSet st, mut AllocCtx ctx, u64 entries) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_kama_bytes_set_reserve((void*)st.handle, (void*)ctx.handle, entries);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn result<i32, MapErr> bytes_set_clear(mut BytesSet st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_kama_bytes_set_clear((void*)st.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn u64 bytes_set_count(BytesSet st) {
+    unsafe { return wky_kama_bytes_set_count((void*)st.handle); }
+}
+
+pub fn result<i32, MapErr> bytes_set_destroy(take BytesSet st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+    unsafe {
+        i32 rc = wky_kama_bytes_set_destroy((void*)st.handle, (void*)ctx.handle);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub fn generic(T) option<T> std_vec_pop(mut vec(T) values) {
+pub fn<T> option<T> std_vec_pop(mut vec<T> values) {
     if (values.len == 0) { return none(); }
     return some(vec_pop(values));
 }
 
-pub fn generic(T) option<ref<T>> std_vec_get(vec(T) values, i64 index) from(values) {
+pub fn<T> option<ref<T>> std_vec_get(vec<T> values, i64 index) from(values) {
     if (index < 0 || index >= values.len) { return none(); }
     return some(read_ref(values[index]));
 }

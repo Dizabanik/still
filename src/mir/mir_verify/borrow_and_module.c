@@ -343,7 +343,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          "raw pointer type is forbidden inside @boundary/@secret/--strict-cert outside `unsafe`", NULL);
         } else if (lt->kind == MIR_TY_VEC && type_has_mut_view(m, lt->inner, 0)) {
             mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, (uint32_t)fn->locals[i].decl_line, fn->name,
-                         "vec(mut Elem) is forbidden; `view` containers are strictly read-only",
+                         "vec<mut Elem> is forbidden; `view` containers are strictly read-only",
                          "store indices or use `with (mut v[i] as e)` / `v.pair(i, j)`");
         } else if (lt->kind == MIR_TY_HEAP && lt->inner && !mir_type_is_copy(m, lt->inner)) {
             mir_diag_add(diags, MIR_ERR_OWNERSHIP, (uint32_t)fn->locals[i].decl_line, fn->name,
