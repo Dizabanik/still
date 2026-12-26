@@ -301,10 +301,47 @@ LLVMTypeRef enum_payload_type(MirCodegen *cg, const MirEnumVariant *variant) {
     return LLVMStructTypeInContext(cg->ctx, fields, variant->payload_count, 0);
 }
 
+LLVMValueRef emit_torch_retain(MirCodegen *cg, LLVMValueRef ptr_val, const MirType *ty) {
+    if (!ty || !mir_type_is_torch_handle(ty)) return ptr_val;
+    const char *nm = (ty->kind == MIR_TY_TENSOR) ? "wky_tensor_retain"
+                   : (ty->kind == MIR_TY_NN_MODULE) ? "wky_module_retain"
+                   : (ty->kind == MIR_TY_OPTIM) ? "wky_optim_retain"
+                   : "wky_dataloader_retain";
+    LLVMValueRef fn = LLVMGetNamedFunction(cg->mod, nm);
+    if (!fn) {
+        LLVMTypeRef ft = LLVMFunctionType(cg->ptr_ty, &cg->ptr_ty, 1, 0);
+        fn = LLVMAddFunction(cg->mod, nm, ft);
+    }
+    return LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(fn), fn, &ptr_val, 1, "tret");
+}
+
+void emit_torch_free(MirCodegen *cg, LLVMValueRef ptr_val, const MirType *ty) {
+    if (!ty || !mir_type_is_torch_handle(ty)) return;
+    const char *nm = (ty->kind == MIR_TY_TENSOR) ? "wky_tensor_free"
+                   : (ty->kind == MIR_TY_NN_MODULE) ? "wky_module_free"
+                   : (ty->kind == MIR_TY_OPTIM) ? "wky_optim_free"
+                   : "wky_dataloader_free";
+    LLVMValueRef fn = LLVMGetNamedFunction(cg->mod, nm);
+    if (!fn) {
+        LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), &cg->ptr_ty, 1, 0);
+        fn = LLVMAddFunction(cg->mod, nm, ft);
+    }
+    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(fn), fn, &ptr_val, 1, "");
+}
+
 void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
                             LLVMValueRef addr, const MirType *ty, unsigned depth) {
     if (!ty || depth > 32) return;
     switch (ty->kind) {
+    case MIR_TY_TENSOR:
+    case MIR_TY_NN_MODULE:
+    case MIR_TY_OPTIM:
+    case MIR_TY_DATALOADER: {
+        LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "tdrop_p");
+        emit_torch_free(cg, p, ty);
+        LLVMBuildStore(cg->builder, LLVMConstNull(cg->ptr_ty), addr);
+        break;
+    }
     case MIR_TY_OWNER:
     case MIR_TY_HEAP: {
         LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "drop_p");

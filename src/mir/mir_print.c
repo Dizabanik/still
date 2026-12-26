@@ -219,6 +219,14 @@ static void print_type(Buf *b, const MirType *t) {
         print_type(b, t->inner); buf_printf(b, "x%llu", (unsigned long long)t->array_len); break;
     case MIR_TY_SIMD_MASK:
         buf_printf(b, "mask%llu", (unsigned long long)t->array_len); break;
+    case MIR_TY_TENSOR:
+        buf_printf(b, "tensor"); break;
+    case MIR_TY_NN_MODULE:
+        buf_printf(b, "nn_module<%s>", t->name ? t->name : "?"); break;
+    case MIR_TY_OPTIM:
+        buf_printf(b, "optim"); break;
+    case MIR_TY_DATALOADER:
+        buf_printf(b, "dataloader"); break;
     case MIR_TY_OPTION:
         buf_printf(b, "option<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_RESULT:

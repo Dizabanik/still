@@ -174,6 +174,23 @@ ASTNode *parser_primary(Parser *p) {
 	} else if (p->cur.type == TOK_GRIND) {
 		parser_advance(p);
 		return parser_grind(p);
+	} else if (p->cur.type == TOK_LBRACKET) {
+		/* Python-style list literal `[a, b, c]` (e.g. `torch.tensor([[1.0, 2.0], [3.0, 4.0]])`). */
+		n->type = NODE_STRUCT_LITERAL;
+		n->module_name = p->cur_module;
+		n->data.struct_lit.items = NULL;
+		parser_advance(p); /* '[' */
+		StructInitItem **itail = &n->data.struct_lit.items;
+		while (!p->had_error && p->cur.type != TOK_RBRACKET && p->cur.type != TOK_EOF) {
+			StructInitItem *it = arena_alloc(p->arena, sizeof(*it));
+			it->value = parser_expr(p);
+			*itail = it;
+			itail = &it->next;
+			if (p->cur.type == TOK_COMMA) parser_advance(p);
+			else break;
+		}
+		parser_consume(p, TOK_RBRACKET, "Expected ']' after list literal");
+		return n;
 	} else if (p->cur.type == TOK_LBRACE) {
 		// A '{' directly after '=' (or ',' / '(' / ':' / a cast type) can
 		// only be an array/struct literal -- statement blocks never appear

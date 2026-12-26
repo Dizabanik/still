@@ -33,6 +33,22 @@ static int is_loop_clause_kw(const char *s) {
 static void parser_parse_loop_contracts(Parser *p, const char **inv_out, const char **dec_out,
                                         int allow_bare) {
 		while (!p->had_error) {
+			if (p->cur.type == TOK_AT) {
+				Token nx = lexer_peek(p->lexer);
+				if (nx.type == TOK_IDENTIFIER && nx.text &&
+				    (!strcmp(nx.text, "invariant") || !strcmp(nx.text, "decreases"))) {
+					parser_advance(p);
+					const char *kw = p->cur.text;
+					parser_advance(p);
+					char *expr = parser_capture_attr_expr(p);
+					if (!strcmp(kw, "invariant"))
+						*inv_out = parser_conjoin_expr(p->arena, *inv_out, expr);
+					else if (expr && *expr)
+						*dec_out = expr;
+					continue;
+				}
+				break;
+			}
 			if (p->cur.type == TOK_ATTRIBUTE) {
 				if (p->cur.text && !strcmp(p->cur.text, "invariant")) {
 					parser_advance(p);
@@ -139,50 +155,84 @@ ASTNode *parser_for_statement(Parser *p) {
 			if (p->cur.type != TOK_IN && parser_is_type_token(p->cur.type)) {
 				Lexer la = *p->lexer;
 				Token nxt = lexer_next(&la);
-				if (nxt.type != TOK_IN) {
+				if (nxt.type != TOK_IN && nxt.type != TOK_COMMA) {
 					iter_type = parser_type(p);
 				}
 			}
 			char *iter = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Expected loop variable name");
-			// Tail-safe SIMD loop: `for (u8xN chunk, live in text) { ... }`
-			if (p->cur.type == TOK_COMMA && iter_type && iter_type->kind == TYPE_SIMD) {
+			// `for (x, y in data)` dataloader iteration or tail-safe SIMD loop `for (u8xN chunk, live in text)`
+			if (p->cur.type == TOK_COMMA) {
+				if (iter_type && iter_type->kind == TYPE_SIMD) {
+					parser_advance(p);
+					char *live_name = p->cur.text;
+					parser_consume(p, TOK_IDENTIFIER, "Expected live mask variable name after ','");
+					parser_consume(p, TOK_IN, "Expected 'in'");
+					ASTNode *src_expr = parser_expr(p);
+					if (has_paren)
+						parser_consume(p, TOK_RPAREN, "Expected ')'");
+					int outer_decls = p->decl_count;
+					ASTNode *chunk_decl = arena_alloc(p->arena, sizeof(ASTNode));
+					chunk_decl->type = NODE_VAR_DECL;
+					chunk_decl->data.var_decl.name = iter;
+					chunk_decl->data_type = iter_type;
+					ASTNode *live_decl = arena_alloc(p->arena, sizeof(ASTNode));
+					live_decl->type = NODE_VAR_DECL;
+					live_decl->data.var_decl.name = live_name;
+					live_decl->data_type = parser_simd_make_type(p, TYPE_BOOL, iter_type->array_len, iter_type->is_native_simd, 1);
+					if (PARSER_GROW(p, decls, p->decl_count + 2)) {
+						p->decls[p->decl_count].name = iter;
+						p->decls[p->decl_count].node = chunk_decl;
+						p->decl_count++;
+						p->decls[p->decl_count].name = live_name;
+						p->decls[p->decl_count].node = live_decl;
+						p->decl_count++;
+					}
+					const char *inv_expr = NULL, *dec_expr = NULL;
+					ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
+					p->decl_count = outer_decls;
+					ASTNode *fs = arena_alloc(p->arena, sizeof(ASTNode));
+					fs->type = NODE_FOR_SIMD;
+					fs->line = p->prev.line;
+					fs->data.for_simd.vec_type = iter_type;
+					fs->data.for_simd.chunk_name = iter;
+					fs->data.for_simd.live_name = live_name;
+					fs->data.for_simd.src_expr = src_expr;
+					fs->data.for_simd.body = body;
+					return fs;
+				}
 				parser_advance(p);
-				char *live_name = p->cur.text;
-				parser_consume(p, TOK_IDENTIFIER, "Expected live mask variable name after ','");
+				char *var_y = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected second loop variable name after ','");
 				parser_consume(p, TOK_IN, "Expected 'in'");
-				ASTNode *src_expr = parser_expr(p);
+				ASTNode *loader_expr = parser_expr(p);
 				if (has_paren)
 					parser_consume(p, TOK_RPAREN, "Expected ')'");
+				p->uses_torch = 1;
 				int outer_decls = p->decl_count;
-				ASTNode *chunk_decl = arena_alloc(p->arena, sizeof(ASTNode));
-				chunk_decl->type = NODE_VAR_DECL;
-				chunk_decl->data.var_decl.name = iter;
-				chunk_decl->data_type = iter_type;
-				ASTNode *live_decl = arena_alloc(p->arena, sizeof(ASTNode));
-				live_decl->type = NODE_VAR_DECL;
-				live_decl->data.var_decl.name = live_name;
-				live_decl->data_type = parser_simd_make_type(p, TYPE_BOOL, iter_type->array_len, iter_type->is_native_simd, 1);
+				ASTNode *dx = arena_alloc(p->arena, sizeof(ASTNode));
+				dx->type = NODE_VAR_DECL;
+				dx->data.var_decl.name = iter;
+				dx->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+				ASTNode *dy = arena_alloc(p->arena, sizeof(ASTNode));
+				dy->type = NODE_VAR_DECL;
+				dy->data.var_decl.name = var_y;
+				dy->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
 				if (PARSER_GROW(p, decls, p->decl_count + 2)) {
-					p->decls[p->decl_count].name = iter;
-					p->decls[p->decl_count].node = chunk_decl;
-					p->decl_count++;
-					p->decls[p->decl_count].name = live_name;
-					p->decls[p->decl_count].node = live_decl;
-					p->decl_count++;
+					p->decls[p->decl_count++] = (ParserDeclaration){ iter, dx };
+					p->decls[p->decl_count++] = (ParserDeclaration){ var_y, dy };
 				}
 				const char *inv_expr = NULL, *dec_expr = NULL;
 				ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
 				p->decl_count = outer_decls;
-				ASTNode *fs = arena_alloc(p->arena, sizeof(ASTNode));
-				fs->type = NODE_FOR_SIMD;
-				fs->line = p->prev.line;
-				fs->data.for_simd.vec_type = iter_type;
-				fs->data.for_simd.chunk_name = iter;
-				fs->data.for_simd.live_name = live_name;
-				fs->data.for_simd.src_expr = src_expr;
-				fs->data.for_simd.body = body;
-				return fs;
+				ASTNode *fd = arena_alloc(p->arena, sizeof(ASTNode));
+				fd->type = NODE_FOR_DATA;
+				fd->line = p->prev.line;
+				fd->data.for_data.var_x = iter;
+				fd->data.for_data.var_y = var_y;
+				fd->data.for_data.loader = loader_expr;
+				fd->data.for_data.body = body;
+				return fd;
 			}
 			parser_consume(p, TOK_IN, "Expected 'in'");
 			int coll_mode = 0;

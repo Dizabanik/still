@@ -43,6 +43,8 @@ int emit_checked_entry_wrapper(MirCodegen *cg, const MirFunc *fn, LLVMValueRef p
                                       char *err_buf, size_t err_cap);
 void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
                             LLVMValueRef addr, const MirType *ty, unsigned depth);
+LLVMValueRef emit_torch_retain(MirCodegen *cg, LLVMValueRef ptr_val, const MirType *ty);
+void emit_torch_free(MirCodegen *cg, LLVMValueRef ptr_val, const MirType *ty);
 void emit_main_wrapper(MirCodegen *cg, const MirFunc *fn);
 LLVMValueRef emit_numeric_conversion(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef value,
                                              const MirType *from, const MirType *to, int policy);

@@ -109,6 +109,14 @@ int main(int argc, char **argv) {
                    (argv[i][2] || (i+1<argc && argv[i+1][0]!='-'))) {
             link_flags[link_flag_count++]=argv[i];
             if (!argv[i][2]) link_flags[link_flag_count++]=argv[++i];
+        } else if (strcmp(argv[i], "--torch-ldflags") == 0) {
+#if defined(WKY_TORCH_AVAILABLE) && WKY_TORCH_AVAILABLE
+            printf("-L%s -lwky_torch -Wl,-rpath,%s\n", WKY_TORCH_BUILD_DIR, WKY_TORCH_BUILD_DIR);
+            return 0;
+#else
+            fprintf(stderr, "still: built without LibTorch support (rebuild with -DSTILL_WITH_TORCH=ON)\n");
+            return 1;
+#endif
         } else if (strcmp(argv[i], "--shared") == 0) {
             shared=1;
         } else if (strcmp(argv[i], "--static-library") == 0) {
@@ -1356,9 +1364,28 @@ int main(int argc, char **argv) {
 	}
 
 	const char *link_obj = obj_for_compiler ? obj_for_compiler : "output.o";
+	char *eff_flags[argc + 4];
+	int eff_flag_count = link_flag_count;
+	for (int fi = 0; fi < link_flag_count; ++fi) eff_flags[fi] = link_flags[fi];
+	char torch_L[512], torch_rpath[512];
+	if (mir->uses_torch && !archive) {
+#if defined(WKY_TORCH_AVAILABLE) && WKY_TORCH_AVAILABLE
+		snprintf(torch_L, sizeof(torch_L), "-L%s", WKY_TORCH_BUILD_DIR);
+		snprintf(torch_rpath, sizeof(torch_rpath), "-Wl,-rpath,%s", WKY_TORCH_BUILD_DIR);
+		eff_flags[eff_flag_count++] = torch_L;
+		eff_flags[eff_flag_count++] = "-lwky_torch";
+		eff_flags[eff_flag_count++] = torch_rpath;
+#else
+		fprintf(stderr, "still: program uses PyTorch, but still was built without LibTorch support\n");
+		if (temp_obj_path) { unlink(temp_obj_path); rmdir(temp_dir_buf); }
+		free(expanded);
+		arena_free(&a);
+		return 1;
+#endif
+	}
 	int rc = archive ? archive_object(link_obj,out_name) :
         link_object(link_obj,out_name,enable_lto,pgo_gen!=NULL,target_triple,
-                    link_inputs,link_input_count,link_flags,link_flag_count,link_cxx,shared);
+                    link_inputs,link_input_count,eff_flags,eff_flag_count,link_cxx,shared);
 	if (temp_obj_path) {
 		unlink(temp_obj_path);
 		rmdir(temp_dir_buf);

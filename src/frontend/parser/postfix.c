@@ -207,6 +207,19 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				}
 			}
 			if (p->cur.type != TOK_LPAREN) member = parser_field_access(p, member);
+			if (p->cur.type == TOK_LBRACE && mname && !strcmp(mname, "step")) {
+				Type *ot = parser_deduce_node_type(p, expr);
+				if (ot && ot->kind == TYPE_OPTIM) {
+					ASTNode *sb = arena_alloc(p->arena, sizeof(ASTNode));
+					sb->type = NODE_STEP_BLOCK;
+					sb->line = member->line;
+					sb->data.step_block.optim = expr;
+					sb->data.step_block.body = parser_step_block_body(p);
+					sb->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+					expr = sb;
+					continue;
+				}
+			}
 			expr = member;
 		} else if (p->cur.type == TOK_ARROW) {
 			parser_advance(p);
@@ -239,6 +252,19 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			}
 			member->data.member_access.member = arr_mname;
 			if (p->cur.type != TOK_LPAREN) member = parser_field_access(p, member);
+			if (p->cur.type == TOK_LBRACE && arr_mname && !strcmp(arr_mname, "step")) {
+				Type *ot = parser_deduce_node_type(p, expr);
+				if (ot && ot->kind == TYPE_OPTIM) {
+					ASTNode *sb = arena_alloc(p->arena, sizeof(ASTNode));
+					sb->type = NODE_STEP_BLOCK;
+					sb->line = member->line;
+					sb->data.step_block.optim = expr;
+					sb->data.step_block.body = parser_step_block_body(p);
+					sb->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+					expr = sb;
+					continue;
+				}
+			}
 			expr = member;
 		} else if (p->cur.type == TOK_LBRACKET) {
 			parser_advance(p);
@@ -441,7 +467,9 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                          decl->data_type->kind == TYPE_OWNER || decl->data_type->kind == TYPE_REF))
 					index->data_type = decl->data_type->inner;
 			}
-			if (expr->data_type &&
+			if (expr->data_type && expr->data_type->kind == TYPE_TENSOR) {
+				index->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+			} else if (expr->data_type &&
 				(expr->data_type->kind == TYPE_ARRAY ||
 				 expr->data_type->kind == TYPE_PTR ||
 				 expr->data_type->kind == TYPE_SLICE ||
@@ -580,9 +608,17 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					if (recv_t && (recv_t->kind == TYPE_PTR || recv_t->kind == TYPE_AMP || recv_t->kind == TYPE_REF || recv_t->kind == TYPE_OWNER) && recv_t->inner)
 						recv_t = recv_t->inner;
 				}
-				if (recv_t && recv_t->kind == TYPE_STRUCT && recv_t->name) {
-					struct_name = recv_t->name;
-					is_method_call = 1;
+				if (recv_t && (recv_t->kind == TYPE_STRUCT || recv_t->kind == TYPE_NN_MODULE) && recv_t->name) {
+					if (recv_t->kind == TYPE_STRUCT) {
+						struct_name = recv_t->name;
+						is_method_call = 1;
+					} else {
+						char *mm = parser_qualified_name(p, recv_t->name, "__", method_name);
+						if (parser_fn_sig_known(p, mm)) {
+							struct_name = recv_t->name;
+							is_method_call = 1;
+						}
+					}
 				}
 			}
 			// ---------------------------------------------
@@ -619,12 +655,22 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						parser_advance(p);
 					}
 				}
-				if (p->cur.type == TOK_IDENTIFIER &&
+				if ((parser_is_ident_like(p->cur.type) || p->cur.type == TOK_BATCH) &&
 					lexer_peek(p->lexer).type == TOK_COLON) {
 					char *label = p->cur.text;
 					parser_advance(p); // name
 					parser_advance(p); // ':'
-					arg = parser_expr(p);
+					if (label && !strcmp(label, "dtype") &&
+					    p->cur.type >= TOK_BOOL && p->cur.type <= TOK_F64) {
+						arg = arena_alloc(p->arena, sizeof(ASTNode));
+						arg->type = NODE_STRING_LIT;
+						arg->line = p->cur.line;
+						arg->data.str_lit.s_val = arena_strdup(p->arena, p->cur.text);
+						arg->data.str_lit.len = strlen(p->cur.text);
+						parser_advance(p);
+					} else {
+						arg = parser_expr(p);
+					}
 					if (arg) {
 						arg->has_arg_label = 1;
 						arg->arg_label = arena_strdup(p->arena, label);
@@ -748,6 +794,40 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                 continue;
             }
             Type *callee_type = parser_deduce_node_type(p,expr);
+            if (expr->type == NODE_VAR_REF && parser_is_model_name(p, expr->data.var_ref.name) &&
+                !parser_find_decl(p, expr->data.var_ref.name)) {
+                char *ctor = parser_qualified_name(p, expr->data.var_ref.name, "__", "new");
+                ASTNode *new_callee = arena_alloc(p->arena, sizeof(ASTNode));
+                new_callee->type = NODE_VAR_REF;
+                new_callee->line = expr->line;
+                new_callee->data.var_ref.name = ctor;
+                call->data.call.callee = new_callee;
+                call->data.call.args = head;
+                call->data_type = parser_torch_make_type(p, TYPE_NN_MODULE, expr->data.var_ref.name);
+                expr = call;
+                continue;
+            }
+            if (callee_type && callee_type->kind == TYPE_NN_MODULE) {
+                if (callee_type->name && parser_is_model_name(p, callee_type->name)) {
+                    char *fwd = parser_qualified_name(p, callee_type->name, "__", "forward");
+                    ASTNode *fwd_callee = arena_alloc(p->arena, sizeof(ASTNode));
+                    fwd_callee->type = NODE_VAR_REF;
+                    fwd_callee->line = expr->line;
+                    fwd_callee->data.var_ref.name = fwd;
+                    expr->next = head;
+                    call->data.call.callee = fwd_callee;
+                    call->data.call.args = expr;
+                    int sig = parser_select_signature(p, fwd, call->data.call.args);
+                    call->data_type = sig >= 0 ? parser_call_return_type(p, sig, call->data.call.args)
+                                               : parser_torch_make_type(p, TYPE_TENSOR, NULL);
+                } else {
+                    call->data.call.callee = expr;
+                    call->data.call.args = head;
+                    call->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+                }
+                expr = call;
+                continue;
+            }
             if (callee_type && callee_type->kind == TYPE_CALLBACK) {
                 expr->data_type = callee_type;
                 call->data.call.callee = expr;
@@ -868,6 +948,16 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                         p->fn_sigs[signature].declaration->data.func.is_destructor)
                         parser_report_error_code(p, STILL_E_TYPE, "destructors run automatically; use release on the owning value");
                     if (signature>=0) call->data_type=parser_call_return_type(p,signature,call->data.call.args);
+                    if (signature>=0 && p->fn_sigs[signature].declaration &&
+                        p->fn_sigs[signature].declaration->data.func.is_kernel) {
+                        for (ASTNode *ka = call->data.call.args; ka; ka = ka->next) {
+                            Type *kat = parser_deduce_node_type(p, ka);
+                            if (kat && kat->kind == TYPE_TENSOR) {
+                                call->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
+                                break;
+                            }
+                        }
+                    }
 				}
 			}
 			// The process API returns a sized byte view, including for inferred locals.
@@ -948,6 +1038,9 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					Type *view = arena_alloc(p->arena, sizeof(Type)); view->kind = TYPE_SLICE; view->inner = byte;
 					call->data_type = view;
 				}
+			}
+			if (std_call && std_call->type == NODE_MEMBER_ACCESS && !call->data_type) {
+				call->data_type = parser_deduce_node_type(p, call);
 			}
 			// -----------------------------------------
 

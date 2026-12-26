@@ -72,8 +72,17 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 	// A case/default label terminates the enclosing switch body's statement
 	// list -- it belongs to parse_switch, not to whatever statement loop is
 	// running. Returning NULL here lets every body loop stop cleanly.
-	if (p->cur.type == TOK_CASE || p->cur.type == TOK_DEFAULT)
+	if (p->cur.type == TOK_CASE ||
+	    (p->cur.type == TOK_DEFAULT && lexer_peek(p->lexer).type == TOK_COLON))
 		return NULL;
+	if (p->cur.type == TOK_DEFAULT)
+		return parser_torch_default(p);
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "ein") &&
+	    lexer_peek(p->lexer).type == TOK_IDENTIFIER)
+		return parser_ein_stmt(p);
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "infer") &&
+	    lexer_peek(p->lexer).type == TOK_LPAREN)
+		return parser_infer_stmt(p);
 
 	int is_c_style_decl = parser_is_c_style_declaration(p);
 	if (is_c_style_decl && parser_keyword(p, "type")) {

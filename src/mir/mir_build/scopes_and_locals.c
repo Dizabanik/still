@@ -117,6 +117,12 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
     case TYPE_SIMD_MASK:
         res = simd_lower_type_bm(bm, t, line, fn_name);
         break;
+    case TYPE_TENSOR:
+    case TYPE_NN_MODULE:
+    case TYPE_OPTIM:
+    case TYPE_DATALOADER:
+        res = torch_lower_type_bm(bm, t);
+        break;
     case TYPE_RESULT:
         res = mir_type_result(m, lower_type_bm(bm, t->inner, line, fn_name),
                               lower_type_bm(bm, t->error, line, fn_name));
@@ -131,6 +137,10 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
         }
         break;
     case TYPE_STRUCT: {
+        if (t->name && torch_find_model(bm, t->name)) {
+            res = mir_type_torch_handle(m, MIR_TY_NN_MODULE, t->name);
+            break;
+        }
         MirStruct *s = t->name ? mir_find_struct(m, t->name) : NULL;
         res = mir_type_struct(m, t->name ? t->name : "anon", s ? s->is_view : 0);
         break;
@@ -412,14 +422,24 @@ void emit_errdefers_lifo(BuildCtx *ctx) {
 }
 
 void emit_defers_down_to(BuildCtx *ctx, uint32_t min_depth) {
-    if (ctx->in_defer || (!ctx->defers && !ctx->task_scopes && !ctx->lock_guards)) return;
+    if (ctx->in_defer || (!ctx->defers && !ctx->task_scopes && !ctx->lock_guards && !ctx->infer_guards)) return;
     ctx->in_defer = 1;
     DeferEntry *de = ctx->defers;
     TaskScopeEntry *te = ctx->task_scopes;
     LockGuardEntry *lg = ctx->lock_guards;
+    InferGuardEntry *ig = ctx->infer_guards;
     while ((de && de->scope_depth >= min_depth) ||
            (te && te->scope_depth >= min_depth) ||
-           (lg && lg->scope_depth >= min_depth)) {
+           (lg && lg->scope_depth >= min_depth) ||
+           (ig && ig->scope_depth >= min_depth)) {
+        if (ig && ig->scope_depth >= min_depth &&
+            (!de || ig->scope_depth >= de->scope_depth) &&
+            (!te || ig->scope_depth >= te->scope_depth) &&
+            (!lg || ig->scope_depth >= lg->scope_depth)) {
+            torch_emit_infer_restore(ctx, ig);
+            ig = ig->next;
+            continue;
+        }
         if (lg && lg->scope_depth >= min_depth &&
             (!de || lg->scope_depth > de->scope_depth) &&
             (!te || lg->scope_depth > te->scope_depth)) {

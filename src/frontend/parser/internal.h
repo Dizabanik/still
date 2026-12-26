@@ -175,4 +175,17 @@ ASTNode *parser_batch_statement(Parser *p);
 
 ASTNode *parser_field_access(Parser *p, ASTNode *node);
 
+/* PyTorch syntax helpers (src/frontend/parser/torch_parse.c). */
+int parser_is_torch_alias(Parser *p, const char *name, const char **full_out);
+ASTNode *parser_torch_import(Parser *p);
+ASTNode *parser_torch_default(Parser *p);
+void parser_model_decl(Parser *p, ASTNode ***tail, int is_pub);
+ASTNode *parser_ein_stmt(Parser *p);
+ASTNode *parser_step_block_body(Parser *p);
+ASTNode *parser_infer_stmt(Parser *p);
+Type *parser_tensor_type(Parser *p);
+int parser_is_tensor_type_decl(Parser *p);
+int parser_is_model_name(Parser *p, const char *name);
+Type *parser_torch_make_type(Parser *p, TypeKind kind, const char *name);
+
 #endif

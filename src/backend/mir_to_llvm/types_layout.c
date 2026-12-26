@@ -104,6 +104,7 @@ static uint64_t type_align_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK:
     case MIR_TY_VIEW_SLICE: case MIR_TY_VEC:
+    case MIR_TY_TENSOR: case MIR_TY_NN_MODULE: case MIR_TY_OPTIM: case MIR_TY_DATALOADER:
         return 8;
     case MIR_TY_ENUM: {
         const MirEnum *e = mir_find_enum(cg->mir, t->name);
@@ -151,6 +152,7 @@ static uint64_t type_size_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_I64: case MIR_TY_U64: case MIR_TY_F64:
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK:
+    case MIR_TY_TENSOR: case MIR_TY_NN_MODULE: case MIR_TY_OPTIM: case MIR_TY_DATALOADER:
         return 8;
     case MIR_TY_VIEW_SLICE: return 16;
     case MIR_TY_VEC: return 24;
@@ -421,7 +423,12 @@ LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF:
     case MIR_TY_RAW_PTR:
-    case MIR_TY_CALLBACK:   return cg->ptr_ty;
+    case MIR_TY_CALLBACK:
+    case MIR_TY_TENSOR:
+    case MIR_TY_NN_MODULE:
+    case MIR_TY_OPTIM:
+    case MIR_TY_DATALOADER:
+        return cg->ptr_ty;
     case MIR_TY_VIEW_SLICE: return wky_cg_slice_type(cg);
     case MIR_TY_VEC:        return wky_cg_vec_type(cg);
     case MIR_TY_ARRAY: {

@@ -741,5 +741,6 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
         }
     }
     if (ok && !mir_check_raw_captures(m, diags)) ok = 0;
+    if (!mir_verify_tensor_shapes(m, diags)) ok = 0;
     return ok;
 }

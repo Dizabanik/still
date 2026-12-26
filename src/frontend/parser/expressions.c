@@ -177,7 +177,7 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			tok_prec = 9; // below +/-, above & (C convention)
 		if (p->cur.type == TOK_STAR || p->cur.type == TOK_SLASH ||
 			p->cur.type == TOK_PERCENT || p->cur.type == TOK_STAR_PCT ||
-			p->cur.type == TOK_STAR_PIPE)
+			p->cur.type == TOK_STAR_PIPE || p->cur.type == TOK_AT)
 			tok_prec = 20;
 		if (p->cur.type == TOK_LANGLE || p->cur.type == TOK_RANGLE ||
 			p->cur.type == TOK_ISEQ || p->cur.type == TOK_NOTEQ ||
@@ -276,6 +276,8 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 				} else if ((lbt && lbt->kind == TYPE_SIMD_MASK) || (rbt && rbt->kind == TYPE_SIMD_MASK)) {
 					Type *mt = (lbt && lbt->kind == TYPE_SIMD_MASK) ? lbt : rbt;
 					bin->data_type = parser_simd_make_type(p, TYPE_BOOL, mt->array_len, mt->is_native_simd, 1);
+				} else if ((lbt && lbt->kind == TYPE_TENSOR) || (rbt && rbt->kind == TYPE_TENSOR)) {
+					bin->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
 				} else {
 					bin->data_type = parser_bool_result_type(p);
 				}
@@ -291,6 +293,12 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 					}
 					if (rhs_type && rhs_type->kind == TYPE_SIMD) {
 						bin->data_type = rhs_type;
+						break;
+					}
+					if (op == TOK_AT ||
+					    (base_type && base_type->kind == TYPE_TENSOR) ||
+					    (rhs_type && rhs_type->kind == TYPE_TENSOR)) {
+						bin->data_type = parser_torch_make_type(p, TYPE_TENSOR, NULL);
 						break;
 					}
 					if (base_type && base_type->kind == TYPE_SIMD_MASK) {

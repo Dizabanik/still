@@ -32,6 +32,20 @@ ASTNode *parse_program(Parser *p) {
 			parser_advance(p);
 		}
 
+		if (p->cur.type == TOK_DEFAULT) {
+			ASTNode *def = parser_torch_default(p);
+			if (def) {
+				def->module_name = p->cur_module;
+				*tail = def;
+				tail = &def->next;
+			}
+			continue;
+		}
+		if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "model") &&
+		    lexer_peek(p->lexer).type == TOK_IDENTIFIER) {
+			parser_model_decl(p, &tail, is_pub);
+			continue;
+		}
 		if (p->cur.type == TOK_FN || p->cur.type == TOK_PURE ||
             (p->cur.type==TOK_IDENTIFIER &&
              (!strcmp(p->cur.text,"unsafe") || !strcmp(p->cur.text,"spec") || !strcmp(p->cur.text,"proof")) &&
@@ -509,16 +523,12 @@ parse_soa_struct:;
 				*tail = imp;
 				tail = &imp->next;
 			} else {
-				// `import stdc;` -- module-namespace marker only; stdc.*
-				// calls resolve to C symbols in codegen.
-				char *name = p->cur.text;
-				parser_consume(p, TOK_IDENTIFIER, "Lib name or quoted path");
-				parser_consume(p, TOK_SEMICOLON, ";");
-				ASTNode *imp = arena_alloc(p->arena, sizeof(ASTNode));
-				imp->type = NODE_IMPORT;
-				imp->data.import.lib_name = name;
-				*tail = imp;
-				tail = &imp->next;
+				ASTNode *imp = parser_torch_import(p);
+				if (imp) {
+					imp->module_name = p->cur_module;
+					*tail = imp;
+					tail = &imp->next;
+				}
 			}
 		} else if (p->cur.type == TOK_ALIAS ||
 		           (parser_keyword(p, "type") && lexer_peek(p->lexer).type == TOK_IDENTIFIER)) {
@@ -805,6 +815,7 @@ parse_soa_struct:;
 	if (!p->had_error) parser_validate_generic_functions(p);
 	if (!p->had_error) parser_materialize_program(p,prog);
 	if (!p->had_error) parser_validate_interfaces(p);
+	prog->uses_torch = p->uses_torch;
 	p->prog_tail = NULL;
 	return prog;
 }

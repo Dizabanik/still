@@ -225,8 +225,22 @@ void parser_materialize_program(Parser *p, ASTNode *program) {
     for (ASTNode *node = program->next; node && !p->had_error; node = node->next) {
         if (node->type == NODE_STRUCT_DECL) parser_require_lifecycle(p, node->data.struct_decl.name);
         else if (node->type == NODE_FUNC_DECL) parser_materialize_body(p, node);
-        else if (node->type == NODE_IMPL_BLOCK)
+        else if (node->type == NODE_IMPL_BLOCK) {
             for (ASTNode *method = node->data.impl.methods; method && !p->had_error; method = method->next)
                 if (method->type == NODE_FUNC_DECL) parser_materialize_body(p, method);
+        } else if (node->type == NODE_MODEL_DECL) {
+            int saved = p->decl_count;
+            for (ASTNode *pr = node->data.model_decl.params; pr; pr = pr->next) {
+                PARSER_GROW(p, decls, p->decl_count + 1);
+                p->decls[p->decl_count++] = (ParserDeclaration){pr->data.var_decl.name, pr};
+            }
+            for (ASTNode *f = node->data.model_decl.fields; f; f = f->next) {
+                PARSER_GROW(p, decls, p->decl_count + 1);
+                p->decls[p->decl_count++] = (ParserDeclaration){f->data.var_decl.name, f};
+            }
+            for (ASTNode *method = node->data.model_decl.methods; method && !p->had_error; method = method->next)
+                if (method->type == NODE_FUNC_DECL) parser_materialize_body(p, method);
+            p->decl_count = saved;
+        }
     }
 }

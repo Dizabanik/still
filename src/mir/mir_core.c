@@ -99,6 +99,17 @@ MirType *mir_type_simd_mask(MirModule *m, uint64_t lanes, int is_native) {
     return t;
 }
 
+MirType *mir_type_torch_handle(MirModule *m, MirTypeKind kind, const char *name) {
+    MirType *t = alloc_type(m, kind);
+    if (name) t->name = arena_strdup(m->arena, name);
+    return t;
+}
+
+int mir_type_is_torch_handle(const MirType *t) {
+    return t && (t->kind == MIR_TY_TENSOR || t->kind == MIR_TY_NN_MODULE ||
+                 t->kind == MIR_TY_OPTIM || t->kind == MIR_TY_DATALOADER);
+}
+
 static const char *g_wky_simd_target_feature = NULL;
 
 void wky_set_simd_target_feature(const char *feat) {
@@ -372,6 +383,10 @@ static int type_has_heap_drop_depth(const MirModule *m, const MirType *t, uint32
     case MIR_TY_SHARED:
     case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VEC:
+    case MIR_TY_TENSOR:
+    case MIR_TY_NN_MODULE:
+    case MIR_TY_OPTIM:
+    case MIR_TY_DATALOADER:
         return 1;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -644,6 +659,23 @@ int mir_types_equal(const MirType *a, const MirType *b) {
         return a->array_len == b->array_len && mir_types_equal(a->inner, b->inner);
     case MIR_TY_SIMD_MASK:
         return a->array_len == b->array_len;
+    case MIR_TY_TENSOR:
+        if (a->has_tensor_shape && b->has_tensor_shape) {
+            if (a->shape_tuple_var || b->shape_tuple_var) return 1;
+            if (a->shape_rank != b->shape_rank) return 0;
+            for (int i = 0; i < a->shape_rank; ++i) {
+                if (a->shape_dims[i] >= 0 && b->shape_dims[i] >= 0 &&
+                    a->shape_dims[i] != b->shape_dims[i])
+                    return 0;
+            }
+        }
+        return 1;
+    case MIR_TY_NN_MODULE:
+        if (!a->name || !b->name) return 1;
+        return !strcmp(a->name, b->name);
+    case MIR_TY_OPTIM:
+    case MIR_TY_DATALOADER:
+        return 1;
     case MIR_TY_RESULT:
         return mir_types_equal(a->inner, b->inner) && mir_types_equal(a->error, b->error);
     case MIR_TY_STRUCT:
@@ -706,6 +738,10 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_SEQ: return "seq";
     case MIR_TY_SIMD: return "simd";
     case MIR_TY_SIMD_MASK: return "mask";
+    case MIR_TY_TENSOR: return "tensor";
+    case MIR_TY_NN_MODULE: return "nn_module";
+    case MIR_TY_OPTIM: return "optim";
+    case MIR_TY_DATALOADER: return "dataloader";
     }
     return "unknown";
 }

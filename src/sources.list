@@ -39,6 +39,7 @@ src/frontend/parser/specialization.c
 src/frontend/parser/state.c
 src/frontend/parser/statements.c
 src/frontend/parser/storage.c
+src/frontend/parser/torch_parse.c
 src/frontend/parser/types.c
 src/frontend/types.c
 src/mir/mir_build/call_helpers.c
@@ -48,6 +49,8 @@ src/mir/mir_build/lower_stmt.c
 src/mir/mir_build/match_and_index.c
 src/mir/mir_build/scopes_and_locals.c
 src/mir/mir_build/simd_build.c
+src/mir/mir_build/torch_build.c
+src/mir/mir_build/torch_kernel.c
 src/mir/mir_core.c
 src/mir/mir_disjoint.c
 src/mir/mir_drop.c
@@ -61,6 +64,7 @@ src/mir/mir_print.c
 src/mir/mir_verify/borrow_and_module.c
 src/mir/mir_verify/cleanup_and_bounds.c
 src/mir/mir_verify/simd_verify.c
+src/mir/mir_verify/tensor_verify.c
 src/support/arena.c
 src/support/diagnostics.c
 src/support/sha256.c

@@ -286,6 +286,7 @@ int parser_is_c_style_declaration(Parser *p) {
 			} else if (token.type == TOK_COMMA) tuple = 1;
 		}
 	}
+	if (parser_is_tensor_type_decl(p)) return 1;
 	if (!parser_is_type_token(p->cur.type)) return 0;
 	Token next = lexer_peek(p->lexer);
 	if (next.type == TOK_COLON) return parser_peek_projection(p);

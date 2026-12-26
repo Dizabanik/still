@@ -3,6 +3,7 @@
 void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
     if (!n) return;
     uint32_t line = resolve_src_line(n->line);
+    if (torch_try_lower_stmt(ctx, n)) return;
     switch (n->type) {
     case NODE_BLOCK: {
         LocalBind *saved = ctx->binds;
@@ -498,6 +499,10 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             val = lower_expr_as(ctx, n->data.var_decl.init, decl_ty);
             if (!decl_ty && val != MIR_NO_LOCAL && val < ctx->fn->local_count && ctx->fn->locals[val].type)
                 decl_ty = ctx->fn->locals[val].type;
+            if (decl_ty && decl_ty->kind == MIR_TY_TENSOR && !decl_ty->has_tensor_shape &&
+                val != MIR_NO_LOCAL && val < ctx->fn->local_count &&
+                ctx->fn->locals[val].type && ctx->fn->locals[val].type->has_tensor_shape)
+                decl_ty = ctx->fn->locals[val].type;
             if (decl_ty && decl_ty->kind == MIR_TY_SIMD_MASK && decl_ty->is_native_simd &&
                 val != MIR_NO_LOCAL && ctx->fn->locals[val].type &&
                 ctx->fn->locals[val].type->kind == MIR_TY_SIMD_MASK)
@@ -562,6 +567,8 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             }
         }
         bind_local(ctx, n->data.var_decl.name, id);
+        if (decl_ty && decl_ty->kind == MIR_TY_TENSOR && decl_ty->has_tensor_shape)
+            torch_check_var_shape(ctx, id, decl_ty, n->data.var_decl.name, line);
         ctx->mod->emitting_ghost = saved_ghost;
         break;
     }

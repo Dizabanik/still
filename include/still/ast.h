@@ -2,6 +2,7 @@
 #define STILL_AST_H
 
 #include "still/arena.h"
+#include <stdint.h>
 
 // --- TYPES ---
 typedef enum {
@@ -45,7 +46,11 @@ typedef enum {
 	TYPE_ATOMIC_SHARED,
 	TYPE_SEQ,
 	TYPE_SIMD,
-	TYPE_SIMD_MASK
+	TYPE_SIMD_MASK,
+	TYPE_TENSOR,
+	TYPE_NN_MODULE,
+	TYPE_OPTIM,
+	TYPE_DATALOADER
 } TypeKind;
 
 typedef struct Type {
@@ -68,6 +73,12 @@ typedef struct Type {
 	const char *refinement_name; // e.g. "Price" for `type Price = u64 where it > 0;`
 	struct Type **arguments; // unresolved arguments of a generic struct application
 	int argument_count;
+	/* PyTorch tensor shape metadata (optional; checked statically when present). */
+	int has_tensor_shape;
+	int shape_rank;
+	int64_t shape_dims[8];       /* >= 0 concrete dim, -1 symbolic/dynamic */
+	const char *shape_syms[8];   /* symbolic axis name (e.g., "B") or NULL */
+	const char *shape_tuple_var; /* tuple shape variable name (e.g., "s" in tensor[s]) */
 } Type;
 
 typedef struct TypeRequirement {
@@ -168,7 +179,13 @@ typedef enum {
 	NODE_GO,
 	NODE_LOCK,
 	NODE_SIMD_SHUFFLE,
-	NODE_FOR_SIMD
+	NODE_FOR_SIMD,
+	NODE_TORCH_DEFAULT,
+	NODE_MODEL_DECL,
+	NODE_EIN,
+	NODE_INFER,
+	NODE_STEP_BLOCK,
+	NODE_FOR_DATA
 } NodeType;
 
 typedef struct ASTNode ASTNode;
@@ -194,6 +211,7 @@ struct ASTNode {
 	int is_pub;
 	int is_embedded;
 	int is_proof_only;
+	int uses_torch;
 	size_t declaration_offset;
 	const char *module_name;
 
@@ -278,6 +296,7 @@ struct ASTNode {
 			int is_asm_verified;
 			const char *asm_verified_arch;  /* "arm64" or "x86_64" */
 			const char *asm_verified_hex;   /* normalized lowercase hex machine bytes */
+			int is_kernel;                  /* @kernel scalar function auto-fused over tensors */
 		} func;
 		struct {
 			char *name;
@@ -327,6 +346,7 @@ struct ASTNode {
 			// body). NULL for ordinary locals; only fields carry one.
 			ASTNode *field_default;
 			void *default_tokens; // parser input for specializing a generic field default
+			ASTNode *default_expr; // default parameter value (e.g. `u64 hidden = 512`)
 		} var_decl;
 		struct {
 			struct ASTNode *target;
@@ -472,6 +492,7 @@ struct ASTNode {
 		} deref;
 		struct {
 			char *lib_name;
+			char *import_alias;
 		} import;
 		struct {
 			char *name;       // extern fn name (the C symbol)
@@ -563,6 +584,39 @@ struct ASTNode {
 			ASTNode *src_expr;
 			ASTNode *body;
 		} for_simd;
+		struct {
+			const char *device;
+			const char *dtype;
+		} torch_default;
+		struct {
+			char *name;
+			ASTNode *params;
+			ASTNode *fields;
+			ASTNode *methods;
+		} model_decl;
+		struct {
+			char *lhs_name;
+			char *lhs_spec;
+			ASTNode *rhs1;
+			char *rhs1_spec;
+			ASTNode *rhs2;
+			char *rhs2_spec;
+			int is_assign;
+		} ein_stmt;
+		struct {
+			ASTNode *models;
+			ASTNode *body;
+		} infer_stmt;
+		struct {
+			ASTNode *optim;
+			ASTNode *body;
+		} step_block;
+		struct {
+			char *var_x;
+			char *var_y;
+			ASTNode *loader;
+			ASTNode *body;
+		} for_data;
 	} data;
 
 	ASTNode *next;

@@ -188,6 +188,43 @@ if(STILL_NATIVE_CPU)
 endif()
 
 install(TARGETS wky_col_alloc wky_fs_posix wky_sys_posix wky_net_posix wky_concurrency wky_kama wky_absl ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+option(STILL_WITH_TORCH "Build optional LibTorch C ABI runtime library (wky_torch)" ON)
+set(WKY_TORCH_AVAILABLE 0)
+set(WKY_TORCH_LIB_DIR "")
+if(STILL_WITH_TORCH)
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import torch; print(torch.utils.cmake_prefix_path)"
+        OUTPUT_VARIABLE _WKY_PY_TORCH_PREFIX
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _WKY_PY_TORCH_RC)
+    if(_WKY_PY_TORCH_RC EQUAL 0 AND _WKY_PY_TORCH_PREFIX)
+        list(PREPEND CMAKE_PREFIX_PATH "${_WKY_PY_TORCH_PREFIX}")
+    endif()
+    find_package(Torch QUIET)
+    if(Torch_FOUND)
+        add_library(wky_torch SHARED src/runtime/wky_torch.cc)
+        target_include_directories(wky_torch PUBLIC src/runtime)
+        target_include_directories(wky_torch SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
+        target_link_libraries(wky_torch PRIVATE ${TORCH_LIBRARIES})
+        set_target_properties(wky_torch PROPERTIES
+            CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+            POSITION_INDEPENDENT_CODE ON
+            BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+            INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
+        target_compile_options(wky_torch PRIVATE -O2 -Wno-unused-parameter ${TORCH_CXX_FLAGS})
+        install(TARGETS wky_torch LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+        set(WKY_TORCH_AVAILABLE 1)
+        set(WKY_TORCH_LIB_DIR "${CMAKE_BINARY_DIR}")
+        message(STATUS "Whisky PyTorch integration enabled (LibTorch at ${TORCH_INSTALL_PREFIX})")
+    else()
+        message(STATUS "LibTorch not found; building still without wky_torch runtime")
+    endif()
+endif()
+target_compile_definitions(still PRIVATE
+    WKY_TORCH_AVAILABLE=${WKY_TORCH_AVAILABLE}
+    WKY_TORCH_BUILD_DIR="${CMAKE_BINARY_DIR}")
 file(WRITE ${WKY_COLLECTIONS_MANIFEST}
 "{\n"
 "  \"profile\": \"production\",\n"
@@ -298,6 +335,7 @@ add_executable(mir_core_test
     src/mir/mir_verify/cleanup_and_bounds.c
     src/mir/mir_verify/borrow_and_module.c
     src/mir/mir_verify/simd_verify.c
+    src/mir/mir_verify/tensor_verify.c
     src/verify/asm_gate/parse_disasm.c
     src/verify/asm_gate/ct_cfg_and_stack.c
     src/verify/asm_gate/asm_gate_run.c
@@ -346,6 +384,7 @@ add_executable(vir_manifest_test
     src/mir/mir_verify/cleanup_and_bounds.c
     src/mir/mir_verify/borrow_and_module.c
     src/mir/mir_verify/simd_verify.c
+    src/mir/mir_verify/tensor_verify.c
     src/verify/concurrency_check/lock_hierarchy.c
     src/verify/concurrency_check/lockfree_and_waitfree.c
     src/verify/concurrency_check/sharded_verify.c
@@ -551,3 +590,10 @@ add_custom_target(bench-semantics-verify
         --json ${CMAKE_BINARY_DIR}/semantics-verification.json
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     USES_TERMINAL DEPENDS still)
+
+if(STILL_WITH_TORCH)
+    add_test(NAME pytorch
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_pytorch.py
+            --still $<TARGET_FILE:still>)
+    set_tests_properties(pytorch PROPERTIES DEPENDS "still;wky_torch")
+endif()

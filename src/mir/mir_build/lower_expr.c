@@ -7,6 +7,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                                : (expected_ty ? expected_ty : mir_type_prim(ctx->mod, MIR_TY_I32));
     uint32_t simd_id = MIR_NO_LOCAL;
     if (simd_try_lower_expr_as(ctx, n, expected_ty, &simd_id)) return simd_id;
+    uint32_t torch_id = MIR_NO_LOCAL;
+    if (torch_try_lower_expr(ctx, n, expected_ty, &torch_id)) return torch_id;
 
     switch (n->type) {
     case NODE_LITERAL: {
@@ -56,6 +58,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         /* Check local bindings first (shadowing globals/consts/enums). */
         uint32_t id = lookup_local(ctx, name);
         if (id != MIR_NO_LOCAL) return id;
+        uint32_t mv_id = MIR_NO_LOCAL;
+        if (torch_try_lower_model_var(ctx, name, line, &mv_id)) return mv_id;
         /* Check const globals — inline their constant value directly so consts work in @pure/@secret! */
         const MirGlobal *g = mir_find_global(ctx->mod, name);
         if (g) {
@@ -272,6 +276,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     case NODE_MEMBER_ACCESS: {
         uint32_t simd_mem = MIR_NO_LOCAL;
         if (simd_try_lower_member(ctx, n, line, &simd_mem)) return simd_mem;
+        uint32_t torch_mem = MIR_NO_LOCAL;
+        if (torch_try_lower_member(ctx, n, line, &torch_mem)) return torch_mem;
         /* Handle `.len` and `.data` on slices / arrays / Vecs */
         const char *mem = n->data.member_access.member;
         if (mem && (!strcmp(mem, "len") || !strcmp(mem, "data"))) {
@@ -348,6 +354,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     case NODE_DEREF: {
         uint32_t simd_idx = MIR_NO_LOCAL;
         if (n->type == NODE_INDEX && simd_try_lower_index(ctx, n, line, &simd_idx)) return simd_idx;
+        uint32_t torch_idx = MIR_NO_LOCAL;
+        if (n->type == NODE_INDEX && torch_try_lower_index(ctx, n, line, &torch_idx)) return torch_idx;
         if (n->type == NODE_INDEX && n->data.index.overload_name) {
             ASTNode object = *n->data.index.object;
             ASTNode key = *n->data.index.index;
@@ -606,6 +614,13 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         }
         uint32_t simd_bin = MIR_NO_LOCAL;
         if (simd_try_lower_binop(ctx, n, op, l, lt, r, rt, line, &simd_bin)) return simd_bin;
+        if (n->data.bin_op.unary_negation && rt && rt->kind == MIR_TY_TENSOR) {
+            MirType *tt = mir_type_torch_handle(ctx->mod, MIR_TY_TENSOR, NULL);
+            MirType *ats[1] = { tt }; uint32_t ls[1] = { r };
+            return torch_emit_call(ctx, "wky_tensor_neg", tt, 1, ats, NULL, ls, line);
+        }
+        uint32_t torch_bin = MIR_NO_LOCAL;
+        if (torch_try_lower_binop(ctx, n, op, l, lt, r, rt, line, &torch_bin)) return torch_bin;
         if (op == TOK_PLUS_PIPE || op == TOK_MINUS_PIPE || op == TOK_STAR_PIPE) {
             MirType *common = promote_numeric(ctx->mod, lt, rt);
             if (!common || !is_int_type(common)) {
@@ -743,7 +758,9 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             }
         }
         MirType *common = promote_numeric(ctx->mod, lt, rt);
-        if (n->data_type && !is_cmp && !(used_literal_hint && lt && rt && lt->kind == rt->kind)) {
+        int is_wrap_or_sat = (op == TOK_PLUS_PCT || op == TOK_MINUS_PCT || op == TOK_STAR_PCT ||
+                              op == TOK_PLUS_PIPE || op == TOK_MINUS_PIPE || op == TOK_STAR_PIPE);
+        if (n->data_type && !is_cmp && !(is_wrap_or_sat && used_literal_hint && lt && rt && lt->kind == rt->kind)) {
             MirType *ast_t = lower_type(ctx, n->data_type, line);
             if (int_rank(ast_t) > int_rank(common)) common = ast_t;
         }
@@ -859,6 +876,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     }
     case NODE_CALL: {
         ASTNode *callee = n->data.call.callee;
+        uint32_t torch_call = MIR_NO_LOCAL;
+        if (torch_try_lower_call(ctx, n, expected_ty, line, &torch_call)) return torch_call;
         /* Check qualified `stdc.*` and `std.*` member-chain calls first! */
         char qual[256] = "";
         const MirFunc *resolved_builtin_fn = NULL;

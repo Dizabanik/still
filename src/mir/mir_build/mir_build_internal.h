@@ -27,6 +27,33 @@ typedef struct OverloadEntry {
     ASTNode *decl;
     struct OverloadEntry *next;
 } OverloadEntry;
+typedef struct TorchAliasEntry {
+    const char *alias;
+    const char *full_path;
+    struct TorchAliasEntry *next;
+} TorchAliasEntry;
+typedef struct TorchModelEntry {
+    const char *name;
+    ASTNode *decl;
+    struct TorchModelEntry *next;
+} TorchModelEntry;
+typedef struct TorchKernelEntry {
+    const char *name;
+    const char *fwd_name;
+    const char *bwd_name;
+    int is_f64;
+    int arity;
+    struct TorchKernelEntry *next;
+} TorchKernelEntry;
+typedef struct InferGuardEntry {
+    uint32_t prev_grad_local;
+    uint32_t model_count;
+    uint32_t model_locals[16];
+    uint32_t prev_train_locals[16];
+    uint32_t scope_depth;
+    uint32_t line;
+    struct InferGuardEntry *next;
+} InferGuardEntry;
 typedef struct {
     Arena *arena;
     MirModule *mod;
@@ -35,6 +62,12 @@ typedef struct {
     OverloadEntry *overloads;
     struct LocalBind *global_orbits;
     uint32_t overload_seq;
+    TorchAliasEntry *torch_aliases;
+    TorchModelEntry *torch_models;
+    TorchKernelEntry *torch_kernels;
+    const char *torch_default_device;
+    const char *torch_default_dtype;
+    int torch_has_default;
 } BuildMod;
 typedef struct LocalBind {
     const char *name;
@@ -98,6 +131,8 @@ typedef struct {
     DeferEntry *defers;
     TaskScopeEntry *task_scopes;
     LockGuardEntry *lock_guards;
+    InferGuardEntry *infer_guards;
+    TorchModelEntry *active_model;
     MirDiagList *diags;
     uint32_t temp_seq;
 } BuildCtx;
@@ -185,3 +220,34 @@ int simd_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *ou
 int simd_try_lower_index(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
 int simd_try_lower_shuffle(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
 int simd_try_lower_ternary(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+/* torch_build.c & torch_kernel.c */
+MirType *torch_lower_type_bm(BuildMod *bm, const Type *t);
+void torch_register_import(BuildMod *bm, ASTNode *n);
+void torch_register_default(BuildMod *bm, ASTNode *n);
+void torch_register_model(BuildMod *bm, ASTNode *n);
+void torch_emit_default_init(BuildCtx *ctx, uint32_t line);
+void torch_emit_infer_restore(BuildCtx *ctx, InferGuardEntry *ig);
+int torch_try_lower_model_var(BuildCtx *ctx, const char *name, uint32_t line, uint32_t *out_id);
+int torch_try_lower_expr(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, uint32_t *out_id);
+int torch_try_lower_stmt(BuildCtx *ctx, ASTNode *n);
+int torch_try_lower_binop(BuildCtx *ctx, ASTNode *n, int op, uint32_t l, MirType *lt,
+                          uint32_t r, MirType *rt, uint32_t line, uint32_t *out_id);
+int torch_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
+                         uint32_t line, uint32_t *out_id);
+int torch_try_lower_member(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+int torch_try_lower_index(BuildCtx *ctx, ASTNode *n, uint32_t line, uint32_t *out_id);
+void torch_check_var_shape(BuildCtx *ctx, uint32_t var_id, const MirType *decl_ty,
+                           const char *var_name, uint32_t line);
+void torch_synthesize_model_ctor(BuildMod *bm, TorchModelEntry *tm, MirDiagList *diags);
+TorchModelEntry *torch_find_model(const BuildMod *bm, const char *name);
+const char *torch_resolve_alias(const BuildMod *bm, const char *alias);
+void torch_synthesize_kernel(BuildMod *bm, MirFunc *fn, ASTNode *decl, MirDiagList *diags);
+TorchKernelEntry *torch_find_kernel(const BuildMod *bm, const char *name);
+int torch_try_lower_kernel_scalar_call(BuildCtx *ctx, const char *cname, ASTNode *args,
+                                       MirType *expected_ty, uint32_t line, uint32_t *out_id);
+void torch_lower_kernel_body(BuildMod *bm, MirFunc *fn, ASTNode *decl, MirDiagList *diags);
+MirFunc *torch_ensure_extern(MirModule *m, const char *name, MirType *ret,
+                             uint32_t argc, MirType **arg_tys, MirAccessMode *modes);
+uint32_t torch_emit_call(BuildCtx *ctx, const char *name, MirType *ret,
+                         uint32_t argc, MirType **arg_tys, MirAccessMode *modes,
+                         uint32_t *arg_locals, uint32_t line);

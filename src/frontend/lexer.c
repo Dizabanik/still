@@ -19,6 +19,9 @@ void lexer_init(Lexer *l, char *src, Arena *a, char *filename) {
 	l->arena = a;
 	l->had_error = 0;
 	l->filename = filename;
+	l->prev_ends_expr = 0;
+	l->attr_paren_depth = 0;
+	l->in_attr_header = 0;
 }
 
 static inline char advance(Lexer *l) { return l->src[l->pos++]; }
@@ -86,7 +89,7 @@ static Token error_token(Lexer *l, const char *msg) {
 	return token;
 }
 
-Token lexer_next(Lexer *l) {
+static Token lexer_next_inner(Lexer *l) {
 	while (!is_at_end(l)) {
 		char c = advance(l);
 		l->posA = l->pos;
@@ -107,8 +110,8 @@ Token lexer_next(Lexer *l) {
 		}
 
 		if (c == '@') {
-			if (!isalpha((unsigned char)peek(l)) && peek(l) != '_')
-				return error_token(l, "Expected an attribute name after '@'");
+			if (l->prev_ends_expr || (!isalpha((unsigned char)peek(l)) && peek(l) != '_'))
+				return make_token(l, TOK_AT, "@");
 			size_t start = l->pos;
 			while (isalnum((unsigned char)peek(l)) || peek(l) == '_') advance(l);
 			size_t length = l->pos - start;
@@ -699,6 +702,39 @@ Token lexer_next(Lexer *l) {
 	}
 	l->posA=l->pos+1; l->token_line=l->line; l->token_column=l->pos-l->posL+1;
 	return make_token(l, TOK_EOF, "");
+}
+
+Token lexer_next(Lexer *l) {
+	Token t = lexer_next_inner(l);
+	if (t.type == TOK_ATTRIBUTE) {
+		l->in_attr_header = 1;
+		l->prev_ends_expr = 0;
+	} else if (t.type == TOK_LPAREN && l->in_attr_header) {
+		l->attr_paren_depth++;
+		l->prev_ends_expr = 0;
+	} else if (t.type == TOK_RPAREN) {
+		if (l->attr_paren_depth > 0) {
+			l->attr_paren_depth--;
+			if (l->attr_paren_depth == 0)
+				l->in_attr_header = 0;
+			l->prev_ends_expr = 0;
+		} else {
+			l->in_attr_header = 0;
+			l->prev_ends_expr = 1;
+		}
+	} else if (t.type == TOK_IDENTIFIER || t.type == TOK_INT_LIT ||
+	           t.type == TOK_FLOAT_LIT || t.type == TOK_STRING_LIT ||
+	           t.type == TOK_CHAR_LIT || t.type == TOK_TRUE ||
+	           t.type == TOK_FALSE || t.type == TOK_RBRACKET) {
+		if (l->attr_paren_depth == 0)
+			l->in_attr_header = 0;
+		l->prev_ends_expr = 1;
+	} else {
+		if (l->attr_paren_depth == 0)
+			l->in_attr_header = 0;
+		l->prev_ends_expr = 0;
+	}
+	return t;
 }
 
 Token lexer_peek(Lexer *l) {

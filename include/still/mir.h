@@ -84,7 +84,11 @@ typedef enum {
     MIR_TY_GHOST_MAP,    /* ghost mathematical map */
     MIR_TY_SEQ,          /* ghost mathematical sequence seq<T> */
     MIR_TY_SIMD,         /* fixed/native-width SIMD lane vector <L x T> */
-    MIR_TY_SIMD_MASK     /* SIMD predicate vector <L x i1> */
+    MIR_TY_SIMD_MASK,    /* SIMD predicate vector <L x i1> */
+    MIR_TY_TENSOR,       /* refcounted LibTorch tensor handle */
+    MIR_TY_NN_MODULE,    /* refcounted LibTorch nn::Module / model handle */
+    MIR_TY_OPTIM,        /* refcounted LibTorch Optimizer handle */
+    MIR_TY_DATALOADER    /* refcounted LibTorch DataLoader handle */
 } MirTypeKind;
 
 typedef struct MirCallbackParam {
@@ -110,6 +114,12 @@ struct MirType {
     uint32_t cb_ret_from_count;
     /* Canonical structural type ID assigned per module (0 = unassigned) */
     uint32_t type_id;
+    /* Optional PyTorch tensor shape metadata */
+    int has_tensor_shape;
+    int shape_rank;
+    int64_t shape_dims[8];
+    const char *shape_syms[8];
+    const char *shape_tuple_var;
 };
 
 struct MirField {
@@ -646,6 +656,7 @@ struct MirFunc {
     char proof_digest[65];      /* SHA-256 of verification evidence (empty if unverified) */
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */
     const char *target_feature; /* @target("avx2"|"avx512f"|"neon"|"sse4.2") */
+    int is_kernel;              /* @kernel scalar function fused over tensors */
     /* Per-function inferred/verified facts for diagnostics */
     struct MirFunc *next;
 };
@@ -706,6 +717,7 @@ struct MirModule {
     int contracts_verified;     /* 1 ONLY after wky_verify_module_contracts returns WKY_CONTRACT_OK */
     int sanitize_thread;        /* attach LLVM sanitize_thread attribute for TSan */
     int uses_print;             /* 1 if print/println runtime helpers are called */
+    int uses_torch;             /* 1 if program imports/uses PyTorch runtime (libwky_torch) */
     int runtime_external;       /* --runtime-mode=external */
     int debug_build;            /* -g DWARF debug info */
     int test_mode;              /* --test runner synthesis */
@@ -769,6 +781,9 @@ MirType *mir_type_vec(MirModule *m, MirType *inner);
 MirType *mir_type_array(MirModule *m, MirType *inner, uint64_t len);
 MirType *mir_type_simd(MirModule *m, MirType *elem, uint64_t lanes, int is_native);
 MirType *mir_type_simd_mask(MirModule *m, uint64_t lanes, int is_native);
+MirType *mir_type_torch_handle(MirModule *m, MirTypeKind kind, const char *name);
+int mir_type_is_torch_handle(const MirType *t);
+int mir_verify_tensor_shapes(MirModule *m, MirDiagList *diags);
 uint32_t wky_simd_native_bytes(const char *target_feature, const char *target_triple);
 void wky_set_simd_target_feature(const char *feat);
 const char *wky_get_simd_target_feature(void);

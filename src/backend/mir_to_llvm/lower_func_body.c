@@ -647,6 +647,10 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                         }
                         LLVMValueRef v = load_path_ex(cg, fn, slots, &in->src_path, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
                         v = coerce_val(cg, v, dt, is_signed_mir_type(dmt));
+                        if (mir_type_is_torch_handle(dmt)) {
+                            v = emit_torch_retain(cg, v, dmt);
+                            emit_drop_value(cg, ll_fn, slots[in->dst_local], dmt, 0);
+                        }
                         LLVMBuildStore(cg->builder, v, slots[in->dst_local]);
                     }
                 }
@@ -669,8 +673,12 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     LLVMValueRef v = (LLVMGetTypeKind(slt) == LLVMVoidTypeKind) ? LLVMConstNull(cg->i8_ty)
                                      : LLVMBuildLoad2(cg->builder, slt, src_addr, "mv");
                     zero_if_owning(cg, src_addr, sty);
+                    if (mir_type_is_torch_handle(sty))
+                        LLVMBuildStore(cg->builder, LLVMConstNull(cg->ptr_ty), src_addr);
                     if (dk != LLVMVoidTypeKind) {
                         v = coerce_val(cg, v, dt, is_signed_mir_type(dmt));
+                        if (mir_type_is_torch_handle(dmt))
+                            emit_drop_value(cg, ll_fn, slots[in->dst_local], dmt, 0);
                         LLVMBuildStore(cg->builder, v, slots[in->dst_local]);
                     }
                 }
@@ -704,7 +712,10 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     }
                     LLVMValueRef v = (LLVMGetTypeKind(slt) == LLVMVoidTypeKind) ? LLVMConstNull(cg->i8_ty)
                                      : LLVMBuildLoad2(cg->builder, slt, src_addr, "sv");
-                    if (!mir_path_equal(&in->src_path, &in->dst_path)) {
+                    if (mir_type_is_torch_handle(dty)) {
+                        v = emit_torch_retain(cg, v, dty);
+                        emit_drop_value(cg, ll_fn, dst_addr, dty, 0);
+                    } else if (!mir_path_equal(&in->src_path, &in->dst_path)) {
                         zero_if_owning(cg, src_addr, sty);
                         if ((in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) &&
                             mir_type_has_heap_drop(cg->mir, dty))
@@ -1125,10 +1136,14 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                             emit_copy_slot(cg, slots[in->dst_local], sret_dst, sret_ct);
                     }
                 } else if (in->dst_local != MIR_NO_LOCAL && res && LLVMGetTypeKind(LLVMTypeOf(res)) != LLVMVoidTypeKind) {
-                    LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
-                    if (LLVMGetTypeKind(dt) != LLVMVoidTypeKind)
-                        LLVMBuildStore(cg->builder, coerce_val(cg, res, dt, is_signed_mir_type(fn->locals[in->dst_local].type)),
+                    const MirType *dmt = fn->locals[in->dst_local].type;
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, dmt);
+                    if (LLVMGetTypeKind(dt) != LLVMVoidTypeKind) {
+                        if (mir_type_is_torch_handle(dmt))
+                            emit_drop_value(cg, ll_fn, slots[in->dst_local], dmt, 0);
+                        LLVMBuildStore(cg->builder, coerce_val(cg, res, dt, is_signed_mir_type(dmt)),
                                        slots[in->dst_local]);
+                    }
                 }
                 break;
             }
@@ -1462,6 +1477,15 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 if (t->has_ret_path) {
                     rv = load_path(cg, fn, slots, &t->ret_path, ll_fn);
                     rv = coerce_val(cg, rv, rt, is_signed_mir_type(fn->ret_type));
+                    if (mir_type_is_torch_handle(fn->ret_type)) {
+                        uint32_t rroot = t->ret_path.root_local;
+                        int unowned = (t->ret_path.proj_count > 0) ||
+                                      (rroot < fn->local_count &&
+                                       ((fn->locals[rroot].is_param && fn->locals[rroot].param_mode != MIR_MODE_TAKE) ||
+                                        fn->locals[rroot].is_global));
+                        if (unowned)
+                            rv = emit_torch_retain(cg, rv, fn->ret_type);
+                    }
                 } else {
                     rv = LLVMConstNull(rt);
                 }

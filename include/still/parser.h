@@ -91,6 +91,11 @@ typedef struct Parser {
 	ASTNode *program;
 	ASTNode ***prog_tail;
 	int uses_print;
+	int uses_torch;
+	struct { char *alias; char *full_path; } torch_aliases[32];
+	int torch_alias_count;
+	char **model_names; int model_names_capacity;
+	int model_count;
 	Type *bool_type;
 } Parser;
 

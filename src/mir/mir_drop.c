@@ -67,6 +67,7 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
     case MIR_OP_REINIT:
     case MIR_OP_STORE:
         if (in->has_src_path && needs_drop(m, fn, in->src_path.root_local) &&
+            !mir_type_is_torch_handle(fn->locals[in->src_path.root_local].type) &&
             !(in->has_dst_path && mir_path_equal(&in->src_path, &in->dst_path))) {
             if (in->src_path.proj_count == 0) st[in->src_path.root_local] = DS_MOVED;
             else if (st[in->src_path.root_local] == DS_LIVE) st[in->src_path.root_local] = DS_PARTIAL;
@@ -120,7 +121,8 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
         for (uint32_t i = 0; i < in->arg_count; ++i) {
             if (in->args[i].mode == MIR_MODE_TAKE &&
                 in->args[i].path.proj_count == 0 &&
-                needs_drop(m, fn, in->args[i].path.root_local)) {
+                needs_drop(m, fn, in->args[i].path.root_local) &&
+                !mir_type_is_torch_handle(fn->locals[in->args[i].path.root_local].type)) {
                 st[in->args[i].path.root_local] = DS_MOVED;
             }
         }
@@ -130,7 +132,8 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
         for (uint32_t i = 0; i < in->arg_count; ++i) {
             if (in->args[i].mode == MIR_MODE_TAKE &&
                 in->args[i].path.proj_count == 0 &&
-                needs_drop(m, fn, in->args[i].path.root_local)) {
+                needs_drop(m, fn, in->args[i].path.root_local) &&
+                !mir_type_is_torch_handle(fn->locals[in->args[i].path.root_local].type)) {
                 st[in->args[i].path.root_local] = DS_MOVED;
             }
         }
@@ -252,6 +255,7 @@ static void elaborate_func(MirModule *m, MirFunc *fn) {
             /* Overwriting a live owner/Vec local frees its old payload first. */
             if (in.op == MIR_OP_STORE && in.has_dst_path && in.dst_path.proj_count == 0 &&
                 needs_drop(m, fn, in.dst_path.root_local) &&
+                !mir_type_is_torch_handle(fn->locals[in.dst_path.root_local].type) &&
                 cur[in.dst_path.root_local] != DS_UNINIT &&
                 cur[in.dst_path.root_local] != DS_MOVED &&
                 !(in.has_src_path && in.src_path.root_local == in.dst_path.root_local)) {

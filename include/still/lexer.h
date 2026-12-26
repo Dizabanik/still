@@ -128,6 +128,7 @@ typedef enum {
 	TOK_PLUS_PIPE,  // +| (saturating add)
 	TOK_MINUS_PIPE, // -| (saturating sub)
 	TOK_STAR_PIPE,  // *| (saturating mul)
+	TOK_AT,         // @ (matrix multiplication / dot product)
 } TokenType;
 
 typedef struct {
@@ -158,6 +159,9 @@ typedef struct {
 	Arena *arena;
 	int had_error;
 	char *filename;
+	int prev_ends_expr;
+	int attr_paren_depth;
+	int in_attr_header;
 } Lexer;
 
 void lexer_init(Lexer *l, char *src, Arena *a, char *filename);

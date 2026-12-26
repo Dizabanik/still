@@ -39,6 +39,24 @@ int wky_types_same(Type *a, Type *b) {
 			return 0;
 		if (a->kind == TYPE_SIMD_MASK && (a->array_len != b->array_len || a->is_native_simd != b->is_native_simd))
 			return 0;
+		if (a->kind == TYPE_TENSOR) {
+			if (a->has_tensor_shape && b->has_tensor_shape) {
+				if (a->shape_tuple_var || b->shape_tuple_var) return 1;
+				if (a->shape_rank != b->shape_rank) return 0;
+				for (int i = 0; i < a->shape_rank; ++i) {
+					if (a->shape_dims[i] >= 0 && b->shape_dims[i] >= 0 &&
+					    a->shape_dims[i] != b->shape_dims[i])
+						return 0;
+				}
+			}
+			return 1;
+		}
+		if (a->kind == TYPE_NN_MODULE) {
+			if (!a->name || !b->name) return 1;
+			return strcmp(a->name, b->name) == 0;
+		}
+		if (a->kind == TYPE_OPTIM || a->kind == TYPE_DATALOADER)
+			return 1;
 		a = a->inner;
 		b = b->inner;
 	}

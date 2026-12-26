@@ -309,6 +309,7 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
         ? arena_strdup(arena, node->data.func.asm_verified_arch) : NULL;
     fn->assurance.asm_verified_hex = node->data.func.asm_verified_hex
         ? arena_strdup(arena, node->data.func.asm_verified_hex) : NULL;
+    fn->is_kernel = node->data.func.is_kernel;
     if (node->data.func.is_boundary) {
         fn->assurance.is_boundary = 1;
         fn->assurance.is_deterministic = !node->data.func.is_nondeterministic &&
@@ -426,11 +427,26 @@ static void lower_function_body(BuildMod *bm, OverloadEntry *oe, MirDiagList *di
     if (!fn || fn->block_count > 0 || !node || !node->data.func.body) return;
     const char *prev_file = bm->mod->cur_build_file;
     bm->mod->cur_build_file = fn->file ? fn->file : bm->mod->source_file;
+    TorchModelEntry *owner_model = NULL;
+    if (fn->name) {
+        const char *sep = strstr(fn->name, "__");
+        if (sep) {
+            size_t ml = (size_t)(sep - fn->name);
+            char mn[128];
+            if (ml > 0 && ml < sizeof(mn)) {
+                memcpy(mn, fn->name, ml);
+                mn[ml] = '\0';
+                owner_model = torch_find_model(bm, mn);
+            }
+        }
+    }
     BuildCtx ctx = { .arena = bm->arena, .bm = bm, .mod = bm->mod, .fn = fn, .diags = diags,
-                     .module_name = node->module_name };
+                     .module_name = node->module_name, .active_model = owner_model };
     for (uint32_t i = 0; i < fn->param_count; ++i)
         bind_local(&ctx, fn->params[i].name, fn->params[i].local_id);
     ctx.cur_bb = mir_add_block(bm->mod, fn, "entry");
+    if (fn->name && !strcmp(fn->name, "main"))
+        torch_emit_default_init(&ctx, fn->line);
     lower_stmt(&ctx, node->data.func.body);
     if (fn->blocks[ctx.cur_bb].term.kind == MIR_TERM_NONE) {
         emit_defers_down_to(&ctx, 0);
@@ -458,13 +474,14 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
     m->target_simd_bytes = wky_simd_native_bytes(m->target_simd_feature, m->target_abi);
     if (!root) return m;
     m->is_proof_only = root->is_proof_only;
+    m->uses_torch = root->uses_torch;
 
     BuildMod bm;
     memset(&bm, 0, sizeof(bm));
     bm.arena = arena;
     bm.mod = m;
 
-    /* Pass 0: register type aliases (`alias Foo = Bar;`) */
+    /* Pass 0: register type aliases (`alias Foo = Bar;`) and PyTorch imports/defaults/models */
     for (ASTNode *n = root->next; n; n = n->next) {
         if (n->type == NODE_ALIAS && n->data.alias.name && n->data.alias.target_type) {
             AliasEntry *ae = arena_alloc(arena, sizeof(*ae));
@@ -472,6 +489,12 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             ae->target = n->data.alias.target_type;
             ae->next = bm.aliases;
             bm.aliases = ae;
+        } else if (n->type == NODE_IMPORT) {
+            torch_register_import(&bm, n);
+        } else if (n->type == NODE_TORCH_DEFAULT) {
+            torch_register_default(&bm, n);
+        } else if (n->type == NODE_MODEL_DECL) {
+            torch_register_model(&bm, n);
         }
     }
 
@@ -634,6 +657,21 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                 }
                 bodies[body_count++] = oe;
             }
+        } else if (n->type == NODE_MODEL_DECL) {
+            for (ASTNode *meth = n->data.model_decl.methods; meth; meth = meth->next) {
+                if (meth->type == NODE_FUNC_DECL && meth->data.func.body) {
+                    OverloadEntry *oe = register_function_signature(&bm, meth);
+                    if (oe) {
+                        if (body_count == body_cap) {
+                            uint32_t nc = body_cap ? body_cap * 2 : 32;
+                            OverloadEntry **grown = arena_alloc(arena, sizeof(*grown) * nc);
+                            if (body_count) memcpy(grown, bodies, sizeof(*grown) * body_count);
+                            bodies = grown; body_cap = nc;
+                        }
+                        bodies[body_count++] = oe;
+                    }
+                }
+            }
         } else if (n->type == NODE_IMPL_BLOCK && !n->data.impl.type_param_count) {
             /* The frontend checks conformance and specializes generic impls.
              * Their concrete methods use the same direct-call lowering as inherent methods. */
@@ -674,9 +712,20 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
         }
     }
 
-    /* Pass 3: lower concrete function and impl-method bodies. */
+    /* Pass 2b: synthesize PyTorch model constructors and @kernel autodiff loops before lowering bodies. */
+    for (TorchModelEntry *tm = bm.torch_models; tm; tm = tm->next)
+        torch_synthesize_model_ctor(&bm, tm, diags);
     for (uint32_t i = 0; i < body_count; ++i) {
-        lower_function_body(&bm, bodies[i], diags);
+        if (bodies[i]->fn && bodies[i]->fn->is_kernel)
+            torch_synthesize_kernel(&bm, bodies[i]->fn, bodies[i]->decl, diags);
+    }
+
+    /* Pass 3: lower concrete function, model-method, @kernel, and impl-method bodies. */
+    for (uint32_t i = 0; i < body_count; ++i) {
+        if (bodies[i]->fn && bodies[i]->fn->is_kernel)
+            torch_lower_kernel_body(&bm, bodies[i]->fn, bodies[i]->decl, diags);
+        else
+            lower_function_body(&bm, bodies[i], diags);
     }
 
     /* Pass 4: synthesize __wky_globals_init() if any mutable globals have non-constant initializers. */

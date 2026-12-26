@@ -124,6 +124,9 @@ char *parser_capture_attr_expr(Parser *p) {
 	if (n) memcpy(out, src + start, n);
 	out[n] = '\0';
 	/* Advance past the raw body + closing ')' so p->cur is the next token. */
+	p->lexer->attr_paren_depth = 0;
+	p->lexer->in_attr_header = 0;
+	p->lexer->prev_ends_expr = 0;
 	parser_advance(p);
 	return out;
 }
@@ -266,7 +269,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	unsigned attr_lock_level = 0;
 	unsigned long long attr_progress_shards = 0;
 	const char *attr_linearizable = NULL, *attr_shard_struct = NULL;
-	int attr_certified_binary = 0, attr_asm_verified = 0;
+	int attr_certified_binary = 0, attr_asm_verified = 0, attr_kernel = 0;
 	const char *attr_asm_arch = NULL, *attr_asm_hex = NULL;
 	const char *attr_target_feature = NULL;
 	while (p->cur.type == TOK_ATTRIBUTE) {
@@ -307,6 +310,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(p->cur.text,"unique_mod")) {
 			parser_advance(p); attr_umod = parser_capture_attr_expr(p); continue;
 		} else if (!strcmp(p->cur.text,"secret")) attr_secret=1;
+		else if (!strcmp(p->cur.text,"kernel")) { attr_kernel=1; p->uses_torch=1; }
 		else if (!strcmp(p->cur.text,"target")) {
 			parser_advance(p);
 			char *raw = parser_capture_attr_expr(p);
@@ -550,7 +554,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	} else if (parser_is_type_token(p->cur.type)) {
 		Token next = lexer_peek(p->lexer);
 		if (p->cur.type == TOK_LBRACKET || next.type == TOK_STAR || next.type == TOK_AMP || next.type == TOK_LANGLE || next.type == TOK_COLON ||
-			next.type == TOK_IDENTIFIER || parser_is_ident_like(next.type)) {
+			next.type == TOK_IDENTIFIER || parser_is_ident_like(next.type) ||
+			(next.type == TOK_LBRACKET && parser_is_tensor_type_decl(p))) {
 			ret_type = parser_type(p);
 		} else if (next.type == TOK_LPAREN) {
 			Lexer look = *p->lexer;
@@ -702,6 +707,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		if (access_mode == 2 && (arg_type->kind == TYPE_REF || arg_type->kind == TYPE_SLICE) &&
 		    !arg_type->origin_access) arg_type->origin_access = 2;
 		arg->data_type = arg_type;
+		if (p->cur.type == TOK_ASSIGN) {
+			parser_advance(p);
+			arg->data.var_decl.default_expr = parser_expr(p);
+		}
 		*args_tail = arg;
 		args_tail = &arg->next;
 		/* Optional parameter-inline `holds(src1, src2)` (e.g., `mut vec<TokenView> out holds(src)`). */
@@ -911,6 +920,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_asm_verified = attr_asm_verified;
 	fn_node->data.func.asm_verified_arch = attr_asm_arch;
 	fn_node->data.func.asm_verified_hex = attr_asm_hex;
+	fn_node->data.func.is_kernel = attr_kernel;
 	fn_node->data.func.name = func_name;
 	fn_node->data.func.ret_type = ret_type;
 	fn_node->data.func.args = args_head;

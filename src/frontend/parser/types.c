@@ -236,6 +236,9 @@ Type *parser_type(Parser *p) {
 		t->kind = TYPE_ARENA;
 		return t;
 	}
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "tensor")) {
+		return parser_tensor_type(p);
+	}
 	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }
 	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "vec") && lexer_peek(p->lexer).type == TOK_LANGLE) {
 		t->kind = TYPE_VEC;
@@ -468,6 +471,9 @@ Type *parser_type(Parser *p) {
                 *t = (Type){.kind = TYPE_STRUCT, .name = sname};
 		} else if (parser_is_enum_name(p, sname)) {
 			t->kind = TYPE_ENUM;
+			t->name = sname;
+		} else if (parser_is_model_name(p, sname)) {
+			t->kind = TYPE_NN_MODULE;
 			t->name = sname;
 		} else {
 			TypeKind simd_ek;
