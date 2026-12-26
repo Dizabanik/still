@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A projection identifies a key by its complete numeric value or byte sequence.
 
-pub struct CollectionKey {
+pub struct collection_key {
     pub i32 kind;
     pub u64 word;
     pub []u8 bytes;
@@ -9,29 +9,29 @@ pub struct CollectionKey {
 
 extern "c" fn u64 wky_std_float_key(f64 key);
 
-pub fn CollectionKey collection_key(u64 key) {
-    return CollectionKey{kind: 0, word: key, bytes: ""};
+pub fn collection_key collection_key(u64 key) {
+    return collection_key{kind: 0, word: key, bytes: ""};
 }
 
-pub fn CollectionKey collection_key(i64 key) {
+pub fn collection_key collection_key(i64 key) {
     if (key < 0) { return collection_key((u64)(key + 9223372036854775807 + 1)); }
     return collection_key((u64)key + 9223372036854775808);
 }
 
-pub fn CollectionKey collection_key(u32 key) { return collection_key((u64)key); }
-pub fn CollectionKey collection_key(u16 key) { return collection_key((u64)key); }
-pub fn CollectionKey collection_key(u8 key)  { return collection_key((u64)key); }
-pub fn CollectionKey collection_key(i32 key) { return collection_key((i64)key); }
-pub fn CollectionKey collection_key(i16 key) { return collection_key((i64)key); }
-pub fn CollectionKey collection_key(i8 key)  { return collection_key((i64)key); }
-pub fn CollectionKey collection_key(bool key) { return collection_key((u64)key); }
+pub fn collection_key collection_key(u32 key) { return collection_key((u64)key); }
+pub fn collection_key collection_key(u16 key) { return collection_key((u64)key); }
+pub fn collection_key collection_key(u8 key)  { return collection_key((u64)key); }
+pub fn collection_key collection_key(i32 key) { return collection_key((i64)key); }
+pub fn collection_key collection_key(i16 key) { return collection_key((i64)key); }
+pub fn collection_key collection_key(i8 key)  { return collection_key((i64)key); }
+pub fn collection_key collection_key(bool key) { return collection_key((u64)key); }
 
-pub fn CollectionKey collection_key(f64 key) {
+pub fn collection_key collection_key(f64 key) {
     unsafe { return collection_key(wky_std_float_key(key)); }
 }
 
-pub fn CollectionKey collection_key(f32 key) { return collection_key((f64)key); }
+pub fn collection_key collection_key(f32 key) { return collection_key((f64)key); }
 
-pub fn CollectionKey collection_key([]u8 key) from(key) {
-    return CollectionKey{kind: 1, word: 0, bytes: key};
+pub fn collection_key collection_key([]u8 key) from(key) {
+    return collection_key{kind: 1, word: 0, bytes: key};
 }

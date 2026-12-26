@@ -12,21 +12,21 @@ extern "c" fn i32 wky_std_index_next(void* index, u64* position, u64* word, u64*
                                      u64* needed, u64* slot);
 extern "c" fn void wky_std_index_destroy(void* index);
 
-pub enum CollectionErr {
+pub enum collection_err {
     InvalidKey,
     SizeOverflow,
     OutOfMemory,
     BufferTooSmall
 }
 
-pub fn CollectionErr std_index_error(i32 status) {
-    if (status == 3) { return CollectionErr.SizeOverflow; }
-    if (status == 4 || status == 5) { return CollectionErr.OutOfMemory; }
-    if (status == 9) { return CollectionErr.BufferTooSmall; }
-    return CollectionErr.InvalidKey;
+pub fn collection_err std_index_error(i32 status) {
+    if (status == 3) { return collection_err.SizeOverflow; }
+    if (status == 4 || status == 5) { return collection_err.OutOfMemory; }
+    if (status == 9) { return collection_err.BufferTooSmall; }
+    return collection_err.InvalidKey;
 }
 
-pub struct CollectionCursor {
+pub struct collection_cursor {
     u64 position;
     u64 word;
     u64 len;
@@ -35,9 +35,9 @@ pub struct CollectionCursor {
     u64 needed;
 }
 
-impl CollectionCursor {
-    pub fn CollectionCursor new() {
-        return CollectionCursor{position: 0, word: 0, len: 0, started: 0, kind: 0, needed: 0};
+impl collection_cursor {
+    pub fn collection_cursor new() {
+        return collection_cursor{position: 0, word: 0, len: 0, started: 0, kind: 0, needed: 0};
     }
 
     pub fn u64 word_key(self) { return self.word; }
@@ -52,12 +52,12 @@ impl CollectionCursor {
     pub fn i64 required_bytes(self) { return (i64)self.needed; }
 }
 
-pub unique struct StdIndex { u64 handle; }
+pub unique struct std_index { u64 handle; }
 
-impl StdIndex {
-    pub fn StdIndex empty() { return StdIndex{handle: 0}; }
+impl std_index {
+    pub fn std_index empty() { return std_index{handle: 0}; }
 
-    pub unsafe fn StdIndex adopt(void* handle) { return StdIndex{handle: (u64)handle}; }
+    pub unsafe fn std_index adopt(void* handle) { return std_index{handle: (u64)handle}; }
 
     pub fn bool live(self) { return self.handle != 0; }
 
@@ -65,7 +65,7 @@ impl StdIndex {
         unsafe { wky_std_index_destroy((void*)self.handle); }
     }
 
-    pub fn i64 find(self, CollectionKey key) {
+    pub fn i64 find(self, collection_key key) {
         u64 slot = 0;
         unsafe {
             i32 status = wky_std_index_find((void*)self.handle, key.kind, key.word,
@@ -74,14 +74,14 @@ impl StdIndex {
         }
     }
 
-    pub fn i32 put(self*, CollectionKey key, u64 slot) {
+    pub fn i32 put(self*, collection_key key, u64 slot) {
         unsafe {
             return wky_std_index_put((void*)self.handle, key.kind, key.word,
                                      key.bytes.data, (u64)key.bytes.len, slot);
         }
     }
 
-    pub fn bool remove(self*, CollectionKey key) {
+    pub fn bool remove(self*, collection_key key) {
         unsafe {
             return wky_std_index_remove((void*)self.handle, key.kind, key.word,
                                         key.bytes.data, (u64)key.bytes.len) == 0;
@@ -92,7 +92,7 @@ impl StdIndex {
         unsafe { return wky_std_index_reserve((void*)self.handle, count); }
     }
 
-    pub fn i64 lower_bound(self, CollectionKey key) {
+    pub fn i64 lower_bound(self, collection_key key) {
         u64 slot = 0;
         unsafe {
             i32 status = wky_std_index_lower_bound((void*)self.handle, key.kind, key.word,
@@ -101,7 +101,7 @@ impl StdIndex {
         }
     }
 
-    pub fn result<i64, CollectionErr> next(self, mut CollectionCursor cursor, mut []u8 scratch) {
+    pub fn result<i64, collection_err> next(self, mut collection_cursor cursor, mut []u8 scratch) {
         u64 slot = 0;
         u64 capacity = (u64)scratch.len;
         unsafe {
@@ -115,21 +115,21 @@ impl StdIndex {
     }
 }
 
-pub struct StdMapSlot<V> {
+pub struct std_map_slot<V> {
     option<V> value;
     i64 next_free;
 }
 
-pub unique struct StdMapValues<V> {
-    vec<StdMapSlot<V>> slots;
+pub unique struct std_map_values<V> {
+    vec<std_map_slot<V>> slots;
     i64 free_head;
     i64 count;
 }
 
-impl<V> StdMapValues<V> {
-    pub fn StdMapValues<V> new() {
-        vec<StdMapSlot<V>> slots = std.vec.new();
-        return StdMapValues<V>{slots: move(slots), free_head: -1, count: 0};
+impl<V> std_map_values<V> {
+    pub fn std_map_values<V> new() {
+        vec<std_map_slot<V>> slots = std.vec.new();
+        return std_map_values<V>{slots: move(slots), free_head: -1, count: 0};
     }
 
     pub fn i64 len(self) { return self.count; }
@@ -140,7 +140,7 @@ impl<V> StdMapValues<V> {
         return std_option_payload_ref(self.slots[slot].value);
     }
 
-    pub fn result<bool, CollectionErr> insert(self*, mut StdIndex index, CollectionKey key, take V value)
+    pub fn result<bool, collection_err> insert(self*, mut std_index index, collection_key key, take V value)
         holds(self <- value)
     {
         i64 slot = index.find(key);
@@ -151,10 +151,10 @@ impl<V> StdMapValues<V> {
         i64 free_head = self.free_head;
         if (free_head < 0) {
             slot = self.slots.len();
-            if (slot == 9223372036854775807) { return err(CollectionErr.SizeOverflow); }
+            if (slot == 9223372036854775807) { return err(collection_err.SizeOverflow); }
             if (slot == self.slots.capacity()) {
                 i64 next_cap = slot == 0 ? 8 : (slot <= 4611686018427387903 ? slot * 2 : slot + 1);
-                if (!self.slots.try_reserve(next_cap)) { return err(CollectionErr.OutOfMemory); }
+                if (!self.slots.try_reserve(next_cap)) { return err(collection_err.OutOfMemory); }
             }
         } else {
             slot = free_head;
@@ -162,7 +162,7 @@ impl<V> StdMapValues<V> {
         i32 status = index.put(key, (u64)slot);
         if (status != 0) { return err(std_index_error(status)); }
         if (free_head < 0) {
-            self.slots.push(StdMapSlot<V>{value: some(move(value)), next_free: -1});
+            self.slots.push(std_map_slot<V>{value: some(move(value)), next_free: -1});
         } else {
             self.free_head = self.slots[slot].next_free;
             self.slots[slot].value = some(move(value));
@@ -171,7 +171,7 @@ impl<V> StdMapValues<V> {
         return ok(true);
     }
 
-    pub fn bool remove(self*, mut StdIndex index, CollectionKey key) {
+    pub fn bool remove(self*, mut std_index index, collection_key key) {
         i64 slot = index.find(key);
         if (slot < 0 || !index.remove(key)) { return false; }
         self.slots[slot].value = none();
@@ -182,7 +182,7 @@ impl<V> StdMapValues<V> {
     }
 }
 
-pub fn<V> option<V> std_map_take(mut StdMapValues<V> values, mut StdIndex index, CollectionKey key) from(values) {
+pub fn<V> option<V> std_map_take(mut std_map_values<V> values, mut std_index index, collection_key key) from(values) {
     i64 slot = index.find(key);
     if (slot < 0 || !index.remove(key)) { return none(); }
     values.slots[slot].next_free = values.free_head;

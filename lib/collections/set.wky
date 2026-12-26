@@ -22,22 +22,22 @@ extern "c" fn i32 wky_kama_bytes_set_insert(void* st, void* ctx, u8* key, u64 ke
 extern "c" fn i32 wky_kama_bytes_set_contains(void* st, u8* key, u64 key_len);
 extern "c" fn i32 wky_kama_bytes_set_delete(void* st, void* ctx, u8* key, u64 key_len);
 
-pub unique struct SetU64 {
+pub unique struct set_u64 {
     pub u64 handle;
     pub u64 provider_id;
 }
 
-pub fn result<SetU64, MapErr> set_u64_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
+pub fn result<set_u64, map_err> set_u64_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
     unsafe {
         void* st = 0;
         i32 rc = wky_kama_u64_set_create((void*)ctx.handle, initial_entries, seed, &st);
         if (rc != 0) { return err(map_err_from_code(rc)); }
-        return ok(SetU64{handle: (u64)st, provider_id: ctx.provider_id});
+        return ok(set_u64{handle: (u64)st, provider_id: ctx.provider_id});
     }
 }
 
-pub fn result<bool, MapErr> set_u64_insert(mut SetU64 st, mut AllocCtx ctx, u64 key) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<bool, map_err> set_u64_insert(mut set_u64 st, mut AllocCtx ctx, u64 key) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     i32 inserted = 0;
     unsafe {
         i32 rc = wky_kama_u64_set_insert((void*)st.handle, (void*)ctx.handle, key, &inserted);
@@ -46,12 +46,12 @@ pub fn result<bool, MapErr> set_u64_insert(mut SetU64 st, mut AllocCtx ctx, u64 
     }
 }
 
-pub fn bool set_u64_contains(SetU64 st, u64 key) {
+pub fn bool set_u64_contains(set_u64 st, u64 key) {
     unsafe { return wky_kama_u64_set_contains((void*)st.handle, key) != 0; }
 }
 
-pub fn result<i32, MapErr> set_u64_delete(mut SetU64 st, mut AllocCtx ctx, u64 key) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> set_u64_delete(mut set_u64 st, mut AllocCtx ctx, u64 key) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_kama_u64_set_delete((void*)st.handle, (void*)ctx.handle, key);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -59,8 +59,8 @@ pub fn result<i32, MapErr> set_u64_delete(mut SetU64 st, mut AllocCtx ctx, u64 k
     }
 }
 
-pub fn result<i32, MapErr> set_u64_reserve(mut SetU64 st, mut AllocCtx ctx, u64 entries) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> set_u64_reserve(mut set_u64 st, mut AllocCtx ctx, u64 entries) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_kama_u64_set_reserve((void*)st.handle, (void*)ctx.handle, entries);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -68,8 +68,8 @@ pub fn result<i32, MapErr> set_u64_reserve(mut SetU64 st, mut AllocCtx ctx, u64 
     }
 }
 
-pub fn result<i32, MapErr> set_u64_clear(mut SetU64 st, mut AllocCtx ctx) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> set_u64_clear(mut set_u64 st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_kama_u64_set_clear((void*)st.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -77,7 +77,7 @@ pub fn result<i32, MapErr> set_u64_clear(mut SetU64 st, mut AllocCtx ctx) {
     }
 }
 
-pub fn result<u64, MapErr> set_u64_iter_next(SetU64 st, mut u64 cursor) {
+pub fn result<u64, map_err> set_u64_iter_next(set_u64 st, mut u64 cursor) {
     u64 k = 0;
     unsafe {
         i32 rc = wky_kama_u64_set_iter_next((void*)st.handle, &cursor, &k);
@@ -86,12 +86,12 @@ pub fn result<u64, MapErr> set_u64_iter_next(SetU64 st, mut u64 cursor) {
     }
 }
 
-pub fn u64 set_u64_count(SetU64 st) {
+pub fn u64 set_u64_count(set_u64 st) {
     unsafe { return wky_kama_u64_set_count((void*)st.handle); }
 }
 
-pub fn result<i32, MapErr> set_u64_destroy(take SetU64 st, mut AllocCtx ctx) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> set_u64_destroy(take set_u64 st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_kama_u64_set_destroy((void*)st.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -99,23 +99,23 @@ pub fn result<i32, MapErr> set_u64_destroy(take SetU64 st, mut AllocCtx ctx) {
     }
 }
 
-// --- BytesSet (copy_keys=1, KAMA_HASH_FULL, zero-copy key.data for any length up to UINT32_MAX) ---
-pub unique struct BytesSet {
+// --- bytes_set (copy_keys=1, KAMA_HASH_FULL, zero-copy key.data for any length up to UINT32_MAX) ---
+pub unique struct bytes_set {
     pub u64 handle;
     pub u64 provider_id;
 }
 
-pub fn result<BytesSet, MapErr> bytes_set_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
+pub fn result<bytes_set, map_err> bytes_set_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
     unsafe {
         void* st = 0;
         i32 rc = wky_kama_bytes_set_create((void*)ctx.handle, initial_entries, seed, &st);
         if (rc != 0) { return err(map_err_from_code(rc)); }
-        return ok(BytesSet{handle: (u64)st, provider_id: ctx.provider_id});
+        return ok(bytes_set{handle: (u64)st, provider_id: ctx.provider_id});
     }
 }
 
-pub fn result<bool, MapErr> bytes_set_insert(mut BytesSet st, mut AllocCtx ctx, []u8 key) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<bool, map_err> bytes_set_insert(mut bytes_set st, mut AllocCtx ctx, []u8 key) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     i32 inserted = 0;
     unsafe {
         u8* ptr = key.len > 0 ? key.data : (u8*)0;
@@ -125,15 +125,15 @@ pub fn result<bool, MapErr> bytes_set_insert(mut BytesSet st, mut AllocCtx ctx, 
     }
 }
 
-pub fn bool bytes_set_contains(BytesSet st, []u8 key) {
+pub fn bool bytes_set_contains(bytes_set st, []u8 key) {
     unsafe {
         u8* ptr = key.len > 0 ? key.data : (u8*)0;
         return wky_kama_bytes_set_contains((void*)st.handle, ptr, (u64)key.len) != 0;
     }
 }
 
-pub fn result<i32, MapErr> bytes_set_delete(mut BytesSet st, mut AllocCtx ctx, []u8 key) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> bytes_set_delete(mut bytes_set st, mut AllocCtx ctx, []u8 key) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         u8* ptr = key.len > 0 ? key.data : (u8*)0;
         i32 rc = wky_kama_bytes_set_delete((void*)st.handle, (void*)ctx.handle, ptr, (u64)key.len);
@@ -142,8 +142,8 @@ pub fn result<i32, MapErr> bytes_set_delete(mut BytesSet st, mut AllocCtx ctx, [
     }
 }
 
-pub fn result<i32, MapErr> bytes_set_reserve(mut BytesSet st, mut AllocCtx ctx, u64 entries) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> bytes_set_reserve(mut bytes_set st, mut AllocCtx ctx, u64 entries) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_kama_bytes_set_reserve((void*)st.handle, (void*)ctx.handle, entries);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -151,8 +151,8 @@ pub fn result<i32, MapErr> bytes_set_reserve(mut BytesSet st, mut AllocCtx ctx, 
     }
 }
 
-pub fn result<i32, MapErr> bytes_set_clear(mut BytesSet st, mut AllocCtx ctx) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> bytes_set_clear(mut bytes_set st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_kama_bytes_set_clear((void*)st.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -160,12 +160,12 @@ pub fn result<i32, MapErr> bytes_set_clear(mut BytesSet st, mut AllocCtx ctx) {
     }
 }
 
-pub fn u64 bytes_set_count(BytesSet st) {
+pub fn u64 bytes_set_count(bytes_set st) {
     unsafe { return wky_kama_bytes_set_count((void*)st.handle); }
 }
 
-pub fn result<i32, MapErr> bytes_set_destroy(take BytesSet st, mut AllocCtx ctx) {
-    if (st.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> bytes_set_destroy(take bytes_set st, mut AllocCtx ctx) {
+    if (st.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_kama_bytes_set_destroy((void*)st.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }

@@ -259,13 +259,7 @@ static Token lexer_next_inner(Lexer *l) {
 			return make_token(l, TOK_SLASH, "/");
 		}
 
-		if (c == '~') {
-			if (peek(l) == '=') {
-				advance(l);
-				return make_token(l, TOK_TILDE_EQ, "~=");
-			}
-			return make_token(l, TOK_TILDE, "~");
-		}
+		if (c == '~') return make_token(l, TOK_TILDE, "~");
 
 		if (c == '=') {
 			if (peek(l) == '=') {
@@ -608,8 +602,6 @@ static Token lexer_next_inner(Lexer *l) {
 				type = TOK_DRIP;
 			else if (strcmp(text, "drop") == 0)
 				type = TOK_DROP;
-			else if (strcmp(text, "set") == 0)
-				type = TOK_SET;
 			else if (strcmp(text, "batch") == 0)
 				type = TOK_BATCH;
 			else if (strcmp(text, "defer") == 0)

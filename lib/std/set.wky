@@ -1,34 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 import std.map;
 
-pub unique struct Set<T> {
-    StdIndex index;
+pub unique struct set<T> {
+    std_index index;
     i64 reserved;
     i64 count;
 }
 
-impl<T> Set<T> {
-    pub fn Set<T> new() { return Set<T>{index: StdIndex.empty(), reserved: 0, count: 0}; }
+impl<T> set<T> {
+    pub fn set<T> new() { return set<T>{index: std_index.empty(), reserved: 0, count: 0}; }
 
     pub fn i64 len(self) { return self.count; }
     pub fn bool empty(self) { return self.count == 0; }
 
-    pub fn result<bool, CollectionErr> reserve(self*, i64 entries) {
-        if (entries < 0) { return err(CollectionErr.SizeOverflow); }
+    pub fn result<bool, collection_err> reserve(self*, i64 entries) {
+        if (entries < 0) { return err(collection_err.SizeOverflow); }
         i32 status = self.index.reserve((u64)entries);
         if (status != 0) { return err(std_index_error(status)); }
         if (entries > self.reserved) { self.reserved = entries; }
         return ok(true);
     }
 
-    pub fn result<bool, CollectionErr> insert(self*, T key) {
-        CollectionKey encoded = collection_key(key);
+    pub fn result<bool, collection_err> insert(self*, T key) {
+        collection_key encoded = collection_key(key);
         if (!self.index.live()) {
             unsafe {
                 void* raw = 0;
                 i32 status = wky_std_hash_index_new(encoded.kind, (u64)self.reserved, &raw);
                 if (status != 0) { return err(std_index_error(status)); }
-                self.index = StdIndex.adopt(raw);
+                self.index = std_index.adopt(raw);
             }
         }
         if (self.index.find(encoded) >= 0) { return ok(false); }
@@ -48,13 +48,13 @@ impl<T> Set<T> {
         return true;
     }
 
-    pub fn result<bool, CollectionErr> next(self, mut CollectionCursor cursor, mut []u8 scratch) {
+    pub fn result<bool, collection_err> next(self, mut collection_cursor cursor, mut []u8 scratch) {
         i64 slot = try(self.index.next(mut cursor, mut scratch));
         return ok(slot >= 0);
     }
 
     pub fn void clear(self*) {
-        self.index = StdIndex.empty();
+        self.index = std_index.empty();
         self.reserved = 0;
         self.count = 0;
     }

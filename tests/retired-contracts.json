@@ -159,12 +159,6 @@
     ]
   },
   {
-    "reason": "The built-in set and pour syntax was removed. Use Vec or arrays for collection iteration.",
-    "files": [
-      "test_set.wky"
-    ]
-  },
-  {
     "reason": "filter, press and dregs were removed. Active tests exercise typed result propagation and errdefer.",
     "files": [
       "fallible/reject_filter_type.wky",

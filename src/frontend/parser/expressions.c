@@ -183,8 +183,6 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			p->cur.type == TOK_ISEQ || p->cur.type == TOK_NOTEQ ||
 			p->cur.type == TOK_LEQ || p->cur.type == TOK_REQ)
 			tok_prec = 5;
-		if (p->cur.type == TOK_TILDE_EQ)
-			tok_prec = 2;
 		if (p->cur.type == TOK_RECV && lhs) {
 			// `ch <- v` channel send: the RECV token in operator position
 			// after an expression is the send arrow.
@@ -243,12 +241,6 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			rnode->data.range.is_inclusive = (op == TOK_DOTDOTEQ);
 			rnode->data_type = lhs ? lhs->data_type : (rhs ? rhs->data_type : NULL);
 			lhs = rnode;
-		} else if (op == TOK_TILDE_EQ) {
-			ASTNode *pour = arena_alloc(p->arena, sizeof(ASTNode));
-			pour->type = NODE_SET_POUR;
-			pour->data.set_pour.target = lhs;
-			pour->data.set_pour.value = rhs;
-			lhs = pour;
 		} else {
 			// Whitelisted operator overloading (IDEAS 1.1): a struct with
 			// the matching self_* method turns the binop into that call.

@@ -126,12 +126,12 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             MirType *mt = mir_path_type(ctx, &mp);
             const char *sname = (mt && mt->kind == MIR_TY_STRUCT && mt->name) ? mt->name : "";
             const char *entry_fn = NULL;
-            if (!strcmp(sname, "MapU64")) entry_fn = "map_u64_entry_mut";
-            else if (!strcmp(sname, "BytesMap")) entry_fn = "bytes_map_entry_mut";
-            else if (!strcmp(sname, "OrderedMapU64")) entry_fn = "ordered_map_entry_mut";
+            if (!strcmp(sname, "map_u64")) entry_fn = "map_u64_entry_mut";
+            else if (!strcmp(sname, "bytes_map")) entry_fn = "bytes_map_entry_mut";
+            else if (!strcmp(sname, "ordered_map_u64")) entry_fn = "ordered_map_entry_mut";
             if (!entry_fn || !mir_find_func(ctx->mod, entry_fn)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                       "with (mut map.entry(key, default) as name) requires MapU64, BytesMap, or OrderedMapU64");
+                                       "with (mut map.entry(key, default) as name) requires map_u64, bytes_map, or ordered_map_u64");
                 ctx->scope_depth--;
                 ctx->binds = saved;
                 ctx->errdefers = saved_ed;
@@ -151,7 +151,7 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             u64p->kind = MIR_TY_RAW_PTR;
             u64p->inner = u64t;
             uint32_t k_loc = lower_expr_as(ctx, entry_key,
-                                           !strcmp(sname, "BytesMap") ? mir_type_view_slice(ctx->mod, MIR_ORIGIN_READ, mir_type_prim(ctx->mod, MIR_TY_U8)) : u64t);
+                                           !strcmp(sname, "bytes_map") ? mir_type_view_slice(ctx->mod, MIR_ORIGIN_READ, mir_type_prim(ctx->mod, MIR_TY_U8)) : u64t);
             uint32_t d_loc = lower_expr_as(ctx, entry_def, u64t);
             uint32_t p_loc = new_temp(ctx, u64p, line);
             MirCallArg *cargs = arena_alloc(ctx->arena, sizeof(*cargs) * 3);
@@ -1233,11 +1233,6 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
     case NODE_DRIP:
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                "legacy coroutine/channel syntax (`drip`/`brew`/`sip`/`select`/`<-`) has been removed; use `thread_send` and OS-thread concurrency");
-        break;
-    case NODE_SET_LITERAL:
-    case NODE_SET_POUR:
-        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "legacy `set`/`pour` syntax has been removed; use `vec<T>`");
         break;
     default:
         if (n->type == NODE_CALL && n->data.call.is_ghost) {

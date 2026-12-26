@@ -431,39 +431,6 @@ ASTNode *parser_primary(Parser *p) {
 		n->type = NODE_SIP;
 		n->data.sip.handle = parser_expr(p);
 		parser_consume(p, TOK_RPAREN, ")");
-	} else if (p->cur.type == TOK_SET) {
-		parser_advance(p);
-		parser_consume(p, TOK_LBRACE, "{");
-		n->type = NODE_SET_LITERAL;
-		n->data_type = arena_alloc(p->arena, sizeof(Type));
-		n->data_type->kind = TYPE_SET;
-
-		// We need to infer the inner type of the set based on the first element
-		ASTNode *head = NULL;
-		ASTNode **tail = &head;
-		Type *inner_type = NULL;
-
-		while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
-			ASTNode *item = parser_expr(p);
-			if (!inner_type && item->data_type)
-				inner_type = item->data_type;
-			*tail = item;
-			if (*tail) {
-				tail = &(*tail)->next;
-				if (p->cur.type == TOK_COMMA)
-					parser_advance(p);
-			} else
-				break;
-		}
-		// Set the inner type
-		if (!inner_type) {
-			inner_type = arena_alloc(p->arena, sizeof(Type));
-			inner_type->kind = TYPE_U32; // Default to U32 if empty
-		}
-		n->data_type->inner = inner_type;
-
-		parser_consume(p, TOK_RBRACE, "}");
-		n->data.set_lit.items = head;
 	} else {
 		parser_report_error(p, "Unexpected token in expression: %s", p->cur.text);
 		n->type = NODE_LITERAL;

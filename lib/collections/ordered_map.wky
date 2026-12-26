@@ -15,40 +15,40 @@ extern "c" fn i32 wky_absl_btree_map_delete(void* map, void* ctx, u64 key);
 extern "c" fn i32 wky_absl_btree_map_lower_bound(void* map, u64 min_key, u64* out_key, u64* out_val);
 extern "c" fn i32 wky_absl_btree_map_iter_next(void* map, i32* io_started, u64* io_last_key, u64* out_key, u64* out_val);
 
-pub struct OrderedEntryU64 {
+pub struct ordered_entry_u64 {
     pub u64 key;
     pub u64 val;
 }
 
-pub struct OrderedMapCursor {
+pub struct ordered_map_cursor {
     pub i32 started;
     pub u64 last_key;
 }
 
-pub fn OrderedMapCursor ordered_map_cursor_begin() {
-    return OrderedMapCursor{started: 0, last_key: 0};
+pub fn ordered_map_cursor ordered_map_cursor_begin() {
+    return ordered_map_cursor{started: 0, last_key: 0};
 }
 
-pub unique struct OrderedMapU64 {
+pub unique struct ordered_map_u64 {
     pub u64 handle;
     pub u64 provider_id;
 }
 
-pub fn result<OrderedMapU64, MapErr> ordered_map_new(mut AllocCtx ctx) from(ctx) {
+pub fn result<ordered_map_u64, map_err> ordered_map_new(mut AllocCtx ctx) from(ctx) {
     unsafe {
         void* m = 0;
         i32 rc = wky_absl_btree_map_create((void*)ctx.handle, &m);
         if (rc != 0) { return err(map_err_from_code(rc)); }
-        return ok(OrderedMapU64{handle: (u64)m, provider_id: ctx.provider_id});
+        return ok(ordered_map_u64{handle: (u64)m, provider_id: ctx.provider_id});
     }
 }
 
-pub fn u64 ordered_map_count(OrderedMapU64 m) {
+pub fn u64 ordered_map_count(ordered_map_u64 m) {
     unsafe { return wky_absl_btree_map_count((void*)m.handle); }
 }
 
-pub fn result<bool, MapErr> ordered_map_put(mut OrderedMapU64 m, mut AllocCtx ctx, u64 key, u64 val) {
-    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<bool, map_err> ordered_map_put(mut ordered_map_u64 m, mut AllocCtx ctx, u64 key, u64 val) {
+    if (m.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     i32 replaced = 0;
     unsafe {
         i32 rc = wky_absl_btree_map_put((void*)m.handle, (void*)ctx.handle, key, val, &replaced);
@@ -57,11 +57,11 @@ pub fn result<bool, MapErr> ordered_map_put(mut OrderedMapU64 m, mut AllocCtx ct
     }
 }
 
-pub fn u64* ordered_map_entry_mut(mut OrderedMapU64 m, u64 key, u64 default_val) {
+pub fn u64* ordered_map_entry_mut(mut ordered_map_u64 m, u64 key, u64 default_val) {
     unsafe { return wky_absl_btree_map_entry_mut((void*)m.handle, key, default_val); }
 }
 
-pub fn result<u64, MapErr> ordered_map_get(OrderedMapU64 m, u64 key) {
+pub fn result<u64, map_err> ordered_map_get(ordered_map_u64 m, u64 key) {
     u64 out = 0;
     unsafe {
         i32 rc = wky_absl_btree_map_get((void*)m.handle, key, &out);
@@ -70,12 +70,12 @@ pub fn result<u64, MapErr> ordered_map_get(OrderedMapU64 m, u64 key) {
     }
 }
 
-pub fn bool ordered_map_contains(OrderedMapU64 m, u64 key) {
+pub fn bool ordered_map_contains(ordered_map_u64 m, u64 key) {
     unsafe { return wky_absl_btree_map_contains((void*)m.handle, key) != 0; }
 }
 
-pub fn result<i32, MapErr> ordered_map_delete(mut OrderedMapU64 m, mut AllocCtx ctx, u64 key) {
-    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> ordered_map_delete(mut ordered_map_u64 m, mut AllocCtx ctx, u64 key) {
+    if (m.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_absl_btree_map_delete((void*)m.handle, (void*)ctx.handle, key);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -83,18 +83,18 @@ pub fn result<i32, MapErr> ordered_map_delete(mut OrderedMapU64 m, mut AllocCtx 
     }
 }
 
-pub fn result<OrderedEntryU64, MapErr> ordered_map_lower_bound(OrderedMapU64 m, u64 min_key) {
+pub fn result<ordered_entry_u64, map_err> ordered_map_lower_bound(ordered_map_u64 m, u64 min_key) {
     u64 k = 0;
     u64 v = 0;
     unsafe {
         i32 rc = wky_absl_btree_map_lower_bound((void*)m.handle, min_key, &k, &v);
         if (rc != 0) { return err(map_err_from_code(rc)); }
-        return ok(OrderedEntryU64{key: k, val: v});
+        return ok(ordered_entry_u64{key: k, val: v});
     }
 }
 
-pub fn result<OrderedEntryU64, MapErr> ordered_map_iter_next(
-    OrderedMapU64 m, mut OrderedMapCursor cur
+pub fn result<ordered_entry_u64, map_err> ordered_map_iter_next(
+    ordered_map_u64 m, mut ordered_map_cursor cur
 ) {
     u64 k = 0;
     u64 v = 0;
@@ -105,12 +105,12 @@ pub fn result<OrderedEntryU64, MapErr> ordered_map_iter_next(
         if (rc != 0) { return err(map_err_from_code(rc)); }
         cur.started = st;
         cur.last_key = lk;
-        return ok(OrderedEntryU64{key: k, val: v});
+        return ok(ordered_entry_u64{key: k, val: v});
     }
 }
 
-pub fn result<i32, MapErr> ordered_map_clear(mut OrderedMapU64 m, mut AllocCtx ctx) {
-    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> ordered_map_clear(mut ordered_map_u64 m, mut AllocCtx ctx) {
+    if (m.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_absl_btree_map_clear((void*)m.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -118,8 +118,8 @@ pub fn result<i32, MapErr> ordered_map_clear(mut OrderedMapU64 m, mut AllocCtx c
     }
 }
 
-pub fn result<i32, MapErr> ordered_map_destroy(take OrderedMapU64 m, mut AllocCtx ctx) {
-    if (m.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn result<i32, map_err> ordered_map_destroy(take ordered_map_u64 m, mut AllocCtx ctx) {
+    if (m.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_absl_btree_map_destroy((void*)m.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }

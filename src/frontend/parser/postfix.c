@@ -755,11 +755,11 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					}
 				} else if (receiver && receiver->kind == TYPE_STRUCT && receiver->name &&
 				           !strcmp(method_name, "entry") &&
-				           (!strcmp(receiver->name, "MapU64") ||
-				            !strcmp(receiver->name, "BytesMap") ||
-				            !strcmp(receiver->name, "OrderedMapU64"))) {
-					name = !strcmp(receiver->name, "MapU64") ? "map_u64_entry_mut"
-					     : (!strcmp(receiver->name, "BytesMap") ? "bytes_map_entry_mut"
+				           (!strcmp(receiver->name, "map_u64") ||
+				            !strcmp(receiver->name, "bytes_map") ||
+				            !strcmp(receiver->name, "ordered_map_u64"))) {
+					name = !strcmp(receiver->name, "map_u64") ? "map_u64_entry_mut"
+					     : (!strcmp(receiver->name, "bytes_map") ? "bytes_map_entry_mut"
 					        : "ordered_map_entry_mut");
 					self_obj->next = head;
 					head = self_obj;

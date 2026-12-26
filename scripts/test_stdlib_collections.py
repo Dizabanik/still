@@ -132,9 +132,9 @@ import std.ordered_map;
 import std.ordered_set;
 
 struct JobKey { i32 id; i32 label; }
-pub fn CollectionKey collection_key(JobKey key) { return collection_key(key.id); }
+pub fn collection_key collection_key(JobKey key) { return collection_key(key.id); }
 struct LargeKey { [128]u8 identity; [256]u8 metadata; }
-pub fn CollectionKey collection_key(LargeKey key) from(key) {
+pub fn collection_key collection_key(LargeKey key) from(key) {
     return collection_key(key.identity[0..128]);
 }
 struct Payload { i64 first; i64 second; i64 third; }
@@ -142,40 +142,40 @@ struct Ticket { i32 id; }
 i32 dropped;
 impl Ticket { @destroy fn void finish(self*) { dropped += self.id; } }
 
-fn result<bool, CollectionErr> check_associative() {
-    Map<JobKey, Payload> map = Map<JobKey, Payload>.new();
-    try(map.reserve(500));
+fn result<bool, collection_err> check_associative() {
+    map<JobKey, Payload> jobs = map<JobKey, Payload>.new();
+    try(jobs.reserve(500));
     for (i32 i = -500; i < 500; i += 1) {
-        if (!try(map.insert(JobKey{id: i, label: 1}, Payload{first: i, second: -i, third: 10}))) {
+        if (!try(jobs.insert(JobKey{id: i, label: 1}, Payload{first: i, second: -i, third: 10}))) {
             return ok(false);
         }
     }
-    if (try(map.insert(JobKey{id: 0, label: 2}, Payload{first: 7, second: 8, third: 9}))) {
+    if (try(jobs.insert(JobKey{id: 0, label: 2}, Payload{first: 7, second: 8, third: 9}))) {
         return ok(false);
     }
-    match map.get(JobKey{id: 0, label: 3}) {
+    match jobs.get(JobKey{id: 0, label: 3}) {
         Some(value) => { if (value.first != 7 || value.second != 8 || value.third != 9) { return ok(false); } },
         None => { return ok(false); },
     }
     for (i32 i = -500; i < 0; i += 1) {
-        if (!map.remove(JobKey{id: i, label: 0})) { return ok(false); }
+        if (!jobs.remove(JobKey{id: i, label: 0})) { return ok(false); }
     }
     for (i32 i = 500; i < 1000; i += 1) {
-        try(map.insert(JobKey{id: i, label: 0}, Payload{first: i, second: -i, third: 10}));
+        try(jobs.insert(JobKey{id: i, label: 0}, Payload{first: i, second: -i, third: 10}));
     }
-    if (map.len() != 1000 || map.contains(JobKey{id: -1, label: 0})) { return ok(false); }
-    CollectionCursor cursor = CollectionCursor.new();
+    if (jobs.len() != 1000 || jobs.contains(JobKey{id: -1, label: 0})) { return ok(false); }
+    collection_cursor cursor = collection_cursor.new();
     [1]u8 scratch = {};
     i64 total = 0;
     while (true) {
-        match try(map.next(mut cursor, mut scratch)) {
+        match try(jobs.next(mut cursor, mut scratch)) {
             Some(value) => { total += value.first; },
             None => { break; },
         }
     }
     if (total != 499507) { return ok(false); }
 
-    Map<LargeKey, i32> large = Map<LargeKey, i32>.new();
+    map<LargeKey, i32> large = map<LargeKey, i32>.new();
     LargeKey first = {identity: {}, metadata: {}};
     LargeKey last = {identity: {}, metadata: {}};
     first.identity[127] = 9;
@@ -195,30 +195,30 @@ fn result<bool, CollectionErr> check_associative() {
     first.identity[127] = 9;
     if (!large.contains(first)) { return ok(false); }
 
-    Set<str> hashed = Set<str>.new();
-    try(hashed.reserve(50));
+    set<str> set = set<str>.new();
+    try(set.reserve(50));
     {
         [3]u8 key = {97, 0, 98};
-        if (!try(hashed.insert(key[0..3]))) { return ok(false); }
+        if (!try(set.insert(key[0..3]))) { return ok(false); }
         key[0] = 100;
-        if (hashed.contains(key[0..3])) { return ok(false); }
+        if (set.contains(key[0..3])) { return ok(false); }
     }
     [3]u8 same = {97, 0, 98};
-    if (!hashed.contains(same[0..3]) || try(hashed.insert(same[0..3]))) { return ok(false); }
-    CollectionCursor hc = CollectionCursor.new();
-    match hashed.next(mut hc, mut scratch) {
-        Err(e) => { if (e != CollectionErr.BufferTooSmall) { return ok(false); } },
+    if (!set.contains(same[0..3]) || try(set.insert(same[0..3]))) { return ok(false); }
+    collection_cursor hc = collection_cursor.new();
+    match set.next(mut hc, mut scratch) {
+        Err(e) => { if (e != collection_err.BufferTooSmall) { return ok(false); } },
         _ => { return ok(false); },
     }
     [64]u8 key_buf = {};
-    if (hc.required_bytes() != 3 || !try(hashed.next(mut hc, mut key_buf)) ||
+    if (hc.required_bytes() != 3 || !try(set.next(mut hc, mut key_buf)) ||
         hc.byte_len() != 3 || key_buf[0] != 97 || key_buf[1] != 0 || key_buf[2] != 98 ||
-        try(hashed.next(mut hc, mut key_buf))) { return ok(false); }
-    if (!hashed.remove(same[0..3]) || !hashed.empty()) { return ok(false); }
-    try(hashed.insert(""));
-    if (!hashed.contains("")) { return ok(false); }
+        try(set.next(mut hc, mut key_buf))) { return ok(false); }
+    if (!set.remove(same[0..3]) || !set.empty()) { return ok(false); }
+    try(set.insert(""));
+    if (!set.contains("")) { return ok(false); }
 
-    OrderedMap<i64, i32> ordered = OrderedMap<i64, i32>.new();
+    ordered_map<i64, i32> ordered = ordered_map<i64, i32>.new();
     try(ordered.insert(10, 4));
     try(ordered.insert(-9223372036854775807 - 1, 1));
     try(ordered.insert(-5, 2));
@@ -227,7 +227,7 @@ fn result<bool, CollectionErr> check_associative() {
         Some(value) => { if (*value != 3) { return ok(false); } },
         None => { return ok(false); },
     }
-    cursor = CollectionCursor.new();
+    cursor = collection_cursor.new();
     for (i32 i = 1; i <= 4; i += 1) {
         match try(ordered.next(mut cursor, mut scratch)) {
             Some(value) => { if (*value != i) { return ok(false); } },
@@ -238,16 +238,16 @@ fn result<bool, CollectionErr> check_associative() {
     ordered.clear();
     if (!ordered.empty() || ordered.contains(0)) { return ok(false); }
 
-    OrderedSet<str> words = OrderedSet<str>.new();
+    ordered_set<str> words = ordered_set<str>.new();
     try(words.insert("z"));
     try(words.insert("a key longer than the inline string buffer"));
     try(words.insert("a"));
-    cursor = CollectionCursor.new();
+    cursor = collection_cursor.new();
     if (!try(words.next(mut cursor, mut scratch)) || scratch[0] != 97 || cursor.byte_len() != 1) {
         return ok(false);
     }
     match words.next(mut cursor, mut scratch) {
-        Err(e) => { if (e != CollectionErr.BufferTooSmall) { return ok(false); } },
+        Err(e) => { if (e != collection_err.BufferTooSmall) { return ok(false); } },
         _ => { return ok(false); },
     }
     key_buf[0] = scratch[0];
@@ -255,11 +255,11 @@ fn result<bool, CollectionErr> check_associative() {
         !try(words.next(mut cursor, mut key_buf)) || key_buf[0] != 122) { return ok(false); }
     if (try(words.next(mut cursor, mut key_buf)) || !words.remove("a")) { return ok(false); }
 
-    Map<f64, i32> floats = Map<f64, i32>.new();
+    map<f64, i32> floats = map<f64, i32>.new();
     try(floats.insert(-0.0, 1));
     if (try(floats.insert(0.0, 2)) || floats.len() != 1) { return ok(false); }
     {
-        Map<i32, Ticket> owned = Map<i32, Ticket>.new();
+        map<i32, Ticket> owned = map<i32, Ticket>.new();
         try(owned.insert(7, Ticket{id: 2}));
         try(owned.insert(7, Ticket{id: 3}));
         try(owned.insert(8, Ticket{id: 5}));
@@ -358,14 +358,14 @@ def main():
             assert result.returncode == 1 and diagnostic.encode() in result.stderr, result
 
         for declaration, diagnostic in [
-            ("""fn Map<i32, str> escapes() {
+            ("""fn map<i32, str> escapes() {
                 [3]u8 bytes = {97, 98, 99};
-                Map<i32, str> table = Map<i32, str>.new();
+                map<i32, str> table = map<i32, str>.new();
                 auto inserted = table.insert(1, bytes[0..3]);
                 return move(table);
             }""", "returned view"),
             ("""fn i32 changes() {
-                Map<i32, i32> table = Map<i32, i32>.new();
+                map<i32, i32> table = map<i32, i32>.new();
                 auto inserted = table.insert(1, 0);
                 auto borrowed = table.get(1);
                 table.remove(1);
@@ -373,7 +373,7 @@ def main():
             }""", "holds read-only origin"),
             ("""fn i32 changes_text() {
                 [3]u8 bytes = {97, 98, 99};
-                Map<i32, str> table = Map<i32, str>.new();
+                map<i32, str> table = map<i32, str>.new();
                 auto inserted = table.insert(1, bytes[0..3]);
                 auto borrowed = table.get(1);
                 table.clear();

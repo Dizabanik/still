@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Whisky collections.pqueue — native generic binary heap PQueue<T> over AllocVec<T>.
+// Whisky collections.pqueue — native generic binary heap pqueue<T> over alloc_vec<T>.
 // Supports both default min-heap (via `<`) and custom comparator `before(self, left, right)`.
 // Allocation failure on reserve/push leaves the heap and multiset completely unchanged.
 import "../alloc/allocator.wky";
@@ -13,35 +13,35 @@ impl<T> pq_min_order<T> {
     pub fn bool before(self, T left, T right) { return left < right; }
 }
 
-pub unique struct PQueue<T> {
-    pub AllocVec<T> buf;
+pub unique struct pqueue<T> {
+    pub alloc_vec<T> buf;
 }
 
-impl<T> PQueue<T> {
-    pub fn PQueue<T> new(u64 provider_id) {
-        return PQueue<T>{buf: AllocVec<T>.new(provider_id)};
+impl<T> pqueue<T> {
+    pub fn pqueue<T> new(u64 provider_id) {
+        return pqueue<T>{buf: alloc_vec<T>.new(provider_id)};
     }
-    pub fn PQueue<T> new_in(mut AllocCtx ctx) from(ctx) {
-        return PQueue<T>{buf: AllocVec<T>.new(ctx.provider_id)};
+    pub fn pqueue<T> new_in(mut AllocCtx ctx) from(ctx) {
+        return pqueue<T>{buf: alloc_vec<T>.new(ctx.provider_id)};
     }
 }
 
-pub fn<T> u64 pqueue_len(PQueue<T> pq) {
+pub fn<T> u64 pqueue_len(pqueue<T> pq) {
     return pq.buf.len;
 }
 
 pub fn<T> result<i32, AllocErr> pqueue_reserve(
-    mut PQueue<T> pq, u64 additional, mut CountingFailAdapter ad
+    mut pqueue<T> pq, u64 additional, mut CountingFailAdapter ad
 ) {
     return alloc_vec_reserve(mut pq.buf, additional, mut ad);
 }
 
-pub fn<T> result<T, AllocErr> pqueue_peek(PQueue<T> pq) {
+pub fn<T> result<T, AllocErr> pqueue_peek(pqueue<T> pq) {
     return alloc_vec_get(pq.buf, 0);
 }
 
 pub fn<T, C> result<i32, AllocErr> pqueue_push_by(
-    mut PQueue<T> pq, T value, C order, mut CountingFailAdapter ad
+    mut pqueue<T> pq, T value, C order, mut CountingFailAdapter ad
 ) {
     match alloc_vec_reserve(mut pq.buf, 1, mut ad) {
         Ok(_) => {},
@@ -64,7 +64,7 @@ pub fn<T, C> result<i32, AllocErr> pqueue_push_by(
     return ok(0);
 }
 
-pub fn<T, C> result<T, AllocErr> pqueue_pop_by(mut PQueue<T> pq, C order) {
+pub fn<T, C> result<T, AllocErr> pqueue_pop_by(mut pqueue<T> pq, C order) {
     if (pq.buf.len == 0 || pq.buf.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
     unsafe {
         T* data = (T*)pq.buf.ptr_addr;
@@ -90,25 +90,25 @@ pub fn<T, C> result<T, AllocErr> pqueue_pop_by(mut PQueue<T> pq, C order) {
 }
 
 pub fn<T> result<i32, AllocErr> pqueue_push(
-    mut PQueue<T> pq, T value, mut CountingFailAdapter ad
+    mut pqueue<T> pq, T value, mut CountingFailAdapter ad
 ) {
     return pqueue_push_by(mut pq, value, pq_min_order<T>{}, mut ad);
 }
 
-pub fn<T> result<T, AllocErr> pqueue_pop(mut PQueue<T> pq) {
+pub fn<T> result<T, AllocErr> pqueue_pop(mut pqueue<T> pq) {
     return pqueue_pop_by(mut pq, pq_min_order<T>{});
 }
 
-pub fn<T> void pqueue_destroy(take PQueue<T> pq, mut CountingFailAdapter ad) {
+pub fn<T> void pqueue_destroy(take pqueue<T> pq, mut CountingFailAdapter ad) {
     alloc_vec_destroy(take pq.buf, mut ad);
 }
 
-pub fn<T> PQueue<T> pqueue_new_in(mut AllocCtx ctx) from(ctx) {
-    return PQueue<T>{buf: alloc_vec_new_in<T>(mut ctx)};
+pub fn<T> pqueue<T> pqueue_new_in(mut AllocCtx ctx) from(ctx) {
+    return pqueue<T>{buf: alloc_vec_new_in<T>(mut ctx)};
 }
 
 pub fn<T> result<i32, AllocErr> pqueue_push_in(
-    mut PQueue<T> pq, T value, mut AllocCtx ctx
+    mut pqueue<T> pq, T value, mut AllocCtx ctx
 ) {
     match alloc_vec_reserve_in(mut pq.buf, 1, mut ctx) {
         Ok(_) => {},
@@ -131,6 +131,6 @@ pub fn<T> result<i32, AllocErr> pqueue_push_in(
     return ok(0);
 }
 
-pub fn<T> void pqueue_destroy_in(take PQueue<T> pq, mut AllocCtx ctx) {
+pub fn<T> void pqueue_destroy_in(take pqueue<T> pq, mut AllocCtx ctx) {
     alloc_vec_destroy_in(take pq.buf, mut ctx);
 }

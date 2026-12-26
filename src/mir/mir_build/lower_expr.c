@@ -2172,11 +2172,6 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                "legacy `stable` guard has been removed; use static `unique struct` / `view` / `with (mut ...)`");
         return MIR_NO_LOCAL;
-    case NODE_SET_LITERAL:
-    case NODE_SET_POUR:
-        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "legacy `set`/`pour` syntax has been removed; use `vec<T>`");
-        return MIR_NO_LOCAL;
     case NODE_FILTER:
     case NODE_PRESS:
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,

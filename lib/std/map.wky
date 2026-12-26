@@ -3,37 +3,37 @@ import std.collection_index;
 
 extern "c" fn i32 wky_std_hash_index_new(i32 kind, u64 reserve, void** index);
 
-pub unique struct Map<K, V> {
-    StdIndex index;
+pub unique struct map<K, V> {
+    std_index index;
     i64 reserved;
-    StdMapValues<V> values;
+    std_map_values<V> values;
 }
 
-impl<K, V> Map<K, V> {
-    pub fn Map<K, V> new() {
-        return Map<K, V>{index: StdIndex.empty(), reserved: 0, values: StdMapValues<V>.new()};
+impl<K, V> map<K, V> {
+    pub fn map<K, V> new() {
+        return map<K, V>{index: std_index.empty(), reserved: 0, values: std_map_values<V>.new()};
     }
 
     pub fn i64 len(self) { return self.values.len(); }
     pub fn bool empty(self) { return self.values.len() == 0; }
 
-    pub fn result<bool, CollectionErr> reserve(self*, i64 entries) {
-        if (entries < 0) { return err(CollectionErr.SizeOverflow); }
-        if (!self.values.reserve(entries)) { return err(CollectionErr.OutOfMemory); }
+    pub fn result<bool, collection_err> reserve(self*, i64 entries) {
+        if (entries < 0) { return err(collection_err.SizeOverflow); }
+        if (!self.values.reserve(entries)) { return err(collection_err.OutOfMemory); }
         i32 status = self.index.reserve((u64)entries);
         if (status != 0) { return err(std_index_error(status)); }
         if (entries > self.reserved) { self.reserved = entries; }
         return ok(true);
     }
 
-    pub fn result<bool, CollectionErr> insert(self*, K key, take V value) holds(self <- value) {
-        CollectionKey encoded = collection_key(key);
+    pub fn result<bool, collection_err> insert(self*, K key, take V value) holds(self <- value) {
+        collection_key encoded = collection_key(key);
         if (!self.index.live()) {
             unsafe {
                 void* raw = 0;
                 i32 status = wky_std_hash_index_new(encoded.kind, (u64)self.reserved, &raw);
                 if (status != 0) { return err(std_index_error(status)); }
-                self.index = StdIndex.adopt(raw);
+                self.index = std_index.adopt(raw);
             }
         }
         return self.values.insert(mut self.index, encoded, take value);
@@ -55,14 +55,14 @@ impl<K, V> Map<K, V> {
         return self.values.remove(mut self.index, collection_key(key));
     }
 
-    pub fn result<option<ref<V>>, CollectionErr> next(self, mut CollectionCursor cursor, mut []u8 scratch) from(self) {
+    pub fn result<option<ref<V>>, collection_err> next(self, mut collection_cursor cursor, mut []u8 scratch) from(self) {
         i64 slot = try(self.index.next(mut cursor, mut scratch));
         return ok(self.values.at(slot));
     }
 
     pub fn void clear(self*) {
-        self.index = StdIndex.empty();
+        self.index = std_index.empty();
         self.reserved = 0;
-        self.values = StdMapValues<V>.new();
+        self.values = std_map_values<V>.new();
     }
 }

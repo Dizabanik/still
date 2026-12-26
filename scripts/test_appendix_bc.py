@@ -3,7 +3,7 @@
   - Appendix B.1/B.2: wrapping/saturating ops (+%, -%, *%, +|, -|, *|),
     test "name" {} blocks, local stack-only keyword,
     for (mut ... in mut ...) / for (take ... in take ...),
-    with (mut m.entry(k, default) as c) on MapU64/BytesMap/OrderedMapU64,
+    with (mut m.entry(k, default) as c) on map_u64/bytes_map/ordered_map_u64,
     comptime u64 N generic params, @soa structs, lowercase wrappers
     (heap<T>, shared<T>, frozen<T>, atomic<T>, mutex<T>),
     single/dual/when lock blocks, par for.
@@ -189,7 +189,7 @@ pub fn void bad() {
 
 
 def test_appendix_b_entry_mut(still: pathlib.Path, td: pathlib.Path):
-    print("  [B.2] with (mut m.entry(k, default) as c) on MapU64/BytesMap/OrderedMapU64...")
+    print("  [B.2] with (mut m.entry(k, default) as c) on map_u64/bytes_map/ordered_map_u64...")
     src = f"""
 import "{COL / 'map.wky'}";
 import "{COL / 'ordered_map.wky'}";
@@ -201,7 +201,7 @@ pub fn i32 main() {{
     }};
     defer col_ctx_destroy(take ctx);
 
-    MapU64 m = match (map_u64_new(mut ctx, 16, 1)) {{
+    map_u64 m = match (map_u64_new(mut ctx, 16, 1)) {{
         Ok(v) => v,
         Err(_) => {{ return 11; }}
     }};
@@ -217,7 +217,7 @@ pub fn i32 main() {{
         Err(_) => {{ return 2; }}
     }}
 
-    BytesMap bm = match (bytes_map_new(mut ctx, 16, 1)) {{
+    bytes_map bm = match (bytes_map_new(mut ctx, 16, 1)) {{
         Ok(v) => v,
         Err(_) => {{ return 12; }}
     }};
@@ -231,7 +231,7 @@ pub fn i32 main() {{
         Err(_) => {{ return 4; }}
     }}
 
-    OrderedMapU64 om = match (ordered_map_new(mut ctx)) {{
+    ordered_map_u64 om = match (ordered_map_new(mut ctx)) {{
         Ok(v) => v,
         Err(_) => {{ return 13; }}
     }};
@@ -257,7 +257,7 @@ pub fn u64 bad() {{
         Err(_) => {{ return 0; }}
     }};
     defer col_ctx_destroy(take ctx);
-    MapU64 m = match (map_u64_new(mut ctx, 16, 1)) {{
+    map_u64 m = match (map_u64_new(mut ctx, 16, 1)) {{
         Ok(v) => v,
         Err(_) => {{ return 0; }}
     }};

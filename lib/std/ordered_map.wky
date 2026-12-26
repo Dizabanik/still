@@ -3,27 +3,27 @@ import std.collection_index;
 
 extern "c" fn i32 wky_std_ordered_index_new(i32 kind, void** index);
 
-pub unique struct OrderedMap<K, V> {
-    StdIndex index;
-    StdMapValues<V> values;
+pub unique struct ordered_map<K, V> {
+    std_index index;
+    std_map_values<V> values;
 }
 
-impl<K, V> OrderedMap<K, V> {
-    pub fn OrderedMap<K, V> new() {
-        return OrderedMap<K, V>{index: StdIndex.empty(), values: StdMapValues<V>.new()};
+impl<K, V> ordered_map<K, V> {
+    pub fn ordered_map<K, V> new() {
+        return ordered_map<K, V>{index: std_index.empty(), values: std_map_values<V>.new()};
     }
 
     pub fn i64 len(self) { return self.values.len(); }
     pub fn bool empty(self) { return self.values.len() == 0; }
 
-    pub fn result<bool, CollectionErr> insert(self*, K key, take V value) holds(self <- value) {
-        CollectionKey encoded = collection_key(key);
+    pub fn result<bool, collection_err> insert(self*, K key, take V value) holds(self <- value) {
+        collection_key encoded = collection_key(key);
         if (!self.index.live()) {
             unsafe {
                 void* raw = 0;
                 i32 status = wky_std_ordered_index_new(encoded.kind, &raw);
                 if (status != 0) { return err(std_index_error(status)); }
-                self.index = StdIndex.adopt(raw);
+                self.index = std_index.adopt(raw);
             }
         }
         return self.values.insert(mut self.index, encoded, take value);
@@ -49,13 +49,13 @@ impl<K, V> OrderedMap<K, V> {
         return self.values.remove(mut self.index, collection_key(key));
     }
 
-    pub fn result<option<ref<V>>, CollectionErr> next(self, mut CollectionCursor cursor, mut []u8 scratch) from(self) {
+    pub fn result<option<ref<V>>, collection_err> next(self, mut collection_cursor cursor, mut []u8 scratch) from(self) {
         i64 slot = try(self.index.next(mut cursor, mut scratch));
         return ok(self.values.at(slot));
     }
 
     pub fn void clear(self*) {
-        self.index = StdIndex.empty();
-        self.values = StdMapValues<V>.new();
+        self.index = std_index.empty();
+        self.values = std_map_values<V>.new();
     }
 }

@@ -21,7 +21,6 @@ typedef enum {
 	TYPE_BF16,
 	TYPE_F32,
 	TYPE_F64,
-	TYPE_SET,
 	TYPE_ARRAY,
 	TYPE_HANDLE,
 	TYPE_STRUCT,
@@ -137,8 +136,6 @@ typedef enum {
 	NODE_MEMBER_ACCESS,
 	NODE_INDEX,
 	NODE_CALL,
-	NODE_SET_LITERAL,
-	NODE_SET_POUR,
 	NODE_BREW,
 	NODE_SIP,
 	NODE_DRIP,
@@ -409,13 +406,6 @@ struct ASTNode {
             ASTNode **interface_methods;
             int interface_method_count;
 		} call;
-		struct {
-			ASTNode *items;
-		} set_lit;
-		struct {
-			ASTNode *target;
-			ASTNode *value;
-		} set_pour;
 		struct {
 			ASTNode *body;
 		} brew;

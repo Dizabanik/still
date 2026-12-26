@@ -16,7 +16,6 @@ typedef enum {
 	TOK_ORBIT,
 	TOK_BREW,
 	TOK_SIP,
-	TOK_SET,
 	TOK_RETURN,
 	TOK_IF,
 	TOK_ELSE,
@@ -81,7 +80,6 @@ typedef enum {
 	TOK_MINUS_EQ, // -=
 	TOK_STAR_EQ,  // *=
 	TOK_SLASH_EQ, // /=
-	TOK_TILDE_EQ, // ~= (Pour)
 	TOK_ARROW,	  // -> (Arrow)
 	TOK_FAT_ARROW, // => (Fat arrow)
 	TOK_DOT,	  // . (Member access)

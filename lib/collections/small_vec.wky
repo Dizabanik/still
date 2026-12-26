@@ -16,35 +16,35 @@ extern "c" fn i32 wky_absl_small_vec_set(void* v, u64 idx, void* elem);
 extern "c" fn i32 wky_absl_small_vec_pop(void* v, void* out_elem);
 extern "c" fn void wky_absl_small_vec_clear(void* v);
 
-pub unique struct SmallVec<T> {
+pub unique struct small_vec<T> {
     pub u64 handle;
     pub u64 provider_id;
 }
 
-pub fn<T> result<SmallVec<T>, MapErr> small_vec_new(mut AllocCtx ctx, T sample) from(ctx) {
+pub fn<T> result<small_vec<T>, map_err> small_vec_new(mut AllocCtx ctx, T sample) from(ctx) {
     u64 esz = (u64)sizeof(sample);
     unsafe {
         void* v = 0;
         i32 rc = wky_absl_small_vec_create((void*)ctx.handle, esz, &v);
         if (rc != 0) { return err(map_err_from_code(rc)); }
-        return ok(SmallVec<T>{handle: (u64)v, provider_id: ctx.provider_id});
+        return ok(small_vec<T>{handle: (u64)v, provider_id: ctx.provider_id});
     }
 }
 
-pub fn<T> u64 small_vec_len(SmallVec<T> sv) {
+pub fn<T> u64 small_vec_len(small_vec<T> sv) {
     unsafe { return wky_absl_small_vec_len((void*)sv.handle); }
 }
 
-pub fn<T> u64 small_vec_cap(SmallVec<T> sv) {
+pub fn<T> u64 small_vec_cap(small_vec<T> sv) {
     unsafe { return wky_absl_small_vec_cap((void*)sv.handle); }
 }
 
-pub fn<T> bool small_vec_is_spilled(SmallVec<T> sv) {
+pub fn<T> bool small_vec_is_spilled(small_vec<T> sv) {
     unsafe { return wky_absl_small_vec_is_spilled((void*)sv.handle) != 0; }
 }
 
-pub fn<T> result<i32, MapErr> small_vec_reserve(mut SmallVec<T> sv, mut AllocCtx ctx, u64 total_elems) {
-    if (sv.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn<T> result<i32, map_err> small_vec_reserve(mut small_vec<T> sv, mut AllocCtx ctx, u64 total_elems) {
+    if (sv.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_absl_small_vec_reserve((void*)sv.handle, (void*)ctx.handle, total_elems);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -52,8 +52,8 @@ pub fn<T> result<i32, MapErr> small_vec_reserve(mut SmallVec<T> sv, mut AllocCtx
     }
 }
 
-pub fn<T> result<i32, MapErr> small_vec_push(mut SmallVec<T> sv, mut AllocCtx ctx, T value) {
-    if (sv.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn<T> result<i32, map_err> small_vec_push(mut small_vec<T> sv, mut AllocCtx ctx, T value) {
+    if (sv.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     T tmp = value;
     unsafe {
         i32 rc = wky_absl_small_vec_push((void*)sv.handle, (void*)ctx.handle, (void*)&tmp);
@@ -62,7 +62,7 @@ pub fn<T> result<i32, MapErr> small_vec_push(mut SmallVec<T> sv, mut AllocCtx ct
     }
 }
 
-pub fn<T> result<T, MapErr> small_vec_get(SmallVec<T> sv, u64 idx, T zero_val) {
+pub fn<T> result<T, map_err> small_vec_get(small_vec<T> sv, u64 idx, T zero_val) {
     T out = zero_val;
     unsafe {
         i32 rc = wky_absl_small_vec_get((void*)sv.handle, idx, (void*)&out);
@@ -71,7 +71,7 @@ pub fn<T> result<T, MapErr> small_vec_get(SmallVec<T> sv, u64 idx, T zero_val) {
     }
 }
 
-pub fn<T> result<i32, MapErr> small_vec_set(mut SmallVec<T> sv, u64 idx, T value) {
+pub fn<T> result<i32, map_err> small_vec_set(mut small_vec<T> sv, u64 idx, T value) {
     T tmp = value;
     unsafe {
         i32 rc = wky_absl_small_vec_set((void*)sv.handle, idx, (void*)&tmp);
@@ -80,7 +80,7 @@ pub fn<T> result<i32, MapErr> small_vec_set(mut SmallVec<T> sv, u64 idx, T value
     }
 }
 
-pub fn<T> result<T, MapErr> small_vec_pop(mut SmallVec<T> sv, T zero_val) {
+pub fn<T> result<T, map_err> small_vec_pop(mut small_vec<T> sv, T zero_val) {
     T out = zero_val;
     unsafe {
         i32 rc = wky_absl_small_vec_pop((void*)sv.handle, (void*)&out);
@@ -89,12 +89,12 @@ pub fn<T> result<T, MapErr> small_vec_pop(mut SmallVec<T> sv, T zero_val) {
     }
 }
 
-pub fn<T> void small_vec_clear(mut SmallVec<T> sv) {
+pub fn<T> void small_vec_clear(mut small_vec<T> sv) {
     unsafe { wky_absl_small_vec_clear((void*)sv.handle); }
 }
 
-pub fn<T> result<i32, MapErr> small_vec_destroy(take SmallVec<T> sv, mut AllocCtx ctx) {
-    if (sv.provider_id != ctx.provider_id) { return err(MapErr.MismatchedProvider); }
+pub fn<T> result<i32, map_err> small_vec_destroy(take small_vec<T> sv, mut AllocCtx ctx) {
+    if (sv.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
     unsafe {
         i32 rc = wky_absl_small_vec_destroy((void*)sv.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }

@@ -2,14 +2,14 @@
 """Phase 8 acceptance suite (Kama C11 + Abseil C++17 + native Whisky + <> generics + Arenas/Numeric):
   - Manifest verification (single production profile; no minimal_trust)
   - Per-container link & symbol isolation via nm (unused Kama/Abseil members excluded!)
-  - Zero-copy BytesMap/BytesSet keys up to 65,536 bytes (no 1,024B stack cap!)
+  - Zero-copy bytes_map/bytes_set keys up to 65,536 bytes (no 1,024B stack cap!)
   - Differential native tests (-O0 and -O3):
-      MapU64 (Kama) vs OrderedMapU64 (Abseil btree_map)
-      SetU64 (Kama) vs OrderedSetU64 (Abseil btree_set)
-      SmallVec<u64> (Abseil InlinedVector) inline + spill OOM preservation
-      Deque<u64> (native Whisky) wraparound + relocation OOM preservation
-      PQueue<u64> (native Whisky) min-heap & max-heap comparator + OOM preservation
-      F64Map (-0.0 == +0.0, NaN rejected), OwnedMapU64 (no copying get)
+      map_u64 (Kama) vs ordered_map_u64 (Abseil btree_map)
+      set_u64 (Kama) vs ordered_set_u64 (Abseil btree_set)
+      small_vec<u64> (Abseil InlinedVector) inline + spill OOM preservation
+      deque<u64> (native Whisky) wraparound + relocation OOM preservation
+      pqueue<u64> (native Whisky) min-heap & max-heap comparator + OOM preservation
+      f64_map (-0.0 == +0.0, NaN rejected), owned_map_u64 (no copying get)
   - Appendix G arena checks (from_slice, child sub-arena, parent adapter accounting, exact G.4 padding)
   - Appendix F.1 integer helpers (floor_div, isqrt, sat/wrap/midpoint/align_down/next_pow2)
   - Compile-time negative controls (use-after-destroy, double-destroy, @noalloc, old () generics rejected)
@@ -91,7 +91,7 @@ def test_symbol_isolation(still: pathlib.Path, td: pathlib.Path):
 import "{COL / 'ordered_map.wky'}";
 pub fn i32 main() {{
     AllocCtx ctx = match col_ctx_new(1, 0, 0) {{ Ok(c) => move(c), Err(_) => {{ return 1; }} }};
-    OrderedMapU64 m = match ordered_map_new(mut ctx) {{ Ok(v) => move(v), Err(_) => {{ col_ctx_destroy(take ctx); return 2; }} }};
+    ordered_map_u64 m = match ordered_map_new(mut ctx) {{ Ok(v) => move(v), Err(_) => {{ col_ctx_destroy(take ctx); return 2; }} }};
     match ordered_map_put(mut m, mut ctx, 10, 42) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
     u64 v = match ordered_map_get(m, 10) {{ Ok(x) => x, Err(_) => {{ return 4; }} }};
     match ordered_map_destroy(take m, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{ return 5; }} }}
@@ -109,7 +109,7 @@ pub fn i32 main() {{
 import "{COL / 'map.wky'}";
 pub fn i32 main() {{
     AllocCtx ctx = match col_ctx_new(1, 0, 0) {{ Ok(c) => move(c), Err(_) => {{ return 1; }} }};
-    MapU64 m = match map_u64_new(mut ctx, 0, 0) {{ Ok(v) => move(v), Err(_) => {{ col_ctx_destroy(take ctx); return 2; }} }};
+    map_u64 m = match map_u64_new(mut ctx, 0, 0) {{ Ok(v) => move(v), Err(_) => {{ col_ctx_destroy(take ctx); return 2; }} }};
     match map_u64_put(mut m, mut ctx, 10, 42) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
     u64 v = match map_u64_get(m, 10) {{ Ok(x) => x, Err(_) => {{ return 4; }} }};
     match map_u64_destroy(take m, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{ return 5; }} }}
@@ -128,11 +128,11 @@ import "{COL / 'deque.wky'}";
 import "{COL / 'pqueue.wky'}";
 pub fn i32 main() {{
     CountingFailAdapter ad = adapter_init(1, 0, 0);
-    Deque<u64> dq = Deque<u64>.new(1);
+    deque<u64> dq = deque<u64>.new(1);
     match deque_push_back(mut dq, (u64)7, mut ad) {{ Ok(_) => {{}}, Err(_) => {{ return 1; }} }}
     u64 a = match deque_pop_front(mut dq) {{ Ok(v) => v, Err(_) => {{ return 2; }} }};
     deque_destroy(take dq, mut ad);
-    PQueue<u64> pq = PQueue<u64>.new(1);
+    pqueue<u64> pq = pqueue<u64>.new(1);
     match pqueue_push(mut pq, (u64)5, mut ad) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
     u64 b = match pqueue_pop(mut pq) {{ Ok(v) => v, Err(_) => {{ return 4; }} }};
     pqueue_destroy(take pq, mut ad);
@@ -148,7 +148,7 @@ pub fn i32 main() {{
 import "{COL / 'small_vec.wky'}";
 pub fn i32 main() {{
     AllocCtx ctx = match col_ctx_new(1, 0, 0) {{ Ok(c) => move(c), Err(_) => {{ return 1; }} }};
-    SmallVec<u64> sv = match small_vec_new(mut ctx, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ col_ctx_destroy(take ctx); return 2; }} }};
+    small_vec<u64> sv = match small_vec_new(mut ctx, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ col_ctx_destroy(take ctx); return 2; }} }};
     match small_vec_push(mut sv, mut ctx, (u64)99) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
     u64 g = match small_vec_get(sv, 0, (u64)0) {{ Ok(v) => v, Err(_) => {{ return 4; }} }};
     match small_vec_destroy(take sv, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{ return 5; }} }}
@@ -265,10 +265,10 @@ fn i32 test_arenas_appendix_g() {{
 
 fn i32 test_kama_and_abseil_diff() {{
     AllocCtx ctx = match col_ctx_new(7, 0, 0) {{ Ok(c) => move(c), Err(_) => {{ return 41; }} }};
-    MapU64 km = match map_u64_new(mut ctx, 0, 42) {{ Ok(m) => move(m), Err(_) => {{ return 42; }} }};
-    OrderedMapU64 om = match ordered_map_new(mut ctx) {{ Ok(m) => move(m), Err(_) => {{ return 43; }} }};
-    SetU64 ks = match set_u64_new(mut ctx, 0, 42) {{ Ok(s) => move(s), Err(_) => {{ return 44; }} }};
-    OrderedSetU64 os = match ordered_set_new(mut ctx) {{ Ok(s) => move(s), Err(_) => {{ return 45; }} }};
+    map_u64 km = match map_u64_new(mut ctx, 0, 42) {{ Ok(m) => move(m), Err(_) => {{ return 42; }} }};
+    ordered_map_u64 om = match ordered_map_new(mut ctx) {{ Ok(m) => move(m), Err(_) => {{ return 43; }} }};
+    set_u64 ks = match set_u64_new(mut ctx, 0, 42) {{ Ok(s) => move(s), Err(_) => {{ return 44; }} }};
+    ordered_set_u64 os = match ordered_set_new(mut ctx) {{ Ok(s) => move(s), Err(_) => {{ return 45; }} }};
 
     u64 rng = 314159265;
     for (u64 step = 0; step < 2000; step += 1) {{
@@ -302,11 +302,11 @@ fn i32 test_kama_and_abseil_diff() {{
     }}
     if (map_u64_count(km) != ordered_map_count(om) || set_u64_count(ks) != ordered_set_count(os)) {{ return 58; }}
     // Verify Abseil btree_map strictly ascending iteration matches Kama contents.
-    OrderedMapCursor cur = ordered_map_cursor_begin();
+    ordered_map_cursor cur = ordered_map_cursor_begin();
     u64 prev = 0;
     u64 seen = 0;
     while (true) {{
-        OrderedEntryU64 e = match ordered_map_iter_next(om, mut cur) {{ Ok(v) => v, Err(_) => {{ break; }} }};
+        ordered_entry_u64 e = match ordered_map_iter_next(om, mut cur) {{ Ok(v) => v, Err(_) => {{ break; }} }};
         if (seen > 0 && e.key <= prev) {{ return 59; }}
         u64 kv = match map_u64_get(km, e.key) {{ Ok(x) => x, Err(_) => {{ return 60; }} }};
         if (kv != e.val) {{ return 61; }}
@@ -315,9 +315,9 @@ fn i32 test_kama_and_abseil_diff() {{
     }}
     if (seen != ordered_map_count(om)) {{ return 62; }}
 
-    // Zero-copy BytesMap + BytesSet with 2,048B and 65,536B keys (well above old 1,024B cap!).
-    BytesMap bm = match bytes_map_new(mut ctx, 0, 99) {{ Ok(m) => move(m), Err(_) => {{ return 63; }} }};
-    BytesSet bs = match bytes_set_new(mut ctx, 0, 99) {{ Ok(s) => move(s), Err(_) => {{ return 64; }} }};
+    // Zero-copy bytes_map + bytes_set with 2,048B and 65,536B keys (well above old 1,024B cap!).
+    bytes_map bm = match bytes_map_new(mut ctx, 0, 99) {{ Ok(m) => move(m), Err(_) => {{ return 63; }} }};
+    bytes_set bs = match bytes_set_new(mut ctx, 0, 99) {{ Ok(s) => move(s), Err(_) => {{ return 64; }} }};
     [2048]u8 k2k = {{0}};
     for (u64 i = 0; i < 2048; i += 1) {{ k2k[i] = (u8)((i * 13 + 7) % 251); }}
     k2k[500] = 0;
@@ -329,9 +329,9 @@ fn i32 test_kama_and_abseil_diff() {{
     u64 v2k = match bytes_map_get(bm, k2k[0..2048]) {{ Ok(v) => v, Err(_) => {{ return 67; }} }};
     if (v2k != 20480 || !bytes_set_contains(bs, k2k[0..2048])) {{ return 68; }}
 
-    // 65,536-byte key via zero-copy heap-backed AllocByteVec slice (avoids 64KB stack frame).
+    // 65,536-byte key via zero-copy heap-backed alloc_byte_vec slice (avoids 64KB stack frame).
     CountingFailAdapter bad64 = adapter_init(77, 0, 0);
-    AllocVec<u8> kv64 = AllocVec<u8>.new(77);
+    alloc_vec<u8> kv64 = alloc_vec<u8>.new(77);
     match alloc_vec_reserve(mut kv64, 65536, mut bad64) {{ Ok(_) => {{}}, Err(_) => {{ return 69; }} }}
     for (u64 i = 0; i < 65536; i += 1) {{
         u8 b = (i == 32768) ? (u8)0 : (u8)((i * 31 + 11) % 253);
@@ -356,32 +356,32 @@ fn i32 test_kama_and_abseil_diff() {{
     match bytes_set_destroy(take bs, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{ return 74; }} }}
 
     // Canonical f64 map and OwnedMap.
-    F64Map fm = match f64_map_new(mut ctx, 0, 1) {{ Ok(m) => move(m), Err(_) => {{ return 75; }} }};
+    f64_map fm = match f64_map_new(mut ctx, 0, 1) {{ Ok(m) => move(m), Err(_) => {{ return 75; }} }};
     f64 pz = 0.0; f64 nz = -0.0; f64 nanv = pz / pz;
     match f64_map_put(mut fm, mut ctx, nz, 77) {{ Ok(_) => {{}}, Err(_) => {{ return 76; }} }}
     u64 fv = match f64_map_get(fm, pz) {{ Ok(v) => v, Err(_) => {{ return 77; }} }};
     if (fv != 77) {{ return 78; }}
-    bool nan_err = match f64_map_put(mut fm, mut ctx, nanv, 1) {{ Ok(_) => false, Err(e) => match e {{ MapErr.InvalidArg => true, else => false }} }};
+    bool nan_err = match f64_map_put(mut fm, mut ctx, nanv, 1) {{ Ok(_) => false, Err(e) => match e {{ map_err.InvalidArg => true, else => false }} }};
     if (!nan_err) {{ return 79; }}
     match f64_map_destroy(take fm, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{ return 80; }} }}
 
-    OwnedMapU64 ow = match owned_map_new(mut ctx, 4, 5) {{ Ok(m) => move(m), Err(_) => {{ return 81; }} }};
-    ReplaceResult r1 = match owned_map_put_replace(mut ow, mut ctx, 1, 100) {{ Ok(r) => r, Err(_) => {{ return 82; }} }};
-    ReplaceResult r2 = match owned_map_put_replace(mut ow, mut ctx, 1, 200) {{ Ok(r) => r, Err(_) => {{ return 83; }} }};
+    owned_map_u64 ow = match owned_map_new(mut ctx, 4, 5) {{ Ok(m) => move(m), Err(_) => {{ return 81; }} }};
+    replace_result r1 = match owned_map_put_replace(mut ow, mut ctx, 1, 100) {{ Ok(r) => r, Err(_) => {{ return 82; }} }};
+    replace_result r2 = match owned_map_put_replace(mut ow, mut ctx, 1, 200) {{ Ok(r) => r, Err(_) => {{ return 83; }} }};
     if (r1.had_old || !r2.had_old || r2.old_handle != 100) {{ return 84; }}
     u64 taken = match owned_map_take_remove(mut ow, mut ctx, 1) {{ Ok(h) => h, Err(_) => {{ return 85; }} }};
     if (taken != 200 || owned_map_contains(ow, 1)) {{ return 86; }}
     match owned_map_destroy(take ow, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{ return 87; }} }}
 
-    // SmallVec<u64> (Abseil InlinedVector): inline 8 + spill OOM preservation.
-    SmallVec<u64> sv = match small_vec_new(mut ctx, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ return 88; }} }};
+    // small_vec<u64> (Abseil InlinedVector): inline 8 + spill OOM preservation.
+    small_vec<u64> sv = match small_vec_new(mut ctx, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ return 88; }} }};
     u64 base_a = col_ctx_alloc_calls(ctx);
     for (u64 i = 0; i < 8; i += 1) {{
         match small_vec_push(mut sv, mut ctx, (i + 1) * 10) {{ Ok(_) => {{}}, Err(_) => {{ return 89; }} }}
     }}
     if (small_vec_is_spilled(sv) || col_ctx_alloc_calls(ctx) != base_a) {{ return 90; }}
     col_ctx_set_fault(mut ctx, base_a + 1, 0);
-    bool sv_oom = match small_vec_push(mut sv, mut ctx, (u64)90) {{ Ok(_) => false, Err(e) => match e {{ MapErr.OutOfMemory => true, else => false }} }};
+    bool sv_oom = match small_vec_push(mut sv, mut ctx, (u64)90) {{ Ok(_) => false, Err(e) => match e {{ map_err.OutOfMemory => true, else => false }} }};
     if (!sv_oom || small_vec_is_spilled(sv) || small_vec_len(sv) != 8) {{ return 91; }}
     col_ctx_set_fault(mut ctx, 0, 0);
     for (u64 i = 8; i < 20; i += 1) {{
@@ -401,9 +401,9 @@ fn i32 test_kama_and_abseil_diff() {{
     if (col_ctx_live_bytes(ctx) != 0 || col_ctx_reserved_bytes(ctx) != 0) {{ return 101; }}
     col_ctx_destroy(take ctx);
 
-    // Native Deque<u64> & PQueue<u64> with OOM injection.
+    // Native deque<u64> & pqueue<u64> with OOM injection.
     CountingFailAdapter dad = adapter_init(9, 0, 0);
-    Deque<u64> dq = Deque<u64>.new(9);
+    deque<u64> dq = deque<u64>.new(9);
     for (u64 i = 0; i < 6; i += 1) {{ match deque_push_back(mut dq, i + 1, mut dad) {{ Ok(_) => {{}}, Err(_) => {{ return 102; }} }} }}
     for (u64 i = 0; i < 4; i += 1) {{ match deque_pop_front(mut dq) {{ Ok(_) => {{}}, Err(_) => {{ return 103; }} }} }}
     for (u64 i = 7; i <= 12; i += 1) {{ match deque_push_back(mut dq, i, mut dad) {{ Ok(_) => {{}}, Err(_) => {{ return 104; }} }} }}
@@ -413,7 +413,7 @@ fn i32 test_kama_and_abseil_diff() {{
     dad.fail_at_call = 0;
     deque_destroy(take dq, mut dad);
 
-    PQueue<u64> pq = PQueue<u64>.new(9);
+    pqueue<u64> pq = pqueue<u64>.new(9);
     for (u64 i = 0; i < 6; i += 1) {{ match pqueue_push_by(mut pq, i * 11, MaxOrder{{}}, mut dad) {{ Ok(_) => {{}}, Err(_) => {{ return 106; }} }} }}
     for (u64 i = 0; i < 6; i += 1) {{
         u64 x = match pqueue_pop_by(mut pq, MaxOrder{{}}) {{ Ok(v) => v, Err(_) => {{ return 107; }} }};
@@ -436,7 +436,7 @@ pub fn i32 main() {{
 }}
 """
     for opt in ("-O0", "-O3"):
-        print(f"  [8.2-all] Kama + Abseil + Deque/PQueue + 64KB keys + Arenas + Numeric ({opt})...")
+        print(f"  [8.2-all] Kama + Abseil + deque/pqueue + 64KB keys + Arenas + Numeric ({opt})...")
         out, bsz, cms, _ = compile_and_run(still, td, f"all_{opt[1:]}", src, opt=opt, link_mode="both")
         assert "PHASE8_ALL_OK" in out, out
         print(f"    ok ({opt}, bin={bsz}B, compile={cms:.1f}ms)")
@@ -446,11 +446,11 @@ def test_negative_controls(still: pathlib.Path, td: pathlib.Path):
     print("  [8.neg] Ownership, @noalloc, and old ()-generics negative controls...")
     cases = [
         ("uaf_deque", f"""import "{COL / 'deque.wky'}";
-pub fn i32 main() {{ CountingFailAdapter ad = adapter_init(1, 0, 0); Deque<u64> dq = Deque<u64>.new(1); deque_destroy(take dq, mut ad); return (i32)dq.len; }}""", "moved"),
+pub fn i32 main() {{ CountingFailAdapter ad = adapter_init(1, 0, 0); deque<u64> dq = deque<u64>.new(1); deque_destroy(take dq, mut ad); return (i32)dq.len; }}""", "moved"),
         ("double_destroy_map", f"""import "{COL / 'map.wky'}";
 pub fn i32 main() {{
     AllocCtx c = match col_ctx_new(1, 0, 0) {{ Ok(x) => move(x), Err(_) => {{ return 1; }} }};
-    MapU64 m = match map_u64_new(mut c, 0, 0) {{ Ok(x) => move(x), Err(_) => {{ col_ctx_destroy(take c); return 1; }} }};
+    map_u64 m = match map_u64_new(mut c, 0, 0) {{ Ok(x) => move(x), Err(_) => {{ col_ctx_destroy(take c); return 1; }} }};
     match map_u64_destroy(take m, mut c) {{ Ok(_) => {{}}, Err(_) => {{}} }}
     match map_u64_destroy(take m, mut c) {{ Ok(_) => {{}}, Err(_) => {{}} }}
     col_ctx_destroy(take c);
@@ -459,7 +459,7 @@ pub fn i32 main() {{
         ("double_destroy_ordered_map", f"""import "{COL / 'ordered_map.wky'}";
 pub fn i32 main() {{
     AllocCtx c = match col_ctx_new(1, 0, 0) {{ Ok(x) => move(x), Err(_) => {{ return 1; }} }};
-    OrderedMapU64 m = match ordered_map_new(mut c) {{ Ok(x) => move(x), Err(_) => {{ col_ctx_destroy(take c); return 1; }} }};
+    ordered_map_u64 m = match ordered_map_new(mut c) {{ Ok(x) => move(x), Err(_) => {{ col_ctx_destroy(take c); return 1; }} }};
     match ordered_map_destroy(take m, mut c) {{ Ok(_) => {{}}, Err(_) => {{}} }}
     match ordered_map_destroy(take m, mut c) {{ Ok(_) => {{}}, Err(_) => {{}} }}
     col_ctx_destroy(take c);
@@ -488,7 +488,7 @@ pub fn i32 main() {{ return 0; }}""", "noalloc"),
 
 
 def test_benchmark(still: pathlib.Path, td: pathlib.Path):
-    print("  [8.bench] -O3 benchmark (Kama vs Abseil btree vs native Deque/PQueue + Abseil SmallVec)...")
+    print("  [8.bench] -O3 benchmark (Kama vs Abseil btree vs native deque/pqueue + Abseil small_vec)...")
     src = f"""
 import "{COL / 'map.wky'}";
 import "{COL / 'ordered_map.wky'}";
@@ -503,7 +503,7 @@ pub fn i32 main() {{
     u64 N = 50000;
     AllocCtx c1 = match col_ctx_new(1, 0, 0) {{ Ok(c) => move(c), Err(_) => {{ return 1; }} }};
     u64 t0 = clock_ns();
-    MapU64 kg = match map_u64_new(mut c1, 0, 1) {{ Ok(m) => move(m), Err(_) => {{ return 2; }} }};
+    map_u64 kg = match map_u64_new(mut c1, 0, 1) {{ Ok(m) => move(m), Err(_) => {{ return 2; }} }};
     for (u64 i = 0; i < N; i += 1) {{ match map_u64_put(mut kg, mut c1, i * 2654435761, i + 1) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }} }}
     u64 ksum = 0;
     for (u64 i = 0; i < N; i += 1) {{ ksum += match map_u64_get(kg, i * 2654435761) {{ Ok(x) => x, Err(_) => {{ return 4; }} }}; }}
@@ -514,7 +514,7 @@ pub fn i32 main() {{
 
     AllocCtx c2 = match col_ctx_new(2, 0, 0) {{ Ok(c) => move(c), Err(_) => {{ return 6; }} }};
     u64 t2 = clock_ns();
-    MapU64 kp = match map_u64_new(mut c2, N, 1) {{ Ok(m) => move(m), Err(_) => {{ return 7; }} }};
+    map_u64 kp = match map_u64_new(mut c2, N, 1) {{ Ok(m) => move(m), Err(_) => {{ return 7; }} }};
     for (u64 i = 0; i < N; i += 1) {{ match map_u64_put(mut kp, mut c2, i * 2654435761, i + 1) {{ Ok(_) => {{}}, Err(_) => {{ return 8; }} }} }}
     u64 kpsum = 0;
     for (u64 i = 0; i < N; i += 1) {{ kpsum += match map_u64_get(kp, i * 2654435761) {{ Ok(x) => x, Err(_) => {{ return 9; }} }}; }}
@@ -525,7 +525,7 @@ pub fn i32 main() {{
 
     AllocCtx c3 = match col_ctx_new(3, 0, 0) {{ Ok(c) => move(c), Err(_) => {{ return 11; }} }};
     u64 t4 = clock_ns();
-    OrderedMapU64 om = match ordered_map_new(mut c3) {{ Ok(m) => move(m), Err(_) => {{ return 12; }} }};
+    ordered_map_u64 om = match ordered_map_new(mut c3) {{ Ok(m) => move(m), Err(_) => {{ return 12; }} }};
     for (u64 i = 0; i < N; i += 1) {{ match ordered_map_put(mut om, mut c3, i * 2654435761, i + 1) {{ Ok(_) => {{}}, Err(_) => {{ return 13; }} }} }}
     u64 osum = 0;
     for (u64 i = 0; i < N; i += 1) {{ osum += match ordered_map_get(om, i * 2654435761) {{ Ok(x) => x, Err(_) => {{ return 14; }} }}; }}
@@ -536,7 +536,7 @@ pub fn i32 main() {{
 
     CountingFailAdapter dad = adapter_init(4, 0, 0);
     u64 d0 = clock_ns();
-    Deque<u64> dq = Deque<u64>.new(4);
+    deque<u64> dq = deque<u64>.new(4);
     u64 dsum = 0;
     for (u64 i = 0; i < N; i += 1) {{
         match deque_push_back(mut dq, i + 1, mut dad) {{ Ok(_) => {{}}, Err(_) => {{ return 16; }} }}
@@ -548,7 +548,7 @@ pub fn i32 main() {{
 
     CountingFailAdapter pad = adapter_init(5, 0, 0);
     u64 p0 = clock_ns();
-    PQueue<u64> pq = PQueue<u64>.new(5);
+    pqueue<u64> pq = pqueue<u64>.new(5);
     for (u64 i = 0; i < 20000; i += 1) {{ match pqueue_push(mut pq, (i * 2654435761) % 65536, mut pad) {{ Ok(_) => {{}}, Err(_) => {{ return 19; }} }} }}
     u64 psum = 0;
     for (u64 i = 0; i < 20000; i += 1) {{ psum += match pqueue_pop(mut pq) {{ Ok(v) => v, Err(_) => {{ return 20; }} }}; }}
@@ -559,7 +559,7 @@ pub fn i32 main() {{
     u64 s0 = clock_ns();
     u64 ssum = 0;
     for (u64 r = 0; r < 50000; r += 1) {{
-        SmallVec<u64> sv = match small_vec_new(mut c4, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ return 22; }} }};
+        small_vec<u64> sv = match small_vec_new(mut c4, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ return 22; }} }};
         for (u64 i = 0; i < 8; i += 1) {{ match small_vec_push(mut sv, mut c4, i + 1) {{ Ok(_) => {{}}, Err(_) => {{ return 23; }} }} }}
         ssum += match small_vec_get(sv, 7, (u64)0) {{ Ok(v) => v, Err(_) => {{ return 24; }} }};
         match small_vec_destroy(take sv, mut c4) {{ Ok(_) => {{}}, Err(_) => {{ return 25; }} }}
@@ -572,7 +572,7 @@ pub fn i32 main() {{
     u64 s2 = clock_ns();
     u64 ssum2 = 0;
     for (u64 r = 0; r < 10000; r += 1) {{
-        SmallVec<u64> sv2 = match small_vec_new(mut c5, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ return 27; }} }};
+        small_vec<u64> sv2 = match small_vec_new(mut c5, (u64)0) {{ Ok(v) => move(v), Err(_) => {{ return 27; }} }};
         for (u64 i = 0; i < 24; i += 1) {{ match small_vec_push(mut sv2, mut c5, i + 1) {{ Ok(_) => {{}}, Err(_) => {{ return 28; }} }} }}
         ssum2 += match small_vec_get(sv2, 23, (u64)0) {{ Ok(v) => v, Err(_) => {{ return 29; }} }};
         match small_vec_destroy(take sv2, mut c5) {{ Ok(_) => {{}}, Err(_) => {{ return 30; }} }}
@@ -737,15 +737,15 @@ pub fn i32 main() {{
     match arena_buf_end_client(mut out_mem, mut d.h) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
     match arena_buf_reset(mut out_mem) {{ Ok(_) => {{}}, Err(_) => {{ return 5; }} }}
 
-    // Fixed-buffer arena-backed AllocCtx powering Kama, Abseil, AllocVec, Deque, PQueue.
+    // Fixed-buffer arena-backed AllocCtx powering Kama, Abseil, alloc_vec, deque, pqueue.
     [16384]u8 cbuf = {{0}};
     AllocCtx bctx = match col_ctx_from_buffer(10, mut cbuf) {{
         Ok(c) => move(c),
         Err(_) => {{ return 10; }}
     }};
-    AllocVec<u64> av = alloc_vec_new_in(mut bctx, (u64)0);
-    Deque<u64> dq = Deque<u64>.new_in(mut bctx);
-    PQueue<u64> pq = PQueue<u64>.new_in(mut bctx);
+    alloc_vec<u64> av = alloc_vec_new_in(mut bctx, (u64)0);
+    deque<u64> dq = deque<u64>.new_in(mut bctx);
+    pqueue<u64> pq = pqueue<u64>.new_in(mut bctx);
     for (u64 i = 0; i < 16; i += 1) {{
         match alloc_vec_push_in(mut av, i * 10, mut bctx) {{ Ok(_) => {{}}, Err(_) => {{ return 11; }} }}
         match deque_push_back_in(mut dq, i + 1, mut bctx) {{ Ok(_) => {{}}, Err(_) => {{ return 12; }} }}
@@ -761,13 +761,13 @@ pub fn i32 main() {{
     match col_ctx_arena_reset(mut bctx, false) {{ Ok(_) => {{}}, Err(_) => {{ return 21; }} }}
     col_ctx_destroy(take bctx);
 
-    // Growable arena-backed AllocCtx powering Kama MapU64 & Abseil OrderedMapU64.
+    // Growable arena-backed AllocCtx powering Kama map_u64 & Abseil ordered_map_u64.
     AllocCtx gctx = match col_ctx_from_grow_arena(11, 65536, 4096) {{
         Ok(c) => move(c),
         Err(_) => {{ return 30; }}
     }};
-    MapU64 m = match map_u64_new(mut gctx, 16, 7) {{ Ok(x) => move(x), Err(_) => {{ return 31; }} }};
-    OrderedMapU64 om = match ordered_map_new(mut gctx) {{ Ok(x) => move(x), Err(_) => {{ return 32; }} }};
+    map_u64 m = match map_u64_new(mut gctx, 16, 7) {{ Ok(x) => move(x), Err(_) => {{ return 31; }} }};
+    ordered_map_u64 om = match ordered_map_new(mut gctx) {{ Ok(x) => move(x), Err(_) => {{ return 32; }} }};
     match map_u64_put(mut m, mut gctx, 7, 777) {{ Ok(_) => {{}}, Err(_) => {{ return 33; }} }}
     match ordered_map_put(mut om, mut gctx, 7, 777) {{ Ok(_) => {{}}, Err(_) => {{ return 34; }} }}
     match map_u64_get(m, 7) {{ Ok(v) => {{ if (v != 777) {{ return 35; }} }}, Err(_) => {{ return 36; }} }}
@@ -802,7 +802,7 @@ import "{COL / 'vec_in.wky'}";
 pub fn u64 bad() {{
     [1024]u8 buf = {{0}};
     AllocCtx ctx = match col_ctx_from_buffer(1, mut buf) {{ Ok(c) => move(c), Err(_) => {{ return 0; }} }};
-    AllocVec<u64> ids = alloc_vec_new_in(mut ctx, (u64)0);
+    alloc_vec<u64> ids = alloc_vec_new_in(mut ctx, (u64)0);
     match col_ctx_arena_reset(mut ctx, false) {{ Ok(_) => {{}}, Err(_) => {{}} }}
     match alloc_vec_push_in(mut ids, (u64)42, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{}} }}
     alloc_vec_destroy_in(take ids, mut ctx);
@@ -835,7 +835,7 @@ import "{COL / 'map.wky'}";
 pub fn u64 bad() {{
     [4096]u8 buf = {{0}};
     AllocCtx ctx = match col_ctx_from_buffer(1, mut buf) {{ Ok(c) => move(c), Err(_) => {{ return 0; }} }};
-    MapU64 m = match map_u64_new(mut ctx, 8, 1) {{ Ok(x) => move(x), Err(_) => {{ return 0; }} }};
+    map_u64 m = match map_u64_new(mut ctx, 8, 1) {{ Ok(x) => move(x), Err(_) => {{ return 0; }} }};
     match col_ctx_arena_reset(mut ctx, false) {{ Ok(_) => {{}}, Err(_) => {{}} }}
     u64 c = map_u64_count(m);
     match map_u64_destroy(take m, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{}} }}

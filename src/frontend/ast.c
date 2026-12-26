@@ -89,8 +89,6 @@ static ASTNode *node_copy(Clone *c,ASTNode *source) {
     case NODE_MEMBER_ACCESS: NODE(member_access.object); break;
     case NODE_INDEX: NODE(index.object); NODE(index.index); break;
     case NODE_CALL: NODE(call.callee); LIST(call.args); break;
-    case NODE_SET_LITERAL: LIST(set_lit.items); break;
-    case NODE_SET_POUR: NODE(set_pour.target); NODE(set_pour.value); break;
     case NODE_BREW: NODE(brew.body); break;
     case NODE_SIP: NODE(sip.handle); break;
     case NODE_DROP: NODE(drop.val); break;

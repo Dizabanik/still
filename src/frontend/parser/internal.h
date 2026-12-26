@@ -156,7 +156,7 @@ static inline int parser_is_type_token(TokenType t) {
 }
 
 static inline int parser_is_ident_like(TokenType t) {
-	return t == TOK_IDENTIFIER || t == TOK_SET || t == TOK_DROP ||
+	return t == TOK_IDENTIFIER || t == TOK_DROP ||
 		   t == TOK_PRESS || t == TOK_FILTER || t == TOK_BREW ||
 		   t == TOK_SIP || t == TOK_ALIAS;
 }

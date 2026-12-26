@@ -30,10 +30,6 @@ pub fn main() -> i32 { return 0; }
         "pub fn main() -> i32 { resource item; return 0; }",
         b"descriptor types have been removed",
     ),
-    "legacy_set": (
-        "pub fn main() -> i32 { auto values = set {1, 2}; return 0; }",
-        b"type has been removed; use `vec<T>` or fixed arrays",
-    ),
     "legacy_error_handler": (
         "pub fn main() -> i32 { filter { press e = 1; } dregs (e) {} return 0; }",
         b"legacy `filter`/`press` error syntax has been removed",

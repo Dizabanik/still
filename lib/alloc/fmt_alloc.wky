@@ -9,8 +9,8 @@ pub enum FmtAllocErr {
     AllocFailed
 }
 
-// Formats using the exact core.fmt rules into an explicit provider-tracked AllocByteVec.
-pub fn result<AllocByteVec, FmtAllocErr> fmt_format_in(
+// Formats using the exact core.fmt rules into an explicit provider-tracked alloc_byte_vec.
+pub fn result<alloc_byte_vec, FmtAllocErr> fmt_format_in(
     u64 provider_id, mut CountingFailAdapter ad, []u8 pattern, u64 arg0, []u8 sarg
 ) {
     [1]u8 empty = {0};
@@ -18,7 +18,7 @@ pub fn result<AllocByteVec, FmtAllocErr> fmt_format_in(
         Ok(o) => o,
         Err(_) => { return err(FmtAllocErr.InvalidFormat); }
     };
-    AllocByteVec out = byte_vec_new(provider_id);
+    alloc_byte_vec out = byte_vec_new(provider_id);
     if (probe.required == 0) { return ok(move(out)); }
     match byte_vec_reserve_checked(mut out, probe.required, mut ad) {
         Ok(_) => {},
@@ -53,7 +53,7 @@ pub fn result<AllocByteVec, FmtAllocErr> fmt_format_in(
 }
 
 // Default-heap convenience wrapper built on the exact same fmt_format_in / core.fmt rules.
-pub fn result<AllocByteVec, FmtAllocErr> fmt_format([]u8 pattern, u64 arg0, []u8 sarg) {
+pub fn result<alloc_byte_vec, FmtAllocErr> fmt_format([]u8 pattern, u64 arg0, []u8 sarg) {
     CountingFailAdapter ad = adapter_init(1, 0, 0);
     return fmt_format_in(1, mut ad, pattern, arg0, sarg);
 }

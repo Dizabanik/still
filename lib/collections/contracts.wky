@@ -18,7 +18,7 @@ extern "c" fn u64 wky_col_ctx_alloc_calls(void* ctx);
 extern "c" fn u64 wky_col_ctx_free_calls(void* ctx);
 extern "c" fn u64 wky_col_ctx_fail_calls(void* ctx);
 
-pub enum MapErr {
+pub enum map_err {
     NotFound,
     InvalidArg,
     SizeOverflow,
@@ -35,35 +35,35 @@ pub unique struct AllocCtx {
     pub u64 provider_id;
 }
 
-pub fn result<AllocCtx, MapErr> col_ctx_new(u64 provider_id, u64 fail_at_call, u64 byte_budget) {
+pub fn result<AllocCtx, map_err> col_ctx_new(u64 provider_id, u64 fail_at_call, u64 byte_budget) {
     unsafe {
         void* p = wky_col_ctx_create(provider_id, fail_at_call, byte_budget);
-        if (p == 0) { return err(MapErr.OutOfMemory); }
+        if (p == 0) { return err(map_err.OutOfMemory); }
         return ok(AllocCtx{handle: (u64)p, provider_id: provider_id});
     }
 }
 
-pub fn result<AllocCtx, MapErr> col_ctx_from_buffer(u64 provider_id, mut []u8 storage) {
+pub fn result<AllocCtx, map_err> col_ctx_from_buffer(u64 provider_id, mut []u8 storage) {
     u64 slen = (u64)storage.len;
     unsafe {
         void* base = slen > 0 ? (void*)storage.data : (void*)0;
         void* p = wky_col_ctx_create_buffer(provider_id, base, slen);
-        if (p == 0) { return err(MapErr.OutOfMemory); }
+        if (p == 0) { return err(map_err.OutOfMemory); }
         return ok(AllocCtx{handle: (u64)p, provider_id: provider_id});
     }
 }
 
-pub fn result<AllocCtx, MapErr> col_ctx_from_grow_arena(
+pub fn result<AllocCtx, map_err> col_ctx_from_grow_arena(
     u64 provider_id, u64 limit_bytes, u64 initial_block_bytes
 ) {
     unsafe {
         void* p = wky_col_ctx_create_grow_arena(provider_id, limit_bytes, initial_block_bytes);
-        if (p == 0) { return err(MapErr.OutOfMemory); }
+        if (p == 0) { return err(map_err.OutOfMemory); }
         return ok(AllocCtx{handle: (u64)p, provider_id: provider_id});
     }
 }
 
-pub fn result<i32, MapErr> col_ctx_arena_reset(mut AllocCtx ctx, bool free_all) {
+pub fn result<i32, map_err> col_ctx_arena_reset(mut AllocCtx ctx, bool free_all) {
     unsafe {
         i32 rc = wky_col_ctx_arena_reset((void*)ctx.handle, free_all ? 1 : 0);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -112,26 +112,26 @@ pub fn void col_ctx_destroy(take AllocCtx ctx) {
 }
 
 @noalloc
-pub fn MapErr map_err_from_code(i32 code) {
-    if (code == 1) { return MapErr.NotFound; }
-    if (code == 2) { return MapErr.InvalidArg; }
-    if (code == 3) { return MapErr.SizeOverflow; }
-    if (code == 4) { return MapErr.LimitExceeded; }
-    if (code == 5) { return MapErr.OutOfMemory; }
-    if (code == 6) { return MapErr.MismatchedProvider; }
-    if (code == 7) { return MapErr.Duplicate; }
-    if (code == 8) { return MapErr.Reentered; }
-    if (code == 9) { return MapErr.BufferTooSmall; }
-    return MapErr.InvalidArg;
+pub fn map_err map_err_from_code(i32 code) {
+    if (code == 1) { return map_err.NotFound; }
+    if (code == 2) { return map_err.InvalidArg; }
+    if (code == 3) { return map_err.SizeOverflow; }
+    if (code == 4) { return map_err.LimitExceeded; }
+    if (code == 5) { return map_err.OutOfMemory; }
+    if (code == 6) { return map_err.MismatchedProvider; }
+    if (code == 7) { return map_err.Duplicate; }
+    if (code == 8) { return map_err.Reentered; }
+    if (code == 9) { return map_err.BufferTooSmall; }
+    return map_err.InvalidArg;
 }
 
 @noalloc
-pub fn result<u64, MapErr> collections_pow2_cap(u64 need) {
+pub fn result<u64, map_err> collections_pow2_cap(u64 need) {
     u64 cap = 8;
     u64 max_u64 = 18446744073709551615;
     while (cap < need) {
         if (cap > max_u64 / 2) {
-            return err(MapErr.SizeOverflow);
+            return err(map_err.SizeOverflow);
         }
         cap = cap * 2;
     }
@@ -139,12 +139,12 @@ pub fn result<u64, MapErr> collections_pow2_cap(u64 need) {
 }
 
 @noalloc
-pub fn result<u64, MapErr> collections_table_cap_for(u64 entries) {
+pub fn result<u64, map_err> collections_table_cap_for(u64 entries) {
     u64 cap = 16;
     u64 max_u64 = 18446744073709551615;
     while ((cap / 100) * 85 + ((cap % 100) * 85) / 100 < entries) {
         if (cap > max_u64 / 2 || cap > 4294967295) {
-            return err(MapErr.SizeOverflow);
+            return err(map_err.SizeOverflow);
         }
         cap = cap * 2;
     }

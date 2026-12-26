@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Whisky collections.vec_in — direct AllocCtx/arena-backed constructors and ops for AllocVec<T>.
+// Whisky collections.vec_in — direct AllocCtx/arena-backed constructors and ops for alloc_vec<T>.
 // Kept in `lib/collections/` so `lib/alloc/` stays strictly independent of `libwky_col_alloc.a`.
 import "../alloc/allocator.wky";
 import "../alloc/vec_buf.wky";
@@ -8,13 +8,13 @@ import "contracts.wky";
 extern "c" fn void* wky_col_ctx_alloc(void* ctx, u64 bytes, u64 alignment);
 extern "c" fn void wky_col_ctx_free(void* ctx, void* ptr, u64 bytes, u64 alignment);
 
-pub fn<T> AllocVec<T> alloc_vec_new_in(mut AllocCtx ctx, T sample) from(ctx) {
+pub fn<T> alloc_vec<T> alloc_vec_new_in(mut AllocCtx ctx, T sample) from(ctx) {
     auto _unused = sample;
-    return AllocVec<T>{ptr_addr: 0, len: 0, cap: 0, provider_id: ctx.provider_id};
+    return alloc_vec<T>{ptr_addr: 0, len: 0, cap: 0, provider_id: ctx.provider_id};
 }
 
 pub fn<T> result<i32, AllocErr> alloc_vec_reserve_in(
-    mut AllocVec<T> v, u64 additional, mut AllocCtx ctx
+    mut alloc_vec<T> v, u64 additional, mut AllocCtx ctx
 ) {
     if (ctx.provider_id != v.provider_id) { return err(AllocErr.MismatchedProvider); }
     u64 elem_sz = sizeof(T);
@@ -55,7 +55,7 @@ pub fn<T> result<i32, AllocErr> alloc_vec_reserve_in(
 }
 
 pub fn<T> result<i32, AllocErr> alloc_vec_push_in(
-    mut AllocVec<T> v, T value, mut AllocCtx ctx
+    mut alloc_vec<T> v, T value, mut AllocCtx ctx
 ) {
     match alloc_vec_reserve_in(mut v, 1, mut ctx) {
         Ok(_) => {},
@@ -69,7 +69,7 @@ pub fn<T> result<i32, AllocErr> alloc_vec_push_in(
     return ok(0);
 }
 
-pub fn<T> void alloc_vec_destroy_in(take AllocVec<T> v, mut AllocCtx ctx) {
+pub fn<T> void alloc_vec_destroy_in(take alloc_vec<T> v, mut AllocCtx ctx) {
     if (v.ptr_addr != 0) {
         u64 elem_sz = sizeof(T);
         u64 old_bytes = v.cap * elem_sz;

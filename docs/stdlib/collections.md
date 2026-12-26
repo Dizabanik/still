@@ -116,10 +116,10 @@ the heap-free sorts must also satisfy the allocation checks.
 
 | Import | Type | Use |
 | --- | --- | --- |
-| `std.map` | `Map<K, V>` | Hash lookup, insertion and removal by key. |
-| `std.set` | `Set<T>` | Hash-based membership and deduplication. |
-| `std.ordered_map` | `OrderedMap<K, V>` | Ordered traversal and lower-bound lookup. |
-| `std.ordered_set` | `OrderedSet<T>` | Membership and traversal in key order. |
+| `std.map` | `map<K, V>` | Hash lookup, insertion and removal by key. |
+| `std.set` | `set<T>` | Hash-based membership and deduplication. |
+| `std.ordered_map` | `ordered_map<K, V>` | Ordered traversal and lower-bound lookup. |
+| `std.ordered_set` | `ordered_set<T>` | Membership and traversal in key order. |
 
 `new()` creates an empty container. `insert` is fallible and returns
 `Ok(true)` for a new key. In a map, `Ok(false)` means it replaced the
@@ -134,12 +134,12 @@ import std.map;
 struct JobKey { i32 id; }
 struct Job { i32 priority; bool ready; }
 
-pub fn CollectionKey collection_key(JobKey key) {
+pub fn collection_key collection_key(JobKey key) {
     return collection_key(key.id);
 }
 
-fn result<i32, CollectionErr> priority() {
-    Map<JobKey, Job> jobs = Map<JobKey, Job>.new();
+fn result<i32, collection_err> priority() {
+    map<JobKey, Job> jobs = map<JobKey, Job>.new();
     try(jobs.insert(JobKey{id: 7}, Job{priority: 42, ready: true}));
     return match jobs.get(JobKey{id: 7}) {
         Some(job) => ok(job.priority),
@@ -183,14 +183,14 @@ struct AssetKey {
     [256]u8 metadata;
 }
 
-pub fn CollectionKey collection_key(AssetKey key) from(key) {
+pub fn collection_key collection_key(AssetKey key) from(key) {
     return collection_key(key.identity[0..128]);
 }
 ```
 
 `identity` is a fixed-size array stored inside the record.
 `key.identity[0..128]` borrows all 128 bytes, and `from(key)` tells Still
-that the returned `CollectionKey` borrows from the input record. The
+that the returned `collection_key` borrows from the input record. The
 record must stay alive while the projection is in use. When a hash map
 inserts a new key, Kama copies those bytes into the table. Two
 `AssetKey` values with identical `identity` bytes refer to the same entry
@@ -198,7 +198,7 @@ even if their `metadata` differs.
 
 ### Traverse an index
 
-Create a `CollectionCursor.new()` and pass it with a writable byte buffer
+Create a `collection_cursor.new()` and pass it with a writable byte buffer
 to `next`. A map returns `Ok(Some(value))` or `Ok(None)`; a set returns
 `Ok(true)` or `Ok(false)`. Inspect the current key projection with
 `cursor.word_key()`, `cursor.signed_key()` for a signed integer, or the
@@ -225,14 +225,14 @@ to operations that can grow or free storage. Keep it alive through the
 container's last use. Match typed errors for allocation and capacity
 failures. Use the matching destroy operation with the context.
 
-| Need | Module |
-| --- | --- |
-| Queue operations at both ends | `deque.wky` |
-| Next item by priority | `pqueue.wky` |
-| Vector storage supplied through a provider | `vec_in.wky` |
-| Small sequences that may spill to larger storage | `small_vec.wky` |
-| Hash lookups through the explicit allocator | `map.wky` and `set.wky` |
-| Ordering through the explicit allocator | `ordered_map.wky` and `ordered_set.wky` |
+| Need | Type | Module |
+| --- | --- | --- |
+| Queue operations at both ends | `deque<T>` | `deque.wky` |
+| Next item by priority | `pqueue<T>` | `pqueue.wky` |
+| Vector storage supplied through a provider | `alloc_vec<T>` | `vec_in.wky` |
+| Small sequences that may spill to larger storage | `small_vec<T>` | `small_vec.wky` |
+| Hash lookups through the explicit allocator | `map_u64`, `bytes_map`, `f64_map`, `owned_map_u64`, `set_u64`, `bytes_set` | `map.wky` and `set.wky` |
+| Ordering through the explicit allocator | `ordered_map_u64`, `ordered_set_u64` | `ordered_map.wky` and `ordered_set.wky` |
 
 The example below inserts and reads one entry. Use the same context
 for each operation that can allocate or free storage. The two zeros in
@@ -241,7 +241,7 @@ for each operation that can allocate or free storage. The two zeros in
 ```wky
 import "lib/collections/map.wky";
 
-fn result<u64, MapErr> store_and_read(mut MapU64 table, mut AllocCtx ctx) {
+fn result<u64, map_err> store_and_read(mut map_u64 table, mut AllocCtx ctx) {
     try(map_u64_put(mut table, mut ctx, 10, 42));
     return map_u64_get(table, 10);
 }
@@ -251,7 +251,7 @@ pub fn i32 main() {
         Ok(value) => move(value),
         Err(_) => { return 1; },
     };
-    MapU64 table = match map_u64_new(mut ctx, 0, 0) {
+    map_u64 table = match map_u64_new(mut ctx, 0, 0) {
         Ok(value) => move(value),
         Err(_) => { col_ctx_destroy(take ctx); return 1; },
     };
