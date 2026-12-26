@@ -1,10 +1,6 @@
 fn i32 main() {
-    owner<i64> numbers = own(2);
-    numbers[0] = 20;
-    numbers[1] = 22;
-    ref<i64> view = ref_of(numbers);
-    stable(view) {
-        println("{view[0] + view[1]}");
-    }
+    [2]i64 numbers = {20, 22};
+    []i64 view = numbers[0..2];
+    println("{view[0] + view[1]}");
     return 0;
 }

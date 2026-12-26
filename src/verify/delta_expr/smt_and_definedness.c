@@ -365,8 +365,14 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
         } else if (n->op >= DOP_EQ && n->op <= DOP_GE) {
             if (n->lhs->sort.kind == DX_SORT_LIT_INT) cs = rs;
             else if (n->rhs->sort.kind == DX_SORT_LIT_INT) cs = ls;
-            else if (ls.kind == DX_SORT_BV && rs.kind == DX_SORT_BV)
-                cs = ls.width >= rs.width ? ls : rs;
+            else if (ls.kind == DX_SORT_BV && rs.kind == DX_SORT_BV) {
+                if (ls.is_signed == rs.is_signed) {
+                    cs = ls.width >= rs.width ? ls : rs;
+                } else {
+                    uint32_t lw = ls.width + !ls.is_signed, rw = rs.width + !rs.is_signed;
+                    cs = (DxSort){ .kind = DX_SORT_BV, .width = lw >= rw ? lw : rw, .is_signed = 1 };
+                }
+            }
             else cs = ls;
         }
         int is_int = (cs.kind == DX_SORT_INT);
@@ -714,6 +720,22 @@ static void dx_walk_definedness(Arena *arena, const DxNode *n,
                     "bounds", "seq index in specification may be out of bounds", guard);
         return;
     } else if (n->kind == DX_INDEX) {
+        if (n->lhs && n->lhs->kind == DX_VAR && n->lhs->mir_type &&
+            n->lhs->mir_type->kind == MIR_TY_VIEW_SLICE) {
+            DxSort idx = effective_sort(n->rhs);
+            DxSort len_sort = idx.kind == DX_SORT_INT ? idx : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 1 };
+            DxSort boolean = { .kind = DX_SORT_BOOL };
+            DxNode len = { .kind = DX_FIELD, .lhs = n->lhs, .field = "len", .sort = len_sort,
+                           .flat_sym = dx_fmt_arena(arena, "%s__len", n->lhs->name) };
+            DxNode zero = { .kind = DX_INT, .sort = len_sort };
+            DxNode nonnegative = { .kind = DX_BINOP, .op = DOP_LE, .lhs = &zero, .rhs = n->rhs, .sort = boolean };
+            DxNode below_len = { .kind = DX_BINOP, .op = DOP_LT, .lhs = n->rhs, .rhs = &len, .sort = boolean };
+            DxNode in_bounds = { .kind = DX_BINOP, .op = DOP_AND,
+                                 .lhs = &nonnegative, .rhs = &below_len, .sort = boolean };
+            char *pred = dx_smt_to_arena(arena, &in_bounds, var_prefix, substs, subst_count, &boolean);
+            dx_push_def(arena, arr, cnt, cap, pred,
+                        "bounds", "slice index in specification may be out of bounds", guard);
+        }
         if (n->lhs && n->lhs->mir_type &&
             n->lhs->mir_type->kind == MIR_TY_ARRAY && n->lhs->mir_type->array_len > 0) {
             uint64_t len = n->lhs->mir_type->array_len;

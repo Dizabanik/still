@@ -509,6 +509,9 @@ void push_arr_state_subst(Arena *arena, SubstVec *sv, const char *name,
 
 void push_arr_entry_subst(Arena *arena, SubstVec *sv, const char *name,
                           const ScalarArr *sa) {
+    if (sa->entry_len_sym)
+        substvec_push(sv, fmt_arena(arena, "%s__len", name), sa->entry_len_sym,
+                      (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 1 });
     if (sa->is_smt_arr) {
         substvec_push(sv, name, sa->entry_arr_sym, sa->elem_sort);
     } else {
@@ -548,6 +551,9 @@ int build_loop_substs(Arena *arena, uint32_t lc,
             if (contract_arr_all_valid(astate, &sarrs[sai])) {
                 push_arr_state_subst(arena, sv_out, lp->lvars[k].name, astate, &sarrs[sai]);
             }
+            if (sarrs[sai].entry_len_sym && state[lid].valid && state[lid].is_slice_len)
+                substvec_push(sv_out, fmt_arena(arena, "%s__len", lp->lvars[k].name),
+                              state[lid].sym, state[lid].sort);
             continue;
         }
         if (state[lid].valid) {

@@ -121,7 +121,7 @@ static void test_ownership_and_partial_moves(void) {
 
     /* 1. Double move rejected */
     {
-        MirFunc *fn = mir_add_func(m, "double_move", i32, 1);
+        MirFunc *fn = mir_add_func(m, "double_move", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t x = mir_add_local(m, fn, "x", own, 1, MIR_MODE_TAKE, 1);
         uint32_t y = mir_add_local(m, fn, "y", own, 0, MIR_MODE_COPY, 2);
         uint32_t z = mir_add_local(m, fn, "z", own, 0, MIR_MODE_COPY, 3);
@@ -134,7 +134,7 @@ static void test_ownership_and_partial_moves(void) {
 
     /* 2. Field move keeps sibling live, blocks whole struct move until reinit */
     {
-        MirFunc *fn = mir_add_func(m, "partial_ok", i32, 1);
+        MirFunc *fn = mir_add_func(m, "partial_ok", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t p = mir_add_local(m, fn, "p", pair_ty, 1, MIR_MODE_TAKE, 1);
         uint32_t t = mir_add_local(m, fn, "t", own, 0, MIR_MODE_COPY, 2);
         uint32_t u = mir_add_local(m, fn, "u", own, 0, MIR_MODE_COPY, 3);
@@ -155,7 +155,7 @@ static void test_ownership_and_partial_moves(void) {
     }
 
     {
-        MirFunc *fn = mir_add_func(m, "partial_bad", i32, 1);
+        MirFunc *fn = mir_add_func(m, "partial_bad", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t p = mir_add_local(m, fn, "p", pair_ty, 1, MIR_MODE_TAKE, 1);
         uint32_t t = mir_add_local(m, fn, "t", own, 0, MIR_MODE_COPY, 2);
         uint32_t w = mir_add_local(m, fn, "w", pair_ty, 0, MIR_MODE_COPY, 3);
@@ -169,7 +169,7 @@ static void test_ownership_and_partial_moves(void) {
 
     /* 3. Loop double-move rejected vs move+break accepted */
     {
-        MirFunc *fn = mir_add_func(m, "loop_double_move", i32, 1);
+        MirFunc *fn = mir_add_func(m, "loop_double_move", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t x = mir_add_local(m, fn, "x", own, 1, MIR_MODE_TAKE, 1);
         uint32_t c = mir_add_local(m, fn, "c", mir_type_prim(m, MIR_TY_BOOL), 1, MIR_MODE_COPY, 1);
         uint32_t y = mir_add_local(m, fn, "y", own, 0, MIR_MODE_COPY, 2);
@@ -187,7 +187,7 @@ static void test_ownership_and_partial_moves(void) {
 
     /* 4. Conditional branch move followed by use */
     {
-        MirFunc *fn = mir_add_func(m, "branch_maybe_move", i32, 1);
+        MirFunc *fn = mir_add_func(m, "branch_maybe_move", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t x = mir_add_local(m, fn, "x", own, 1, MIR_MODE_TAKE, 1);
         uint32_t c = mir_add_local(m, fn, "c", mir_type_prim(m, MIR_TY_BOOL), 1, MIR_MODE_COPY, 1);
         uint32_t y = mir_add_local(m, fn, "y", own, 0, MIR_MODE_COPY, 2);
@@ -204,7 +204,7 @@ static void test_ownership_and_partial_moves(void) {
 
     /* 5. Call exclusivity with SMT path fact i != j vs without */
     {
-        MirFunc *fn = mir_add_func(m, "swap_fact_ok", i32, 1);
+        MirFunc *fn = mir_add_func(m, "swap_fact_ok", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t arr = mir_add_local(m, fn, "arr", mir_type_vec(m, i32), 1, MIR_MODE_MUT, 1);
         uint32_t ii = mir_add_local(m, fn, "i", i32, 1, MIR_MODE_COPY, 1);
         uint32_t jj = mir_add_local(m, fn, "j", i32, 1, MIR_MODE_COPY, 1);
@@ -231,7 +231,7 @@ static void test_ownership_and_partial_moves(void) {
     }
 
     {
-        MirFunc *fn = mir_add_func(m, "swap_no_fact_bad", i32, 1);
+        MirFunc *fn = mir_add_func(m, "swap_no_fact_bad", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t arr = mir_add_local(m, fn, "arr", mir_type_vec(m, i32), 1, MIR_MODE_MUT, 1);
         uint32_t ii = mir_add_local(m, fn, "i", i32, 1, MIR_MODE_COPY, 1);
         uint32_t jj = mir_add_local(m, fn, "j", i32, 1, MIR_MODE_COPY, 1);
@@ -248,7 +248,7 @@ static void test_ownership_and_partial_moves(void) {
 
     /* 6. Reentrancy closure: callback capturing active mut root rejected */
     {
-        MirFunc *fn = mir_add_func(m, "reentrant_cb", i32, 1);
+        MirFunc *fn = mir_add_func(m, "reentrant_cb", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t map = mir_add_local(m, fn, "map", mir_type_vec(m, i32), 1, MIR_MODE_MUT, 1);
         uint32_t cb = mir_add_local(m, fn, "cb", i32, 1, MIR_MODE_COPY, 1);
         uint32_t bb = mir_add_block(m, fn, "entry");
@@ -298,7 +298,7 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* 1. Multi-owner vec(TokenView): locks BOTH input and other; NLL unlocks after last use */
     {
-        MirFunc *fn = mir_add_func(m, "multi_owner_vec_bad", i32, 1);
+        MirFunc *fn = mir_add_func(m, "multi_owner_vec_bad", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t in1 = mir_add_local(m, fn, "in1", own_u8, 1, MIR_MODE_TAKE, 1);
         uint32_t in2 = mir_add_local(m, fn, "in2", own_u8, 1, MIR_MODE_TAKE, 1);
         uint32_t v = mir_add_local(m, fn, "v", vec_r, 0, MIR_MODE_COPY, 2);
@@ -318,7 +318,7 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* 2. Overwrite narrows origins: v = Vec::new() unlocks in1! */
     {
-        MirFunc *fn = mir_add_func(m, "overwrite_narrows_ok", i32, 1);
+        MirFunc *fn = mir_add_func(m, "overwrite_narrows_ok", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t in1 = mir_add_local(m, fn, "in1", own_u8, 1, MIR_MODE_TAKE, 1);
         uint32_t v = mir_add_local(m, fn, "v", vec_r, 0, MIR_MODE_COPY, 2);
         uint32_t v2 = mir_add_local(m, fn, "v2", vec_r, 0, MIR_MODE_COPY, 3);
@@ -337,7 +337,7 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* 3. Self-invalidating push rejected */
     {
-        MirFunc *fn = mir_add_func(m, "self_push_bad", i32, 1);
+        MirFunc *fn = mir_add_func(m, "self_push_bad", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t v = mir_add_local(m, fn, "v", vec_r, 0, MIR_MODE_COPY, 1);
         uint32_t s = mir_add_local(m, fn, "s", rslice, 0, MIR_MODE_COPY, 2);
         uint32_t bb = mir_add_block(m, fn, "entry");
@@ -362,7 +362,7 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* 5. Transitive holds locks caller's src until out's last use */
     {
-        MirFunc *fn = mir_add_func(m, "transitive_holds_bad", i32, 1);
+        MirFunc *fn = mir_add_func(m, "transitive_holds_bad", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t src = mir_add_local(m, fn, "src", own_u8, 1, MIR_MODE_TAKE, 1);
         uint32_t out = mir_add_local(m, fn, "out", vec_r, 0, MIR_MODE_COPY, 2);
         uint32_t tmp = mir_add_local(m, fn, "tmp", rslice, 0, MIR_MODE_COPY, 3);
@@ -464,7 +464,7 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* 6. Two-slot origin back-propagation catches UAF through dead `mut` borrow! */
     {
-        MirFunc *fn = mir_add_func(m, "two_slot_uaf_caught", i32, 1);
+        MirFunc *fn = mir_add_func(m, "two_slot_uaf_caught", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t outer = mir_add_local(m, fn, "outer", vec_r, 0, MIR_MODE_COPY, 1);
         uint32_t local_buf = mir_add_local(m, fn, "local_buf", own_u8, 0, MIR_MODE_COPY, 2);
         uint32_t view_l = mir_add_local(m, fn, "v", rslice, 0, MIR_MODE_COPY, 3);
@@ -501,7 +501,7 @@ static void test_origins_vec_views_and_boundaries(void) {
 
     /* 8. vec(mut Elem) rejected unconditionally under read-only view law */
     {
-        MirFunc *fn = mir_add_func(m, "vec_mut_forbidden", i32, 1);
+        MirFunc *fn = mir_add_func(m, "vec_mut_forbidden", mir_type_prim(m, MIR_TY_VOID), 1);
         uint32_t out = mir_add_local(m, fn, "out", vec_m, 0, MIR_MODE_COPY, 1);
         uint32_t bb = mir_add_block(m, fn, "entry");
         mir_emit(m, fn, bb, (MirInst){ .op = MIR_OP_VEC_NEW, .dst_local = out });
@@ -990,7 +990,7 @@ static void test_phase4_concurrency_mir_core(void) {
     assert(mir_type_is_send(m, mir_type_shared(m, sh_t, 1)) == 0); /* AtomicShared<Shared<u64>> non-Send! */
 
     /* 2. Direct MIR lock inversion caught by wky_concurrency_verify_module */
-    MirFunc *f = mir_add_func(m, "bad_inv", u64_t, 1);
+    MirFunc *f = mir_add_func(m, "bad_inv", mir_type_prim(m, MIR_TY_VOID), 1);
     f->assurance.effect_mask = WKY_EFF_SYNC;
     uint32_t bb = mir_add_block(m, f, "entry");
     mir_emit(m, f, bb, (MirInst){ .op = MIR_OP_LOCK_ACQUIRE, .line = 2, .dst_local = MIR_NO_LOCAL, .lock_level = 2 });

@@ -27,6 +27,7 @@ typedef struct {
     DxSort sort;
     int valid;
     int is_smt_arr;
+    int is_slice_len;
 } SymVal;
 typedef struct {
     const char *pc;
@@ -64,6 +65,7 @@ typedef struct {
     const char *name;
     const char *entry_elems[CONTRACT_SCALAR_ARR_MAX];
     const char *entry_arr_sym;
+    const char *entry_len_sym; /* Dynamic read-only slice, when present. */
     DxSort elem_sort;
     int is_smt_arr;
     int is_param;

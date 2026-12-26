@@ -32,12 +32,15 @@ another name. Use `//` for line comments.
 
 ## Overflow and conversion
 
-When a signed sum exceeds its type's range, the ordinary addition traps.
-Subtraction and multiplication have the same rule. Unsigned arithmetic
-wraps at the type's width. In code such as a ring counter you can make
-wraparound explicit with `wrap_add` or its subtraction and multiplication
+Ordinary addition, subtraction and multiplication trap when the result
+falls outside the type's range. This applies to signed and unsigned
+integers. In code such as a ring counter you can request wraparound with
+`wrap_add` or its subtraction and multiplication
 variants. The `sat_*` operations clamp to the type's limits. Division and
 shifts have their own validity checks.
+
+Integer comparisons use numeric values across signed and unsigned types.
+For example, a negative signed integer is less than any unsigned integer.
 
 The compiler can convert numbers at typed boundaries such as assignments
 and calls. A cast such as `(i32)value` selects the target and retains

@@ -31,6 +31,25 @@ def compile_and_run(name: str, source: str, opt: str = "-O2", expect_exit: int =
 
 
 def main():
+    compile_and_run(
+        "signed_unsigned_comparisons_and_string_switch",
+        """
+pub fn i32 main() {
+    i64 negative = -1;
+    u64 largest = 18446744073709551615;
+    u64 one = 1;
+    if (negative == largest || !(negative < one) || !(largest > negative)) { return 1; }
+    if (negative >= one || !(largest != negative)) { return 2; }
+    str command = "start";
+    switch (command) {
+        case "stop": return 3;
+        case "start": return 0;
+        default: return 4;
+    }
+}
+""",
+    )
+
     # 1. Recursion + arithmetic + loops (fib(10) == 55)
     compile_and_run(
         "fib",

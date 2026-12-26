@@ -123,12 +123,12 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
 
     /* Always clear any stale per-instruction proof flags before verification. */
     for (MirFunc *fn = mod->funcs; fn; fn = fn->next) {
-        int release_runtime = mod->release_mode && fn->is_runtime_builtin;
+        int trusted_runtime = mir_trust_runtime_builtin(mod, fn);
         fn->evidence.no_abort = fn->is_extern
-            ? (fn->assurance.is_no_abort || release_runtime ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED)
+            ? (fn->assurance.is_no_abort || trusted_runtime ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED)
             : WKY_PROP_NOT_REQUESTED;
         fn->evidence.total = fn->is_extern
-            ? (fn->assurance.is_total || release_runtime ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED)
+            ? (fn->assurance.is_total || trusted_runtime ? WKY_PROP_TRUSTED : WKY_PROP_UNRESOLVED)
             : WKY_PROP_NOT_REQUESTED;
         fn->evidence.contracts = fn->is_extern
             ? ((fn->requires_expr || fn->ensures_expr || fn->ensures_ok_expr || fn->ensures_err_expr)
@@ -326,7 +326,7 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
                               fn->ensures_ok_expr || fn->ensures_err_expr);
             if (contracted || ev->contracts == WKY_PROP_TRUSTED || ev->no_abort == WKY_PROP_TRUSTED) {
                 status = "trusted_extern";
-                reason = mod->release_mode && fn->is_runtime_builtin ? "runtime_builtin"
+                reason = mir_trust_runtime_builtin(mod, fn) ? "runtime_builtin"
                          : contracted ? "extern_contracted" : "extern_annotated";
                 extern_cnt++;
             } else {

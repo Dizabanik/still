@@ -453,7 +453,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         )
         assert r.returncode != 0 and "undeclared effects" in r.stderr, r.stderr
 
-        # 14. Signed/unsigned same-width mixing rejected in delta DSL
+        # 14. Signed/unsigned compatibility uses mathematical ordering.
         r = run_still(
             ["--anchor-base", "old.wky", "new.wky"],
             tmp,
@@ -462,7 +462,16 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
                 "new.wky": "@boundary\n@requires(a <= b)\npub fn mix(i32 a, u32 b) -> i32 { return a; }\n",
             },
         )
-        assert r.returncode != 0 and "cannot mix signed and unsigned" in r.stderr, r.stderr
+        assert r.returncode == 0, r.stderr
+        r = run_still(
+            ["--anchor-base", "old.wky", "new.wky"],
+            tmp,
+            {
+                "old.wky": "@boundary\n@requires(a < b)\npub fn mix(i32 a, u32 b) -> i32 { return a; }\n",
+                "new.wky": "@boundary\n@requires(a >= 0 && a < b)\npub fn mix(i32 a, u32 b) -> i32 { return a; }\n",
+            },
+        )
+        assert r.returncode != 0 and "requires" in r.stderr and "counterexample" in r.stderr, r.stderr
 
         # 15. Fail-closed callee @requires when call passes unmodeled field/array expression
         r = run_still(

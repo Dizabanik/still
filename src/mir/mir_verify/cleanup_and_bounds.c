@@ -166,12 +166,21 @@ int taint_visited_add(TaintVisited *v, const MirFunc *fn) {
     return 1;
 }
 
+int mir_trust_runtime_builtin(const MirModule *mod, const MirFunc *fn) {
+    if (!mod || !fn || !fn->is_runtime_builtin) return 0;
+    if (mod->release_mode) return 1;
+    /* The fixed-buffer printers are trusted I/O boundaries in whole-module
+     * verification. Raw C strings and float formatting have additional risks. */
+    return mod->verify_all && (fn->assurance.effect_mask & WKY_EFF_STDOUT) &&
+           strcmp(fn->name, "__wky_print_cstr") && strncmp(fn->name, "__wky_print_f64", 15);
+}
+
 static uint32_t taint_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
     uint32_t t = 0;
     if (fn->assurance.is_draft) t |= WKY_TAINT_DRAFT;
     if ((fn->assurance.has_unverified_ffi || fn->is_extern) &&
-        !(m && m->release_mode && fn->is_runtime_builtin))
+        !mir_trust_runtime_builtin(m, fn))
         t |= WKY_TAINT_UNVERIFIED_FFI;
     if (fn->assurance.has_unsafe || fn->is_unsafe) t |= WKY_TAINT_UNSAFE;
     if (fn->assurance.is_abort_on_oom) t |= WKY_TAINT_ABORT_ON_OOM;
@@ -314,7 +323,7 @@ static int has_unknown_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVis
     if (!fn || !taint_visited_add(visited, fn)) return 0;
     if (fn->is_extern)
         return !(fn->assurance.is_noalloc || fn->assurance.is_fallible_alloc ||
-                 (m->release_mode && fn->is_runtime_builtin));
+                 mir_trust_runtime_builtin(m, fn));
     if (fn->assurance.has_unverified_ffi) return 1;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];

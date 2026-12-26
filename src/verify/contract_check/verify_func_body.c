@@ -1,5 +1,61 @@
 #include "contract_check_internal.h"
 
+static const DxSort slice_len_sort = { .kind = DX_SORT_BV, .width = 64, .is_signed = 1 };
+
+static const char *known_slice_len(Arena *arena, const MirFunc *fn, const SymVal *state,
+                                   const MirPath *path) {
+    if (path->proj_count || path->root_local >= fn->local_count) return NULL;
+    const MirType *ty = fn->locals[path->root_local].type;
+    if (ty && ty->kind == MIR_TY_ARRAY)
+        return fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)ty->array_len);
+    SymVal value = state[path->root_local];
+    return ty && ty->kind == MIR_TY_VIEW_SLICE && value.valid && value.is_slice_len ? value.sym : NULL;
+}
+
+static const char *slice_range_endpoint(Arena *arena, const SymVal *state, uint32_t lc,
+                                        const MirPath *path) {
+    if (path->proj_count || path->root_local >= lc) return NULL;
+    SymVal index = state[path->root_local];
+    index.sort.is_signed = 1; /* MIR_OP_SLICE_SUB sign-extends narrow endpoints. */
+    return coerce_sym_bv(arena, index, slice_len_sort);
+}
+
+static int read_slice_param_sort(const MirFunc *fn, const MirParam *param, DxSort *elem_sort) {
+    const MirType *ty = param->type;
+    if (fn->is_unsafe || fn->assurance.has_unsafe ||
+        !ty || ty->kind != MIR_TY_VIEW_SLICE || ty->access != MIR_ORIGIN_READ ||
+        param->mode != MIR_MODE_READ)
+        return 0;
+    DxSort sort;
+    if (!contract_val_sort(ty->inner, &sort) ||
+        (sort.kind != DX_SORT_BOOL && (sort.kind != DX_SORT_BV ||
+            (ty->inner->kind != MIR_TY_CHAR &&
+             (ty->inner->kind < MIR_TY_I8 || ty->inner->kind > MIR_TY_U64)))))
+        return 0;
+    if (elem_sort) *elem_sort = sort;
+    return 1;
+}
+
+static int dynamic_indexes_bound(const DxNode *node, const ScalarArr *arrays, uint32_t count) {
+    if (!node) return 1;
+    if (node->kind == DX_INDEX && node->lhs && node->lhs->mir_type &&
+        (node->lhs->mir_type->kind == MIR_TY_VIEW_SLICE || node->lhs->mir_type->kind == MIR_TY_VEC)) {
+        int tracked = 0;
+        if (node->lhs->kind == DX_VAR && node->lhs->name && node->lhs->mir_type->kind == MIR_TY_VIEW_SLICE) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (arrays[i].entry_len_sym && !strcmp(arrays[i].name, node->lhs->name)) {
+                    tracked = 1;
+                    break;
+                }
+            }
+        }
+        if (!tracked) return 0;
+    }
+    return dynamic_indexes_bound(node->cond, arrays, count) &&
+           dynamic_indexes_bound(node->lhs, arrays, count) &&
+           dynamic_indexes_bound(node->rhs, arrays, count);
+}
+
 WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           MirFunc *fn,
                                           const ContractCallGraph *cg,
@@ -85,7 +141,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     for (uint32_t i = 0; i < pc && !has_smt_arr; ++i) {
         const MirType *pt = fn->params[i].type;
         uint64_t alen = 0;
-        if (contract_scalar_arr_info(pt, &alen, NULL) && alen > CONTRACT_SCALAR_ARR_MAX)
+        if (read_slice_param_sort(fn, &fn->params[i], NULL) ||
+            (contract_scalar_arr_info(pt, &alen, NULL) && alen > CONTRACT_SCALAR_ARR_MAX))
             has_smt_arr = 1;
         else if (pt && pt->kind == MIR_TY_STRUCT && pt->name) {
             const MirStruct *st = mir_find_struct(mod, pt->name);
@@ -119,11 +176,12 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     for (uint32_t i = 0; i < pc; ++i) {
         DxSort s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
         uint64_t sal_len = 0; DxSort sal_es = {0};
-        if (contract_scalar_arr_info(fn->params[i].type, &sal_len, &sal_es)) {
+        int is_slice = read_slice_param_sort(fn, &fn->params[i], &sal_es);
+        if (is_slice || contract_scalar_arr_info(fn->params[i].type, &sal_len, &sal_es)) {
             pvar_valid[i] = 0;
             pvar_dx_idx[i] = pvars_v.count;
             dxvarvec_push(&pvars_v, (DxVar){ .name = fn->params[i].name, .sort = s, .mir_type = fn->params[i].type });
-            int is_sa = (sal_len > CONTRACT_SCALAR_ARR_MAX);
+            int is_sa = is_slice || sal_len > CONTRACT_SCALAR_ARR_MAX;
             ScalarArr sa = {
                 .local_id = fn->params[i].local_id, .len = sal_len, .name = fn->params[i].name,
                 .elem_sort = sal_es, .is_smt_arr = is_sa, .is_param = 1,
@@ -135,6 +193,11 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 fprintf(df, "(declare-const %s ", asym);
                 emit_smt_arr_sort(df, sal_es);
                 fputs(")\n", df);
+                if (is_slice) {
+                    sa.entry_len_sym = fmt_arena(arena, "v_%s__len", fn->params[i].name);
+                    fprintf(df, "(declare-const %s (_ BitVec 64))\n", sa.entry_len_sym);
+                    fprintf(df, "(assert (bvsge %s (_ bv0 64)))\n", sa.entry_len_sym);
+                }
             } else {
                 for (uint64_t k = 0; k < sal_len; ++k) {
                     char *es = fmt_arena(arena, "v_%s__el%llu", fn->params[i].name, (unsigned long long)k);
@@ -182,6 +245,14 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         ens_node = fn->ens_ast;
         ens_ok_node = fn->ens_ok_ast;
         ens_err_node = fn->ens_err_ast;
+        if (!dynamic_indexes_bound(req_node, sal.items, sal.count) ||
+            !dynamic_indexes_bound(ens_node, sal.items, sal.count) ||
+            !dynamic_indexes_bound(ens_ok_node, sal.items, sal.count) ||
+            !dynamic_indexes_bound(ens_err_node, sal.items, sal.count)) {
+            free(sal.items); free(pvars_v.items); fclose(df); free(decls);
+            snprintf(err_buf, err_cap, "%s: contracts can index fixed arrays and read-only scalar slice parameters", fn->name);
+            return WKY_CONTRACT_VIOLATED;
+        }
         if (req_node && dx_has_post(req_node)) {
             free(pvars_v.items); fclose(df); free(decls);
             snprintf(err_buf, err_cap, "%s: post(...) is only allowed in @ensures(...), not @requires(...)",
@@ -276,6 +347,15 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             continue;
         }
         if (fvars[i].mir_type && fvars[i].mir_type->kind == MIR_TY_ARRAY) continue;
+        int slice_len_declared = 0;
+        for (uint32_t si = 0; si < sal.count; ++si) {
+            const char *sym = sal.items[si].entry_len_sym;
+            if (sym && !strcmp(sym + 2, fvars[i].name)) {
+                slice_len_declared = 1;
+                break;
+            }
+        }
+        if (slice_len_declared) continue;
         fprintf(df, "(declare-const v_%s ", fvars[i].name);
         dx_emit_sort(df, fvars[i].sort);
         fputs(")\n", df);
@@ -613,6 +693,12 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             }
             for (uint32_t si = 0; si < sa_count; ++si) {
                 if (!sarrs[si].is_param) continue;
+                if (sarrs[si].entry_len_sym) {
+                    state[sarrs[si].local_id] = (SymVal){
+                        .sym = sarrs[si].entry_len_sym,
+                        .sort = slice_len_sort, .valid = 1, .is_slice_len = 1
+                    };
+                }
                 if (sarrs[si].is_smt_arr) {
                     astate[sarrs[si].elem_off] = (SymVal){
                         .sym = sarrs[si].entry_arr_sym,
@@ -677,7 +763,10 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     SymVal ev = in_edges[bi][ei].exit_state[li];
                     if (!ev.valid) { all_valid = 0; break; }
                     if (ev.sym != first.sym && strcmp(ev.sym, first.sym) != 0) all_same = 0;
-                    if (!dx_sorts_equal(ev.sort, first.sort)) { all_valid = 0; break; }
+                    if (!dx_sorts_equal(ev.sort, first.sort) || ev.is_slice_len != first.is_slice_len) {
+                        all_valid = 0;
+                        break;
+                    }
                 }
                 if (!all_valid) continue;
                 if (all_same) {
@@ -692,7 +781,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     fputs(in_edges[bi][ec - 1].exit_state[li].sym, df);
                     for (uint32_t ei = 0; ei + 1 < ec; ++ei) fputc(')', df);
                     fputs(")\n", df);
-                    state[li] = (SymVal){ .sym = mname, .sort = first.sort, .valid = 1 };
+                    state[li] = first;
+                    state[li].sym = mname;
                 }
             }
             if (lc) {
@@ -1139,8 +1229,26 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                                "bind the index to a bounded local or canonical counted loop variable");
                                     all_idx_proved = 0;
                                 }
+                            } else if (pty->kind == MIR_TY_VIEW_SLICE && pj == 0 &&
+                                       fn->locals[p->root_local].type->kind == MIR_TY_VIEW_SLICE) {
+                                const char *ix = resolve_sym_idx64(arena, lc, state, &pr->index_expr);
+                                if (ix && idx_terms.count < 24u) strvec_push_unique(&idx_terms, ix);
+                                MirPath slice = mir_path_local(p->root_local);
+                                const char *length = known_slice_len(arena, fn, state, &slice);
+                                int tracked = find_scalar_arr(sarrs, sa_count, p->root_local) >= 0;
+                                if (check_no_abort && (length || tracked)) {
+                                    const char *fits = ix && length
+                                        ? fmt_arena(arena, "(and (bvsge %s (_ bv0 64)) (bvult %s %s))",
+                                                    ix, ix, length) : "false";
+                                    PUSH_OB_EX(pc_sym, fits, in->line, in->col, "bounds", "idx < slice.len",
+                                               "slice index may be out of bounds under @no_abort",
+                                               "require a nonnegative index below the slice length or guard the access");
+                                    if (!ix || !length) all_idx_proved = 0;
+                                } else {
+                                    all_idx_proved = 0;
+                                }
                             } else {
-                                /* Vec / Slice length not yet modeled in BV SMT -> keep runtime bounds check! */
+                                /* Keep the runtime check for unmodeled indexed storage. */
                                 all_idx_proved = 0;
                             }
                             pty = pty->inner;
@@ -1507,7 +1615,9 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
                         DxSort ds;
                         SymVal sv = state[in->src_path.root_local];
-                        if (contract_val_sort(fn->locals[in->dst_local].type, &ds)) {
+                        if (sv.is_slice_len && fn->locals[in->dst_local].type->kind == MIR_TY_VIEW_SLICE) {
+                            state[in->dst_local] = sv;
+                        } else if (contract_val_sort(fn->locals[in->dst_local].type, &ds)) {
                             const char *c = coerce_sym_bv(arena, sv, ds);
                             state[in->dst_local] = c ? (SymVal){ .sym = c, .sort = ds, .valid = 1 }
                                                      : (SymVal){ .valid = 0 };
@@ -1769,8 +1879,11 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     if (in->has_src_path && in->src_path.proj_count == 0 &&
                         in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
                         DxSort ds;
-                        if (contract_val_sort(fn->locals[dl].type, &ds)) {
-                            const char *c = coerce_sym_bv(arena, state[in->src_path.root_local], ds);
+                        SymVal sv = state[in->src_path.root_local];
+                        if (sv.is_slice_len && fn->locals[dl].type->kind == MIR_TY_VIEW_SLICE) {
+                            state[dl] = sv;
+                        } else if (contract_val_sort(fn->locals[dl].type, &ds)) {
+                            const char *c = coerce_sym_bv(arena, sv, ds);
                             state[dl] = c ? (SymVal){ .sym = c, .sort = ds, .valid = 1 }
                                           : (SymVal){ .valid = 0 };
                         } else {
@@ -2339,11 +2452,11 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 const MirFunc *callee = in->callee_name ? mir_find_func(mod, in->callee_name) : NULL;
                 int callee_idx = (callee && !callee->is_extern) ? cg_find_func(cg, callee->name) : -1;
                 int is_rec_edge = cg_is_recursive_edge(cg, fn_idx, callee_idx);
-                int release_runtime = mod->release_mode && callee && callee->is_runtime_builtin;
+                int trusted_runtime = mir_trust_runtime_builtin(mod, callee);
 
                 /* Transitive @no_abort / @total checks on extern, @partial, @abort_on_oom, @draft callees. */
                 if (check_no_abort && callee) {
-                    if (callee->is_extern && !callee->is_stdc_builtin && !release_runtime &&
+                    if (callee->is_extern && !callee->is_stdc_builtin && !trusted_runtime &&
                         !callee->assurance.is_no_abort) {
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "no_abort", callee->name,
                                    na_chain
@@ -2363,7 +2476,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                 }
                 if (check_total && callee) {
-                    if (callee->is_extern && !callee->is_stdc_builtin && !release_runtime &&
+                    if (callee->is_extern && !callee->is_stdc_builtin && !trusted_runtime &&
                         !callee->assurance.is_total) {
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "termination", callee->name,
                                    tot_chain
@@ -2428,6 +2541,19 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         int is_out_p = (callee->params[ai].mode == MIR_MODE_OUT || in->args[ai].mode == MIR_MODE_OUT);
                         const MirPath *ap = &in->args[ai].path;
                         const MirType *pt = callee->params[ai].type;
+                        if (pt->kind == MIR_TY_VIEW_SLICE) {
+                            int si = ap->proj_count == 0 && ap->root_local < lc
+                                ? find_scalar_arr(sarrs, sa_count, ap->root_local) : -1;
+                            if (si >= 0 && sarrs[si].entry_len_sym) {
+                                if (contract_arr_all_valid(astate, &sarrs[si]))
+                                    push_arr_state_subst(arena, &call_sv, callee->params[ai].name, astate, &sarrs[si]);
+                            }
+                            const char *len = known_slice_len(arena, fn, state, ap);
+                            if (len)
+                                substvec_push(&call_sv, fmt_arena(arena, "%s__len", callee->params[ai].name),
+                                              len, slice_len_sort);
+                            continue;
+                        }
                         uint64_t pt_alen = 0; DxSort pt_aes = {0};
                         if (contract_scalar_arr_info(pt, &pt_alen, &pt_aes)) {
                             int asa = (ap->proj_count == 0 && ap->root_local < lc)
@@ -2995,15 +3121,38 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     state[in->dst_local].valid = 0;
                 break;
 
-            case MIR_OP_SLICE_SUB:
+            case MIR_OP_SLICE_LEN:
+                if (in->dst_local < lc) {
+                    const char *len = in->has_src_path ? known_slice_len(arena, fn, state, &in->src_path) : NULL;
+                    state[in->dst_local] = (SymVal){ .sym = len, .sort = slice_len_sort, .valid = len != NULL };
+                }
+                break;
+
+            case MIR_OP_SLICE_SUB: {
+                const char *base = in->has_src_path ? known_slice_len(arena, fn, state, &in->src_path) : NULL;
+                const char *lo = (in->int_imm & 1)
+                    ? slice_range_endpoint(arena, state, lc, &in->src2_path) : "(_ bv0 64)";
+                const char *hi = (in->int_imm & 2) && in->arg_count
+                    ? slice_range_endpoint(arena, state, lc, &in->args[0].path) : base;
+                const char *bounds = "false";
+                const char *length = NULL;
+                if (base && lo && hi && !in->is_unchecked) {
+                    int inclusive = (in->int_imm & 4) && (in->int_imm & 2);
+                    const char *end = inclusive ? fmt_arena(arena, "(bvadd %s (_ bv1 64))", hi) : hi;
+                    bounds = fmt_arena(arena, "(and (bvsge %s (_ bv0 64)) (bvule %s %s) (%s %s %s))",
+                                       lo, lo, end, inclusive ? "bvult" : "bvule", hi, base);
+                    length = fmt_arena(arena, "(bvsub %s %s)", end, lo);
+                }
                 if (check_no_abort) {
-                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "bounds", "slice range in bounds",
-                               "subslice operation may trap out of bounds under @no_abort (slice range proof not yet modeled)",
-                               "avoid unchecked subslicing inside @no_abort until Phase 2 slice range proofs land");
+                    PUSH_OB_EX(pc_sym, bounds, in->line, in->col, "bounds", "slice range in bounds",
+                               "subslice operation may trap out of bounds under @no_abort",
+                               "guard both endpoints against the source length before subslicing");
                 }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
-                    state[in->dst_local].valid = 0;
+                    state[in->dst_local] = (SymVal){ .sym = length, .sort = slice_len_sort,
+                        .valid = length != NULL, .is_slice_len = 1 };
                 break;
+            }
 
             case MIR_OP_VEC_PUSH:
                 if (check_no_abort && !fn->assurance.is_abort_on_oom) {
@@ -3063,13 +3212,19 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 break;
 
+            case MIR_OP_LOAN_READ:
             case MIR_OP_SUBVIEW: {
                 int is_mut_subview = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc &&
+                                      in->op == MIR_OP_SUBVIEW &&
                                       fn->locals[in->dst_local].type &&
                                       fn->locals[in->dst_local].type->access == MIR_ORIGIN_MUT);
                 if (!is_mut_subview) {
                     if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
-                        state[in->dst_local].valid = 0;
+                        const char *len = in->has_src_path &&
+                            fn->locals[in->dst_local].type->kind == MIR_TY_VIEW_SLICE
+                            ? known_slice_len(arena, fn, state, &in->src_path) : NULL;
+                        state[in->dst_local] = (SymVal){ .sym = len, .sort = slice_len_sort,
+                            .valid = len != NULL, .is_slice_len = 1 };
                         mut_loan[in->dst_local] = 0;
                     }
                     break;

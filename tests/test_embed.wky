@@ -95,4 +95,5 @@ fn i32 main() {
     Employee e2 = { .badge = 1 };
     e2.age = 10;
     printf("7: sum=%u\n", e.age + e2.age + e.badge);
+    return 0;
 }

@@ -205,7 +205,7 @@ pub fn i32 main() {{
         Ok(v) => v,
         Err(_) => {{ return 11; }}
     }};
-    defer map_u64_destroy(take m, mut ctx);
+    defer _ = map_u64_destroy(take m, mut ctx);
     with (mut m.entry(7, 10) as c) {{
         c = c + 5;
     }}
@@ -221,7 +221,7 @@ pub fn i32 main() {{
         Ok(v) => v,
         Err(_) => {{ return 12; }}
     }};
-    defer bytes_map_destroy(take bm, mut ctx);
+    defer _ = bytes_map_destroy(take bm, mut ctx);
     [3]u8 k = {{97, 98, 99}};
     with (mut bm.entry(k[0..3], 100) as bv) {{
         bv = bv + 23;
@@ -235,7 +235,7 @@ pub fn i32 main() {{
         Ok(v) => v,
         Err(_) => {{ return 13; }}
     }};
-    defer ordered_map_destroy(take om, mut ctx);
+    defer _ = ordered_map_destroy(take om, mut ctx);
     with (mut om.entry(42, 1) as ov) {{
         ov = ov + 41;
     }}
@@ -261,7 +261,7 @@ pub fn u64 bad() {{
         Ok(v) => v,
         Err(_) => {{ return 0; }}
     }};
-    defer map_u64_destroy(take m, mut ctx);
+    defer _ = map_u64_destroy(take m, mut ctx);
     with (mut m.entry(1, 0) as c) {{
         c = c + map_u64_count(m);
     }}

@@ -601,7 +601,7 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
     uint32_t fn_taint = mir_func_taint_mask(mod, fn);
     uint32_t fn_eff = mir_func_effect_mask(mod, fn);
     fprintf(f,
-            "wky_vc_key v4\nchecker_ver=%u\nedition=%s\nabi=%s\nmode=%s\nsolver=%s\n"
+            "wky_vc_key v5\nchecker_ver=%u\nedition=%s\nabi=%s\nmode=%s\nsolver=%s\n"
             "draft=%d\nverify_all=%d\nstrict_cert=%d\nforbid_entry_traps=%d\n"
             "pkg=%s\nis_spec_pkg=%d\nis_proof_only=%d\n"
             "eff_no_abort=%d\neff_total=%d\nin_rec=%d\nbounds_mode=%d\n"

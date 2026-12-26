@@ -604,9 +604,11 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
                                  "ghost value cannot be returned as a runtime value", NULL);
                 }
-            } else if (fn->ret_type && (fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_OPTION)) {
+            } else if (fn->ret_type && fn->ret_type->kind != MIR_TY_VOID) {
                 mir_diag_add(diags, MIR_ERR_STRUCTURAL, t->line, fn->name,
-                             "fallible function must return a value", NULL);
+                             fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_OPTION
+                                 ? "fallible function must return a value"
+                                 : "non-void function must return a value", NULL);
             }
         }
     }
@@ -729,7 +731,7 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
         if (!mir_verify_func(m, fn, diags)) ok = 0;
         if (fn->is_extern) {
             fn->evidence.fallible_alloc = (fn->assurance.is_fallible_alloc || fn->assurance.is_noalloc ||
-                                           (m->release_mode && fn->is_runtime_builtin))
+                                           mir_trust_runtime_builtin(m, fn))
                                               ? WKY_PROP_TRUSTED
                                               : WKY_PROP_UNRESOLVED;
         } else if (fn->assurance.is_abort_on_oom) {

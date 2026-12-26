@@ -19,7 +19,7 @@ struct Car {
 }
 impl Car {
     @unsafe
-    fn u32 create(Car* c){
+    fn void create(Car* c){
         (*c).speed = 90 + 1;
     }
 }

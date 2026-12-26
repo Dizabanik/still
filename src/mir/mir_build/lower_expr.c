@@ -1,5 +1,77 @@
 #include "mir_build_internal.h"
 
+static uint32_t lower_mixed_sign_cmp(BuildCtx *ctx, MirSubOp cmp, uint32_t lhs,
+                                     uint32_t rhs, int signed_left, uint32_t line) {
+    uint32_t signed_id = signed_left ? lhs : rhs;
+    uint32_t unsigned_id = signed_left ? rhs : lhs;
+    MirType *signed_type = ctx->fn->locals[signed_id].type;
+    MirType *unsigned_type = ctx->fn->locals[unsigned_id].type;
+    MirType *bool_type = mir_type_prim(ctx->mod, MIR_TY_BOOL);
+    uint32_t zero = new_temp(ctx, signed_type, line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_CONST_INT, .line = line, .dst_local = zero
+    });
+
+    /* A negative signed operand is always below an unsigned operand. */
+    int true_when_negative = cmp == MIR_CMP_NE ||
+        (signed_left ? (cmp == MIR_CMP_LT || cmp == MIR_CMP_LE)
+                     : (cmp == MIR_CMP_GT || cmp == MIR_CMP_GE));
+    uint32_t sign_test = new_temp(ctx, bool_type, line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_CMP, .sub_op = true_when_negative ? MIR_CMP_LT : MIR_CMP_GE,
+        .line = line, .dst_local = sign_test,
+        .has_src_path = 1, .src_path = mir_path_local(signed_id),
+        .has_src2_path = 1, .src2_path = mir_path_local(zero)
+    });
+    uint32_t magnitude = new_temp(ctx, unsigned_type, line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_CAST, .line = line, .dst_local = magnitude, .cast_type = unsigned_type,
+        .int_imm = MIR_CAST_LOSSY, .has_src_path = 1, .src_path = mir_path_local(signed_id)
+    });
+    uint32_t magnitude_test = new_temp(ctx, bool_type, line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_CMP, .sub_op = cmp, .line = line, .dst_local = magnitude_test,
+        .has_src_path = 1, .src_path = mir_path_local(signed_left ? magnitude : unsigned_id),
+        .has_src2_path = 1, .src2_path = mir_path_local(signed_left ? unsigned_id : magnitude)
+    });
+    uint32_t dst = new_temp(ctx, bool_type, line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_WRAP_BINOP, .sub_op = true_when_negative ? MIR_BIN_OR : MIR_BIN_AND,
+        .line = line, .dst_local = dst,
+        .has_src_path = 1, .src_path = mir_path_local(sign_test),
+        .has_src2_path = 1, .src2_path = mir_path_local(magnitude_test)
+    });
+    return dst;
+}
+
+uint32_t lower_comparison(BuildCtx *ctx, MirSubOp cmp, uint32_t l, uint32_t r, uint32_t line) {
+    if (is_byte_slice_type(ctx->fn->locals[l].type) && is_byte_slice_type(ctx->fn->locals[r].type)) {
+        MirType *cmp_type = mir_type_prim(ctx->mod, MIR_TY_I32);
+        uint32_t order = new_temp(ctx, cmp_type, line);
+        MirCallArg *args = arena_alloc(ctx->arena, sizeof(*args) * 2);
+        memset(args, 0, sizeof(*args) * 2);
+        args[0].path = mir_path_local(l); args[0].mode = MIR_MODE_READ;
+        args[1].path = mir_path_local(r); args[1].mode = MIR_MODE_READ;
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_INTRINSIC, .line = line, .dst_local = order,
+            .callee_name = "__wky_str_cmp", .args = args, .arg_count = 2
+        });
+        uint32_t zero = new_temp(ctx, cmp_type, line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_CONST_INT, .line = line, .dst_local = zero, .int_imm = 0
+        });
+        l = order;
+        r = zero;
+    }
+    uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_CMP, .sub_op = cmp, .line = line, .dst_local = dst,
+        .has_src_path = 1, .src_path = mir_path_local(l),
+        .has_src2_path = 1, .src2_path = mir_path_local(r)
+    });
+    return dst;
+}
+
 uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     if (!n) return MIR_NO_LOCAL;
     uint32_t line = resolve_src_line(n->line);
@@ -669,29 +741,14 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
          * promote LHS to match RHS! */
         int is_cmp = 0, is_wrap = 0;
         MirSubOp sub = (MirSubOp)tok_to_subop(op, &is_cmp, &is_wrap);
-        if (is_cmp && is_byte_slice_type(lt) && is_byte_slice_type(rt)) {
-            MirType *cmp_type = mir_type_prim(ctx->mod, MIR_TY_I32);
-            uint32_t order = new_temp(ctx, cmp_type, line);
-            MirCallArg *args = arena_alloc(ctx->arena, sizeof(*args) * 2);
-            memset(args, 0, sizeof(*args) * 2);
-            args[0].path = mir_path_local(l); args[0].mode = MIR_MODE_READ;
-            args[1].path = mir_path_local(r); args[1].mode = MIR_MODE_READ;
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_INTRINSIC, .line = line, .dst_local = order,
-                .callee_name = "__wky_str_cmp", .args = args, .arg_count = 2
-            });
-            uint32_t zero = new_temp(ctx, cmp_type, line);
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_CONST_INT, .line = line, .dst_local = zero, .int_imm = 0
-            });
-            uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_CMP, .sub_op = sub, .line = line, .dst_local = dst,
-                .has_src_path = 1, .src_path = mir_path_local(order),
-                .has_src2_path = 1, .src2_path = mir_path_local(zero)
-            });
-            return dst;
+        if (is_cmp && is_int_type(lt) && is_int_type(rt)) {
+            int signed_left = signed_integer_type(lt);
+            if (signed_left != signed_integer_type(rt) &&
+                int_rank(signed_left ? lt : rt) <= int_rank(signed_left ? rt : lt))
+                return lower_mixed_sign_cmp(ctx, sub, l, r, signed_left, line);
         }
+        if (is_cmp && is_byte_slice_type(lt) && is_byte_slice_type(rt))
+            return lower_comparison(ctx, sub, l, r, line);
         if (is_byte_slice_type(lt) || is_byte_slice_type(rt)) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                    "byte slices support comparison; use std.text for concatenation");
@@ -1946,6 +2003,17 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                    "incorrect number of arguments in call");
             return MIR_NO_LOCAL;
+        }
+        if (target_fn && target_fn == resolved_builtin_fn && argc &&
+            (target_fn->assurance.effect_mask & WKY_EFF_STDOUT) &&
+            (is_int_type(target_fn->params[0].type) || is_float_type(target_fn->params[0].type))) {
+            const MirType *arg = arg_tys[0];
+            if (arg && !is_int_type(arg) && !is_float_type(arg) &&
+                arg->kind != MIR_TY_BOOL && arg->kind != MIR_TY_ENUM) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "value has no built-in print format; print its fields or format it explicitly");
+                return MIR_NO_LOCAL;
+            }
         }
         for (const OverloadEntry *entry = ctx->bm->overloads; target_fn && entry; entry = entry->next) {
             if (entry->fn != target_fn || entry->decl->type != NODE_FUNC_DECL ||

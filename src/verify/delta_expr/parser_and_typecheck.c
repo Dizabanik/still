@@ -103,10 +103,17 @@ static DxNode *dx_parse_primary(DxParser *dp) {
         dp->p++;
         return e;
     }
-    if (isdigit((unsigned char)*dp->p)) {
+    if (isdigit((unsigned char)*dp->p) ||
+        (*dp->p == '.' && isdigit((unsigned char)dp->p[1]))) {
         char *end = NULL;
         errno = 0;
         unsigned long long v = strtoull(dp->p, &end, 0);
+        if ((*end == '.' && end[1] != '.') || *end == 'e' || *end == 'E' ||
+            !strncmp(end, "f16", 3) || !strncmp(end, "bf16", 4) ||
+            !strncmp(end, "f32", 3) || !strncmp(end, "f64", 3)) {
+            dx_fail(dp, "floating-point literals are not supported in verification contracts");
+            return NULL;
+        }
         if (end == dp->p || errno == ERANGE) {
             dx_fail(dp, "invalid integer literal");
             return NULL;
@@ -581,6 +588,11 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 n = sl;
                 continue;
             }
+            dx_skip_ws(dp);
+            if (*dp->p == '(') {
+                dx_fail(dp, "method calls are not supported in verification contracts; use a spec fn");
+                return NULL;
+            }
             size_t cur_len = strlen(flat);
             if (cur_len + 2 + fl < sizeof(flat))
                 snprintf(flat + cur_len, sizeof(flat) - cur_len, "__%s", fn);
@@ -1021,6 +1033,14 @@ void resolve_lit_sort(DxNode *n, DxSort target) {
     }
 }
 
+static int dx_has_slice_index(const DxNode *n) {
+    if (!n) return 0;
+    if (n->kind == DX_INDEX && n->lhs && n->lhs->mir_type &&
+        n->lhs->mir_type->kind == MIR_TY_VIEW_SLICE)
+        return 1;
+    return dx_has_slice_index(n->cond) || dx_has_slice_index(n->lhs) || dx_has_slice_index(n->rhs);
+}
+
 int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
     if (!n) return 0;
     switch (n->kind) {
@@ -1159,6 +1179,11 @@ int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
         return 1;
     case DX_FORALL:
     case DX_EXISTS:
+        if (dx_has_slice_index(n->cond) || dx_has_slice_index(n->lhs) ||
+            (n->kind == DX_EXISTS && dx_has_slice_index(n->rhs))) {
+            snprintf(err, err_cap, "slice indexing in quantified expressions requires a forall body");
+            return 0;
+        }
         if (!dx_typecheck(n->cond, force_math_int, err, err_cap)) return 0;
         if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
         if (!dx_typecheck(n->rhs, force_math_int, err, err_cap)) return 0;
@@ -1193,22 +1218,16 @@ int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
                 n->sort = (DxSort){ .kind = DX_SORT_BOOL };
                 return 1;
             }
-            DxSort common;
-            if (!unify_int_sorts(n->lhs->sort, n->rhs->sort, force_math_int, &common, err, err_cap))
-                return 0;
-            if (common.kind == DX_SORT_LIT_INT)
-                common = force_math_int
-                             ? (DxSort){ .kind = DX_SORT_INT }
-                             : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
-            resolve_lit_sort(n->lhs, common);
-            resolve_lit_sort(n->rhs, common);
-            n->sort = (DxSort){ .kind = DX_SORT_BOOL };
-            return 1;
         }
-        if (n->op >= DOP_LT && n->op <= DOP_GE) {
+        if (n->op >= DOP_EQ && n->op <= DOP_GE) {
             DxSort common;
-            if (!unify_int_sorts(n->lhs->sort, n->rhs->sort, force_math_int, &common, err, err_cap))
+            DxSort left = n->lhs->sort, right = n->rhs->sort;
+            if (left.kind == DX_SORT_BV && right.kind == DX_SORT_BV &&
+                left.is_signed != right.is_signed) {
+                common = dx_math_cmp_sort(n->lhs, n->rhs);
+            } else if (!unify_int_sorts(left, right, force_math_int, &common, err, err_cap)) {
                 return 0;
+            }
             if (common.kind == DX_SORT_LIT_INT)
                 common = force_math_int
                              ? (DxSort){ .kind = DX_SORT_INT }

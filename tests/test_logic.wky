@@ -37,4 +37,5 @@ fn i32 main() {
     u32 z = 0;
     bool safe = (z != 0) && (100 / z > 1);
     stdc.printf("safe = %d\n", safe);
+    return 0;
 }

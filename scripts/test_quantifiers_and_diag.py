@@ -417,6 +417,37 @@ def main():
         test_feature_a_quantifiers(td)
         test_feature_b_counterexample_replay(td)
         test_feature_c_vacuous_ensures_warning(td)
+        expect_ok(td, "slice_contents_and_length", """
+@no_abort pub fn i32 read_zero([]i32 a, i64 i)
+    requires i >= 0 && i < a.len && forall(j in 0..a.len) a[j] == 0
+    ensures return == 0
+{ return a[i]; }
+@no_abort pub fn bool at_end([]i32 a, u64 i)
+    ensures return == (i >= a.len)
+{ return i >= a.len; }
+""")
+        expect_fail(td, "negative_slice_index", """
+@no_abort pub fn i32 read_at([]i32 a, i64 i)
+    requires i < a.len
+{ return a[i]; }
+""", "slice index may be out of bounds")
+        expect_fail(td, "inclusive_slice_range", """
+pub fn i32 read_zero([]i32 a)
+    requires forall(i in 0..=a.len) a[i] == 0
+{ return 0; }
+""", "slice index in specification may be out of bounds")
+        expect_fail(td, "existential_slice_index", """
+pub fn i32 read_zero([]i32 a)
+    ensures exists(i in a.len..=a.len) a[i] == 0
+{ return 0; }
+""", "slice indexing in quantified expressions requires a forall body")
+        expect_fail(td, "float_contract_literal", """
+pub fn f64 f(f64 x) requires x > 0.5 { return x; }
+""", "floating-point literals are not supported")
+        expect_fail(td, "contract_method", """
+struct Item { i32 value; }
+pub fn i32 f(Item item) requires item.ready() { return item.value; }
+""", "method calls are not supported")
     print("quantifiers_and_diag: ALL PASSED")
 
 

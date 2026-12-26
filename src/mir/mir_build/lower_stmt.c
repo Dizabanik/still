@@ -576,6 +576,16 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
     }
     case NODE_ASSIGN: {
         ASTNode *target = n->data.assign.target;
+        if (target->type == NODE_VAR_REF && !strcmp(target->data.var_ref.name, "_")) {
+            uint32_t value = lower_expr(ctx, n->data.assign.value);
+            if (value != MIR_NO_LOCAL && !mir_type_is_copy(ctx->mod, ctx->fn->locals[value].type)) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_DROP, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_src_path = 1, .src_path = mir_path_local(value)
+                });
+            }
+            break;
+        }
         if (target->type == NODE_INDEX && target->data.index.setter_name) {
             lower_index_assignment(ctx, target, n->data.assign.value, line);
             break;
@@ -828,8 +838,15 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         break;
     case NODE_SWITCH: {
         uint32_t sv = lower_expr(ctx, n->data.switch_stmt.value);
-        MirType *sv_ty = (sv != MIR_NO_LOCAL && ctx->fn->locals[sv].type)
-                             ? ctx->fn->locals[sv].type : mir_type_prim(ctx->mod, MIR_TY_I32);
+        if (sv == MIR_NO_LOCAL) break;
+        MirType *sv_ty = ctx->fn->locals[sv].type;
+        if (!is_int_type(sv_ty) && !is_float_type(sv_ty) &&
+            sv_ty->kind != MIR_TY_BOOL && sv_ty->kind != MIR_TY_ENUM &&
+            sv_ty->kind != MIR_TY_RAW_PTR && !is_byte_slice_type(sv_ty)) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "switch requires a scalar or string value");
+            break;
+        }
         uint32_t merge_bb = mir_add_block(ctx->mod, ctx->fn, "sw_merge");
         uint32_t case_cnt = 0;
         for (ASTNode *cs = n->data.switch_stmt.cases; cs; cs = cs->next) case_cnt++;
@@ -855,12 +872,28 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             if (!case_nodes[ci]->data.case_stmt.expr) continue;
             ctx->cur_bb = dispatch_bb;
             uint32_t cv = lower_expr_as(ctx, case_nodes[ci]->data.case_stmt.expr, sv_ty);
-            uint32_t eq = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_CMP, .sub_op = MIR_CMP_EQ, .line = line, .dst_local = eq,
-                .has_src_path = 1, .src_path = mir_path_local(sv != MIR_NO_LOCAL ? sv : 0),
-                .has_src2_path = 1, .src2_path = mir_path_local(cv != MIR_NO_LOCAL ? cv : 0)
-            });
+            if (cv != MIR_NO_LOCAL) {
+                MirType *case_ty = ctx->fn->locals[cv].type;
+                if (!mir_types_equal(case_ty, sv_ty) &&
+                    !(is_byte_slice_type(case_ty) && is_byte_slice_type(sv_ty))) {
+                    if ((is_int_type(case_ty) && is_int_type(sv_ty)) ||
+                        (is_float_type(case_ty) && is_float_type(sv_ty))) {
+                        uint32_t cast = new_temp(ctx, sv_ty, line);
+                        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                            .op = MIR_OP_CAST, .line = line, .dst_local = cast, .cast_type = sv_ty,
+                            .has_src_path = 1, .src_path = mir_path_local(cv)
+                        });
+                        cv = cast;
+                    } else {
+                        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                               "switch case type is incompatible with the switched value");
+                        cv = MIR_NO_LOCAL;
+                    }
+                }
+            }
+            uint32_t eq = cv != MIR_NO_LOCAL
+                ? lower_comparison(ctx, MIR_CMP_EQ, sv, cv, line)
+                : ensure_bool(ctx, MIR_NO_LOCAL, line);
             uint32_t next_bb = mir_add_block(ctx->mod, ctx->fn, "sw_next");
             ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
                 .kind = MIR_TERM_COND_BR, .line = line, .cond_local = eq,
@@ -1241,7 +1274,11 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             lower_expr(ctx, n);
             ctx->mod->emitting_ghost = sg;
         } else {
-            lower_expr(ctx, n);
+            uint32_t value = lower_expr(ctx, n);
+            if (value != MIR_NO_LOCAL && ctx->fn->locals[value].type->kind == MIR_TY_RESULT) {
+                mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
+                                       "unused result; handle it or explicitly discard it with `_ = expression;`");
+            }
         }
         break;
     }

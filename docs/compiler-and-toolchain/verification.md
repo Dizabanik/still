@@ -105,9 +105,10 @@ caller's record.
   and after each iteration. For a termination obligation, supply a
   `@decreases(...)` measure when inference cannot establish progress.
   `--explain-facts` reports inference and its provenance.
-- Use `forall(i in 0..N) condition` for supported bounded range facts,
-  such as every element of a fixed buffer being initialized to zero.
-  Coverage and range limits depend on the encoding.
+- Use `forall(i in 0..N) condition` for a bounded range. For a read-only
+  integer or boolean slice parameter, `forall(i in 0..a.len) a[i] == 0`
+  states that every element is zero. To read `a[j]` with a signed index,
+  establish `0 <= j && j < a.len` before the access.
 - Use a `spec fn` for a reusable logical predicate. A `proof fn` can
   state a lemma with its own preconditions and postconditions. A
   `ghost lemma(args);` call establishes the lemma's facts for proof

@@ -93,10 +93,10 @@ int dx_match(DxParser *dp, const char *tok) {
     dx_skip_ws(dp);
     size_t n = strlen(tok);
     if (!strncmp(dp->p, tok, n)) {
-        if (n == 1 && (tok[0] == '&' || tok[0] == '|' || tok[0] == '<' ||
-                       tok[0] == '>' || tok[0] == '=' || tok[0] == '!')) {
+        if (n == 1) {
             char nx = dp->p[1];
             if ((tok[0] == '&' && nx == '&') || (tok[0] == '|' && nx == '|') ||
+                (tok[0] == '.' && nx == '.') ||
                 (tok[0] == '<' && (nx == '=' || nx == '<')) ||
                 (tok[0] == '>' && (nx == '=' || nx == '>')) ||
                 ((tok[0] == '=' || tok[0] == '!') && nx == '='))
@@ -130,7 +130,7 @@ const MirType *resolve_field_type(const MirModule *mod, const MirType *base,
     if (!base) return NULL;
     if ((base->kind == MIR_TY_VIEW_SLICE || base->kind == MIR_TY_VEC) &&
         !strcmp(field, "len")) {
-        return mir_type_prim((MirModule *)mod, MIR_TY_U64);
+        return mir_type_prim((MirModule *)mod, MIR_TY_I64);
     }
     if (base->kind != MIR_TY_STRUCT) return NULL;
     const MirStruct *st = mir_find_struct(mod, base->name);

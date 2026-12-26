@@ -43,4 +43,5 @@ fn i32 main() {
     // Mutating a plain global works.
     counter += 8;
     stdc.printf("counter+8=%d\n", counter);
+    return 0;
 }

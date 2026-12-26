@@ -91,6 +91,10 @@ ASTNode *parser_torch_import(Parser *p) {
         alias = p->cur.text;
         parser_consume(p, TOK_IDENTIFIER, "Expected alias name after 'as'");
     }
+    if (first_seg && strcmp(first_seg, "torch") && strcmp(full, "stdc")) {
+        parser_report_error_code(p, STILL_E_PARSE, "unknown module '%s'", full);
+        return NULL;
+    }
     parser_consume(p, TOK_SEMICOLON, ";");
     ASTNode *imp = arena_alloc(p->arena, sizeof(ASTNode));
     imp->type = NODE_IMPORT;

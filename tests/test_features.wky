@@ -40,4 +40,5 @@ fn i32 main() {
         s += 7;
     }
     stdc.printf("s: %d\n", s);
+    return 0;
 }

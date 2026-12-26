@@ -316,6 +316,12 @@ static LLVMValueRef resolve_dx_struct_addr(MirCodegen *cg, const DxNode *n,
     if (n->kind == DX_FIELD) {
         const MirType *base_ty = NULL;
         LLVMValueRef base = resolve_dx_struct_addr(cg, n->lhs, fn, param_addrs, &base_ty);
+        if (base && base_ty && !strcmp(n->field, "len") &&
+            (base_ty->kind == MIR_TY_VIEW_SLICE || base_ty->kind == MIR_TY_VEC)) {
+            LLVMTypeRef layout = base_ty->kind == MIR_TY_VIEW_SLICE ? wky_cg_slice_type(cg) : wky_cg_vec_type(cg);
+            if (ty_out) *ty_out = n->mir_type;
+            return LLVMBuildStructGEP2(cg->builder, layout, base, 1, n->field);
+        }
         if (!base || !base_ty || base_ty->kind != MIR_TY_STRUCT || !base_ty->name) return NULL;
         const MirStruct *ms = mir_find_struct(cg->mir, base_ty->name);
         MirStructLayout *lay = wky_cg_struct_layout(cg, base_ty->name);

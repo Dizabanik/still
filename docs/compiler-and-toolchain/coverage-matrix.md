@@ -52,8 +52,8 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | fresh opaque enum |
 | `MIR_OP_ENUM_TAG` | `verified` | none | fresh opaque tag |
 | `MIR_OP_ENUM_PAYLOAD` | `verified` | none | fresh opaque payload |
-| `MIR_OP_SLICE_LEN` | `verified` | none | fresh opaque `i64` |
-| `MIR_OP_SLICE_SUB` | `rejected_in_verified` (under `@no_abort`) | slice range proof required (fail-closed under `@no_abort`) | fresh opaque slice outside `@no_abort` |
+| `MIR_OP_SLICE_LEN` | `verified` | none | length of a tracked slice or fixed array |
+| `MIR_OP_SLICE_SUB` | `verified` | endpoint bounds under `@no_abort` | symbolic length for a tracked source |
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
 | `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out` & globals (unless `pure`), assume `@ensures` w/ `post()` & `@inv` |
 | `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |

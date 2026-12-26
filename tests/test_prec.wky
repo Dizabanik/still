@@ -16,4 +16,5 @@ fn i32 main() {
     stdc.printf("10-2-3 = %d\n", 10 - 2 - 3);                   // 5 (left assoc)
     stdc.printf("100/10/2 = %d\n", 100 / 10 / 2);               // 5
     stdc.printf("1==1 && 2>1 = %d\n", 1 == 1 && 2 > 1);         // 1
+    return 0;
 }

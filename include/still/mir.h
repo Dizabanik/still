@@ -872,6 +872,7 @@ int mir_paths_disjoint(const MirPath *a, const MirPath *b, const MirFact *facts)
 int mir_paths_may_overlap(const MirPath *a, const MirPath *b, const MirFact *facts);
 
 /* --- Canonical printing, hashing & taint (mir_print.c, mir_hash.c) --- */
+int mir_trust_runtime_builtin(const MirModule *mod, const MirFunc *fn);
 uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn);
 uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn);
 char *mir_print_module(Arena *arena, const MirModule *m);

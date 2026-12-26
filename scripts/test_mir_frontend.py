@@ -53,6 +53,24 @@ def expect_err(name: str, src: str, needle: str):
 
 
 def main():
+    expect_err(
+        "non_void_fallthrough",
+        "enum Door { Open, Locked } fn Door door(bool locked) { if (locked) { return Door.Locked; } }",
+        "may reach its end without a return value",
+    )
+    expect_err("bare_return", "fn i32 value() { return; }", "non-void function must return a value")
+    expect_ok("unreachable_end", "fn i32 value() { while (true) { } }")
+    save = "fn result<i32, i32> save() { return Err(1); }"
+    expect_err("ignored_result", save + "fn main() { save(); return 0; }", "unused result")
+    expect_ok("explicit_result_discard", save + "fn main() { _ = save(); return 0; }")
+    for label, declaration in [
+        ("record", "struct Record { i32 field; } fn main() { Record x = {};"),
+        ("option", "fn main() { option<i32> x = Some(1);"),
+        ("vec", "fn main() { vec<i32> x = vec_new();"),
+    ]:
+        expect_err("print_" + label, declaration + "println(x); return 0; }", "no built-in print format")
+    expect_err("unknown_module", "import std.missing; fn main() { return 0; }", "unknown module 'std.missing'")
+
     # 1. view struct (silent read-only!) + vec<TokenView> + single-input inferred from(src)
     lex_src = """
 view struct TokenView {

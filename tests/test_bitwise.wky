@@ -27,4 +27,5 @@ fn i32 main() {
     // Signed arithmetic shift
     i32 neg = -16;
     stdc.printf("neg>>2=%d\n", neg >> 2);
+    return 0;
 }

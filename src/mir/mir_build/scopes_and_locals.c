@@ -304,7 +304,7 @@ int int_rank(const MirType *t) {
     }
 }
 
-static int signed_integer_type(const MirType *t) {
+int signed_integer_type(const MirType *t) {
     return t->kind == MIR_TY_I8 || t->kind == MIR_TY_I16 ||
            t->kind == MIR_TY_I32 || t->kind == MIR_TY_I64;
 }

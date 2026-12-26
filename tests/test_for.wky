@@ -38,4 +38,5 @@ fn i32 main() {
         }
     }
     stdc.printf("spins=%d\n", spins);
+    return 0;
 }

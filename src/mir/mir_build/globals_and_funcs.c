@@ -419,9 +419,22 @@ static int build_block_reachable(BuildCtx *ctx, uint32_t target) {
     while (head < tail) {
         uint32_t block = queue[head++];
         if (block == target) return 1;
-        const MirTerm *term = &ctx->fn->blocks[block].term;
+        const MirBlock *bb = &ctx->fn->blocks[block];
+        const MirTerm *term = &bb->term;
         uint32_t successors[2] = { term->target, term->else_target };
         uint32_t n = term->kind == MIR_TERM_COND_BR ? 2 : term->kind == MIR_TERM_BR ? 1 : 0;
+        if (n == 2 && term->cond_local < ctx->fn->local_count &&
+            ctx->fn->locals[term->cond_local].is_temp) {
+            for (uint32_t j = bb->inst_count; j > 0; --j) {
+                const MirInst *in = &bb->insts[j - 1];
+                if (in->dst_local != term->cond_local) continue;
+                if (in->op == MIR_OP_CONST_BOOL) {
+                    if (!in->int_imm) successors[0] = successors[1];
+                    n = 1;
+                }
+                break;
+            }
+        }
         for (uint32_t i = 0; i < n; ++i) {
             uint32_t next = successors[i];
             if (next >= count || seen[next]) continue;
@@ -464,10 +477,12 @@ static void lower_function_body(BuildMod *bm, OverloadEntry *oe, MirDiagList *di
         emit_defers_down_to(&ctx, 0);
         if (fn->blocks[ctx.cur_bb].term.kind == MIR_TERM_NONE) {
             MirTermKind kind = MIR_TERM_RET;
-            if (fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_OPTION) {
+            if (fn->ret_type->kind != MIR_TY_VOID) {
                 if (build_block_reachable(&ctx, ctx.cur_bb))
                     mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, fn->line, fn->name,
-                                           "fallible function may reach its end without a return value");
+                                           fn->ret_type->kind == MIR_TY_RESULT || fn->ret_type->kind == MIR_TY_OPTION
+                                               ? "fallible function may reach its end without a return value"
+                                               : "non-void function may reach its end without a return value");
                 kind = MIR_TERM_UNREACHABLE;
             }
             fn->blocks[ctx.cur_bb].term = (MirTerm){ .kind = kind, .line = fn->line };

@@ -407,8 +407,8 @@ pub fn i32 main() {{
         Ok(_) => {{ return 43; }}
     }}
 
-    read_dir_close(take rd);
-    write_dir_close(take wd);
+    _ = read_dir_close(take rd);
+    _ = write_dir_close(take wd);
     return 0;
 }}
 """

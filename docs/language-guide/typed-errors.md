@@ -43,6 +43,9 @@ the program can finally decide what to print because it matches the two
 outcomes. For options, match `Some(value)` and `None`, or propagate
 `None` with `try` from an option-returning function.
 
+A standalone call that returns `result<T, E>` is a compile error. Use
+`_ = save();` when you intend to ignore either outcome.
+
 To return an owner in a result, move it into the payload with
 `ok(move(value))` or `err(move(error))`. The caller can take the payload
 with `match move(outcome)`.
