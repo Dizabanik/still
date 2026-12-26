@@ -281,3 +281,42 @@ pub fn result<i32, IoErr> buf_writer_write_all(mut BufWriter bw, []u8 data) {
     }
     return ok(0);
 }
+
+// Zero-heap inline 4096-byte buffered reader returned via internal `sret` (>64 B).
+pub struct StackBufReader {
+    pub i32 fd;
+    pub [4096]u8 buf;
+    pub u64 pos;
+    pub u64 filled;
+    pub bool eof;
+}
+
+@noalloc
+pub fn StackBufReader stack_buf_reader_new(i32 fd) {
+    return StackBufReader{fd: fd, buf: {0}, pos: 0, filled: 0, eof: false};
+}
+
+pub fn result<u64, IoErr> stack_buf_reader_read(mut StackBufReader br, mut []u8 dst) {
+    if (dst.len == 0) { return ok(0); }
+    if (br.pos >= br.filled) {
+        if (br.eof) { return ok(0); }
+        u64 got = 0;
+        unsafe {
+            i32 rc = wky_fs_file_read(br.fd, &br.buf[0], 4096, &got);
+            if (rc != 0) { return err(io_err_from_fs(rc)); }
+        }
+        if (got == 0) {
+            br.eof = true;
+            return ok(0);
+        }
+        br.pos = 0;
+        br.filled = got;
+    }
+    u64 avail = br.filled - br.pos;
+    u64 n = avail < (u64)dst.len ? avail : (u64)dst.len;
+    for (u64 i = 0; i < n; i += 1) {
+        dst[i] = br.buf[br.pos + i];
+    }
+    br.pos += n;
+    return ok(n);
+}

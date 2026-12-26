@@ -543,3 +543,182 @@ int32_t wky_fs_walk_count_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_le
     }
     return rc;
 }
+
+int32_t wky_fs_stat_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len,
+                       int32_t follow_symlinks, uint64_t *out_size,
+                       uint32_t *out_kind, uint32_t *out_mode, int64_t *out_mtime_sec) {
+    if (!out_size || !out_kind || !out_mode || !out_mtime_sec) return WKY_FS_ERR_INVALID_PATH;
+    *out_size = 0;
+    *out_kind = 0;
+    *out_mode = 0;
+    *out_mtime_sec = 0;
+    int32_t pfd = -1;
+    char *leaf = NULL;
+    int32_t rc = resolve_parent_at(dir_fd, rel, rel_len, &pfd, &leaf);
+    if (rc != WKY_FS_OK) return rc;
+    struct stat st;
+    int sr = fstatat(pfd, leaf, &st, follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW);
+    int saved_e = errno;
+    free(leaf);
+    close(pfd);
+    if (sr != 0) return map_errno(saved_e);
+    *out_size = (st.st_size >= 0) ? (uint64_t)st.st_size : 0u;
+    if (S_ISREG(st.st_mode)) *out_kind = 1u;
+    else if (S_ISDIR(st.st_mode)) *out_kind = 2u;
+    else if (S_ISLNK(st.st_mode)) *out_kind = 3u;
+    else *out_kind = 4u;
+    *out_mode = (uint32_t)(st.st_mode & 07777u);
+    *out_mtime_sec = (int64_t)st.st_mtime;
+    return WKY_FS_OK;
+}
+
+int32_t wky_fs_remove_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len, int32_t is_dir) {
+    int32_t pfd = -1;
+    char *leaf = NULL;
+    int32_t rc = resolve_parent_at(dir_fd, rel, rel_len, &pfd, &leaf);
+    if (rc != WKY_FS_OK) return rc;
+    int ur = unlinkat(pfd, leaf, is_dir ? AT_REMOVEDIR : 0);
+    int saved_e = errno;
+    free(leaf);
+    close(pfd);
+    return (ur == 0) ? WKY_FS_OK : map_errno(saved_e);
+}
+
+int32_t wky_fs_rename_at(int32_t dir_fd, const uint8_t *from_rel, uint64_t from_len,
+                         const uint8_t *to_rel, uint64_t to_len) {
+    int32_t fpfd = -1, tpfd = -1;
+    char *fleaf = NULL, *tleaf = NULL;
+    int32_t rc = resolve_parent_at(dir_fd, from_rel, from_len, &fpfd, &fleaf);
+    if (rc != WKY_FS_OK) return rc;
+    rc = resolve_parent_at(dir_fd, to_rel, to_len, &tpfd, &tleaf);
+    if (rc != WKY_FS_OK) {
+        free(fleaf);
+        close(fpfd);
+        return rc;
+    }
+    int rr = renameat(fpfd, fleaf, tpfd, tleaf);
+    int saved_e = errno;
+    free(fleaf);
+    free(tleaf);
+    close(fpfd);
+    close(tpfd);
+    return (rr == 0) ? WKY_FS_OK : map_errno(saved_e);
+}
+
+int32_t wky_fs_copy_at(int32_t dir_fd, const uint8_t *from_rel, uint64_t from_len,
+                       const uint8_t *to_rel, uint64_t to_len, uint64_t max_bytes,
+                       uint64_t *out_copied) {
+    if (!out_copied) return WKY_FS_ERR_INVALID_PATH;
+    *out_copied = 0;
+    int32_t sfd = -1, dfd = -1;
+    int32_t rc = wky_fs_file_open_at(dir_fd, from_rel, from_len, 0, 0, 0, &sfd);
+    if (rc != WKY_FS_OK) return rc;
+    rc = wky_fs_file_open_at(dir_fd, to_rel, to_len, 1, 1, 1, &dfd);
+    if (rc != WKY_FS_OK) {
+        close(sfd);
+        return rc;
+    }
+    uint8_t buf[8192];
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t nr = read(sfd, buf, sizeof(buf));
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            rc = map_errno(errno);
+            break;
+        }
+        if (nr == 0) break;
+        if ((uint64_t)nr > max_bytes || total > max_bytes - (uint64_t)nr) {
+            rc = WKY_FS_ERR_TOO_LARGE;
+            break;
+        }
+        uint64_t off = 0;
+        while (off < (uint64_t)nr) {
+            ssize_t nw = write(dfd, buf + off, (size_t)((uint64_t)nr - off));
+            if (nw < 0) {
+                if (errno == EINTR) continue;
+                rc = map_errno(errno);
+                break;
+            }
+            off += (uint64_t)nw;
+        }
+        if (rc != WKY_FS_OK) break;
+        total += (uint64_t)nr;
+    }
+    int c1 = close(sfd);
+    int c2 = close(dfd);
+    if (rc != WKY_FS_OK) return rc;
+    if (c1 != 0 || c2 != 0) return map_errno(errno);
+    *out_copied = total;
+    return WKY_FS_OK;
+}
+
+int32_t wky_fs_create_dirs_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len) {
+    if (dir_fd < 0) return WKY_FS_ERR_INVALID_PATH;
+    int32_t vr = validate_cstr_no_nul(rel, rel_len);
+    if (vr != WKY_FS_OK) return vr;
+    if (rel[0] == '/') return WKY_FS_ERR_INVALID_PATH;
+    int32_t cur_fd = dup(dir_fd);
+    if (cur_fd < 0) return map_errno(errno);
+    uint64_t i = 0;
+    while (i < rel_len) {
+        uint64_t start = i;
+        while (i < rel_len && rel[i] != '/') i++;
+        uint64_t seg_len = i - start;
+        if (seg_len == 0) { close(cur_fd); return WKY_FS_ERR_INVALID_PATH; }
+        if ((seg_len == 1 && rel[start] == '.') ||
+            (seg_len == 2 && rel[start] == '.' && rel[start + 1] == '.')) {
+            close(cur_fd);
+            return WKY_FS_ERR_SYMLINK_ESCAPE;
+        }
+        char *seg = (char *)malloc((size_t)seg_len + 1u);
+        if (!seg) { close(cur_fd); return WKY_FS_ERR_OOM; }
+        memcpy(seg, rel + start, (size_t)seg_len);
+        seg[seg_len] = '\0';
+        if (mkdirat(cur_fd, seg, 0755) != 0 && errno != EEXIST) {
+            int saved_e = errno;
+            free(seg);
+            close(cur_fd);
+            return map_errno(saved_e);
+        }
+        int32_t next_fd = openat(cur_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved_e = errno;
+        free(seg);
+        close(cur_fd);
+        if (next_fd < 0) return map_errno(saved_e);
+        cur_fd = next_fd;
+        if (i < rel_len) i++;
+    }
+    close(cur_fd);
+    return WKY_FS_OK;
+}
+
+int32_t wky_fs_append_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len,
+                         const uint8_t *data, uint64_t data_len) {
+    if (data_len > 0 && !data) return WKY_FS_ERR_INVALID_PATH;
+    int32_t pfd = -1;
+    char *leaf = NULL;
+    int32_t rc = resolve_parent_at(dir_fd, rel, rel_len, &pfd, &leaf);
+    if (rc != WKY_FS_OK) return rc;
+    int fd = openat(pfd, leaf, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int saved_e = errno;
+    free(leaf);
+    close(pfd);
+    if (fd < 0) return map_errno(saved_e);
+    struct stat st;
+    if (fstat(fd, &st) != 0) { saved_e = errno; close(fd); return map_errno(saved_e); }
+    if (S_ISDIR(st.st_mode)) { close(fd); return WKY_FS_ERR_IS_DIR; }
+    uint64_t off = 0;
+    while (off < data_len) {
+        ssize_t w = write(fd, data + off, (size_t)(data_len - off));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            saved_e = errno;
+            close(fd);
+            return map_errno(saved_e);
+        }
+        off += (uint64_t)w;
+    }
+    if (close(fd) != 0) return map_errno(errno);
+    return WKY_FS_OK;
+}

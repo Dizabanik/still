@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.encoding — Hex, Base64 (RFC 4648 std + URL-safe no-pad), and bounds-checked endian ops.
+// All core operations are @noalloc over caller-owned buffers with exact byte offsets on failure.
+
+pub enum EncErrKind {
+    BufferTooSmall,
+    InvalidByte,
+    InvalidLength,
+    InvalidPadding,
+    NonCanonicalBits,
+    Overflow
+}
+
+pub struct EncErr {
+    pub EncErrKind kind;
+    pub u64 offset;
+}
+
+@noalloc
+fn EncErr enc_err(EncErrKind k, u64 off) {
+    return EncErr{kind: k, offset: off};
+}
+
+@noalloc
+fn u8 hex_nibble_char(u8 n, bool upper) {
+    if (n < 10) { return 48 + n; }
+    return (upper ? 65 : 97) + (n - 10);
+}
+
+@noalloc
+fn i32 hex_char_val(u8 c) {
+    if (c >= 48 && c <= 57) { return (i32)(c - 48); }
+    if (c >= 65 && c <= 70) { return (i32)(c - 55); }
+    if (c >= 97 && c <= 102) { return (i32)(c - 87); }
+    return -1;
+}
+
+@noalloc
+pub fn result<u64, EncErr> hex_encoded_len(u64 src_len) {
+    if (src_len > 9223372036854775807) { return err(enc_err(EncErrKind.Overflow, 0)); }
+    return ok(src_len * 2);
+}
+
+@noalloc
+fn result<u64, EncErr> hex_encode_impl([]u8 src, mut []u8 dst, bool upper) {
+    u64 need = match hex_encoded_len((u64)src.len) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    if ((u64)dst.len < need) { return err(enc_err(EncErrKind.BufferTooSmall, need)); }
+    for (u64 i = 0; i < (u64)src.len; i += 1) {
+        u8 b = src[i];
+        dst[i * 2] = hex_nibble_char(b >> 4, upper);
+        dst[i * 2 + 1] = hex_nibble_char(b & 15, upper);
+    }
+    return ok(need);
+}
+
+@noalloc
+pub fn result<u64, EncErr> hex_encode_into([]u8 src, mut []u8 dst) {
+    return hex_encode_impl(src, mut dst, false);
+}
+
+@noalloc
+pub fn result<u64, EncErr> hex_encode_upper_into([]u8 src, mut []u8 dst) {
+    return hex_encode_impl(src, mut dst, true);
+}
+
+@noalloc
+pub fn result<u64, EncErr> hex_decode_into([]u8 src, mut []u8 dst) {
+    if (((u64)src.len & 1) != 0) {
+        return err(enc_err(EncErrKind.InvalidLength, (u64)src.len));
+    }
+    u64 out_len = (u64)src.len / 2;
+    if ((u64)dst.len < out_len) { return err(enc_err(EncErrKind.BufferTooSmall, out_len)); }
+    for (u64 i = 0; i < out_len; i += 1) {
+        i32 hi = hex_char_val(src[i * 2]);
+        if (hi < 0) { return err(enc_err(EncErrKind.InvalidByte, i * 2)); }
+        i32 lo = hex_char_val(src[i * 2 + 1]);
+        if (lo < 0) { return err(enc_err(EncErrKind.InvalidByte, i * 2 + 1)); }
+        dst[i] = (u8)(((u32)hi << 4) | (u32)lo);
+    }
+    return ok(out_len);
+}
+
+@noalloc
+fn u8 b64_enc_char(u8 v, bool url_safe) {
+    if (v < 26) { return 65 + v; }
+    if (v < 52) { return 97 + (v - 26); }
+    if (v < 62) { return 48 + (v - 52); }
+    if (v == 62) { return url_safe ? 45 : 43; } // '-' or '+'
+    return url_safe ? 95 : 47; // '_' or '/'
+}
+
+@noalloc
+fn i32 b64_dec_char(u8 c, bool url_safe) {
+    if (c >= 65 && c <= 90) { return (i32)(c - 65); }
+    if (c >= 97 && c <= 122) { return (i32)(c - 71); }
+    if (c >= 48 && c <= 57) { return (i32)(c + 4); }
+    if (!url_safe) {
+        if (c == 43) { return 62; }
+        if (c == 47) { return 63; }
+    } else {
+        if (c == 45) { return 62; }
+        if (c == 95) { return 63; }
+    }
+    return -1;
+}
+
+@noalloc
+pub fn result<u64, EncErr> b64_encoded_len(u64 src_len, bool pad) {
+    if (pad) {
+        u64 groups = src_len / 3 + (src_len % 3 != 0 ? 1 : 0);
+        if (groups > 18446744073709551615 / 4) { return err(enc_err(EncErrKind.Overflow, 0)); }
+        return ok(groups * 4);
+    }
+    u64 full = src_len / 3;
+    u64 rem = src_len % 3;
+    if (full > 18446744073709551615 / 4) { return err(enc_err(EncErrKind.Overflow, 0)); }
+    u64 tail = rem == 0 ? 0 : (rem == 1 ? 2 : 3);
+    if (tail > 18446744073709551615 - full * 4) { return err(enc_err(EncErrKind.Overflow, 0)); }
+    return ok(full * 4 + tail);
+}
+
+@noalloc
+fn result<u64, EncErr> b64_encode_impl([]u8 src, mut []u8 dst, bool url_safe, bool pad) {
+    u64 need = match b64_encoded_len((u64)src.len, pad) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    if ((u64)dst.len < need) { return err(enc_err(EncErrKind.BufferTooSmall, need)); }
+    u64 i = 0;
+    u64 o = 0;
+    while (i + 3 <= (u64)src.len) {
+        u32 t = ((u32)src[i] << 16) | ((u32)src[i + 1] << 8) | (u32)src[i + 2];
+        dst[o] = b64_enc_char((u8)((t >> 18) & 63), url_safe);
+        dst[o + 1] = b64_enc_char((u8)((t >> 12) & 63), url_safe);
+        dst[o + 2] = b64_enc_char((u8)((t >> 6) & 63), url_safe);
+        dst[o + 3] = b64_enc_char((u8)(t & 63), url_safe);
+        i += 3;
+        o += 4;
+    }
+    u64 rem = (u64)src.len - i;
+    if (rem == 1) {
+        u32 t = (u32)src[i] << 16;
+        dst[o] = b64_enc_char((u8)((t >> 18) & 63), url_safe);
+        dst[o + 1] = b64_enc_char((u8)((t >> 12) & 63), url_safe);
+        o += 2;
+        if (pad) {
+            dst[o] = 61;
+            dst[o + 1] = 61;
+            o += 2;
+        }
+    } else if (rem == 2) {
+        u32 t = ((u32)src[i] << 16) | ((u32)src[i + 1] << 8);
+        dst[o] = b64_enc_char((u8)((t >> 18) & 63), url_safe);
+        dst[o + 1] = b64_enc_char((u8)((t >> 12) & 63), url_safe);
+        dst[o + 2] = b64_enc_char((u8)((t >> 6) & 63), url_safe);
+        o += 3;
+        if (pad) {
+            dst[o] = 61;
+            o += 1;
+        }
+    }
+    return ok(o);
+}
+
+@noalloc
+pub fn result<u64, EncErr> b64_encode_into([]u8 src, mut []u8 dst) {
+    return b64_encode_impl(src, mut dst, false, true);
+}
+
+@noalloc
+pub fn result<u64, EncErr> b64_url_encode_into([]u8 src, mut []u8 dst) {
+    return b64_encode_impl(src, mut dst, true, false);
+}
+
+@noalloc
+fn result<u64, EncErr> b64_decode_impl([]u8 src, mut []u8 dst, bool url_safe, bool require_pad) {
+    u64 n = (u64)src.len;
+    if (n == 0) { return ok(0); }
+    u64 body = n;
+    u64 pad_cnt = 0;
+    if (require_pad) {
+        if ((n & 3) != 0) { return err(enc_err(EncErrKind.InvalidLength, n)); }
+        if (src[n - 1] == 61) { pad_cnt += 1; body -= 1; }
+        if (body > 0 && src[body - 1] == 61) { pad_cnt += 1; body -= 1; }
+        if (pad_cnt > 2) { return err(enc_err(EncErrKind.InvalidPadding, body)); }
+    } else {
+        if ((n & 3) == 1) { return err(enc_err(EncErrKind.InvalidLength, n)); }
+    }
+    u64 out_i = 0;
+    u64 i = 0;
+    while (i + 4 <= body) {
+        i32 a = b64_dec_char(src[i], url_safe);
+        if (a < 0) { return err(enc_err(EncErrKind.InvalidByte, i)); }
+        i32 b = b64_dec_char(src[i + 1], url_safe);
+        if (b < 0) { return err(enc_err(EncErrKind.InvalidByte, i + 1)); }
+        i32 c = b64_dec_char(src[i + 2], url_safe);
+        if (c < 0) { return err(enc_err(EncErrKind.InvalidByte, i + 2)); }
+        i32 d = b64_dec_char(src[i + 3], url_safe);
+        if (d < 0) { return err(enc_err(EncErrKind.InvalidByte, i + 3)); }
+        if (out_i + 3 > (u64)dst.len) { return err(enc_err(EncErrKind.BufferTooSmall, out_i + 3)); }
+        u32 t = ((u32)a << 18) | ((u32)b << 12) | ((u32)c << 6) | (u32)d;
+        dst[out_i] = (u8)((t >> 16) & 255);
+        dst[out_i + 1] = (u8)((t >> 8) & 255);
+        dst[out_i + 2] = (u8)(t & 255);
+        i += 4;
+        out_i += 3;
+    }
+    u64 rem = body - i;
+    if (rem == 1) {
+        return err(enc_err(EncErrKind.InvalidLength, i));
+    } else if (rem == 2) {
+        if (require_pad && pad_cnt != 2) { return err(enc_err(EncErrKind.InvalidPadding, i + 2)); }
+        i32 a = b64_dec_char(src[i], url_safe);
+        if (a < 0) { return err(enc_err(EncErrKind.InvalidByte, i)); }
+        i32 b = b64_dec_char(src[i + 1], url_safe);
+        if (b < 0) { return err(enc_err(EncErrKind.InvalidByte, i + 1)); }
+        if ((b & 15) != 0) { return err(enc_err(EncErrKind.NonCanonicalBits, i + 1)); }
+        if (out_i + 1 > (u64)dst.len) { return err(enc_err(EncErrKind.BufferTooSmall, out_i + 1)); }
+        dst[out_i] = (u8)((((u32)a << 2) | ((u32)b >> 4)) & 255);
+        out_i += 1;
+    } else if (rem == 3) {
+        if (require_pad && pad_cnt != 1) { return err(enc_err(EncErrKind.InvalidPadding, i + 3)); }
+        i32 a = b64_dec_char(src[i], url_safe);
+        if (a < 0) { return err(enc_err(EncErrKind.InvalidByte, i)); }
+        i32 b = b64_dec_char(src[i + 1], url_safe);
+        if (b < 0) { return err(enc_err(EncErrKind.InvalidByte, i + 1)); }
+        i32 c = b64_dec_char(src[i + 2], url_safe);
+        if (c < 0) { return err(enc_err(EncErrKind.InvalidByte, i + 2)); }
+        if ((c & 3) != 0) { return err(enc_err(EncErrKind.NonCanonicalBits, i + 2)); }
+        if (out_i + 2 > (u64)dst.len) { return err(enc_err(EncErrKind.BufferTooSmall, out_i + 2)); }
+        u32 t = ((u32)a << 12) | ((u32)b << 6) | (u32)c;
+        dst[out_i] = (u8)((t >> 10) & 255);
+        dst[out_i + 1] = (u8)((t >> 2) & 255);
+        out_i += 2;
+    } else if (pad_cnt != 0) {
+        return err(enc_err(EncErrKind.InvalidPadding, i));
+    }
+    return ok(out_i);
+}
+
+@noalloc
+pub fn result<u64, EncErr> b64_decode_into([]u8 src, mut []u8 dst) {
+    return b64_decode_impl(src, mut dst, false, true);
+}
+
+@noalloc
+pub fn result<u64, EncErr> b64_url_decode_into([]u8 src, mut []u8 dst) {
+    return b64_decode_impl(src, mut dst, true, false);
+}
+
+@noalloc
+pub fn result<u16, EncErr> read_u16_le([]u8 src, u64 off) {
+    if (off > (u64)src.len || (u64)src.len - off < 2) { return err(enc_err(EncErrKind.InvalidLength, off)); }
+    return ok((u16)((u16)src[off] | ((u16)src[off + 1] << 8)));
+}
+
+@noalloc
+pub fn result<u16, EncErr> read_u16_be([]u8 src, u64 off) {
+    if (off > (u64)src.len || (u64)src.len - off < 2) { return err(enc_err(EncErrKind.InvalidLength, off)); }
+    return ok((u16)(((u16)src[off] << 8) | (u16)src[off + 1]));
+}
+
+@noalloc
+pub fn result<i32, EncErr> write_u16_le(mut []u8 dst, u64 off, u16 v) {
+    if (off > (u64)dst.len || (u64)dst.len - off < 2) { return err(enc_err(EncErrKind.BufferTooSmall, 2)); }
+    dst[off] = (u8)(v & 255);
+    dst[off + 1] = (u8)((v >> 8) & 255);
+    return ok(0);
+}
+
+@noalloc
+pub fn result<i32, EncErr> write_u16_be(mut []u8 dst, u64 off, u16 v) {
+    if (off > (u64)dst.len || (u64)dst.len - off < 2) { return err(enc_err(EncErrKind.BufferTooSmall, 2)); }
+    dst[off] = (u8)((v >> 8) & 255);
+    dst[off + 1] = (u8)(v & 255);
+    return ok(0);
+}
+
+@noalloc
+pub fn result<u32, EncErr> read_u32_le([]u8 src, u64 off) {
+    if (off > (u64)src.len || (u64)src.len - off < 4) { return err(enc_err(EncErrKind.InvalidLength, off)); }
+    return ok((u32)src[off] | ((u32)src[off + 1] << 8) | ((u32)src[off + 2] << 16) | ((u32)src[off + 3] << 24));
+}
+
+@noalloc
+pub fn result<u32, EncErr> read_u32_be([]u8 src, u64 off) {
+    if (off > (u64)src.len || (u64)src.len - off < 4) { return err(enc_err(EncErrKind.InvalidLength, off)); }
+    return ok(((u32)src[off] << 24) | ((u32)src[off + 1] << 16) | ((u32)src[off + 2] << 8) | (u32)src[off + 3]);
+}
+
+@noalloc
+pub fn result<i32, EncErr> write_u32_le(mut []u8 dst, u64 off, u32 v) {
+    if (off > (u64)dst.len || (u64)dst.len - off < 4) { return err(enc_err(EncErrKind.BufferTooSmall, 4)); }
+    dst[off] = (u8)(v & 255);
+    dst[off + 1] = (u8)((v >> 8) & 255);
+    dst[off + 2] = (u8)((v >> 16) & 255);
+    dst[off + 3] = (u8)((v >> 24) & 255);
+    return ok(0);
+}
+
+@noalloc
+pub fn result<i32, EncErr> write_u32_be(mut []u8 dst, u64 off, u32 v) {
+    if (off > (u64)dst.len || (u64)dst.len - off < 4) { return err(enc_err(EncErrKind.BufferTooSmall, 4)); }
+    dst[off] = (u8)((v >> 24) & 255);
+    dst[off + 1] = (u8)((v >> 16) & 255);
+    dst[off + 2] = (u8)((v >> 8) & 255);
+    dst[off + 3] = (u8)(v & 255);
+    return ok(0);
+}
+
+@noalloc
+pub fn result<u64, EncErr> read_u64_le([]u8 src, u64 off) {
+    if (off > (u64)src.len || (u64)src.len - off < 8) { return err(enc_err(EncErrKind.InvalidLength, off)); }
+    u64 v = 0;
+    for (u64 i = 0; i < 8; i += 1) { v |= (u64)src[off + i] << (i * 8); }
+    return ok(v);
+}
+
+@noalloc
+pub fn result<u64, EncErr> read_u64_be([]u8 src, u64 off) {
+    if (off > (u64)src.len || (u64)src.len - off < 8) { return err(enc_err(EncErrKind.InvalidLength, off)); }
+    u64 v = 0;
+    for (u64 i = 0; i < 8; i += 1) { v = (v << 8) | (u64)src[off + i]; }
+    return ok(v);
+}
+
+@noalloc
+pub fn result<i32, EncErr> write_u64_le(mut []u8 dst, u64 off, u64 v) {
+    if (off > (u64)dst.len || (u64)dst.len - off < 8) { return err(enc_err(EncErrKind.BufferTooSmall, 8)); }
+    for (u64 i = 0; i < 8; i += 1) { dst[off + i] = (u8)((v >> (i * 8)) & 255); }
+    return ok(0);
+}
+
+@noalloc
+pub fn result<i32, EncErr> write_u64_be(mut []u8 dst, u64 off, u64 v) {
+    if (off > (u64)dst.len || (u64)dst.len - off < 8) { return err(enc_err(EncErrKind.BufferTooSmall, 8)); }
+    for (u64 i = 0; i < 8; i += 1) { dst[off + i] = (u8)((v >> ((7 - i) * 8)) & 255); }
+    return ok(0);
+}

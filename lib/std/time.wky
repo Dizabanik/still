@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.time — distinct Instant (monotonic), Timestamp (wall clock), Duration,
+// Date/Time/DateTime (exact Gregorian civil calendar), checked arithmetic, and MockClock.
+
+extern "c" fn i32 wky_sys_monotonic_ns(u64* out_ns);
+extern "c" fn i32 wky_sys_realtime_ns(i64* out_unix_ns);
+
+pub enum TimeErr {
+    Overflow,
+    Underflow,
+    InvalidDate,
+    InvalidTime,
+    ClockError
+}
+
+pub struct Duration {
+    pub u64 ns;
+}
+
+pub struct Instant {
+    pub u64 ns;
+}
+
+pub struct Timestamp {
+    pub i64 unix_ns;
+}
+
+pub struct Date {
+    pub i32 year;
+    pub u8 month;
+    pub u8 day;
+}
+
+pub struct Time {
+    pub u8 hour;
+    pub u8 minute;
+    pub u8 second;
+    pub u32 nanos;
+}
+
+pub struct DateTime {
+    pub Date date;
+    pub Time time;
+}
+
+pub struct MockClock {
+    pub u64 mono_ns;
+    pub i64 wall_ns;
+}
+
+pub const u64 NS_PER_US = 1000;
+pub const u64 NS_PER_MS = 1000000;
+pub const u64 NS_PER_SEC = 1000000000;
+pub const u64 NS_PER_MIN = 60000000000;
+pub const u64 NS_PER_HOUR = 3600000000000;
+
+@noalloc
+pub fn Duration duration_from_ns(u64 ns) {
+    return Duration{ns: ns};
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> duration_from_us(u64 us) {
+    if (us > 18446744073709551615 / NS_PER_US) { return err(TimeErr.Overflow); }
+    return ok(Duration{ns: us * NS_PER_US});
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> duration_from_ms(u64 ms) {
+    if (ms > 18446744073709551615 / NS_PER_MS) { return err(TimeErr.Overflow); }
+    return ok(Duration{ns: ms * NS_PER_MS});
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> duration_from_secs(u64 secs) {
+    if (secs > 18446744073709551615 / NS_PER_SEC) { return err(TimeErr.Overflow); }
+    return ok(Duration{ns: secs * NS_PER_SEC});
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> duration_from_mins(u64 mins) {
+    if (mins > 18446744073709551615 / NS_PER_MIN) { return err(TimeErr.Overflow); }
+    return ok(Duration{ns: mins * NS_PER_MIN});
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> duration_from_hours(u64 hours) {
+    if (hours > 18446744073709551615 / NS_PER_HOUR) { return err(TimeErr.Overflow); }
+    return ok(Duration{ns: hours * NS_PER_HOUR});
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> duration_add(Duration a, Duration b) {
+    if (b.ns > 18446744073709551615 - a.ns) { return err(TimeErr.Overflow); }
+    return ok(Duration{ns: a.ns + b.ns});
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> duration_sub(Duration a, Duration b) {
+    if (a.ns < b.ns) { return err(TimeErr.Underflow); }
+    return ok(Duration{ns: a.ns - b.ns});
+}
+
+@noalloc
+pub fn result<Instant, TimeErr> instant_add(Instant t, Duration d) {
+    if (d.ns > 18446744073709551615 - t.ns) { return err(TimeErr.Overflow); }
+    return ok(Instant{ns: t.ns + d.ns});
+}
+
+@noalloc
+pub fn result<Duration, TimeErr> instant_elapsed(Instant start, Instant now) {
+    if (now.ns < start.ns) { return err(TimeErr.Underflow); }
+    return ok(Duration{ns: now.ns - start.ns});
+}
+
+@noalloc
+pub fn bool instant_deadline_reached(Instant deadline, Instant now) {
+    return now.ns >= deadline.ns;
+}
+
+pub fn result<Instant, TimeErr> instant_now() {
+    u64 ns = 0;
+    unsafe {
+        if (wky_sys_monotonic_ns(&ns) != 0) { return err(TimeErr.ClockError); }
+    }
+    return ok(Instant{ns: ns});
+}
+
+pub fn result<Timestamp, TimeErr> timestamp_now() {
+    i64 ns = 0;
+    unsafe {
+        if (wky_sys_realtime_ns(&ns) != 0) { return err(TimeErr.ClockError); }
+    }
+    return ok(Timestamp{unix_ns: ns});
+}
+
+@noalloc
+pub fn MockClock mock_clock_new(u64 start_mono_ns, i64 start_wall_ns) {
+    return MockClock{mono_ns: start_mono_ns, wall_ns: start_wall_ns};
+}
+
+@noalloc
+pub fn Instant mock_clock_instant(MockClock c) {
+    return Instant{ns: c.mono_ns};
+}
+
+@noalloc
+pub fn Timestamp mock_clock_timestamp(MockClock c) {
+    return Timestamp{unix_ns: c.wall_ns};
+}
+
+@noalloc
+pub fn result<i32, TimeErr> mock_clock_advance(mut MockClock c, Duration d) {
+    if (d.ns > 18446744073709551615 - c.mono_ns) { return err(TimeErr.Overflow); }
+    if (d.ns > 9223372036854775807) { return err(TimeErr.Overflow); }
+    i64 di = (i64)d.ns;
+    if (c.wall_ns > 9223372036854775807 - di) { return err(TimeErr.Overflow); }
+    c.mono_ns += d.ns;
+    c.wall_ns += di;
+    return ok(0);
+}
+
+@noalloc
+pub fn bool is_leap_year(i32 y) {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+@noalloc
+pub fn u8 days_in_month(i32 y, u8 m) {
+    if (m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12) { return 31; }
+    if (m == 4 || m == 6 || m == 9 || m == 11) { return 30; }
+    if (m == 2) { return is_leap_year(y) ? 29 : 28; }
+    return 0;
+}
+
+@noalloc
+pub fn bool date_is_valid(Date d) {
+    if (d.month < 1 || d.month > 12) { return false; }
+    u8 dim = days_in_month(d.year, d.month);
+    return d.day >= 1 && d.day <= dim;
+}
+
+@noalloc
+pub fn bool time_is_valid(Time t) {
+    return t.hour < 24 && t.minute < 60 && t.second < 60 && t.nanos < 1000000000;
+}
+
+// Howard Hinnant days_from_civil (exact proleptic Gregorian calendar, 1970-01-01 -> 0).
+@noalloc
+pub fn result<i64, TimeErr> date_to_unix_days(Date d) {
+    if (!date_is_valid(d)) { return err(TimeErr.InvalidDate); }
+    i64 y = (i64)d.year;
+    i64 m = (i64)d.month;
+    i64 day = (i64)d.day;
+    if (m <= 2) { y -= 1; }
+    i64 era = (y >= 0 ? y : y - 399) / 400;
+    i64 yoe = y - era * 400;
+    i64 mp = m + (m > 2 ? -3 : 9);
+    i64 doy = (153 * mp + 2) / 5 + day - 1;
+    i64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return ok(era * 146097 + doe - 719468);
+}
+
+// Howard Hinnant civil_from_days.
+@noalloc
+pub fn Date unix_days_to_date(i64 z_in) {
+    i64 z = z_in + 719468;
+    i64 era = (z >= 0 ? z : z - 146096) / 146097;
+    i64 doe = z - era * 146097;
+    i64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    i64 y = yoe + era * 400;
+    i64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    i64 mp = (5 * doy + 2) / 153;
+    i64 d = doy - (153 * mp + 2) / 5 + 1;
+    i64 m = mp + (mp < 10 ? 3 : -9);
+    if (m <= 2) { y += 1; }
+    return Date{year: (i32)y, month: (u8)m, day: (u8)d};
+}
+
+@noalloc
+pub fn result<Timestamp, TimeErr> datetime_to_timestamp(DateTime dt) {
+    i64 days = match date_to_unix_days(dt.date) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    if (!time_is_valid(dt.time)) { return err(TimeErr.InvalidTime); }
+    if (days > 106751 || days < -106751) { return err(TimeErr.Overflow); }
+    i64 secs = days * 86400 + (i64)dt.time.hour * 3600 + (i64)dt.time.minute * 60 + (i64)dt.time.second;
+    if (secs > 9223372036 || secs < -9223372036) { return err(TimeErr.Overflow); }
+    i64 base = secs * 1000000000;
+    i64 ns = (i64)dt.time.nanos;
+    if (base > 9223372036854775807 - ns) { return err(TimeErr.Overflow); }
+    return ok(Timestamp{unix_ns: base + ns});
+}
+
+@noalloc
+pub fn DateTime timestamp_to_datetime(Timestamp ts) {
+    i64 secs = ts.unix_ns / 1000000000;
+    i64 nanos = ts.unix_ns % 1000000000;
+    if (nanos < 0) {
+        nanos += 1000000000;
+        secs -= 1;
+    }
+    i64 days = secs / 86400;
+    i64 rem = secs % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        days -= 1;
+    }
+    u8 hour = (u8)(rem / 3600);
+    rem = rem % 3600;
+    u8 minute = (u8)(rem / 60);
+    u8 second = (u8)(rem % 60);
+    return DateTime{
+        date: unix_days_to_date(days),
+        time: Time{hour: hour, minute: minute, second: second, nanos: (u32)nanos}
+    };
+}

@@ -4,6 +4,8 @@
 // arrays, objects, nesting depth cap (64), and trailing-garbage rejection.
 import "text.wky";
 
+extern "c" fn i32 snprintf(u8* buf, u64 cap, u8* fmt, ...);
+
 pub enum JsonErr {
     Syntax,
     NestingLimit,
@@ -511,4 +513,143 @@ pub fn result<u64, JsonErr> json_escape_string([]u8 s, mut []u8 dst) {
     if (p + 1 > (u64)dst.len) { return err(JsonErr.OutOfMemory); }
     dst[p] = 34; p += 1;
     return ok(p);
+}
+
+fn result<u64, JsonErr> jw_byte(mut []u8 dst, u64 pos, u8 b) {
+    if (pos >= (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+    dst[pos] = b;
+    return ok(pos + 1);
+}
+
+fn result<u64, JsonErr> jw_lit(mut []u8 dst, u64 pos, []u8 s) {
+    if (pos > (u64)dst.len || (u64)dst.len - pos < (u64)s.len) {
+        return err(JsonErr.OutOfMemory);
+    }
+    for (u64 i = 0; i < (u64)s.len; i += 1) { dst[pos + i] = s[i]; }
+    return ok(pos + (u64)s.len);
+}
+
+fn u8 jw_hex_lo(u8 n) {
+    return n < 10 ? (48 + n) : (97 + (n - 10));
+}
+
+fn result<u64, JsonErr> jw_str(JsonDoc doc, u64 off, u64 len, mut []u8 dst, u64 pos_in) {
+    u64 p = match jw_byte(mut dst, pos_in, 34) { Ok(v) => v, Err(e) => { return err(e); } };
+    for (u64 i = 0; i < len; i += 1) {
+        u8 b = doc.strings[off + i];
+        if (b == 34 || b == 92) {
+            p = match jw_byte(mut dst, p, 92) { Ok(v) => v, Err(e) => { return err(e); } };
+            p = match jw_byte(mut dst, p, b) { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 10) {
+            p = match jw_lit(mut dst, p, "\\n") { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 13) {
+            p = match jw_lit(mut dst, p, "\\r") { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 9) {
+            p = match jw_lit(mut dst, p, "\\t") { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 8) {
+            p = match jw_lit(mut dst, p, "\\b") { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 12) {
+            p = match jw_lit(mut dst, p, "\\f") { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b < 32) {
+            p = match jw_lit(mut dst, p, "\\u00") { Ok(v) => v, Err(e) => { return err(e); } };
+            p = match jw_byte(mut dst, p, jw_hex_lo((b >> 4) & 15)) { Ok(v) => v, Err(e) => { return err(e); } };
+            p = match jw_byte(mut dst, p, jw_hex_lo(b & 15)) { Ok(v) => v, Err(e) => { return err(e); } };
+        } else {
+            p = match jw_byte(mut dst, p, b) { Ok(v) => v, Err(e) => { return err(e); } };
+        }
+    }
+    return jw_byte(mut dst, p, 34);
+}
+
+fn result<u64, JsonErr> jw_i64(i64 val, mut []u8 dst, u64 pos_in) {
+    if (val == -9223372036854775807 - 1) {
+        return jw_lit(mut dst, pos_in, "-9223372036854775808");
+    }
+    u64 p = pos_in;
+    u64 mag = 0;
+    if (val < 0) {
+        p = match jw_byte(mut dst, p, 45) { Ok(v) => v, Err(e) => { return err(e); } };
+        mag = (u64)(0 - val);
+    } else {
+        mag = (u64)val;
+    }
+    [24]u8 tmp = {0};
+    u64 len = 0;
+    if (mag == 0) {
+        tmp[0] = 48;
+        len = 1;
+    } else {
+        while (mag > 0) {
+            tmp[len] = (u8)(48 + (mag % 10));
+            mag = mag / 10;
+            len += 1;
+        }
+    }
+    if (p > (u64)dst.len || (u64)dst.len - p < len) { return err(JsonErr.OutOfMemory); }
+    for (u64 i = 0; i < len; i += 1) { dst[p + i] = tmp[len - 1 - i]; }
+    return ok(p + len);
+}
+
+fn result<u64, JsonErr> jw_f64(f64 val, mut []u8 dst, u64 pos_in) {
+    // Reject NaN and +/-Infinity (not valid RFC 8259 JSON numbers).
+    if (!(val == val) || val > 1.7976931348623157e308 || val < -1.7976931348623157e308) {
+        return err(JsonErr.InvalidNumber);
+    }
+    [64]u8 fmt = {37, 46, 49, 55, 103, 0}; // "%.17g"
+    [64]u8 tmp = {0};
+    i32 n = 0;
+    unsafe {
+        n = snprintf(&tmp[0], 64, &fmt[0], val);
+    }
+    if (n <= 0 || n >= 64) { return err(JsonErr.InvalidNumber); }
+    u64 len = (u64)n;
+    if (pos_in > (u64)dst.len || (u64)dst.len - pos_in < len) {
+        return err(JsonErr.OutOfMemory);
+    }
+    for (u64 i = 0; i < len; i += 1) { dst[pos_in + i] = tmp[i]; }
+    return ok(pos_in + len);
+}
+
+fn result<u64, JsonErr> json_write_node(JsonDoc doc, u64 id, mut []u8 dst, u64 pos_in, u64 depth) {
+    if (depth > 64) { return err(JsonErr.NestingLimit); }
+    if (id >= doc.node_count) { return err(JsonErr.OutOfRange); }
+    JsonNode nd = doc.nodes[id];
+    u64 p = pos_in;
+    match nd.kind {
+        JsonKind.Null => { return jw_lit(mut dst, p, "null"); }
+        JsonKind.Bool => { return jw_lit(mut dst, p, nd.bool_val ? "true" : "false"); }
+        JsonKind.Int => { return jw_i64(nd.int_val, mut dst, p); }
+        JsonKind.Float => { return jw_f64(nd.float_val, mut dst, p); }
+        JsonKind.Str => { return jw_str(doc, nd.str_off, nd.str_len, mut dst, p); }
+        JsonKind.Array => {
+            p = match jw_byte(mut dst, p, 91) { Ok(v) => v, Err(e) => { return err(e); } };
+            for (u64 i = 0; i < nd.child_count; i += 1) {
+                if (i > 0) {
+                    p = match jw_byte(mut dst, p, 44) { Ok(v) => v, Err(e) => { return err(e); } };
+                }
+                u64 cid = doc.children[nd.first_child + i];
+                p = match json_write_node(doc, cid, mut dst, p, depth + 1) { Ok(v) => v, Err(e) => { return err(e); } };
+            }
+            return jw_byte(mut dst, p, 93);
+        }
+        JsonKind.Object => {
+            p = match jw_byte(mut dst, p, 123) { Ok(v) => v, Err(e) => { return err(e); } };
+            for (u64 i = 0; i < nd.child_count; i += 1) {
+                if (i > 0) {
+                    p = match jw_byte(mut dst, p, 44) { Ok(v) => v, Err(e) => { return err(e); } };
+                }
+                JsonEntry ent = doc.entries[nd.first_child + i];
+                p = match jw_str(doc, ent.key_off, ent.key_len, mut dst, p) { Ok(v) => v, Err(e) => { return err(e); } };
+                p = match jw_byte(mut dst, p, 58) { Ok(v) => v, Err(e) => { return err(e); } };
+                p = match json_write_node(doc, ent.val_node, mut dst, p, depth + 1) { Ok(v) => v, Err(e) => { return err(e); } };
+            }
+            return jw_byte(mut dst, p, 125);
+        }
+    }
+    return err(JsonErr.Syntax);
+}
+
+// Serializes `doc` starting at `node_id` into caller buffer `dst` with bounded depth (64).
+pub fn result<u64, JsonErr> json_write_into(JsonDoc doc, u64 node_id, mut []u8 dst) {
+    return json_write_node(doc, node_id, mut dst, 0, 0);
 }

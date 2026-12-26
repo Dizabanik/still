@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.process — explicit argv spawning (NEVER invokes a shell implicitly),
+// owned Child handle, bounded stdout/stderr capture, waiting, and cancellation via signal.
+
+extern "c" fn i32 wky_proc_spawn(
+    u8* exe, u64 exe_len, u8* argv_buf, u64 argv_len, u32 argc,
+    i32* out_pid, i32* out_stdout_fd, i32* out_stderr_fd
+);
+extern "c" fn i32 wky_proc_wait(i32 pid, i32 no_hang, i32* out_done, i32* out_kind, i32* out_code);
+extern "c" fn i32 wky_proc_kill(i32 pid, i32 sig);
+extern "c" fn i32 wky_proc_read_pipe(i32 fd, u8* dst, u64 dst_cap, u64 max_bytes, u64* out_len);
+extern "c" fn i32 wky_proc_close_fd(i32 fd);
+extern "c" fn i32 wky_proc_run_capture(
+    u8* exe, u64 exe_len, u8* argv_buf, u64 argv_len, u32 argc,
+    u8* stdout_dst, u64 stdout_cap, u64* out_stdout_len,
+    u8* stderr_dst, u64 stderr_cap, u64* out_stderr_len,
+    u32 timeout_ms, i32* out_kind, i32* out_code
+);
+
+pub enum ProcErr {
+    NotFound,
+    PermissionDenied,
+    InvalidInput,
+    EmbeddedNul,
+    LimitExceeded,
+    Timeout,
+    Interrupted,
+    IoError
+}
+
+@noalloc
+fn ProcErr proc_err_from_code(i32 rc) {
+    if (rc == 1) { return ProcErr.NotFound; }
+    if (rc == 3) { return ProcErr.InvalidInput; }
+    if (rc == 4) { return ProcErr.EmbeddedNul; }
+    if (rc == 5) { return ProcErr.PermissionDenied; }
+    if (rc == 6) { return ProcErr.Interrupted; }
+    if (rc == 7) { return ProcErr.LimitExceeded; }
+    if (rc == 9) { return ProcErr.Timeout; }
+    return ProcErr.IoError;
+}
+
+pub enum ExitKind {
+    Exited,
+    Signaled,
+    Other
+}
+
+pub struct ExitStatus {
+    pub ExitKind kind;
+    pub i32 code;
+}
+
+pub struct CaptureResult {
+    pub ExitStatus status;
+    pub u64 stdout_len;
+    pub u64 stderr_len;
+}
+
+pub unique struct Child {
+    pub i32 pid;
+    pub i32 stdout_fd;
+    pub i32 stderr_fd;
+}
+
+fn ExitKind exit_kind_from_code(i32 k) {
+    if (k == 0) { return ExitKind.Exited; }
+    if (k == 1) { return ExitKind.Signaled; }
+    return ExitKind.Other;
+}
+
+pub fn result<Child, ProcErr> proc_spawn([]u8 exe, []u8 packed_argv, u32 argc) {
+    u64 elen = (u64)exe.len;
+    if (elen == 0) { return err(ProcErr.InvalidInput); }
+    i32 pid = -1;
+    i32 ofd = -1;
+    i32 efd = -1;
+    u64 alen = (u64)packed_argv.len;
+    unsafe {
+        u8* ap = alen > 0 ? packed_argv.data : (u8*)0;
+        i32 rc = wky_proc_spawn(exe.data, elen, ap, alen, argc, &pid, &ofd, &efd);
+        if (rc != 0) { return err(proc_err_from_code(rc)); }
+    }
+    return ok(Child{pid: pid, stdout_fd: ofd, stderr_fd: efd});
+}
+
+pub fn result<u64, ProcErr> child_read_stdout(mut Child c, mut []u8 dst, u64 max_bytes) {
+    u64 n = 0;
+    u64 cap = (u64)dst.len;
+    unsafe {
+        u8* dp = cap > 0 ? dst.data : (u8*)0;
+        i32 rc = wky_proc_read_pipe(c.stdout_fd, dp, cap, max_bytes, &n);
+        if (rc != 0) { return err(proc_err_from_code(rc)); }
+    }
+    return ok(n);
+}
+
+pub fn result<u64, ProcErr> child_read_stderr(mut Child c, mut []u8 dst, u64 max_bytes) {
+    u64 n = 0;
+    u64 cap = (u64)dst.len;
+    unsafe {
+        u8* dp = cap > 0 ? dst.data : (u8*)0;
+        i32 rc = wky_proc_read_pipe(c.stderr_fd, dp, cap, max_bytes, &n);
+        if (rc != 0) { return err(proc_err_from_code(rc)); }
+    }
+    return ok(n);
+}
+
+pub fn result<i32, ProcErr> child_kill(mut Child c, i32 sig) {
+    unsafe {
+        i32 rc = wky_proc_kill(c.pid, sig);
+        if (rc != 0) { return err(proc_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<ExitStatus, ProcErr> child_wait_and_close(take Child c) {
+    errdefer {
+        unsafe {
+            wky_proc_close_fd(c.stdout_fd);
+            wky_proc_close_fd(c.stderr_fd);
+        }
+    }
+    i32 done = 0;
+    i32 kind = 0;
+    i32 code = 0;
+    unsafe {
+        wky_proc_close_fd(c.stdout_fd);
+        wky_proc_close_fd(c.stderr_fd);
+        i32 rc = wky_proc_wait(c.pid, 0, &done, &kind, &code);
+        if (rc != 0) { return err(proc_err_from_code(rc)); }
+    }
+    return ok(ExitStatus{kind: exit_kind_from_code(kind), code: code});
+}
+
+// Spawn, drain both pipes concurrently via poll(), enforce byte caps + timeout, wait, and close.
+pub fn result<CaptureResult, ProcErr> proc_run_capture(
+    []u8 exe, []u8 packed_argv, u32 argc,
+    mut []u8 stdout_dst, mut []u8 stderr_dst, u32 timeout_ms
+) {
+    u64 elen = (u64)exe.len;
+    if (elen == 0) { return err(ProcErr.InvalidInput); }
+    u64 out_n = 0;
+    u64 err_n = 0;
+    i32 kind = 0;
+    i32 code = 0;
+    u64 alen = (u64)packed_argv.len;
+    u64 ocap = (u64)stdout_dst.len;
+    u64 ecap = (u64)stderr_dst.len;
+    unsafe {
+        u8* ap = alen > 0 ? packed_argv.data : (u8*)0;
+        u8* op = ocap > 0 ? stdout_dst.data : (u8*)0;
+        u8* ep = ecap > 0 ? stderr_dst.data : (u8*)0;
+        i32 rc = wky_proc_run_capture(
+            exe.data, elen, ap, alen, argc,
+            op, ocap, &out_n, ep, ecap, &err_n,
+            timeout_ms, &kind, &code
+        );
+        if (rc != 0) { return err(proc_err_from_code(rc)); }
+    }
+    return ok(CaptureResult{
+        status: ExitStatus{kind: exit_kind_from_code(kind), code: code},
+        stdout_len: out_n,
+        stderr_len: err_n
+    });
+}

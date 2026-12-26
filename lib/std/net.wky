@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.net — bounded IPv4 TCP/UDP sockets with explicit timeouts, partial-progress
+// stream contracts matching std.io, and UDP datagram truncation reporting (`libwky_net_posix.a`).
+
+extern "c" fn i32 wky_net_close(i32 fd);
+extern "c" fn i32 wky_net_local_port(i32 fd, u16* out_port);
+extern "c" fn i32 wky_net_shutdown_write(i32 fd);
+extern "c" fn i32 wky_net_tcp_listen4(u8* ip, u64 ip_len, u16 port, i32 backlog, i32* out_fd);
+extern "c" fn i32 wky_net_tcp_accept(i32 listen_fd, u32 timeout_ms, i32* out_client_fd);
+extern "c" fn i32 wky_net_tcp_connect4(u8* ip, u64 ip_len, u16 port, u32 timeout_ms, i32* out_fd);
+extern "c" fn i32 wky_net_tcp_read(i32 fd, u8* dst, u64 cap, u32 timeout_ms, u64* out_n);
+extern "c" fn i32 wky_net_tcp_write(i32 fd, u8* src, u64 len, u32 timeout_ms, u64* out_n);
+extern "c" fn i32 wky_net_udp_bind4(u8* ip, u64 ip_len, u16 port, i32* out_fd);
+extern "c" fn i32 wky_net_udp_send_to4(
+    i32 fd, u8* ip, u64 ip_len, u16 port, u8* src, u64 len, u32 timeout_ms, u64* out_n
+);
+extern "c" fn i32 wky_net_udp_recv_from4(
+    i32 fd, u8* dst, u64 cap, u32 timeout_ms,
+    u8* out_ip, u64 out_ip_cap, u64* out_ip_len, u16* out_port, u64* out_n
+);
+
+pub enum NetErr {
+    InvalidAddr,
+    AddrInUse,
+    ConnectionRefused,
+    ConnectionReset,
+    TimedOut,
+    WouldBlock,
+    Interrupted,
+    BufferTooSmall,
+    Truncated,
+    PermissionDenied,
+    Closed,
+    IoError
+}
+
+@noalloc
+fn NetErr net_err_from_code(i32 rc) {
+    if (rc == 1) { return NetErr.InvalidAddr; }
+    if (rc == 2) { return NetErr.AddrInUse; }
+    if (rc == 3) { return NetErr.ConnectionRefused; }
+    if (rc == 4) { return NetErr.ConnectionReset; }
+    if (rc == 5) { return NetErr.TimedOut; }
+    if (rc == 6) { return NetErr.WouldBlock; }
+    if (rc == 7) { return NetErr.Interrupted; }
+    if (rc == 8) { return NetErr.BufferTooSmall; }
+    if (rc == 9) { return NetErr.Truncated; }
+    if (rc == 10) { return NetErr.PermissionDenied; }
+    if (rc == 11) { return NetErr.Closed; }
+    return NetErr.IoError;
+}
+
+pub unique struct TcpListener {
+    pub i32 fd;
+}
+
+pub unique struct TcpStream {
+    pub i32 fd;
+}
+
+pub unique struct UdpSocket {
+    pub i32 fd;
+}
+
+pub struct UdpRecvInfo {
+    pub u64 bytes;
+    pub u16 peer_port;
+    pub u64 peer_ip_len;
+}
+
+pub fn result<TcpListener, NetErr> tcp_listen4([]u8 ip, u16 port, i32 backlog) {
+    u64 iplen = (u64)ip.len;
+    if (iplen == 0) { return err(NetErr.InvalidAddr); }
+    i32 fd = -1;
+    unsafe {
+        i32 rc = wky_net_tcp_listen4(ip.data, iplen, port, backlog, &fd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(TcpListener{fd: fd});
+}
+
+pub fn result<u16, NetErr> tcp_listener_port(TcpListener l) {
+    u16 port = 0;
+    unsafe {
+        i32 rc = wky_net_local_port(l.fd, &port);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(port);
+}
+
+pub fn result<TcpStream, NetErr> tcp_accept(mut TcpListener l, u32 timeout_ms) {
+    i32 cfd = -1;
+    unsafe {
+        i32 rc = wky_net_tcp_accept(l.fd, timeout_ms, &cfd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(TcpStream{fd: cfd});
+}
+
+pub fn result<i32, NetErr> tcp_listener_close(take TcpListener l) {
+    unsafe {
+        i32 rc = wky_net_close(l.fd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<TcpStream, NetErr> tcp_connect4([]u8 ip, u16 port, u32 timeout_ms) {
+    u64 iplen = (u64)ip.len;
+    if (iplen == 0) { return err(NetErr.InvalidAddr); }
+    i32 fd = -1;
+    unsafe {
+        i32 rc = wky_net_tcp_connect4(ip.data, iplen, port, timeout_ms, &fd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(TcpStream{fd: fd});
+}
+
+// Partial-progress read: returns 0 on EOF when dst.len > 0; zero-len dst implies no EOF.
+pub fn result<u64, NetErr> tcp_read(mut TcpStream s, mut []u8 dst, u32 timeout_ms) {
+    u64 dcap = (u64)dst.len;
+    if (dcap == 0) { return ok(0); }
+    u64 n = 0;
+    unsafe {
+        i32 rc = wky_net_tcp_read(s.fd, dst.data, dcap, timeout_ms, &n);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(n);
+}
+
+pub fn result<u64, NetErr> tcp_write(mut TcpStream s, []u8 src, u32 timeout_ms) {
+    u64 slen = (u64)src.len;
+    if (slen == 0) { return ok(0); }
+    u64 n = 0;
+    unsafe {
+        i32 rc = wky_net_tcp_write(s.fd, src.data, slen, timeout_ms, &n);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(n);
+}
+
+pub fn result<i32, NetErr> tcp_write_all(mut TcpStream s, []u8 src, u32 timeout_ms) {
+    u64 total = (u64)src.len;
+    u64 off = 0;
+    while (off < total) {
+        []u8 tail = src[off..total];
+        u64 tlen = (u64)tail.len;
+        u64 n = 0;
+        unsafe {
+            i32 rc = wky_net_tcp_write(s.fd, tail.data, tlen, timeout_ms, &n);
+            if (rc != 0) { return err(net_err_from_code(rc)); }
+        }
+        if (n == 0) { return err(NetErr.ConnectionReset); }
+        off += n;
+    }
+    return ok(0);
+}
+
+pub fn result<i32, NetErr> tcp_shutdown_write(mut TcpStream s) {
+    unsafe {
+        i32 rc = wky_net_shutdown_write(s.fd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<i32, NetErr> tcp_close(take TcpStream s) {
+    unsafe {
+        i32 rc = wky_net_close(s.fd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<UdpSocket, NetErr> udp_bind4([]u8 ip, u16 port) {
+    u64 iplen = (u64)ip.len;
+    if (iplen == 0) { return err(NetErr.InvalidAddr); }
+    i32 fd = -1;
+    unsafe {
+        i32 rc = wky_net_udp_bind4(ip.data, iplen, port, &fd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(UdpSocket{fd: fd});
+}
+
+pub fn result<u16, NetErr> udp_local_port(UdpSocket s) {
+    u16 port = 0;
+    unsafe {
+        i32 rc = wky_net_local_port(s.fd, &port);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(port);
+}
+
+pub fn result<u64, NetErr> udp_send_to4(
+    mut UdpSocket s, []u8 ip, u16 port, []u8 data, u32 timeout_ms
+) {
+    u64 iplen = (u64)ip.len;
+    if (iplen == 0) { return err(NetErr.InvalidAddr); }
+    u64 n = 0;
+    u64 dlen = (u64)data.len;
+    unsafe {
+        u8* dp = dlen > 0 ? data.data : (u8*)0;
+        i32 rc = wky_net_udp_send_to4(s.fd, ip.data, iplen, port, dp, dlen, timeout_ms, &n);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(n);
+}
+
+pub fn result<UdpRecvInfo, NetErr> udp_recv_from4(
+    mut UdpSocket s, mut []u8 dst, u32 timeout_ms, mut []u8 peer_ip_dst
+) {
+    u64 n = 0;
+    u64 ip_len = 0;
+    u16 port = 0;
+    u64 dcap = (u64)dst.len;
+    u64 icap = (u64)peer_ip_dst.len;
+    unsafe {
+        u8* dp = dcap > 0 ? dst.data : (u8*)0;
+        u8* ip = icap > 0 ? peer_ip_dst.data : (u8*)0;
+        i32 rc = wky_net_udp_recv_from4(s.fd, dp, dcap, timeout_ms, ip, icap, &ip_len, &port, &n);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(UdpRecvInfo{bytes: n, peer_port: port, peer_ip_len: ip_len});
+}
+
+pub fn result<i32, NetErr> udp_close(take UdpSocket s) {
+    unsafe {
+        i32 rc = wky_net_close(s.fd);
+        if (rc != 0) { return err(net_err_from_code(rc)); }
+    }
+    return ok(0);
+}

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.os — bounded environment queries, cwd, pid, and platform identification.
+
+extern "c" fn u32 wky_sys_pid();
+extern "c" fn i32 wky_sys_platform_id();
+extern "c" fn i32 wky_sys_env_get(u8* name, u64 name_len, u8* dst, u64 dst_cap, u64* out_len);
+extern "c" fn i32 wky_sys_getcwd(u8* dst, u64 dst_cap, u64* out_len);
+
+pub enum OsErr {
+    NotFound,
+    BufferTooSmall,
+    InvalidInput,
+    EmbeddedNul,
+    PermissionDenied,
+    IoError
+}
+
+pub enum Platform {
+    Darwin,
+    Linux,
+    Other
+}
+
+@noalloc
+fn OsErr os_err_from_code(i32 rc) {
+    if (rc == 1) { return OsErr.NotFound; }
+    if (rc == 2) { return OsErr.BufferTooSmall; }
+    if (rc == 3) { return OsErr.InvalidInput; }
+    if (rc == 4) { return OsErr.EmbeddedNul; }
+    if (rc == 5) { return OsErr.PermissionDenied; }
+    return OsErr.IoError;
+}
+
+pub fn u32 os_pid() {
+    unsafe { return wky_sys_pid(); }
+}
+
+pub fn Platform os_platform() {
+    i32 id = 0;
+    unsafe { id = wky_sys_platform_id(); }
+    if (id == 1) { return Platform.Darwin; }
+    if (id == 2) { return Platform.Linux; }
+    return Platform.Other;
+}
+
+pub fn result<u64, OsErr> os_env_get_into([]u8 name, mut []u8 dst) {
+    u64 nlen = (u64)name.len;
+    if (nlen == 0) { return err(OsErr.InvalidInput); }
+    u64 out_len = 0;
+    u64 cap = (u64)dst.len;
+    unsafe {
+        u8* dp = cap > 0 ? dst.data : (u8*)0;
+        i32 rc = wky_sys_env_get(name.data, nlen, dp, cap, &out_len);
+        if (rc != 0) { return err(os_err_from_code(rc)); }
+    }
+    return ok(out_len);
+}
+
+pub fn result<u64, OsErr> os_getcwd_into(mut []u8 dst) {
+    u64 cap = (u64)dst.len;
+    if (cap == 0) { return err(OsErr.BufferTooSmall); }
+    u64 out_len = 0;
+    unsafe {
+        i32 rc = wky_sys_getcwd(dst.data, cap, &out_len);
+        if (rc != 0) { return err(os_err_from_code(rc)); }
+    }
+    return ok(out_len);
+}

@@ -68,6 +68,20 @@ int32_t wky_fs_walk_count_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_le
                              int32_t follow_symlinks,
                              uint64_t *out_files, uint64_t *out_dirs);
 
+/* Appendix F.2 conveniences confined strictly inside dir_fd. */
+int32_t wky_fs_stat_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len,
+                       int32_t follow_symlinks, uint64_t *out_size,
+                       uint32_t *out_kind, uint32_t *out_mode, int64_t *out_mtime_sec);
+int32_t wky_fs_remove_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len, int32_t is_dir);
+int32_t wky_fs_rename_at(int32_t dir_fd, const uint8_t *from_rel, uint64_t from_len,
+                         const uint8_t *to_rel, uint64_t to_len);
+int32_t wky_fs_copy_at(int32_t dir_fd, const uint8_t *from_rel, uint64_t from_len,
+                       const uint8_t *to_rel, uint64_t to_len, uint64_t max_bytes,
+                       uint64_t *out_copied);
+int32_t wky_fs_create_dirs_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len);
+int32_t wky_fs_append_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_len,
+                         const uint8_t *data, uint64_t data_len);
+
 #ifdef __cplusplus
 }
 #endif

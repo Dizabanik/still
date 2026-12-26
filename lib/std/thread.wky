@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.thread — structured task scope wrappers (NO detached threads).
+// Every spawned task is joined strictly before the scope is destroyed.
+
+extern "c" fn void* wky_task_scope_create(u64 stack_bytes, void* fault_out);
+extern "c" fn void wky_task_scope_request_cancel(void* sc, i32 err_code);
+extern "c" fn i32 wky_task_scope_is_cancelled(void* sc);
+extern "c" fn i32 wky_task_scope_first_error(void* sc);
+extern "c" fn i32 wky_task_scope_join_all(void* sc);
+
+pub enum ThreadErr {
+    OutOfMemory,
+    InvalidStackBudget
+}
+
+pub unique struct TaskScope {
+    pub void* raw;
+    pub u64 stack_bytes;
+}
+
+pub fn result<TaskScope, ThreadErr> task_scope_create(u64 stack_bytes) {
+    if (stack_bytes < 16384) { return err(ThreadErr.InvalidStackBudget); }
+    unsafe {
+        void* p = wky_task_scope_create(stack_bytes, (void*)0);
+        if (p == (void*)0) { return err(ThreadErr.OutOfMemory); }
+        return ok(TaskScope{raw: p, stack_bytes: stack_bytes});
+    }
+}
+
+pub fn void task_scope_cancel(mut TaskScope sc, i32 err_code) {
+    unsafe { wky_task_scope_request_cancel(sc.raw, err_code); }
+}
+
+pub fn bool task_scope_is_cancelled(TaskScope sc) {
+    unsafe { return wky_task_scope_is_cancelled(sc.raw) != 0; }
+}
+
+pub fn i32 task_scope_first_error(TaskScope sc) {
+    unsafe { return wky_task_scope_first_error(sc.raw); }
+}
+
+pub fn i32 task_scope_join_all(take TaskScope sc) {
+    unsafe { return wky_task_scope_join_all(sc.raw); }
+}

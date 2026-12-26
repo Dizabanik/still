@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.sync — safe wrappers over cache-line-isolated sharded mutex tables,
+// data-owning mutex/condvar pairs, and bounded MPMC channels (`wky_concurrency.c`).
+// Zero detached threads; poisoning and lock-level inversions surface explicitly.
+
+extern "c" fn void* wky_mutex_new();
+extern "c" fn void wky_mutex_destroy(void* mu);
+extern "c" fn void wky_mutex_lock(void* mu);
+extern "c" fn void wky_mutex_unlock(void* mu);
+extern "c" fn void wky_mutex_lock_pair(void* a, void* b);
+extern "c" fn void wky_mutex_unlock_pair(void* a, void* b);
+extern "c" fn void wky_mutex_wait(void* mu);
+extern "c" fn void wky_mutex_notify_all(void* mu);
+
+extern "c" fn void* wky_chan_create(u64 capacity, u64 elem_size, void* fault_out);
+extern "c" fn i32 wky_chan_try_send(void* ch, void* elem);
+extern "c" fn i32 wky_chan_try_recv(void* ch, void* out_elem);
+extern "c" fn i32 wky_chan_send(void* ch, void* elem);
+extern "c" fn i32 wky_chan_recv(void* ch, void* out_elem);
+extern "c" fn void wky_chan_close(void* ch);
+extern "c" fn void wky_chan_destroy(void* ch);
+
+extern "c" fn void* wky_shard_table_create(u64 shard_count, u32 lock_level, void* fault_out);
+extern "c" fn i32 wky_shard_lock(void* tbl, u64 shard_idx);
+extern "c" fn i32 wky_shard_unlock(void* tbl, u64 shard_idx);
+extern "c" fn void wky_shard_poison(void* tbl, u64 shard_idx);
+extern "c" fn i32 wky_shard_is_poisoned(void* tbl, u64 shard_idx);
+extern "c" fn u64 wky_shard_add(void* tbl, u64 shard_idx, u64 delta, i32* ok_out);
+extern "c" fn u64 wky_shard_total_sum(void* tbl);
+extern "c" fn void wky_shard_table_destroy(void* tbl);
+
+pub enum SyncErr {
+    OutOfMemory,
+    InvalidArg,
+    Closed,
+    Full,
+    Empty,
+    Cancelled,
+    PoisonedOrInversion
+}
+
+pub unique struct MutexHandle {
+    pub void* raw;
+}
+
+pub unique struct ChannelU64 {
+    pub void* raw;
+    pub u64 capacity;
+}
+
+pub unique struct ShardTable {
+    pub void* raw;
+    pub u64 shard_count;
+}
+
+fn SyncErr chan_err_from_code(i32 st) {
+    if (st == 1) { return SyncErr.Closed; }
+    if (st == 2) { return SyncErr.Full; }
+    if (st == 3) { return SyncErr.Empty; }
+    return SyncErr.Cancelled;
+}
+
+pub fn result<MutexHandle, SyncErr> mutex_create() {
+    unsafe {
+        void* p = wky_mutex_new();
+        if (p == (void*)0) { return err(SyncErr.OutOfMemory); }
+        return ok(MutexHandle{raw: p});
+    }
+}
+
+pub fn void mutex_lock_h(mut MutexHandle m) {
+    unsafe { wky_mutex_lock(m.raw); }
+}
+
+pub fn void mutex_unlock_h(mut MutexHandle m) {
+    unsafe { wky_mutex_unlock(m.raw); }
+}
+
+pub fn void mutex_lock_pair_h(mut MutexHandle a, mut MutexHandle b) {
+    unsafe { wky_mutex_lock_pair(a.raw, b.raw); }
+}
+
+pub fn void mutex_unlock_pair_h(mut MutexHandle a, mut MutexHandle b) {
+    unsafe { wky_mutex_unlock_pair(a.raw, b.raw); }
+}
+
+pub fn void mutex_wait_h(mut MutexHandle m) {
+    unsafe { wky_mutex_wait(m.raw); }
+}
+
+pub fn void mutex_notify_all_h(mut MutexHandle m) {
+    unsafe { wky_mutex_notify_all(m.raw); }
+}
+
+pub fn void mutex_free(take MutexHandle m) {
+    unsafe { wky_mutex_destroy(m.raw); }
+}
+
+pub fn result<ChannelU64, SyncErr> chan_u64_create(u64 capacity) {
+    if (capacity == 0) { return err(SyncErr.InvalidArg); }
+    unsafe {
+        void* p = wky_chan_create(capacity, 8, (void*)0);
+        if (p == (void*)0) { return err(SyncErr.OutOfMemory); }
+        return ok(ChannelU64{raw: p, capacity: capacity});
+    }
+}
+
+pub fn result<i32, SyncErr> chan_u64_try_send(mut ChannelU64 ch, u64 value) {
+    u64 v = value;
+    unsafe {
+        i32 st = wky_chan_try_send(ch.raw, (void*)&v);
+        if (st != 0) { return err(chan_err_from_code(st)); }
+    }
+    return ok(0);
+}
+
+pub fn result<u64, SyncErr> chan_u64_try_recv(mut ChannelU64 ch) {
+    u64 out = 0;
+    unsafe {
+        i32 st = wky_chan_try_recv(ch.raw, (void*)&out);
+        if (st != 0) { return err(chan_err_from_code(st)); }
+    }
+    return ok(out);
+}
+
+pub fn result<i32, SyncErr> chan_u64_send(mut ChannelU64 ch, u64 value) {
+    u64 v = value;
+    unsafe {
+        i32 st = wky_chan_send(ch.raw, (void*)&v);
+        if (st != 0) { return err(chan_err_from_code(st)); }
+    }
+    return ok(0);
+}
+
+pub fn result<u64, SyncErr> chan_u64_recv(mut ChannelU64 ch) {
+    u64 out = 0;
+    unsafe {
+        i32 st = wky_chan_recv(ch.raw, (void*)&out);
+        if (st != 0) { return err(chan_err_from_code(st)); }
+    }
+    return ok(out);
+}
+
+pub fn void chan_u64_close(mut ChannelU64 ch) {
+    unsafe { wky_chan_close(ch.raw); }
+}
+
+pub fn void chan_u64_free(take ChannelU64 ch) {
+    unsafe { wky_chan_destroy(ch.raw); }
+}
+
+pub fn result<ShardTable, SyncErr> shard_table_create(u64 shard_count, u32 lock_level) {
+    if (shard_count == 0) { return err(SyncErr.InvalidArg); }
+    unsafe {
+        void* p = wky_shard_table_create(shard_count, lock_level, (void*)0);
+        if (p == (void*)0) { return err(SyncErr.OutOfMemory); }
+        return ok(ShardTable{raw: p, shard_count: shard_count});
+    }
+}
+
+pub fn result<u64, SyncErr> shard_table_add(mut ShardTable tbl, u64 shard_idx, u64 delta) {
+    if (shard_idx >= tbl.shard_count) { return err(SyncErr.InvalidArg); }
+    i32 ok_flag = 0;
+    u64 res = 0;
+    unsafe {
+        res = wky_shard_add(tbl.raw, shard_idx, delta, &ok_flag);
+    }
+    if (ok_flag == 0) { return err(SyncErr.PoisonedOrInversion); }
+    return ok(res);
+}
+
+pub fn result<i32, SyncErr> shard_table_lock(mut ShardTable tbl, u64 shard_idx) {
+    if (shard_idx >= tbl.shard_count) { return err(SyncErr.InvalidArg); }
+    unsafe {
+        if (wky_shard_lock(tbl.raw, shard_idx) == 0) { return err(SyncErr.PoisonedOrInversion); }
+    }
+    return ok(0);
+}
+
+pub fn result<i32, SyncErr> shard_table_unlock(mut ShardTable tbl, u64 shard_idx) {
+    if (shard_idx >= tbl.shard_count) { return err(SyncErr.InvalidArg); }
+    unsafe {
+        if (wky_shard_unlock(tbl.raw, shard_idx) == 0) { return err(SyncErr.PoisonedOrInversion); }
+    }
+    return ok(0);
+}
+
+pub fn void shard_table_poison(mut ShardTable tbl, u64 shard_idx) {
+    if (shard_idx >= tbl.shard_count) { return; }
+    unsafe { wky_shard_poison(tbl.raw, shard_idx); }
+}
+
+pub fn bool shard_table_is_poisoned(ShardTable tbl, u64 shard_idx) {
+    if (shard_idx >= tbl.shard_count) { return false; }
+    unsafe { return wky_shard_is_poisoned(tbl.raw, shard_idx) != 0; }
+}
+
+pub fn u64 shard_table_total_sum(ShardTable tbl) {
+    unsafe { return wky_shard_total_sum(tbl.raw); }
+}
+
+pub fn void shard_table_free(take ShardTable tbl) {
+    unsafe { wky_shard_table_destroy(tbl.raw); }
+}

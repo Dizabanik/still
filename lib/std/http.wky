@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.http — bounded HTTP/1.1 parser & serializer built on zero-copy slices.
+// Enforces header-byte cap, header-count cap, body-byte cap, CRLF injection rejection,
+// duplicate Content-Length rejection, and Transfer-Encoding rejection (fail-closed anti-smuggling).
+
+pub enum HttpErr {
+    Malformed,
+    HeaderTooLarge,
+    TooManyHeaders,
+    BodyTooLarge,
+    DuplicateContentLength,
+    UnsupportedTransferEncoding,
+    InvalidHeaderByte,
+    BufferTooSmall,
+    InvalidStatus
+}
+
+pub struct Span {
+    pub u64 off;
+    pub u64 len;
+}
+
+pub struct HttpRequestHead {
+    pub Span method;
+    pub Span target;
+    pub u64 header_count;
+    pub u64 content_length;
+    pub u64 body_off;
+    pub bool has_content_length;
+}
+
+pub struct HttpResponseHead {
+    pub u16 status;
+    pub Span reason;
+    pub u64 header_count;
+    pub u64 content_length;
+    pub u64 body_off;
+    pub bool has_content_length;
+}
+
+@noalloc
+fn bool is_ascii_ci_eq([]u8 buf, u64 off, u64 len, []u8 lit) {
+    if (len != (u64)lit.len) { return false; }
+    for (u64 i = 0; i < len; i += 1) {
+        u8 a = buf[off + i];
+        u8 b = lit[i];
+        if (a >= 65 && a <= 90) { a = a + 32; }
+        if (b >= 65 && b <= 90) { b = b + 32; }
+        if (a != b) { return false; }
+    }
+    return true;
+}
+
+@noalloc
+fn bool is_tchar(u8 c) {
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return true; }
+    return c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 ||
+           c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126;
+}
+
+@noalloc
+fn bool has_ctl_or_crlf([]u8 s) {
+    for (u64 i = 0; i < (u64)s.len; i += 1) {
+        u8 c = s[i];
+        if (c < 32 || c == 127) { return true; }
+    }
+    return false;
+}
+
+@noalloc
+fn result<u64, HttpErr> parse_u64_strict([]u8 buf, u64 off, u64 len) {
+    if (len == 0) { return err(HttpErr.Malformed); }
+    u64 acc = 0;
+    for (u64 i = 0; i < len; i += 1) {
+        u8 c = buf[off + i];
+        if (c < 48 || c > 57) { return err(HttpErr.Malformed); }
+        u64 d = (u64)(c - 48);
+        if (acc > (18446744073709551615 - d) / 10) { return err(HttpErr.BodyTooLarge); }
+        acc = acc * 10 + d;
+    }
+    return ok(acc);
+}
+
+@noalloc
+fn result<u64, HttpErr> find_crlf([]u8 buf, u64 start, u64 limit) {
+    u64 i = start;
+    while (i + 1 < limit) {
+        if (buf[i] == 13 && buf[i + 1] == 10) { return ok(i); }
+        if (buf[i] == 13 || buf[i] == 10) { return err(HttpErr.InvalidHeaderByte); }
+        i += 1;
+    }
+    return err(HttpErr.Malformed);
+}
+
+@noalloc
+fn result<u64, HttpErr> parse_headers(
+    []u8 buf, u64 start, u64 max_hdr_bytes, u64 max_headers, u64 max_body_bytes,
+    out u64 out_count, out u64 out_cl, out bool out_has_cl
+) {
+    u64 limit = (u64)buf.len < max_hdr_bytes ? (u64)buf.len : max_hdr_bytes;
+    u64 pos = start;
+    u64 count = 0;
+    u64 cl = 0;
+    bool has_cl = false;
+    while (true) {
+        if (pos + 1 < (u64)buf.len && pos >= max_hdr_bytes) {
+            return err(HttpErr.HeaderTooLarge);
+        }
+        if (pos + 1 < limit && buf[pos] == 13 && buf[pos + 1] == 10) {
+            out_count = count;
+            out_cl = cl;
+            out_has_cl = has_cl;
+            return ok(pos + 2);
+        }
+        u64 eol = match find_crlf(buf, pos, limit) {
+            Ok(v) => v,
+            Err(e) => {
+                if ((u64)buf.len > max_hdr_bytes) { return err(HttpErr.HeaderTooLarge); }
+                return err(e);
+            }
+        };
+        if (count >= max_headers) { return err(HttpErr.TooManyHeaders); }
+        u64 colon = pos;
+        while (colon < eol && buf[colon] != 58) {
+            if (!is_tchar(buf[colon])) { return err(HttpErr.InvalidHeaderByte); }
+            colon += 1;
+        }
+        if (colon == pos || colon >= eol) { return err(HttpErr.Malformed); }
+        u64 name_len = colon - pos;
+        u64 vs = colon + 1;
+        while (vs < eol && (buf[vs] == 32 || buf[vs] == 9)) { vs += 1; }
+        u64 ve = eol;
+        while (ve > vs && (buf[ve - 1] == 32 || buf[ve - 1] == 9)) { ve -= 1; }
+        for (u64 k = vs; k < ve; k += 1) {
+            u8 c = buf[k];
+            if ((c < 32 && c != 9) || c == 127) { return err(HttpErr.InvalidHeaderByte); }
+        }
+        if (is_ascii_ci_eq(buf, pos, name_len, "transfer-encoding")) {
+            return err(HttpErr.UnsupportedTransferEncoding);
+        }
+        if (is_ascii_ci_eq(buf, pos, name_len, "content-length")) {
+            if (has_cl) { return err(HttpErr.DuplicateContentLength); }
+            u64 parsed_cl = match parse_u64_strict(buf, vs, ve - vs) {
+                Ok(v) => v,
+                Err(e) => { return err(e); }
+            };
+            if (parsed_cl > max_body_bytes) { return err(HttpErr.BodyTooLarge); }
+            cl = parsed_cl;
+            has_cl = true;
+        }
+        count += 1;
+        pos = eol + 2;
+    }
+    return err(HttpErr.Malformed);
+}
+
+@noalloc
+pub fn result<HttpRequestHead, HttpErr> http_parse_request_head(
+    []u8 buf, u64 max_hdr_bytes, u64 max_headers, u64 max_body_bytes
+) {
+    u64 limit = (u64)buf.len < max_hdr_bytes ? (u64)buf.len : max_hdr_bytes;
+    u64 eol = match find_crlf(buf, 0, limit) {
+        Ok(v) => v,
+        Err(e) => {
+            if ((u64)buf.len > max_hdr_bytes) { return err(HttpErr.HeaderTooLarge); }
+            return err(e);
+        }
+    };
+    u64 sp1 = 0;
+    while (sp1 < eol && buf[sp1] != 32) {
+        if (!is_tchar(buf[sp1])) { return err(HttpErr.Malformed); }
+        sp1 += 1;
+    }
+    if (sp1 == 0 || sp1 >= eol) { return err(HttpErr.Malformed); }
+    u64 tgt_s = sp1 + 1;
+    u64 sp2 = tgt_s;
+    while (sp2 < eol && buf[sp2] != 32) {
+        if (buf[sp2] <= 32 || buf[sp2] == 127) { return err(HttpErr.Malformed); }
+        sp2 += 1;
+    }
+    if (sp2 == tgt_s || sp2 >= eol) { return err(HttpErr.Malformed); }
+    u64 ver_s = sp2 + 1;
+    if (!is_ascii_ci_eq(buf, ver_s, eol - ver_s, "HTTP/1.1") &&
+        !is_ascii_ci_eq(buf, ver_s, eol - ver_s, "HTTP/1.0")) {
+        return err(HttpErr.Malformed);
+    }
+    u64 hcount = 0;
+    u64 cl = 0;
+    bool has_cl = false;
+    u64 body_off = match parse_headers(buf, eol + 2, max_hdr_bytes, max_headers, max_body_bytes,
+                                       out hcount, out cl, out has_cl) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    return ok(HttpRequestHead{
+        method: Span{off: 0, len: sp1},
+        target: Span{off: tgt_s, len: sp2 - tgt_s},
+        header_count: hcount,
+        content_length: cl,
+        body_off: body_off,
+        has_content_length: has_cl
+    });
+}
+
+@noalloc
+pub fn result<HttpResponseHead, HttpErr> http_parse_response_head(
+    []u8 buf, u64 max_hdr_bytes, u64 max_headers, u64 max_body_bytes
+) {
+    u64 limit = (u64)buf.len < max_hdr_bytes ? (u64)buf.len : max_hdr_bytes;
+    u64 eol = match find_crlf(buf, 0, limit) {
+        Ok(v) => v,
+        Err(e) => {
+            if ((u64)buf.len > max_hdr_bytes) { return err(HttpErr.HeaderTooLarge); }
+            return err(e);
+        }
+    };
+    if (eol < 12) { return err(HttpErr.Malformed); }
+    if (!is_ascii_ci_eq(buf, 0, 8, "HTTP/1.1") && !is_ascii_ci_eq(buf, 0, 8, "HTTP/1.0")) {
+        return err(HttpErr.Malformed);
+    }
+    if (buf[8] != 32) { return err(HttpErr.Malformed); }
+    u64 code_u = match parse_u64_strict(buf, 9, 3) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    if (code_u < 100 || code_u > 599) { return err(HttpErr.InvalidStatus); }
+    u64 reason_s = 12;
+    if (eol > 12) {
+        if (buf[12] != 32) { return err(HttpErr.Malformed); }
+        reason_s = 13;
+    }
+    u64 hcount = 0;
+    u64 cl = 0;
+    bool has_cl = false;
+    u64 body_off = match parse_headers(buf, eol + 2, max_hdr_bytes, max_headers, max_body_bytes,
+                                       out hcount, out cl, out has_cl) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    return ok(HttpResponseHead{
+        status: (u16)code_u,
+        reason: Span{off: reason_s, len: eol - reason_s},
+        header_count: hcount,
+        content_length: cl,
+        body_off: body_off,
+        has_content_length: has_cl
+    });
+}
+
+@noalloc
+fn result<u64, HttpErr> append_bytes(mut []u8 dst, u64 pos, []u8 s) {
+    if (pos > (u64)dst.len || (u64)dst.len - pos < (u64)s.len) {
+        return err(HttpErr.BufferTooSmall);
+    }
+    for (u64 i = 0; i < (u64)s.len; i += 1) { dst[pos + i] = s[i]; }
+    return ok(pos + (u64)s.len);
+}
+
+@noalloc
+fn result<u64, HttpErr> append_u64(mut []u8 dst, u64 pos, u64 val) {
+    [24]u8 tmp = {0};
+    u64 len = 0;
+    u64 v = val;
+    if (v == 0) {
+        tmp[0] = 48;
+        len = 1;
+    } else {
+        while (v > 0) {
+            tmp[len] = (u8)(48 + (v % 10));
+            v = v / 10;
+            len += 1;
+        }
+    }
+    if (pos > (u64)dst.len || (u64)dst.len - pos < len) {
+        return err(HttpErr.BufferTooSmall);
+    }
+    for (u64 i = 0; i < len; i += 1) { dst[pos + i] = tmp[len - 1 - i]; }
+    return ok(pos + len);
+}
+
+@noalloc
+pub fn result<u64, HttpErr> http_write_request_into(
+    mut []u8 dst, []u8 method, []u8 target, []u8 host, []u8 body
+) {
+    if (method.len == 0 || target.len == 0 || host.len == 0) { return err(HttpErr.Malformed); }
+    if (has_ctl_or_crlf(method) || has_ctl_or_crlf(target) || has_ctl_or_crlf(host)) {
+        return err(HttpErr.InvalidHeaderByte);
+    }
+    u64 p = 0;
+    p = match append_bytes(mut dst, p, method) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, " ") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, target) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, " HTTP/1.1\r\nHost: ") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, host) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, "\r\nContent-Length: ") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_u64(mut dst, p, (u64)body.len) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, "\r\nConnection: close\r\n\r\n") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, body) { Ok(v) => v, Err(e) => { return err(e); } };
+    return ok(p);
+}
+
+@noalloc
+pub fn result<u64, HttpErr> http_write_response_into(
+    mut []u8 dst, u16 status, []u8 reason, []u8 content_type, []u8 body
+) {
+    if (status < 100 || status > 599) { return err(HttpErr.InvalidStatus); }
+    if (has_ctl_or_crlf(reason) || has_ctl_or_crlf(content_type)) {
+        return err(HttpErr.InvalidHeaderByte);
+    }
+    u64 p = 0;
+    p = match append_bytes(mut dst, p, "HTTP/1.1 ") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_u64(mut dst, p, (u64)status) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, " ") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, reason) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, "\r\nContent-Type: ") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, content_type) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, "\r\nContent-Length: ") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_u64(mut dst, p, (u64)body.len) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, "\r\nConnection: close\r\n\r\n") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match append_bytes(mut dst, p, body) { Ok(v) => v, Err(e) => { return err(e); } };
+    return ok(p);
+}

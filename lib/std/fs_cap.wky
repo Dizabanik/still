@@ -19,6 +19,12 @@ extern "c" fn void wky_fs_free_buf(u8* buf);
 extern "c" fn i32 wky_fs_write_atomic_at(i32 dir_fd, u8* rel, u64 rel_len, u8* data, u64 data_len, i32 sync_dir);
 extern "c" fn i32 wky_fs_list_dir_at(i32 dir_fd, u8* rel, u64 rel_len, u64 max_entries, u64* out_count);
 extern "c" fn i32 wky_fs_walk_count_at(i32 dir_fd, u8* rel, u64 rel_len, u32 max_depth, u64 max_entries, i32 follow_symlinks, u64* out_files, u64* out_dirs);
+extern "c" fn i32 wky_fs_stat_at(i32 dir_fd, u8* rel, u64 rel_len, i32 follow_symlinks, u64* out_size, u32* out_kind, u32* out_mode, i64* out_mtime_sec);
+extern "c" fn i32 wky_fs_remove_at(i32 dir_fd, u8* rel, u64 rel_len, i32 is_dir);
+extern "c" fn i32 wky_fs_rename_at(i32 dir_fd, u8* from_rel, u64 from_len, u8* to_rel, u64 to_len);
+extern "c" fn i32 wky_fs_copy_at(i32 dir_fd, u8* from_rel, u64 from_len, u8* to_rel, u64 to_len, u64 max_bytes, u64* out_copied);
+extern "c" fn i32 wky_fs_create_dirs_at(i32 dir_fd, u8* rel, u64 rel_len);
+extern "c" fn i32 wky_fs_append_at(i32 dir_fd, u8* rel, u64 rel_len, u8* data, u64 data_len);
 
 pub const u64 FS_DEFAULT_MAX_BYTES = 16777216;
 
@@ -282,6 +288,108 @@ pub fn result<i32, FsCapErr> confined_file_finish(take ConfinedFile f) {
 pub fn result<i32, FsCapErr> confined_file_close(take ConfinedFile f) {
     unsafe {
         i32 rc = wky_fs_close_fd(f.fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other
+}
+
+pub struct FileMetadata {
+    pub u64 size;
+    pub FileKind kind;
+    pub u32 mode;
+    pub i64 mtime_sec;
+}
+
+fn FileKind file_kind_from_code(u32 k) {
+    if (k == 1) { return FileKind.File; }
+    if (k == 2) { return FileKind.Dir; }
+    if (k == 3) { return FileKind.Symlink; }
+    return FileKind.Other;
+}
+
+pub fn result<FileMetadata, FsCapErr> read_dir_stat(ReadDir d, []u8 rel, bool follow_symlinks) {
+    u64 sz = 0;
+    u32 kind = 0;
+    u32 mode = 0;
+    i64 mtime = 0;
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_stat_at(d.fd, p, rlen, follow_symlinks ? 1 : 0, &sz, &kind, &mode, &mtime);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(FileMetadata{size: sz, kind: file_kind_from_code(kind), mode: mode, mtime_sec: mtime});
+}
+
+pub fn result<i32, FsCapErr> write_dir_remove_file(mut WriteDir d, []u8 rel) {
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_remove_at(d.fd, p, rlen, 0);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<i32, FsCapErr> write_dir_remove_dir(mut WriteDir d, []u8 rel) {
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_remove_at(d.fd, p, rlen, 1);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<i32, FsCapErr> write_dir_rename(mut WriteDir d, []u8 from_rel, []u8 to_rel) {
+    u64 flen = (u64)from_rel.len;
+    u64 tlen = (u64)to_rel.len;
+    unsafe {
+        u8* fp = flen > 0 ? from_rel.data : (u8*)0;
+        u8* tp = tlen > 0 ? to_rel.data : (u8*)0;
+        i32 rc = wky_fs_rename_at(d.fd, fp, flen, tp, tlen);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<u64, FsCapErr> write_dir_copy(mut WriteDir d, []u8 from_rel, []u8 to_rel, u64 max_bytes) {
+    u64 copied = 0;
+    u64 flen = (u64)from_rel.len;
+    u64 tlen = (u64)to_rel.len;
+    unsafe {
+        u8* fp = flen > 0 ? from_rel.data : (u8*)0;
+        u8* tp = tlen > 0 ? to_rel.data : (u8*)0;
+        i32 rc = wky_fs_copy_at(d.fd, fp, flen, tp, tlen, max_bytes, &copied);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(copied);
+}
+
+pub fn result<i32, FsCapErr> write_dir_create_dirs(mut WriteDir d, []u8 rel) {
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_create_dirs_at(d.fd, p, rlen);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<i32, FsCapErr> write_dir_append_bytes(mut WriteDir d, []u8 rel, []u8 data) {
+    u64 rlen = (u64)rel.len;
+    u64 dlen = (u64)data.len;
+    unsafe {
+        u8* rp = rlen > 0 ? rel.data : (u8*)0;
+        u8* dp = dlen > 0 ? data.data : (u8*)0;
+        i32 rc = wky_fs_append_at(d.fd, rp, rlen, dp, dlen);
         if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
     }
     return ok(0);

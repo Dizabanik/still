@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.log — structured key=value logger with level filtering and zero hidden allocation.
+// All writes target a caller-supplied buffer with explicit BufferTooSmall propagation.
+
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Off
+}
+
+pub enum LogErr {
+    Filtered,
+    BufferTooSmall
+}
+
+pub struct LogBuffer {
+    pub LogLevel min_level;
+    pub u64 pos;
+}
+
+@noalloc
+fn u8 level_rank(LogLevel lv) {
+    return match lv {
+        LogLevel.Trace => 0,
+        LogLevel.Debug => 1,
+        LogLevel.Info => 2,
+        LogLevel.Warn => 3,
+        LogLevel.Error => 4,
+        LogLevel.Off => 5
+    };
+}
+
+@noalloc
+pub fn LogBuffer log_buffer_new(LogLevel min_level) {
+    return LogBuffer{min_level: min_level, pos: 0};
+}
+
+@noalloc
+pub fn bool log_enabled(LogBuffer lg, LogLevel lv) {
+    return level_rank(lv) >= level_rank(lg.min_level) && level_rank(lv) < 5;
+}
+
+@noalloc
+fn result<u64, LogErr> push_byte(mut []u8 dst, u64 pos, u8 b) {
+    if (pos >= (u64)dst.len) { return err(LogErr.BufferTooSmall); }
+    dst[pos] = b;
+    return ok(pos + 1);
+}
+
+@noalloc
+fn result<u64, LogErr> push_bytes(mut []u8 dst, u64 pos, []u8 s) {
+    if (pos > (u64)dst.len || (u64)dst.len - pos < (u64)s.len) {
+        return err(LogErr.BufferTooSmall);
+    }
+    for (u64 i = 0; i < (u64)s.len; i += 1) {
+        dst[pos + i] = s[i];
+    }
+    return ok(pos + (u64)s.len);
+}
+
+@noalloc
+fn result<u64, LogErr> push_escaped(mut []u8 dst, u64 pos_in, []u8 s) {
+    u64 pos = match push_byte(mut dst, pos_in, 34) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    for (u64 i = 0; i < (u64)s.len; i += 1) {
+        u8 b = s[i];
+        if (b == 34 || b == 92) {
+            pos = match push_byte(mut dst, pos, 92) { Ok(v) => v, Err(e) => { return err(e); } };
+            pos = match push_byte(mut dst, pos, b) { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 10) {
+            pos = match push_byte(mut dst, pos, 92) { Ok(v) => v, Err(e) => { return err(e); } };
+            pos = match push_byte(mut dst, pos, 110) { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 13) {
+            pos = match push_byte(mut dst, pos, 92) { Ok(v) => v, Err(e) => { return err(e); } };
+            pos = match push_byte(mut dst, pos, 114) { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b == 9) {
+            pos = match push_byte(mut dst, pos, 92) { Ok(v) => v, Err(e) => { return err(e); } };
+            pos = match push_byte(mut dst, pos, 116) { Ok(v) => v, Err(e) => { return err(e); } };
+        } else if (b < 32) {
+            pos = match push_byte(mut dst, pos, 63) { Ok(v) => v, Err(e) => { return err(e); } };
+        } else {
+            pos = match push_byte(mut dst, pos, b) { Ok(v) => v, Err(e) => { return err(e); } };
+        }
+    }
+    return push_byte(mut dst, pos, 34);
+}
+
+@noalloc
+fn result<u64, LogErr> push_u64_dec(mut []u8 dst, u64 pos, u64 val) {
+    [24]u8 tmp = {0};
+    u64 len = 0;
+    u64 v = val;
+    if (v == 0) {
+        tmp[0] = 48;
+        len = 1;
+    } else {
+        while (v > 0) {
+            tmp[len] = (u8)(48 + (v % 10));
+            v = v / 10;
+            len += 1;
+        }
+    }
+    if (pos > (u64)dst.len || (u64)dst.len - pos < len) {
+        return err(LogErr.BufferTooSmall);
+    }
+    for (u64 i = 0; i < len; i += 1) {
+        dst[pos + i] = tmp[len - 1 - i];
+    }
+    return ok(pos + len);
+}
+
+@noalloc
+fn result<u64, LogErr> push_level(mut []u8 dst, u64 pos, LogLevel lv) {
+    return match lv {
+        LogLevel.Trace => push_bytes(mut dst, pos, "TRACE"),
+        LogLevel.Debug => push_bytes(mut dst, pos, "DEBUG"),
+        LogLevel.Info => push_bytes(mut dst, pos, "INFO"),
+        LogLevel.Warn => push_bytes(mut dst, pos, "WARN"),
+        LogLevel.Error => push_bytes(mut dst, pos, "ERROR"),
+        LogLevel.Off => ok(pos)
+    };
+}
+
+// Writes `level=<L> msg="<msg>"\n` atomically (leaves lg.pos unchanged on BufferTooSmall).
+@noalloc
+pub fn result<u64, LogErr> log_msg(mut LogBuffer lg, mut []u8 dst, LogLevel lv, []u8 msg) {
+    if (!log_enabled(lg, lv)) { return err(LogErr.Filtered); }
+    u64 p = lg.pos;
+    p = match push_bytes(mut dst, p, "level=") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_level(mut dst, p, lv) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_bytes(mut dst, p, " msg=") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_escaped(mut dst, p, msg) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_byte(mut dst, p, 10) { Ok(v) => v, Err(e) => { return err(e); } };
+    u64 written = p - lg.pos;
+    lg.pos = p;
+    return ok(written);
+}
+
+// Writes `level=<L> msg="<msg>" <key>=<val_u64>\n` atomically (leaves lg.pos unchanged on error).
+@noalloc
+pub fn result<u64, LogErr> log_kv_u64(
+    mut LogBuffer lg, mut []u8 dst, LogLevel lv, []u8 msg, []u8 key, u64 val
+) {
+    if (!log_enabled(lg, lv)) { return err(LogErr.Filtered); }
+    u64 p = lg.pos;
+    p = match push_bytes(mut dst, p, "level=") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_level(mut dst, p, lv) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_bytes(mut dst, p, " msg=") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_escaped(mut dst, p, msg) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_byte(mut dst, p, 32) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_bytes(mut dst, p, key) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_byte(mut dst, p, 61) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_u64_dec(mut dst, p, val) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_byte(mut dst, p, 10) { Ok(v) => v, Err(e) => { return err(e); } };
+    u64 written = p - lg.pos;
+    lg.pos = p;
+    return ok(written);
+}
+
+// Writes `level=<L> msg="<msg>" <key>="<val>"\n` atomically.
+@noalloc
+pub fn result<u64, LogErr> log_kv_str(
+    mut LogBuffer lg, mut []u8 dst, LogLevel lv, []u8 msg, []u8 key, []u8 val
+) {
+    if (!log_enabled(lg, lv)) { return err(LogErr.Filtered); }
+    u64 p = lg.pos;
+    p = match push_bytes(mut dst, p, "level=") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_level(mut dst, p, lv) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_bytes(mut dst, p, " msg=") { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_escaped(mut dst, p, msg) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_byte(mut dst, p, 32) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_bytes(mut dst, p, key) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_byte(mut dst, p, 61) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_escaped(mut dst, p, val) { Ok(v) => v, Err(e) => { return err(e); } };
+    p = match push_byte(mut dst, p, 10) { Ok(v) => v, Err(e) => { return err(e); } };
+    u64 written = p - lg.pos;
+    lg.pos = p;
+    return ok(written);
+}

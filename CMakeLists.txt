@@ -122,7 +122,35 @@ target_include_directories(wky_fs_posix PUBLIC src/runtime)
 set_target_properties(wky_fs_posix PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(wky_fs_posix PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
 if(STILL_NATIVE_CPU)
+    target_compile_options(wky_fs_posix PRIVATE -march=native)
     target_compile_options(wky_col_alloc PRIVATE -march=native)
+endif()
+
+# Strict C11 POSIX clocks, OS entropy, env/cwd/pid, and posix_spawn process shim.
+add_library(wky_sys_posix STATIC src/runtime/wky_sys_posix.c)
+target_include_directories(wky_sys_posix PUBLIC src/runtime)
+set_target_properties(wky_sys_posix PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(wky_sys_posix PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
+if(STILL_NATIVE_CPU)
+    target_compile_options(wky_sys_posix PRIVATE -march=native)
+endif()
+
+# Strict C11 POSIX TCP/UDP socket shim with explicit timeouts and truncation reporting.
+add_library(wky_net_posix STATIC src/runtime/wky_net_posix.c)
+target_include_directories(wky_net_posix PUBLIC src/runtime)
+set_target_properties(wky_net_posix PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(wky_net_posix PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
+if(STILL_NATIVE_CPU)
+    target_compile_options(wky_net_posix PRIVATE -march=native)
+endif()
+
+# Strict C11 concurrency runtime archive (mutex, condvar, channel, sharded table, task scopes).
+add_library(wky_concurrency STATIC src/runtime/wky_concurrency.c src/runtime/wky_floor.c)
+target_include_directories(wky_concurrency PUBLIC src/runtime)
+set_target_properties(wky_concurrency PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(wky_concurrency PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter -O2 -ffunction-sections -fdata-sections)
+if(STILL_NATIVE_CPU)
+    target_compile_options(wky_concurrency PRIVATE -march=native)
 endif()
 
 # Kama C11 adapters — strictly compiled with the C compiler as independent archive members.
@@ -159,7 +187,7 @@ if(STILL_NATIVE_CPU)
     target_compile_options(wky_absl PRIVATE -march=native)
 endif()
 
-install(TARGETS wky_col_alloc wky_kama wky_absl ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS wky_col_alloc wky_fs_posix wky_sys_posix wky_net_posix wky_concurrency wky_kama wky_absl ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 file(WRITE ${WKY_COLLECTIONS_MANIFEST}
 "{\n"
 "  \"profile\": \"production\",\n"
@@ -197,7 +225,12 @@ install(FILES LICENSE NOTICE third_party/timbr.LICENSE DESTINATION ${CMAKE_INSTA
 install(FILES third_party/kama/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still RENAME kama.LICENSE)
 install(FILES third_party/abseil-cpp/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/still RENAME abseil.LICENSE)
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
-install(FILES lib/std/text.wky lib/std/fs.wky lib/std/math.wky lib/std/vec.wky lib/std/algo.wky
+install(FILES
+    lib/std/text.wky lib/std/fs.wky lib/std/fs_cap.wky lib/std/io.wky lib/std/path.wky
+    lib/std/json.wky lib/std/math.wky lib/std/vec.wky lib/std/algo.wky
+    lib/std/time.wky lib/std/random.wky lib/std/encoding.wky lib/std/os.wky
+    lib/std/process.wky lib/std/log.wky lib/std/sync.wky lib/std/thread.wky
+    lib/std/net.wky lib/std/http.wky
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/std)
 install(FILES lib/core/bits.wky lib/core/cursor.wky lib/core/fmt.wky lib/core/mem.wky
     lib/core/numeric.wky lib/core/proof.wky lib/core/testing.wky
@@ -213,6 +246,7 @@ install(FILES
     lib/collections/small_vec.wky
     lib/collections/deque.wky
     lib/collections/pqueue.wky
+    lib/collections/vec_in.wky
     DESTINATION ${CMAKE_INSTALL_DATADIR}/whisky/collections)
 
 # Debug variant with runtime checks (bounds traps) -- mirrors `make debug`.
@@ -361,6 +395,10 @@ add_test(NAME appendix-bc COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_appendix_bc.py $<TARGET_FILE:still>)
 add_test(NAME phase9-io-fs-json COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase9_io_fs_json.py $<TARGET_FILE:still>)
+add_test(NAME phase9-services COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase9_services.py $<TARGET_FILE:still>)
+add_test(NAME phase10-net-sync-http COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase10_net_sync_http.py $<TARGET_FILE:still>)
 add_executable(kama_adapter_test
     tests/runtime/kama_adapter.c
     src/runtime/wky_col_alloc.c
