@@ -675,11 +675,14 @@ int emit_checked_entry_wrapper(MirCodegen *cg, const MirFunc *fn, LLVMValueRef p
     if (!strcmp(fn->name, "main") && !main_needs_wrapper(fn) && LLVMCountParams(ll_fn) == 2)
         capture_process_arguments(cg, ll_fn);
 
+    int use_sret = wky_cg_return_via_sret(cg, fn);
+    unsigned p_off = use_sret ? 1u : 0u;
+    LLVMValueRef sret_ptr = use_sret ? LLVMGetParam(ll_fn, 0) : NULL;
     LLVMValueRef *raw_params = fn->param_count ? calloc(fn->param_count, sizeof(*raw_params)) : NULL;
     LLVMValueRef *param_addrs = fn->param_count ? calloc(fn->param_count, sizeof(*param_addrs)) : NULL;
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
-        raw_params[pi] = LLVMGetParam(ll_fn, pi);
-        if (pass_by_ptr(fn->params[pi].type, fn->params[pi].mode)) {
+        raw_params[pi] = LLVMGetParam(ll_fn, pi + p_off);
+        if (wky_cg_pass_by_ptr(cg, fn->params[pi].type, fn->params[pi].mode)) {
             param_addrs[pi] = raw_params[pi];
         } else {
             LLVMTypeRef pt = wky_cg_lower_type(cg, fn->params[pi].type);
@@ -721,13 +724,19 @@ int emit_checked_entry_wrapper(MirCodegen *cg, const MirFunc *fn, LLVMValueRef p
                              "Whisky: trap: precondition violated\n");
     }
 
+    LLVMValueRef *call_args = use_sret ? calloc(fn->param_count + 1u, sizeof(*call_args)) : raw_params;
+    if (use_sret) {
+        call_args[0] = sret_ptr;
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) call_args[pi + 1u] = raw_params[pi];
+    }
     LLVMValueRef call = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(proven_fn),
-                                       proven_fn, raw_params, fn->param_count, "");
+                                       proven_fn, call_args, fn->param_count + p_off, "");
     if (!fn->assurance.is_secret) LLVMSetTailCall(call, 1);
     LLVMTypeRef rt = LLVMGetReturnType(LLVMGlobalGetValueType(proven_fn));
     if (LLVMGetTypeKind(rt) == LLVMVoidTypeKind) LLVMBuildRetVoid(cg->builder);
     else LLVMBuildRet(cg->builder, call);
 
+    if (use_sret) free(call_args);
     free(param_addrs);
     free(raw_params);
     return 1;

@@ -59,6 +59,8 @@ typedef struct MirAdaptedCb {
     const char *tramp_name;
     LLVMValueRef tramp_fn;
     LLVMTypeRef tramp_type;
+    LLVMValueRef tramp_sret_fn;
+    LLVMTypeRef tramp_sret_type;
     struct MirAdaptedCb *next;
 } MirAdaptedCb;
 
@@ -96,6 +98,7 @@ typedef struct MirCodegen {
     MirOptSite *opt_sites;
     unsigned opt_site_count;
     unsigned str_seq;
+    int in_secret_fn;
 } MirCodegen;
 
 /* Type & layout helpers in mir_to_llvm.c shared across backend modules */
@@ -106,6 +109,10 @@ uint64_t wky_cg_type_size(MirCodegen *cg, const MirType *t);
 uint64_t wky_cg_type_align(MirCodegen *cg, const MirType *t);
 LLVMTypeRef wky_cg_slice_type(MirCodegen *cg);
 LLVMTypeRef wky_cg_vec_type(MirCodegen *cg);
+int wky_cg_return_via_sret_type(MirCodegen *cg, const MirType *ret_type,
+                                int is_extern, int is_c_abi, const char *name);
+int wky_cg_return_via_sret(MirCodegen *cg, const MirFunc *fn);
+int wky_cg_pass_by_ptr(MirCodegen *cg, const MirType *t, MirAccessMode mode);
 void wky_cg_match_module_target(MirCodegen *cg, LLVMModuleRef linked);
 
 /* DWARF debug info (mir_debug.c) */
@@ -120,6 +127,9 @@ void wky_mir_di_declare_local(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef s
 int wky_mir_cb_needs_adapter(MirCodegen *cg, const MirType *cb_ty);
 LLVMValueRef wky_mir_cb_emit_call(MirCodegen *cg, LLVMValueRef ll_fn, const MirType *cb_ty,
                                   LLVMValueRef target, LLVMValueRef *argv, unsigned argc);
+LLVMValueRef wky_mir_cb_emit_call_ex(MirCodegen *cg, LLVMValueRef ll_fn, const MirType *cb_ty,
+                                     LLVMValueRef target, LLVMValueRef *argv, unsigned argc,
+                                     LLVMValueRef sret_dst);
 LLVMValueRef wky_mir_cb_func_addr(MirCodegen *cg, const MirFunc *fn);
 int wky_mir_emit_c_abi(MirCodegen *cg, char *err_buf, size_t err_cap);
 int wky_mir_emit_c_header(MirCodegen *cg, const char *path, char *err_buf, size_t err_cap);

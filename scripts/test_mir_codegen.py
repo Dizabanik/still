@@ -631,7 +631,285 @@ pub fn main() -> i32 {
         subprocess.run([str(STILL), "-O0", "-o", str(exe), str(src)], check=True)
         assert exe.stat().st_size < 200_000, f"expected compact -O0 exe, got {exe.stat().st_size}B"
 
-    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset)")
+    # 12. Internal `sret` lowering for >64B by-value returns (zero heap allocation).
+    import time as _time
+    sret_src = """
+pub struct Exact64 {
+    [8]u64 w;
+}
+pub struct Big4K {
+    [4096]u8 data;
+    u64 tag;
+}
+@c_layout
+pub struct CBig4K {
+    [4096]u8 data;
+    u64 tag;
+}
+pub struct ArenaSized {
+    [256]u64 words;
+}
+pub struct Secret80 {
+    [10]u64 state;
+}
+
+@noalloc
+pub fn Exact64 make_64(u64 v) {
+    Exact64 e = {0};
+    e.w[0] = v;
+    e.w[7] = v + 7;
+    return e;
+}
+
+@noalloc
+pub fn Big4K make_big(u64 seed) {
+    Big4K b = {0};
+    for (u64 i = 0; i < 4096; i += 1) {
+        b.data[i] = (u8)((seed +% (i *% 3)) & 255);
+    }
+    b.tag = (seed *% 100) +% 42;
+    return b;
+}
+
+@noalloc
+pub fn Big4K chain_big(u64 seed) {
+    return make_big(seed);
+}
+
+@noalloc
+pub fn Big4K reverse_big(Big4K src) {
+    Big4K out = {0};
+    for (u64 i = 0; i < 4096; i += 1) {
+        out.data[i] = src.data[4095 - i];
+    }
+    out.tag = src.tag + 1;
+    return out;
+}
+
+@noalloc
+pub fn ArenaSized make_arena_sized(u64 k) {
+    ArenaSized a = {0};
+    a.words[0] = k;
+    a.words[255] = k ^ 0x55AA;
+    return a;
+}
+
+@noalloc
+pub fn result<Big4K, i32> try_big(u64 seed, bool fail) {
+    if (fail) { return err(77); }
+    return ok(make_big(seed));
+}
+
+@requires(seed < 100)
+@no_abort
+@noalloc
+pub fn Big4K checked_big(u64 seed) {
+    Big4K b = {0};
+    b.data[0] = 42;
+    b.tag = seed * 100 + 42;
+    return b;
+}
+
+@noalloc
+pub fn CBig4K make_cbig(u64 seed) {
+    CBig4K b = {0};
+    b.data[0] = (u8)(seed & 255);
+    b.data[4095] = (u8)((seed +% (4095 *% 3)) & 255);
+    b.tag = (seed *% 100) +% 42;
+    return b;
+}
+
+fn CBig4K call_via_cb(callback<CBig4K, u64> cb, u64 s) {
+    unsafe { return cb(s); }
+}
+
+@secret
+@noalloc
+pub fn Secret80 secret_big(u64 key) {
+    Secret80 b = {0};
+    b.state[0] = key;
+    b.state[9] = key ^ 0x1234;
+    return b;
+}
+
+pub fn i32 main() {
+    Exact64 e = make_64(10);
+    if (e.w[0] != 10 || e.w[7] != 17) { return 1; }
+
+    // Direct call + discarded return
+    make_big(99);
+    Big4K b = chain_big(5);
+    if (b.data[0] != 5 || b.data[2047] != (u8)((5 + 2047 * 3) & 255) ||
+        b.data[4095] != (u8)((5 + 4095 * 3) & 255) || b.tag != 542) { return 2; }
+
+    // Aliasing self-assignment: dst == arg!
+    b = reverse_big(b);
+    if (b.data[0] != (u8)((5 + 4095 * 3) & 255) || b.data[4095] != 5 || b.tag != 543) { return 3; }
+
+    // result<Big4K, i32> Ok and Err
+    result<Big4K, i32> rok = try_big(9, false);
+    match rok {
+        Ok(x) => { if (x.tag != 942 || x.data[0] != 9) { return 4; } }
+        Err(_) => { return 5; }
+    }
+    result<Big4K, i32> rerr = try_big(9, true);
+    match rerr {
+        Ok(_) => { return 6; }
+        Err(c) => { if (c != 77) { return 7; } }
+    }
+
+    // 2 KB struct return
+    ArenaSized ar = make_arena_sized(123);
+    if (ar.words[0] != 123 || ar.words[255] != (123 ^ 0x55AA)) { return 8; }
+
+    // Checked entry wrapper returning >64B
+    Big4K cb_chk = checked_big(12);
+    if (cb_chk.tag != 1242 || cb_chk.data[0] != 42) { return 9; }
+
+    // Indirect callback returning >64B (non-@c_abi target wrapped via cb_export)
+    CBig4K via_cb = call_via_cb(make_cbig, 7);
+    if (via_cb.tag != 742 || via_cb.data[4095] != (u8)((7 + 4095 * 3) & 255)) { return 10; }
+
+    // @secret returning >64B (80B > 64B, zero libc memmove/memset)
+    Secret80 sec = secret_big(0xAB12);
+    if (sec.state[0] != 0xAB12 || sec.state[9] != (0xAB12 ^ 0x1234)) { return 11; }
+
+    return 0;
+}
+"""
+    for opt in ("-O0", "-O2", "-O3"):
+        t0 = _time.monotonic()
+        ir = compile_and_run(f"sret_{opt}", sret_src, opt=opt, expect_exit=0)
+        elapsed = _time.monotonic() - t0
+        assert elapsed < 5.0, f"sret {opt} took too long ({elapsed:.2f}s) — possible LLVM cliff!"
+        # Exact64 (64B) must NOT use sret; >64B internal functions MUST use sret + noalias + ret void.
+        m64 = [ln for ln in ir.splitlines() if "define " in ln and "@make_64(" in ln][0]
+        assert "sret(" not in m64, f"64B struct unexpectedly used sret at {opt}: {m64}"
+        for fn_nm in ("@make_big(", "@chain_big(", "@reverse_big(", "@make_arena_sized(", "@try_big(", "@checked_big(", "@secret_big("):
+            ln = [l for l in ir.splitlines() if "define " in l and fn_nm in l][0]
+            assert "sret(" in ln and "noalias" in ln and "void " in ln, f"{fn_nm} missing sret/noalias/void at {opt}: {ln}"
+        # Zero heap allocation calls inside @noalloc functions
+        for bad in ("@malloc(", "@calloc(", "@realloc("):
+            assert not any("call " in ln and bad in ln for ln in ir.splitlines()), (
+                f"sret unexpectedly called {bad} at {opt}"
+            )
+        print(f"  sret {opt}: PASS in {elapsed:.3f}s")
+
+    # Verify checked_big wrapper traps on invalid precondition (seed=200 >= 100) from C caller
+    with tempfile.TemporaryDirectory(prefix="wky-sret-trap-") as tmp:
+        src = Path(tmp) / "w.wky"
+        obj = Path(tmp) / "w.o"
+        drv = Path(tmp) / "drv.c"
+        exe = Path(tmp) / "drv"
+        src.write_text(
+            """
+pub struct Big4K {
+    [4096]u8 data;
+    u64 tag;
+}
+@requires(seed < 100)
+@no_abort
+@noalloc
+pub fn Big4K checked_big(u64 seed) {
+    Big4K b = {0};
+    b.tag = seed;
+    return b;
+}
+"""
+        )
+        r = subprocess.run([str(STILL), "-c", "--emit-obj", str(obj), "-O2", str(src)],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, f"sret trap build failed:\n{r.stderr}"
+        # Also verify @c_abi struct >64B is NOT turned into Whisky internal sret
+        cabi_src = Path(tmp) / "cabi.wky"
+        cabi_ll = Path(tmp) / "cabi.ll"
+        cabi_src.write_text(
+            """
+@c_layout
+pub struct CBig {
+    [16]u64 w;
+}
+@c_abi
+pub fn CBig cabi_make(u64 x) {
+    CBig c = {0};
+    c.w[0] = x;
+    return c;
+}
+"""
+        )
+        rc = subprocess.run([str(STILL), "-c", "--emit-ir", str(cabi_ll), "-O0", str(cabi_src)],
+                            capture_output=True, text=True)
+        assert rc.returncode == 0, f"cabi >64B build failed:\n{rc.stderr}"
+        cabi_ir = cabi_ll.read_text()
+        body_lines = [l for l in cabi_ir.splitlines() if "define " in l and "@__wky_c_body" in l]
+        assert body_lines and all("sret(" not in l for l in body_lines), (
+            f"@c_abi Whisky body should not use internal Whisky sret: {body_lines}"
+        )
+        # Also verify true C caller <-> @c_abi cabi_make ABI round-trip!
+        cabi_obj = Path(tmp) / "cabi.o"
+        cabi_drv = Path(tmp) / "cabi_drv.c"
+        cabi_exe = Path(tmp) / "cabi_drv"
+        subprocess.run([str(STILL), "-c", "--emit-obj", str(cabi_obj), "-O2", str(cabi_src)], check=True)
+        cabi_drv.write_text(
+            """
+#include <stdint.h>
+struct CBig { uint64_t w[16]; };
+extern struct CBig cabi_make(uint64_t x);
+int main(void) {
+    struct CBig c = cabi_make(99);
+    return (c.w[0] == 99 && c.w[15] == 0) ? 0 : 1;
+}
+"""
+        )
+        subprocess.run(["clang", str(cabi_obj), str(cabi_drv), "-o", str(cabi_exe)], check=True)
+        cr = subprocess.run([str(cabi_exe)], capture_output=True, text=True)
+        assert cr.returncode == 0, f"@c_abi CBig round-trip failed: exit={cr.returncode}"
+        drv.write_text(
+            """
+#include <stdint.h>
+struct Big4K { uint8_t data[4096]; uint64_t tag; };
+extern void checked_big(struct Big4K *out, uint64_t seed);
+int main(void) {
+    struct Big4K b;
+    checked_big(&b, 200);
+    return (int)b.tag;
+}
+"""
+        )
+        subprocess.run(["clang", str(obj), str(drv), "-o", str(exe)], check=True)
+        rr = subprocess.run([str(exe)], capture_output=True, text=True)
+        assert rr.returncode != 0, f"expected trap on violated @requires(seed < 100), got exit 0"
+
+    # Zero-heap stack BufReader benchmark (4 KB buffer returned by value under @noalloc)
+    stack_br = """
+pub struct StackBufReader {
+    [4096]u8 buf;
+    u64 pos;
+    u64 len;
+}
+@noalloc
+pub fn StackBufReader sbr_new(u8 fill) {
+    StackBufReader r = {0};
+    for (u64 i = 0; i < 4096; i += 1) { r.buf[i] = fill; }
+    r.len = 4096;
+    return r;
+}
+pub fn i32 main() {
+    u64 acc = 0;
+    for (u64 k = 0; k < 200; k += 1) {
+        StackBufReader r = sbr_new((u8)(k & 31));
+        acc += (u64)r.buf[0] + (u64)r.buf[4095];
+    }
+    return acc > 0 ? 0 : 1;
+}
+"""
+    t0 = _time.monotonic()
+    compile_and_run("sret_stack_bufreader", stack_br, opt="-O2", expect_exit=0)
+    br_elapsed = _time.monotonic() - t0
+    assert br_elapsed < 3.0, f"stack BufReader -O2 took {br_elapsed:.2f}s"
+    print(f"  sret stack BufReader (4KB @noalloc, -O2): PASS in {br_elapsed:.3f}s")
+
+    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset, sret >64B)")
 
 
 ALLOC_SPY_C = r"""

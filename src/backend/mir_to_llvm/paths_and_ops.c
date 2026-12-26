@@ -464,6 +464,7 @@ void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
 }
 
 void emit_zero_slot(MirCodegen *cg, LLVMValueRef dst, LLVMTypeRef lt) {
+    if (cg->in_secret_fn) { emit_secret_zero_slot(cg, dst, lt); return; }
     LLVMTypeKind k = LLVMGetTypeKind(lt);
     if (k == LLVMVoidTypeKind) return;
     if (k == LLVMArrayTypeKind || k == LLVMStructTypeKind) {
@@ -478,6 +479,7 @@ void emit_zero_slot(MirCodegen *cg, LLVMValueRef dst, LLVMTypeRef lt) {
 }
 
 void emit_copy_slot(MirCodegen *cg, LLVMValueRef dst, LLVMValueRef src, LLVMTypeRef lt) {
+    if (cg->in_secret_fn) { emit_secret_copy_slot(cg, dst, src, lt); return; }
     LLVMTypeKind k = LLVMGetTypeKind(lt);
     if (k == LLVMVoidTypeKind) return;
     if (k == LLVMArrayTypeKind || k == LLVMStructTypeKind) {
@@ -489,6 +491,66 @@ void emit_copy_slot(MirCodegen *cg, LLVMValueRef dst, LLVMValueRef src, LLVMType
         }
     }
     LLVMBuildStore(cg->builder, LLVMBuildLoad2(cg->builder, lt, src, "agg_ld"), dst);
+}
+
+void emit_secret_zero_slot(MirCodegen *cg, LLVMValueRef dst, LLVMTypeRef lt) {
+    LLVMTypeKind k = LLVMGetTypeKind(lt);
+    if (k == LLVMVoidTypeKind) return;
+    if (k == LLVMArrayTypeKind || k == LLVMStructTypeKind) {
+        uint64_t sz = type_byte_size(cg, lt);
+        uint64_t off = 0;
+        while (off + 8 <= sz) {
+            LLVMValueRef idx = LLVMConstInt(cg->i64_ty, off, 0);
+            LLVMValueRef p = LLVMBuildGEP2(cg->builder, cg->i8_ty, dst, &idx, 1, "sz_p");
+            LLVMValueRef st = LLVMBuildStore(cg->builder, LLVMConstNull(cg->i64_ty), p);
+            LLVMSetVolatile(st, 1);
+            off += 8;
+        }
+        while (off < sz) {
+            LLVMValueRef idx = LLVMConstInt(cg->i64_ty, off, 0);
+            LLVMValueRef p = LLVMBuildGEP2(cg->builder, cg->i8_ty, dst, &idx, 1, "sz_bp");
+            LLVMValueRef st = LLVMBuildStore(cg->builder, LLVMConstNull(cg->i8_ty), p);
+            LLVMSetVolatile(st, 1);
+            off += 1;
+        }
+        return;
+    }
+    LLVMValueRef st = LLVMBuildStore(cg->builder, LLVMConstNull(lt), dst);
+    LLVMSetVolatile(st, 1);
+}
+
+void emit_secret_copy_slot(MirCodegen *cg, LLVMValueRef dst, LLVMValueRef src, LLVMTypeRef lt) {
+    LLVMTypeKind k = LLVMGetTypeKind(lt);
+    if (k == LLVMVoidTypeKind) return;
+    if (k == LLVMArrayTypeKind || k == LLVMStructTypeKind) {
+        uint64_t sz = type_byte_size(cg, lt);
+        uint64_t off = 0;
+        while (off + 8 <= sz) {
+            LLVMValueRef idx = LLVMConstInt(cg->i64_ty, off, 0);
+            LLVMValueRef sp = LLVMBuildGEP2(cg->builder, cg->i8_ty, src, &idx, 1, "sc_sp");
+            LLVMValueRef dp = LLVMBuildGEP2(cg->builder, cg->i8_ty, dst, &idx, 1, "sc_dp");
+            LLVMValueRef lv = LLVMBuildLoad2(cg->builder, cg->i64_ty, sp, "sc_v");
+            LLVMSetVolatile(lv, 1);
+            LLVMValueRef st = LLVMBuildStore(cg->builder, lv, dp);
+            LLVMSetVolatile(st, 1);
+            off += 8;
+        }
+        while (off < sz) {
+            LLVMValueRef idx = LLVMConstInt(cg->i64_ty, off, 0);
+            LLVMValueRef sp = LLVMBuildGEP2(cg->builder, cg->i8_ty, src, &idx, 1, "sc_bsp");
+            LLVMValueRef dp = LLVMBuildGEP2(cg->builder, cg->i8_ty, dst, &idx, 1, "sc_bdp");
+            LLVMValueRef lv = LLVMBuildLoad2(cg->builder, cg->i8_ty, sp, "sc_bv");
+            LLVMSetVolatile(lv, 1);
+            LLVMValueRef st = LLVMBuildStore(cg->builder, lv, dp);
+            LLVMSetVolatile(st, 1);
+            off += 1;
+        }
+        return;
+    }
+    LLVMValueRef lv = LLVMBuildLoad2(cg->builder, lt, src, "sc_ld");
+    LLVMSetVolatile(lv, 1);
+    LLVMValueRef st = LLVMBuildStore(cg->builder, lv, dst);
+    LLVMSetVolatile(st, 1);
 }
 
 void zero_if_owning(MirCodegen *cg, LLVMValueRef addr, const MirType *ty) {
@@ -635,14 +697,18 @@ LLVMValueRef emit_sat_op(MirCodegen *cg, const char *op, const MirType *dmt,
 }
 
 LLVMTypeRef function_llvm_type(MirCodegen *cg, const MirFunc *fn) {
-    LLVMTypeRef ret = wky_cg_lower_type(cg, fn->ret_type);
-    LLVMTypeRef *params = fn->param_count ? calloc(fn->param_count, sizeof(*params)) : NULL;
+    int use_sret = wky_cg_return_via_sret(cg, fn);
+    unsigned p_off = use_sret ? 1u : 0u;
+    LLVMTypeRef ret = use_sret ? LLVMVoidTypeInContext(cg->ctx) : wky_cg_lower_type(cg, fn->ret_type);
+    uint32_t total = fn->param_count + p_off;
+    LLVMTypeRef *params = total ? calloc(total, sizeof(*params)) : NULL;
+    if (use_sret) params[0] = cg->ptr_ty;
     for (uint32_t i = 0; i < fn->param_count; ++i) {
-        params[i] = pass_by_ptr(fn->params[i].type, fn->params[i].mode)
-                        ? cg->ptr_ty
-                        : wky_cg_lower_type(cg, fn->params[i].type);
+        params[i + p_off] = wky_cg_pass_by_ptr(cg, fn->params[i].type, fn->params[i].mode)
+                                ? cg->ptr_ty
+                                : wky_cg_lower_type(cg, fn->params[i].type);
     }
-    LLVMTypeRef ft = LLVMFunctionType(ret, params, fn->param_count, fn->is_variadic ? 1 : 0);
+    LLVMTypeRef ft = LLVMFunctionType(ret, params, total, fn->is_variadic ? 1 : 0);
     free(params);
     return ft;
 }
@@ -662,7 +728,14 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
     unsigned noundef_k = LLVMGetEnumAttributeKindForName("noundef", 7);
     unsigned signext_k = LLVMGetEnumAttributeKindForName("signext", 7);
     unsigned zeroext_k = LLVMGetEnumAttributeKindForName("zeroext", 7);
-    if (fn->ret_type) {
+    int use_sret = wky_cg_return_via_sret(cg, fn);
+    unsigned p_off = use_sret ? 1u : 0u;
+    if (use_sret) {
+        unsigned sret_k = LLVMGetEnumAttributeKindForName("sret", 4);
+        LLVMTypeRef ret_ll = wky_cg_lower_type(cg, fn->ret_type);
+        LLVMAddAttributeAtIndex(ll_fn, 1, LLVMCreateTypeAttribute(cg->ctx, sret_k, ret_ll));
+        LLVMAddAttributeAtIndex(ll_fn, 1, LLVMCreateEnumAttribute(cg->ctx, noalias_k, 0));
+    } else if (fn->ret_type) {
         if (signext_k && (fn->ret_type->kind == MIR_TY_I8 || fn->ret_type->kind == MIR_TY_I16))
             LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeReturnIndex, LLVMCreateEnumAttribute(cg->ctx, signext_k, 0));
         else if (zeroext_k && (fn->ret_type->kind == MIR_TY_U8 || fn->ret_type->kind == MIR_TY_U16 ||
@@ -671,9 +744,9 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
     }
     int is_sync_fn = (fn->assurance.effect_mask & WKY_EFF_SYNC) != 0;
     for (uint32_t i = 0; i < fn->param_count; ++i) {
-        unsigned idx = i + 1;
+        unsigned idx = i + 1u + p_off;
         const MirParam *p = &fn->params[i];
-        int is_ptr = pass_by_ptr(p->type, p->mode) || is_ptr_like_param(p->type, p->mode);
+        int is_ptr = wky_cg_pass_by_ptr(cg, p->type, p->mode) || is_ptr_like_param(p->type, p->mode);
         if (!is_ptr) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, noundef_k, 0));
             if (p->type && signext_k && (p->type->kind == MIR_TY_I8 || p->type->kind == MIR_TY_I16))
@@ -683,12 +756,13 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
                 LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, zeroext_k, 0));
             continue;
         }
-        LLVMTypeRef pt = LLVMTypeOf(LLVMGetParam(ll_fn, i));
+        LLVMTypeRef pt = LLVMTypeOf(LLVMGetParam(ll_fn, i + p_off));
         if (LLVMGetTypeKind(pt) != LLVMPointerTypeKind) continue;
         if ((p->mode == MIR_MODE_MUT || p->mode == MIR_MODE_TAKE || p->mode == MIR_MODE_OUT) && !is_sync_fn && !fn->is_c_abi) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, noalias_k, 0));
         } else if (p->mode == MIR_MODE_READ ||
-                   (p->mode == MIR_MODE_COPY && p->type && p->type->kind == MIR_TY_ARRAY)) {
+                   (p->mode == MIR_MODE_COPY && p->type &&
+                    (p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT))) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, readonly_k, 0));
         }
     }
@@ -716,12 +790,14 @@ int is_x86_64_triple(const char *triple) {
 
 void emit_secret_entry_barrier_with_params(MirCodegen *cg, LLVMValueRef ll_fn,
                                                   const MirFunc *fn, LLVMValueRef *param_vals) {
+    int use_sret = wky_cg_return_via_sret(cg, fn);
+    unsigned p_off = use_sret ? 1u : 0u;
     const char *triple = LLVMGetTarget(cg->mod);
     const char *asm_s = NULL;
     if (is_arm64_triple(triple)) asm_s = "msr DIT, #1\nisb";
     else if (is_x86_64_triple(triple)) asm_s = "lfence";
     else {
-        for (uint32_t pi = 0; pi < fn->param_count; ++pi) param_vals[pi] = LLVMGetParam(ll_fn, pi);
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) param_vals[pi] = LLVMGetParam(ll_fn, pi + p_off);
         return;
     }
 
@@ -729,7 +805,15 @@ void emit_secret_entry_barrier_with_params(MirCodegen *cg, LLVMValueRef ll_fn,
     LLVMTypeRef arg_tys[8];
     LLVMValueRef arg_vals[8];
     uint32_t k = 0;
-    for (uint32_t pi = 0; pi < fn->param_count; ++pi) param_vals[pi] = LLVMGetParam(ll_fn, pi);
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) param_vals[pi] = LLVMGetParam(ll_fn, pi + p_off);
+    if (use_sret) {
+        LLVMTypeRef void_fn = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
+        const char *cons = "~{memory}";
+        LLVMValueRef ia = LLVMGetInlineAsm(void_fn, (char *)asm_s, strlen(asm_s),
+                                           (char *)cons, strlen(cons), 1, 0, LLVMInlineAsmDialectATT, 0);
+        LLVMBuildCall2(cg->builder, void_fn, ia, NULL, 0, "");
+        return;
+    }
     for (uint32_t pi = 0; pi < fn->param_count && k < 8; ++pi) {
         LLVMValueRef pv = param_vals[pi];
         LLVMTypeRef pt = LLVMTypeOf(pv);

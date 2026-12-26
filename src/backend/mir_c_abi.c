@@ -32,6 +32,8 @@ typedef struct CAdapt {
     const MirFunc *fn;
     LLVMValueRef ll_fn;
     const char *transport;
+    const char *export_sym;
+    int is_cb_export;
     unsigned id;
     struct CAdapt *next;
 } CAdapt;
@@ -106,9 +108,13 @@ static MirAdaptedCb *register_adapted_cb(MirCodegen *cg, const MirType *cb_ty) {
     return e;
 }
 
+static int cb_param_by_ptr(MirCodegen *cg, const MirCallbackParam *p) {
+    return p && p->type && wky_cg_pass_by_ptr(cg, p->type, p->mode);
+}
+
 LLVMValueRef wky_mir_cb_func_addr(MirCodegen *cg, const MirFunc *fn) {
     LLVMValueRef body = LLVMGetNamedFunction(cg->mod, fn->name);
-    if (!fn->is_c_abi) return body;
+    if (!fn->is_c_abi && !wky_cg_return_via_sret(cg, fn)) return body;
     size_t slen = strlen(fn->name) + sizeof("__wky_callback_");
     char *sym = arena_alloc(cg->arena, slen);
     snprintf(sym, slen, "__wky_callback_%s", fn->name);
@@ -116,12 +122,15 @@ LLVMValueRef wky_mir_cb_func_addr(MirCodegen *cg, const MirFunc *fn) {
     if (!entry) {
         entry = LLVMAddFunction(cg->mod, sym, LLVMGlobalGetValueType(body));
         LLVMAddTargetDependentFunctionAttr(entry, "wky.callback", fn->name);
+        if (!fn->is_c_abi)
+            LLVMAddTargetDependentFunctionAttr(entry, "wky.cb_export", "1");
     }
     return entry;
 }
 
-LLVMValueRef wky_mir_cb_emit_call(MirCodegen *cg, LLVMValueRef ll_fn, const MirType *cb_ty,
-                                  LLVMValueRef target, LLVMValueRef *argv, unsigned argc) {
+LLVMValueRef wky_mir_cb_emit_call_ex(MirCodegen *cg, LLVMValueRef ll_fn, const MirType *cb_ty,
+                                     LLVMValueRef target, LLVMValueRef *argv, unsigned argc,
+                                     LLVMValueRef sret_dst) {
     (void)ll_fn;
     LLVMTypeRef ret_ll = wky_cg_lower_type(cg, cb_ty->cb_ret);
     if (!wky_mir_cb_needs_adapter(cg, cb_ty)) {
@@ -132,6 +141,28 @@ LLVMValueRef wky_mir_cb_emit_call(MirCodegen *cg, LLVMValueRef ll_fn, const MirT
         return LLVMBuildCall2(cg->builder, ft, target, argv, argc, "");
     }
     MirAdaptedCb *ent = register_adapted_cb(cg, cb_ty);
+    if (sret_dst) {
+        if (!ent->tramp_sret_fn) {
+            size_t sn = strlen(ent->tramp_name) + sizeof("_sret");
+            char *sname = arena_alloc(cg->arena, sn);
+            snprintf(sname, sn, "%s_sret", ent->tramp_name);
+            LLVMTypeRef *tp = arena_alloc(cg->arena, sizeof(*tp) * (2u + argc));
+            tp[0] = cg->ptr_ty;
+            tp[1] = cg->ptr_ty;
+            for (unsigned i = 0; i < argc; ++i)
+                tp[2u + i] = cb_param_by_ptr(cg, &cb_ty->cb_params[i])
+                                 ? cg->ptr_ty
+                                 : wky_cg_lower_type(cg, cb_ty->cb_params[i].type);
+            ent->tramp_sret_type = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), tp, 2u + argc, 0);
+            ent->tramp_sret_fn = LLVMAddFunction(cg->mod, sname, ent->tramp_sret_type);
+        }
+        LLVMValueRef *ta = arena_alloc(cg->arena, sizeof(*ta) * (2u + argc));
+        ta[0] = target;
+        ta[1] = sret_dst;
+        for (unsigned i = 0; i < argc; ++i) ta[2u + i] = argv[i];
+        LLVMBuildCall2(cg->builder, ent->tramp_sret_type, ent->tramp_sret_fn, ta, 2u + argc, "");
+        return NULL;
+    }
     if (!ent->tramp_fn) {
         LLVMTypeRef *tp = arena_alloc(cg->arena, sizeof(*tp) * (1u + argc));
         tp[0] = cg->ptr_ty;
@@ -143,6 +174,11 @@ LLVMValueRef wky_mir_cb_emit_call(MirCodegen *cg, LLVMValueRef ll_fn, const MirT
     ta[0] = target;
     for (unsigned i = 0; i < argc; ++i) ta[1u + i] = argv[i];
     return LLVMBuildCall2(cg->builder, ent->tramp_type, ent->tramp_fn, ta, 1u + argc, "");
+}
+
+LLVMValueRef wky_mir_cb_emit_call(MirCodegen *cg, LLVMValueRef ll_fn, const MirType *cb_ty,
+                                  LLVMValueRef target, LLVMValueRef *argv, unsigned argc) {
+    return wky_mir_cb_emit_call_ex(cg, ll_fn, cb_ty, target, argv, argc, NULL);
 }
 
 /* --- C11 source & header writer --- */
@@ -426,7 +462,7 @@ static void write_c_adapter(COut *o, CAdapt *ad) {
         }
         fputs(");\n}\n", f);
     } else {
-        /* C exports `fn->name` using true C11 ABI; calls Whisky's `__wky_c_transport_N` */
+        /* C exports `ad->export_sym` using true C11 ABI; calls Whisky's `__wky_c_transport_N` */
         fprintf(f, "extern void %s(", ad->transport);
         int first = 1;
         if (ret_val) { fputs("void *", f); first = 0; }
@@ -436,14 +472,20 @@ static void write_c_adapter(COut *o, CAdapt *ad) {
         }
         if (first) fputs("void", f);
         fputs(");\n", f);
+        if (ad->is_cb_export) fputs("__attribute__((visibility(\"hidden\"))) ", f);
         write_c_type(o, fn->ret_type);
-        fprintf(f, " %s(", fn->name);
+        fprintf(f, " %s(", ad->export_sym);
         if (!fn->param_count) fputs("void", f);
         for (uint32_t i = 0; i < fn->param_count; ++i) {
             if (i) fputs(", ", f);
             char pn[32];
             snprintf(pn, sizeof(pn), "p%u", i);
-            write_c_decl(o, fn->params[i].type, pn);
+            if (ad->is_cb_export && (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT)) {
+                write_c_type(o, fn->params[i].type);
+                fprintf(f, " *%s", pn);
+            } else {
+                write_c_decl(o, fn->params[i].type, pn);
+            }
         }
         fputs(") {\n", f);
         if (ret_val) {
@@ -456,7 +498,10 @@ static void write_c_adapter(COut *o, CAdapt *ad) {
         if (ret_val) { fputs("&result", f); first = 0; }
         for (uint32_t i = 0; i < fn->param_count; ++i) {
             if (!first) fputs(", ", f); first = 0;
-            fprintf(f, "&p%u", i);
+            if (ad->is_cb_export && (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT))
+                fprintf(f, "p%u", i);
+            else
+                fprintf(f, "&p%u", i);
         }
         fputs(");\n", f);
         if (ret_val) fputs("    return result;\n", f);
@@ -468,8 +513,9 @@ static void lower_ir_adapter(MirCodegen *cg, CAdapt *ad) {
     LLVMValueRef whisky = ad->ll_fn;
     LLVMTypeRef wty = LLVMGlobalGetValueType(whisky);
     LLVMTypeRef rty = LLVMGetReturnType(wty);
-    unsigned ret_val = LLVMGetTypeKind(rty) != LLVMVoidTypeKind;
-    unsigned cnt = LLVMCountParamTypes(wty);
+    int whisky_sret = (!ad->fn->is_extern && wky_cg_return_via_sret(cg, ad->fn));
+    unsigned ret_val = whisky_sret ? 1u : (LLVMGetTypeKind(rty) != LLVMVoidTypeKind);
+    unsigned cnt = ad->fn->param_count;
     unsigned slots = cnt + ret_val;
     LLVMTypeRef *ps = arena_alloc(cg->arena, sizeof(*ps) * (slots ? slots : 1));
     LLVMValueRef *as = arena_alloc(cg->arena, sizeof(*as) * (slots ? slots : 1));
@@ -477,8 +523,10 @@ static void lower_ir_adapter(MirCodegen *cg, CAdapt *ad) {
     LLVMTypeRef tty = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), ps, slots, 0);
     LLVMValueRef tr = LLVMAddFunction(cg->mod, ad->transport, tty);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(cg->ctx);
-    LLVMSetLinkage(whisky, LLVMInternalLinkage);
-    LLVMSetValueName2(whisky, "__wky_c_body", sizeof("__wky_c_body") - 1);
+    if (!ad->is_cb_export) {
+        LLVMSetLinkage(whisky, LLVMInternalLinkage);
+        LLVMSetValueName2(whisky, "__wky_c_body", sizeof("__wky_c_body") - 1);
+    }
 
     if (ad->fn->is_extern) {
         LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(cg->ctx, whisky, "entry"));
@@ -488,18 +536,34 @@ static void lower_ir_adapter(MirCodegen *cg, CAdapt *ad) {
         }
         for (unsigned i = 0; i < cnt; ++i) {
             LLVMValueRef pv = LLVMGetParam(whisky, i);
-            as[i + ret_val] = LLVMBuildAlloca(b, slot_ty(LLVMTypeOf(pv)), "arg");
-            LLVMSetAlignment(as[i + ret_val], abi_slot_align(cg, ad->fn->params[i].type));
-            write_slot(b, pv, as[i + ret_val]);
+            if (wky_cg_pass_by_ptr(cg, ad->fn->params[i].type, ad->fn->params[i].mode)) {
+                as[i + ret_val] = pv;
+            } else {
+                as[i + ret_val] = LLVMBuildAlloca(b, slot_ty(LLVMTypeOf(pv)), "arg");
+                LLVMSetAlignment(as[i + ret_val], abi_slot_align(cg, ad->fn->params[i].type));
+                write_slot(b, pv, as[i + ret_val]);
+            }
         }
         LLVMBuildCall2(b, tty, tr, as, slots, "");
         if (ret_val) LLVMBuildRet(b, read_slot(b, rty, as[0]));
         else LLVMBuildRetVoid(b);
+    } else if (whisky_sret) {
+        LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(cg->ctx, tr, "entry"));
+        as[0] = LLVMGetParam(tr, 0);
+        for (unsigned i = 0; i < cnt; ++i) {
+            LLVMValueRef sl = LLVMGetParam(tr, i + 1u);
+            LLVMTypeRef pty = LLVMTypeOf(LLVMGetParam(whisky, i + 1u));
+            int is_p = wky_cg_pass_by_ptr(cg, ad->fn->params[i].type, ad->fn->params[i].mode);
+            as[i + 1u] = is_p ? sl : read_slot(b, pty, sl);
+        }
+        LLVMBuildCall2(b, wty, whisky, as, cnt + 1u, "");
+        LLVMBuildRetVoid(b);
     } else {
         LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(cg->ctx, tr, "entry"));
         for (unsigned i = 0; i < cnt; ++i) {
             LLVMValueRef sl = LLVMGetParam(tr, i + ret_val);
-            as[i] = read_slot(b, LLVMTypeOf(LLVMGetParam(whisky, i)), sl);
+            int is_p = wky_cg_pass_by_ptr(cg, ad->fn->params[i].type, ad->fn->params[i].mode);
+            as[i] = is_p ? sl : read_slot(b, LLVMTypeOf(LLVMGetParam(whisky, i)), sl);
         }
         LLVMValueRef rv = LLVMBuildCall2(b, wty, whisky, as, cnt, "");
         if (ret_val) write_slot(b, rv, LLVMGetParam(tr, 0));
@@ -593,14 +657,31 @@ int wky_mir_emit_c_abi(MirCodegen *cg, char *err_buf, size_t err_cap) {
     CAdapt *adapters = NULL, **tail = &adapters;
     unsigned count = 0;
     for (const MirFunc *fn = cg->mir->funcs; fn; fn = fn->next) {
-        if (!func_needs_c_adapter(fn)) continue;
+        int is_cb_export = 0;
+        if (!func_needs_c_adapter(fn)) {
+            if (fn->is_c_abi || fn->is_extern || !wky_cg_return_via_sret(cg, fn)) continue;
+            size_t slen = strlen(fn->name) + sizeof("__wky_callback_");
+            char *sym = arena_alloc(cg->arena, slen);
+            snprintf(sym, slen, "__wky_callback_%s", fn->name);
+            LLVMValueRef ph = LLVMGetNamedFunction(cg->mod, sym);
+            if (!ph || !LLVMGetStringAttributeAtIndex(ph, LLVMAttributeFunctionIndex, "wky.cb_export", 13))
+                continue;
+            is_cb_export = 1;
+        }
         LLVMValueRef ll_fn = LLVMGetNamedFunction(cg->mod, fn->name);
         if (!ll_fn) continue;
         if (fn->is_extern && !LLVMGetFirstUse(ll_fn)) continue;
         char tname[48];
         snprintf(tname, sizeof(tname), "__wky_c_transport_%u", count);
+        const char *esym = fn->name;
+        if (is_cb_export) {
+            size_t elen = strlen(fn->name) + sizeof("__wky_c_cb_export_");
+            char *ebuf = arena_alloc(cg->arena, elen);
+            snprintf(ebuf, elen, "__wky_c_cb_export_%s", fn->name);
+            esym = ebuf;
+        }
         CAdapt *ad = arena_alloc(cg->arena, sizeof(*ad));
-        *ad = (CAdapt){ fn, ll_fn, arena_strdup(cg->arena, tname), count++, NULL };
+        *ad = (CAdapt){ fn, ll_fn, arena_strdup(cg->arena, tname), esym, is_cb_export, count++, NULL };
         *tail = ad;
         tail = &ad->next;
     }
@@ -637,10 +718,22 @@ int wky_mir_emit_c_abi(MirCodegen *cg, char *err_buf, size_t err_cap) {
             char *cname = arena_alloc(cg->arena, len + 1);
             memcpy(cname, nm, len);
             cname[len] = '\0';
-            LLVMValueRef entry = LLVMGetNamedFunction(cg->mod, cname);
+            int is_cbe = (LLVMGetStringAttributeAtIndex(p, LLVMAttributeFunctionIndex, "wky.cb_export", 13) != NULL);
+            const char *target_sym = cname;
+            if (is_cbe) {
+                size_t elen = strlen(cname) + sizeof("__wky_c_cb_export_");
+                char *ebuf = arena_alloc(cg->arena, elen);
+                snprintf(ebuf, elen, "__wky_c_cb_export_%s", cname);
+                target_sym = ebuf;
+            }
+            LLVMValueRef entry = LLVMGetNamedFunction(cg->mod, target_sym);
             if (!entry) {
-                snprintf(err_buf, err_cap, "C ABI bridge: missing callback entry '%s'", cname);
+                snprintf(err_buf, err_cap, "C ABI bridge: missing callback entry '%s'", target_sym);
                 return 0;
+            }
+            if (is_cbe) {
+                LLVMSetVisibility(entry, LLVMDefaultVisibility);
+                LLVMSetLinkage(entry, LLVMInternalLinkage);
             }
             LLVMReplaceAllUsesWith(p, entry);
             LLVMDeleteFunction(p);
@@ -690,6 +783,33 @@ int wky_mir_emit_c_abi(MirCodegen *cg, char *err_buf, size_t err_cap) {
             else LLVMBuildRetVoid(b);
             LLVMDisposeBuilder(b);
             LLVMSetLinkage(e->tramp_fn, LLVMInternalLinkage);
+        }
+        if (e->tramp_sret_fn && h && LLVMCountBasicBlocks(h)) {
+            unsigned ac = e->type->cb_param_count;
+            unsigned slots = 2u + ac;
+            LLVMTypeRef *sps = arena_alloc(cg->arena, sizeof(*sps) * slots);
+            LLVMValueRef *sas = arena_alloc(cg->arena, sizeof(*sas) * slots);
+            for (unsigned i = 0; i < slots; ++i) sps[i] = cg->ptr_ty;
+            LLVMTypeRef hty = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), sps, slots, 0);
+            LLVMBuilderRef b = LLVMCreateBuilderInContext(cg->ctx);
+            LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(cg->ctx, e->tramp_sret_fn, "entry"));
+            sas[0] = LLVMGetParam(e->tramp_sret_fn, 0);
+            sas[1] = LLVMGetParam(e->tramp_sret_fn, 1);
+            for (unsigned i = 0; i < ac; ++i) {
+                LLVMValueRef v = LLVMGetParam(e->tramp_sret_fn, 2u + i);
+                if (cb_param_by_ptr(cg, &e->type->cb_params[i])) {
+                    sas[2u + i] = v;
+                } else {
+                    LLVMValueRef aslot = LLVMBuildAlloca(b, slot_ty(LLVMTypeOf(v)), "cb_arg");
+                    LLVMSetAlignment(aslot, abi_slot_align(cg, e->type->cb_params[i].type));
+                    write_slot(b, v, aslot);
+                    sas[2u + i] = aslot;
+                }
+            }
+            LLVMBuildCall2(b, hty, h, sas, slots, "");
+            LLVMBuildRetVoid(b);
+            LLVMDisposeBuilder(b);
+            LLVMSetLinkage(e->tramp_sret_fn, LLVMInternalLinkage);
         }
     }
     return 1;

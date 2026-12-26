@@ -492,6 +492,32 @@ int pass_by_ptr(const MirType *t, MirAccessMode mode) {
             ((mode == MIR_MODE_READ || mode == MIR_MODE_COPY) && t->kind == MIR_TY_ARRAY));
 }
 
+int wky_cg_return_via_sret_type(MirCodegen *cg, const MirType *ret_type,
+                                int is_extern, int is_c_abi, const char *name) {
+    if (!ret_type || ret_type->kind == MIR_TY_VOID) return 0;
+    if (is_extern || is_c_abi) return 0;
+    if (name && (!strcmp(name, "main") || !strcmp(name, "__wky_globals_init"))) return 0;
+    LLVMTypeRef rt = wky_cg_lower_type(cg, ret_type);
+    LLVMTypeKind k = LLVMGetTypeKind(rt);
+    if (k != LLVMStructTypeKind && k != LLVMArrayTypeKind) return 0;
+    return LLVMABISizeOfType(cg->target_data, rt) > 64;
+}
+
+int wky_cg_return_via_sret(MirCodegen *cg, const MirFunc *fn) {
+    if (!fn) return 0;
+    return wky_cg_return_via_sret_type(cg, fn->ret_type, fn->is_extern, fn->is_c_abi, fn->name);
+}
+
+int wky_cg_pass_by_ptr(MirCodegen *cg, const MirType *t, MirAccessMode mode) {
+    if (pass_by_ptr(t, mode)) return 1;
+    if (cg && t && mode == MIR_MODE_COPY && t->kind == MIR_TY_STRUCT) {
+        LLVMTypeRef lt = wky_cg_lower_type(cg, t);
+        if (LLVMGetTypeKind(lt) == LLVMStructTypeKind && type_byte_size(cg, lt) > 64)
+            return 1;
+    }
+    return 0;
+}
+
 uint64_t type_byte_size(MirCodegen *cg, LLVMTypeRef ty) {
     if (LLVMGetTypeKind(ty) == LLVMVoidTypeKind) return 1;
     uint64_t sz = LLVMABISizeOfType(cg->target_data, ty);
