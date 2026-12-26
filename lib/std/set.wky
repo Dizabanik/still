@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+import std.map;
+
+pub unique struct Set<T> {
+    StdIndex index;
+    i64 reserved;
+    i64 count;
+}
+
+impl<T> Set<T> {
+    pub fn Set<T> new() { return Set<T>{index: StdIndex.empty(), reserved: 0, count: 0}; }
+
+    pub fn i64 len(self) { return self.count; }
+    pub fn bool empty(self) { return self.count == 0; }
+
+    pub fn result<bool, CollectionErr> reserve(self*, i64 entries) {
+        if (entries < 0) { return err(CollectionErr.SizeOverflow); }
+        i32 status = self.index.reserve((u64)entries);
+        if (status != 0) { return err(std_index_error(status)); }
+        if (entries > self.reserved) { self.reserved = entries; }
+        return ok(true);
+    }
+
+    pub fn result<bool, CollectionErr> insert(self*, T key) {
+        CollectionKey encoded = collection_key(key);
+        if (!self.index.live()) {
+            unsafe {
+                void* raw = 0;
+                i32 status = wky_std_hash_index_new(encoded.kind, (u64)self.reserved, &raw);
+                if (status != 0) { return err(std_index_error(status)); }
+                self.index = StdIndex.adopt(raw);
+            }
+        }
+        if (self.index.find(encoded) >= 0) { return ok(false); }
+        i32 status = self.index.put(encoded, 0);
+        if (status != 0) { return err(std_index_error(status)); }
+        self.count += 1;
+        return ok(true);
+    }
+
+    pub fn bool contains(self, T key) {
+        return self.index.find(collection_key(key)) >= 0;
+    }
+
+    pub fn bool remove(self*, T key) {
+        if (!self.index.remove(collection_key(key))) { return false; }
+        self.count -= 1;
+        return true;
+    }
+
+    pub fn result<bool, CollectionErr> next(self, mut CollectionCursor cursor, mut []u8 scratch) {
+        i64 slot = try(self.index.next(mut cursor, mut scratch));
+        return ok(slot >= 0);
+    }
+
+    pub fn void clear(self*) {
+        self.index = StdIndex.empty();
+        self.reserved = 0;
+        self.count = 0;
+    }
+}

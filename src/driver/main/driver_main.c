@@ -1,5 +1,36 @@
 #include "main_internal.h"
 
+#ifdef WKY_COLLECTIONS_LIB_FROM_BIN
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+static int collection_link_dir(char flag[PATH_MAX + 2]) {
+	char executable[PATH_MAX];
+#ifdef __APPLE__
+	uint32_t size = sizeof(executable);
+	if (_NSGetExecutablePath(executable, &size) != 0) return 0;
+#else
+	ssize_t size = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+	if (size <= 0 || (size_t)size == sizeof(executable) - 1) return 0;
+	executable[size] = '\0';
+#endif
+	char path[PATH_MAX];
+	if (!realpath(executable, path)) return 0;
+	char *slash = strrchr(path, '/');
+	if (!slash) return 0;
+	*slash = '\0';
+	char archive[PATH_MAX];
+	int n = snprintf(archive, sizeof(archive), "%s/libwky_col_alloc.a", path);
+	if (n > 0 && (size_t)n < sizeof(archive) && access(archive, R_OK) == 0) {
+		snprintf(flag, PATH_MAX + 2, "-L%s", path);
+		return 1;
+	}
+	n = snprintf(flag, PATH_MAX + 2, "-L%s/%s", path, WKY_COLLECTIONS_LIB_FROM_BIN);
+	return n > 0 && n < PATH_MAX + 2;
+}
+#endif
+
 int main(int argc, char **argv) {
 	const char *src_path = NULL;
 	const char *out_name = NULL;
@@ -1364,7 +1395,7 @@ int main(int argc, char **argv) {
 	}
 
 	const char *link_obj = obj_for_compiler ? obj_for_compiler : "output.o";
-	char *eff_flags[argc + 4];
+	char *eff_flags[argc + 8];
 	int eff_flag_count = link_flag_count;
 	for (int fi = 0; fi < link_flag_count; ++fi) eff_flags[fi] = link_flags[fi];
 	char torch_L[512], torch_rpath[512];
@@ -1383,6 +1414,21 @@ int main(int argc, char **argv) {
 		return 1;
 #endif
 	}
+#ifdef WKY_COLLECTIONS_LIB_FROM_BIN
+	char collections_L[PATH_MAX + 2];
+	int uses_hash_index = mir_find_func(mir, "wky_std_hash_index_new") != NULL;
+	int uses_ordered_index = mir_find_func(mir, "wky_std_ordered_index_new") != NULL;
+	if (!archive && (uses_hash_index || uses_ordered_index ||
+	                 mir_find_func(mir, "wky_std_float_key"))) {
+		if (collection_link_dir(collections_L)) eff_flags[eff_flag_count++] = collections_L;
+		if (uses_hash_index) eff_flags[eff_flag_count++] = "-lwky_kama";
+		if (uses_ordered_index) {
+			eff_flags[eff_flag_count++] = "-lwky_absl";
+			link_cxx = 1;
+		}
+		eff_flags[eff_flag_count++] = "-lwky_col_alloc";
+	}
+#endif
 	int rc = archive ? archive_object(link_obj,out_name) :
         link_object(link_obj,out_name,enable_lto,pgo_gen!=NULL,target_triple,
                     link_inputs,link_input_count,eff_flags,eff_flag_count,link_cxx,shared);

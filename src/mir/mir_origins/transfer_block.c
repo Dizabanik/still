@@ -119,7 +119,9 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     uint32_t root = in->src_path.root_local;
                     const MirType *base = fn->locals[root].type;
                     const MirType *source = mir_resolve_path_type(m, fn, &in->src_path);
-                    if (!carried.count || (!env->ref_origin[root].count &&
+                    const MirType *dst = fn->locals[in->dst_local].type;
+                    int option_payload = in->op == MIR_OP_LOAN_READ && dst && dst->kind == MIR_TY_OPTION;
+                    if (option_payload || !carried.count || (!env->ref_origin[root].count &&
                         ((base && base->kind == MIR_TY_VEC) || (source && source->kind == MIR_TY_VEC)))) {
                         MirOrigin o = {
                             .root_local = in->src_path.root_local,
@@ -452,8 +454,11 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     MirOriginSet src_os;
                     collect_combined_origins(arena, env, src_arg->path.root_local, &src_os);
                     const MirType *storage = mir_resolve_path_type(m, fn, &src_arg->path);
-                    if (src_os.count == 0 || (storage && storage->kind == MIR_TY_VEC &&
-                                              !env->ref_origin[src_arg->path.root_local].count)) {
+                    // A consumed argument can carry borrows, but its caller-side
+                    // storage is not borrowed by the value moved into the callee.
+                    if (callee->params[hd->src_param].mode != MIR_MODE_TAKE &&
+                        (src_os.count == 0 || (storage && storage->kind == MIR_TY_VEC &&
+                                               !env->ref_origin[src_arg->path.root_local].count))) {
                         MirOrigin o = {
                             .root_local = src_arg->path.root_local,
                             .access = MIR_ORIGIN_READ,
@@ -478,8 +483,10 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             collect_combined_origins(arena, env, pa->path.root_local, &arg_os);
                             mir_origin_set_union(arena, &ret_os, &arg_os);
                             const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
+                            // An owner can contain borrowed elements and also be
+                            // the backing allocation for the returned view.
                             if (ret_is_alloc || !arg_os.count ||
-                                (storage && storage->kind == MIR_TY_VEC &&
+                                (mir_type_contains_owner(m, storage) &&
                                  !env->ref_origin[pa->path.root_local].count)) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
@@ -499,7 +506,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             collect_combined_origins(arena, env, pa->path.root_local, &arg_os);
                             mir_origin_set_union(arena, &ret_os, &arg_os);
                             const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
-                            if (!arg_os.count || (storage && storage->kind == MIR_TY_VEC &&
+                            if (!arg_os.count || (mir_type_contains_owner(m, storage) &&
                                                   !env->ref_origin[pa->path.root_local].count)) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,

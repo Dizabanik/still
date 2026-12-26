@@ -361,6 +361,17 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     for (ASTNode *arg = node->data.func.args; arg; arg = arg->next, ++pi) {
         MirType *pt = ptypes[pi];
         MirAccessMode mode = param_access_mode(m, arg, pt);
+        if (mode == MIR_MODE_COPY && pt->kind == MIR_TY_STRUCT && !fn->is_c_abi &&
+            node->data.func.has_explicit_from && mir_type_is_view(m, fn->ret_type)) {
+            // A returned view may point into the record itself. Passing this
+            // dependency by value would leave the view pointing into the callee.
+            for (int i = 0; i < node->data.func.from_dep_count; ++i) {
+                if ((uint32_t)node->data.func.from_deps[i].param_index == pi) {
+                    mode = MIR_MODE_READ;
+                    break;
+                }
+            }
+        }
         m->cur_build_col = arg->column > 0 ? (uint32_t)arg->column : 1u;
         uint32_t plid = mir_add_local(m, fn, arg->data.var_decl.name, pt, 1, mode, (int)resolve_src_line(arg->line));
         if (arg->data_type && arg->data_type->refinement_name) {

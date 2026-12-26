@@ -747,7 +747,20 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     const MirType *sty = NULL;
                     LLVMValueRef src_addr = resolve_path_addr_ex(cg, fn, slots, &in->src_path, &sty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
                     const MirType *dmt = fn->locals[in->dst_local].type;
-                    if (fn->locals[in->dst_local].is_ref_slot) {
+                    if (in->op == MIR_OP_LOAN_READ && sty && sty->kind == MIR_TY_OPTION &&
+                        dmt && dmt->kind == MIR_TY_OPTION) {
+                        LLVMTypeRef src_ty = wky_cg_lower_type(cg, sty);
+                        LLVMTypeRef opt_ty = wky_cg_lower_type(cg, dmt);
+                        LLVMValueRef tag_ptr = LLVMBuildStructGEP2(cg->builder, src_ty, src_addr, 0, "opt_tag");
+                        LLVMValueRef tag = LLVMBuildLoad2(cg->builder, cg->i1_ty, tag_ptr, "opt_present");
+                        LLVMValueRef payload = LLVMBuildStructGEP2(cg->builder, src_ty, src_addr, 1, "opt_payload");
+                        LLVMValueRef borrowed = LLVMBuildSelect(cg->builder, tag, payload,
+                                                                LLVMConstNull(cg->ptr_ty), "opt_borrow");
+                        LLVMValueRef result = LLVMConstNull(opt_ty);
+                        result = LLVMBuildInsertValue(cg->builder, result, tag, 0, "with_tag");
+                        result = LLVMBuildInsertValue(cg->builder, result, borrowed, 1, "with_borrow");
+                        LLVMBuildStore(cg->builder, result, slots[in->dst_local]);
+                    } else if (fn->locals[in->dst_local].is_ref_slot) {
                         if (sty && sty->kind == MIR_TY_RAW_PTR && (!dmt || dmt->kind != MIR_TY_RAW_PTR)) {
                             LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, src_addr, "entry_p");
                             emit_trap_if(cg, ll_fn, LLVMBuildIsNull(cg->builder, p, "entry_null"));

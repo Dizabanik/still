@@ -1031,6 +1031,24 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return dst;
         }
+        if (cname && !strcmp(cname, "std_option_payload_ref")) {
+            MirPath path;
+            MirType *type = NULL;
+            if (n->data.call.args && !n->data.call.args->next && lower_path(ctx, n->data.call.args, &path))
+                type = mir_path_type(ctx, &path);
+            if (!type || type->kind != MIR_TY_OPTION || !type->inner || type->inner->kind == MIR_TY_VOID) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "std_option_payload_ref requires an addressable option with a payload");
+                return MIR_NO_LOCAL;
+            }
+            MirType *ref = mir_type_view_ref(ctx->mod, MIR_ORIGIN_READ, type->inner);
+            uint32_t dst = new_temp(ctx, mir_type_option(ctx->mod, ref), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_READ, .line = line, .dst_local = dst,
+                .has_src_path = 1, .src_path = path
+            });
+            return dst;
+        }
         if (cname && !strcmp(cname, "std_require_copyable_elements")) {
             MirPath path;
             const MirType *type = NULL;

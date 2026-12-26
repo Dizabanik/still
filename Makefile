@@ -42,8 +42,10 @@ $(BUILD_DIR)/wky_runtime_bc.h: src/runtime/wky_runtime.c scripts/embed_runtime.p
 	python3 scripts/embed_runtime.py --clang "$(LLVM_BINDIR)/clang" --source $< --output $@ --symbol wky_runtime_bc $(RUNTIME_CPU_FLAGS)
 
 $(BUILD_DIR)/src/backend/mir_to_llvm/types_layout.o $(BUILD_DIR)/src/backend/mir_to_llvm/paths_and_ops.o $(BUILD_DIR)/src/backend/mir_to_llvm/entry_wrappers.o $(BUILD_DIR)/src/backend/mir_to_llvm/lower_func_body.o $(BUILD_DIR)/src/backend/mir_to_llvm/module_link.o: $(BUILD_DIR)/wky_runtime_bc.h
-$(BUILD_DIR)/wky_stdlib.h: scripts/embed_whisky.py lib/std/vec.wky lib/std/algo.wky
-	python3 scripts/embed_whisky.py $@ lib/std/vec.wky lib/std/algo.wky
+STD_EMBED_SOURCES := lib/std/vec.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky \
+	lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky
+$(BUILD_DIR)/wky_stdlib.h: scripts/embed_whisky.py $(STD_EMBED_SOURCES)
+	python3 scripts/embed_whisky.py $@ $(STD_EMBED_SOURCES)
 
 $(BUILD_DIR)/src/driver/imports.o: $(BUILD_DIR)/wky_stdlib.h
 $(OBJS): VERSION

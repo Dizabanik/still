@@ -38,10 +38,14 @@ if(STILL_NATIVE_CPU)
 endif()
 set(IO_HEADER ${CMAKE_BINARY_DIR}/generated/wky_runtime_bc.h)
 set(STD_HEADER ${CMAKE_BINARY_DIR}/generated/wky_stdlib.h)
+set(STD_EMBED_SOURCES
+    lib/std/vec.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky
+    lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky)
 add_custom_command(OUTPUT ${STD_HEADER}
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_whisky.py
-        ${STD_HEADER} ${CMAKE_SOURCE_DIR}/lib/std/vec.wky ${CMAKE_SOURCE_DIR}/lib/std/algo.wky
-    DEPENDS scripts/embed_whisky.py lib/std/vec.wky lib/std/algo.wky
+        ${STD_HEADER} ${STD_EMBED_SOURCES}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    DEPENDS scripts/embed_whisky.py ${STD_EMBED_SOURCES}
     VERBATIM)
 add_custom_command(OUTPUT ${IO_HEADER}
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_runtime.py
@@ -111,7 +115,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/abseil-cpp/absl/container
 endif()
 
 # Neutral C11 allocator context shared by both Kama (C) and Abseil (C++) adapters.
-add_library(wky_col_alloc STATIC src/runtime/wky_col_alloc.c)
+add_library(wky_col_alloc STATIC src/runtime/wky_col_alloc.c src/runtime/wky_collection_index.c)
 target_include_directories(wky_col_alloc PUBLIC src/runtime)
 set_target_properties(wky_col_alloc PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(wky_col_alloc PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
@@ -155,6 +159,7 @@ endif()
 
 # Kama C11 adapters — strictly compiled with the C compiler as independent archive members.
 add_library(wky_kama STATIC
+    src/runtime/wky_kama_index.c
     src/runtime/wky_kama_u64_map.c
     src/runtime/wky_kama_u64_set.c
     src/runtime/wky_kama_bytes_map.c
@@ -172,6 +177,7 @@ endif()
 
 # Abseil C++17 adapters — ONLY these .cc units use the C++ compiler, as independent archive members.
 add_library(wky_absl STATIC
+    src/runtime/wky_absl_index.cc
     src/runtime/wky_absl_btree_map.cc
     src/runtime/wky_absl_btree_set.cc
     src/runtime/wky_absl_inlined_vec.cc
@@ -188,6 +194,10 @@ if(STILL_NATIVE_CPU)
 endif()
 
 install(TARGETS wky_col_alloc wky_fs_posix wky_sys_posix wky_net_posix wky_concurrency wky_kama wky_absl ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+file(RELATIVE_PATH WKY_COLLECTIONS_LIB_FROM_BIN "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+target_compile_definitions(still PRIVATE
+    WKY_COLLECTIONS_LIB_FROM_BIN="${WKY_COLLECTIONS_LIB_FROM_BIN}")
+add_dependencies(still wky_kama wky_absl)
 
 option(STILL_WITH_TORCH "Build optional LibTorch C ABI runtime library (wky_torch)" ON)
 set(WKY_TORCH_AVAILABLE 0)
@@ -298,7 +308,7 @@ install(FILES third_party/abseil-cpp/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES
     lib/std/text.wky lib/std/fs.wky lib/std/fs_cap.wky lib/std/io.wky lib/std/path.wky
-    lib/std/json.wky lib/std/math.wky lib/std/vec.wky lib/std/algo.wky
+    lib/std/json.wky lib/std/math.wky ${STD_EMBED_SOURCES}
     lib/std/time.wky lib/std/random.wky lib/std/encoding.wky lib/std/os.wky
     lib/std/process.wky lib/std/log.wky lib/std/sync.wky lib/std/thread.wky
     lib/std/net.wky lib/std/http.wky
@@ -331,6 +341,9 @@ add_executable(still_debug EXCLUDE_FROM_ALL
 target_include_directories(still_debug PRIVATE ${CMAKE_BINARY_DIR}/generated include src timbr)
 target_compile_options(still_debug PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS} -g -O0)
 target_compile_definitions(still_debug PRIVATE STILL_DEBUG=1 STILL_VERSION="${STILL_VERSION}")
+target_compile_definitions(still_debug PRIVATE
+    WKY_COLLECTIONS_LIB_FROM_BIN="${WKY_COLLECTIONS_LIB_FROM_BIN}")
+add_dependencies(still_debug wky_kama wky_absl)
 target_link_libraries(still_debug PRIVATE ${LLVM_LIBS} m)
 set_target_properties(still_debug PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}")
 

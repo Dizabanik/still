@@ -112,6 +112,110 @@ the heap-free sorts must also satisfy the allocation checks.
 
 [Benchmark the standard library](../../bench/README.md#standard-library-benchmarks)
 
+## Maps and sets
+
+| Import | Type | Use |
+| --- | --- | --- |
+| `std.map` | `Map<K, V>` | Hash lookup, insertion and removal by key. |
+| `std.set` | `Set<T>` | Hash-based membership and deduplication. |
+| `std.ordered_map` | `OrderedMap<K, V>` | Ordered traversal and lower-bound lookup. |
+| `std.ordered_set` | `OrderedSet<T>` | Membership and traversal in key order. |
+
+`new()` creates an empty container. `insert` is fallible and returns
+`Ok(true)` for a new key. In a map, `Ok(false)` means it replaced the
+value. In a set it means the key was already present. Hash containers
+accept `reserve(n)` to reduce growth work before a batch of insertions.
+An allocation failure during an Abseil B-tree split terminates the
+process because the tree cannot safely continue after a partial split.
+
+```wky
+import std.map;
+
+struct JobKey { i32 id; }
+struct Job { i32 priority; bool ready; }
+
+pub fn CollectionKey collection_key(JobKey key) {
+    return collection_key(key.id);
+}
+
+fn result<i32, CollectionErr> priority() {
+    Map<JobKey, Job> jobs = Map<JobKey, Job>.new();
+    try(jobs.insert(JobKey{id: 7}, Job{priority: 42, ready: true}));
+    return match jobs.get(JobKey{id: 7}) {
+        Some(job) => ok(job.priority),
+        None => ok(0),
+    };
+}
+```
+
+`get` and `lower_bound` return read-only borrows of values already in
+the map. Use the borrow before the next mutation of the map. A map
+takes ownership of the value passed to `insert`, including on a failed
+insertion. Use `take_value` to remove and recover the value. Replacement,
+`remove`, `clear` and scope exit drop values still in the map.
+
+### Key identity
+
+Integer and boolean keys use a machine-word representation. Floating-point
+keys treat the two signed zeros as equal and group NaNs after positive
+infinity. String and read-only byte-slice keys compare by bytes, including
+embedded zeros. The backend copies byte keys at insertion, so the caller
+can reuse the original buffer. Kama supplies hash indexes. Abseil B-trees
+supply ordered indexes.
+
+For byte keys, Kama uses the hash to find candidate entries. A candidate
+matches only when its byte length and contents match the lookup key.
+Strings with the same hash can therefore be separate keys.
+
+For a custom type, add a `collection_key` overload that projects the fields
+that define its identity. The projection must return the same representation
+kind for every key of that type. Equal projections identify the same entry.
+Encode every field that participates in equality. A hash digest used as the
+projection can merge distinct records before Kama compares their keys.
+An ordered container compares word projections numerically and byte
+projections lexicographically.
+
+```wky
+import std.map;
+
+struct AssetKey {
+    [128]u8 identity;
+    [256]u8 metadata;
+}
+
+pub fn CollectionKey collection_key(AssetKey key) from(key) {
+    return collection_key(key.identity[0..128]);
+}
+```
+
+`identity` is a fixed-size array stored inside the record.
+`key.identity[0..128]` borrows all 128 bytes, and `from(key)` tells Still
+that the returned `CollectionKey` borrows from the input record. The
+record must stay alive while the projection is in use. When a hash map
+inserts a new key, Kama copies those bytes into the table. Two
+`AssetKey` values with identical `identity` bytes refer to the same entry
+even if their `metadata` differs.
+
+### Traverse an index
+
+Create a `CollectionCursor.new()` and pass it with a writable byte buffer
+to `next`. A map returns `Ok(Some(value))` or `Ok(None)`; a set returns
+`Ok(true)` or `Ok(false)`. Inspect the current key projection with
+`cursor.word_key()`, `cursor.signed_key()` for a signed integer, or the
+first `cursor.byte_len()` bytes of the buffer when `cursor.is_byte_key()`
+is true. The cursor reports the projected key when a custom type defines
+its identity this way.
+
+If `next` returns `BufferTooSmall`, use `cursor.required_bytes()` to
+grow the buffer and retry. Preserve its previous key bytes when growing
+the buffer for an ordered cursor. Start a new cursor after a mutation.
+Hash traversal order is unspecified.
+
+The CMake build and install link the required collection archives for
+ordinary executable builds. When linking emitted objects separately, use
+`-lwky_kama` for hash containers or `-lwky_absl` and a C++ linker for
+ordered containers, followed by `-lwky_col_alloc`.
+
 ## Containers with an explicit allocator
 
 Choose the source modules in [`lib/collections`](../../lib/collections)
@@ -127,8 +231,8 @@ failures. Use the matching destroy operation with the context.
 | Next item by priority | `pqueue.wky` |
 | Vector storage supplied through a provider | `vec_in.wky` |
 | Small sequences that may spill to larger storage | `small_vec.wky` |
-| Hash lookups for supported keys | `map.wky` and `set.wky` |
-| Ordered iteration and range lookup | `ordered_map.wky` and `ordered_set.wky` |
+| Hash lookups through the explicit allocator | `map.wky` and `set.wky` |
+| Ordering through the explicit allocator | `ordered_map.wky` and `ordered_set.wky` |
 
 The example below inserts and reads one entry. Use the same context
 for each operation that can allocate or free storage. The two zeros in

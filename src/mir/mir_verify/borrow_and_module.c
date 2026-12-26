@@ -31,6 +31,14 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
         if (src && takes_unaligned_packed_address(m, fn, &in->src_path))
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
                          "packed field cannot supply an aligned pointer", NULL);
+        if (in->op == MIR_OP_LOAN_READ && dst && dst->kind == MIR_TY_OPTION) {
+            const MirType *ref = dst->inner;
+            if (!src || src->kind != MIR_TY_OPTION || !ref || ref->kind != MIR_TY_VIEW_REF ||
+                ref->access != MIR_ORIGIN_READ || !mir_types_equal(ref->inner, src->inner))
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                             "option payload borrow must be a read-only reference of the payload type", NULL);
+            return;
+        }
         if (!is_borrow_type(dst) || !src) return;
         const MirType *container = src;
         if (src->kind == MIR_TY_VIEW_REF && dst->kind == MIR_TY_VIEW_SLICE)

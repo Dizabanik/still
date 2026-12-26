@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+import std.collection_index;
+
+extern "c" fn i32 wky_std_ordered_index_new(i32 kind, void** index);
+
+pub unique struct OrderedMap<K, V> {
+    StdIndex index;
+    StdMapValues<V> values;
+}
+
+impl<K, V> OrderedMap<K, V> {
+    pub fn OrderedMap<K, V> new() {
+        return OrderedMap<K, V>{index: StdIndex.empty(), values: StdMapValues<V>.new()};
+    }
+
+    pub fn i64 len(self) { return self.values.len(); }
+    pub fn bool empty(self) { return self.values.len() == 0; }
+
+    pub fn result<bool, CollectionErr> insert(self*, K key, take V value) holds(self <- value) {
+        CollectionKey encoded = collection_key(key);
+        if (!self.index.live()) {
+            unsafe {
+                void* raw = 0;
+                i32 status = wky_std_ordered_index_new(encoded.kind, &raw);
+                if (status != 0) { return err(std_index_error(status)); }
+                self.index = StdIndex.adopt(raw);
+            }
+        }
+        return self.values.insert(mut self.index, encoded, take value);
+    }
+
+    pub fn option<ref<V>> get(self, K key) from(self) {
+        return self.values.at(self.index.find(collection_key(key)));
+    }
+
+    pub fn option<ref<V>> lower_bound(self, K minimum) from(self) {
+        return self.values.at(self.index.lower_bound(collection_key(minimum)));
+    }
+
+    pub fn bool contains(self, K key) {
+        return self.index.find(collection_key(key)) >= 0;
+    }
+
+    pub fn option<V> take_value(self*, K key) from(self) {
+        return std_map_take(mut self.values, mut self.index, collection_key(key));
+    }
+
+    pub fn bool remove(self*, K key) {
+        return self.values.remove(mut self.index, collection_key(key));
+    }
+
+    pub fn result<option<ref<V>>, CollectionErr> next(self, mut CollectionCursor cursor, mut []u8 scratch) from(self) {
+        i64 slot = try(self.index.next(mut cursor, mut scratch));
+        return ok(self.values.at(slot));
+    }
+
+    pub fn void clear(self*) {
+        self.index = StdIndex.empty();
+        self.values = StdMapValues<V>.new();
+    }
+}
