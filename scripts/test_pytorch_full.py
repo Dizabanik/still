@@ -695,6 +695,25 @@ fn i32 main() {{
 
 
 def test_optims_schedulers_and_amp(still, tmp):
+    optimizer_refs = {}
+    x = torch.ones(2, 4)
+    for name, optimizer, lr in (
+        ("rmsprop", torch.optim.RMSprop, 0.05),
+        ("adagrad", torch.optim.Adagrad, 0.1),
+    ):
+        model = nn.Linear(4, 1, bias=False)
+        # At this starting weight, the first update overshoots the minimum.
+        nn.init.constant_(model.weight, 0.025)
+        opt = optimizer(model.parameters(), lr=lr)
+        losses = []
+        for _ in range(2):
+            opt.zero_grad()
+            loss = model(x).pow(2).sum()
+            losses.append(loss.item())
+            loss.backward()
+            opt.step()
+        optimizer_refs[name] = (losses, model.weight.detach().flatten().tolist())
+
     # Compute PyTorch reference LR schedule curves
     def _ref_lrs(factory, steps):
         m = nn.Linear(2, 2)
@@ -720,9 +739,11 @@ import torch.optim.lr_scheduler as sched;
 import torch.amp as amp;
 
 fn i32 main() {
-    auto m1 = nn.Linear(4, 1);
-    auto m2 = nn.Linear(4, 1);
+    auto m1 = nn.Linear(4, 1, bias: false);
+    auto m2 = nn.Linear(4, 1, bias: false);
     auto m3 = nn.Linear(4, 1);
+    nn.init.constant_(m1.weight, 0.025);
+    nn.init.constant_(m2.weight, 0.025);
     auto x = torch.ones(2, 4);
     auto opt_r = optim.RMSprop(m1, lr: 0.05);
     auto opt_a = optim.Adagrad(m2, lr: 0.1);
@@ -731,9 +752,14 @@ fn i32 main() {
     auto l1r = opt_r.step { m1(x).pow(2.0).sum() }.item();
     auto l0a = opt_a.step { m2(x).pow(2.0).sum() }.item();
     auto l1a = opt_a.step { m2(x).pow(2.0).sum() }.item();
+    println("rmsprop_loss={l0r},{l1r}");
+    println("adagrad_loss={l0a},{l1a}");
+    for (i in 0..4) {
+        println("rmsprop_weight_{i}={m1.weight[0][i].item()}");
+        println("adagrad_weight_{i}={m2.weight[0][i].item()}");
+    }
     opt_l.set_lr(0.02);
-    auto lbfgs_lr = opt_l.get_lr();
-    println("opt={l1r < l0r},{l1a < l0a},{lbfgs_lr}");
+    println("lbfgs_lr={opt_l.get_lr()}");
 
     auto s1 = sched.StepLR(optim.SGD(nn.Linear(2, 2), lr: 0.1), step_size: 2, gamma: 0.5);
     s1.step(); s1.step(); s1.step(); s1.step();
@@ -777,8 +803,13 @@ fn i32 main() {
 """
     out = _compile_and_run(still, code, tmp, "pt_full_opt_sched_amp")
     kv = _kv(out)
-    o1, o2, olr = kv["opt"].split(",")
-    assert o1 == "true" and o2 == "true" and abs(float(olr) - 0.02) < 1e-6, kv["opt"]
+    for name, (losses, weights) in optimizer_refs.items():
+        loss0, loss1 = map(float, kv[f"{name}_loss"].split(","))
+        _assert_close(loss0, losses[0], 1e-5, f"{name} initial loss")
+        _assert_close(loss1, losses[1], 1e-5, f"{name} loss after one step")
+        for i, weight in enumerate(weights):
+            _assert_close(kv[f"{name}_weight_{i}"], weight, 1e-6, f"{name} final weight {i}")
+    _assert_close(kv["lbfgs_lr"], 0.02, 1e-6, "LBFGS learning rate")
     lrs = list(map(float, kv["lr"].split(",")))
     for g, r, nm in zip(lrs, [step_ref, ms_ref, exp_ref, cos_ref, lin_ref, 0.05],
                         ["StepLR", "MultiStepLR", "ExpLR", "Cosine", "Linear", "Plateau"]):
