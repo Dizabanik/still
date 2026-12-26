@@ -261,7 +261,9 @@ uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn) {
 
 const char *find_unknown_alloc_effect(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return NULL;
-    if (fn->assurance.has_unverified_ffi) return fn->name;
+    if (fn->assurance.has_unverified_ffi &&
+        !(fn->assurance.is_trusted_extern && fn->assurance.is_noalloc))
+        return fn->name;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *block = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < block->inst_count; ++ii) {
@@ -690,10 +692,10 @@ int check_struct_laws(const MirModule *m, MirDiagList *diags) {
                              "view struct cannot contain `mut` borrowed fields (views are strictly read-only)",
                              "store immutable slices/refs or indices instead");
             }
-            /* Secret ABI segregation: forbid mixing Secret<T> inside public / @c_layout structs. */
+            /* Secret ABI segregation: forbid mixing secret<T> inside public / @c_layout structs. */
             if (s->is_c_layout && type_has_secret(ft, 0)) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, 0, s->name,
-                             "Secret<T> fields cannot be mixed into @c_layout public ABI structs",
+                             "secret<T> fields cannot be mixed into @c_layout public ABI structs",
                              "segregate secret state into a dedicated private struct");
             }
         }

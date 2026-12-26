@@ -4,7 +4,7 @@
 Covers:
   1. No detached threads (`go` outside `tasks { ... }` / `parallel { ... }` rejected)
   2. Sibling task disjointness (overlapping mut/mut & mut/read rejected; disjoint mut ok)
-  3. Send/freeze hygiene (Shared<T>, transitive Shared<T>, non-empty origin views rejected)
+  3. Send/freeze hygiene (shared<T>, transitive shared<T>, non-empty origin views rejected)
   4. Lock scope safety (no blocking/channel/task/cancel/indirect callback under lock,
      direct or transitive; no escaping locked view on release, return, send, or spawn)
   5. Blocking ops rejected inside explicit `@total` / `@boundary @total`
@@ -17,7 +17,7 @@ Covers:
      - structured `tasks { go ... }` with channel send/recv & `defer` cleanup on cancellation
      - `WkyTaskScope` + `WkyChan` cancellation waking blocked recv (`WKY_CHAN_CANCELLED`)
      - mutex poisoning (`wky_shard_poison`, `wky_rt_lock_poison`, trap on `wky_rt_lock_acquire`)
-     - `freeze(...)` producing immutable `AtomicShared<T>` readable across OS threads
+     - `freeze(...)` producing immutable `atomic_shared<T>` readable across OS threads
 """
 import os
 import shutil
@@ -59,7 +59,7 @@ fn void bump(mut u64 dst, u64 delta) {
 
 @effects(sync, alloc)
 pub fn void run_ok(mut u64 a, mut u64 b, take Cfg c) {
-    AtomicShared<Cfg> fc = freeze(c);
+    atomic_shared<Cfg> fc = freeze(c);
     parallel {
         bump(mut a, 10);
         bump(mut b, 20);
@@ -109,8 +109,8 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     # 3. Non-Send / borrowed views in tasks and freeze
     expect_fail(
         td, "spawn_shared", ["--check-mir"],
-        "fn void w(take Shared<u64> rc) {}\n"
-        "@effects(sync) pub fn void f(take Shared<u64> rc) { tasks { go w(take rc); } }\n",
+        "fn void w(take shared<u64> rc) {}\n"
+        "@effects(sync) pub fn void f(take shared<u64> rc) { tasks { go w(take rc); } }\n",
         "non-Send type",
     )
     expect_fail(
@@ -121,18 +121,18 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     )
     expect_fail(
         td, "freeze_shared", ["--check-mir"],
-        "@effects(alloc) pub fn void f(take Shared<u64> rc) { AtomicShared<Shared<u64>> x = freeze(rc); }\n",
+        "@effects(alloc) pub fn void f(take shared<u64> rc) { atomic_shared<shared<u64>> x = freeze(rc); }\n",
         "cannot freeze non-thread-safe type",
     )
     expect_fail(
         td, "freeze_nested_shared", ["--check-mir"],
-        "struct Bad { Shared<u64> s; u64 k; }\n"
-        "@effects(alloc) pub fn void f(take Bad b) { AtomicShared<Bad> x = freeze(b); }\n",
+        "struct Bad { shared<u64> s; u64 k; }\n"
+        "@effects(alloc) pub fn void f(take Bad b) { atomic_shared<Bad> x = freeze(b); }\n",
         "cannot freeze non-thread-safe type",
     )
     expect_fail(
         td, "freeze_view", ["--check-mir"],
-        "@effects(alloc) pub fn void f([8]u8 buf) { []u8 v = read_view(buf); AtomicShared<[]u8> x = freeze(v); }\n",
+        "@effects(alloc) pub fn void f([8]u8 buf) { []u8 v = read_view(buf); atomic_shared<[]u8> x = freeze(v); }\n",
         "cannot freeze a value carrying borrowed view origins",
     )
 

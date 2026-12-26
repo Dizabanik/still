@@ -48,7 +48,7 @@ pub fn ArenaBuf arena_buf_from_slice(u64 provider_id, mut []u8 storage) {
 @noalloc
 pub fn result<ArenaBuf, AllocErr> arena_new_child_from_buf(
     mut ArenaBuf parent, u64 child_provider_id, u64 limit_bytes, u64 align
-) {
+) from(parent) {
     AllocHandle sp = match arena_buf_alloc_aligned(mut parent, limit_bytes, 1, align) {
         Ok(h) => h,
         Err(e) => { return err(e); }
@@ -81,7 +81,7 @@ pub fn result<i32, AllocErr> arena_reclaim_child_buf(
 @noalloc
 pub fn result<AllocHandle, AllocErr> arena_buf_alloc_aligned(
     mut ArenaBuf ab, u64 count, u64 elem_size, u64 align
-) {
+) from(ab) {
     ab.stats.alloc_calls += 1;
     CursorSpan sp = match cursor_alloc_aligned(mut ab.cur, count, elem_size, align) {
         Ok(s) => s,
@@ -250,7 +250,7 @@ fn result<u64, AllocErr> arena_try_in_block(
 // blocks, cursors, and live allocations completely intact.
 pub fn result<AllocHandle, AllocErr> arena_grow_alloc(
     mut ArenaGrow a, u64 count, u64 elem_size, u64 align
-) {
+) from(a) {
     u64 size = match alloc_checked_size(count, elem_size, align) {
         Ok(s) => s,
         Err(e) => { a.stats.fail_calls += 1; return err(e); }
@@ -400,7 +400,7 @@ pub fn result<i32, AllocErr> arena_grow_destroy(take ArenaGrow a) {
 // released back to `parent` on reset_free_all / destroy.
 pub fn result<AllocHandle, AllocErr> arena_grow_alloc_in(
     mut ArenaGrow a, u64 count, u64 elem_size, u64 align, mut CountingFailAdapter parent
-) {
+) from(a) {
     u64 size = match alloc_checked_size(count, elem_size, align) {
         Ok(s) => s,
         Err(e) => { a.stats.fail_calls += 1; adapter_record_fail(mut parent); return err(e); }

@@ -59,6 +59,8 @@ LLVMValueRef emit_sat_op(MirCodegen *cg, const char *op, const MirType *dmt,
 void emit_secret_entry_barrier_with_params(MirCodegen *cg, LLVMValueRef ll_fn,
                                                   const MirFunc *fn, LLVMValueRef *param_vals);
 LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMValueRef rv);
+void emit_zero_slot(MirCodegen *cg, LLVMValueRef dst, LLVMTypeRef lt);
+void emit_copy_slot(MirCodegen *cg, LLVMValueRef dst, LLVMValueRef src, LLVMTypeRef lt);
 void emit_trap_if(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef cond);
 void emit_trap_if_site_msg(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef cond,
                                   LLVMMetadataRef site, const char *msg);

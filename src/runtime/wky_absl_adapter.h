@@ -25,6 +25,10 @@ uint64_t wky_absl_btree_map_count(const WkyAbslBtreeMap *map);
 int32_t wky_absl_btree_map_clear(WkyAbslBtreeMap *map, WkyColAllocCtx *ctx);
 int32_t wky_absl_btree_map_put(WkyAbslBtreeMap *map, WkyColAllocCtx *ctx,
                                uint64_t key, uint64_t val, int32_t *out_replaced);
+int32_t wky_absl_btree_map_entry_ptr(WkyAbslBtreeMap *map, WkyColAllocCtx *ctx,
+                                     uint64_t key, uint64_t default_val,
+                                     uint64_t **out_val_ptr, int32_t *out_inserted);
+uint64_t *wky_absl_btree_map_entry_mut(WkyAbslBtreeMap *map, uint64_t key, uint64_t default_val);
 int32_t wky_absl_btree_map_get(const WkyAbslBtreeMap *map, uint64_t key, uint64_t *out_val);
 int32_t wky_absl_btree_map_contains(const WkyAbslBtreeMap *map, uint64_t key);
 int32_t wky_absl_btree_map_delete(WkyAbslBtreeMap *map, WkyColAllocCtx *ctx, uint64_t key);

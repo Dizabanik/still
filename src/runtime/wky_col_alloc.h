@@ -35,6 +35,14 @@ int32_t wky_col_ctx_init(void *storage, size_t storage_bytes,
 WkyColAllocCtx *wky_col_ctx_create(uint64_t provider_id,
                                    uint64_t fail_at_call,
                                    uint64_t byte_budget);
+WkyColAllocCtx *wky_col_ctx_create_buffer(uint64_t provider_id,
+                                          void *base, size_t capacity);
+WkyColAllocCtx *wky_col_ctx_create_grow_arena(uint64_t provider_id,
+                                              uint64_t limit_bytes,
+                                              uint64_t initial_block_bytes);
+int32_t wky_col_ctx_arena_reset(WkyColAllocCtx *ctx, int32_t free_all);
+uint64_t wky_col_ctx_live_allocs(const WkyColAllocCtx *ctx);
+uint64_t wky_col_ctx_generation(const WkyColAllocCtx *ctx);
 void wky_col_ctx_destroy(WkyColAllocCtx *ctx);
 void wky_col_ctx_set_fault(WkyColAllocCtx *ctx,
                            uint64_t fail_at_call, uint64_t byte_budget);

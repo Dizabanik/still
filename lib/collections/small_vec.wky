@@ -21,7 +21,7 @@ pub unique struct SmallVec<T> {
     pub u64 provider_id;
 }
 
-pub fn<T> result<SmallVec<T>, MapErr> small_vec_new(mut AllocCtx ctx, T sample) {
+pub fn<T> result<SmallVec<T>, MapErr> small_vec_new(mut AllocCtx ctx, T sample) from(ctx) {
     u64 esz = (u64)sizeof(sample);
     unsafe {
         void* v = 0;

@@ -1,5 +1,32 @@
 #include "contract_check_internal.h"
 
+static int ob_needs_all_logic(const char *decls_and_defs, const Obligation *obs, uint32_t ob_count) {
+    if (strstr(decls_and_defs, " Int") || strstr(decls_and_defs, "(bv2nat ")) return 1;
+    for (uint32_t i = 0; i < ob_count; ++i) {
+        if ((obs[i].cond && (strstr(obs[i].cond, "(+ ") || strstr(obs[i].cond, "(- ") ||
+                             strstr(obs[i].cond, "(* ") || strstr(obs[i].cond, "(bv2nat "))) ||
+            (obs[i].pc && (strstr(obs[i].pc, "(+ ") || strstr(obs[i].pc, "(- ") ||
+                           strstr(obs[i].pc, "(* ") || strstr(obs[i].pc, "(bv2nat "))))
+            return 1;
+    }
+    return 0;
+}
+
+static void emit_decls_with_logic(FILE *f, const char *decls_and_defs, size_t full_len,
+                                  size_t decl_len, int tighten_bv, int force_all) {
+    if (force_all && !strncmp(decls_and_defs, "(set-logic QF_", 14)) {
+        const char *nl = strchr(decls_and_defs, '\n');
+        if (nl) {
+            size_t skip = (size_t)(nl - decls_and_defs) + 1u;
+            size_t use_len = (decl_len > 0 && decl_len <= full_len) ? decl_len : full_len;
+            fputs("(set-logic ALL)\n", f);
+            if (use_len > skip) fwrite(decls_and_defs + skip, 1, use_len - skip, f);
+            return;
+        }
+    }
+    emit_ob_decls_slice(f, decls_and_defs, full_len, decl_len, tighten_bv);
+}
+
 WkyContractStatus run_obligations_z3(Arena *arena,
                                             const MirModule *mod,
                                             const char *decls_and_defs,
@@ -14,6 +41,8 @@ WkyContractStatus run_obligations_z3(Arena *arena,
         still_sha256_hex((const unsigned char *)"trivial_ok", 10, proof_digest_out);
         return WKY_CONTRACT_OK;
     }
+    size_t full_decls_len = strlen(decls_and_defs);
+    int force_all_logic = ob_needs_all_logic(decls_and_defs, obs, ob_count);
     char *smt = NULL;
     size_t sz = 0;
     FILE *f = open_memstream(&smt, &sz);
@@ -21,7 +50,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
         snprintf(err_buf, err_cap, "open_memstream failed");
         return WKY_CONTRACT_SOLVER_ERROR;
     }
-    fputs(decls_and_defs, f);
+    emit_decls_with_logic(f, decls_and_defs, full_decls_len, full_decls_len, 0, force_all_logic);
     if (ob_count == 1) {
         fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n", obs[0].pc, obs[0].cond);
     } else {
@@ -41,7 +70,6 @@ WkyContractStatus run_obligations_z3(Arena *arena,
         if (df) { fputs(smt, df); fclose(df); }
     }
 
-    size_t full_decls_len = strlen(decls_and_defs);
     int has_interleaved_assert = 0;
     for (uint32_t i = 0; i < ob_count; ++i) {
         if (obs[i].decl_len > 0 && obs[i].decl_len < full_decls_len &&
@@ -67,7 +95,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
                 snprintf(err_buf, err_cap, "open_memstream failed");
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
-            emit_ob_decls_slice(of, decls_and_defs, full_decls_len, obs[i].decl_len, 1);
+            emit_decls_with_logic(of, decls_and_defs, full_decls_len, obs[i].decl_len, 1, force_all_logic);
             fprintf(of, "(assert (and %s (not %s)))\n(check-sat)\n", obs[i].pc, obs[i].cond);
             fclose(of);
             batch[i].smt_source = osmts[i];
@@ -81,7 +109,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
                 char *msmt = NULL; size_t msz = 0;
                 FILE *mf = open_memstream(&msmt, &msz);
                 if (mf) {
-                    emit_ob_decls_slice(mf, decls_and_defs, full_decls_len, obs[i].decl_len, 0);
+                    emit_decls_with_logic(mf, decls_and_defs, full_decls_len, obs[i].decl_len, 0, force_all_logic);
                     fprintf(mf, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                             obs[i].pc, obs[i].cond);
                     fclose(mf);
@@ -128,7 +156,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
                 snprintf(err_buf, err_cap, "open_memstream failed");
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
-            emit_ob_decls_slice(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0);
+            emit_decls_with_logic(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0, force_all_logic);
             fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                     obs[i].pc, obs[i].cond);
             fclose(f);
@@ -157,7 +185,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
             snprintf(err_buf, err_cap, "open_memstream failed");
             return WKY_CONTRACT_SOLVER_ERROR;
         }
-        emit_ob_decls_slice(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0);
+        emit_decls_with_logic(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0, force_all_logic);
         fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                 obs[i].pc, obs[i].cond);
         fclose(f);

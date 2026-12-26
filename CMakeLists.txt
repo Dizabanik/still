@@ -115,6 +115,12 @@ add_library(wky_col_alloc STATIC src/runtime/wky_col_alloc.c)
 target_include_directories(wky_col_alloc PUBLIC src/runtime)
 set_target_properties(wky_col_alloc PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(wky_col_alloc PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
+
+# Strict C11 POSIX confinement, streaming file I/O, bounded walk, and atomic replace shim.
+add_library(wky_fs_posix STATIC src/runtime/wky_fs_posix.c)
+target_include_directories(wky_fs_posix PUBLIC src/runtime)
+set_target_properties(wky_fs_posix PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(wky_fs_posix PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
 if(STILL_NATIVE_CPU)
     target_compile_options(wky_col_alloc PRIVATE -march=native)
 endif()
@@ -351,6 +357,10 @@ add_test(NAME phase7-stdlib COMMAND ${Python3_EXECUTABLE}
 add_test(NAME phase8-collections COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_phase8_collections.py $<TARGET_FILE:still>
     --manifest ${WKY_COLLECTIONS_MANIFEST})
+add_test(NAME appendix-bc COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_appendix_bc.py $<TARGET_FILE:still>)
+add_test(NAME phase9-io-fs-json COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_phase9_io_fs_json.py $<TARGET_FILE:still>)
 add_executable(kama_adapter_test
     tests/runtime/kama_adapter.c
     src/runtime/wky_col_alloc.c

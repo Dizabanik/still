@@ -122,6 +122,12 @@ typedef enum {
 	TOK_SHL_EQ,	 // <<=
 	TOK_SHR_EQ,  // >>=
 	TOK_PERCENT_EQ, // %=
+	TOK_PLUS_PCT,   // +% (wrapping add)
+	TOK_MINUS_PCT,  // -% (wrapping sub)
+	TOK_STAR_PCT,   // *% (wrapping mul)
+	TOK_PLUS_PIPE,  // +| (saturating add)
+	TOK_MINUS_PIPE, // -| (saturating sub)
+	TOK_STAR_PIPE,  // *| (saturating mul)
 } TokenType;
 
 typedef struct {

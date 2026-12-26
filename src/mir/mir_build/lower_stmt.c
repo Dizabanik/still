@@ -71,8 +71,9 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         DeferEntry *saved_d = ctx->defers;
         uint32_t depth = ++ctx->scope_depth;
         ASTNode *pe = n->data.with_mut.expr;
-        int is_pair = 0;
+        int is_pair = 0, is_entry = 0;
         ASTNode *pair_arr = NULL, *pair_i = NULL, *pair_j = NULL;
+        ASTNode *entry_map = NULL, *entry_key = NULL, *entry_def = NULL;
         if (pe && pe->type == NODE_CALL && pe->data.call.callee) {
             if (pe->data.call.callee->type == NODE_MEMBER_ACCESS &&
                 pe->data.call.callee->data.member_access.member &&
@@ -82,6 +83,14 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                 pair_arr = pe->data.call.callee->data.member_access.object;
                 pair_i = pe->data.call.args;
                 pair_j = pe->data.call.args->next;
+            } else if (pe->data.call.callee->type == NODE_MEMBER_ACCESS &&
+                       pe->data.call.callee->data.member_access.member &&
+                       !strcmp(pe->data.call.callee->data.member_access.member, "entry") &&
+                       pe->data.call.args && pe->data.call.args->next) {
+                is_entry = 1;
+                entry_map = pe->data.call.callee->data.member_access.object;
+                entry_key = pe->data.call.args;
+                entry_def = pe->data.call.args->next;
             } else if (pe->data.call.callee->type == NODE_VAR_REF &&
                        pe->data.call.callee->data.var_ref.name &&
                        pe->data.call.args && pe->data.call.args->next &&
@@ -93,10 +102,73 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                     pair_arr = pe->data.call.args;
                     pair_i = pe->data.call.args->next;
                     pair_j = pe->data.call.args->next->next;
+                } else if ((ml >= 7 && !strcmp(mn + ml - 7, "__entry")) ||
+                           !strcmp(mn, "map_u64_entry_mut") ||
+                           !strcmp(mn, "bytes_map_entry_mut") ||
+                           !strcmp(mn, "ordered_map_entry_mut")) {
+                    is_entry = 1;
+                    entry_map = pe->data.call.args;
+                    entry_key = pe->data.call.args->next;
+                    entry_def = pe->data.call.args->next->next;
                 }
             }
         }
-        if (is_pair) {
+        uint32_t entry_map_loan = MIR_NO_LOCAL;
+        if (is_entry) {
+            MirPath mp;
+            if (!lower_path(ctx, entry_map, &mp)) {
+                uint32_t mo = lower_expr(ctx, entry_map);
+                mp = mir_path_local(mo != MIR_NO_LOCAL ? mo : 0);
+            }
+            MirType *mt = mir_path_type(ctx, &mp);
+            const char *sname = (mt && mt->kind == MIR_TY_STRUCT && mt->name) ? mt->name : "";
+            const char *entry_fn = NULL;
+            if (!strcmp(sname, "MapU64")) entry_fn = "map_u64_entry_mut";
+            else if (!strcmp(sname, "BytesMap")) entry_fn = "bytes_map_entry_mut";
+            else if (!strcmp(sname, "OrderedMapU64")) entry_fn = "ordered_map_entry_mut";
+            if (!entry_fn || !mir_find_func(ctx->mod, entry_fn)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "with (mut map.entry(key, default) as name) requires MapU64, BytesMap, or OrderedMapU64");
+                ctx->scope_depth--;
+                ctx->binds = saved;
+                ctx->errdefers = saved_ed;
+                ctx->defers = saved_d;
+                break;
+            }
+            entry_map_loan = new_temp(ctx, mt, line);
+            ctx->fn->locals[entry_map_loan].is_ref_slot = 1;
+            ctx->fn->locals[entry_map_loan].param_mode = MIR_MODE_MUT;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = entry_map_loan,
+                .has_src_path = 1, .src_path = mp, .is_scoped_suspend = 1
+            });
+            MirType *u64t = mir_type_prim(ctx->mod, MIR_TY_U64);
+            MirType *u64p = arena_alloc(ctx->arena, sizeof(*u64p));
+            memset(u64p, 0, sizeof(*u64p));
+            u64p->kind = MIR_TY_RAW_PTR;
+            u64p->inner = u64t;
+            uint32_t k_loc = lower_expr_as(ctx, entry_key,
+                                           !strcmp(sname, "BytesMap") ? mir_type_view_slice(ctx->mod, MIR_ORIGIN_READ, mir_type_prim(ctx->mod, MIR_TY_U8)) : u64t);
+            uint32_t d_loc = lower_expr_as(ctx, entry_def, u64t);
+            uint32_t p_loc = new_temp(ctx, u64p, line);
+            MirCallArg *cargs = arena_alloc(ctx->arena, sizeof(*cargs) * 3);
+            memset(cargs, 0, sizeof(*cargs) * 3);
+            cargs[0].path = mir_path_local(entry_map_loan); cargs[0].mode = MIR_MODE_MUT;
+            cargs[1].path = mir_path_local(k_loc != MIR_NO_LOCAL ? k_loc : 0); cargs[1].mode = MIR_MODE_COPY;
+            cargs[2].path = mir_path_local(d_loc != MIR_NO_LOCAL ? d_loc : 0); cargs[2].mode = MIR_MODE_COPY;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CALL, .line = line, .dst_local = p_loc,
+                .callee_name = entry_fn, .args = cargs, .arg_count = 3
+            });
+            uint32_t bid = mir_add_local(ctx->mod, ctx->fn, n->data.with_mut.name, u64t, 0, MIR_MODE_MUT, (int)line);
+            ctx->fn->locals[bid].is_ref_slot = 1;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = bid,
+                .has_src_path = 1, .src_path = mir_path_local(p_loc)
+            });
+            bind_local(ctx, "", entry_map_loan);
+            bind_local(ctx, n->data.with_mut.name, bid);
+        } else if (is_pair) {
             MirPath ap;
             if (!lower_path(ctx, pair_arr, &ap)) {
                 uint32_t ao = lower_expr(ctx, pair_arr);
@@ -138,11 +210,170 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             emit_defers_down_to(ctx, depth);
             if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
                 emit_scope_drops_down_to(ctx, depth, line);
+            if (entry_map_loan != MIR_NO_LOCAL) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_END_LOAN, .line = line, .dst_local = entry_map_loan
+                });
+            }
         }
         ctx->scope_depth--;
         ctx->binds = saved;
         ctx->errdefers = saved_ed;
         ctx->defers = saved_d;
+        break;
+    }
+    case NODE_LOCK: {
+        LocalBind *saved = ctx->binds;
+        ErrDeferEntry *saved_ed = ctx->errdefers;
+        DeferEntry *saved_d = ctx->defers;
+        LockGuardEntry *saved_lg = ctx->lock_guards;
+        uint32_t depth = ++ctx->scope_depth;
+        MirPath mpa;
+        if (!lower_path(ctx, n->data.lock_stmt.mutex_a, &mpa)) {
+            uint32_t oa = lower_expr(ctx, n->data.lock_stmt.mutex_a);
+            mpa = mir_path_local(oa != MIR_NO_LOCAL ? oa : 0);
+        }
+        MirType *mta = mir_path_type(ctx, &mpa);
+        MirStruct *msa = (mta && mta->kind == MIR_TY_STRUCT && mta->name) ? mir_find_struct(ctx->mod, mta->name) : NULL;
+        if (!msa || strncmp(msa->name, "wky_mutex$$", 11) != 0 || msa->field_count < 2) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "`lock (...)` requires a mutex<T> value");
+            ctx->scope_depth--;
+            ctx->binds = saved; ctx->errdefers = saved_ed; ctx->defers = saved_d; ctx->lock_guards = saved_lg;
+            break;
+        }
+        MirType *u64t = mir_type_prim(ctx->mod, MIR_TY_U64);
+        MirType *vp = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+        MirType *vt = mir_type_prim(ctx->mod, MIR_TY_VOID);
+        uint32_t pa = new_temp(ctx, vp, line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_LOAD, .line = line, .dst_local = pa,
+            .has_src_path = 1, .src_path = mir_path_field(ctx->arena, mpa, 0)
+        });
+        (void)u64t;
+        uint32_t pb = MIR_NO_LOCAL;
+        uint32_t loan_a = new_temp(ctx, mta, line);
+        ctx->fn->locals[loan_a].is_ref_slot = 1;
+        ctx->fn->locals[loan_a].param_mode = MIR_MODE_MUT;
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = loan_a,
+            .has_src_path = 1, .src_path = mpa, .is_scoped_suspend = 1
+        });
+        uint32_t loan_b = MIR_NO_LOCAL;
+        if (n->data.lock_stmt.mutex_b) {
+            MirPath mpb;
+            if (!lower_path(ctx, n->data.lock_stmt.mutex_b, &mpb)) {
+                uint32_t ob = lower_expr(ctx, n->data.lock_stmt.mutex_b);
+                mpb = mir_path_local(ob != MIR_NO_LOCAL ? ob : 0);
+            }
+            MirType *mtb = mir_path_type(ctx, &mpb);
+            MirStruct *msb = (mtb && mtb->kind == MIR_TY_STRUCT && mtb->name) ? mir_find_struct(ctx->mod, mtb->name) : NULL;
+            if (!msb || strncmp(msb->name, "wky_mutex$$", 11) != 0 || msb->field_count < 2) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "second argument to `lock (...)` requires a mutex<T> value");
+                ctx->scope_depth--;
+                ctx->binds = saved; ctx->errdefers = saved_ed; ctx->defers = saved_d; ctx->lock_guards = saved_lg;
+                break;
+            }
+            pb = new_temp(ctx, vp, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAD, .line = line, .dst_local = pb,
+                .has_src_path = 1, .src_path = mir_path_field(ctx->arena, mpb, 0)
+            });
+            MirType *ptys[2] = { vp, vp };
+            ensure_runtime_extern(ctx, "wky_mutex_lock_pair", vt, 2, ptys, line);
+            MirCallArg *la = arena_alloc(ctx->arena, sizeof(*la) * 2);
+            la[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(pa) };
+            la[1] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(pb) };
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CALL, .line = line, .dst_local = MIR_NO_LOCAL,
+                .callee_name = "wky_mutex_lock_pair", .args = la, .arg_count = 2
+            });
+            loan_b = new_temp(ctx, mtb, line);
+            ctx->fn->locals[loan_b].is_ref_slot = 1;
+            ctx->fn->locals[loan_b].param_mode = MIR_MODE_MUT;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = loan_b,
+                .has_src_path = 1, .src_path = mpb, .is_scoped_suspend = 1
+            });
+            uint32_t bind_b = mir_add_local(ctx->mod, ctx->fn, n->data.lock_stmt.bind_b,
+                                            msb->fields[1].type, 0, MIR_MODE_MUT, (int)line);
+            ctx->fn->locals[bind_b].is_ref_slot = 1;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = bind_b,
+                .has_src_path = 1, .src_path = mir_path_field(ctx->arena, mir_path_local(loan_b), 1)
+            });
+            bind_local(ctx, "", loan_b);
+            bind_local(ctx, n->data.lock_stmt.bind_b, bind_b);
+        } else {
+            MirType *ptys[1] = { vp };
+            ensure_runtime_extern(ctx, "wky_mutex_lock", vt, 1, ptys, line);
+            MirCallArg *la = arena_alloc(ctx->arena, sizeof(*la));
+            la[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(pa) };
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CALL, .line = line, .dst_local = MIR_NO_LOCAL,
+                .callee_name = "wky_mutex_lock", .args = la, .arg_count = 1
+            });
+        }
+        uint32_t bind_a = mir_add_local(ctx->mod, ctx->fn, n->data.lock_stmt.bind_a,
+                                        msa->fields[1].type, 0, MIR_MODE_MUT, (int)line);
+        ctx->fn->locals[bind_a].is_ref_slot = 1;
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = bind_a,
+            .has_src_path = 1, .src_path = mir_path_field(ctx->arena, mir_path_local(loan_a), 1)
+        });
+        bind_local(ctx, "", loan_a);
+        bind_local(ctx, n->data.lock_stmt.bind_a, bind_a);
+        if (n->data.lock_stmt.when_cond) {
+            if (loan_b != MIR_NO_LOCAL) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "`when (...)` guard is only supported on a single mutex lock");
+            } else {
+                MirType *ptys[1] = { vp };
+                ensure_runtime_extern(ctx, "wky_mutex_wait", vt, 1, ptys, line);
+                uint32_t whdr = mir_add_block(ctx->mod, ctx->fn, "lock_when");
+                uint32_t wwait = mir_add_block(ctx->mod, ctx->fn, "lock_wait");
+                uint32_t wbody = mir_add_block(ctx->mod, ctx->fn, "lock_body");
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = whdr };
+                ctx->cur_bb = whdr;
+                uint32_t wc = ensure_bool(ctx, lower_expr(ctx, n->data.lock_stmt.when_cond), line);
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                    .kind = MIR_TERM_COND_BR, .line = line, .cond_local = wc, .target = wbody, .else_target = wwait
+                };
+                ctx->cur_bb = wwait;
+                MirCallArg *wa = arena_alloc(ctx->arena, sizeof(*wa));
+                wa[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(pa) };
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CALL, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "wky_mutex_wait", .args = wa, .arg_count = 1
+                });
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = whdr };
+                ctx->cur_bb = wbody;
+            }
+        }
+        LockGuardEntry *lg = arena_alloc(ctx->arena, sizeof(*lg));
+        lg->mu_a_ptr = pa;
+        lg->mu_b_ptr = pb;
+        lg->scope_depth = depth;
+        lg->line = line;
+        lg->next = ctx->lock_guards;
+        ctx->lock_guards = lg;
+        lower_stmt(ctx, n->data.lock_stmt.body);
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            emit_defers_down_to(ctx, depth);
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                emit_scope_drops_down_to(ctx, depth, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_END_LOAN, .line = line, .dst_local = loan_a
+            });
+            if (loan_b != MIR_NO_LOCAL) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_END_LOAN, .line = line, .dst_local = loan_b
+                });
+            }
+        }
+        ctx->scope_depth--;
+        ctx->binds = saved; ctx->errdefers = saved_ed; ctx->defers = saved_d; ctx->lock_guards = saved_lg;
         break;
     }
     case NODE_TASKS: {
@@ -292,6 +523,7 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             ctx->fn->locals[id].refinement_name = arena_strdup(ctx->arena, n->data_type->refinement_name);
         ctx->fn->locals[id].is_const = is_const;
         ctx->fn->locals[id].is_ghost = is_ghost;
+        ctx->fn->locals[id].is_local_stack_only = n->data.var_decl.is_local_stack_only;
         if (val != MIR_NO_LOCAL) {
             MirType *vt = ctx->fn->locals[val].type;
             /* Reject implicit copy/move of non-Copy owned values from bare lvalues without `move(...)`. */
@@ -645,7 +877,22 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         DeferEntry *saved_d = ctx->defers;
         uint32_t depth = ++ctx->scope_depth;
         if (col_ast && col_ast->type == NODE_RANGE) {
-            /* `for (let x : lo..hi)` or `lo..=hi` */
+            uint32_t par_scope = MIR_NO_LOCAL;
+            TaskScopeEntry *saved_par_ts = ctx->task_scopes;
+            if (n->data.batch.is_parallel) {
+                par_scope = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_RAW_PTR), line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_TASK_SCOPE_BEGIN, .line = line, .dst_local = par_scope, .int_imm = 0
+                });
+                TaskScopeEntry *te = arena_alloc(ctx->arena, sizeof(*te));
+                te->scope_local = par_scope;
+                te->scope_depth = depth;
+                te->line = line;
+                te->is_parallel = 1;
+                te->next = ctx->task_scopes;
+                ctx->task_scopes = te;
+            }
+            /* `[par] for (let x : lo..hi)` or `lo..=hi` */
             uint32_t lo = col_ast->data.range.left ? lower_expr(ctx, col_ast->data.range.left) : MIR_NO_LOCAL;
             MirType *rty = (lo != MIR_NO_LOCAL && ctx->fn->locals[lo].type)
                                ? ctx->fn->locals[lo].type : mir_type_prim(ctx->mod, MIR_TY_I32);
@@ -686,7 +933,28 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             ctx->has_loop = 1; ctx->break_bb = exit_bb; ctx->continue_bb = step;
             ctx->loop_scope_depth = ctx->scope_depth + 1;
             ctx->cur_bb = body;
-            lower_stmt(ctx, n->data.batch.body);
+            if (n->data.batch.is_parallel) {
+                ASTNode *pb = n->data.batch.body;
+                ASTNode *ps = (pb && pb->type == NODE_BLOCK) ? pb->data.block.stmts : pb;
+                if (!ps || ps->next || ps->type != NODE_CALL) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "`par for` body must be a single direct task call `worker(i, ...);`");
+                } else {
+                    LocalBind *saved_pb = ctx->binds;
+                    uint32_t it_snap = new_temp(ctx, rty, line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_COPY, .line = line, .dst_local = it_snap,
+                        .has_src_path = 1, .src_path = mir_path_local(it)
+                    });
+                    bind_local(ctx, ctx->fn->locals[it].name, it_snap);
+                    ASTNode go_wrap = { .type = NODE_GO, .line = ps->line, .column = ps->column };
+                    go_wrap.data.go_stmt.call = ps;
+                    lower_stmt(ctx, &go_wrap);
+                    ctx->binds = saved_pb;
+                }
+            } else {
+                lower_stmt(ctx, n->data.batch.body);
+            }
             if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
                 ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = step };
             ctx->cur_bb = step;
@@ -709,8 +977,16 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             ctx->has_loop = old_loop; ctx->break_bb = old_b; ctx->continue_bb = old_c;
             ctx->loop_scope_depth = old_ld;
             ctx->cur_bb = exit_bb;
+            if (par_scope != MIR_NO_LOCAL) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_TASK_SCOPE_JOIN, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_src_path = 1, .src_path = mir_path_local(par_scope)
+                });
+                ctx->task_scopes = saved_par_ts;
+            }
         } else {
-            /* `for (let elem : arr_or_slice_or_vec)` */
+            /* `for ([mut|take] [Type] elem in [mut|take] arr_or_slice_or_vec)` */
+            int iter_mode = n->data.batch.iter_mode;
             MirPath cp;
             if (!lower_path(ctx, col_ast, &cp)) {
                 uint32_t cid = lower_expr(ctx, col_ast);
@@ -719,7 +995,35 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             MirType *cty = mir_path_type(ctx, &cp);
             MirType *unw = (cty && cty->kind == MIR_TY_VIEW_REF && cty->inner) ? cty->inner : cty;
             MirType *ety = (unw && unw->inner) ? unw->inner : mir_type_prim(ctx->mod, MIR_TY_I64);
+            if (n->data.batch.iter_type)
+                ety = lower_type(ctx, n->data.batch.iter_type, line);
             MirType *i64t = mir_type_prim(ctx->mod, MIR_TY_I64);
+            uint32_t iter_loan = MIR_NO_LOCAL;
+            if (iter_mode == 3) {
+                if (!unw || (unw->kind != MIR_TY_VEC && unw->kind != MIR_TY_ARRAY)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_OWNERSHIP, line, ctx->fn->name,
+                                           "for (take x in take c) requires an owned vec or array");
+                    ctx->scope_depth--;
+                    ctx->binds = saved;
+                    ctx->defers = saved_d;
+                    break;
+                }
+                uint32_t moved_col = new_temp(ctx, unw, line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_MOVE, .line = line, .dst_local = moved_col,
+                    .has_src_path = 1, .src_path = cp
+                });
+                cp = mir_path_local(moved_col);
+            } else if (iter_mode == 2) {
+                iter_loan = new_temp(ctx, unw ? unw : mir_type_prim(ctx->mod, MIR_TY_I64), line);
+                ctx->fn->locals[iter_loan].is_ref_slot = 1;
+                ctx->fn->locals[iter_loan].param_mode = MIR_MODE_MUT;
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = iter_loan,
+                    .has_src_path = 1, .src_path = cp, .is_scoped_suspend = 1
+                });
+                cp = mir_path_local(iter_loan);
+            }
             uint32_t len_l = new_temp(ctx, i64t, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_SLICE_LEN, .line = line, .dst_local = len_l,
@@ -749,20 +1053,41 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             ctx->has_loop = 1; ctx->break_bb = exit_bb; ctx->continue_bb = step;
             ctx->loop_scope_depth = ctx->scope_depth + 1;
             ctx->cur_bb = body;
+            uint32_t body_depth = ++ctx->scope_depth;
             if (n->data.batch.iterator_var) {
                 uint32_t el = mir_add_local(ctx->mod, ctx->fn, n->data.batch.iterator_var, ety, 0,
-                                            MIR_MODE_COPY, (int)line);
-                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                    .op = mir_type_is_view(ctx->mod, ety) ? MIR_OP_SUBVIEW : MIR_OP_LOAD,
-                    .line = line, .dst_local = el,
-                    .has_src_path = 1,
-                    .src_path = mir_path_index(ctx->arena, cp, mir_sym_local(idx_l))
-                });
+                                            iter_mode == 2 ? MIR_MODE_MUT : MIR_MODE_COPY, (int)line);
+                if (iter_mode == 2) {
+                    ctx->fn->locals[el].is_ref_slot = 1;
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = el,
+                        .has_src_path = 1,
+                        .src_path = mir_path_index(ctx->arena, cp, mir_sym_local(idx_l))
+                    });
+                } else if (iter_mode == 3) {
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_MOVE, .line = line, .dst_local = el,
+                        .has_src_path = 1,
+                        .src_path = mir_path_index(ctx->arena, cp, mir_sym_local(idx_l))
+                    });
+                } else {
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = mir_type_is_view(ctx->mod, ety) ? MIR_OP_SUBVIEW : MIR_OP_LOAD,
+                        .line = line, .dst_local = el,
+                        .has_src_path = 1,
+                        .src_path = mir_path_index(ctx->arena, cp, mir_sym_local(idx_l))
+                    });
+                }
                 bind_local(ctx, n->data.batch.iterator_var, el);
             }
             lower_stmt(ctx, n->data.batch.body);
-            if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+                emit_defers_down_to(ctx, body_depth);
+                if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                    emit_scope_drops_down_to(ctx, body_depth, line);
                 ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = step };
+            }
+            ctx->scope_depth--;
             ctx->cur_bb = step;
             uint32_t one = new_temp(ctx, i64t, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
@@ -783,6 +1108,11 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             ctx->has_loop = old_loop; ctx->break_bb = old_b; ctx->continue_bb = old_c;
             ctx->loop_scope_depth = old_ld;
             ctx->cur_bb = exit_bb;
+            if (iter_loan != MIR_NO_LOCAL) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_END_LOAN, .line = line, .dst_local = iter_loan
+                });
+            }
         }
         emit_defers_down_to(ctx, depth);
         if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)

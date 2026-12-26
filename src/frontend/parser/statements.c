@@ -260,6 +260,20 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		*p = saved;
 		*p->lexer = saved_lex;
 	}
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "local")) {
+		Parser saved = *p;
+		Lexer saved_lex = *p->lexer;
+		parser_advance(p);
+		int l_cstyle = parser_is_c_style_declaration(p);
+		if (p->cur.type != TOK_ERROR && (p->cur.type == TOK_LET || l_cstyle)) {
+			ASTNode *lv = parser_variables_statement(p, stmt_line, l_cstyle);
+			for (ASTNode *it = lv; it; it = it->next)
+				it->data.var_decl.is_local_stack_only = 1;
+			return lv;
+		}
+		*p = saved;
+		*p->lexer = saved_lex;
+	}
 	if (p->cur.type == TOK_LET || p->cur.type == TOK_CONST ||
 		p->cur.type == TOK_ORBIT || is_c_style_decl) { return parser_variables_statement(p, stmt_line, is_c_style_decl); }
 	if (p->cur.type == TOK_RETURN) {
@@ -277,6 +291,96 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		return parser_match(p);
 	}
 	if (p->cur.type == TOK_FOR) { return parser_for_statement(p); }
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "par") &&
+	    lexer_peek(p->lexer).type == TOK_FOR) {
+		parser_advance(p); // 'par'
+		ASTNode *fl = parser_for_statement(p);
+		if (fl && fl->type == NODE_FOR) {
+			/* Convert range `par for (i in lo..hi)` to NODE_BATCH with is_parallel = 1. */
+			ASTNode *bn = arena_alloc(p->arena, sizeof(*bn));
+			bn->type = NODE_BATCH;
+			bn->line = fl->line;
+			bn->data.batch.is_parallel = 1;
+			bn->data.batch.iterator_var = (fl->data.for_stmt.init && fl->data.for_stmt.init->type == NODE_VAR_DECL)
+			                                  ? fl->data.for_stmt.init->data.var_decl.name : NULL;
+			ASTNode *rn = arena_alloc(p->arena, sizeof(*rn));
+			rn->type = NODE_RANGE;
+			rn->data.range.left = (fl->data.for_stmt.init && fl->data.for_stmt.init->type == NODE_VAR_DECL)
+			                          ? fl->data.for_stmt.init->data.var_decl.init : NULL;
+			rn->data.range.right = (fl->data.for_stmt.cond && fl->data.for_stmt.cond->type == NODE_BINARY_OP)
+			                           ? fl->data.for_stmt.cond->data.bin_op.right : NULL;
+			rn->data.range.is_inclusive = (fl->data.for_stmt.cond && fl->data.for_stmt.cond->type == NODE_BINARY_OP &&
+			                               fl->data.for_stmt.cond->data.bin_op.op == TOK_LEQ);
+			bn->data.batch.collection = rn;
+			bn->data.batch.body = fl->data.for_stmt.body;
+			return bn;
+		}
+		if (fl && fl->type == NODE_BATCH) fl->data.batch.is_parallel = 1;
+		return fl;
+	}
+	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "lock") &&
+	    lexer_peek(p->lexer).type == TOK_LPAREN) {
+		parser_advance(p); // 'lock'
+		parser_consume(p, TOK_LPAREN, "Expected '(' after 'lock'");
+		ASTNode *ma = parser_expr(p);
+		if (!(p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "as"))) {
+			parser_report_error(p, "Expected 'as' in `lock (mutex as name)`");
+			return NULL;
+		}
+		parser_advance(p); // 'as'
+		char *ba = p->cur.text;
+		parser_consume(p, TOK_IDENTIFIER, "Expected binding name after 'as'");
+		ASTNode *mb = NULL;
+		char *bb = NULL;
+		if (p->cur.type == TOK_COMMA) {
+			parser_advance(p);
+			mb = parser_expr(p);
+			if (!(p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "as"))) {
+				parser_report_error(p, "Expected 'as' in dual `lock (a as x, b as y)`");
+				return NULL;
+			}
+			parser_advance(p);
+			bb = p->cur.text;
+			parser_consume(p, TOK_IDENTIFIER, "Expected binding name after 'as'");
+		}
+		parser_consume(p, TOK_RPAREN, "Expected ')' after lock clause");
+		int saved_decls = p->decl_count;
+		Type *ta = ma->data_type ? ma->data_type : parser_deduce_node_type(p, ma);
+		Type *dta = (ta && ta->kind == TYPE_STRUCT && ta->name) ? parser_find_field_type(p, ta, "data") : NULL;
+		ASTNode *da = arena_alloc(p->arena, sizeof(*da));
+		da->type = NODE_VAR_DECL; da->line = stmt_line; da->data.var_decl.name = ba;
+		da->data_type = dta ? dta : ta;
+		PARSER_GROW(p, decls, p->decl_count + 1);
+		p->decls[p->decl_count++] = (ParserDeclaration){ ba, da };
+		if (mb && bb) {
+			Type *tb = mb->data_type ? mb->data_type : parser_deduce_node_type(p, mb);
+			Type *dtb = (tb && tb->kind == TYPE_STRUCT && tb->name) ? parser_find_field_type(p, tb, "data") : NULL;
+			ASTNode *db = arena_alloc(p->arena, sizeof(*db));
+			db->type = NODE_VAR_DECL; db->line = stmt_line; db->data.var_decl.name = bb;
+			db->data_type = dtb ? dtb : tb;
+			PARSER_GROW(p, decls, p->decl_count + 1);
+			p->decls[p->decl_count++] = (ParserDeclaration){ bb, db };
+		}
+		ASTNode *when_cond = NULL;
+		if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "when")) {
+			parser_advance(p);
+			parser_consume(p, TOK_LPAREN, "Expected '(' after 'when'");
+			when_cond = parser_expr(p);
+			parser_consume(p, TOK_RPAREN, "Expected ')' after when condition");
+		}
+		ASTNode *body = parser_block(p);
+		p->decl_count = saved_decls;
+		ASTNode *ln = arena_alloc(p->arena, sizeof(*ln));
+		ln->type = NODE_LOCK;
+		ln->line = stmt_line;
+		ln->data.lock_stmt.mutex_a = ma;
+		ln->data.lock_stmt.bind_a = ba;
+		ln->data.lock_stmt.mutex_b = mb;
+		ln->data.lock_stmt.bind_b = bb;
+		ln->data.lock_stmt.when_cond = when_cond;
+		ln->data.lock_stmt.body = body;
+		return ln;
+	}
 	if (p->cur.type == TOK_SWITCH) { return parser_switch_statement(p); }
 	if (p->cur.type == TOK_BREAK) {
 		parser_advance(p);

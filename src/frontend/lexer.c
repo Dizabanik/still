@@ -175,6 +175,14 @@ Token lexer_next(Lexer *l) {
 				advance(l);
 				return make_token(l, TOK_PLUS_EQ, "+=");
 			}
+			if (peek(l) == '%') {
+				advance(l);
+				return make_token(l, TOK_PLUS_PCT, "+%");
+			}
+			if (peek(l) == '|') {
+				advance(l);
+				return make_token(l, TOK_PLUS_PIPE, "+|");
+			}
 			return make_token(l, TOK_PLUS, "+");
 		}
 		if (c == '-') {
@@ -186,12 +194,28 @@ Token lexer_next(Lexer *l) {
 				advance(l);
 				return make_token(l, TOK_MINUS_EQ, "-=");
 			}
+			if (peek(l) == '%') {
+				advance(l);
+				return make_token(l, TOK_MINUS_PCT, "-%");
+			}
+			if (peek(l) == '|') {
+				advance(l);
+				return make_token(l, TOK_MINUS_PIPE, "-|");
+			}
 			return make_token(l, TOK_MINUS, "-");
 		}
 		if (c == '*') {
 			if (peek(l) == '=') {
 				advance(l);
 				return make_token(l, TOK_STAR_EQ, "*=");
+			}
+			if (peek(l) == '%') {
+				advance(l);
+				return make_token(l, TOK_STAR_PCT, "*%");
+			}
+			if (peek(l) == '|') {
+				advance(l);
+				return make_token(l, TOK_STAR_PIPE, "*|");
 			}
 			return make_token(l, TOK_STAR, "*");
 		}

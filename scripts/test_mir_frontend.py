@@ -172,13 +172,13 @@ fn collect([]u8 src, mut vec<TokenView> out) -> void {
         "forward_transitive_holds_lock",
         """
 view struct TokenView { []u8 text; }
-fn caller(take Heap<u8> src) -> void {
+fn caller(take heap<u8> src) -> void {
     vec<TokenView> out = vec_new();
     collect(src, mut out);
     release(src);
     TokenView popped = vec_pop(out);
 }
-fn collect(Heap<u8> src, mut vec<TokenView> out holds(src)) -> void {
+fn collect(heap<u8> src, mut vec<TokenView> out holds(src)) -> void {
     []u8 v = read_view(src);
     vec_push(out, TokenView{text: v});
 }
@@ -189,7 +189,7 @@ fn collect(Heap<u8> src, mut vec<TokenView> out holds(src)) -> void {
     # 6. Local Heap escape & double move rejected
     expect_err(
         "escape_local_heap",
-        "fn bad() -> []u8 { Heap<u8> tmp = heap(16); []u8 v = read_view(tmp); return v; }\n",
+        "fn bad() -> []u8 { heap<u8> tmp = heap(16); []u8 v = read_view(tmp); return v; }\n",
         "MIR error [4]",
     )
     expect_err(
@@ -213,7 +213,7 @@ fn bad() -> i32 {
     )
     expect_err(
         "double_move",
-        "fn bad(take Heap<u8> x) -> void { Heap<u8> y = move(x); Heap<u8> z = move(x); }\n",
+        "fn bad(take heap<u8> x) -> void { heap<u8> y = move(x); heap<u8> z = move(x); }\n",
         "MIR error [2]",
     )
 
@@ -238,14 +238,14 @@ pub fn pass(take Fd f) -> Fd { return f; }
         emit=True,
     )
 
-    # 8. Heap<T> restricted to copyable inner types
+    # 8. heap<T> restricted to copyable inner types
     expect_err(
         "heap_non_copy_rejected",
         """
 unique struct Token { i32 id; }
-fn bad(Heap<Token> h) -> void {}
+fn bad(heap<Token> h) -> void {}
 """,
-        "Heap<T> is strictly for boxing plain copyable values",
+        "heap<T> is strictly for boxing plain copyable values",
     )
 
     # 9. Sending a view across a thread boundary rejected
@@ -266,7 +266,7 @@ fn bad([]u8 src) -> void {
     p_bad = run_pkg('[package]\nname = "buf-spec"\nversion = "0.1.0"\nkind = "spec"\nentry = "src/spec.wky"\n[dependencies]\nbuf-impl = "../buf-impl"\n')
     assert p_bad.returncode != 0 and "only on other *-spec" in p_bad.stderr, p_bad.stderr
 
-    print("PASS: mir-frontend (silent-read, view struct, two-slot holds, unique/resource struct, Heap<T>, packages)")
+    print("PASS: mir-frontend (silent-read, view struct, two-slot holds, unique/resource struct, heap<T>, packages)")
 
 
 if __name__ == "__main__":

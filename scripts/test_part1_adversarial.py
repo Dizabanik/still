@@ -29,14 +29,14 @@ def main():
             {
                 "uaf.wky": (
                     "view struct TokenView { []u8 text; }\n"
-                    "fn push_into(mut vec<TokenView> out holds(src), Heap<u8> src) -> void {\n"
+                    "fn push_into(mut vec<TokenView> out holds(src), heap<u8> src) -> void {\n"
                     "    []u8 v = read_view(src);\n"
                     "    vec_push(out, TokenView{text: v});\n"
                     "}\n"
                     "pub fn uaf() -> void {\n"
                     "    vec<TokenView> outer = vec_new();\n"
                     "    {\n"
-                    "        Heap<u8> local_buf = heap(8);\n"
+                    "        heap<u8> local_buf = heap(8);\n"
                     "        with (mut outer as r) {\n"
                     "            push_into(mut r, local_buf);\n"
                     "        }\n"
@@ -121,13 +121,13 @@ def main():
         r = run_still(["--verify-contracts", "pair_ok.wky"], tmp, {"pair_ok.wky": pair_ok})
         assert r.returncode == 0, f"pair_ok failed:\n{r.stderr}"
 
-        # 6. Immutable Shared<T> / AtomicShared<T> rejects `mut` borrow
+        # 6. Immutable shared<T> / atomic_shared<T> rejects `mut` borrow
         r = run_still(
             ["--check-mir", "sh.wky"], tmp,
             {
                 "sh.wky": (
                     "fn mutate(mut i32 x) -> void {}\n"
-                    "pub fn bad(Shared<i32> s) -> void { mutate(mut s); }\n"
+                    "pub fn bad(shared<i32> s) -> void { mutate(mut s); }\n"
                 )
             },
         )
@@ -147,18 +147,18 @@ def main():
             assert r.returncode != 0 and needle in r.stderr, f"syntax {idx} expected {needle!r}, got:\n{r.stderr}"
 
         # --- Part 2 Hardening Checks ---
-        # 8. Secret<T> mixed into @c_layout public ABI struct rejected
+        # 8. secret<T> mixed into @c_layout public ABI struct rejected
         r = run_still(
             ["--check-mir", "sec_abi.wky"], tmp,
             {
                 "sec_abi.wky": (
                     "@c_layout\n"
-                    "struct BadAbi { Secret<u64> key; u64 tag; }\n"
+                    "struct BadAbi { secret<u64> key; u64 tag; }\n"
                     "pub fn f() -> void {}\n"
                 )
             },
         )
-        assert r.returncode != 0 and "Secret<T> fields cannot be mixed into @c_layout" in r.stderr, r.stderr
+        assert r.returncode != 0 and "secret<T> fields cannot be mixed into @c_layout" in r.stderr, r.stderr
 
         # 9. @secret LLVM IR includes no-stack-coloring + volatile zero store before ret
         ll_sec = tmp / "sec.ll"

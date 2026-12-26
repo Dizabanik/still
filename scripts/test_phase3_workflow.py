@@ -100,8 +100,8 @@ pub fn void bad_spin() {
     for label, src in [
         ("alloc_vec_push", "pub fn void append(mut vec<i32> v, i32 x) { vec_push(v, x); }\n"),
         ("alloc_own", "pub fn void alloc() { owner<i64> x = own(1); }\n"),
-        ("alloc_heap", "pub fn void alloc() { Heap<i64> x = heap(1); }\n"),
-        ("alloc_shared", "pub fn void alloc() { Shared<i64> x = shared(1); }\n"),
+        ("alloc_heap", "pub fn void alloc() { heap<i64> x = heap(1); }\n"),
+        ("alloc_shared", "pub fn void alloc() { shared<i64> x = shared(1); }\n"),
         ("alloc_vec_reserve", "pub fn void rsv(mut vec<i32> v, i64 n) { vec_reserve(v, n); }\n"),
         ("alloc_trans", "fn void push_h(mut vec<i32> v, i32 x) { vec_push(v, x); }\npub fn void f(mut vec<i32> v, i32 x) { push_h(mut v, x); }\n"),
     ]:
@@ -124,7 +124,7 @@ pub fn bool try_rsv(mut vec<i32> v, i64 n) {
 }
 pub fn void try_buf() {
     owner<u8> p = try_own(16);
-    Heap<u8> h = try_heap(8);
+    heap<u8> h = try_heap(8);
     vec<i32> empty = vec_new();
 }
 """

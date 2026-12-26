@@ -338,7 +338,7 @@ pub fn touch_pair(mut Packet p, mut Packet q) -> u64 {
             "impl_abi_off.wky": spec_ok.replace("    u8 tag;\n    u64 value;", "    u64 value;\n    u8 tag;"),
             "impl_no_inv.wky": spec_ok.replace("@inv(x >= 0)\n", ""),
             "impl_eff.wky": spec_ok.replace("@boundary\n@requires(a < 100)", "@boundary\n@effects(fs)\n@requires(a < 100)"),
-            "impl_secret_abi.wky": spec_ok.replace("u64 value;", "Secret<u64> value;"),
+            "impl_secret_abi.wky": spec_ok.replace("u64 value;", "secret<u64> value;"),
             "impl_weak_ens.wky": spec_ok.replace("@ensures(ret == a + 1)", "@ensures(ret >= a)"),
             "impl_abort_oom.wky": spec_ok.replace("@boundary\n@requires(a < 100)", "@boundary\n@abort_on_oom\n@requires(a < 100)"),
         })

@@ -165,13 +165,19 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_LOAD:
             if (in->has_src_path && emit_diags) {
                 check_not_suspended(fn, env, in->src_path.root_local, in->dst_local, in->line, in->col, diags);
-                check_lock_conflict(fn, env, la, &in->src_path,
-                                    in->op != MIR_OP_COPY && in->op != MIR_OP_LOAD,
-                                    in->dst_local, in->line, in->col, diags);
+                check_lock_conflict_ex(fn, env, la, &in->src_path,
+                                       in->op != MIR_OP_COPY && in->op != MIR_OP_LOAD,
+                                       in->op == MIR_OP_MOVE,
+                                       in->dst_local, in->line, in->col, diags);
             }
             if (in->dst_local != MIR_NO_LOCAL) {
+                int src_has_alloc = in->has_src_path && in->src_path.proj_count == 0 &&
+                                    type_carries_alloc_origin(m, fn->locals[in->dst_local].type) &&
+                                    (origin_set_has_alloc_origin(&env->ref_origin[in->src_path.root_local]) ||
+                                     origin_set_has_alloc_origin(&env->elem_origin[in->src_path.root_local]));
                 if (in->has_src_path &&
                     (retains_origins(m, fn->locals[in->dst_local].type) ||
+                     src_has_alloc ||
                      (capture && carries_address(m, fn->locals[in->dst_local].type) &&
                       value_path_has_origin(m, fn, &in->src_path)) ||
                      (in->src_path.proj_count == 0 &&
@@ -196,9 +202,10 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_STORE:
             if (in->has_dst_path && emit_diags) {
                 check_not_suspended(fn, env, in->dst_path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
-                check_lock_conflict(fn, env, la, &in->dst_path, 1,
-                                    in->dst_path.proj_count == 0 ? in->dst_path.root_local : MIR_NO_LOCAL,
-                                    in->line, in->col, diags);
+                check_lock_conflict_ex(fn, env, la, &in->dst_path, 1,
+                                       in->op == MIR_OP_REINIT && in->dst_path.proj_count == 0,
+                                       in->dst_path.proj_count == 0 ? in->dst_path.root_local : MIR_NO_LOCAL,
+                                       in->line, in->col, diags);
             }
             if (in->has_dst_path) {
                 uint32_t dl = in->dst_path.root_local;
@@ -244,8 +251,8 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_DROP:
             if (in->has_src_path && emit_diags) {
                 check_not_suspended(fn, env, in->src_path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
-                check_lock_conflict(fn, env, la, &in->src_path, 1,
-                                    in->src_path.root_local, in->line, in->col, diags);
+                check_lock_conflict_ex(fn, env, la, &in->src_path, 1, 1,
+                                       in->src_path.root_local, in->line, in->col, diags);
             }
             if (in->has_src_path && in->src_path.proj_count == 0) {
                 mir_origin_set_init(&env->ref_origin[in->src_path.root_local]);
@@ -359,8 +366,8 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     if (st && !mir_type_is_send(m, st)) {
                         mir_diag_add_span(diags, MIR_ERR_SEND_ORIGIN, in->line, in->col, sl, sc,
                                           "non-Send binding declared here", fn->name,
-                                          "cannot send non-thread-safe type (contains Shared<T>, view, or raw pointer) across OS threads",
-                                          "use AtomicShared<T>, unique struct, or owned POD values for cross-thread sends");
+                                          "cannot send non-thread-safe type (contains shared<T>, view, or raw pointer) across OS threads",
+                                          "use atomic_shared<T>, unique struct, or owned POD values for cross-thread sends");
                     }
                 }
             }
@@ -400,9 +407,11 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     const MirCallArg *ai = &in->args[i];
                     check_not_suspended(fn, env, ai->path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
                     if (ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_TAKE || ai->mode == MIR_MODE_OUT) {
-                        check_lock_conflict(fn, env, la, &ai->path, 1,
-                                            ai->mode == MIR_MODE_MUT ? ai->path.root_local : MIR_NO_LOCAL,
-                                            in->line, in->col, diags);
+                        int is_res = (ai->mode == MIR_MODE_TAKE) ||
+                                     (callee && is_arena_invalidate_fn(m, callee));
+                        check_lock_conflict_ex(fn, env, la, &ai->path, 1, is_res,
+                                               ai->mode == MIR_MODE_MUT ? ai->path.root_local : MIR_NO_LOCAL,
+                                               in->line, in->col, diags);
                     } else {
                         check_lock_conflict(fn, env, la, &ai->path, 0, MIR_NO_LOCAL, in->line, in->col, diags);
                     }
@@ -454,10 +463,12 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     }
                     propagate_elem_origin(arena, env, dst_arg->path.root_local, &src_os);
                 }
-                /* Apply callee `from(...)` return origin propagation! */
-                if (in->dst_local != MIR_NO_LOCAL && mir_type_is_view(m, callee->ret_type)) {
+                /* Apply callee `from(...)` return origin propagation (views and allocator origins)! */
+                if (in->dst_local != MIR_NO_LOCAL &&
+                    (callee->has_explicit_from || mir_type_is_view(m, callee->ret_type))) {
                     MirOriginSet ret_os;
                     mir_origin_set_init(&ret_os);
+                    int ret_is_alloc = !mir_type_is_view(m, callee->ret_type);
                     if (callee->has_explicit_from) {
                         for (uint32_t fi = 0; fi < callee->from_dep_count; ++fi) {
                             uint32_t pi = callee->from_deps[fi].param_index;
@@ -467,11 +478,13 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             collect_combined_origins(arena, env, pa->path.root_local, &arg_os);
                             mir_origin_set_union(arena, &ret_os, &arg_os);
                             const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
-                            if (!arg_os.count || (storage && storage->kind == MIR_TY_VEC &&
-                                                  !env->ref_origin[pa->path.root_local].count)) {
+                            if (ret_is_alloc || !arg_os.count ||
+                                (storage && storage->kind == MIR_TY_VEC &&
+                                 !env->ref_origin[pa->path.root_local].count)) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
                                     .access = MIR_ORIGIN_READ,
+                                    .is_alloc_origin = ret_is_alloc,
                                     .path = mir_path_clone(arena, &pa->path)
                                 };
                                 mir_origin_set_add(arena, &ret_os, o);
@@ -503,6 +516,8 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     }
                     env->ref_origin[in->dst_local] = ret_os;
                     mir_origin_set_init(&env->elem_origin[in->dst_local]);
+                    env->loan_line[in->dst_local] = in->line;
+                    env->loan_col[in->dst_local] = in->col;
                     env->ended_loans[in->dst_local] = 0;
                 } else if (in->dst_local != MIR_NO_LOCAL) {
                     MirOriginSet raw_result;
@@ -593,11 +608,17 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             if (in->dst_local != MIR_NO_LOCAL) {
                 mir_origin_set_init(&env->ref_origin[in->dst_local]);
                 mir_origin_set_init(&env->elem_origin[in->dst_local]);
-                if (in->has_src_path && retains_origins(m, fn->locals[in->dst_local].type)) {
+                if (in->has_src_path &&
+                    (retains_origins(m, fn->locals[in->dst_local].type) ||
+                     (type_carries_alloc_origin(m, fn->locals[in->dst_local].type) &&
+                      (origin_set_has_alloc_origin(&env->ref_origin[in->src_path.root_local]) ||
+                       origin_set_has_alloc_origin(&env->elem_origin[in->src_path.root_local]))))) {
                     mir_origin_set_union(arena, &env->ref_origin[in->dst_local],
                                          &env->ref_origin[in->src_path.root_local]);
                     mir_origin_set_union(arena, &env->elem_origin[in->dst_local],
                                          &env->elem_origin[in->src_path.root_local]);
+                    env->loan_line[in->dst_local] = env->loan_line[in->src_path.root_local] ? env->loan_line[in->src_path.root_local] : in->line;
+                    env->loan_col[in->dst_local] = env->loan_col[in->src_path.root_local] ? env->loan_col[in->src_path.root_local] : in->col;
                 }
                 env->ended_loans[in->dst_local] = 0;
             }
@@ -636,7 +657,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     const MirType *st = fn->locals[in->src_path.root_local].type;
                     if (st && !mir_type_is_send(m, st)) {
                         mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
-                                     "cannot freeze non-thread-safe type (contains Shared<T>, view, or raw pointer)",
+                                     "cannot freeze non-thread-safe type (contains shared<T>, view, or raw pointer)",
                                      "freeze only deeply immutable Send values");
                     }
                 }
@@ -663,13 +684,13 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                         }
                         if (at && !mir_type_is_send(m, at)) {
                             mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
-                                         "cannot capture non-Send type (Shared<T>, view, or raw pointer) in spawned task",
-                                         "use AtomicShared<T> (via freeze()), unique struct, or POD values");
+                                         "cannot capture non-Send type (shared<T>, view, or raw pointer) in spawned task",
+                                         "use atomic_shared<T> (via freeze()), unique struct, or POD values");
                         }
                     } else if (at && mir_type_is_shared(m, at)) {
                         mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
-                                     "cannot pass Shared<T>/AtomicShared<T> as `mut` to spawned task",
-                                     "pass immutable AtomicShared<T> by value or take");
+                                     "cannot pass shared<T>/atomic_shared<T> as `mut` to spawned task",
+                                     "pass immutable atomic_shared<T> by value or take");
                     }
                 }
             }
@@ -707,6 +728,12 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     o->path.proj_count == 0 && fn->is_unsafe &&
                     fn->ret_type && fn->ret_type->kind == MIR_TY_RAW_PTR)
                     continue;
+                if (o->root_local < lc && fn->locals[o->root_local].is_local_stack_only) {
+                    mir_diag_add(diags, MIR_ERR_ORIGIN_ESCAPE, blk->term.line, fn->name,
+                                 "cannot escape stack-only `local` binding from its declaring function",
+                                 "copy the needed value out instead of returning a view/pointer to a `local` buffer");
+                    continue;
+                }
                 int pi = param_index_for_local(fn, o->root_local);
                 if (pi < 0) {
                     char msg[256], smsg[192];

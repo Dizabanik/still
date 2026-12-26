@@ -28,11 +28,18 @@ typedef struct {
     const char *active_specs[16];
     uint32_t spec_depth;
     int in_spec_body;
+    int skip_expand;
+    const MirParam *active_params;
+    DxNode *const *active_args;
+    uint32_t active_arg_cnt;
     char err[256];
     int failed;
 } DxParser;
 
 /* Cross-unit internal linkage declarations. */
+void dx_emit_seq_elem_int(FILE *f, const DxNode *n, const char *idx_smt,
+                          const char *var_prefix,
+                          const DxSubst *substs, uint32_t subst_count);
 void dx_emit_smt(FILE *f, const DxNode *n, const char *var_prefix,
                  const DxSubst *substs, uint32_t subst_count);
 void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
@@ -52,6 +59,9 @@ int dx_parse_and_check_v2(Arena *arena, const MirModule *mod, const char *expr,
                           int contract_v2_ensures,
                           DxNode **out, uint32_t *node_count_out,
                           int *escalated_out, char *err_buf, size_t err_cap);
+DxNode *dx_parse_or_pub(DxParser *dp);
+DxNode *dx_subst_args_pub(Arena *arena, const DxNode *n,
+                          const MirParam *params, DxNode *const *args, uint32_t arg_cnt);
 void dx_skip_ws(DxParser *dp);
 int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out);
 int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap);

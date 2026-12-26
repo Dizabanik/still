@@ -47,13 +47,15 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 slots[i] = gv;
             } else {
                 slots[i] = build_entry_alloca(cg, ll_fn, lt, l->type, l->name);
-                if (LLVMGetTypeKind(lt) != LLVMVoidTypeKind)
-                    LLVMBuildStore(cg->builder, LLVMConstNull(lt), slots[i]);
+                emit_zero_slot(cg, slots[i], lt);
             }
+        } else if (l->is_ref_slot) {
+            slots[i] = build_entry_alloca(cg, ll_fn, cg->ptr_ty, NULL, l->name);
+            LLVMBuildStore(cg->builder, LLVMConstNull(cg->ptr_ty), slots[i]);
+            wky_mir_di_declare_local(cg, ll_fn, slots[i], l, 0);
         } else {
             slots[i] = build_entry_alloca(cg, ll_fn, lt, l->type, l->name);
-            if (LLVMGetTypeKind(lt) != LLVMVoidTypeKind)
-                LLVMBuildStore(cg->builder, LLVMConstNull(lt), slots[i]);
+            emit_zero_slot(cg, slots[i], lt);
             wky_mir_di_declare_local(cg, ll_fn, slots[i], l, 0);
         }
     }
@@ -146,8 +148,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
             case MIR_OP_VEC_NEW:
                 if (in->dst_local != MIR_NO_LOCAL) {
                     LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
-                    if (LLVMGetTypeKind(dt) != LLVMVoidTypeKind)
-                        LLVMBuildStore(cg->builder, LLVMConstNull(dt), slots[in->dst_local]);
+                    emit_zero_slot(cg, slots[in->dst_local], dt);
                 }
                 break;
 
@@ -232,7 +233,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                             LLVMBuildStore(cg->builder, LLVMConstInt(cg->i32_ty, (unsigned long long)in->int_imm, 1),
                                            slots[in->dst_local]);
                         } else {
-                            LLVMBuildStore(cg->builder, LLVMConstNull(dt), slots[in->dst_local]);
+                            emit_zero_slot(cg, slots[in->dst_local], dt);
                             LLVMValueRef tp = LLVMBuildStructGEP2(cg->builder, dt, slots[in->dst_local], 0, "etag_p");
                             LLVMBuildStore(cg->builder, LLVMConstInt(cg->i64_ty, (unsigned long long)in->int_imm, 1), tp);
                             if (in->variant_index < en->variant_count && in->arg_count > 0) {
@@ -554,10 +555,21 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
             case MIR_OP_COPY:
             case MIR_OP_LOAD:
                 if (in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
-                    LLVMValueRef v = load_path_ex(cg, fn, slots, &in->src_path, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
-                    LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
+                    const MirType *dmt = fn->locals[in->dst_local].type;
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, dmt);
                     if (LLVMGetTypeKind(dt) != LLVMVoidTypeKind) {
-                        v = coerce_val(cg, v, dt, is_signed_mir_type(fn->locals[in->dst_local].type));
+                        LLVMTypeKind dk = LLVMGetTypeKind(dt);
+                        if ((dk == LLVMArrayTypeKind || dk == LLVMStructTypeKind) && type_byte_size(cg, dt) > 64) {
+                            const MirType *sty = NULL;
+                            LLVMValueRef src_addr = resolve_path_addr_ex(cg, fn, slots, &in->src_path, &sty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
+                            LLVMTypeRef slt = wky_cg_lower_type(cg, sty);
+                            if (slt == dt) {
+                                emit_copy_slot(cg, slots[in->dst_local], src_addr, dt);
+                                break;
+                            }
+                        }
+                        LLVMValueRef v = load_path_ex(cg, fn, slots, &in->src_path, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
+                        v = coerce_val(cg, v, dt, is_signed_mir_type(dmt));
                         LLVMBuildStore(cg->builder, v, slots[in->dst_local]);
                     }
                 }
@@ -567,14 +579,21 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
             case MIR_OP_FIELD_MOVE:
                 if (in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
                     const MirType *sty = NULL;
+                    const MirType *dmt = fn->locals[in->dst_local].type;
                     LLVMValueRef src_addr = resolve_path_addr_ex(cg, fn, slots, &in->src_path, &sty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
                     LLVMTypeRef slt = wky_cg_lower_type(cg, sty);
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, dmt);
+                    LLVMTypeKind dk = LLVMGetTypeKind(dt);
+                    if (slt == dt && (dk == LLVMArrayTypeKind || dk == LLVMStructTypeKind) && type_byte_size(cg, dt) > 64) {
+                        emit_copy_slot(cg, slots[in->dst_local], src_addr, dt);
+                        zero_if_owning(cg, src_addr, sty);
+                        break;
+                    }
                     LLVMValueRef v = (LLVMGetTypeKind(slt) == LLVMVoidTypeKind) ? LLVMConstNull(cg->i8_ty)
                                      : LLVMBuildLoad2(cg->builder, slt, src_addr, "mv");
                     zero_if_owning(cg, src_addr, sty);
-                    LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
-                    if (LLVMGetTypeKind(dt) != LLVMVoidTypeKind) {
-                        v = coerce_val(cg, v, dt, is_signed_mir_type(fn->locals[in->dst_local].type));
+                    if (dk != LLVMVoidTypeKind) {
+                        v = coerce_val(cg, v, dt, is_signed_mir_type(dmt));
                         LLVMBuildStore(cg->builder, v, slots[in->dst_local]);
                     }
                 }
@@ -587,17 +606,34 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     const MirType *dty = NULL, *sty = NULL;
                     LLVMValueRef src_addr = resolve_path_addr_ex(cg, fn, slots, &in->src_path, &sty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
                     LLVMTypeRef slt = wky_cg_lower_type(cg, sty);
+                    LLVMValueRef dst_addr = resolve_path_addr_ex(cg, fn, slots, &in->dst_path, &dty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, dty);
+                    LLVMTypeKind dk = LLVMGetTypeKind(dt);
+                    if (slt == dt && (dk == LLVMArrayTypeKind || dk == LLVMStructTypeKind) && type_byte_size(cg, dt) > 64) {
+                        if (!mir_path_equal(&in->src_path, &in->dst_path)) {
+                            if ((in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) &&
+                                mir_type_has_heap_drop(cg->mir, dty)) {
+                                LLVMValueRef tmp = build_entry_alloca(cg, ll_fn, dt, dty, "agg_reinit_tmp");
+                                emit_copy_slot(cg, tmp, src_addr, dt);
+                                zero_if_owning(cg, src_addr, sty);
+                                emit_drop_value(cg, ll_fn, dst_addr, dty, 0);
+                                emit_copy_slot(cg, dst_addr, tmp, dt);
+                            } else {
+                                emit_copy_slot(cg, dst_addr, src_addr, dt);
+                                zero_if_owning(cg, src_addr, sty);
+                            }
+                        }
+                        break;
+                    }
                     LLVMValueRef v = (LLVMGetTypeKind(slt) == LLVMVoidTypeKind) ? LLVMConstNull(cg->i8_ty)
                                      : LLVMBuildLoad2(cg->builder, slt, src_addr, "sv");
-                    LLVMValueRef dst_addr = resolve_path_addr_ex(cg, fn, slots, &in->dst_path, &dty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
                     if (!mir_path_equal(&in->src_path, &in->dst_path)) {
                         zero_if_owning(cg, src_addr, sty);
                         if ((in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) &&
                             mir_type_has_heap_drop(cg->mir, dty))
                             emit_drop_value(cg, ll_fn, dst_addr, dty, 0);
                     }
-                    LLVMTypeRef dt = wky_cg_lower_type(cg, dty);
-                    if (LLVMGetTypeKind(dt) != LLVMVoidTypeKind) {
+                    if (dk != LLVMVoidTypeKind) {
                         v = coerce_val(cg, v, dt, is_signed_mir_type(dty));
                         LLVMBuildStore(cg->builder, v, dst_addr);
                     }
@@ -611,7 +647,15 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     const MirType *sty = NULL;
                     LLVMValueRef src_addr = resolve_path_addr_ex(cg, fn, slots, &in->src_path, &sty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
                     const MirType *dmt = fn->locals[in->dst_local].type;
-                    if (dmt && (dmt->kind == MIR_TY_VIEW_REF || dmt->kind == MIR_TY_RAW_PTR)) {
+                    if (fn->locals[in->dst_local].is_ref_slot) {
+                        if (sty && sty->kind == MIR_TY_RAW_PTR && (!dmt || dmt->kind != MIR_TY_RAW_PTR)) {
+                            LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, src_addr, "entry_p");
+                            emit_trap_if(cg, ll_fn, LLVMBuildIsNull(cg->builder, p, "entry_null"));
+                            LLVMBuildStore(cg->builder, p, slots[in->dst_local]);
+                        } else {
+                            LLVMBuildStore(cg->builder, src_addr, slots[in->dst_local]);
+                        }
+                    } else if (dmt && (dmt->kind == MIR_TY_VIEW_REF || dmt->kind == MIR_TY_RAW_PTR)) {
                         if (!in->address_of_storage && sty && (sty->kind == MIR_TY_VIEW_REF || sty->kind == MIR_TY_RAW_PTR))
                             src_addr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, src_addr, "ref_fwd");
                         LLVMBuildStore(cg->builder, src_addr, slots[in->dst_local]);

@@ -63,9 +63,41 @@ static DxNode *dx_parse_seq_postfix(DxParser *dp, DxNode *n) {
 static DxNode *dx_parse_primary(DxParser *dp) {
     dx_skip_ws(dp);
     if (dp->failed) return NULL;
+    if (*dp->p == '[') {
+        dp->p++;
+        dx_skip_ws(dp);
+        DxNode *em = dx_new(dp, DX_SEQ_EMPTY);
+        em->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = 0, .is_signed = 0 };
+        if (*dp->p == ']') {
+            dp->p++;
+            return dx_parse_seq_postfix(dp, em);
+        }
+        DxNode *elem = dx_parse_or(dp);
+        if (!elem || dp->failed) return NULL;
+        DxNode *sq = dx_new(dp, DX_SEQ_PUSH);
+        sq->lhs = em;
+        sq->rhs = elem;
+        sq->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = 0, .is_signed = 0 };
+        while (dx_match(dp, ",")) {
+            DxNode *more = dx_parse_or(dp);
+            if (!more || dp->failed) return NULL;
+            DxNode *next_sq = dx_new(dp, DX_SEQ_PUSH);
+            next_sq->lhs = sq;
+            next_sq->rhs = more;
+            next_sq->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = 0, .is_signed = 0 };
+            sq = next_sq;
+        }
+        dx_skip_ws(dp);
+        if (*dp->p != ']') {
+            dx_fail(dp, "expected ']' closing sequence literal");
+            return NULL;
+        }
+        dp->p++;
+        return dx_parse_seq_postfix(dp, sq);
+    }
     if (*dp->p == '(') {
         dp->p++;
-        DxNode *e = dx_parse_or(dp);
+        DxNode *e = dx_parse_or_pub(dp);
         dx_skip_ws(dp);
         if (*dp->p != ')') { dx_fail(dp, "expected ')'"); return NULL; }
         dp->p++;
@@ -273,7 +305,15 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                         }
                     }
                     dp->p++; /* ')' */
-                    return dx_expand_spec_call(dp, sf, sargs, sargc);
+                    if (dp->skip_expand) {
+                        DxNode *dummy = dx_new(dp, DX_INT);
+                        dummy->uval = 0;
+                        dummy->sort = (DxSort){ .kind = DX_SORT_LIT_INT };
+                        return dx_parse_seq_postfix(dp, dummy);
+                    }
+                    DxNode *sc = dx_expand_spec_call(dp, sf, sargs, sargc);
+                    if (!sc || dp->failed) return NULL;
+                    return dx_parse_seq_postfix(dp, sc);
                 }
                 dx_fail(dp, "calls to helpers, P_old, or P_new are forbidden in the Primitive Delta DSL");
                 return NULL;
@@ -436,49 +476,63 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             n->sort = (DxSort){ .kind = DX_SORT_BOOL };
             return n;
         }
-        const DxVar *dv = NULL;
-        if (!strcmp(ident, "return")) {
-            /* D3 canonical return-value binding (freeing `ret` and avoiding `result<T, E>`). */
-            dv = find_var(dp, "return");
-            if (!dv) {
-                for (uint32_t vi = dp->var_count; vi > 0; --vi) {
-                    if (dp->vars[vi - 1].name && !strcmp(dp->vars[vi - 1].name, "ret")) {
-                        dv = &dp->vars[vi - 1];
-                        ident = "ret";
-                        break;
+        DxNode *n = NULL;
+        int matched_active = 0;
+        for (uint32_t ai = 0; ai < dp->active_arg_cnt; ++ai) {
+            if (dp->active_params[ai].name && !strcmp(dp->active_params[ai].name, ident)) {
+                n = dp->active_args[ai];
+                matched_active = 1;
+                break;
+            }
+        }
+        char flat[256];
+        if (!matched_active) {
+            const DxVar *dv = NULL;
+            if (!strcmp(ident, "return")) {
+                /* D3 canonical return-value binding (freeing `ret` and avoiding `result<T, E>`). */
+                dv = find_var(dp, "return");
+                if (!dv) {
+                    for (uint32_t vi = dp->var_count; vi > 0; --vi) {
+                        if (dp->vars[vi - 1].name && !strcmp(dp->vars[vi - 1].name, "ret")) {
+                            dv = &dp->vars[vi - 1];
+                            ident = "ret";
+                            break;
+                        }
+                    }
+                }
+            } else {
+                dv = find_var(dp, ident);
+                if (!dv && !strcmp(ident, "result")) {
+                    dv = find_var(dp, "return");
+                    if (dv) ident = "return";
+                    else {
+                        dv = find_var(dp, "ret");
+                        if (dv) ident = "ret";
                     }
                 }
             }
-        } else {
-            dv = find_var(dp, ident);
-            if (!dv && !strcmp(ident, "result")) {
-                dv = find_var(dp, "return");
-                if (dv) ident = "return";
-                else {
-                    dv = find_var(dp, "ret");
-                    if (dv) ident = "ret";
-                }
+            if (!dv) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "identifier '%s' is not a parameter of this boundary", ident);
+                dx_fail(dp, msg);
+                return NULL;
             }
-        }
-        if (!dv) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "identifier '%s' is not a parameter of this boundary", ident);
-            dx_fail(dp, msg);
-            return NULL;
-        }
-        DxNode *n = dx_new(dp, DX_VAR);
-        if (dp->contract_v2_ensures && dv->is_mut_param) {
-            char pbuf[256];
-            snprintf(pbuf, sizeof(pbuf), "post_%s", ident);
-            n->name = arena_strdup(dp->arena, pbuf);
-            n->is_post = 1;
+            n = dx_new(dp, DX_VAR);
+            if (dp->contract_v2_ensures && dv->is_mut_param) {
+                char pbuf[256];
+                snprintf(pbuf, sizeof(pbuf), "post_%s", ident);
+                n->name = arena_strdup(dp->arena, pbuf);
+                n->is_post = 1;
+            } else {
+                n->name = ident;
+            }
+            n->sort = dv->sort;
+            n->mir_type = dv->mir_type;
+            snprintf(flat, sizeof(flat), "%s", n->name);
         } else {
-            n->name = ident;
+            const char *base_nm = n->flat_sym ? n->flat_sym : (n->name ? n->name : ident);
+            snprintf(flat, sizeof(flat), "%s", base_nm);
         }
-        n->sort = dv->sort;
-        n->mir_type = dv->mir_type;
-        char flat[256];
-        snprintf(flat, sizeof(flat), "%s", n->name);
         while (dx_match(dp, ".")) {
             dx_skip_ws(dp);
             const char *fs = dp->p;
@@ -546,19 +600,87 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             n = proj;
         }
         while (dx_match(dp, "[")) {
+            dx_skip_ws(dp);
+            int is_seq = (n->kind == DX_SEQ_EMPTY || n->kind == DX_SEQ_CONTENTS || n->kind == DX_SEQ_SLICE ||
+                          n->kind == DX_SEQ_CONCAT || n->kind == DX_SEQ_PUSH || n->sort.kind == DX_SORT_SEQ);
+            if (!strncmp(dp->p, "..", 2)) {
+                dp->p += 2;
+                DxNode *hi = dx_parse_or(dp);
+                if (!hi || !dx_match(dp, "]")) {
+                    dx_fail(dp, "expected ']' closing slice shorthand '[..hi]'");
+                    return NULL;
+                }
+                DxNode *zero = dx_new(dp, DX_INT);
+                zero->uval = 0;
+                zero->sort = (DxSort){ .kind = DX_SORT_LIT_INT };
+                DxNode *base = n;
+                if (!is_seq) {
+                    DxSort es = { .kind = DX_SORT_BV, .width = 32, .is_signed = 1 };
+                    if (n->mir_type && n->mir_type->inner)
+                        (void)dx_sort_from_mir_type(n->mir_type->inner, dp->force_math_int, &es);
+                    else if (n->sort.kind == DX_SORT_BV)
+                        es = n->sort;
+                    base = dx_new(dp, DX_SEQ_CONTENTS);
+                    base->lhs = n;
+                    base->mir_type = n->mir_type;
+                    base->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = es.width ? es.width : 64u, .is_signed = es.is_signed };
+                }
+                DxNode *sl = dx_new(dp, DX_SEQ_SLICE);
+                sl->cond = base; sl->lhs = zero; sl->rhs = hi;
+                sl->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = base->sort.width, .is_signed = base->sort.is_signed };
+                n = sl;
+                continue;
+            }
             DxNode *idx = dx_parse_or(dp);
-            if (!idx || !dx_match(dp, "]")) {
+            if (!idx) return NULL;
+            dx_skip_ws(dp);
+            if (!strncmp(dp->p, "..", 2)) {
+                dp->p += 2;
+                dx_skip_ws(dp);
+                DxNode *base = n;
+                if (!is_seq) {
+                    DxSort es = { .kind = DX_SORT_BV, .width = 32, .is_signed = 1 };
+                    if (n->mir_type && n->mir_type->inner)
+                        (void)dx_sort_from_mir_type(n->mir_type->inner, dp->force_math_int, &es);
+                    else if (n->sort.kind == DX_SORT_BV)
+                        es = n->sort;
+                    base = dx_new(dp, DX_SEQ_CONTENTS);
+                    base->lhs = n;
+                    base->mir_type = n->mir_type;
+                    base->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = es.width ? es.width : 64u, .is_signed = es.is_signed };
+                }
+                DxNode *hi = NULL;
+                if (*dp->p == ']') {
+                    dp->p++;
+                    hi = dx_new(dp, DX_SEQ_LEN);
+                    hi->lhs = base;
+                    hi->sort = dp->force_math_int ? (DxSort){ .kind = DX_SORT_INT }
+                                                  : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                } else {
+                    hi = dx_parse_or(dp);
+                    if (!hi || !dx_match(dp, "]")) {
+                        dx_fail(dp, "expected ']' closing slice shorthand '[lo..hi]'");
+                        return NULL;
+                    }
+                }
+                DxNode *sl = dx_new(dp, DX_SEQ_SLICE);
+                sl->cond = base; sl->lhs = idx; sl->rhs = hi;
+                sl->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = base->sort.width, .is_signed = base->sort.is_signed };
+                n = sl;
+                continue;
+            }
+            if (!dx_match(dp, "]")) {
                 dx_fail(dp, "expected ']' closing index expression");
                 return NULL;
             }
-            int is_seq = (n->kind == DX_SEQ_EMPTY || n->kind == DX_SEQ_CONTENTS || n->kind == DX_SEQ_SLICE ||
-                          n->kind == DX_SEQ_CONCAT || n->kind == DX_SEQ_PUSH || n->sort.kind == DX_SORT_SEQ);
             if (is_seq) {
                 DxNode *ix = dx_new(dp, DX_INDEX);
                 ix->lhs = n;
                 ix->rhs = idx;
                 ix->is_post = n->is_post;
-                ix->sort = (DxSort){ .kind = DX_SORT_BV, .width = n->sort.width ? n->sort.width : 64u, .is_signed = n->sort.is_signed };
+                ix->sort = dp->force_math_int
+                               ? (DxSort){ .kind = DX_SORT_INT }
+                               : (DxSort){ .kind = DX_SORT_BV, .width = n->sort.width ? n->sort.width : 64u, .is_signed = n->sort.is_signed };
                 n = ix;
                 continue;
             }
@@ -603,11 +725,13 @@ static DxNode *dx_parse_mul(DxParser *dp) {
     DxNode *l = dx_parse_unary(dp);
     for (;;) {
         DxOp op;
-        if (dx_match(dp, "*")) op = DOP_MUL;
+        int wrap = 0;
+        if (dx_match(dp, "*%")) { op = DOP_MUL; wrap = 1; }
+        else if (dx_match(dp, "*")) op = DOP_MUL;
         else if (dx_match(dp, "/")) op = DOP_DIV;
         else if (dx_match(dp, "%")) op = DOP_MOD;
         else break;
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_unary(dp); l = n;
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->is_wrap = wrap; n->lhs = l; n->rhs = dx_parse_unary(dp); l = n;
     }
     return l;
 }
@@ -623,10 +747,13 @@ static DxNode *dx_parse_add(DxParser *dp) {
             continue;
         }
         DxOp op;
-        if (dx_match(dp, "+")) op = DOP_ADD;
+        int wrap = 0;
+        if (dx_match(dp, "+%")) { op = DOP_ADD; wrap = 1; }
+        else if (dx_match(dp, "-%")) { op = DOP_SUB; wrap = 1; }
+        else if (dx_match(dp, "+")) op = DOP_ADD;
         else if (dx_match(dp, "-")) op = DOP_SUB;
         else break;
-        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->lhs = l; n->rhs = dx_parse_mul(dp); l = n;
+        DxNode *n = dx_new(dp, DX_BINOP); n->op = op; n->is_wrap = wrap; n->lhs = l; n->rhs = dx_parse_mul(dp); l = n;
     }
     return l;
 }
@@ -697,6 +824,138 @@ static DxNode *dx_parse_or(DxParser *dp) {
         DxNode *n = dx_new(dp, DX_BINOP); n->op = DOP_OR; n->lhs = l; n->rhs = dx_parse_and(dp); l = n;
     }
     return l;
+}
+
+static int dx_seq_const_len(const DxNode *n, uint64_t *out) {
+    if (!n) return 0;
+    if (n->kind == DX_SEQ_EMPTY) { *out = 0; return 1; }
+    if (n->kind == DX_SEQ_PUSH) {
+        uint64_t l = 0;
+        if (!dx_seq_const_len(n->lhs, &l)) return 0;
+        *out = l + 1;
+        return 1;
+    }
+    if (n->kind == DX_SEQ_CONCAT) {
+        uint64_t a = 0, b = 0;
+        if (!dx_seq_const_len(n->lhs, &a) || !dx_seq_const_len(n->rhs, &b)) return 0;
+        *out = a + b;
+        return 1;
+    }
+    if (n->kind == DX_SEQ_SLICE) {
+        uint64_t s_len = 0;
+        if (!dx_seq_const_len(n->cond, &s_len)) return 0;
+        uint64_t lo = 0, hi = 0;
+        if (!n->lhs || n->lhs->kind != DX_INT) return 0;
+        lo = n->lhs->uval;
+        if (n->rhs && n->rhs->kind == DX_INT) hi = n->rhs->uval;
+        else if (n->rhs && n->rhs->kind == DX_SEQ_LEN && n->rhs->lhs == n->cond) hi = s_len;
+        else return 0;
+        if (hi > s_len) hi = s_len;
+        *out = (hi >= lo) ? (hi - lo) : 0;
+        return 1;
+    }
+    if (n->kind == DX_SEQ_CONTENTS && n->lhs && n->lhs->mir_type && n->lhs->mir_type->kind == MIR_TY_ARRAY) {
+        *out = n->lhs->mir_type->array_len;
+        return 1;
+    }
+    return 0;
+}
+
+static int dx_eval_seq_cond(const DxNode *c, int *val_out) {
+    if (!c || c->kind != DX_BINOP || c->op < DOP_EQ || c->op > DOP_GE) return 0;
+    uint64_t lv = 0, rv = 0;
+    int lok = 0, rok = 0;
+    if (c->lhs->kind == DX_SEQ_LEN) lok = dx_seq_const_len(c->lhs->lhs, &lv);
+    else if (c->lhs->kind == DX_INT) { lv = c->lhs->uval; lok = 1; }
+    if (c->rhs->kind == DX_SEQ_LEN) rok = dx_seq_const_len(c->rhs->lhs, &rv);
+    else if (c->rhs->kind == DX_INT) { rv = c->rhs->uval; rok = 1; }
+    if (!lok || !rok || (c->lhs->kind != DX_SEQ_LEN && c->rhs->kind != DX_SEQ_LEN)) return 0;
+    switch (c->op) {
+    case DOP_EQ: *val_out = (lv == rv); return 1;
+    case DOP_NE: *val_out = (lv != rv); return 1;
+    case DOP_LT: *val_out = (lv < rv); return 1;
+    case DOP_LE: *val_out = (lv <= rv); return 1;
+    case DOP_GT: *val_out = (lv > rv); return 1;
+    case DOP_GE: *val_out = (lv >= rv); return 1;
+    default: return 0;
+    }
+}
+
+static DxNode *dx_parse_ternary(DxParser *dp) {
+    DxNode *c = dx_parse_or(dp);
+    if (dx_match(dp, "?")) {
+        int cval = 0;
+        int has_const = dp->in_spec_body && dx_eval_seq_cond(c, &cval);
+        int saved_skip = dp->skip_expand;
+        if (has_const && !cval) dp->skip_expand = 1;
+        DxNode *t = dx_parse_ternary(dp);
+        dp->skip_expand = saved_skip;
+        if (!t || dp->failed || !dx_match(dp, ":")) {
+            dx_fail(dp, "expected ':' in conditional expression");
+            return NULL;
+        }
+        if (has_const && cval) dp->skip_expand = 1;
+        DxNode *e = dx_parse_ternary(dp);
+        dp->skip_expand = saved_skip;
+        if (!e || dp->failed) return NULL;
+        if (has_const) return cval ? t : e;
+        DxNode *ite = dx_new(dp, DX_ITE);
+        ite->cond = c; ite->lhs = t; ite->rhs = e;
+        return ite;
+    }
+    return c;
+}
+
+DxNode *dx_parse_or_pub(DxParser *dp) {
+    return dx_parse_ternary(dp);
+}
+
+static DxNode *dx_subst_rec(Arena *arena, const DxNode *n,
+                            const MirParam *params, DxNode *const *args, uint32_t arg_cnt,
+                            const char *const *shadow, uint32_t shadow_cnt) {
+    if (!n) return NULL;
+    if (n->kind == DX_VAR && !n->is_raw_smt && !n->is_post && n->name) {
+        for (uint32_t si = 0; si < shadow_cnt; ++si) {
+            if (shadow[si] && !strcmp(shadow[si], n->name)) return (DxNode *)n;
+        }
+        for (uint32_t i = 0; i < arg_cnt; ++i) {
+            if (params[i].name && !strcmp(params[i].name, n->name)) return args[i];
+        }
+        return (DxNode *)n;
+    }
+    DxNode *c = arena_alloc(arena, sizeof(*c));
+    *c = *n;
+    if (n->kind == DX_FORALL || n->kind == DX_EXISTS) {
+        c->cond = dx_subst_rec(arena, n->cond, params, args, arg_cnt, shadow, shadow_cnt);
+        c->lhs = dx_subst_rec(arena, n->lhs, params, args, arg_cnt, shadow, shadow_cnt);
+        const char **nsh = arena_alloc(arena, sizeof(*nsh) * (shadow_cnt + 1u));
+        if (shadow_cnt) memcpy(nsh, shadow, sizeof(*nsh) * shadow_cnt);
+        nsh[shadow_cnt] = n->name;
+        c->rhs = dx_subst_rec(arena, n->rhs, params, args, arg_cnt, nsh, shadow_cnt + 1u);
+        return c;
+    }
+    c->cond = dx_subst_rec(arena, n->cond, params, args, arg_cnt, shadow, shadow_cnt);
+    c->lhs = dx_subst_rec(arena, n->lhs, params, args, arg_cnt, shadow, shadow_cnt);
+    c->rhs = dx_subst_rec(arena, n->rhs, params, args, arg_cnt, shadow, shadow_cnt);
+    if (n->kind == DX_FIELD && c->lhs != n->lhs && c->lhs && n->field) {
+        const char *base = c->lhs->flat_sym ? c->lhs->flat_sym : c->lhs->name;
+        if (base && base[0]) {
+            size_t bl = strlen(base), fl = strlen(n->field);
+            char *fs = arena_alloc(arena, bl + 2 + fl + 1);
+            memcpy(fs, base, bl);
+            fs[bl] = '_'; fs[bl + 1] = '_';
+            memcpy(fs + bl + 2, n->field, fl);
+            fs[bl + 2 + fl] = '\0';
+            c->flat_sym = fs;
+        }
+        c->is_post = c->lhs->is_post;
+    }
+    return c;
+}
+
+DxNode *dx_subst_args_pub(Arena *arena, const DxNode *n,
+                          const MirParam *params, DxNode *const *args, uint32_t arg_cnt) {
+    return dx_subst_rec(arena, n, params, args, arg_cnt, NULL, 0);
 }
 
 int unify_int_sorts(DxSort a, DxSort b, int force_math_int, DxSort *out,
@@ -782,7 +1041,7 @@ int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
                                          ? (DxSort){ .kind = DX_SORT_INT }
                                          : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 });
         }
-        if (n->lhs->sort.kind == DX_SORT_SEQ) {
+        if (n->lhs->sort.kind == DX_SORT_SEQ && n->sort.kind != DX_SORT_INT) {
             uint32_t ew = n->lhs->sort.width ? n->lhs->sort.width : 64u;
             n->sort = force_math_int ? (DxSort){ .kind = DX_SORT_INT }
                                      : (DxSort){ .kind = DX_SORT_BV, .width = ew, .is_signed = n->lhs->sort.is_signed };
@@ -822,7 +1081,17 @@ int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
         if (n->lhs->sort.width == 0) n->sort = n->rhs->sort;
         else if (n->rhs->sort.width == 0) n->sort = n->lhs->sort;
         else if (n->lhs->sort.width == n->rhs->sort.width && n->lhs->sort.is_signed == n->rhs->sort.is_signed) n->sort = n->lhs->sort;
-        else { snprintf(err, err_cap, "seq concatenation element types must match"); return 0; }
+        else if (n->lhs->kind == DX_SEQ_EMPTY) n->sort = n->rhs->sort;
+        else if (n->rhs->kind == DX_SEQ_EMPTY) n->sort = n->lhs->sort;
+        else if (n->lhs->kind == DX_SEQ_PUSH && n->lhs->rhs && n->lhs->rhs->kind == DX_INT) {
+            n->sort = n->rhs->sort;
+            n->lhs->sort = n->rhs->sort;
+            n->lhs->rhs->sort = (DxSort){ .kind = DX_SORT_BV, .width = n->rhs->sort.width, .is_signed = n->rhs->sort.is_signed };
+        } else if (n->rhs->kind == DX_SEQ_PUSH && n->rhs->rhs && n->rhs->rhs->kind == DX_INT) {
+            n->sort = n->lhs->sort;
+            n->rhs->sort = n->lhs->sort;
+            n->rhs->rhs->sort = (DxSort){ .kind = DX_SORT_BV, .width = n->lhs->sort.width, .is_signed = n->lhs->sort.is_signed };
+        } else { snprintf(err, err_cap, "seq concatenation element types must match"); return 0; }
         return 1;
     case DX_SEQ_PUSH:
         if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
@@ -835,6 +1104,8 @@ int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
             DxSort es = { .kind = DX_SORT_BV, .width = n->lhs->sort.width, .is_signed = n->lhs->sort.is_signed };
             if (n->rhs->sort.kind == DX_SORT_LIT_INT) resolve_lit_sort(n->rhs, es);
             n->sort = n->lhs->sort;
+        } else if (n->rhs->sort.kind == DX_SORT_LIT_INT) {
+            n->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = 0, .is_signed = 0 };
         } else {
             DxSort es = effective_sort(n->rhs);
             n->sort = (DxSort){ .kind = DX_SORT_SEQ, .width = es.width ? es.width : 64u, .is_signed = es.is_signed };
@@ -1029,7 +1300,7 @@ int dx_parse_and_check_v2(Arena *arena, const MirModule *mod, const char *expr,
         .force_math_int = force_math_int,
         .contract_v2_ensures = contract_v2_ensures
     };
-    DxNode *n = dx_parse_or(&dp);
+    DxNode *n = dx_parse_ternary(&dp);
     dx_skip_ws(&dp);
     if (!dp.failed && *dp.p != '\0') dx_fail(&dp, "trailing tokens in expression");
     if (dp.failed) {

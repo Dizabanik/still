@@ -4,6 +4,8 @@
 // Allocation failure on reserve/push leaves the heap and multiset completely unchanged.
 import "../alloc/allocator.wky";
 import "../alloc/vec_buf.wky";
+import "contracts.wky";
+import "vec_in.wky";
 
 pub struct pq_min_order<T> {}
 
@@ -18,6 +20,9 @@ pub unique struct PQueue<T> {
 impl<T> PQueue<T> {
     pub fn PQueue<T> new(u64 provider_id) {
         return PQueue<T>{buf: AllocVec<T>.new(provider_id)};
+    }
+    pub fn PQueue<T> new_in(mut AllocCtx ctx) from(ctx) {
+        return PQueue<T>{buf: AllocVec<T>.new(ctx.provider_id)};
     }
 }
 
@@ -96,4 +101,36 @@ pub fn<T> result<T, AllocErr> pqueue_pop(mut PQueue<T> pq) {
 
 pub fn<T> void pqueue_destroy(take PQueue<T> pq, mut CountingFailAdapter ad) {
     alloc_vec_destroy(take pq.buf, mut ad);
+}
+
+pub fn<T> PQueue<T> pqueue_new_in(mut AllocCtx ctx) from(ctx) {
+    return PQueue<T>{buf: alloc_vec_new_in<T>(mut ctx)};
+}
+
+pub fn<T> result<i32, AllocErr> pqueue_push_in(
+    mut PQueue<T> pq, T value, mut AllocCtx ctx
+) {
+    match alloc_vec_reserve_in(mut pq.buf, 1, mut ctx) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    u64 idx = pq.buf.len;
+    unsafe {
+        T* data = (T*)pq.buf.ptr_addr;
+        data[idx] = value;
+        pq.buf.len = idx + 1;
+        while (idx > 0) {
+            u64 parent = (idx - 1) / 2;
+            if (!(data[idx] < data[parent])) { break; }
+            T tmp = data[parent];
+            data[parent] = data[idx];
+            data[idx] = tmp;
+            idx = parent;
+        }
+    }
+    return ok(0);
+}
+
+pub fn<T> void pqueue_destroy_in(take PQueue<T> pq, mut AllocCtx ctx) {
+    alloc_vec_destroy_in(take pq.buf, mut ctx);
 }

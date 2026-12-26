@@ -1,5 +1,11 @@
 #include "internal.h"
 
+static int is_fn_clause_kw_prog(const char *s) {
+	if (!s) return 0;
+	return !strcmp(s, "requires") || !strcmp(s, "ensures") ||
+	       !strcmp(s, "Ok") || !strcmp(s, "Err");
+}
+
 ASTNode *parse_program(Parser *p) {
 	p->declarations_only = 1;
 	ASTNode *prog = arena_alloc(p->arena, sizeof(ASTNode));
@@ -178,8 +184,30 @@ ASTNode *parse_program(Parser *p) {
 				if (p->cur.type == TOK_ARROW) {
 					parser_advance(p);
 					ret_type = parser_type(p);
-				} else if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_SEMICOLON) {
+				} else if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_SEMICOLON &&
+				           !(p->cur.type == TOK_IDENTIFIER &&
+				             (!strcmp(p->cur.text, "requires") || !strcmp(p->cur.text, "ensures") ||
+				              !strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err")))) {
 					ret_type = parser_type(p);
+				}
+			}
+			while (!p->had_error && p->cur.type == TOK_IDENTIFIER &&
+			       (!strcmp(p->cur.text, "requires") || !strcmp(p->cur.text, "ensures") ||
+			        !strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err"))) {
+				const char *kw = p->cur.text;
+				parser_advance(p);
+				if (!strcmp(kw, "requires")) {
+					char *raw = parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog);
+					ext_req = (char *)parser_conjoin_expr(p->arena, ext_req, raw);
+				} else if (!strcmp(kw, "ensures")) {
+					char *raw = parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog);
+					ext_ens = (char *)parser_conjoin_expr(p->arena, ext_ens, raw);
+				} else if (p->cur.type == TOK_FAT_ARROW) {
+					int is_ok = !strcmp(kw, "Ok");
+					parser_advance(p);
+					char *raw = parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog);
+					if (is_ok) ext_ens_ok = (char *)parser_conjoin_expr(p->arena, ext_ens_ok, raw);
+					else ext_ens_err = (char *)parser_conjoin_expr(p->arena, ext_ens_err, raw);
 				}
 			}
 			parser_consume(p, TOK_SEMICOLON,
@@ -300,6 +328,10 @@ parse_soa_struct:;
 				parser_advance(p);
 				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
 				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
+					if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "comptime")) {
+						parser_advance(p);
+						(void)parser_type(p);
+					}
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
 					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type parameters"); break; }
@@ -509,6 +541,10 @@ parse_soa_struct:;
 				parser_advance(p);
 				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
 				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
+					if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "comptime")) {
+						parser_advance(p);
+						(void)parser_type(p);
+					}
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
 					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic impls support up to 8 type parameters"); break; }
@@ -528,6 +564,10 @@ parse_soa_struct:;
 				char *params2[8];
 				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
 				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
+					if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "comptime")) {
+						parser_advance(p);
+						(void)parser_type(p);
+					}
 					char *tp = p->cur.text;
 					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
 					if (count2 == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic impls support up to 8 type parameters"); break; }
@@ -603,6 +643,143 @@ parse_soa_struct:;
 
 			*tail = st;
 			tail = &st->next;
+		} else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "test") &&
+		           lexer_peek(p->lexer).type == TOK_STRING_LIT) {
+			Token ttok = p->cur;
+			parser_advance(p); // 'test'
+			char *raw_name = p->cur.text ? p->cur.text : "unnamed";
+			parser_consume(p, TOK_STRING_LIT, "Expected test name string after 'test'");
+			size_t rlen = strlen(raw_name);
+			size_t nbuf = rlen + 48;
+			char *fname = arena_alloc(p->arena, nbuf);
+			size_t pos = (size_t)snprintf(fname, nbuf, "wky_test_%d_", ttok.line);
+			for (size_t i = 0; i < rlen && pos + 1 < nbuf; ++i) {
+				unsigned char ch = (unsigned char)raw_name[i];
+				fname[pos++] = ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+				                (ch >= '0' && ch <= '9') || ch == '_') ? (char)ch : '_';
+			}
+			fname[pos] = '\0';
+			ASTNode *body = parser_block(p);
+			ASTNode *fn = arena_alloc(p->arena, sizeof(ASTNode));
+			fn->type = NODE_FUNC_DECL;
+			fn->line = ttok.line;
+			fn->column = (int)ttok.posA;
+			fn->module_name = p->cur_module;
+			fn->data.func.name = fname;
+			Type *vt = arena_alloc(p->arena, sizeof(Type));
+			vt->kind = TYPE_VOID;
+			fn->data.func.ret_type = vt;
+			fn->data.func.body = body;
+			fn->data.func.is_test = 1;
+			fn->is_pub = 1;
+			*tail = fn;
+			tail = &fn->next;
+		} else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "trusted") &&
+		           lexer_peek(p->lexer).type == TOK_IDENTIFIER) {
+			parser_advance(p); // 'trusted'
+			if (strcmp(p->cur.text, "module") != 0) {
+				parser_report_error(p, "Expected 'module' after 'trusted'");
+				continue;
+			}
+			parser_advance(p); // 'module'
+			char *tmod = p->cur.text;
+			parser_consume(p, TOK_IDENTIFIER, "Expected module name after 'trusted module'");
+			parser_consume(p, TOK_LBRACE, "Expected '{' after trusted module name");
+			const char *saved_mod = p->cur_module;
+			p->cur_module = tmod;
+			while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+				if (p->cur.type == TOK_PUB) parser_advance(p);
+				if (p->cur.type != TOK_EXTERN && p->cur.type != TOK_ATTRIBUTE) {
+					parser_report_error(p, "trusted module may contain only extern fn declarations");
+					break;
+				}
+				int e_no_abort = 0, e_total = 0, e_noalloc = 0, e_fallible = 0;
+				while (p->cur.type == TOK_ATTRIBUTE) {
+					if (!strcmp(p->cur.text, "no_abort")) { e_no_abort = 1; parser_advance(p); }
+					else if (!strcmp(p->cur.text, "total")) { e_total = 1; parser_advance(p); }
+					else if (!strcmp(p->cur.text, "noalloc")) { e_noalloc = 1; parser_advance(p); }
+					else if (!strcmp(p->cur.text, "fallible_alloc")) { e_fallible = 1; parser_advance(p); }
+					else { parser_report_error(p, "unsupported attribute in trusted module"); break; }
+				}
+				Token dtok = p->cur;
+				parser_consume(p, TOK_EXTERN, "Expected 'extern'");
+				if (p->cur.type == TOK_STRING_LIT) {
+					if (strcmp(p->cur.text, "c") != 0) {
+						parser_report_error(p, "extern supports only the \"c\" ABI");
+						break;
+					}
+					parser_advance(p);
+				}
+				parser_consume(p, TOK_FN, "Expected 'fn' after extern");
+				Type *rt = NULL;
+				if (parser_is_type_token(p->cur.type)) {
+					Token nx = lexer_peek(p->lexer);
+					if (nx.type == TOK_IDENTIFIER || nx.type == TOK_STAR || nx.type == TOK_LANGLE ||
+					    p->cur.type == TOK_LBRACKET)
+						rt = parser_type(p);
+				}
+				char *fn_nm = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected extern function name");
+				parser_consume(p, TOK_LPAREN, "Expected '('");
+				ASTNode *ah = NULL, **at = &ah;
+				while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+					Type *aty = parser_type(p);
+					char *anm = p->cur.text;
+					parser_consume(p, TOK_IDENTIFIER, "Expected parameter name");
+					ASTNode *an = arena_alloc(p->arena, sizeof(*an));
+					an->type = NODE_VAR_DECL;
+					an->data.var_decl.name = anm;
+					an->data_type = aty;
+					*at = an; at = &an->next;
+					if (p->cur.type == TOK_COMMA) parser_advance(p);
+					else break;
+				}
+				parser_consume(p, TOK_RPAREN, "Expected ')'");
+				if (!rt && p->cur.type == TOK_ARROW) { parser_advance(p); rt = parser_type(p); }
+				char *er = NULL, *ee = NULL, *eok = NULL, *eerr = NULL;
+				while (!p->had_error && p->cur.type == TOK_IDENTIFIER &&
+				       (!strcmp(p->cur.text, "requires") || !strcmp(p->cur.text, "ensures") ||
+				        !strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err"))) {
+					const char *kw = p->cur.text;
+					parser_advance(p);
+					if (!strcmp(kw, "requires")) er = (char *)parser_conjoin_expr(p->arena, er, parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog));
+					else if (!strcmp(kw, "ensures")) ee = (char *)parser_conjoin_expr(p->arena, ee, parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog));
+					else if (p->cur.type == TOK_FAT_ARROW) {
+						int is_ok = !strcmp(kw, "Ok");
+						parser_advance(p);
+						char *raw = parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog);
+						if (is_ok) eok = (char *)parser_conjoin_expr(p->arena, eok, raw);
+						else eerr = (char *)parser_conjoin_expr(p->arena, eerr, raw);
+					}
+				}
+				parser_consume(p, TOK_SEMICOLON, "Expected ';' after trusted extern fn");
+				ASTNode *en = arena_alloc(p->arena, sizeof(*en));
+				en->type = NODE_EXTERN_FN;
+				en->line = dtok.line;
+				en->column = (int)dtok.posA;
+				en->module_name = tmod;
+				en->data.extern_fn.name = fn_nm;
+				en->data.extern_fn.ret_type = rt;
+				en->data.extern_fn.args = ah;
+				en->data.extern_fn.is_trusted = 1;
+				en->data.extern_fn.is_no_abort = e_no_abort;
+				en->data.extern_fn.is_total = e_total;
+				en->data.extern_fn.is_noalloc = e_noalloc;
+				en->data.extern_fn.is_fallible_alloc = e_fallible;
+				en->data.extern_fn.requires_expr = er;
+				en->data.extern_fn.ensures_expr = ee;
+				en->data.extern_fn.ensures_ok_expr = eok;
+				en->data.extern_fn.ensures_err_expr = eerr;
+				*tail = en; tail = &en->next;
+				if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1) && rt) {
+					int np2 = 0;
+					for (ASTNode *a2 = ah; a2; a2 = a2->next) np2++;
+					p->fn_sigs[p->fn_sig_count] = (ParserSignature){ fn_nm, rt, ah, en, np2 };
+					p->fn_sig_count++;
+				}
+			}
+			parser_consume(p, TOK_RBRACE, "Expected '}' after trusted module");
+			p->cur_module = saved_mod;
 		} else {
 			int is_global_decl = p->cur.type == TOK_CONST ||
 				p->cur.type == TOK_ORBIT || p->cur.type == TOK_LET ||

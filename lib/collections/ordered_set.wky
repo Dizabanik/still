@@ -26,7 +26,7 @@ pub unique struct OrderedSetU64 {
     pub u64 provider_id;
 }
 
-pub fn result<OrderedSetU64, MapErr> ordered_set_new(mut AllocCtx ctx) {
+pub fn result<OrderedSetU64, MapErr> ordered_set_new(mut AllocCtx ctx) from(ctx) {
     unsafe {
         void* st = 0;
         i32 rc = wky_absl_btree_set_create((void*)ctx.handle, &st);

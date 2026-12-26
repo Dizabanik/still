@@ -177,7 +177,7 @@ WkyBindStatus wky_spec_bind_modules(Arena *arena,
                 if (type_has_secret_rec(is->fields[fi].type, 0)) {
                     fclose(df); free(digest_buf);
                     snprintf(err_buf, err_cap,
-                             "spec-binder: Secret<T> field '%s.%s' forbidden on Value-ABI boundary",
+                             "spec-binder: secret<T> field '%s.%s' forbidden on Value-ABI boundary",
                              is->name, is->fields[fi].name);
                     return WKY_BIND_ABI_MISMATCH;
                 }

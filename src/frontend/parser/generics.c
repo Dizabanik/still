@@ -33,9 +33,13 @@ static char *type_key(Arena *arena, Type *type) {
     char *key = arena_alloc(arena, size);
     int borrow = (type->kind == TYPE_PTR || type->kind == TYPE_AMP) && type->borrowed;
     int access = (type->kind == TYPE_REF || type->kind == TYPE_SLICE) ? type->origin_access : 0;
-    char *tail = key + sprintf(key,"%d_%d_%d_%d_%zu_%s_%ld_%zu_%s_%s",
-                               type->kind, borrow, access, !!type->is_secret, strlen(name), name,
-                               type->array_len, strlen(inner), inner, error);
+    char *tail = key + sprintf(key,"%d_%d_%d_%d_%d_%ld_%zu_%s_%ld_%zu_%s_%zu_%s_%s",
+                               type->kind, borrow, access, !!type->is_secret,
+                               !!type->is_const_param, type->const_val,
+                               strlen(name), name, type->array_len,
+                               type->array_len_param ? strlen(type->array_len_param) : 0,
+                               type->array_len_param ? type->array_len_param : "",
+                               strlen(inner), inner, error);
     for (int i = 0; i < type->argument_count; ++i)
         tail += sprintf(tail,"_t%zu_%s",strlen(arguments[i]),arguments[i]);
     return key;
@@ -135,6 +139,19 @@ Type *parser_clone_and_subst_type(Arena *arena, Type *src, int param_count,
 	Type *dst = arena_alloc(arena, sizeof(Type));
 	*dst = *src;
 	dst->name = src->name ? arena_strdup(arena, src->name) : NULL;
+	if (dst->kind == TYPE_ARRAY && src->array_len_param) {
+		int matched = 0;
+		for (int i = 0; i < param_count; ++i) {
+			if (params && params[i] && concretes && concretes[i] &&
+			    concretes[i]->is_const_param && !strcmp(src->array_len_param, params[i])) {
+				dst->array_len = concretes[i]->const_val;
+				dst->array_len_param = NULL;
+				matched = 1;
+				break;
+			}
+		}
+		if (!matched) dst->array_len_param = arena_strdup(arena, src->array_len_param);
+	}
 	dst->inner = parser_clone_and_subst_type(arena, src->inner, param_count, params,
 									  concretes, gen_struct, inst_struct);
 	dst->error=parser_clone_and_subst_type(arena,src->error,param_count,params,concretes,gen_struct,inst_struct);
@@ -206,6 +223,18 @@ Type *parser_specialize_type(Parser *p, Type *type) {
     Type *inner = parser_specialize_type(p, type->inner), *error = parser_specialize_type(p, type->error);
     if (type->kind == TYPE_ALIAS && type->inner)
         return parser_associated_type(p, inner, type->name);
+    if (type->kind == TYPE_ARRAY && type->array_len_param) {
+        Type *bound = parser_type_binding(p, type->array_len_param);
+        if (bound && bound->is_const_param) {
+            Type *copy = arena_alloc(p->arena, sizeof(*copy));
+            *copy = *type;
+            copy->inner = inner;
+            copy->error = error;
+            copy->array_len = bound->const_val;
+            copy->array_len_param = NULL;
+            return copy;
+        }
+    }
     if (inner == type->inner && error == type->error) return type;
     Type *copy = arena_alloc(p->arena, sizeof(*copy));
     *copy = *type;

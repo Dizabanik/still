@@ -6,6 +6,8 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                                          uint32_t line, uint32_t col) {
     const MirType *ty = fn->locals[p->root_local].type;
     LLVMValueRef addr = slots[p->root_local];
+    if (fn->locals[p->root_local].is_ref_slot)
+        addr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "ref_slot");
     for (uint32_t i = 0; i < p->proj_count; ++i) {
         const MirProj *pr = &p->projs[i];
         if (pr->kind == MIR_PROJ_FIELD) {
@@ -453,7 +455,7 @@ void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
             LLVMBuildBr(cg->builder, done);
         }
         LLVMPositionBuilderAtEnd(cg->builder, done);
-        LLVMBuildStore(cg->builder, LLVMConstNull(layout), addr);
+        emit_zero_slot(cg, addr, layout);
         break;
     }
     default:
@@ -461,11 +463,38 @@ void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
     }
 }
 
+void emit_zero_slot(MirCodegen *cg, LLVMValueRef dst, LLVMTypeRef lt) {
+    LLVMTypeKind k = LLVMGetTypeKind(lt);
+    if (k == LLVMVoidTypeKind) return;
+    if (k == LLVMArrayTypeKind || k == LLVMStructTypeKind) {
+        uint64_t sz = type_byte_size(cg, lt);
+        if (sz > 64) {
+            LLVMBuildMemSet(cg->builder, dst, LLVMConstNull(cg->i8_ty),
+                            LLVMConstInt(cg->i64_ty, sz, 0), 1);
+            return;
+        }
+    }
+    LLVMBuildStore(cg->builder, LLVMConstNull(lt), dst);
+}
+
+void emit_copy_slot(MirCodegen *cg, LLVMValueRef dst, LLVMValueRef src, LLVMTypeRef lt) {
+    LLVMTypeKind k = LLVMGetTypeKind(lt);
+    if (k == LLVMVoidTypeKind) return;
+    if (k == LLVMArrayTypeKind || k == LLVMStructTypeKind) {
+        uint64_t sz = type_byte_size(cg, lt);
+        if (sz > 64) {
+            LLVMBuildMemMove(cg->builder, dst, 1, src, 1,
+                             LLVMConstInt(cg->i64_ty, sz, 0));
+            return;
+        }
+    }
+    LLVMBuildStore(cg->builder, LLVMBuildLoad2(cg->builder, lt, src, "agg_ld"), dst);
+}
+
 void zero_if_owning(MirCodegen *cg, LLVMValueRef addr, const MirType *ty) {
     if (!ty || !mir_type_contains_owner(cg->mir, ty)) return;
     LLVMTypeRef lt = wky_cg_lower_type(cg, ty);
-    if (LLVMGetTypeKind(lt) != LLVMVoidTypeKind)
-        LLVMBuildStore(cg->builder, LLVMConstNull(lt), addr);
+    emit_zero_slot(cg, addr, lt);
 }
 
 LLVMValueRef emit_vec_pop(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,

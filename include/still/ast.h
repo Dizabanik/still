@@ -58,6 +58,10 @@ typedef struct Type {
 	struct Type *error; // Error payload of result<T, E>
 	char *name;			// For struct/alias/enum names
 	long array_len;		// For [N]T fixed-size arrays
+	const char *array_len_param; // Symbolic comptime param N in [N]T
+	int is_const_param;     // 1 when this Type carries a comptime integer value
+	long const_val;         // Concrete integer value for comptime param N
+	int is_math_int;        // 1 for `math_int` specification integer
 	const char *refinement_name; // e.g. "Price" for `type Price = u64 where it > 0;`
 	struct Type **arguments; // unresolved arguments of a generic struct application
 	int argument_count;
@@ -158,7 +162,8 @@ typedef enum {
 	NODE_ERRDEFER,
 	NODE_WITH_MUT,
 	NODE_TASKS,
-	NODE_GO
+	NODE_GO,
+	NODE_LOCK
 } NodeType;
 
 typedef struct ASTNode ASTNode;
@@ -240,6 +245,7 @@ struct ASTNode {
 			const char *ensures_err_expr;
 			const char *inv_expr;
 			const char *decreases_expr;
+			const char *spec_body_expr;
 			/* Phase 2: Genesis uniqueness, CT secret, and post-O3 stack ceiling */
 			const char *unique_mod_expr;
 			int is_secret;
@@ -308,6 +314,7 @@ struct ASTNode {
 			int is_orbit;
 			int is_const;
 			int is_ghost;
+			int is_local_stack_only;
 			int needs_stack_identity;
 			int access_mode;   // 0 = silent read/copy, 2 = mut, 3 = take, 4 = out
 			// Struct FIELD default value (`f32 zoom = 1.0;` in a struct
@@ -410,6 +417,10 @@ struct ASTNode {
 		} case_stmt;
 		struct {
 			char *iterator_var;
+			int iter_mode;       // 0 = read/copy, 2 = mut, 3 = take
+			int coll_mode;       // 0 = read/copy, 2 = mut, 3 = take
+			int is_parallel;     // 1 for `par for (i in lo..hi)`
+			Type *iter_type;     // optional explicit element type
 			ASTNode *collection;
 			ASTNode *body;
 		} batch;
@@ -462,6 +473,7 @@ struct ASTNode {
 			ASTNode *args;    // NODE_VAR_DECL chain: name + data_type
 			int is_variadic;
 			int is_c_abi;
+			int is_trusted;
 			int is_no_abort;
 			int is_total;
 			int is_noalloc;
@@ -515,6 +527,14 @@ struct ASTNode {
 			int is_parallel;
 			unsigned long long stack_bytes;
 		} tasks;
+		struct {
+			ASTNode *mutex_a;
+			char *bind_a;
+			ASTNode *mutex_b;
+			char *bind_b;
+			ASTNode *when_cond;
+			ASTNode *body;
+		} lock_stmt;
 		struct {
 			ASTNode *call;
 		} go_stmt;

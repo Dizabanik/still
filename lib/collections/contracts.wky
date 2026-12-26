@@ -4,6 +4,11 @@
 // deque/pqueue use native Whisky.
 
 extern "c" fn void* wky_col_ctx_create(u64 provider_id, u64 fail_at_call, u64 byte_budget);
+extern "c" fn void* wky_col_ctx_create_buffer(u64 provider_id, void* base, u64 capacity);
+extern "c" fn void* wky_col_ctx_create_grow_arena(u64 provider_id, u64 limit_bytes, u64 initial_block_bytes);
+extern "c" fn i32 wky_col_ctx_arena_reset(void* ctx, i32 free_all);
+extern "c" fn u64 wky_col_ctx_live_allocs(void* ctx);
+extern "c" fn u64 wky_col_ctx_generation(void* ctx);
 extern "c" fn void wky_col_ctx_destroy(void* ctx);
 extern "c" fn void wky_col_ctx_set_fault(void* ctx, u64 fail_at_call, u64 byte_budget);
 extern "c" fn u64 wky_col_ctx_live_bytes(void* ctx);
@@ -36,6 +41,42 @@ pub fn result<AllocCtx, MapErr> col_ctx_new(u64 provider_id, u64 fail_at_call, u
         if (p == 0) { return err(MapErr.OutOfMemory); }
         return ok(AllocCtx{handle: (u64)p, provider_id: provider_id});
     }
+}
+
+pub fn result<AllocCtx, MapErr> col_ctx_from_buffer(u64 provider_id, mut []u8 storage) {
+    u64 slen = (u64)storage.len;
+    unsafe {
+        void* base = slen > 0 ? (void*)storage.data : (void*)0;
+        void* p = wky_col_ctx_create_buffer(provider_id, base, slen);
+        if (p == 0) { return err(MapErr.OutOfMemory); }
+        return ok(AllocCtx{handle: (u64)p, provider_id: provider_id});
+    }
+}
+
+pub fn result<AllocCtx, MapErr> col_ctx_from_grow_arena(
+    u64 provider_id, u64 limit_bytes, u64 initial_block_bytes
+) {
+    unsafe {
+        void* p = wky_col_ctx_create_grow_arena(provider_id, limit_bytes, initial_block_bytes);
+        if (p == 0) { return err(MapErr.OutOfMemory); }
+        return ok(AllocCtx{handle: (u64)p, provider_id: provider_id});
+    }
+}
+
+pub fn result<i32, MapErr> col_ctx_arena_reset(mut AllocCtx ctx, bool free_all) {
+    unsafe {
+        i32 rc = wky_col_ctx_arena_reset((void*)ctx.handle, free_all ? 1 : 0);
+        if (rc != 0) { return err(map_err_from_code(rc)); }
+        return ok(0);
+    }
+}
+
+pub fn u64 col_ctx_live_allocs(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_live_allocs((void*)ctx.handle); }
+}
+
+pub fn u64 col_ctx_generation(AllocCtx ctx) {
+    unsafe { return wky_col_ctx_generation((void*)ctx.handle); }
 }
 
 pub fn void col_ctx_set_fault(mut AllocCtx ctx, u64 fail_at_call, u64 byte_budget) {

@@ -8,6 +8,7 @@ extern "c" fn i32 wky_absl_btree_map_destroy(void* map, void* ctx);
 extern "c" fn u64 wky_absl_btree_map_count(void* map);
 extern "c" fn i32 wky_absl_btree_map_clear(void* map, void* ctx);
 extern "c" fn i32 wky_absl_btree_map_put(void* map, void* ctx, u64 key, u64 val, i32* out_replaced);
+extern "c" fn u64* wky_absl_btree_map_entry_mut(void* map, u64 key, u64 default_val);
 extern "c" fn i32 wky_absl_btree_map_get(void* map, u64 key, u64* out_val);
 extern "c" fn i32 wky_absl_btree_map_contains(void* map, u64 key);
 extern "c" fn i32 wky_absl_btree_map_delete(void* map, void* ctx, u64 key);
@@ -33,7 +34,7 @@ pub unique struct OrderedMapU64 {
     pub u64 provider_id;
 }
 
-pub fn result<OrderedMapU64, MapErr> ordered_map_new(mut AllocCtx ctx) {
+pub fn result<OrderedMapU64, MapErr> ordered_map_new(mut AllocCtx ctx) from(ctx) {
     unsafe {
         void* m = 0;
         i32 rc = wky_absl_btree_map_create((void*)ctx.handle, &m);
@@ -54,6 +55,10 @@ pub fn result<bool, MapErr> ordered_map_put(mut OrderedMapU64 m, mut AllocCtx ct
         if (rc != 0) { return err(map_err_from_code(rc)); }
         return ok(replaced != 0);
     }
+}
+
+pub fn u64* ordered_map_entry_mut(mut OrderedMapU64 m, u64 key, u64 default_val) {
+    unsafe { return wky_absl_btree_map_entry_mut((void*)m.handle, key, default_val); }
 }
 
 pub fn result<u64, MapErr> ordered_map_get(OrderedMapU64 m, u64 key) {

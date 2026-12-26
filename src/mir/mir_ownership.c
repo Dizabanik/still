@@ -391,7 +391,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 if (in->op == MIR_OP_LOAN_MUT &&
                     mir_type_is_shared(m, local_type(fn, in->src_path.root_local))) {
                     mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
-                                 "Shared<T>/AtomicShared<T> is strictly immutable; cannot borrow as `mut`",
+                                 "shared<T>/atomic_shared<T> is strictly immutable; cannot borrow as `mut`",
                                  "use read-only access or an explicit synchronized wrapper");
                 }
                 if (in->op == MIR_OP_LOAN_MUT && is_read_only_param(fn, in->src_path.root_local)) {
@@ -432,7 +432,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 if (emit_diags && in->dst_path.proj_count > 0 &&
                     mir_type_is_shared(m, local_type(fn, in->dst_path.root_local))) {
                     mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
-                                 "Shared<T>/AtomicShared<T> is strictly immutable; cannot mutate through it",
+                                 "shared<T>/atomic_shared<T> is strictly immutable; cannot mutate through it",
                                  NULL);
                 }
                 mark_live(env, &in->dst_path);
@@ -569,7 +569,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     if ((ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_OUT) &&
                         mir_type_is_shared(m, local_type(fn, ai->path.root_local))) {
                         mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
-                                     "Shared<T>/AtomicShared<T> is strictly immutable; cannot pass as `mut`/`out`",
+                                     "shared<T>/atomic_shared<T> is strictly immutable; cannot pass as `mut`/`out`",
                                      NULL);
                     }
                     for (uint32_t j = 0; j < in->arg_count; ++j) {

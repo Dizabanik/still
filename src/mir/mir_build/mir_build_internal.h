@@ -68,6 +68,13 @@ typedef struct TaskScopeEntry {
     int is_parallel;
     struct TaskScopeEntry *next;
 } TaskScopeEntry;
+typedef struct LockGuardEntry {
+    uint32_t mu_a_ptr;
+    uint32_t mu_b_ptr;
+    uint32_t scope_depth;
+    uint32_t line;
+    struct LockGuardEntry *next;
+} LockGuardEntry;
 typedef struct {
     Arena *arena;
     BuildMod *bm;
@@ -90,6 +97,7 @@ typedef struct {
     ErrDeferEntry *errdefers;
     DeferEntry *defers;
     TaskScopeEntry *task_scopes;
+    LockGuardEntry *lock_guards;
     MirDiagList *diags;
     uint32_t temp_seq;
 } BuildCtx;
@@ -157,3 +165,5 @@ const char *resolve_src_file(Arena *a, int raw_line, const char *fallback);
 uint32_t resolve_src_line(int raw_line);
 int tok_to_subop(int op, int *is_cmp, int *is_wrap);
 int validate_callback_type(const MirModule *m, const MirType *t);
+MirFunc *ensure_runtime_extern(BuildCtx *ctx, const char *name, MirType *ret,
+                               uint32_t argc, MirType **arg_tys, uint32_t line);

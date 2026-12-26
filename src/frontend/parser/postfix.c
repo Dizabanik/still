@@ -546,6 +546,31 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						self_obj->next = head;
 						head = self_obj;
 					}
+				} else if (receiver && receiver->kind == TYPE_STRUCT && receiver->name &&
+				           !strcmp(method_name, "entry") &&
+				           (!strcmp(receiver->name, "MapU64") ||
+				            !strcmp(receiver->name, "BytesMap") ||
+				            !strcmp(receiver->name, "OrderedMapU64"))) {
+					name = !strcmp(receiver->name, "MapU64") ? "map_u64_entry_mut"
+					     : (!strcmp(receiver->name, "BytesMap") ? "bytes_map_entry_mut"
+					        : "ordered_map_entry_mut");
+					self_obj->next = head;
+					head = self_obj;
+				} else if (receiver && receiver->kind == TYPE_STRUCT && receiver->name &&
+				           !strncmp(receiver->name, "wky_atomic$$", 12) &&
+				           (!strcmp(method_name, "load") ||
+				            !strcmp(method_name, "store") ||
+				            !strcmp(method_name, "cas"))) {
+					name = !strcmp(method_name, "load") ? "atomic_load_seqcst"
+					     : (!strcmp(method_name, "store") ? "atomic_store_seqcst"
+					        : "atomic_cas_seqcst");
+					ASTNode *val_acc = arena_alloc(p->arena, sizeof(*val_acc));
+					val_acc->type = NODE_MEMBER_ACCESS;
+					val_acc->line = self_obj->line;
+					val_acc->data.member_access.object = self_obj;
+					val_acc->data.member_access.member = "val";
+					val_acc->next = head;
+					head = val_acc;
 				} else if (self_obj->type == NODE_MEMBER_ACCESS) {
 					ASTNode *root = self_obj->data.member_access.object;
 					if (root && root->type == NODE_VAR_REF && !strcmp(root->data.var_ref.name, "std") &&

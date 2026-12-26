@@ -668,8 +668,9 @@ DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
     }
     DxSort ret_s;
     if (!dx_sort_from_mir_type(callee->ret_type, dp->force_math_int, &ret_s) ||
-        (ret_s.kind != DX_SORT_BOOL && ret_s.kind != DX_SORT_BV && ret_s.kind != DX_SORT_INT)) {
-        dx_fail(dp, "spec fn return type must be scalar bool/integer in contract expressions");
+        (ret_s.kind != DX_SORT_BOOL && ret_s.kind != DX_SORT_BV &&
+         ret_s.kind != DX_SORT_INT && ret_s.kind != DX_SORT_SEQ)) {
+        dx_fail(dp, "spec fn return type must be scalar bool/integer/seq in contract expressions");
         return NULL;
     }
     if (arg_cnt != callee->param_count) {
@@ -696,7 +697,7 @@ DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
         dx_fail(dp, "spec fn call nesting exceeded depth limit (16)");
         return NULL;
     }
-    if (callee->block_count == 0) {
+    if (!callee->spec_body_expr && callee->block_count == 0) {
         dx_fail(dp, "spec fn has empty body");
         return NULL;
     }
@@ -734,6 +735,14 @@ DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
                 dx_fail(dp, "spec fn expected Bool argument");
                 return NULL;
             }
+        } else if (ps.kind == DX_SORT_SEQ) {
+            if (args[pi]->sort.kind != DX_SORT_SEQ) {
+                dx_fail(dp, "spec fn expected seq<T> argument");
+                return NULL;
+            }
+            if (args[pi]->sort.width == 0 && ps.width != 0) {
+                args[pi]->sort = ps;
+            }
         } else {
             DxSort common;
             if (!unify_int_sorts(args[pi]->sort, ps, dp->force_math_int, &common, dp->err, sizeof(dp->err))) {
@@ -751,6 +760,56 @@ DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
         }
         if (callee->params[pi].local_id < lc)
             env[callee->params[pi].local_id] = args[pi];
+    }
+
+    if (callee->spec_body_expr) {
+        DxNode *raw = NULL;
+        DxVar *svars = arg_cnt ? arena_alloc(dp->arena, sizeof(*svars) * arg_cnt) : NULL;
+        int want_math = dp->force_math_int || (callee->ret_type && callee->ret_type->kind == MIR_TY_MATH_INT);
+        for (uint32_t pi = 0; pi < arg_cnt; ++pi) {
+            DxSort ps = { .kind = DX_SORT_INT };
+            (void)dx_sort_from_mir_type(callee->params[pi].type, want_math, &ps);
+            svars[pi] = (DxVar){
+                .name = callee->params[pi].name,
+                .sort = ps,
+                .mir_type = callee->params[pi].type,
+                .is_mut_param = 0
+            };
+        }
+        dp->active_specs[dp->spec_depth++] = callee->name;
+        int prev_in_spec = dp->in_spec_body;
+        int saved_math = dp->force_math_int;
+        const MirParam *saved_ap = dp->active_params;
+        DxNode *const *saved_aa = dp->active_args;
+        uint32_t saved_ac = dp->active_arg_cnt;
+        dp->in_spec_body = 1;
+        dp->force_math_int = want_math;
+        dp->active_params = callee->params;
+        dp->active_args = args;
+        dp->active_arg_cnt = arg_cnt;
+        const char *saved_p = dp->p;
+        const DxVar *saved_vars = dp->vars;
+        uint32_t saved_vc = dp->var_count;
+        dp->p = callee->spec_body_expr;
+        dp->vars = svars;
+        dp->var_count = arg_cnt;
+        raw = dx_parse_or_pub(dp);
+        dp->p = saved_p;
+        dp->vars = saved_vars;
+        dp->var_count = saved_vc;
+        dp->active_params = saved_ap;
+        dp->active_args = saved_aa;
+        dp->active_arg_cnt = saved_ac;
+        dp->force_math_int = saved_math;
+        dp->in_spec_body = prev_in_spec;
+        dp->spec_depth--;
+        if (!raw || dp->failed) return NULL;
+        if (!dx_typecheck(raw, want_math, dp->err, sizeof(dp->err))) {
+            dp->failed = 1;
+            return NULL;
+        }
+        if (raw->sort.kind == DX_SORT_LIT_INT) resolve_lit_sort(raw, ret_s);
+        return raw;
     }
 
     unsigned char *visited = arena_alloc(dp->arena, callee->block_count);

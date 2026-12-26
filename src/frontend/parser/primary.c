@@ -223,7 +223,7 @@ ASTNode *parser_primary(Parser *p) {
 			Lexer temp = *p->lexer;
 			lexer_next(&temp); // eat '<'
 			Token t = lexer_next(&temp);
-			if (parser_is_type_token(t.type) || t.type == TOK_LPAREN || t.type == TOK_LBRACKET) {
+			if (parser_is_type_token(t.type) || t.type == TOK_LPAREN || t.type == TOK_LBRACKET || t.type == TOK_INT_LIT) {
 				parser_advance(p); // eat generic struct name
 				parser_consume(p, TOK_LANGLE, "Expected '<' after generic struct name");
 				Type *concretes[8];
@@ -231,7 +231,16 @@ ASTNode *parser_primary(Parser *p) {
 				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
 				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
 					if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
-					concretes[concrete_count++] = parser_type(p);
+					if (p->cur.type == TOK_INT_LIT) {
+						Type *ct = arena_alloc(p->arena, sizeof(*ct));
+						ct->kind = TYPE_I64;
+						ct->is_const_param = 1;
+						ct->const_val = atol(p->cur.text);
+						parser_advance(p);
+						concretes[concrete_count++] = ct;
+					} else {
+						concretes[concrete_count++] = parser_type(p);
+					}
 					if (p->cur.type == TOK_COMMA)
 						parser_advance(p);
 					else

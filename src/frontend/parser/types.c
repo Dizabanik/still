@@ -7,7 +7,8 @@ static int parser_type_is_signed_k(Type *t);
 // goes through p->decls (registered at declaration time), so a const
 // must be declared before the array that uses it -- like C.
 // Supports both `N` and `Mat4.DIM`.
-static long parser_array_len(Parser *p) {
+static long parser_array_len_ex(Parser *p, const char **sym_out) {
+	if (sym_out) *sym_out = NULL;
 	if (p->cur.type == TOK_INT_LIT) {
 		long len = atol(p->cur.text);
 		parser_advance(p);
@@ -16,6 +17,12 @@ static long parser_array_len(Parser *p) {
 	if (p->cur.type == TOK_IDENTIFIER) {
 		char *id1 = p->cur.text;
 		parser_advance(p);
+		if (p->cur.type != TOK_DOT && parser_type_parameter_index(p, id1) >= 0) {
+			Type *bound = parser_type_binding(p, id1);
+			if (bound && bound->is_const_param) return bound->const_val;
+			if (sym_out) *sym_out = id1;
+			return 0;
+		}
 		char *name_buf=id1;
 		if (p->cur.type == TOK_DOT) {
 			parser_advance(p);
@@ -39,6 +46,10 @@ static long parser_array_len(Parser *p) {
 	}
 	parser_report_error(p, "Expected array length");
 	return 0;
+}
+
+static long parser_array_len(Parser *p) {
+	return parser_array_len_ex(p, NULL);
 }
 
 void parser_consume_type_end(Parser *p) {
@@ -76,7 +87,7 @@ Type *parser_type(Parser *p) {
 		}
 	}
 	TokenType tok = p->cur.type;
-	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "Secret") &&
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "secret") &&
 	    lexer_peek(p->lexer).type == TOK_LANGLE) {
 		parser_advance(p);
 		parser_advance(p);
@@ -161,11 +172,70 @@ Type *parser_type(Parser *p) {
 		goto handle_type_postfix;
 	}
 	if (tok == TOK_IDENTIFIER &&
-	    (!strcmp(p->cur.text, "Heap") ||
-	     !strcmp(p->cur.text, "Shared") || !strcmp(p->cur.text, "AtomicShared")) &&
+	    (!strcmp(p->cur.text, "atomic") || !strcmp(p->cur.text, "mutex")) &&
 	    lexer_peek(p->lexer).type == TOK_LANGLE) {
-		t->kind = !strcmp(p->cur.text, "Heap") ? TYPE_HEAP :
-		          !strcmp(p->cur.text, "Shared") ? TYPE_SHARED :
+		int is_mu = !strcmp(p->cur.text, "mutex");
+		parser_advance(p);
+		parser_advance(p);
+		Type *inner = parser_type(p);
+		parser_consume_type_end(p);
+		Type *args1[1] = { inner };
+		char *sname = parser_instance_name(p, is_mu ? "wky_mutex" : "wky_atomic", args1, 1);
+		int exists = 0;
+		for (int i = 0; i < p->struct_name_count; ++i)
+			if (!strcmp(p->struct_names[i], sname)) { exists = 1; break; }
+		if (!exists) {
+			ASTNode *st = arena_alloc(p->arena, sizeof(*st));
+			st->type = NODE_STRUCT_DECL;
+			st->data.struct_decl.name = sname;
+			st->data.struct_decl.is_unique = is_mu;
+			st->data.struct_decl.is_complete = 1;
+			st->is_pub = 1;
+			st->module_name = p->cur_module;
+			ASTNode *f_head = NULL, **f_tail = &f_head;
+			if (is_mu) {
+				ASTNode *mf = arena_alloc(p->arena, sizeof(*mf));
+				mf->type = NODE_VAR_DECL;
+				mf->data.var_decl.name = "mu";
+				Type *vt = arena_alloc(p->arena, sizeof(*vt));
+				vt->kind = TYPE_VOID;
+				Type *pt = arena_alloc(p->arena, sizeof(*pt));
+				pt->kind = TYPE_PTR;
+				pt->inner = vt;
+				mf->data_type = pt;
+				mf->is_pub = 1;
+				mf->module_name = p->cur_module;
+				*f_tail = mf; f_tail = &mf->next;
+			}
+			ASTNode *df = arena_alloc(p->arena, sizeof(*df));
+			df->type = NODE_VAR_DECL;
+			df->data.var_decl.name = is_mu ? "data" : "val";
+			df->data_type = inner;
+			df->is_pub = 1;
+			df->module_name = p->cur_module;
+			*f_tail = df;
+			st->data.struct_decl.fields = f_head;
+			if (PARSER_STRUCTS(p)) {
+				p->struct_names[p->struct_name_count] = sname;
+				p->struct_nodes[p->struct_name_count] = st;
+				p->struct_name_count++;
+			}
+			if (p->prog_tail && *p->prog_tail) {
+				**p->prog_tail = st;
+				*p->prog_tail = &st->next;
+			}
+		}
+		t->kind = TYPE_STRUCT;
+		t->name = sname;
+		goto handle_type_postfix;
+	}
+	if (tok == TOK_IDENTIFIER &&
+	    (!strcmp(p->cur.text, "heap") ||
+	     !strcmp(p->cur.text, "shared") || !strcmp(p->cur.text, "atomic_shared") ||
+	     !strcmp(p->cur.text, "frozen")) &&
+	    lexer_peek(p->lexer).type == TOK_LANGLE) {
+		t->kind = !strcmp(p->cur.text, "heap") ? TYPE_HEAP :
+		          !strcmp(p->cur.text, "shared") ? TYPE_SHARED :
 		          TYPE_ATOMIC_SHARED;
 		parser_advance(p);
 		parser_advance(p);
@@ -197,12 +267,14 @@ Type *parser_type(Parser *p) {
 			t->inner = elem;
 			return t;
 		}
-		long len = parser_array_len(p);
+		const char *len_sym = NULL;
+		long len = parser_array_len_ex(p, &len_sym);
 		parser_consume(p, TOK_RBRACKET, "Expected ']' after array length");
 		Type *elem = parser_type(p);
 		t->kind = TYPE_ARRAY;
 		t->inner = elem;
 		t->array_len = len;
+		t->array_len_param = len_sym;
 		return t;
 	}
 
@@ -236,6 +308,10 @@ Type *parser_type(Parser *p) {
 		t->kind = TYPE_U64;
 	else if (tok == TOK_F64)
 		t->kind = TYPE_F64;
+	else if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "math_int")) {
+		t->kind = TYPE_I64;
+		t->is_math_int = 1;
+	}
 	else if (tok == TOK_STR) {
 		// `str` is a builtin: a fat {ptr,len} view over UTF-8 bytes
 		// (IDEAS 3) -- same layout as []u8. `.len`/`.data`, content
@@ -292,7 +368,16 @@ Type *parser_type(Parser *p) {
 			while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
 			       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
 				if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
-				concretes[concrete_count++] = parser_type(p);
+				if (p->cur.type == TOK_INT_LIT) {
+					Type *ct = arena_alloc(p->arena, sizeof(*ct));
+					ct->kind = TYPE_I64;
+					ct->is_const_param = 1;
+					ct->const_val = atol(p->cur.text);
+					parser_advance(p);
+					concretes[concrete_count++] = ct;
+				} else {
+					concretes[concrete_count++] = parser_type(p);
+				}
 				if (p->cur.type == TOK_COMMA) {
 					parser_advance(p);
 				} else {

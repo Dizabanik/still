@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky collections.vec_in — direct AllocCtx/arena-backed constructors and ops for AllocVec<T>.
+// Kept in `lib/collections/` so `lib/alloc/` stays strictly independent of `libwky_col_alloc.a`.
+import "../alloc/allocator.wky";
+import "../alloc/vec_buf.wky";
+import "contracts.wky";
+
+extern "c" fn void* wky_col_ctx_alloc(void* ctx, u64 bytes, u64 alignment);
+extern "c" fn void wky_col_ctx_free(void* ctx, void* ptr, u64 bytes, u64 alignment);
+
+pub fn<T> AllocVec<T> alloc_vec_new_in(mut AllocCtx ctx, T sample) from(ctx) {
+    let _unused = sample;
+    return AllocVec<T>{ptr_addr: 0, len: 0, cap: 0, provider_id: ctx.provider_id};
+}
+
+pub fn<T> result<i32, AllocErr> alloc_vec_reserve_in(
+    mut AllocVec<T> v, u64 additional, mut AllocCtx ctx
+) {
+    if (ctx.provider_id != v.provider_id) { return err(AllocErr.MismatchedProvider); }
+    u64 elem_sz = sizeof(T);
+    if (elem_sz == 0) { return err(AllocErr.InvalidLayout); }
+    u64 max_u64 = 18446744073709551615;
+    if (additional > max_u64 - v.len) { return err(AllocErr.SizeOverflow); }
+    u64 need = v.len + additional;
+    if (need <= v.cap) { return ok(0); }
+    u64 new_cap = v.cap == 0 ? 8 : (v.cap <= max_u64 / 2 ? v.cap * 2 : need);
+    if (new_cap < need) { new_cap = need; }
+    u64 new_bytes = match alloc_checked_size(new_cap, elem_sz, 1) {
+        Ok(b) => b,
+        Err(e) => { return err(e); }
+    };
+    u64 old_bytes = match alloc_checked_size(v.cap, elem_sz, 1) {
+        Ok(b) => b,
+        Err(e) => { return err(e); }
+    };
+    u64 copy_bytes = match alloc_checked_size(v.len, elem_sz, 1) {
+        Ok(b) => b,
+        Err(e) => { return err(e); }
+    };
+    unsafe {
+        void* raw = wky_col_ctx_alloc((void*)ctx.handle, new_bytes, 16);
+        if (raw == 0) { return err(AllocErr.OutOfMemory); }
+        u8* dst = (u8*)raw;
+        if (v.ptr_addr != 0 && copy_bytes > 0) {
+            u8* src = (u8*)v.ptr_addr;
+            for (u64 i = 0; i < copy_bytes; i += 1) { dst[i] = src[i]; }
+        }
+        if (v.ptr_addr != 0) {
+            wky_col_ctx_free((void*)ctx.handle, (void*)v.ptr_addr, old_bytes, 16);
+        }
+        v.ptr_addr = (u64)raw;
+        v.cap = new_cap;
+        return ok(0);
+    }
+}
+
+pub fn<T> result<i32, AllocErr> alloc_vec_push_in(
+    mut AllocVec<T> v, T value, mut AllocCtx ctx
+) {
+    match alloc_vec_reserve_in(mut v, 1, mut ctx) {
+        Ok(_) => {},
+        Err(e) => { return err(e); }
+    }
+    unsafe {
+        T* dst = (T*)v.ptr_addr;
+        dst[v.len] = value;
+    }
+    v.len += 1;
+    return ok(0);
+}
+
+pub fn<T> void alloc_vec_destroy_in(take AllocVec<T> v, mut AllocCtx ctx) {
+    if (v.ptr_addr != 0) {
+        u64 elem_sz = sizeof(T);
+        u64 old_bytes = v.cap * elem_sz;
+        unsafe { wky_col_ctx_free((void*)ctx.handle, (void*)v.ptr_addr, old_bytes, 16); }
+    }
+}

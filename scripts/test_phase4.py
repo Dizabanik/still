@@ -2,7 +2,7 @@
 """End-to-end Phase 4 Hardened OS-Thread Concurrency & Anti-Gaming test suite.
 
 Covers:
-  1. Send safety (origin == empty + mir_type_is_send: bans views, Shared<T>, transitive Shared<T>)
+  1. Send safety (origin == empty + mir_type_is_send: bans views, shared<T>, transitive shared<T>)
   2. Static lock-level deadlock ordering (intra-CFG + inter-procedural + recursion + lock leaks + @secret lock ban)
   3. @linearizable(State) lock fast path & unsynchronized-path rejection
   4. @progress(sharded(K)) certified via live cvc5 1.5.0 CPC + Ethos 0.3.0 (--strict-cert):
@@ -58,14 +58,14 @@ def run(cmd, env=None, check=False, timeout=60):
 def test_send_safety():
     with tempfile.TemporaryDirectory() as d:
         td = Path(d)
-        # Valid sends: POD u64, unique struct with POD, AtomicShared<u64>
+        # Valid sends: POD u64, unique struct with POD, atomic_shared<u64>
         ok_f = td / "send_ok.wky"
         ok_f.write_text("""\
 unique struct Packet { u64 id; u64 payload; }
 
 @boundary
 @effects(sync, alloc)
-pub fn send_good(u64 x, take Packet p, take AtomicShared<u64> arc) -> void {
+pub fn send_good(u64 x, take Packet p, take atomic_shared<u64> arc) -> void {
     thread_send(x);
     thread_send(p);
     thread_send(arc);
@@ -85,21 +85,21 @@ pub fn send_bad_view([8]u8 buf) -> void {
         r = run([STILL, "--check-mir", str(bad_view)])
         assert r.returncode != 0 and "non-empty origins" in r.stderr, r.stderr
 
-        # Reject: sending single-threaded non-atomic Shared<u64> across threads
+        # Reject: sending single-threaded non-atomic shared<u64> across threads
         bad_shared = td / "send_shared.wky"
         bad_shared.write_text("""\
 @effects(sync)
-pub fn send_bad_shared(take Shared<u64> rc) -> void {
+pub fn send_bad_shared(take shared<u64> rc) -> void {
     thread_send(rc);
 }
 """)
         r = run([STILL, "--check-mir", str(bad_shared)])
         assert r.returncode != 0 and "non-thread-safe type" in r.stderr, r.stderr
 
-        # Reject: transitive Shared<u64> hidden inside a struct
+        # Reject: transitive shared<u64> hidden inside a struct
         bad_trans = td / "send_trans.wky"
         bad_trans.write_text("""\
-struct Sneaky { Shared<u64> inner; u64 tag; }
+struct Sneaky { shared<u64> inner; u64 tag; }
 @effects(sync)
 pub fn send_bad_struct(take Sneaky s) -> void {
     thread_send(s);
@@ -1172,7 +1172,7 @@ int main(void) {
     assert(actual_sum == expected_sum);
     wky_chan_destroy(ch);
 
-    /* 2. Immutable WkyAtomicArc (AtomicShared<u64>) across 8 threads: dropped exactly once! */
+    /* 2. Immutable WkyAtomicArc (atomic_shared<u64>) across 8 threads: dropped exactly once! */
     uint64_t secret_val = 0xC0FFEE1234567890ULL;
     WkyAtomicArc *arc = wky_arc_new(&secret_val, sizeof(secret_val), on_arc_drop, &flt);
     assert(arc && wky_arc_strong_count(arc) == 1);

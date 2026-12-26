@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.fs_cap — directory-confined ReadDir/WriteDir capabilities, streaming
+// ConfinedFile, bounded walk with cycle detection, and atomic replacement backed
+// by strict C11 POSIX shim (`libwky_fs_posix.a`).
+// Kept separate from `lib/std/fs.wky` so legacy libc-only callers need zero extra archive.
+import "text.wky";
+
+extern "c" fn i32 wky_fs_open_dir(u8* path, u64 path_len, i32* out_fd);
+extern "c" fn i32 wky_fs_close_fd(i32 fd);
+extern "c" fn i32 wky_fs_exists_at(i32 dir_fd, u8* rel, u64 rel_len, i32* out_exists);
+extern "c" fn i32 wky_fs_mkdir_at(i32 dir_fd, u8* rel, u64 rel_len);
+extern "c" fn i32 wky_fs_file_open_at(i32 dir_fd, u8* rel, u64 rel_len, i32 writable, i32 create, i32 truncate, i32* out_fd);
+extern "c" fn i32 wky_fs_file_read(i32 fd, u8* buf, u64 cap, u64* out_n);
+extern "c" fn i32 wky_fs_file_write(i32 fd, u8* buf, u64 len, u64* out_n);
+extern "c" fn i32 wky_fs_file_seek(i32 fd, i64 offset, i32 whence, i64* out_pos);
+extern "c" fn i32 wky_fs_file_fsync(i32 fd);
+extern "c" fn i32 wky_fs_read_file_at(i32 dir_fd, u8* rel, u64 rel_len, u64 max_bytes, u8** out_buf, u64* out_len);
+extern "c" fn void wky_fs_free_buf(u8* buf);
+extern "c" fn i32 wky_fs_write_atomic_at(i32 dir_fd, u8* rel, u64 rel_len, u8* data, u64 data_len, i32 sync_dir);
+extern "c" fn i32 wky_fs_list_dir_at(i32 dir_fd, u8* rel, u64 rel_len, u64 max_entries, u64* out_count);
+extern "c" fn i32 wky_fs_walk_count_at(i32 dir_fd, u8* rel, u64 rel_len, u32 max_depth, u64 max_entries, i32 follow_symlinks, u64* out_files, u64* out_dirs);
+
+pub const u64 FS_DEFAULT_MAX_BYTES = 16777216;
+
+pub enum FsCapErr {
+    NotFound,
+    PermissionDenied,
+    TooLarge,
+    SymlinkEscape,
+    InvalidPath,
+    EmbeddedNul,
+    IoError,
+    DurabilityAfterPublish,
+    DepthLimit,
+    EntryLimit,
+    Cycle,
+    Interrupted,
+    WouldBlock,
+    OutOfMemory,
+    AlreadyExists,
+    NotDir,
+    IsDir,
+    InvalidUtf8
+}
+
+@noalloc
+pub fn FsCapErr fs_cap_err_from_code(i32 code) {
+    if (code == 1) { return FsCapErr.NotFound; }
+    if (code == 2) { return FsCapErr.PermissionDenied; }
+    if (code == 3) { return FsCapErr.TooLarge; }
+    if (code == 4) { return FsCapErr.SymlinkEscape; }
+    if (code == 5) { return FsCapErr.InvalidPath; }
+    if (code == 6) { return FsCapErr.EmbeddedNul; }
+    if (code == 8) { return FsCapErr.DurabilityAfterPublish; }
+    if (code == 9) { return FsCapErr.DepthLimit; }
+    if (code == 10) { return FsCapErr.EntryLimit; }
+    if (code == 11) { return FsCapErr.Cycle; }
+    if (code == 12) { return FsCapErr.Interrupted; }
+    if (code == 13) { return FsCapErr.WouldBlock; }
+    if (code == 14) { return FsCapErr.OutOfMemory; }
+    if (code == 15) { return FsCapErr.AlreadyExists; }
+    if (code == 16) { return FsCapErr.NotDir; }
+    if (code == 17) { return FsCapErr.IsDir; }
+    return FsCapErr.IoError;
+}
+
+pub unique struct ReadDir {
+    pub i32 fd;
+}
+
+pub unique struct WriteDir {
+    pub i32 fd;
+}
+
+pub unique struct ConfinedFile {
+    pub i32 fd;
+}
+
+pub struct WalkCounts {
+    pub u64 files;
+    pub u64 dirs;
+}
+
+pub fn result<ReadDir, FsCapErr> open_read_dir([]u8 path) {
+    i32 fd = -1;
+    u64 plen = (u64)path.len;
+    unsafe {
+        u8* p = plen > 0 ? path.data : (u8*)0;
+        i32 rc = wky_fs_open_dir(p, plen, &fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(ReadDir{fd: fd});
+}
+
+pub fn result<i32, FsCapErr> read_dir_close(take ReadDir d) {
+    unsafe {
+        i32 rc = wky_fs_close_fd(d.fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<WriteDir, FsCapErr> open_write_dir([]u8 path) {
+    i32 fd = -1;
+    u64 plen = (u64)path.len;
+    unsafe {
+        u8* p = plen > 0 ? path.data : (u8*)0;
+        i32 rc = wky_fs_open_dir(p, plen, &fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(WriteDir{fd: fd});
+}
+
+pub fn result<i32, FsCapErr> write_dir_close(take WriteDir d) {
+    unsafe {
+        i32 rc = wky_fs_close_fd(d.fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<bool, FsCapErr> read_dir_exists(ReadDir d, []u8 rel) {
+    i32 ex = 0;
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_exists_at(d.fd, p, rlen, &ex);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(ex != 0);
+}
+
+pub fn result<ByteBuf, FsCapErr> read_dir_read_bytes(ReadDir d, []u8 rel, u64 max_bytes) {
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        u8* out_ptr = (u8*)0;
+        u64 out_len = 0;
+        i32 rc = wky_fs_read_file_at(d.fd, p, rlen, max_bytes, &out_ptr, &out_len);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+        owner<u8> buf = try_own(out_len > 0 ? out_len : 1);
+        if (!allocated(buf)) {
+            wky_fs_free_buf(out_ptr);
+            return err(FsCapErr.OutOfMemory);
+        }
+        for (u64 i = 0; i < out_len; i += 1) {
+            buf[i] = out_ptr[i];
+        }
+        wky_fs_free_buf(out_ptr);
+        return ok(ByteBuf{data: move(buf), len: (i64)out_len});
+    }
+}
+
+pub fn result<Utf8String, FsCapErr> read_dir_read_text(ReadDir d, []u8 rel, u64 max_bytes) {
+    ByteBuf raw = match read_dir_read_bytes(d, rel, max_bytes) {
+        Ok(b) => move(b),
+        Err(e) => { return err(e); }
+    };
+    unsafe {
+        return match utf8_from_owner(raw.data, raw.len) {
+            Ok(text) => ok(move(text)),
+            Err(error) => match error {
+                TextErr.InvalidUtf8 => err(FsCapErr.InvalidUtf8),
+                else => err(FsCapErr.IoError)
+            }
+        };
+    }
+}
+
+pub fn result<u64, FsCapErr> read_dir_list_count(ReadDir d, []u8 rel, u64 max_entries) {
+    u64 cnt = 0;
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_list_dir_at(d.fd, p, rlen, max_entries, &cnt);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(cnt);
+}
+
+pub fn result<WalkCounts, FsCapErr> read_dir_walk_count(
+    ReadDir d, []u8 rel, u32 max_depth, u64 max_entries, bool follow_symlinks
+) {
+    u64 files = 0;
+    u64 dirs = 0;
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_walk_count_at(d.fd, p, rlen, max_depth, max_entries, follow_symlinks ? 1 : 0, &files, &dirs);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(WalkCounts{files: files, dirs: dirs});
+}
+
+pub fn result<i32, FsCapErr> write_dir_mkdir(WriteDir d, []u8 rel) {
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_mkdir_at(d.fd, p, rlen);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<i32, FsCapErr> write_dir_write_atomic(WriteDir d, []u8 rel, []u8 data, bool sync_dir) {
+    u64 rlen = (u64)rel.len;
+    u64 dlen = (u64)data.len;
+    unsafe {
+        u8* rp = rlen > 0 ? rel.data : (u8*)0;
+        u8* dp = dlen > 0 ? data.data : (u8*)0;
+        i32 rc = wky_fs_write_atomic_at(d.fd, rp, rlen, dp, dlen, sync_dir ? 1 : 0);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}
+
+pub fn result<ConfinedFile, FsCapErr> read_dir_open_file(ReadDir d, []u8 rel) {
+    i32 fd = -1;
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_file_open_at(d.fd, p, rlen, 0, 0, 0, &fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(ConfinedFile{fd: fd});
+}
+
+pub fn result<ConfinedFile, FsCapErr> write_dir_open_file(
+    WriteDir d, []u8 rel, bool create, bool truncate
+) {
+    i32 fd = -1;
+    u64 rlen = (u64)rel.len;
+    unsafe {
+        u8* p = rlen > 0 ? rel.data : (u8*)0;
+        i32 rc = wky_fs_file_open_at(d.fd, p, rlen, 1, create ? 1 : 0, truncate ? 1 : 0, &fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(ConfinedFile{fd: fd});
+}
+
+pub fn result<u64, FsCapErr> confined_file_read(mut ConfinedFile f, mut []u8 dst) {
+    u64 n = 0;
+    u64 cap = (u64)dst.len;
+    unsafe {
+        u8* p = cap > 0 ? dst.data : (u8*)0;
+        i32 rc = wky_fs_file_read(f.fd, p, cap, &n);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(n);
+}
+
+pub fn result<u64, FsCapErr> confined_file_write(mut ConfinedFile f, []u8 data) {
+    u64 n = 0;
+    u64 len = (u64)data.len;
+    unsafe {
+        u8* p = len > 0 ? data.data : (u8*)0;
+        i32 rc = wky_fs_file_write(f.fd, p, len, &n);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(n);
+}
+
+pub fn result<i64, FsCapErr> confined_file_seek(mut ConfinedFile f, i64 offset, i32 whence) {
+    i64 pos = 0;
+    unsafe {
+        i32 rc = wky_fs_file_seek(f.fd, offset, whence, &pos);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(pos);
+}
+
+pub fn result<i32, FsCapErr> confined_file_finish(take ConfinedFile f) {
+    unsafe {
+        i32 rc1 = wky_fs_file_fsync(f.fd);
+        i32 rc2 = wky_fs_close_fd(f.fd);
+        if (rc1 != 0) { return err(fs_cap_err_from_code(rc1)); }
+        if (rc2 != 0) { return err(fs_cap_err_from_code(rc2)); }
+    }
+    return ok(0);
+}
+
+pub fn result<i32, FsCapErr> confined_file_close(take ConfinedFile f) {
+    unsafe {
+        i32 rc = wky_fs_close_fd(f.fd);
+        if (rc != 0) { return err(fs_cap_err_from_code(rc)); }
+    }
+    return ok(0);
+}

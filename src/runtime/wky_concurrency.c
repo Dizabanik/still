@@ -580,3 +580,69 @@ void *wky_rt_freeze_bytes(const void *data, uint64_t size) {
     }
     return arc;
 }
+
+struct WkyMutex {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+};
+
+WkyMutex *wky_mutex_new(void) {
+    WkyFault flt = {0};
+    WkyMutex *m = (WkyMutex *)wky_floor_try_alloc(1, sizeof(WkyMutex), &flt);
+    if (!m) {
+        fprintf(stderr, "Whisky: trap: mutex allocation failed (OOM)\n");
+        abort();
+    }
+    pthread_mutex_init(&m->mu, NULL);
+    pthread_cond_init(&m->cv, NULL);
+    return m;
+}
+
+void wky_mutex_destroy(WkyMutex *mu) {
+    if (!mu) return;
+    pthread_cond_destroy(&mu->cv);
+    pthread_mutex_destroy(&mu->mu);
+    wky_floor_free(mu, sizeof(WkyMutex));
+}
+
+void wky_mutex_lock(WkyMutex *mu) {
+    if (mu) pthread_mutex_lock(&mu->mu);
+}
+
+void wky_mutex_unlock(WkyMutex *mu) {
+    if (mu) pthread_mutex_unlock(&mu->mu);
+}
+
+void wky_mutex_lock_pair(WkyMutex *a, WkyMutex *b) {
+    if (!a && !b) return;
+    if (!a) { pthread_mutex_lock(&b->mu); return; }
+    if (!b || a == b) { pthread_mutex_lock(&a->mu); return; }
+    if ((uintptr_t)a < (uintptr_t)b) {
+        pthread_mutex_lock(&a->mu);
+        pthread_mutex_lock(&b->mu);
+    } else {
+        pthread_mutex_lock(&b->mu);
+        pthread_mutex_lock(&a->mu);
+    }
+}
+
+void wky_mutex_unlock_pair(WkyMutex *a, WkyMutex *b) {
+    if (!a && !b) return;
+    if (!a) { pthread_mutex_unlock(&b->mu); return; }
+    if (!b || a == b) { pthread_mutex_unlock(&a->mu); return; }
+    if ((uintptr_t)a < (uintptr_t)b) {
+        pthread_mutex_unlock(&b->mu);
+        pthread_mutex_unlock(&a->mu);
+    } else {
+        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&b->mu);
+    }
+}
+
+void wky_mutex_wait(WkyMutex *mu) {
+    if (mu) pthread_cond_wait(&mu->cv, &mu->mu);
+}
+
+void wky_mutex_notify_all(WkyMutex *mu) {
+    if (mu) pthread_cond_broadcast(&mu->cv);
+}

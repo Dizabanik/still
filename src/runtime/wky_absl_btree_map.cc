@@ -79,6 +79,29 @@ int32_t wky_absl_btree_map_put(WkyAbslBtreeMap *map, WkyColAllocCtx *ctx,
     }
 }
 
+int32_t wky_absl_btree_map_entry_ptr(WkyAbslBtreeMap *map, WkyColAllocCtx *ctx,
+                                     uint64_t key, uint64_t default_val,
+                                     uint64_t **out_val_ptr, int32_t *out_inserted) {
+    if (!map || !out_val_ptr) return WKY_COL_ERR_INVALID_ARG;
+    *out_val_ptr = nullptr;
+    if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
+    wky_col_ctx_clear_error(ctx);
+    try {
+        auto [it, inserted] = map->map.try_emplace(key, default_val);
+        *out_val_ptr = &it->second;
+        if (out_inserted) *out_inserted = inserted ? 1 : 0;
+        return WKY_COL_OK;
+    } catch (const std::bad_alloc &) {
+        return wky_col_ctx_take_error(ctx);
+    }
+}
+
+uint64_t *wky_absl_btree_map_entry_mut(WkyAbslBtreeMap *map, uint64_t key, uint64_t default_val) {
+    if (!map) return nullptr;
+    uint64_t *p = nullptr;
+    return wky_absl_btree_map_entry_ptr(map, map->ctx, key, default_val, &p, nullptr) == WKY_COL_OK ? p : nullptr;
+}
+
 int32_t wky_absl_btree_map_get(const WkyAbslBtreeMap *map, uint64_t key, uint64_t *out_val) {
     if (!map || !out_val) return WKY_COL_ERR_INVALID_ARG;
     auto it = map->map.find(key);

@@ -299,9 +299,10 @@ int parser_is_c_style_declaration(Parser *p) {
 	if (p->cur.type != TOK_IDENTIFIER) return next.type == TOK_LBRACKET;
 	if (next.type == TOK_LANGLE &&
 		(!strcmp(p->cur.text, "owner") || !strcmp(p->cur.text, "ref") ||
-		 !strcmp(p->cur.text, "Heap") ||
-		 !strcmp(p->cur.text, "Shared") || !strcmp(p->cur.text, "AtomicShared") ||
-		 !strcmp(p->cur.text, "Secret") || !strcmp(p->cur.text, "vec") ||
+		 !strcmp(p->cur.text, "heap") ||
+		 !strcmp(p->cur.text, "shared") || !strcmp(p->cur.text, "atomic_shared") ||
+		 !strcmp(p->cur.text, "frozen") || !strcmp(p->cur.text, "atomic") || !strcmp(p->cur.text, "mutex") ||
+		 !strcmp(p->cur.text, "secret") || !strcmp(p->cur.text, "vec") ||
 		 !strcmp(p->cur.text, "seq") ||
 		 !strcmp(p->cur.text, "chan") || !strcmp(p->cur.text,"dyn") || !strcmp(p->cur.text,"view") ||
 		 !strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result") || !strcmp(p->cur.text,"callback")))

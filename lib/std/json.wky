@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.json — bounded recursive-descent JSON parser, typed getters, and serializer.
+// Supports null, bool, numbers, strings (all escapes incl. \uXXXX + UTF-16 surrogates),
+// arrays, objects, nesting depth cap (64), and trailing-garbage rejection.
+import "text.wky";
+
+pub enum JsonErr {
+    Syntax,
+    NestingLimit,
+    TrailingBytes,
+    InvalidEscape,
+    InvalidUtf8,
+    InvalidNumber,
+    MissingField,
+    TypeMismatch,
+    OutOfRange,
+    OutOfMemory
+}
+
+pub enum JsonKind {
+    Null,
+    Bool,
+    Int,
+    Float,
+    Str,
+    Array,
+    Object
+}
+
+pub struct JsonNode {
+    pub JsonKind kind;
+    pub bool bool_val;
+    pub bool is_neg;
+    pub i64 int_val;
+    pub f64 float_val;
+    pub u64 str_off;
+    pub u64 str_len;
+    pub u64 first_child; // index into JsonDoc.children (or entries for Object)
+    pub u64 child_count;
+}
+
+pub struct JsonEntry {
+    pub u64 key_off;
+    pub u64 key_len;
+    pub u64 val_node;
+}
+
+pub unique struct JsonDoc {
+    pub owner<JsonNode> nodes;
+    pub u64 node_count;
+    pub owner<u64> children;
+    pub u64 child_count;
+    pub owner<JsonEntry> entries;
+    pub u64 entry_count;
+    pub owner<u8> strings;
+    pub u64 str_len;
+    pub u64 root;
+}
+
+struct JsonParser {
+    pub u64 pos;
+    pub u64 depth;
+    pub u64 max_depth;
+}
+
+fn void jp_skip_ws(mut JsonParser jp, []u8 src) {
+    while (jp.pos < (u64)src.len) {
+        u8 b = src[jp.pos];
+        if (b == 32 || b == 9 || b == 10 || b == 13) { jp.pos += 1; }
+        else { break; }
+    }
+}
+
+fn i32 hex_digit(u8 c) {
+    if (c >= 48 && c <= 57) { return (i32)(c - 48); }
+    if (c >= 65 && c <= 70) { return (i32)(c - 55); }
+    if (c >= 97 && c <= 102) { return (i32)(c - 87); }
+    return -1;
+}
+
+fn result<u32, JsonErr> jp_parse_hex4(mut JsonParser jp, []u8 src) {
+    if (jp.pos + 4 > (u64)src.len) { return err(JsonErr.InvalidEscape); }
+    u32 acc = 0;
+    for (u64 i = 0; i < 4; i += 1) {
+        i32 d = hex_digit(src[jp.pos + i]);
+        if (d < 0) { return err(JsonErr.InvalidEscape); }
+        acc = (acc << 4) | (u32)d;
+    }
+    jp.pos += 4;
+    return ok(acc);
+}
+
+fn result<i32, JsonErr> doc_push_byte(mut JsonDoc doc, u8 b) {
+    if (doc.str_len >= 8192) { return err(JsonErr.OutOfMemory); }
+    doc.strings[doc.str_len] = b;
+    doc.str_len += 1;
+    return ok(0);
+}
+
+fn result<i32, JsonErr> doc_push_utf8(mut JsonDoc doc, u32 cp) {
+    if (cp <= 127) {
+        return doc_push_byte(mut doc, (u8)cp);
+    }
+    if (cp <= 2047) {
+        match doc_push_byte(mut doc, (u8)(192 | (cp >> 6))) { Ok(_) => {}, Err(e) => { return err(e); } }
+        return doc_push_byte(mut doc, (u8)(128 | (cp & 63)));
+    }
+    if (cp <= 65535) {
+        match doc_push_byte(mut doc, (u8)(224 | (cp >> 12))) { Ok(_) => {}, Err(e) => { return err(e); } }
+        match doc_push_byte(mut doc, (u8)(128 | ((cp >> 6) & 63))) { Ok(_) => {}, Err(e) => { return err(e); } }
+        return doc_push_byte(mut doc, (u8)(128 | (cp & 63)));
+    }
+    if (cp <= 1114111) {
+        match doc_push_byte(mut doc, (u8)(240 | (cp >> 18))) { Ok(_) => {}, Err(e) => { return err(e); } }
+        match doc_push_byte(mut doc, (u8)(128 | ((cp >> 12) & 63))) { Ok(_) => {}, Err(e) => { return err(e); } }
+        match doc_push_byte(mut doc, (u8)(128 | ((cp >> 6) & 63))) { Ok(_) => {}, Err(e) => { return err(e); } }
+        return doc_push_byte(mut doc, (u8)(128 | (cp & 63)));
+    }
+    return err(JsonErr.InvalidUtf8);
+}
+
+fn result<u64, JsonErr> jp_parse_string_into(mut JsonParser jp, []u8 src, mut JsonDoc doc, out u64 out_len) {
+    out_len = 0;
+    if (jp.pos >= (u64)src.len || src[jp.pos] != 34) { return err(JsonErr.Syntax); }
+    jp.pos += 1;
+    u64 start = doc.str_len;
+    while (jp.pos < (u64)src.len) {
+        u8 b = src[jp.pos];
+        if (b == 34) {
+            jp.pos += 1;
+            out_len = doc.str_len - start;
+            return ok(start);
+        }
+        if (b < 32) { return err(JsonErr.Syntax); }
+        if (b == 92) {
+            jp.pos += 1;
+            if (jp.pos >= (u64)src.len) { return err(JsonErr.InvalidEscape); }
+            u8 esc = src[jp.pos];
+            jp.pos += 1;
+            if (esc == 34 || esc == 92 || esc == 47) {
+                match doc_push_byte(mut doc, esc) { Ok(_) => {}, Err(e) => { return err(e); } }
+            } else if (esc == 98) {
+                match doc_push_byte(mut doc, 8) { Ok(_) => {}, Err(e) => { return err(e); } }
+            } else if (esc == 102) {
+                match doc_push_byte(mut doc, 12) { Ok(_) => {}, Err(e) => { return err(e); } }
+            } else if (esc == 110) {
+                match doc_push_byte(mut doc, 10) { Ok(_) => {}, Err(e) => { return err(e); } }
+            } else if (esc == 114) {
+                match doc_push_byte(mut doc, 13) { Ok(_) => {}, Err(e) => { return err(e); } }
+            } else if (esc == 116) {
+                match doc_push_byte(mut doc, 9) { Ok(_) => {}, Err(e) => { return err(e); } }
+            } else if (esc == 117) {
+                u32 cp = match jp_parse_hex4(mut jp, src) { Ok(v) => v, Err(e) => { return err(e); } };
+                if (cp >= 55296 && cp <= 56319) {
+                    if (jp.pos + 2 > (u64)src.len || src[jp.pos] != 92 || src[jp.pos + 1] != 117) {
+                        return err(JsonErr.InvalidEscape);
+                    }
+                    jp.pos += 2;
+                    u32 lo = match jp_parse_hex4(mut jp, src) { Ok(v) => v, Err(e) => { return err(e); } };
+                    if (lo < 56320 || lo > 57343) { return err(JsonErr.InvalidEscape); }
+                    cp = 65536 + (((cp - 55296) << 10) | (lo - 56320));
+                } else if (cp >= 56320 && cp <= 57343) {
+                    return err(JsonErr.InvalidEscape);
+                }
+                match doc_push_utf8(mut doc, cp) { Ok(_) => {}, Err(e) => { return err(e); } }
+            } else {
+                return err(JsonErr.InvalidEscape);
+            }
+        } else {
+            jp.pos += 1;
+            match doc_push_byte(mut doc, b) { Ok(_) => {}, Err(e) => { return err(e); } }
+        }
+    }
+    return err(JsonErr.Syntax);
+}
+
+fn result<u64, JsonErr> doc_alloc_node(mut JsonDoc doc, JsonNode nd) {
+    if (doc.node_count >= 1024) { return err(JsonErr.OutOfMemory); }
+    u64 id = doc.node_count;
+    doc.nodes[id] = nd;
+    doc.node_count += 1;
+    return ok(id);
+}
+
+fn result<u64, JsonErr> jp_parse_number(mut JsonParser jp, []u8 src, mut JsonDoc doc) {
+    bool neg = false;
+    if (jp.pos < (u64)src.len && src[jp.pos] == 45) { neg = true; jp.pos += 1; }
+    if (jp.pos >= (u64)src.len) { return err(JsonErr.InvalidNumber); }
+    u8 first = src[jp.pos];
+    if (first < 48 || first > 57) { return err(JsonErr.InvalidNumber); }
+    u64 uacc = 0;
+    bool overflow = false;
+    if (first == 48) {
+        jp.pos += 1;
+        if (jp.pos < (u64)src.len && src[jp.pos] >= 48 && src[jp.pos] <= 57) {
+            return err(JsonErr.InvalidNumber); // leading zero forbidden
+        }
+    } else {
+        while (jp.pos < (u64)src.len && src[jp.pos] >= 48 && src[jp.pos] <= 57) {
+            u64 d = (u64)(src[jp.pos] - 48);
+            if (uacc > (9223372036854775807 - d) / 10) { overflow = true; }
+            else { uacc = uacc * 10 + d; }
+            jp.pos += 1;
+        }
+    }
+    bool is_float = false;
+    f64 fval = (f64)uacc;
+    if (jp.pos < (u64)src.len && src[jp.pos] == 46) {
+        is_float = true;
+        jp.pos += 1;
+        if (jp.pos >= (u64)src.len || src[jp.pos] < 48 || src[jp.pos] > 57) {
+            return err(JsonErr.InvalidNumber);
+        }
+        f64 scale = 0.1;
+        while (jp.pos < (u64)src.len && src[jp.pos] >= 48 && src[jp.pos] <= 57) {
+            fval = fval + (f64)(src[jp.pos] - 48) * scale;
+            scale = scale * 0.1;
+            jp.pos += 1;
+        }
+    }
+    if (jp.pos < (u64)src.len && (src[jp.pos] == 101 || src[jp.pos] == 69)) {
+        is_float = true;
+        jp.pos += 1;
+        bool eneg = false;
+        if (jp.pos < (u64)src.len && (src[jp.pos] == 45 || src[jp.pos] == 43)) {
+            eneg = src[jp.pos] == 45;
+            jp.pos += 1;
+        }
+        if (jp.pos >= (u64)src.len || src[jp.pos] < 48 || src[jp.pos] > 57) {
+            return err(JsonErr.InvalidNumber);
+        }
+        i64 expv = 0;
+        while (jp.pos < (u64)src.len && src[jp.pos] >= 48 && src[jp.pos] <= 57) {
+            if (expv < 1000) { expv = expv * 10 + (i64)(src[jp.pos] - 48); }
+            jp.pos += 1;
+        }
+        f64 mult = eneg ? 0.1 : 10.0;
+        for (i64 k = 0; k < expv && k < 320; k += 1) { fval = fval * mult; }
+    }
+    if (is_float || overflow) {
+        if (neg) { fval = -fval; }
+        return doc_alloc_node(mut doc, JsonNode{
+            kind: JsonKind.Float, bool_val: false, is_neg: neg, int_val: 0, float_val: fval,
+            str_off: 0, str_len: 0, first_child: 0, child_count: 0
+        });
+    }
+    i64 iv = neg ? -(i64)uacc : (i64)uacc;
+    return doc_alloc_node(mut doc, JsonNode{
+        kind: JsonKind.Int, bool_val: false, is_neg: neg, int_val: iv, float_val: (f64)iv,
+        str_off: 0, str_len: 0, first_child: 0, child_count: 0
+    });
+}
+
+fn result<u64, JsonErr> jp_parse_value(mut JsonParser jp, []u8 src, mut JsonDoc doc) {
+    jp_skip_ws(mut jp, src);
+    if (jp.pos >= (u64)src.len) { return err(JsonErr.Syntax); }
+    u8 b = src[jp.pos];
+    if (b == 110) { // null
+        if (jp.pos + 4 > (u64)src.len || src[jp.pos + 1] != 117 || src[jp.pos + 2] != 108 || src[jp.pos + 3] != 108) {
+            return err(JsonErr.Syntax);
+        }
+        jp.pos += 4;
+        return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Null, bool_val: false, is_neg: false, int_val: 0, float_val: 0.0, str_off: 0, str_len: 0, first_child: 0, child_count: 0});
+    }
+    if (b == 116) { // true
+        if (jp.pos + 4 > (u64)src.len || src[jp.pos + 1] != 114 || src[jp.pos + 2] != 117 || src[jp.pos + 3] != 101) {
+            return err(JsonErr.Syntax);
+        }
+        jp.pos += 4;
+        return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Bool, bool_val: true, is_neg: false, int_val: 1, float_val: 0.0, str_off: 0, str_len: 0, first_child: 0, child_count: 0});
+    }
+    if (b == 102) { // false
+        if (jp.pos + 5 > (u64)src.len || src[jp.pos + 1] != 97 || src[jp.pos + 2] != 108 || src[jp.pos + 3] != 115 || src[jp.pos + 4] != 101) {
+            return err(JsonErr.Syntax);
+        }
+        jp.pos += 5;
+        return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Bool, bool_val: false, is_neg: false, int_val: 0, float_val: 0.0, str_off: 0, str_len: 0, first_child: 0, child_count: 0});
+    }
+    if (b == 34) { // string
+        u64 slen = 0;
+        u64 soff = match jp_parse_string_into(mut jp, src, mut doc, out slen) {
+            Ok(v) => v,
+            Err(e) => { return err(e); }
+        };
+        return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Str, bool_val: false, is_neg: false, int_val: 0, float_val: 0.0, str_off: soff, str_len: slen, first_child: 0, child_count: 0});
+    }
+    if (b == 45 || (b >= 48 && b <= 57)) {
+        return jp_parse_number(mut jp, src, mut doc);
+    }
+    if (b == 91) { // '[' array
+        if (jp.depth >= jp.max_depth) { return err(JsonErr.NestingLimit); }
+        jp.depth += 1;
+        jp.pos += 1;
+        jp_skip_ws(mut jp, src);
+        [64]u64 local_kids = {0};
+        u64 lcnt = 0;
+        if (jp.pos < (u64)src.len && src[jp.pos] == 93) {
+            jp.pos += 1;
+            jp.depth -= 1;
+            return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Array, bool_val: false, is_neg: false, int_val: 0, float_val: 0.0, str_off: 0, str_len: 0, first_child: 0, child_count: 0});
+        }
+        while (true) {
+            u64 child = match jp_parse_value(mut jp, src, mut doc) {
+                Ok(v) => v,
+                Err(e) => { return err(e); }
+            };
+            if (lcnt >= 64) { return err(JsonErr.OutOfMemory); }
+            local_kids[lcnt] = child;
+            lcnt += 1;
+            jp_skip_ws(mut jp, src);
+            if (jp.pos >= (u64)src.len) { return err(JsonErr.Syntax); }
+            if (src[jp.pos] == 93) { jp.pos += 1; break; }
+            if (src[jp.pos] != 44) { return err(JsonErr.Syntax); }
+            jp.pos += 1;
+        }
+        jp.depth -= 1;
+        if (doc.child_count + lcnt > 1024) { return err(JsonErr.OutOfMemory); }
+        u64 fc = doc.child_count;
+        for (u64 i = 0; i < lcnt; i += 1) {
+            doc.children[fc + i] = local_kids[i];
+        }
+        doc.child_count += lcnt;
+        return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Array, bool_val: false, is_neg: false, int_val: 0, float_val: 0.0, str_off: 0, str_len: 0, first_child: fc, child_count: lcnt});
+    }
+    if (b == 123) { // '{' object
+        if (jp.depth >= jp.max_depth) { return err(JsonErr.NestingLimit); }
+        jp.depth += 1;
+        jp.pos += 1;
+        jp_skip_ws(mut jp, src);
+        [64]u64 ek_off = {0};
+        [64]u64 ek_len = {0};
+        [64]u64 ev_id = {0};
+        u64 ecnt = 0;
+        if (jp.pos < (u64)src.len && src[jp.pos] == 125) {
+            jp.pos += 1;
+            jp.depth -= 1;
+            return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Object, bool_val: false, is_neg: false, int_val: 0, float_val: 0.0, str_off: 0, str_len: 0, first_child: 0, child_count: 0});
+        }
+        while (true) {
+            jp_skip_ws(mut jp, src);
+            u64 klen = 0;
+            u64 koff = match jp_parse_string_into(mut jp, src, mut doc, out klen) {
+                Ok(v) => v,
+                Err(e) => { return err(e); }
+            };
+            jp_skip_ws(mut jp, src);
+            if (jp.pos >= (u64)src.len || src[jp.pos] != 58) { return err(JsonErr.Syntax); }
+            jp.pos += 1;
+            u64 vid = match jp_parse_value(mut jp, src, mut doc) {
+                Ok(v) => v,
+                Err(e) => { return err(e); }
+            };
+            if (ecnt >= 64) { return err(JsonErr.OutOfMemory); }
+            ek_off[ecnt] = koff;
+            ek_len[ecnt] = klen;
+            ev_id[ecnt] = vid;
+            ecnt += 1;
+            jp_skip_ws(mut jp, src);
+            if (jp.pos >= (u64)src.len) { return err(JsonErr.Syntax); }
+            if (src[jp.pos] == 125) { jp.pos += 1; break; }
+            if (src[jp.pos] != 44) { return err(JsonErr.Syntax); }
+            jp.pos += 1;
+        }
+        jp.depth -= 1;
+        if (doc.entry_count + ecnt > 512) { return err(JsonErr.OutOfMemory); }
+        u64 fe = doc.entry_count;
+        for (u64 i = 0; i < ecnt; i += 1) {
+            doc.entries[fe + i] = JsonEntry{key_off: ek_off[i], key_len: ek_len[i], val_node: ev_id[i]};
+        }
+        doc.entry_count += ecnt;
+        return doc_alloc_node(mut doc, JsonNode{kind: JsonKind.Object, bool_val: false, is_neg: false, int_val: 0, float_val: 0.0, str_off: 0, str_len: 0, first_child: fe, child_count: ecnt});
+    }
+    return err(JsonErr.Syntax);
+}
+
+pub fn result<JsonDoc, JsonErr> json_parse_max_depth([]u8 src, u64 max_depth) {
+    if (!is_valid_utf8(src)) { return err(JsonErr.InvalidUtf8); }
+    owner<JsonNode> nodes = try_own(1024);
+    if (!allocated(nodes)) { return err(JsonErr.OutOfMemory); }
+    owner<u64> kids = try_own(1024);
+    if (!allocated(kids)) { return err(JsonErr.OutOfMemory); }
+    owner<JsonEntry> ents = try_own(512);
+    if (!allocated(ents)) { return err(JsonErr.OutOfMemory); }
+    owner<u8> strs = try_own(8192);
+    if (!allocated(strs)) { return err(JsonErr.OutOfMemory); }
+    JsonDoc doc = JsonDoc{
+        nodes: move(nodes), node_count: 0, children: move(kids), child_count: 0,
+        entries: move(ents), entry_count: 0, strings: move(strs), str_len: 0, root: 0
+    };
+    JsonParser jp = JsonParser{pos: 0, depth: 0, max_depth: max_depth};
+    u64 root = match jp_parse_value(mut jp, src, mut doc) {
+        Ok(v) => v,
+        Err(e) => { return err(e); }
+    };
+    jp_skip_ws(mut jp, src);
+    if (jp.pos != (u64)src.len) { return err(JsonErr.TrailingBytes); }
+    doc.root = root;
+    return ok(move(doc));
+}
+
+pub fn result<JsonDoc, JsonErr> json_parse([]u8 src) {
+    return json_parse_max_depth(src, 64);
+}
+
+pub fn result<u64, JsonErr> json_get_field(JsonDoc doc, u64 obj_id, []u8 key) {
+    if (obj_id >= doc.node_count) { return err(JsonErr.TypeMismatch); }
+    JsonNode obj = doc.nodes[obj_id];
+    match obj.kind { JsonKind.Object => {}, else => { return err(JsonErr.TypeMismatch); } }
+    for (u64 i = 0; i < obj.child_count; i += 1) {
+        JsonEntry e = doc.entries[obj.first_child + i];
+        if (e.key_len == (u64)key.len) {
+            bool eq = true;
+            for (u64 j = 0; j < e.key_len; j += 1) {
+                if (doc.strings[e.key_off + j] != key[j]) { eq = false; break; }
+            }
+            if (eq) { return ok(e.val_node); }
+        }
+    }
+    return err(JsonErr.MissingField);
+}
+
+pub fn result<bool, JsonErr> json_as_bool(JsonDoc doc, u64 id) {
+    if (id >= doc.node_count) { return err(JsonErr.TypeMismatch); }
+    return match doc.nodes[id].kind {
+        JsonKind.Bool => ok(doc.nodes[id].bool_val),
+        else => err(JsonErr.TypeMismatch)
+    };
+}
+
+pub fn result<i64, JsonErr> json_as_i64(JsonDoc doc, u64 id) {
+    if (id >= doc.node_count) { return err(JsonErr.TypeMismatch); }
+    return match doc.nodes[id].kind {
+        JsonKind.Int => ok(doc.nodes[id].int_val),
+        else => err(JsonErr.TypeMismatch)
+    };
+}
+
+pub fn result<u16, JsonErr> json_as_u16(JsonDoc doc, u64 id) {
+    i64 v = match json_as_i64(doc, id) { Ok(x) => x, Err(e) => { return err(e); } };
+    if (v < 0 || v > 65535) { return err(JsonErr.OutOfRange); }
+    return ok((u16)v);
+}
+
+pub fn result<u32, JsonErr> json_as_u32(JsonDoc doc, u64 id) {
+    i64 v = match json_as_i64(doc, id) { Ok(x) => x, Err(e) => { return err(e); } };
+    if (v < 0 || v > 4294967295) { return err(JsonErr.OutOfRange); }
+    return ok((u32)v);
+}
+
+pub fn result<f64, JsonErr> json_as_f64(JsonDoc doc, u64 id) {
+    if (id >= doc.node_count) { return err(JsonErr.TypeMismatch); }
+    return match doc.nodes[id].kind {
+        JsonKind.Float => ok(doc.nodes[id].float_val),
+        JsonKind.Int => ok((f64)doc.nodes[id].int_val),
+        else => err(JsonErr.TypeMismatch)
+    };
+}
+
+pub fn result<Utf8String, JsonErr> json_as_utf8(JsonDoc doc, u64 id) {
+    if (id >= doc.node_count) { return err(JsonErr.TypeMismatch); }
+    JsonNode nd = doc.nodes[id];
+    match nd.kind { JsonKind.Str => {}, else => { return err(JsonErr.TypeMismatch); } }
+    owner<u8> out = try_own(nd.str_len > 0 ? nd.str_len : 1);
+    if (!allocated(out)) { return err(JsonErr.OutOfMemory); }
+    for (u64 i = 0; i < nd.str_len; i += 1) {
+        out[i] = doc.strings[nd.str_off + i];
+    }
+    return ok(Utf8String{bytes: move(out), len: (i64)nd.str_len});
+}
+
+pub fn result<u64, JsonErr> json_array_len(JsonDoc doc, u64 id) {
+    if (id >= doc.node_count) { return err(JsonErr.TypeMismatch); }
+    return match doc.nodes[id].kind {
+        JsonKind.Array => ok(doc.nodes[id].child_count),
+        else => err(JsonErr.TypeMismatch)
+    };
+}
+
+pub fn result<u64, JsonErr> json_array_get(JsonDoc doc, u64 id, u64 idx) {
+    if (id >= doc.node_count) { return err(JsonErr.TypeMismatch); }
+    JsonNode nd = doc.nodes[id];
+    match nd.kind { JsonKind.Array => {}, else => { return err(JsonErr.TypeMismatch); } }
+    if (idx >= nd.child_count) { return err(JsonErr.OutOfRange); }
+    return ok(doc.children[nd.first_child + idx]);
+}
+
+// Escape UTF-8 bytes into a JSON quoted string inside caller buffer `dst`.
+pub fn result<u64, JsonErr> json_escape_string([]u8 s, mut []u8 dst) {
+    u64 p = 0;
+    if (p >= (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+    dst[p] = 34; p += 1;
+    for (u64 i = 0; i < (u64)s.len; i += 1) {
+        u8 b = s[i];
+        if (b == 34 || b == 92) {
+            if (p + 2 > (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+            dst[p] = 92; dst[p + 1] = b; p += 2;
+        } else if (b == 10) {
+            if (p + 2 > (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+            dst[p] = 92; dst[p + 1] = 110; p += 2;
+        } else if (b == 13) {
+            if (p + 2 > (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+            dst[p] = 92; dst[p + 1] = 114; p += 2;
+        } else if (b == 9) {
+            if (p + 2 > (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+            dst[p] = 92; dst[p + 1] = 116; p += 2;
+        } else {
+            if (p + 1 > (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+            dst[p] = b; p += 1;
+        }
+    }
+    if (p + 1 > (u64)dst.len) { return err(JsonErr.OutOfMemory); }
+    dst[p] = 34; p += 1;
+    return ok(p);
+}

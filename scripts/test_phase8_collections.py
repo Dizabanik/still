@@ -227,18 +227,21 @@ fn i32 test_arenas_appendix_g() {{
     match arena_buf_reset(mut ab) {{ Ok(_) => {{}}, Err(_) => {{ return 25; }} }}
 
     // Child sub-arena carved from parent ArenaBuf.
+    // Appendix G promotes resetting `parent` while `child` is live to a compile-time error
+    // (tested in negative controls below); here we verify reclaim + runtime StillInUse guard.
     [256]u8 pbuf = {{0}};
     ArenaBuf parent = arena_buf_from_slice(60, mut pbuf);
     ArenaBuf child = match arena_new_child_from_buf(mut parent, 61, 64, 8) {{ Ok(c) => move(c), Err(_) => {{ return 26; }} }};
     AllocHandle ch = match arena_buf_alloc_aligned(mut child, 32, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 27; }} }};
-    // Parent reset must fail while child is active.
+    match arena_buf_end_client(mut child, mut ch) {{ Ok(_) => {{}}, Err(_) => {{ return 29; }} }}
+    match arena_reclaim_child_buf(mut parent, take child, 0, 8) {{ Ok(_) => {{}}, Err(_) => {{ return 30; }} }}
+    parent.live_clients = 1;
     bool still_used = match arena_buf_reset(mut parent) {{
         Ok(_) => false,
         Err(e) => match e {{ AllocErr.StillInUse => true, else => false }}
     }};
     if (!still_used) {{ return 28; }}
-    match arena_buf_end_client(mut child, mut ch) {{ Ok(_) => {{}}, Err(_) => {{ return 29; }} }}
-    match arena_reclaim_child_buf(mut parent, take child, 0, 8) {{ Ok(_) => {{}}, Err(_) => {{ return 30; }} }}
+    parent.live_clients = 0;
     match arena_buf_reset(mut parent) {{ Ok(_) => {{}}, Err(_) => {{ return 31; }} }}
 
     // ArenaGrow backed by CountingFailAdapter parent enforcing byte_budget and OOM rollback.
@@ -686,6 +689,170 @@ int main() {
     print("    ok (0 leaks across btree_map, btree_set, small_vec)")
 
 
+def test_appendix_g_compile_and_runtime(still: pathlib.Path, td: pathlib.Path):
+    print("  [8.G] Appendix G arena-origin tracking, from(out_mem), and new_in(...)...")
+    src = f"""
+import "{ALLOC / 'arena.wky'}";
+import "{ALLOC / 'vec_buf.wky'}";
+import "{COL / 'contracts.wky'}";
+import "{COL / 'vec_in.wky'}";
+import "{COL / 'deque.wky'}";
+import "{COL / 'pqueue.wky'}";
+import "{COL / 'map.wky'}";
+import "{COL / 'ordered_map.wky'}";
+
+struct Doc {{
+    pub AllocHandle h;
+    pub u64 tag;
+}}
+
+fn result<Doc, AllocErr> parse_doc(mut ArenaBuf scratch, mut ArenaBuf out_mem) from(out_mem) {{
+    AllocHandle tmp = match arena_buf_alloc_aligned(mut scratch, 32, 1, 8) {{
+        Ok(x) => x,
+        Err(e) => {{ return err(e); }}
+    }};
+    match arena_buf_end_client(mut scratch, mut tmp) {{
+        Ok(_) => {{}},
+        Err(e) => {{ return err(e); }}
+    }}
+    AllocHandle out_h = match arena_buf_alloc_aligned(mut out_mem, 16, 1, 8) {{
+        Ok(x) => x,
+        Err(e) => {{ return err(e); }}
+    }};
+    return ok(Doc{{h: out_h, tag: 99}});
+}}
+
+pub fn i32 main() {{
+    [128]u8 sbuf = {{0}};
+    [128]u8 obuf = {{0}};
+    ArenaBuf scratch = arena_buf_from_slice(1, mut sbuf);
+    ArenaBuf out_mem = arena_buf_from_slice(2, mut obuf);
+    Doc d = match parse_doc(mut scratch, mut out_mem) {{
+        Ok(v) => v,
+        Err(_) => {{ return 1; }}
+    }};
+    // Resetting scratch MUST succeed immediately because `d` depends only on `out_mem`.
+    match arena_buf_reset(mut scratch) {{ Ok(_) => {{}}, Err(_) => {{ return 2; }} }}
+    if (d.tag != 99 || d.h.len != 16) {{ return 3; }}
+    match arena_buf_end_client(mut out_mem, mut d.h) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
+    match arena_buf_reset(mut out_mem) {{ Ok(_) => {{}}, Err(_) => {{ return 5; }} }}
+
+    // Fixed-buffer arena-backed AllocCtx powering Kama, Abseil, AllocVec, Deque, PQueue.
+    [16384]u8 cbuf = {{0}};
+    AllocCtx bctx = match col_ctx_from_buffer(10, mut cbuf) {{
+        Ok(c) => move(c),
+        Err(_) => {{ return 10; }}
+    }};
+    AllocVec<u64> av = alloc_vec_new_in(mut bctx, (u64)0);
+    Deque<u64> dq = Deque<u64>.new_in(mut bctx);
+    PQueue<u64> pq = PQueue<u64>.new_in(mut bctx);
+    for (u64 i = 0; i < 16; i += 1) {{
+        match alloc_vec_push_in(mut av, i * 10, mut bctx) {{ Ok(_) => {{}}, Err(_) => {{ return 11; }} }}
+        match deque_push_back_in(mut dq, i + 1, mut bctx) {{ Ok(_) => {{}}, Err(_) => {{ return 12; }} }}
+        match pqueue_push_in(mut pq, 100 - i, mut bctx) {{ Ok(_) => {{}}, Err(_) => {{ return 13; }} }}
+    }}
+    match alloc_vec_get(av, 15) {{ Ok(v) => {{ if (v != 150) {{ return 14; }} }}, Err(_) => {{ return 15; }} }}
+    match deque_pop_front(mut dq) {{ Ok(v) => {{ if (v != 1) {{ return 16; }} }}, Err(_) => {{ return 17; }} }}
+    match pqueue_pop(mut pq) {{ Ok(v) => {{ if (v != 85) {{ return 18; }} }}, Err(_) => {{ return 19; }} }}
+    alloc_vec_destroy_in(take av, mut bctx);
+    deque_destroy_in(take dq, mut bctx);
+    pqueue_destroy_in(take pq, mut bctx);
+    if (col_ctx_live_allocs(bctx) != 0) {{ return 20; }}
+    match col_ctx_arena_reset(mut bctx, false) {{ Ok(_) => {{}}, Err(_) => {{ return 21; }} }}
+    col_ctx_destroy(take bctx);
+
+    // Growable arena-backed AllocCtx powering Kama MapU64 & Abseil OrderedMapU64.
+    AllocCtx gctx = match col_ctx_from_grow_arena(11, 65536, 4096) {{
+        Ok(c) => move(c),
+        Err(_) => {{ return 30; }}
+    }};
+    MapU64 m = match map_u64_new(mut gctx, 16, 7) {{ Ok(x) => move(x), Err(_) => {{ return 31; }} }};
+    OrderedMapU64 om = match ordered_map_new(mut gctx) {{ Ok(x) => move(x), Err(_) => {{ return 32; }} }};
+    match map_u64_put(mut m, mut gctx, 7, 777) {{ Ok(_) => {{}}, Err(_) => {{ return 33; }} }}
+    match ordered_map_put(mut om, mut gctx, 7, 777) {{ Ok(_) => {{}}, Err(_) => {{ return 34; }} }}
+    match map_u64_get(m, 7) {{ Ok(v) => {{ if (v != 777) {{ return 35; }} }}, Err(_) => {{ return 36; }} }}
+    match ordered_map_get(om, 7) {{ Ok(v) => {{ if (v != 777) {{ return 37; }} }}, Err(_) => {{ return 38; }} }}
+    match map_u64_destroy(take m, mut gctx) {{ Ok(_) => {{}}, Err(_) => {{ return 39; }} }}
+    match ordered_map_destroy(take om, mut gctx) {{ Ok(_) => {{}}, Err(_) => {{ return 40; }} }}
+    if (col_ctx_live_allocs(gctx) != 0) {{ return 41; }}
+    match col_ctx_arena_reset(mut gctx, true) {{ Ok(_) => {{}}, Err(_) => {{ return 42; }} }}
+    if (col_ctx_generation(gctx) != 2) {{ return 43; }}
+    col_ctx_destroy(take gctx);
+    return 0;
+}}
+"""
+    compile_and_run(still, td, "app_g_O0", src, opt="-O0", link_mode="both")
+    compile_and_run(still, td, "app_g_O2", src, opt="-O2", link_mode="both")
+
+    negatives = [
+        ("neg_reset_live_handle", "arena", f"""
+import "{ALLOC / 'arena.wky'}";
+pub fn u64 bad() {{
+    [128]u8 buf = {{0}};
+    ArenaBuf ab = arena_buf_from_slice(1, mut buf);
+    AllocHandle h = match arena_buf_alloc_aligned(mut ab, 16, 1, 8) {{ Ok(x) => x, Err(_) => {{ return 0; }} }};
+    match arena_buf_reset(mut ab) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+    return h.len;
+}}
+"""),
+        ("neg_reset_live_vec", "arena", f"""
+import "{ALLOC / 'vec_buf.wky'}";
+import "{COL / 'contracts.wky'}";
+import "{COL / 'vec_in.wky'}";
+pub fn u64 bad() {{
+    [1024]u8 buf = {{0}};
+    AllocCtx ctx = match col_ctx_from_buffer(1, mut buf) {{ Ok(c) => move(c), Err(_) => {{ return 0; }} }};
+    AllocVec<u64> ids = alloc_vec_new_in(mut ctx, (u64)0);
+    match col_ctx_arena_reset(mut ctx, false) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+    match alloc_vec_push_in(mut ids, (u64)42, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+    alloc_vec_destroy_in(take ids, mut ctx);
+    col_ctx_destroy(take ctx);
+    return 0;
+}}
+"""),
+        ("neg_reset_via_helper", "arena", f"""
+import "{ALLOC / 'arena.wky'}";
+fn void hide_reset(mut ArenaBuf a) {{
+    match arena_buf_reset(mut a) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+}}
+pub fn u64 bad() {{
+    [128]u8 buf = {{0}};
+    ArenaBuf ab = arena_buf_from_slice(1, mut buf);
+    AllocHandle h = match arena_buf_alloc_aligned(mut ab, 16, 1, 8) {{ Ok(x) => x, Err(_) => {{ return 0; }} }};
+    hide_reset(mut ab);
+    return h.len;
+}}
+"""),
+        ("neg_from_wrong_arena", "from(", f"""
+import "{ALLOC / 'arena.wky'}";
+pub fn result<AllocHandle, AllocErr> bad(mut ArenaBuf scratch, mut ArenaBuf out_mem) from(out_mem) {{
+    return arena_buf_alloc_aligned(mut scratch, 16, 1, 8);
+}}
+"""),
+        ("neg_reset_live_map", "arena", f"""
+import "{COL / 'contracts.wky'}";
+import "{COL / 'map.wky'}";
+pub fn u64 bad() {{
+    [4096]u8 buf = {{0}};
+    AllocCtx ctx = match col_ctx_from_buffer(1, mut buf) {{ Ok(c) => move(c), Err(_) => {{ return 0; }} }};
+    MapU64 m = match map_u64_new(mut ctx, 8, 1) {{ Ok(x) => move(x), Err(_) => {{ return 0; }} }};
+    match col_ctx_arena_reset(mut ctx, false) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+    u64 c = map_u64_count(m);
+    match map_u64_destroy(take m, mut ctx) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+    col_ctx_destroy(take ctx);
+    return c;
+}}
+"""),
+    ]
+    for name, substr, nsrc in negatives:
+        wf = td / f"{name}.wky"
+        wf.write_text(nsrc)
+        r = subprocess.run([str(still), "--check", str(wf)], capture_output=True, text=True)
+        assert r.returncode != 0, f"{name} unexpectedly PASSED!"
+        assert substr in r.stderr, f"{name} wrong stderr (wanted {substr!r}):\n{r.stderr}"
+    print("    ok (compile-time reset/helper/from(out_mem) negatives + live buffer/grow collections)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("still", type=pathlib.Path)
@@ -698,6 +865,7 @@ def main():
         test_symbol_isolation(still, td)
         test_release_absl_oom_matrix(still, td)
         test_full_collections_and_arenas(still, td)
+        test_appendix_g_compile_and_runtime(still, td)
         test_negative_controls(still, td)
         test_benchmark(still, td)
     print("PASS phase8-collections")

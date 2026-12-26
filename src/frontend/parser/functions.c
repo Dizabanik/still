@@ -15,7 +15,7 @@ static int is_fn_clause_kw(const char *s) {
 	       !strcmp(s, "ensures_ok") || !strcmp(s, "ensures_err") ||
 	       !strcmp(s, "decreases") || !strcmp(s, "uses") ||
 	       !strcmp(s, "may_diverge") || !strcmp(s, "from") ||
-	       !strcmp(s, "holds");
+	       !strcmp(s, "holds") || !strcmp(s, "Ok") || !strcmp(s, "Err");
 }
 
 const char *parser_conjoin_expr(Arena *arena, const char *prev, const char *next) {
@@ -46,7 +46,7 @@ char *parser_capture_bare_clause(Parser *p, int stop_at_semi, int (*is_clause_kw
 	while (!p->had_error && p->cur.type != TOK_EOF) {
 		if (paren == 0 && bracket == 0) {
 			if (p->cur.type == TOK_LBRACE || p->cur.type == TOK_ATTRIBUTE) break;
-			if (p->cur.type == TOK_SEMICOLON) break;
+			if (p->cur.type == TOK_SEMICOLON || p->cur.type == TOK_ASSIGN) break;
 			if (stop_at_semi && p->cur.type == TOK_RBRACE) break;
 			if (is_clause_kw && p->cur.type == TOK_IDENTIFIER && is_clause_kw(p->cur.text)) break;
 		}
@@ -486,6 +486,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
                 parser_report_error_code(p, STILL_E_ARITY, "generic functions support up to eight type parameters");
                 break;
             }
+            if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "comptime")) {
+                parser_advance(p);
+                (void)parser_type(p);
+            }
             char *name = p->cur.text;
             parser_consume(p, TOK_IDENTIFIER, "Expected generic type parameter");
             for (int i = 0; i < parameter_count; ++i)
@@ -789,8 +793,26 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
 			attr_req = parser_conjoin_expr(p->arena, attr_req, raw);
 		} else if (!strcmp(kw, "ensures")) {
+			if (p->cur.type == TOK_IDENTIFIER &&
+			    (!strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err")) &&
+			    lexer_peek(p->lexer).type == TOK_FAT_ARROW) {
+				int is_ok = !strcmp(p->cur.text, "Ok");
+				parser_advance(p); // Ok/Err
+				parser_advance(p); // =>
+				char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+				if (is_ok) attr_ens_ok = parser_conjoin_expr(p->arena, attr_ens_ok, raw);
+				else attr_ens_err = parser_conjoin_expr(p->arena, attr_ens_err, raw);
+			} else {
+				char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
+				attr_ens = parser_conjoin_expr(p->arena, attr_ens, raw);
+			}
+			attr_contract_v2 = 1;
+		} else if ((!strcmp(kw, "Ok") || !strcmp(kw, "Err")) && p->cur.type == TOK_FAT_ARROW) {
+			int is_ok = !strcmp(kw, "Ok");
+			parser_advance(p); // =>
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
-			attr_ens = parser_conjoin_expr(p->arena, attr_ens, raw);
+			if (is_ok) attr_ens_ok = parser_conjoin_expr(p->arena, attr_ens_ok, raw);
+			else attr_ens_err = parser_conjoin_expr(p->arena, attr_ens_err, raw);
 			attr_contract_v2 = 1;
 		} else if (!strcmp(kw, "ensures_ok")) {
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
@@ -989,7 +1011,29 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		p->decl_count++;
 	}
 	if (p->declarations_only) parser_defer_body(p,fn_node);
-	else fn_node->data.func.body = parser_block(p);
+	else if (is_spec_fn && p->cur.type == TOK_ASSIGN) {
+		parser_advance(p);
+		const char *src = p->lexer->src;
+		size_t start = p->cur.pos, end = start;
+		int pd = 0, bd = 0;
+		while (!p->had_error && p->cur.type != TOK_EOF) {
+			if (p->cur.type == TOK_SEMICOLON && pd == 0 && bd == 0) { end = p->cur.pos; break; }
+			if (p->cur.type == TOK_LPAREN) pd++;
+			else if (p->cur.type == TOK_RPAREN && pd > 0) pd--;
+			else if (p->cur.type == TOK_LBRACKET) bd++;
+			else if (p->cur.type == TOK_RBRACKET && bd > 0) bd--;
+			parser_advance(p);
+		}
+		if (end >= start && end <= p->lexer->len) {
+			while (start < end && (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n')) start++;
+			while (end > start && (src[end - 1] == ' ' || src[end - 1] == '\t' || src[end - 1] == '\r' || src[end - 1] == '\n')) end--;
+			char *raw = arena_alloc(p->arena, (end - start) + 1);
+			if (end > start) memcpy(raw, src + start, end - start);
+			raw[end - start] = '\0';
+			fn_node->data.func.spec_body_expr = raw;
+		}
+		parser_consume(p, TOK_SEMICOLON, "Expected ';' after expression-body spec fn");
+	} else fn_node->data.func.body = parser_block(p);
 	p->decl_count=file_declarations;
 	if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 		p->decls[p->decl_count].name=func_name;

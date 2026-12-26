@@ -71,6 +71,7 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
     MirModule *m = bm->mod;
     t = resolve_alias_type(bm, t);
     if (!t) return mir_type_prim(m, MIR_TY_I32);
+    if (t->is_math_int) return mir_type_prim(m, MIR_TY_MATH_INT);
     MirType *res = NULL;
     switch (t->kind) {
     case TYPE_VOID:   res = mir_type_prim(m, MIR_TY_VOID); break;
@@ -405,12 +406,63 @@ void emit_errdefers_lifo(BuildCtx *ctx) {
 }
 
 void emit_defers_down_to(BuildCtx *ctx, uint32_t min_depth) {
-    if (ctx->in_defer || (!ctx->defers && !ctx->task_scopes)) return;
+    if (ctx->in_defer || (!ctx->defers && !ctx->task_scopes && !ctx->lock_guards)) return;
     ctx->in_defer = 1;
     DeferEntry *de = ctx->defers;
     TaskScopeEntry *te = ctx->task_scopes;
-    while ((de && de->scope_depth >= min_depth) || (te && te->scope_depth >= min_depth)) {
-        if (te && te->scope_depth >= min_depth && (!de || de->scope_depth < te->scope_depth)) {
+    LockGuardEntry *lg = ctx->lock_guards;
+    while ((de && de->scope_depth >= min_depth) ||
+           (te && te->scope_depth >= min_depth) ||
+           (lg && lg->scope_depth >= min_depth)) {
+        if (lg && lg->scope_depth >= min_depth &&
+            (!de || lg->scope_depth > de->scope_depth) &&
+            (!te || lg->scope_depth > te->scope_depth)) {
+            MirType *vp = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+            MirType *vt = mir_type_prim(ctx->mod, MIR_TY_VOID);
+            if (lg->mu_b_ptr != MIR_NO_LOCAL) {
+                MirType *ptys[2] = { vp, vp };
+                ensure_runtime_extern(ctx, "wky_mutex_notify_all", vt, 1, ptys, lg->line);
+                ensure_runtime_extern(ctx, "wky_mutex_unlock_pair", vt, 2, ptys, lg->line);
+                MirCallArg *na = arena_alloc(ctx->arena, sizeof(*na));
+                na[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(lg->mu_a_ptr) };
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CALL, .line = lg->line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "wky_mutex_notify_all", .args = na, .arg_count = 1
+                });
+                MirCallArg *nb = arena_alloc(ctx->arena, sizeof(*nb));
+                nb[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(lg->mu_b_ptr) };
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CALL, .line = lg->line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "wky_mutex_notify_all", .args = nb, .arg_count = 1
+                });
+                MirCallArg *ua = arena_alloc(ctx->arena, sizeof(*ua) * 2);
+                ua[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(lg->mu_a_ptr) };
+                ua[1] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(lg->mu_b_ptr) };
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CALL, .line = lg->line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "wky_mutex_unlock_pair", .args = ua, .arg_count = 2
+                });
+            } else {
+                MirType *ptys[1] = { vp };
+                ensure_runtime_extern(ctx, "wky_mutex_notify_all", vt, 1, ptys, lg->line);
+                ensure_runtime_extern(ctx, "wky_mutex_unlock", vt, 1, ptys, lg->line);
+                MirCallArg *na = arena_alloc(ctx->arena, sizeof(*na));
+                na[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(lg->mu_a_ptr) };
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CALL, .line = lg->line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "wky_mutex_notify_all", .args = na, .arg_count = 1
+                });
+                MirCallArg *ua = arena_alloc(ctx->arena, sizeof(*ua));
+                ua[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(lg->mu_a_ptr) };
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CALL, .line = lg->line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "wky_mutex_unlock", .args = ua, .arg_count = 1
+                });
+            }
+            lg = lg->next;
+            continue;
+        }
+        if (te && te->scope_depth >= min_depth && (!de || te->scope_depth < de->scope_depth)) {
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_TASK_SCOPE_JOIN, .line = te->line, .dst_local = MIR_NO_LOCAL,
                 .has_src_path = 1, .src_path = mir_path_local(te->scope_local)
@@ -511,6 +563,22 @@ MirType *mir_path_type(const BuildCtx *ctx, const MirPath *p) {
     return t;
 }
 
+MirFunc *ensure_runtime_extern(BuildCtx *ctx, const char *name, MirType *ret,
+                               uint32_t argc, MirType **arg_tys, uint32_t line) {
+    MirFunc *ef = mir_find_func(ctx->mod, name);
+    if (ef) return ef;
+    ef = mir_add_func(ctx->mod, name, ret, line);
+    ef->is_extern = 1;
+    ef->is_pub = 0;
+    for (uint32_t i = 0; i < argc; ++i) {
+        char pn[16];
+        snprintf(pn, sizeof(pn), "p%u", i);
+        (void)mir_add_local(ctx->mod, ef, arena_strdup(ctx->arena, pn),
+                            arg_tys[i], 1, MIR_MODE_COPY, (int)line);
+    }
+    return ef;
+}
+
 int tok_to_subop(int op, int *is_cmp, int *is_wrap) {
     *is_cmp = 0;
     *is_wrap = 0;
@@ -518,6 +586,9 @@ int tok_to_subop(int op, int *is_cmp, int *is_wrap) {
     case TOK_PLUS:    return MIR_BIN_ADD;
     case TOK_MINUS:   return MIR_BIN_SUB;
     case TOK_STAR:    return MIR_BIN_MUL;
+    case TOK_PLUS_PCT:  *is_wrap = 1; return MIR_BIN_ADD;
+    case TOK_MINUS_PCT: *is_wrap = 1; return MIR_BIN_SUB;
+    case TOK_STAR_PCT:  *is_wrap = 1; return MIR_BIN_MUL;
     case TOK_SLASH:   return MIR_BIN_DIV;
     case TOK_PERCENT: return MIR_BIN_MOD;
     case TOK_AMP:     *is_wrap = 1; return MIR_BIN_AND;

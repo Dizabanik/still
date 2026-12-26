@@ -121,7 +121,7 @@ static const char *di_type_display(MirCodegen *cg, const MirType *t, int depth) 
     case MIR_TY_HEAP:
     case MIR_TY_OWNER: {
         const char *in = di_type_display(cg, t->inner, depth + 1);
-        const char *p = (t->kind == MIR_TY_HEAP) ? "Heap" : "owner";
+        const char *p = (t->kind == MIR_TY_HEAP) ? "heap" : "owner";
         size_t n = strlen(p) + strlen(in) + 4;
         char *b = arena_alloc(cg->arena, n);
         snprintf(b, n, "%s<%s>", p, in);

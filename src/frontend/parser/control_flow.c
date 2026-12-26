@@ -103,22 +103,18 @@ ASTNode *parser_for_statement(Parser *p) {
 
 		if (p->cur.type == TOK_LPAREN) {
 			Lexer temp = *p->lexer;
-			Token t1 = lexer_next(&temp);
-			if (t1.type == TOK_IN) {
-				has_paren = 1;
-				is_for_in = 1;
-			} else if (t1.type == TOK_IDENTIFIER || t1.type == TOK_LET) {
-				Token t2 = lexer_next(&temp);
-				if (t2.type == TOK_IN) {
+			int depth = 0;
+			Token t = lexer_next(&temp);
+			while (t.type != TOK_EOF && t.type != TOK_LBRACE) {
+				if (t.type == TOK_SEMICOLON && depth == 0) break;
+				if (t.type == TOK_LPAREN || t.type == TOK_LBRACKET) depth++;
+				else if ((t.type == TOK_RPAREN || t.type == TOK_RBRACKET) && depth > 0) depth--;
+				else if (t.type == TOK_IN && depth == 0) {
 					has_paren = 1;
 					is_for_in = 1;
-				} else if (t2.type == TOK_IDENTIFIER) {
-					Token t3 = lexer_next(&temp);
-					if (t3.type == TOK_IN) {
-						has_paren = 1;
-						is_for_in = 1;
-					}
+					break;
 				}
+				t = lexer_next(&temp);
 			}
 		} else {
 			is_for_in = 1;
@@ -127,11 +123,42 @@ ASTNode *parser_for_statement(Parser *p) {
 		if (is_for_in) {
 			if (has_paren)
 				parser_advance(p); // eat '('
-			if (p->cur.type == TOK_LET)
+			int iter_mode = 0;
+			Type *iter_type = NULL;
+			if (p->cur.type == TOK_LET) {
 				parser_advance(p); // optional 'let'
+			} else if (p->cur.type == TOK_MUT) {
+				iter_mode = 2;
+				parser_advance(p);
+			} else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "take") &&
+			           lexer_peek(p->lexer).type != TOK_IN) {
+				iter_mode = 3;
+				parser_advance(p);
+			}
+			// Optional explicit element type before variable name (e.g. `for (mut u32 x in mut v)`).
+			if (p->cur.type != TOK_IN && parser_is_type_token(p->cur.type)) {
+				Lexer la = *p->lexer;
+				Token nxt = lexer_next(&la);
+				if (nxt.type != TOK_IN) {
+					iter_type = parser_type(p);
+				}
+			}
 			char *iter = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Expected loop variable name");
 			parser_consume(p, TOK_IN, "Expected 'in'");
+			int coll_mode = 0;
+			if (p->cur.type == TOK_MUT) {
+				coll_mode = 2;
+				parser_advance(p);
+			} else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "take")) {
+				coll_mode = 3;
+				parser_advance(p);
+			}
+			if (iter_mode != coll_mode) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"for-in loop mode mismatch: pair 'mut x in mut c' or 'take x in take c'");
+				return NULL;
+			}
 			ASTNode *iter_expr = parser_expr(p);
 			if (has_paren)
 				parser_consume(p, TOK_RPAREN, "Expected ')'");
@@ -139,6 +166,11 @@ ASTNode *parser_for_statement(Parser *p) {
 			ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
 
 			if (iter_expr && iter_expr->type == NODE_RANGE) {
+				if (iter_mode != 0) {
+					parser_report_error_code(p, STILL_E_TYPE,
+						"mut/take loop modes require a collection, not a range");
+					return NULL;
+				}
 				ASTNode *start = iter_expr->data.range.left;
 				ASTNode *end = iter_expr->data.range.right;
 				int is_inc = iter_expr->data.range.is_inclusive;
@@ -215,6 +247,9 @@ ASTNode *parser_for_statement(Parser *p) {
 				ASTNode *batch = arena_alloc(p->arena, sizeof(ASTNode));
 				batch->type = NODE_BATCH;
 				batch->data.batch.iterator_var = iter;
+				batch->data.batch.iter_mode = iter_mode;
+				batch->data.batch.coll_mode = coll_mode;
+				batch->data.batch.iter_type = iter_type;
 				batch->data.batch.collection = iter_expr;
 				batch->data.batch.body = body;
 				return batch;

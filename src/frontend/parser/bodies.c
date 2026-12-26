@@ -19,6 +19,35 @@ void parser_defer_body(Parser *p, ASTNode *function) {
     body->generic_struct = p->generic_self;
     body->instance_struct = p->concrete_self;
     function->data.func.body_tokens = body;
+    if (function->data.func.is_spec_fn && p->cur.type == TOK_ASSIGN) {
+        parser_advance(p);
+        const char *src = p->lexer->src;
+        size_t len = p->lexer->len;
+        size_t start = p->cur.pos;
+        size_t end = start;
+        int pd = 0, bd = 0;
+        while (!p->had_error && p->cur.type != TOK_EOF) {
+            if (p->cur.type == TOK_SEMICOLON && pd == 0 && bd == 0) {
+                end = p->cur.pos;
+                break;
+            }
+            if (p->cur.type == TOK_LPAREN) pd++;
+            else if (p->cur.type == TOK_RPAREN && pd > 0) pd--;
+            else if (p->cur.type == TOK_LBRACKET) bd++;
+            else if (p->cur.type == TOK_RBRACKET && bd > 0) bd--;
+            parser_advance(p);
+        }
+        if (end >= start && end <= len) {
+            while (start < end && (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n')) start++;
+            while (end > start && (src[end - 1] == ' ' || src[end - 1] == '\t' || src[end - 1] == '\r' || src[end - 1] == '\n')) end--;
+            char *raw = arena_alloc(p->arena, (end - start) + 1);
+            if (end > start) memcpy(raw, src + start, end - start);
+            raw[end - start] = '\0';
+            function->data.func.spec_body_expr = raw;
+        }
+        parser_consume(p, TOK_SEMICOLON, "Expected ';' after expression-body spec fn");
+        return;
+    }
     if (p->cur.type!=TOK_LBRACE) { parser_report_error(p,"Expected '{' before function body"); return; }
     unsigned depth=0;
     do {
@@ -187,6 +216,7 @@ void parser_materialize_body(Parser *p, ASTNode *function) {
         PARSER_GROW(p, decls, p->decl_count + 1);
         p->decls[p->decl_count++] = (ParserDeclaration){arg->data.var_decl.name, arg};
     }
+    if (function->data.func.spec_body_expr) return;
     function->data.func.body = parser_block(p);
     end_replay(p, saved);
 }

@@ -211,6 +211,7 @@ typedef struct MirFact {
 struct MirOrigin {
     uint32_t root_local;
     MirOriginAccess access;
+    int is_alloc_origin;        /* 1 if derived from `from(allocator)` (conflicts with reset/destroy/move) */
     MirPath path;               /* exact/symbolic path on root_local */
 };
 
@@ -260,6 +261,7 @@ typedef struct MirAssurance {
     int has_unsafe;
     int has_inline_asm;
     int has_unverified_ffi;
+    int is_trusted_extern;
     int is_nondeterministic;
     int is_abort_on_oom;
     int has_explicit_effects;
@@ -514,6 +516,8 @@ struct MirLocal {
     MirAccessMode param_mode;   /* for params; MIR_MODE_COPY for non-params */
     int is_param;
     int is_ghost;
+    int is_local_stack_only;
+    int is_ref_slot;
     int is_temp;
     int is_global;
     int is_const;
@@ -594,6 +598,7 @@ struct MirFunc {
     const char *ensures_err_expr;
     const char *inv_expr;
     const char *decreases_expr;
+    const char *spec_body_expr;
     const char *unique_mod_expr; /* "OkEq" or observer expr over `ret` */
     /* Canonical typed contract ASTs compiled once per arithmetic mode. */
     DxNode *req_ast;

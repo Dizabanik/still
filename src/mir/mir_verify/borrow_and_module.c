@@ -321,7 +321,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          "`holds(...)` destination parameter must use `mut` mode", NULL);
         }
     }
-    if (!fn->is_extern && fn->block_count == 0) {
+    if (!fn->is_extern && fn->block_count == 0 && !(fn->assurance.is_spec_fn && fn->spec_body_expr)) {
         mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
                      "non-extern function has no basic blocks", NULL);
         return 0;
@@ -347,7 +347,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          "store indices or use `with (mut v[i] as e)` / `v.pair(i, j)`");
         } else if (lt->kind == MIR_TY_HEAP && lt->inner && !mir_type_is_copy(m, lt->inner)) {
             mir_diag_add(diags, MIR_ERR_OWNERSHIP, (uint32_t)fn->locals[i].decl_line, fn->name,
-                         "Heap<T> is strictly for boxing plain copyable values; use `unique struct` for owned aggregates",
+                         "heap<T> is strictly for boxing plain copyable values; use `unique struct` for owned aggregates",
                          NULL);
         }
     }

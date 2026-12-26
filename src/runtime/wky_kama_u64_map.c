@@ -95,6 +95,33 @@ int32_t wky_kama_u64_map_put(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
     return WKY_COL_OK;
 }
 
+int32_t wky_kama_u64_map_entry_ptr(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
+                                   uint64_t key, uint64_t default_val,
+                                   uint64_t **out_val_ptr, int32_t *out_inserted) {
+    if (!map || !out_val_ptr) return WKY_COL_ERR_INVALID_ARG;
+    *out_val_ptr = NULL;
+    if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
+    uint64_t *existing = wk_u64_map_get_mut(&map->map, key);
+    if (existing) {
+        *out_val_ptr = existing;
+        if (out_inserted) *out_inserted = 0;
+        return WKY_COL_OK;
+    }
+    wky_col_ctx_clear_error(ctx);
+    if (!wk_u64_map_put(&map->map, key, default_val)) return wky_col_ctx_take_error(ctx);
+    existing = wk_u64_map_get_mut(&map->map, key);
+    if (!existing) return WKY_COL_ERR_OOM;
+    *out_val_ptr = existing;
+    if (out_inserted) *out_inserted = 1;
+    return WKY_COL_OK;
+}
+
+uint64_t *wky_kama_u64_map_entry_mut(WkyKamaU64Map *map, uint64_t key, uint64_t default_val) {
+    if (!map) return NULL;
+    uint64_t *p = NULL;
+    return wky_kama_u64_map_entry_ptr(map, map->ctx, key, default_val, &p, NULL) == WKY_COL_OK ? p : NULL;
+}
+
 int32_t wky_kama_u64_map_get(const WkyKamaU64Map *map, uint64_t key, uint64_t *out_val) {
     if (!map || !out_val) return WKY_COL_ERR_INVALID_ARG;
     return wk_u64_map_get(&map->map, key, out_val) ? WKY_COL_OK : WKY_COL_ERR_NOT_FOUND;

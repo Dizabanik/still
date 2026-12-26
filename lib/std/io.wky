@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.io — streaming readers, writers, buffered wrappers, and bounded copies.
+// Buffer contracts: for non-empty `dst`, `n == 0` means EOF; a zero-length `dst`
+// establishes NO EOF fact. Partial progress is always returned explicitly.
+import "text.wky";
+import "fs_cap.wky";
+
+pub enum IoErr {
+    Eof,
+    UnexpectedEof,
+    WouldBlock,
+    Interrupted,
+    BufferTooSmall,
+    LimitExceeded,
+    InvalidInput,
+    IoFailure,
+    OutOfMemory
+}
+
+pub fn IoErr io_err_from_fs(i32 code) {
+    if (code == 12) { return IoErr.Interrupted; }
+    if (code == 13) { return IoErr.WouldBlock; }
+    if (code == 14) { return IoErr.OutOfMemory; }
+    if (code == 5 || code == 6) { return IoErr.InvalidInput; }
+    return IoErr.IoFailure;
+}
+
+pub struct MemReader {
+    pub u64 pos;
+    pub u64 len;
+}
+
+pub fn MemReader mem_reader_new([]u8 src) {
+    return MemReader{pos: 0, len: (u64)src.len};
+}
+
+// Reads up to dst.len bytes from src starting at r.pos.
+// Returns 0 at EOF (when dst.len > 0); zero-length dst returns 0 without implying EOF.
+@noalloc
+pub fn result<u64, IoErr> mem_read(mut MemReader r, []u8 src, mut []u8 dst) {
+    if (dst.len == 0) { return ok(0); }
+    if (r.pos >= (u64)src.len) { return ok(0); }
+    u64 avail = (u64)src.len - r.pos;
+    u64 n = avail < (u64)dst.len ? avail : (u64)dst.len;
+    for (u64 i = 0; i < n; i += 1) {
+        dst[i] = src[r.pos + i];
+    }
+    r.pos += n;
+    return ok(n);
+}
+
+@noalloc
+pub fn result<u64, IoErr> mem_read_limit(mut MemReader r, []u8 src, mut []u8 dst, u64 max_len) {
+    if (max_len == 0 || dst.len == 0) { return ok(0); }
+    if (r.pos >= (u64)src.len) { return ok(0); }
+    u64 cap = max_len < (u64)dst.len ? max_len : (u64)dst.len;
+    u64 avail = (u64)src.len - r.pos;
+    u64 n = avail < cap ? avail : cap;
+    for (u64 i = 0; i < n; i += 1) {
+        dst[i] = src[r.pos + i];
+    }
+    r.pos += n;
+    return ok(n);
+}
+
+@noalloc
+pub fn result<i32, IoErr> mem_read_exact(mut MemReader r, []u8 src, mut []u8 dst) {
+    if (dst.len == 0) { return ok(0); }
+    if (r.pos > (u64)src.len || (u64)src.len - r.pos < (u64)dst.len) {
+        return err(IoErr.UnexpectedEof);
+    }
+    for (u64 i = 0; i < (u64)dst.len; i += 1) {
+        dst[i] = src[r.pos + i];
+    }
+    r.pos += (u64)dst.len;
+    return ok(0);
+}
+
+// Reads bytes until `delim` (inclusive if found) or EOF, capped strictly at `dst.len`.
+@noalloc
+pub fn result<u64, IoErr> mem_read_until(mut MemReader r, []u8 src, u8 delim, mut []u8 dst) {
+    if (dst.len == 0) { return err(IoErr.BufferTooSmall); }
+    u64 n = 0;
+    while (r.pos < (u64)src.len) {
+        if (n >= (u64)dst.len) { return err(IoErr.LimitExceeded); }
+        u8 b = src[r.pos];
+        dst[n] = b;
+        r.pos += 1;
+        n += 1;
+        if (b == delim) { return ok(n); }
+    }
+    return ok(n);
+}
+
+@noalloc
+pub fn result<u64, IoErr> mem_read_line(mut MemReader r, []u8 src, mut []u8 dst) {
+    return mem_read_until(mut r, src, 10, mut dst); // '\n'
+}
+
+pub struct MemWriter {
+    pub u64 pos;
+    pub u64 cap;
+}
+
+pub fn MemWriter mem_writer_new(mut []u8 dst) {
+    return MemWriter{pos: 0, cap: (u64)dst.len};
+}
+
+@noalloc
+pub fn result<u64, IoErr> mem_write(mut MemWriter w, mut []u8 dst, []u8 data) {
+    if (data.len == 0) { return ok(0); }
+    if (w.pos >= (u64)dst.len) { return err(IoErr.BufferTooSmall); }
+    u64 avail = (u64)dst.len - w.pos;
+    u64 n = avail < (u64)data.len ? avail : (u64)data.len;
+    for (u64 i = 0; i < n; i += 1) {
+        dst[w.pos + i] = data[i];
+    }
+    w.pos += n;
+    return ok(n);
+}
+
+@noalloc
+pub fn result<i32, IoErr> mem_write_all(mut MemWriter w, mut []u8 dst, []u8 data) {
+    if (w.pos > (u64)dst.len || (u64)dst.len - w.pos < (u64)data.len) {
+        return err(IoErr.BufferTooSmall);
+    }
+    for (u64 i = 0; i < (u64)data.len; i += 1) {
+        dst[w.pos + i] = data[i];
+    }
+    w.pos += (u64)data.len;
+    return ok(0);
+}
+
+@noalloc
+pub fn result<i32, IoErr> mem_flush(mut MemWriter w) {
+    let _u = w.pos;
+    return ok(0);
+}
+
+@noalloc
+pub fn result<u64, IoErr> io_copy_mem(mut MemReader r, []u8 src, mut MemWriter w, mut []u8 dst) {
+    u64 total = 0;
+    while (r.pos < (u64)src.len) {
+        if (w.pos >= (u64)dst.len) { return err(IoErr.BufferTooSmall); }
+        dst[w.pos] = src[r.pos];
+        r.pos += 1;
+        w.pos += 1;
+        total += 1;
+    }
+    return ok(total);
+}
+
+@noalloc
+pub fn result<u64, IoErr> io_copy_n_mem(
+    mut MemReader r, []u8 src, mut MemWriter w, mut []u8 dst, u64 limit
+) {
+    u64 total = 0;
+    while (total < limit && r.pos < (u64)src.len) {
+        if (w.pos >= (u64)dst.len) { return err(IoErr.BufferTooSmall); }
+        dst[w.pos] = src[r.pos];
+        r.pos += 1;
+        w.pos += 1;
+        total += 1;
+    }
+    return ok(total);
+}
+
+// Buffered streaming reader/writer over POSIX file descriptors (4096-byte owned buffer;
+// small register footprint so returning BufReader/BufWriter by value stays instant at -O2).
+pub unique struct BufReader {
+    pub i32 fd;
+    pub owner<u8> buf;
+    pub u64 cap;
+    pub u64 pos;
+    pub u64 filled;
+    pub bool eof;
+}
+
+pub fn BufReader buf_reader_new(i32 fd) {
+    owner<u8> b = own(4096);
+    return BufReader{fd: fd, buf: move(b), cap: 4096, pos: 0, filled: 0, eof: false};
+}
+
+pub fn result<u64, IoErr> buf_reader_read(mut BufReader br, mut []u8 dst) {
+    if (dst.len == 0) { return ok(0); }
+    if (br.pos >= br.filled) {
+        if (br.eof) { return ok(0); }
+        u64 got = 0;
+        unsafe {
+            i32 rc = wky_fs_file_read(br.fd, br.buf, br.cap, &got);
+            if (rc != 0) { return err(io_err_from_fs(rc)); }
+        }
+        if (got == 0) {
+            br.eof = true;
+            return ok(0);
+        }
+        br.pos = 0;
+        br.filled = got;
+    }
+    u64 avail = br.filled - br.pos;
+    u64 n = avail < (u64)dst.len ? avail : (u64)dst.len;
+    for (u64 i = 0; i < n; i += 1) {
+        dst[i] = br.buf[br.pos + i];
+    }
+    br.pos += n;
+    return ok(n);
+}
+
+pub fn result<u64, IoErr> buf_reader_read_line(mut BufReader br, mut []u8 dst) {
+    if (dst.len == 0) { return err(IoErr.BufferTooSmall); }
+    u64 out_n = 0;
+    while (true) {
+        if (br.pos >= br.filled) {
+            if (br.eof) { return ok(out_n); }
+            u64 got = 0;
+            unsafe {
+                i32 rc = wky_fs_file_read(br.fd, br.buf, br.cap, &got);
+                if (rc != 0) { return err(io_err_from_fs(rc)); }
+            }
+            if (got == 0) {
+                br.eof = true;
+                return ok(out_n);
+            }
+            br.pos = 0;
+            br.filled = got;
+        }
+        if (out_n >= (u64)dst.len) { return err(IoErr.LimitExceeded); }
+        u8 b = br.buf[br.pos];
+        br.pos += 1;
+        dst[out_n] = b;
+        out_n += 1;
+        if (b == 10) { return ok(out_n); }
+    }
+    return ok(out_n);
+}
+
+pub unique struct BufWriter {
+    pub i32 fd;
+    pub owner<u8> buf;
+    pub u64 cap;
+    pub u64 pos;
+}
+
+pub fn BufWriter buf_writer_new(i32 fd) {
+    owner<u8> b = own(4096);
+    return BufWriter{fd: fd, buf: move(b), cap: 4096, pos: 0};
+}
+
+pub fn result<i32, IoErr> buf_writer_flush(mut BufWriter bw) {
+    u64 off = 0;
+    while (off < bw.pos) {
+        u64 wrote = 0;
+        unsafe {
+            i32 rc = wky_fs_file_write(bw.fd, &bw.buf[off], bw.pos - off, &wrote);
+            if (rc != 0) { return err(io_err_from_fs(rc)); }
+        }
+        if (wrote == 0) { return err(IoErr.IoFailure); }
+        off += wrote;
+    }
+    bw.pos = 0;
+    return ok(0);
+}
+
+pub fn result<i32, IoErr> buf_writer_write_all(mut BufWriter bw, []u8 data) {
+    u64 i = 0;
+    while (i < (u64)data.len) {
+        if (bw.pos == bw.cap) {
+            match buf_writer_flush(mut bw) {
+                Ok(_) => {},
+                Err(e) => { return err(e); }
+            }
+        }
+        u64 space = bw.cap - bw.pos;
+        u64 rem = (u64)data.len - i;
+        u64 chunk = space < rem ? space : rem;
+        for (u64 k = 0; k < chunk; k += 1) {
+            bw.buf[bw.pos + k] = data[i + k];
+        }
+        bw.pos += chunk;
+        i += chunk;
+    }
+    return ok(0);
+}

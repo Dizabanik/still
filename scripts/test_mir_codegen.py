@@ -504,7 +504,7 @@ pub fn main() -> i32 { return alloc_n(0 - 1); }
 
         # Break spec with escaping local view -> impl build must fail!
         (spec_dir / "src" / "spec.wky").write_text(
-            'pub fn bad() -> []u8 { Heap<u8> t = heap(4); []u8 v = read_view(t); return v; }\n'
+            'pub fn bad() -> []u8 { heap<u8> t = heap(4); []u8 v = read_view(t); return v; }\n'
         )
         exe2 = root / "calc2"
         r2 = subprocess.run(
@@ -577,7 +577,61 @@ pub fn main() -> i32 {
         opt="-O0",
     )
 
-    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml)")
+    # 11. Large stack array/struct zero-init & copy use llvm.memset/llvm.memmove (no giant aggregate stores)
+    ir_big = compile_and_run(
+        "large_zero_init_memset",
+        """
+struct Big {
+    [128]u8 data;
+    u64 tag;
+}
+fn u8 check_big() {
+    [65536]u8 k = {0};
+    for (u64 i = 0; i < 65536; i += 1) {
+        if (k[i] != 0) { return 1; }
+    }
+    k[1234] = 42;
+    [65536]u8 k2 = k;
+    if (k2[1234] != 42 || k2[1233] != 0 || k2[65535] != 0) { return 2; }
+    Big b = {data: {0}, tag: 7};
+    Big b2 = b;
+    b2.data[127] = 9;
+    b = b2;
+    if (b.tag != 7 || b.data[127] != 9 || b.data[0] != 0) { return 3; }
+    return 42;
+}
+pub fn main() -> i32 {
+    return (i32)check_big();
+}
+""",
+        opt="-O0",
+        expect_exit=42,
+    )
+    assert "llvm.memset" in ir_big, f"expected llvm.memset for large zero-init:\n{ir_big[:1500]}"
+    assert "llvm.memmove" in ir_big, f"expected llvm.memmove for large copy:\n{ir_big[:1500]}"
+    assert "store [65536 x i8] zeroinitializer" not in ir_big, ir_big[:1500]
+    compile_and_run(
+        "large_zero_init_memset_O3",
+        """
+pub fn main() -> i32 {
+    [65536]u8 k = {0};
+    k[65535] = 17;
+    u64 s = 0;
+    for (u64 i = 0; i < 65536; i += 1) { s += (u64)k[i]; }
+    return s == 17 ? 0 : 1;
+}
+""",
+        opt="-O3",
+        expect_exit=0,
+    )
+    with tempfile.TemporaryDirectory(prefix="wky-big-sz-") as tmp:
+        src = Path(tmp) / "big.wky"
+        exe = Path(tmp) / "big0"
+        src.write_text("pub fn i32 main() { [65536]u8 k = {0}; return (i32)k[0]; }\n")
+        subprocess.run([str(STILL), "-O0", "-o", str(exe), str(src)], check=True)
+        assert exe.stat().st_size < 200_000, f"expected compact -O0 exe, got {exe.stat().st_size}B"
+
+    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset)")
 
 
 ALLOC_SPY_C = r"""

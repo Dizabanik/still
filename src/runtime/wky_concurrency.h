@@ -100,6 +100,17 @@ void wky_rt_lock_acquire(uint32_t level, uint64_t shard_idx, uint32_t is_sharded
 int32_t wky_rt_lock_acquire_checked(uint32_t level, uint64_t shard_idx, uint32_t is_sharded);
 void wky_rt_lock_release(uint32_t level, uint64_t shard_idx, uint32_t is_sharded);
 void wky_rt_lock_poison(uint32_t level, uint64_t shard_idx, uint32_t is_sharded);
+
+/* --- 6. Data-Owning Mutex + Condvar (deadlock-free address-ordered dual lock) --- */
+typedef struct WkyMutex WkyMutex;
+WkyMutex *wky_mutex_new(void);
+void wky_mutex_destroy(WkyMutex *mu);
+void wky_mutex_lock(WkyMutex *mu);
+void wky_mutex_unlock(WkyMutex *mu);
+void wky_mutex_lock_pair(WkyMutex *a, WkyMutex *b);
+void wky_mutex_unlock_pair(WkyMutex *a, WkyMutex *b);
+void wky_mutex_wait(WkyMutex *mu);
+void wky_mutex_notify_all(WkyMutex *mu);
 void wky_rt_set_default_chan(WkyChan *ch);
 void wky_rt_send_u64(uint64_t val);
 uint64_t wky_rt_recv_u64(void);

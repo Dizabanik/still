@@ -178,16 +178,16 @@ static const char *progress_name(WkyProgressClass p) {
 
 static void print_type(Buf *b, const MirType *t) {
     if (!t) { buf_printf(b, "<null>"); return; }
-    if (t->is_secret) buf_printf(b, "Secret<");
+    if (t->is_secret) buf_printf(b, "secret<");
     switch (t->kind) {
     case MIR_TY_OWNER:
         buf_printf(b, "owner<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_HEAP:
-        buf_printf(b, "Heap<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+        buf_printf(b, "heap<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_SHARED:
-        buf_printf(b, "Shared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+        buf_printf(b, "shared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_ATOMIC_SHARED:
-        buf_printf(b, "AtomicShared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+        buf_printf(b, "atomic_shared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VIEW_REF:
         buf_printf(b, "%s ref<", access_name(t->access)); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VIEW_SLICE:

@@ -253,16 +253,114 @@ void check_not_suspended(const MirFunc *fn, const OrigEnv *env, uint32_t root_lo
     }
 }
 
+int origin_set_has_alloc_origin(const MirOriginSet *os) {
+    if (!os) return 0;
+    for (uint32_t i = 0; i < os->count; ++i)
+        if (os->items[i].is_alloc_origin) return 1;
+    return 0;
+}
+
+static int enum_has_payload(const MirModule *m, const MirType *ty) {
+    if (!m || !ty || ty->kind != MIR_TY_ENUM || !ty->name) return 1;
+    const MirEnum *e = mir_find_enum(m, ty->name);
+    if (!e) return 1;
+    for (uint32_t i = 0; i < e->variant_count; ++i)
+        if (e->variants[i].payload_count > 0) return 1;
+    return 0;
+}
+
+int type_carries_alloc_origin(const MirModule *m, const MirType *ty) {
+    if (!ty) return 0;
+    switch (ty->kind) {
+    case MIR_TY_ENUM:
+        return enum_has_payload(m, ty);
+    case MIR_TY_STRUCT:
+    case MIR_TY_OPTION:
+    case MIR_TY_RESULT:
+    case MIR_TY_VEC:
+    case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+    case MIR_TY_RAW_PTR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int is_arena_invalidate_name(const char *name) {
+    if (!name) return 0;
+    return !strcmp(name, "arena_buf_reset") ||
+           !strcmp(name, "arena_grow_reset") ||
+           !strcmp(name, "arena_grow_reset_free_all") ||
+           !strcmp(name, "arena_grow_reset_free_all_in") ||
+           !strcmp(name, "arena_grow_destroy") ||
+           !strcmp(name, "arena_grow_destroy_in") ||
+           !strcmp(name, "col_ctx_arena_reset") ||
+           !strcmp(name, "col_ctx_destroy");
+}
+
+int is_arena_invalidate_fn(const MirModule *m, const MirFunc *callee) {
+    if (!callee) return 0;
+    if (is_arena_invalidate_name(callee->name)) return 1;
+    if (!m || callee->is_extern) return 0;
+    const MirFunc *queue[64];
+    uint32_t qcnt = 0;
+    queue[qcnt++] = callee;
+    for (uint32_t qi = 0; qi < qcnt; ++qi) {
+        const MirFunc *f = queue[qi];
+        if (is_arena_invalidate_name(f->name)) return 1;
+        for (uint32_t bi = 0; bi < f->block_count; ++bi) {
+            const MirBlock *blk = &f->blocks[bi];
+            for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                const MirInst *in = &blk->insts[ii];
+                if (in->op != MIR_OP_CALL || !in->callee_name) continue;
+                if (is_arena_invalidate_name(in->callee_name)) return 1;
+                const MirFunc *sub = mir_find_func(m, in->callee_name);
+                if (!sub || sub->is_extern) continue;
+                int seen = 0;
+                for (uint32_t k = 0; k < qcnt; ++k) if (queue[k] == sub) { seen = 1; break; }
+                if (!seen && qcnt < 64u) queue[qcnt++] = sub;
+            }
+        }
+    }
+    return 0;
+}
+
 static void check_origin_set_lock(const MirFunc *fn, const OrigEnv *env, uint32_t holder,
                                   const MirOriginSet *os, const MirPath *target,
-                                  int is_write, uint32_t line, uint32_t col, int *hit,
-                                  MirDiagList *diags) {
+                                  int is_write, int is_reset, uint32_t line, uint32_t col,
+                                  int *hit, MirDiagList *diags) {
     if (*hit) return;
     for (uint32_t oi = 0; oi < os->count; ++oi) {
         const MirOrigin *o = &os->items[oi];
         if (holder == target->root_local && o->root_local == holder && o->path.proj_count == 0)
             continue;
         if (!paths_syntactically_overlap(&o->path, target)) continue;
+        if (o->is_alloc_origin) {
+            if (!is_reset) continue;
+            char msg[256], smsg[192];
+            uint32_t sl = (holder < env->local_count && env->loan_line[holder])
+                              ? env->loan_line[holder]
+                              : (fn->locals[holder].decl_line > 0 ? (uint32_t)fn->locals[holder].decl_line : 0);
+            uint32_t sc = (holder < env->local_count && env->loan_col[holder])
+                              ? env->loan_col[holder]
+                              : (fn->locals[holder].decl_col > 0 ? (uint32_t)fn->locals[holder].decl_col : 1);
+            snprintf(msg, sizeof(msg),
+                     "cannot reset/destroy/move arena `%s` while live binding `%s` still depends on this arena generation",
+                     target->root_local < fn->local_count ? fn->locals[target->root_local].name : "?",
+                     fn->locals[holder].name);
+            snprintf(smsg, sizeof(smsg), "binding `%s` allocated/derived from `%s` here",
+                     fn->locals[holder].name,
+                     target->root_local < fn->local_count ? fn->locals[target->root_local].name : "?");
+            mir_diag_add_span(diags, MIR_ERR_ORIGIN_LOCK, line, col, sl, sc, smsg, fn->name, msg,
+                              "drop or finish using the binding before resetting/destroying the arena, or allocate it in an outer output arena");
+            *hit = 1;
+            return;
+        }
         if (is_write || o->access == MIR_ORIGIN_MUT) {
             char msg[256], smsg[192];
             uint32_t sl = (holder < env->local_count && env->loan_line[holder])
@@ -288,18 +386,26 @@ static void check_origin_set_lock(const MirFunc *fn, const OrigEnv *env, uint32_
     }
 }
 
+void check_lock_conflict_ex(const MirFunc *fn, const OrigEnv *env,
+                                   const unsigned char *live_after,
+                                   const MirPath *target, int is_write, int is_reset,
+                                   uint32_t ignore_local, uint32_t line, uint32_t col,
+                                   MirDiagList *diags) {
+    int hit = 0;
+    for (uint32_t v = 0; v < fn->local_count && !hit; ++v) {
+        if (v == ignore_local || env->ended_loans[v]) continue;
+        if (!bitset_get(live_after, v)) continue;
+        check_origin_set_lock(fn, env, v, &env->ref_origin[v], target, is_write, is_reset, line, col, &hit, diags);
+        check_origin_set_lock(fn, env, v, &env->elem_origin[v], target, is_write, is_reset, line, col, &hit, diags);
+    }
+}
+
 void check_lock_conflict(const MirFunc *fn, const OrigEnv *env,
                                 const unsigned char *live_after,
                                 const MirPath *target, int is_write,
                                 uint32_t ignore_local, uint32_t line, uint32_t col,
                                 MirDiagList *diags) {
-    int hit = 0;
-    for (uint32_t v = 0; v < fn->local_count && !hit; ++v) {
-        if (v == ignore_local || env->ended_loans[v]) continue;
-        if (!bitset_get(live_after, v)) continue;
-        check_origin_set_lock(fn, env, v, &env->ref_origin[v], target, is_write, line, col, &hit, diags);
-        check_origin_set_lock(fn, env, v, &env->elem_origin[v], target, is_write, line, col, &hit, diags);
-    }
+    check_lock_conflict_ex(fn, env, live_after, target, is_write, 0, ignore_local, line, col, diags);
 }
 
 static int names_global(const MirFunc *fn, const MirPath *path, const char *name) {

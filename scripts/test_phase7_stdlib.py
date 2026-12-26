@@ -400,9 +400,13 @@ pub fn i32 main() {{
             u8* ptr1_chk = (u8*)a1.ptr_addr;
             if (ptr1_chk[0] != 0xA5) {{ return 33; }}
         }}
-        match arena_grow_reset(mut ar) {{ Err(e) => match e {{ AllocErr.StillInUse => {{}}, else => {{ return 34; }} }}, else => {{ return 34; }} }}
+        // Appendix G promotes resetting `ar` while `a1`/`a2` are live to a compile-time error
+        // (verified in phase8-collections); keep runtime StillInUse guard checked separately below.
         match arena_grow_end_client(mut ar, mut a1) {{ Ok(_) => {{}}, else => {{ return 35; }} }}
         match arena_grow_end_client(mut ar, mut a2) {{ Ok(_) => {{}}, else => {{ return 36; }} }}
+        ar.live_clients = 1;
+        match arena_grow_reset(mut ar) {{ Err(e) => match e {{ AllocErr.StillInUse => {{}}, else => {{ return 34; }} }}, else => {{ return 34; }} }}
+        ar.live_clients = 0;
         match arena_grow_reset(mut ar) {{ Ok(_) => {{}}, else => {{ return 37; }} }}
         if (job == 0) {{ first_reserved = ar.stats.reserved_bytes; }}
         else if (ar.stats.reserved_bytes != first_reserved) {{ return 38; }}

@@ -646,9 +646,9 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_MATH_INT: return "Int";
     case MIR_TY_MATH_REAL: return "Real";
     case MIR_TY_OWNER: return "owner";
-    case MIR_TY_HEAP: return "Heap";
-    case MIR_TY_SHARED: return "Shared";
-    case MIR_TY_ATOMIC_SHARED: return "AtomicShared";
+    case MIR_TY_HEAP: return "heap";
+    case MIR_TY_SHARED: return "shared";
+    case MIR_TY_ATOMIC_SHARED: return "atomic_shared";
     case MIR_TY_VIEW_REF: return "view_ref";
     case MIR_TY_VIEW_SLICE: return "view_slice";
     case MIR_TY_ARRAY: return "array";
@@ -888,6 +888,7 @@ void mir_origin_set_init(MirOriginSet *s) {
 int mir_origin_equal(const MirOrigin *a, const MirOrigin *b) {
     return a->root_local == b->root_local &&
            a->access == b->access &&
+           a->is_alloc_origin == b->is_alloc_origin &&
            mir_path_equal(&a->path, &b->path);
 }
 

@@ -169,12 +169,15 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			tok_prec = 6;
 		if (p->cur.type == TOK_AMP)
 			tok_prec = 7;
-		if (p->cur.type == TOK_PLUS || p->cur.type == TOK_MINUS)
+		if (p->cur.type == TOK_PLUS || p->cur.type == TOK_MINUS ||
+		    p->cur.type == TOK_PLUS_PCT || p->cur.type == TOK_MINUS_PCT ||
+		    p->cur.type == TOK_PLUS_PIPE || p->cur.type == TOK_MINUS_PIPE)
 			tok_prec = 10;
 		if (p->cur.type == TOK_SHL || p->cur.type == TOK_SHR)
 			tok_prec = 9; // below +/-, above & (C convention)
 		if (p->cur.type == TOK_STAR || p->cur.type == TOK_SLASH ||
-			p->cur.type == TOK_PERCENT)
+			p->cur.type == TOK_PERCENT || p->cur.type == TOK_STAR_PCT ||
+			p->cur.type == TOK_STAR_PIPE)
 			tok_prec = 20;
 		if (p->cur.type == TOK_LANGLE || p->cur.type == TOK_RANGLE ||
 			p->cur.type == TOK_ISEQ || p->cur.type == TOK_NOTEQ ||

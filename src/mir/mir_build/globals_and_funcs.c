@@ -261,6 +261,8 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
         ? arena_strdup(arena, node->data.func.inv_expr) : NULL;
     fn->decreases_expr = node->data.func.decreases_expr
         ? arena_strdup(arena, node->data.func.decreases_expr) : NULL;
+    fn->spec_body_expr = node->data.func.spec_body_expr
+        ? arena_strdup(arena, node->data.func.spec_body_expr) : NULL;
     fn->unique_mod_expr = node->data.func.unique_mod_expr
         ? arena_strdup(arena, node->data.func.unique_mod_expr) : NULL;
     fn->assurance.is_secret = node->data.func.is_secret;
@@ -601,6 +603,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             if (n->data.extern_fn.ensures_err_expr)
                 fn->ensures_err_expr = arena_strdup(arena, n->data.extern_fn.ensures_err_expr);
             fn->assurance.has_unverified_ffi = 1;
+            fn->assurance.is_trusted_extern = n->data.extern_fn.is_trusted;
             fn->assurance.effect_mask |= WKY_EFF_FFI;
             for (ASTNode *arg = n->data.extern_fn.args; arg; arg = arg->next) {
                 MirType *pt = lower_type_bm(&bm, arg->data_type, resolve_src_line(arg->line), fn->name);
@@ -614,9 +617,10 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             oe->decl = n;
             oe->next = bm.overloads;
             bm.overloads = oe;
-        } else if (n->type == NODE_FUNC_DECL && !n->data.func.type_param_count && n->data.func.body) {
+        } else if (n->type == NODE_FUNC_DECL && !n->data.func.type_param_count &&
+                   (n->data.func.body || n->data.func.spec_body_expr)) {
             OverloadEntry *oe = register_function_signature(&bm, n);
-            if (oe) {
+            if (oe && n->data.func.body) {
                 if (body_count == body_cap) {
                     uint32_t nc = body_cap ? body_cap * 2 : 32;
                     OverloadEntry **grown = arena_alloc(arena, sizeof(*grown) * nc);

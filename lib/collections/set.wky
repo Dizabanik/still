@@ -27,7 +27,7 @@ pub unique struct SetU64 {
     pub u64 provider_id;
 }
 
-pub fn result<SetU64, MapErr> set_u64_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) {
+pub fn result<SetU64, MapErr> set_u64_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
     unsafe {
         void* st = 0;
         i32 rc = wky_kama_u64_set_create((void*)ctx.handle, initial_entries, seed, &st);
@@ -105,7 +105,7 @@ pub unique struct BytesSet {
     pub u64 provider_id;
 }
 
-pub fn result<BytesSet, MapErr> bytes_set_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) {
+pub fn result<BytesSet, MapErr> bytes_set_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
     unsafe {
         void* st = 0;
         i32 rc = wky_kama_bytes_set_create((void*)ctx.handle, initial_entries, seed, &st);

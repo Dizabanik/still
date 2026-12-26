@@ -50,6 +50,14 @@ void check_lock_conflict(const MirFunc *fn, const OrigEnv *env,
                                 const MirPath *target, int is_write,
                                 uint32_t ignore_local, uint32_t line, uint32_t col,
                                 MirDiagList *diags);
+void check_lock_conflict_ex(const MirFunc *fn, const OrigEnv *env,
+                                   const unsigned char *live_after,
+                                   const MirPath *target, int is_write, int is_reset,
+                                   uint32_t ignore_local, uint32_t line, uint32_t col,
+                                   MirDiagList *diags);
+int is_arena_invalidate_fn(const MirModule *m, const MirFunc *callee);
+int origin_set_has_alloc_origin(const MirOriginSet *os);
+int type_carries_alloc_origin(const MirModule *m, const MirType *ty);
 void check_not_suspended(const MirFunc *fn, const OrigEnv *env, uint32_t root_local,
                                 uint32_t allowed_borrower, uint32_t line, uint32_t col,
                                 MirDiagList *diags);

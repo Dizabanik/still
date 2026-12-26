@@ -483,7 +483,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         # 16. Red-team regressions: @noalloc direct/transitive/delta, @space static cap, callee mut havoc
         r = run_still(
             ["--check-mir", "noalloc_bad.wky"], tmp,
-            {"noalloc_bad.wky": "@noalloc\n@effects(alloc)\npub fn f() -> u64 { Heap<u8> h = try_heap(8); return 1; }\n"},
+            {"noalloc_bad.wky": "@noalloc\n@effects(alloc)\npub fn f() -> u64 { heap<u8> h = try_heap(8); return 1; }\n"},
         )
         assert r.returncode != 0 and "@noalloc" in r.stderr, r.stderr
 
@@ -502,7 +502,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
                 "space_bad.wky": (
                     "@boundary\n@effects(alloc)\n@space(2, 0, 128)\n"
                     "pub fn f(u64 tag) -> u64 {\n"
-                    "    Heap<u8> a = try_heap(999999);\n"
+                    "    heap<u8> a = try_heap(999999);\n"
                     "    return tag;\n"
                     "}\n"
                 )
@@ -532,7 +532,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ["--check-mir", "fallible_helper.wky"], tmp,
             {
                 "fallible_helper.wky": (
-                    "fn hidden_oom() -> u64 { Heap<u8> b = own(64); return 0; }\n"
+                    "fn hidden_oom() -> u64 { heap<u8> b = own(64); return 0; }\n"
                     "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
                     "pub fn f(u64 tag) -> u64 { u64 z = hidden_oom(); return tag; }\n"
                 )
@@ -544,7 +544,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ["--check-mir", "space_helper.wky"], tmp,
             {
                 "space_helper.wky": (
-                    "fn hidden_big() -> u64 { Heap<u8> b = try_heap(4096); return 0; }\n"
+                    "fn hidden_big() -> u64 { heap<u8> b = try_heap(4096); return 0; }\n"
                     "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
                     "pub fn f(u64 tag) -> u64 { u64 z = hidden_big(); return tag; }\n"
                 )
@@ -558,7 +558,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
                 "space_loop.wky": (
                     "fn alloc_loop(u64 n) -> u64 {\n"
                     "    u64 i = 0;\n"
-                    "    while (i < n) { Heap<u8> b = try_heap(16); i = i + 1; }\n"
+                    "    while (i < n) { heap<u8> b = try_heap(16); i = i + 1; }\n"
                     "    return 0;\n"
                     "}\n"
                     "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
@@ -887,12 +887,12 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         space_spec = (
             "@boundary\n@effects(alloc)\n@fallible_alloc\n@space(2, 0, 128)\n"
             "@requires(true)\n@ensures(ret == (tag ^ 165))\n"
-            "pub fn f(u64 tag) -> u64 { Heap<u8> h = try_heap(64); return tag ^ 165; }\n"
+            "pub fn f(u64 tag) -> u64 { heap<u8> h = try_heap(64); return tag ^ 165; }\n"
         )
         space_drop = (
             "@boundary\n@effects(alloc)\n@fallible_alloc\n"
             "@requires(true)\n@ensures(ret == (tag ^ 165))\n"
-            "pub fn f(u64 tag) -> u64 { Heap<u8> h = try_heap(1000000); return tag ^ 165; }\n"
+            "pub fn f(u64 tag) -> u64 { heap<u8> h = try_heap(1000000); return tag ^ 165; }\n"
         )
         r = run_still(["--spec-bind", "sp_spec.wky", "sp_drop.wky"], tmp,
                       {"sp_spec.wky": space_spec, "sp_drop.wky": space_drop})
@@ -921,7 +921,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             {
                 "cast_shared.wky": (
                     "@boundary\n@effects(sync)\n"
-                    "pub fn f(Shared<u64> sh) -> void {\n"
+                    "pub fn f(shared<u64> sh) -> void {\n"
                     "    thread_send((u64)sh);\n"
                     "}\n"
                 )
@@ -1023,7 +1023,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
                 "fallible_shared.wky": (
                     "@boundary\n@effects(alloc)\n@fallible_alloc\n"
                     "pub fn f(u64 x) -> void {\n"
-                    "    Shared<u64> s = shared(x);\n"
+                    "    shared<u64> s = shared(x);\n"
                     "}\n"
                 )
             },

@@ -15,6 +15,7 @@ extern "c" fn i32 wky_kama_u64_map_compact(void* map, void* ctx);
 extern "c" fn i32 wky_kama_u64_map_shrink_to_fit(void* map, void* ctx);
 extern "c" fn i32 wky_kama_u64_map_clear(void* map, void* ctx);
 extern "c" fn i32 wky_kama_u64_map_put(void* map, void* ctx, u64 key, u64 val, i32* out_replaced);
+extern "c" fn u64* wky_kama_u64_map_entry_mut(void* map, u64 key, u64 default_val);
 extern "c" fn i32 wky_kama_u64_map_get(void* map, u64 key, u64* out_val);
 extern "c" fn i32 wky_kama_u64_map_contains(void* map, u64 key);
 extern "c" fn i32 wky_kama_u64_map_delete(void* map, void* ctx, u64 key);
@@ -29,6 +30,7 @@ extern "c" fn i32 wky_kama_bytes_map_compact(void* map, void* ctx);
 extern "c" fn i32 wky_kama_bytes_map_shrink_to_fit(void* map, void* ctx);
 extern "c" fn i32 wky_kama_bytes_map_clear(void* map, void* ctx);
 extern "c" fn i32 wky_kama_bytes_map_put(void* map, void* ctx, u8* key, u64 key_len, u64 val, i32* out_replaced);
+extern "c" fn i32 wky_kama_bytes_map_entry_addr(void* map, u8* key, u64 key_len, u64 default_val, u64* out_addr);
 extern "c" fn i32 wky_kama_bytes_map_get(void* map, u8* key, u64 key_len, u64* out_val);
 extern "c" fn i32 wky_kama_bytes_map_contains(void* map, u8* key, u64 key_len);
 extern "c" fn i32 wky_kama_bytes_map_delete(void* map, void* ctx, u8* key, u64 key_len);
@@ -63,7 +65,7 @@ pub unique struct MapU64 {
     pub u64 provider_id;
 }
 
-pub fn result<MapU64, MapErr> map_u64_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) {
+pub fn result<MapU64, MapErr> map_u64_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
     unsafe {
         void* m = 0;
         i32 rc = wky_kama_u64_map_create((void*)ctx.handle, initial_entries, seed, &m);
@@ -101,6 +103,10 @@ pub fn result<bool, MapErr> map_u64_put(mut MapU64 m, mut AllocCtx ctx, u64 key,
         if (rc != 0) { return err(map_err_from_code(rc)); }
         return ok(replaced != 0);
     }
+}
+
+pub fn u64* map_u64_entry_mut(mut MapU64 m, u64 key, u64 default_val) {
+    unsafe { return wky_kama_u64_map_entry_mut((void*)m.handle, key, default_val); }
 }
 
 pub fn result<u64, MapErr> map_u64_get(MapU64 m, u64 key) {
@@ -177,7 +183,7 @@ pub unique struct BytesMap {
     pub u64 provider_id;
 }
 
-pub fn result<BytesMap, MapErr> bytes_map_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) {
+pub fn result<BytesMap, MapErr> bytes_map_new(mut AllocCtx ctx, u64 initial_entries, u64 seed) from(ctx) {
     unsafe {
         void* m = 0;
         i32 rc = wky_kama_bytes_map_create((void*)ctx.handle, initial_entries, seed, &m);
@@ -188,7 +194,7 @@ pub fn result<BytesMap, MapErr> bytes_map_new(mut AllocCtx ctx, u64 initial_entr
 
 pub fn result<BytesMap, MapErr> bytes_map_new_siphash(
     mut AllocCtx ctx, u64 initial_entries, u64 seed, u64 k0, u64 k1
-) {
+) from(ctx) {
     unsafe {
         void* m = 0;
         i32 rc = wky_kama_bytes_map_create_siphash((void*)ctx.handle, initial_entries, seed, k0, k1, &m);
@@ -205,6 +211,16 @@ pub fn result<bool, MapErr> bytes_map_put(mut BytesMap m, mut AllocCtx ctx, []u8
         i32 rc = wky_kama_bytes_map_put((void*)m.handle, (void*)ctx.handle, ptr, (u64)key.len, val, &replaced);
         if (rc != 0) { return err(map_err_from_code(rc)); }
         return ok(replaced != 0);
+    }
+}
+
+pub fn u64* bytes_map_entry_mut(mut BytesMap m, []u8 key, u64 default_val) {
+    u64 addr = 0;
+    unsafe {
+        u8* ptr = key.len > 0 ? key.data : (u8*)0;
+        i32 rc = wky_kama_bytes_map_entry_addr((void*)m.handle, ptr, (u64)key.len, default_val, &addr);
+        if (rc != 0) { return (u64*)0; }
+        return (u64*)addr;
     }
 }
 
