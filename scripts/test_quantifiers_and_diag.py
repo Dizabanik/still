@@ -401,6 +401,15 @@ pub fn void comm_lemma(u32 a, u32 b)
 }
 """, no_warn=True)
 
+    # Mut-parameter postcondition counterexample must report the exit value post(x).
+    ce_mut = expect_fail(td, "ce_mut_post", """
+@no_abort
+pub fn void bump(mut i32 x) ensures x < 5 {
+    x = 100;
+}
+""", needle="post(x) = 100")
+    assert "post(x) = 100" in ce_mut, ce_mut
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="wky_qdiag_") as tmp:

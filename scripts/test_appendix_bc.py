@@ -101,6 +101,14 @@ pub fn i32 test_ops() {
     if (sa != 255) { return 4; }
     if (ss != 0) { return 5; }
     if (sm != 255) { return 6; }
+    // Literals must take operand width for wrapping/saturating ops (no i32 trap).
+    u8 u200 = 200;
+    u8 wl1 = u200 +% 100;
+    u8 wl2 = 100 +% u200;
+    u8 wl3 = u200 -% 250;
+    u8 wl4 = u200 *% 2;
+    u8 sl1 = u200 +| 100;
+    if (wl1 != 44 || wl2 != 44 || wl3 != 206 || wl4 != 144 || sl1 != 255) { return 10; }
 
     local [4]u32 scratch = {1, 2, 3, 4};
     if (scratch[3] != 4) { return 7; }

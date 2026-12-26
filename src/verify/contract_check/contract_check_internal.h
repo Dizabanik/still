@@ -37,6 +37,7 @@ typedef struct {
     const char *expr;
     const char *desc;
     const char *hint;
+    const char *model_decls;
     size_t decl_len;
 } Obligation;
 typedef struct {

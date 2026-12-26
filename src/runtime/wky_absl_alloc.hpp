@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <limits>
 #include <new>
+#include <type_traits>
 
 template <typename T>
 struct WkyAbseilAllocator {

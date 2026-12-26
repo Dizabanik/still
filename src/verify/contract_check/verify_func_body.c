@@ -4006,6 +4006,28 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         }
                     }
                 }
+                uint32_t post_ob_start = ob_cnt;
+                const char *post_model_decls = NULL;
+                {
+                    char *mdb = NULL; size_t mdsz = 0;
+                    FILE *mdf = open_memstream(&mdb, &mdsz);
+                    if (mdf) {
+                        for (uint32_t pi_m = 0; pi_m < pc; ++pi_m) {
+                            if ((fn->params[pi_m].mode != MIR_MODE_MUT && fn->params[pi_m].mode != MIR_MODE_OUT) ||
+                                !fn->params[pi_m].name) continue;
+                            uint32_t lid = fn->params[pi_m].local_id;
+                            if (lid >= lc || !state[lid].valid) continue;
+                            DxSort psort;
+                            if (!contract_val_sort(fn->params[pi_m].type, &psort)) continue;
+                            fprintf(mdf, "(declare-const v_post_%s ", fn->params[pi_m].name);
+                            dx_emit_sort(mdf, psort);
+                            fprintf(mdf, ")\n(assert (= v_post_%s %s))\n", fn->params[pi_m].name, state[lid].sym);
+                        }
+                        fclose(mdf);
+                        if (mdsz > 0 && mdb) post_model_decls = arena_strdup(arena, mdb);
+                        free(mdb);
+                    }
+                }
                 for (int pi_e = 0; pi_e < 2; ++pi_e) {
                     if (!p_nodes[pi_e]) continue;
                     if (dx_has_exists(p_nodes[pi_e]) && !dx_has_forall(p_nodes[pi_e])) {
@@ -4115,6 +4137,10 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                    fmt_arena(arena, "postcondition %s(%s) may be violated", p_labels[pi_e], p_exprs[pi_e]),
                                    "fix the return value or add preconditions in @requires(...)");
                     }
+                }
+                if (post_model_decls) {
+                    for (uint32_t oi_m = post_ob_start; oi_m < ob_cnt; ++oi_m)
+                        obs[oi_m].model_decls = post_model_decls;
                 }
                 substvec_free(&rsv);
             }

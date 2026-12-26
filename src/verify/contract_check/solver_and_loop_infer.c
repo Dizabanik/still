@@ -110,6 +110,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
                 FILE *mf = open_memstream(&msmt, &msz);
                 if (mf) {
                     emit_decls_with_logic(mf, decls_and_defs, full_decls_len, obs[i].decl_len, 0, force_all_logic);
+                    if (obs[i].model_decls) fputs(obs[i].model_decls, mf);
                     fprintf(mf, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                             obs[i].pc, obs[i].cond);
                     fclose(mf);
@@ -157,6 +158,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
             emit_decls_with_logic(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0, force_all_logic);
+            if (obs[i].model_decls) fputs(obs[i].model_decls, f);
             fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                     obs[i].pc, obs[i].cond);
             fclose(f);
@@ -186,6 +188,7 @@ WkyContractStatus run_obligations_z3(Arena *arena,
             return WKY_CONTRACT_SOLVER_ERROR;
         }
         emit_decls_with_logic(f, decls_and_defs, full_decls_len, obs[i].decl_len, 0, force_all_logic);
+        if (obs[i].model_decls) fputs(obs[i].model_decls, f);
         fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
                 obs[i].pc, obs[i].cond);
         fclose(f);

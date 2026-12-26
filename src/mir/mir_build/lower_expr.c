@@ -576,17 +576,34 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         }
         /* Handle parser-desugared `!x` (0 == x) cleanly as MIR_OP_UNOP(MIR_UN_NOT) when bool,
          * and `~x` (x ^ -1) cleanly with operand's exact type! */
-        uint32_t l = lower_expr(ctx, n->data.bin_op.left);
-        MirType *lt = (l != MIR_NO_LOCAL && l < ctx->fn->local_count) ? ctx->fn->locals[l].type : NULL;
+        ASTNode *lhs_n = n->data.bin_op.left;
         ASTNode *rhs = n->data.bin_op.right;
-        MirType *literal_hint = NULL;
-        if (rhs && rhs->type == NODE_LITERAL && lt && lt->kind == MIR_TY_SIMD && lt->inner)
-            literal_hint = lt->inner;
-        else if (rhs && rhs->type == NODE_LITERAL && is_int_type(lt) &&
-                 is_int_type(lower_type(ctx, rhs->data_type, line)))
-            literal_hint = lt;
-        uint32_t r = lower_expr_as(ctx, rhs, literal_hint);
-        MirType *rt = (r != MIR_NO_LOCAL && r < ctx->fn->local_count) ? ctx->fn->locals[r].type : NULL;
+        uint32_t l = MIR_NO_LOCAL, r = MIR_NO_LOCAL;
+        MirType *lt = NULL, *rt = NULL;
+        int used_literal_hint = 0;
+        if (lhs_n && lhs_n->type == NODE_LITERAL && rhs && rhs->type != NODE_LITERAL &&
+            is_int_type(lower_type(ctx, lhs_n->data_type, line))) {
+            r = lower_expr(ctx, rhs);
+            rt = (r != MIR_NO_LOCAL && r < ctx->fn->local_count) ? ctx->fn->locals[r].type : NULL;
+            MirType *lhint = NULL;
+            if (rt && rt->kind == MIR_TY_SIMD && rt->inner) lhint = rt->inner;
+            else if (is_int_type(rt)) lhint = rt;
+            if (lhint) used_literal_hint = 1;
+            l = lower_expr_as(ctx, lhs_n, lhint);
+            lt = (l != MIR_NO_LOCAL && l < ctx->fn->local_count) ? ctx->fn->locals[l].type : NULL;
+        } else {
+            l = lower_expr(ctx, lhs_n);
+            lt = (l != MIR_NO_LOCAL && l < ctx->fn->local_count) ? ctx->fn->locals[l].type : NULL;
+            MirType *literal_hint = NULL;
+            if (rhs && rhs->type == NODE_LITERAL && lt && lt->kind == MIR_TY_SIMD && lt->inner)
+                literal_hint = lt->inner;
+            else if (rhs && rhs->type == NODE_LITERAL && is_int_type(lt) &&
+                     is_int_type(lower_type(ctx, rhs->data_type, line)))
+                literal_hint = lt;
+            if (literal_hint) used_literal_hint = 1;
+            r = lower_expr_as(ctx, rhs, literal_hint);
+            rt = (r != MIR_NO_LOCAL && r < ctx->fn->local_count) ? ctx->fn->locals[r].type : NULL;
+        }
         uint32_t simd_bin = MIR_NO_LOCAL;
         if (simd_try_lower_binop(ctx, n, op, l, lt, r, rt, line, &simd_bin)) return simd_bin;
         if (op == TOK_PLUS_PIPE || op == TOK_MINUS_PIPE || op == TOK_STAR_PIPE) {
@@ -726,7 +743,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             }
         }
         MirType *common = promote_numeric(ctx->mod, lt, rt);
-        if (n->data_type && !is_cmp) {
+        if (n->data_type && !is_cmp && !(used_literal_hint && lt && rt && lt->kind == rt->kind)) {
             MirType *ast_t = lower_type(ctx, n->data_type, line);
             if (int_rank(ast_t) > int_rank(common)) common = ast_t;
         }
