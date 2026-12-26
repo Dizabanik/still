@@ -1,41 +1,41 @@
 # Generics
 
-Generic structs declare type parameters in parentheses. Substitute concrete
-types in the same position. Still specializes each concrete application
-at compile time.
+The two entries in a pair may have different types. An operation that
+swaps the entries needs to swap their types too. In this example, a
+`Pair<i32, i64>` becomes a `Pair<i64, i32>`.
 
 ```wky
-struct Pair(A, B) {
+struct Pair<A, B> {
     A first;
     B second;
 }
 
-impl(A, B) Pair(A, B) {
-    fn Pair(B, A) swap(self) {
-        return Pair(B, A) { first: self.second, second: self.first };
+impl<A, B> Pair<A, B> {
+    fn Pair<B, A> swap(self) {
+        return Pair<B, A> { first: self.second, second: self.first };
     }
 }
 
-fn i32 main() {
-    Pair(i32, i64) pair = { first: 7, second: 99 };
-    let swapped = pair.swap();
+pub fn i32 main() {
+    Pair<i32, i64> pair = { first: 7, second: 99 };
+    auto swapped = pair.swap();
     println("{swapped.first} {swapped.second}");
     return 0;
 }
 ```
 
-A struct may have up to eight type parameters. Type arguments can themselves
-be generic structs or tuples. A method can return another concrete instance,
-as `swap` does here.
+Angle brackets introduce type parameters in a declaration and specify
+type arguments at a use. A type argument can itself be generic or a
+tuple. Still specializes each concrete application so the fields have
+their concrete layout and the methods can be called directly.
 
 ## Generic functions and bounds
 
-Declare a generic free function with `fn generic(T) ReturnType name(...)`.
-A bound such as `where T: Readable` requires an explicit conformance.
-Still infers the type argument from the call and specializes the function
-for that type.
-
-Save this as `sample.wky`.
+A generic function sometimes needs more information than the type name.
+To call `value.read()`, it needs a guarantee that such a method exists.
+A `where T: Readable` bound states that guarantee. The interface also
+has an associated type, `Item`, because each implementation gets to
+decide what it reads.
 
 ```wky
 interface Readable {
@@ -46,54 +46,45 @@ interface Readable {
 struct Meter { i64 count; }
 
 impl Meter : Readable {
-    alias Item = i64;
     fn i64 read(self*) { return self.count; }
+    alias Item = i64;
 }
 
-struct Box(T) { T source; }
+struct Box<T> { T source; }
 
-impl Box(T) : Readable where T: Readable {
+impl<T> Box<T> : Readable where T: Readable {
     alias Item = T::Item;
     fn T::Item read(self*) { return self.source.read(); }
 }
 
-fn generic(T) T::Item sample(T value) where T: Readable {
+fn<T> T::Item sample(T value) where T: Readable {
     return value.read();
 }
 
-pub fn main() -> i32 {
-    Box(Meter) wrapped = { source: Meter { count: 42 } };
+pub fn i32 main() {
+    Box<Meter> wrapped = { source: Meter { count: 42 } };
     println("{sample(wrapped)}");
     return 0;
 }
 ```
 
-```sh
-still sample.wky -o sample
-./sample
-still --check-mir --emit-mir sample.wky
-```
+`sample` infers `T = Box<Meter>`. The box implements `Readable` because
+its contents implement it, and `T::Item` resolves to `i64`. The
+result printed is `42`. Under `--check-mir --emit-mir`, the call has
+a concrete specialization and dispatches to the selected method.
 
-The program prints `42`. In this call `T` is `Box(Meter)`. Its
-conditional conformance applies because `Meter : Readable`, and
-`T::Item` resolves to `i64`. The emitted MIR calls concrete methods.
-They go through the ordinary ownership and lifetime checks.
-
-Use `where T: First + Second` to require multiple conformances. Each
-conformance must provide its associated types and matching methods.
-Check the receiver, parameter labels and access modes, types, and the
-interface's safety and effect requirements.
-[Review a generic call](../compiler-and-toolchain/reviewing-safety.md#trace-ownership-across-a-call)
+Use `where T: First + Second` to require both conformances. Each must
+provide the associated types and matching methods, including receiver and
+parameter modes, visibility, labels and effect requirements as applicable.
 
 ## Conditional methods and specialization
 
-An inherent `impl Box(T) where T: Readable` makes its methods available
-only when the bound holds. Use `impl Box(T) : Readable where T: Readable`
-to declare a conformance under the same condition.
+The box example uses a bound on a conforming impl. An inherent impl can
+also be conditional. Its methods then exist only for instances that
+meet the bound.
 
-An inherent `specialize where ...` impl can replace an inherent method
-when its bounds strictly extend the original bounds. Keep the signature,
-access modes, visibility and effects the same. If two applicable
-specializations have incomparable bounds and define the same method,
-compilation fails.
-[Struct and interface tests](../compiler-and-toolchain/struct-readiness.md)
+Use an inherent `specialize where ...` impl to provide a more specific
+implementation under strictly stronger bounds. Keep its signature and
+access, visibility and effect rules compatible with the original. Two
+equally applicable methods with incomparable bounds produce an ambiguity.
+[Conformance and specialization fixtures](../compiler-and-toolchain/struct-readiness.md)

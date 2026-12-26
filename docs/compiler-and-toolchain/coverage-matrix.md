@@ -1,20 +1,21 @@
-# MIR Opcode Coverage Matrix
+# What the MIR verifier models
 
-Every `MirOpcode` in `include/still/mir.h` (excluding the `MIR_OP_COUNT`
-sentinel) has a matching row in `k_mir_cov[]` inside
-`src/verify/contract_check.c` (enforced at compile time by `_Static_assert`)
-and in this table (checked by `scripts/test_contract_soundness.py`).
+An operation can pass MIR's structural checks even when the solver has
+no precise model of the value it produces. For instance, an intrinsic
+can yield an opaque value, which the checker can carry through later
+operations without being able to prove the value's exact result. The
+table records both the applicable checks and the model used for the result.
+The [soundness suite](../../scripts/test_contract_soundness.py) checks the
+inventory against the [MIR opcodes](../../include/still/mir.h) and the
+[coverage declaration](../../src/verify/contract_check/coverage_and_loops.c).
 
-Status meanings:
+- `verified` means a checker models the operation or conservatively
+  forgets affected state while checking the applicable safety obligations.
+- `rejected_in_verified` means the contract checker rejects the operation
+  under the indicated verified modes.
+- `erased` means the marker is used before native emission.
 
-- `verified` — modeled or conservatively havoced with all safety obligations
-  checked by `contract_check.c`, `mir_ownership.c`, `mir_origins.c`,
-  `mir_verify.c`, or `concurrency_check.c`.
-- `rejected_in_verified` — hard-rejected inside `@no_abort`, `@total`,
-  `@boundary`, and `--strict-cert` functions.
-- `erased` — verification-only marker erased before LLVM lowering.
-
-| Opcode | Status | Safety & Contract Obligations | Verification Semantics |
+| Opcode | Status | Check or obligation | Model |
 | --- | --- | --- | --- |
 | `MIR_OP_NOP` | `verified` | none | no state change |
 | `MIR_OP_CONST_INT` | `verified` | none | exact bit-vector literal |
@@ -99,5 +100,17 @@ Status meanings:
 | `MIR_OP_SIMD_UNZIP` | `verified` | interleaved load bounds proof (`simd_verify.c`) | deinterleaved SIMD vector |
 | `MIR_OP_SIMD_TARGET_INTRIN` | `verified` | `@target` feature gate (`simd_verify.c`) | target intrinsic result |
 
-See [Contracts and verification](verification.md#assumption-source-audit) for
-the full list of assumptions accepted by the contract verifier.
+## Where assumptions come from
+
+Entry requirements are assumed inside a callee and proved at modeled call
+sites. Runtime-evaluable entry guards protect applicable exported and
+address-taken functions. The caller may use a verified callee's result
+contract after accounting for mutation and global effects. Recursive edges
+need an established termination measure before their result facts can
+support a proof.
+
+The checker also derives facts from branch conditions, counted loop
+bounds, explicit invariants and supported struct invariants checked across
+construction, calls and exits. Internal assume markers have no source
+syntax. Extern and unsafe operations have separate verification policies.
+[Track a proof into code generation](verification.md#follow-facts-into-code-generation)

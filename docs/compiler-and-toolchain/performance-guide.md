@@ -1,9 +1,9 @@
 # Optimization and benchmarks
 
-The ordinary compiler uses LLVM with `-O2` by default. Change the
-optimization level with `-O0` through `-O3`. Benchmark the flags you
-intend to ship, including bounds checks. If you need to inspect emitted
-code, give its artifacts explicit paths.
+When a bounds check proves unnecessary, it may disappear before the
+program runs. LLVM IR gives you a way to see the result at a particular
+optimization level. Still defaults to `-O2`. This example requests both
+the `-O3` program and the report associated with that build.
 
 ```sh
 mkdir -p build
@@ -11,15 +11,18 @@ still -O3 --emit-ir build/program.ll \
   --optimization-report=build/opt.json program.wky -o build/program
 ```
 
-The optimization report counts static IR operations before and after the
-passes and can track tagged operations per source site. Use timings or
-a runtime profiler when you need execution counts.
+The report counts static IR operations before and after the passes and can
+attribute tagged operations to source sites. Profile a running program for
+execution frequencies. For proof-driven check removal, compare verified
+and draft IR for the same function and review the public entry guard.
+[Proof facts and lowering](verification.md#follow-facts-into-code-generation)
 
 ## Profile-guided optimization
 
-Use Clang and `llvm-profdata` from the same LLVM 21 toolchain.
-Build an instrumented executable, run representative inputs, then merge
-the collected raw profile.
+Static optimization can see that a branch has two successors, but it
+may have no way to know that real inputs almost always take one of them.
+Profile-guided optimization supplies that information from an
+instrumented run. Use the same LLVM 21 toolchain to collect and merge it.
 
 ```sh
 still --pgo-gen --emit-obj build/instrumented.o \
@@ -32,11 +35,11 @@ still -O3 --pgo-use=build/run.profdata --emit-obj build/program.o \
 
 ## Compare equivalent workloads
 
-The matched benchmark runner rebuilds Whisky, C and Rust implementations
-and checks their results against independent oracles. It records individual
-samples, medians, median absolute deviations, toolchain details and
-artifact hashes. Use `--verify-only` for validation and run measurements
-separately on an idle host.
+Check each implementation's result before measuring. Use an idle host
+and record optimization level, bounds policy, toolchain and hardware.
+The matched runner rebuilds Whisky, C and Rust workloads, checks
+independent expected results, and records sample timings, medians,
+median absolute deviations and artifact hashes.
 
 ```sh
 python3 scripts/bench.py --still build-cmake/still \
@@ -45,7 +48,6 @@ python3 scripts/bench.py --still build-cmake/still \
   --filter runtime_mix --runs 9 --warmups 2 --json build-cmake/measurements.json
 ```
 
-A comparison applies to the reported workload and configuration. Historical
-cases can differ in scheduling, bounds checks or buffering policy. The
-[benchmark guide](../../bench/README.md) lists the matched workloads,
-measurement controls and specialized harnesses.
+Report the workload and relevant constraints with the timing. A case that
+changes buffering, allocation, or the bounds policy is measuring a
+different configuration. [Benchmark workloads and harnesses](../../bench/README.md)

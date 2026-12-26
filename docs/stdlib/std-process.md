@@ -1,13 +1,13 @@
-# Process arguments and exit
+# Processes
 
-`std.process.arg_count()` returns the host argument count as `i32`. Index
-zero is normally the program name. `std.process.arg_at(index)` returns a
-`str` view of the bytes of that argument, excluding the terminating NUL.
-A negative index or an index at or beyond the count traps.
+The process argument list is available without an import. Here an
+exclusive range from zero to `arg_count()` gives precisely the valid
+indices for `arg_at(i)`. The first entry is normally the program name.
+Each argument is a `str` and its byte length excludes the C terminator.
 
 ```wky
-fn i32 main() {
-    let count = std.process.arg_count();
+pub fn i32 main() {
+    auto count = std.process.arg_count();
     for (i in 0..count) {
         println("{i}: {std.process.arg_at(i)}");
     }
@@ -15,11 +15,24 @@ fn i32 main() {
 }
 ```
 
-Still also accepts `main(i32 argc, str* argv)` for sized argument views
-or `main(i32 argc, char** argv)` for C argument pointers. Access via the
-pointer requires `unsafe`.
+The native entry point can also take `main(i32 argc, str* argv)` or
+`main(i32 argc, char** argv)`. Access through a raw pointer requires
+`unsafe`. Return from `main` to run lexical cleanup and set the status.
+`unsafe { std.process.exit(1); }` terminates through libc without
+unwinding Whisky scopes.
 
-Return from `main` to run lexical cleanup and set the status. If you need
-to terminate from inside a call, `unsafe { std.process.exit(1); }` calls libc
-`exit`. It never returns to the current function or its callers to run
-their defers.
+## Arguments and output of a child process
+
+Import [`std/process.wky`](../../lib/std/process.wky) and link
+`wky_sys_posix` for subprocess APIs. Supply the executable and a slice
+of NUL-separated argument strings with the argument count. Arguments go
+to the child directly. Use `proc_spawn` when you need an owned child handle
+and separate reads from stdout and stderr. Finish with
+`child_wait_and_close(take child)`.
+
+When output is small enough to bound in advance, `proc_run_capture` can
+manage the spawn and wait together. The caller supplies mutable stdout
+and stderr buffers and a timeout in milliseconds. On success the result
+contains byte counts and the child's exit status.
+The [process fixtures](../../scripts/test_phase9_services.py) include
+capturing output and handling a timeout.

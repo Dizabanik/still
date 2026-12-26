@@ -1,4 +1,4 @@
-# still command-line reference
+# The Still command line
 
 ```text
 still [options] source.wky
@@ -6,23 +6,16 @@ still [options] project-directory
 still [options] --manifest path/to/wky.toml
 ```
 
-## Choose a command
+## Check and build
 
-| Task | Command |
-| --- | --- |
-| Build a program | `still source.wky -o program` |
-| Check the regular MIR build without linking | `still --check source.wky` |
-| Prove source contracts | `still --verify-contracts source.wky` |
-| Generate a Lean challenge from source | `still --emit-lean-challenge Challenge.lean spec.wky` |
-| Check an existing Lean challenge and solution | `still --qed-leaf --qed-challenge Challenge.lean --qed-candidate Solution.lean` |
+A plain invocation builds a native executable. `--check` runs the
+usual compiler checks without linking. When a diagnostic depends on a
+concrete call or on the origin of a borrow, `--check-mir --emit-mir`
+lets you see the representation used for that check.
+`--verify-contracts` selects the source proof workflow, including when
+you are requesting a separate MIR artifact. [MIR stages](mir.md#reading-mir) · [Proof and artifact commands](verification.md)
 
-Regular builds and source verification use MIR. Use `--check-mir`
-for the verifier alone. `--build-mir` is a compatibility spelling for
-requesting a build. Artifact-only checks take existing files directly.
-[MIR stages](mir.md#inspect-a-stage-of-compilation) ·
-[Artifact checks](verification.md#check-existing-artifacts)
-
-## Default build outputs
+## Build outputs and linking
 
 `still source.wky` compiles one entry file and its imports through
 MIR and LLVM, then links a native executable. The defaults are `-O2`
@@ -44,16 +37,18 @@ removed. The three intermediate files `output.ll`, `output.bc` and
 | `--runtime-mode=embed`, `--runtime-mode=external` | Embed runtime code (default) or reference one external runtime library. |
 | `--emit-hash` | Print a SHA-256 digest of the LLVM bitcode. |
 
-With any of `--emit-obj`, `--emit-bc`, `--emit-ir`, `--emit-deps` or
-`--emit-interface`, the driver skips unnamed default intermediate files.
-Use `-c` when you want only artifacts. [Separate compilation](projects-and-modules.md)
+An explicit emission option selects explicit artifact mode, so the
+three unnamed intermediate files are skipped. The link still runs
+unless `-c` or a standalone action applies. [Separate compilation](projects-and-modules.md)
 has examples combining outputs and runtime modes.
 
-## Checks and source tools
+## Source tools
 
 | Option | Effect |
 | --- | --- |
 | `--check` | Run the normal compilation checks, including applicable source contracts, without writing build outputs or invoking the linker. |
+| `--emit-mir` | Print canonical MIR and the module digest. |
+| `--emit-mir-ir <path>`, `--emit-mir-obj <path>` | Emit LLVM IR or a native object from verified MIR. |
 | `--check-mir` | Verify MIR ownership, origins and structural rules without LLVM emission. |
 | `--verify-contracts` | Explicitly check annotated bodies, including with standalone MIR IR or object emission. |
 | `--format` (or `--fmt`) | Check syntax and print canonical source to stdout. |
@@ -70,12 +65,14 @@ A successful command returns 0. Compile-time rejection generally returns
 1. Usage, file and linker failures generally return 2. Program exit codes
 and traps come from running the generated program.
 
-## Optimization and instrumentation
+## Code generation and instrumentation
 
 | Option | Effect |
 | --- | --- |
 | `-O0` through `-O3` | Set the LLVM optimization level. |
 | `-g` or `--debug` | Emit source debug metadata. Bounds checks use the policy below. |
+| `--simd-target=<feature>` | Choose native vector width and instruction feature. See [SIMD](../language-guide/simd.md#choose-a-target). |
+| `--torch-ldflags` | Print native link flags for a build with LibTorch. |
 | `--lto` | Request link-time optimization in the normal build. |
 | `--pgo-gen[=<file>]` | Build with instrumentation. Set `LLVM_PROFILE_FILE` when running the program to select the profile path. |
 | `--pgo-use=<file>` | Build using merged profile data. |
@@ -85,3 +82,9 @@ and traps come from running the generated program.
 See [optimization and benchmarks](performance-guide.md) for a profile use
 example. [MIR commands](mir.md) and [verification commands](verification.md)
 use separate checks and options.
+
+Run `still --help` for the full option inventory for your build. In
+particular, [verification](verification.md) covers release policy,
+certificate tools, baseline comparison and Lean exports, while
+[concurrency](../design/concurrency-and-threads.md) covers lock,
+progress and contention checks.

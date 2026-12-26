@@ -1,54 +1,42 @@
 # Whisky documentation
 
-Still uses MIR for regular builds and `--check`. The compiler checks
-ownership and view lifetimes on this path and can prove annotated
-function contracts. [Install still](getting-started/installation.md) ·
-[Build your first program](getting-started/hello-world.md)
+Whisky programs run as native executables. The compiler is called Still.
+If you're new to the language, start with [Getting Still](getting-started/installation.md)
+and [A first Whisky program](getting-started/hello-world.md).
 
-## Write and verify MIR code
+## The language
 
-- [Build and inspect MIR](compiler-and-toolchain/mir.md) for parameter access, ownership transfers and views.
-- [Contracts and verification](compiler-and-toolchain/verification.md) for writing contracts, interpreting solver results, and checking Lean and object artifacts.
-- [Review safety and proof evidence](compiler-and-toolchain/reviewing-safety.md) for reviewing call boundaries, specification changes and proof coverage.
-- [Command-line reference](compiler-and-toolchain/cli-reference.md) to choose between checking source, building a binary and checking an artifact.
+- [Bindings and types](language-guide/basic-types-and-variables.md), [functions and operators](language-guide/functions-and-operators.md), and [control flow](language-guide/control-flow.md)
+- [Arrays and slices](language-guide/slices-and-arrays.md), [tuples](language-guide/tuples-and-destructuring.md), [records](language-guide/structs-methods-and-impls.md), and [variants](language-guide/enums-and-tagged-unions.md)
+- [Ownership and views](language-guide/memory-and-errors.md), [typed errors](language-guide/typed-errors.md), and [generic interfaces](language-guide/generics.md)
+- [Printing](language-guide/formatted-io.md), [SIMD](language-guide/simd.md), [threads](language-guide/coroutines-and-channels.md), and [tensors and models](language-guide/tensors.md)
 
-## Learn the language
+For a function that returns part of its input, start with
+[ownership and views](language-guide/memory-and-errors.md). For one whose
+caller relies on an exact result or on the absence of a trap, start with
+[contracts](compiler-and-toolchain/verification.md).
 
-| Topic | What it covers |
-| --- | --- |
-| [Bindings and types](language-guide/basic-types-and-variables.md) | Declarations, literals, arithmetic, conversions, and `orbit` |
-| [Functions and operators](language-guide/functions-and-operators.md) | Calls, effects, attributes, and operator methods |
-| [Control flow](language-guide/control-flow.md) | Branches, loops, matches, and `defer` |
-| [Arrays and slices](language-guide/slices-and-arrays.md) | Inline storage, index checks, and subranges |
-| [Tuples and destructuring](language-guide/tuples-and-destructuring.md) | Multiple return values and binding patterns |
-| [Structs and methods](language-guide/structs-methods-and-impls.md) | Initialization, receivers, embedding, lifecycle, and static interfaces |
-| [Enums and tagged unions](language-guide/enums-and-tagged-unions.md) | Variants, patterns, and owned payloads |
-| [Generics](language-guide/generics.md) | Generic functions and structs, bounds, and associated types |
-| [Memory](language-guide/memory-and-errors.md) | Owners, borrowed views, and raw pointers |
-| [Typed errors](language-guide/typed-errors.md) | Options, results, propagation, and handlers |
-| [Send values across threads](language-guide/coroutines-and-channels.md) | Transferring ownership and checking sendability |
-| [Formatted printing](language-guide/formatted-io.md) | Interpolation, width, precision, and byte strings |
+## Libraries and interop
 
-## Library and native code
+The [library guide](stdlib/README.md) explains how source imports and
+native archives fit together. See
+[collections](stdlib/collections.md), [allocators](stdlib/allocators.md),
+[streams](stdlib/std-io.md), [text, files and math](stdlib/text-fs-math.md),
+[processes](stdlib/std-process.md), and [host services](stdlib/services.md).
+Native interfaces are covered in [C and C++ interop](design/c-cpp-interop.md)
+and [C library calls](stdlib/stdc.md).
 
-- [Streams](stdlib/std-io.md)
-- [Process arguments and exit](stdlib/std-process.md)
-- [C library calls](stdlib/stdc.md)
-- [Vectors and sorting](stdlib/collections.md)
-- [Text, files, and math](stdlib/text-fs-math.md)
-- [C ABI and C++ linking](design/c-cpp-interop.md)
+## Reference
 
-## Build tools
+- [Command-line options](compiler-and-toolchain/cli-reference.md), [project manifests](compiler-and-toolchain/projects-and-modules.md), and [diagnostics](compiler-and-toolchain/diagnostics-and-errors.md)
+- [Parameter access and MIR](compiler-and-toolchain/mir.md), [concurrency checks](design/concurrency-and-threads.md), and [verification and release checks](compiler-and-toolchain/verification.md)
+- [Optimization](compiler-and-toolchain/performance-guide.md) and [reviewing safety evidence](compiler-and-toolchain/reviewing-safety.md)
 
-- [Imports, manifests, and separate compilation](compiler-and-toolchain/projects-and-modules.md)
-- [Diagnostics](compiler-and-toolchain/diagnostics-and-errors.md)
-- [Optimization and benchmarking](compiler-and-toolchain/performance-guide.md)
+## Compiler development
 
-## Work on the compiler
-
-- [Implementation status](../IMPLEMENTATION.md)
-- [Project direction](vision-and-roadmap.md)
-- [Compiler source map](compiler-and-toolchain/source-architecture.md)
-- [Struct and interface tests](compiler-and-toolchain/struct-readiness.md)
-- [OS-thread concurrency checks](design/concurrency-and-threads.md)
-- [Test harness](../tests/README.md)
+[Source map](compiler-and-toolchain/source-architecture.md) ·
+[Verifier coverage](compiler-and-toolchain/coverage-matrix.md) ·
+[Vir](compiler-and-toolchain/d1-vir-experiment.md) ·
+[Struct audit](compiler-and-toolchain/struct-readiness.md) ·
+[Implementation status](../IMPLEMENTATION.md) ·
+[Project direction](vision-and-roadmap.md)

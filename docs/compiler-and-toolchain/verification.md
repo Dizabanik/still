@@ -1,74 +1,88 @@
 # Contracts and verification
 
-Still checks ownership, view origins and structural rules as part of the
-default MIR build. A source contract adds a property about a function's
-behavior that a type alone cannot express. Use one when callers rely on an
-input range, an exact result, a write to an output or the absence of a trap.
+An `i32` return type tells a caller what it can do with the result. It
+does not tell the caller which integer comes back, or whether the
+function will reach its return. A contract can express facts like these
+and let Still check them in the body and at calls.
 
 ## Check a function contract
 
-Save this as `increment.wky`.
+Consider incrementing a signed 32-bit integer. Every input but the largest
+is in the domain of checked addition by one. The signature can make that
+restriction available to both the body and the caller.
 
 ```wky
 @boundary
-@requires(x < 2147483647)
-@ensures(ret == x + 1)
-pub fn inc(i32 x) -> i32 {
+pub fn i32 inc(i32 x)
+    requires x < 2147483647
+    ensures result == x + 1
+{
     return x + 1;
 }
 
 @no_abort
-pub fn increment_or_keep(i32 x) -> i32 {
+pub fn i32 increment_or_keep(i32 x) {
     if (x == 2147483647) { return x; }
     return inc(x);
 }
 ```
 
-```sh
-still --verify-contracts --check increment.wky
+Inside `inc` the checker may assume `x < 2147483647`. That is enough
+to prove the addition safe. On return it must prove the postcondition,
+where `result` names the returned value. In `increment_or_keep`, the branch
+establishes the smaller domain before reaching the call.
+
+What happens without the branch? The body of `inc` still satisfies its
+own contract, but the caller has promised `@no_abort` for every `i32`.
+With `--verify-contracts --check`, the diagnostic at `return inc(x);`
+includes this counterexample.
+
+```text
+replayed counterexample: increment_or_keep(2147483647) overflows
 ```
 
-`inc` assumes its `@requires` condition on entry. The upper bound
-excludes the value for which signed addition would overflow. The
-`@ensures` condition states the result, named `ret`. `@boundary` gives
-the function an assurance policy that includes no traps, totality by
-default, declared effects, fallible allocation and rollback on fault.
-The policy is enforced across multiple checks. `@no_abort` on the caller
-asks the checker to verify the modeled operations in that function as
-well. Its branch establishes `inc`'s precondition at the call.
+Moving the restriction to the caller's signature would give it a smaller
+domain as well. If the caller should
+accept every input, it needs to handle the edge as the branch above does.
 
-Delete the caller's `if` line and rerun with `--diag-json`. The rejected
-call reports `#x7fffffff`, or `2147483647`. Restore the guard to accept that
-input while keeping the callee's domain. In a caller outside the verified
-call graph, check inputs explicitly before calling a function whose
-contract assumes a restricted domain. Use a typed error when invalid
-input is an expected outcome.
+`@boundary` selects stronger policies for a public function, including
+trap freedom, termination by default, declared effects, fallible
+allocation and rollback on fault. If invalid external input is an
+ordinary outcome, represent it as a [typed error](../language-guide/typed-errors.md).
 
 ## State what changes on success or failure
 
-Use `@ensures` to describe the normal result and the modeled output
-state. Use `old(name)` for the entry value and `post(name)` for the exit
-value of a `mut` or `out` parameter. For example, callers of this function
-can depend on the exact update to `count`.
+For an in-place increment the result of interest is the value in the
+caller's slot. The postcondition below relates the value on exit to the
+entry value named by `old(count)`. A bare `ensures` clause uses the
+mutable name for its exit value. In the older attribute form,
+`@ensures(...)` uses `post(count)` for that value unless
+`@contract_v2` enables the newer interpretation.
 
 ```wky
 @no_abort
-@requires(count < 2147483647)
-@ensures(post(count) == old(count) + 1)
-pub fn void advance(mut i32 count) {
+pub fn void advance(mut i32 count)
+    requires count < 2147483647
+    ensures count == old(count) + 1
+{
     count += 1;
 }
 ```
 
-`@strong_fault_rollback` checks that modeled mutable state is restored on
-fault exits. Use `errdefer` to restore state saved before the update.
-This example uses the nonzero `i32` fault-return form.
+`still --migrate-contracts old.wky` prints the attribute form with
+`@contract_v2` and the updated expressions.
+
+Use `@ensures_ok` and `@ensures_err` for obligations that apply only to
+one outcome. A success fact from a fallible call is available only on a
+path where the success is established. Use `@strong_fault_rollback` if
+the caller depends on modeled mutable state being restored on error.
+An `errdefer` can undo a tentative write.
 
 ```wky
 struct Counter { u32 value; }
 
 @strong_fault_rollback
-pub fn update(mut Counter counter, bool commit) -> i32 {
+pub fn i32 update(mut Counter counter, bool commit) {
     u32 saved = counter.value;
     errdefer { counter.value = saved; }
     counter.value = 42;
@@ -77,27 +91,40 @@ pub fn update(mut Counter counter, bool commit) -> i32 {
 }
 ```
 
-Save the example as `update.wky` and run
-`still --verify-contracts --check update.wky`. Remove the `errdefer` to
-see which field the fault path leaves changed. For everyday fallible
-APIs, use `result<T, E>` and match both outcomes.
-[Typed errors](../language-guide/typed-errors.md)
+When `commit` is false, this function returns a nonzero integer fault.
+The `errdefer` restores the old field on that exit. Without the restore,
+the checker can reach an error return with a different value in the
+caller's record.
 
-| Need | Declaration or technique |
-| --- | --- |
-| Accept only inputs with a meaningful domain restriction | Use `@requires(...)` and establish the condition at each checked call. Guard or validate external inputs. |
-| Promise a value or a state change on success | Use `@ensures(...)` with `ret` or `post(...)` for modeled outputs. |
-| Rule out a checked overflow, out-of-bounds access or invalid conversion | Use `@no_abort` and make the relevant bounds evident from the preconditions or code. |
-| Limit visible effects, allocation or retention | Use `pure fn`, `@effects(...)`, `@noalloc` or `@nocapture` as appropriate. Follow the guarantees through callees and cleanup. |
-| Return or retain a borrow | Use `from(...)` or `holds(...)`. MIR checks the origin and lifetime as part of its regular verification. |
+## Express facts the body needs
 
-[Ownership in MIR](mir.md#choose-parameter-access) · [Review checklist](reviewing-safety.md)
+- Use `@inv(...)` for a supported struct invariant that its operations
+  preserve across construction, calls and exits. A refinement
+  `type Price = u64 where it > 0;` carries a predicate on a scalar.
+- On a modeled loop, use `@invariant(...)` to describe what holds before
+  and after each iteration. For a termination obligation, supply a
+  `@decreases(...)` measure when inference cannot establish progress.
+  `--explain-facts` reports inference and its provenance.
+- Use `forall(i in 0..N) condition` for supported bounded range facts,
+  such as every element of a fixed buffer being initialized to zero.
+  Coverage and range limits depend on the encoding.
+- Use a `spec fn` for a reusable logical predicate. A `proof fn` can
+  state a lemma with its own preconditions and postconditions. A
+  `ghost lemma(args);` call establishes the lemma's facts for proof
+  without emitting a runtime call. A `@proof_only` module keeps reusable
+  proof declarations out of native output.
+
+See the [predicate and lemma examples](../../scripts/test_phase2_foundations.py),
+[range obligations](../../scripts/test_quantifiers_and_diag.py) and
+[refinement and loop examples](../../scripts/test_phase3_dx.py).
 
 ## Set an effect budget
 
-Use `@noalloc` when an API must run without heap allocation. It checks
-the body and the allocation effects of callees, including cleanup. Use
-caller-supplied storage when an operation needs temporary space.
+A small helper for a hot path may need to promise that it never touches
+the heap. Taking the destination from the caller makes that possible here.
+The `@noalloc` check also follows callees and cleanup, so adding a call to
+an allocating helper can break the promise even if the body contains no
+allocation expression.
 
 ```wky
 @noalloc
@@ -105,142 +132,81 @@ fn void clear_pair(mut [2]i32 dest) {
     dest[0] = 0;
     dest[1] = 0;
 }
-
-fn i32 main() {
-    [2]i32 values = {20, 22};
-    clear_pair(mut values);
-    return values[0] + values[1];
-}
 ```
 
-Save the example as `clear.wky` and run `still --check clear.wky`. To
-see the effect diagnostic, insert `owner<i32> scratch = own(1);` inside
-`clear_pair`. A call to an allocating helper can fail the check too.
-
-Use `pure fn` to restrict visible effects, or `@effects(...)` on a
-boundary that needs declared effects such as synchronization. Use
-`@nocapture` when a function promises to preserve the caller's control
-over the lifetime of pointer arguments. Review returns, stores and
-calls that could let those pointers escape. Foreign callees need
-evidence for the same promise.
+Use `pure fn` to restrict visible effects, `@effects(...)` to declare
+effects such as synchronization, and `@nocapture` to constrain the escape
+of pointer arguments. Review foreign declarations and their implementations
+together when relying on an external effect promise.
 [Review effects and foreign code](reviewing-safety.md#review-effects-and-foreign-code)
 
-## Follow the proof
+## Choose a proof mode
 
-The checker follows modeled paths through MIR and builds verification
-conditions for the return, checked operations and calls it encounters.
-It asks whether a path is reachable while one of its obligations is
-false. A satisfiable query gives an input to investigate. An
-unsatisfiable query discharges the modeled obligation. The contract
-checker reports unsupported cases, such as a loop that would require
-an inductive invariant.
+The checker turns modeled operations and paths into proof obligations.
+It asks whether an execution can reach a point where an obligation is
+false. A satisfiable query gives a counterexample to investigate.
+An unsatisfiable query discharges the modeled obligation. Unsupported
+operations, unknown answers and timeouts leave a proof unresolved.
 
-The usual solver is Z3. In strict mode, Still asks cvc5 to produce a
-CPC proof for a nontrivial unsatisfiable query, then asks Ethos to check
-the proof against the submitted problem using the pinned `Cpc.eo` signature.
-A missing tool, an invalid signature or a failed proof check causes
-rejection when that proof is required. Strict mode also checks
-restrictions on `unsafe`, unverified foreign calls, `@draft` and
-`@abort_on_oom` through the call graph. `--today YYYY-MM-DD` fixes the
-date used for `@experiment` expiry checks.
-[Tool versions and signature path](../../scripts/verify_tools.lock)
+| Mode | When to use it |
+| --- | --- |
+| `still --check file.wky` | Run MIR checks, applicable source contracts and regular lowering without linking. |
+| `--verify-contracts` | Explicitly check annotated bodies, including with standalone MIR IR or object emission. |
+| `--verify-all --verify-inventory` | Ask for proof across non-extern bodies, applying totality except where explicitly partial. Inspect verified, trusted and unverified entries, including generic-instance coverage. |
+| `--strict-cert --verify-contracts` | Require the selected policy and independent CPC checking when a solver proof is needed. |
+| `--vir-check` | Exercise the separate [SSA proof path](d1-vir-experiment.md) on supported functions. |
+| `--draft` | Keep runtime checks and skip automatic body verification during development. MIR safety checks still run. |
 
-Put Z3 on `PATH` for the ordinary solver workflow. For the strict example
-below, put the pinned `cvc5` and `ethos` binaries on `PATH` and supply
-`WKY_ETHOS_CPC_SIG` if Still cannot locate the pinned `Cpc.eo` tree.
-These source checks can run without Lean.
+The default solver is Z3. In strict mode, cvc5 produces CPC evidence for
+nontrivial unsatisfiable queries, and Ethos checks that proof against the
+problem and the pinned `Cpc.eo` signature. When required evidence is
+missing, the build fails. Set `WKY_ETHOS_CPC_SIG` when the signature is
+outside the normal lookup paths. Strict policy also checks unsafe calls,
+foreign code, draft status, expiry and allocation-failure policy. Use
+`--today YYYY-MM-DD` for a reproducible experiment-expiry check.
+[Tool pins](../../scripts/verify_tools.lock)
 
-```sh
-still --verify-contracts --strict-cert --no-vc-cache increment.wky
-```
-
-Normal builds and `--check` automatically run contract checks when the
-source has relevant annotations. `--verify-contracts` includes functions
-with `@requires`, `@ensures` or `@no_abort`, plus boundaries and
-rollback-marked functions. In a strict analysis-only invocation,
-`--strict-cert` by itself checks boundary and rollback-marked contracts.
-Combine both flags to include other annotated functions. An explicit
-MIR artifact command such as `--emit-mir-ir` needs `--verify-contracts`
-if you also want to prove those contracts.
-
-The checker can mark particular operations as proved trap-free
-(`MIR_INSN_PROVED_TRAP_FREE`) and call sites as having proved callee
-preconditions (`MIR_INSN_PROVED_REQUIRES`). LLVM lowering can use those
-facts to omit the associated runtime checks inside the private
-`__wky_proven_<name>` body. Exported, address-taken, and unproved callers
-enter the public `<name>` wrapper, which checks runtime-evaluable
-`@requires(...)` and non-`out` struct `@inv(...)` constraints (trapping
-deterministically with `SIGABRT` on violation) before tail-calling
-`__wky_proven_<name>`. Functions whose preconditions or parameter
-invariants are not runtime-evaluable keep all runtime traps intact if
-exported or address-taken. `--draft` keeps all runtime checks during
-development and skips automatic body contract checking. The MIR safety
-verifier still runs. Strict mode rejects `--draft`.
-
-## Assumption source audit
-
-Every assumption emitted into the contract verifier's SMT-LIB2 `QF_UFBV`
-queries comes from one of the sources below:
-
-| Assumption source | Where enforced | Notes |
-| --- | --- | --- |
-| Entry `@requires(...)` | Checked at every verified caller and at the runtime `<name>` entry wrapper | External C callers and indirect callbacks cannot bypass runtime-evaluable preconditions; non-runtime-evaluable preconditions disable trap elision on exported/address-taken functions. |
-| Callee `@ensures(...)` (including `post(...)`) | Verified when checking the callee body; suppressed if recursion termination fails | Never assumed across an unproved recursive edge, preventing circular self-proofs. |
-| Struct `@inv(...)` | Checked at `MIR_OP_FINISH_STRUCT`, `MIR_OP_GLOBAL_STORE`, `MIR_OP_CALL`, loop entry/back-edge, and return/fault exits | Non-opaque `@c_layout`/`@c_union` structs with `@inv` are rejected; opaque `@c_layout` handles keep `@inv` as an abstract boundary contract. |
-| Branch conditions and loop bounds | Path-condition definitions derived from `MIR_TERM_COND_BR` and canonical counted `for` loops | Inductive loops require explicit `@invariant(...)` (and `@decreases(...)` under `@total`); unannotated loops fail closed inside verified functions. |
-| Unsigned remainder bound (`bvurem`) | Emitted as `(assert (=> (distinct b 0) (bvult (bvurem a b) b)))` | Standard Euclidean remainder tautology (`BitVec.umod_lt` in Lean stdlib), avoiding 32/64-bit divider bit-blasting timeouts (e.g. `gcd`). |
-| `MIR_OP_ASSUME` | Internal MIR marker only | Not exposed as a user source construct. |
-| `extern`, `unsafe`, `@asm_verified`, `@draft` | Rejected under `@no_abort` / `@total` / `--strict-cert` unless audited | See the [MIR opcode coverage matrix](coverage-matrix.md) for all 56 opcodes. |
-
-### Inspect or repeat a solver check
+### Inspect proof evidence
 
 ```sh
-still --verify-contracts --vc-cache-stats increment.wky
-still --verify-contracts --no-vc-cache increment.wky
-WKY_DUMP_VC_SMT=increment.smt2 still --verify-contracts increment.wky
+still --verify-contracts --check --vc-cache-stats increment.wky
+still --verify-contracts --check --no-vc-cache increment.wky
+WKY_DUMP_VC_SMT=increment.smt2 still --verify-contracts --check increment.wky
 ```
 
-The default cache is `.wky-cache/shards/`. Choose a directory with
-`--vc-cache-dir <dir>`. Stats show hits, misses, checked functions and
-proved instructions. `--strict-cert` unconditionally disables VC cache
-reuse and writes across all entry points and environment variables until
-independently checked certificate replay exists. When dumping SMT, Still
-skips cache reuse and writes the most recent emitted query to the
-specified file. Use a
-small source fixture for the obligation you want to inspect. A file
-with multiple contracted functions can produce multiple queries to
-that same path.
+The default cache holds per-function entries in `.wky-cache/shards/`.
+Use `--vc-cache-dir=<path>` to isolate them. Strict certificate checks
+disable cache reuse and writes. The SMT dump also skips reuse and keeps
+the latest emitted query at the selected path. Use a small fixture to
+inspect a specific obligation.
 
-## Check a change to a public specification
+### Follow facts into code generation
 
-Genesis examines the specification's shape. For the increment example,
-put the excluded input in `increment.wgen`.
+MIR records proved trap and call-precondition facts at individual sites.
+Lowering may remove the corresponding check in a private proved body.
+Exported, address-taken and unproved callers use an entry path that checks
+runtime-evaluable preconditions and applicable invariants. Non-evaluable
+entry predicates can keep runtime checks in place. Compare LLVM output
+from `--verify-contracts --emit-mir-ir` with `--draft --emit-mir-ir`
+when reviewing trap elision. Read [the coverage notes](coverage-matrix.md)
+before relying on a particular opcode or assumption.
 
-```text
-function: inc;
-excluded_inputs: |x| x == 2147483647;
-```
+## Compare public specifications
 
-```sh
-still --check-genesis --genesis-file increment.wgen increment.wky
-```
-
-Check the spec card's excluded inputs, uniqueness and stub-refutation
-witnesses against the API's purpose. A valid specification still needs a
-body proof or another implementation check. Changes to a public contract
-also need a comparison with the previous contract.
-
-Copy `increment.wky` to `increment-base.wky`. In `increment.wky`, tighten
-`inc`'s precondition to `x < 2147483646` and update the caller's guard
-to `x >= 2147483646`. The body check can pass with the new guard, while
-the anchor check reports `2147483646` as a dropped input.
+Suppose the original increment API is in `increment-base.wky`. The new
+version, `increment.wky`, restricts `inc` to `x < 2147483646` and changes
+its caller's guard to `x >= 2147483646`. The body proof still succeeds.
+The anchor check answers a different question: can a caller use the new
+specification in every situation covered by the old one?
 
 ```sh
 still --verify-contracts --check increment.wky
 still --anchor-base increment-base.wky increment.wky
 ```
 
-If the domain change is intentional, record it in `increment.wdelta`.
+The anchor check exposes the dropped input `2147483646`. If that is the
+intended change, describe it in an `increment.wdelta` file and pass it
+with the anchor.
 
 ```text
 function: inc;
@@ -251,67 +217,67 @@ drop_inputs: |x| x == 2147483646;
 still --anchor-base increment-base.wky --delta-file increment.wdelta increment.wky
 ```
 
-Review the delta against what existing callers need. A passing check
-confirms the declared change matches the change in the contract.
+`--anchor-release` compares against a release as well. The delta
+checker checks that the specified change agrees with the actual change in
+both directions. Use `--spec-bind spec.wky` on implementation source
+when the specification lives in a separate package.
+[Spec and implementation manifests](projects-and-modules.md#project-manifests)
 
-| Task | Driver options |
-| --- | --- |
-| Validate a manifest and report its digest | `--validate-package <wky.toml>` |
-| Compare an updated boundary against earlier revisions | `--anchor-base <base.wky>` and/or `--anchor-release <release.wky>` |
-| Declare an intentional change in accepted inputs or results | `--delta-file <file.wdelta>` with an anchor check. The checker verifies the declared difference in both directions. |
-| Check implementation boundaries against a specification | `--spec-bind <spec.wky>` on the implementation source |
-| Generate artifacts from a boundary | `--emit-lean-challenge <file>` for Lean obligations, `--only-lean-shards` to select `@proof_shard(lean)` functions, or `--emit-c-shells <file>` for C entry-point wrappers |
+Genesis can check whether a supported specification admits a unique
+result, accounts for its excluded inputs, and rejects degenerate
+implementations. For the original increment contract, the complete
+excluded domain is the single overflow input. Here is that projection in
+the `.wgen` sidecar format.
 
-Use [manifests](projects-and-modules.md#project-manifests) to separate
-specification and implementation entry files. For sidecar syntax and
-sample failure cases, see [contract delta fixtures](../../scripts/test_anti_gaming.py)
-and [genesis fixtures](../../scripts/test_phase2.py).
+```text
+function: inc;
+excluded_inputs: |x| x == 2147483647;
+```
 
-## Generate Lean files from source
+```sh
+still --check-genesis --genesis-file increment.wgen increment-base.wky
+```
 
-| What you need | Source command | What it produces |
-| --- | --- | --- |
-| A specification to prove | `still --emit-lean-challenge Challenge.lean spec.wky` | Digest-locked Lean predicates for supported preconditions, postconditions and specification obligations. By default it selects boundaries and functions marked `@proof_shard(lean)`. Add `--only-lean-shards` to select just the marked functions. |
+Review the excluded inputs and result obligations against what the API is
+supposed to do. A passing shape check still leaves the implementation
+proof to do. [Genesis fixtures](../../scripts/test_phase2.py) · [Delta fixtures](../../scripts/test_anti_gaming.py)
 
-To prove a challenge, provide a separate Lean implementation and proof,
-then run the release check below on the two files.
-[Artifact checks](#check-existing-artifacts)
+## Build for release
 
-## Inspect native output
+Use `--release` when a project needs the combined strict certificate,
+verify-all, object inspection, cache and policy settings. Supply
+`--release-policy policy.toml` for project-specific limits such as stack,
+effects and approved externs. Use `--emit-release-manifest release.json`
+to record evidence tied to the emitted artifact's digest. Start with the
+[release fixtures](../../scripts/test_phase5_release.py) for a policy and
+examples that the gate rejects.
 
-- `--asm-gate` with `-c --emit-obj <object>` inspects the emitted
-  object. Use `-O3` for the post-optimization workflow. `--max-stack-bytes N`
-  overrides the default 65536-byte stack budget. `--check-ct` requests an
-  instruction scan across checked symbols. `--check-dit` also requests the
-  architecture's DIT or fence checks. The gate relies on a compatible
-  disassembler.
-- `--interp-func <name> --interp-args <csv>` evaluates an integer call with
-  the MIR interpreter. It is useful for comparing supported integer code
-  against native output.
-- The legacy VCC backend (`--vcc-*`) has been retired and is rejected by
-  the CLI; LLVM 21 is the supported backend.
+For a separate object review, use `--asm-gate` while emitting an object or
+`--asm-gate-obj file.o` on an existing object. A compatible disassembler
+is required. `--max-stack-bytes N` overrides the default 65536-byte budget.
+`--check-ct` requests an instruction scan and `--check-dit` requests the
+supported architecture-specific DIT or fence checks. These are checks on
+specified instruction patterns and policies.
 
 ## Check existing artifacts
 
-These commands consume existing proof files, Lean modules or native objects directly.
-
-| Command | What it checks |
+| Input | Command |
 | --- | --- |
-| `still --qed-leaf ...` | An existing Lean challenge and candidate, with checks determined by the selected tier and available tools. |
-| `still --asm-gate-obj <object>` | Machine-code constraints using an existing object, without source annotations. |
-| `still --check-alethe <proof>` | An Alethe proof. Use `--alethe-problem <smt2>` and `--require-carcara` for a mandatory external Carcara check. |
-| `still --check-cpc <proof>` | A CPC proof. Use `--cpc-problem <smt2>`, `--cpc-sig <file>` and `--require-ethos` for the external Ethos check. |
+| Native object | `still --asm-gate-obj program.o` |
+| Alethe proof | `still --check-alethe proof --alethe-problem problem.smt2 --require-carcara` |
+| CPC proof | `still --check-cpc proof.cpc --cpc-problem problem.smt2 --cpc-sig Cpc.eo --require-ethos` |
+| Elaborated Lean module | Put the module on `LEAN_PATH`, then use `lean --run scripts/wky_lean_env_audit.lean Module`. |
 
-To audit an already compiled Lean module, put its directory and any
-imported modules on `LEAN_PATH`, then run
-`lean --run scripts/wky_lean_env_audit.lean <Module>` from the checkout.
+For a source-level comparison on supported integer functions, use
+`--interp-func name --interp-args 1,2` to evaluate the MIR directly.
 
-## Run a Lean release check
+## Export and check Lean obligations
 
-Run `--qed-leaf` after you have a generated `Challenge.lean` and a
-candidate such as `Solution.lean`. Put the matching
-`-- ChallengeSHA256: <digest>` comment at the top of the candidate, before
-its imports. From the repository root, an L1 comparison looks like this.
+Run `still --emit-lean-challenge Challenge.lean spec.wky` to generate
+digest-locked predicates for supported boundaries and functions marked
+`@proof_shard(lean)`. Use `--only-lean-shards` to select just marked
+functions. The proof author supplies a Lean candidate with the matching
+`-- ChallengeSHA256: <digest>` comment at the top, before imports.
 
 ```sh
 still --qed-leaf --qed-tier L1 \
@@ -320,24 +286,11 @@ still --qed-leaf --qed-tier L1 \
   --require-external-checkers
 ```
 
-| Tier | Checks on the supplied artifacts |
-| --- | --- |
-| `L0` | Checks the challenge digest, candidate source restrictions and supplied pins or axiom reports. |
-| `L1` (default) | Adds Lean elaboration and an environment audit for a `.lean` candidate, plus comparison with con-leche and con-ron when configured. With Lean available, supplied `.lean` files are compiled fresh in a temporary directory. |
-| `L2` | Adds con-agua and `lake check --paranoid` when available. |
-
-For an existing elaborated module, supply its name and directory with
-`--qed-candidate-module` and `--qed-search-path`. When the candidate is
-a `.lean` file, L1 and L2 take the fresh-compilation path. Use
-`--require-external-checkers` to fail when a required tool or module is
-missing. Check the reported statuses to see which tools ran.
-[Lean release check fixtures](../../scripts/test_phase3.py)
-
-| Option | Input |
-| --- | --- |
-| `--qed-challenge <file>`, `--qed-candidate <file>` | Locked challenge and candidate proof |
-| `--qed-challenge-module <name>`, `--qed-candidate-module <name>` | Elaborated modules for comparison and environment audit |
-| `--qed-search-path <dirs>` | Colon-separated Lean module search path |
-| `--qed-env-audit <file>` | Lean environment audit script |
-| `--qed-pins <file>`, `--qed-cpc-sig <file>` | Workspace pin manifest and CPC signature |
-| `--qed-axioms <file>` | Axiom report used for the allowlist check |
+L0 checks source, digest and supplied pin or axiom data. L1 adds Lean
+elaboration and an environment audit, plus comparison with con-leche and
+con-ron when configured. L2 also includes con-agua and
+`lake check --paranoid` when available. `--require-external-checkers`
+makes required tools and modules mandatory. Check the reported results
+to see which checks ran. Use `--qed-search-path` for existing modules,
+`--qed-pins` for a workspace pin manifest and `--qed-axioms` for the
+axiom report. [Proof artifact fixtures](../../scripts/test_phase3.py)

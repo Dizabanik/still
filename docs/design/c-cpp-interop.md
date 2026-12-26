@@ -1,11 +1,16 @@
-# Call C and C++ from Whisky
+# C and C++ interop
 
-MIR lowers supported C signatures to the target ABI. Match the foreign
-calling convention and layout. A header
-describes types and symbols. You still need the native API's rules for
-valid buffers, allocation, and how long it may keep a pointer.
+The C ABI describes how the native call passes its arguments and returns
+a result. It can describe a pointer, but it does not carry the lifetime
+of the memory behind that pointer. Native bindings therefore have two
+parts: a declaration with the right layout, and code that establishes
+the foreign function's access requirements.
 
 ## Import a C function
+
+A declaration can name a function whose body lives in a C object. In
+this scalar example, the caller supplies an ordinary integer, so there
+is no borrowed storage to manage.
 
 ```wky
 extern "c" fn i32 triple(i32 value);
@@ -18,21 +23,24 @@ fn i32 main() {
 }
 ```
 
-If the function is defined in `triple.c`, build and link it alongside the
-Whisky entry file.
+With the C definition `int triple(int value) { return value * 3; }` in
+`triple.c` and the Whisky caller in `app.wky`, the two sources link together as follows.
 
 ```sh
 clang -c triple.c -o triple.o
 still --link-object triple.o --emit-obj app.o app.wky -o app
+./app
 ```
 
-Use `-L <dir> -l <name>` for a native library. Supported signatures with
+The program prints `42`. Use `-L <dir> -l <name>` for a native library. Supported signatures with
 records passed by value use Clang ABI lowering. For a scalar-only import,
 `extern "c" @c_abi fn ...;` requests the same adapter path.
 
 ## Export Whisky to C
 
-Save this as `arithmetic.wky`.
+In the other direction, `@c_abi` gives a public Whisky function a C
+calling convention. A generated header keeps its declaration in sync
+with the compiled object.
 
 ```wky
 @c_abi pub fn i32 whisky_add(i32 left, i32 right) {
@@ -70,6 +78,9 @@ when it crosses into Whisky.
 
 ## Generate imports
 
+Use the header importer when the declaration is already maintained in a C
+header or when hand-transcribing a record would risk layout drift.
+
 ```sh
 still-import-header geometry.h --function point_length --record Point -o geometry.wky
 ```
@@ -91,6 +102,9 @@ the options, toolchain and transitive headers. `--metadata <file>` records
 the inputs and cache status.
 
 ## Callbacks
+
+Use a callback to pass behavior to a native routine with a fixed function
+pointer signature.
 
 `callback<R, A, B>` represents a native function pointer returning `R`
 and taking `A` and `B`. Use `callback<R>` for no arguments. A supported

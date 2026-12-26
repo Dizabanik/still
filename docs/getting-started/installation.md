@@ -1,16 +1,13 @@
-# Install the compiler
+# Getting Still
 
-`still` is the command that compiles Whisky source files. Follow the
-[installation instructions](../../INSTALL.md) for your platform. You can
-build from source or use a matching release archive.
+A release archive is suitable when your machine has a compatible LLVM
+shared library and linker. A source build uses your local LLVM 21
+installation and can include LibTorch. Both give you the same `still`
+command for ordinary Whisky programs.
 
-From a source checkout, the instructions produce `build-cmake/still`.
-To follow the examples with the uninstalled compiler, run them from the
-checkout and add the build directory to your path.
-
-```sh
-export PATH="$PWD/build-cmake:$PATH"
-still --version
+```console
+$ still --version
 ```
 
-Continue with [your first MIR program](hello-world.md).
+[Release archives and source build instructions](../../INSTALL.md) ·
+[A first Whisky program](hello-world.md)

@@ -1,17 +1,21 @@
 # Control flow
 
-Use `if (condition) { ... }`, optionally followed by `else if` or `else`.
-`&&` stops at a false left operand, and `||` stops at a true left operand.
-Use `condition ? yes : no` to select a value. Only the selected branch runs.
+An `if (condition)` executes one branch, with an optional `else` for
+the other path. The expression `condition ? yes : no` also evaluates
+only one branch. Similarly, `&&` and `||` stop once the left operand
+determines the answer. This matters when the right operand is only valid
+under a condition, such as a division guarded by a nonzero test.
 
-## Loops
+## Iteration
+
+Here the endpoints are part of the algorithm. We want the middle two
+entries and can write their half-open range directly.
 
 ```wky
-fn i32 main() {
+pub fn i32 main() {
     [4]i32 values = {10, 20, 30, 40};
     i32 total = 0;
-    for (i in 0..values.len) {
-        if (values[i] == 20) { continue; }
+    for (i in 1..3) {
         total += values[i];
     }
     println("{total}");
@@ -19,52 +23,56 @@ fn i32 main() {
 }
 ```
 
-| Form | What it does |
+| Form | Use |
 | --- | --- |
-| `while (condition) { ... }` | Tests the condition before each iteration. |
-| `for (i in start..end) { ... }` | Visits integer indices up to but excluding `end`. Write `..=` to include it. |
-| `for (value in items) { ... }` | Visits elements of an array or slice. |
-| `batch (value in items) { ... }` | Uses the collection-iteration form directly. |
-| `for (let i = 0; i < n; i += 1) { ... }` | Runs an initializer, a condition test, and a step after each iteration. |
+| `for (i in start..end)` | Iterate indices up to the excluded end. Use `..=` to include it. |
+| `for (item in values)`, `batch (item in values)` | Visit collection elements directly. |
+| `while (condition)` | Repeat until a condition fails. |
+| `for (auto i = 0; i < n; i += 1)` | Supply your own initializer, test and step. |
 
-`break` exits the loop. `continue` proceeds to its next iteration, including
-the step for a three-part `for`.
+`break` exits the loop. `continue` skips the remainder of the current
+iteration and still runs the step in a three-part `for`.
 
-## Match and switch
+## Matching a value
 
-A `match` chooses one arm. It can execute a block or produce a value. Use
-`else` for a fallback. A value-producing match must cover the possible inputs.
+A `match` on tagged data can run a block or compute a value. The selected
+arm can bind the payload associated with that tag. A value-producing match must
+cover all variants, either with explicit arms or an `else` arm.
+[Enum payload patterns](enums-and-tagged-unions.md)
+
+Use `switch` for cases selected by a scalar constant. Execution falls
+through to the next case unless a control transfer such as `break`
+leaves the switch.
 
 ```wky
-let label = match count {
-    0 => "empty",
-    1 => "one",
-    else => "many",
-};
+fn str label(i32 count) {
+    switch (count) {
+        case 0: return "empty";
+        case 1: return "one";
+        default: return "many";
+    }
+    return "many";
+}
 ```
-
-For tagged values, a match can bind [the selected variant's payload](enums-and-tagged-unions.md).
-C-style `switch (value)` uses `case constant:` and `default:`. Its cases
-fall through unless control leaves the case. A `break` inside the switch
-exits the switch.
 
 ## Scope cleanup
 
-`defer` runs at the end of the enclosing scope, including on early return,
-`break`, `continue`, or typed error propagation out of that scope.
+Cleanup at the bottom of a function is easy to skip when an early return
+is introduced. A `defer` belongs to the surrounding scope and runs on
+exit, including on `return`, loop exits and [error propagation](typed-errors.md).
 Each loop iteration has its own body scope. Deferred actions run in reverse
-registration order.
+registration order. A capture list determines which values are copied at
+registration, as the two prints below show.
 
 ```wky
-fn i32 main() {
+pub fn i32 main() {
     i32 count = 1;
-    defer(count) { println("captured: {count}"); }
-    defer { println("current: {count}"); }
+    defer(count) { println("registered value {count}"); }
+    defer { println("final value {count}"); }
     count = 2;
     return 0;
 }
 ```
 
-This prints `current: 2` followed by `captured: 1`. A capture list copies
-the listed values when the defer is registered. Ordinary references to
-enclosing bindings read their values when the defer runs.
+The second defer reads `2` at scope exit. The capture list on the first
+defer copies `count` at registration, so it prints `1`.

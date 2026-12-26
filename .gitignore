@@ -83,3 +83,6 @@ Thumbs.db
 *.c.lean
 
 # Do not ignore *.out: tests/*.wky.out are byte-exact output fixtures.
+
+# Local phase reports.
+/reports/

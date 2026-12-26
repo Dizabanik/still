@@ -1,14 +1,17 @@
-# Vectors and sorting
+# Collections and sorting
 
-Import `std.vec` for growable owning buffers and `std.algo` for range
-algorithms. Vector types use Whisky's generic syntax, `vec(T)`.
+A vector owns a buffer and tracks how much of it contains elements. It
+can grow the allocation when the buffer fills. Sorting and searching are
+operations on ranges, so the same functions work with a vector or an
+array. Here the sort takes a writable borrow and the search takes a
+read-only slice of that same buffer.
 
 ```wky
 import std.vec;
 import std.algo;
 
-fn main() {
-    vec(i32) scores = std.vec.with_capacity(8);
+fn i32 main() {
+    vec<i32> scores = std.vec.with_capacity(8);
     scores.push(42);
     scores.push(7);
     scores.push(20);
@@ -25,7 +28,7 @@ copying elements. The search returns the first index where the key could
 be inserted without changing the order, or the length when it belongs
 after the last element.
 
-## Vector methods
+## Length, capacity, and views
 
 | Operation | Behavior |
 | --- | --- |
@@ -40,14 +43,14 @@ after the last element.
 | `v.get(index)` | Return `option<ref<T>>` for a single checked read-only borrow. Out-of-range indices return `None`. |
 | `v.view()` | Borrow the live elements as a read-only `[]T`. |
 
-Push can allocate when the buffer is full. Reserve enough space before
-the hot loop to keep its appends allocation-free. Keep a reference from
-`get` or a slice from `view` only as long as needed. MIR rejects a
-conflicting move, drop or mutation while the borrow is live, including an
-attempt to reserve through an alias.
+Capacity matters because growing a vector can replace its backing
+allocation. Reserving once before an append loop can avoid allocations in
+the loop. It also explains why a read through a previously obtained view
+cannot follow a conflicting push or reserve. Still tracks that dependence
+through `get` and `view`, even if the buffer is accessed through an alias.
 [Review ownership across calls](../compiler-and-toolchain/reviewing-safety.md#trace-ownership-across-a-call)
 
-## Pick a sort
+## Ordering algorithms
 
 All sorts accept an exclusive `mut []T`, including a fixed array or vector
 passed with `mut`. They reorder copyable elements in place in the caller's
@@ -61,9 +64,9 @@ range.
 | `std.algo.mergesort` | Stable `O(n log n)` sort. Returns early on ordered input. Otherwise sorts small runs first and alternates passes through one `O(n)` scratch buffer. For elements up to 16 bytes it merges from both ends when each run has enough elements. |
 | `std.algo.insertionsort` | Stable `O(n²)` worst-case sort for small or nearly ordered ranges, with constant auxiliary space. |
 
-Use the default unless stability or the input distribution calls for
-another algorithm. Stability preserves the order of records whose keys
-compare equal.
+Choose mergesort if equal keys must preserve their order and an auxiliary
+buffer is acceptable. Choose the default sort for the usual unstable,
+bounded-cost case. Use the same comparison for sorting and searching.
 
 ## Define the order in an impl
 
@@ -88,7 +91,7 @@ impl HighScore {
     }
 }
 
-fn main() {
+fn i32 main() {
     [3]Record records = {
         Record{score: 10, sequence: 0},
         Record{score: 20, sequence: 1},
@@ -108,3 +111,70 @@ Search with the same order used to sort the range. Comparators used with
 the heap-free sorts must also satisfy the allocation checks.
 
 [Benchmark the standard library](../../bench/README.md#standard-library-benchmarks)
+
+## Containers with an explicit allocator
+
+Choose the source modules in [`lib/collections`](../../lib/collections)
+when a data structure needs a particular allocation budget or policy.
+Use `AllocCtx` from `contracts.wky` to create the container and pass it
+to operations that can grow or free storage. Keep it alive through the
+container's last use. Match typed errors for allocation and capacity
+failures. Use the matching destroy operation with the context.
+
+| Need | Module |
+| --- | --- |
+| Queue operations at both ends | `deque.wky` |
+| Next item by priority | `pqueue.wky` |
+| Vector storage supplied through a provider | `vec_in.wky` |
+| Small sequences that may spill to larger storage | `small_vec.wky` |
+| Hash lookups for supported keys | `map.wky` and `set.wky` |
+| Ordered iteration and range lookup | `ordered_map.wky` and `ordered_set.wky` |
+
+The example below inserts and reads one entry. Use the same context
+for each operation that can allocate or free storage. The two zeros in
+`col_ctx_new` disable injected failure and the configured byte budget.
+
+```wky
+import "lib/collections/map.wky";
+
+fn result<u64, MapErr> store_and_read(mut MapU64 table, mut AllocCtx ctx) {
+    try(map_u64_put(mut table, mut ctx, 10, 42));
+    return map_u64_get(table, 10);
+}
+
+pub fn i32 main() {
+    AllocCtx ctx = match col_ctx_new(1, 0, 0) {
+        Ok(value) => move(value),
+        Err(_) => { return 1; },
+    };
+    MapU64 table = match map_u64_new(mut ctx, 0, 0) {
+        Ok(value) => move(value),
+        Err(_) => { col_ctx_destroy(take ctx); return 1; },
+    };
+    auto found = store_and_read(mut table, mut ctx);
+    auto closed = map_u64_destroy(take table, mut ctx);
+    col_ctx_destroy(take ctx);
+    match closed {
+        Ok(_) => {},
+        Err(_) => { return 1; },
+    }
+    match found {
+        Ok(value) => { println("{value}"); },
+        Err(_) => { return 1; },
+    }
+    return 0;
+}
+```
+
+The program prints `42`. The module uses the Kama and allocator
+archives. For a source file at `lookup.wky`, the link looks like this.
+
+```sh
+still lookup.wky -L build-cmake -l wky_kama -l wky_col_alloc -o lookup
+./lookup
+```
+
+Ordered containers and the small-vector implementation use Abseil-backed
+runtime code. See the [collection
+fixtures](../../scripts/test_phase8_collections.py) for native linking and
+capacity-failure examples.

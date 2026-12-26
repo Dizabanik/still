@@ -1,15 +1,19 @@
 # Arrays and slices
 
-`[N]T` stores `N` elements inline. The length is part of the type. `[]T`
-is a read-only view into a contiguous range of existing elements. Use a
-`mut []T` parameter when a function needs writable access to the range.
+An array `[N]T` contains its elements inline, and `N` is part of the
+type. A function that only needs the elements generally has no reason to
+depend on that exact length. A slice `[]T` describes a contiguous range
+of live storage and carries the length in elements. It can refer to a
+whole array or to a subrange.
+
+Here `set_first` writes to the original array through a mutable slice.
 
 ```wky
-fn set_first(mut []i32 values, i32 replacement) -> void {
+fn void set_first(mut []i32 values, i32 replacement) {
     values[0] = replacement;
 }
 
-fn i32 main() {
+pub fn i32 main() {
     [4]i32 values = {10, 20, 30, 40};
     set_first(mut values, 99);
     []i32 middle = values[1..3];
@@ -18,42 +22,39 @@ fn i32 main() {
 }
 ```
 
-The result is `99 2`. An array can also initialize a slice or be passed to
-a slice parameter directly. `.len` counts elements. `.data` exposes the
-backing pointer. Dereferencing a raw pointer requires `unsafe`.
+The assignment changes the array, so the first number printed is `99`.
+The slice `middle` starts at index 1 and stops before index 3, giving a
+length of `2`. Neither slice copies elements. An empty half-open range is
+valid. The range must fit in the backing storage, and the backing storage
+must live through the last read or write.
 
-| Slice expression | Elements selected |
+| Expression | Range |
 | --- | --- |
 | `values[start..end]` | Start included, end excluded |
-| `values[..end]` | From zero up to the excluded end |
-| `values[start..]` | From start to the end of the input |
+| `values[..end]` | Zero through the excluded end |
+| `values[start..]` | Start through the end of the storage |
 | `values[start..=end]` | Both endpoints included |
 
-A slice must stay within the backing storage. An empty half-open range is
-valid. Returning a slice of a local array would outlive the array and is
-rejected. For growable owned storage, use `vec(T)`.
-[Memory and ownership](memory-and-errors.md)
+Use `vec<T>` for a growable owner. Use `.data` when you need the native
+address for interop and establish its extent before dereferencing it.
+[Borrow origins](memory-and-errors.md#views-stored-by-a-call)
 
 ## Index checks
 
-The default backend uses `--bounds-check=safe`. It retains checks where
-needed and can omit them when the index is statically known to be in range.
-Constant indices and bounds proved by source contracts can qualify.
+An access like `values[0]` requires a nonempty slice. In this example
+the caller supplies four elements. Callers with an arbitrary slice need
+to account for the empty case. With `--bounds-check=safe`, a constant index
+into a known extent or a proved range can eliminate an individual check. `always` enables bounds checking and still permits lowering-time
+omission of known or proved sites. `never` suppresses ordinary checks at
+supported lowering sites. A raw pointer carries no length to check.
 
-`--bounds-check=always` enables bounds checks. MIR lowering can still
-omit checks for constant in-bounds indices and proved sites.
-`--bounds-check=never` suppresses ordinary array and slice bounds
-checks at supported lowering sites. A raw pointer has no
-allocation length for Still to check.
+## Numeric arrays
 
-## Numeric reductions and field arrays
+Use `sum`, `min` and `max` on supported arrays or slices. `dot(a, b)`
+sums products of corresponding elements up to the shorter length.
 
-`sum(items)`, `min(items)` and `max(items)` accept supported numeric
-arrays and slices. `dot(a, b)` multiplies corresponding elements and
-sums over the length of the shorter input.
-
-A struct marked `@soa` can expose fixed arrays as fields and use indexed
-field syntax. In the example, `points[0].x` addresses `points.x[0]`.
+For field-wise processing, `@soa` lets you store each field as its own
+array and still write `points[0].x` for `points.x[0]`.
 
 ```wky
 @soa struct Points {
@@ -61,3 +62,5 @@ field syntax. In the example, `points[0].x` addresses `points.x[0]`.
     [4]f32 y;
 }
 ```
+
+See [SIMD](simd.md) for lane operations and masked iteration over buffers.

@@ -1,47 +1,23 @@
 # Implementation status
 
-Still lowers Whisky source through MIR by default. The frontend resolves
-types, static interface conformances and concrete generic instances
-before MIR lowering. The MIR verifier checks ownership, initialization,
-view origins and function safety rules before native emission.
+A native build resolves source types and generic instances, checks MIR
+for ownership and origin rules, and inserts cleanup before LLVM
+emission. Source proofs add stronger claims for modeled operations. A
+program can pass the native build while using functions outside the
+contract checker's proof fragment.
 
-| Operation | Entry point | Scope |
-| --- | --- | --- |
-| Regular build or check | `still file.wky`, `--check`, `-c` | Verified MIR, applicable source contracts and LLVM lowering. |
-| Inspect or verify MIR | `--emit-mir`, `--check-mir` | Print the intermediate representation or check its ownership, origins and structural rules. |
-| Prove source contracts | `--verify-contracts`, `--strict-cert` | Solver obligations over modeled functions, with CPC proof checking in strict mode. |
-| Direct native emission | `--vcc-obj` | ARM64 or x86-64 objects for supported scalar code, with optional Lean translation certificates. |
+| Area | Current scope |
+| --- | --- |
+| [Language](docs/README.md#the-language) | Move-only values, borrow modes, retained and returned views, static interfaces, tagged values, typed errors, and fixed or target-width SIMD |
+| [Source verification](docs/compiler-and-toolchain/verification.md) | Modeled calls and operations, contracts, effects, termination and rollback checks, with optional independent certificates |
+| [Vir](docs/compiler-and-toolchain/d1-vir-experiment.md) | Separate SSA verification path for supported fragments, with a narrower formal model in Lean |
+| [Platform boundaries](docs/design/c-cpp-interop.md) | Selected C ABI layouts and signatures, native callbacks and archive linking |
+| [LibTorch](docs/language-guide/tensors.md) | Optional native tensor and model runtime with source-level checks for supported shapes |
+| [Release evidence](docs/compiler-and-toolchain/reviewing-safety.md) | Contract comparison, verifier and effect inventories, object inspection, and artifact-bound release manifests |
 
-## Storage and calls
-
-Moves, mutable borrows, returned and retained views, and cleanup paths
-are explicit in MIR. Drop elaboration inserts scope cleanup before
-LLVM code generation. Generic bounds and associated types resolve to
-concrete calls, including conditional impls. Use `vec(T)` for growable
-owning storage and slices or reference views for borrowing. C interop
-supports selected layouts, signatures and callbacks. Ordinary Whisky
-layouts are compiler internals.
-[Language guide](docs/README.md) · [Native interop](docs/design/c-cpp-interop.md)
-
-## Verification
-
-A solver proof, a MIR check, a machine-code scan and a Lean checker
-answer different questions. Source verification can produce proof
-facts used during lowering or export Lean obligations for a separate
-proof. Existing Lean and object artifacts have standalone checks.
-[Verification workflow](docs/compiler-and-toolchain/verification.md) ·
-[Review guide](docs/compiler-and-toolchain/reviewing-safety.md)
-
-Tool availability affects which external checks can run. The tool
-manifest records the pins. [Verification tool manifest](scripts/verify_tools.lock)
-
-## Coverage
-
-Use the struct checklist and executable fixtures to check particular
-language behavior. The retirement manifest records legacy features such
-as descriptor views, boxed interfaces and cooperative channels. Future
-contracts describe proposed acceptance scenarios.
-[Struct checklist](tests/struct-readiness.json) ·
-[Test harness](tests/README.md) ·
-[Retired contracts](tests/retired-contracts.json) ·
-[Future language contracts](tests/future-contracts.json)
+The exact support for particular constructs depends on the operation you
+request. A normal native build can compile code outside the contract
+verifier's model. Passing a MIR check does not establish a postcondition.
+Use the [test harness](tests/README.md) to find fixtures for an individual
+feature, or the [retirement manifest](tests/retired-contracts.json) when
+porting code from an older checkout.

@@ -1,38 +1,48 @@
-# OS-thread concurrency checks
+# OS threads and concurrency checks
 
-Use `still --check-concurrency source.wky` to check annotated concurrency
-guarantees in MIR. The checker covers supported ownership transfers, lock ordering, and
-declared linearizability and progress properties. `thread_send` checks
-that a value has a sendable type and an empty origin set. A borrowed view
-carries an origin, and single-threaded `Shared<T>` is not sendable.
+Two threads can each own a different buffer and work without sharing
+access to its contents. A queue changes who owns a message, while a lock
+allows access to shared state under a synchronization rule. The concurrency
+checks model those operations separately.
+[Check a send](../language-guide/coroutines-and-channels.md)
 
-`@lock_level(N)` names an acquisition level. The checker inspects call
-paths for inversions and unreleased locks. `@linearizable(State)` and
-`@progress(...)` select further checks on supported synchronized,
-lock-free, wait-free or sharded code. The implemented patterns are
-exercised in [the concurrency verifier fixtures](../../scripts/test_phase4.py).
-A passing progress check applies to those modeled patterns.
+## Use the native library
 
-## Native runtime and instrumentation
+`lib/std/sync.wky` provides `MutexHandle`, `ChannelU64` and
+`ShardTable`. If a producer can do other work while the queue is full,
+`chan_u64_try_send` lets it handle that condition immediately. A consumer
+can do the same with `chan_u64_try_recv` on an empty queue. Blocking
+variants let the calling thread wait. Close a queue to end sends,
+and transfer its handle to the matching free operation after use.
 
-[`wky_concurrency.h`](../../src/runtime/wky_concurrency.h) exposes
-C implementations of atomic shared ownership, a bounded pthread channel,
-and sharded mutexes. MIR code generation emits calls to runtime entry
-points for some operations. Programs using those entry points need to
-supply the runtime when linking. The installed `libwky_runtime.a` provides the I/O
-runtime.
+`lib/std/thread.wky` exposes task-scope creation, cancellation status
+and joining. Keep a scope live until its work has joined. Use cancellation
+to request cooperative cleanup and inspect the first error when joining.
+The native implementation is in [`wky_concurrency.h`](../../src/runtime/wky_concurrency.h).
+Link `libwky_concurrency.a` and the platform thread library for APIs
+that call it. [Runnable runtime fixtures](../../scripts/test_phase10_net_sync_http.py)
 
-`--sanitize-thread` attaches the LLVM thread-sanitizer attribute to
-MIR-emitted functions. Build and link the instrumentation and platform
-TSan runtime as part of the native test. `--meter-mesi <function>` runs a
-deterministic contention model. It reports simulated scaling, skew and
-false sharing. Use real measurements for hardware throughput.
+## Verify a synchronization claim
 
-| Model option | Effect |
-| --- | --- |
-| `--mesi-cores N` | Cores in the simulation. Defaults to 4. |
-| `--mesi-ops N` | Operations per core. Defaults to 256. |
-| `--mesi-seed N` | Seed for reproducible simulation inputs. |
-| `--mesi-min-scaling F` | Reject scaling efficiency below this threshold. |
-| `--mesi-max-skew F` | Reject a shard skew ratio above this threshold. |
-| `--mesi-no-false-sharing` | Reject cross-core false-sharing events. |
+Suppose one function acquires a lock while its caller already holds
+another. The important ordering is across the call path. The
+`@lock_level(N)` annotation gives the checker the acquisition level,
+and `--check-concurrency` checks supported paths against that order. The checker inspects
+modeled paths for inversions and unreleased locks. Use
+`@linearizable(State)` and `@progress(...)` for the supported
+linearizability and progress patterns. The [verifier fixtures](../../scripts/test_phase4.py)
+include calls rejected for lock ordering, sendability or progress.
+
+Use `--sanitize-thread` to request LLVM thread sanitizer instrumentation.
+Link the platform TSan runtime and exercise actual concurrent work. This
+checks the workloads you run. Static checking follows the verifier's
+modeled patterns.
+
+## Model contention
+
+Run `still --meter-mesi function source.wky` for a deterministic
+contention model. Choose a workload with `--mesi-cores`,
+`--mesi-ops` and `--mesi-seed`. Set thresholds with
+`--mesi-min-scaling`, `--mesi-max-skew` or
+`--mesi-no-false-sharing`. Use the model to compare layouts under the
+same assumptions and hardware measurements to establish actual throughput.

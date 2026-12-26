@@ -1,53 +1,33 @@
-# Build your first Whisky program
+# A first Whisky program
 
-Save this program as `answer.wky`.
+Whisky starts execution in `main`. Here it computes a value, interpolates
+it into a line of output, and returns a successful process status.
 
 ```wky
-fn twice(i32 value) -> i32 {
-    return value * 2;
-}
-
-pub fn main() -> i32 {
-    return twice(21);
+pub fn i32 main() {
+    auto count = 2 + 3;
+    println("Whisky counted to {count}.");
+    return 0;
 }
 ```
 
-In `twice`, the parameter type comes before its name and the return type
-comes after `->`. The return value of `main` becomes the process exit status.
+`auto` asks Still to infer the type from the initializer. In
+`fn i32 main()`, `i32` is the return type. The braces inside the string
+evaluate the expression when `println` runs.
 
-## Check, inspect, and build
+For a program at `hello.wky`, the build and its output look like this.
 
-```sh
-still --check answer.wky
-still --check-mir --emit-mir answer.wky
-still answer.wky -o answer
-./answer
-echo $?
+```console
+$ still hello.wky -o hello
+$ ./hello
+Whisky counted to 5.
 ```
 
-`--check` runs the normal compilation checks without linking. The
-second invocation prints the intermediate representation and its
-digest, and verifies MIR. A regular build also verifies MIR, emits a
-native object through LLVM and links the executable. The last command
-prints `42`.
+`still --check hello.wky` runs the compiler's checks without linking.
+For instance, an undeclared name in place of `count` is diagnosed during
+this check. If a diagnostic includes a code, `still --explain` can
+describe what it means.
 
-You can also evaluate `twice` without linking a native program.
-
-```sh
-still --interp-func twice --interp-args 21 answer.wky
-```
-
-This prints `interp: 42`. Use the [MIR guide](../compiler-and-toolchain/mir.md)
-to build a program with owned storage and views, or
-[verify a function contract](../compiler-and-toolchain/verification.md#check-a-function-contract).
-
-## Format source
-
-```sh
-still --format answer.wky
-still --format-check answer.wky
-```
-
-`--format` prints canonical source to stdout. `--format-check` returns
-status 1 when the source needs formatting. Both commands stop at the
-frontend. Use `--check` when you also want ownership and origin checks.
+[Function declarations](../language-guide/functions-and-operators.md) ·
+[Binding syntax](../language-guide/basic-types-and-variables.md) ·
+[Formatted output](../language-guide/formatted-io.md)

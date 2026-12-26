@@ -1,13 +1,15 @@
 # C library calls
 
-`stdc` gives access to built-in declarations for common C functions such as
-`malloc`, `free`, `memcpy`, `memset`, `strlen`, and `printf`. `import stdc;`
-is accepted as a namespace marker. The compiler supplies the declarations.
+A foreign API may take a buffer allocated by libc and expect to free
+it there. `stdc` exposes the familiar C functions and their pointer
+semantics. The compiler provides declarations such as `malloc`, `free`,
+`memcpy`, `memset`, `strlen` and `printf`; `import stdc;` names that
+namespace.
 
 ```wky
 import stdc;
 
-fn i32 main() {
+pub fn i32 main() {
     unsafe {
         i32* values = stdc.malloc(sizeof(i32) * 2);
         if (!values) { return 1; }
@@ -20,13 +22,12 @@ fn i32 main() {
 }
 ```
 
-Use these calls in an unsafe context. Check allocation failure before using
-a pointer and free it with its matching deallocator. Keep the allocation
-length yourself when indexing. `--bounds-check=safe` cannot infer the size
-of a raw allocation. Use [managed storage](../language-guide/memory-and-errors.md)
-when you want Whisky to own the buffer.
+The program knows the buffer has room for two integers because it supplied
+the size to `malloc`. Still cannot recover that extent from `i32*`. The
+null check handles allocation failure, and the defer frees a successful
+allocation once on scope exit.
+When the program itself can own the buffer, [managed allocation](../language-guide/memory-and-errors.md)
+lets Still track those responsibilities.
 
-For a foreign function outside the built-in set, declare the actual
-signature with `extern "c" fn ...;` or
-[generate it from the header](../design/c-cpp-interop.md#generate-imports).
-A `stdc` name alone cannot tell the compiler a C function's signature.
+For symbols outside the built-in set, supply the native signature with
+`extern "c" fn ...;` or [generate it from the header](../design/c-cpp-interop.md#generate-imports).

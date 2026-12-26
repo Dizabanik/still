@@ -1,58 +1,91 @@
-# Text, files, and math
+# Text, files, and numeric helpers
 
-These are source modules in [`lib/std`](../../lib/std). Import the
-`.wky` file by path. For example, from a program in a directory next to
-`lib/`, write `import "../lib/std/text.wky";`. The installed files live
-under `<prefix>/share/whisky/std/`. The file module imports `text.wky` itself.
+These modules use length-aware slices for input and either return an owner
+or write into a caller-supplied buffer. The choice matters if you want to
+retain the result or avoid an allocation.
+[Library import and link rules](README.md#source-imports-and-native-libraries)
 
 ## Bytes and UTF-8
 
-`ByteBuf` has an owning `data` field and a byte length in `len`.
-`Utf8String` has an owning `bytes` field and a byte length in `len`.
-Both are `unique struct` values. A plain function parameter borrows them
-for the call. Use `move` to transfer ownership to another binding.
-The text constructors validate UTF-8. Preserve that invariant when accessing
-the fields. Using an owned string does not require a NUL terminator.
+An owned byte buffer may contain data in any encoding. `Utf8String`
+adds the invariant that its bytes are valid UTF-8, which makes scalar
+iteration and indexing by a byte boundary meaningful. Both types own
+their buffers. Their length is in bytes and assumes no terminator.
 
-| Function | What it returns or checks |
+| Operation | Use |
 | --- | --- |
-| `is_valid_utf8(raw)` | Validation of a byte slice |
-| `utf8_from_bytes(raw)`, `utf8_from_buf(raw, n)` | Owned validated text or `TextErr`. The latter reads the first `n` bytes of a slice and rejects lengths outside it. |
-| `utf8_from_owner(raw, n)` | Copy and validate bytes from an `owner<u8>`. Requires `unsafe` because the caller supplies the allocation extent. |
-| `utf8_from_cstr(ptr, max_len)` | Owned validated text from a C string. Requires unsafe access. Supply a readable terminator at or before `max_len` or enough storage for the check through index `max_len`. |
-| `utf8_to_cstr(text)` | A new `ByteBuf` ending in NUL, with the terminator included in its length. Embedded NUL in the input is an error. |
-| `utf8_byte_len(text)`, `utf8_codepoint_count(text)` | Bytes or Unicode scalar values, respectively |
-| `utf8_codepoint_at_byte(text, index)` | Scalar value at a byte boundary. A continuation-byte index returns an error. |
-| `utf8_concat(a, b)` | A newly allocated concatenation or an allocation error |
+| `is_valid_utf8(raw)` | Validate a borrowed byte slice without constructing an owner. |
+| `utf8_from_bytes(raw)`, `utf8_from_buf(raw, n)` | Copy and validate an entire slice or its first `n` bytes. |
+| `utf8_byte_len(text)`, `utf8_codepoint_count(text)` | Count bytes or Unicode scalar values. |
+| `utf8_codepoint_at_byte(text, index)` | Read a scalar at a byte boundary. A continuation-byte index is an error. |
+| `utf8_concat(a, b)` | Allocate a concatenated string. Handle `TextErr.AllocFailed`. |
+| `utf8_to_cstr(text)` | Allocate a `ByteBuf` whose length includes the terminator. Embedded NUL is an error. |
 
-The text functions return `TextErr.AllocFailed` when `try_own` cannot
-allocate the output buffer.
+The unsafe `utf8_from_owner(raw, n)` and `utf8_from_cstr(ptr, max_len)`
+require a readable extent. For the C-string form, ensure there is a readable
+terminator at or before `max_len` or that storage is readable through index
+`max_len`.
 
 ## Paths and files
 
-`path_join(dir, leaf)` inserts the separator where needed and trims redundant
-trailing slashes from the base. An absolute leaf replaces the base. An empty
-leaf or embedded NUL yields an error.
+Use `path_join(dir, leaf)` for basic path assembly. An absolute leaf
+replaces the base, and an empty leaf or embedded NUL yields an error.
+Use the types in [`std/path.wky`](../../lib/std/path.wky) when an API
+needs to distinguish a path, relative path and single file name.
 
-`file_read_bytes(path, max_bytes)` reads a seekable file and checks its size
-against the supplied limit before allocating. `file_read_utf8(path, max_bytes)`
-also validates the result as UTF-8. `file_write_bytes(path, data)` writes
-`data.len` bytes in binary mode and truncates an existing file. Embedded NUL
-bytes are allowed in file data. Callers handle `FsErr` values such as
-`IoError`, `TooLarge` and `InvalidUtf8` through `result`.
+`file_read_bytes(path, max_bytes)` checks the size of a seekable file
+before allocating. Use `file_read_utf8` when the result must be valid
+text. `file_write_bytes` truncates an existing file and writes exactly
+the supplied bytes, including embedded NUL. Handle `FsErr` at the call
+site.
+
+For an API that should operate under an explicit directory, use
+[`std/fs_cap.wky`](../../lib/std/fs_cap.wky). Open a `ReadDir` or
+`WriteDir`, then use a relative path with operations such as
+`read_dir_read_bytes` or `write_dir_write_atomic`. Check the result
+and close or transfer the handle when done. Link `wky_fs_posix`.
+[File fixtures](../../scripts/test_phase9_io_fs_json.py)
+
+## JSON
+
+Use [`std/json.wky`](../../lib/std/json.wky) to parse bytes into an
+owned `JsonDoc`. Use `json_parse_max_depth` when input nesting needs a
+specific limit. Look up a node with `json_get_field(doc, object_id, key)`,
+then convert it using `json_as_i64`, `json_as_utf8` or another typed
+accessor. Each operation returns a typed result. To serialize into memory
+you control, use `json_write_into(doc, node_id, mut destination)`.
+
+For instance, a configuration reader can look up `port` and ask for a
+`u16`. A missing field and a wrong value both go through the error path,
+while a valid field leaves the JSON document free to drop at the end of
+the call. The program below prints `8080`.
+
+```wky
+import "lib/std/json.wky";
+
+fn result<u16, JsonErr> port_from_json([]u8 source) {
+    auto doc = try(json_parse(source));
+    auto node = try(json_get_field(doc, doc.root, "port"));
+    return json_as_u16(doc, node);
+}
+
+pub fn i32 main() {
+    match port_from_json("{\"port\":8080}") {
+        Ok(port) => { println("{port}"); },
+        Err(_) => { return 1; },
+    }
+    return 0;
+}
+```
 
 ## Complex numbers and matrices
 
-`Complex32` and `Complex64` are C-layout records with `re` and `im` fields.
-The library has `c32_add`, `c32_sub`, `c32_mul` and `c32_conj`, with
-`c64_*` counterparts. The 64-bit type also has `c64_abs` and `c64_div`.
+`Complex32` and `Complex64` are C-layout records with `re` and `im`
+fields. Use the `c32_*` and `c64_*` functions for complex arithmetic.
 
-Call `matmul_into(mut c, c_rows, c_cols, a, a_rows, a_cols, b, b_rows, b_cols)`
-with row-major `[]f64` slices, fixed arrays, or vectors that can be borrowed
-as slices. The function borrows `c` exclusively and reads `a` and `b`.
-MIR rejects overlapping writable and read-only borrows. The two inputs can
-share storage, as in a matrix multiplied by itself.
-
-The function allocates no output buffer. It checks shapes and extents
-before modifying `c`. Success is `Ok(0)`. Invalid shapes and short buffers
-return `NumErr.InvalidShape` and `NumErr.SizeMismatch`.
+Use `matmul_into(mut c, c_rows, c_cols, a, a_rows, a_cols, b, b_rows, b_cols)`
+to multiply row-major `f64` buffers into a preallocated output. The
+function checks shapes and extents before writing. Success is `Ok(0)`.
+The inputs may borrow the same storage. The output must be disjoint from
+them. This API avoids allocating a matrix for the result.
+[Math module](../../lib/std/math.wky)

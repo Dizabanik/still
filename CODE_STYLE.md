@@ -1,51 +1,46 @@
-# Whisky and still code conventions
+# Code conventions
 
-## Names
+Use Whisky for the language, `wky` for its machine-readable abbreviation,
+and `.wky` for source files. `still` is the compiler executable.
 
-Whisky is the language, `wky` is its machine-readable abbreviation, and
-`.wky` is its source extension. `still` names the executable and compiler
-distribution.
-
-| Name | Use |
+| Prefix | Use |
 | --- | --- |
-| `still_`, `Still` | Compiler lifecycle, diagnostics, reports, and emission |
-| `STILL_` | Compiler configuration, diagnostic constants, and compiler header guards |
-| `wky_`, `Wky` | Language semantics and runtime types |
+| `still_`, `Still` | Compiler lifecycle, diagnostics, reports and emission |
+| `STILL_` | Compiler configuration, diagnostic constants and header guards |
+| `wky_`, `Wky` | Language and runtime types or operations |
 | `WKY_` | Runtime controls and execution policies |
-| `__wky_`, `wky.` | Generated symbols, LLVM names, and metadata |
+| `__wky_`, `wky.` | Generated symbols, LLVM names and metadata |
 
-Keep established subsystem prefixes such as `parser_` and `arena_`.
-Preserve names owned by LLVM, libc and timbr. Use `snake_case` for C
+Keep established subsystem prefixes such as `parser_` and `arena_` and
+the names supplied by LLVM, libc and timbr. Use `snake_case` for C
 functions, variables and files, `PascalCase` for types, and
 `UPPER_SNAKE_CASE` for macros and constants.
 
-`__wky_` names and `wky_main`, `wky_globals_init` and `wky_trap` are
-reserved for generated code. Keep the emitted names aligned with runtime
-definitions. Derive a literal's name length with `sizeof("literal") - 1`.
+`__wky_` names, `wky_main`, `wky_globals_init` and `wky_trap` are
+reserved for generated code. Keep emitted names consistent with their runtime
+definitions. Derive a literal's length with `sizeof("literal") - 1`.
 
 ## Whisky examples
 
-Use explicit `Type name` declarations and `let name = expression;`
-when inference helps. In new general examples, prefer
-`fn ReturnType name(Type parameter)`. MIR examples may use
-`fn name(Type parameter) -> ReturnType`, matching its fixtures.
+Write `Type name` when the type is part of the example and
+`auto name = expression;` when the initializer is sufficient.
+Documentation signatures use `fn ReturnType name(Type parameter)`. The
+arrow form is also accepted.
+Use `//` for comments and write attributes before the declaration.
 
-Use `//` comments and `@name` attributes. Use the public print and memory
-operations instead of spelling private runtime symbols. Show ownership
-transfers with `move` where a named value is consumed. In unsafe examples,
-make the pointer's source, extent and cleanup visible.
+Show ownership transfers with `move` or `take` for named values. In an
+unsafe example, show where the pointer comes from, its extent, and who
+cleans it up. Use public printing and memory operations.
 
 ## Compiler source
 
-Use C11 and follow `.clang-format` and `.editorconfig`. Keep headers
-self-contained. Put shared declarations in `include/still/` and private
-interfaces beside their source. Add new compiler translation units to
-`src/sources.list`. Generated runtime headers and build reports belong
-in the build directory.
+Use C11 for the C compiler code and follow `.clang-format` and
+`.editorconfig`. Keep headers self-contained. Shared declarations belong
+in `include/still/` and private interfaces beside their implementation.
+Register new translation units in `src/sources.list`. Put generated
+runtime headers and build reports in the build directory.
 
-When changing a value's representation, check its type layout, moves,
-replacement and drops together. Keep bounds and lifetime rules consistent
-at type, lowering and runtime boundaries. Derive test outputs and
-benchmark oracles independently of the compiler.
-[Source map](docs/compiler-and-toolchain/source-architecture.md) ·
-[Test harness](tests/README.md)
+When changing a value's representation, check its layout, moves,
+replacement and drops together. Derive test outputs and benchmark oracles
+independently of the compiler.
+[Compiler source map](docs/compiler-and-toolchain/source-architecture.md)

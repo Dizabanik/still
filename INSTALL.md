@@ -1,13 +1,15 @@
-# Install still
+# Install Still
 
-The source build requires LLVM and Clang 21, CMake 3.28 or newer, Python 3.9
-or newer, and a C11 compiler. The release matrix covers Ubuntu 24.04 on
-x86-64 and macOS 15 on ARM64. The normal compiler targets the host.
+Still links against LLVM 21 and uses its Clang toolchain to build Whisky
+programs. A release binary needs a compatible LLVM shared library and a
+host linker. A source build also needs CMake 3.28 or newer, Python 3.9 or
+newer, and a C11/C++ toolchain. The release workflow targets Ubuntu 24.04
+on x86-64 and macOS 15 on ARM64.
 
-## Set up the toolchain
+## Build from source
 
-On macOS, install the Xcode Command Line Tools and put Homebrew LLVM first
-on your path. Build the compiler and sanitized test binaries with Apple Clang.
+On macOS, install the Xcode Command Line Tools and Homebrew LLVM. Use the
+Apple C compiler for the host build and LLVM 21 tools for Whisky output.
 
 ```sh
 xcode-select --install
@@ -16,30 +18,13 @@ export PATH="$(brew --prefix llvm@21)/bin:$PATH"
 export CC=/usr/bin/clang
 ```
 
-On Ubuntu 24.04, configure the LLVM 21 APT source for Noble, then install
-the toolchain. These commands follow the repository and signing-key
-configuration in [the CI setup script](scripts/ci/setup_toolchain.sh).
+On Ubuntu 24.04, use the LLVM 21 packages for Noble. The project CI configures
+the signed LLVM package source and installs the compiler, headers, tools,
+sanitizer runtime, and linker. [CI toolchain setup](scripts/ci/setup_toolchain.sh)
 
-```sh
-sudo apt-get update
-sudo apt-get install ca-certificates curl gnupg cmake ninja-build python3
-llvm_setup_dir="$(mktemp -d)"
-curl --fail --location https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_setup_dir/llvm.key"
-gpg --batch --dearmor -o "$llvm_setup_dir/llvm.gpg" "$llvm_setup_dir/llvm.key"
-sudo install -m 644 "$llvm_setup_dir/llvm.gpg" /usr/share/keyrings/still-llvm.gpg
-printf '%s\n' 'deb [signed-by=/usr/share/keyrings/still-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' \
-  | sudo tee /etc/apt/sources.list.d/still-llvm.list
-sudo apt-get update
-sudo apt-get install clang-21 llvm-21-dev llvm-21-tools libclang-rt-21-dev lld-21
-export PATH="/usr/lib/llvm-21/bin:$PATH"
-export CC=clang
-```
-
-Check that `llvm-config --version` starts with `21.`. The build looks for
-Clang in the bin directory reported by `llvm-config`. The installed
-compiler also uses tools on `PATH` to link native programs.
-
-## Build and install
+Confirm `llvm-config --version` starts with `21.`. CMake uses its bin
+directory to find Clang. Keep the host linker tools on `PATH` for native
+Whisky builds.
 
 ```sh
 git clone --recurse-submodules https://github.com/Dizabanik/still.git still
@@ -51,39 +36,39 @@ cmake --install build-cmake --prefix "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Run `git submodule update --init --recursive` if an existing checkout is
-missing `timbr/timbr.c`. The attached release source archive includes timbr.
+In an existing checkout, run `git submodule update --init --recursive` if
+the vendored dependencies are missing. Set `-DBUILD_TESTING=OFF` for a
+compiler-only build. Local builds specialize the compiler and embedded
+runtimes for the host CPU by default. Set `-DSTILL_NATIVE_CPU=OFF` when
+building a distributable compiler.
 
-Set `-DBUILD_TESTING=OFF` to build without the test targets. Local builds
-default to `-DSTILL_NATIVE_CPU=ON`. Set it to `OFF` if you are distributing
-the compiler to other CPUs of the same architecture. For a local Make build,
-`make all` uses `LLVM_CONFIG` to find LLVM and writes `./still`.
+CMake looks for LibTorch by default, including the installation advertised
+by the selected Python interpreter's `torch` package. Set
+`-DSTILL_WITH_TORCH=OFF` to skip it. [Tensor setup](docs/language-guide/tensors.md#enable-libtorch)
 
-## Use a release archive
+## Install a release
 
-Get the archive for your platform and its checksum from
-[GitHub Releases](https://github.com/Dizabanik/still/releases). Verify the
-checksum from the download directory with `sha256sum --check <file>.sha256`
-on Linux or `shasum -a 256 --check <file>.sha256` on macOS. Extract the archive
-and add its `bin/` directory to `PATH`. `BUILD.json` records the build host,
-toolchain and source revisions.
+Download the archive for your platform and its checksum from
+[GitHub Releases](https://github.com/Dizabanik/still/releases). Use
+`sha256sum --check <file>.sha256` on Linux or
+`shasum -a 256 --check <file>.sha256` on macOS. Unpack the archive and
+add its `bin/` directory to `PATH`. `BUILD.json` records the software
+and source revisions used for the build.
 
-Binary releases require a compatible LLVM 21 shared library and a host
-linker toolchain. The installed compiler records the LLVM library directory
-from its build. If the archive cannot find that library on your machine,
-build from source against your LLVM installation.
+If the binary cannot load its LLVM 21 shared library, build Still against
+your local LLVM installation. Linking Whisky programs also needs the host
+linker toolchain.
 
 ## Tests and verification tools
 
-You can build Still and compile a program with `still program.wky`
-without installing Lean. Contract checks and artifact checks have their own
-[tool requirements](docs/compiler-and-toolchain/verification.md).
-For the test suite, put LLVM `FileCheck` and Z3 on `PATH`. Rust is used by comparison
-benchmarks. Some verification suites use additional tools listed in
-[the verification tool manifest](scripts/verify_tools.lock).
+Put LLVM `FileCheck` and Z3 on `PATH` to run the compiler suites.
 
 ```sh
 ctest --test-dir build-cmake --output-on-failure --parallel 2
 ```
 
-[Write your first MIR program](docs/getting-started/hello-world.md).
+A plain program can build without Lean. Contract proofs, certificate
+checking, and Lean workflows have different tool requirements.
+[Verification tools](docs/compiler-and-toolchain/verification.md#choose-a-proof-mode)
+
+[Build your first program](docs/getting-started/hello-world.md).

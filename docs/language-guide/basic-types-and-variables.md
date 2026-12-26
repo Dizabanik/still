@@ -1,58 +1,57 @@
 # Bindings and types
 
-Write a type before the name when you want to specify it. Use `let` with an
-initializer to infer the type. Both forms give the binding a fixed type.
+The type of a binding is fixed when you declare it. In this example,
+the storage for `flags` is exactly one byte. The type of `name` follows
+from the string initializer.
 
 ```wky
-i32 count = 0;
-let name = "Whisky";
-let first = 2, second = first + 3;
+u8 flags = 0b1100_0000;
+auto name = "Whisky";
+auto first = 2, second = first + 3;
 const i64 LIMIT = 64;
 ```
 
-Ordinary bindings can be reassigned. Comma-separated declarations initialize
-left to right. `const` protects a binding and any inline fields or array
-elements it contains. For access through a reference or slice, use the
-access mode that matches the operation.
-[Parameter access modes](../compiler-and-toolchain/mir.md#choose-parameter-access)
+`second` can refer to `first` because declarations on the same line
+initialize from left to right. Ordinary bindings can be reassigned.
+`const` prevents reassignment and protects inline fields and elements.
+An [access mode](../compiler-and-toolchain/mir.md#choose-parameter-access)
+controls writes through a borrow.
 
-## Scalars and literals
-
-| Type | Examples |
+| Type | Literals and uses |
 | --- | --- |
-| Signed integers `i8`, `i16`, `i32`, `i64` | `-42`, `1_000_000`. `int` is an alias for `i32`. |
-| Unsigned integers `u8`, `u16`, `u32`, `u64` | `u8 mask = 0b1100_0000;` |
-| Floating point `f16`, `bf16`, `f32`, `f64` | `1.5f16`, `1.25bf16`, `0.25f32`, `2.5e-2` |
-| `bool` | `true`, `false` |
-| `char` | `'a'`, `'\n'`, `'\0'` |
-| `str` | `"hello"`. Holds an address and a byte length. |
+| `i8`, `i16`, `i32`, `i64` | Signed integers such as `-42`. `int` is an alias for `i32`. |
+| `u8`, `u16`, `u32`, `u64` | Unsigned integers for bytes, masks and nonnegative quantities |
+| `f16`, `bf16`, `f32`, `f64` | Examples include `1.5f16`, `1.25bf16`, `0.25f32` and `2.5e-2`. Unsuffixed floating-point literals infer `f64`. |
+| `bool` | `true` and `false` |
+| `char` | Character literals such as `'a'`, `'\n'` and `'\0'` |
+| `str` | Address and byte length, as in `"hello"` |
 
-Unsuffixed floating-point literals infer `f64`. Integers can be decimal,
-hexadecimal (`0x`), binary (`0b`), or octal (`0o`). Use `alias NewName =
-ExistingType;` to name an existing type. Write comments with `//`.
+Integer literals support decimal, hexadecimal (`0x`), binary (`0b`), octal
+(`0o`) and digit separators. Use `alias Id = u64;` to give an existing type
+another name. Use `//` for line comments.
 
-## Arithmetic and conversions
+## Overflow and conversion
 
-Signed addition, subtraction and multiplication check for overflow. Unsigned
-arithmetic wraps at its type's width. Invalid integer division and shift counts
-can trap. Use `wrap_add`, `wrap_sub` and `wrap_mul` when you want explicit
-wrapping. The corresponding `sat_*` operations clamp to the type's range.
+When a signed sum exceeds its type's range, the ordinary addition traps.
+Subtraction and multiplication have the same rule. Unsigned arithmetic
+wraps at the type's width. In code such as a ring counter you can make
+wraparound explicit with `wrap_add` or its subtraction and multiplication
+variants. The `sat_*` operations clamp to the type's limits. Division and
+shifts have their own validity checks.
 
-Still accepts numeric conversions in assignments, calls and other typed
-contexts. A cast such as `(i32)value` makes the target explicit and retains
-the compiler's checked conversion rules. Use a named conversion such as
-`lossy_u8(value)` when you mean to discard information. Floating-point
-reassociation, contraction and finite-only assumptions have separate
-[function attributes](functions-and-operators.md#attributes).
+The compiler can convert numbers at typed boundaries such as assignments
+and calls. A cast such as `(i32)value` selects the target and retains
+checked conversion rules. Use a named conversion such as `lossy_u8(value)`
+when discarding information is intended. [Floating-point attributes](functions-and-operators.md#attributes)
 
 ## Derived bindings
 
-`orbit name := expression;` gives a name to a read-only expression that runs
-each time you read it. Its dependencies resolve in the scope where you
-declared it. An explicit type goes before the name.
+A normal initializer runs once. Suppose `next` should always be one
+more than the current `count`. An `orbit` binding evaluates the expression
+on each read, using the names in scope at the declaration.
 
 ```wky
-fn i32 main() {
+pub fn i32 main() {
     i32 count = 2;
     orbit i32 next := count + 1;
     println("{next}");
@@ -62,5 +61,28 @@ fn i32 main() {
 }
 ```
 
-This prints `3` and then `11`. Orbit expressions must be free of side effects
-and can call functions whose purity Still has verified.
+The two reads print `3` and `11`. Orbit expressions cannot have side
+effects. Calls in them need verified purity.
+
+## Refinement types
+
+If several APIs require a positive price, each can take a `Price`.
+The predicate is then checked when a price enters the type, and callers
+can pass the checked value between those APIs.
+
+```wky
+type Price = u64 where it > 0;
+
+@no_abort
+pub fn u64 raw_price(Price price)
+    ensures result > 0
+{
+    return price;
+}
+```
+
+`it` is the candidate value. A checked construction or conversion into
+`Price` must satisfy the predicate. The verifier can use it inside
+`raw_price`. At sites that require a runtime refinement check, a failed
+predicate traps. Use a [typed result](typed-errors.md) when invalid input
+should be handled by the caller.

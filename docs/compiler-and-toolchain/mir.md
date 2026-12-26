@@ -1,113 +1,77 @@
-# Build and inspect MIR
+# Ownership in MIR
 
-Still compiles Whisky through typed MIR by default. MIR instructions make
-calls, branches and accesses to parts of a value explicit. The verifier
-uses that information to track owners and the storage behind borrowed views.
-The regular native build lowers verified MIR to LLVM 21.
-
-## Check and build a program
-
-Save this as `sum.wky`.
-
-```wky
-pub fn main() -> i32 {
-    vec(i32) numbers = vec_new();
-    vec_push(numbers, 20);
-    vec_push(numbers, 22);
-    return numbers[0] + numbers[1];
-}
-```
-
-```sh
-still --check sum.wky
-still -O2 sum.wky -o sum
-./sum
-echo $?
-```
-
-The last command prints `42`. Still computes cleanup for every scope exit,
-including the vector's drop on return. A normal build runs the MIR verifier
-and checks applicable source contracts before emitting native code.
-[Contract checking](verification.md)
-
-## Inspect a stage of compilation
-
-| Command | Result |
-| --- | --- |
-| `still --check sum.wky` | Check the normal build through lowering without writing normal build outputs or linking. |
-| `still --check-mir sum.wky` | Verify MIR ownership, origins and structural rules without LLVM emission. |
-| `still --check-mir --emit-mir sum.wky` | Print MIR and its module digest, and run the MIR verifier. |
-| `still --emit-mir-ir sum.ll sum.wky` | Verify MIR and emit LLVM IR without linking. |
-| `still --emit-mir-obj sum.o sum.wky` | Verify MIR and write a native object without linking. |
-| `still --verify-contracts --check sum.wky` | Explicitly request source-contract checking alongside the normal build checks. |
-
-`--build-mir` is a compatibility spelling for requesting a MIR build.
-`--emit-mir` alone prints before solver checks and drop elaboration.
-Pair it with `--check-mir` when reviewing ownership and lifetimes. Add
-`--verify-contracts` to explicit MIR artifact commands when you want the
-source contracts checked as well. Formatting and symbol queries stop at
-the frontend. Proof and object checks on existing artifacts have their own
-entry points. [Command-line reference](cli-reference.md) · [Artifact checks](verification.md#check-existing-artifacts)
+MIR describes calls and accesses to storage after types and generic
+instances have been resolved. This is where Still checks a move on one
+branch against a use after the branches join, or follows a borrow through
+a call into a field. The drop pass subsequently inserts cleanup on scope
+exits before LLVM lowers the code.
 
 ## Choose parameter access
 
-| Declaration | When to use it |
-| --- | --- |
-| `[]u8 bytes`, `ref<Item> item` | Inspect existing storage. Views are read-only by default and read-only borrows may alias. |
-| `mut i32 count`, `mut []u8 bytes` | Update the caller's value or buffer. Call with `mut` and keep conflicting accesses disjoint. |
-| `take owner<u8> bytes` | Transfer cleanup responsibility to the callee. Call with `take bytes` or an explicit move where required. |
-| `out i32 count` | Initialize a caller slot. The callee must write it on every normal return. A fault return may leave it uninitialized. |
+The type in a parameter tells you what the value contains. Its access
+mode tells you what the function may do with the caller's storage.
 
-Use `with (mut value as borrowed) { ... }` when you need a scoped
-mutable reborrow. The original access is suspended inside that scope.
-Use `with (mut array.pair(i, j) as pair) { ... }` for the supported
-two-element borrow. A proof of absence of traps for that operation needs
-evidence that the indices differ.
+| Declaration | What happens at a call |
+| --- | --- |
+| `[]u8 bytes`, `ref<Item> item` | Borrow for reading. Read-only borrows may alias. |
+| `mut i32 count`, `mut []u8 bytes` | Borrow for writing. The caller passes `mut` and conflicting accesses must be disjoint. |
+| `take owner<u8> bytes` | Transfer ownership. The caller passes `take bytes` or an explicit move. |
+| `out i32 count` | Provide a slot the function initializes on normal return. A fault may leave it uninitialized. |
+
+`with (mut value as borrowed) { ... }` reborrows the value for a block.
+The original access is suspended while the reborrow is active. For two
+array elements, `with (mut array.pair(i, j) as pair) { ... }` can borrow
+the pair. A proof that the operation cannot trap must account for both
+bounds and the possibility that `i == j`.
 
 ## Declare where a view comes from
 
-A view's origin is the backing storage it depends on. A returned view
-can borrow from an input, and Still can infer the source when it has one
-eligible input. Write `from(...)` when several inputs are eligible.
+A result view may refer to a parameter after the function has returned.
+The origin in `from(left)` tells the caller which of two inputs to keep
+alive.
 
 ```wky
-fn first([]u8 left, []u8 right) -> []u8 from(left) {
+fn []u8 first([]u8 left, []u8 right) from(left) {
     return left;
 }
 ```
 
-Write `holds` when an output can retain a borrow after the call. A
-`view struct` can hold read-only views alongside copyable data.
+Returning the same view in a record is also possible. Suppose records
+are appended to an output vector each time a parser finds a token.
 
 ```wky
 view struct TokenView {
     []u8 text;
 }
 
-fn collect([]u8 source, mut vec(TokenView) output holds(source)) -> void {
+fn void collect([]u8 source, mut vec<TokenView> output holds(source)) {
     vec_push(output, TokenView{text: read_view(source)});
 }
 ```
 
-The equivalent clause after the return type is
-`holds(output <- source)`. Keep `source` live through the last use of
-the retained token. The check follows the token through the vector and
-across calls. Moving or releasing its backing owner while the borrow is
-live is an error. [Ownership and storage](../language-guide/memory-and-errors.md)
+`holds(output <- source)` after the parameter list is another spelling of
+the same dependency. A caller that reads the stored text needs the
+original source alive at that read. Growing or dropping an owner can
+invalidate a live borrow, including one nested in an aggregate. MIR checks
+these interactions even if the storage and its last use are in different
+functions.
 
-## Follow an interface call in MIR
+## Reading MIR
 
-The frontend resolves `impl Type : Interface` and specializes bounded
-generics with concrete types and associated types. MIR sees direct calls
-to concrete methods. Use `--check-mir --emit-mir` on the bounded generic
-example to follow the call from the specialized function to its
-implementation. Parameter access, borrow origins and cleanup are checked
-on that path just as they are for inherent methods.
-[Static interface example](../language-guide/generics.md#generic-functions-and-bounds)
+`still --check-mir --emit-mir source.wky` prints the representation used
+for the ownership check. For a bounded generic call, the file can show
+which concrete specialization was chosen. For a borrow failure, look
+for the projected storage path and the call or move that affects it.
+The printed digest identifies the module.
 
-## Choose an output for further review
+| Command | Stage |
+| --- | --- |
+| `still --emit-mir source.wky` | Print canonical MIR before solver checks and drop elaboration. |
+| `still --check-mir source.wky` | Check MIR without LLVM emission. |
+| `still --check source.wky` | Run regular checks, applicable contracts and lowering without linking. |
+| `still --emit-mir-ir program.ll source.wky` | Emit LLVM IR from verified MIR. |
+| `still --emit-mir-obj program.o source.wky` | Emit a native object without linking. |
 
-Emit LLVM IR to inspect the lowering and checks for a native build.
-Emit an object and run `--asm-gate` when you need instruction-level
-evidence, such as a stack budget or a scan for traps.
-[Review safety and proof evidence](reviewing-safety.md)
+Use `--verify-contracts` with the explicit artifact commands when
+examining how a source proof affects code generation.
+[Contract facts in lowering](verification.md#follow-facts-into-code-generation)
