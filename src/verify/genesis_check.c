@@ -243,7 +243,7 @@ static void print_genesis_card(FILE *out, const MirFunc *fn, const char *mode_la
         fprintf(out, "║ Stubs refuted:   %-51s ║\n", sbuf);
     }
     if (multi_stratum_ok >= 0)
-        fprintf(out, "║ Ok strata:       %s                                          ║\n",
+        fprintf(out, "║ ok strata:       %s                                          ║\n",
                 multi_stratum_ok ? ">= 3 distinct" : "< 3 (small)  ");
     fprintf(out, "╚══════════════════════════════════════════════════════════════════════╝\n");
 }
@@ -522,7 +522,7 @@ static WkyGenesisStatus verify_genesis_func(Arena *arena, const MirModule *mod,
         multi_stratum_ok = (zs == WKY_Z3_SAT) ? 1 : 0;
         if (!multi_stratum_ok) {
             snprintf(err_buf, err_cap,
-                     "%s: @unique_mod(OkEq) has fewer than 3 distinct Ok inputs (rejecting partial Err laundering)",
+                     "%s: @unique_mod(OkEq) has fewer than 3 distinct ok inputs (rejecting partial err laundering)",
                      fn->name);
             return WKY_GENESIS_REJECTED;
         }

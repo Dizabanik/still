@@ -331,8 +331,8 @@ pub fn<T> i64 std_algo_lower_bound([]T values, T key) {
     return std_algo_lower_bound_by(values, key, std_ascending<T>{});
 }
 
-pub enum AlgoErr {
-    ScratchTooSmall
+pub enum algo_err {
+    scratch_too_small
 }
 
 @noalloc
@@ -365,14 +365,14 @@ pub fn<T> option<i64> std_algo_binary_search([]T values, T key) {
 
 // Stable merge sort using caller-supplied scratch storage (zero heap allocations).
 // Disjointness between `mut []T values` and `mut []T scratch` is enforced by ownership.
-// If `scratch.len < values.len`, returns Err(AlgoErr.ScratchTooSmall) leaving `values` untouched.
+// If `scratch.len < values.len`, returns err(algo_err.scratch_too_small) leaving `values` untouched.
 @noalloc
-pub fn<T, C> result<i32, AlgoErr> std_algo_mergesort_with_scratch_by(
+pub fn<T, C> result<i32, algo_err> std_algo_mergesort_with_scratch_by(
     mut []T values, mut []T scratch, C order
 ) {
     std_require_copyable_elements(values);
     i64 length = values.len;
-    if (scratch.len < (u64)length) { return err(AlgoErr.ScratchTooSmall); }
+    if (scratch.len < (u64)length) { return err(algo_err.scratch_too_small); }
     if (length <= 24) {
         std_algo_insert_range(mut values, 0, length, order);
         return ok(0);
@@ -405,7 +405,7 @@ pub fn<T, C> result<i32, AlgoErr> std_algo_mergesort_with_scratch_by(
 }
 
 @noalloc
-pub fn<T> result<i32, AlgoErr> std_algo_mergesort_with_scratch(
+pub fn<T> result<i32, algo_err> std_algo_mergesort_with_scratch(
     mut []T values, mut []T scratch
 ) {
     return std_algo_mergesort_with_scratch_by(mut values, mut scratch, std_ascending<T>{});

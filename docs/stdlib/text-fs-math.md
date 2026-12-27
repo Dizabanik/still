@@ -5,21 +5,57 @@ or write into a caller-supplied buffer. The choice matters if you want to
 retain the result or avoid an allocation.
 [Library import and link rules](README.md#source-imports-and-native-libraries)
 
-## Bytes and UTF-8
+## Strings
 
-An owned byte buffer may contain data in any encoding. `Utf8String`
-adds the invariant that its bytes are valid UTF-8, which makes scalar
-iteration and indexing by a byte boundary meaningful. Both types own
-their buffers. Their length is in bytes and assumes no terminator.
+`str` is a borrowed byte view. Import `std.text` for `string`, which
+owns valid UTF-8 and can grow as you append to it. `as_str()` borrows the
+bytes without copying. A `byte_buf` owns bytes in any encoding.
+
+```wky
+import std.text;
+
+fn result<string, text_err> label(str record) {
+    i64 count = try(parse_i64(trim(record)));
+    return format("items={}", count);
+}
+
+pub fn i32 main() {
+    match label(" 42 ") {
+        ok(text) => { println(text.as_str()); },
+        err(_) => { return 1; },
+    }
+    return 0;
+}
+```
+
+`format` accepts strings, booleans, characters and numbers. Use `{}`
+for a value, `{:x}` for a nonnegative integer in hexadecimal, and
+`{{` or `}}` for literal braces. Generate a dynamic argument list
+with `format_value(value)` and pass the resulting `[]format_arg`
+as the second argument. An invalid pattern or argument count returns
+`text_err.invalid_format`.
+
+Use `find(text, needle)` for the byte offset of the first match, or
+`none` if the needle is absent. `split(text, separator)` returns
+borrowed fields in a vector and preserves empty fields. An empty
+separator yields the whole input as one field. `trim(text)` borrows
+the range after removing Unicode whitespace from both ends.
+
+`parse_i64`, `parse_u64` and `parse_f64` read a whole decimal
+value. Call `trim` first when the input may include whitespace.
+Floating-point parsing accepts a decimal point and an optional exponent
+and uses a decimal point independently of the process locale.
+
+## UTF-8 and C strings
 
 | Operation | Use |
 | --- | --- |
 | `is_valid_utf8(raw)` | Validate a borrowed byte slice without constructing an owner. |
-| `utf8_from_bytes(raw)`, `utf8_from_buf(raw, n)` | Copy and validate an entire slice or its first `n` bytes. |
+| `string.from_str(raw)`, `utf8_from_buf(raw, n)` | Copy and validate an entire slice or its first `n` bytes. |
 | `utf8_byte_len(text)`, `utf8_codepoint_count(text)` | Count bytes or Unicode scalar values. |
 | `utf8_codepoint_at_byte(text, index)` | Read a scalar at a byte boundary. A continuation-byte index is an error. |
-| `utf8_concat(a, b)` | Allocate a concatenated string. Handle `TextErr.AllocFailed`. |
-| `utf8_to_cstr(text)` | Allocate a `ByteBuf` whose length includes the terminator. Embedded NUL is an error. |
+| `utf8_concat(a, b)` | Allocate a concatenated string. Handle `text_err.alloc_failed`. |
+| `utf8_to_cstr(text)` | Allocate a `byte_buf` whose length includes the terminator. Embedded NUL is an error. |
 
 The unsafe `utf8_from_owner(raw, n)` and `utf8_from_cstr(ptr, max_len)`
 require a readable extent. For the C-string form, ensure there is a readable
@@ -36,12 +72,12 @@ needs to distinguish a path, relative path and single file name.
 `file_read_bytes(path, max_bytes)` checks the size of a seekable file
 before allocating. Use `file_read_utf8` when the result must be valid
 text. `file_write_bytes` truncates an existing file and writes exactly
-the supplied bytes, including embedded NUL. Handle `FsErr` at the call
+the supplied bytes, including embedded NUL. Handle `fs_err` at the call
 site.
 
 For an API that should operate under an explicit directory, use
-[`std/fs_cap.wky`](../../lib/std/fs_cap.wky). Open a `ReadDir` or
-`WriteDir`, then use a relative path with operations such as
+[`std/fs_cap.wky`](../../lib/std/fs_cap.wky). Open a `read_dir` or
+`write_dir`, then use a relative path with operations such as
 `read_dir_read_bytes` or `write_dir_write_atomic`. Check the result
 and close or transfer the handle when done. Link `wky_fs_posix`.
 [File fixtures](../../scripts/test_phase9_io_fs_json.py)
@@ -49,7 +85,7 @@ and close or transfer the handle when done. Link `wky_fs_posix`.
 ## JSON
 
 Use [`std/json.wky`](../../lib/std/json.wky) to parse bytes into an
-owned `JsonDoc`. Use `json_parse_max_depth` when input nesting needs a
+owned `json_doc`. Use `json_parse_max_depth` when input nesting needs a
 specific limit. Look up a node with `json_get_field(doc, object_id, key)`,
 then convert it using `json_as_i64`, `json_as_utf8` or another typed
 accessor. Each operation returns a typed result. To serialize into memory
@@ -63,7 +99,7 @@ the call. The program below prints `8080`.
 ```wky
 import "lib/std/json.wky";
 
-fn result<u16, JsonErr> port_from_json([]u8 source) {
+fn result<u16, json_err> port_from_json([]u8 source) {
     auto doc = try(json_parse(source));
     auto node = try(json_get_field(doc, doc.root, "port"));
     return json_as_u16(doc, node);
@@ -71,8 +107,8 @@ fn result<u16, JsonErr> port_from_json([]u8 source) {
 
 pub fn i32 main() {
     match port_from_json("{\"port\":8080}") {
-        Ok(port) => { println("{port}"); },
-        Err(_) => { return 1; },
+        ok(port) => { println("{port}"); },
+        err(_) => { return 1; },
     }
     return 0;
 }
@@ -80,12 +116,12 @@ pub fn i32 main() {
 
 ## Complex numbers and matrices
 
-`Complex32` and `Complex64` are C-layout records with `re` and `im`
+`complex32` and `complex64` are C-layout records with `re` and `im`
 fields. Use the `c32_*` and `c64_*` functions for complex arithmetic.
 
 Use `matmul_into(mut c, c_rows, c_cols, a, a_rows, a_cols, b, b_rows, b_cols)`
 to multiply row-major `f64` buffers into a preallocated output. The
-function checks shapes and extents before writing. Success is `Ok(0)`.
+function checks shapes and extents before writing. Success is `ok(0)`.
 The inputs may borrow the same storage. The output must be disjoint from
 them. This API avoids allocating a matrix for the result.
 [Math module](../../lib/std/math.wky)

@@ -22,7 +22,7 @@ pub fn i32 account_withdraw(mut Account a, i32 amount) {
     a.log[old_tx] = amount;
     a.tx_count = old_tx + 1;
     if (a.balance < amount) {
-        return Err(1);
+        return err(1);
     }
     a.balance = old_bal - amount;
     return 0;

@@ -29,6 +29,54 @@ static ASTNode *parser_make_call_node(Parser *p, int line, const char *fn_name, 
 	return call;
 }
 
+void parser_pack_format_args(Parser *p, ASTNode *call) {
+    if (call->type != NODE_CALL || !call->data.call.callee ||
+        call->data.call.callee->type != NODE_VAR_REF ||
+        strcmp(call->data.call.callee->data.var_ref.name, "format"))
+        return;
+    ASTNode *pattern = call->data.call.args;
+    if (!pattern || !pattern->next) return;
+    ASTNode *declaration = parser_find_decl(p, "format");
+    if (!declaration || !declaration->module_name || strcmp(declaration->module_name, "std.text"))
+        return;
+    Type *element = parser_find_struct_type_by_name(p, "format_arg");
+    if (!element) return;
+    ASTNode *arg = pattern->next;
+    Type *actual = parser_deduce_node_type(p, arg);
+    if (!arg->next && actual && (actual->kind == TYPE_ARRAY || actual->kind == TYPE_SLICE ||
+        actual->kind == TYPE_VEC) && actual->inner && actual->inner->kind == TYPE_STRUCT &&
+        actual->inner->name && !strcmp(actual->inner->name, "format_arg"))
+        return;
+
+    ASTNode *array = arena_alloc(p->arena, sizeof(*array));
+    array->type = NODE_STRUCT_LITERAL;
+    array->line = pattern->line;
+    array->column = arg->column;
+    array->module_name = p->cur_module;
+    Type *array_type = arena_alloc(p->arena, sizeof(*array_type));
+    array_type->kind = TYPE_ARRAY;
+    array_type->inner = element;
+    array->data_type = array_type;
+    StructInitItem **tail = &array->data.struct_lit.items;
+    while (arg) {
+        ASTNode *next = arg->next;
+        arg->next = NULL;
+        if (arg->has_arg_label || arg->arg_mode) {
+            parser_report_error_code(p, STILL_E_TYPE, "format values are positional and borrowed for the call");
+            return;
+        }
+        StructInitItem *item = arena_alloc(p->arena, sizeof(*item));
+        item->value = parser_make_call_node(p, arg->line, "format_value", arg);
+        item->value->data_type = element;
+        item->value->data.call.compiler_generated = 0;
+        *tail = item;
+        tail = &item->next;
+        ++array_type->array_len;
+        arg = next;
+    }
+    pattern->next = array;
+}
+
 static ASTNode *parser_make_str_lit_node(Parser *p, int line, const char *s) {
 	ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
 	n->type = NODE_STRING_LIT;

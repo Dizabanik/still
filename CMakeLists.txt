@@ -40,7 +40,8 @@ set(IO_HEADER ${CMAKE_BINARY_DIR}/generated/wky_runtime_bc.h)
 set(STD_HEADER ${CMAKE_BINARY_DIR}/generated/wky_stdlib.h)
 set(STD_EMBED_SOURCES
     lib/std/vec.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky
-    lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky)
+    lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky
+    lib/core/fmt.wky lib/std/text.wky lib/std/sync.wky)
 add_custom_command(OUTPUT ${STD_HEADER}
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_whisky.py
         ${STD_HEADER} ${STD_EMBED_SOURCES}
@@ -197,7 +198,7 @@ install(TARGETS wky_col_alloc wky_fs_posix wky_sys_posix wky_net_posix wky_concu
 file(RELATIVE_PATH WKY_COLLECTIONS_LIB_FROM_BIN "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
 target_compile_definitions(still PRIVATE
     WKY_COLLECTIONS_LIB_FROM_BIN="${WKY_COLLECTIONS_LIB_FROM_BIN}")
-add_dependencies(still wky_kama wky_absl)
+add_dependencies(still wky_kama wky_absl wky_concurrency)
 
 option(STILL_WITH_TORCH "Build optional LibTorch C ABI runtime library (wky_torch)" ON)
 set(WKY_TORCH_AVAILABLE 0)
@@ -343,7 +344,7 @@ target_compile_options(still_debug PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS} -g -O0
 target_compile_definitions(still_debug PRIVATE STILL_DEBUG=1 STILL_VERSION="${STILL_VERSION}")
 target_compile_definitions(still_debug PRIVATE
     WKY_COLLECTIONS_LIB_FROM_BIN="${WKY_COLLECTIONS_LIB_FROM_BIN}")
-add_dependencies(still_debug wky_kama wky_absl)
+add_dependencies(still_debug wky_kama wky_absl wky_concurrency)
 target_link_libraries(still_debug PRIVATE ${LLVM_LIBS} m)
 set_target_properties(still_debug PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}")
 

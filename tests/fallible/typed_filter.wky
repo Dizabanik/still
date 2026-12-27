@@ -2,8 +2,8 @@ struct Error { i64 code; }
 fn result<i64,Error> fail() { return err(Error{code:17}); }
 fn main() {
     match fail() {
-        Ok(v) => { println("unexpected {v}"); }
-        Err(e) => { println("{e.code}"); }
+        ok(v) => { println("unexpected {v}"); }
+        err(e) => { println("{e.code}"); }
     }
     return 0;
 }

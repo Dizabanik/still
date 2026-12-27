@@ -375,8 +375,8 @@ fn read(bool pass) -> result<i32, i32> {
     return ok(values[0]);
 }
 pub fn entry() -> i32 {
-    auto a = match read(true) { Ok(number) => number, Err(code) => -code };
-    auto b = match read(false) { Ok(number) => number, Err(code) => -code };
+    auto a = match read(true) { ok(number) => number, err(code) => -code };
+    auto b = match read(false) { ok(number) => number, err(code) => -code };
     return a - b;
 }
 """,
@@ -398,8 +398,8 @@ fn read(bool pass) -> option<i32> {
     return some(values[0]);
 }
 pub fn entry() -> i32 {
-    auto a = match read(true) { Some(number) => number, None => -1 };
-    auto b = match read(false) { Some(number) => number, None => -1 };
+    auto a = match read(true) { some(number) => number, none => -1 };
+    auto b = match read(false) { some(number) => number, none => -1 };
     return a - b;
 }
 """,
@@ -420,7 +420,7 @@ fn relay() -> result<i64, owner<i64>> {
     return ok(try(fail()));
 }
 pub fn entry() -> i32 {
-    return match relay() { Ok(_) => 1, Err(error) => (i32)error[0] };
+    return match relay() { ok(_) => 1, err(error) => (i32)error[0] };
 }
 """,
         expect_exit=19,
@@ -443,7 +443,7 @@ fn make() -> result<i64, i32> {{
     return ok(1);
 }}
 pub fn entry() -> i32 {{
-    return match make() {{ Ok(value) => (i32)value, Err(code) => code }};
+    return match make() {{ ok(value) => (i32)value, err(code) => code }};
 }}
 """,
             expect_exit=9,
@@ -765,16 +765,16 @@ pub fn i32 main() {
     b = reverse_big(b);
     if (b.data[0] != (u8)((5 + 4095 * 3) & 255) || b.data[4095] != 5 || b.tag != 543) { return 3; }
 
-    // result<Big4K, i32> Ok and Err
+    // result<Big4K, i32> ok and err
     result<Big4K, i32> rok = try_big(9, false);
     match rok {
-        Ok(x) => { if (x.tag != 942 || x.data[0] != 9) { return 4; } }
-        Err(_) => { return 5; }
+        ok(x) => { if (x.tag != 942 || x.data[0] != 9) { return 4; } }
+        err(_) => { return 5; }
     }
     result<Big4K, i32> rerr = try_big(9, true);
     match rerr {
-        Ok(_) => { return 6; }
-        Err(c) => { if (c != 77) { return 7; } }
+        ok(_) => { return 6; }
+        err(c) => { if (c != 77) { return 7; } }
     }
 
     // 2 KB struct return
@@ -901,14 +901,14 @@ int main(void) {
 
     # Zero-heap stack BufReader benchmark (4 KB buffer returned by value under @noalloc)
     stack_br = """
-pub struct StackBufReader {
+pub struct stack_buf_reader {
     [4096]u8 buf;
     u64 pos;
     u64 len;
 }
 @noalloc
-pub fn StackBufReader sbr_new(u8 fill) {
-    StackBufReader r = {0};
+pub fn stack_buf_reader sbr_new(u8 fill) {
+    stack_buf_reader r = {0};
     for (u64 i = 0; i < 4096; i += 1) { r.buf[i] = fill; }
     r.len = 4096;
     return r;
@@ -916,7 +916,7 @@ pub fn StackBufReader sbr_new(u8 fill) {
 pub fn i32 main() {
     u64 acc = 0;
     for (u64 k = 0; k < 200; k += 1) {
-        StackBufReader r = sbr_new((u8)(k & 31));
+        stack_buf_reader r = sbr_new((u8)(k & 31));
         acc += (u64)r.buf[0] + (u64)r.buf[4095];
     }
     return acc > 0 ? 0 : 1;
@@ -925,8 +925,8 @@ pub fn i32 main() {
     t0 = _time.monotonic()
     compile_and_run("sret_stack_bufreader", stack_br, opt="-O2", expect_exit=0)
     br_elapsed = _time.monotonic() - t0
-    assert br_elapsed < 3.0, f"stack BufReader -O2 took {br_elapsed:.2f}s"
-    print(f"  sret stack BufReader (4KB @noalloc, -O2): PASS in {br_elapsed:.3f}s")
+    assert br_elapsed < 3.0, f"stack buf_reader -O2 took {br_elapsed:.2f}s"
+    print(f"  sret stack buf_reader (4KB @noalloc, -O2): PASS in {br_elapsed:.3f}s")
 
     print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset, sret >64B)")
 

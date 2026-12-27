@@ -25,10 +25,15 @@ uint64_t wky_arc_strong_count(const WkyAtomicArc *arc);
 void wky_arc_release(WkyAtomicArc *arc);
 
 /* --- 2. Bounded OS-Thread MPMC Channel (moves origin == empty values) --- */
+typedef struct WkyChanWaitLink WkyChanWaitLink;
 typedef struct WkyChan {
     _Alignas(64) pthread_mutex_t mu;
     pthread_cond_t not_empty;
     pthread_cond_t not_full;
+    _Atomic size_t references;
+    void *allocation;
+    void *ring_allocation;
+    size_t ring_bytes;
     uint8_t *ring;
     size_t elem_size;
     size_t capacity;
@@ -36,6 +41,8 @@ typedef struct WkyChan {
     size_t tail;
     size_t count;
     int closed;
+    WkyArcDropFn drop_elem;
+    WkyChanWaitLink *selectors;
 } WkyChan;
 
 typedef enum {
@@ -43,18 +50,28 @@ typedef enum {
     WKY_CHAN_CLOSED    = 1,
     WKY_CHAN_FULL      = 2,
     WKY_CHAN_EMPTY     = 3,
-    WKY_CHAN_CANCELLED = 4
+    WKY_CHAN_CANCELLED = 4,
+    WKY_CHAN_TIMEOUT   = 5,
+    WKY_CHAN_OOM       = 6
 } WkyChanStatus;
 
 typedef struct WkyTaskScope WkyTaskScope;
 
 WkyChan *wky_chan_create(size_t capacity, size_t elem_size, WkyFault *fault_out);
+WkyChan *wky_chan_create_owned(size_t capacity, size_t elem_size, size_t alignment,
+                               WkyArcDropFn drop_elem);
+WkyChan *wky_chan_share(WkyChan *ch);
 WkyChanStatus wky_chan_send(WkyChan *ch, const void *elem);
 WkyChanStatus wky_chan_send_ctx(WkyChan *ch, const void *elem, WkyTaskScope *scope);
 WkyChanStatus wky_chan_try_send(WkyChan *ch, const void *elem);
 WkyChanStatus wky_chan_recv(WkyChan *ch, void *out_elem);
 WkyChanStatus wky_chan_recv_ctx(WkyChan *ch, void *out_elem, WkyTaskScope *scope);
 WkyChanStatus wky_chan_try_recv(WkyChan *ch, void *out_elem);
+uint64_t wky_chan_deadline_after(uint64_t nanos);
+WkyChanStatus wky_chan_send_move(WkyChan *ch, void *elem, uint64_t deadline, int try_only);
+WkyChanStatus wky_chan_recv_until(WkyChan *ch, void *out_elem, uint64_t deadline, int try_only);
+WkyChanStatus wky_chan_select_recv(WkyChan *const *channels, size_t count,
+                                  void *out_elem, uint64_t deadline, size_t *selected);
 void wky_chan_close(WkyChan *ch);
 void wky_chan_wake_all(WkyChan *ch);
 void wky_chan_destroy(WkyChan *ch);

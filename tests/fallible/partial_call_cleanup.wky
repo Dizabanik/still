@@ -2,5 +2,5 @@ enum Pair { Value(owner<i64>,i64), Empty }
 fn result<i64,i32> fail() { return err(5); }
 fn result<i64,i32> make() { Pair p=Pair.Value(own(1),try(fail())); return ok(1); }
 // Allocation counts are checked by partial_call_cleanup in mir-codegen.
-fn main() { println("{match make() { Ok(v)=>v, Err(e)=>-(i64)e }}"); return 0; }
+fn main() { println("{match make() { ok(v)=>v, err(e)=>-(i64)e }}"); return 0; }
 

@@ -14,8 +14,8 @@ fn result<i32, i32> inner() {
 
 fn result<i32, i32> outer() {
     match inner() {
-        Ok(_) => {}
-        Err(code) => { println("f3: inner caught {code}"); }
+        ok(_) => {}
+        err(code) => { println("f3: inner caught {code}"); }
     }
     println("f3: back in outer try");
     return ok(0);
@@ -28,25 +28,25 @@ fn result<i32, i32> fails_after_cleanup() {
 
 fn i32 main() {
     match succeeds() {
-        Ok(_) => {}
-        Err(code) => { println("f1: caught {code}"); }
+        ok(_) => {}
+        err(code) => { println("f1: caught {code}"); }
     }
     println("f1: done");
 
     match fails() {
-        Ok(_) => { println("f2: unreachable"); }
-        Err(code) => { println("f2: caught {code}"); }
+        ok(_) => { println("f2: unreachable"); }
+        err(code) => { println("f2: caught {code}"); }
     }
     println("f2: done");
 
     match outer() {
-        Ok(_) => {}
-        Err(code) => { println("f3: outer caught {code}"); }
+        ok(_) => {}
+        err(code) => { println("f3: outer caught {code}"); }
     }
 
     match fails_after_cleanup() {
-        Ok(_) => {}
-        Err(code) => { println("f5: caught {code}"); }
+        ok(_) => {}
+        err(code) => { println("f5: caught {code}"); }
     }
     return 0;
 }

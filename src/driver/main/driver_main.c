@@ -5,7 +5,7 @@
 #include <mach-o/dyld.h>
 #endif
 
-static int collection_link_dir(char flag[PATH_MAX + 2]) {
+static int runtime_link_dir(const char *library, char flag[PATH_MAX + 2]) {
 	char executable[PATH_MAX];
 #ifdef __APPLE__
 	uint32_t size = sizeof(executable);
@@ -21,7 +21,7 @@ static int collection_link_dir(char flag[PATH_MAX + 2]) {
 	if (!slash) return 0;
 	*slash = '\0';
 	char archive[PATH_MAX];
-	int n = snprintf(archive, sizeof(archive), "%s/libwky_col_alloc.a", path);
+	int n = snprintf(archive, sizeof(archive), "%s/%s", path, library);
 	if (n > 0 && (size_t)n < sizeof(archive) && access(archive, R_OK) == 0) {
 		snprintf(flag, PATH_MAX + 2, "-L%s", path);
 		return 1;
@@ -1395,7 +1395,7 @@ int main(int argc, char **argv) {
 	}
 
 	const char *link_obj = obj_for_compiler ? obj_for_compiler : "output.o";
-	char *eff_flags[argc + 8];
+	char *eff_flags[argc + 10];
 	int eff_flag_count = link_flag_count;
 	for (int fi = 0; fi < link_flag_count; ++fi) eff_flags[fi] = link_flags[fi];
 	char torch_L[512], torch_rpath[512];
@@ -1420,13 +1420,28 @@ int main(int argc, char **argv) {
 	int uses_ordered_index = mir_find_func(mir, "wky_std_ordered_index_new") != NULL;
 	if (!archive && (uses_hash_index || uses_ordered_index ||
 	                 mir_find_func(mir, "wky_std_float_key"))) {
-		if (collection_link_dir(collections_L)) eff_flags[eff_flag_count++] = collections_L;
+		if (runtime_link_dir("libwky_col_alloc.a", collections_L)) eff_flags[eff_flag_count++] = collections_L;
 		if (uses_hash_index) eff_flags[eff_flag_count++] = "-lwky_kama";
 		if (uses_ordered_index) {
 			eff_flags[eff_flag_count++] = "-lwky_absl";
 			link_cxx = 1;
 		}
 		eff_flags[eff_flag_count++] = "-lwky_col_alloc";
+	}
+#endif
+#ifdef WKY_COLLECTIONS_LIB_FROM_BIN
+	char concurrency_L[PATH_MAX + 2];
+#endif
+#if defined(WKY_COLLECTIONS_LIB_FROM_BIN) || defined(WKY_CONCURRENCY_BUILD_DIR)
+	if (!archive && (mir_find_func(mir, "wky_chan_select_recv") ||
+	                 mir_find_func(mir, "wky_mutex_new") ||
+	                 mir_find_func(mir, "wky_mutex_destroy"))) {
+#ifdef WKY_COLLECTIONS_LIB_FROM_BIN
+		if (runtime_link_dir("libwky_concurrency.a", concurrency_L)) eff_flags[eff_flag_count++] = concurrency_L;
+#else
+		eff_flags[eff_flag_count++] = "-L" WKY_CONCURRENCY_BUILD_DIR;
+#endif
+		eff_flags[eff_flag_count++] = "-lwky_concurrency";
 	}
 #endif
 	int rc = archive ? archive_object(link_obj,out_name) :

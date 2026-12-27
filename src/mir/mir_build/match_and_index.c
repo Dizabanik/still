@@ -47,10 +47,10 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
         uint32_t bcnt = 0;
         for (ASTNode *b = a->data.match_arm.bindings; b; b = b->next) bcnt++;
         if (is_opt) {
-            int idx = (!strcmp(vn, "None")) ? 0 : (!strcmp(vn, "Some") ? 1 : -1);
+            int idx = (!strcmp(vn, "none")) ? 0 : (!strcmp(vn, "some") ? 1 : -1);
             if (idx < 0) {
                 char msg[192];
-                snprintf(msg, sizeof(msg), "invalid option match arm '%s' (expected Some or None)", vn ? vn : "?");
+                snprintf(msg, sizeof(msg), "invalid option match arm '%s' (expected some or none)", vn ? vn : "?");
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, aln, ctx->fn->name, msg);
                 return MIR_NO_LOCAL;
             }
@@ -67,10 +67,10 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
             }
             covered_opt[idx] = 1;
         } else if (is_res) {
-            int idx = (!strcmp(vn, "Err")) ? 0 : (!strcmp(vn, "Ok") ? 1 : -1);
+            int idx = (!strcmp(vn, "err")) ? 0 : (!strcmp(vn, "ok") ? 1 : -1);
             if (idx < 0) {
                 char msg[192];
-                snprintf(msg, sizeof(msg), "invalid result match arm '%s' (expected Ok or Err)", vn ? vn : "?");
+                snprintf(msg, sizeof(msg), "invalid result match arm '%s' (expected ok or err)", vn ? vn : "?");
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, aln, ctx->fn->name, msg);
                 return MIR_NO_LOCAL;
             }
@@ -123,12 +123,12 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
     if (!has_else) {
         if (is_opt && (!covered_opt[0] || !covered_opt[1])) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                   "non-exhaustive match on option<T>: cover both Some and None");
+                                   "non-exhaustive match on option<T>: cover both some and none");
             return MIR_NO_LOCAL;
         }
         if (is_res && (!covered_opt[0] || !covered_opt[1])) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                   "non-exhaustive match on result<T, E>: cover both Ok and Err");
+                                   "non-exhaustive match on result<T, E>: cover both ok and err");
             return MIR_NO_LOCAL;
         }
         if (en) {
@@ -178,10 +178,10 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
         int64_t arm_tag = 0;
         uint32_t vidx = 0;
         if (is_opt) {
-            arm_tag = !strcmp(arm->data.match_arm.variant_name, "Some") ? 1 : 0;
+            arm_tag = !strcmp(arm->data.match_arm.variant_name, "some") ? 1 : 0;
             vidx = (uint32_t)arm_tag;
         } else if (is_res) {
-            arm_tag = !strcmp(arm->data.match_arm.variant_name, "Ok") ? 1 : 0;
+            arm_tag = !strcmp(arm->data.match_arm.variant_name, "ok") ? 1 : 0;
             vidx = (uint32_t)arm_tag;
         } else {
             for (uint32_t i = 0; i < en->variant_count; ++i) {

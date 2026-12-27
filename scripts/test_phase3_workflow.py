@@ -176,7 +176,7 @@ pub fn i32 outcome_demo(mut i32 st, bool fail)
 {
     errdefer { st = st - 1; }
     st = st + 1;
-    if (fail) { return Err(1); }
+    if (fail) { return err(1); }
     return 0;
 }
 

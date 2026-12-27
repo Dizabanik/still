@@ -163,7 +163,7 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
                                "legacy `drip` coroutine functions have been removed; use structured functions or OS-thread concurrency");
         return NULL;
     }
-    if (fname && (!strcmp(fname, "Err") || !strcmp(fname, "Fault") || !strcmp(fname, "fault"))) {
+    if (fname && (!strcmp(fname, "err") || !strcmp(fname, "fault"))) {
         char msg[192];
         snprintf(msg, sizeof(msg),
                  "cannot define user function '%s': reserved built-in fault/error constructor", fname);
@@ -491,6 +491,36 @@ static void lower_function_body(BuildMod *bm, OverloadEntry *oe, MirDiagList *di
     bm->mod->cur_build_file = prev_file;
 }
 
+static void synthesize_mutex_destructor(BuildMod *bm, MirStruct *s, MirDiagList *diags) {
+    MirModule *m = bm->mod;
+    Arena *arena = bm->arena;
+    const char prefix[] = "__wky_drop_";
+    size_t size = sizeof(prefix) + strlen(s->name);
+    char *name = arena_alloc(arena, size);
+    snprintf(name, size, "%s%s", prefix, s->name);
+    MirType *void_type = mir_type_prim(m, MIR_TY_VOID);
+    MirFunc *fn = mir_add_func(m, name, void_type, s->line);
+    MirType *self_type = mir_type_struct(m, s->name, 0);
+    uint32_t self = mir_add_local(m, fn, "self", self_type, 1, MIR_MODE_MUT, (int)s->line);
+    BuildCtx ctx = { .arena = arena, .bm = bm, .mod = m, .fn = fn, .diags = diags };
+    ctx.cur_bb = mir_add_block(m, fn, "entry");
+    MirType *pointer_type = s->fields[0].type;
+    uint32_t handle = new_temp(&ctx, pointer_type, s->line);
+    mir_emit(m, fn, ctx.cur_bb, (MirInst){
+        .op = MIR_OP_LOAD, .line = s->line, .dst_local = handle,
+        .has_src_path = 1, .src_path = mir_path_field(arena, mir_path_local(self), 0)
+    });
+    ensure_runtime_extern(&ctx, "wky_mutex_destroy", void_type, 1, &pointer_type, s->line);
+    MirCallArg *arg = arena_alloc(arena, sizeof(*arg));
+    *arg = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(handle) };
+    mir_emit(m, fn, ctx.cur_bb, (MirInst){
+        .op = MIR_OP_CALL, .line = s->line, .dst_local = MIR_NO_LOCAL,
+        .callee_name = "wky_mutex_destroy", .args = arg, .arg_count = 1
+    });
+    fn->blocks[ctx.cur_bb].term = (MirTerm){ .kind = MIR_TERM_RET, .line = s->line };
+    s->destructor = fn;
+}
+
 MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                               ASTNode *root, MirDiagList *diags) {
     MirModule *m = mir_module_new(arena, module_name);
@@ -740,6 +770,9 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
     }
 
     /* Pass 2b: link model inheritance + validate overrides, synthesize constructors and @kernel autodiff loops. */
+    for (MirStruct *s = m->structs; s; s = s->next)
+        if (s->field_count == 2 && !strncmp(s->name, "wky_mutex$$", 11))
+            synthesize_mutex_destructor(&bm, s, diags);
     torch_link_model_bases(&bm);
     for (TorchModelEntry *tm = bm.torch_models; tm; tm = tm->next)
         torch_synthesize_model_ctor(&bm, tm, diags);

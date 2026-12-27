@@ -1,21 +1,83 @@
 // SPDX-License-Identifier: Apache-2.0
 // Owned byte buffers, strictly validated UTF-8 text, and explicit C-string conversions.
 
-pub enum TextErr {
-    InvalidUtf8,
-    EmbeddedNul,
-    OutOfRange,
-    AllocFailed
+import core.fmt;
+
+extern "c" fn i32 wky_text_parse_f64(u8* input, u64 len, f64* value);
+extern "c" fn i32 wky_text_format_f64(u8* output, u64 capacity, f64 value);
+
+pub enum text_err {
+    invalid_utf8,
+    embedded_nul,
+    out_of_range,
+    alloc_failed,
+    invalid_number,
+    invalid_format
 }
 
-pub unique struct ByteBuf {
+pub unique struct byte_buf {
     pub owner<u8> data;
     pub i64 len;
 }
 
-pub unique struct Utf8String {
-    pub owner<u8> bytes;
-    pub i64 len;
+pub unique struct string {
+    vec<u8> storage;
+}
+
+impl string {
+    pub fn string new() {
+        vec<u8> bytes = vec_new();
+        return string{storage: move(bytes)};
+    }
+
+    pub fn result<string, text_err> from_str(str input) {
+        string text = string.new();
+        _ = try(text.append(input));
+        return ok(move(text));
+    }
+
+    pub fn i64 len(self) { return self.storage.len; }
+
+    pub fn str as_str(self) from(self) { return read_view(self.storage); }
+
+    pub fn result<bool, text_err> append(self*, str input) {
+        if (!is_valid_utf8(input)) { return err(text_err.invalid_utf8); }
+        return text_append_bytes(mut self.storage, input);
+    }
+
+    pub fn result<byte_buf, text_err> to_bytes(self) {
+        return text_copy_bytes(self.as_str(), false);
+    }
+}
+
+fn result<bool, text_err> text_append_bytes(mut vec<u8> output, str bytes) {
+    if (bytes.len == 0) { return ok(true); }
+    i64 limit = 9223372036854775807;
+    if (bytes.len > limit - output.len) { return err(text_err.out_of_range); }
+    i64 need = output.len + bytes.len;
+    i64 capacity = vec_capacity(output);
+    if (need > capacity) {
+        i64 grown = capacity < 16 ? 16 : capacity;
+        if (grown <= limit / 2 && grown < need) { grown *= 2; }
+        if (grown < need) { grown = need; }
+        if (!vec_try_reserve(output, grown)) { return err(text_err.alloc_failed); }
+    }
+    for (i64 i = 0; i < bytes.len; i += 1) {
+        u8 byte = bytes[i];
+        vec_push(output, byte);
+    }
+    return ok(true);
+}
+
+fn result<byte_buf, text_err> text_copy_bytes(str input, bool nul_terminate) {
+    i64 n = input.len;
+    if (nul_terminate && n == 9223372036854775807) { return err(text_err.out_of_range); }
+    i64 len = n + (nul_terminate ? 1 : 0);
+    owner<u8> output = try_own((u64)(len > 0 ? len : 1));
+    if (!allocated(output)) { return err(text_err.alloc_failed); }
+    for (i64 i = 0; i < n; i += 1) { output[i] = input[i]; }
+    if (nul_terminate) { output[n] = 0; }
+    return ok(byte_buf{data: move(output), len: len});
 }
 
 pub fn bool is_valid_utf8([]u8 raw) {
@@ -54,152 +116,99 @@ pub fn bool is_valid_utf8([]u8 raw) {
     return true;
 }
 
-fn bool is_valid_utf8_owner(owner<u8> raw, i64 n) {
-    i64 i = 0;
-    while (i < n) {
-        u8 b0 = raw[i];
-        if (b0 < 128) {
-            i += 1;
-        } else if (b0 >= 194 && b0 <= 223) {
-            if (i + 1 >= n) { return false; }
-            u8 b1 = raw[i + 1];
-            if ((b1 & 192) != 128) { return false; }
-            i += 2;
-        } else if (b0 >= 224 && b0 <= 239) {
-            if (i + 2 >= n) { return false; }
-            u8 b1 = raw[i + 1];
-            u8 b2 = raw[i + 2];
-            if ((b1 & 192) != 128 || (b2 & 192) != 128) { return false; }
-            if (b0 == 224 && b1 < 160) { return false; }
-            if (b0 == 237 && b1 >= 160) { return false; }
-            i += 3;
-        } else if (b0 >= 240 && b0 <= 244) {
-            if (i + 3 >= n) { return false; }
-            u8 b1 = raw[i + 1];
-            u8 b2 = raw[i + 2];
-            u8 b3 = raw[i + 3];
-            if ((b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128) { return false; }
-            if (b0 == 240 && b1 < 144) { return false; }
-            if (b0 == 244 && b1 >= 144) { return false; }
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
+pub fn result<string, text_err> utf8_from_bytes(str raw) {
+    return string.from_str(raw);
 }
 
-pub fn result<Utf8String, TextErr> utf8_from_bytes([]u8 raw) {
-    if (!is_valid_utf8(raw)) { return err(TextErr.InvalidUtf8); }
-    i64 n = (i64)raw.len;
-    owner<u8> buf = try_own((u64)(n > 0 ? n : 1));
-    if (!allocated(buf)) { return err(TextErr.AllocFailed); }
-    for (i64 i = 0; i < n; i += 1) {
-        buf[i] = raw[i];
-    }
-    return ok(Utf8String{bytes: move(buf), len: n});
-}
-
-pub fn result<Utf8String, TextErr> utf8_from_buf([]u8 raw, i64 n) {
-    if (n < 0 || (u64)n > raw.len) { return err(TextErr.OutOfRange); }
+pub fn result<string, text_err> utf8_from_buf(str raw, i64 n) {
+    if (n < 0 || n > raw.len) { return err(text_err.out_of_range); }
     return utf8_from_bytes(raw[0..n]);
 }
 
-// The caller must supply the extent of the live allocation. MIR owners
-// carry an address, so this function cannot discover the buffer's length.
-pub unsafe fn result<Utf8String, TextErr> utf8_from_owner(owner<u8> raw, i64 n) {
-    if (n < 0 || !allocated(raw)) { return err(TextErr.OutOfRange); }
-    if (!is_valid_utf8_owner(raw, n)) { return err(TextErr.InvalidUtf8); }
-    owner<u8> buf = try_own((u64)(n > 0 ? n : 1));
-    if (!allocated(buf)) { return err(TextErr.AllocFailed); }
-    for (i64 i = 0; i < n; i += 1) {
-        buf[i] = raw[i];
-    }
-    return ok(Utf8String{bytes: move(buf), len: n});
+// The allocation must contain at least n live bytes.
+pub unsafe fn result<string, text_err> utf8_from_owner(owner<u8> raw, i64 n) {
+    return utf8_from_owner_range(raw, 0, n);
 }
 
-pub unsafe fn result<Utf8String, TextErr> utf8_from_cstr(u8* ptr, i64 max_len) {
-    if (ptr == 0 || max_len < 0) { return err(TextErr.OutOfRange); }
+// The allocation must contain every byte in the selected range.
+pub unsafe fn result<string, text_err> utf8_from_owner_range(owner<u8> raw, i64 start, i64 n) {
+    if (start < 0 || n < 0 || n > 9223372036854775807 - start || !allocated(raw)) { return err(text_err.out_of_range); }
+    vec<u8> bytes = vec_new();
+    if (!vec_try_reserve(bytes, n)) { return err(text_err.alloc_failed); }
+    for (i64 i = 0; i < n; i += 1) {
+        u8 byte = raw[start + i];
+        vec_push(bytes, byte);
+    }
+    if (!is_valid_utf8(read_view(bytes))) { return err(text_err.invalid_utf8); }
+    return ok(string{storage: move(bytes)});
+}
+
+// The pointer must be readable through the terminator or max_len + 1 bytes.
+pub unsafe fn result<string, text_err> utf8_from_cstr(u8* ptr, i64 max_len) {
+    if (ptr == 0 || max_len < 0) { return err(text_err.out_of_range); }
     i64 n = 0;
-    while (n < max_len && ptr[n] != 0) {
-        n += 1;
-    }
-    if (n == max_len && ptr[n] != 0) { return err(TextErr.OutOfRange); }
-    owner<u8> buf = try_own((u64)(n > 0 ? n : 1));
-    if (!allocated(buf)) { return err(TextErr.AllocFailed); }
-    for (i64 i = 0; i < n; i += 1) {
-        buf[i] = ptr[i];
-    }
-    if (!is_valid_utf8_owner(buf, n)) { return err(TextErr.InvalidUtf8); }
-    return ok(Utf8String{bytes: move(buf), len: n});
+    while (n < max_len && ptr[n] != 0) { n += 1; }
+    if (ptr[n] != 0) { return err(text_err.out_of_range); }
+    return utf8_from_bytes(ptr[0..n]);
 }
 
-pub fn i64 utf8_byte_len(Utf8String s) {
-    return s.len;
+pub fn i64 utf8_byte_len(string s) {
+    return s.len();
 }
 
-pub fn i64 utf8_codepoint_count(Utf8String s) {
+pub fn i64 utf8_codepoint_count(string s) {
     i64 count = 0;
-    for (i64 i = 0; i < s.len; i += 1) {
-        if ((s.bytes[i] & 192) != 128) {
+    for (i64 i = 0; i < s.len(); i += 1) {
+        if ((s.storage[i] & 192) != 128) {
             count += 1;
         }
     }
     return count;
 }
 
-pub fn result<i32, TextErr> utf8_codepoint_at_byte(Utf8String s, i64 idx) {
-    if (idx < 0 || idx >= s.len) { return err(TextErr.OutOfRange); }
-    u8 b0 = s.bytes[idx];
-    if ((b0 & 192) == 128) { return err(TextErr.InvalidUtf8); }
+pub fn result<i32, text_err> utf8_codepoint_at_byte(string s, i64 idx) {
+    if (idx < 0 || idx >= s.len()) { return err(text_err.out_of_range); }
+    u8 b0 = s.storage[idx];
+    if ((b0 & 192) == 128) { return err(text_err.invalid_utf8); }
     if (b0 < 128) { return ok((i32)b0); }
     if (b0 >= 194 && b0 <= 223) {
-        i32 cp = (((i32)(b0 & 31)) << 6) | ((i32)(s.bytes[idx + 1] & 63));
+        i32 cp = (((i32)(b0 & 31)) << 6) | ((i32)(s.storage[idx + 1] & 63));
         return ok(cp);
     }
     if (b0 >= 224 && b0 <= 239) {
         i32 cp = (((i32)(b0 & 15)) << 12)
-               | (((i32)(s.bytes[idx + 1] & 63)) << 6)
-               | ((i32)(s.bytes[idx + 2] & 63));
+               | (((i32)(s.storage[idx + 1] & 63)) << 6)
+               | ((i32)(s.storage[idx + 2] & 63));
         return ok(cp);
     }
     i32 cp = (((i32)(b0 & 7)) << 18)
-           | (((i32)(s.bytes[idx + 1] & 63)) << 12)
-           | (((i32)(s.bytes[idx + 2] & 63)) << 6)
-           | ((i32)(s.bytes[idx + 3] & 63));
+           | (((i32)(s.storage[idx + 1] & 63)) << 12)
+           | (((i32)(s.storage[idx + 2] & 63)) << 6)
+           | ((i32)(s.storage[idx + 3] & 63));
     return ok(cp);
 }
 
-pub fn result<ByteBuf, TextErr> utf8_to_cstr(Utf8String s) {
-    for (i64 i = 0; i < s.len; i += 1) {
-        if (s.bytes[i] == 0) { return err(TextErr.EmbeddedNul); }
+pub fn result<byte_buf, text_err> utf8_to_cstr(string s) {
+    str bytes = s.as_str();
+    for (i64 i = 0; i < bytes.len; i += 1) {
+        if (bytes[i] == 0) { return err(text_err.embedded_nul); }
     }
-    owner<u8> buf = try_own((u64)(s.len + 1));
-    if (!allocated(buf)) { return err(TextErr.AllocFailed); }
-    for (i64 i = 0; i < s.len; i += 1) {
-        buf[i] = s.bytes[i];
-    }
-    buf[s.len] = 0;
-    return ok(ByteBuf{data: move(buf), len: s.len + 1});
+    return text_copy_bytes(bytes, true);
 }
 
-pub fn result<Utf8String, TextErr> utf8_concat(Utf8String a, Utf8String b) {
-    i64 total = a.len + b.len;
-    owner<u8> buf = try_own((u64)(total > 0 ? total : 1));
-    if (!allocated(buf)) { return err(TextErr.AllocFailed); }
-    for (i64 i = 0; i < a.len; i += 1) {
-        buf[i] = a.bytes[i];
-    }
-    for (i64 j = 0; j < b.len; j += 1) {
-        buf[a.len + j] = b.bytes[j];
-    }
-    return ok(Utf8String{bytes: move(buf), len: total});
+pub fn result<string, text_err> utf8_concat(string a, string b) {
+    string output = string.new();
+    if (b.len() > 9223372036854775807 - a.len()) { return err(text_err.out_of_range); }
+    if (!vec_try_reserve(output.storage, a.len() + b.len())) { return err(text_err.alloc_failed); }
+    _ = try(text_append_bytes(mut output.storage, a.as_str()));
+    _ = try(text_append_bytes(mut output.storage, b.as_str()));
+    return ok(move(output));
 }
 
 // Zero-heap core UTF-8 operations over borrowed validated byte slices.
 @noalloc
-pub fn result<i64, TextErr> utf8_codepoint_count_bytes([]u8 raw) {
-    if (!is_valid_utf8(raw)) { return err(TextErr.InvalidUtf8); }
+pub fn result<i64, text_err> utf8_codepoint_count_bytes([]u8 raw) {
+    if (!is_valid_utf8(raw)) { return err(text_err.invalid_utf8); }
     i64 count = 0;
     for (u64 i = 0; i < raw.len; i += 1) {
         if ((raw[i] & 192) != 128) {
@@ -217,23 +226,23 @@ pub fn bool utf8_is_char_boundary([]u8 raw, i64 idx) {
 }
 
 @noalloc
-pub fn result<[]u8, TextErr> utf8_slice_checked([]u8 raw, i64 start, i64 end) from(raw) {
+pub fn result<[]u8, text_err> utf8_slice_checked([]u8 raw, i64 start, i64 end) from(raw) {
     if (start < 0 || end < start || (u64)end > raw.len) {
-        return err(TextErr.OutOfRange);
+        return err(text_err.out_of_range);
     }
     if (!utf8_is_char_boundary(raw, start) || !utf8_is_char_boundary(raw, end)) {
-        return err(TextErr.InvalidUtf8);
+        return err(text_err.invalid_utf8);
     }
     return ok(raw[start..end]);
 }
 
 @noalloc
-pub fn result<i64, TextErr> utf8_concat_into(mut []u8 dst, []u8 a, []u8 b) {
+pub fn result<i64, text_err> utf8_concat_into(mut []u8 dst, []u8 a, []u8 b) {
     if (!is_valid_utf8(a) || !is_valid_utf8(b)) {
-        return err(TextErr.InvalidUtf8);
+        return err(text_err.invalid_utf8);
     }
     if (a.len > dst.len || b.len > dst.len - a.len) {
-        return err(TextErr.OutOfRange);
+        return err(text_err.out_of_range);
     }
     for (u64 i = 0; i < a.len; i += 1) {
         dst[i] = a[i];
@@ -242,4 +251,246 @@ pub fn result<i64, TextErr> utf8_concat_into(mut []u8 dst, []u8 a, []u8 b) {
         dst[a.len + j] = b[j];
     }
     return ok((i64)(a.len + b.len));
+}
+
+fn i64 text_find_from(str text, str needle, i64 start) {
+    if (needle.len > text.len - start) { return -1; }
+    if (needle.len == 0) { return start; }
+    i64 last = text.len - needle.len;
+    for (i64 i = start; i <= last; i += 1) {
+        if (text[i] == needle[0] && (needle.len == 1 || text[i..i + needle.len] == needle)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+pub fn option<i64> find(str text, str needle) {
+    i64 offset = text_find_from(text, needle, 0);
+    if (offset < 0) { return none(); }
+    return some(offset);
+}
+
+pub fn result<vec<str>, text_err> split(str text, str separator) from(text) {
+    vec<str> fields = vec_new();
+    i64 start = 0;
+    for (;;) {
+        i64 at = separator.len == 0 ? -1 : text_find_from(text, separator, start);
+        i64 end = at < 0 ? text.len : at;
+        if (fields.len == vec_capacity(fields)) {
+            if (fields.len >= 9223372036854775807 / 2) { return err(text_err.out_of_range); }
+            i64 capacity = fields.len == 0 ? 8 : fields.len * 2;
+            if (!vec_try_reserve(fields, capacity)) { return err(text_err.alloc_failed); }
+        }
+        vec_push(fields, text[start..end]);
+        if (at < 0) { return ok(move(fields)); }
+        start = at + separator.len;
+    }
+}
+
+fn i64 whitespace_width(str text, i64 at, i64 end) {
+    u8 first = text[at];
+    if (first == 32 || (first >= 9 && first <= 13)) { return 1; }
+    if (first == 194 && end - at >= 2) {
+        u8 next = text[at + 1];
+        if (next == 133 || next == 160) { return 2; }
+    }
+    if (end - at >= 3 && first >= 225 && first <= 227) {
+        u8 middle = text[at + 1];
+        u8 last = text[at + 2];
+        if ((first == 225 && middle == 154 && last == 128) ||
+            (first == 226 && middle == 128 && ((last >= 128 && last <= 138) || last == 168 || last == 169 || last == 175)) ||
+            (first == 226 && middle == 129 && last == 159) ||
+            (first == 227 && middle == 128 && last == 128)) {
+            return 3;
+        }
+    }
+    return 0;
+}
+
+pub fn str trim(str text) from(text) {
+    i64 start = 0;
+    i64 end = text.len;
+    while (start < end) {
+        i64 width = whitespace_width(text, start, end);
+        if (width == 0) { break; }
+        start += width;
+    }
+    while (end > start) {
+        i64 tail = end - 1;
+        while (tail > start && end - tail < 3 && (text[tail] & 192) == 128) { tail -= 1; }
+        if (whitespace_width(text, tail, end) != end - tail) { break; }
+        end = tail;
+    }
+    return text[start..end];
+}
+
+fn result<u64, text_err> parse_decimal(str text, i64 start, u64 limit) {
+    if (start == text.len) { return err(text_err.invalid_number); }
+    u64 value = 0;
+    for (i64 i = start; i < text.len; i += 1) {
+        u8 byte = text[i];
+        if (byte < 48 || byte > 57) { return err(text_err.invalid_number); }
+        u64 digit = (u64)(byte - 48);
+        if (value > (limit - digit) / 10) { return err(text_err.out_of_range); }
+        value = value * 10 + digit;
+    }
+    return ok(value);
+}
+
+pub fn result<u64, text_err> parse_u64(str text) {
+    i64 start = text.len > 0 && text[0] == 43 ? 1 : 0;
+    return parse_decimal(text, start, 18446744073709551615);
+}
+
+pub fn result<i64, text_err> parse_i64(str text) {
+    bool negative = text.len > 0 && text[0] == 45;
+    i64 start = text.len > 0 && (negative || text[0] == 43) ? 1 : 0;
+    u64 limit = negative ? 9223372036854775808 : 9223372036854775807;
+    u64 magnitude = try(parse_decimal(text, start, limit));
+    if (magnitude == 9223372036854775808) { return ok(-9223372036854775807 - 1); }
+    return ok(negative ? -(i64)magnitude : (i64)magnitude);
+}
+
+pub fn result<f64, text_err> parse_f64(str text) {
+    i64 n = text.len;
+    if (n == 0) { return err(text_err.invalid_number); }
+    i64 i = text[0] == 43 || text[0] == 45 ? 1 : 0;
+    i64 digits = 0;
+    while (i < n && text[i] >= 48 && text[i] <= 57) { digits += 1; i += 1; }
+    if (i < n && text[i] == 46) {
+        i += 1;
+        while (i < n && text[i] >= 48 && text[i] <= 57) { digits += 1; i += 1; }
+    }
+    if (digits == 0) { return err(text_err.invalid_number); }
+    if (i < n && (text[i] == 101 || text[i] == 69)) {
+        i += 1;
+        if (i < n && (text[i] == 43 || text[i] == 45)) { i += 1; }
+        i64 exponent = i;
+        while (i < n && text[i] >= 48 && text[i] <= 57) { i += 1; }
+        if (exponent == i) { return err(text_err.invalid_number); }
+    }
+    if (i != n) { return err(text_err.invalid_number); }
+    f64 value = 0.0;
+    unsafe {
+        i32 status = wky_text_parse_f64(text.data, (u64)n, &value);
+        if (status == 1) { return err(text_err.invalid_number); }
+        if (status == 2) { return err(text_err.alloc_failed); }
+        if (status == 3) { return err(text_err.out_of_range); }
+    }
+    return ok(value);
+}
+
+enum format_kind { text, signed, unsigned, floating, boolean, character }
+
+pub view struct format_arg {
+    format_kind kind;
+    str text;
+    i64 signed_number;
+    u64 unsigned_number;
+    f64 float_number;
+}
+
+pub fn format_arg format_value(str value) from(value) {
+    return format_arg{kind: format_kind.text, text: value};
+}
+
+pub fn format_arg format_value(string value) from(value) {
+    return format_value(value.as_str());
+}
+
+pub fn format_arg format_value(i64 value) {
+    return format_arg{kind: format_kind.signed, signed_number: value};
+}
+
+pub fn format_arg format_value(u64 value) {
+    return format_arg{kind: format_kind.unsigned, unsigned_number: value};
+}
+
+pub fn format_arg format_value(f64 value) {
+    return format_arg{kind: format_kind.floating, float_number: value};
+}
+
+pub fn format_arg format_value(bool value) {
+    return format_arg{kind: format_kind.boolean, unsigned_number: value ? 1 : 0};
+}
+
+pub fn format_arg format_value(char value) {
+    return format_arg{kind: format_kind.character, unsigned_number: (u64)value};
+}
+
+pub fn format_arg format_value(i8 value) { return format_value((i64)value); }
+pub fn format_arg format_value(i16 value) { return format_value((i64)value); }
+pub fn format_arg format_value(i32 value) { return format_value((i64)value); }
+pub fn format_arg format_value(u8 value) { return format_value((u64)value); }
+pub fn format_arg format_value(u16 value) { return format_value((u64)value); }
+pub fn format_arg format_value(u32 value) { return format_value((u64)value); }
+pub fn format_arg format_value(f16 value) { return format_value((f64)value); }
+pub fn format_arg format_value(bf16 value) { return format_value((f64)value); }
+pub fn format_arg format_value(f32 value) { return format_value((f64)value); }
+
+fn result<bool, text_err> append_format_arg(mut vec<u8> output, format_arg value, bool hex) {
+    [32]u8 scratch = {0};
+    fmt_writer writer = fmt_writer_init();
+    if (hex) {
+        if (value.kind != format_kind.unsigned && value.kind != format_kind.signed) {
+            return err(text_err.invalid_format);
+        }
+        u64 number = value.unsigned_number;
+        if (value.kind == format_kind.signed) {
+            if (value.signed_number < 0) { return err(text_err.invalid_format); }
+            number = (u64)value.signed_number;
+        }
+        fmt_write_hex_u64(mut writer, mut scratch, number);
+    } else {
+        match value.kind {
+            format_kind.text => { return text_append_bytes(mut output, value.text); },
+            format_kind.signed => { fmt_write_i64(mut writer, mut scratch, value.signed_number); },
+            format_kind.unsigned => { fmt_write_u64(mut writer, mut scratch, value.unsigned_number); },
+            format_kind.boolean => { fmt_write_bool(mut writer, mut scratch, value.unsigned_number != 0); },
+            format_kind.character => { fmt_write_byte(mut writer, mut scratch, (u8)value.unsigned_number); },
+            format_kind.floating => {
+                i32 n = 0;
+                unsafe { n = wky_text_format_f64(&scratch[0], 32, value.float_number); }
+                if (n < 0) { return err(text_err.alloc_failed); }
+                if (n >= 32) { return err(text_err.out_of_range); }
+                writer.pos = (u64)n;
+            }
+        }
+    }
+    return text_append_bytes(mut output, scratch[0..(i64)writer.pos]);
+}
+
+pub fn result<string, text_err> format(str pattern, []format_arg arguments) {
+    string output = string.new();
+    i64 at = 0;
+    i64 arg = 0;
+    while (at < pattern.len) {
+        i64 run = at;
+        while (at < pattern.len && pattern[at] != 123 && pattern[at] != 125) { at += 1; }
+        _ = try(text_append_bytes(mut output.storage, pattern[run..at]));
+        if (at == pattern.len) { break; }
+        if (pattern.len - at >= 2 && pattern[at + 1] == pattern[at]) {
+            _ = try(text_append_bytes(mut output.storage, pattern[at..at + 1]));
+            at += 2;
+            continue;
+        }
+        if (pattern[at] != 123 || arg == arguments.len) { return err(text_err.invalid_format); }
+        bool hex = pattern.len - at >= 4 &&
+            pattern[at + 1] == 58 && pattern[at + 2] == 120 && pattern[at + 3] == 125;
+        if (!hex && (pattern.len - at < 2 || pattern[at + 1] != 125)) {
+            return err(text_err.invalid_format);
+        }
+        _ = try(append_format_arg(mut output.storage, arguments[arg], hex));
+        at += hex ? 4 : 2;
+        arg += 1;
+    }
+    if (arg != arguments.len) { return err(text_err.invalid_format); }
+    if (!is_valid_utf8(output.as_str())) { return err(text_err.invalid_utf8); }
+    return ok(move(output));
+}
+
+pub fn result<string, text_err> format(str pattern) {
+    [1]format_arg args = {format_value("")};
+    return format(pattern, args[0..0]);
 }

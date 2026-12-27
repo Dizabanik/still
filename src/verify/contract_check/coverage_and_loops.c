@@ -70,7 +70,7 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_CANCEL_CHECK,   "cancel_check",   WKY_COV_VERIFIED, "cooperative cancellation point (concurrency_check.c)", "havoc shared state; fresh opaque bool" },
     { MIR_OP_REQUEST_CANCEL, "request_cancel", WKY_COV_VERIFIED, "cooperative cancellation request (concurrency_check.c)", "havoc shared state" },
     { MIR_OP_CHAN_RECV,      "chan_recv",      WKY_COV_VERIFIED, "forbidden under lock / @total (concurrency_check.c)", "havoc shared state; fresh opaque u64" },
-    { MIR_OP_FREEZE,         "freeze",         WKY_COV_VERIFIED, "origin==empty & Send/freezable check (mir_origins)", "fresh immutable AtomicShared<T>" },
+    { MIR_OP_FREEZE,         "freeze",         WKY_COV_VERIFIED, "origin==empty & Send/freezable check (mir_origins)", "fresh immutable atomic_shared<T>" },
     { MIR_OP_SIMD_SPLAT,        "simd_splat",        WKY_COV_VERIFIED, "none", "splatted SIMD vector" },
     { MIR_OP_SIMD_IOTA,         "simd_iota",         WKY_COV_VERIFIED, "constant lane range (mir_build)", "iota SIMD vector" },
     { MIR_OP_SIMD_LOAD,         "simd_load",         WKY_COV_VERIFIED, "lane bounds check (simd_verify.c)", "loaded SIMD vector" },

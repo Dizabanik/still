@@ -3,7 +3,7 @@
 static int is_fn_clause_kw_prog(const char *s) {
 	if (!s) return 0;
 	return !strcmp(s, "requires") || !strcmp(s, "ensures") ||
-	       !strcmp(s, "Ok") || !strcmp(s, "Err");
+	       !strcmp(s, "ok") || !strcmp(s, "err");
 }
 
 ASTNode *parse_program(Parser *p) {
@@ -211,13 +211,13 @@ ASTNode *parse_program(Parser *p) {
 				} else if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_SEMICOLON &&
 				           !(p->cur.type == TOK_IDENTIFIER &&
 				             (!strcmp(p->cur.text, "requires") || !strcmp(p->cur.text, "ensures") ||
-				              !strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err")))) {
+				              !strcmp(p->cur.text, "ok") || !strcmp(p->cur.text, "err")))) {
 					ret_type = parser_type(p);
 				}
 			}
 			while (!p->had_error && p->cur.type == TOK_IDENTIFIER &&
 			       (!strcmp(p->cur.text, "requires") || !strcmp(p->cur.text, "ensures") ||
-			        !strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err"))) {
+			        !strcmp(p->cur.text, "ok") || !strcmp(p->cur.text, "err"))) {
 				const char *kw = p->cur.text;
 				parser_advance(p);
 				if (!strcmp(kw, "requires")) {
@@ -227,7 +227,7 @@ ASTNode *parse_program(Parser *p) {
 					char *raw = parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog);
 					ext_ens = (char *)parser_conjoin_expr(p->arena, ext_ens, raw);
 				} else if (p->cur.type == TOK_FAT_ARROW) {
-					int is_ok = !strcmp(kw, "Ok");
+					int is_ok = !strcmp(kw, "ok");
 					parser_advance(p);
 					char *raw = parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog);
 					if (is_ok) ext_ens_ok = (char *)parser_conjoin_expr(p->arena, ext_ens_ok, raw);
@@ -759,13 +759,13 @@ parse_soa_struct:;
 				char *er = NULL, *ee = NULL, *eok = NULL, *eerr = NULL;
 				while (!p->had_error && p->cur.type == TOK_IDENTIFIER &&
 				       (!strcmp(p->cur.text, "requires") || !strcmp(p->cur.text, "ensures") ||
-				        !strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err"))) {
+				        !strcmp(p->cur.text, "ok") || !strcmp(p->cur.text, "err"))) {
 					const char *kw = p->cur.text;
 					parser_advance(p);
 					if (!strcmp(kw, "requires")) er = (char *)parser_conjoin_expr(p->arena, er, parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog));
 					else if (!strcmp(kw, "ensures")) ee = (char *)parser_conjoin_expr(p->arena, ee, parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog));
 					else if (p->cur.type == TOK_FAT_ARROW) {
-						int is_ok = !strcmp(kw, "Ok");
+						int is_ok = !strcmp(kw, "ok");
 						parser_advance(p);
 						char *raw = parser_capture_bare_clause(p, 1, is_fn_clause_kw_prog);
 						if (is_ok) eok = (char *)parser_conjoin_expr(p->arena, eok, raw);

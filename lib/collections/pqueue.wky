@@ -21,7 +21,7 @@ impl<T> pqueue<T> {
     pub fn pqueue<T> new(u64 provider_id) {
         return pqueue<T>{buf: alloc_vec<T>.new(provider_id)};
     }
-    pub fn pqueue<T> new_in(mut AllocCtx ctx) from(ctx) {
+    pub fn pqueue<T> new_in(mut alloc_ctx ctx) from(ctx) {
         return pqueue<T>{buf: alloc_vec<T>.new(ctx.provider_id)};
     }
 }
@@ -30,22 +30,22 @@ pub fn<T> u64 pqueue_len(pqueue<T> pq) {
     return pq.buf.len;
 }
 
-pub fn<T> result<i32, AllocErr> pqueue_reserve(
-    mut pqueue<T> pq, u64 additional, mut CountingFailAdapter ad
+pub fn<T> result<i32, alloc_err> pqueue_reserve(
+    mut pqueue<T> pq, u64 additional, mut counting_fail_adapter ad
 ) {
     return alloc_vec_reserve(mut pq.buf, additional, mut ad);
 }
 
-pub fn<T> result<T, AllocErr> pqueue_peek(pqueue<T> pq) {
+pub fn<T> result<T, alloc_err> pqueue_peek(pqueue<T> pq) {
     return alloc_vec_get(pq.buf, 0);
 }
 
-pub fn<T, C> result<i32, AllocErr> pqueue_push_by(
-    mut pqueue<T> pq, T value, C order, mut CountingFailAdapter ad
+pub fn<T, C> result<i32, alloc_err> pqueue_push_by(
+    mut pqueue<T> pq, T value, C order, mut counting_fail_adapter ad
 ) {
     match alloc_vec_reserve(mut pq.buf, 1, mut ad) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     u64 idx = pq.buf.len;
     unsafe {
@@ -64,8 +64,8 @@ pub fn<T, C> result<i32, AllocErr> pqueue_push_by(
     return ok(0);
 }
 
-pub fn<T, C> result<T, AllocErr> pqueue_pop_by(mut pqueue<T> pq, C order) {
-    if (pq.buf.len == 0 || pq.buf.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+pub fn<T, C> result<T, alloc_err> pqueue_pop_by(mut pqueue<T> pq, C order) {
+    if (pq.buf.len == 0 || pq.buf.ptr_addr == 0) { return err(alloc_err.invalid_free); }
     unsafe {
         T* data = (T*)pq.buf.ptr_addr;
         T top = data[0];
@@ -89,30 +89,30 @@ pub fn<T, C> result<T, AllocErr> pqueue_pop_by(mut pqueue<T> pq, C order) {
     }
 }
 
-pub fn<T> result<i32, AllocErr> pqueue_push(
-    mut pqueue<T> pq, T value, mut CountingFailAdapter ad
+pub fn<T> result<i32, alloc_err> pqueue_push(
+    mut pqueue<T> pq, T value, mut counting_fail_adapter ad
 ) {
     return pqueue_push_by(mut pq, value, pq_min_order<T>{}, mut ad);
 }
 
-pub fn<T> result<T, AllocErr> pqueue_pop(mut pqueue<T> pq) {
+pub fn<T> result<T, alloc_err> pqueue_pop(mut pqueue<T> pq) {
     return pqueue_pop_by(mut pq, pq_min_order<T>{});
 }
 
-pub fn<T> void pqueue_destroy(take pqueue<T> pq, mut CountingFailAdapter ad) {
+pub fn<T> void pqueue_destroy(take pqueue<T> pq, mut counting_fail_adapter ad) {
     alloc_vec_destroy(take pq.buf, mut ad);
 }
 
-pub fn<T> pqueue<T> pqueue_new_in(mut AllocCtx ctx) from(ctx) {
+pub fn<T> pqueue<T> pqueue_new_in(mut alloc_ctx ctx) from(ctx) {
     return pqueue<T>{buf: alloc_vec_new_in<T>(mut ctx)};
 }
 
-pub fn<T> result<i32, AllocErr> pqueue_push_in(
-    mut pqueue<T> pq, T value, mut AllocCtx ctx
+pub fn<T> result<i32, alloc_err> pqueue_push_in(
+    mut pqueue<T> pq, T value, mut alloc_ctx ctx
 ) {
     match alloc_vec_reserve_in(mut pq.buf, 1, mut ctx) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     u64 idx = pq.buf.len;
     unsafe {
@@ -131,6 +131,6 @@ pub fn<T> result<i32, AllocErr> pqueue_push_in(
     return ok(0);
 }
 
-pub fn<T> void pqueue_destroy_in(take pqueue<T> pq, mut AllocCtx ctx) {
+pub fn<T> void pqueue_destroy_in(take pqueue<T> pq, mut alloc_ctx ctx) {
     alloc_vec_destroy_in(take pq.buf, mut ctx);
 }

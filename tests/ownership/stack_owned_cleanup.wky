@@ -20,7 +20,7 @@ fn main() {
         break;
     }
     println("loop {drops}");
-    auto failure = match fail() { Ok(n)=>n, Err(n)=>n };
+    auto failure = match fail() { ok(n)=>n, err(n)=>n };
     println("error {failure} {drops}");
     println("{early()}");
     Item item = make(17);

@@ -10,6 +10,6 @@ fn main() {
  { handle task=work(4); sip(task); Jobs value=Jobs.Task(move(task));
    match move(value) { Task(h)=>{ println("{sip(h)}"); }, Empty=>{} }
  }
- { println("{match consume(8) { Ok(value)=>value, Err(e)=>e }}"); }
+ { println("{match consume(8) { ok(value)=>value, err(e)=>e }}"); }
  println("{cleaned} {mem_metric(2)} {mem_metric(0)==mem_metric(1)}"); return 0;
 }

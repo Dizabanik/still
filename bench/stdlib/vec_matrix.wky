@@ -56,8 +56,8 @@ fn generic(C) i64 exercise(i64 count, i64 seed, bool reserve, i64 batches, C cod
         for (i64 i = count; i > 0; i -= 1) {
             let item = values.pop();
             match item {
-                Some(value) => { total = (total + i * codec.checksum(value)) & 2147483647; },
-                None => { return -1; },
+                some(value) => { total = (total + i * codec.checksum(value)) & 2147483647; },
+                none => { return -1; },
             }
         }
         if (!values.empty()) { return -1; }

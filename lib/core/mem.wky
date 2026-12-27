@@ -2,21 +2,21 @@
 // Whisky core.mem — zero-heap, zero-OS slice memory primitives.
 // Only plain bytewise-valid values (u8 slices); never duplicates owning handles or enums.
 
-pub enum MemErr {
-    OutOfRange,
-    Overlap
+pub enum mem_err {
+    out_of_range,
+    overlap
 }
 
 // Copy `count` bytes from `src[src_off..]` to `dst[dst_off..]`.
 // Disjointness between `mut []u8 dst` and read-only `[]u8 src` is statically guaranteed
 // by Whisky's ownership/origin rules (`noalias` vs `readonly`).
 @noalloc
-pub fn result<u64, MemErr> mem_copy(mut []u8 dst, u64 dst_off, []u8 src, u64 src_off, u64 count) {
+pub fn result<u64, mem_err> mem_copy(mut []u8 dst, u64 dst_off, []u8 src, u64 src_off, u64 count) {
     if (dst_off > dst.len || count > dst.len - dst_off) {
-        return err(MemErr.OutOfRange);
+        return err(mem_err.out_of_range);
     }
     if (src_off > src.len || count > src.len - src_off) {
-        return err(MemErr.OutOfRange);
+        return err(mem_err.out_of_range);
     }
     for (u64 i = 0; i < count; i += 1) {
         dst[dst_off + i] = src[src_off + i];
@@ -27,12 +27,12 @@ pub fn result<u64, MemErr> mem_copy(mut []u8 dst, u64 dst_off, []u8 src, u64 src
 // Copy `count` bytes within a single buffer, permitting arbitrary overlap.
 // Behaves identically to reading the entire source snapshot before writing dst.
 @noalloc
-pub fn result<u64, MemErr> mem_move(mut []u8 buf, u64 dst_off, u64 src_off, u64 count) {
+pub fn result<u64, mem_err> mem_move(mut []u8 buf, u64 dst_off, u64 src_off, u64 count) {
     if (dst_off > buf.len || count > buf.len - dst_off) {
-        return err(MemErr.OutOfRange);
+        return err(mem_err.out_of_range);
     }
     if (src_off > buf.len || count > buf.len - src_off) {
-        return err(MemErr.OutOfRange);
+        return err(mem_err.out_of_range);
     }
     if (count == 0 || dst_off == src_off) { return ok(count); }
     if (dst_off < src_off) {
@@ -50,9 +50,9 @@ pub fn result<u64, MemErr> mem_move(mut []u8 buf, u64 dst_off, u64 src_off, u64 
 }
 
 @noalloc
-pub fn result<u64, MemErr> mem_fill(mut []u8 dst, u64 dst_off, u64 count, u8 byte_val) {
+pub fn result<u64, mem_err> mem_fill(mut []u8 dst, u64 dst_off, u64 count, u8 byte_val) {
     if (dst_off > dst.len || count > dst.len - dst_off) {
-        return err(MemErr.OutOfRange);
+        return err(mem_err.out_of_range);
     }
     for (u64 i = 0; i < count; i += 1) {
         dst[dst_off + i] = byte_val;

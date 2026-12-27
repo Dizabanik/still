@@ -6,9 +6,10 @@ Whisky source modules, sometimes backed by a native archive.
 
 ## Source imports and native libraries
 
-`import std.vec;` and `import std.algo;` use embedded source modules.
-For the other modules below, import a path relative to the importing
-file. From a file in the repository root, for example, write
+`std.vec`, `std.algo`, `std.text`, `std.sync` and the generic
+collection modules use named imports. For a module shipped as source,
+import a path relative to the importing file. From a file in the
+repository root, for example, write
 `import "lib/std/json.wky";`. An installation places these files under
 `<prefix>/share/whisky/`.
 

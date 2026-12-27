@@ -2,5 +2,5 @@ struct Pair { owner<i64> first; i64 last; }
 fn result<i64,i32> fail() { return err(9); }
 fn result<i64,i32> make() { Pair p={first:own(1),last:try(fail())}; return ok(p.last); }
 // Allocation counts are checked by partial_literal_cleanup in mir-codegen.
-fn main() { println("{match make() { Ok(v)=>v, Err(e)=>-(i64)e }}"); return 0; }
+fn main() { println("{match make() { ok(v)=>v, err(e)=>-(i64)e }}"); return 0; }
 

@@ -2,6 +2,17 @@
 
 static ASTNode *parser_statement_inner(Parser *p, int stmt_line);
 
+static Type *parser_mutex_payload(Parser *p, Type *type) {
+    if (!type || type->kind != TYPE_STRUCT || !type->name || strncmp(type->name, "wky_mutex$$", 11))
+        return NULL;
+    for (int i = 0; i < p->struct_name_count; ++i) {
+        if (strcmp(type->name, p->struct_names[i])) continue;
+        ASTNode *handle = p->struct_nodes[i]->data.struct_decl.fields;
+        return handle && handle->next ? handle->next->data_type : NULL;
+    }
+    return NULL;
+}
+
 ASTNode *parser_block(Parser *p) {
 	int saved_declarations=p->decl_count;
 	parser_consume(p, TOK_LBRACE, "Expected '{'");
@@ -361,7 +372,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		parser_consume(p, TOK_RPAREN, "Expected ')' after lock clause");
 		int saved_decls = p->decl_count;
 		Type *ta = ma->data_type ? ma->data_type : parser_deduce_node_type(p, ma);
-		Type *dta = (ta && ta->kind == TYPE_STRUCT && ta->name) ? parser_find_field_type(p, ta, "data") : NULL;
+		Type *dta = parser_mutex_payload(p, ta);
 		ASTNode *da = arena_alloc(p->arena, sizeof(*da));
 		da->type = NODE_VAR_DECL; da->line = stmt_line; da->data.var_decl.name = ba;
 		da->data_type = dta ? dta : ta;
@@ -369,7 +380,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		p->decls[p->decl_count++] = (ParserDeclaration){ ba, da };
 		if (mb && bb) {
 			Type *tb = mb->data_type ? mb->data_type : parser_deduce_node_type(p, mb);
-			Type *dtb = (tb && tb->kind == TYPE_STRUCT && tb->name) ? parser_find_field_type(p, tb, "data") : NULL;
+			Type *dtb = parser_mutex_payload(p, tb);
 			ASTNode *db = arena_alloc(p->arena, sizeof(*db));
 			db->type = NODE_VAR_DECL; db->line = stmt_line; db->data.var_decl.name = bb;
 			db->data_type = dtb ? dtb : tb;
@@ -599,7 +610,7 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		if (parser_is_c_style_declaration(p))
 			filt->data.filter.err_type = parser_type(p);
 		filt->data.filter.err_var = p->cur.text;
-		parser_consume(p, TOK_IDENTIFIER, "Err var");
+		parser_consume(p, TOK_IDENTIFIER, "err var");
 		// Typed payload: `dregs (ParseErr e)`; a bare `(e)` uses i32.
 		if (p->cur.type == TOK_COLON) {
 			parser_report_declaration_style_error(p);

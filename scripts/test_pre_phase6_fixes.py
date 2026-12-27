@@ -168,12 +168,12 @@ def main():
         )
         expect_fail(
             td, "v2_bare_err_rej",
-            "fn i32 f(mut u32 x) requires x < 5 ensures_err x < 5 { x = 100; return Err(1); }\n",
+            "fn i32 f(mut u32 x) requires x < 5 ensures_err x < 5 { x = 100; return err(1); }\n",
             "ensures_err", strict=False,
         )
         expect_ok(
             td, "v2_bare_err_old",
-            "fn i32 f(mut u32 x) requires x < 5 ensures_err old(x) < 5 && x == 100 { x = 100; return Err(1); }\n",
+            "fn i32 f(mut u32 x) requires x < 5 ensures_err old(x) < 5 && x == 100 { x = 100; return err(1); }\n",
             strict=False,
         )
         expect_fail(
@@ -246,7 +246,7 @@ def main():
             "    u32 oldv = a[i];\n"
             "    errdefer { a[i] = oldv; }\n"
             "    a[i] = 99;\n"
-            "    return Err(1);\n"
+            "    return err(1);\n"
             "}\n",
             strict=False,
         )
@@ -254,7 +254,7 @@ def main():
             td, "arr17_rollback_bad",
             "@strong_fault_rollback fn i32 f(mut [17]u32 a, u64 i) requires i < 17 {\n"
             "    a[i] = 99;\n"
-            "    return Err(1);\n"
+            "    return err(1);\n"
             "}\n",
             "rollback", strict=False,
         )
@@ -513,22 +513,22 @@ def main():
             )
             run_c_caller_case(
                 td, "rt_struct_inv_ptr_ok",
-                "@inv(lo + len <= 10)\npub struct Span { u32 lo; u32 len; }\n"
-                "@no_abort pub fn u32 use_span(mut Span s) { [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10}; return arr[s.lo + s.len]; }\n",
+                "@inv(lo + len <= 10)\npub struct span { u32 lo; u32 len; }\n"
+                "@no_abort pub fn u32 use_span(mut span s) { [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10}; return arr[s.lo + s.len]; }\n",
                 '#include <stdio.h>\n#include <stdint.h>\n'
-                'typedef struct { uint32_t lo; uint32_t len; } Span;\n'
-                'extern uint32_t use_span(Span*);\n'
-                'int main(){ Span s = {3u, 5u}; printf("%u\\n", use_span(&s)); return 0; }\n',
+                'typedef struct { uint32_t lo; uint32_t len; } span;\n'
+                'extern uint32_t use_span(span*);\n'
+                'int main(){ span s = {3u, 5u}; printf("%u\\n", use_span(&s)); return 0; }\n',
                 opt, expect_stdout="8\n",
             )
             run_c_caller_case(
                 td, "rt_struct_inv_ptr_wrap",
-                "@inv(lo + len <= 10)\npub struct Span { u32 lo; u32 len; }\n"
-                "@no_abort pub fn u32 use_span(mut Span s) { [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10}; return arr[s.lo + s.len]; }\n",
+                "@inv(lo + len <= 10)\npub struct span { u32 lo; u32 len; }\n"
+                "@no_abort pub fn u32 use_span(mut span s) { [11]u32 arr = {0,1,2,3,4,5,6,7,8,9,10}; return arr[s.lo + s.len]; }\n",
                 '#include <stdint.h>\n'
-                'typedef struct { uint32_t lo; uint32_t len; } Span;\n'
-                'extern uint32_t use_span(Span*);\n'
-                'int main(){ Span s = {0xFFFFFFFFu, 1u}; return (int)use_span(&s); }\n',
+                'typedef struct { uint32_t lo; uint32_t len; } span;\n'
+                'extern uint32_t use_span(span*);\n'
+                'int main(){ span s = {0xFFFFFFFFu, 1u}; return (int)use_span(&s); }\n',
                 opt, expect_trap="struct invariant violated",
             )
             run_c_caller_case(
@@ -579,7 +579,7 @@ def main():
         expect_ok(
             td, "d3_return_ok_err",
             "fn i32 f(u32 x) requires x < 10 ensures_ok return == 0 ensures_err return == 1 {\n"
-            "    if (x == 0) { return Err(1); }\n"
+            "    if (x == 0) { return err(1); }\n"
             "    return 0;\n"
             "}\n",
             strict=False,

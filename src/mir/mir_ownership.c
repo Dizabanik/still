@@ -752,7 +752,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                              "`out` parameter `%s` is not definitely initialized on normal return (%s)",
                              fn->params[pi].name, reason);
                     mir_diag_add(diags, MIR_ERR_OWNERSHIP, t->line, fn->name, msg,
-                                 "assign to every `out` parameter before returning normally (or return an error/Fault)");
+                                 "assign to every `out` parameter before returning normally (or return an error/fault)");
                 }
             }
         }

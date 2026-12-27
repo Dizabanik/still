@@ -19,11 +19,11 @@ impl Ticket { @destroy fn void finish(self*) { drops += self.id; } }
 fn main() {
     vec<i64> values = std.vec.with_capacity(4);
     println("{values.empty()} {values.len()} {values.capacity()}");
-    println("{match values.pop() { Some(value) => value, None => -1 }}");
+    println("{match values.pop() { some(value) => value, none => -1 }}");
     values.push(65537);
     values.push(-7);
-    println("{match values.get(-1) { Some(value) => *value, None => 0 }}");
-    println("{match values.get(0) { Some(value) => *value, None => 0 }}");
+    println("{match values.get(-1) { some(value) => *value, none => 0 }}");
+    println("{match values.get(0) { some(value) => *value, none => 0 }}");
     println("{values.try_reserve(-1)} {values.try_reserve(9223372036854775807)} {values.capacity()}");
     values.reserve(9);
     println("{values.len()} {values.capacity()} {values[0]}");
@@ -37,7 +37,7 @@ fn main() {
         tickets.push(Ticket{id: 3});
         tickets.reserve(32);
         auto last = tickets.pop();
-        match move(last) { Some(value) => { release(value); }, None => {}, }
+        match move(last) { some(value) => { release(value); }, none => {}, }
     }
     println("{drops}");
     return 0;
@@ -154,8 +154,8 @@ fn result<bool, collection_err> check_associative() {
         return ok(false);
     }
     match jobs.get(JobKey{id: 0, label: 3}) {
-        Some(value) => { if (value.first != 7 || value.second != 8 || value.third != 9) { return ok(false); } },
-        None => { return ok(false); },
+        some(value) => { if (value.first != 7 || value.second != 8 || value.third != 9) { return ok(false); } },
+        none => { return ok(false); },
     }
     for (i32 i = -500; i < 0; i += 1) {
         if (!jobs.remove(JobKey{id: i, label: 0})) { return ok(false); }
@@ -169,8 +169,8 @@ fn result<bool, collection_err> check_associative() {
     i64 total = 0;
     while (true) {
         match try(jobs.next(mut cursor, mut scratch)) {
-            Some(value) => { total += value.first; },
-            None => { break; },
+            some(value) => { total += value.first; },
+            none => { break; },
         }
     }
     if (total != 499507) { return ok(false); }
@@ -183,12 +183,12 @@ fn result<bool, collection_err> check_associative() {
     if (!try(large.insert(first, 91)) || !try(large.insert(last, 103))) { return ok(false); }
     first.metadata[255] = 11;
     match large.get(first) {
-        Some(value) => { if (*value != 91) { return ok(false); } },
-        None => { return ok(false); },
+        some(value) => { if (*value != 91) { return ok(false); } },
+        none => { return ok(false); },
     }
     match large.get(last) {
-        Some(value) => { if (*value != 103) { return ok(false); } },
-        None => { return ok(false); },
+        some(value) => { if (*value != 103) { return ok(false); } },
+        none => { return ok(false); },
     }
     first.identity[127] = 11;
     if (large.contains(first) || large.len() != 2) { return ok(false); }
@@ -207,7 +207,7 @@ fn result<bool, collection_err> check_associative() {
     if (!set.contains(same[0..3]) || try(set.insert(same[0..3]))) { return ok(false); }
     collection_cursor hc = collection_cursor.new();
     match set.next(mut hc, mut scratch) {
-        Err(e) => { if (e != collection_err.BufferTooSmall) { return ok(false); } },
+        err(e) => { if (e != collection_err.buffer_too_small) { return ok(false); } },
         _ => { return ok(false); },
     }
     [64]u8 key_buf = {};
@@ -224,14 +224,14 @@ fn result<bool, collection_err> check_associative() {
     try(ordered.insert(-5, 2));
     try(ordered.insert(0, 3));
     match ordered.lower_bound(-4) {
-        Some(value) => { if (*value != 3) { return ok(false); } },
-        None => { return ok(false); },
+        some(value) => { if (*value != 3) { return ok(false); } },
+        none => { return ok(false); },
     }
     cursor = collection_cursor.new();
     for (i32 i = 1; i <= 4; i += 1) {
         match try(ordered.next(mut cursor, mut scratch)) {
-            Some(value) => { if (*value != i) { return ok(false); } },
-            None => { return ok(false); },
+            some(value) => { if (*value != i) { return ok(false); } },
+            none => { return ok(false); },
         }
     }
     if (cursor.signed_key() != 10) { return ok(false); }
@@ -247,7 +247,7 @@ fn result<bool, collection_err> check_associative() {
         return ok(false);
     }
     match words.next(mut cursor, mut scratch) {
-        Err(e) => { if (e != collection_err.BufferTooSmall) { return ok(false); } },
+        err(e) => { if (e != collection_err.buffer_too_small) { return ok(false); } },
         _ => { return ok(false); },
     }
     key_buf[0] = scratch[0];
@@ -264,13 +264,13 @@ fn result<bool, collection_err> check_associative() {
         try(owned.insert(7, Ticket{id: 3}));
         try(owned.insert(8, Ticket{id: 5}));
         match owned.get(7) {
-            Some(ticket) => { if (ticket.id != 3 || dropped != 2) { return ok(false); } },
-            None => { return ok(false); },
+            some(ticket) => { if (ticket.id != 3 || dropped != 2) { return ok(false); } },
+            none => { return ok(false); },
         }
         auto taken = owned.take_value(7);
         match move(taken) {
-            Some(ticket) => { if (ticket.id != 3) { return ok(false); } release(ticket); },
-            None => { return ok(false); },
+            some(ticket) => { if (ticket.id != 3) { return ok(false); } release(ticket); },
+            none => { return ok(false); },
         }
         if (dropped != 5 || owned.contains(7)) { return ok(false); }
         try(owned.insert(9, Ticket{id: 11}));
@@ -281,8 +281,8 @@ fn result<bool, collection_err> check_associative() {
 
 pub fn i32 main() {
     match check_associative() {
-        Ok(passed) => { if (passed) { println("generic collections"); return 0; } },
-        Err(_) => { return 2; },
+        ok(passed) => { if (passed) { println("generic collections"); return 0; } },
+        err(_) => { return 2; },
     }
     return 1;
 }
@@ -332,7 +332,7 @@ def main():
             ("const vec<i32> v = std.vec.new(); v.push(1);", "immutable binding or view"),
             ("[2]i32 a = {}; vec_push(a, 42);", "requires a vec"),
             ("vec<i32> v = std.vec.new(); v.push(1); auto borrowed = v.get(0);"
-             " v.reserve(100); return match borrowed {Some(x) => *x, None => 0};", "holds read-only origin"),
+             " v.reserve(100); return match borrowed {some(x) => *x, none => 0};", "holds read-only origin"),
             ("vec<i32> v = std.vec.new(); v.push(1); auto borrowed = v.view();"
              " std.algo.sort(mut v); return borrowed[0];", "holds read-only origin"),
             ("vec<i32> v = std.vec.new(); v.push(1); auto borrowed = v.view();"
@@ -369,7 +369,7 @@ def main():
                 auto inserted = table.insert(1, 0);
                 auto borrowed = table.get(1);
                 table.remove(1);
-                return match borrowed { Some(value) => *value, None => 0 };
+                return match borrowed { some(value) => *value, none => 0 };
             }""", "holds read-only origin"),
             ("""fn i32 changes_text() {
                 [3]u8 bytes = {97, 98, 99};
@@ -377,7 +377,7 @@ def main():
                 auto inserted = table.insert(1, bytes[0..3]);
                 auto borrowed = table.get(1);
                 table.clear();
-                return match borrowed { Some(value) => (i32)value.len, None => 0 };
+                return match borrowed { some(value) => (i32)value.len, none => 0 };
             }""", "holds read-only origin"),
         ]:
             fixture = work / "reject_map.wky"

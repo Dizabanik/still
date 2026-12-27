@@ -10,9 +10,9 @@ adapter that fails on a chosen request.
 
 [`lib/alloc/allocator.wky`](../../lib/alloc/allocator.wky) defines heap,
 fixed-buffer and pool providers, plus statistics and adapters. A
-`CountingFailAdapter` lets a test trigger failure at a particular
+`counting_fail_adapter` lets a test trigger failure at a particular
 allocation call or bound the bytes available to clients. Check
-`AllocErr` and preserve ownership of any prior allocation on a failed
+`alloc_err` and preserve ownership of any prior allocation on a failed
 request. The provider and allocation generation identify handles for
 operations such as release.
 
@@ -29,19 +29,19 @@ import "lib/alloc/arena.wky";
 
 pub fn i32 main() {
     [128]u8 storage = {0};
-    ArenaBuf arena = arena_buf_from_slice(1, mut storage);
-    AllocHandle block = match arena_buf_alloc_aligned(mut arena, 24, 1, 8) {
-        Ok(handle) => handle,
-        Err(_) => { return 1; },
+    arena_buf arena = arena_buf_from_slice(1, mut storage);
+    alloc_handle block = match arena_buf_alloc_aligned(mut arena, 24, 1, 8) {
+        ok(handle) => handle,
+        err(_) => { return 1; },
     };
     println("{block.len}");
     match arena_buf_end_client(mut arena, mut block) {
-        Ok(_) => {},
-        Err(_) => { return 1; },
+        ok(_) => {},
+        err(_) => { return 1; },
     }
     match arena_buf_reset(mut arena) {
-        Ok(_) => { return 0; },
-        Err(_) => { return 1; },
+        ok(_) => { return 0; },
+        err(_) => { return 1; },
     }
 }
 ```
@@ -53,7 +53,7 @@ A fixed-buffer handle describes the allocated range by its offset and
 length. Ending a client invalidates its handle. Reset requires no live
 clients and advances the generation before reuse.
 
-Use `ArenaGrow` when a job can acquire additional heap blocks.
+Use `arena_grow` when a job can acquire additional heap blocks.
 `arena_new_heap` accepts a byte limit and initial block size. Use the
 matching growable arena client and destruction functions. To hand disjoint
 regions to workers, split an idle fixed arena and reclaim the children

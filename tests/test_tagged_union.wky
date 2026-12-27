@@ -7,8 +7,8 @@ enum Shape {
 }
 
 enum Status {
-    Ok(i32),
-    Err(i32)
+    ok(i32),
+    err(i32)
 }
 
 @unsafe
@@ -26,10 +26,10 @@ fn f64 area(Shape s) {
 
 fn void print_status(Status st) {
     match st {
-        Ok(code) => {
+        ok(code) => {
             stdc.printf("Success code=%d\n", code);
         },
-        Err(err) => {
+        err(err) => {
             stdc.printf("Failed error=%d\n", err);
         }
     }
@@ -69,14 +69,14 @@ fn i32 main() {
     stdc.printf("area(p) = %.2f\n", area(p));
     stdc.printf("area(c2) = %.2f\n", area(c2));
 
-    auto s1 = Status.Ok(200);
-    auto s2 = Status.Err(404);
+    auto s1 = Status.ok(200);
+    auto s2 = Status.err(404);
     print_status(s1);
     print_status(s2);
 
     auto status_val = match s1 {
-        Ok(val) => val * 2,
-        Err(err) => err,
+        ok(val) => val * 2,
+        err(err) => err,
         else => 0
     };
     stdc.printf("status_val = %d\n", status_val);

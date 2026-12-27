@@ -38,8 +38,8 @@ ASTNode *parser_match(Parser *p) {
 			EnumVariant *ev = parser_find_enum_variant_in_parser(p, ename, vname);
 			EnumVariant builtin={0};
 			if (target_type && (target_type->kind==TYPE_OPTION || target_type->kind==TYPE_RESULT)) {
-				int success=!strcmp(vname,target_type->kind==TYPE_OPTION ? "Some" : "Ok");
-				int failure=!strcmp(vname,target_type->kind==TYPE_OPTION ? "None" : "Err");
+				int success=!strcmp(vname,target_type->kind==TYPE_OPTION ? "some" : "ok");
+				int failure=!strcmp(vname,target_type->kind==TYPE_OPTION ? "none" : "err");
 				if (success || failure) {
 					Type *payload=success ? target_type->inner : target_type->error;
 					builtin.payload_count=payload && payload->kind!=TYPE_VOID;

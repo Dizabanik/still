@@ -6,19 +6,19 @@ fn result<i64,Error> fail(i64 code, i64 number) {
 }
 fn result<i64,Error> relay(take Error input) { return err(move(input)); }
 fn i64 early() {
-    return match fail(19, 0) { Ok(number)=>number, Err(error)=>error.code };
+    return match fail(19, 0) { ok(number)=>number, err(error)=>error.code };
 }
 fn main() {
     match fail(17, 31) {
-        Ok(number) => { println("unexpected {number}"); },
-        Err(error) => { []i64 borrowed = read_view(error.data[0]); println("{error.code} {borrowed[0]}"); }
+        ok(number) => { println("unexpected {number}"); },
+        err(error) => { []i64 borrowed = read_view(error.data[0]); println("{error.code} {borrowed[0]}"); }
     }
     println("{early()}");
     Error error = {code: 23, data: {own(1)}};
     error.data[0][0] = 37;
     match relay(take error) {
-        Ok(number) => { println("unexpected {number}"); },
-        Err(returned) => { println("{returned.code} {returned.data[0][0]}"); }
+        ok(number) => { println("unexpected {number}"); },
+        err(returned) => { println("{returned.code} {returned.data[0][0]}"); }
     }
     return 0;
 }

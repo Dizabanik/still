@@ -190,7 +190,8 @@ static void expand_text(ImportCtx *ctx, const char *src_dir, const char *src,
 				{"std.vec", wky_std_vec}, {"std.algo", wky_std_algo},
 				{"std.collection_key", wky_std_collection_key}, {"std.collection_index", wky_std_collection_index},
 				{"std.map", wky_std_map}, {"std.set", wky_std_set},
-				{"std.ordered_map", wky_std_ordered_map}, {"std.ordered_set", wky_std_ordered_set}
+				{"std.ordered_map", wky_std_ordered_map}, {"std.ordered_set", wky_std_ordered_set},
+				{"core.fmt", wky_std_fmt}, {"std.text", wky_std_text}, {"std.sync", wky_std_sync}
 			};
 			const char *std_end = NULL;
 			for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); ++i) {

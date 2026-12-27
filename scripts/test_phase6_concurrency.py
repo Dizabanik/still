@@ -447,7 +447,7 @@ int main(void) {
     }
     wky_arc_release(arc);
 
-    /* 5. Mutex poisoning (WkyShardTable + wky_rt_lock_poison) */
+    /* 5. mutex poisoning (WkyShardTable + wky_rt_lock_poison) */
     WkyShardTable *tbl = wky_shard_table_create(4, 1, &flt);
     assert(tbl != NULL);
     assert(wky_shard_lock(tbl, 2) == 1);

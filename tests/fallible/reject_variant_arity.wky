@@ -1,1 +1,1 @@
-fn main() { result<i64,i32> x=err(2); return match x { Ok()=>1, Err(e)=>e }; }
+fn main() { result<i64,i32> x=err(2); return match x { ok()=>1, err(e)=>e }; }

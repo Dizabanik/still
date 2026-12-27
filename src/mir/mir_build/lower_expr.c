@@ -157,7 +157,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             return lookup_or_bind_global(ctx, name, line);
         }
         /* Option `None` bare identifier */
-        if (name && !strcmp(name, "None")) {
+        if (name && !strcmp(name, "none")) {
             MirType *ot = (expected_ty && expected_ty->kind == MIR_TY_OPTION)
                               ? expected_ty : mir_type_option(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_I64));
             uint32_t dst = new_temp(ctx, ot, line);
@@ -242,6 +242,11 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         if (!ms) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                    "aggregate initializer requires a struct or array type");
+            return MIR_NO_LOCAL;
+        }
+        if (!strncmp(ms->name, "wky_mutex$$", 11)) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "construct mutex<T> with mutex_new(...)");
             return MIR_NO_LOCAL;
         }
         int has_spread = 0;
@@ -1254,13 +1259,56 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, in);
             return MIR_NO_LOCAL;
         }
-        if (cname && !strcmp(cname, "mutex_new") && n->data.call.args && !n->data.call.args->next) {
-            MirType *val_ty = NULL;
-            if (expected_ty && expected_ty->kind == MIR_TY_STRUCT && expected_ty->name) {
-                MirStruct *ms = mir_find_struct(ctx->mod, expected_ty->name);
-                if (ms && ms->field_count >= 2) val_ty = ms->fields[1].type;
+        if (cname && !strcmp(cname, "__wky_channel_empty_payload")) {
+            if ((!ctx->in_unsafe && !ctx->fn->is_unsafe) || !expected_ty || n->data.call.args ||
+                !mir_type_is_send(ctx->mod, expected_ty)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
+                                       "channel payload storage requires an unsafe block and a sendable type");
+                return MIR_NO_LOCAL;
             }
-            uint32_t iv = lower_expr_as(ctx, n->data.call.args, val_ty);
+            uint32_t dst = new_temp(ctx, expected_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_NULL, .line = line, .dst_local = dst, .is_static_origin = 1
+            });
+            return dst;
+        }
+        if (cname && !strcmp(cname, "__wky_channel_new")) {
+            ASTNode *capacity = n->data.call.args;
+            ASTNode *witness = capacity ? capacity->next : NULL;
+            MirType *pointer = witness ? lower_type(ctx, witness->data_type, line) : NULL;
+            MirType *element = pointer && pointer->kind == MIR_TY_RAW_PTR ? pointer->inner : NULL;
+            if ((!ctx->in_unsafe && !ctx->fn->is_unsafe) || !witness || witness->next || !element ||
+                element->kind == MIR_TY_VOID || element->kind == MIR_TY_MATH_INT ||
+                element->kind == MIR_TY_MATH_REAL || !mir_type_is_send(ctx->mod, element)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
+                                       "channel<T> requires a sendable runtime payload with no borrowed origins");
+                return MIR_NO_LOCAL;
+            }
+            MirType *u64t = mir_type_prim(ctx->mod, MIR_TY_U64);
+            MirType *ptr = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
+            uint32_t count = lower_expr_as(ctx, capacity, u64t);
+            if (count == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+            MirType *params[] = { u64t, u64t, u64t, ptr };
+            ensure_runtime_extern(ctx, "wky_chan_create_owned", ptr, 4, params, line);
+            uint32_t dst = new_temp(ctx, ptr, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_INTRINSIC, .line = line, .dst_local = dst,
+                .callee_name = "wky_chan_create_owned", .cast_type = element,
+                .has_src_path = 1, .src_path = mir_path_local(count)
+            });
+            return dst;
+        }
+        if (cname && !strcmp(cname, "mutex_new") && n->data.call.args && !n->data.call.args->next) {
+            MirType *mutex_ty = expected_ty ? expected_ty : ty;
+            MirStruct *ms = mutex_ty->kind == MIR_TY_STRUCT && mutex_ty->name
+                ? mir_find_struct(ctx->mod, mutex_ty->name) : NULL;
+            if (!ms || strncmp(ms->name, "wky_mutex$$", 11) || ms->field_count != 2) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "mutex_new requires a mutex<T> destination");
+                return MIR_NO_LOCAL;
+            }
+            uint32_t iv = lower_expr_as(ctx, n->data.call.args, ms->fields[1].type);
+            if (iv == MIR_NO_LOCAL) return MIR_NO_LOCAL;
             MirType *vp = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
             ensure_runtime_extern(ctx, "wky_mutex_new", vp, 0, NULL, line);
             uint32_t mp = new_temp(ctx, vp, line);
@@ -1268,7 +1316,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 .op = MIR_OP_CALL, .line = line, .dst_local = mp,
                 .callee_name = "wky_mutex_new", .args = NULL, .arg_count = 0
             });
-            uint32_t dst = new_temp(ctx, expected_ty ? expected_ty : ty, line);
+            uint32_t dst = new_temp(ctx, mutex_ty, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_CONST_NULL, .line = line, .dst_local = dst, .is_static_origin = 1
             });
@@ -1277,42 +1325,33 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(dst), 0),
                 .has_src_path = 1, .src_path = mir_path_local(mp)
             });
-            if (iv != MIR_NO_LOCAL) {
-                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                    .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
-                    .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(dst), 1),
-                    .has_src_path = 1, .src_path = mir_path_local(iv)
-                });
-            }
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(dst), 1),
+                .has_src_path = 1, .src_path = mir_path_local(iv)
+            });
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_FINISH_STRUCT, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_src_path = 1, .src_path = mir_path_local(dst)
+            });
             return dst;
         }
         if (cname && !strcmp(cname, "mutex_destroy") && n->data.call.args && !n->data.call.args->next) {
             MirPath mp;
             if (!lower_path(ctx, n->data.call.args, &mp)) {
                 uint32_t mo = lower_expr(ctx, n->data.call.args);
-                mp = mir_path_local(mo != MIR_NO_LOCAL ? mo : 0);
+                if (mo == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                mp = mir_path_local(mo);
             }
-            MirType *u64t = mir_type_prim(ctx->mod, MIR_TY_U64);
-            MirType *vp = mir_type_prim(ctx->mod, MIR_TY_RAW_PTR);
-            MirType *vt = mir_type_prim(ctx->mod, MIR_TY_VOID);
-            MirType *ptys[1] = { vp };
-            ensure_runtime_extern(ctx, "wky_mutex_destroy", vt, 1, ptys, line);
-            uint32_t moved = new_temp(ctx, mir_path_type(ctx, &mp), line);
+            const MirType *mt = mir_path_type(ctx, &mp);
+            if (!mt || mt->kind != MIR_TY_STRUCT || !mt->name || strncmp(mt->name, "wky_mutex$$", 11)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "mutex_destroy requires a mutex<T> value");
+                return MIR_NO_LOCAL;
+            }
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_MOVE, .line = line, .dst_local = moved,
+                .op = MIR_OP_DROP, .line = line, .dst_local = MIR_NO_LOCAL,
                 .has_src_path = 1, .src_path = mp
-            });
-            uint32_t mptr = new_temp(ctx, vp, line);
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_LOAD, .line = line, .dst_local = mptr,
-                .has_src_path = 1, .src_path = mir_path_field(ctx->arena, mir_path_local(moved), 0)
-            });
-            (void)u64t;
-            MirCallArg *da = arena_alloc(ctx->arena, sizeof(*da));
-            da[0] = (MirCallArg){ .mode = MIR_MODE_COPY, .path = mir_path_local(mptr) };
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_CALL, .line = line, .dst_local = MIR_NO_LOCAL,
-                .callee_name = "wky_mutex_destroy", .args = da, .arg_count = 1
             });
             return MIR_NO_LOCAL;
         }
@@ -1633,7 +1672,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             return dst;
         }
         /* Option / Result constructors: Some/some(x), None/none(), Ok/ok(x), Err/err(e) */
-        if (cname && (!strcmp(cname, "Some") || !strcmp(cname, "some")) &&
+        if (cname && !strcmp(cname, "some") &&
             n->data.call.args && !n->data.call.args->next) {
             MirType *inner_hint = (expected_ty && expected_ty->kind == MIR_TY_OPTION) ? expected_ty->inner : NULL;
             uint32_t v = lower_expr_as(ctx, n->data.call.args, inner_hint);
@@ -1649,7 +1688,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return dst;
         }
-        if (cname && (!strcmp(cname, "None") || !strcmp(cname, "none")) && !n->data.call.args) {
+        if (cname && !strcmp(cname, "none") && !n->data.call.args) {
             MirType *ot = (expected_ty && expected_ty->kind == MIR_TY_OPTION)
                               ? expected_ty : mir_type_option(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_I64));
             uint32_t dst = new_temp(ctx, ot, line);
@@ -1659,7 +1698,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return dst;
         }
-        if (cname && (!strcmp(cname, "Ok") || !strcmp(cname, "ok")) &&
+        if (cname && !strcmp(cname, "ok") &&
             (n->data.call.args || (expected_ty && expected_ty->kind == MIR_TY_RESULT) ||
              (ctx->fn->ret_type && ctx->fn->ret_type->kind == MIR_TY_RESULT))) {
             MirType *rty = (expected_ty && expected_ty->kind == MIR_TY_RESULT) ? expected_ty
@@ -1669,7 +1708,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             int void_payload = ok_hint && ok_hint->kind == MIR_TY_VOID;
             if (void_payload ? arg != NULL : (!arg || arg->next)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                    void_payload ? "Ok with a void success type takes no arguments" : "Ok requires a payload");
+                    void_payload ? "ok with a void success type takes no arguments" : "ok requires a payload");
                 return MIR_NO_LOCAL;
             }
             uint32_t v = lower_expr_as(ctx, arg, ok_hint);
@@ -1690,7 +1729,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return dst;
         }
-        if (cname && (!strcmp(cname, "Err") || !strcmp(cname, "err"))) {
+        if (cname && !strcmp(cname, "err")) {
             MirType *rty = (expected_ty && expected_ty->kind == MIR_TY_RESULT) ? expected_ty
                            : ((ty && ty->kind == MIR_TY_RESULT) ? ty
                               : (ctx->fn->ret_type && ctx->fn->ret_type->kind == MIR_TY_RESULT ? ctx->fn->ret_type : NULL));
@@ -1699,7 +1738,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 int void_payload = rty->error && rty->error->kind == MIR_TY_VOID;
                 if (void_payload ? arg != NULL : (!arg || arg->next)) {
                     mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                        void_payload ? "Err with a void error type takes no arguments" : "Err requires a payload");
+                        void_payload ? "err with a void error type takes no arguments" : "err requires a payload");
                     return MIR_NO_LOCAL;
                 }
                 uint32_t v = lower_expr_as(ctx, arg, rty->error);
@@ -1723,14 +1762,14 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             MirType *ety = expected_ty ? expected_ty : ty;
             if (!n->data.call.args || n->data.call.args->next) {
                 mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
-                                       "Err(code) requires exactly 1 non-zero error code argument");
+                                       "err(code) requires exactly 1 non-zero error code argument");
                 return new_temp(ctx, ety, line);
             }
             ASTNode *arg = n->data.call.args;
             if (arg->type == NODE_LITERAL) {
                 if (arg->data.literal.i64_val == 0) {
                     mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
-                                           "Err(0) is forbidden: fault/error code must be non-zero");
+                                           "err(0) is forbidden: fault/error code must be non-zero");
                 }
                 uint32_t dst = new_temp(ctx, ety, line);
                 mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
@@ -1779,7 +1818,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             ctx->cur_bb = merge_bb;
             return dst;
         }
-        if (cname && (!strcmp(cname, "Fault") || !strcmp(cname, "fault"))) {
+        if (cname && !strcmp(cname, "fault")) {
             uint32_t dst = new_temp(ctx, expected_ty ? expected_ty : ty, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_FAULT_CREATE, .line = line, .dst_local = dst,

@@ -29,7 +29,7 @@ report a short input or output. In [`std/io.wky`](../../lib/std/io.wky),
 `mem_reader_new` and `mem_writer_new` keep those cursors over
 caller-owned slices. Pass the
 source and destination into `mem_read`, `mem_read_exact` or
-`mem_write_all`. Match the `IoErr` result for short input or insufficient
+`mem_write_all`. Match the `io_err` result for short input or insufficient
 space. This API is useful for parsing a bounded record in memory.
 
 Use `buf_reader_new(fd)` or `buf_writer_new(fd)` for a native descriptor.

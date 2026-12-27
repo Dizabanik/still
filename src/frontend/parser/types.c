@@ -280,16 +280,15 @@ Type *parser_type(Parser *p) {
 				pt->kind = TYPE_PTR;
 				pt->inner = vt;
 				mf->data_type = pt;
-				mf->is_pub = 1;
-				mf->module_name = p->cur_module;
+				mf->module_name = "@builtin";
 				*f_tail = mf; f_tail = &mf->next;
 			}
 			ASTNode *df = arena_alloc(p->arena, sizeof(*df));
 			df->type = NODE_VAR_DECL;
 			df->data.var_decl.name = is_mu ? "data" : "val";
 			df->data_type = inner;
-			df->is_pub = 1;
-			df->module_name = p->cur_module;
+			df->is_pub = !is_mu;
+			df->module_name = is_mu ? "@builtin" : p->cur_module;
 			*f_tail = df;
 			st->data.struct_decl.fields = f_head;
 			if (PARSER_STRUCTS(p)) {

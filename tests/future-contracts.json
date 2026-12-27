@@ -41,7 +41,7 @@
           "id": "pointer_identity.try_access",
           "arrange": "Hold references to one live and one removed object",
           "action": "Acquire optional scoped access to each",
-          "expect": "Some for live, None for removed; acquisition protects the entire access interval."
+          "expect": "some for live, none for removed; acquisition protects the entire access interval."
         }
       ]
     },

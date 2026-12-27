@@ -459,7 +459,32 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
 
             case MIR_OP_INTRINSIC:
                 if (in->callee_name) {
-                    if (!strcmp(in->callee_name, "__wky_slice_data") && in->arg_count >= 1 && in->dst_local != MIR_NO_LOCAL) {
+                    if (!strcmp(in->callee_name, "wky_chan_create_owned") && in->cast_type &&
+                        in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
+                        const MirType *element = in->cast_type;
+                        LLVMValueRef drop = LLVMConstNull(cg->ptr_ty);
+                        if (mir_type_has_heap_drop(cg->mir, element)) {
+                            LLVMBasicBlockRef resume = LLVMGetInsertBlock(cg->builder);
+                            LLVMTypeRef signature = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), &cg->ptr_ty, 1, 0);
+                            drop = LLVMAddFunction(cg->mod, "__wky_channel_drop", signature);
+                            LLVMSetLinkage(drop, LLVMInternalLinkage);
+                            LLVMPositionBuilderAtEnd(cg->builder, LLVMAppendBasicBlockInContext(cg->ctx, drop, "entry"));
+                            emit_drop_value(cg, drop, LLVMGetParam(drop, 0), element, 0);
+                            LLVMBuildRetVoid(cg->builder);
+                            LLVMPositionBuilderAtEnd(cg->builder, resume);
+                        }
+                        LLVMTypeRef params[] = { cg->i64_ty, cg->i64_ty, cg->i64_ty, cg->ptr_ty };
+                        LLVMValueRef runtime = get_rt_conc_fn(cg, in->callee_name, cg->ptr_ty, params, 4);
+                        LLVMValueRef capacity = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                        LLVMValueRef args[] = {
+                            coerce_val(cg, capacity, cg->i64_ty, 0),
+                            LLVMConstInt(cg->i64_ty, wky_cg_type_size(cg, element), 0),
+                            LLVMConstInt(cg->i64_ty, wky_cg_type_align(cg, element), 0),
+                            drop
+                        };
+                        LLVMValueRef value = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(runtime), runtime, args, 4, "channel");
+                        LLVMBuildStore(cg->builder, value, slots[in->dst_local]);
+                    } else if (!strcmp(in->callee_name, "__wky_slice_data") && in->arg_count >= 1 && in->dst_local != MIR_NO_LOCAL) {
                         const MirType *sty = NULL;
                         LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->args[0].path, &sty, ll_fn);
                         LLVMValueRef dp = NULL, ln = NULL;

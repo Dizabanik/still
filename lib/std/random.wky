@@ -4,12 +4,12 @@
 
 extern "c" fn i32 wky_sys_entropy(u8* dst, u64 len);
 
-pub enum EntropyErr {
-    InvalidInput,
-    Unavailable
+pub enum entropy_err {
+    invalid_input,
+    unavailable
 }
 
-pub struct Rng {
+pub struct rng {
     pub u64 s0;
     pub u64 s1;
     pub u64 s2;
@@ -31,18 +31,18 @@ fn u64 splitmix64_next(mut u64 state) {
 }
 
 @noalloc
-pub fn Rng rng_seed(u64 seed) {
+pub fn rng rng_seed(u64 seed) {
     u64 st = seed;
     u64 a = splitmix64_next(mut st);
     u64 b = splitmix64_next(mut st);
     u64 c = splitmix64_next(mut st);
     u64 d = splitmix64_next(mut st);
     if ((a | b | c | d) == 0) { a = 1; }
-    return Rng{s0: a, s1: b, s2: c, s3: d};
+    return rng{s0: a, s1: b, s2: c, s3: d};
 }
 
 @noalloc
-pub fn u64 rng_next_u64(mut Rng rng) {
+pub fn u64 rng_next_u64(mut rng rng) {
     u64 res = rotl64_rng(rng.s1 *% 5, 7) *% 9;
     u64 t = rng.s1 << 17;
     rng.s2 = rng.s2 ^ rng.s0;
@@ -55,13 +55,13 @@ pub fn u64 rng_next_u64(mut Rng rng) {
 }
 
 @noalloc
-pub fn u32 rng_next_u32(mut Rng rng) {
+pub fn u32 rng_next_u32(mut rng rng) {
     return (u32)(rng_next_u64(mut rng) >> 32);
 }
 
 // Unbiased rejection sampling in [0, upper). Returns 0 when upper == 0.
 @noalloc
-pub fn u64 rng_range_u64(mut Rng rng, u64 upper) {
+pub fn u64 rng_range_u64(mut rng rng, u64 upper) {
     if (upper <= 1) { return 0; }
     u64 rem = (0 -% upper) % upper;
     while (true) {
@@ -73,13 +73,13 @@ pub fn u64 rng_range_u64(mut Rng rng, u64 upper) {
 
 // Uniform f64 in [0.0, 1.0) using top 53 bits.
 @noalloc
-pub fn f64 rng_next_f64(mut Rng rng) {
+pub fn f64 rng_next_f64(mut rng rng) {
     u64 v = rng_next_u64(mut rng) >> 11;
     return (f64)v / 9007199254740992.0;
 }
 
 @noalloc
-pub fn void rng_fill_bytes(mut Rng rng, mut []u8 dst) {
+pub fn void rng_fill_bytes(mut rng rng, mut []u8 dst) {
     u64 i = 0;
     while (i < (u64)dst.len) {
         u64 w = rng_next_u64(mut rng);
@@ -90,21 +90,21 @@ pub fn void rng_fill_bytes(mut Rng rng, mut []u8 dst) {
     }
 }
 
-pub fn result<i32, EntropyErr> os_entropy_fill(mut []u8 dst) {
+pub fn result<i32, entropy_err> os_entropy_fill(mut []u8 dst) {
     u64 dlen = (u64)dst.len;
     if (dlen == 0) { return ok(0); }
     unsafe {
         i32 rc = wky_sys_entropy(dst.data, dlen);
-        if (rc != 0) { return err(EntropyErr.Unavailable); }
+        if (rc != 0) { return err(entropy_err.unavailable); }
     }
     return ok(0);
 }
 
-pub fn result<Rng, EntropyErr> rng_from_os_entropy() {
+pub fn result<rng, entropy_err> rng_from_os_entropy() {
     [32]u8 seed_bytes = {0};
     match os_entropy_fill(mut seed_bytes) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     u64 s0 = 0;
     u64 s1 = 0;
@@ -117,5 +117,5 @@ pub fn result<Rng, EntropyErr> rng_from_os_entropy() {
         s3 |= (u64)seed_bytes[24 + i] << (i * 8);
     }
     if ((s0 | s1 | s2 | s3) == 0) { s0 = 1; }
-    return ok(Rng{s0: s0, s1: s1, s2: s2, s3: s3});
+    return ok(rng{s0: s0, s1: s1, s2: s2, s3: s3});
 }

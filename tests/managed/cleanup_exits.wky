@@ -20,7 +20,7 @@ fn main() {
         break;
     }
     println("loop {drops}");
-    i64 code = match fail() { Ok(n)=>n, Err(n)=>n };
+    i64 code = match fail() { ok(n)=>n, err(n)=>n };
     println("caught {code} {drops}");
     return 0;
 }

@@ -623,10 +623,20 @@ static int type_is_send_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_RESULT:
         return type_is_send_depth(m, t->inner, depth + 1) &&
                type_is_send_depth(m, t->error, depth + 1);
+    case MIR_TY_ENUM: {
+        const MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (!type_is_send_depth(m, e->variants[i].payload_types[j], depth + 1)) return 0;
+        return 1;
+    }
     case MIR_TY_STRUCT: {
         MirStruct *s = mir_find_struct(m, t->name);
         if (!s) return 1;
         if (s->is_view || s->is_opaque) return 0;
+        if (s->field_count == 2 && !strncmp(s->name, "wky_mutex$$", 11))
+            return type_is_send_depth(m, s->fields[1].type, depth + 1);
         for (uint32_t i = 0; i < s->field_count; ++i) {
             if (!type_is_send_depth(m, s->fields[i].type, depth + 1)) return 0;
         }
@@ -735,7 +745,7 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_ENUM: return "enum";
     case MIR_TY_OPTION: return "option";
     case MIR_TY_RESULT: return "result";
-    case MIR_TY_FAULT: return "Fault";
+    case MIR_TY_FAULT: return "fault";
     case MIR_TY_CALLBACK: return "callback";
     case MIR_TY_RAW_PTR: return "raw_ptr";
     case MIR_TY_GHOST_SET: return "Set";

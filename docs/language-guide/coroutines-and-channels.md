@@ -4,7 +4,7 @@ A worker can take ownership of a packet and clean it up after processing
 it. A slice of the sender's local packet is a different case: the sender
 could leave its scope while the worker is still reading. At a thread
 boundary, Still checks that the message has a sendable type and carries
-no borrowed origin. A single-threaded `Shared<T>` also fails this check.
+no borrowed origin. A single-threaded `shared<T>` also fails this check.
 
 ```wky
 unique struct Packet {
@@ -21,8 +21,8 @@ pub fn void send_packet(take Packet packet) {
 
 `--check-mir --emit-mir` exposes the transfer in this example.
 `--check-concurrency` also examines supported synchronization and progress
-properties. The library provides bounded queue endpoints for `u64`
-messages in `lib/std/sync.wky`. [Runtime APIs and checks](../design/concurrency-and-threads.md)
+properties. Use `channel<T>` from `std.sync` to queue a typed
+message for another thread. [Runtime APIs and checks](../design/concurrency-and-threads.md)
 
 ## Join work before leaving its scope
 

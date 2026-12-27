@@ -2,8 +2,8 @@ unique struct Error { owner<i64> data; }
 fn result<i64,Error> fail() { return err(Error{data: own(1)}); }
 fn main() {
     match fail() {
-        Ok(number) => {},
-        Err(error) => {
+        ok(number) => {},
+        err(error) => {
             auto moved = move(error);
             println("{error.data[0]}");
         }

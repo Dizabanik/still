@@ -79,7 +79,7 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_CANCEL_CHECK` | `verified` | cooperative cancellation point (`concurrency_check.c`) | havoc shared state; fresh opaque `bool` |
 | `MIR_OP_REQUEST_CANCEL` | `verified` | cooperative cancellation request (`concurrency_check.c`) | havoc shared state |
 | `MIR_OP_CHAN_RECV` | `verified` | forbidden under lock / `@total` (`concurrency_check.c`) | havoc shared state; fresh opaque `u64` |
-| `MIR_OP_FREEZE` | `verified` | origin==empty & `Send`/freezable check (`mir_origins`) | fresh immutable `AtomicShared<T>` |
+| `MIR_OP_FREEZE` | `verified` | origin==empty & `Send`/freezable check (`mir_origins`) | fresh immutable `atomic_shared<T>` |
 | `MIR_OP_SIMD_SPLAT` | `verified` | none | splatted SIMD vector |
 | `MIR_OP_SIMD_IOTA` | `verified` | constant lane range (`mir_build`) | iota SIMD vector |
 | `MIR_OP_SIMD_LOAD` | `verified` | lane bounds check (`simd_verify.c`) | loaded SIMD vector |

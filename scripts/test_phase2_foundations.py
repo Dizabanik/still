@@ -154,7 +154,7 @@ pub fn u32 caller_ok(u32 x) {
 @ensures_ok(ret == 42)
 fn result<u32, i32> may_fail(bool ok) {
     if (ok) { return 42; }
-    return Err(1);
+    return err(1);
 }
 @no_abort
 @ensures(ret == 42)
@@ -174,7 +174,7 @@ pub fn u32 unsound_caller(bool ok) {
 @ensures_ok(ret == d + 1)
 @ensures_err(ret == 1)
 pub fn result<u32, i32> inc_or_err(u32 d) {
-    if (d == 0) { return Err(1); }
+    if (d == 0) { return err(1); }
     return d + 1;
 }
 @boundary

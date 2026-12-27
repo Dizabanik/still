@@ -232,7 +232,7 @@ import "{ROOT}/lib/core/bits.wky";
 import "{ROOT}/lib/core/numeric.wky";
 import "{ROOT}/lib/core/mem.wky";
 import "{ROOT}/lib/core/cursor.wky";
-import "{ROOT}/lib/core/fmt.wky";
+import core.fmt;
 import "{ROOT}/lib/core/testing.wky";
 
 fn bool fail_ge_37(u64 x) {{ return x >= 37; }}
@@ -252,76 +252,76 @@ pub fn i32 main() {{
     // numeric (incl. Appendix F.1 boundaries)
     u64 max_u64 = 18446744073709551615;
     i64 min_i64 = (-9223372036854775807) - 1;
-    match checked_add_u64(max_u64, 1) {{ Err(e) => match e {{ NumericErr.Overflow => {{}}, else => {{ return 10; }} }}, else => {{ return 10; }} }}
-    match checked_mul_u64(max_u64, 2) {{ Err(e) => match e {{ NumericErr.Overflow => {{}}, else => {{ return 11; }} }}, else => {{ return 11; }} }}
-    match ceil_div_u64(10, 0) {{ Err(e) => match e {{ NumericErr.DivByZero => {{}}, else => {{ return 12; }} }}, else => {{ return 12; }} }}
-    match ceil_div_u64(max_u64, 2) {{ Ok(v) => {{ if (v != 9223372036854775808) {{ return 13; }} }}, else => {{ return 14; }} }}
-    match align_up_u64(13, 8) {{ Ok(v) => {{ if (v != 16) {{ return 15; }} }}, else => {{ return 16; }} }}
-    match align_up_u64(13, 3) {{ Err(e) => match e {{ NumericErr.InvalidAlignment => {{}}, else => {{ return 17; }} }}, else => {{ return 17; }} }}
-    match align_up_u64(max_u64, 8) {{ Err(e) => match e {{ NumericErr.Overflow => {{}}, else => {{ return 18; }} }}, else => {{ return 18; }} }}
-    match checked_neg_i64(min_i64) {{ Err(e) => match e {{ NumericErr.Overflow => {{}}, else => {{ return 19; }} }}, else => {{ return 19; }} }}
-    match abs_i64(min_i64) {{ Ok(v) => {{ if (v != 9223372036854775808) {{ return 20; }} }}, else => {{ return 21; }} }}
-    match checked_div_i64(min_i64, -1) {{ Err(e) => match e {{ NumericErr.Overflow => {{}}, else => {{ return 22; }} }}, else => {{ return 22; }} }}
-    match mul_div_u64(max_u64, max_u64, max_u64) {{ Ok(v) => {{ if (v != max_u64) {{ return 23; }} }}, else => {{ return 24; }} }}
+    match checked_add_u64(max_u64, 1) {{ err(e) => match e {{ numeric_err.overflow => {{}}, else => {{ return 10; }} }}, else => {{ return 10; }} }}
+    match checked_mul_u64(max_u64, 2) {{ err(e) => match e {{ numeric_err.overflow => {{}}, else => {{ return 11; }} }}, else => {{ return 11; }} }}
+    match ceil_div_u64(10, 0) {{ err(e) => match e {{ numeric_err.div_by_zero => {{}}, else => {{ return 12; }} }}, else => {{ return 12; }} }}
+    match ceil_div_u64(max_u64, 2) {{ ok(v) => {{ if (v != 9223372036854775808) {{ return 13; }} }}, else => {{ return 14; }} }}
+    match align_up_u64(13, 8) {{ ok(v) => {{ if (v != 16) {{ return 15; }} }}, else => {{ return 16; }} }}
+    match align_up_u64(13, 3) {{ err(e) => match e {{ numeric_err.invalid_alignment => {{}}, else => {{ return 17; }} }}, else => {{ return 17; }} }}
+    match align_up_u64(max_u64, 8) {{ err(e) => match e {{ numeric_err.overflow => {{}}, else => {{ return 18; }} }}, else => {{ return 18; }} }}
+    match checked_neg_i64(min_i64) {{ err(e) => match e {{ numeric_err.overflow => {{}}, else => {{ return 19; }} }}, else => {{ return 19; }} }}
+    match abs_i64(min_i64) {{ ok(v) => {{ if (v != 9223372036854775808) {{ return 20; }} }}, else => {{ return 21; }} }}
+    match checked_div_i64(min_i64, -1) {{ err(e) => match e {{ numeric_err.overflow => {{}}, else => {{ return 22; }} }}, else => {{ return 22; }} }}
+    match mul_div_u64(max_u64, max_u64, max_u64) {{ ok(v) => {{ if (v != max_u64) {{ return 23; }} }}, else => {{ return 24; }} }}
     if (gcd_u64(48, 18) != 6) {{ return 25; }}
     if (isqrt_u64(max_u64) != 4294967295) {{ return 26; }}
 
     // mem (disjoint copy + overlapping move in both directions)
     [8]u8 a = {{1, 2, 3, 4, 5, 6, 7, 8}};
     [8]u8 b = {{0}};
-    match mem_copy(mut b, 0, a, 0, 8) {{ Ok(n) => {{ if (n != 8) {{ return 30; }} }}, else => {{ return 31; }} }}
+    match mem_copy(mut b, 0, a, 0, 8) {{ ok(n) => {{ if (n != 8) {{ return 30; }} }}, else => {{ return 31; }} }}
     if (!mem_eq(a, b)) {{ return 32; }}
     // overlap forward shift right: b[2..6] = b[0..4] => {{1,2,1,2,3,4,7,8}}
-    match mem_move(mut b, 2, 0, 4) {{ Ok(n) => {{ if (n != 4) {{ return 33; }} }}, else => {{ return 34; }} }}
+    match mem_move(mut b, 2, 0, 4) {{ ok(n) => {{ if (n != 4) {{ return 33; }} }}, else => {{ return 34; }} }}
     if (b[2] != 1 || b[3] != 2 || b[4] != 3 || b[5] != 4 || b[6] != 7) {{ return 35; }}
     // overlap backward shift left: b[0..4] = b[2..6] => {{1,2,3,4,3,4,7,8}}
-    match mem_move(mut b, 0, 2, 4) {{ Ok(_) => {{}}, else => {{ return 36; }} }}
+    match mem_move(mut b, 0, 2, 4) {{ ok(_) => {{}}, else => {{ return 36; }} }}
     if (b[0] != 1 || b[1] != 2 || b[2] != 3 || b[3] != 4) {{ return 37; }}
-    match mem_find_byte(b, 7) {{ Some(idx) => {{ if (idx != 6) {{ return 38; }} }}, None => {{ return 39; }} }}
-    match mem_copy(mut b, 6, a, 0, 4) {{ Err(e) => match e {{ MemErr.OutOfRange => {{}}, else => {{ return 40; }} }}, else => {{ return 40; }} }}
+    match mem_find_byte(b, 7) {{ some(idx) => {{ if (idx != 6) {{ return 38; }} }}, none => {{ return 39; }} }}
+    match mem_copy(mut b, 6, a, 0, 4) {{ err(e) => match e {{ mem_err.out_of_range => {{}}, else => {{ return 40; }} }}, else => {{ return 40; }} }}
 
     // cursor (Appendix G.4 worked example: base=16, cap=32, cursor=13, align=8 => pad=3)
-    FixedCursor c = cursor_init(16, 32);
-    match cursor_alloc_aligned(mut c, 13, 1, 1) {{ Ok(s) => {{ if (s.offset != 0 || s.pad != 0) {{ return 41; }} }}, else => {{ return 42; }} }}
-    match cursor_alloc_aligned(mut c, 17, 1, 8) {{ Err(e) => match e {{ CursorErr.Exhausted => {{}}, else => {{ return 43; }} }}, else => {{ return 43; }} }}
+    fixed_cursor c = cursor_init(16, 32);
+    match cursor_alloc_aligned(mut c, 13, 1, 1) {{ ok(s) => {{ if (s.offset != 0 || s.pad != 0) {{ return 41; }} }}, else => {{ return 42; }} }}
+    match cursor_alloc_aligned(mut c, 17, 1, 8) {{ err(e) => match e {{ cursor_err.exhausted => {{}}, else => {{ return 43; }} }}, else => {{ return 43; }} }}
     if (c.cursor != 13) {{ return 44; }}
-    match cursor_alloc_aligned(mut c, 16, 1, 8) {{ Ok(s) => {{ if (s.offset != 16 || s.pad != 3 || c.cursor != 32) {{ return 45; }} }}, else => {{ return 46; }} }}
-    match cursor_alloc_aligned(mut c, 0, 8, 8) {{ Ok(s) => {{ if (s.len != 0) {{ return 47; }} }}, else => {{ return 48; }} }}
-    match cursor_alloc_aligned(mut c, max_u64, 2, 1) {{ Err(e) => match e {{ CursorErr.SizeOverflow => {{}}, else => {{ return 49; }} }}, else => {{ return 49; }} }}
-    match cursor_alloc_aligned(mut c, 1, 1, 3) {{ Err(e) => match e {{ CursorErr.InvalidAlignment => {{}}, else => {{ return 50; }} }}, else => {{ return 50; }} }}
-    FixedCursor c_empty = cursor_init(3, 0);
-    match cursor_alloc_aligned(mut c_empty, 1, 1, 1) {{ Err(e) => match e {{ CursorErr.Exhausted => {{}}, else => {{ return 51; }} }}, else => {{ return 51; }} }}
+    match cursor_alloc_aligned(mut c, 16, 1, 8) {{ ok(s) => {{ if (s.offset != 16 || s.pad != 3 || c.cursor != 32) {{ return 45; }} }}, else => {{ return 46; }} }}
+    match cursor_alloc_aligned(mut c, 0, 8, 8) {{ ok(s) => {{ if (s.len != 0) {{ return 47; }} }}, else => {{ return 48; }} }}
+    match cursor_alloc_aligned(mut c, max_u64, 2, 1) {{ err(e) => match e {{ cursor_err.size_overflow => {{}}, else => {{ return 49; }} }}, else => {{ return 49; }} }}
+    match cursor_alloc_aligned(mut c, 1, 1, 3) {{ err(e) => match e {{ cursor_err.invalid_alignment => {{}}, else => {{ return 50; }} }}, else => {{ return 50; }} }}
+    fixed_cursor c_empty = cursor_init(3, 0);
+    match cursor_alloc_aligned(mut c_empty, 1, 1, 1) {{ err(e) => match e {{ cursor_err.exhausted => {{}}, else => {{ return 51; }} }}, else => {{ return 51; }} }}
 
     // fmt (core bounded formatter: exact fit, short buffer, invalid format)
     [6]u8 pat = {{118, 61, 123, 117, 125, 33}}; // "v={{u}}!"
     [1]u8 s_empty = {{0}};
     [6]u8 exact_buf = {{0}};
     match fmt_format_into(mut exact_buf, pat, 123, s_empty) {{
-        Ok(o) => {{
+        ok(o) => {{
             if (!o.ok_fit || o.written != 6 || o.required != 6) {{ return 60; }}
             if (exact_buf[2] != 49 || exact_buf[3] != 50 || exact_buf[4] != 51) {{ return 61; }}
         }},
-        Err(_) => {{ return 62; }}
+        err(_) => {{ return 62; }}
     }}
     [4]u8 short_buf = {{0}};
     match fmt_format_into(mut short_buf, pat, 123, s_empty) {{
-        Ok(o) => {{
+        ok(o) => {{
             if (o.ok_fit || o.written != 4 || o.required != 6) {{ return 63; }}
             if (short_buf[0] != 118 || short_buf[1] != 61 || short_buf[2] != 49 || short_buf[3] != 50) {{ return 64; }}
         }},
-        Err(_) => {{ return 65; }}
+        err(_) => {{ return 65; }}
     }}
     [3]u8 bad_pat = {{123, 122, 125}}; // "{{z}}"
     match fmt_format_into(mut exact_buf, bad_pat, 0, s_empty) {{
-        Err(e) => match e {{ FmtErr.InvalidFormat => {{}}, else => {{ return 66; }} }},
+        err(e) => match e {{ fmt_err.invalid_format => {{}}, else => {{ return 66; }} }},
         else => {{ return 66; }}
     }}
 
     // testing
-    TestRng r1 = rng_seed(42);
-    TestRng r2 = rng_seed(42);
+    test_rng r1 = rng_seed(42);
+    test_rng r2 = rng_seed(42);
     if (rng_next_u64(mut r1) != rng_next_u64(mut r2)) {{ return 70; }}
-    ShrinkResult sr = shrink_u64(100000, fail_ge_37);
+    shrink_result sr = shrink_u64(100000, fail_ge_37);
     if (!sr.found || sr.value != 37) {{ return 71; }}
     return 0;
 }}
@@ -338,63 +338,63 @@ import "{ROOT}/lib/alloc/vec_buf.wky";
 import "{ROOT}/lib/alloc/fmt_alloc.wky";
 
 pub fn i32 main() {{
-    // 1. FixedBufProvider: reset blocked while client live, generation bump rejects stale handle
-    FixedBufProvider fp = fixed_provider_init(10, 16, 64);
-    AllocHandle fh = match fixed_alloc_bytes(mut fp, 16, 1, 8) {{
-        Ok(h) => h,
-        Err(_) => {{ return 1; }}
+    // 1. fixed_buf_provider: reset blocked while client live, generation bump rejects stale handle
+    fixed_buf_provider fp = fixed_provider_init(10, 16, 64);
+    alloc_handle fh = match fixed_alloc_bytes(mut fp, 16, 1, 8) {{
+        ok(h) => h,
+        err(_) => {{ return 1; }}
     }};
-    match fixed_reset(mut fp) {{ Err(e) => match e {{ AllocErr.StillInUse => {{}}, else => {{ return 2; }} }}, else => {{ return 2; }} }}
-    match fixed_release_client(mut fp, mut fh) {{ Ok(_) => {{}}, else => {{ return 3; }} }}
-    match fixed_reset(mut fp) {{ Ok(_) => {{}}, else => {{ return 4; }} }}
-    AllocHandle stale = AllocHandle{{
+    match fixed_reset(mut fp) {{ err(e) => match e {{ alloc_err.still_in_use => {{}}, else => {{ return 2; }} }}, else => {{ return 2; }} }}
+    match fixed_release_client(mut fp, mut fh) {{ ok(_) => {{}}, else => {{ return 3; }} }}
+    match fixed_reset(mut fp) {{ ok(_) => {{}}, else => {{ return 4; }} }}
+    alloc_handle stale = alloc_handle{{
         provider_id: 10, generation: 1, ptr_addr: 0, offset: 0, len: 16, align: 8, valid: true
     }};
-    match fixed_release_client(mut fp, mut stale) {{ Err(e) => match e {{ AllocErr.MismatchedProvider => {{}}, else => {{ return 5; }} }}, else => {{ return 5; }} }}
+    match fixed_release_client(mut fp, mut stale) {{ err(e) => match e {{ alloc_err.mismatched_provider => {{}}, else => {{ return 5; }} }}, else => {{ return 5; }} }}
 
-    // 2. PoolProvider: exhaust, double-free, stale handle after slot reuse
-    PoolProvider pool = match pool_init(20, 2, 16) {{
-        Ok(p) => p,
-        Err(_) => {{ return 10; }}
+    // 2. pool_provider: exhaust, double-free, stale handle after slot reuse
+    pool_provider pool = match pool_init(20, 2, 16) {{
+        ok(p) => p,
+        err(_) => {{ return 10; }}
     }};
-    PoolHandle p1 = match pool_alloc_slot(mut pool) {{ Ok(h) => h, Err(_) => {{ return 11; }} }};
-    PoolHandle p2 = match pool_alloc_slot(mut pool) {{ Ok(h) => h, Err(_) => {{ return 12; }} }};
-    match pool_alloc_slot(mut pool) {{ Err(e) => match e {{ AllocErr.OutOfMemory => {{}}, else => {{ return 13; }} }}, else => {{ return 13; }} }}
-    PoolHandle p1_dup = p1;
-    match pool_free_slot(mut pool, mut p1) {{ Ok(_) => {{}}, else => {{ return 14; }} }}
-    match pool_free_slot(mut pool, mut p1_dup) {{ Err(e) => match e {{ AllocErr.DoubleFree => {{}}, else => {{ return 15; }} }}, else => {{ return 15; }} }}
-    PoolHandle p3 = match pool_alloc_slot(mut pool) {{ Ok(h) => h, Err(_) => {{ return 16; }} }};
+    pool_handle p1 = match pool_alloc_slot(mut pool) {{ ok(h) => h, err(_) => {{ return 11; }} }};
+    pool_handle p2 = match pool_alloc_slot(mut pool) {{ ok(h) => h, err(_) => {{ return 12; }} }};
+    match pool_alloc_slot(mut pool) {{ err(e) => match e {{ alloc_err.out_of_memory => {{}}, else => {{ return 13; }} }}, else => {{ return 13; }} }}
+    pool_handle p1_dup = p1;
+    match pool_free_slot(mut pool, mut p1) {{ ok(_) => {{}}, else => {{ return 14; }} }}
+    match pool_free_slot(mut pool, mut p1_dup) {{ err(e) => match e {{ alloc_err.double_free => {{}}, else => {{ return 15; }} }}, else => {{ return 15; }} }}
+    pool_handle p3 = match pool_alloc_slot(mut pool) {{ ok(h) => h, err(_) => {{ return 16; }} }};
     if (p3.generation <= p1_dup.generation) {{ return 17; }}
-    match pool_free_slot(mut pool, mut p2) {{ Ok(_) => {{}}, else => {{ return 18; }} }}
-    match pool_free_slot(mut pool, mut p3) {{ Ok(_) => {{}}, else => {{ return 19; }} }}
+    match pool_free_slot(mut pool, mut p2) {{ ok(_) => {{}}, else => {{ return 18; }} }}
+    match pool_free_slot(mut pool, mut p3) {{ ok(_) => {{}}, else => {{ return 19; }} }}
     if (pool.stats.live_bytes != 0) {{ return 20; }}
 
-    // 3. DebugAdapter: leak, double-free, mismatched-layout detection
-    DebugAdapter dbg = debug_adapter_init(30);
-    match debug_record_alloc(mut dbg, 4096, 64, 8, 1) {{ Ok(_) => {{}}, else => {{ return 21; }} }}
-    match debug_record_free(mut dbg, 4096, 32, 8) {{ Err(e) => match e {{ AllocErr.InvalidFree => {{}}, else => {{ return 22; }} }}, else => {{ return 22; }} }}
+    // 3. debug_adapter: leak, double-free, mismatched-layout detection
+    debug_adapter dbg = debug_adapter_init(30);
+    match debug_record_alloc(mut dbg, 4096, 64, 8, 1) {{ ok(_) => {{}}, else => {{ return 21; }} }}
+    match debug_record_free(mut dbg, 4096, 32, 8) {{ err(e) => match e {{ alloc_err.invalid_free => {{}}, else => {{ return 22; }} }}, else => {{ return 22; }} }}
     if (debug_check_leaks(mut dbg) != 1) {{ return 23; }}
-    match debug_record_free(mut dbg, 4096, 64, 8) {{ Ok(_) => {{}}, else => {{ return 24; }} }}
-    match debug_record_free(mut dbg, 4096, 64, 8) {{ Err(e) => match e {{ AllocErr.DoubleFree => {{}}, else => {{ return 25; }} }}, else => {{ return 25; }} }}
+    match debug_record_free(mut dbg, 4096, 64, 8) {{ ok(_) => {{}}, else => {{ return 24; }} }}
+    match debug_record_free(mut dbg, 4096, 64, 8) {{ err(e) => match e {{ alloc_err.double_free => {{}}, else => {{ return 25; }} }}, else => {{ return 25; }} }}
     if (debug_check_leaks(mut dbg) != 0) {{ return 26; }}
 
-    // 4. HeapProvider: align > 16 rejected, normal alloc/free, double-free rejected
-    HeapProvider hp = heap_provider_init(40);
-    match heap_alloc_bytes(mut hp, 16, 1, 64) {{ Err(e) => match e {{ AllocErr.InvalidLayout => {{}}, else => {{ return 27; }} }}, else => {{ return 27; }} }}
-    AllocHandle hh = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 28; }} }};
-    match heap_free_handle(mut hp, mut hh) {{ Ok(_) => {{}}, else => {{ return 29; }} }}
+    // 4. heap_provider: align > 16 rejected, normal alloc/free, double-free rejected
+    heap_provider hp = heap_provider_init(40);
+    match heap_alloc_bytes(mut hp, 16, 1, 64) {{ err(e) => match e {{ alloc_err.invalid_layout => {{}}, else => {{ return 27; }} }}, else => {{ return 27; }} }}
+    alloc_handle hh = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 28; }} }};
+    match heap_free_handle(mut hp, mut hh) {{ ok(_) => {{}}, else => {{ return 29; }} }}
     if (hp.stats.live_bytes != 0 || hp.stats.reserved_bytes != 0) {{ return 30; }}
 
-    // 5. ArenaGrow: growth preserves old block address & contents; reset plateaus reserved bytes; free_all releases all
-    ArenaGrow ar = arena_new_heap(50, 8192, 128);
+    // 5. arena_grow: growth preserves old block address & contents; reset plateaus reserved bytes; free_all releases all
+    arena_grow ar = arena_new_heap(50, 8192, 128);
     u64 first_reserved = 0;
     for (u64 job = 0; job < 10; job += 1) {{
-        AllocHandle a1 = match arena_grow_alloc(mut ar, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 31; }} }};
+        alloc_handle a1 = match arena_grow_alloc(mut ar, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 31; }} }};
         unsafe {{
             u8* ptr1 = (u8*)a1.ptr_addr;
             ptr1[0] = 0xA5;
         }}
-        AllocHandle a2 = match arena_grow_alloc(mut ar, 256, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 32; }} }};
+        alloc_handle a2 = match arena_grow_alloc(mut ar, 256, 1, 8) {{ ok(h) => h, err(_) => {{ return 32; }} }};
         // Earlier allocation must survive growth in its own stable block!
         unsafe {{
             u8* ptr1_chk = (u8*)a1.ptr_addr;
@@ -402,47 +402,47 @@ pub fn i32 main() {{
         }}
         // Appendix G promotes resetting `ar` while `a1`/`a2` are live to a compile-time error
         // (verified in phase8-collections); keep runtime StillInUse guard checked separately below.
-        match arena_grow_end_client(mut ar, mut a1) {{ Ok(_) => {{}}, else => {{ return 35; }} }}
-        match arena_grow_end_client(mut ar, mut a2) {{ Ok(_) => {{}}, else => {{ return 36; }} }}
+        match arena_grow_end_client(mut ar, mut a1) {{ ok(_) => {{}}, else => {{ return 35; }} }}
+        match arena_grow_end_client(mut ar, mut a2) {{ ok(_) => {{}}, else => {{ return 36; }} }}
         ar.live_clients = 1;
-        match arena_grow_reset(mut ar) {{ Err(e) => match e {{ AllocErr.StillInUse => {{}}, else => {{ return 34; }} }}, else => {{ return 34; }} }}
+        match arena_grow_reset(mut ar) {{ err(e) => match e {{ alloc_err.still_in_use => {{}}, else => {{ return 34; }} }}, else => {{ return 34; }} }}
         ar.live_clients = 0;
-        match arena_grow_reset(mut ar) {{ Ok(_) => {{}}, else => {{ return 37; }} }}
+        match arena_grow_reset(mut ar) {{ ok(_) => {{}}, else => {{ return 37; }} }}
         if (job == 0) {{ first_reserved = ar.stats.reserved_bytes; }}
         else if (ar.stats.reserved_bytes != first_reserved) {{ return 38; }}
     }}
     // Hard limit exceeded leaves arena intact
-    match arena_grow_alloc(mut ar, 16384, 1, 8) {{ Err(e) => match e {{ AllocErr.LimitExceeded => {{}}, else => {{ return 39; }} }}, else => {{ return 39; }} }}
-    match arena_grow_reset_free_all(mut ar) {{ Ok(_) => {{}}, else => {{ return 40; }} }}
+    match arena_grow_alloc(mut ar, 16384, 1, 8) {{ err(e) => match e {{ alloc_err.limit_exceeded => {{}}, else => {{ return 39; }} }}, else => {{ return 39; }} }}
+    match arena_grow_reset_free_all(mut ar) {{ ok(_) => {{}}, else => {{ return 40; }} }}
     if (ar.stats.reserved_bytes != 0 || ar.block_count != 0) {{ return 41; }}
-    match arena_grow_destroy(take ar) {{ Ok(_) => {{}}, else => {{ return 42; }} }}
+    match arena_grow_destroy(take ar) {{ ok(_) => {{}}, else => {{ return 42; }} }}
 
     // 6. Exhaustive fault injection across every allocation site of alloc_byte_vec growth
     for (u64 fail_site = 1; fail_site <= 4; fail_site += 1) {{
-        CountingFailAdapter ad = adapter_init(60, fail_site, 0);
+        counting_fail_adapter ad = adapter_init(60, fail_site, 0);
         alloc_byte_vec v = byte_vec_new(60);
         [16]u8 seed = {{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}};
         match byte_vec_append_checked(mut v, seed, mut ad) {{
-            Ok(_) => {{
+            ok(_) => {{
                 match byte_vec_push_checked(mut v, 99, mut ad) {{
-                    Ok(_) => {{
+                    ok(_) => {{
                         if (v.len != 17) {{ byte_vec_destroy(take v, mut ad); return 50; }}
                     }},
-                    Err(e) => match e {{
-                        AllocErr.OutOfMemory => {{
+                    err(e) => match e {{
+                        alloc_err.out_of_memory => {{
                             // Failed growth MUST preserve old prefix and length intact!
                             if (v.len != 16) {{ byte_vec_destroy(take v, mut ad); return 51; }}
                             match byte_vec_get(v, 15) {{
-                                Ok(val) => {{ if (val != 25) {{ byte_vec_destroy(take v, mut ad); return 52; }} }},
-                                Err(_) => {{ byte_vec_destroy(take v, mut ad); return 53; }}
+                                ok(val) => {{ if (val != 25) {{ byte_vec_destroy(take v, mut ad); return 52; }} }},
+                                err(_) => {{ byte_vec_destroy(take v, mut ad); return 53; }}
                             }}
                         }},
                         else => {{ byte_vec_destroy(take v, mut ad); return 54; }}
                     }}
                 }}
             }},
-            Err(e) => match e {{
-                AllocErr.OutOfMemory => {{
+            err(e) => match e {{
+                alloc_err.out_of_memory => {{
                     if (v.len != 0 || v.ptr_addr != 0) {{ byte_vec_destroy(take v, mut ad); return 55; }}
                 }},
                 else => {{ byte_vec_destroy(take v, mut ad); return 56; }}
@@ -456,43 +456,43 @@ pub fn i32 main() {{
     [600]u8 big_s = {{0}};
     for (u64 i = 0; i < 600; i += 1) {{ big_s[i] = 65; }} // 'A' * 600
     [5]u8 sp = {{91, 123, 115, 125, 93}}; // "[{{s}}]"
-    CountingFailAdapter fad = adapter_init(70, 0, 0);
+    counting_fail_adapter fad = adapter_init(70, 0, 0);
     alloc_byte_vec formatted = match fmt_format_in(70, mut fad, sp, 0, big_s) {{
-        Ok(b) => move(b),
-        Err(_) => {{ return 60; }}
+        ok(b) => move(b),
+        err(_) => {{ return 60; }}
     }};
     if (formatted.len != 602) {{ byte_vec_destroy(take formatted, mut fad); return 61; }}
-    match byte_vec_get(formatted, 0) {{ Ok(c) => {{ if (c != 91) {{ byte_vec_destroy(take formatted, mut fad); return 62; }} }}, Err(_) => {{ return 63; }} }}
-    match byte_vec_get(formatted, 600) {{ Ok(c) => {{ if (c != 65) {{ byte_vec_destroy(take formatted, mut fad); return 64; }} }}, Err(_) => {{ return 65; }} }}
-    match byte_vec_get(formatted, 601) {{ Ok(c) => {{ if (c != 93) {{ byte_vec_destroy(take formatted, mut fad); return 66; }} }}, Err(_) => {{ return 67; }} }}
+    match byte_vec_get(formatted, 0) {{ ok(c) => {{ if (c != 91) {{ byte_vec_destroy(take formatted, mut fad); return 62; }} }}, err(_) => {{ return 63; }} }}
+    match byte_vec_get(formatted, 600) {{ ok(c) => {{ if (c != 65) {{ byte_vec_destroy(take formatted, mut fad); return 64; }} }}, err(_) => {{ return 65; }} }}
+    match byte_vec_get(formatted, 601) {{ ok(c) => {{ if (c != 93) {{ byte_vec_destroy(take formatted, mut fad); return 66; }} }}, err(_) => {{ return 67; }} }}
     byte_vec_destroy(take formatted, mut fad);
     if (fad.stats.live_bytes != 0) {{ return 68; }}
 
     // 8. Generic alloc_vec<T>: u32, struct Point, pop, set, append, fault injection
-    CountingFailAdapter uad = adapter_init(80, 0, 0);
+    counting_fail_adapter uad = adapter_init(80, 0, 0);
     alloc_vec<u32> uv = alloc_vec<u32>.new(80);
     [3]u32 more = {{100, 200, 300}};
-    match alloc_vec_push(mut uv, (u32)11, mut uad) {{ Ok(_) => {{}}, Err(_) => {{ return 70; }} }}
-    match alloc_vec_append(mut uv, more, mut uad) {{ Ok(_) => {{}}, Err(_) => {{ return 71; }} }}
+    match alloc_vec_push(mut uv, (u32)11, mut uad) {{ ok(_) => {{}}, err(_) => {{ return 70; }} }}
+    match alloc_vec_append(mut uv, more, mut uad) {{ ok(_) => {{}}, err(_) => {{ return 71; }} }}
     if (uv.len != 4) {{ alloc_vec_destroy(take uv, mut uad); return 72; }}
-    match alloc_vec_set(mut uv, 2, (u32)222) {{ Ok(_) => {{}}, Err(_) => {{ return 73; }} }}
-    match alloc_vec_get(uv, 2) {{ Ok(v) => {{ if (v != 222) {{ return 74; }} }}, Err(_) => {{ return 75; }} }}
-    match alloc_vec_pop(mut uv) {{ Ok(v) => {{ if (v != 300) {{ return 76; }} }}, Err(_) => {{ return 77; }} }}
+    match alloc_vec_set(mut uv, 2, (u32)222) {{ ok(_) => {{}}, err(_) => {{ return 73; }} }}
+    match alloc_vec_get(uv, 2) {{ ok(v) => {{ if (v != 222) {{ return 74; }} }}, err(_) => {{ return 75; }} }}
+    match alloc_vec_pop(mut uv) {{ ok(v) => {{ if (v != 300) {{ return 76; }} }}, err(_) => {{ return 77; }} }}
     alloc_vec_destroy(take uv, mut uad);
     if (uad.stats.live_bytes != 0 || uad.stats.reserved_bytes != 0) {{ return 78; }}
 
-    // Fault-inject alloc_vec<u64> growth failure preserving prefix
-    CountingFailAdapter ufad = adapter_init(81, 2, 0);
+    // fault-inject alloc_vec<u64> growth failure preserving prefix
+    counting_fail_adapter ufad = adapter_init(81, 2, 0);
     alloc_vec<u64> fv = alloc_vec<u64>.new(81);
     for (u64 i = 0; i < 8; i += 1) {{
-        match alloc_vec_push(mut fv, i * 10, mut ufad) {{ Ok(_) => {{}}, Err(_) => {{ return 79; }} }}
+        match alloc_vec_push(mut fv, i * 10, mut ufad) {{ ok(_) => {{}}, err(_) => {{ return 79; }} }}
     }}
     match alloc_vec_push(mut fv, (u64)999, mut ufad) {{
-        Err(e) => match e {{ AllocErr.OutOfMemory => {{}}, else => {{ return 80; }} }},
-        Ok(_) => {{ return 81; }}
+        err(e) => match e {{ alloc_err.out_of_memory => {{}}, else => {{ return 80; }} }},
+        ok(_) => {{ return 81; }}
     }}
     if (fv.len != 8) {{ alloc_vec_destroy(take fv, mut ufad); return 82; }}
-    match alloc_vec_get(fv, 7) {{ Ok(v) => {{ if (v != 70) {{ return 83; }} }}, Err(_) => {{ return 84; }} }}
+    match alloc_vec_get(fv, 7) {{ ok(v) => {{ if (v != 70) {{ return 83; }} }}, err(_) => {{ return 84; }} }}
     alloc_vec_destroy(take fv, mut ufad);
     if (ufad.stats.live_bytes != 0) {{ return 85; }}
     return 0;
@@ -506,44 +506,44 @@ def test_cross_task_arena_borrowing(td: pathlib.Path):
     pos_src = f"""
 import "{ROOT}/lib/alloc/arena.wky";
 
-fn i32 arena_worker(mut ArenaBuf ab) {{
+fn i32 arena_worker(mut arena_buf ab) {{
     match arena_buf_alloc_aligned(mut ab, 32, 1, 8) {{
-        Ok(h) => {{
-            AllocHandle hh = h;
+        ok(h) => {{
+            alloc_handle hh = h;
             match arena_buf_end_client(mut ab, mut hh) {{
-                Ok(_) => {{ return 0; }},
-                Err(_) => {{ return 2; }}
+                ok(_) => {{ return 0; }},
+                err(_) => {{ return 2; }}
             }}
         }},
-        Err(_) => {{ return 1; }}
+        err(_) => {{ return 1; }}
     }}
 }}
 
 pub fn i32 main() {{
-    ArenaBuf parent = arena_from_buffer(99, 64, 512);
-    ArenaBufPair pair = match arena_buf_split(mut parent, 256) {{
-        Ok(p) => move(p),
-        Err(_) => {{ return 10; }}
+    arena_buf parent = arena_from_buffer(99, 64, 512);
+    arena_buf_pair pair = match arena_buf_split(mut parent, 256) {{
+        ok(p) => move(p),
+        err(_) => {{ return 10; }}
     }};
-    ArenaBuf left = move(pair.left);
-    ArenaBuf right = move(pair.right);
+    arena_buf left = move(pair.left);
+    arena_buf right = move(pair.right);
     // Parent reset is blocked while split children exist.
     match arena_buf_reset(mut parent) {{
-        Err(e) => match e {{ AllocErr.StillInUse => {{}}, else => {{ return 11; }} }},
-        Ok(_) => {{ return 11; }}
+        err(e) => match e {{ alloc_err.still_in_use => {{}}, else => {{ return 11; }} }},
+        ok(_) => {{ return 11; }}
     }}
     tasks {{
         go arena_worker(mut left);
         go arena_worker(mut right);
     }}
     match arena_buf_reclaim_split(mut parent, take left, take right) {{
-        Ok(_) => {{}},
-        Err(_) => {{ return 12; }}
+        ok(_) => {{}},
+        err(_) => {{ return 12; }}
     }}
     if (parent.stats.alloc_calls != 2) {{ return 13; }}
     match arena_buf_reset(mut parent) {{
-        Ok(_) => {{}},
-        Err(_) => {{ return 14; }}
+        ok(_) => {{}},
+        err(_) => {{ return 14; }}
     }}
     return 0;
 }}
@@ -570,9 +570,9 @@ pub fn i32 main() {{
     # Negative 1: mut/mut sharing of one ArenaBuf across sibling tasks
     r1 = run_check(td, "xtask_neg_mutmut", f"""
 import "{ROOT}/lib/alloc/arena.wky";
-fn i32 w(mut ArenaBuf ab) {{ return 0; }}
+fn i32 w(mut arena_buf ab) {{ return 0; }}
 pub fn i32 main() {{
-    ArenaBuf a = arena_from_buffer(1, 64, 256);
+    arena_buf a = arena_from_buffer(1, 64, 256);
     tasks {{ go w(mut a); go w(mut a); }}
     return 0;
 }}
@@ -582,10 +582,10 @@ pub fn i32 main() {{
     # Negative 2: mut/read sharing of one ArenaBuf across sibling tasks
     r2 = run_check(td, "xtask_neg_mutread", f"""
 import "{ROOT}/lib/alloc/arena.wky";
-fn i32 ww(mut ArenaBuf ab) {{ return 0; }}
-fn i32 wr(ArenaBuf ab) {{ return 0; }}
+fn i32 ww(mut arena_buf ab) {{ return 0; }}
+fn i32 wr(arena_buf ab) {{ return 0; }}
 pub fn i32 main() {{
-    ArenaBuf a = arena_from_buffer(1, 64, 256);
+    arena_buf a = arena_from_buffer(1, 64, 256);
     tasks {{ go ww(mut a); go wr(a); }}
     return 0;
 }}
@@ -595,12 +595,12 @@ pub fn i32 main() {{
     # Negative 3: parent resets ArenaBuf while child task holds read borrow before join
     r3 = run_check(td, "xtask_neg_reset", f"""
 import "{ROOT}/lib/alloc/arena.wky";
-fn i32 wr(ArenaBuf ab) {{ return 0; }}
+fn i32 wr(arena_buf ab) {{ return 0; }}
 pub fn i32 main() {{
-    ArenaBuf a = arena_from_buffer(1, 64, 256);
+    arena_buf a = arena_from_buffer(1, 64, 256);
     tasks {{
         go wr(a);
-        match arena_buf_reset(mut a) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+        match arena_buf_reset(mut a) {{ ok(_) => {{}}, err(_) => {{}} }}
     }}
     return 0;
 }}
@@ -610,9 +610,9 @@ pub fn i32 main() {{
     # Negative 4: parent reads ArenaBuf while child task holds mut borrow before join
     r4 = run_check(td, "xtask_neg_read", f"""
 import "{ROOT}/lib/alloc/arena.wky";
-fn i32 ww(mut ArenaBuf ab) {{ return 0; }}
+fn i32 ww(mut arena_buf ab) {{ return 0; }}
 pub fn i32 main() {{
-    ArenaBuf a = arena_from_buffer(1, 64, 256);
+    arena_buf a = arena_from_buffer(1, 64, 256);
     tasks {{
         go ww(mut a);
         u64 g = a.generation;
@@ -627,7 +627,7 @@ def test_std_clients(td: pathlib.Path):
     print("  [7.5] std.algo scratch mergesort/binary_search + std.text utf8_concat_into...")
     src = f"""
 import "{ROOT}/lib/std/algo.wky";
-import "{ROOT}/lib/std/text.wky";
+import std.text;
 
 pub fn i32 main() {{
     [40]i64 vals = {{0}};
@@ -635,33 +635,33 @@ pub fn i32 main() {{
     for (i64 i = 0; i < 40; i += 1) {{ vals[i] = 40 - i; }}
     [10]i64 tiny = {{0}};
     match std_algo_mergesort_with_scratch(mut vals, mut tiny) {{
-        Err(e) => match e {{ AlgoErr.ScratchTooSmall => {{}}, else => {{ return 1; }} }},
-        Ok(_) => {{ return 1; }}
+        err(e) => match e {{ algo_err.scratch_too_small => {{}}, else => {{ return 1; }} }},
+        ok(_) => {{ return 1; }}
     }}
     if (vals[0] != 40) {{ return 2; }} // untouched on error
     match std_algo_mergesort_with_scratch(mut vals, mut scratch) {{
-        Ok(_) => {{}},
-        Err(_) => {{ return 3; }}
+        ok(_) => {{}},
+        err(_) => {{ return 3; }}
     }}
     if (!std_algo_is_sorted(vals)) {{ return 4; }}
     match std_algo_binary_search(vals, (i64)17) {{
-        Some(idx) => {{ if (idx != 16) {{ return 5; }} }},
-        None => {{ return 6; }}
+        some(idx) => {{ if (idx != 16) {{ return 5; }} }},
+        none => {{ return 6; }}
     }}
     match std_algo_binary_search(vals, (i64)99) {{
-        None => {{}},
-        Some(_) => {{ return 7; }}
+        none => {{}},
+        some(_) => {{ return 7; }}
     }}
 
     // UTF-8 core slice & concat_into (2-byte 'é' = 0xC3 0xA9)
     [4]u8 utf = {{97, 195, 169, 98}}; // "aéb"
-    match utf8_codepoint_count_bytes(utf) {{ Ok(c) => {{ if (c != 3) {{ return 10; }} }}, Err(_) => {{ return 11; }} }}
-    match utf8_slice_checked(utf, 1, 3) {{ Ok(s) => {{ if (s.len != 2) {{ return 12; }} }}, Err(_) => {{ return 13; }} }}
-    match utf8_slice_checked(utf, 2, 4) {{ Err(e) => match e {{ TextErr.InvalidUtf8 => {{}}, else => {{ return 14; }} }}, else => {{ return 14; }} }}
+    match utf8_codepoint_count_bytes(utf) {{ ok(c) => {{ if (c != 3) {{ return 10; }} }}, err(_) => {{ return 11; }} }}
+    match utf8_slice_checked(utf, 1, 3) {{ ok(s) => {{ if (s.len != 2) {{ return 12; }} }}, err(_) => {{ return 13; }} }}
+    match utf8_slice_checked(utf, 2, 4) {{ err(e) => match e {{ text_err.invalid_utf8 => {{}}, else => {{ return 14; }} }}, else => {{ return 14; }} }}
     [8]u8 dst = {{0}};
-    match utf8_concat_into(mut dst, utf, utf) {{ Ok(n) => {{ if (n != 8) {{ return 15; }} }}, Err(_) => {{ return 16; }} }}
+    match utf8_concat_into(mut dst, utf, utf) {{ ok(n) => {{ if (n != 8) {{ return 15; }} }}, err(_) => {{ return 16; }} }}
     [7]u8 short_d = {{0}};
-    match utf8_concat_into(mut short_d, utf, utf) {{ Err(e) => match e {{ TextErr.OutOfRange => {{}}, else => {{ return 17; }} }}, else => {{ return 17; }} }}
+    match utf8_concat_into(mut short_d, utf, utf) {{ err(e) => match e {{ text_err.out_of_range => {{}}, else => {{ return 17; }} }}, else => {{ return 17; }} }}
     return 0;
 }}
 """
@@ -680,9 +680,9 @@ pub fn i32 main() { arena a; return 0; }
     r_uam = run_check(td, "neg_uam", f"""
 import "{ROOT}/lib/alloc/arena.wky";
 pub fn i32 main() {{
-    ArenaGrow a = arena_new_heap(1, 4096, 128);
-    match arena_grow_destroy(take a) {{ Ok(_) => {{}}, Err(_) => {{}} }}
-    match arena_grow_reset(mut a) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+    arena_grow a = arena_new_heap(1, 4096, 128);
+    match arena_grow_destroy(take a) {{ ok(_) => {{}}, err(_) => {{}} }}
+    match arena_grow_reset(mut a) {{ ok(_) => {{}}, err(_) => {{}} }}
     return 0;
 }}
 """)
@@ -693,8 +693,8 @@ pub fn i32 main() {{
 import "{ROOT}/lib/alloc/arena.wky";
 @noalloc
 pub fn void bad() {{
-    ArenaGrow a = arena_new_heap(1, 4096, 128);
-    match arena_grow_destroy(take a) {{ Ok(_) => {{}}, Err(_) => {{}} }}
+    arena_grow a = arena_new_heap(1, 4096, 128);
+    match arena_grow_destroy(take a) {{ ok(_) => {{}}, err(_) => {{}} }}
 }}
 pub fn i32 main() {{ return 0; }}
 """)
@@ -727,74 +727,74 @@ pub fn i32 main() {{
     u64 jobs = 20000;
     u64 checksum = 0;
 
-    // (a) Direct HeapProvider per request
+    // (a) Direct heap_provider per request
     i64 t0 = now_ticks();
-    HeapProvider hp = heap_provider_init(1);
+    heap_provider hp = heap_provider_init(1);
     for (u64 j = 0; j < jobs; j += 1) {{
-        AllocHandle h1 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 1; }} }};
-        AllocHandle h2 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 1; }} }};
-        AllocHandle h3 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 1; }} }};
-        AllocHandle h4 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 1; }} }};
+        alloc_handle h1 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 1; }} }};
+        alloc_handle h2 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 1; }} }};
+        alloc_handle h3 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 1; }} }};
+        alloc_handle h4 = match heap_alloc_bytes(mut hp, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 1; }} }};
         checksum += h1.len + h2.len + h3.len + h4.len;
-        match heap_free_handle(mut hp, mut h1) {{ Ok(_) => {{}}, Err(_) => {{ return 1; }} }}
-        match heap_free_handle(mut hp, mut h2) {{ Ok(_) => {{}}, Err(_) => {{ return 1; }} }}
-        match heap_free_handle(mut hp, mut h3) {{ Ok(_) => {{}}, Err(_) => {{ return 1; }} }}
-        match heap_free_handle(mut hp, mut h4) {{ Ok(_) => {{}}, Err(_) => {{ return 1; }} }}
+        match heap_free_handle(mut hp, mut h1) {{ ok(_) => {{}}, err(_) => {{ return 1; }} }}
+        match heap_free_handle(mut hp, mut h2) {{ ok(_) => {{}}, err(_) => {{ return 1; }} }}
+        match heap_free_handle(mut hp, mut h3) {{ ok(_) => {{}}, err(_) => {{ return 1; }} }}
+        match heap_free_handle(mut hp, mut h4) {{ ok(_) => {{}}, err(_) => {{ return 1; }} }}
     }}
     i64 t1 = now_ticks();
 
-    // (b) Fixed-buffer ArenaBuf
-    ArenaBuf ab = arena_from_buffer(2, 64, 512);
+    // (b) Fixed-buffer arena_buf
+    arena_buf ab = arena_from_buffer(2, 64, 512);
     for (u64 j = 0; j < jobs; j += 1) {{
-        AllocHandle h1 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 2; }} }};
-        AllocHandle h2 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 2; }} }};
-        AllocHandle h3 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 2; }} }};
-        AllocHandle h4 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 2; }} }};
+        alloc_handle h1 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 2; }} }};
+        alloc_handle h2 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 2; }} }};
+        alloc_handle h3 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 2; }} }};
+        alloc_handle h4 = match arena_buf_alloc_aligned(mut ab, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 2; }} }};
         checksum += h1.len + h2.len + h3.len + h4.len;
-        match arena_buf_end_client(mut ab, mut h1) {{ Ok(_) => {{}}, Err(_) => {{ return 2; }} }}
-        match arena_buf_end_client(mut ab, mut h2) {{ Ok(_) => {{}}, Err(_) => {{ return 2; }} }}
-        match arena_buf_end_client(mut ab, mut h3) {{ Ok(_) => {{}}, Err(_) => {{ return 2; }} }}
-        match arena_buf_end_client(mut ab, mut h4) {{ Ok(_) => {{}}, Err(_) => {{ return 2; }} }}
-        match arena_buf_reset(mut ab) {{ Ok(_) => {{}}, Err(_) => {{ return 2; }} }}
+        match arena_buf_end_client(mut ab, mut h1) {{ ok(_) => {{}}, err(_) => {{ return 2; }} }}
+        match arena_buf_end_client(mut ab, mut h2) {{ ok(_) => {{}}, err(_) => {{ return 2; }} }}
+        match arena_buf_end_client(mut ab, mut h3) {{ ok(_) => {{}}, err(_) => {{ return 2; }} }}
+        match arena_buf_end_client(mut ab, mut h4) {{ ok(_) => {{}}, err(_) => {{ return 2; }} }}
+        match arena_buf_reset(mut ab) {{ ok(_) => {{}}, err(_) => {{ return 2; }} }}
     }}
     i64 t2 = now_ticks();
 
-    // (c) Fresh ArenaGrow per job
+    // (c) Fresh arena_grow per job
     u64 fresh_res = 0;
     for (u64 j = 0; j < jobs; j += 1) {{
-        ArenaGrow ag = arena_new_heap(3, 4096, 512);
-        AllocHandle h1 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 3; }} }};
-        AllocHandle h2 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 3; }} }};
-        AllocHandle h3 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 3; }} }};
-        AllocHandle h4 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 3; }} }};
+        arena_grow ag = arena_new_heap(3, 4096, 512);
+        alloc_handle h1 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 3; }} }};
+        alloc_handle h2 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 3; }} }};
+        alloc_handle h3 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 3; }} }};
+        alloc_handle h4 = match arena_grow_alloc(mut ag, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 3; }} }};
         checksum += h1.len + h2.len + h3.len + h4.len;
         fresh_res = ag.stats.peak_reserved_bytes;
-        match arena_grow_end_client(mut ag, mut h1) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
-        match arena_grow_end_client(mut ag, mut h2) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
-        match arena_grow_end_client(mut ag, mut h3) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
-        match arena_grow_end_client(mut ag, mut h4) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
-        match arena_grow_destroy(take ag) {{ Ok(_) => {{}}, Err(_) => {{ return 3; }} }}
+        match arena_grow_end_client(mut ag, mut h1) {{ ok(_) => {{}}, err(_) => {{ return 3; }} }}
+        match arena_grow_end_client(mut ag, mut h2) {{ ok(_) => {{}}, err(_) => {{ return 3; }} }}
+        match arena_grow_end_client(mut ag, mut h3) {{ ok(_) => {{}}, err(_) => {{ return 3; }} }}
+        match arena_grow_end_client(mut ag, mut h4) {{ ok(_) => {{}}, err(_) => {{ return 3; }} }}
+        match arena_grow_destroy(take ag) {{ ok(_) => {{}}, err(_) => {{ return 3; }} }}
     }}
     i64 t3 = now_ticks();
 
-    // (d) Reused ArenaGrow across jobs
-    ArenaGrow rg = arena_new_heap(4, 4096, 512);
+    // (d) Reused arena_grow across jobs
+    arena_grow rg = arena_new_heap(4, 4096, 512);
     for (u64 j = 0; j < jobs; j += 1) {{
-        AllocHandle h1 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 4; }} }};
-        AllocHandle h2 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 4; }} }};
-        AllocHandle h3 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 4; }} }};
-        AllocHandle h4 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ Ok(h) => h, Err(_) => {{ return 4; }} }};
+        alloc_handle h1 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 4; }} }};
+        alloc_handle h2 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 4; }} }};
+        alloc_handle h3 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 4; }} }};
+        alloc_handle h4 = match arena_grow_alloc(mut rg, 64, 1, 8) {{ ok(h) => h, err(_) => {{ return 4; }} }};
         checksum += h1.len + h2.len + h3.len + h4.len;
-        match arena_grow_end_client(mut rg, mut h1) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
-        match arena_grow_end_client(mut rg, mut h2) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
-        match arena_grow_end_client(mut rg, mut h3) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
-        match arena_grow_end_client(mut rg, mut h4) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
-        match arena_grow_reset(mut rg) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
+        match arena_grow_end_client(mut rg, mut h1) {{ ok(_) => {{}}, err(_) => {{ return 4; }} }}
+        match arena_grow_end_client(mut rg, mut h2) {{ ok(_) => {{}}, err(_) => {{ return 4; }} }}
+        match arena_grow_end_client(mut rg, mut h3) {{ ok(_) => {{}}, err(_) => {{ return 4; }} }}
+        match arena_grow_end_client(mut rg, mut h4) {{ ok(_) => {{}}, err(_) => {{ return 4; }} }}
+        match arena_grow_reset(mut rg) {{ ok(_) => {{}}, err(_) => {{ return 4; }} }}
     }}
     i64 t4 = now_ticks();
     u64 reused_res = rg.stats.peak_reserved_bytes;
     u64 reused_blocks = rg.block_count;
-    match arena_grow_destroy(take rg) {{ Ok(_) => {{}}, Err(_) => {{ return 4; }} }}
+    match arena_grow_destroy(take rg) {{ ok(_) => {{}}, err(_) => {{ return 4; }} }}
 
     i64 d_heap = t1 - t0;
     i64 d_fixed = t2 - t1;

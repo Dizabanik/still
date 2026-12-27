@@ -76,7 +76,7 @@ def main():
                 "out_ok.wky": (
                     "pub fn init(out i32 dst, bool ok) -> i32 {\n"
                     "    errdefer { i32 cleaned = 1; }\n"
-                    "    if (!ok) { return Err(1); }\n"
+                    "    if (!ok) { return err(1); }\n"
                     "    dst = 42;\n"
                     "    return 0;\n"
                     "}\n"
@@ -216,7 +216,7 @@ def main():
         )
         assert r.returncode != 0 and "not provably total" in r.stderr, r.stderr
 
-    print("PASS: part1-adversarial (two-slot UAF, self-push, out-init + errdefer, scoped suspend, arr.pair, Shared immut, banned syntax, Secret ABI + zeroing, @logical_size + struct @inv, embed totality)")
+    print("PASS: part1-adversarial (two-slot UAF, self-push, out-init + errdefer, scoped suspend, arr.pair, shared immut, banned syntax, Secret ABI + zeroing, @logical_size + struct @inv, embed totality)")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ impl<T> set<T> {
     pub fn bool empty(self) { return self.count == 0; }
 
     pub fn result<bool, collection_err> reserve(self*, i64 entries) {
-        if (entries < 0) { return err(collection_err.SizeOverflow); }
+        if (entries < 0) { return err(collection_err.size_overflow); }
         i32 status = self.index.reserve((u64)entries);
         if (status != 0) { return err(std_index_error(status)); }
         if (entries > self.reserved) { self.reserved = entries; }

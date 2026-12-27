@@ -237,7 +237,7 @@ static void print_type(Buf *b, const MirType *t) {
         buf_printf(b, "result<"); print_type(b, t->inner); buf_printf(b, ", ");
         print_type(b, t->error); buf_printf(b, ">"); break;
     case MIR_TY_FAULT:
-        buf_printf(b, "Fault<%s>", t->name ? t->name : "?"); break;
+        buf_printf(b, "fault<%s>", t->name ? t->name : "?"); break;
     case MIR_TY_STRUCT:
     case MIR_TY_ENUM:
         buf_printf(b, "%s", t->name ? t->name : "?"); break;

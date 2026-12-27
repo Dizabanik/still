@@ -1,37 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
-// Whisky std.path — validated native Path, RelativePath, and FileName types with lexical ops.
-import "text.wky";
+// Whisky std.path — validated native path, relative_path, and file_name types with lexical ops.
+import std.text;
 
-pub enum PathErr {
-    Empty,
-    EmbeddedNul,
-    SeparatorInName,
-    ReservedComponent,
-    AbsoluteNotAllowed,
-    ParentTraversal,
-    AllocFailed
+pub enum path_err {
+    empty,
+    embedded_nul,
+    separator_in_name,
+    reserved_component,
+    absolute_not_allowed,
+    parent_traversal,
+    alloc_failed
 }
 
-pub unique struct Path {
-    pub ByteBuf raw;
+pub unique struct path {
+    pub byte_buf raw;
 }
 
-pub unique struct RelativePath {
-    pub ByteBuf raw;
+pub unique struct relative_path {
+    pub byte_buf raw;
 }
 
-pub unique struct FileName {
-    pub ByteBuf raw;
+pub unique struct file_name {
+    pub byte_buf raw;
 }
 
-fn result<ByteBuf, PathErr> copy_slice_to_buf([]u8 src) {
+fn result<byte_buf, path_err> copy_slice_to_buf([]u8 src) {
     u64 alloc_n = src.len > 0 ? (u64)src.len : 1;
     owner<u8> out = try_own(alloc_n);
-    if (!allocated(out)) { return err(PathErr.AllocFailed); }
+    if (!allocated(out)) { return err(path_err.alloc_failed); }
     for (u64 i = 0; i < (u64)src.len; i += 1) {
         out[i] = src[i];
     }
-    return ok(ByteBuf{data: move(out), len: (i64)src.len});
+    return ok(byte_buf{data: move(out), len: (i64)src.len});
 }
 
 @noalloc
@@ -47,66 +47,66 @@ pub fn bool path_has_nul([]u8 raw) {
     return false;
 }
 
-pub fn result<Path, PathErr> path_new([]u8 raw) {
-    if (raw.len == 0) { return err(PathErr.Empty); }
-    if (path_has_nul(raw)) { return err(PathErr.EmbeddedNul); }
-    ByteBuf b = match copy_slice_to_buf(raw) { Ok(v) => move(v), Err(e) => { return err(e); } };
-    return ok(Path{raw: move(b)});
+pub fn result<path, path_err> path_new([]u8 raw) {
+    if (raw.len == 0) { return err(path_err.empty); }
+    if (path_has_nul(raw)) { return err(path_err.embedded_nul); }
+    byte_buf b = match copy_slice_to_buf(raw) { ok(v) => move(v), err(e) => { return err(e); } };
+    return ok(path{raw: move(b)});
 }
 
-pub fn result<FileName, PathErr> file_name_new([]u8 raw) {
-    if (raw.len == 0) { return err(PathErr.Empty); }
-    if (path_has_nul(raw)) { return err(PathErr.EmbeddedNul); }
+pub fn result<file_name, path_err> file_name_new([]u8 raw) {
+    if (raw.len == 0) { return err(path_err.empty); }
+    if (path_has_nul(raw)) { return err(path_err.embedded_nul); }
     for (u64 i = 0; i < (u64)raw.len; i += 1) {
-        if (raw[i] == 47 || raw[i] == 92) { return err(PathErr.SeparatorInName); }
+        if (raw[i] == 47 || raw[i] == 92) { return err(path_err.separator_in_name); }
     }
     if ((raw.len == 1 && raw[0] == 46) ||
         (raw.len == 2 && raw[0] == 46 && raw[1] == 46)) {
-        return err(PathErr.ReservedComponent);
+        return err(path_err.reserved_component);
     }
-    ByteBuf b = match copy_slice_to_buf(raw) { Ok(v) => move(v), Err(e) => { return err(e); } };
-    return ok(FileName{raw: move(b)});
+    byte_buf b = match copy_slice_to_buf(raw) { ok(v) => move(v), err(e) => { return err(e); } };
+    return ok(file_name{raw: move(b)});
 }
 
-pub fn result<RelativePath, PathErr> relative_path_new([]u8 raw) {
-    if (raw.len == 0) { return err(PathErr.Empty); }
-    if (path_has_nul(raw)) { return err(PathErr.EmbeddedNul); }
-    if (raw[0] == 47) { return err(PathErr.AbsoluteNotAllowed); }
+pub fn result<relative_path, path_err> relative_path_new([]u8 raw) {
+    if (raw.len == 0) { return err(path_err.empty); }
+    if (path_has_nul(raw)) { return err(path_err.embedded_nul); }
+    if (raw[0] == 47) { return err(path_err.absolute_not_allowed); }
     u64 i = 0;
     while (i < (u64)raw.len) {
         u64 s = i;
         while (i < (u64)raw.len && raw[i] != 47) { i += 1; }
         u64 slen = i - s;
-        if (slen == 0) { return err(PathErr.ReservedComponent); }
-        if (slen == 1 && raw[s] == 46) { return err(PathErr.ReservedComponent); }
-        if (slen == 2 && raw[s] == 46 && raw[s + 1] == 46) { return err(PathErr.ParentTraversal); }
+        if (slen == 0) { return err(path_err.reserved_component); }
+        if (slen == 1 && raw[s] == 46) { return err(path_err.reserved_component); }
+        if (slen == 2 && raw[s] == 46 && raw[s + 1] == 46) { return err(path_err.parent_traversal); }
         if (i < (u64)raw.len) {
             i += 1;
-            if (i == (u64)raw.len) { return err(PathErr.ReservedComponent); }
+            if (i == (u64)raw.len) { return err(path_err.reserved_component); }
         }
     }
-    ByteBuf b = match copy_slice_to_buf(raw) { Ok(v) => move(v), Err(e) => { return err(e); } };
-    return ok(RelativePath{raw: move(b)});
+    byte_buf b = match copy_slice_to_buf(raw) { ok(v) => move(v), err(e) => { return err(e); } };
+    return ok(relative_path{raw: move(b)});
 }
 
-pub fn bool path_is_absolute(Path p) {
+pub fn bool path_is_absolute(path p) {
     return p.raw.len > 0 && p.raw.data[0] == 47;
 }
 
-pub fn result<ByteBuf, PathErr> path_filename([]u8 raw) {
-    if (raw.len == 0) { return err(PathErr.Empty); }
-    if (path_has_nul(raw)) { return err(PathErr.EmbeddedNul); }
+pub fn result<byte_buf, path_err> path_filename([]u8 raw) {
+    if (raw.len == 0) { return err(path_err.empty); }
+    if (path_has_nul(raw)) { return err(path_err.embedded_nul); }
     i64 end = (i64)raw.len;
     while (end > 1 && raw[end - 1] == 47) { end -= 1; }
-    if (end == 1 && raw[0] == 47) { return err(PathErr.Empty); }
+    if (end == 1 && raw[0] == 47) { return err(path_err.empty); }
     i64 start = end;
     while (start > 0 && raw[start - 1] != 47) { start -= 1; }
     return copy_slice_to_buf(raw[(u64)start..(u64)end]);
 }
 
-pub fn result<ByteBuf, PathErr> path_parent([]u8 raw) {
-    if (raw.len == 0) { return err(PathErr.Empty); }
-    if (path_has_nul(raw)) { return err(PathErr.EmbeddedNul); }
+pub fn result<byte_buf, path_err> path_parent([]u8 raw) {
+    if (raw.len == 0) { return err(path_err.empty); }
+    if (path_has_nul(raw)) { return err(path_err.embedded_nul); }
     i64 end = (i64)raw.len;
     while (end > 1 && raw[end - 1] == 47) { end -= 1; }
     if (end == 1 && raw[0] == 47) { return copy_slice_to_buf(raw[0..1]); }
@@ -120,58 +120,58 @@ pub fn result<ByteBuf, PathErr> path_parent([]u8 raw) {
     return copy_slice_to_buf(raw[0..(u64)(slash - 1)]);
 }
 
-pub fn result<ByteBuf, PathErr> path_extension([]u8 raw) {
-    ByteBuf fname = match path_filename(raw) { Ok(v) => move(v), Err(e) => { return err(e); } };
+pub fn result<byte_buf, path_err> path_extension([]u8 raw) {
+    byte_buf fname = match path_filename(raw) { ok(v) => move(v), err(e) => { return err(e); } };
     i64 dot = -1;
     for (i64 i = fname.len - 1; i > 0; i -= 1) {
         if (fname.data[i] == 46) { dot = i; break; }
     }
     if (dot <= 0 || dot == fname.len - 1) {
         owner<u8> empty = try_own(1);
-        if (!allocated(empty)) { return err(PathErr.AllocFailed); }
-        return ok(ByteBuf{data: move(empty), len: 0});
+        if (!allocated(empty)) { return err(path_err.alloc_failed); }
+        return ok(byte_buf{data: move(empty), len: 0});
     }
     i64 elen = fname.len - (dot + 1);
     owner<u8> out = try_own((u64)elen);
-    if (!allocated(out)) { return err(PathErr.AllocFailed); }
+    if (!allocated(out)) { return err(path_err.alloc_failed); }
     for (i64 i = 0; i < elen; i += 1) { out[i] = fname.data[dot + 1 + i]; }
-    return ok(ByteBuf{data: move(out), len: elen});
+    return ok(byte_buf{data: move(out), len: elen});
 }
 
-pub fn result<ByteBuf, PathErr> path_stem([]u8 raw) {
-    ByteBuf fname = match path_filename(raw) { Ok(v) => move(v), Err(e) => { return err(e); } };
+pub fn result<byte_buf, path_err> path_stem([]u8 raw) {
+    byte_buf fname = match path_filename(raw) { ok(v) => move(v), err(e) => { return err(e); } };
     i64 dot = -1;
     for (i64 i = fname.len - 1; i > 0; i -= 1) {
         if (fname.data[i] == 46) { dot = i; break; }
     }
     i64 slen = (dot > 0) ? dot : fname.len;
     owner<u8> out = try_own((u64)slen);
-    if (!allocated(out)) { return err(PathErr.AllocFailed); }
+    if (!allocated(out)) { return err(path_err.alloc_failed); }
     for (i64 i = 0; i < slen; i += 1) { out[i] = fname.data[i]; }
-    return ok(ByteBuf{data: move(out), len: slen});
+    return ok(byte_buf{data: move(out), len: slen});
 }
 
-pub fn result<ByteBuf, PathErr> path_join_bytes([]u8 base, []u8 leaf) {
-    if (leaf.len == 0) { return err(PathErr.Empty); }
-    if (path_has_nul(base) || path_has_nul(leaf)) { return err(PathErr.EmbeddedNul); }
+pub fn result<byte_buf, path_err> path_join_bytes([]u8 base, []u8 leaf) {
+    if (leaf.len == 0) { return err(path_err.empty); }
+    if (path_has_nul(base) || path_has_nul(leaf)) { return err(path_err.embedded_nul); }
     if (leaf[0] == 47) { return copy_slice_to_buf(leaf); }
     i64 blen = (i64)base.len;
     while (blen > 1 && base[blen - 1] == 47) { blen -= 1; }
     bool need_sep = blen > 0 && base[blen - 1] != 47;
     i64 total = blen + (need_sep ? 1 : 0) + (i64)leaf.len;
     owner<u8> out = try_own((u64)total);
-    if (!allocated(out)) { return err(PathErr.AllocFailed); }
+    if (!allocated(out)) { return err(path_err.alloc_failed); }
     i64 p = 0;
     for (i64 i = 0; i < blen; i += 1) { out[p] = base[i]; p += 1; }
     if (need_sep) { out[p] = 47; p += 1; }
     for (i64 i = 0; i < (i64)leaf.len; i += 1) { out[p] = leaf[i]; p += 1; }
-    return ok(ByteBuf{data: move(out), len: total});
+    return ok(byte_buf{data: move(out), len: total});
 }
 
-pub fn result<ByteBuf, PathErr> path_with_extension([]u8 raw, []u8 ext) {
-    if (path_has_nul(raw) || path_has_nul(ext)) { return err(PathErr.EmbeddedNul); }
+pub fn result<byte_buf, path_err> path_with_extension([]u8 raw, []u8 ext) {
+    if (path_has_nul(raw) || path_has_nul(ext)) { return err(path_err.embedded_nul); }
     for (u64 i = 0; i < (u64)ext.len; i += 1) {
-        if (ext[i] == 47) { return err(PathErr.SeparatorInName); }
+        if (ext[i] == 47) { return err(path_err.separator_in_name); }
     }
     i64 end = (i64)raw.len;
     while (end > 1 && raw[end - 1] == 47) { end -= 1; }
@@ -185,20 +185,20 @@ pub fn result<ByteBuf, PathErr> path_with_extension([]u8 raw, []u8 ext) {
     i64 extra = ext.len > 0 ? (1 + (i64)ext.len) : 0;
     i64 total = prefix_len + extra;
     owner<u8> out = try_own((u64)(total > 0 ? total : 1));
-    if (!allocated(out)) { return err(PathErr.AllocFailed); }
+    if (!allocated(out)) { return err(path_err.alloc_failed); }
     for (i64 i = 0; i < prefix_len; i += 1) { out[i] = raw[i]; }
     if (ext.len > 0) {
         out[prefix_len] = 46;
         for (i64 i = 0; i < (i64)ext.len; i += 1) { out[prefix_len + 1 + i] = ext[i]; }
     }
-    return ok(ByteBuf{data: move(out), len: total});
+    return ok(byte_buf{data: move(out), len: total});
 }
 
 // Lexical normalization (collapses '//', removes '.', resolves 'a/../b' -> 'b').
 // Preserves leading '/' for absolute paths and leading '..' for relative paths.
-pub fn result<ByteBuf, PathErr> path_normalize([]u8 raw) {
-    if (raw.len == 0) { return err(PathErr.Empty); }
-    if (path_has_nul(raw)) { return err(PathErr.EmbeddedNul); }
+pub fn result<byte_buf, path_err> path_normalize([]u8 raw) {
+    if (raw.len == 0) { return err(path_err.empty); }
+    if (path_has_nul(raw)) { return err(path_err.embedded_nul); }
     bool is_abs = raw[0] == 47;
     [64]u64 seg_start = {0};
     [64]u64 seg_len = {0};
@@ -216,7 +216,7 @@ pub fn result<ByteBuf, PathErr> path_normalize([]u8 raw) {
             if (seg_cnt > 0 && !seg_is_dotdot[seg_cnt - 1]) {
                 seg_cnt -= 1;
             } else if (!is_abs) {
-                if (seg_cnt >= 64) { return err(PathErr.AllocFailed); }
+                if (seg_cnt >= 64) { return err(path_err.alloc_failed); }
                 seg_start[seg_cnt] = s;
                 seg_len[seg_cnt] = slen;
                 seg_is_dotdot[seg_cnt] = true;
@@ -224,7 +224,7 @@ pub fn result<ByteBuf, PathErr> path_normalize([]u8 raw) {
             }
             continue;
         }
-        if (seg_cnt >= 64) { return err(PathErr.AllocFailed); }
+        if (seg_cnt >= 64) { return err(path_err.alloc_failed); }
         seg_start[seg_cnt] = s;
         seg_len[seg_cnt] = slen;
         seg_is_dotdot[seg_cnt] = false;
@@ -232,9 +232,9 @@ pub fn result<ByteBuf, PathErr> path_normalize([]u8 raw) {
     }
     if (seg_cnt == 0) {
         owner<u8> one = try_own(1);
-        if (!allocated(one)) { return err(PathErr.AllocFailed); }
+        if (!allocated(one)) { return err(path_err.alloc_failed); }
         one[0] = is_abs ? (u8)47 : (u8)46;
-        return ok(ByteBuf{data: move(one), len: 1});
+        return ok(byte_buf{data: move(one), len: 1});
     }
     u64 total = is_abs ? 1 : 0;
     for (u64 k = 0; k < seg_cnt; k += 1) {
@@ -242,7 +242,7 @@ pub fn result<ByteBuf, PathErr> path_normalize([]u8 raw) {
         total += seg_len[k];
     }
     owner<u8> out = try_own(total);
-    if (!allocated(out)) { return err(PathErr.AllocFailed); }
+    if (!allocated(out)) { return err(path_err.alloc_failed); }
     u64 pos = 0;
     if (is_abs) { out[pos] = 47; pos += 1; }
     for (u64 k = 0; k < seg_cnt; k += 1) {
@@ -252,5 +252,5 @@ pub fn result<ByteBuf, PathErr> path_normalize([]u8 raw) {
             pos += 1;
         }
     }
-    return ok(ByteBuf{data: move(out), len: (i64)total});
+    return ok(byte_buf{data: move(out), len: (i64)total});
 }

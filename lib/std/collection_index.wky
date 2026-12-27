@@ -13,17 +13,17 @@ extern "c" fn i32 wky_std_index_next(void* index, u64* position, u64* word, u64*
 extern "c" fn void wky_std_index_destroy(void* index);
 
 pub enum collection_err {
-    InvalidKey,
-    SizeOverflow,
-    OutOfMemory,
-    BufferTooSmall
+    invalid_key,
+    size_overflow,
+    out_of_memory,
+    buffer_too_small
 }
 
 pub fn collection_err std_index_error(i32 status) {
-    if (status == 3) { return collection_err.SizeOverflow; }
-    if (status == 4 || status == 5) { return collection_err.OutOfMemory; }
-    if (status == 9) { return collection_err.BufferTooSmall; }
-    return collection_err.InvalidKey;
+    if (status == 3) { return collection_err.size_overflow; }
+    if (status == 4 || status == 5) { return collection_err.out_of_memory; }
+    if (status == 9) { return collection_err.buffer_too_small; }
+    return collection_err.invalid_key;
 }
 
 pub struct collection_cursor {
@@ -151,10 +151,10 @@ impl<V> std_map_values<V> {
         i64 free_head = self.free_head;
         if (free_head < 0) {
             slot = self.slots.len();
-            if (slot == 9223372036854775807) { return err(collection_err.SizeOverflow); }
+            if (slot == 9223372036854775807) { return err(collection_err.size_overflow); }
             if (slot == self.slots.capacity()) {
                 i64 next_cap = slot == 0 ? 8 : (slot <= 4611686018427387903 ? slot * 2 : slot + 1);
-                if (!self.slots.try_reserve(next_cap)) { return err(collection_err.OutOfMemory); }
+                if (!self.slots.try_reserve(next_cap)) { return err(collection_err.out_of_memory); }
             }
         } else {
             slot = free_head;

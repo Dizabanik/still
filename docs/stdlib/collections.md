@@ -38,9 +38,9 @@ after the last element.
 | `v.reserve(n)` | Ensure total capacity of at least `n` without changing the length. A failed reservation traps. |
 | `v.try_reserve(n)` | Return `false` for an invalid capacity or allocation failure and preserve the existing buffer. Capacities use `i64`. |
 | `v.push(value)` | Append a value. Moving a named owner into the vector transfers cleanup to the vector. Use `v.push(take value)` to make that transfer visible. |
-| `v.pop()` | Remove the last element as `option<T>`. `None` means the vector was empty. The allocation stays available. |
+| `v.pop()` | Remove the last element as `option<T>`. `none` means the vector was empty. The allocation stays available. |
 | `v[index]` | Index a live element with the ordinary bounds checks. |
-| `v.get(index)` | Return `option<ref<T>>` for a single checked read-only borrow. Out-of-range indices return `None`. |
+| `v.get(index)` | Return `option<ref<T>>` for a single checked read-only borrow. Out-of-range indices return `none`. |
 | `v.view()` | Borrow the live elements as a read-only `[]T`. |
 
 Capacity matters because growing a vector can replace its backing
@@ -122,7 +122,7 @@ the heap-free sorts must also satisfy the allocation checks.
 | `std.ordered_set` | `ordered_set<T>` | Membership and traversal in key order. |
 
 `new()` creates an empty container. `insert` is fallible and returns
-`Ok(true)` for a new key. In a map, `Ok(false)` means it replaced the
+`ok(true)` for a new key. In a map, `ok(false)` means it replaced the
 value. In a set it means the key was already present. Hash containers
 accept `reserve(n)` to reduce growth work before a batch of insertions.
 An allocation failure during an Abseil B-tree split terminates the
@@ -142,8 +142,8 @@ fn result<i32, collection_err> priority() {
     map<JobKey, Job> jobs = map<JobKey, Job>.new();
     try(jobs.insert(JobKey{id: 7}, Job{priority: 42, ready: true}));
     return match jobs.get(JobKey{id: 7}) {
-        Some(job) => ok(job.priority),
-        None => ok(0),
+        some(job) => ok(job.priority),
+        none => ok(0),
     };
 }
 ```
@@ -199,8 +199,8 @@ even if their `metadata` differs.
 ### Traverse an index
 
 Create a `collection_cursor.new()` and pass it with a writable byte buffer
-to `next`. A map returns `Ok(Some(value))` or `Ok(None)`; a set returns
-`Ok(true)` or `Ok(false)`. Inspect the current key projection with
+to `next`. A map returns `ok(some(value))` or `ok(none)`; a set returns
+`ok(true)` or `ok(false)`. Inspect the current key projection with
 `cursor.word_key()`, `cursor.signed_key()` for a signed integer, or the
 first `cursor.byte_len()` bytes of the buffer when `cursor.is_byte_key()`
 is true. The cursor reports the projected key when a custom type defines
@@ -220,7 +220,7 @@ ordered containers, followed by `-lwky_col_alloc`.
 
 Choose the source modules in [`lib/collections`](../../lib/collections)
 when a data structure needs a particular allocation budget or policy.
-Use `AllocCtx` from `contracts.wky` to create the container and pass it
+Use `alloc_ctx` from `contracts.wky` to create the container and pass it
 to operations that can grow or free storage. Keep it alive through the
 container's last use. Match typed errors for allocation and capacity
 failures. Use the matching destroy operation with the context.
@@ -241,30 +241,30 @@ for each operation that can allocate or free storage. The two zeros in
 ```wky
 import "lib/collections/map.wky";
 
-fn result<u64, map_err> store_and_read(mut map_u64 table, mut AllocCtx ctx) {
+fn result<u64, map_err> store_and_read(mut map_u64 table, mut alloc_ctx ctx) {
     try(map_u64_put(mut table, mut ctx, 10, 42));
     return map_u64_get(table, 10);
 }
 
 pub fn i32 main() {
-    AllocCtx ctx = match col_ctx_new(1, 0, 0) {
-        Ok(value) => move(value),
-        Err(_) => { return 1; },
+    alloc_ctx ctx = match col_ctx_new(1, 0, 0) {
+        ok(value) => move(value),
+        err(_) => { return 1; },
     };
     map_u64 table = match map_u64_new(mut ctx, 0, 0) {
-        Ok(value) => move(value),
-        Err(_) => { col_ctx_destroy(take ctx); return 1; },
+        ok(value) => move(value),
+        err(_) => { col_ctx_destroy(take ctx); return 1; },
     };
     auto found = store_and_read(mut table, mut ctx);
     auto closed = map_u64_destroy(take table, mut ctx);
     col_ctx_destroy(take ctx);
     match closed {
-        Ok(_) => {},
-        Err(_) => { return 1; },
+        ok(_) => {},
+        err(_) => { return 1; },
     }
     match found {
-        Ok(value) => { println("{value}"); },
-        Err(_) => { return 1; },
+        ok(value) => { println("{value}"); },
+        err(_) => { return 1; },
     }
     return 0;
 }

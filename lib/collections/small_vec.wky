@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky collections.small_vec — inline-buffer + spill vector backed by Abseil absl::InlinedVector
 // (isolated C++17 archive member; stores 128 bytes = 8 x 16B aligned slots inline inside the
-// pinned handle before spilling to AllocCtx).
+// pinned handle before spilling to alloc_ctx).
 import "contracts.wky";
 
 extern "c" fn i32 wky_absl_small_vec_create(void* ctx, u64 elem_size, void** out_vec);
@@ -21,7 +21,7 @@ pub unique struct small_vec<T> {
     pub u64 provider_id;
 }
 
-pub fn<T> result<small_vec<T>, map_err> small_vec_new(mut AllocCtx ctx, T sample) from(ctx) {
+pub fn<T> result<small_vec<T>, map_err> small_vec_new(mut alloc_ctx ctx, T sample) from(ctx) {
     u64 esz = (u64)sizeof(sample);
     unsafe {
         void* v = 0;
@@ -43,8 +43,8 @@ pub fn<T> bool small_vec_is_spilled(small_vec<T> sv) {
     unsafe { return wky_absl_small_vec_is_spilled((void*)sv.handle) != 0; }
 }
 
-pub fn<T> result<i32, map_err> small_vec_reserve(mut small_vec<T> sv, mut AllocCtx ctx, u64 total_elems) {
-    if (sv.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
+pub fn<T> result<i32, map_err> small_vec_reserve(mut small_vec<T> sv, mut alloc_ctx ctx, u64 total_elems) {
+    if (sv.provider_id != ctx.provider_id) { return err(map_err.mismatched_provider); }
     unsafe {
         i32 rc = wky_absl_small_vec_reserve((void*)sv.handle, (void*)ctx.handle, total_elems);
         if (rc != 0) { return err(map_err_from_code(rc)); }
@@ -52,8 +52,8 @@ pub fn<T> result<i32, map_err> small_vec_reserve(mut small_vec<T> sv, mut AllocC
     }
 }
 
-pub fn<T> result<i32, map_err> small_vec_push(mut small_vec<T> sv, mut AllocCtx ctx, T value) {
-    if (sv.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
+pub fn<T> result<i32, map_err> small_vec_push(mut small_vec<T> sv, mut alloc_ctx ctx, T value) {
+    if (sv.provider_id != ctx.provider_id) { return err(map_err.mismatched_provider); }
     T tmp = value;
     unsafe {
         i32 rc = wky_absl_small_vec_push((void*)sv.handle, (void*)ctx.handle, (void*)&tmp);
@@ -93,8 +93,8 @@ pub fn<T> void small_vec_clear(mut small_vec<T> sv) {
     unsafe { wky_absl_small_vec_clear((void*)sv.handle); }
 }
 
-pub fn<T> result<i32, map_err> small_vec_destroy(take small_vec<T> sv, mut AllocCtx ctx) {
-    if (sv.provider_id != ctx.provider_id) { return err(map_err.MismatchedProvider); }
+pub fn<T> result<i32, map_err> small_vec_destroy(take small_vec<T> sv, mut alloc_ctx ctx) {
+    if (sv.provider_id != ctx.provider_id) { return err(map_err.mismatched_provider); }
     unsafe {
         i32 rc = wky_absl_small_vec_destroy((void*)sv.handle, (void*)ctx.handle);
         if (rc != 0) { return err(map_err_from_code(rc)); }

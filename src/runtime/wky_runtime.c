@@ -1,9 +1,60 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#include <errno.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
+
+/* Locale-independent primitives for the Whisky string library. */
+int32_t wky_text_parse_f64(const char *text, uint64_t len, double *out) {
+    char small[128];
+    if (len >= SIZE_MAX) return 2;
+    char *buf = len < sizeof(small) ? small : malloc((size_t)len + 1);
+    if (!buf) return 2;
+    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!locale) {
+        if (buf != small) free(buf);
+        return 2;
+    }
+    locale_t previous = uselocale(locale);
+    if (!previous) {
+        freelocale(locale);
+        if (buf != small) free(buf);
+        return 2;
+    }
+    memcpy(buf, text, (size_t)len);
+    buf[len] = '\0';
+    char *end = NULL;
+    errno = 0;
+    double value = strtod(buf, &end);
+    int32_t status = (end == buf || end != buf + len) ? 1 :
+        (!isfinite(value) || (errno == ERANGE && value == 0.0)) ? 3 : 0;
+    uselocale(previous);
+    freelocale(locale);
+    if (buf != small) free(buf);
+    if (!status) *out = value;
+    return status;
+}
+
+int32_t wky_text_format_f64(char *buffer, uint64_t capacity, double value) {
+    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!locale) return -1;
+    locale_t previous = uselocale(locale);
+    if (!previous) {
+        freelocale(locale);
+        return -1;
+    }
+    int written = snprintf(buffer, capacity, "%.17g", value);
+    uselocale(previous);
+    freelocale(locale);
+    return written;
+}
 
 #define WKY_IO_BUF_SIZE 65536
 

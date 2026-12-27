@@ -18,8 +18,8 @@ impl<K, V> map<K, V> {
     pub fn bool empty(self) { return self.values.len() == 0; }
 
     pub fn result<bool, collection_err> reserve(self*, i64 entries) {
-        if (entries < 0) { return err(collection_err.SizeOverflow); }
-        if (!self.values.reserve(entries)) { return err(collection_err.OutOfMemory); }
+        if (entries < 0) { return err(collection_err.size_overflow); }
+        if (!self.values.reserve(entries)) { return err(collection_err.out_of_memory); }
         i32 status = self.index.reserve((u64)entries);
         if (status != 0) { return err(std_index_error(status)); }
         if (entries > self.reserved) { self.reserved = entries; }

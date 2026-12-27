@@ -1,6 +1,6 @@
-enum Status { Some(i32), None }
+enum Status { some(i32), none }
 fn<T> T inspected([]T borrowed, Status status) {
-    return match status { Some(extra) => borrowed[0] + (T)extra, None => borrowed[0] };
+    return match status { some(extra) => borrowed[0] + (T)extra, none => borrowed[0] };
 }
 fn<T> owner<T> transferred(take owner<T> value) { return move(value); }
 
@@ -22,12 +22,12 @@ fn main() {
         byte_owner[0]=20;
         [1]i64 signed_values = {signed_owner[0]};
         [1]u8 byte_values = {byte_owner[0]};
-        println("{inspected(signed_values, Status.Some(3))} {inspected(byte_values, Status.None)}");
+        println("{inspected(signed_values, Status.some(3))} {inspected(byte_values, Status.none)}");
         auto moved_signed=transferred(move(signed_owner));
         auto moved_byte=transferred(move(byte_owner));
         println("{moved_signed[0]} {moved_byte[0]}");
-        i64 cleaned_signed = match cleanup((i64)-5) { Ok(value) => value, Err(error) => error + 1 };
-        u8 cleaned_byte = match cleanup((u8)6) { Ok(value) => value, Err(error) => error + 1 };
+        i64 cleaned_signed = match cleanup((i64)-5) { ok(value) => value, err(error) => error + 1 };
+        u8 cleaned_byte = match cleanup((u8)6) { ok(value) => value, err(error) => error + 1 };
         println("{cleaned_signed} {cleaned_byte}");
         auto record=Signed<u8>{negative:-100,value:(u8)7};
         println("{record.sum()}");

@@ -13,7 +13,7 @@ fn main() {
  if(rounds>100000000 || seed>65535 || period<1 || period>256) {return 2;}
  u64 checksum=0, counted=0;
  for(u64 i=0;i<rounds;i+=1) {
-  match process(seed+i,period) { Ok(value)=>{checksum+=value;}, Err(error)=>{checksum+=error; counted+=1;} }
+  match process(seed+i,period) { ok(value)=>{checksum+=value;}, err(error)=>{checksum+=error; counted+=1;} }
  }
  println("{checksum} {counted} {mem_metric(0)} {mem_metric(1)} {mem_metric(2)} {mem_metric(3)} {mem_metric(5)} {mem_metric(7)} {mem_metric(4)}");
  return 0;

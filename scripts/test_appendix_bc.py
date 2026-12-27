@@ -9,7 +9,7 @@
     single/dual/when lock blocks, par for.
   - Appendix C: math_int, old(...), expression-body spec fn,
     recursive sum_slice([1, 2, 3]), push_model, prefix_model,
-    trusted module extern fn (callable without unsafe), bare Ok => / Err =>,
+    trusted module extern fn (callable without unsafe), bare ok => / err =>,
     withdraw, ternary ?: in ensures, and negative controls.
 """
 import argparse
@@ -195,15 +195,15 @@ import "{COL / 'map.wky'}";
 import "{COL / 'ordered_map.wky'}";
 
 pub fn i32 main() {{
-    AllocCtx ctx = match (col_ctx_new(1, 0, 0)) {{
-        Ok(c) => c,
-        Err(_) => {{ return 10; }}
+    alloc_ctx ctx = match (col_ctx_new(1, 0, 0)) {{
+        ok(c) => c,
+        err(_) => {{ return 10; }}
     }};
     defer col_ctx_destroy(take ctx);
 
     map_u64 m = match (map_u64_new(mut ctx, 16, 1)) {{
-        Ok(v) => v,
-        Err(_) => {{ return 11; }}
+        ok(v) => v,
+        err(_) => {{ return 11; }}
     }};
     defer _ = map_u64_destroy(take m, mut ctx);
     with (mut m.entry(7, 10) as c) {{
@@ -213,13 +213,13 @@ pub fn i32 main() {{
         c2 = c2 + 1;
     }}
     match (map_u64_get(m, 7)) {{
-        Ok(val) => {{ if (val != 16) {{ return 1; }} }}
-        Err(_) => {{ return 2; }}
+        ok(val) => {{ if (val != 16) {{ return 1; }} }}
+        err(_) => {{ return 2; }}
     }}
 
     bytes_map bm = match (bytes_map_new(mut ctx, 16, 1)) {{
-        Ok(v) => v,
-        Err(_) => {{ return 12; }}
+        ok(v) => v,
+        err(_) => {{ return 12; }}
     }};
     defer _ = bytes_map_destroy(take bm, mut ctx);
     [3]u8 k = {{97, 98, 99}};
@@ -227,21 +227,21 @@ pub fn i32 main() {{
         bv = bv + 23;
     }}
     match (bytes_map_get(bm, k[0..3])) {{
-        Ok(val) => {{ if (val != 123) {{ return 3; }} }}
-        Err(_) => {{ return 4; }}
+        ok(val) => {{ if (val != 123) {{ return 3; }} }}
+        err(_) => {{ return 4; }}
     }}
 
     ordered_map_u64 om = match (ordered_map_new(mut ctx)) {{
-        Ok(v) => v,
-        Err(_) => {{ return 13; }}
+        ok(v) => v,
+        err(_) => {{ return 13; }}
     }};
     defer _ = ordered_map_destroy(take om, mut ctx);
     with (mut om.entry(42, 1) as ov) {{
         ov = ov + 41;
     }}
     match (ordered_map_get(om, 42)) {{
-        Ok(val) => {{ if (val != 42) {{ return 5; }} }}
-        Err(_) => {{ return 6; }}
+        ok(val) => {{ if (val != 42) {{ return 5; }} }}
+        err(_) => {{ return 6; }}
     }}
     return 0;
 }}
@@ -252,14 +252,14 @@ pub fn i32 main() {{
     expect_fail(still, td, "neg_entry_alias", f"""
 import "{COL / 'map.wky'}";
 pub fn u64 bad() {{
-    AllocCtx ctx = match (col_ctx_new(1, 0, 0)) {{
-        Ok(c) => c,
-        Err(_) => {{ return 0; }}
+    alloc_ctx ctx = match (col_ctx_new(1, 0, 0)) {{
+        ok(c) => c,
+        err(_) => {{ return 0; }}
     }};
     defer col_ctx_destroy(take ctx);
     map_u64 m = match (map_u64_new(mut ctx, 16, 1)) {{
-        Ok(v) => v,
-        Err(_) => {{ return 0; }}
+        ok(v) => v,
+        err(_) => {{ return 0; }}
     }};
     defer _ = map_u64_destroy(take m, mut ctx);
     with (mut m.entry(1, 0) as c) {{
@@ -347,7 +347,7 @@ pub fn void bad() {
 
 
 def test_appendix_c(still: pathlib.Path, td: pathlib.Path):
-    print("  [C.1] math_int, old(), spec fn = expr, sum_slice, push/prefix, trusted module, Ok/Err =>...")
+    print("  [C.1] math_int, old(), spec fn = expr, sum_slice, push/prefix, trusted module, ok/err =>...")
     cases = [
         ("double_val", True, None, "spec fn math_int double_val(u32 x) = x + x;\n@no_abort\npub fn u32 twice(u32 x) requires x < 100 ensures return == double_val(x) { return x + x; }\n"),
         ("sum_slice_call", True, None, "@fuel(4)\nspec fn math_int sum_slice(seq<i32> s) decreases s.len = s.len == 0 ? 0 : s[0] + sum_slice(s[1..]);\n@no_abort\npub fn i32 test_sum() ensures sum_slice([1, 2, 3]) == 6 ensures return == 6 { return 6; }\n"),
@@ -358,9 +358,9 @@ def test_appendix_c(still: pathlib.Path, td: pathlib.Path):
         ("trusted_module_direct", True, None, "trusted module clib {\n    @no_abort\n    extern fn i32 abs_c(i32 x) requires x != -2147483648 ensures return == (x < 0 ? -x : x);\n}\n@no_abort\npub fn i32 call_abs(i32 x) requires x >= -100 && x <= 100 ensures return >= 0 { return abs_c(x); }\n"),
         ("inc_check_old", True, None, "@no_abort\npub fn void inc_check(mut u32 x) requires x < 100 ensures x == old(x) + 1 { x = x + 1; }\n"),
         ("inc_check_neg", False, "may be violated", "@no_abort\npub fn void inc_wrong(mut u32 x) requires x < 100 ensures x == old(x) + 2 { x = x + 1; }\n"),
-        ("bare_outcome_err", True, None, "@no_abort\npub fn i32 checked_sub_i32(u32 x) requires x < 100 Ok => return == 0 Err => return == 1 { if (x == 0) { return Err(1); } return 0; }\n"),
-        ("bare_outcome_neg", False, "may be violated", "@no_abort\npub fn i32 checked_sub_bad(u32 x) requires x < 100 Ok => return == 0 Err => return == 2 { if (x == 0) { return Err(1); } return 0; }\n"),
-        ("withdraw_i32", True, None, "struct Account { u64 balance; }\n@no_abort\npub fn i32 withdraw(mut Account a, u64 amount) Ok => return == 0 && a.balance + amount == old(a.balance) Err => return == 1 && a.balance == old(a.balance) { if (amount <= a.balance) { a.balance = a.balance - amount; return 0; } return Err(1); }\n"),
+        ("bare_outcome_err", True, None, "@no_abort\npub fn i32 checked_sub_i32(u32 x) requires x < 100 ok => return == 0 err => return == 1 { if (x == 0) { return err(1); } return 0; }\n"),
+        ("bare_outcome_neg", False, "may be violated", "@no_abort\npub fn i32 checked_sub_bad(u32 x) requires x < 100 ok => return == 0 err => return == 2 { if (x == 0) { return err(1); } return 0; }\n"),
+        ("withdraw_i32", True, None, "struct Account { u64 balance; }\n@no_abort\npub fn i32 withdraw(mut Account a, u64 amount) ok => return == 0 && a.balance + amount == old(a.balance) err => return == 1 && a.balance == old(a.balance) { if (amount <= a.balance) { a.balance = a.balance - amount; return 0; } return err(1); }\n"),
         ("ternary_ensures", True, None, "@no_abort\npub fn i32 my_abs(i32 x) requires x > -1000 && x < 1000 ensures return == (x < 0 ? -x : x) { if (x < 0) { return -x; } return x; }\n"),
     ]
     for name, expect_pass, expect_sub, src in cases:

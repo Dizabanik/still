@@ -86,7 +86,7 @@ pub fn i32 update(mut Counter counter, bool commit) {
     u32 saved = counter.value;
     errdefer { counter.value = saved; }
     counter.value = 42;
-    if (!commit) { return Err(1); }
+    if (!commit) { return err(1); }
     return 0;
 }
 ```

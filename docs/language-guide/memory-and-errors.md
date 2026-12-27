@@ -73,7 +73,7 @@ even if the original tokenizer call is long finished.
 | `[N]T` | `N` inline elements. The length is part of the type. |
 | `owner<T>` | An owned heap allocation with a fixed extent. |
 | `vec<T>` | An owned growable buffer. |
-| `Heap<T>` | Managed heap storage for copyable elements. |
+| `heap<T>` | Managed heap storage for copyable elements. |
 | `[]T`, `ref<T>` | A borrowed range or single value. |
 | `unique struct` or a record with a destructor | Move-only ownership and cleanup for a record. |
 

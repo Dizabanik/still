@@ -118,7 +118,7 @@ pub fn send_in_pure(u64 x) -> void {
 """)
         r = run([STILL, "--check-mir", str(bad_pure)])
         assert r.returncode != 0 and "pure" in r.stderr, r.stderr
-        print("  [ok] Send safety (origin==empty + mir_type_is_send: AtomicShared/unique ok; view/Shared/nested/pure rejected)")
+        print("  [ok] Send safety (origin==empty + mir_type_is_send: atomic_shared/unique ok; view/shared/nested/pure rejected)")
 
 
 def test_lock_levels_and_deadlock():

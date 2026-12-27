@@ -100,7 +100,7 @@ def main():
                 "ok.wgen": "function: one_ok;\nerror_inputs: |x| x != 0;\n",
             },
         )
-        assert r.returncode != 0 and "fewer than 3 distinct Ok inputs" in r.stderr, r.stderr
+        assert r.returncode != 0 and "fewer than 3 distinct ok inputs" in r.stderr, r.stderr
 
         r = run_still(
             ["--check-genesis", "--genesis-file", "ok.wgen", "ok.wky"], tmp,

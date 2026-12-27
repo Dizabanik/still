@@ -9,6 +9,6 @@ fn result<i64, i32> relay(i64 x) {
 }
 
 fn main() {
-    println("{match relay(-1) { Ok(v) => v, Err(e) => -(i64)e }}");
+    println("{match relay(-1) { ok(v) => v, err(e) => -(i64)e }}");
     return 0;
 }

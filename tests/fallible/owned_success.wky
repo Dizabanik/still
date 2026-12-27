@@ -3,8 +3,8 @@ fn result<owner<i64>,i32> value(bool pass) {
  if (!pass) { return err(8); } return ok(move(x)); }
 fn result<i64,i32> read(bool pass) { owner<i64> x = try(value(pass)); return ok(x[0]); }
 fn main() {
- println("{match read(true) { Ok(v) => v, Err(e) => -(i64)e }}");
- println("{match read(false) { Ok(v) => v, Err(e) => -(i64)e }}");
+ println("{match read(true) { ok(v) => v, err(e) => -(i64)e }}");
+ println("{match read(false) { ok(v) => v, err(e) => -(i64)e }}");
  // Allocation counts are checked by result_payload_cleanup in mir-codegen.
  return 0;
 }

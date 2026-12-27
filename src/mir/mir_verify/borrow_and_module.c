@@ -183,7 +183,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         if (taint & WKY_TAINT_ABORT_ON_OOM) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                          "`--strict-cert` rejects @abort_on_oom (directly or transitively)",
-                         "use fallible allocation returning Fault<Oom>");
+                         "use fallible allocation returning fault<Oom>");
         }
         if (fn->assurance.is_boundary && fn->assurance.has_unsafe) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
@@ -449,7 +449,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 const MirType *dt = fn->locals[in->dst_local].type;
                 if (st && dt && (!mir_type_is_scalar(st) || !mir_type_is_scalar(dt))) {
                     mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
-                                 "non-scalar cast (e.g., view/slice/Shared/struct to integer) is forbidden outside `unsafe`",
+                                 "non-scalar cast (e.g., view/slice/shared/struct to integer) is forbidden outside `unsafe`",
                                  "use scalar values or an explicit safe accessor instead of erasing ownership/origin types");
                 }
             }
@@ -520,7 +520,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             if (in->op == MIR_OP_FAULT_CREATE &&
                 strncmp(fn->name, "__wky_runtime_", 14) != 0) {
                 mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
-                             "Fault<K> cannot be forged outside the trusted runtime micro-shim", NULL);
+                             "fault<K> cannot be forged outside the trusted runtime micro-shim", NULL);
             }
             /* Hygiene: @effects(pure) cannot perform sends, locks, atomics, or global stores. */
             if (fn->assurance.is_pure &&
@@ -587,8 +587,8 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 MirTypeKind rk = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;
                 if (rk != MIR_TY_RESULT && rk != MIR_TY_FAULT && rk != MIR_TY_I32) {
                     mir_diag_add(diags, MIR_ERR_HYGIENE, t->line, fn->name,
-                                 "`return Err(...)` is only allowed in functions returning Result<T, E>, Fault<K>, or i32 status",
-                                 "do not forge Err(...) to bypass contracts on non-error return types");
+                                 "`return err(...)` is only allowed in functions returning result<T, E>, fault<K>, or i32 status",
+                                 "do not forge err(...) to bypass contracts on non-error return types");
                 }
             }
             if (t->has_ret_path) {

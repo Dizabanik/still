@@ -188,7 +188,7 @@ pub fn i32 inc(i32 x) {
 @requires(x >= 0 && x < 100)
 @ensures(ret == x + 1)
 pub fn i32 inc(i32 x) {
-    if (x == 99) { return Err(1); }
+    if (x == 99) { return err(1); }
     return x + 1;
 }
 """)

@@ -1,2 +1,2 @@
-enum Value { Some(ref<i32>), Empty }
-fn main() { i64 a = 1; auto b = Value.Some(&a); return 0; }
+enum Value { some(ref<i32>), Empty }
+fn main() { i64 a = 1; auto b = Value.some(&a); return 0; }

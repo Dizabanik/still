@@ -3,22 +3,13 @@
 // data-owning mutex/condvar pairs, and bounded MPMC channels (`wky_concurrency.c`).
 // Zero detached threads; poisoning and lock-level inversions surface explicitly.
 
-extern "c" fn void* wky_mutex_new();
-extern "c" fn void wky_mutex_destroy(void* mu);
-extern "c" fn void wky_mutex_lock(void* mu);
-extern "c" fn void wky_mutex_unlock(void* mu);
-extern "c" fn void wky_mutex_lock_pair(void* a, void* b);
-extern "c" fn void wky_mutex_unlock_pair(void* a, void* b);
-extern "c" fn void wky_mutex_wait(void* mu);
-extern "c" fn void wky_mutex_notify_all(void* mu);
-
-extern "c" fn void* wky_chan_create(u64 capacity, u64 elem_size, void* fault_out);
-extern "c" fn i32 wky_chan_try_send(void* ch, void* elem);
-extern "c" fn i32 wky_chan_try_recv(void* ch, void* out_elem);
-extern "c" fn i32 wky_chan_send(void* ch, void* elem);
-extern "c" fn i32 wky_chan_recv(void* ch, void* out_elem);
-extern "c" fn void wky_chan_close(void* ch);
-extern "c" fn void wky_chan_destroy(void* ch);
+extern "c" fn void* wky_chan_share(void* channel);
+extern "c" fn void wky_chan_close(void* channel);
+extern "c" fn void wky_chan_destroy(void* channel);
+extern "c" fn u64 wky_chan_deadline_after(u64 nanos);
+extern "c" fn i32 wky_chan_send_move(void* channel, void* value, u64 until, i32 try_only);
+extern "c" fn i32 wky_chan_recv_until(void* channel, void* value, u64 until, i32 try_only);
+extern "c" fn i32 wky_chan_select_recv(u64* channels, u64 count, void* value, u64 until, u64* index);
 
 extern "c" fn void* wky_shard_table_create(u64 shard_count, u32 lock_level, void* fault_out);
 extern "c" fn i32 wky_shard_lock(void* tbl, u64 shard_idx);
@@ -29,176 +20,191 @@ extern "c" fn u64 wky_shard_add(void* tbl, u64 shard_idx, u64 delta, i32* ok_out
 extern "c" fn u64 wky_shard_total_sum(void* tbl);
 extern "c" fn void wky_shard_table_destroy(void* tbl);
 
-pub enum SyncErr {
-    OutOfMemory,
-    InvalidArg,
-    Closed,
-    Full,
-    Empty,
-    Cancelled,
-    PoisonedOrInversion
+pub enum sync_err {
+    out_of_memory,
+    invalid_arg,
+    closed,
+    full,
+    empty,
+    cancelled,
+    timed_out,
+    poisoned_or_inversion
 }
 
-pub unique struct MutexHandle {
-    pub void* raw;
+pub struct deadline {
+    u64 ns;
 }
 
-pub unique struct ChannelU64 {
-    pub void* raw;
-    pub u64 capacity;
+impl deadline {
+    pub fn deadline after(u64 nanos) {
+        unsafe { return deadline{ns: wky_chan_deadline_after(nanos)}; }
+    }
+
+    pub fn deadline never() { return deadline{ns: 18446744073709551615}; }
 }
 
-pub unique struct ShardTable {
+pub unique struct channel<T> {
+    u64 handle;
+}
+
+pub unique struct send_error<T> {
+    pub sync_err reason;
+    pub T value;
+}
+
+pub struct channel_message<T> {
+    pub u64 index;
+    pub T value;
+}
+
+pub unique struct shard_table {
     pub void* raw;
     pub u64 shard_count;
 }
 
-fn SyncErr chan_err_from_code(i32 st) {
-    if (st == 1) { return SyncErr.Closed; }
-    if (st == 2) { return SyncErr.Full; }
-    if (st == 3) { return SyncErr.Empty; }
-    return SyncErr.Cancelled;
+fn sync_err chan_err_from_code(i32 status) {
+    if (status == 1) { return sync_err.closed; }
+    if (status == 2) { return sync_err.full; }
+    if (status == 3) { return sync_err.empty; }
+    if (status == 5) { return sync_err.timed_out; }
+    if (status == 6) { return sync_err.out_of_memory; }
+    return sync_err.cancelled;
 }
 
-pub fn result<MutexHandle, SyncErr> mutex_create() {
-    unsafe {
-        void* p = wky_mutex_new();
-        if (p == (void*)0) { return err(SyncErr.OutOfMemory); }
-        return ok(MutexHandle{raw: p});
+impl<T> channel<T> {
+    pub fn result<channel<T>, sync_err> new(u64 capacity) {
+        if (capacity == 0) { return err(sync_err.invalid_arg); }
+        unsafe {
+            void* handle = __wky_channel_new(capacity, (T*)0);
+            if (handle == (void*)0) { return err(sync_err.out_of_memory); }
+            return ok(channel<T>{handle: (u64)handle});
+        }
+    }
+
+    pub fn channel<T> share(self) {
+        unsafe { return channel<T>{handle: (u64)wky_chan_share((void*)self.handle)}; }
+    }
+
+    @destroy fn void finish(self*) {
+        unsafe { wky_chan_destroy((void*)self.handle); }
+    }
+
+    pub fn void close(self) {
+        unsafe { wky_chan_close((void*)self.handle); }
+    }
+
+    fn result<bool, send_error<T>> send_impl(self, take T value, deadline until, i32 try_only) {
+        i32 status = 0;
+        unsafe { status = wky_chan_send_move((void*)self.handle, (void*)&value, until.ns, try_only); }
+        if (status != 0) {
+            return err(send_error<T>{reason: chan_err_from_code(status), value: move(value)});
+        }
+        return ok(true);
+    }
+
+    pub fn result<bool, send_error<T>> send(self, take T value) {
+        return self.send_impl(take value, deadline.never(), 0);
+    }
+
+    pub fn result<bool, send_error<T>> try_send(self, take T value) {
+        return self.send_impl(take value, deadline.never(), 1);
+    }
+
+    pub fn result<bool, send_error<T>> send_until(self, take T value, deadline until) {
+        return self.send_impl(take value, until, 0);
+    }
+
+    fn result<T, sync_err> recv_impl(self, deadline until, i32 try_only) {
+        unsafe {
+            T value = __wky_channel_empty_payload();
+            i32 status = wky_chan_recv_until((void*)self.handle, (void*)&value, until.ns, try_only);
+            if (status != 0) { return err(chan_err_from_code(status)); }
+            return ok(move(value));
+        }
+    }
+
+    pub fn result<T, sync_err> recv(self) { return self.recv_impl(deadline.never(), 0); }
+    pub fn result<T, sync_err> try_recv(self) { return self.recv_impl(deadline.never(), 1); }
+    pub fn result<T, sync_err> recv_until(self, deadline until) { return self.recv_impl(until, 0); }
+
+    pub fn result<channel_message<T>, sync_err> select([]channel<T> choices, deadline until) {
+        if (choices.len == 0) { return err(sync_err.invalid_arg); }
+        [16]u64 local = {0};
+        if (choices.len <= 16) {
+            for (i64 i = 0; i < choices.len; i += 1) { local[i] = choices[i].handle; }
+            unsafe { return channel<T>.select_handles(&local[0], (u64)choices.len, until); }
+        }
+        vec<u64> handles = vec_new();
+        if (!vec_try_reserve(handles, choices.len)) { return err(sync_err.out_of_memory); }
+        for (i64 i = 0; i < choices.len; i += 1) {
+            u64 handle = choices[i].handle;
+            vec_push(handles, handle);
+        }
+        unsafe { return channel<T>.select_handles(handles.data, (u64)choices.len, until); }
+    }
+
+    unsafe fn result<channel_message<T>, sync_err> select_handles(u64* handles, u64 count, deadline until) {
+        T value = __wky_channel_empty_payload();
+        u64 index = 0;
+        i32 status = wky_chan_select_recv(handles, count, (void*)&value, until.ns, &index);
+        if (status != 0) { return err(chan_err_from_code(status)); }
+        return ok(channel_message<T>{index: index, value: move(value)});
     }
 }
-
-pub fn void mutex_lock_h(mut MutexHandle m) {
-    unsafe { wky_mutex_lock(m.raw); }
+pub fn<T> result<channel_message<T>, sync_err> select([]channel<T> choices, deadline until) {
+    return channel<T>.select(choices, until);
 }
 
-pub fn void mutex_unlock_h(mut MutexHandle m) {
-    unsafe { wky_mutex_unlock(m.raw); }
-}
-
-pub fn void mutex_lock_pair_h(mut MutexHandle a, mut MutexHandle b) {
-    unsafe { wky_mutex_lock_pair(a.raw, b.raw); }
-}
-
-pub fn void mutex_unlock_pair_h(mut MutexHandle a, mut MutexHandle b) {
-    unsafe { wky_mutex_unlock_pair(a.raw, b.raw); }
-}
-
-pub fn void mutex_wait_h(mut MutexHandle m) {
-    unsafe { wky_mutex_wait(m.raw); }
-}
-
-pub fn void mutex_notify_all_h(mut MutexHandle m) {
-    unsafe { wky_mutex_notify_all(m.raw); }
-}
-
-pub fn void mutex_free(take MutexHandle m) {
-    unsafe { wky_mutex_destroy(m.raw); }
-}
-
-pub fn result<ChannelU64, SyncErr> chan_u64_create(u64 capacity) {
-    if (capacity == 0) { return err(SyncErr.InvalidArg); }
-    unsafe {
-        void* p = wky_chan_create(capacity, 8, (void*)0);
-        if (p == (void*)0) { return err(SyncErr.OutOfMemory); }
-        return ok(ChannelU64{raw: p, capacity: capacity});
-    }
-}
-
-pub fn result<i32, SyncErr> chan_u64_try_send(mut ChannelU64 ch, u64 value) {
-    u64 v = value;
-    unsafe {
-        i32 st = wky_chan_try_send(ch.raw, (void*)&v);
-        if (st != 0) { return err(chan_err_from_code(st)); }
-    }
-    return ok(0);
-}
-
-pub fn result<u64, SyncErr> chan_u64_try_recv(mut ChannelU64 ch) {
-    u64 out = 0;
-    unsafe {
-        i32 st = wky_chan_try_recv(ch.raw, (void*)&out);
-        if (st != 0) { return err(chan_err_from_code(st)); }
-    }
-    return ok(out);
-}
-
-pub fn result<i32, SyncErr> chan_u64_send(mut ChannelU64 ch, u64 value) {
-    u64 v = value;
-    unsafe {
-        i32 st = wky_chan_send(ch.raw, (void*)&v);
-        if (st != 0) { return err(chan_err_from_code(st)); }
-    }
-    return ok(0);
-}
-
-pub fn result<u64, SyncErr> chan_u64_recv(mut ChannelU64 ch) {
-    u64 out = 0;
-    unsafe {
-        i32 st = wky_chan_recv(ch.raw, (void*)&out);
-        if (st != 0) { return err(chan_err_from_code(st)); }
-    }
-    return ok(out);
-}
-
-pub fn void chan_u64_close(mut ChannelU64 ch) {
-    unsafe { wky_chan_close(ch.raw); }
-}
-
-pub fn void chan_u64_free(take ChannelU64 ch) {
-    unsafe { wky_chan_destroy(ch.raw); }
-}
-
-pub fn result<ShardTable, SyncErr> shard_table_create(u64 shard_count, u32 lock_level) {
-    if (shard_count == 0) { return err(SyncErr.InvalidArg); }
+pub fn result<shard_table, sync_err> shard_table_create(u64 shard_count, u32 lock_level) {
+    if (shard_count == 0) { return err(sync_err.invalid_arg); }
     unsafe {
         void* p = wky_shard_table_create(shard_count, lock_level, (void*)0);
-        if (p == (void*)0) { return err(SyncErr.OutOfMemory); }
-        return ok(ShardTable{raw: p, shard_count: shard_count});
+        if (p == (void*)0) { return err(sync_err.out_of_memory); }
+        return ok(shard_table{raw: p, shard_count: shard_count});
     }
 }
 
-pub fn result<u64, SyncErr> shard_table_add(mut ShardTable tbl, u64 shard_idx, u64 delta) {
-    if (shard_idx >= tbl.shard_count) { return err(SyncErr.InvalidArg); }
+pub fn result<u64, sync_err> shard_table_add(mut shard_table tbl, u64 shard_idx, u64 delta) {
+    if (shard_idx >= tbl.shard_count) { return err(sync_err.invalid_arg); }
     i32 ok_flag = 0;
     u64 res = 0;
     unsafe {
         res = wky_shard_add(tbl.raw, shard_idx, delta, &ok_flag);
     }
-    if (ok_flag == 0) { return err(SyncErr.PoisonedOrInversion); }
+    if (ok_flag == 0) { return err(sync_err.poisoned_or_inversion); }
     return ok(res);
 }
 
-pub fn result<i32, SyncErr> shard_table_lock(mut ShardTable tbl, u64 shard_idx) {
-    if (shard_idx >= tbl.shard_count) { return err(SyncErr.InvalidArg); }
+pub fn result<i32, sync_err> shard_table_lock(mut shard_table tbl, u64 shard_idx) {
+    if (shard_idx >= tbl.shard_count) { return err(sync_err.invalid_arg); }
     unsafe {
-        if (wky_shard_lock(tbl.raw, shard_idx) == 0) { return err(SyncErr.PoisonedOrInversion); }
+        if (wky_shard_lock(tbl.raw, shard_idx) == 0) { return err(sync_err.poisoned_or_inversion); }
     }
     return ok(0);
 }
 
-pub fn result<i32, SyncErr> shard_table_unlock(mut ShardTable tbl, u64 shard_idx) {
-    if (shard_idx >= tbl.shard_count) { return err(SyncErr.InvalidArg); }
+pub fn result<i32, sync_err> shard_table_unlock(mut shard_table tbl, u64 shard_idx) {
+    if (shard_idx >= tbl.shard_count) { return err(sync_err.invalid_arg); }
     unsafe {
-        if (wky_shard_unlock(tbl.raw, shard_idx) == 0) { return err(SyncErr.PoisonedOrInversion); }
+        if (wky_shard_unlock(tbl.raw, shard_idx) == 0) { return err(sync_err.poisoned_or_inversion); }
     }
     return ok(0);
 }
 
-pub fn void shard_table_poison(mut ShardTable tbl, u64 shard_idx) {
+pub fn void shard_table_poison(mut shard_table tbl, u64 shard_idx) {
     if (shard_idx >= tbl.shard_count) { return; }
     unsafe { wky_shard_poison(tbl.raw, shard_idx); }
 }
 
-pub fn bool shard_table_is_poisoned(ShardTable tbl, u64 shard_idx) {
+pub fn bool shard_table_is_poisoned(shard_table tbl, u64 shard_idx) {
     if (shard_idx >= tbl.shard_count) { return false; }
     unsafe { return wky_shard_is_poisoned(tbl.raw, shard_idx) != 0; }
 }
 
-pub fn u64 shard_table_total_sum(ShardTable tbl) {
+pub fn u64 shard_table_total_sum(shard_table tbl) {
     unsafe { return wky_shard_total_sum(tbl.raw); }
 }
 
-pub fn void shard_table_free(take ShardTable tbl) {
+pub fn void shard_table_free(take shard_table tbl) {
     unsafe { wky_shard_table_destroy(tbl.raw); }
 }

@@ -3826,17 +3826,17 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     if (cs) {
                         PUSH_OB_EX(pc_sym, fmt_arena(arena, "(distinct %s (_ bv0 %u))", cs, esort.width),
                                    t->line, t->col, "fault_code", "err_code != 0",
-                                   "Err(code) error code may be 0 (forging Ok(0) forbidden)",
-                                   "return a strictly non-zero error code inside Err(...)");
+                                   "err(code) error code may be 0 (forging ok(0) forbidden)",
+                                   "return a strictly non-zero error code inside err(...)");
                     } else {
                         PUSH_OB_EX(pc_sym, "false", t->line, t->col, "fault_code", "err_code != 0",
-                                   "Err(code) error code sort unmodeled (must be non-zero)",
-                                   "pass a modeled non-zero integer to Err(...)");
+                                   "err(code) error code sort unmodeled (must be non-zero)",
+                                   "pass a modeled non-zero integer to err(...)");
                     }
                 } else {
                     PUSH_OB_EX(pc_sym, "false", t->line, t->col, "fault_code", "err_code != 0",
-                               "Err(code) error code is unmodeled; cannot prove non-zero",
-                               "pass a modeled non-zero integer to Err(...)");
+                               "err(code) error code is unmodeled; cannot prove non-zero",
+                               "pass a modeled non-zero integer to err(...)");
                 }
             }
             MirTypeKind rk = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;
@@ -3844,7 +3844,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                  (fn->unique_mod_expr && strcmp(fn->unique_mod_expr, "OkEq") == 0));
             if (ens_node && !is_tagged_err) {
                 PUSH_OB_EX(pc_sym, "false", t->line, t->col, "ensures", fn->ensures_expr,
-                           fmt_arena(arena, "`return Err(...)` cannot bypass @ensures(%s) on non-Result/Fault function",
+                           fmt_arena(arena, "`return err(...)` cannot bypass @ensures(%s) on non-result/fault function",
                                      fn->ensures_expr),
                            "annotate with `@unique_mod(OkEq)` or return a normal value satisfying @ensures");
             }
@@ -3993,7 +3993,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     if (!rs) {
                         PUSH_OB_EX(pc_sym, "false", t->line, t->col, "ensures_err", fn->ensures_err_expr,
                                    "return type mismatch checking @ensures_err",
-                                   "match the Err(...) value type with the function signature");
+                                   "match the err(...) value type with the function signature");
                     } else {
                         {
                             int p_has_ret = 0;

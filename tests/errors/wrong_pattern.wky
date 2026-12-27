@@ -1,1 +1,1 @@
-enum Option { Some(i64), None } fn main() { auto a=Option.None; match a { Some(x,y)=>{}, None=>{} } return 0; }
+enum Option { some(i64), none } fn main() { auto a=Option.none; match a { some(x,y)=>{}, none=>{} } return 0; }

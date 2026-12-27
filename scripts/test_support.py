@@ -1,4 +1,4 @@
-"""Shared, dependency-free test execution for lit and the standalone runner."""
+"""shared, dependency-free test execution for lit and the standalone runner."""
 import difflib
 from functools import lru_cache
 import json

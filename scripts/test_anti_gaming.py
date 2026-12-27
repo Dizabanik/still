@@ -582,8 +582,8 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ["--check-mir", "forged_err.wky"], tmp,
             {
                 "forged_err.wky": (
-                    "fn Err(i32 code) -> i32 { return 0; }\n"
-                    "pub fn f(out u64 x) -> i32 { return Err(1); }\n"
+                    "fn err(i32 code) -> i32 { return 0; }\n"
+                    "pub fn f(out u64 x) -> i32 { return err(1); }\n"
                 )
             },
         )
@@ -591,13 +591,13 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
 
         r = run_still(
             ["--check-mir", "err_zero.wky"], tmp,
-            {"err_zero.wky": "pub fn f(out u64 x) -> i32 { return Err(0); }\n"},
+            {"err_zero.wky": "pub fn f(out u64 x) -> i32 { return err(0); }\n"},
         )
-        assert r.returncode != 0 and "Err(0) is forbidden" in r.stderr, r.stderr
+        assert r.returncode != 0 and "err(0) is forbidden" in r.stderr, r.stderr
 
         r = run_still(
             ["--check-mir", "forged_fault.wky"], tmp,
-            {"forged_fault.wky": "pub fn f() -> i32 { return Fault(12); }\n"},
+            {"forged_fault.wky": "pub fn f() -> i32 { return fault(12); }\n"},
         )
         assert r.returncode != 0 and "cannot be forged" in r.stderr, r.stderr
 
@@ -613,7 +613,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
                     "    errdefer { st.len = saved; }\n"
                     "    if (st.cap == 0 || saved >= st.cap) {\n"
                     "        st.len = saved + 1;\n"
-                    "        return Err(1);\n"
+                    "        return err(1);\n"
                     "    }\n"
                     "    st.len = saved + 1;\n"
                     "    slot = saved;\n"
@@ -625,11 +625,11 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         assert r.returncode == 0, f"valid @strong_fault_rollback failed:\n{r.stderr}"
 
         for rb_name, rb_body in [
-            ("missing_errdefer", "st.len = st.len + 1; return Err(1);"),
-            ("noop_errdefer", "errdefer { st.len = st.len; } st.len = st.len + 1; return Err(1);"),
-            ("wrong_errdefer_zero", "errdefer { st.len = 0; } st.len = st.len + 1; return Err(1);"),
-            ("unrolled_head", "u64 s = st.len; errdefer { st.len = s; } st.head = 99; st.len = s + 1; return Err(1);"),
-            ("late_errdefer", "u64 s = st.len; st.len = s + 1; if (st.cap == 0) { return Err(1); } errdefer { st.len = s; } slot = 0; return 0;"),
+            ("missing_errdefer", "st.len = st.len + 1; return err(1);"),
+            ("noop_errdefer", "errdefer { st.len = st.len; } st.len = st.len + 1; return err(1);"),
+            ("wrong_errdefer_zero", "errdefer { st.len = 0; } st.len = st.len + 1; return err(1);"),
+            ("unrolled_head", "u64 s = st.len; errdefer { st.len = s; } st.head = 99; st.len = s + 1; return err(1);"),
+            ("late_errdefer", "u64 s = st.len; st.len = s + 1; if (st.cap == 0) { return err(1); } errdefer { st.len = s; } slot = 0; return 0;"),
         ]:
             r = run_still(
                 ["--verify-contracts", f"rb_{rb_name}.wky"], tmp,
@@ -874,11 +874,11 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             {
                 "err_u64_bypass.wky": (
                     "@boundary\n@requires(true)\n@ensures(ret == (tag ^ 165))\n"
-                    "pub fn f(u64 tag) -> u64 { return Err(42); }\n"
+                    "pub fn f(u64 tag) -> u64 { return err(42); }\n"
                 )
             },
         )
-        assert r.returncode != 0 and "return Err(...)" in r.stderr, r.stderr
+        assert r.returncode != 0 and "return err(...)" in r.stderr, r.stderr
 
         # (b) Even on i32, `return Err(k)` cannot bypass @ensures on non-Result/Fault/OkEq boundary
         r = run_still(
@@ -886,7 +886,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             {
                 "err_i32_ens_bypass.wky": (
                     "@boundary\n@requires(true)\n@ensures(ret == 0)\n"
-                    "pub fn f(u64 tag) -> i32 { return Err(1); }\n"
+                    "pub fn f(u64 tag) -> i32 { return err(1); }\n"
                 )
             },
         )
@@ -968,11 +968,11 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         err_dyn_src = (
             "@strong_fault_rollback\n"
             "pub fn f(i32 c) -> i32 {\n"
-            "    return Err(c);\n"
+            "    return err(c);\n"
             "}\n"
         )
         r = run_still(["--verify-contracts", "err_dyn_zero.wky"], tmp, {"err_dyn_zero.wky": err_dyn_src})
-        assert r.returncode == 0, f"clamped dynamic Err(c) failed SMT non-zero check:\n{r.stderr}"
+        assert r.returncode == 0, f"clamped dynamic err(c) failed SMT non-zero check:\n{r.stderr}"
         r = run_still(["--interp-func", "f", "--interp-args", "0", "err_dyn_zero.wky"], tmp,
                       {"err_dyn_zero.wky": err_dyn_src})
         assert r.returncode == 0 and "interp: 1" in r.stdout, (r.returncode, r.stdout, r.stderr)
@@ -1061,7 +1061,7 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             "    errdefer { cleaned = cleaned + 1; }\n"
             "    vec<i32> v = vec_new();\n"
             "    bool ok = vec_try_reserve(v, req);\n"
-            "    if (!ok) { return Err(1); }\n"
+            "    if (!ok) { return err(1); }\n"
             "    return 0;\n"
             "}\n"
             "pub fn i32 main() {\n"

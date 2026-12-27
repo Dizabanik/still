@@ -15,7 +15,7 @@ fn main() {
     for (i64 i = 0; i < count; i += 1) { values.push((i * 17 + seed) & 65535); }
     i64 total = 0;
     for (i64 i = count; i > 0; i -= 1) {
-        i64 value = match values.pop() { Some(item) => item, None => 0 };
+        i64 value = match values.pop() { some(item) => item, none => 0 };
         total = (total + i * value) & 2147483647;
     }
     println("{total} {values.len()}");

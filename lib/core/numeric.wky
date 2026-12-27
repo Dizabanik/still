@@ -2,52 +2,52 @@
 // Whisky core.numeric — zero-heap, zero-OS checked integer arithmetic and layout math.
 // Covers Appendix F.1 & G.4 boundaries (zero divisor, non-power-of-two align, signed MIN, overflow).
 
-pub enum NumericErr {
-    Overflow,
-    Underflow,
-    DivByZero,
-    InvalidAlignment
+pub enum numeric_err {
+    overflow,
+    underflow,
+    div_by_zero,
+    invalid_alignment
 }
 
 @noalloc
-pub fn result<u64, NumericErr> checked_add_u64(u64 a, u64 b) {
+pub fn result<u64, numeric_err> checked_add_u64(u64 a, u64 b) {
     u64 max_u64 = 18446744073709551615;
-    if (a > max_u64 - b) { return err(NumericErr.Overflow); }
+    if (a > max_u64 - b) { return err(numeric_err.overflow); }
     return ok(a + b);
 }
 
 @noalloc
-pub fn result<u64, NumericErr> checked_sub_u64(u64 a, u64 b) {
-    if (a < b) { return err(NumericErr.Underflow); }
+pub fn result<u64, numeric_err> checked_sub_u64(u64 a, u64 b) {
+    if (a < b) { return err(numeric_err.underflow); }
     return ok(a - b);
 }
 
 @noalloc
-pub fn result<u64, NumericErr> checked_mul_u64(u64 a, u64 b) {
+pub fn result<u64, numeric_err> checked_mul_u64(u64 a, u64 b) {
     u64 max_u64 = 18446744073709551615;
     if (a == 0 || b == 0) { return ok(0); }
-    if (a > max_u64 / b) { return err(NumericErr.Overflow); }
+    if (a > max_u64 / b) { return err(numeric_err.overflow); }
     return ok(a * b);
 }
 
 @noalloc
-pub fn result<u64, NumericErr> checked_byte_count(u64 count, u64 elem_size) {
+pub fn result<u64, numeric_err> checked_byte_count(u64 count, u64 elem_size) {
     return checked_mul_u64(count, elem_size);
 }
 
 @noalloc
-pub fn result<u64, NumericErr> checked_next_power_of_two_u64(u64 x) {
+pub fn result<u64, numeric_err> checked_next_power_of_two_u64(u64 x) {
     if (x <= 1) { return ok(1); }
     u64 max_pow2 = 9223372036854775808;
-    if (x > max_pow2) { return err(NumericErr.Overflow); }
+    if (x > max_pow2) { return err(numeric_err.overflow); }
     u64 p = 1;
     while (p < x) { p = p * 2; }
     return ok(p);
 }
 
 @noalloc
-pub fn result<u64, NumericErr> align_down_u64(u64 val, u64 align) {
-    if (align == 0 || (align & (align - 1)) != 0) { return err(NumericErr.InvalidAlignment); }
+pub fn result<u64, numeric_err> align_down_u64(u64 val, u64 align) {
+    if (align == 0 || (align & (align - 1)) != 0) { return err(numeric_err.invalid_alignment); }
     return ok(val & (~(align - 1)));
 }
 
@@ -107,10 +107,10 @@ pub fn i64 sign_i64(i64 x) {
 }
 
 @noalloc
-pub fn result<i64, NumericErr> floor_div_i64(i64 a, i64 b) {
+pub fn result<i64, numeric_err> floor_div_i64(i64 a, i64 b) {
     i64 min_i64 = (-9223372036854775807) - 1;
-    if (b == 0) { return err(NumericErr.DivByZero); }
-    if (a == min_i64 && b == -1) { return err(NumericErr.Overflow); }
+    if (b == 0) { return err(numeric_err.div_by_zero); }
+    if (a == min_i64 && b == -1) { return err(numeric_err.overflow); }
     i64 q = a / b;
     i64 r = a % b;
     if (r != 0 && ((r < 0) != (b < 0))) { q = q - 1; }
@@ -119,8 +119,8 @@ pub fn result<i64, NumericErr> floor_div_i64(i64 a, i64 b) {
 
 // Exact ceiling division: ceil(num / den), never overflows num + den - 1.
 @noalloc
-pub fn result<u64, NumericErr> ceil_div_u64(u64 num, u64 den) {
-    if (den == 0) { return err(NumericErr.DivByZero); }
+pub fn result<u64, numeric_err> ceil_div_u64(u64 num, u64 den) {
+    if (den == 0) { return err(numeric_err.div_by_zero); }
     if (num == 0) { return ok(0); }
     return ok(((num - 1) / den) + 1);
 }
@@ -128,9 +128,9 @@ pub fn result<u64, NumericErr> ceil_div_u64(u64 num, u64 den) {
 // Smallest nonnegative padding making `addr + pad` a multiple of power-of-two `align`.
 // Uses subtraction instead of unchecked addition (Appendix G.4 rule 2).
 @noalloc
-pub fn result<u64, NumericErr> align_padding_u64(u64 addr, u64 align) {
+pub fn result<u64, numeric_err> align_padding_u64(u64 addr, u64 align) {
     if (align == 0 || (align & (align - 1)) != 0) {
-        return err(NumericErr.InvalidAlignment);
+        return err(numeric_err.invalid_alignment);
     }
     u64 mask = align - 1;
     u64 rem = addr & mask;
@@ -140,20 +140,20 @@ pub fn result<u64, NumericErr> align_padding_u64(u64 addr, u64 align) {
 
 // Smallest multiple of power-of-two `align` >= `val`; returns Overflow if unrepresentable.
 @noalloc
-pub fn result<u64, NumericErr> align_up_u64(u64 val, u64 align) {
+pub fn result<u64, numeric_err> align_up_u64(u64 val, u64 align) {
     u64 pad = try(align_padding_u64(val, align));
     return checked_add_u64(val, pad);
 }
 
 @noalloc
-pub fn result<i64, NumericErr> checked_neg_i64(i64 x) {
+pub fn result<i64, numeric_err> checked_neg_i64(i64 x) {
     i64 min_i64 = (-9223372036854775807) - 1;
-    if (x == min_i64) { return err(NumericErr.Overflow); }
+    if (x == min_i64) { return err(numeric_err.overflow); }
     return ok(-x);
 }
 
 @noalloc
-pub fn result<u64, NumericErr> abs_i64(i64 x) {
+pub fn result<u64, numeric_err> abs_i64(i64 x) {
     i64 min_i64 = (-9223372036854775807) - 1;
     if (x >= 0) { return ok((u64)x); }
     if (x == min_i64) { return ok((u64)9223372036854775808); }
@@ -161,10 +161,10 @@ pub fn result<u64, NumericErr> abs_i64(i64 x) {
 }
 
 @noalloc
-pub fn result<i64, NumericErr> checked_div_i64(i64 a, i64 b) {
+pub fn result<i64, numeric_err> checked_div_i64(i64 a, i64 b) {
     i64 min_i64 = (-9223372036854775807) - 1;
-    if (b == 0) { return err(NumericErr.DivByZero); }
-    if (a == min_i64 && b == -1) { return err(NumericErr.Overflow); }
+    if (b == 0) { return err(numeric_err.div_by_zero); }
+    if (a == min_i64 && b == -1) { return err(numeric_err.overflow); }
     return ok(a / b);
 }
 
@@ -181,7 +181,7 @@ pub fn u64 gcd_u64(u64 a, u64 b) {
 }
 
 @noalloc
-pub fn result<u64, NumericErr> lcm_u64(u64 a, u64 b) {
+pub fn result<u64, numeric_err> lcm_u64(u64 a, u64 b) {
     if (a == 0 || b == 0) { return ok(0); }
     u64 g = gcd_u64(a, b);
     return checked_mul_u64(a / g, b);
@@ -190,8 +190,8 @@ pub fn result<u64, NumericErr> lcm_u64(u64 a, u64 b) {
 // Computes floor((a * b) / d) without 64-bit intermediate overflow using 128-bit
 // high/low limb decomposition when needed.
 @noalloc
-pub fn result<u64, NumericErr> mul_div_u64(u64 a, u64 b, u64 d) {
-    if (d == 0) { return err(NumericErr.DivByZero); }
+pub fn result<u64, numeric_err> mul_div_u64(u64 a, u64 b, u64 d) {
+    if (d == 0) { return err(numeric_err.div_by_zero); }
     u64 max_u64 = 18446744073709551615;
     if (a == 0 || b == 0) { return ok(0); }
     if (a <= max_u64 / b) {
@@ -209,7 +209,7 @@ pub fn result<u64, NumericErr> mul_div_u64(u64 a, u64 b, u64 d) {
     u64 mid = (p0 >> 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF);
     u64 lo = (p0 & 0xFFFFFFFF) | ((mid & 0xFFFFFFFF) << 32);
     u64 hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
-    if (hi >= d) { return err(NumericErr.Overflow); }
+    if (hi >= d) { return err(numeric_err.overflow); }
     // Restoring binary long division of (hi:lo) by d across 64 iterations.
     u64 rem = hi;
     u64 quot = 0;

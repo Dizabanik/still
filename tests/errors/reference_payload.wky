@@ -1,8 +1,8 @@
 struct Pair { i64 a; i64 b; }
-enum Access { Some(ref<Pair>, u8, f64), None }
+enum Access { some(ref<Pair>, u8, f64), none }
 @noalloc fn i64 inspect(Access value) {
- return match value { Some(p, flag, weight) => p[0].a+p[0].b+(i64)flag+(i64)weight, None=>-1 };
+ return match value { some(p, flag, weight) => p[0].a+p[0].b+(i64)flag+(i64)weight, none=>-1 };
 }
 fn main() { owner<Pair> a=own(1); a[0].a=14; a[0].b=28;
- auto yes=Access.Some(&a[0],(u8)3,7.0); auto no=Access.None;
+ auto yes=Access.some(&a[0],(u8)3,7.0); auto no=Access.none;
  println("{inspect(yes)} {inspect(no)}"); return 0; }

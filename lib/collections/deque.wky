@@ -22,21 +22,21 @@ impl<T> deque<T> {
     pub fn deque<T> new(u64 provider_id) {
         return deque<T>{ptr_addr: 0, head: 0, len: 0, cap: 0, provider_id: provider_id};
     }
-    pub fn deque<T> new_in(mut AllocCtx ctx) from(ctx) {
+    pub fn deque<T> new_in(mut alloc_ctx ctx) from(ctx) {
         return deque<T>{ptr_addr: 0, head: 0, len: 0, cap: 0, provider_id: ctx.provider_id};
     }
 }
 
-pub fn<T> result<i32, AllocErr> deque_reserve(
-    mut deque<T> dq, u64 additional, mut CountingFailAdapter ad
+pub fn<T> result<i32, alloc_err> deque_reserve(
+    mut deque<T> dq, u64 additional, mut counting_fail_adapter ad
 ) {
-    if (ad.provider_id != dq.provider_id) { return err(AllocErr.MismatchedProvider); }
+    if (ad.provider_id != dq.provider_id) { return err(alloc_err.mismatched_provider); }
     u64 elem_sz = sizeof(T);
-    if (elem_sz == 0) { return err(AllocErr.InvalidLayout); }
+    if (elem_sz == 0) { return err(alloc_err.invalid_layout); }
     u64 max_u64 = 18446744073709551615;
     if (additional > max_u64 - dq.len) {
         adapter_record_fail(mut ad);
-        return err(AllocErr.SizeOverflow);
+        return err(alloc_err.size_overflow);
     }
     u64 need = dq.len + additional;
     if (need <= dq.cap) { return ok(0); }
@@ -44,27 +44,27 @@ pub fn<T> result<i32, AllocErr> deque_reserve(
     while (new_cap < need) {
         if (new_cap > max_u64 / 2) {
             adapter_record_fail(mut ad);
-            return err(AllocErr.SizeOverflow);
+            return err(alloc_err.size_overflow);
         }
         new_cap = new_cap * 2;
     }
     u64 new_bytes = match alloc_checked_size(new_cap, elem_sz, 1) {
-        Ok(b) => b,
-        Err(e) => { adapter_record_fail(mut ad); return err(e); }
+        ok(b) => b,
+        err(e) => { adapter_record_fail(mut ad); return err(e); }
     };
     u64 old_bytes = match alloc_checked_size(dq.cap, elem_sz, 1) {
-        Ok(b) => b,
-        Err(e) => { adapter_record_fail(mut ad); return err(e); }
+        ok(b) => b,
+        err(e) => { adapter_record_fail(mut ad); return err(e); }
     };
     match adapter_begin_alloc(mut ad, new_bytes, 1) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     unsafe {
         void* raw = malloc(new_bytes);
         if (raw == 0) {
             adapter_record_fail(mut ad);
-            return err(AllocErr.OutOfMemory);
+            return err(alloc_err.out_of_memory);
         }
         T* dst = (T*)raw;
         if (dq.ptr_addr != 0 && dq.len > 0) {
@@ -86,12 +86,12 @@ pub fn<T> result<i32, AllocErr> deque_reserve(
     }
 }
 
-pub fn<T> result<i32, AllocErr> deque_push_back(
-    mut deque<T> dq, T value, mut CountingFailAdapter ad
+pub fn<T> result<i32, alloc_err> deque_push_back(
+    mut deque<T> dq, T value, mut counting_fail_adapter ad
 ) {
     match deque_reserve(mut dq, 1, mut ad) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     u64 slot = (dq.head + dq.len) & (dq.cap - 1);
     unsafe {
@@ -102,12 +102,12 @@ pub fn<T> result<i32, AllocErr> deque_push_back(
     return ok(0);
 }
 
-pub fn<T> result<i32, AllocErr> deque_push_front(
-    mut deque<T> dq, T value, mut CountingFailAdapter ad
+pub fn<T> result<i32, alloc_err> deque_push_front(
+    mut deque<T> dq, T value, mut counting_fail_adapter ad
 ) {
     match deque_reserve(mut dq, 1, mut ad) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     u64 new_head = (dq.head + dq.cap - 1) & (dq.cap - 1);
     unsafe {
@@ -119,8 +119,8 @@ pub fn<T> result<i32, AllocErr> deque_push_front(
     return ok(0);
 }
 
-pub fn<T> result<T, AllocErr> deque_pop_front(mut deque<T> dq) {
-    if (dq.len == 0 || dq.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+pub fn<T> result<T, alloc_err> deque_pop_front(mut deque<T> dq) {
+    if (dq.len == 0 || dq.ptr_addr == 0) { return err(alloc_err.invalid_free); }
     unsafe {
         T* src = (T*)dq.ptr_addr;
         T val = src[dq.head];
@@ -130,8 +130,8 @@ pub fn<T> result<T, AllocErr> deque_pop_front(mut deque<T> dq) {
     }
 }
 
-pub fn<T> result<T, AllocErr> deque_pop_back(mut deque<T> dq) {
-    if (dq.len == 0 || dq.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+pub fn<T> result<T, alloc_err> deque_pop_back(mut deque<T> dq) {
+    if (dq.len == 0 || dq.ptr_addr == 0) { return err(alloc_err.invalid_free); }
     dq.len -= 1;
     u64 slot = (dq.head + dq.len) & (dq.cap - 1);
     unsafe {
@@ -140,8 +140,8 @@ pub fn<T> result<T, AllocErr> deque_pop_back(mut deque<T> dq) {
     }
 }
 
-pub fn<T> result<T, AllocErr> deque_get(deque<T> dq, u64 idx) {
-    if (idx >= dq.len || dq.ptr_addr == 0) { return err(AllocErr.InvalidFree); }
+pub fn<T> result<T, alloc_err> deque_get(deque<T> dq, u64 idx) {
+    if (idx >= dq.len || dq.ptr_addr == 0) { return err(alloc_err.invalid_free); }
     u64 slot = (dq.head + idx) & (dq.cap - 1);
     unsafe {
         T* src = (T*)dq.ptr_addr;
@@ -149,12 +149,12 @@ pub fn<T> result<T, AllocErr> deque_get(deque<T> dq, u64 idx) {
     }
 }
 
-pub fn<T> result<T, AllocErr> deque_peek_front(deque<T> dq) {
+pub fn<T> result<T, alloc_err> deque_peek_front(deque<T> dq) {
     return deque_get(dq, 0);
 }
 
-pub fn<T> result<T, AllocErr> deque_peek_back(deque<T> dq) {
-    if (dq.len == 0) { return err(AllocErr.InvalidFree); }
+pub fn<T> result<T, alloc_err> deque_peek_back(deque<T> dq) {
+    if (dq.len == 0) { return err(alloc_err.invalid_free); }
     return deque_get(dq, dq.len - 1);
 }
 
@@ -163,7 +163,7 @@ pub fn<T> void deque_clear(mut deque<T> dq) {
     dq.len = 0;
 }
 
-pub fn<T> void deque_destroy(take deque<T> dq, mut CountingFailAdapter ad) {
+pub fn<T> void deque_destroy(take deque<T> dq, mut counting_fail_adapter ad) {
     if (dq.ptr_addr != 0) {
         u64 elem_sz = sizeof(T);
         u64 old_bytes = dq.cap * elem_sz;
@@ -172,36 +172,36 @@ pub fn<T> void deque_destroy(take deque<T> dq, mut CountingFailAdapter ad) {
     }
 }
 
-pub fn<T> deque<T> deque_new_in(mut AllocCtx ctx) from(ctx) {
+pub fn<T> deque<T> deque_new_in(mut alloc_ctx ctx) from(ctx) {
     return deque<T>{ptr_addr: 0, head: 0, len: 0, cap: 0, provider_id: ctx.provider_id};
 }
 
-pub fn<T> result<i32, AllocErr> deque_reserve_in(
-    mut deque<T> dq, u64 additional, mut AllocCtx ctx
+pub fn<T> result<i32, alloc_err> deque_reserve_in(
+    mut deque<T> dq, u64 additional, mut alloc_ctx ctx
 ) {
-    if (ctx.provider_id != dq.provider_id) { return err(AllocErr.MismatchedProvider); }
+    if (ctx.provider_id != dq.provider_id) { return err(alloc_err.mismatched_provider); }
     u64 elem_sz = sizeof(T);
-    if (elem_sz == 0) { return err(AllocErr.InvalidLayout); }
+    if (elem_sz == 0) { return err(alloc_err.invalid_layout); }
     u64 max_u64 = 18446744073709551615;
-    if (additional > max_u64 - dq.len) { return err(AllocErr.SizeOverflow); }
+    if (additional > max_u64 - dq.len) { return err(alloc_err.size_overflow); }
     u64 need = dq.len + additional;
     if (need <= dq.cap) { return ok(0); }
     u64 new_cap = dq.cap == 0 ? 8 : dq.cap;
     while (new_cap < need) {
-        if (new_cap > max_u64 / 2) { return err(AllocErr.SizeOverflow); }
+        if (new_cap > max_u64 / 2) { return err(alloc_err.size_overflow); }
         new_cap = new_cap * 2;
     }
     u64 new_bytes = match alloc_checked_size(new_cap, elem_sz, 1) {
-        Ok(b) => b,
-        Err(e) => { return err(e); }
+        ok(b) => b,
+        err(e) => { return err(e); }
     };
     u64 old_bytes = match alloc_checked_size(dq.cap, elem_sz, 1) {
-        Ok(b) => b,
-        Err(e) => { return err(e); }
+        ok(b) => b,
+        err(e) => { return err(e); }
     };
     unsafe {
         void* raw = wky_col_ctx_alloc((void*)ctx.handle, new_bytes, 16);
-        if (raw == 0) { return err(AllocErr.OutOfMemory); }
+        if (raw == 0) { return err(alloc_err.out_of_memory); }
         T* dst = (T*)raw;
         if (dq.ptr_addr != 0 && dq.len > 0) {
             T* src = (T*)dq.ptr_addr;
@@ -220,12 +220,12 @@ pub fn<T> result<i32, AllocErr> deque_reserve_in(
     }
 }
 
-pub fn<T> result<i32, AllocErr> deque_push_back_in(
-    mut deque<T> dq, T value, mut AllocCtx ctx
+pub fn<T> result<i32, alloc_err> deque_push_back_in(
+    mut deque<T> dq, T value, mut alloc_ctx ctx
 ) {
     match deque_reserve_in(mut dq, 1, mut ctx) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     u64 slot = (dq.head + dq.len) & (dq.cap - 1);
     unsafe {
@@ -236,12 +236,12 @@ pub fn<T> result<i32, AllocErr> deque_push_back_in(
     return ok(0);
 }
 
-pub fn<T> result<i32, AllocErr> deque_push_front_in(
-    mut deque<T> dq, T value, mut AllocCtx ctx
+pub fn<T> result<i32, alloc_err> deque_push_front_in(
+    mut deque<T> dq, T value, mut alloc_ctx ctx
 ) {
     match deque_reserve_in(mut dq, 1, mut ctx) {
-        Ok(_) => {},
-        Err(e) => { return err(e); }
+        ok(_) => {},
+        err(e) => { return err(e); }
     }
     u64 new_head = (dq.head + dq.cap - 1) & (dq.cap - 1);
     unsafe {
@@ -253,7 +253,7 @@ pub fn<T> result<i32, AllocErr> deque_push_front_in(
     return ok(0);
 }
 
-pub fn<T> void deque_destroy_in(take deque<T> dq, mut AllocCtx ctx) {
+pub fn<T> void deque_destroy_in(take deque<T> dq, mut alloc_ctx ctx) {
     if (dq.ptr_addr != 0) {
         u64 elem_sz = sizeof(T);
         u64 old_bytes = dq.cap * elem_sz;

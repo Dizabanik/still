@@ -957,6 +957,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				}
 			}
 
+            parser_pack_format_args(p, call);
             parser_specialize_call(p, call);
 			// Stamp the call's type from the callee's declared return
 			// type, so `let x = f()` infers the real type (f32 stays f32)

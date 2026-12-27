@@ -60,12 +60,12 @@ def main():
     )
     expect_err("bare_return", "fn i32 value() { return; }", "non-void function must return a value")
     expect_ok("unreachable_end", "fn i32 value() { while (true) { } }")
-    save = "fn result<i32, i32> save() { return Err(1); }"
+    save = "fn result<i32, i32> save() { return err(1); }"
     expect_err("ignored_result", save + "fn main() { save(); return 0; }", "unused result")
     expect_ok("explicit_result_discard", save + "fn main() { _ = save(); return 0; }")
     for label, declaration in [
         ("record", "struct Record { i32 field; } fn main() { Record x = {};"),
-        ("option", "fn main() { option<i32> x = Some(1);"),
+        ("option", "fn main() { option<i32> x = some(1);"),
         ("vec", "fn main() { vec<i32> x = vec_new();"),
     ]:
         expect_err("print_" + label, declaration + "println(x); return 0; }", "no built-in print format")

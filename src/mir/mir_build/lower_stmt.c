@@ -651,8 +651,7 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             n->data.ret_stmt.expr->data.call.callee &&
             n->data.ret_stmt.expr->data.call.callee->type == NODE_VAR_REF) {
             const char *rn = n->data.ret_stmt.expr->data.call.callee->data.var_ref.name;
-            if (rn && (!strcmp(rn, "Err") || !strcmp(rn, "fault") || !strcmp(rn, "Fault") ||
-                       (!strcmp(rn, "err") && ctx->fn->ret_type->kind == MIR_TY_RESULT)))
+            if (rn && (!strcmp(rn, "err") || !strcmp(rn, "fault")))
                 is_err_ret = 1;
         }
         /* Evaluate return value BEFORE running defers (matches C/Whisky return-then-defer order!),

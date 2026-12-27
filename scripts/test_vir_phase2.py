@@ -251,7 +251,7 @@ pub fn i32 rb_ok(mut i32 x, bool commit) {
     i32 saved = x;
     errdefer { x = saved; }
     x = 42;
-    if (!commit) { return Err(1); }
+    if (!commit) { return err(1); }
     return 0;
 }
 """
@@ -262,7 +262,7 @@ pub fn i32 rb_ok(mut i32 x, bool commit) {
 @strong_fault_rollback
 pub fn i32 rb_bad(mut i32 x, bool commit) {
     x = 42;
-    if (!commit) { return Err(1); }
+    if (!commit) { return err(1); }
     return 0;
 }
 """
@@ -410,7 +410,7 @@ pub fn i32 ghost_erased(i32 x) {
 pub fn i32 oc_ok(mut i32 st, bool fail) {
     errdefer { st = st - 1; }
     st = st + 1;
-    if (fail) { return Err(1); }
+    if (fail) { return err(1); }
     return 0;
 }
 """
@@ -424,7 +424,7 @@ pub fn i32 oc_ok(mut i32 st, bool fail) {
 @ensures_err(ret == 1 && post(st) == old(st))
 pub fn i32 oc_bad_err(mut i32 st, bool fail) {
     st = st + 1;
-    if (fail) { return Err(1); }
+    if (fail) { return err(1); }
     return 0;
 }
 """
@@ -436,7 +436,7 @@ pub fn i32 oc_bad_err(mut i32 st, bool fail) {
 @ensures_ok(ret == 42)
 @ensures_err(ret == 1)
 pub fn i32 oc_bad_ok(bool fail) {
-    if (fail) { return Err(1); }
+    if (fail) { return err(1); }
     return 7;
 }
 """
@@ -463,7 +463,7 @@ pub fn i32 oc_bad_ok(bool fail) {
 pub fn i32 oc_delta(mut i32 st, bool fail) {
     errdefer { st = st - 1; }
     st = st + 1;
-    if (fail) { return Err(1); }
+    if (fail) { return err(1); }
     return 0;
 }
 """
@@ -475,7 +475,7 @@ pub fn i32 oc_delta(mut i32 st, bool fail) {
 pub fn i32 oc_delta(mut i32 st, bool fail) {
     errdefer { st = st - 1; }
     st = st + 1;
-    if (fail) { return Err(1); }
+    if (fail) { return err(1); }
     return 0;
 }
 """
@@ -685,7 +685,7 @@ pub fn i32 tx_ok(mut Acc s, i32 fail) {
     i32 old_a = s.a; i32 old_b = s.b;
     errdefer { s.a = old_a; s.b = old_b; }
     s.a = 99; s.b = 77;
-    if (fail != 0) { return Err(1); }
+    if (fail != 0) { return err(1); }
     return 0;
 }
 """
@@ -697,7 +697,7 @@ pub fn i32 tx_bad(mut Acc s, i32 fail) {
     i32 old_a = s.a;
     errdefer { s.a = old_a; }
     s.a = 99; s.b = 77;
-    if (fail != 0) { return Err(1); }
+    if (fail != 0) { return err(1); }
     return 0;
 }
 """

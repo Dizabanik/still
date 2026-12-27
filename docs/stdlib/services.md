@@ -8,8 +8,8 @@ short. Obtain the API by importing its source module.
 
 | Need | Use |
 | --- | --- |
-| Elapsed time | `std/time.wky` distinguishes monotonic instants, wall-clock timestamps and durations. Use `MockClock` for tests that must advance time deterministically. |
-| Repeatable sampling | Use `rng_seed(seed)` and pass the `Rng` with `mut` on each draw. Use `rng_from_os_entropy()` when a seed should come from the OS and handle its error. |
+| Elapsed time | `std/time.wky` distinguishes monotonic instants, wall-clock timestamps and durations. Use `mock_clock` for tests that must advance time deterministically. |
+| Repeatable sampling | Use `rng_seed(seed)` and pass the `rng` with `mut` on each draw. Use `rng_from_os_entropy()` when a seed should come from the OS and handle its error. |
 | Working directory and environment | Use `os_getcwd_into` and `os_env_get_into` from `std/os.wky` with caller-provided buffers. Inspect the returned byte count. |
 | Encoding and logs | Use `std/encoding.wky` for byte encodings with explicit buffers. Use `std/log.wky` for level-filtered logging and a buffer you can inspect in tests. |
 

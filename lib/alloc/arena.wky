@@ -10,20 +10,20 @@ extern "c" fn void free(void* ptr);
 // -------------------------------------------------------------------------
 // 1. Fixed-Buffer Scoped Arena (inline metadata, zero heap spill)
 // -------------------------------------------------------------------------
-pub unique struct ArenaBuf {
+pub unique struct arena_buf {
     pub u64 provider_id;
     pub u64 generation;
     pub u64 live_clients;
-    pub FixedCursor cur;
-    pub AllocStats stats;
+    pub fixed_cursor cur;
+    pub alloc_stats stats;
 }
 
 @noalloc
-pub fn ArenaBuf arena_from_buffer(u64 provider_id, u64 base_addr, u64 capacity) {
-    AllocStats st = alloc_stats_zero();
+pub fn arena_buf arena_from_buffer(u64 provider_id, u64 base_addr, u64 capacity) {
+    alloc_stats st = alloc_stats_zero();
     st.reserved_bytes = capacity;
     st.peak_reserved_bytes = capacity;
-    return ArenaBuf{
+    return arena_buf{
         provider_id: provider_id,
         generation: 1,
         live_clients: 0,
@@ -32,9 +32,9 @@ pub fn ArenaBuf arena_from_buffer(u64 provider_id, u64 base_addr, u64 capacity) 
     };
 }
 
-// Zero-copy ArenaBuf carved directly over a caller-owned mutable byte slice (Appendix G.2).
+// Zero-copy arena_buf carved directly over a caller-owned mutable byte slice (Appendix G.2).
 @noalloc
-pub fn ArenaBuf arena_buf_from_slice(u64 provider_id, mut []u8 storage) {
+pub fn arena_buf arena_buf_from_slice(u64 provider_id, mut []u8 storage) {
     u64 cap = (u64)storage.len;
     u64 addr = 0;
     if (cap > 0) {
@@ -43,30 +43,30 @@ pub fn ArenaBuf arena_buf_from_slice(u64 provider_id, mut []u8 storage) {
     return arena_from_buffer(provider_id, addr, cap);
 }
 
-// Carves a bounded child ArenaBuf from a parent ArenaBuf (Appendix G.2/G.5).
+// Carves a bounded child arena_buf from a parent arena_buf (Appendix G.2/G.5).
 // Parent stays locked while the child is live; reclaim returns accounting to parent.
 @noalloc
-pub fn result<ArenaBuf, AllocErr> arena_new_child_from_buf(
-    mut ArenaBuf parent, u64 child_provider_id, u64 limit_bytes, u64 align
+pub fn result<arena_buf, alloc_err> arena_new_child_from_buf(
+    mut arena_buf parent, u64 child_provider_id, u64 limit_bytes, u64 align
 ) from(parent) {
-    AllocHandle sp = match arena_buf_alloc_aligned(mut parent, limit_bytes, 1, align) {
-        Ok(h) => h,
-        Err(e) => { return err(e); }
+    alloc_handle sp = match arena_buf_alloc_aligned(mut parent, limit_bytes, 1, align) {
+        ok(h) => h,
+        err(e) => { return err(e); }
     };
     u64 base = parent.cur.base_addr + sp.offset;
-    ArenaBuf child = arena_from_buffer(child_provider_id, base, sp.len);
+    arena_buf child = arena_from_buffer(child_provider_id, base, sp.len);
     child.generation = parent.generation;
     return ok(child);
 }
 
 @noalloc
-pub fn result<i32, AllocErr> arena_reclaim_child_buf(
-    mut ArenaBuf parent, take ArenaBuf child, u64 child_offset, u64 child_align
+pub fn result<i32, alloc_err> arena_reclaim_child_buf(
+    mut arena_buf parent, take arena_buf child, u64 child_offset, u64 child_align
 ) {
     if (child.live_clients != 0 || child.generation != parent.generation) {
-        return err(AllocErr.StillInUse);
+        return err(alloc_err.still_in_use);
     }
-    AllocHandle h = AllocHandle{
+    alloc_handle h = alloc_handle{
         provider_id: parent.provider_id,
         generation: parent.generation,
         ptr_addr: 0,
@@ -79,18 +79,18 @@ pub fn result<i32, AllocErr> arena_reclaim_child_buf(
 }
 
 @noalloc
-pub fn result<AllocHandle, AllocErr> arena_buf_alloc_aligned(
-    mut ArenaBuf ab, u64 count, u64 elem_size, u64 align
+pub fn result<alloc_handle, alloc_err> arena_buf_alloc_aligned(
+    mut arena_buf ab, u64 count, u64 elem_size, u64 align
 ) from(ab) {
     ab.stats.alloc_calls += 1;
-    CursorSpan sp = match cursor_alloc_aligned(mut ab.cur, count, elem_size, align) {
-        Ok(s) => s,
-        Err(ce) => {
+    cursor_span sp = match cursor_alloc_aligned(mut ab.cur, count, elem_size, align) {
+        ok(s) => s,
+        err(ce) => {
             ab.stats.fail_calls += 1;
             return match ce {
-                CursorErr.InvalidAlignment => err(AllocErr.InvalidLayout),
-                CursorErr.SizeOverflow => err(AllocErr.SizeOverflow),
-                CursorErr.Exhausted => err(AllocErr.OutOfMemory)
+                cursor_err.invalid_alignment => err(alloc_err.invalid_layout),
+                cursor_err.size_overflow => err(alloc_err.size_overflow),
+                cursor_err.exhausted => err(alloc_err.out_of_memory)
             };
         }
     };
@@ -100,7 +100,7 @@ pub fn result<AllocHandle, AllocErr> arena_buf_alloc_aligned(
         ab.stats.peak_live_bytes = ab.stats.live_bytes;
     }
     ab.live_clients += 1;
-    return ok(AllocHandle{
+    return ok(alloc_handle{
         provider_id: ab.provider_id,
         generation: ab.generation,
         ptr_addr: 0,
@@ -112,10 +112,10 @@ pub fn result<AllocHandle, AllocErr> arena_buf_alloc_aligned(
 }
 
 @noalloc
-pub fn result<i32, AllocErr> arena_buf_end_client(mut ArenaBuf ab, mut AllocHandle h) {
-    if (!h.valid) { return err(AllocErr.DoubleFree); }
+pub fn result<i32, alloc_err> arena_buf_end_client(mut arena_buf ab, mut alloc_handle h) {
+    if (!h.valid) { return err(alloc_err.double_free); }
     if (h.provider_id != ab.provider_id || h.generation != ab.generation) {
-        return err(AllocErr.MismatchedProvider);
+        return err(alloc_err.mismatched_provider);
     }
     if (ab.live_clients > 0) { ab.live_clients -= 1; }
     ab.stats.free_calls += 1;
@@ -124,8 +124,8 @@ pub fn result<i32, AllocErr> arena_buf_end_client(mut ArenaBuf ab, mut AllocHand
 }
 
 @noalloc
-pub fn result<i32, AllocErr> arena_buf_reset(mut ArenaBuf ab) {
-    if (ab.live_clients != 0) { return err(AllocErr.StillInUse); }
+pub fn result<i32, alloc_err> arena_buf_reset(mut arena_buf ab) {
+    if (ab.live_clients != 0) { return err(alloc_err.still_in_use); }
     cursor_reset(mut ab.cur);
     ab.stats.live_bytes = 0;
     ab.stats.consumed_bytes = 0;
@@ -133,46 +133,46 @@ pub fn result<i32, AllocErr> arena_buf_reset(mut ArenaBuf ab) {
     return ok(0);
 }
 
-// Disjoint scoped cross-task arena borrowing: splits an idle ArenaBuf into two
-// non-overlapping child ArenaBuf owners that may be passed to sibling tasks inside
+// Disjoint scoped cross-task arena borrowing: splits an idle arena_buf into two
+// non-overlapping child arena_buf owners that may be passed to sibling tasks inside
 // a structured `tasks`/`parallel` scope. The parent stays locked (live_clients == 2)
 // until both children are returned via `arena_buf_reclaim_split` after scope join.
-pub unique struct ArenaBufPair {
-    pub ArenaBuf left;
-    pub ArenaBuf right;
+pub unique struct arena_buf_pair {
+    pub arena_buf left;
+    pub arena_buf right;
 }
 
 @noalloc
-pub fn result<ArenaBufPair, AllocErr> arena_buf_split(mut ArenaBuf parent, u64 split_at) {
+pub fn result<arena_buf_pair, alloc_err> arena_buf_split(mut arena_buf parent, u64 split_at) {
     if (parent.live_clients != 0 || parent.cur.cursor != 0) {
-        return err(AllocErr.StillInUse);
+        return err(alloc_err.still_in_use);
     }
     if (split_at > parent.cur.capacity) {
-        return err(AllocErr.LimitExceeded);
+        return err(alloc_err.limit_exceeded);
     }
     u64 max_u64 = 18446744073709551615;
     if (split_at > max_u64 - parent.cur.base_addr) {
-        return err(AllocErr.SizeOverflow);
+        return err(alloc_err.size_overflow);
     }
     u64 right_cap = parent.cur.capacity - split_at;
     parent.live_clients = 2;
-    ArenaBuf left = arena_from_buffer(parent.provider_id, parent.cur.base_addr, split_at);
-    ArenaBuf right = arena_from_buffer(parent.provider_id, parent.cur.base_addr + split_at, right_cap);
+    arena_buf left = arena_from_buffer(parent.provider_id, parent.cur.base_addr, split_at);
+    arena_buf right = arena_from_buffer(parent.provider_id, parent.cur.base_addr + split_at, right_cap);
     left.generation = parent.generation;
     right.generation = parent.generation;
-    return ok(ArenaBufPair{left: move(left), right: move(right)});
+    return ok(arena_buf_pair{left: move(left), right: move(right)});
 }
 
 @noalloc
-pub fn result<i32, AllocErr> arena_buf_reclaim_split(
-    mut ArenaBuf parent, take ArenaBuf left, take ArenaBuf right
+pub fn result<i32, alloc_err> arena_buf_reclaim_split(
+    mut arena_buf parent, take arena_buf left, take arena_buf right
 ) {
     if (left.provider_id != parent.provider_id || right.provider_id != parent.provider_id ||
         left.generation != parent.generation || right.generation != parent.generation) {
-        return err(AllocErr.MismatchedProvider);
+        return err(alloc_err.mismatched_provider);
     }
     if (left.live_clients != 0 || right.live_clients != 0 || parent.live_clients < 2) {
-        return err(AllocErr.StillInUse);
+        return err(alloc_err.still_in_use);
     }
     parent.stats.alloc_calls += left.stats.alloc_calls + right.stats.alloc_calls;
     parent.stats.free_calls += left.stats.free_calls + right.stats.free_calls;
@@ -187,7 +187,7 @@ pub fn result<i32, AllocErr> arena_buf_reclaim_split(
 // Stores up to 64 stable backing block pointers inline inside the owner struct
 // so block metadata never needs an extra hidden heap allocation and live blocks
 // are never relocated when growing.
-pub unique struct ArenaGrow {
+pub unique struct arena_grow {
     pub u64 provider_id;
     pub u64 generation;
     pub u64 limit_bytes;       // hard limit on reserved_bytes (0 = unlimited)
@@ -198,14 +198,14 @@ pub unique struct ArenaGrow {
     pub [64]u64 block_ptrs;
     pub [64]u64 block_caps;
     pub [64]u64 block_curs;
-    pub AllocStats stats;
+    pub alloc_stats stats;
 }
 
-pub fn ArenaGrow arena_new_heap(u64 provider_id, u64 limit_bytes, u64 initial_block_bytes) {
+pub fn arena_grow arena_new_heap(u64 provider_id, u64 limit_bytes, u64 initial_block_bytes) {
     u64 init_sz = initial_block_bytes >= 64 ? initial_block_bytes : 4096;
     if (limit_bytes != 0 && init_sz > limit_bytes) { init_sz = limit_bytes; }
     [64]u64 zeros = {0};
-    return ArenaGrow{
+    return arena_grow{
         provider_id: provider_id,
         generation: 1,
         limit_bytes: limit_bytes,
@@ -220,8 +220,8 @@ pub fn ArenaGrow arena_new_heap(u64 provider_id, u64 limit_bytes, u64 initial_bl
     };
 }
 
-fn result<u64, AllocErr> arena_try_in_block(
-    mut ArenaGrow a, u64 idx, u64 size, u64 align
+fn result<u64, alloc_err> arena_try_in_block(
+    mut arena_grow a, u64 idx, u64 size, u64 align
 ) {
     u64 base = a.block_ptrs[idx];
     u64 cap = a.block_caps[idx];
@@ -231,7 +231,7 @@ fn result<u64, AllocErr> arena_try_in_block(
     u64 pad = cur_mod == 0 ? 0 : (align - cur_mod);
     u64 remaining = cap - cur;
     if (pad > remaining || size > remaining - pad) {
-        return err(AllocErr.OutOfMemory);
+        return err(alloc_err.out_of_memory);
     }
     u64 off = cur + pad;
     u64 end = off + size;
@@ -248,20 +248,20 @@ fn result<u64, AllocErr> arena_try_in_block(
 // Allocates `count * elem_size` bytes aligned to `align` from stable blocks.
 // Checks hard limit before calling parent malloc; failure leaves all existing
 // blocks, cursors, and live allocations completely intact.
-pub fn result<AllocHandle, AllocErr> arena_grow_alloc(
-    mut ArenaGrow a, u64 count, u64 elem_size, u64 align
+pub fn result<alloc_handle, alloc_err> arena_grow_alloc(
+    mut arena_grow a, u64 count, u64 elem_size, u64 align
 ) from(a) {
     u64 size = match alloc_checked_size(count, elem_size, align) {
-        Ok(s) => s,
-        Err(e) => { a.stats.fail_calls += 1; return err(e); }
+        ok(s) => s,
+        err(e) => { a.stats.fail_calls += 1; return err(e); }
     };
     if (align > 16) {
         a.stats.fail_calls += 1;
-        return err(AllocErr.InvalidLayout);
+        return err(alloc_err.invalid_layout);
     }
     a.stats.alloc_calls += 1;
     if (size == 0) {
-        return ok(AllocHandle{
+        return ok(alloc_handle{
             provider_id: a.provider_id, generation: a.generation,
             ptr_addr: 0, offset: 0, len: 0, align: align, valid: true
         });
@@ -271,26 +271,26 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc(
         u64 idx = a.cur_block;
         while (idx < a.block_count) {
             match arena_try_in_block(mut a, idx, size, align) {
-                Ok(addr) => {
+                ok(addr) => {
                     a.cur_block = idx;
-                    return ok(AllocHandle{
+                    return ok(alloc_handle{
                         provider_id: a.provider_id, generation: a.generation,
                         ptr_addr: addr, offset: 0, len: size, align: align, valid: true
                     });
                 },
-                Err(_) => { idx += 1; }
+                err(_) => { idx += 1; }
             }
         }
     }
     // 2. Acquire a new stable block within limit_bytes (include worst-case align slack).
     if (a.block_count >= 64) {
         a.stats.fail_calls += 1;
-        return err(AllocErr.LimitExceeded);
+        return err(alloc_err.limit_exceeded);
     }
     u64 max_u64 = 18446744073709551615;
     if (size > max_u64 - align) {
         a.stats.fail_calls += 1;
-        return err(AllocErr.SizeOverflow);
+        return err(alloc_err.size_overflow);
     }
     u64 min_need = size + (align - 1);
     u64 want = a.next_block_size;
@@ -298,12 +298,12 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc(
     if (a.limit_bytes != 0) {
         if (a.stats.reserved_bytes >= a.limit_bytes) {
             a.stats.fail_calls += 1;
-            return err(AllocErr.LimitExceeded);
+            return err(alloc_err.limit_exceeded);
         }
         u64 avail = a.limit_bytes - a.stats.reserved_bytes;
         if (min_need > avail) {
             a.stats.fail_calls += 1;
-            return err(AllocErr.LimitExceeded);
+            return err(alloc_err.limit_exceeded);
         }
         if (want > avail) { want = avail; }
     }
@@ -311,7 +311,7 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc(
         void* raw = malloc(want);
         if (raw == 0) {
             a.stats.fail_calls += 1;
-            return err(AllocErr.OutOfMemory);
+            return err(alloc_err.out_of_memory);
         }
         u64 slot = a.block_count;
         a.block_ptrs[slot] = (u64)raw;
@@ -329,19 +329,19 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc(
             a.next_block_size = doubled <= 1048576 ? doubled : 1048576;
         }
         return match arena_try_in_block(mut a, slot, size, align) {
-            Ok(addr) => ok(AllocHandle{
+            ok(addr) => ok(alloc_handle{
                 provider_id: a.provider_id, generation: a.generation,
                 ptr_addr: addr, offset: 0, len: size, align: align, valid: true
             }),
-            Err(e) => err(e)
+            err(e) => err(e)
         };
     }
 }
 
-pub fn result<i32, AllocErr> arena_grow_end_client(mut ArenaGrow a, mut AllocHandle h) {
-    if (!h.valid) { return err(AllocErr.DoubleFree); }
+pub fn result<i32, alloc_err> arena_grow_end_client(mut arena_grow a, mut alloc_handle h) {
+    if (!h.valid) { return err(alloc_err.double_free); }
     if (h.provider_id != a.provider_id || h.generation != a.generation) {
-        return err(AllocErr.MismatchedProvider);
+        return err(alloc_err.mismatched_provider);
     }
     if (a.live_clients > 0) { a.live_clients -= 1; }
     a.stats.free_calls += 1;
@@ -350,8 +350,8 @@ pub fn result<i32, AllocErr> arena_grow_end_client(mut ArenaGrow a, mut AllocHan
 }
 
 // Rewind all cursors, retain backing blocks for reuse, and start a fresh generation.
-pub fn result<i32, AllocErr> arena_grow_reset(mut ArenaGrow a) {
-    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+pub fn result<i32, alloc_err> arena_grow_reset(mut arena_grow a) {
+    if (a.live_clients != 0) { return err(alloc_err.still_in_use); }
     for (u64 i = 0; i < a.block_count; i += 1) {
         a.block_curs[i] = 0;
     }
@@ -363,8 +363,8 @@ pub fn result<i32, AllocErr> arena_grow_reset(mut ArenaGrow a) {
 }
 
 // Return all backing blocks to the host allocator while keeping the arena usable.
-pub fn result<i32, AllocErr> arena_grow_reset_free_all(mut ArenaGrow a) {
-    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+pub fn result<i32, alloc_err> arena_grow_reset_free_all(mut arena_grow a) {
+    if (a.live_clients != 0) { return err(alloc_err.still_in_use); }
     for (u64 i = 0; i < a.block_count; i += 1) {
         u64 p = a.block_ptrs[i];
         if (p != 0) {
@@ -384,8 +384,8 @@ pub fn result<i32, AllocErr> arena_grow_reset_free_all(mut ArenaGrow a) {
 }
 
 // Consume arena owner and release all blocks deterministically.
-pub fn result<i32, AllocErr> arena_grow_destroy(take ArenaGrow a) {
-    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+pub fn result<i32, alloc_err> arena_grow_destroy(take arena_grow a) {
+    if (a.live_clients != 0) { return err(alloc_err.still_in_use); }
     for (u64 i = 0; i < a.block_count; i += 1) {
         u64 p = a.block_ptrs[i];
         if (p != 0) {
@@ -398,21 +398,21 @@ pub fn result<i32, AllocErr> arena_grow_destroy(take ArenaGrow a) {
 // Parent-adapter-accounted variants (Appendix G.2/G.4): every backing block is
 // charged against `parent` (enforcing parent byte_budget and fault injection) and
 // released back to `parent` on reset_free_all / destroy.
-pub fn result<AllocHandle, AllocErr> arena_grow_alloc_in(
-    mut ArenaGrow a, u64 count, u64 elem_size, u64 align, mut CountingFailAdapter parent
+pub fn result<alloc_handle, alloc_err> arena_grow_alloc_in(
+    mut arena_grow a, u64 count, u64 elem_size, u64 align, mut counting_fail_adapter parent
 ) from(a) {
     u64 size = match alloc_checked_size(count, elem_size, align) {
-        Ok(s) => s,
-        Err(e) => { a.stats.fail_calls += 1; adapter_record_fail(mut parent); return err(e); }
+        ok(s) => s,
+        err(e) => { a.stats.fail_calls += 1; adapter_record_fail(mut parent); return err(e); }
     };
     if (align > 16) {
         a.stats.fail_calls += 1;
         adapter_record_fail(mut parent);
-        return err(AllocErr.InvalidLayout);
+        return err(alloc_err.invalid_layout);
     }
     a.stats.alloc_calls += 1;
     if (size == 0) {
-        return ok(AllocHandle{
+        return ok(alloc_handle{
             provider_id: a.provider_id, generation: a.generation,
             ptr_addr: 0, offset: 0, len: 0, align: align, valid: true
         });
@@ -421,27 +421,27 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc_in(
         u64 idx = a.cur_block;
         while (idx < a.block_count) {
             match arena_try_in_block(mut a, idx, size, align) {
-                Ok(addr) => {
+                ok(addr) => {
                     a.cur_block = idx;
-                    return ok(AllocHandle{
+                    return ok(alloc_handle{
                         provider_id: a.provider_id, generation: a.generation,
                         ptr_addr: addr, offset: 0, len: size, align: align, valid: true
                     });
                 },
-                Err(_) => { idx += 1; }
+                err(_) => { idx += 1; }
             }
         }
     }
     if (a.block_count >= 64) {
         a.stats.fail_calls += 1;
         adapter_record_fail(mut parent);
-        return err(AllocErr.LimitExceeded);
+        return err(alloc_err.limit_exceeded);
     }
     u64 max_u64 = 18446744073709551615;
     if (size > max_u64 - align) {
         a.stats.fail_calls += 1;
         adapter_record_fail(mut parent);
-        return err(AllocErr.SizeOverflow);
+        return err(alloc_err.size_overflow);
     }
     u64 min_need = size + (align - 1);
     u64 want = a.next_block_size;
@@ -450,13 +450,13 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc_in(
         if (a.stats.reserved_bytes >= a.limit_bytes) {
             a.stats.fail_calls += 1;
             adapter_record_fail(mut parent);
-            return err(AllocErr.LimitExceeded);
+            return err(alloc_err.limit_exceeded);
         }
         u64 avail = a.limit_bytes - a.stats.reserved_bytes;
         if (min_need > avail) {
             a.stats.fail_calls += 1;
             adapter_record_fail(mut parent);
-            return err(AllocErr.LimitExceeded);
+            return err(alloc_err.limit_exceeded);
         }
         if (want > avail) { want = avail; }
     }
@@ -464,26 +464,26 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc_in(
         if (parent.stats.live_bytes >= parent.byte_budget) {
             a.stats.fail_calls += 1;
             adapter_record_fail(mut parent);
-            return err(AllocErr.LimitExceeded);
+            return err(alloc_err.limit_exceeded);
         }
         u64 p_avail = parent.byte_budget - parent.stats.live_bytes;
         if (min_need > p_avail) {
             a.stats.fail_calls += 1;
             adapter_record_fail(mut parent);
-            return err(AllocErr.LimitExceeded);
+            return err(alloc_err.limit_exceeded);
         }
         if (want > p_avail) { want = p_avail; }
     }
     match adapter_begin_alloc(mut parent, want, align) {
-        Ok(_) => {},
-        Err(e) => { a.stats.fail_calls += 1; return err(e); }
+        ok(_) => {},
+        err(e) => { a.stats.fail_calls += 1; return err(e); }
     }
     unsafe {
         void* raw = malloc(want);
         if (raw == 0) {
             a.stats.fail_calls += 1;
             adapter_record_fail(mut parent);
-            return err(AllocErr.OutOfMemory);
+            return err(alloc_err.out_of_memory);
         }
         u64 slot = a.block_count;
         a.block_ptrs[slot] = (u64)raw;
@@ -501,19 +501,19 @@ pub fn result<AllocHandle, AllocErr> arena_grow_alloc_in(
             a.next_block_size = doubled <= 1048576 ? doubled : 1048576;
         }
         return match arena_try_in_block(mut a, slot, size, align) {
-            Ok(addr) => ok(AllocHandle{
+            ok(addr) => ok(alloc_handle{
                 provider_id: a.provider_id, generation: a.generation,
                 ptr_addr: addr, offset: 0, len: size, align: align, valid: true
             }),
-            Err(e) => err(e)
+            err(e) => err(e)
         };
     }
 }
 
-pub fn result<i32, AllocErr> arena_grow_reset_free_all_in(
-    mut ArenaGrow a, mut CountingFailAdapter parent
+pub fn result<i32, alloc_err> arena_grow_reset_free_all_in(
+    mut arena_grow a, mut counting_fail_adapter parent
 ) {
-    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+    if (a.live_clients != 0) { return err(alloc_err.still_in_use); }
     for (u64 i = 0; i < a.block_count; i += 1) {
         u64 p = a.block_ptrs[i];
         u64 c = a.block_caps[i];
@@ -534,10 +534,10 @@ pub fn result<i32, AllocErr> arena_grow_reset_free_all_in(
     return ok(0);
 }
 
-pub fn result<i32, AllocErr> arena_grow_destroy_in(
-    take ArenaGrow a, mut CountingFailAdapter parent
+pub fn result<i32, alloc_err> arena_grow_destroy_in(
+    take arena_grow a, mut counting_fail_adapter parent
 ) {
-    if (a.live_clients != 0) { return err(AllocErr.StillInUse); }
+    if (a.live_clients != 0) { return err(alloc_err.still_in_use); }
     for (u64 i = 0; i < a.block_count; i += 1) {
         u64 p = a.block_ptrs[i];
         u64 c = a.block_caps[i];

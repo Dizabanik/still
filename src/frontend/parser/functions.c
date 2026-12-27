@@ -15,7 +15,7 @@ static int is_fn_clause_kw(const char *s) {
 	       !strcmp(s, "ensures_ok") || !strcmp(s, "ensures_err") ||
 	       !strcmp(s, "decreases") || !strcmp(s, "uses") ||
 	       !strcmp(s, "may_diverge") || !strcmp(s, "from") ||
-	       !strcmp(s, "holds") || !strcmp(s, "Ok") || !strcmp(s, "Err");
+	       !strcmp(s, "holds") || !strcmp(s, "ok") || !strcmp(s, "err");
 }
 
 const char *parser_conjoin_expr(Arena *arena, const char *prev, const char *next) {
@@ -822,9 +822,9 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			attr_req = parser_conjoin_expr(p->arena, attr_req, raw);
 		} else if (!strcmp(kw, "ensures")) {
 			if (p->cur.type == TOK_IDENTIFIER &&
-			    (!strcmp(p->cur.text, "Ok") || !strcmp(p->cur.text, "Err")) &&
+			    (!strcmp(p->cur.text, "ok") || !strcmp(p->cur.text, "err")) &&
 			    lexer_peek(p->lexer).type == TOK_FAT_ARROW) {
-				int is_ok = !strcmp(p->cur.text, "Ok");
+				int is_ok = !strcmp(p->cur.text, "ok");
 				parser_advance(p); // Ok/Err
 				parser_advance(p); // =>
 				char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
@@ -835,8 +835,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 				attr_ens = parser_conjoin_expr(p->arena, attr_ens, raw);
 			}
 			attr_contract_v2 = 1;
-		} else if ((!strcmp(kw, "Ok") || !strcmp(kw, "Err")) && p->cur.type == TOK_FAT_ARROW) {
-			int is_ok = !strcmp(kw, "Ok");
+		} else if ((!strcmp(kw, "ok") || !strcmp(kw, "err")) && p->cur.type == TOK_FAT_ARROW) {
+			int is_ok = !strcmp(kw, "ok");
 			parser_advance(p); // =>
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
 			if (is_ok) attr_ens_ok = parser_conjoin_expr(p->arena, attr_ens_ok, raw);

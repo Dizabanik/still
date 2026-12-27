@@ -31,42 +31,42 @@ pub const f64 E = 2.71828182845904523536;
 pub const f64 SQRT2 = 1.41421356237309504880;
 pub const f64 LN2 = 0.69314718055994530942;
 
-@c_layout pub struct Complex64 {
+@c_layout pub struct complex64 {
     pub f64 re;
     pub f64 im;
 }
 
-@c_layout pub struct Complex32 {
+@c_layout pub struct complex32 {
     pub f32 re;
     pub f32 im;
 }
 
-pub enum NumErr {
-    InvalidShape,
-    SizeMismatch,
-    AliasOverlap
+pub enum num_err {
+    invalid_shape,
+    size_mismatch,
+    alias_overlap
 }
 
-pub fn Complex64 c64_add(Complex64 a, Complex64 b) {
-    return Complex64{re: a.re + b.re, im: a.im + b.im};
+pub fn complex64 c64_add(complex64 a, complex64 b) {
+    return complex64{re: a.re + b.re, im: a.im + b.im};
 }
 
-pub fn Complex64 c64_sub(Complex64 a, Complex64 b) {
-    return Complex64{re: a.re - b.re, im: a.im - b.im};
+pub fn complex64 c64_sub(complex64 a, complex64 b) {
+    return complex64{re: a.re - b.re, im: a.im - b.im};
 }
 
-pub fn Complex64 c64_mul(Complex64 a, Complex64 b) {
-    return Complex64{
+pub fn complex64 c64_mul(complex64 a, complex64 b) {
+    return complex64{
         re: a.re * b.re - a.im * b.im,
         im: a.re * b.im + a.im * b.re
     };
 }
 
-pub fn Complex64 c64_conj(Complex64 a) {
-    return Complex64{re: a.re, im: -a.im};
+pub fn complex64 c64_conj(complex64 a) {
+    return complex64{re: a.re, im: -a.im};
 }
 
-pub fn f64 c64_abs(Complex64 a) {
+pub fn f64 c64_abs(complex64 a) {
     f64 ar = a.re < 0.0 ? -a.re : a.re;
     f64 ai = a.im < 0.0 ? -a.im : a.im;
     if (ar == 0.0) { return ai; }
@@ -80,42 +80,42 @@ pub fn f64 c64_abs(Complex64 a) {
 }
 
 // Smith's scaled division avoids intermediate overflow on large magnitudes.
-pub fn Complex64 c64_div(Complex64 a, Complex64 b) {
+pub fn complex64 c64_div(complex64 a, complex64 b) {
     f64 br = b.re < 0.0 ? -b.re : b.re;
     f64 bi = b.im < 0.0 ? -b.im : b.im;
     if (br >= bi) {
         f64 r = b.im / b.re;
         f64 denom = b.re + b.im * r;
-        return Complex64{
+        return complex64{
             re: (a.re + a.im * r) / denom,
             im: (a.im - a.re * r) / denom
         };
     }
     f64 r = b.re / b.im;
     f64 denom = b.im + b.re * r;
-    return Complex64{
+    return complex64{
         re: (a.re * r + a.im) / denom,
         im: (a.im * r - a.re) / denom
     };
 }
 
-pub fn Complex32 c32_add(Complex32 a, Complex32 b) {
-    return Complex32{re: a.re + b.re, im: a.im + b.im};
+pub fn complex32 c32_add(complex32 a, complex32 b) {
+    return complex32{re: a.re + b.re, im: a.im + b.im};
 }
 
-pub fn Complex32 c32_sub(Complex32 a, Complex32 b) {
-    return Complex32{re: a.re - b.re, im: a.im - b.im};
+pub fn complex32 c32_sub(complex32 a, complex32 b) {
+    return complex32{re: a.re - b.re, im: a.im - b.im};
 }
 
-pub fn Complex32 c32_mul(Complex32 a, Complex32 b) {
-    return Complex32{
+pub fn complex32 c32_mul(complex32 a, complex32 b) {
+    return complex32{
         re: a.re * b.re - a.im * b.im,
         im: a.re * b.im + a.im * b.re
     };
 }
 
-pub fn Complex32 c32_conj(Complex32 a) {
-    return Complex32{re: a.re, im: -a.im};
+pub fn complex32 c32_conj(complex32 a) {
+    return complex32{re: a.re, im: -a.im};
 }
 
 fn bool check_extent(i64 rows, i64 cols, u64 avail) {
@@ -130,21 +130,21 @@ fn bool check_extent(i64 rows, i64 cols, u64 avail) {
 // statically guaranteed by wky_mir ownership/origins (`noalias` vs `readonly`),
 // while `a` and `b` may alias each other (e.g., A * A).
 @noalloc
-pub fn result<i32, NumErr> matmul_into(
+pub fn result<i32, num_err> matmul_into(
     mut []f64 c, i64 c_rows, i64 c_cols,
     []f64 a, i64 a_rows, i64 a_cols,
     []f64 b, i64 b_rows, i64 b_cols
 ) {
     if (c_rows < 0 || c_cols < 0 || a_rows < 0 || a_cols < 0 || b_rows < 0 || b_cols < 0) {
-        return err(NumErr.InvalidShape);
+        return err(num_err.invalid_shape);
     }
     if (a_cols != b_rows || c_rows != a_rows || c_cols != b_cols) {
-        return err(NumErr.InvalidShape);
+        return err(num_err.invalid_shape);
     }
     if (!check_extent(c_rows, c_cols, c.len)
         || !check_extent(a_rows, a_cols, a.len)
         || !check_extent(b_rows, b_cols, b.len)) {
-        return err(NumErr.SizeMismatch);
+        return err(num_err.size_mismatch);
     }
     if (c_rows == 0 || c_cols == 0) { return ok(0); }
     i64 total_c = c_rows * c_cols;
@@ -257,8 +257,8 @@ pub fn f64 max_f64(f64 a, f64 b) {
 }
 
 @noalloc
-pub fn result<f64, NumErr> clamp_f64(f64 x, f64 lo, f64 hi) {
-    if (is_nan_f64(lo) || is_nan_f64(hi) || lo > hi) { return err(NumErr.InvalidShape); }
+pub fn result<f64, num_err> clamp_f64(f64 x, f64 lo, f64 hi) {
+    if (is_nan_f64(lo) || is_nan_f64(hi) || lo > hi) { return err(num_err.invalid_shape); }
     if (is_nan_f64(x)) { return ok(x); }
     if (x < lo) { return ok(lo); }
     if (x > hi) { return ok(hi); }

@@ -10,7 +10,8 @@ static int link_embedded_io_runtime(MirCodegen *cg, char *err_buf, size_t err_ca
     if (!needed) {
         for (LLVMValueRef f = LLVMGetFirstFunction(cg->mod); f; f = LLVMGetNextFunction(f)) {
             const char *nm = LLVMGetValueName(f);
-            if (nm && !strncmp(nm, "__wky_print_", 12) && !LLVMCountBasicBlocks(f)) {
+            if (nm && (!strncmp(nm, "__wky_print_", 12) || !strncmp(nm, "wky_text_", 9)) &&
+                !LLVMCountBasicBlocks(f)) {
                 needed = 1;
                 break;
             }

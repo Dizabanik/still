@@ -29,8 +29,8 @@ fn result<i64, InputError> doubled(i64 input) {
 
 pub fn i32 main() {
     match doubled(21) {
-        Ok(value) => { println("{value}"); },
-        Err(problem) => { println("input outside 0..100"); },
+        ok(value) => { println("{value}"); },
+        err(problem) => { println("input outside 0..100"); },
     }
     return 0;
 }
@@ -40,8 +40,8 @@ pub fn i32 main() {
 On failure it exits the current function with the corresponding error.
 The function's return type must support the same failure. In `main`
 the program can finally decide what to print because it matches the two
-outcomes. For options, match `Some(value)` and `None`, or propagate
-`None` with `try` from an option-returning function.
+outcomes. For options, match `some(value)` and `none`, or propagate
+`none` with `try` from an option-returning function.
 
 A standalone call that returns `result<T, E>` is a compile error. Use
 `_ = save();` when you intend to ignore either outcome.

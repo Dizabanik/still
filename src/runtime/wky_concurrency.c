@@ -1,3 +1,6 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
 #endif
@@ -52,118 +55,287 @@ void wky_arc_release(WkyAtomicArc *arc) {
     }
 }
 
-/* --- 2. WkyChan (bounded MPMC OS-thread channel) --- */
-WkyChan *wky_chan_create(size_t capacity, size_t elem_size, WkyFault *fault_out) {
-    if (capacity == 0 || elem_size == 0) {
+/* --- 2. Bounded OS-thread channels --- */
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t ready;
+    int notified;
+} WkyChanWaiter;
+
+struct WkyChanWaitLink {
+    WkyChanWaiter *waiter;
+    WkyChanWaitLink *next;
+};
+
+static uint64_t chan_monotonic_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+uint64_t wky_chan_deadline_after(uint64_t nanos) {
+    uint64_t now = chan_monotonic_ns();
+    return nanos > UINT64_MAX - now ? UINT64_MAX : now + nanos;
+}
+
+static int chan_cond_init(pthread_cond_t *cond) {
+#ifdef __APPLE__
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    int status = pthread_condattr_init(&attr);
+    if (status) return status;
+    status = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (!status) status = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return status;
+#endif
+}
+
+static int chan_wait_until(pthread_cond_t *cond, pthread_mutex_t *mu, uint64_t deadline) {
+    if (deadline == UINT64_MAX) return pthread_cond_wait(cond, mu);
+    uint64_t now = chan_monotonic_ns();
+    if (deadline <= now) return ETIMEDOUT;
+#ifdef __APPLE__
+    uint64_t ns = deadline - now;
+#else
+    uint64_t ns = deadline;
+#endif
+    const struct timespec ts = { (time_t)(ns / UINT64_C(1000000000)),
+                                 (long)(ns % UINT64_C(1000000000)) };
+#ifdef __APPLE__
+    return pthread_cond_timedwait_relative_np(cond, mu, &ts);
+#else
+    return pthread_cond_timedwait(cond, mu, &ts);
+#endif
+}
+
+static void *chan_aligned_address(void *allocation, size_t alignment) {
+    uintptr_t address = (uintptr_t)allocation;
+    return (void *)((address + alignment - 1) & ~(uintptr_t)(alignment - 1));
+}
+
+static WkyChan *chan_create(size_t capacity, size_t elem_size, size_t alignment,
+                           WkyArcDropFn drop_elem, WkyFault *fault_out) {
+    size_t header_bytes = sizeof(WkyChan) + _Alignof(WkyChan) - 1;
+    if (!capacity || !alignment || (alignment & (alignment - 1)) ||
+        elem_size % alignment ||
+        (elem_size && capacity > (SIZE_MAX - (alignment - 1)) / elem_size)) {
         if (fault_out) *fault_out = (WkyFault){ WKY_FAULT_OOM, 0 };
         return NULL;
     }
-    WkyChan *ch = (WkyChan *)wky_floor_try_alloc(1, sizeof(WkyChan), fault_out);
-    if (!ch) return NULL;
-    ch->ring = (uint8_t *)wky_floor_try_alloc(capacity, elem_size, fault_out);
-    if (!ch->ring) {
-        wky_floor_free(ch, sizeof(WkyChan));
+    void *header = wky_floor_try_alloc(1, header_bytes, fault_out);
+    if (!header) return NULL;
+    WkyChan *ch = chan_aligned_address(header, _Alignof(WkyChan));
+    size_t ring_bytes = capacity * elem_size + alignment - 1;
+    void *ring = wky_floor_try_alloc(1, ring_bytes, fault_out);
+    if (!ring) {
+        wky_floor_free(header, header_bytes);
         return NULL;
     }
-    pthread_mutex_init(&ch->mu, NULL);
-    pthread_cond_init(&ch->not_empty, NULL);
-    pthread_cond_init(&ch->not_full, NULL);
+    int status = pthread_mutex_init(&ch->mu, NULL);
+    if (status) goto fail;
+    status = chan_cond_init(&ch->not_empty);
+    if (status) goto fail_mutex;
+    status = chan_cond_init(&ch->not_full);
+    if (status) goto fail_empty;
+    ch->allocation = header;
+    ch->ring_allocation = ring;
+    ch->ring_bytes = ring_bytes;
+    ch->ring = chan_aligned_address(ring, alignment);
     ch->elem_size = elem_size;
     ch->capacity = capacity;
-    ch->head = 0;
-    ch->tail = 0;
-    ch->count = 0;
-    ch->closed = 0;
+    ch->drop_elem = drop_elem;
+    atomic_init(&ch->references, 1);
+    return ch;
+
+fail_empty:
+    pthread_cond_destroy(&ch->not_empty);
+fail_mutex:
+    pthread_mutex_destroy(&ch->mu);
+fail:
+    wky_floor_free(ring, ring_bytes);
+    wky_floor_free(header, header_bytes);
+    if (fault_out) *fault_out = (WkyFault){ WKY_FAULT_OOM, status };
+    return NULL;
+}
+
+WkyChan *wky_chan_create(size_t capacity, size_t elem_size, WkyFault *fault_out) {
+    if (!elem_size) {
+        if (fault_out) *fault_out = (WkyFault){ WKY_FAULT_OOM, 0 };
+        return NULL;
+    }
+    return chan_create(capacity, elem_size, 1, NULL, fault_out);
+}
+
+WkyChan *wky_chan_create_owned(size_t capacity, size_t elem_size, size_t alignment,
+                               WkyArcDropFn drop_elem) {
+    return chan_create(capacity, elem_size, alignment, drop_elem, NULL);
+}
+
+WkyChan *wky_chan_share(WkyChan *ch) {
+    if (ch) atomic_fetch_add_explicit(&ch->references, 1, memory_order_relaxed);
     return ch;
 }
 
-WkyChanStatus wky_chan_send_ctx(WkyChan *ch, const void *elem, WkyTaskScope *scope) {
+/* Called with the channel mutex held. Selectors never hold their waiter
+ * mutex while acquiring a channel mutex. */
+static void chan_notify_selectors(WkyChan *ch) {
+    for (WkyChanWaitLink *link = ch->selectors; link; link = link->next) {
+        WkyChanWaiter *waiter = link->waiter;
+        pthread_mutex_lock(&waiter->mutex);
+        waiter->notified = 1;
+        pthread_cond_signal(&waiter->ready);
+        pthread_mutex_unlock(&waiter->mutex);
+    }
+}
+
+static WkyChanStatus chan_send(WkyChan *ch, const void *elem, void *moved_from,
+                               WkyTaskScope *scope, uint64_t deadline, int try_only) {
     if (!ch || !elem) return WKY_CHAN_CLOSED;
-    if (scope) {
-        wky_task_scope_register_chan(scope, ch);
-        if (wky_task_scope_is_cancelled(scope)) return WKY_CHAN_CANCELLED;
-    }
+    if (scope) wky_task_scope_register_chan(scope, ch);
     pthread_mutex_lock(&ch->mu);
-    while (ch->count == ch->capacity && !ch->closed &&
+    WkyChanStatus result = WKY_CHAN_OK;
+    int wait_status = 0;
+    while (ch->count == ch->capacity && !ch->closed && !try_only && !wait_status &&
            !(scope && wky_task_scope_is_cancelled(scope)))
-        pthread_cond_wait(&ch->not_full, &ch->mu);
-    if (scope && wky_task_scope_is_cancelled(scope)) {
-        pthread_mutex_unlock(&ch->mu);
-        return WKY_CHAN_CANCELLED;
+        wait_status = chan_wait_until(&ch->not_full, &ch->mu, deadline);
+    if (scope && wky_task_scope_is_cancelled(scope)) result = WKY_CHAN_CANCELLED;
+    else if (ch->closed) result = WKY_CHAN_CLOSED;
+    else if (ch->count == ch->capacity) {
+        result = try_only ? WKY_CHAN_FULL :
+            wait_status == ETIMEDOUT ? WKY_CHAN_TIMEOUT : WKY_CHAN_CANCELLED;
+    } else {
+        memcpy(ch->ring + ch->tail * ch->elem_size, elem, ch->elem_size);
+        if (moved_from) memset(moved_from, 0, ch->elem_size);
+        ch->tail = (ch->tail + 1) % ch->capacity;
+        ch->count++;
+        pthread_cond_signal(&ch->not_empty);
+        if (ch->count == 1) chan_notify_selectors(ch);
     }
-    if (ch->closed) {
-        pthread_mutex_unlock(&ch->mu);
-        return WKY_CHAN_CLOSED;
-    }
-    memcpy(ch->ring + ch->tail * ch->elem_size, elem, ch->elem_size);
-    ch->tail = (ch->tail + 1) % ch->capacity;
-    ch->count++;
-    pthread_cond_signal(&ch->not_empty);
     pthread_mutex_unlock(&ch->mu);
-    return WKY_CHAN_OK;
+    return result;
+}
+
+static WkyChanStatus chan_recv(WkyChan *ch, void *out_elem, WkyTaskScope *scope,
+                               uint64_t deadline, int try_only) {
+    if (!ch || !out_elem) return WKY_CHAN_CLOSED;
+    if (scope) wky_task_scope_register_chan(scope, ch);
+    pthread_mutex_lock(&ch->mu);
+    WkyChanStatus result = WKY_CHAN_OK;
+    int wait_status = 0;
+    while (ch->count == 0 && !ch->closed && !try_only && !wait_status &&
+           !(scope && wky_task_scope_is_cancelled(scope)))
+        wait_status = chan_wait_until(&ch->not_empty, &ch->mu, deadline);
+    if (scope && wky_task_scope_is_cancelled(scope)) result = WKY_CHAN_CANCELLED;
+    else if (ch->count == 0) {
+        if (ch->closed) result = WKY_CHAN_CLOSED;
+        else if (try_only) result = WKY_CHAN_EMPTY;
+        else result = wait_status == ETIMEDOUT ? WKY_CHAN_TIMEOUT : WKY_CHAN_CANCELLED;
+    } else {
+        memcpy(out_elem, ch->ring + ch->head * ch->elem_size, ch->elem_size);
+        ch->head = (ch->head + 1) % ch->capacity;
+        ch->count--;
+        pthread_cond_signal(&ch->not_full);
+    }
+    pthread_mutex_unlock(&ch->mu);
+    return result;
+}
+
+WkyChanStatus wky_chan_send_ctx(WkyChan *ch, const void *elem, WkyTaskScope *scope) {
+    return chan_send(ch, elem, NULL, scope, UINT64_MAX, 0);
+}
+
+WkyChanStatus wky_chan_recv_ctx(WkyChan *ch, void *elem, WkyTaskScope *scope) {
+    return chan_recv(ch, elem, scope, UINT64_MAX, 0);
 }
 
 WkyChanStatus wky_chan_send(WkyChan *ch, const void *elem) {
     return wky_chan_send_ctx(ch, elem, NULL);
 }
 
+WkyChanStatus wky_chan_recv(WkyChan *ch, void *elem) {
+    return wky_chan_recv_ctx(ch, elem, NULL);
+}
+
 WkyChanStatus wky_chan_try_send(WkyChan *ch, const void *elem) {
-    if (!ch || !elem) return WKY_CHAN_CLOSED;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->closed) { pthread_mutex_unlock(&ch->mu); return WKY_CHAN_CLOSED; }
-    if (ch->count == ch->capacity) { pthread_mutex_unlock(&ch->mu); return WKY_CHAN_FULL; }
-    memcpy(ch->ring + ch->tail * ch->elem_size, elem, ch->elem_size);
-    ch->tail = (ch->tail + 1) % ch->capacity;
-    ch->count++;
-    pthread_cond_signal(&ch->not_empty);
-    pthread_mutex_unlock(&ch->mu);
-    return WKY_CHAN_OK;
+    return chan_send(ch, elem, NULL, NULL, UINT64_MAX, 1);
 }
 
-WkyChanStatus wky_chan_recv_ctx(WkyChan *ch, void *out_elem, WkyTaskScope *scope) {
-    if (!ch || !out_elem) return WKY_CHAN_CLOSED;
-    if (scope) {
-        wky_task_scope_register_chan(scope, ch);
-        if (wky_task_scope_is_cancelled(scope)) return WKY_CHAN_CANCELLED;
-    }
-    pthread_mutex_lock(&ch->mu);
-    while (ch->count == 0 && !ch->closed &&
-           !(scope && wky_task_scope_is_cancelled(scope)))
-        pthread_cond_wait(&ch->not_empty, &ch->mu);
-    if (scope && wky_task_scope_is_cancelled(scope)) {
-        pthread_mutex_unlock(&ch->mu);
-        return WKY_CHAN_CANCELLED;
-    }
-    if (ch->count == 0 && ch->closed) {
-        pthread_mutex_unlock(&ch->mu);
-        return WKY_CHAN_CLOSED;
-    }
-    memcpy(out_elem, ch->ring + ch->head * ch->elem_size, ch->elem_size);
-    ch->head = (ch->head + 1) % ch->capacity;
-    ch->count--;
-    pthread_cond_signal(&ch->not_full);
-    pthread_mutex_unlock(&ch->mu);
-    return WKY_CHAN_OK;
+WkyChanStatus wky_chan_try_recv(WkyChan *ch, void *elem) {
+    return chan_recv(ch, elem, NULL, UINT64_MAX, 1);
 }
 
-WkyChanStatus wky_chan_recv(WkyChan *ch, void *out_elem) {
-    return wky_chan_recv_ctx(ch, out_elem, NULL);
+WkyChanStatus wky_chan_send_move(WkyChan *ch, void *elem, uint64_t deadline, int try_only) {
+    return chan_send(ch, elem, elem, NULL, deadline, try_only);
 }
 
-WkyChanStatus wky_chan_try_recv(WkyChan *ch, void *out_elem) {
-    if (!ch || !out_elem) return WKY_CHAN_CLOSED;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->count == 0) {
-        int cl = ch->closed;
+WkyChanStatus wky_chan_recv_until(WkyChan *ch, void *elem, uint64_t deadline, int try_only) {
+    return chan_recv(ch, elem, NULL, deadline, try_only);
+}
+
+WkyChanStatus wky_chan_select_recv(WkyChan *const *channels, size_t count,
+                                  void *out_elem, uint64_t deadline, size_t *selected) {
+    if (!count) return WKY_CHAN_CLOSED;
+    WkyChanWaitLink stack_links[16];
+    WkyChanWaitLink *links = count <= 16 ? stack_links : calloc(count, sizeof(*links));
+    if (!links) return WKY_CHAN_OOM;
+    WkyChanWaiter waiter;
+    WkyChanStatus result = WKY_CHAN_CANCELLED;
+    if (pthread_mutex_init(&waiter.mutex, NULL)) goto done;
+    if (chan_cond_init(&waiter.ready)) goto done_mutex;
+    waiter.notified = 0;
+    for (size_t i = 0; i < count; ++i) {
+        WkyChan *ch = channels[i];
+        if (!ch) continue;
+        pthread_mutex_lock(&ch->mu);
+        links[i] = (WkyChanWaitLink){ &waiter, ch->selectors };
+        ch->selectors = &links[i];
         pthread_mutex_unlock(&ch->mu);
-        return cl ? WKY_CHAN_CLOSED : WKY_CHAN_EMPTY;
     }
-    memcpy(out_elem, ch->ring + ch->head * ch->elem_size, ch->elem_size);
-    ch->head = (ch->head + 1) % ch->capacity;
-    ch->count--;
-    pthread_cond_signal(&ch->not_full);
-    pthread_mutex_unlock(&ch->mu);
-    return WKY_CHAN_OK;
+    static _Thread_local size_t next_choice;
+    size_t first = next_choice % count;
+    int wait_status = 0;
+    for (;;) {
+        size_t open = 0;
+        for (size_t i = 0, index = first; i < count; ++i, index = (index + 1) % count) {
+            WkyChanStatus status = wky_chan_try_recv(channels[index], out_elem);
+            if (status == WKY_CHAN_OK) {
+                *selected = index;
+                next_choice = index + 1;
+                result = WKY_CHAN_OK;
+                goto detach;
+            }
+            if (status != WKY_CHAN_CLOSED) ++open;
+        }
+        if (!open || wait_status) {
+            result = !open ? WKY_CHAN_CLOSED :
+                wait_status == ETIMEDOUT ? WKY_CHAN_TIMEOUT : WKY_CHAN_CANCELLED;
+            break;
+        }
+        pthread_mutex_lock(&waiter.mutex);
+        while (!waiter.notified && !wait_status)
+            wait_status = chan_wait_until(&waiter.ready, &waiter.mutex, deadline);
+        waiter.notified = 0;
+        pthread_mutex_unlock(&waiter.mutex);
+    }
+
+detach:
+    for (size_t i = 0; i < count; ++i) {
+        WkyChan *ch = channels[i];
+        if (!ch) continue;
+        pthread_mutex_lock(&ch->mu);
+        WkyChanWaitLink **entry = &ch->selectors;
+        while (*entry != &links[i]) entry = &(*entry)->next;
+        *entry = links[i].next;
+        pthread_mutex_unlock(&ch->mu);
+    }
+    pthread_cond_destroy(&waiter.ready);
+done_mutex:
+    pthread_mutex_destroy(&waiter.mutex);
+done:
+    if (links != stack_links) free(links);
+    return result;
 }
 
 void wky_chan_wake_all(WkyChan *ch) {
@@ -180,16 +352,21 @@ void wky_chan_close(WkyChan *ch) {
     ch->closed = 1;
     pthread_cond_broadcast(&ch->not_empty);
     pthread_cond_broadcast(&ch->not_full);
+    chan_notify_selectors(ch);
     pthread_mutex_unlock(&ch->mu);
 }
 
 void wky_chan_destroy(WkyChan *ch) {
-    if (!ch) return;
+    if (!ch || atomic_fetch_sub_explicit(&ch->references, 1, memory_order_acq_rel) != 1) return;
+    if (ch->drop_elem) {
+        for (size_t i = 0, index = ch->head; i < ch->count; ++i, index = (index + 1) % ch->capacity)
+            ch->drop_elem(ch->ring + index * ch->elem_size);
+    }
     pthread_cond_destroy(&ch->not_empty);
     pthread_cond_destroy(&ch->not_full);
     pthread_mutex_destroy(&ch->mu);
-    wky_floor_free(ch->ring, ch->capacity * ch->elem_size);
-    wky_floor_free(ch, sizeof(WkyChan));
+    wky_floor_free(ch->ring_allocation, ch->ring_bytes);
+    wky_floor_free(ch->allocation, sizeof(WkyChan) + _Alignof(WkyChan) - 1);
 }
 
 /* --- 3. Cache-Line-Isolated Sharded Mutex Table + Runtime Lock-Level Guard --- */
@@ -593,8 +770,16 @@ WkyMutex *wky_mutex_new(void) {
         fprintf(stderr, "Whisky: trap: mutex allocation failed (OOM)\n");
         abort();
     }
-    pthread_mutex_init(&m->mu, NULL);
-    pthread_cond_init(&m->cv, NULL);
+    int status = pthread_mutex_init(&m->mu, NULL);
+    if (!status) {
+        status = pthread_cond_init(&m->cv, NULL);
+        if (status) pthread_mutex_destroy(&m->mu);
+    }
+    if (status) {
+        wky_floor_free(m, sizeof(WkyMutex));
+        fprintf(stderr, "Whisky: trap: mutex initialization failed\n");
+        abort();
+    }
     return m;
 }
 

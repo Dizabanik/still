@@ -13,8 +13,8 @@ fn result<i64, owner<i64>> relay() {
 
 fn i32 main() {
     match relay() {
-        Ok(value) => { println("unexpected {value}"); return 1; }
-        Err(error) => { println("error {error[0]}"); }
+        ok(value) => { println("unexpected {value}"); return 1; }
+        err(error) => { println("error {error[0]}"); }
     }
     return 0;
 }
