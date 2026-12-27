@@ -6,6 +6,11 @@ depend on that exact length. A slice `[]T` describes a contiguous range
 of live storage and carries the length in elements. It can refer to a
 whole array or to a subrange.
 
+Passing an array to a parameter of type `[N]T` requires the same length and
+element type, including every dimension of a nested array. Use a slice
+parameter when the length can vary. To initialize a fixed array from a
+slice, check the slice length and copy the required elements explicitly.
+
 Here `set_first` writes to the original array through a mutable slice.
 
 ```wky

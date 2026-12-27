@@ -1,5 +1,10 @@
 #include "internal.h"
 
+static int is_builtin_import_root(const char *name) {
+    return name && (!strcmp(name, "std") || !strcmp(name, "core") ||
+                    !strcmp(name, "alloc") || !strcmp(name, "collections"));
+}
+
 static int is_fn_clause_kw_prog(const char *s) {
 	if (!s) return 0;
 	return !strcmp(s, "requires") || !strcmp(s, "ensures") ||
@@ -156,7 +161,7 @@ ASTNode *parse_program(Parser *p) {
 			if (parser_is_type_token(p->cur.type)) {
 				Token next = lexer_peek(p->lexer);
 				if (next.type == TOK_IDENTIFIER || next.type == TOK_STAR || next.type == TOK_LANGLE ||
-					next.type == TOK_AMP || next.type == TOK_COLON || p->cur.type == TOK_LBRACKET)
+					next.type == TOK_AMP || next.type == TOK_COLON || next.type == TOK_DOT || p->cur.type == TOK_LBRACKET)
 					ret_type = parser_type(p);
 			}
 			char *fn_name = p->cur.text;
@@ -239,6 +244,7 @@ ASTNode *parse_program(Parser *p) {
 
 			ASTNode *node = arena_alloc(p->arena, sizeof(ASTNode));
 			node->type = NODE_EXTERN_FN;
+			node->is_pub = is_pub;
 			node->line = declaration.line;
 			node->column = (int)declaration.posA;
 			node->module_name = p->cur_module;
@@ -518,13 +524,18 @@ parse_soa_struct:;
 			ASTNode **enum_slot = tail;
 			parser_enum(p, &tail);
 			for (ASTNode *e = *enum_slot; e; e = e->next) e->is_pub = is_pub;
+		} else if (parser_keyword(p, "from")) {
+			parser_advance(p);
+			parser_module_import(p, 1);
 		} else if (p->cur.type == TOK_IMPORT) {
 			parser_advance(p);
 			if (p->cur.type == TOK_STRING_LIT) {
 				// `import "lib/file.wky";` -- a real multi-file import.
 				// The driver expands these before compilation (see
 				// expand_imports); the parser just validates the shape.
+				const char *owner = p->cur_module;
 				char *path = p->cur.text;
+				parser_bind_file_import(p, owner, path);
 				parser_consume(p, TOK_STRING_LIT, "Expected quoted path");
 				parser_consume(p, TOK_SEMICOLON, ";");
 				ASTNode *imp = arena_alloc(p->arena, sizeof(ASTNode));
@@ -532,6 +543,8 @@ parse_soa_struct:;
 				imp->data.import.lib_name = path;
 				*tail = imp;
 				tail = &imp->next;
+			} else if (p->cur.type == TOK_IDENTIFIER && is_builtin_import_root(p->cur.text)) {
+				parser_module_import(p, 0);
 			} else {
 				ASTNode *imp = parser_torch_import(p);
 				if (imp) {

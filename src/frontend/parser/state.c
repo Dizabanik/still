@@ -113,6 +113,7 @@ int parser_is_likely_cast(Parser *p) {
 	if (t1.type == TOK_IDENTIFIER) {
 		ASTNode *binding=parser_find_decl(p,t1.text);
 		if (binding && (binding->type==NODE_VAR_DECL || binding->type==NODE_CONST_DECL)) return 0;
+		parser_import_reference(p, &t1, &temp, 0);
 		Token t2 = lexer_next(&temp);
 		// If followed by ')' it's likely a type cast: (User).
 		// If followed by '*' AND another identifier/')' it's a pointer

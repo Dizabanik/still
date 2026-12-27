@@ -35,5 +35,6 @@ space. This API is useful for parsing a bounded record in memory.
 Use `buf_reader_new(fd)` or `buf_writer_new(fd)` for a native descriptor.
 For a buffered writer, call `buf_writer_flush(mut writer)` and check its
 result when a write has to reach the descriptor before returning.
-`stack_buf_reader_new` uses inline reader storage. Link `wky_fs_posix`
-for descriptor operations. [I/O fixtures](../../scripts/test_phase9_io_fs_json.py)
+`stack_buf_reader_new` uses inline reader storage. A separate native link
+for descriptor operations needs `wky_fs_posix`.
+[I/O fixtures](../../scripts/test_phase9_io_fs_json.py)

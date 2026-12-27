@@ -1,5 +1,3 @@
-#module std.simd.neon;
-
 @target("neon")
 pub fn u8x16 tbl1(u8x16 tbl, u8x16 idx) {
     return std.simd.neon.tbl1(tbl, idx);

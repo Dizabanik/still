@@ -386,6 +386,7 @@ struct ASTNode {
 		} str_lit;
 		struct {
 			char *name;
+			const char *import_module;
 		} var_ref;
 		struct {
 			ASTNode *object;

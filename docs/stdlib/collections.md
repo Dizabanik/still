@@ -239,7 +239,7 @@ for each operation that can allocate or free storage. The two zeros in
 `col_ctx_new` disable injected failure and the configured byte budget.
 
 ```wky
-import "lib/collections/map.wky";
+import collections.map;
 
 fn result<u64, map_err> store_and_read(mut map_u64 table, mut alloc_ctx ctx) {
     try(map_u64_put(mut table, mut ctx, 10, 42));

@@ -3,7 +3,7 @@
 // Buffer contracts: for non-empty `dst`, `n == 0` means EOF; a zero-length `dst`
 // establishes NO EOF fact. Partial progress is always returned explicitly.
 import std.text;
-import "fs_cap.wky";
+import std.fs_cap;
 
 pub enum io_err {
     eof,

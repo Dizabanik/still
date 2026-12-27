@@ -672,6 +672,7 @@ int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path) {
         return 1;
     }
     if (n->type == NODE_VAR_REF) {
+        if (n->data.var_ref.import_module) return 0;
         if (lookup_orbit(ctx, n->data.var_ref.name)) return 0;
         uint32_t line = resolve_src_line(n->line);
         uint32_t id = lookup_or_bind_global(ctx, n->data.var_ref.name, line);

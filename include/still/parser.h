@@ -35,6 +35,11 @@ typedef struct {
     int is_pub;
 } ParserInterface;
 
+typedef struct {
+    const char *owner, *module, *local, *member;
+    int opens_module;
+} ParserImport;
+
 typedef struct Parser {
 	Lexer *lexer;
 	Arena *arena;
@@ -65,6 +70,7 @@ typedef struct Parser {
 	int struct_name_count;
 
 	const char *cur_module;
+    ParserImport *imports; int imports_count, imports_capacity;
 
     ParserGenericStruct *generic_structs; int generic_struct_count, generic_structs_capacity;
     ParserGenericImpl *generic_impls; int generic_impl_count, generic_impls_capacity;

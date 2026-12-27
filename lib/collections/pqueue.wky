@@ -2,10 +2,10 @@
 // Whisky collections.pqueue — native generic binary heap pqueue<T> over alloc_vec<T>.
 // Supports both default min-heap (via `<`) and custom comparator `before(self, left, right)`.
 // Allocation failure on reserve/push leaves the heap and multiset completely unchanged.
-import "../alloc/allocator.wky";
-import "../alloc/vec_buf.wky";
-import "contracts.wky";
-import "vec_in.wky";
+import alloc.allocator;
+import alloc.vec_buf;
+import collections.contracts;
+import collections.vec_in;
 
 pub struct pq_min_order<T> {}
 

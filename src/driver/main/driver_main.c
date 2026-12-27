@@ -1395,7 +1395,7 @@ int main(int argc, char **argv) {
 	}
 
 	const char *link_obj = obj_for_compiler ? obj_for_compiler : "output.o";
-	char *eff_flags[argc + 10];
+	char *eff_flags[argc + 17];
 	int eff_flag_count = link_flag_count;
 	for (int fi = 0; fi < link_flag_count; ++fi) eff_flags[fi] = link_flags[fi];
 	char torch_L[512], torch_rpath[512];
@@ -1416,32 +1416,57 @@ int main(int argc, char **argv) {
 	}
 #ifdef WKY_COLLECTIONS_LIB_FROM_BIN
 	char collections_L[PATH_MAX + 2];
-	int uses_hash_index = mir_find_func(mir, "wky_std_hash_index_new") != NULL;
-	int uses_ordered_index = mir_find_func(mir, "wky_std_ordered_index_new") != NULL;
-	if (!archive && (uses_hash_index || uses_ordered_index ||
-	                 mir_find_func(mir, "wky_std_float_key"))) {
+	int uses_kama = mir_find_func(mir, "wky_std_hash_index_new") ||
+	                mir_find_func(mir, "wky_kama_u64_map_create") ||
+	                mir_find_func(mir, "wky_kama_u64_set_create");
+	int uses_abseil = mir_find_func(mir, "wky_std_ordered_index_new") ||
+	                  mir_find_func(mir, "wky_absl_btree_map_create") ||
+	                  mir_find_func(mir, "wky_absl_btree_set_create") ||
+	                  mir_find_func(mir, "wky_absl_small_vec_create");
+	if (!archive && (uses_kama || uses_abseil ||
+	                 mir_find_func(mir, "wky_std_float_key") ||
+	                 mir_find_func(mir, "wky_col_ctx_create"))) {
 		if (runtime_link_dir("libwky_col_alloc.a", collections_L)) eff_flags[eff_flag_count++] = collections_L;
-		if (uses_hash_index) eff_flags[eff_flag_count++] = "-lwky_kama";
-		if (uses_ordered_index) {
+		if (uses_kama) eff_flags[eff_flag_count++] = "-lwky_kama";
+		if (uses_abseil) {
 			eff_flags[eff_flag_count++] = "-lwky_absl";
 			link_cxx = 1;
 		}
 		eff_flags[eff_flag_count++] = "-lwky_col_alloc";
 	}
 #endif
+#if defined(WKY_COLLECTIONS_LIB_FROM_BIN) || defined(WKY_NATIVE_BUILD_DIR)
+	const struct {
+		const char *archive, *linker_flag;
+		const char *symbols[5];
+	} native_modules[] = {
+		{"libwky_concurrency.a", "-lwky_concurrency",
+		 {"wky_chan_select_recv", "wky_mutex_new", "wky_mutex_destroy", "wky_task_scope_create"}},
+		{"libwky_fs_posix.a", "-lwky_fs_posix", {"wky_fs_open_dir"}},
+		{"libwky_net_posix.a", "-lwky_net_posix", {"wky_net_close"}},
+		{"libwky_sys_posix.a", "-lwky_sys_posix",
+		 {"wky_sys_pid", "wky_sys_monotonic_ns", "wky_sys_entropy", "wky_proc_spawn"}}
+	};
+	enum { native_count = sizeof(native_modules) / sizeof(native_modules[0]) };
 #ifdef WKY_COLLECTIONS_LIB_FROM_BIN
-	char concurrency_L[PATH_MAX + 2];
-#endif
-#if defined(WKY_COLLECTIONS_LIB_FROM_BIN) || defined(WKY_CONCURRENCY_BUILD_DIR)
-	if (!archive && (mir_find_func(mir, "wky_chan_select_recv") ||
-	                 mir_find_func(mir, "wky_mutex_new") ||
-	                 mir_find_func(mir, "wky_mutex_destroy"))) {
-#ifdef WKY_COLLECTIONS_LIB_FROM_BIN
-		if (runtime_link_dir("libwky_concurrency.a", concurrency_L)) eff_flags[eff_flag_count++] = concurrency_L;
+	char native_dirs[native_count][PATH_MAX + 2];
 #else
-		eff_flags[eff_flag_count++] = "-L" WKY_CONCURRENCY_BUILD_DIR;
+	int added_native_dir = 0;
 #endif
-		eff_flags[eff_flag_count++] = "-lwky_concurrency";
+	for (size_t i = 0; !archive && i < native_count; ++i) {
+		const char *const *symbol = native_modules[i].symbols;
+		while (*symbol && !mir_find_func(mir, *symbol)) ++symbol;
+		if (!*symbol) continue;
+#ifdef WKY_COLLECTIONS_LIB_FROM_BIN
+		if (runtime_link_dir(native_modules[i].archive, native_dirs[i]))
+			eff_flags[eff_flag_count++] = native_dirs[i];
+#else
+		if (!added_native_dir) {
+			eff_flags[eff_flag_count++] = "-L" WKY_NATIVE_BUILD_DIR;
+			added_native_dir = 1;
+		}
+#endif
+		eff_flags[eff_flag_count++] = (char *)native_modules[i].linker_flag;
 	}
 #endif
 	int rc = archive ? archive_object(link_obj,out_name) :

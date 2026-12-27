@@ -239,7 +239,8 @@ int map_named_arguments(const MirFunc *fn, ASTNode *const *args, uint32_t argc,
 
 /* Match overloaded functions by source name, arity, and argument types. */
 const MirFunc *resolve_overload(BuildCtx *ctx, const char *source_name,
-                                       uint32_t argc, MirType **arg_types, ASTNode *const *named_args) {
+                                       uint32_t argc, MirType **arg_types, ASTNode *const *named_args,
+                                       const char *module) {
     const MirFunc *exact = NULL;
     const MirFunc *compat = NULL;
     const MirFunc *any_name = NULL;
@@ -247,6 +248,7 @@ const MirFunc *resolve_overload(BuildCtx *ctx, const char *source_name,
     int compat_score_best = -1;
     for (const OverloadEntry *e = ctx->bm->overloads; e; e = e->next) {
         if (strcmp(e->source_name, source_name)) continue;
+        if (module && (!e->decl->module_name || strcmp(e->decl->module_name, module))) continue;
         any_name = e->fn;
         const MirFunc *f = e->fn;
         if (!call_arity_matches(f, argc)) continue;
@@ -271,7 +273,7 @@ const MirFunc *resolve_overload(BuildCtx *ctx, const char *source_name,
     }
     if (exact) return exact;
     if (compat) return compat;
-    const MirFunc *direct = mir_find_func(ctx->mod, source_name);
+    const MirFunc *direct = module ? NULL : mir_find_func(ctx->mod, source_name);
     return direct ? direct : any_name;
 }
 

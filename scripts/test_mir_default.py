@@ -36,6 +36,41 @@ pub fn main() -> i32 { return 0; }
     ),
 }
 
+AGGREGATE_MISMATCHES = {
+    "array_argument": (
+        """fn void accept(mut [4]i64 values) { }
+pub fn i32 main() { [2]i64 values = {1, 2}; accept(mut values); return 0; }""",
+        b"fixed array length and element type must match",
+    ),
+    "array_element": (
+        "fn [2]i64 convert([2]i32 values) { return values; }",
+        b"fixed array length and element type must match",
+    ),
+    "array_extent": (
+        """fn void accept([2][3]i32 values) { }
+pub fn i32 main() { [3][2]i32 values = {}; accept(values); return 0; }""",
+        b"fixed array length and element type must match",
+    ),
+    "slice_to_array": (
+        "fn void convert([]u8 source) { [4]u8 bytes = source; }",
+        b"fixed array length and element type must match",
+    ),
+    "vec_element": (
+        """fn void accept(vec<i64> values) { }
+pub fn i32 main() { vec<i32> values = vec_new(); accept(values); return 0; }""",
+        b"container type and element type must match",
+    ),
+    "owner_element": (
+        """fn void accept(take owner<i64> values) { }
+pub fn i32 main() { owner<i32> values = own(2); accept(take values); return 0; }""",
+        b"container type and element type must match",
+    ),
+    "option_payload": (
+        "fn option<[4]u8> convert([2]u8 value) { return some(value); }",
+        b"fixed array length and element type must match",
+    ),
+}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -108,6 +143,13 @@ pub fn changed(u32 input) -> u32 {
             fixture.write_text(body)
             failure = invoke([str(still), "--check", str(fixture)], work)
             assert failure.returncode == 1 and diagnostic in failure.stderr, failure
+
+        for name, (body, diagnostic) in AGGREGATE_MISMATCHES.items():
+            fixture = work / f"{name}.wky"
+            fixture.write_text(body)
+            for flags in ([], ["--verify-contracts", "--no-vc-cache"]):
+                failure = invoke([str(still), *flags, "--check", str(fixture)], work)
+                assert failure.returncode == 1 and diagnostic in failure.stderr, (name, failure)
 
     print("PASS default MIR build, check-only ownership validation, and automatic contracts")
 

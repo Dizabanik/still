@@ -21,7 +21,7 @@ OPT_FLAGS = -g -O3
 endif
 
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L -DSTILL_VERSION=\"$(VERSION)\" \
-            -DWKY_CONCURRENCY_BUILD_DIR=\"$(abspath $(BUILD_DIR))\" \
+            -DWKY_NATIVE_BUILD_DIR=\"$(abspath $(BUILD_DIR))\" \
             -I$(BUILD_DIR) -Iinclude -Isrc -Itimbr
 CFLAGS += $(OPT_FLAGS) -Wall -Wno-unused-parameter $(CPU_FLAGS) -funroll-loops \
           -std=c11 $(shell $(LLVM_CONFIG) --cflags) -MMD -MP
@@ -43,9 +43,7 @@ $(BUILD_DIR)/wky_runtime_bc.h: src/runtime/wky_runtime.c scripts/embed_runtime.p
 	python3 scripts/embed_runtime.py --clang "$(LLVM_BINDIR)/clang" --source $< --output $@ --symbol wky_runtime_bc $(RUNTIME_CPU_FLAGS)
 
 $(filter $(BUILD_DIR)/src/backend/mir_to_llvm/%,$(OBJS)): $(BUILD_DIR)/wky_runtime_bc.h
-STD_EMBED_SOURCES := lib/std/vec.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky \
-	lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky \
-	lib/core/fmt.wky lib/std/text.wky lib/std/sync.wky
+STD_EMBED_SOURCES := $(wildcard lib/std/*.wky lib/std/simd/*.wky lib/core/*.wky lib/alloc/*.wky lib/collections/*.wky)
 $(BUILD_DIR)/wky_stdlib.h: scripts/embed_whisky.py $(STD_EMBED_SOURCES)
 	python3 scripts/embed_whisky.py $@ $(STD_EMBED_SOURCES)
 
@@ -55,7 +53,11 @@ $(OBJS): VERSION
 $(BUILD_DIR)/libwky_concurrency.a: $(BUILD_DIR)/src/runtime/wky_concurrency.o $(BUILD_DIR)/src/runtime/wky_floor.o
 	$(AR) rcs $@ $^
 
-$(TARGET): $(OBJS) $(BUILD_DIR)/libwky_concurrency.a
+$(BUILD_DIR)/libwky_%_posix.a: $(BUILD_DIR)/src/runtime/wky_%_posix.o
+	$(AR) rcs $@ $^
+
+POSIX_LIBS := $(addprefix $(BUILD_DIR)/libwky_,$(addsuffix _posix.a,fs net sys))
+$(TARGET): $(OBJS) $(BUILD_DIR)/libwky_concurrency.a $(POSIX_LIBS)
 	$(LD) $(OBJS) -o $@ $(LDFLAGS) $(LDLIBS)
 
 $(BUILD_DIR)/%.o: %.c

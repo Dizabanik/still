@@ -20,6 +20,9 @@ ASTNode *parser_match(Parser *p) {
 			arm->data.match_arm.is_else = 1;
 			parser_advance(p);
 		} else {
+			const char *module = parser_import_reference(p, &p->cur, p->lexer, 1);
+			if (!module && p->cur.type == TOK_IDENTIFIER && lexer_peek(p->lexer).type == TOK_DOT)
+				parser_check_unqualified_import(p, p->cur.text);
 			char *vname = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Expected variant name in pattern");
 			char *ename = NULL;

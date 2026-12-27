@@ -206,7 +206,8 @@ int node_writes_var(const ASTNode *n, const char *name);
 MirType *promote_numeric(MirModule *m, MirType *a, MirType *b);
 int requires_checked_conversion(const MirType *src, const MirType *dst);
 const MirFunc *resolve_overload(BuildCtx *ctx, const char *source_name,
-                                       uint32_t argc, MirType **arg_types, ASTNode *const *named_args);
+                                       uint32_t argc, MirType **arg_types, ASTNode *const *named_args,
+                                const char *module);
 const char *resolve_src_file(Arena *a, int raw_line, const char *fallback);
 uint32_t resolve_src_line(int raw_line);
 int tok_to_subop(int op, int *is_cmp, int *is_wrap);

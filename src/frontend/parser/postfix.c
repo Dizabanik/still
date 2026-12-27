@@ -510,7 +510,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					ASTNode operand = *expr, key = *idx;
 					operand.next = &key;
 					key.next = NULL;
-					int signature = parser_select_signature(p, imethod, &operand);
+					int signature = parser_select_signature(p, imethod, &operand, NULL);
 					if (signature >= 0) index->data_type = p->fn_sigs[signature].ret;
 					if (parser_fn_sig_known(p, imethod)) index->data.index.overload_name = imethod;
 					char *setter = parser_qualified_name(p, ibase->name, "__", "self_index_set");
@@ -844,7 +844,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                     expr->next = head;
                     call->data.call.callee = fwd_callee;
                     call->data.call.args = expr;
-                    int sig = parser_select_signature(p, fwd, call->data.call.args);
+                    int sig = parser_select_signature(p, fwd, call->data.call.args, NULL);
                     call->data_type = sig >= 0 ? parser_call_return_type(p, sig, call->data.call.args)
                                                : parser_torch_make_type(p, TYPE_TENSOR, NULL);
                 } else {
@@ -971,7 +971,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						? leaf->data.var_ref.name
 						: NULL;
 				if (nm) {
-                    int signature=parser_select_signature(p,nm,call->data.call.args);
+                    int signature=parser_select_signature(p,nm,call->data.call.args,leaf->data.var_ref.import_module);
                     if (signature>=0 && p->fn_sigs[signature].declaration &&
                         p->fn_sigs[signature].declaration->data.func.is_destructor)
                         parser_report_error_code(p, STILL_E_TYPE, "destructors run automatically; use release on the owning value");

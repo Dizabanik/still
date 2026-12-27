@@ -8,10 +8,10 @@ short. Obtain the API by importing its source module.
 
 | Need | Use |
 | --- | --- |
-| Elapsed time | `std/time.wky` distinguishes monotonic instants, wall-clock timestamps and durations. Use `mock_clock` for tests that must advance time deterministically. |
+| Elapsed time | `std.time` distinguishes monotonic instants, wall-clock timestamps and durations. Use `mock_clock` for tests that must advance time deterministically. |
 | Repeatable sampling | Use `rng_seed(seed)` and pass the `rng` with `mut` on each draw. Use `rng_from_os_entropy()` when a seed should come from the OS and handle its error. |
-| Working directory and environment | Use `os_getcwd_into` and `os_env_get_into` from `std/os.wky` with caller-provided buffers. Inspect the returned byte count. |
-| Encoding and logs | Use `std/encoding.wky` for byte encodings with explicit buffers. Use `std/log.wky` for level-filtered logging and a buffer you can inspect in tests. |
+| Working directory and environment | Use `os_getcwd_into` and `os_env_get_into` from `std.os` with caller-provided buffers. Inspect the returned byte count. |
+| Encoding and logs | Use `std.encoding` for byte encodings with explicit buffers. Use `std.log` for level-filtered logging and a buffer you can inspect in tests. |
 
 [Service examples](../../scripts/test_phase9_services.py)
 
@@ -19,7 +19,7 @@ short. Obtain the API by importing its source module.
 
 A TCP server owns a listener and obtains a different handle for each
 accepted stream. The client obtains a stream directly.
-[`std/net.wky`](../../lib/std/net.wky) calls these operations
+`std.net` calls these operations
 `tcp_listen4`, `tcp_accept` and `tcp_connect4`. They link against
 `wky_net_posix`. Supply timeouts in milliseconds where
 the API requests them. Inspect the byte count from `tcp_read` or
@@ -27,7 +27,7 @@ the API requests them. Inspect the byte count from `tcp_read` or
 Close a stream with `tcp_close(take stream)`. UDP has its own bind,
 send and receive functions and returns datagram metadata.
 
-Use [`std/http.wky`](../../lib/std/http.wky) when you need to parse or
+Use `std.http` when you need to parse or
 write supported HTTP/1.1 messages in caller-owned buffers. Start with
 `http_parse_request_head` or `http_parse_response_head` and use the
 returned spans while their input is live. Choose

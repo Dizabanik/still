@@ -173,7 +173,7 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
                 result->kind = (!strcmp(name, "vec_len") || !strcmp(name, "vec_capacity")) ? TYPE_I64 : TYPE_BOOL;
                 return result;
             }
-            int signature=parser_select_signature(p,name,n->data.call.args);
+            int signature=parser_select_signature(p,name,n->data.call.args,callee->data.var_ref.import_module);
             if (signature>=0) {
                 if (p->fn_sigs[signature].declaration &&
                     p->fn_sigs[signature].declaration->data.func.is_kernel) {
@@ -422,11 +422,13 @@ Type *parser_call_return_type(Parser *p,int signature,ASTNode *arguments) {
 	return ret;
 }
 
-int parser_select_signature(Parser *p, const char *name, ASTNode *arguments) {
+int parser_select_signature(Parser *p, const char *name, ASTNode *arguments, const char *module) {
     int found=-1, candidates=0, best=-1, best_cost=1000000;
     for (int i=0; i<p->fn_sig_count; ++i) {
         ParserSignature *signature=&p->fn_sigs[i];
         if (strcmp(signature->name,name)) continue;
+        if (module && (!signature->declaration || !signature->declaration->module_name ||
+                       strcmp(signature->declaration->module_name, module))) continue;
         found=i; ++candidates;
         ASTNode *position=arguments;
         int count=0; for (ASTNode *a=arguments; a; a=a->next) ++count;

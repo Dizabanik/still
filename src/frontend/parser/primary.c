@@ -143,14 +143,17 @@ ASTNode *parser_primary(Parser *p) {
 		if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_IDENTIFIER) {
 			t_val = parser_type(p);
 		} else if (p->cur.type == TOK_IDENTIFIER) {
-			Token next = lexer_peek(p->lexer);
+            Token name = p->cur;
+            Lexer look = *p->lexer;
+            parser_import_reference(p, &name, &look, 0);
+			Token next = lexer_peek(&look);
             ASTNode *binding = parser_find_decl(p,p->cur.text);
             int bound_value = binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL);
             int generic_type = 0;
             if (next.type == TOK_LANGLE) {
                 if (!strcmp(p->cur.text, "vec")) generic_type = 1;
                 for (int i = 0; i < p->generic_struct_count; ++i)
-                    if (!strcmp(p->generic_structs[i].name,p->cur.text)) { generic_type=1; break; }
+                    if (!strcmp(p->generic_structs[i].name,name.text)) { generic_type=1; break; }
             }
 			if (!bound_value && (next.type == TOK_RPAREN || next.type == TOK_STAR || generic_type || parser_peek_projection(p)))
 				t_val = parser_type(p);
@@ -209,6 +212,13 @@ ASTNode *parser_primary(Parser *p) {
 	} else if (p->cur.type == TOK_MATCH) {
 		return parser_match(p);
 	} else if (p->cur.type == TOK_IDENTIFIER) {
+        ASTNode *binding = parser_find_decl(p, p->cur.text);
+        int local_value = binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL) &&
+            (!binding->module_name || !p->cur_module || !strcmp(binding->module_name, p->cur_module));
+        const char *import_module = local_value ? NULL : parser_import_reference(p, &p->cur, p->lexer, 1);
+        if (!local_value && !import_module && !p->had_error)
+            parser_check_unqualified_import(p, p->cur.text);
+        n->data.var_ref.import_module = import_module;
 		char *id_name = p->cur.text;
 		EnumVariant *ev = parser_find_enum_variant_in_parser(p, NULL, id_name);
 		Token next_tok = lexer_peek(p->lexer);

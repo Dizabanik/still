@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky collections.vec_in — direct alloc_ctx/arena-backed constructors and ops for alloc_vec<T>.
 // Kept in `lib/collections/` so `lib/alloc/` stays strictly independent of `libwky_col_alloc.a`.
-import "../alloc/allocator.wky";
-import "../alloc/vec_buf.wky";
-import "contracts.wky";
+import alloc.allocator;
+import alloc.vec_buf;
+import collections.contracts;
 
 extern "c" fn void* wky_col_ctx_alloc(void* ctx, u64 bytes, u64 alignment);
 extern "c" fn void wky_col_ctx_free(void* ctx, void* ptr, u64 bytes, u64 alignment);

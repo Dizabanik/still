@@ -139,6 +139,7 @@ void parser_consume_type_end(Parser *p) {
 }
 
 Type *parser_type(Parser *p) {
+    const char *import_module = parser_import_reference(p, &p->cur, p->lexer, 1);
 	Type *t = arena_alloc(p->arena, sizeof(Type));
 	/* Silent-read default: reject explicit `read` type qualifier; keep `mut`
 	 * strictly for non-view mutable borrows (`mut []T`, `mut ref<T>`). */
@@ -435,7 +436,9 @@ Type *parser_type(Parser *p) {
 		goto handle_type_postfix;
 	} else if (tok == TOK_IDENTIFIER) {
 		char *sname = p->cur.text;
-        int parameter = parser_type_parameter_index(p, sname);
+        int parameter = import_module ? -1 : parser_type_parameter_index(p, sname);
+        if (!import_module && parameter < 0 && !p->had_error)
+            parser_check_unqualified_import(p, sname);
         if (lexer_peek(p->lexer).type == TOK_LANGLE) {
 			parser_advance(p); // 'Pair'
 			parser_consume(p, TOK_LANGLE, "Expected '<' after generic struct name");

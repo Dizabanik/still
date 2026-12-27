@@ -25,6 +25,7 @@ src/frontend/parser/expressions.c
 src/frontend/parser/functions.c
 src/frontend/parser/generic_functions.c
 src/frontend/parser/generics.c
+src/frontend/parser/imports.c
 src/frontend/parser/inference.c
 src/frontend/parser/interfaces.c
 src/frontend/parser/literals.c

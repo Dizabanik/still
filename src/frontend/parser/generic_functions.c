@@ -38,7 +38,9 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
     ASTNode *function = NULL;
     for (int i = 0; i < p->generic_function_count; ++i) {
         ASTNode *candidate = p->generic_functions[i];
-        if (!strcmp(candidate->data.func.name, name)) {
+        if (!strcmp(candidate->data.func.name, name) &&
+            (!callee->data.var_ref.import_module ||
+             (candidate->module_name && !strcmp(candidate->module_name, callee->data.var_ref.import_module)))) {
             function = candidate;
             break;
         }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky alloc.fmt_alloc — allocating formatting conveniences built on core.fmt.
 import core.fmt;
-import "allocator.wky";
-import "vec_buf.wky";
+import alloc.allocator;
+import alloc.vec_buf;
 
 pub enum fmt_alloc_err {
     invalid_format,

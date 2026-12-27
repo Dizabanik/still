@@ -763,7 +763,24 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
 
 void check_nominal_value_type(const MirFunc *fn, const MirType *dst, const MirType *src,
                                      uint32_t line, MirDiagList *diags) {
-    if (!dst || !src || dst->kind != src->kind || mir_types_equal(dst, src)) return;
+    if (!dst || !src || mir_types_equal(dst, src)) return;
+    if (dst->kind == MIR_TY_ARRAY) {
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name,
+                     "fixed array length and element type must match", NULL);
+        return;
+    }
+    if (dst->kind == MIR_TY_VEC || dst->kind == MIR_TY_OWNER) {
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name,
+                     "container type and element type must match", NULL);
+        return;
+    }
+    if (dst->kind != src->kind) return;
+    if (dst->kind == MIR_TY_OPTION || dst->kind == MIR_TY_RESULT) {
+        check_nominal_value_type(fn, dst->inner, src->inner, line, diags);
+        if (dst->kind == MIR_TY_RESULT)
+            check_nominal_value_type(fn, dst->error, src->error, line, diags);
+        return;
+    }
     if (dst->kind == MIR_TY_STRUCT || dst->kind == MIR_TY_ENUM)
         mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name,
                      dst->kind == MIR_TY_STRUCT ? "cannot convert between distinct struct types"

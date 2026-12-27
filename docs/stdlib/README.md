@@ -6,18 +6,25 @@ Whisky source modules, sometimes backed by a native archive.
 
 ## Source imports and native libraries
 
-`std.vec`, `std.algo`, `std.text`, `std.sync` and the generic
-collection modules use named imports. For a module shipped as source,
-import a path relative to the importing file. From a file in the
-repository root, for example, write
-`import "lib/std/json.wky";`. An installation places these files under
-`<prefix>/share/whisky/`.
+Use a dotted name to load a module shipped with Still. The same import works
+from a checkout, an installed compiler, or a program in another directory.
 
-Consider a program that calls `tcp_connect4`. Its source import gives
-Still the Whisky wrapper and its signature, but the object will still
-refer to a native socket implementation. The link needs
-`-L build-cmake -l wky_net_posix` in a checkout, or the corresponding
-installed library directory.
+| Declaration | Names you can use |
+| --- | --- |
+| `import std.json;` | `std.json.json_parse` and `json_parse` |
+| `import std.json as js;` | `js.json_parse` and `js.json_doc` |
+| `from std.json import json_parse, json_err as parse_error;` | `json_parse` and `parse_error` |
+
+Use an alias to show which module a name comes from. Use a selective import
+when a file uses only a few of the module's public functions, types, or
+constants. The same library module can be imported in several files.
+For a project source file, use a quoted path such as `import "support.wky";`,
+relative to the file containing the import.
+
+Still supplies the native archives used by standard modules when it links
+the program. If you emit an object and link it yourself, include the
+archives used by that object. For example, code that calls `tcp_connect4`
+uses `wky_net_posix`.
 
 | Need | Module and link requirements |
 | --- | --- |

@@ -23,12 +23,12 @@ unwinding Whisky scopes.
 
 ## Arguments and output of a child process
 
-Import [`std/process.wky`](../../lib/std/process.wky) and link
-`wky_sys_posix` for subprocess APIs. Supply the executable and a slice
+Import `std.process` for subprocess APIs. Supply the executable and a slice
 of NUL-separated argument strings with the argument count. Arguments go
 to the child directly. Use `proc_spawn` when you need an owned child handle
 and separate reads from stdout and stderr. Finish with
-`child_wait_and_close(take child)`.
+`child_wait_and_close(take child)`. A separate native link needs
+`wky_sys_posix`.
 
 When output is small enough to bound in advance, `proc_run_capture` can
 manage the spawn and wait together. The caller supplies mutable stdout

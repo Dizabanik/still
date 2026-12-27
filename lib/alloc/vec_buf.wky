@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky alloc.vec_buf — fallible byte vector with explicit allocator accounting.
 // Failed growth preserves the existing allocation, prefix bytes, and ownership intact.
-import "allocator.wky";
+import alloc.allocator;
 
 extern "c" fn void* malloc(u64 size);
 extern "c" fn void free(void* ptr);

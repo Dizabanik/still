@@ -25,7 +25,7 @@ works over caller-supplied bytes. In this example it uses an inline array.
 The array must remain live for all subsequent uses of the arena.
 
 ```wky
-import "lib/alloc/arena.wky";
+import alloc.arena;
 
 pub fn i32 main() {
     [128]u8 storage = {0};

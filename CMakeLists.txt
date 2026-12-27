@@ -38,10 +38,8 @@ if(STILL_NATIVE_CPU)
 endif()
 set(IO_HEADER ${CMAKE_BINARY_DIR}/generated/wky_runtime_bc.h)
 set(STD_HEADER ${CMAKE_BINARY_DIR}/generated/wky_stdlib.h)
-set(STD_EMBED_SOURCES
-    lib/std/vec.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky
-    lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky
-    lib/core/fmt.wky lib/std/text.wky lib/std/sync.wky)
+file(GLOB_RECURSE STD_EMBED_SOURCES RELATIVE ${CMAKE_SOURCE_DIR} CONFIGURE_DEPENDS
+    lib/std/*.wky lib/core/*.wky lib/alloc/*.wky lib/collections/*.wky)
 add_custom_command(OUTPUT ${STD_HEADER}
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_whisky.py
         ${STD_HEADER} ${STD_EMBED_SOURCES}
@@ -198,7 +196,7 @@ install(TARGETS wky_col_alloc wky_fs_posix wky_sys_posix wky_net_posix wky_concu
 file(RELATIVE_PATH WKY_COLLECTIONS_LIB_FROM_BIN "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
 target_compile_definitions(still PRIVATE
     WKY_COLLECTIONS_LIB_FROM_BIN="${WKY_COLLECTIONS_LIB_FROM_BIN}")
-add_dependencies(still wky_kama wky_absl wky_concurrency)
+add_dependencies(still wky_kama wky_absl wky_concurrency wky_fs_posix wky_net_posix wky_sys_posix)
 
 option(STILL_WITH_TORCH "Build optional LibTorch C ABI runtime library (wky_torch)" ON)
 set(WKY_TORCH_AVAILABLE 0)
@@ -309,7 +307,9 @@ install(FILES third_party/abseil-cpp/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR
 install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES
     lib/std/text.wky lib/std/fs.wky lib/std/fs_cap.wky lib/std/io.wky lib/std/path.wky
-    lib/std/json.wky lib/std/math.wky ${STD_EMBED_SOURCES}
+    lib/std/json.wky lib/std/math.wky
+    lib/std/vec.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky
+    lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky
     lib/std/time.wky lib/std/random.wky lib/std/encoding.wky lib/std/os.wky
     lib/std/process.wky lib/std/log.wky lib/std/sync.wky lib/std/thread.wky
     lib/std/net.wky lib/std/http.wky
@@ -344,7 +344,7 @@ target_compile_options(still_debug PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS} -g -O0
 target_compile_definitions(still_debug PRIVATE STILL_DEBUG=1 STILL_VERSION="${STILL_VERSION}")
 target_compile_definitions(still_debug PRIVATE
     WKY_COLLECTIONS_LIB_FROM_BIN="${WKY_COLLECTIONS_LIB_FROM_BIN}")
-add_dependencies(still_debug wky_kama wky_absl wky_concurrency)
+add_dependencies(still_debug wky_kama wky_absl wky_concurrency wky_fs_posix wky_net_posix wky_sys_posix)
 target_link_libraries(still_debug PRIVATE ${LLVM_LIBS} m)
 set_target_properties(still_debug PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}")
 
@@ -534,6 +534,8 @@ add_test(NAME check-mode COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_check_mode.py $<TARGET_FILE:still>)
 add_test(NAME tooling COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_tooling.py $<TARGET_FILE:still>)
+add_test(NAME imports COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_imports.py $<TARGET_FILE:still>)
 add_test(NAME branding COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_branding.py $<TARGET_FILE:still>)
 add_test(NAME optimization-report COMMAND ${Python3_EXECUTABLE}

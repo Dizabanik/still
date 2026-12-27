@@ -1,6 +1,6 @@
 #include "internal.h"
 
-static int parser_generic_type_decl_follows(Parser *p, TokenType opening);
+static int parser_generic_type_decl_follows(Lexer *lexer, TokenType opening);
 
 void parser_register_dependencies(Parser *p, ASTNode *expr,
 								  ASTNode *orbit_node) {
@@ -220,8 +220,8 @@ int parser_peek_projection(Parser *p) {
 	return lexer_next(&look).type == TOK_COLON && lexer_next(&look).type == TOK_COLON;
 }
 
-static int parser_generic_type_decl_follows(Parser *p, TokenType opening) {
-	Lexer look = *p->lexer;
+static int parser_generic_type_decl_follows(Lexer *lexer, TokenType opening) {
+	Lexer look = *lexer;
 	lexer_next(&look); // '<' or '(' after the type name
 	int depth = 1;
 	for (;;) {
@@ -288,33 +288,36 @@ int parser_is_c_style_declaration(Parser *p) {
 	}
 	if (parser_is_tensor_type_decl(p)) return 1;
 	if (!parser_is_type_token(p->cur.type)) return 0;
-	Token next = lexer_peek(p->lexer);
+	Token name = p->cur;
+	Lexer after_name = *p->lexer;
+	parser_import_reference(p, &name, &after_name, 0);
+	Token next = lexer_peek(&after_name);
 	if (next.type == TOK_COLON) return parser_peek_projection(p);
 	if (next.type == TOK_IDENTIFIER || next.type == TOK_STAR) return 1;
 	if (next.type == TOK_AMP) {
 		// A bound value followed by '&' is a bitwise expression, not
 		// a named reference type. Builtins cannot be value names.
-		ASTNode *bound = p->cur.type == TOK_IDENTIFIER ? parser_find_decl(p, p->cur.text) : NULL;
+		ASTNode *bound = p->cur.type == TOK_IDENTIFIER ? parser_find_decl(p, name.text) : NULL;
 		return !bound || bound->type != NODE_VAR_DECL;
 	}
 	if (p->cur.type != TOK_IDENTIFIER) return next.type == TOK_LBRACKET;
 	if (next.type == TOK_LANGLE &&
-		(!strcmp(p->cur.text, "owner") || !strcmp(p->cur.text, "ref") ||
-		 !strcmp(p->cur.text, "heap") ||
-		 !strcmp(p->cur.text, "shared") || !strcmp(p->cur.text, "atomic_shared") ||
-		 !strcmp(p->cur.text, "frozen") || !strcmp(p->cur.text, "atomic") || !strcmp(p->cur.text, "mutex") ||
-		 !strcmp(p->cur.text, "secret") || !strcmp(p->cur.text, "vec") ||
-		 !strcmp(p->cur.text, "seq") ||
-		 !strcmp(p->cur.text, "chan") || !strcmp(p->cur.text,"dyn") || !strcmp(p->cur.text,"view") ||
-		 !strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result") || !strcmp(p->cur.text,"callback")))
-		return parser_generic_type_decl_follows(p, TOK_LANGLE);
+		(!strcmp(name.text, "owner") || !strcmp(name.text, "ref") ||
+		 !strcmp(name.text, "heap") ||
+		 !strcmp(name.text, "shared") || !strcmp(name.text, "atomic_shared") ||
+		 !strcmp(name.text, "frozen") || !strcmp(name.text, "atomic") || !strcmp(name.text, "mutex") ||
+		 !strcmp(name.text, "secret") || !strcmp(name.text, "vec") ||
+		 !strcmp(name.text, "seq") ||
+		 !strcmp(name.text, "chan") || !strcmp(name.text,"dyn") || !strcmp(name.text,"view") ||
+		 !strcmp(name.text,"option") || !strcmp(name.text,"result") || !strcmp(name.text,"callback")))
+		return parser_generic_type_decl_follows(&after_name, TOK_LANGLE);
 	if (next.type == TOK_LANGLE) {
 		for (int i = 0; i < p->generic_struct_count; i++)
-			if (!strcmp(p->generic_structs[i].name, p->cur.text))
-				return parser_generic_type_decl_follows(p, TOK_LANGLE);
+			if (!strcmp(p->generic_structs[i].name, name.text))
+				return parser_generic_type_decl_follows(&after_name, TOK_LANGLE);
 	}
 	if (next.type == TOK_LBRACKET) {
-		Lexer look = *p->lexer;
+		Lexer look = after_name;
 		lexer_next(&look);
 		Token length = lexer_next(&look); // parse_type validates the value
 		if (length.type != TOK_INT_LIT && length.type != TOK_IDENTIFIER) return 0;

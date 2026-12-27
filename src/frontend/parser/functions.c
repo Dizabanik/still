@@ -553,7 +553,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		}
 	} else if (parser_is_type_token(p->cur.type)) {
 		Token next = lexer_peek(p->lexer);
-		if (p->cur.type == TOK_LBRACKET || next.type == TOK_STAR || next.type == TOK_AMP || next.type == TOK_LANGLE || next.type == TOK_COLON ||
+		if (p->cur.type == TOK_LBRACKET || next.type == TOK_STAR || next.type == TOK_AMP || next.type == TOK_LANGLE || next.type == TOK_COLON || next.type == TOK_DOT ||
 			next.type == TOK_IDENTIFIER || parser_is_ident_like(next.type) ||
 			(next.type == TOK_LBRACKET && parser_is_tensor_type_decl(p))) {
 			ret_type = parser_type(p);

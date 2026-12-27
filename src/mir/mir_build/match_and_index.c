@@ -347,8 +347,10 @@ void lower_index_assignment(BuildCtx *ctx, ASTNode *target, ASTNode *rhs, uint32
     bind_local(ctx, "$index_key", index);
     receiver.type = NODE_VAR_REF;
     receiver.data.var_ref.name = "$index_receiver";
+    receiver.data.var_ref.import_module = NULL;
     key.type = NODE_VAR_REF;
     key.data.var_ref.name = "$index_key";
+    key.data.var_ref.import_module = NULL;
 
     ASTNode getter_name = setter_name;
     getter_name.data.var_ref.name = target->data.index.overload_name;

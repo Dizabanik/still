@@ -1,5 +1,3 @@
-#module std.simd.avx512;
-
 @target("avx512f")
 pub fn u8x64 vpaddb(u8x64 a, u8x64 b) {
     return std.simd.avx512.vpaddb(a, b);

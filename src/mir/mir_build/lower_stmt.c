@@ -446,8 +446,9 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             arg_nodes[ai] = a;
             arg_tys[ai] = deduce_ast_type(ctx, a, resolve_src_line(a->line ? a->line : n->line));
         }
-        const MirFunc *target = resolve_overload(ctx, cname, argc, arg_tys, arg_nodes);
-        if (!target) target = mir_find_func(ctx->mod, cname);
+        const char *import_module = ce->data.call.callee->data.var_ref.import_module;
+        const MirFunc *target = resolve_overload(ctx, cname, argc, arg_tys, arg_nodes, import_module);
+        if (!target && !import_module) target = mir_find_func(ctx->mod, cname);
         if (!target || target->is_extern) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                    "task spawn target must be a known Whisky function (no extern/unknown targets)");

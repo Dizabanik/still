@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky collections.ordered_set — ordered set backed by Abseil absl::btree_set
 // (isolated C++17 archive member; all allocations routed through alloc_ctx).
-import "contracts.wky";
+import collections.contracts;
 
 extern "c" fn i32 wky_absl_btree_set_create(void* ctx, void** out_set);
 extern "c" fn i32 wky_absl_btree_set_destroy(void* st, void* ctx);

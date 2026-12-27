@@ -332,6 +332,13 @@ static LLVMValueRef simd_emit_target_intrin(MirCodegen *cg, const MirFunc *fn, L
                                             const MirInst *in, LLVMValueRef ll_fn,
                                             char *err_buf, size_t err_cap) {
     const char *cn = in->callee_name ? in->callee_name : "";
+    const char *triple = LLVMGetTarget(cg->mod);
+    if ((!strncmp(cn, "std_simd_avx", sizeof("std_simd_avx") - 1) && !is_x86_64_triple(triple)) ||
+        (!strncmp(cn, "std_simd_neon_", sizeof("std_simd_neon_") - 1) && !is_arm64_triple(triple))) {
+        if (err_buf && err_cap)
+            snprintf(err_buf, err_cap, "SIMD intrinsic %s is unavailable for target %s", cn, triple);
+        return NULL;
+    }
     if (!strcmp(cn, "std_simd_neon_tbl1") && in->arg_count == 2) {
         LLVMValueRef a0 = load_path(cg, fn, slots, &in->args[0].path, ll_fn);
         LLVMValueRef a1 = load_path(cg, fn, slots, &in->args[1].path, ll_fn);

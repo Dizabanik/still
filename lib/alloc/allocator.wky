@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky alloc.allocator — explicit caller-chosen allocation contract and providers.
 // Separates storage ownership (unique struct) from allocation authority/accounting.
-import "../core/cursor.wky";
+import core.cursor;
 
 extern "c" fn void* malloc(u64 size);
 extern "c" fn void free(void* ptr);

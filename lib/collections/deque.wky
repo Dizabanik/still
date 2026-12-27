@@ -2,8 +2,8 @@
 // Whisky collections.deque — native generic circular buffer deque<T>.
 // Power-of-two capacity enables exact wraparound via masking. Any allocation
 // failure on reserve/push preserves head, len, cap, and all existing elements.
-import "../alloc/allocator.wky";
-import "../collections/contracts.wky";
+import alloc.allocator;
+import collections.contracts;
 
 extern "c" fn void* malloc(u64 size);
 extern "c" fn void free(void* ptr);

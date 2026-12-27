@@ -39,6 +39,7 @@ const char *parser_find_enum_name_by_variant(Parser *p, const char *variant_name
 // lengths, and cost nothing at runtime. Auto-increment continues from the
 // last explicit value (C rules).
 void parser_enum(Parser *p, ASTNode ***tail) {
+	const char *module = p->cur_module;
 	parser_advance(p); // eat `enum`
 	char *name = p->cur.text;
 	parser_consume(p, TOK_IDENTIFIER, "Expected enum name");
@@ -180,6 +181,7 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 
 	ASTNode *en = arena_alloc(p->arena, sizeof(ASTNode));
 	en->type = NODE_ENUM_DECL;
+	en->module_name = module;
 	en->data.enum_decl.name = name;
 	en->data.enum_decl.fields = fields_head;
 	en->data.enum_decl.variants = variants_head;

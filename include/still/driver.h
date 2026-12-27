@@ -11,4 +11,5 @@ int emit_symbols_json(ASTNode *root,const char *entry_path);
 int emit_definition_json(ASTNode *root,const char *entry_path,const char *spec);
 char *format_source(char *source,const char *filename,Arena *arena);
 int driver_module_location(const char *text,size_t length,char **filename,int *line);
+int driver_is_builtin_module(const char *name);
 #endif

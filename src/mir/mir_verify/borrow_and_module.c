@@ -114,8 +114,9 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
             else if (en && in->variant_index < en->variant_count &&
                      ai < en->variants[in->variant_index].payload_count)
                 payload = en->variants[in->variant_index].payload_types[ai];
-            check_borrow_value_type(fn, payload, mir_resolve_path_type(m, fn, &in->args[ai].path),
-                                    in->line, diags);
+            const MirType *actual = mir_resolve_path_type(m, fn, &in->args[ai].path);
+            check_nominal_value_type(fn, payload, actual, in->line, diags);
+            check_borrow_value_type(fn, payload, actual, in->line, diags);
         }
     }
     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) &&
@@ -433,7 +434,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                     }
                 }
             }
-            if (in->op == MIR_OP_CALL && in->callee_name) {
+            if ((in->op == MIR_OP_CALL || in->op == MIR_OP_TASK_SPAWN) && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
                 for (uint32_t ai = 0; callee && ai < callee->param_count && ai < in->arg_count; ++ai) {
                     const MirType *actual = mir_resolve_path_type(m, fn, &in->args[ai].path);

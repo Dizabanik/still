@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky alloc.arena — move-only scoped arena library owners built with `unique struct`.
 // Legacy built-in `arena` type remains rejected in wky_mir.
-import "../core/cursor.wky";
-import "allocator.wky";
+import core.cursor;
+import alloc.allocator;
 
 extern "c" fn void* malloc(u64 size);
 extern "c" fn void free(void* ptr);

@@ -88,11 +88,14 @@ char *read_file(const char *path) {
 
 #include "wky_stdlib.h"
 
+enum { BUILTIN_MODULE_COUNT = sizeof(wky_modules) / sizeof(wky_modules[0]) };
+
 typedef struct ImportCtx {
 	char **paths;
 	size_t count;
 	size_t capacity;
-	unsigned std_modules;
+	unsigned char loaded[BUILTIN_MODULE_COUNT];
+	const char **module_names;
 } ImportCtx;
 
 static int is_ident_char(char ch) {
@@ -116,15 +119,21 @@ static void append_str(char **out, size_t *len, size_t *cap, const char *s) {
 	for (; *s; s++)
 		append_char(out, len, cap, *s);
 }
-static void append_marker(char **out,size_t *len,size_t *cap,const char *path,int line) {
-	append_str(out,len,cap,"\n#module \"");
+static void append_quoted_path(char **out, size_t *len, size_t *cap, const char *path) {
+    append_char(out, len, cap, '"');
 	for (const unsigned char *p=(const unsigned char *)path; *p; ++p) {
 		if (*p=='"' || *p=='\\') append_char(out,len,cap,'\\');
 		if (*p<32) {
 			char escape[5]; snprintf(escape,sizeof(escape),"\\x%02x",*p); append_str(out,len,cap,escape);
 		} else append_char(out,len,cap,(char)*p);
 	}
-	char tail[32]; snprintf(tail,sizeof(tail),"\" %d\n",line); append_str(out,len,cap,tail);
+    append_char(out, len, cap, '"');
+}
+
+static void append_marker(char **out, size_t *len, size_t *cap, const char *path, int line) {
+    append_str(out, len, cap, "\n#module ");
+    append_quoted_path(out, len, cap, path);
+	char tail[32]; snprintf(tail,sizeof(tail)," %d\n",line); append_str(out,len,cap,tail);
 }
 
 static char *dir_name(const char *path, Arena *a) {
@@ -151,8 +160,46 @@ static char *join_path(const char *dir, const char *rel, Arena *a) {
 	return out;
 }
 
-static void expand_file(ImportCtx *ctx, const char *abs_path, Arena *a,
-						char **out, size_t *out_len, size_t *out_cap);
+static const char *expand_file(ImportCtx *ctx, const char *abs_path, Arena *a,
+                               char **out, size_t *out_len, size_t *out_cap);
+static void expand_text(ImportCtx *ctx, const char *src_dir, const char *src,
+                        const char *current_file, Arena *a, char **out,
+                        size_t *out_len, size_t *out_cap);
+
+int driver_is_builtin_module(const char *name) {
+    for (size_t i = 0; i < BUILTIN_MODULE_COUNT; ++i)
+        if (!strcmp(wky_modules[i].name, name)) return 1;
+    return 0;
+}
+
+static const char *skip_import_space(const char *p) {
+    for (;;) {
+        while (isspace((unsigned char)*p)) ++p;
+        if ((p[0] != '/' || p[1] != '/') && (p[0] != '#' || p[1] == '[')) return p;
+        while (*p && *p != '\n') ++p;
+    }
+}
+
+static int match_module_path(const char *p, const char *name) {
+    for (const char *segment = name; ; ) {
+        const char *dot = strchr(segment, '.');
+        size_t length = dot ? (size_t)(dot - segment) : strlen(segment);
+        p = skip_import_space(p);
+        if (strncmp(p, segment, length) || is_ident_char(p[length])) return 0;
+        p = skip_import_space(p + length);
+        if (!dot) return *p != '.';
+        if (*p++ != '.') return 0;
+        segment = dot + 1;
+    }
+}
+
+static void expand_builtin(ImportCtx *ctx, size_t index, Arena *a,
+                           char **out, size_t *len, size_t *cap) {
+    if (ctx->loaded[index]) return;
+    ctx->loaded[index] = 1;
+    append_marker(out, len, cap, wky_modules[index].name, 1);
+    expand_text(ctx, NULL, wky_modules[index].source, wky_modules[index].name, a, out, len, cap);
+}
 
 // Expand one file: read it, then walk its text splicing in any quoted
 // imports. Output accumulates into *out (grown as needed).
@@ -181,40 +228,21 @@ static void expand_text(ImportCtx *ctx, const char *src_dir, const char *src,
 			}
 			continue;
 		}
-		if (p[0] == 'i' && strncmp(p, "import", 6) == 0 &&
-			(p == src || !is_ident_char(p[-1])) && !is_ident_char(p[6])) {
-			const char *q = p + 6;
-			while (*q == ' ' || *q == '\t')
-				q++;
-			static const struct { const char *name; const char *source; } modules[] = {
-				{"std.vec", wky_std_vec}, {"std.algo", wky_std_algo},
-				{"std.collection_key", wky_std_collection_key}, {"std.collection_index", wky_std_collection_index},
-				{"std.map", wky_std_map}, {"std.set", wky_std_set},
-				{"std.ordered_map", wky_std_ordered_map}, {"std.ordered_set", wky_std_ordered_set},
-				{"core.fmt", wky_std_fmt}, {"std.text", wky_std_text}, {"std.sync", wky_std_sync}
-			};
-			const char *std_end = NULL;
-			for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); ++i) {
-				size_t n = strlen(modules[i].name);
-				if (strncmp(q, modules[i].name, n) != 0) continue;
-				const char *semi = q + n;
-				while (*semi == ' ' || *semi == '\t') ++semi;
-				if (*semi != ';') continue;
-				if (!(ctx->std_modules & (1u << i))) {
-					ctx->std_modules |= 1u << i;
-					append_marker(out, out_len, out_cap, modules[i].name, 1);
-					expand_text(ctx, src_dir, modules[i].source, modules[i].name, a, out, out_len, out_cap);
-					append_marker(out, out_len, out_cap, current_file, original_line);
-					const char *line_start = p;
-					while (line_start > src && line_start[-1] != '\n') --line_start;
-					for (const char *pad = line_start; pad <= semi; ++pad)
-						append_char(out, out_len, out_cap, ' ');
-				}
-				std_end = semi + 1;
-				break;
-			}
-			if (std_end) { p = std_end; continue; }
-			if (*q == '"') {
+        int at_word = p == src || (!is_ident_char(p[-1]) && p[-1] != '.');
+        int direct = at_word && !strncmp(p, "import", 6) && !is_ident_char(p[6]);
+        int selective = at_word && !strncmp(p, "from", 4) && !is_ident_char(p[4]);
+        if (direct || selective) {
+            const char *q = skip_import_space(p + (direct ? 6 : 4));
+            for (size_t i = 0; i < BUILTIN_MODULE_COUNT; ++i) {
+                if (ctx->loaded[i] || !match_module_path(q, wky_modules[i].name)) continue;
+                expand_builtin(ctx, i, a, out, out_len, out_cap);
+                append_marker(out, out_len, out_cap, current_file, original_line);
+                const char *line_start = p;
+                while (line_start > src && line_start[-1] != '\n') --line_start;
+                for (; line_start < p; ++line_start) append_char(out, out_len, out_cap, ' ');
+                break;
+            }
+			if (direct && src_dir && *q == '"') {
 				// Quoted import: find the closing quote and the ';'.
 				const char *after=q;
 				const char *limit=q;
@@ -227,12 +255,19 @@ static void expand_text(ImportCtx *ctx, const char *src_dir, const char *src,
 					if (*semi == ';') {
 						char *abs = join_path(src_dir, rel, a);
 						free(rel);
-						expand_file(ctx, abs, a, out, out_len, out_cap);
-						append_marker(out,out_len,out_cap,current_file,original_line);
-						const char *line_start=p;
-						while (line_start>src && line_start[-1]!='\n') --line_start;
-						for (const char *padding=line_start; padding<=semi; ++padding)
-							append_char(out,out_len,out_cap,' ');
+                        const char *module = expand_file(ctx, abs, a, out, out_len, out_cap);
+                        append_marker(out, out_len, out_cap, current_file, original_line);
+                        append_str(out, out_len, out_cap, "import ");
+                        if (module[0] == '/') append_quoted_path(out, out_len, out_cap, module);
+                        else append_str(out, out_len, out_cap, module);
+                        append_char(out, out_len, out_cap, ';');
+                        for (const char *nl = p; nl <= semi; ++nl)
+                            if (*nl == '\n') ++original_line;
+                        append_marker(out, out_len, out_cap, current_file, original_line);
+                        const char *line_start = semi;
+                        while (line_start > src && line_start[-1] != '\n') --line_start;
+                        for (; line_start <= semi; ++line_start)
+                            append_char(out, out_len, out_cap, ' ');
 
 						p = semi + 1; // skip past `import "...";`
 						continue;
@@ -248,14 +283,14 @@ static void expand_text(ImportCtx *ctx, const char *src_dir, const char *src,
 	}
 }
 
-static void expand_file(ImportCtx *ctx, const char *abs_path, Arena *a,
-						char **out, size_t *out_len, size_t *out_cap) {
+static const char *expand_file(ImportCtx *ctx, const char *abs_path, Arena *a,
+                               char **out, size_t *out_len, size_t *out_cap) {
 	char canonical[PATH_MAX];
 	if (realpath(abs_path,canonical)) abs_path=arena_strdup(a,canonical);
 	// One expansion per file, first use wins.
 	for (size_t i = 0; i < ctx->count; i++) {
 		if (strcmp(ctx->paths[i], abs_path) == 0)
-			return;
+			return ctx->module_names[i] ? ctx->module_names[i] : ctx->paths[i];
 	}
 	if (ctx->count == ctx->capacity) {
 		size_t next = ctx->capacity ? ctx->capacity * 2 : 64;
@@ -264,17 +299,36 @@ static void expand_file(ImportCtx *ctx, const char *abs_path, Arena *a,
 			fprintf(stderr, "still: out of memory\n");
 			exit(2);
 		}
-		ctx->paths = grown;
-		ctx->capacity = next;
-	}
-	ctx->paths[ctx->count++] = arena_strdup(a, abs_path);
+        ctx->paths = grown;
+        const char **names = realloc(ctx->module_names, next * sizeof(*names));
+        if (!names) { fputs("still: out of memory\n", stderr); exit(2); }
+        ctx->module_names = names;
+        ctx->capacity = next;
+    }
+    size_t entry = ctx->count++;
+    ctx->paths[entry] = arena_strdup(a, abs_path);
+    ctx->module_names[entry] = NULL;
 
-	char *src = read_file(abs_path);
+    char *src = read_file(abs_path);
+    if (entry) {
+        size_t length = strlen(abs_path);
+        for (size_t i = 0; i < BUILTIN_MODULE_COUNT; ++i) {
+            const char *suffix = wky_modules[i].path + sizeof("/lib") - 1;
+            size_t suffix_length = strlen(suffix);
+            if (length < suffix_length || strcmp(abs_path + length - suffix_length, suffix) ||
+                strcmp(src, wky_modules[i].source)) continue;
+            free(src);
+            ctx->module_names[entry] = wky_modules[i].name;
+            expand_builtin(ctx, i, a, out, out_len, out_cap);
+            return wky_modules[i].name;
+        }
+    }
 	append_marker(out,out_len,out_cap,abs_path,1);
 
 	char *src_dir = dir_name(abs_path, a);
 	expand_text(ctx, src_dir, src, abs_path, a, out, out_len, out_cap);
 	free(src);
+	return abs_path;
 }
 
 char *expand_imports_with_deps(const char *entry_path, Arena *a,
@@ -296,6 +350,7 @@ char *expand_imports_with_deps(const char *entry_path, Arena *a,
 		*out_dep_count = ctx.count;
 	}
 	free(ctx.paths);
+	free(ctx.module_names);
 	return out;
 }
 

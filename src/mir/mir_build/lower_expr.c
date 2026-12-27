@@ -124,14 +124,15 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         return dst;
     }
     case NODE_VAR_REF: {
-        LocalBind *orbit = lookup_orbit(ctx, n->data.var_ref.name);
+        const char *import_module = n->data.var_ref.import_module;
+        LocalBind *orbit = import_module ? NULL : lookup_orbit(ctx, n->data.var_ref.name);
         if (orbit) return lower_orbit(ctx, orbit, line);
         const char *name = n->data.var_ref.name;
         /* Check local bindings first (shadowing globals/consts/enums). */
-        uint32_t id = lookup_local(ctx, name);
+        uint32_t id = import_module ? MIR_NO_LOCAL : lookup_local(ctx, name);
         if (id != MIR_NO_LOCAL) return id;
         uint32_t mv_id = MIR_NO_LOCAL;
-        if (torch_try_lower_model_var(ctx, name, line, &mv_id)) return mv_id;
+        if (!import_module && torch_try_lower_model_var(ctx, name, line, &mv_id)) return mv_id;
         /* Check const globals — inline their constant value directly so consts work in @pure/@secret! */
         const MirGlobal *g = mir_find_global(ctx->mod, name);
         if (g) {
@@ -308,6 +309,12 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 return MIR_NO_LOCAL;
             }
             MirType *fty = ms->fields[fi].type;
+            /* The zeroed aggregate already initializes an inline array in `{0}`. */
+            if (fty->kind == MIR_TY_ARRAY && !it->field_name && !it->next && !has_spread &&
+                it == n->data.struct_lit.items && it->value->type == NODE_LITERAL &&
+                it->value->data_type && is_int_type(lower_type(ctx, it->value->data_type, line)) &&
+                it->value->data.literal.i64_val == 0)
+                continue;
             uint32_t val = lower_expr_as(ctx, it->value, fty);
             if (val == MIR_NO_LOCAL) continue;
             MirPath field = mir_path_field(ctx->arena, mir_path_local(dst), (uint32_t)fi);
@@ -961,6 +968,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 }
             }
         }
+        const char *import_module = callee && callee->type == NODE_VAR_REF ? callee->data.var_ref.import_module : NULL;
         const char *cname = resolved_builtin_fn ? resolved_builtin_fn->name
                             : ((callee && callee->type == NODE_VAR_REF) ? callee->data.var_ref.name : NULL);
 
@@ -1936,7 +1944,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
 
         /* Check if `cname` actually refers to a local callback variable! */
         uint32_t cb_local = MIR_NO_LOCAL;
-        if (cname && !resolved_builtin_fn) {
+        if (cname && !resolved_builtin_fn && !import_module) {
             uint32_t lid = lookup_or_bind_global(ctx, cname, line);
             if (lid != MIR_NO_LOCAL && ctx->fn->locals[lid].type &&
                 ctx->fn->locals[lid].type->kind == MIR_TY_CALLBACK) {
@@ -1959,12 +1967,18 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         int overload_count = 0;
         if (cname && !target_fn) {
             for (const OverloadEntry *e = ctx->bm->overloads; e; e = e->next) {
-                if (!strcmp(e->source_name, cname)) {
+                if (!strcmp(e->source_name, cname) &&
+                    (!import_module || (e->decl->module_name && !strcmp(e->decl->module_name, import_module)))) {
                     overload_count++;
                     target_fn = e->fn;
                 }
             }
-            if (!target_fn) target_fn = mir_find_func(ctx->mod, cname);
+            if (!target_fn) {
+                const MirFunc *direct = mir_find_func(ctx->mod, cname);
+                if (!import_module || (direct && direct->is_extern && direct->file &&
+                                       !strcmp(direct->file, import_module)))
+                    target_fn = direct;
+            }
         }
 
         uint32_t *named_order = has_named ? arena_alloc(ctx->arena, argc * sizeof(*named_order)) : NULL;
@@ -2028,7 +2042,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         }
 
         if (cname && overload_count > 1) {
-            target_fn = resolve_overload(ctx, cname, argc, arg_tys, has_named ? raw_args : NULL);
+            target_fn = resolve_overload(ctx, cname, argc, arg_tys, has_named ? raw_args : NULL, import_module);
         }
 
         if (cname && !target_fn) {

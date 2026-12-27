@@ -79,7 +79,8 @@ For an API that should operate under an explicit directory, use
 [`std/fs_cap.wky`](../../lib/std/fs_cap.wky). Open a `read_dir` or
 `write_dir`, then use a relative path with operations such as
 `read_dir_read_bytes` or `write_dir_write_atomic`. Check the result
-and close or transfer the handle when done. Link `wky_fs_posix`.
+and close or transfer the handle when done. A separate native link needs
+`wky_fs_posix`.
 [File fixtures](../../scripts/test_phase9_io_fs_json.py)
 
 ## JSON
@@ -97,7 +98,7 @@ while a valid field leaves the JSON document free to drop at the end of
 the call. The program below prints `8080`.
 
 ```wky
-import "lib/std/json.wky";
+import std.json;
 
 fn result<u16, json_err> port_from_json([]u8 source) {
     auto doc = try(json_parse(source));
