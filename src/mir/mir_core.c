@@ -1047,3 +1047,11 @@ void mir_diag_add(MirDiagList *list, MirDiagCode code, uint32_t line,
                   const char *func_name, const char *message, const char *note) {
     mir_diag_add_span(list, code, line, 0, 0, 0, NULL, func_name, message, note);
 }
+
+int mir_has_incomplete_generic_coverage(const MirModule *module) {
+    if (module->generic_struct_template_count) return 1;
+    if (!module->generic_functions) return module->generic_func_template_count != 0;
+    for (const MirGenericFunction *generic = module->generic_functions; generic; generic = generic->next)
+        if (!generic->proved_all) return 1;
+    return 0;
+}

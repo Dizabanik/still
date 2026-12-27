@@ -16,6 +16,7 @@ void parser_defer_body(Parser *p, ASTNode *function) {
     body->parameters = p->type_parameters;
     body->concretes = p->type_bindings;
     body->parameter_count = p->type_parameter_count;
+    body->value_parameters = p->value_parameters;
     body->generic_struct = p->generic_self;
     body->instance_struct = p->concrete_self;
     function->data.func.body_tokens = body;
@@ -66,11 +67,12 @@ typedef struct {
     char **parameters;
     Type **bindings;
     int count, decl_count;
+    unsigned value_parameters, specialization_depth;
 } ReplayState;
 
 static ReplayState begin_replay(Parser *p, ParserBody *input, Lexer *lexer) {
     ReplayState saved = {p->lexer, p->cur, p->prev, p->cur_module, p->generic_self,
-        p->concrete_self, p->type_parameters, p->type_bindings, p->type_parameter_count, p->decl_count};
+        p->concrete_self, p->type_parameters, p->type_bindings, p->type_parameter_count, p->decl_count, p->value_parameters, p->specialization_depth};
     *lexer = input->lexer;
     p->lexer = lexer;
     p->cur = input->current;
@@ -90,6 +92,8 @@ static void end_replay(Parser *p, ReplayState saved) {
     p->type_bindings = saved.bindings;
     p->type_parameter_count = saved.count;
     p->decl_count = saved.decl_count;
+    p->value_parameters = saved.value_parameters;
+    p->specialization_depth = saved.specialization_depth;
 }
 
 void parser_read_impl_members(Parser *p, char *name, ASTNode ***tail) {
@@ -97,7 +101,21 @@ void parser_read_impl_members(Parser *p, char *name, ASTNode ***tail) {
     while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
         int is_pub = p->cur.type == TOK_PUB;
         if (is_pub) parser_advance(p);
-        if (p->cur.type == TOK_ALIAS) {
+        if (p->reading_interface && p->cur.type == TOK_CONST) {
+            parser_advance(p);
+            Type *type = parser_type(p);
+            if (type->kind != TYPE_U64 || type->refinement_name)
+                parser_report_error_code(p, STILL_E_TYPE, "interface constants must have type u64");
+            ASTNode *member = arena_alloc(p->arena, sizeof(*member));
+            member->type = NODE_CONST_DECL;
+            member->data_type = type;
+            member->data.var_decl.name = p->cur.text;
+            member->data.var_decl.is_const = 1;
+            parser_consume(p, TOK_IDENTIFIER, "Expected interface constant name");
+            parser_consume(p, TOK_SEMICOLON, "Expected ';' after interface constant");
+            **tail = member;
+            *tail = &member->next;
+        } else if (p->cur.type == TOK_ALIAS) {
             parser_advance(p);
             ASTNode *binding = arena_alloc(p->arena, sizeof(*binding));
             binding->type = NODE_ALIAS;
@@ -128,6 +146,7 @@ void parser_replay_impl(Parser *p, ASTNode *template, const char *generic_name, 
     p->type_parameters = template->data.impl.type_params;
     p->type_bindings = arguments;
     p->type_parameter_count = template->data.impl.type_param_count;
+    p->value_parameters = template->data.impl.value_parameters;
 
     ASTNode *block = arena_alloc(p->arena, sizeof(*block));
     *block = *template;
@@ -157,6 +176,7 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
     p->type_parameters = function->data.func.type_params;
     p->type_bindings = arguments;
     p->type_parameter_count = parameters;
+    p->value_parameters = function->data.func.value_parameters;
     p->generic_self = NULL;
     p->concrete_self = NULL;
 
@@ -166,6 +186,16 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
     instance->is_pub = function->is_pub;
     instance->data.func.name = parser_instance_name(p, function->data.func.name, arguments, parameters);
     instance->data.func.type_param_count = 0;
+    if (!parser_check_value_constraints(p, function->data.func.value_constraints, instance->data.func.name)) {
+        end_replay(p, saved);
+        return NULL;
+    }
+    instance->data.func.requires_expr = parser_specialize_contract(p, function->data.func.requires_expr);
+    instance->data.func.ensures_expr = parser_specialize_contract(p, function->data.func.ensures_expr);
+    instance->data.func.ensures_ok_expr = parser_specialize_contract(p, function->data.func.ensures_ok_expr);
+    instance->data.func.ensures_err_expr = parser_specialize_contract(p, function->data.func.ensures_err_expr);
+    instance->data.func.decreases_expr = parser_specialize_contract(p, function->data.func.decreases_expr);
+    instance->data.func.spec_body_expr = parser_specialize_contract(p, function->data.func.spec_body_expr);
     instance->data.func.ret_type = parser_specialize_type(p, function->data.func.ret_type);
     instance->data.func.args = NULL;
     ASTNode **tail = &instance->data.func.args;
@@ -182,6 +212,7 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
     ParserBody *body = arena_alloc(p->arena, sizeof(*body));
     *body = *original;
     body->concretes = arguments;
+    body->specialization_depth = p->specialization_depth;
     instance->data.func.body_tokens = body;
     PARSER_GROW(p, function_instances, p->function_instance_count + 1);
     p->function_instances[p->function_instance_count++] = (ParserFunctionInstance){function, instance, arguments};
@@ -210,14 +241,15 @@ void parser_materialize_body(Parser *p, ASTNode *function) {
     p->type_parameters = body->parameters;
     p->type_bindings = body->concretes;
     p->type_parameter_count = body->parameter_count;
+    p->value_parameters = body->value_parameters;
+    p->specialization_depth = body->specialization_depth;
     p->generic_self = body->generic_struct;
     p->concrete_self = body->instance_struct;
     for (ASTNode *arg = function->data.func.args; arg; arg = arg->next) {
         PARSER_GROW(p, decls, p->decl_count + 1);
         p->decls[p->decl_count++] = (ParserDeclaration){arg->data.var_decl.name, arg};
     }
-    if (function->data.func.spec_body_expr) return;
-    function->data.func.body = parser_block(p);
+    if (!function->data.func.spec_body_expr) function->data.func.body = parser_block(p);
     end_replay(p, saved);
 }
 
@@ -284,4 +316,89 @@ void parser_materialize_program(Parser *p, ASTNode *program) {
             p->decl_count = saved;
         }
     }
+}
+
+static int symbolic_scalar(const Type *type) {
+    return type && !type->is_secret && !type->refinement_name &&
+        (type->kind == TYPE_BOOL || (type->kind >= TYPE_I8 && type->kind <= TYPE_U64)) &&
+        !type->is_math_int && !type->borrowed;
+}
+
+/* Within this subset replacing a u64 constant with a u64 argument leaves
+ * the runtime expression and its checked conversions unchanged. */
+static int symbolic_return_body(const ParserBody *body, const ASTNode *parameters) {
+    if (!body || body->current.type != TOK_LBRACE) return 0;
+    Lexer look = body->lexer;
+    if (lexer_next(&look).type != TOK_RETURN) return 0;
+    for (Token token = lexer_next(&look); token.type != TOK_SEMICOLON; token = lexer_next(&look)) {
+        switch (token.type) {
+        case TOK_IDENTIFIER: {
+            const ASTNode *param = parameters;
+            while (param && strcmp(param->data.var_decl.name, token.text)) param = param->next;
+            if (!param || lexer_peek(&look).type == TOK_LPAREN) return 0;
+            break;
+        }
+        case TOK_INT_LIT: case TOK_TRUE: case TOK_FALSE:
+        case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH: case TOK_PERCENT:
+        case TOK_ISEQ: case TOK_NOTEQ: case TOK_LANGLE: case TOK_RANGLE: case TOK_LEQ: case TOK_REQ:
+        case TOK_ANDAND: case TOK_OROR: case TOK_BANG:
+        case TOK_LPAREN: case TOK_RPAREN:
+            break;
+        default:
+            return 0;
+        }
+    }
+    return lexer_next(&look).type == TOK_RBRACE;
+}
+
+ASTNode *parser_generic_proof_function(Parser *p, const ASTNode *function) {
+    int count = function->data.func.type_param_count;
+    if (function->data.func.value_parameters != ((1u << count) - 1) ||
+        !symbolic_scalar(function->data.func.ret_type) || function->data.func.is_draft ||
+        function->data.func.is_unsafe || function->data.func.is_spec_fn ||
+        function->data.func.is_proof_fn || function->data.func.has_explicit_from ||
+        function->data.func.holds_dep_count || function->data.func.decreases_expr) return NULL;
+    ASTNode *proof = arena_alloc(p->arena, sizeof(*proof));
+    *proof = *function;
+    proof->next = NULL;
+    proof->data.func.is_total = 1;
+    proof->data.func.is_no_abort = 1;
+    proof->data.func.type_param_count = 0;
+    proof->data.func.value_parameters = 0;
+    ASTNode **tail = &proof->data.func.args;
+    for (const ASTNode *arg = function->data.func.args; arg; arg = arg->next) {
+        if (!symbolic_scalar(arg->data_type) || arg->data.var_decl.access_mode) return NULL;
+        ASTNode *copy = arena_alloc(p->arena, sizeof(*copy));
+        *copy = *arg;
+        copy->next = NULL;
+        *tail = copy;
+        tail = &copy->next;
+    }
+    for (int i = 0; i < count; ++i) {
+        ASTNode *arg = arena_alloc(p->arena, sizeof(*arg));
+        Type *u64 = arena_alloc(p->arena, sizeof(*u64));
+        u64->kind = TYPE_U64;
+        arg->type = NODE_VAR_DECL;
+        arg->line = function->line;
+        arg->data_type = u64;
+        arg->data.var_decl.name = function->data.func.type_params[i];
+        *tail = arg;
+        tail = &arg->next;
+    }
+    for (const ValueConstraint *c = function->data.func.value_constraints; c; c = c->next) {
+        if (!c->right || c->left->kind > VALUE_PARAMETER || c->right->kind > VALUE_PARAMETER)
+            return NULL;
+        const char *expr = parser_qualified_name(p, c->left->key, " ",
+            parser_qualified_name(p, c->operator, " ", c->right->key));
+        proof->data.func.requires_expr = parser_conjoin_expr(p->arena, proof->data.func.requires_expr, expr);
+    }
+    const ParserBody *source = function->data.func.body_tokens;
+    if (!symbolic_return_body(source, proof->data.func.args)) return NULL;
+    ParserBody *body = arena_alloc(p->arena, sizeof(*body));
+    *body = *source;
+    body->parameter_count = 0;
+    body->value_parameters = 0;
+    proof->data.func.body_tokens = body;
+    parser_materialize_body(p, proof);
+    return p->had_error ? NULL : proof;
 }

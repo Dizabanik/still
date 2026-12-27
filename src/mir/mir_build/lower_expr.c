@@ -1597,9 +1597,42 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return dst;
         }
+        if (cname && !strcmp(cname, "prefix") && !mir_find_func(ctx->mod, cname)) {
+            ASTNode *argument = n->data.call.args;
+            const MirType *ref = expected_ty && expected_ty->kind == MIR_TY_OPTION ? expected_ty->inner : NULL;
+            const MirType *array = ref && ref->kind == MIR_TY_VIEW_REF && ref->access == MIR_ORIGIN_READ ? ref->inner : NULL;
+            if (!argument || argument->next || !array || array->kind != MIR_TY_ARRAY) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "prefix(slice) needs the expected type option<ref<[N]T>>");
+                return MIR_NO_LOCAL;
+            }
+            MirPath path;
+            if (!lower_path(ctx, argument, &path)) {
+                uint32_t source = lower_expr(ctx, argument);
+                if (source == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                path = mir_path_local(source);
+            }
+            const MirType *source = mir_path_type(ctx, &path);
+            if (!source || source->kind != MIR_TY_VIEW_SLICE || !mir_types_equal(source->inner, array->inner)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "prefix needs a slice with the fixed array's element type");
+                return MIR_NO_LOCAL;
+            }
+            uint32_t dst = new_temp(ctx, expected_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_READ, .line = line, .dst_local = dst,
+                .has_src_path = 1, .src_path = path
+            });
+            return dst;
+        }
         /* try(expr): propagate Err/None to enclosing Result/Option function, else unwrap Ok/Some */
         if (cname && !strcmp(cname, "try") && n->data.call.args && !n->data.call.args->next) {
-            uint32_t v = lower_expr(ctx, n->data.call.args);
+            ASTNode *argument = n->data.call.args;
+            ASTNode *callee = argument->type == NODE_CALL ? argument->data.call.callee : NULL;
+            MirType *hint = expected_ty && callee && callee->type == NODE_VAR_REF &&
+                !strcmp(callee->data.var_ref.name, "prefix") && !mir_find_func(ctx->mod, "prefix")
+                ? mir_type_option(ctx->mod, expected_ty) : NULL;
+            uint32_t v = lower_expr_as(ctx, argument, hint);
             if (v == MIR_NO_LOCAL) return MIR_NO_LOCAL;
             MirType *vt = ctx->fn->locals[v].type;
             if (!vt || (vt->kind != MIR_TY_RESULT && vt->kind != MIR_TY_OPTION)) {

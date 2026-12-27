@@ -288,8 +288,8 @@ static int parse_loop_contract_exprs(Arena *arena, const MirModule *mod, const M
     lp->lvars = lvars;
     lp->lvar_local_ids = lids;
     lp->lvar_cnt = lcnt;
-    lp->inv_expr = hb->loop_invariant_expr ? hb->loop_invariant_expr : "true";
-    lp->dec_expr = hb->loop_decreases_expr;
+    if (!lp->inv_expr) lp->inv_expr = hb->loop_invariant_expr ? hb->loop_invariant_expr : "true";
+    if (!lp->dec_expr) lp->dec_expr = hb->loop_decreases_expr;
 
     int esc = 0;
     if (!dx_parse_and_check(arena, mod, lp->inv_expr, lvars, lcnt, 0, 0, 1,
@@ -316,7 +316,7 @@ static int parse_loop_contract_exprs(Arena *arena, const MirModule *mod, const M
 /* Returns: 1 = OK, 0 = unsupported/irreducible loop, -1 = invalid @invariant/@decreases expr. */
 int detect_natural_loops(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                 int check_total, int allow_unmodeled_loops,
-                                NaturalLoop **loops_out, uint32_t *loop_cnt_out,
+                                int refine, int *can_refine, NaturalLoop **loops_out, uint32_t *loop_cnt_out,
                                 char *err_buf, size_t err_cap) {
     *loops_out = NULL;
     *loop_cnt_out = 0;
@@ -462,7 +462,7 @@ int detect_natural_loops(Arena *arena, const MirModule *mod, const MirFunc *fn,
             }
         }
 
-        /* Classify loop: (1) explicit @invariant/@decreases, (2) canonical counted `for`, (3) unmodeled caller. */
+        const char *additional_candidate = NULL;
         if (fn->blocks[h].loop_invariant_expr || fn->blocks[h].loop_decreases_expr) {
             lp->kind = LOOP_ANNOTATED;
             lp->is_canon_total_ok = try_classify_canonical_for(fn, lp, be_srcs, be_cnt);
@@ -470,6 +470,22 @@ int detect_natural_loops(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 return -1;
         } else if (try_classify_canonical_for(fn, lp, be_srcs, be_cnt)) {
             lp->kind = LOOP_CANONICAL;
+        } else if (mir_infer_counted_loop(arena, fn, h, lp->in_loop, &lp->inv_expr, &lp->dec_expr) ||
+                   mir_infer_interval_loop(arena, fn, h, lp->in_loop, &lp->inv_expr, &lp->dec_expr,
+                                           &additional_candidate)) {
+            lp->kind = LOOP_ANNOTATED;
+            if (!additional_candidate)
+                additional_candidate = mir_loop_prefix_candidate(arena, fn, h, lp->in_loop);
+            if (additional_candidate) {
+                *can_refine = 1;
+                if (refine)
+                    lp->inv_expr = fmt_arena(arena, "(%s) && (%s)", lp->inv_expr, additional_candidate);
+            }
+            if (mod->explain_facts)
+                fprintf(stderr, "loop candidates in %s bb%u: invariant %s, decreases %s\n",
+                        fn->name, h, lp->inv_expr, lp->dec_expr);
+            if (!parse_loop_contract_exprs(arena, mod, fn, lp, check_total, err_buf, err_cap))
+                return -1;
         } else if (allow_unmodeled_loops) {
             lp->kind = LOOP_UNMODELED_CALLER;
         } else {

@@ -42,7 +42,9 @@ src/frontend/parser/statements.c
 src/frontend/parser/storage.c
 src/frontend/parser/torch_parse.c
 src/frontend/parser/types.c
+src/frontend/parser/value_parameters.c
 src/frontend/types.c
+src/mir/loop_candidates.c
 src/mir/mir_build/call_helpers.c
 src/mir/mir_build/globals_and_funcs.c
 src/mir/mir_build/lower_expr.c

@@ -120,7 +120,8 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     const MirType *base = fn->locals[root].type;
                     const MirType *source = mir_resolve_path_type(m, fn, &in->src_path);
                     const MirType *dst = fn->locals[in->dst_local].type;
-                    int option_payload = in->op == MIR_OP_LOAN_READ && dst && dst->kind == MIR_TY_OPTION;
+                    int option_payload = in->op == MIR_OP_LOAN_READ && dst && dst->kind == MIR_TY_OPTION &&
+                        source && source->kind == MIR_TY_OPTION;
                     if (option_payload || !carried.count || (!env->ref_origin[root].count &&
                         ((base && base->kind == MIR_TY_VEC) || (source && source->kind == MIR_TY_VEC)))) {
                         MirOrigin o = {

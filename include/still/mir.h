@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 24u
+#define WKY_MIR_CHECKER_VERSION 25u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -604,6 +604,20 @@ typedef struct WkyFuncEvidence {
     WkyPropStatus asm_gate;
 } WkyFuncEvidence;
 
+typedef struct MirGenericFunction {
+    const char *name, *file;
+    uint32_t line;
+    unsigned parameter_count, value_parameters;
+    const char *parameters[8];
+    const struct ValueConstraint *value_constraints;
+    int is_pub;
+    int is_library;
+    uint32_t instance_count;
+    int proved_all;
+    char proof_digest[65];
+    struct MirGenericFunction *next;
+} MirGenericFunction;
+
 struct MirFunc {
     const char *name;
     const char *file;
@@ -661,6 +675,8 @@ struct MirFunc {
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */
     const char *target_feature; /* @target("avx2"|"avx512f"|"neon"|"sse4.2") */
     int is_kernel;              /* @kernel scalar function fused over tensors */
+    const MirGenericFunction *generic_template;
+    uint64_t generic_values[8];
     /* Per-function inferred/verified facts for diagnostics */
     struct MirFunc *next;
 };
@@ -740,6 +756,7 @@ struct MirModule {
     uint32_t refinement_count;
     MirFunc *funcs;
     uint32_t func_count;
+    MirGenericFunction *generic_functions;
     uint32_t generic_func_template_count;
     uint32_t generic_struct_template_count;
     uint32_t next_type_id;
@@ -824,6 +841,13 @@ int mir_type_is_shared(const MirModule *m, const MirType *t);
 int mir_type_is_send(const MirModule *m, const MirType *t);
 int mir_type_is_copy(const MirModule *m, const MirType *t);
 int mir_type_contains_owner(const MirModule *m, const MirType *t);
+int mir_has_incomplete_generic_coverage(const MirModule *module);
+int mir_infer_counted_loop(Arena *, const MirFunc *, uint32_t header, const unsigned char *in_loop,
+                           const char **invariant, const char **decreases);
+int mir_infer_interval_loop(Arena *, const MirFunc *, uint32_t header, const unsigned char *in_loop,
+                             const char **invariant, const char **decreases, const char **refinement);
+const char *mir_loop_prefix_candidate(Arena *, const MirFunc *, uint32_t header,
+                                      const unsigned char *in_loop);
 int mir_types_equal(const MirType *a, const MirType *b);
 const char *mir_type_kind_name(MirTypeKind kind);
 const char *wky_prop_status_str(WkyPropStatus status);

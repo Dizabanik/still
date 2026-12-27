@@ -785,6 +785,31 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                         result = LLVMBuildInsertValue(cg->builder, result, tag, 0, "with_tag");
                         result = LLVMBuildInsertValue(cg->builder, result, borrowed, 1, "with_borrow");
                         LLVMBuildStore(cg->builder, result, slots[in->dst_local]);
+                    } else if (in->op == MIR_OP_LOAN_READ && sty && sty->kind == MIR_TY_VIEW_SLICE &&
+                               dmt && dmt->kind == MIR_TY_OPTION) {
+                        LLVMTypeRef slice_ty = wky_cg_slice_type(cg);
+                        LLVMTypeRef opt_ty = wky_cg_lower_type(cg, dmt);
+                        LLVMValueRef slice = LLVMBuildLoad2(cg->builder, slice_ty, src_addr, "prefix_slice");
+                        LLVMValueRef pointer = LLVMBuildExtractValue(cg->builder, slice, 0, "prefix_data");
+                        LLVMValueRef length = LLVMBuildExtractValue(cg->builder, slice, 1, "prefix_len");
+                        const MirType *array = dmt->inner->inner;
+                        LLVMValueRef tag = LLVMBuildICmp(cg->builder, LLVMIntUGE, length,
+                            LLVMConstInt(cg->i64_ty, array->array_len, 0), "prefix_present");
+                        LLVMValueRef fallback = LLVMConstNull(cg->ptr_ty);
+                        if (!array->array_len) {
+                            LLVMTypeRef zero = wky_cg_lower_type(cg, array);
+                            LLVMValueRef storage = LLVMAddGlobal(cg->mod, zero, "wky_empty_prefix");
+                            LLVMSetLinkage(storage, LLVMPrivateLinkage);
+                            LLVMSetGlobalConstant(storage, 1);
+                            LLVMSetInitializer(storage, LLVMConstNull(zero));
+                            pointer = LLVMBuildSelect(cg->builder,
+                                LLVMBuildIsNull(cg->builder, pointer, "prefix_empty"), storage, pointer, "prefix_nonnull");
+                        }
+                        LLVMValueRef borrowed = LLVMBuildSelect(cg->builder, tag, pointer, fallback, "prefix_borrow");
+                        LLVMValueRef result = LLVMConstNull(opt_ty);
+                        result = LLVMBuildInsertValue(cg->builder, result, tag, 0, "with_tag");
+                        result = LLVMBuildInsertValue(cg->builder, result, borrowed, 1, "with_borrow");
+                        LLVMBuildStore(cg->builder, result, slots[in->dst_local]);
                     } else if (fn->locals[in->dst_local].is_ref_slot) {
                         if (sty && sty->kind == MIR_TY_RAW_PTR && (!dmt || dmt->kind != MIR_TY_RAW_PTR)) {
                             LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, src_addr, "entry_p");

@@ -141,6 +141,13 @@ int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
                 snprintf(err_buf, err_cap, "malformed drop_inputs clause");
                 ok = 0;
             }
+        } else if (!strcmp(key, "drop_instances")) {
+            if (out->drop_instances_expr ||
+                !parse_lambda_or_expr(arena, val, out->instance_params,
+                                      &out->instance_param_count, &out->drop_instances_expr)) {
+                snprintf(err_buf, err_cap, "malformed or duplicate drop_instances clause");
+                ok = 0;
+            }
         } else if (!strcmp(key, "relax_outputs")) {
             if (!parse_lambda_or_expr(arena, val, out->relax_params, &out->relax_param_count, &out->relax_expr)) {
                 snprintf(err_buf, err_cap, "malformed relax_outputs clause");
@@ -561,6 +568,186 @@ static int build_param_vars(const MirFunc *fn, int use_math_int,
     return 1;
 }
 
+static const MirGenericFunction *find_generic(const MirModule *mod, const char *name) {
+    for (const MirGenericFunction *g = mod->generic_functions; g; g = g->next)
+        if (!strcmp(g->name, name)) return g;
+    return NULL;
+}
+
+static int same_value_domain(const ValueConstraint *a, const ValueConstraint *b) {
+    while (a && b) {
+        if (strcmp(a->operator, b->operator) || strcmp(a->left->key, b->left->key) ||
+            !!a->right != !!b->right || (a->right && strcmp(a->right->key, b->right->key))) return 0;
+        a = a->next;
+        b = b->next;
+    }
+    return !a && !b;
+}
+
+/* Return the numbered SMT term for this value. Publish a second term
+ * for its definedness so wraparound cannot widen a generic domain. */
+static unsigned emit_value_term(FILE *smt, const ValueExpr *expr, unsigned *sequence) {
+    unsigned left = 0, right = 0;
+    const char *op = NULL;
+    switch (expr->kind) {
+    case VALUE_LITERAL: case VALUE_PARAMETER: break;
+    case VALUE_ADD: op = "bvadd"; break;
+    case VALUE_SUB: op = "bvsub"; break;
+    case VALUE_MUL: op = "bvmul"; break;
+    case VALUE_DIV: op = "bvudiv"; break;
+    case VALUE_REM: op = "bvurem"; break;
+    default: return 0;
+    }
+    if (op) {
+        left = emit_value_term(smt, expr->left, sequence);
+        right = emit_value_term(smt, expr->right, sequence);
+        if (!left || !right) return 0;
+    }
+    unsigned term = ++*sequence;
+    fprintf(smt, "(define-fun cv%u () (_ BitVec 64) ", term);
+    if (op) fprintf(smt, "(%s cv%u cv%u)", op, left, right);
+    else if (expr->kind == VALUE_PARAMETER) fprintf(smt, "v_%s", expr->key);
+    else fprintf(smt, "(_ bv%llu 64)", (unsigned long long)expr->value);
+    fprintf(smt, ")\n(define-fun cd%u () Bool ", term);
+    if (!op) {
+        fputs("true)\n", smt);
+        return term;
+    }
+    fprintf(smt, "(and cd%u cd%u ", left, right);
+    switch (expr->kind) {
+    case VALUE_ADD: fprintf(smt, "(bvuge cv%u cv%u)", term, left); break;
+    case VALUE_SUB: fprintf(smt, "(bvuge cv%u cv%u)", left, right); break;
+    case VALUE_MUL:
+        fprintf(smt, "(= ((_ extract 127 64) (bvmul ((_ zero_extend 64) cv%u) ((_ zero_extend 64) cv%u))) (_ bv0 64))",
+                left, right);
+        break;
+    default: fprintf(smt, "(not (= cv%u (_ bv0 64)))", right); break;
+    }
+    fputs("))\n", smt);
+    return term;
+}
+
+static unsigned emit_value_domain(FILE *smt, const ValueConstraint *constraints, unsigned *sequence) {
+    if (!constraints) {
+        unsigned id = ++*sequence;
+        fprintf(smt, "(define-fun domain%u () Bool true)\n", id);
+        return id;
+    }
+    unsigned previous = emit_value_domain(smt, constraints->next, sequence);
+    unsigned left = emit_value_term(smt, constraints->left, sequence);
+    unsigned right = constraints->right ? emit_value_term(smt, constraints->right, sequence) : 0;
+    if (!previous || !left || (constraints->right && !right)) return 0;
+    unsigned id = ++*sequence;
+    fprintf(smt, "(define-fun domain%u () Bool (and domain%u cd%u ", id, previous, left);
+    const char *op = constraints->operator;
+    if (!right) {
+        fprintf(smt, "(not (= cv%u (_ bv0 64))) (= (bvand cv%u (bvsub cv%u (_ bv1 64))) (_ bv0 64))",
+                left, left, left);
+    } else {
+        const char *relation = !strcmp(op, "==") ? "=" : !strcmp(op, "!=") ? "distinct" :
+            !strcmp(op, "<") ? "bvult" : !strcmp(op, "<=") ? "bvule" : !strcmp(op, ">") ? "bvugt" : "bvuge";
+        fprintf(smt, "cd%u (%s cv%u cv%u)", right, relation, left, right);
+    }
+    fputs("))\n", smt);
+    return id;
+}
+
+int wky_generic_domain_satisfiable(const ValueConstraint *domain,
+                                   char *const *parameters, unsigned count, unsigned value_mask,
+                                   char *err, size_t err_cap) {
+    char *text = NULL;
+    size_t size = 0;
+    FILE *smt = open_memstream(&text, &size);
+    if (!smt) return -2;
+    fputs("(set-logic QF_BV)\n", smt);
+    for (unsigned i = 0; i < count; ++i)
+        if (value_mask & (1u << i))
+            fprintf(smt, "(declare-const v_%s (_ BitVec 64))\n", parameters[i]);
+    unsigned sequence = 0;
+    unsigned expression = emit_value_domain(smt, domain, &sequence);
+    if (expression) fprintf(smt, "(assert domain%u)\n(check-sat)\n", expression);
+    fclose(smt);
+    WkyZ3Status result = expression ? wky_z3_check_smt(text, NULL, 0, err, err_cap) : WKY_Z3_ERROR;
+    free(text);
+    return !expression ? -1 : result == WKY_Z3_UNSAT ? 0 : result == WKY_Z3_SAT ? 1 : -2;
+}
+
+static WkyDeltaStatus check_generic_domain(Arena *arena, const MirModule *mod,
+                                          const MirGenericFunction *old, const MirGenericFunction *new,
+                                          const WkyDeltaSpec *delta, const MirFunc *concrete,
+                                          char *err, size_t err_cap) {
+    DxVar vars[8] = {0};
+    uint32_t count = 0;
+    for (unsigned i = 0; i < old->parameter_count; ++i) {
+        if (!(old->value_parameters & (1u << i))) continue;
+        vars[count++] = (DxVar){.name = old->parameters[i], .sort = {.kind = DX_SORT_BV, .width = 64}};
+    }
+    if (!concrete && (!delta || !delta->drop_instances_expr) &&
+        same_value_domain(old->value_constraints, new->value_constraints)) return WKY_DELTA_OK;
+
+    const char *claim = delta && delta->drop_instances_expr ? delta->drop_instances_expr : "false";
+    if (delta && delta->instance_param_count) {
+        if (delta->instance_param_count != count) {
+            snprintf(err, err_cap, "drop_instances must bind the compile-time value parameters of '%s'", old->name);
+            return WKY_DELTA_REJECTED;
+        }
+        for (uint32_t i = 0; i < count; ++i)
+            if (strcmp(vars[i].name, delta->instance_params[i])) {
+                snprintf(err, err_cap, "drop_instances parameter %u must be named '%s'", i + 1, vars[i].name);
+                return WKY_DELTA_REJECTED;
+            }
+    }
+    DxNode *claimed = NULL;
+    int escalation = 0;
+    if (!concrete && !dx_parse_and_check(arena, mod, claim, vars, count, 0, 0, 1,
+                                       &claimed, NULL, &escalation, err, err_cap))
+        return WKY_DELTA_REJECTED;
+
+    char *text = NULL;
+    size_t size = 0;
+    FILE *smt = open_memstream(&text, &size);
+    if (!smt) return WKY_DELTA_SOLVER_ERROR;
+    fputs("(set-logic QF_BV)\n", smt);
+    emit_var_decls(smt, vars, count, "v_");
+    unsigned sequence = 0;
+    unsigned before = emit_value_domain(smt, old->value_constraints, &sequence);
+    unsigned after = emit_value_domain(smt, new->value_constraints, &sequence);
+    if (!before || !after) {
+        fclose(smt);
+        free(text);
+        snprintf(err, err_cap, "the value domain of '%s' depends on type layout or associated constants", old->name);
+        return WKY_DELTA_ESCALATE_AUDIT;
+    }
+    if (concrete) {
+        for (unsigned i = 0; i < old->parameter_count; ++i)
+            if (old->value_parameters & (1u << i))
+                fprintf(smt, "(assert (= v_%s (_ bv%llu 64)))\n", old->parameters[i],
+                        (unsigned long long)concrete->generic_values[i]);
+        fprintf(smt, "(assert (not (and domain%u (not domain%u))))\n", before, after);
+    } else {
+        fprintf(smt, "(assert (and domain%u (not (= (not domain%u) ", before, after);
+        dx_emit_smt(smt, claimed, "v_", NULL, 0);
+        fputs("))))\n", smt);
+    }
+    fputs("(check-sat)\n", smt);
+    fclose(smt);
+    WkyDeltaStatus status;
+    if (mod->strict_cert) {
+        WkyAletheReport report;
+        WkyAletheStatus result = wky_cvc5_cpc_prove_and_check(arena, text, NULL, 1, &report, err, err_cap);
+        status = result == WKY_ALETHE_OK ? WKY_DELTA_OK :
+            result == WKY_ALETHE_SAT ? WKY_DELTA_REJECTED : WKY_DELTA_SOLVER_ERROR;
+    } else {
+        WkyZ3Status result = wky_z3_check_smt(text, NULL, 0, err, err_cap);
+        status = result == WKY_Z3_UNSAT ? WKY_DELTA_OK :
+            result == WKY_Z3_SAT ? WKY_DELTA_REJECTED : WKY_DELTA_SOLVER_ERROR;
+    }
+    free(text);
+    if (status == WKY_DELTA_REJECTED)
+        snprintf(err, err_cap, "drop_instances for '%s' does not exactly describe the removed value arguments", old->name);
+    return status;
+}
+
 WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        const char *anchor_label,
                                        const MirModule *anchor_mod,
@@ -568,10 +755,42 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        const WkyDeltaSpec *delta,
                                        FILE *card_out,
                                        char *err_buf, size_t err_cap) {
+    int matched_instance_delta = 0;
+    for (const MirGenericFunction *old = anchor_mod->generic_functions; old; old = old->next) {
+        if (!old->is_pub || !old->value_parameters || old->is_library) continue;
+        const MirGenericFunction *new = find_generic(new_mod, old->name);
+        if (!new || !new->is_pub || old->parameter_count != new->parameter_count ||
+            old->value_parameters != new->value_parameters) {
+            snprintf(err_buf, err_cap, "[%s] public value generic '%s' was removed or changed its parameters",
+                     anchor_label, old->name);
+            return WKY_DELTA_REJECTED;
+        }
+        for (unsigned i = 0; i < old->parameter_count; ++i) {
+            if (!(old->value_parameters & (1u << i)) || !strcmp(old->parameters[i], new->parameters[i])) continue;
+            snprintf(err_buf, err_cap, "[%s] value parameter '%s' was renamed in '%s'",
+                     anchor_label, old->parameters[i], old->name);
+            return WKY_DELTA_REJECTED;
+        }
+        const WkyDeltaSpec *claim = delta && delta->drop_instances_expr &&
+            (!delta->func_name || !strcmp(delta->func_name, old->name)) ? delta : NULL;
+        if (claim) matched_instance_delta = 1;
+        WkyDeltaStatus status = check_generic_domain(arena, new_mod, old, new, claim, NULL, err_buf, err_cap);
+        if (status != WKY_DELTA_OK) return status;
+    }
+    if (delta && delta->drop_instances_expr && !matched_instance_delta) {
+        snprintf(err_buf, err_cap, "drop_instances targets no public value generic");
+        return WKY_DELTA_REJECTED;
+    }
     for (const MirFunc *old_f = anchor_mod->funcs; old_f; old_f = old_f->next) {
         if (!old_f->is_pub && !old_f->assurance.is_boundary && !old_f->assurance.has_lemma_version) continue;
         const MirFunc *new_f = mir_find_func(new_mod, old_f->name);
         if (!new_f) {
+            const MirGenericFunction *old = old_f->generic_template;
+            if (old && !old->is_library && old->value_parameters) {
+                const MirGenericFunction *new = find_generic(new_mod, old->name);
+                if (new && check_generic_domain(arena, new_mod, old, new, NULL, old_f, err_buf, err_cap) == WKY_DELTA_OK)
+                    continue;
+            }
             snprintf(err_buf, err_cap, "[%s] exported boundary/lemma '%s' was removed", anchor_label, old_f->name);
             return WKY_DELTA_REJECTED;
         }

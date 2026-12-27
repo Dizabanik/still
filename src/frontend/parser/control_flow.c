@@ -107,8 +107,8 @@ ASTNode *parser_while_statement(Parser *p) {
 		loop->type = NODE_WHILE;
 		loop->data.while_stmt.cond = cond;
 		loop->data.while_stmt.body = body;
-		loop->data.while_stmt.invariant_expr = inv_expr;
-		loop->data.while_stmt.decreases_expr = dec_expr;
+		loop->data.while_stmt.invariant_expr = parser_specialize_contract(p, inv_expr);
+		loop->data.while_stmt.decreases_expr = parser_specialize_contract(p, dec_expr);
 		return loop;
 	}
 
@@ -357,8 +357,8 @@ ASTNode *parser_for_statement(Parser *p) {
 				loop->data.for_stmt.cond = cond;
 				loop->data.for_stmt.step = step;
 				loop->data.for_stmt.body = body;
-				loop->data.for_stmt.invariant_expr = inv_expr;
-				loop->data.for_stmt.decreases_expr = dec_expr;
+				loop->data.for_stmt.invariant_expr = parser_specialize_contract(p, inv_expr);
+				loop->data.for_stmt.decreases_expr = parser_specialize_contract(p, dec_expr);
 				return loop;
 			} else {
 				ASTNode *batch = arena_alloc(p->arena, sizeof(ASTNode));
@@ -403,8 +403,8 @@ ASTNode *parser_for_statement(Parser *p) {
 		loop->data.for_stmt.cond = cond;
 		loop->data.for_stmt.step = step;
 		loop->data.for_stmt.body = body;
-		loop->data.for_stmt.invariant_expr = inv_expr;
-		loop->data.for_stmt.decreases_expr = dec_expr;
+		loop->data.for_stmt.invariant_expr = parser_specialize_contract(p, inv_expr);
+		loop->data.for_stmt.decreases_expr = parser_specialize_contract(p, dec_expr);
 		return loop;
 	}
 

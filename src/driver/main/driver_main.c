@@ -726,8 +726,22 @@ int main(int argc, char **argv) {
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 	mir->verify_all = verify_all;
 	mir->explain_facts = explain_facts;
-	mir->generic_func_template_count = (uint32_t)p.generic_function_count;
-	mir->generic_struct_template_count = (uint32_t)p.generic_struct_count;
+	load_generic_metadata(&a, mir, &p);
+    if (!draft_mode && !diags.count && !verify_generic_templates(&a, mir, &p)) {
+        free(expanded);
+        arena_free(&a);
+        return 1;
+    }
+    if (release_mode) {
+        for (const MirGenericFunction *generic = mir->generic_functions; generic; generic = generic->next) {
+            if (!generic->is_pub || generic->is_library || generic->proved_all) continue;
+            fprintf(stderr, "%s:%u: release requires proof for all instances of public generic '%s'\n",
+                    generic->file, generic->line, generic->name);
+            free(expanded);
+            arena_free(&a);
+            return 1;
+        }
+    }
 	int ok = need_verify ? mir_verify_module(mir, &diags) : (diags.count == 0);
 	if (emit_mir) {
 		char hash[65];

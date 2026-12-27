@@ -15,7 +15,7 @@ static int is_fn_clause_kw(const char *s) {
 	       !strcmp(s, "ensures_ok") || !strcmp(s, "ensures_err") ||
 	       !strcmp(s, "decreases") || !strcmp(s, "uses") ||
 	       !strcmp(s, "may_diverge") || !strcmp(s, "from") ||
-	       !strcmp(s, "holds") || !strcmp(s, "ok") || !strcmp(s, "err");
+	       !strcmp(s, "holds") || !strcmp(s, "where") || !strcmp(s, "ok") || !strcmp(s, "err");
 }
 
 const char *parser_conjoin_expr(Arena *arena, const char *prev, const char *next) {
@@ -269,6 +269,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	unsigned attr_lock_level = 0;
 	unsigned long long attr_progress_shards = 0;
 	const char *attr_linearizable = NULL, *attr_shard_struct = NULL;
+	int attr_generic_proof = 0;
 	int attr_certified_binary = 0, attr_asm_verified = 0, attr_kernel = 0;
 	const char *attr_asm_arch = NULL, *attr_asm_hex = NULL;
 	const char *attr_target_feature = NULL;
@@ -292,6 +293,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		else if (!strcmp(p->cur.text,"deterministic")) attr_det=1;
 		else if (!strcmp(p->cur.text,"nondeterministic")) attr_nondet=1;
 		else if (!strcmp(p->cur.text,"no_abort")) attr_no_abort=1;
+		else if (!strcmp(p->cur.text,"verify_generic")) attr_generic_proof=1;
 		else if (!strcmp(p->cur.text,"fallible_alloc")) attr_fallible_alloc=1;
 		else if (!strcmp(p->cur.text,"abort_on_oom")) attr_abort_on_oom=1;
 		else if (!strcmp(p->cur.text,"strong_fault_rollback")) attr_strong_rb=1;
@@ -500,28 +502,13 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 
     char **parameters = NULL;
     int parameter_count = 0;
+    unsigned value_parameters = 0;
     if (!prefix && p->cur.type == TOK_LANGLE) {
-        parser_advance(p);
         parameters = arena_alloc(p->arena, 8 * sizeof(*parameters));
-        do {
-            if (p->cur.type == TOK_COMMA) parser_advance(p);
-            if (parameter_count == 8) {
-                parser_report_error_code(p, STILL_E_ARITY, "generic functions support up to eight type parameters");
-                break;
-            }
-            if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "comptime")) {
-                parser_advance(p);
-                (void)parser_type(p);
-            }
-            char *name = p->cur.text;
-            parser_consume(p, TOK_IDENTIFIER, "Expected generic type parameter");
-            for (int i = 0; i < parameter_count; ++i)
-                if (!strcmp(parameters[i], name)) parser_report_error_code(p, STILL_E_SCOPE, "duplicate type parameter '%s'", name);
-            parameters[parameter_count++] = name;
-        } while (!p->had_error && p->cur.type == TOK_COMMA);
-        parser_consume_type_end(p);
+        parameter_count = parser_generic_parameters(p, parameters, &value_parameters, "generic functions support up to eight type parameters");
         p->type_parameters = parameters;
         p->type_parameter_count = parameter_count;
+        p->value_parameters = value_parameters;
     }
 
 	int is_drip = (p->cur.type == TOK_DRIP);
@@ -737,6 +724,11 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 
 	parser_consume(p, TOK_RPAREN, "Expected ')'");
 
+    for (ASTNode *arg = args_head; arg && !p->had_error; arg = arg->next) {
+        if (parser_is_value_parameter(p, arg->data.var_decl.name))
+            parser_report_error_code(p, STILL_E_SCOPE, "parameter '%s' shadows a compile-time value", arg->data.var_decl.name);
+    }
+
 	if (!ret_type) {
 		if (p->cur.type == TOK_ARROW) {
 			parser_advance(p);
@@ -797,9 +789,14 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		}
 	}
 
+    ValueConstraint *value_constraints = NULL;
+    TypeRequirement *requirements = parameter_count ?
+        parser_type_requirements(p, parameters, parameter_count, &value_constraints) : NULL;
+
 	/* Phase 3.3: bare contextual contract clauses lowering to the exact same MirFunc fields. */
 	while (!p->had_error && p->cur.type == TOK_IDENTIFIER && is_fn_clause_kw(p->cur.text) &&
-	       strcmp(p->cur.text, "from") != 0 && strcmp(p->cur.text, "holds") != 0) {
+	       strcmp(p->cur.text, "from") != 0 && strcmp(p->cur.text, "holds") != 0 &&
+	       strcmp(p->cur.text, "where") != 0) {
 		const char *kw = p->cur.text;
 		parser_advance(p);
 		if (!strcmp(kw, "may_diverge")) {
@@ -856,7 +853,12 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		}
 	}
 
-    TypeRequirement *requirements = parameter_count ? parser_type_requirements(p, parameters, parameter_count) : NULL;
+    if (parameter_count && parser_keyword(p, "where")) {
+        if (requirements || value_constraints)
+            parser_report_error_code(p, STILL_E_TYPE, "duplicate generic where clause");
+        else requirements = parser_type_requirements(p, parameters, parameter_count, &value_constraints);
+    }
+    parser_validate_value_constraints(p, value_constraints, parameter_count);
 
 	if (!ret_type) { ret_type=arena_alloc(p->arena,sizeof(*ret_type)); ret_type->kind=TYPE_I32; }
 	ASTNode *fn_node = arena_alloc(p->arena, sizeof(ASTNode));
@@ -990,6 +992,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		*tail = &fn_node->next;
 		return;
 	}
+    if (attr_generic_proof && (!parameters || !value_parameters)) {
+        parser_report_error_code(p, STILL_E_TYPE, "@verify_generic requires compile-time value parameters");
+        return;
+    }
     if (parameters) {
         if (is_drip || attr_is_test) {
             parser_report_error_code(p, STILL_E_TYPE, "explicit generic functions cannot be coroutine or test entry points");
@@ -998,11 +1004,15 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
         fn_node->data.func.type_params = parameters;
         fn_node->data.func.type_param_count = parameter_count;
         fn_node->data.func.requirements = requirements;
+        fn_node->data.func.value_parameters = value_parameters;
+        fn_node->data.func.verify_generic = attr_generic_proof;
+        fn_node->data.func.value_constraints = value_constraints;
         parser_defer_body(p, fn_node);
         PARSER_GROW(p, generic_functions, p->generic_function_count + 1);
         p->generic_functions[p->generic_function_count++] = fn_node;
         p->type_parameters = NULL;
         p->type_parameter_count = 0;
+        p->value_parameters = 0;
         return;
     }
 

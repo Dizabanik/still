@@ -61,6 +61,8 @@ void emit_verify_diag_json_ex(const char *category, const char *outcome_category
 int link_object(const char *obj_path,const char *output,int lto,int profile,const char *target,
                        char **link_inputs,int link_input_count,char **link_flags,
                        int link_flag_count,int link_cxx,int shared);
+int verify_generic_templates(Arena *arena, MirModule *module, Parser *parser);
+void load_generic_metadata(Arena *arena, MirModule *module, const Parser *parser);
 MirModule *load_and_build_mir(Arena *a, const char *path, int strict_cert,
                                      const char *today_iso, MirDiagList *diags);
 const char *mir_diag_code_str(MirDiagCode code, const char *message);

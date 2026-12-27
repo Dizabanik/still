@@ -19,6 +19,9 @@ typedef struct WkyDeltaSpec {
     const char *drop_params[16];
     uint32_t drop_param_count;
     const char *drop_expr;
+    const char *instance_params[16];
+    uint32_t instance_param_count;
+    const char *drop_instances_expr;
     const char *relax_params[16];
     uint32_t relax_param_count;
     const char *relax_expr;
@@ -30,6 +33,11 @@ typedef struct WkyDeltaSpec {
     const char *project_expr;
     int use_math_int;
 } WkyDeltaSpec;
+
+/* 1: inhabited, 0: empty, -1: type-dependent, -2: solver failure. */
+int wky_generic_domain_satisfiable(const struct ValueConstraint *domain,
+                                   char *const *parameters, unsigned count, unsigned value_mask,
+                                   char *err, size_t err_cap);
 
 /* Parse an ephemeral `.wdelta` sidecar file. Returns 1 on success, 0 on error. */
 int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,

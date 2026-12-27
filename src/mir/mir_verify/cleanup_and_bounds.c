@@ -669,6 +669,13 @@ void check_type_defined(const MirModule *m, const MirType *t, uint32_t line,
                          "declare the enum or check spelling");
         }
         break;
+    case MIR_TY_ARRAY: {
+        uint64_t elem_bytes = mir_type_est_bytes(m, t->inner, 0);
+        if (elem_bytes && t->array_len > (uint64_t)INT64_MAX / elem_bytes)
+            mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, who, "fixed array storage size exceeds the supported size", NULL);
+        check_type_defined(m, t->inner, line, who, diags, depth + 1);
+        break;
+    }
     case MIR_TY_CALLBACK:
         check_type_defined(m, t->cb_ret, line, who, diags, depth + 1);
         for (uint32_t i = 0; i < t->cb_param_count; ++i)
@@ -748,13 +755,18 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK: return 8;
     case MIR_TY_VIEW_SLICE: return 16;
     case MIR_TY_VEC: return 24;
-    case MIR_TY_ARRAY: return t->array_len * mir_type_est_bytes(m, t->inner, depth + 1);
+    case MIR_TY_ARRAY: {
+        uint64_t elem_bytes = mir_type_est_bytes(m, t->inner, depth + 1);
+        uint64_t total;
+        return __builtin_mul_overflow(t->array_len, elem_bytes, &total) ? UINT64_MAX : total;
+    }
     case MIR_TY_STRUCT: {
         const MirStruct *s = t->name ? mir_find_struct(m, t->name) : NULL;
         if (!s || s->field_count == 0) return 8;
         uint64_t sum = 0;
         for (uint32_t i = 0; i < s->field_count; ++i)
-            sum += mir_type_est_bytes(m, s->fields[i].type, depth + 1);
+            if (__builtin_add_overflow(sum, mir_type_est_bytes(m, s->fields[i].type, depth + 1), &sum))
+                return UINT64_MAX;
         return sum ? sum : 8;
     }
     default: return 8;

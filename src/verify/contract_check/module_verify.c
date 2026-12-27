@@ -259,12 +259,27 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
 
         stats.cache_misses++;
         char proof_digest[65] = "";
+        int can_refine = 0;
         WkyContractStatus st = verify_func_body(arena, mod, fn, &cg, (int)fi,
-                                                eff_no_abort, eff_total,
+                                                eff_no_abort, eff_total, 0, &can_refine,
                                                 cand_proved, cand_proved_req,
                                                 &cand_depth_proved, inst_off,
                                                 &stats.obligations_checked,
                                                 proof_digest, diag_out, err_buf, err_cap);
+        if (st == WKY_CONTRACT_VIOLATED && can_refine) {
+            if (total_insts) {
+                memset(cand_proved, 0, total_insts);
+                memset(cand_proved_req, 0, total_insts);
+            }
+            cand_depth_proved = 0;
+            fn->ret_refinement_proved = 0;
+            proof_digest[0] = 0;
+            if (diag_out) memset(diag_out, 0, sizeof(*diag_out));
+            if (err_buf && err_cap) err_buf[0] = 0;
+            st = verify_func_body(arena, mod, fn, &cg, (int)fi, eff_no_abort, eff_total, 1, &can_refine,
+                                  cand_proved, cand_proved_req, &cand_depth_proved, inst_off,
+                                  &stats.obligations_checked, proof_digest, diag_out, err_buf, err_cap);
+        }
         if (st != WKY_CONTRACT_OK) {
             /* Fail-closed: clear any flags set on earlier functions in this module too. */
             for (MirFunc *rf = mod->funcs; rf; rf = rf->next) {
@@ -312,8 +327,7 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
     if (!out || !mod) return;
     uint32_t verified = 0, extern_cnt = 0, unverified = 0;
     uint32_t unsupported = 0, unresolved = 0, failed = 0;
-    int incomplete_generic = (mod->generic_func_template_count > 0 ||
-                              mod->generic_struct_template_count > 0);
+    int incomplete_generic = mir_has_incomplete_generic_coverage(mod);
     if (json) fputs("{\"type\":\"verify_inventory\",\"functions\":[", out);
     int first = 1;
     for (const MirFunc *fn = mod->funcs; fn; fn = fn->next) {
@@ -380,6 +394,11 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
             still_diag_json_string(out, status);
             fputs(",\"reason\":", out);
             still_diag_json_string(out, reason);
+            if (fn->generic_template) {
+                fputs(",\"generic_template\":", out);
+                still_diag_json_string(out, fn->generic_template->name);
+                fputs(",\"coverage\":\"concrete_instance\"", out);
+            }
             fprintf(out,
                     ",\"line\":%u,\"evidence\":{\"no_abort\":\"%s\",\"total\":\"%s\","
                     "\"fallible_alloc\":\"%s\",\"contracts\":\"%s\",\"depth\":\"%s\","
@@ -408,6 +427,29 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
                     wky_prop_status_str(ev->asm_gate));
         }
     }
+    if (json) fputs("],\"generic_templates\":[", out);
+    int first_template = 1;
+    for (const MirGenericFunction *generic = mod->generic_functions; generic; generic = generic->next) {
+        const char *reason = generic->proved_all ? "symbolic_all_instances" :
+            generic->instance_count ? "concrete_instances_only" : "never_instantiated";
+        const char *status = generic->proved_all ? "verified" : "unverified";
+        if (json) {
+            if (!first_template) fputc(',', out);
+            first_template = 0;
+            fputs("{\"name\":", out);
+            still_diag_json_string(out, generic->name);
+            fprintf(out, ",\"status\":\"%s\",\"reason\":\"%s\",\"instances\":%u",
+                    status, reason, generic->instance_count);
+            if (generic->proved_all) {
+                fputs(",\"proof_digest\":", out);
+                still_diag_json_string(out, generic->proof_digest);
+            }
+            fputc('}', out);
+        } else {
+            fprintf(out, "inventory: %s generic %s (%s, %u concrete instances)\n",
+                    status, generic->name, reason, generic->instance_count);
+        }
+    }
     if (json) {
         fprintf(out,
                 "],\"verified\":%u,\"trusted_extern\":%u,\"unverified\":%u,"
@@ -422,10 +464,11 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
                 "inventory summary: verified=%u trusted_extern=%u unverified=%u "
                 "unsupported=%u unresolved=%u failed=%u\n",
                 verified, extern_cnt, unverified, unsupported, unresolved, failed);
-        if (incomplete_generic) {
+        if (mod->generic_func_template_count || mod->generic_struct_template_count) {
             fprintf(out,
-                    "inventory generic templates: funcs=%u structs=%u (incomplete_generic_coverage=true)\n",
-                    mod->generic_func_template_count, mod->generic_struct_template_count);
+                    "inventory generic templates: funcs=%u structs=%u (incomplete_generic_coverage=%s)\n",
+                    mod->generic_func_template_count, mod->generic_struct_template_count,
+                    incomplete_generic ? "true" : "false");
         }
     }
 }

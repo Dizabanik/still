@@ -79,6 +79,7 @@ typedef struct Parser {
     char **type_parameters;
     Type **type_bindings;
     int type_parameter_count;
+    unsigned value_parameters;
     const char *generic_self;
     char *concrete_self;
     unsigned specialization_depth, impl_requests;
@@ -111,5 +112,6 @@ int wky_parser_reserve(Parser *p, void **data, int *capacity, int need, size_t e
 
 void parser_init(Parser *p, Lexer *l, Arena *a);
 ASTNode *parse_program(Parser *p);
+ASTNode *parser_generic_proof_function(Parser *p, const ASTNode *function);
 
 #endif

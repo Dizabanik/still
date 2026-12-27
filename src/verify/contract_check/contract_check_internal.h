@@ -263,7 +263,7 @@ int contract_val_sort(const MirType *t, DxSort *out);
 uint32_t count_func_insts(const MirFunc *fn);
 int detect_natural_loops(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                 int check_total, int allow_unmodeled_loops,
-                                NaturalLoop **loops_out, uint32_t *loop_cnt_out,
+                                int refine, int *can_refine, NaturalLoop **loops_out, uint32_t *loop_cnt_out,
                                 char *err_buf, size_t err_cap);
 int dfs_topo_skip(const MirFunc *fn, uint32_t bb, unsigned char *color,
                          const NaturalLoop *loops, uint32_t loop_cnt,
@@ -382,6 +382,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           int fn_idx,
                                           int eff_no_abort,
                                           int eff_total,
+                                          int refine_loops, int *can_refine,
                                           unsigned char *cand_proved,
                                           unsigned char *cand_proved_req,
                                           int *cand_depth_proved,

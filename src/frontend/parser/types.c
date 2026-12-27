@@ -1,52 +1,6 @@
 #include "internal.h"
 
-static long parser_array_len(Parser *p);
 static int parser_type_is_signed_k(Type *t);
-
-// Array length in `[N]T`: a literal or a const identifier. Const lookup
-// goes through p->decls (registered at declaration time), so a const
-// must be declared before the array that uses it -- like C.
-// Supports both `N` and `Mat4.DIM`.
-static long parser_array_len_ex(Parser *p, const char **sym_out) {
-	if (sym_out) *sym_out = NULL;
-	if (p->cur.type == TOK_INT_LIT) {
-		long len = atol(p->cur.text);
-		parser_advance(p);
-		return len;
-	}
-	if (p->cur.type == TOK_IDENTIFIER) {
-		char *id1 = p->cur.text;
-		parser_advance(p);
-		if (p->cur.type != TOK_DOT && parser_type_parameter_index(p, id1) >= 0) {
-			Type *bound = parser_type_binding(p, id1);
-			if (bound && bound->is_const_param) return bound->const_val;
-			if (sym_out) *sym_out = id1;
-			return 0;
-		}
-		char *name_buf=id1;
-		if (p->cur.type == TOK_DOT) {
-			parser_advance(p);
-			char *id2 = p->cur.text;
-			parser_consume(p, TOK_IDENTIFIER, "Expected identifier after '.' in array length");
-			name_buf=parser_qualified_name(p,id1,"__",id2);
-		}
-		ASTNode *decl = name_buf == id1 ? parser_find_decl(p, name_buf) : parser_associated_constant(p, name_buf);
-		if (name_buf != id1 && !wky_member_visible(decl, p->cur_module)) {
-			parser_report_error_code(p, STILL_E_SCOPE, "private associated constant in array length");
-			return 0;
-		}
-		if (decl && decl->type == NODE_VAR_DECL &&
-			decl->data.var_decl.is_const && decl->data.var_decl.init &&
-			decl->data.var_decl.init->type == NODE_LITERAL) {
-			long len = (long)decl->data.var_decl.init->data.literal.i64_val;
-			return len;
-		}
-		parser_report_error(p, "Array length must be a literal or const");
-		return 0;
-	}
-	parser_report_error(p, "Expected array length");
-	return 0;
-}
 
 int parser_parse_simd_type_name(const char *name, TypeKind *elem_out, long *lanes_out,
                                 int *is_native_out, int *is_mask_out) {
@@ -122,9 +76,7 @@ Type *parser_simd_make_type(Parser *p, TypeKind elem, long lanes, int is_native,
 	return t;
 }
 
-static long parser_array_len(Parser *p) {
-	return parser_array_len_ex(p, NULL);
-}
+
 
 void parser_consume_type_end(Parser *p) {
 	// A closing generic delimiter may share a lexer token with the next
@@ -334,6 +286,20 @@ Type *parser_type(Parser *p) {
 
 	// Prefix array syntax: [N]T. Empty brackets make a slice []T -- a
 	// ptr+len view, no ownership.
+    if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "simd") &&
+        lexer_peek(p->lexer).type == TOK_LANGLE) {
+        parser_advance(p);
+        parser_advance(p);
+        Type *element = parser_type(p);
+        parser_consume(p, TOK_COMMA, "Expected ',' before SIMD lane count");
+        ValueExpr *lanes = parser_value_expression(p);
+        parser_consume_type_end(p);
+        t->kind = TYPE_SIMD;
+        t->inner = element;
+        t->value_expr = lanes;
+        return parser_specialize_type(p, t);
+    }
+
 	if (tok == TOK_LBRACKET) {
 		parser_advance(p);
 		if (p->cur.type == TOK_RBRACKET) {
@@ -344,14 +310,20 @@ Type *parser_type(Parser *p) {
 			t->inner = elem;
 			return t;
 		}
-		const char *len_sym = NULL;
-		long len = parser_array_len_ex(p, &len_sym);
+		ValueExpr *length = parser_value_expression(p);
+		long len = parser_value_size(p, length);
 		parser_consume(p, TOK_RBRACKET, "Expected ']' after array length");
 		Type *elem = parser_type(p);
 		t->kind = TYPE_ARRAY;
 		t->inner = elem;
 		t->array_len = len;
-		t->array_len_param = len_sym;
+		if (length && length->kind != VALUE_LITERAL) {
+            uint64_t concrete;
+            if (!parser_value_evaluate(p, length, &concrete)) {
+                if (p->reading_interface || (p->type_parameter_count && !p->type_bindings)) t->value_expr = length;
+                else parser_report_error_code(p, STILL_E_TYPE, "array length must be a resolved compile-time value");
+            }
+        }
 		return t;
 	}
 
@@ -441,32 +413,13 @@ Type *parser_type(Parser *p) {
             parser_check_unqualified_import(p, sname);
         if (lexer_peek(p->lexer).type == TOK_LANGLE) {
 			parser_advance(p); // 'Pair'
-			parser_consume(p, TOK_LANGLE, "Expected '<' after generic struct name");
 			Type *concretes[8];
-			int concrete_count = 0;
-			while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
-			       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
-				if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
-				if (p->cur.type == TOK_INT_LIT) {
-					Type *ct = arena_alloc(p->arena, sizeof(*ct));
-					ct->kind = TYPE_I64;
-					ct->is_const_param = 1;
-					ct->const_val = atol(p->cur.text);
-					parser_advance(p);
-					concretes[concrete_count++] = ct;
-				} else {
-					concretes[concrete_count++] = parser_type(p);
-				}
-				if (p->cur.type == TOK_COMMA) {
-					parser_advance(p);
-				} else {
-					break;
-				}
-			}
-			parser_consume_type_end(p);
+			int concrete_count = parser_generic_arguments(p, concretes, "generic structs support up to 8 type arguments");
             *t = *parser_apply_type(p, sname, concretes, concrete_count);
             goto handle_type_postfix;
         } else if (parameter >= 0) {
+            if (p->value_parameters & (1u << parameter))
+                parser_report_error_code(p, STILL_E_TYPE, "value parameter '%s' used as a type", sname);
             if (p->type_bindings)
                 *t = *p->type_bindings[parameter];
             else
@@ -508,12 +461,20 @@ handle_type_postfix:
 	// Postfix [N]: fixed-size array type, e.g. [4]i32 or [16]User*
 	if (p->cur.type == TOK_LBRACKET) {
 		parser_advance(p);
-		long len = parser_array_len(p);
+		ValueExpr *length = parser_value_expression(p);
+		long len = parser_value_size(p, length);
 		parser_consume(p, TOK_RBRACKET, "Expected ']' after array length");
 		Type *arr = arena_alloc(p->arena, sizeof(Type));
 		arr->kind = TYPE_ARRAY;
 		arr->inner = t;
 		arr->array_len = len;
+		if (length && length->kind != VALUE_LITERAL) {
+            uint64_t concrete;
+            if (!parser_value_evaluate(p, length, &concrete)) {
+                if (p->reading_interface || (p->type_parameter_count && !p->type_bindings)) arr->value_expr = length;
+                else parser_report_error_code(p, STILL_E_TYPE, "array length must be a resolved compile-time value");
+            }
+        }
 		t = arr;
 	}
 	TokenType cur_t = p->cur.type;

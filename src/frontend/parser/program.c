@@ -282,6 +282,7 @@ ASTNode *parse_program(Parser *p) {
 		            lexer_peek(p->lexer).type == TOK_STRUCT)) {
 parse_soa_struct:;
 			int soa_attr = 0, c_attr = 0, packed_attr = 0, union_attr = 0, align_bytes = 0;
+            const char *align_parameter = NULL;
 			int is_view_struct = 0, is_unique_struct = 0;
 			const char *struct_inv_expr = NULL;
 			while (p->cur.type == TOK_ATTRIBUTE) {
@@ -317,12 +318,16 @@ parse_soa_struct:;
                 else if (!strcmp(p->cur.text,"align")) {
                     parser_advance(p);
                     parser_consume(p, TOK_LPAREN, "Expected '(' after @align");
-                    long long val = (p->cur.type == TOK_INT_LIT) ? strtoll(p->cur.text, NULL, 0) : -1;
-                    if (p->cur.type != TOK_INT_LIT || val < 1 || val > 4096 || (val & (val - 1)) != 0) {
-                        parser_report_error_code(p, STILL_E_TYPE, "@align requires a power-of-two byte alignment between 1 and 4096");
-                        return prog;
+                    if (p->cur.type == TOK_IDENTIFIER) {
+                        align_parameter = p->cur.text;
+                    } else {
+                        long long val = (p->cur.type == TOK_INT_LIT) ? strtoll(p->cur.text, NULL, 0) : -1;
+                        if (val < 1 || val > 4096 || (val & (val - 1)) != 0) {
+                            parser_report_error_code(p, STILL_E_TYPE, "@align requires a power-of-two byte alignment between 1 and 4096");
+                            return prog;
+                        }
+                        align_bytes = (int)val;
                     }
-                    align_bytes = (int)val;
                     parser_advance(p);
                     parser_consume(p, TOK_RPAREN, "Expected ')' after @align value");
                     continue;
@@ -351,31 +356,14 @@ parse_soa_struct:;
 			st->data.struct_decl.inv_expr = struct_inv_expr;
 			parser_consume(p, TOK_IDENTIFIER, "Struct name");
 
-			char *type_param = NULL;
 			char *type_params[8];
-			int type_param_count = 0;
-			if (p->cur.type == TOK_LANGLE) {
-				parser_advance(p);
-				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
-				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
-					if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "comptime")) {
-						parser_advance(p);
-						(void)parser_type(p);
-					}
-					char *tp = p->cur.text;
-					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
-					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type parameters"); break; }
-					type_params[type_param_count++] = tp;
-					if (p->cur.type == TOK_COMMA)
-						parser_advance(p);
-					else
-						break;
-				}
-				parser_consume_type_end(p);
-				if (type_param_count > 0)
-					type_param = type_params[0];
-			}
+            unsigned value_parameters = 0;
+            int type_param_count = p->cur.type == TOK_LANGLE
+                ? parser_generic_parameters(p, type_params, &value_parameters, "generic structs support up to 8 type parameters") : 0;
+            char *type_param = type_param_count ? type_params[0] : NULL;
 			st->data.struct_decl.type_param = type_param;
+            st->data.struct_decl.value_parameters = value_parameters;
+            st->data.struct_decl.align_parameter = align_parameter;
 			st->data.struct_decl.type_param_count = type_param_count;
 			for (int tpi = 0; tpi < type_param_count; tpi++)
 				st->data.struct_decl.type_params[tpi] = type_params[tpi];
@@ -417,6 +405,14 @@ parse_soa_struct:;
             }
             p->type_parameters = type_params;
             p->type_parameter_count = type_param_count;
+            p->value_parameters = value_parameters;
+            if (align_parameter && !parser_is_value_parameter(p, align_parameter))
+                parser_report_error_code(p, STILL_E_TYPE, "@align parameter '%s' must be a u64 generic parameter", align_parameter);
+            ValueConstraint *values = NULL;
+            TypeRequirement *requirements = parser_type_requirements(p, type_params, type_param_count, &values);
+            if (requirements) parser_report_error_code(p, STILL_E_TYPE, "struct constraints must constrain compile-time values");
+            st->data.struct_decl.value_constraints = values;
+            parser_validate_value_constraints(p, values, type_param_count);
 			parser_consume(p, TOK_LBRACE, "{");
 
 			ASTNode *fields_head = NULL;
@@ -506,6 +502,7 @@ parse_soa_struct:;
             st->data.struct_decl.is_complete = 1;
             p->type_parameters = NULL;
             p->type_parameter_count = 0;
+            p->value_parameters = 0;
 			st->data.struct_decl.is_soa = soa_attr;
             st->data.struct_decl.is_packed = packed_attr;
             st->data.struct_decl.is_c_union = union_attr;
@@ -569,26 +566,9 @@ parse_soa_struct:;
 			Token impl_token = p->cur;
 			parser_advance(p);
 			char *type_params[8];
-			int type_param_count = 0;
-			if (p->cur.type == TOK_LANGLE) {
-				parser_advance(p);
-				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
-				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
-					if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "comptime")) {
-						parser_advance(p);
-						(void)parser_type(p);
-					}
-					char *tp = p->cur.text;
-					parser_consume(p, TOK_IDENTIFIER, "Expected type parameter");
-					if (type_param_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic impls support up to 8 type parameters"); break; }
-					type_params[type_param_count++] = tp;
-					if (p->cur.type == TOK_COMMA)
-						parser_advance(p);
-					else
-						break;
-				}
-				parser_consume_type_end(p);
-			}
+            unsigned value_parameters = 0;
+            int type_param_count = p->cur.type == TOK_LANGLE
+                ? parser_generic_parameters(p, type_params, &value_parameters, "generic impls support up to 8 type parameters") : 0;
 			char *sname = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Impl struct name");
 			if (p->cur.type == TOK_LANGLE) {
@@ -629,7 +609,10 @@ parse_soa_struct:;
 				interface_name = p->cur.text;
 				parser_consume(p, TOK_IDENTIFIER, "Expected interface name after ':'");
 			}
-			TypeRequirement *requirements = parser_type_requirements(p, type_params, type_param_count);
+			p->type_parameters = type_params;
+			p->type_parameter_count = type_param_count;
+			p->value_parameters = value_parameters;
+			TypeRequirement *requirements = parser_type_requirements(p, type_params, type_param_count, NULL);
             if (specialization && (!type_param_count || !requirements || interface_name))
                 parser_report_error_code(p, STILL_E_TYPE,
                     "specialize requires a constrained generic inherent impl");
@@ -650,6 +633,7 @@ parse_soa_struct:;
 			st->data.impl.interface_name = interface_name;
             st->data.impl.is_specialization = specialization;
 			st->data.impl.requirements = requirements;
+			st->data.impl.value_parameters = value_parameters;
 			st->is_pub = is_pub;
 			st->module_name = p->cur_module;
 
@@ -659,6 +643,7 @@ parse_soa_struct:;
 			p->active_impl = NULL;
 			p->type_parameters = NULL;
 			p->type_parameter_count = 0;
+			p->value_parameters = 0;
 
 			parser_impl_contract(p, st);
 			if (type_param_count > 0) {

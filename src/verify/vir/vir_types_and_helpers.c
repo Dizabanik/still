@@ -579,6 +579,12 @@ void find_vir_loops(Arena *arena, const MirFunc *fn, VirLoop **loops_out, uint32
     }
     for (uint32_t i = 0; i < lcnt; ++i)
         vir_try_synth_canon_for(arena, fn, &loops[i]);
+    for (uint32_t i = 0; i < lcnt; ++i) {
+        VirLoop *loop = &loops[i];
+        if (!loop->inv_expr && !loop->dec_expr &&
+            !mir_infer_counted_loop(arena, fn, loop->header_bb, loop->in_loop, &loop->inv_expr, &loop->dec_expr))
+            mir_infer_interval_loop(arena, fn, loop->header_bb, loop->in_loop, &loop->inv_expr, &loop->dec_expr, NULL);
+    }
     *loops_out = loops;
     *cnt_out = lcnt;
 }

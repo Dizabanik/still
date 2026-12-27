@@ -54,6 +54,28 @@ typedef enum {
 	TYPE_GRAD_SCALER
 } TypeKind;
 
+typedef enum {
+    VALUE_LITERAL, VALUE_PARAMETER, VALUE_ASSOCIATED, VALUE_ALIGNOF,
+    VALUE_ADD, VALUE_SUB, VALUE_MUL, VALUE_DIV, VALUE_REM
+} ValueExprKind;
+
+typedef struct ValueExpr {
+    ValueExprKind kind;
+    uint64_t value;
+    const char *key;
+    const char *qualifier, *member;
+    struct Type *type;
+    struct ValueExpr *left, *right;
+} ValueExpr;
+
+typedef struct ValueConstraint {
+    ValueExpr *left, *right;
+    const char *operator;
+    const char *file;
+    int line;
+    struct ValueConstraint *next;
+} ValueConstraint;
+
 typedef struct Type {
 	TypeKind kind;
 	int borrowed; // compiler-checked, non-escaping pointer to one live value
@@ -67,9 +89,9 @@ typedef struct Type {
 	char *name;			// For struct/alias/enum names
 	long array_len;		// For [N]T fixed-size arrays or SIMD lane count
 	int is_native_simd; // 1 for `xN` / `maskN` native target-width vectors
-	const char *array_len_param; // Symbolic comptime param N in [N]T
-	int is_const_param;     // 1 when this Type carries a comptime integer value
-	long const_val;         // Concrete integer value for comptime param N
+	ValueExpr *value_expr;   // Symbolic size or compile-time value argument
+	int is_const_param;     // 1 when this Type carries a compile-time value argument
+	uint64_t const_val;     // Concrete generic value
 	int is_math_int;        // 1 for `math_int` specification integer
 	const char *refinement_name; // e.g. "Price" for `type Price = u64 where it > 0;`
 	struct Type **arguments; // unresolved arguments of a generic struct application
@@ -238,6 +260,9 @@ struct ASTNode {
 			void *body_tokens; // declaration pass: saved parser input for lazy generic bodies
             char **type_params;
             TypeRequirement *requirements;
+            ValueConstraint *value_constraints;
+            unsigned value_parameters;
+            int verify_generic;
             int type_param_count;
 			int has_receiver;
 			int is_constructor, is_destructor;
@@ -310,6 +335,9 @@ struct ASTNode {
 			int is_unique; // `unique struct` / `resource struct`: move-only deterministic ownership
 			const char *inv_expr; // optional `@inv(...)` refined-type invariant
 			int align_bytes;
+			const char *align_parameter;
+			ValueConstraint *value_constraints;
+			unsigned value_parameters;
 			int is_soa; // @soa: fields stored as parallel arrays
 			char *type_param; // e.g. "T" for generic struct Box(T) (points to type_params[0])
 			char *type_params[8];
@@ -331,6 +359,7 @@ struct ASTNode {
 			const char *interface_name;
             int is_specialization;
 			TypeRequirement *requirements;
+			unsigned value_parameters;
 			char *type_param; // e.g. "T" for generic impl Box(T) (points to type_params[0])
 			char *type_params[8];
 			int type_param_count;
@@ -387,6 +416,8 @@ struct ASTNode {
 		struct {
 			char *name;
 			const char *import_module;
+			Type **generic_arguments;
+			int generic_argument_count;
 		} var_ref;
 		struct {
 			ASTNode *object;

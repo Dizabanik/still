@@ -645,7 +645,13 @@ pub fn u32 count_while(u32 n) {
     ir_txt = ir_path.read_text()
     assert "with.overflow" not in ir_txt and "@wky_trap" not in ir_txt and "add nuw" in ir_txt, ir_txt
 
-    # 6b. Negative loop tests: weak inv, false init, broken preservation, unannotated while
+    # 6b. An inferred while contract proves the same postcondition and safety.
+    inferred = count_only.replace("    @invariant(i <= n)\n    @decreases(n - i)\n", "")
+    proved = run_still(td, "inferred_while.wky", inferred,
+                       ["--verify-contracts", "--no-vc-cache", "--explain-facts", "--check"])
+    assert proved.returncode == 0 and "loop candidates" in proved.stderr, proved.stderr
+
+    # 6c. Negative cases include a stride that can overflow before reaching a dynamic bound.
     neg_cases = [
         ("weak_inv.wky", """
 @boundary
@@ -674,11 +680,11 @@ pub fn u32 f(u32 n) {
     return i;
 }
 """, "not be preserved"),
-        ("unannot_while.wky", """
+        ("unproved_stride.wky", """
 @no_abort
 pub fn u32 f(u32 n) {
     u32 i = 0;
-    while (i < n) { i = i + 1; }
+    while (i < n) { i = i + 2; }
     return i;
 }
 """, "loop detected"),

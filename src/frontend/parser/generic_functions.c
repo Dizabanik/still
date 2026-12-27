@@ -1,11 +1,35 @@
 #include "internal.h"
 
+static int infer_value(Parser *p, ASTNode *function, const ValueExpr *expr, uint64_t value,
+                       Type **bindings) {
+    if (!expr || expr->kind != VALUE_PARAMETER) return 1;
+    for (int i = 0; i < function->data.func.type_param_count; ++i) {
+        if (strcmp(function->data.func.type_params[i], expr->key)) continue;
+        if (!(function->data.func.value_parameters & (1u << i))) return 0;
+        if (bindings[i]) return bindings[i]->is_const_param && bindings[i]->const_val == value;
+        bindings[i] = arena_alloc(p->arena, sizeof(*bindings[i]));
+        *bindings[i] = (Type){.kind = TYPE_U64, .is_const_param = 1, .const_val = value};
+        return 1;
+    }
+    return 0;
+}
+
 static int infer_types(Parser *p, ASTNode *function, Type *formal, Type *actual, Type **bindings) {
     if (!formal) return 1;
+    if (formal->is_const_param)
+        return actual && actual->is_const_param && !actual->value_expr &&
+            (formal->value_expr ? infer_value(p, function, formal->value_expr, actual->const_val, bindings)
+                                : formal->const_val == actual->const_val);
+    if (formal->kind == TYPE_ARRAY || formal->kind == TYPE_SIMD) {
+        if (!actual || actual->kind != formal->kind || actual->value_expr) return 0;
+        if (formal->value_expr) {
+            if (!infer_value(p, function, formal->value_expr, (uint64_t)actual->array_len, bindings)) return 0;
+        } else if (formal->array_len != actual->array_len) return 0;
+    }
     if (formal->kind == TYPE_STRUCT && formal->name && !formal->argument_count) {
         for (int i = 0; i < function->data.func.type_param_count; ++i) {
             if (strcmp(formal->name, function->data.func.type_params[i])) continue;
-            if (!actual) return 0;
+            if (!actual || actual->is_const_param || (function->data.func.value_parameters & (1u << i))) return 0;
             if (bindings[i]) return wky_types_same(bindings[i], actual);
             bindings[i] = actual;
             return 1;
@@ -60,6 +84,21 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
     }
 
     Type *bindings[8] = {0};
+    int explicit_count = callee->data.var_ref.generic_argument_count;
+    if (explicit_count && explicit_count != function->data.func.type_param_count) {
+        parser_report_error_code(p, STILL_E_ARITY, "generic function '%s' expects %d generic arguments",
+                                 name, function->data.func.type_param_count);
+        return;
+    }
+    for (int i = 0; i < explicit_count; ++i) {
+        Type *argument = callee->data.var_ref.generic_arguments[i];
+        if (!!(function->data.func.value_parameters & (1u << i)) != argument->is_const_param ||
+            (argument->is_const_param && argument->value_expr)) {
+            parser_report_error_code(p, STILL_E_TYPE, "wrong generic argument kind at position %d for '%s'", i + 1, name);
+            return;
+        }
+        bindings[i] = argument;
+    }
     ASTNode *position = call->data.call.args;
     int count = 0;
     for (ASTNode *formal = function->data.func.args; formal; formal = formal->next, ++count) {
@@ -89,7 +128,7 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
     int parameters = function->data.func.type_param_count;
     for (int i = 0; i < parameters; ++i)
         if (!bindings[i]) {
-            parser_report_error_code(p, STILL_E_TYPE, "cannot infer type parameter '%s'", function->data.func.type_params[i]);
+            parser_report_error_code(p, STILL_E_TYPE, "cannot infer generic parameter '%s'", function->data.func.type_params[i]);
             return;
         }
 
@@ -112,7 +151,7 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
             parser_report_error_code(p, STILL_E_TYPE, "type arguments for '%s' do not satisfy its interface constraints", name);
         if (!p->had_error) instance = parser_instantiate_function(p, function, bindings);
         --p->specialization_depth;
-        if (p->had_error) return;
+        if (p->had_error || !instance) return;
     }
     callee->data.var_ref.name = instance->data.func.name;
     call->data_type = instance->data.func.ret_type;

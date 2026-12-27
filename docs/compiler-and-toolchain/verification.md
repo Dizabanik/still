@@ -115,6 +115,27 @@ caller's record.
   without emitting a runtime call. A `@proof_only` module keeps reusable
   proof declarations out of native output.
 
+For a supported counted `while`, Still can propose bounds on the index
+and a decreasing measure from the loop guard and update. It can also
+propose `0 <= lo && lo <= hi && hi <= limit` and `hi - lo` for a
+binary-search interval. The contract checker can retry an array fill or
+copy with a quantified invariant over the prefix already written. For
+a supported binary search on a slice, it can also propose that the
+elements before `lo` and from `hi` onward already fall on the correct
+sides of the key. State that the input is sorted in a precondition and
+specify the partition you want at the returned index.
+
+For example, the checker can use the pairwise precondition
+`forall(i in 0..items.len) forall(j in i..items.len) items[i] <= items[j]`
+to relate an element at the midpoint to an element anywhere in the
+discarded half of the slice.
+
+`--explain-facts` shows the proposed expressions. Verification checks
+them at entry and on every back edge. An early `break` reaches the exit
+with its own path condition, so an inferred bound alone cannot establish
+that the loop reached its limit. VIR checks scalar candidates using its
+own obligations and certificate path.
+
 See the [predicate and lemma examples](../../scripts/test_phase2_foundations.py),
 [range obligations](../../scripts/test_quantifiers_and_diag.py) and
 [refinement and loop examples](../../scripts/test_phase3_dx.py).

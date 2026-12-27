@@ -71,6 +71,11 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
     MirModule *m = bm->mod;
     t = resolve_alias_type(bm, t);
     if (!t) return mir_type_prim(m, MIR_TY_I32);
+    if (t->value_expr || t->is_const_param) {
+        mir_record_build_error(m, MIR_ERR_STRUCTURAL, line, fn_name,
+                               "unresolved compile-time value in a storage type");
+        return mir_type_prim(m, MIR_TY_I32);
+    }
     if (t->is_math_int) return mir_type_prim(m, MIR_TY_MATH_INT);
     MirType *res = NULL;
     switch (t->kind) {

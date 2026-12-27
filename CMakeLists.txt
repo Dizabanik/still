@@ -421,6 +421,7 @@ add_executable(vir_manifest_test
     src/verify/delta_expr/parser_and_typecheck.c
     src/verify/delta_expr/smt_and_definedness.c
     src/mir/mir_core.c
+    src/mir/loop_candidates.c
     src/mir/mir_disjoint.c
     src/mir/mir_drop.c
     src/mir/mir_hash.c
@@ -536,6 +537,8 @@ add_test(NAME tooling COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_tooling.py $<TARGET_FILE:still>)
 add_test(NAME imports COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_imports.py $<TARGET_FILE:still>)
+add_test(NAME language-proposals COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_language_proposals.py $<TARGET_FILE:still>)
 add_test(NAME branding COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_branding.py $<TARGET_FILE:still>)
 add_test(NAME optimization-report COMMAND ${Python3_EXECUTABLE}

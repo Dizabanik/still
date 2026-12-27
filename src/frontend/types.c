@@ -8,6 +8,9 @@ int wky_types_same(Type *a, Type *b) {
 		if (a->is_const_param != b->is_const_param ||
 		    (a->is_const_param && a->const_val != b->const_val))
 			return 0;
+        if (a->value_expr != b->value_expr &&
+            (!a->value_expr || !b->value_expr || strcmp(a->value_expr->key, b->value_expr->key)))
+            return 0;
 		if (a->is_secret != b->is_secret ||
 		    ((a->kind == TYPE_PTR || a->kind == TYPE_AMP) && a->borrowed != b->borrowed))
 			return 0;

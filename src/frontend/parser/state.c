@@ -111,6 +111,7 @@ int parser_is_likely_cast(Parser *p) {
 	// Identifier types are ambiguous: (x) could be cast (Type) or grouping
 	// (var)
 	if (t1.type == TOK_IDENTIFIER) {
+		if (parser_is_value_parameter(p, t1.text)) return 0;
 		ASTNode *binding=parser_find_decl(p,t1.text);
 		if (binding && (binding->type==NODE_VAR_DECL || binding->type==NODE_CONST_DECL)) return 0;
 		parser_import_reference(p, &t1, &temp, 0);

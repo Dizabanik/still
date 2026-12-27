@@ -245,6 +245,24 @@ static int parser_generic_type_decl_follows(Lexer *lexer, TokenType opening) {
 	}
 }
 
+static int look_past_array_length(Lexer *look, Token token) {
+    unsigned depth = 0;
+    for (; token.type != TOK_EOF; token = lexer_next(look)) {
+        switch (token.type) {
+        case TOK_RBRACKET: return depth == 0;
+        case TOK_LPAREN: ++depth; break;
+        case TOK_RPAREN: if (!depth) return 0; --depth; break;
+        case TOK_INT_LIT: case TOK_IDENTIFIER: case TOK_DOT: case TOK_COLON:
+        case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH: case TOK_PERCENT:
+            break;
+        default:
+            if (!depth || !parser_is_type_token(token.type)) return 0;
+            break;
+        }
+    }
+    return 0;
+}
+
 // One declaration lookahead for locals, globals and optional const/orbit
 // type prefixes. A managed type is contextual: `owner < count;` stays an
 // expression, while `owner<ref<T>> items` is a declaration.
@@ -257,16 +275,7 @@ int parser_is_c_style_declaration(Parser *p) {
 	}
 	if (p->cur.type == TOK_LBRACKET) {
 		Lexer look = *p->lexer;
-		Token length = lexer_next(&look);
-		if (length.type != TOK_RBRACKET) {
-			if (length.type != TOK_INT_LIT && length.type != TOK_IDENTIFIER) return 0;
-			Token end = lexer_next(&look);
-			if (length.type == TOK_IDENTIFIER && end.type == TOK_DOT) {
-				if (lexer_next(&look).type != TOK_IDENTIFIER) return 0;
-				end = lexer_next(&look);
-			}
-			if (end.type != TOK_RBRACKET) return 0;
-		}
+		if (!look_past_array_length(&look, lexer_next(&look))) return 0;
 		Token element = lexer_next(&look);
 		return parser_is_type_token(element.type) || element.type == TOK_LPAREN;
 	}
@@ -302,7 +311,7 @@ int parser_is_c_style_declaration(Parser *p) {
 	}
 	if (p->cur.type != TOK_IDENTIFIER) return next.type == TOK_LBRACKET;
 	if (next.type == TOK_LANGLE &&
-		(!strcmp(name.text, "owner") || !strcmp(name.text, "ref") ||
+		(!strcmp(name.text, "owner") || !strcmp(name.text, "ref") || !strcmp(name.text, "simd") ||
 		 !strcmp(name.text, "heap") ||
 		 !strcmp(name.text, "shared") || !strcmp(name.text, "atomic_shared") ||
 		 !strcmp(name.text, "frozen") || !strcmp(name.text, "atomic") || !strcmp(name.text, "mutex") ||
@@ -319,14 +328,7 @@ int parser_is_c_style_declaration(Parser *p) {
 	if (next.type == TOK_LBRACKET) {
 		Lexer look = after_name;
 		lexer_next(&look);
-		Token length = lexer_next(&look); // parse_type validates the value
-		if (length.type != TOK_INT_LIT && length.type != TOK_IDENTIFIER) return 0;
-		Token end = lexer_next(&look);
-		if (length.type == TOK_IDENTIFIER && end.type == TOK_DOT) {
-			if (lexer_next(&look).type != TOK_IDENTIFIER) return 0;
-			end = lexer_next(&look);
-		}
-		if (end.type != TOK_RBRACKET) return 0;
+		if (!look_past_array_length(&look, lexer_next(&look))) return 0;
 		Token after = lexer_next(&look);
 		return after.type == TOK_IDENTIFIER || after.type == TOK_STAR || after.type == TOK_AMP;
 	}

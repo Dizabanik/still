@@ -62,6 +62,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           int fn_idx,
                                           int eff_no_abort,
                                           int eff_total,
+                                          int refine_loops, int *can_refine,
                                           unsigned char *cand_proved,
                                           unsigned char *cand_proved_req,
                                           int *cand_depth_proved,
@@ -90,7 +91,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     uint32_t loop_cnt = 0;
     char loop_err[512] = "";
     int lrc = detect_natural_loops(arena, mod, fn, check_total, is_unannotated_caller,
-                                   &loops, &loop_cnt, loop_err, sizeof(loop_err));
+                                   refine_loops, can_refine, &loops, &loop_cnt, loop_err, sizeof(loop_err));
     if (lrc < 0) {
         format_contract_error(err_buf, err_cap, mod, fn->name, fn->line, fn->col,
                               loop_err[0] ? loop_err : "invalid loop @invariant/@decreases contract",

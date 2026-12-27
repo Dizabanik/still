@@ -148,7 +148,8 @@ ASTNode *parser_primary(Parser *p) {
             parser_import_reference(p, &name, &look, 0);
 			Token next = lexer_peek(&look);
             ASTNode *binding = parser_find_decl(p,p->cur.text);
-            int bound_value = binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL);
+            int bound_value = parser_is_value_parameter(p, p->cur.text) ||
+                (binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL));
             int generic_type = 0;
             if (next.type == TOK_LANGLE) {
                 if (!strcmp(p->cur.text, "vec")) generic_type = 1;
@@ -212,6 +213,16 @@ ASTNode *parser_primary(Parser *p) {
 	} else if (p->cur.type == TOK_MATCH) {
 		return parser_match(p);
 	} else if (p->cur.type == TOK_IDENTIFIER) {
+        Type *value = parser_type_binding(p, p->cur.text);
+        if (value && value->is_const_param && !value->value_expr) {
+            n->type = NODE_LITERAL;
+            n->data_type = arena_alloc(p->arena, sizeof(*n->data_type));
+            n->data_type->kind = TYPE_U64;
+            n->data.literal.i64_val = (long long)value->const_val;
+            n->data.literal.i_val = (int)value->const_val;
+            parser_advance(p);
+            return n;
+        }
         ASTNode *binding = parser_find_decl(p, p->cur.text);
         int local_value = binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL) &&
             (!binding->module_name || !p->cur_module || !strcmp(binding->module_name, p->cur_module));
@@ -264,28 +275,8 @@ ASTNode *parser_primary(Parser *p) {
 			Token t = lexer_next(&temp);
 			if (parser_is_type_token(t.type) || t.type == TOK_LPAREN || t.type == TOK_LBRACKET || t.type == TOK_INT_LIT) {
 				parser_advance(p); // eat generic struct name
-				parser_consume(p, TOK_LANGLE, "Expected '<' after generic struct name");
 				Type *concretes[8];
-				int concrete_count = 0;
-				while (!p->had_error && p->cur.type != TOK_RANGLE && p->cur.type != TOK_SHR &&
-				       p->cur.type != TOK_REQ && p->cur.type != TOK_EOF) {
-					if (concrete_count == 8) { parser_report_error_code(p,STILL_E_ARITY,"generic structs support up to 8 type arguments"); break; }
-					if (p->cur.type == TOK_INT_LIT) {
-						Type *ct = arena_alloc(p->arena, sizeof(*ct));
-						ct->kind = TYPE_I64;
-						ct->is_const_param = 1;
-						ct->const_val = atol(p->cur.text);
-						parser_advance(p);
-						concretes[concrete_count++] = ct;
-					} else {
-						concretes[concrete_count++] = parser_type(p);
-					}
-					if (p->cur.type == TOK_COMMA)
-						parser_advance(p);
-					else
-						break;
-				}
-				parser_consume_type_end(p);
+				int concrete_count = parser_generic_arguments(p, concretes, "generic structs support up to 8 type arguments");
 				Type *instance = parser_apply_type(p, id_name, concretes, concrete_count);
 				n->type = NODE_VAR_REF;
 				n->data.var_ref.name = instance->name;
@@ -294,6 +285,33 @@ ASTNode *parser_primary(Parser *p) {
 				return n;
 			}
 		}
+        if (next_tok.type == TOK_LANGLE) {
+            for (int i = 0; i < p->generic_function_count; ++i) {
+                ASTNode *function = p->generic_functions[i];
+                if (strcmp(function->data.func.name, id_name) ||
+                    (!function->data.func.value_parameters)) continue;
+                Lexer look = *p->lexer;
+                lexer_next(&look);
+                unsigned depth = 1;
+                Token token;
+                while (depth && (token = lexer_next(&look)).type != TOK_EOF) {
+                    if (token.type == TOK_LANGLE) ++depth;
+                    else if (token.type == TOK_RANGLE) --depth;
+                    else if (token.type == TOK_SHR) { if (depth < 2) break; depth -= 2; }
+                    else if (token.type == TOK_SEMICOLON || token.type == TOK_LBRACE) break;
+                }
+                if (!depth && lexer_next(&look).type == TOK_LPAREN) {
+                    parser_advance(p);
+                    n->type = NODE_VAR_REF;
+                    n->data.var_ref.name = id_name;
+                    n->data.var_ref.generic_arguments = arena_alloc(p->arena, 8 * sizeof(Type *));
+                    n->data.var_ref.generic_argument_count = parser_generic_arguments(p, n->data.var_ref.generic_arguments, "generic calls support up to eight explicit arguments");
+                    return n;
+                }
+                break;
+            }
+        }
+
 		n->type = NODE_VAR_REF;
 		n->data.var_ref.name = p->cur.text;
         if (p->concrete_self && !strcmp(n->data.var_ref.name, p->generic_self) &&

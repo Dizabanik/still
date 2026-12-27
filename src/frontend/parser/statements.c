@@ -74,8 +74,48 @@ ASTNode *parser_statement(Parser *p) {
 	return result;
 }
 
+static void skip_comptime_block(Parser *p) {
+    parser_consume(p, TOK_LBRACE, "Expected '{' for comptime branch");
+    unsigned depth = 1;
+    while (depth && !p->had_error && p->cur.type != TOK_EOF) {
+        if (p->cur.type == TOK_LBRACE) ++depth;
+        else if (p->cur.type == TOK_RBRACE) --depth;
+        parser_advance(p);
+    }
+    if (depth && !p->had_error) parser_report_error(p, "Expected '}' after comptime branch");
+}
+
+static ASTNode *parser_comptime_if(Parser *p) {
+    parser_advance(p);
+    parser_consume(p, TOK_IF, "Expected 'if' after comptime");
+    parser_consume(p, TOK_LPAREN, "Expected '(' after comptime if");
+    ValueConstraint *predicate = parser_value_constraint(p);
+    parser_consume(p, TOK_RPAREN, "Expected ')' after comptime condition");
+    int choose;
+    if (p->had_error || !parser_evaluate_value_constraint(p, predicate, &choose)) {
+        if (!p->had_error) parser_report_error_code(p, STILL_E_TYPE, "comptime if requires a concrete value condition");
+        return NULL;
+    }
+    ASTNode *result = NULL;
+    if (choose) result = parser_block(p);
+    else skip_comptime_block(p);
+    if (p->cur.type == TOK_ELSE) {
+        parser_advance(p);
+        if (choose) skip_comptime_block(p);
+        else result = parser_block(p);
+    }
+    if (!result) {
+        result = arena_alloc(p->arena, sizeof(*result));
+        result->type = NODE_BLOCK;
+    }
+    return result;
+}
+
 static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 	(void)stmt_line;
+    if (parser_keyword(p, "comptime") && lexer_peek(p->lexer).type == TOK_IF) {
+        return parser_comptime_if(p);
+    }
 	if (p->cur.type == TOK_ERROR) {
 		parser_synchronize(p);
 		return NULL;

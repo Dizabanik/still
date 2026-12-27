@@ -335,6 +335,81 @@ void parse_loc_prefix(const char *msg, uint32_t *line_out, uint32_t *col_out) {
 	}
 }
 
+void load_generic_metadata(Arena *arena, MirModule *module, const Parser *parser) {
+    module->generic_func_template_count = (uint32_t)parser->generic_function_count;
+    module->generic_struct_template_count = (uint32_t)parser->generic_struct_count;
+    MirGenericFunction **tail = &module->generic_functions;
+    for (int i = 0; i < parser->generic_function_count; ++i) {
+        const ASTNode *decl = parser->generic_functions[i];
+        MirGenericFunction *generic = arena_alloc(arena, sizeof(*generic));
+        generic->name = decl->data.func.name;
+        const char *filename = NULL;
+        int line = decl->line;
+        still_diag_location(decl->line, &filename, &line);
+        generic->file = filename ? arena_strdup(arena, filename) : module->source_file;
+        generic->line = (uint32_t)line;
+        generic->parameter_count = (unsigned)decl->data.func.type_param_count;
+        generic->value_parameters = decl->data.func.value_parameters;
+        generic->value_constraints = decl->data.func.value_constraints;
+        generic->is_pub = decl->is_pub;
+        generic->is_library = decl->module_name && driver_is_builtin_module(decl->module_name);
+        for (unsigned j = 0; j < generic->parameter_count; ++j)
+            generic->parameters[j] = decl->data.func.type_params[j];
+        for (int j = 0; j < parser->function_instance_count; ++j) {
+            const ParserFunctionInstance *instance = &parser->function_instances[j];
+            if (instance->template != decl) continue;
+            MirFunc *fn = (MirFunc *)mir_find_func(module, instance->function->data.func.name);
+            if (!fn) continue;
+            fn->generic_template = generic;
+            for (unsigned k = 0; k < generic->parameter_count; ++k)
+                if (generic->value_parameters & (1u << k))
+                    fn->generic_values[k] = instance->arguments[k]->const_val;
+            ++generic->instance_count;
+        }
+        *tail = generic;
+        tail = &generic->next;
+    }
+}
+
+int verify_generic_templates(Arena *arena, MirModule *module, Parser *parser) {
+    MirGenericFunction *generic = module->generic_functions;
+    for (int i = 0; i < parser->generic_function_count; ++i, generic = generic->next) {
+        const ASTNode *source = parser->generic_functions[i];
+        if (!source->data.func.verify_generic) continue;
+        ASTNode *symbolic = parser_generic_proof_function(parser, source);
+        if (!symbolic) {
+            fprintf(stderr, "%s:%u: generic '%s' unverified: symbolic proof needs scalar parameters "
+                            "and a single scalar return expression\n", generic->file, generic->line, generic->name);
+            return 0;
+        }
+        ASTNode root = {.type = NODE_PROGRAM, .next = symbolic};
+        MirDiagList diagnostics;
+        mir_diag_init(&diagnostics, arena);
+        MirModule *proof = mir_build_from_ast(arena, module->source_file, &root, &diagnostics);
+        proof->strict_cert = module->strict_cert;
+        proof->release_mode = module->release_mode;
+        proof->today_iso = module->today_iso;
+        char error[1024] = "symbolic proof could not lower the template";
+        if (!diagnostics.count && mir_verify_module(proof, &diagnostics)) {
+            WkyContractCacheOpts no_cache = {0};
+            WkyContractDiag detail = {0};
+            WkyContractStatus proof_status = wky_verify_module_contracts_ex(arena, proof, 1, &no_cache,
+                NULL, &detail, error, sizeof(error));
+            const MirFunc *fn = mir_find_func(proof, generic->name);
+            if (proof_status == WKY_CONTRACT_OK && fn &&
+                fn->evidence.no_abort == WKY_PROP_VERIFIED && fn->evidence.total == WKY_PROP_VERIFIED) {
+                generic->proved_all = 1;
+                memcpy(generic->proof_digest, fn->proof_digest, sizeof(generic->proof_digest));
+                continue;
+            }
+        }
+        fprintf(stderr, "%s:%u: generic '%s' unverified: %s\n", generic->file, generic->line,
+                generic->name, diagnostics.head ? diagnostics.head->message : error);
+        return 0;
+    }
+    return 1;
+}
+
 MirModule *load_and_build_mir(Arena *a, const char *path, int strict_cert,
                                      const char *today_iso, MirDiagList *diags) {
 	char *src = expand_imports(path, a);
@@ -349,6 +424,7 @@ MirModule *load_and_build_mir(Arena *a, const char *path, int strict_cert,
 		return NULL;
 	}
 	MirModule *m = mir_build_from_ast(a, path, root, diags);
+	load_generic_metadata(a, m, &p);
 	m->strict_cert = strict_cert;
 	m->today_iso = today_iso;
 	free(src);

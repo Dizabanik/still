@@ -69,3 +69,18 @@ array and still write `points[0].x` for `points.x[0]`.
 ```
 
 See [SIMD](simd.md) for lane operations and masked iteration over buffers.
+
+## Borrowing a fixed prefix
+
+Use \`prefix\` when the next operation works on a fixed-width header and
+the input comes from a slice. Give the call an expected
+\`option<ref<[N]T>>\` type. Still checks the slice length once and returns a
+read-only borrow of its first \`N\` elements. The borrow shares the slice's
+storage and must stay within its lifetime.
+
+~~~wky
+fn option<u8> header_kind([]u8 packet) {
+    ref<[4]u8> header = try(prefix(packet));
+    return some(header[3]);
+}
+~~~

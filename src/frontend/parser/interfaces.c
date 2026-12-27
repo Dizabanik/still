@@ -10,18 +10,30 @@ static int has_requirement(TypeRequirement *list, int parameter, const char *nam
     return 0;
 }
 
-TypeRequirement *parser_type_requirements(Parser *p, char **parameters, int count) {
+TypeRequirement *parser_type_requirements(Parser *p, char **parameters, int count, ValueConstraint **values) {
     if (!parser_keyword(p, "where")) return NULL;
     parser_advance(p);
     TypeRequirement *requirements = NULL;
+    unsigned value_constraint_count = 0;
     do {
         if (p->cur.type == TOK_COMMA) parser_advance(p);
+        if (values && lexer_peek(p->lexer).type != TOK_COLON) {
+            if (++value_constraint_count > 128) {
+                parser_report_error_code(p, STILL_E_ARITY, "generic declarations support up to 128 value constraints");
+                break;
+            }
+            ValueConstraint *constraint = parser_value_constraint(p);
+            if (p->had_error) break;
+            *values = constraint;
+            values = &constraint->next;
+            continue;
+        }
         const char *name = p->cur.text;
         parser_consume(p, TOK_IDENTIFIER, "Expected constrained type parameter");
         parser_consume(p, TOK_COLON, "Expected ':' after constrained type parameter");
         int parameter = 0;
         while (parameter < count && strcmp(parameters[parameter], name)) ++parameter;
-        if (parameter == count) {
+        if (parameter == count || parser_is_value_parameter(p, name)) {
             parser_report_error_code(p, STILL_E_TYPE, "unknown constraint parameter '%s'", name);
             break;
         }
@@ -76,6 +88,9 @@ void parser_interface(Parser *p, int is_pub) {
             parser_report_error_code(p, STILL_E_TYPE, "interface methods require a self receiver");
         for (ASTNode *prior = members; prior != member; prior = prior->next) {
             if (prior->type != member->type) continue;
+            if (member->type == NODE_CONST_DECL &&
+                !strcmp(prior->data.var_decl.name, member->data.var_decl.name))
+                parser_report_error_code(p, STILL_E_SCOPE, "duplicate associated constant '%s'", member->data.var_decl.name);
             if (member->type == NODE_ALIAS && !strcmp(prior->data.alias.name, member->data.alias.name))
                 parser_report_error_code(p, STILL_E_SCOPE, "duplicate associated type '%s'", member->data.alias.name);
             if (member->type != NODE_FUNC_DECL || strcmp(prior->data.func.name, member->data.func.name)) continue;
@@ -200,6 +215,12 @@ static Type *resolve_requirement(Parser *p, ParserInterface *interface, ASTNode 
         result->name = block->data.impl.struct_name;
     result->inner = resolve_requirement(p, interface, block, type->inner);
     result->error = resolve_requirement(p, interface, block, type->error);
+    if (result->value_expr) {
+        ASTNode *saved = p->active_impl;
+        p->active_impl = block;
+        result = parser_specialize_type(p, result);
+        p->active_impl = saved;
+    }
     return result;
 }
 
@@ -555,6 +576,24 @@ void parser_validate_interfaces(Parser *p) {
                     parser_report_error_code(p, STILL_E_SCOPE, "duplicate associated type binding '%s'", name);
         }
         for (ASTNode *required = interface->members; required && !p->had_error; required = required->next) {
+            if (required->type == NODE_CONST_DECL) {
+                const char *name = required->data.var_decl.name;
+                const char *qualified = parser_qualified_name(p, block->data.impl.struct_name, "__", name);
+                int matches = 0;
+                for (ASTNode *member = block->data.impl.methods; member; member = member->next) {
+                    if (member->type != NODE_VAR_DECL || !member->data.var_decl.is_const ||
+                        strcmp(qualified, member->data.var_decl.name)) continue;
+                    ASTNode *init = member->data.var_decl.init;
+                    if (member->data_type->kind == TYPE_U64 && init && init->type == NODE_LITERAL &&
+                        init->data_type->kind >= TYPE_I8 && init->data_type->kind <= TYPE_U64 &&
+                        (init->data_type->kind == TYPE_U64 || init->data.literal.i64_val >= 0))
+                        ++matches;
+                }
+                if (matches != 1)
+                    parser_report_error_code(p, STILL_E_TYPE, "impl of '%s' must supply one u64 constant '%s'",
+                                             interface->name, name);
+                continue;
+            }
             if (required->type == NODE_ALIAS) {
                 if (!associated_member(block->data.impl.methods, required->data.alias.name))
                     parser_report_error_code(p, STILL_E_TYPE, "missing associated type '%s' for interface '%s'",

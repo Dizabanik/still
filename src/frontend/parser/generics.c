@@ -21,7 +21,8 @@ static char *type_key(Arena *arena, Type *type) {
     const char *name = type->name ? type->name : "";
     const char *inner = type_key(arena, type->inner);
     const char *error = type_key(arena, type->error);
-    size_t size = strlen(name) + strlen(inner) + strlen(error) + 128;
+    const char *value_key = type->value_expr ? type->value_expr->key : "";
+    size_t size = strlen(name) + strlen(inner) + strlen(error) + strlen(value_key) + 128;
     const char **arguments = NULL;
     if (type->argument_count) {
         arguments = arena_alloc(arena,type->argument_count * sizeof(*arguments));
@@ -33,12 +34,11 @@ static char *type_key(Arena *arena, Type *type) {
     char *key = arena_alloc(arena, size);
     int borrow = (type->kind == TYPE_PTR || type->kind == TYPE_AMP) && type->borrowed;
     int access = (type->kind == TYPE_REF || type->kind == TYPE_SLICE) ? type->origin_access : 0;
-    char *tail = key + sprintf(key,"%d_%d_%d_%d_%d_%ld_%zu_%s_%ld_%zu_%s_%zu_%s_%s",
+    char *tail = key + sprintf(key,"%d_%d_%d_%d_%d_%llu_%zu_%s_%ld_%zu_%s_%zu_%s_%s",
                                type->kind, borrow, access, !!type->is_secret,
-                               !!type->is_const_param, type->const_val,
+                               !!type->is_const_param, (unsigned long long)type->const_val,
                                strlen(name), name, type->array_len,
-                               type->array_len_param ? strlen(type->array_len_param) : 0,
-                               type->array_len_param ? type->array_len_param : "",
+                               strlen(value_key), value_key,
                                strlen(inner), inner, error);
     for (int i = 0; i < type->argument_count; ++i)
         tail += sprintf(tail,"_t%zu_%s",strlen(arguments[i]),arguments[i]);
@@ -139,19 +139,6 @@ Type *parser_clone_and_subst_type(Arena *arena, Type *src, int param_count,
 	Type *dst = arena_alloc(arena, sizeof(Type));
 	*dst = *src;
 	dst->name = src->name ? arena_strdup(arena, src->name) : NULL;
-	if (dst->kind == TYPE_ARRAY && src->array_len_param) {
-		int matched = 0;
-		for (int i = 0; i < param_count; ++i) {
-			if (params && params[i] && concretes && concretes[i] &&
-			    concretes[i]->is_const_param && !strcmp(src->array_len_param, params[i])) {
-				dst->array_len = concretes[i]->const_val;
-				dst->array_len_param = NULL;
-				matched = 1;
-				break;
-			}
-		}
-		if (!matched) dst->array_len_param = arena_strdup(arena, src->array_len_param);
-	}
 	dst->inner = parser_clone_and_subst_type(arena, src->inner, param_count, params,
 									  concretes, gen_struct, inst_struct);
 	dst->error=parser_clone_and_subst_type(arena,src->error,param_count,params,concretes,gen_struct,inst_struct);
@@ -191,6 +178,7 @@ Type **parser_type_arguments(Parser *p, Type *type, const char *template, int co
         }
         return NULL;
     }
+    if (type->argument_count == count && !strcmp(type->name, template)) return type->arguments;
     ParserGenericStruct *generic = generic_structure(p, template);
     if (!generic || generic->type_param_count != count) return NULL;
     for (int i = 0; i < generic->inst_count; ++i)
@@ -223,15 +211,28 @@ Type *parser_specialize_type(Parser *p, Type *type) {
     Type *inner = parser_specialize_type(p, type->inner), *error = parser_specialize_type(p, type->error);
     if (type->kind == TYPE_ALIAS && type->inner)
         return parser_associated_type(p, inner, type->name);
-    if (type->kind == TYPE_ARRAY && type->array_len_param) {
-        Type *bound = parser_type_binding(p, type->array_len_param);
-        if (bound && bound->is_const_param) {
+    if (type->value_expr) {
+        uint64_t value;
+        if (parser_value_evaluate(p, type->value_expr, &value)) {
             Type *copy = arena_alloc(p->arena, sizeof(*copy));
             *copy = *type;
             copy->inner = inner;
             copy->error = error;
-            copy->array_len = bound->const_val;
-            copy->array_len_param = NULL;
+            copy->value_expr = NULL;
+            if (type->is_const_param) copy->const_val = value;
+            else if (type->kind == TYPE_ARRAY) copy->array_len = parser_value_size(p, type->value_expr);
+            else if (type->kind == TYPE_SIMD) {
+                switch (inner->kind) {
+                case TYPE_I8: case TYPE_U8: case TYPE_I16: case TYPE_U16: case TYPE_I32: case TYPE_U32:
+                case TYPE_I64: case TYPE_U64: case TYPE_F32: case TYPE_F64:
+                    break;
+                default:
+                    parser_report_error_code(p, STILL_E_TYPE, "unsupported SIMD element type");
+                }
+                if (value != 2 && value != 4 && value != 8 && value != 16 && value != 32 && value != 64)
+                    parser_report_error_code(p, STILL_E_TYPE, "SIMD lanes must be one of 2, 4, 8, 16, 32, or 64");
+                copy->array_len = (long)value;
+            }
             return copy;
         }
     }
@@ -263,6 +264,16 @@ Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
                                  name, generic->type_param_count, count);
         return type;
     }
+    if (generic) {
+        for (int i = 0; i < count; ++i) {
+            int value_expected = !!(generic->node->data.struct_decl.value_parameters & (1u << i));
+            if (value_expected != arguments[i]->is_const_param) {
+                parser_report_error_code(p, STILL_E_TYPE, "generic argument %d of '%s' must be a %s",
+                    i + 1, name, value_expected ? "compile-time u64 value" : "type");
+                return type;
+            }
+        }
+    }
     if ((p->reading_interface || (p->type_parameter_count && !p->type_bindings)) && count)
         return symbolic_application(p, name, arguments, count);
     if (!generic) {
@@ -291,6 +302,32 @@ Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
         return type;
     }
 
+    unsigned saved_values = p->value_parameters;
+    char **saved_parameters = p->type_parameters;
+    Type **saved_bindings = p->type_bindings;
+    int saved_count = p->type_parameter_count;
+    p->type_parameters = generic->type_params;
+    p->type_bindings = arguments;
+    p->type_parameter_count = count;
+    p->value_parameters = template->data.struct_decl.value_parameters;
+
+    int align = template->data.struct_decl.align_bytes;
+    if (parser_check_value_constraints(p, template->data.struct_decl.value_constraints, key) &&
+        template->data.struct_decl.align_parameter) {
+        Type *binding = parser_type_binding(p, template->data.struct_decl.align_parameter);
+        uint64_t value = binding ? binding->const_val : 0;
+        if (!value || value > 4096 || (value & (value - 1)))
+            parser_report_error_code(p, STILL_E_TYPE, "@align for '%s' must be a power of two between 1 and 4096", key);
+        else align = (int)value;
+    }
+    if (p->had_error) {
+        p->type_parameters = saved_parameters;
+        p->type_bindings = saved_bindings;
+        p->type_parameter_count = saved_count;
+        p->value_parameters = saved_values;
+        return type;
+    }
+
     /* Register the identity before its fields so a recursive pointer can
      * reference this instance. By-value cycles are checked before LLVM. */
     PARSER_GROW(p, struct_names, p->struct_name_count + 1);
@@ -299,6 +336,8 @@ Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
     *structure = *template;
     structure->data.struct_decl.name = key;
     structure->data.struct_decl.type_param_count = 0;
+    structure->data.struct_decl.align_bytes = align;
+    structure->data.struct_decl.inv_expr = parser_specialize_contract(p, template->data.struct_decl.inv_expr);
     structure->data.struct_decl.fields = NULL;
     p->struct_names[p->struct_name_count] = key;
     p->struct_nodes[p->struct_name_count++] = structure;
@@ -310,12 +349,6 @@ Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
     instance->name = key;
     memcpy(instance->arguments, arguments, sizeof(Type *) * count);
 
-    char **saved_parameters = p->type_parameters;
-    Type **saved_bindings = p->type_bindings;
-    int saved_count = p->type_parameter_count;
-    p->type_parameters = generic->type_params;
-    p->type_bindings = arguments;
-    p->type_parameter_count = count;
     ++p->specialization_depth;
     ASTNode **tail = &structure->data.struct_decl.fields;
     for (ASTNode *field = template->data.struct_decl.fields; field && !p->had_error; field = field->next) {
@@ -333,6 +366,7 @@ Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
     p->type_parameters = saved_parameters;
     p->type_bindings = saved_bindings;
     p->type_parameter_count = saved_count;
+    p->value_parameters = saved_values;
     return type;
 }
 

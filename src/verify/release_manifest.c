@@ -319,8 +319,7 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
     uint32_t funcs_total = 0, verified = 0, trusted_extern = 0;
     uint32_t unverified = 0, unsupported = 0, unresolved = 0, failed = 0;
     uint32_t mod_taint = 0, mod_eff = 0;
-    int incomplete_generic = (mod->generic_func_template_count > 0 ||
-                              mod->generic_struct_template_count > 0);
+    int incomplete_generic = mir_has_incomplete_generic_coverage(mod);
     if (enforce && mod->draft_mode && !(pol && pol->allow_draft)) {
         rm_push_violation(arena, &violations, "module compiled with --draft (development-only)");
     }
