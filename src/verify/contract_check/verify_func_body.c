@@ -1798,6 +1798,10 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             case MIR_OP_ATOMIC_LOAD:
             case MIR_OP_ATOMIC_STORE:
             case MIR_OP_ATOMIC_CAS:
+            case MIR_OP_ATOMIC_RMW:
+            case MIR_OP_ATOMIC_FENCE:
+            case MIR_OP_ATOMIC_WAIT:
+            case MIR_OP_ATOMIC_NOTIFY:
             case MIR_OP_SEND:
             case MIR_OP_CHAN_RECV:
             case MIR_OP_CANCEL_CHECK:
@@ -1874,7 +1878,9 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                     if ((in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
                          in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
-                         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_SEND ||
+                         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+                         in->op == MIR_OP_ATOMIC_FENCE || in->op == MIR_OP_ATOMIC_WAIT ||
+                         in->op == MIR_OP_ATOMIC_NOTIFY || in->op == MIR_OP_SEND ||
                          in->op == MIR_OP_CHAN_RECV || in->op == MIR_OP_CANCEL_CHECK ||
                          in->op == MIR_OP_REQUEST_CANCEL || in->op == MIR_OP_TASK_SPAWN ||
                          in->op == MIR_OP_TASK_SCOPE_JOIN) &&
@@ -1882,6 +1888,20 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         (void)emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, pc_sym,
                                              li, fn->locals[li].type, 0, 0, tfields, tf_count, fstate,
                                              1, in->line, in->col, "closed invariant after sync");
+                    }
+                }
+                if (in->op == MIR_OP_ATOMIC_CAS && in->cas_has_expected_out && in->has_src_path) {
+                    uint32_t elid = in->src_path.root_local;
+                    if (elid < lc) {
+                        DxSort es;
+                        if (contract_val_sort(fn->locals[elid].type, &es) &&
+                            (es.kind == DX_SORT_BV || es.kind == DX_SORT_BOOL || es.kind == DX_SORT_FLOAT)) {
+                            char *ehv = fmt_arena(arena, "_casexp%u", sym_seq++);
+                            fprintf(df, "(declare-const %s ", ehv);
+                            dx_emit_sort(df, es);
+                            fputs(")\n", df);
+                            state[elid] = (SymVal){ .sym = ehv, .sort = es, .valid = 1 };
+                        }
                     }
                 }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {

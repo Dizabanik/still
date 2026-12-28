@@ -216,10 +216,25 @@ Type *parser_type(Parser *p) {
 		parser_consume_type_end(p);
 		goto handle_type_postfix;
 	}
-	if (tok == TOK_IDENTIFIER &&
-	    (!strcmp(p->cur.text, "atomic") || !strcmp(p->cur.text, "mutex")) &&
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "memory_order") &&
+	    lexer_peek(p->lexer).type != TOK_LANGLE) {
+		parser_advance(p);
+		t->kind = TYPE_ENUM;
+		t->name = "memory_order";
+		return t;
+	}
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "atomic") &&
 	    lexer_peek(p->lexer).type == TOK_LANGLE) {
-		int is_mu = !strcmp(p->cur.text, "mutex");
+		t->kind = TYPE_ATOMIC;
+		parser_advance(p);
+		parser_advance(p);
+		t->inner = parser_type(p);
+		parser_consume_type_end(p);
+		goto handle_type_postfix;
+	}
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "mutex") &&
+	    lexer_peek(p->lexer).type == TOK_LANGLE) {
+		int is_mu = 1;
 		parser_advance(p);
 		parser_advance(p);
 		Type *inner = parser_type(p);

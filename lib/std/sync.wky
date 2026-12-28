@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whisky std.sync — safe wrappers over cache-line-isolated sharded mutex tables,
 // data-owning mutex/condvar pairs, and bounded MPMC channels (`wky_concurrency.c`).
+// Note: channel operations (including `try_send`/`try_recv`) are mutex-backed
+// (non-blocking on capacity, NOT lock-free). For wait-free / lock-free queues
+// and atomics, import `std.atomic` and `std.concurrent`.
 // Zero detached threads; poisoning and lock-level inversions surface explicitly.
 
 extern "c" fn void* wky_chan_share(void* channel);

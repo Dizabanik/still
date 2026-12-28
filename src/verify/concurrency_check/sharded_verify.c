@@ -639,14 +639,17 @@ static void enrich_conc_error(const MirModule *mod, const MirFunc *fn,
 static int func_has_concurrency_surface(const MirFunc *fn) {
     if (!fn) return 0;
     if (fn->assurance.linearizable_state || fn->assurance.progress_class != WKY_PROG_NONE ||
-        fn->assurance.has_lock_level || fn->assurance.is_secret)
+        fn->assurance.has_lock_level || fn->assurance.is_secret ||
+        fn->assurance.is_no_blocking || fn->assurance.is_no_syscall)
         return 1;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
             MirOpcode op = fn->blocks[bi].insts[ii].op;
             if (op == MIR_OP_LOCK_ACQUIRE || op == MIR_OP_LOCK_RELEASE ||
                 op == MIR_OP_ATOMIC_LOAD || op == MIR_OP_ATOMIC_STORE ||
-                op == MIR_OP_ATOMIC_CAS || op == MIR_OP_SEND ||
+                op == MIR_OP_ATOMIC_CAS || op == MIR_OP_ATOMIC_RMW ||
+                op == MIR_OP_ATOMIC_FENCE || op == MIR_OP_ATOMIC_WAIT ||
+                op == MIR_OP_ATOMIC_NOTIFY || op == MIR_OP_SEND ||
                 op == MIR_OP_TASK_SCOPE_BEGIN || op == MIR_OP_TASK_SPAWN ||
                 op == MIR_OP_TASK_SCOPE_JOIN || op == MIR_OP_CANCEL_CHECK ||
                 op == MIR_OP_REQUEST_CANCEL || op == MIR_OP_CHAN_RECV ||
@@ -693,7 +696,7 @@ WkyConcStatus wky_concurrency_verify_module(Arena *arena,
     for (MirFunc *fn = mod->funcs; fn; fn = fn->next) {
         if (fn->is_extern) continue;
         rep.funcs_checked++;
-        WkyConcStatus st = check_func_locks_and_lin(arena, fn, sums, fn_count, &rep, err_buf, err_cap);
+        WkyConcStatus st = check_func_locks_and_lin(arena, mod, fn, sums, fn_count, &rep, err_buf, err_cap);
         if (st != WKY_CONC_OK) {
             fn->evidence.concurrency = WKY_PROP_FAILED;
             enrich_conc_error(mod, fn, &rep, err_buf, err_cap);

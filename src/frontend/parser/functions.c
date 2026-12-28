@@ -154,6 +154,7 @@ static unsigned parse_effects_mask_ex(const char *raw, const char **bad_tok_out,
 		else if (n == 3 && !strncmp(start, "ffi", 3)) mask |= 1u << 7;
 		else if ((n == 4 && !strncmp(start, "sync", 4)) ||
 		         (n == 11 && !strncmp(start, "concurrency", 11))) mask |= 1u << 8;
+		else if (n == 7 && !strncmp(start, "syscall", 7)) mask |= 1u << 9;
 		else if (bad_tok_out && !*bad_tok_out) {
 			*bad_tok_out = start;
 			if (bad_len_out) *bad_len_out = n;
@@ -172,6 +173,7 @@ static int parse_progress_attr(const char *raw, int *cls_out, unsigned long long
 	if (!raw || !*raw) return 0;
 	if (!strcmp(raw, "wait_free")) { *cls_out = 1; return 1; }
 	if (!strcmp(raw, "lock_free")) { *cls_out = 2; return 1; }
+	if (!strcmp(raw, "obstruction_free")) { *cls_out = 4; return 1; }
 	if (!strncmp(raw, "sharded", 7)) {
 		const char *lp = strchr(raw + 7, '(');
 		const char *rp = lp ? strchr(lp + 1, ')') : NULL;
@@ -269,6 +271,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	unsigned attr_lock_level = 0;
 	unsigned long long attr_progress_shards = 0;
 	const char *attr_linearizable = NULL, *attr_shard_struct = NULL;
+	int attr_no_blocking = 0, attr_no_syscall = 0, attr_has_bounded_steps = 0;
+	unsigned long long attr_bounded_steps = 0;
 	int attr_generic_proof = 0;
 	int attr_certified_binary = 0, attr_asm_verified = 0, attr_kernel = 0;
 	const char *attr_asm_arch = NULL, *attr_asm_hex = NULL;
@@ -416,9 +420,35 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			char *raw = parser_capture_attr_expr(p);
 			if (!parse_progress_attr(raw, &attr_progress_class, &attr_progress_shards)) {
 				parser_report_error_code(p, STILL_E_TYPE,
-					"@progress requires wait_free, lock_free, or sharded(K) with 2 <= K <= 4096");
+					"@progress requires wait_free, lock_free, obstruction_free, or sharded(K) with 2 <= K <= 4096");
 				return;
 			}
+			continue;
+		} else if (!strcmp(p->cur.text,"sharded")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			unsigned long long k = 0;
+			if (!raw || sscanf(raw, "%llu", &k) != 1 || k < 2 || k > 4096) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@sharded requires an integer shard count K with 2 <= K <= 4096");
+				return;
+			}
+			attr_progress_class = 3;
+			attr_progress_shards = k;
+			continue;
+		} else if (!strcmp(p->cur.text,"no_blocking")) {
+			attr_no_blocking = 1;
+		} else if (!strcmp(p->cur.text,"no_syscall")) {
+			attr_no_syscall = 1;
+		} else if (!strcmp(p->cur.text,"bounded_steps")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			if (!raw || sscanf(raw, "%llu", &attr_bounded_steps) != 1 || attr_bounded_steps == 0) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@bounded_steps requires a positive integer bound");
+				return;
+			}
+			attr_has_bounded_steps = 1;
 			continue;
 		} else if (!strcmp(p->cur.text,"shard_struct")) {
 			parser_advance(p);
@@ -918,6 +948,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.progress_class = attr_progress_class;
 	fn_node->data.func.progress_shards = attr_progress_shards;
 	fn_node->data.func.shard_struct_name = attr_shard_struct;
+	fn_node->data.func.is_no_blocking = attr_no_blocking;
+	fn_node->data.func.is_no_syscall = attr_no_syscall;
+	fn_node->data.func.has_bounded_steps = attr_has_bounded_steps;
+	fn_node->data.func.bounded_steps = attr_bounded_steps;
 	fn_node->data.func.is_certified_binary = attr_certified_binary;
 	fn_node->data.func.is_asm_verified = attr_asm_verified;
 	fn_node->data.func.asm_verified_arch = attr_asm_arch;

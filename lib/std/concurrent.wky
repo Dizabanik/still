@@ -1,0 +1,1433 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.concurrent — lock-free and wait-free concurrent data structures
+// built directly on Whisky's first-class `atomic<T>`, `memory_order`, and
+// `@align(64)` cache-line isolation. ZERO OS mutexes anywhere in this module.
+//
+// Included structures:
+//   - atomic_bitset (1024-bit wait-free bitset)
+//   - seqlock<T> (optimistic sequence-lock for Copy values)
+//   - spsc_ring<T> (wait-free cache-line-isolated SPSC ring with cached indices)
+//   - mpsc_queue<T> (Vyukov bounded lock-free MPSC queue)
+//   - mpmc_queue<T> (Vyukov bounded lock-free MPMC queue)
+//   - epoch_domain (3-epoch lock-free epoch-based reclamation)
+//   - hazard_domain (fixed-capacity lock-free hazard-pointer reclamation)
+//   - atomic_stack<T> (preallocated pool + ABA-safe generation-tagged Treiber stack)
+//   - work_stealing_deque<T> (Chase-Lev bounded lock-free work-stealing deque)
+//   - concurrent_map_u64 (fixed-capacity 3-state lock-free open-addressing map)
+
+extern "c" fn i32 posix_memalign(u64* out, u64 alignment, u64 size);
+extern "c" fn void* calloc(u64 count, u64 size);
+extern "c" fn void free(void* ptr);
+extern "c" fn void* memcpy(void* dst, void* src, u64 size);
+extern "c" fn void* memset(void* dst, i32 value, u64 size);
+
+fn u64 conc_next_pow2(u64 n) {
+    if (n <= (u64)2) { return (u64)2; }
+    u64 p = (u64)1;
+    while (p < n && p < ((u64)1 << (u64)62)) {
+        p = p << (u64)1;
+    }
+    return p;
+}
+
+fn u64 conc_splitmix64(u64 x) {
+    u64 z = x +% (u64)11400714819323198485;
+    z = (z ^ (z >> (u64)30)) *% (u64)13787848793156543929;
+    z = (z ^ (z >> (u64)27)) *% (u64)10723151780598845931;
+    return z ^ (z >> (u64)31);
+}
+
+fn u64 conc_popcount64(u64 x) {
+    u64 v = x;
+    u64 c = (u64)0;
+    while (v != (u64)0) {
+        v = v & (v -% (u64)1);
+        c = c +% (u64)1;
+    }
+    return c;
+}
+
+@align(64)
+struct cache_line_u64 {
+    atomic<u64> val;
+}
+
+@align(64)
+struct cache_line_i64 {
+    atomic<i64> val;
+}
+
+@align(64)
+struct cache_line_pair_u64 {
+    atomic<u64> primary;
+    atomic<u64> cached;
+}
+
+@align(64)
+struct cache_line_bool {
+    atomic<bool> val;
+}
+
+// ---------------------------------------------------------------------------
+// 1. atomic_bitset — 1024-bit wait-free bitset (pure safe Whisky, zero heap)
+// ---------------------------------------------------------------------------
+pub struct atomic_bitset {
+    [16]atomic<u64> words;
+}
+
+impl atomic_bitset {
+    pub fn atomic_bitset new() {
+        return atomic_bitset{
+            words: {
+                atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0),
+                atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0),
+                atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0),
+                atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0), atomic_new((u64)0)
+            }
+        };
+    }
+
+    pub fn bool set(self, u64 bit) {
+        if (bit >= (u64)1024) { return false; }
+        u64 w = bit >> (u64)6;
+        u64 mask = (u64)1 << (bit & (u64)63);
+        u64 prev = self.words[w].fetch_or(mask, memory_order.acq_rel);
+        return (prev & mask) != (u64)0;
+    }
+
+    pub fn bool clear(self, u64 bit) {
+        if (bit >= (u64)1024) { return false; }
+        u64 w = bit >> (u64)6;
+        u64 mask = (u64)1 << (bit & (u64)63);
+        u64 prev = self.words[w].fetch_and(~mask, memory_order.acq_rel);
+        return (prev & mask) != (u64)0;
+    }
+
+    pub fn bool toggle(self, u64 bit) {
+        if (bit >= (u64)1024) { return false; }
+        u64 w = bit >> (u64)6;
+        u64 mask = (u64)1 << (bit & (u64)63);
+        u64 prev = self.words[w].fetch_xor(mask, memory_order.acq_rel);
+        return (prev & mask) != (u64)0;
+    }
+
+    pub fn bool test(self, u64 bit) {
+        if (bit >= (u64)1024) { return false; }
+        u64 w = bit >> (u64)6;
+        u64 mask = (u64)1 << (bit & (u64)63);
+        return (self.words[w].load(memory_order.acquire) & mask) != (u64)0;
+    }
+
+    pub fn u64 count(self) {
+        u64 total = (u64)0;
+        for (u64 i = 0; i < (u64)16; i += 1) {
+            total = total +% conc_popcount64(self.words[i].load(memory_order.acquire));
+        }
+        return total;
+    }
+
+    pub fn void clear_all(self) {
+        for (u64 i = 0; i < (u64)16; i += 1) {
+            self.words[i].store((u64)0, memory_order.release);
+        }
+    }
+
+    pub fn option<u64> find_first_set(self) {
+        for (u64 i = 0; i < (u64)16; i += 1) {
+            u64 w = self.words[i].load(memory_order.acquire);
+            if (w != (u64)0) {
+                for (u64 b = 0; b < (u64)64; b += 1) {
+                    if ((w & ((u64)1 << b)) != (u64)0) {
+                        return some((i << (u64)6) + b);
+                    }
+                }
+            }
+        }
+        return none();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. seqlock<T> — single-writer / lock-free optimistic multi-reader (Copy T)
+//    Stores payload in atomic<u64> words so concurrent reads/writes are 100%
+//    UB-free and TSan-clean under the C++20/LLVM memory model (Boehm 2012).
+// ---------------------------------------------------------------------------
+@align(64)
+pub unique struct seqlock<T> {
+    atomic<u64> seq;
+    u64 words;
+    u64 slot_addr;
+}
+
+impl<T> seqlock<T> {
+    pub fn seqlock<T> new(T initial) {
+        u64 sz = sizeof(T);
+        u64 nwords = (sz + (u64)7) >> (u64)3;
+        if (nwords == (u64)0) { nwords = (u64)1; }
+        unsafe {
+            u64 raw = (u64)0;
+            posix_memalign(&raw, (u64)64, nwords * (u64)8);
+            memset((void*)raw, 0, nwords * (u64)8);
+            memcpy((void*)raw, (void*)&initial, sz);
+            return seqlock<T>{seq: atomic_new((u64)0), words: nwords, slot_addr: raw};
+        }
+    }
+
+    pub fn void write(self, T value) {
+        u64 s = self.seq.load(memory_order.relaxed);
+        self.seq.store(s +% (u64)1, memory_order.release);
+        atomic_fence(memory_order.release);
+        unsafe {
+            u64[16] tmp = {0};
+            if (self.words <= (u64)16) {
+                memcpy((void*)&tmp[0], (void*)&value, sizeof(T));
+                seq_word* dst = (seq_word*)self.slot_addr;
+                for (u64 i = 0; i < self.words; i += 1) {
+                    dst[i].val.store(tmp[i], memory_order.relaxed);
+                }
+            } else {
+                void* scratch = calloc(self.words, (u64)8);
+                memcpy(scratch, (void*)&value, sizeof(T));
+                seq_word* dst = (seq_word*)self.slot_addr;
+                u64* src = (u64*)scratch;
+                for (u64 i = 0; i < self.words; i += 1) {
+                    dst[i].val.store(src[i], memory_order.relaxed);
+                }
+                free(scratch);
+            }
+        }
+        self.seq.store(s +% (u64)2, memory_order.release);
+    }
+
+    pub fn T read(self) {
+        unsafe {
+            T out = __wky_channel_empty_payload();
+            seq_word* src = (seq_word*)self.slot_addr;
+            if (self.words <= (u64)16) {
+                u64[16] tmp = {0};
+                while (true) {
+                    u64 s1 = self.seq.load(memory_order.acquire);
+                    if ((s1 & (u64)1) != (u64)0) { continue; }
+                    for (u64 i = 0; i < self.words; i += 1) {
+                        tmp[i] = src[i].val.load(memory_order.relaxed);
+                    }
+                    atomic_fence(memory_order.acquire);
+                    u64 s2 = self.seq.load(memory_order.relaxed);
+                    if (s1 == s2) {
+                        memcpy((void*)&out, (void*)&tmp[0], sizeof(T));
+                        return out;
+                    }
+                }
+            } else {
+                void* scratch = calloc(self.words, (u64)8);
+                u64* dst = (u64*)scratch;
+                while (true) {
+                    u64 s1 = self.seq.load(memory_order.acquire);
+                    if ((s1 & (u64)1) != (u64)0) { continue; }
+                    for (u64 i = 0; i < self.words; i += 1) {
+                        dst[i] = src[i].val.load(memory_order.relaxed);
+                    }
+                    atomic_fence(memory_order.acquire);
+                    u64 s2 = self.seq.load(memory_order.relaxed);
+                    if (s1 == s2) {
+                        memcpy((void*)&out, scratch, sizeof(T));
+                        free(scratch);
+                        return out;
+                    }
+                }
+                free(scratch);
+            }
+            return out;
+        }
+    }
+
+    pub fn option<T> try_read(self) {
+        unsafe {
+            T out = __wky_channel_empty_payload();
+            seq_word* src = (seq_word*)self.slot_addr;
+            u64 s1 = self.seq.load(memory_order.acquire);
+            if ((s1 & (u64)1) != (u64)0) { return none(); }
+            if (self.words <= (u64)16) {
+                u64[16] tmp = {0};
+                for (u64 i = 0; i < self.words; i += 1) {
+                    tmp[i] = src[i].val.load(memory_order.relaxed);
+                }
+                atomic_fence(memory_order.acquire);
+                u64 s2 = self.seq.load(memory_order.relaxed);
+                if (s1 == s2) {
+                    memcpy((void*)&out, (void*)&tmp[0], sizeof(T));
+                    return some(out);
+                }
+            } else {
+                void* scratch = calloc(self.words, (u64)8);
+                u64* dst = (u64*)scratch;
+                for (u64 i = 0; i < self.words; i += 1) {
+                    dst[i] = src[i].val.load(memory_order.relaxed);
+                }
+                atomic_fence(memory_order.acquire);
+                u64 s2 = self.seq.load(memory_order.relaxed);
+                if (s1 == s2) {
+                    memcpy((void*)&out, scratch, sizeof(T));
+                    free(scratch);
+                    return some(out);
+                }
+                free(scratch);
+            }
+            return none();
+        }
+    }
+
+    @destroy fn void finish(self*) {
+        unsafe {
+            if (self.slot_addr != (u64)0) {
+                free((void*)self.slot_addr);
+                self.slot_addr = (u64)0;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. spsc_ring<T> — wait-free bounded SPSC ring with cache-line isolation,
+//    cached remote indices, acquire/release protocol, and move ownership.
+// ---------------------------------------------------------------------------
+@align(64)
+pub unique struct spsc_ring<T> {
+    cache_line_pair_u64 prod; // primary = tail, cached = head_cache
+    cache_line_pair_u64 cons; // primary = head, cached = tail_cache
+    u64 mask;
+    u64 cap;
+    u64 buf_addr;
+}
+
+impl<T> spsc_ring<T> {
+    pub fn option<spsc_ring<T>> new(u64 requested_cap) {
+        if (requested_cap == (u64)0) { return none(); }
+        u64 cap = conc_next_pow2(requested_cap);
+        u64 raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&raw, (u64)64, cap * sizeof(T)) != 0 || raw == (u64)0) {
+                return none();
+            }
+            memset((void*)raw, 0, cap * sizeof(T));
+        }
+        return some(spsc_ring<T>{
+            prod: cache_line_pair_u64{primary: atomic_new((u64)0), cached: atomic_new((u64)0)},
+            cons: cache_line_pair_u64{primary: atomic_new((u64)0), cached: atomic_new((u64)0)},
+            mask: cap - (u64)1,
+            cap: cap,
+            buf_addr: raw
+        });
+    }
+
+    pub fn u64 capacity(self) { return self.cap; }
+
+    pub fn u64 len(self) {
+        u64 t = self.prod.primary.load(memory_order.acquire);
+        u64 h = self.cons.primary.load(memory_order.acquire);
+        return t -% h;
+    }
+
+    pub fn bool is_empty(self) { return self.len() == (u64)0; }
+
+    pub fn result<bool, T> try_push(self, take T value) {
+        u64 tail = self.prod.primary.load(memory_order.relaxed);
+        u64 head = self.prod.cached.load(memory_order.relaxed);
+        if ((tail -% head) >= self.cap) {
+            head = self.cons.primary.load(memory_order.acquire);
+            self.prod.cached.store(head, memory_order.relaxed);
+            if ((tail -% head) >= self.cap) {
+                return err(move(value));
+            }
+        }
+        u64 idx = tail & self.mask;
+        unsafe {
+            void* dst = (void*)(self.buf_addr + idx * sizeof(T));
+            memcpy(dst, (void*)&value, sizeof(T));
+            __wky_forget(value);
+        }
+        self.prod.primary.store(tail +% (u64)1, memory_order.release);
+        return ok(true);
+    }
+
+    pub fn option<T> try_pop(self) {
+        u64 head = self.cons.primary.load(memory_order.relaxed);
+        u64 tail = self.cons.cached.load(memory_order.relaxed);
+        if (head == tail) {
+            tail = self.prod.primary.load(memory_order.acquire);
+            self.cons.cached.store(tail, memory_order.relaxed);
+            if (head == tail) {
+                return none();
+            }
+        }
+        u64 idx = head & self.mask;
+        unsafe {
+            T out = __wky_channel_empty_payload();
+            void* src = (void*)(self.buf_addr + idx * sizeof(T));
+            memcpy((void*)&out, src, sizeof(T));
+            memset(src, 0, sizeof(T));
+            self.cons.primary.store(head +% (u64)1, memory_order.release);
+            return some(move(out));
+        }
+    }
+
+    @destroy fn void finish(self*) {
+        if (self.buf_addr == (u64)0) { return; }
+        while (true) {
+            option<T> item = (*self).try_pop();
+            match move(item) {
+                some(v) => {},
+                none() => { break; }
+            }
+        }
+        unsafe {
+            free((void*)self.buf_addr);
+            self.buf_addr = (u64)0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. mpsc_queue<T> — Vyukov bounded lock-free MPSC queue (zero mutexes)
+// ---------------------------------------------------------------------------
+struct seq_word {
+    atomic<u64> val;
+}
+
+@align(64)
+pub unique struct mpsc_queue<T> {
+    cache_line_u64 enqueue_pos;
+    cache_line_u64 dequeue_pos;
+    u64 mask;
+    u64 cap;
+    u64 seqs_addr;
+    u64 buf_addr;
+}
+
+impl<T> mpsc_queue<T> {
+    pub fn option<mpsc_queue<T>> new(u64 requested_cap) {
+        if (requested_cap == (u64)0) { return none(); }
+        u64 cap = conc_next_pow2(requested_cap);
+        u64 seq_raw = (u64)0;
+        u64 buf_raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&seq_raw, (u64)64, cap * (u64)8) != 0 || seq_raw == (u64)0) {
+                return none();
+            }
+            if (posix_memalign(&buf_raw, (u64)64, cap * sizeof(T)) != 0 || buf_raw == (u64)0) {
+                free((void*)seq_raw);
+                return none();
+            }
+            memset((void*)buf_raw, 0, cap * sizeof(T));
+            seq_word* sq = (seq_word*)seq_raw;
+            for (u64 i = 0; i < cap; i += 1) {
+                sq[i].val.store(i, memory_order.relaxed);
+            }
+            return some(mpsc_queue<T>{
+                enqueue_pos: cache_line_u64{val: atomic_new((u64)0)},
+                dequeue_pos: cache_line_u64{val: atomic_new((u64)0)},
+                mask: cap - (u64)1,
+                cap: cap,
+                seqs_addr: seq_raw,
+                buf_addr: buf_raw
+            });
+        }
+    }
+
+    pub fn u64 capacity(self) { return self.cap; }
+
+    pub fn result<bool, T> try_push(self, take T value) {
+        u64 pos = self.enqueue_pos.val.load(memory_order.relaxed);
+        unsafe {
+            seq_word* sq = (seq_word*)self.seqs_addr;
+            while (true) {
+                u64 idx = pos & self.mask;
+                u64 seq = sq[idx].val.load(memory_order.acquire);
+                u64 diff = seq -% pos;
+                if (diff == (u64)0) {
+                    if (self.enqueue_pos.val.compare_exchange_weak(mut pos, pos +% (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
+                        void* dst = (void*)(self.buf_addr + idx * sizeof(T));
+                        memcpy(dst, (void*)&value, sizeof(T));
+                        __wky_forget(value);
+                        sq[idx].val.store(pos +% (u64)1, memory_order.release);
+                        return ok(true);
+                    }
+                } else if ((diff >> (u64)63) != (u64)0) {
+                    return err(move(value));
+                } else {
+                    pos = self.enqueue_pos.val.load(memory_order.relaxed);
+                }
+            }
+        }
+        return err(move(value));
+    }
+
+    pub fn option<T> try_pop(self) {
+        u64 pos = self.dequeue_pos.val.load(memory_order.relaxed);
+        u64 idx = pos & self.mask;
+        unsafe {
+            seq_word* sq = (seq_word*)self.seqs_addr;
+            u64 seq = sq[idx].val.load(memory_order.acquire);
+            u64 diff = seq -% (pos +% (u64)1);
+            if (diff != (u64)0) {
+                return none();
+            }
+            T out = __wky_channel_empty_payload();
+            void* src = (void*)(self.buf_addr + idx * sizeof(T));
+            memcpy((void*)&out, src, sizeof(T));
+            memset(src, 0, sizeof(T));
+            sq[idx].val.store(pos +% self.cap, memory_order.release);
+            self.dequeue_pos.val.store(pos +% (u64)1, memory_order.relaxed);
+            return some(move(out));
+        }
+    }
+
+    @destroy fn void finish(self*) {
+        if (self.buf_addr == (u64)0) { return; }
+        while (true) {
+            option<T> item = (*self).try_pop();
+            match move(item) {
+                some(v) => {},
+                none() => { break; }
+            }
+        }
+        unsafe {
+            free((void*)self.seqs_addr);
+            free((void*)self.buf_addr);
+            self.buf_addr = (u64)0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. mpmc_queue<T> — Vyukov bounded lock-free MPMC queue (zero mutexes)
+// ---------------------------------------------------------------------------
+@align(64)
+pub unique struct mpmc_queue<T> {
+    cache_line_u64 enqueue_pos;
+    cache_line_u64 dequeue_pos;
+    u64 mask;
+    u64 cap;
+    u64 seqs_addr;
+    u64 buf_addr;
+}
+
+impl<T> mpmc_queue<T> {
+    pub fn option<mpmc_queue<T>> new(u64 requested_cap) {
+        if (requested_cap == (u64)0) { return none(); }
+        u64 cap = conc_next_pow2(requested_cap);
+        u64 seq_raw = (u64)0;
+        u64 buf_raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&seq_raw, (u64)64, cap * (u64)8) != 0 || seq_raw == (u64)0) {
+                return none();
+            }
+            if (posix_memalign(&buf_raw, (u64)64, cap * sizeof(T)) != 0 || buf_raw == (u64)0) {
+                free((void*)seq_raw);
+                return none();
+            }
+            memset((void*)buf_raw, 0, cap * sizeof(T));
+            seq_word* sq = (seq_word*)seq_raw;
+            for (u64 i = 0; i < cap; i += 1) {
+                sq[i].val.store(i, memory_order.relaxed);
+            }
+            return some(mpmc_queue<T>{
+                enqueue_pos: cache_line_u64{val: atomic_new((u64)0)},
+                dequeue_pos: cache_line_u64{val: atomic_new((u64)0)},
+                mask: cap - (u64)1,
+                cap: cap,
+                seqs_addr: seq_raw,
+                buf_addr: buf_raw
+            });
+        }
+    }
+
+    pub fn u64 capacity(self) { return self.cap; }
+
+    pub fn result<bool, T> try_push(self, take T value) {
+        u64 pos = self.enqueue_pos.val.load(memory_order.relaxed);
+        unsafe {
+            seq_word* sq = (seq_word*)self.seqs_addr;
+            while (true) {
+                u64 idx = pos & self.mask;
+                u64 seq = sq[idx].val.load(memory_order.acquire);
+                u64 diff = seq -% pos;
+                if (diff == (u64)0) {
+                    if (self.enqueue_pos.val.compare_exchange_weak(mut pos, pos +% (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
+                        void* dst = (void*)(self.buf_addr + idx * sizeof(T));
+                        memcpy(dst, (void*)&value, sizeof(T));
+                        __wky_forget(value);
+                        sq[idx].val.store(pos +% (u64)1, memory_order.release);
+                        return ok(true);
+                    }
+                } else if ((diff >> (u64)63) != (u64)0) {
+                    return err(move(value));
+                } else {
+                    pos = self.enqueue_pos.val.load(memory_order.relaxed);
+                }
+            }
+        }
+        return err(move(value));
+    }
+
+    pub fn option<T> try_pop(self) {
+        u64 pos = self.dequeue_pos.val.load(memory_order.relaxed);
+        unsafe {
+            seq_word* sq = (seq_word*)self.seqs_addr;
+            while (true) {
+                u64 idx = pos & self.mask;
+                u64 seq = sq[idx].val.load(memory_order.acquire);
+                u64 diff = seq -% (pos +% (u64)1);
+                if (diff == (u64)0) {
+                    if (self.dequeue_pos.val.compare_exchange_weak(mut pos, pos +% (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
+                        T out = __wky_channel_empty_payload();
+                        void* src = (void*)(self.buf_addr + idx * sizeof(T));
+                        memcpy((void*)&out, src, sizeof(T));
+                        memset(src, 0, sizeof(T));
+                        sq[idx].val.store(pos +% self.cap, memory_order.release);
+                        return some(move(out));
+                    }
+                } else if ((diff >> (u64)63) != (u64)0) {
+                    return none();
+                } else {
+                    pos = self.dequeue_pos.val.load(memory_order.relaxed);
+                }
+            }
+        }
+        return none();
+    }
+
+    @destroy fn void finish(self*) {
+        if (self.buf_addr == (u64)0) { return; }
+        while (true) {
+            option<T> item = (*self).try_pop();
+            match move(item) {
+                some(v) => {},
+                none() => { break; }
+            }
+        }
+        unsafe {
+            free((void*)self.seqs_addr);
+            free((void*)self.buf_addr);
+            self.buf_addr = (u64)0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. epoch_domain — 3-epoch lock-free Epoch-Based Reclamation (EBR)
+//    64 cache-line-isolated thread slots, lock-free fixed retire buffer.
+// ---------------------------------------------------------------------------
+@align(64)
+struct ebr_slot {
+    atomic<bool> in_use;
+    atomic<bool> active;
+    atomic<u64> epoch;
+}
+
+@align(64)
+struct ebr_retire_entry {
+    atomic<u64> state; // 0=free, 1=writing, 2=ready
+    atomic<u64> ptr;
+    atomic<u64> epoch;
+}
+
+pub unique struct epoch_domain {
+    cache_line_u64 global_epoch;
+    u64 threads_addr;
+    u64 retired_addr;
+}
+
+impl epoch_domain {
+    pub fn option<epoch_domain> new() {
+        u64 t_raw = (u64)0;
+        u64 r_raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&t_raw, (u64)64, (u64)64 * sizeof(ebr_slot)) != 0 || t_raw == (u64)0) {
+                return none();
+            }
+            if (posix_memalign(&r_raw, (u64)64, (u64)256 * sizeof(ebr_retire_entry)) != 0 || r_raw == (u64)0) {
+                free((void*)t_raw);
+                return none();
+            }
+            memset((void*)t_raw, 0, (u64)64 * sizeof(ebr_slot));
+            memset((void*)r_raw, 0, (u64)256 * sizeof(ebr_retire_entry));
+            return some(epoch_domain{
+                global_epoch: cache_line_u64{val: atomic_new((u64)0)},
+                threads_addr: t_raw,
+                retired_addr: r_raw
+            });
+        }
+    }
+
+    pub fn u64 current_epoch(self) {
+        return self.global_epoch.val.load(memory_order.acquire);
+    }
+
+    pub fn option<u64> register_thread(self) {
+        unsafe {
+            ebr_slot* th = (ebr_slot*)self.threads_addr;
+            for (u64 i = 0; i < (u64)64; i += 1) {
+                bool expected = false;
+                if (th[i].in_use.compare_exchange_strong(mut expected, true, memory_order.acq_rel, memory_order.relaxed)) {
+                    return some(i);
+                }
+            }
+        }
+        return none();
+    }
+
+    pub fn void unregister_thread(self, u64 tid) {
+        if (tid >= (u64)64) { return; }
+        unsafe {
+            ebr_slot* th = (ebr_slot*)self.threads_addr;
+            th[tid].active.store(false, memory_order.release);
+            th[tid].in_use.store(false, memory_order.release);
+        }
+    }
+
+    pub fn u64 enter(self, u64 tid) {
+        u64 g = self.global_epoch.val.load(memory_order.acquire);
+        if (tid < (u64)64) {
+            unsafe {
+                ebr_slot* th = (ebr_slot*)self.threads_addr;
+                th[tid].epoch.store(g, memory_order.release);
+                th[tid].active.store(true, memory_order.seq_cst);
+                g = self.global_epoch.val.load(memory_order.acquire);
+                th[tid].epoch.store(g, memory_order.seq_cst);
+            }
+        }
+        return g;
+    }
+
+    pub fn void exit(self, u64 tid) {
+        if (tid < (u64)64) {
+            unsafe {
+                ebr_slot* th = (ebr_slot*)self.threads_addr;
+                th[tid].active.store(false, memory_order.release);
+            }
+        }
+    }
+
+    pub fn bool retire(self, u64 ptr_addr) {
+        if (ptr_addr == (u64)0) { return true; }
+        u64 g = self.global_epoch.val.load(memory_order.acquire);
+        unsafe {
+            ebr_retire_entry* rt = (ebr_retire_entry*)self.retired_addr;
+            for (u64 i = 0; i < (u64)256; i += 1) {
+                u64 expected = (u64)0;
+                if (rt[i].state.compare_exchange_strong(mut expected, (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
+                    rt[i].ptr.store(ptr_addr, memory_order.relaxed);
+                    rt[i].epoch.store(g, memory_order.relaxed);
+                    rt[i].state.store((u64)2, memory_order.release);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn bool try_advance(self) {
+        u64 g = self.global_epoch.val.load(memory_order.seq_cst);
+        unsafe {
+            ebr_slot* th = (ebr_slot*)self.threads_addr;
+            for (u64 i = 0; i < (u64)64; i += 1) {
+                if (th[i].active.load(memory_order.seq_cst)) {
+                    if (th[i].epoch.load(memory_order.seq_cst) != g) {
+                        return false;
+                    }
+                }
+            }
+        }
+        u64 exp = g;
+        return self.global_epoch.val.compare_exchange_strong(mut exp, g +% (u64)1, memory_order.acq_rel, memory_order.relaxed);
+    }
+
+    pub fn u64 reclaim(self) {
+        self.try_advance();
+        u64 g = self.global_epoch.val.load(memory_order.acquire);
+        u64 freed = (u64)0;
+        unsafe {
+            ebr_retire_entry* rt = (ebr_retire_entry*)self.retired_addr;
+            for (u64 i = 0; i < (u64)256; i += 1) {
+                if (rt[i].state.load(memory_order.acquire) == (u64)2) {
+                    u64 re = rt[i].epoch.load(memory_order.relaxed);
+                    if (g >= re +% (u64)2) {
+                        u64 expected = (u64)2;
+                        if (rt[i].state.compare_exchange_strong(mut expected, (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
+                            u64 p = rt[i].ptr.load(memory_order.relaxed);
+                            rt[i].ptr.store((u64)0, memory_order.relaxed);
+                            rt[i].state.store((u64)0, memory_order.release);
+                            if (p != (u64)0) { free((void*)p); }
+                            freed = freed +% (u64)1;
+                        }
+                    }
+                }
+            }
+        }
+        return freed;
+    }
+
+    pub fn u64 pending_count(self) {
+        u64 n = (u64)0;
+        unsafe {
+            ebr_retire_entry* rt = (ebr_retire_entry*)self.retired_addr;
+            for (u64 i = 0; i < (u64)256; i += 1) {
+                if (rt[i].state.load(memory_order.acquire) == (u64)2) {
+                    n = n +% (u64)1;
+                }
+            }
+        }
+        return n;
+    }
+
+    @destroy fn void finish(self*) {
+        unsafe {
+            if (self.retired_addr != (u64)0) {
+                ebr_retire_entry* rt = (ebr_retire_entry*)self.retired_addr;
+                for (u64 i = 0; i < (u64)256; i += 1) {
+                    if (rt[i].state.load(memory_order.acquire) == (u64)2) {
+                        u64 p = rt[i].ptr.load(memory_order.relaxed);
+                        if (p != (u64)0) { free((void*)p); }
+                    }
+                }
+                free((void*)self.retired_addr);
+                self.retired_addr = (u64)0;
+            }
+            if (self.threads_addr != (u64)0) {
+                free((void*)self.threads_addr);
+                self.threads_addr = (u64)0;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. hazard_domain — fixed-capacity lock-free Hazard Pointer reclamation
+// ---------------------------------------------------------------------------
+@align(64)
+struct hp_slot {
+    atomic<bool> in_use;
+    atomic<u64> ptr;
+}
+
+@align(64)
+struct hp_retire_entry {
+    atomic<u64> state; // 0=free, 1=writing, 2=ready
+    atomic<u64> ptr;
+}
+
+pub unique struct hazard_domain {
+    u64 slots_addr;
+    u64 retired_addr;
+}
+
+impl hazard_domain {
+    pub fn option<hazard_domain> new() {
+        u64 s_raw = (u64)0;
+        u64 r_raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&s_raw, (u64)64, (u64)64 * sizeof(hp_slot)) != 0 || s_raw == (u64)0) {
+                return none();
+            }
+            if (posix_memalign(&r_raw, (u64)64, (u64)256 * sizeof(hp_retire_entry)) != 0 || r_raw == (u64)0) {
+                free((void*)s_raw);
+                return none();
+            }
+            memset((void*)s_raw, 0, (u64)64 * sizeof(hp_slot));
+            memset((void*)r_raw, 0, (u64)256 * sizeof(hp_retire_entry));
+            return some(hazard_domain{
+                slots_addr: s_raw,
+                retired_addr: r_raw
+            });
+        }
+    }
+
+    pub fn option<u64> acquire_slot(self) {
+        unsafe {
+            hp_slot* sl = (hp_slot*)self.slots_addr;
+            for (u64 i = 0; i < (u64)64; i += 1) {
+                bool expected = false;
+                if (sl[i].in_use.compare_exchange_strong(mut expected, true, memory_order.acq_rel, memory_order.relaxed)) {
+                    return some(i);
+                }
+            }
+        }
+        return none();
+    }
+
+    pub fn void release_slot(self, u64 slot) {
+        if (slot >= (u64)64) { return; }
+        unsafe {
+            hp_slot* sl = (hp_slot*)self.slots_addr;
+            sl[slot].ptr.store((u64)0, memory_order.seq_cst);
+            sl[slot].in_use.store(false, memory_order.release);
+        }
+    }
+
+    pub fn void protect(self, u64 slot, u64 ptr_addr) {
+        if (slot >= (u64)64) { return; }
+        unsafe {
+            hp_slot* sl = (hp_slot*)self.slots_addr;
+            sl[slot].ptr.store(ptr_addr, memory_order.seq_cst);
+        }
+    }
+
+    pub fn void clear(self, u64 slot) {
+        if (slot >= (u64)64) { return; }
+        unsafe {
+            hp_slot* sl = (hp_slot*)self.slots_addr;
+            sl[slot].ptr.store((u64)0, memory_order.release);
+        }
+    }
+
+    pub fn bool is_protected(self, u64 ptr_addr) {
+        atomic_fence(memory_order.seq_cst);
+        unsafe {
+            hp_slot* sl = (hp_slot*)self.slots_addr;
+            for (u64 i = 0; i < (u64)64; i += 1) {
+                if (sl[i].ptr.load(memory_order.seq_cst) == ptr_addr) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn bool retire(self, u64 ptr_addr) {
+        if (ptr_addr == (u64)0) { return true; }
+        unsafe {
+            hp_retire_entry* rt = (hp_retire_entry*)self.retired_addr;
+            for (u64 i = 0; i < (u64)256; i += 1) {
+                u64 expected = (u64)0;
+                if (rt[i].state.compare_exchange_strong(mut expected, (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
+                    rt[i].ptr.store(ptr_addr, memory_order.relaxed);
+                    rt[i].state.store((u64)2, memory_order.release);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn u64 scan(self) {
+        atomic_fence(memory_order.seq_cst);
+        u64 freed = (u64)0;
+        unsafe {
+            hp_retire_entry* rt = (hp_retire_entry*)self.retired_addr;
+            for (u64 i = 0; i < (u64)256; i += 1) {
+                if (rt[i].state.load(memory_order.acquire) == (u64)2) {
+                    u64 p = rt[i].ptr.load(memory_order.relaxed);
+                    if (!self.is_protected(p)) {
+                        u64 expected = (u64)2;
+                        if (rt[i].state.compare_exchange_strong(mut expected, (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
+                            rt[i].ptr.store((u64)0, memory_order.relaxed);
+                            rt[i].state.store((u64)0, memory_order.release);
+                            if (p != (u64)0) { free((void*)p); }
+                            freed = freed +% (u64)1;
+                        }
+                    }
+                }
+            }
+        }
+        return freed;
+    }
+
+    pub fn u64 pending_count(self) {
+        u64 n = (u64)0;
+        unsafe {
+            hp_retire_entry* rt = (hp_retire_entry*)self.retired_addr;
+            for (u64 i = 0; i < (u64)256; i += 1) {
+                if (rt[i].state.load(memory_order.acquire) == (u64)2) {
+                    n = n +% (u64)1;
+                }
+            }
+        }
+        return n;
+    }
+
+    @destroy fn void finish(self*) {
+        unsafe {
+            if (self.retired_addr != (u64)0) {
+                hp_retire_entry* rt = (hp_retire_entry*)self.retired_addr;
+                for (u64 i = 0; i < (u64)256; i += 1) {
+                    if (rt[i].state.load(memory_order.acquire) == (u64)2) {
+                        u64 p = rt[i].ptr.load(memory_order.relaxed);
+                        if (p != (u64)0) { free((void*)p); }
+                    }
+                }
+                free((void*)self.retired_addr);
+                self.retired_addr = (u64)0;
+            }
+            if (self.slots_addr != (u64)0) {
+                free((void*)self.slots_addr);
+                self.slots_addr = (u64)0;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. atomic_stack<T> — preallocated-pool Treiber stack with ABA-safe
+//    32-bit generation tag + 32-bit node index packed into atomic<u64>.
+// ---------------------------------------------------------------------------
+fn u64 stack_pack(u64 gen, u64 idx) {
+    return (gen << (u64)32) | (idx & (u64)4294967295);
+}
+
+fn u64 stack_gen(u64 tag) { return tag >> (u64)32; }
+fn u64 stack_idx(u64 tag) { return tag & (u64)4294967295; }
+
+@align(64)
+pub unique struct atomic_stack<T> {
+    cache_line_u64 head;
+    cache_line_u64 free_head;
+    u64 cap;
+    u64 nexts_addr;
+    u64 buf_addr;
+}
+
+impl<T> atomic_stack<T> {
+    pub fn option<atomic_stack<T>> new(u64 cap) {
+        if (cap == (u64)0 || cap >= (u64)4294967295) { return none(); }
+        u64 next_raw = (u64)0;
+        u64 buf_raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&next_raw, (u64)64, cap * (u64)8) != 0 || next_raw == (u64)0) {
+                return none();
+            }
+            if (posix_memalign(&buf_raw, (u64)64, cap * sizeof(T)) != 0 || buf_raw == (u64)0) {
+                free((void*)next_raw);
+                return none();
+            }
+            memset((void*)buf_raw, 0, cap * sizeof(T));
+            seq_word* nx = (seq_word*)next_raw;
+            for (u64 i = 0; i < cap; i += 1) {
+                u64 nxt = (i + (u64)1 < cap) ? (i + (u64)1) : (u64)4294967295;
+                nx[i].val.store(nxt, memory_order.relaxed);
+            }
+            return some(atomic_stack<T>{
+                head: cache_line_u64{val: atomic_new(stack_pack((u64)0, (u64)4294967295))},
+                free_head: cache_line_u64{val: atomic_new(stack_pack((u64)0, (u64)0))},
+                cap: cap,
+                nexts_addr: next_raw,
+                buf_addr: buf_raw
+            });
+        }
+    }
+
+    pub fn u64 capacity(self) { return self.cap; }
+
+    fn option<u64> alloc_node(self) {
+        u64 ft = self.free_head.val.load(memory_order.acquire);
+        unsafe {
+            seq_word* nx = (seq_word*)self.nexts_addr;
+            while (true) {
+                u64 idx = stack_idx(ft);
+                if (idx == (u64)4294967295) { return none(); }
+                u64 nxt = nx[idx].val.load(memory_order.acquire);
+                u64 ntag = stack_pack(stack_gen(ft) +% (u64)1, nxt);
+                if (self.free_head.val.compare_exchange_weak(mut ft, ntag, memory_order.acq_rel, memory_order.acquire)) {
+                    return some(idx);
+                }
+            }
+        }
+        return none();
+    }
+
+    fn void free_node(self, u64 idx) {
+        u64 ft = self.free_head.val.load(memory_order.acquire);
+        unsafe {
+            seq_word* nx = (seq_word*)self.nexts_addr;
+            while (true) {
+                nx[idx].val.store(stack_idx(ft), memory_order.release);
+                u64 ntag = stack_pack(stack_gen(ft) +% (u64)1, idx);
+                if (self.free_head.val.compare_exchange_weak(mut ft, ntag, memory_order.acq_rel, memory_order.acquire)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn result<bool, T> try_push(self, take T value) {
+        option<u64> slot = self.alloc_node();
+        u64 idx = (u64)0;
+        match (slot) {
+            some(i) => { idx = i; },
+            none() => { return err(move(value)); }
+        }
+        unsafe {
+            seq_word* nx = (seq_word*)self.nexts_addr;
+            void* dst = (void*)(self.buf_addr + idx * sizeof(T));
+            memcpy(dst, (void*)&value, sizeof(T));
+            __wky_forget(value);
+            u64 ht = self.head.val.load(memory_order.acquire);
+            while (true) {
+                nx[idx].val.store(stack_idx(ht), memory_order.release);
+                u64 ntag = stack_pack(stack_gen(ht) +% (u64)1, idx);
+                if (self.head.val.compare_exchange_weak(mut ht, ntag, memory_order.acq_rel, memory_order.acquire)) {
+                    return ok(true);
+                }
+            }
+        }
+        return ok(true);
+    }
+
+    pub fn option<T> try_pop(self) {
+        u64 ht = self.head.val.load(memory_order.acquire);
+        unsafe {
+            seq_word* nx = (seq_word*)self.nexts_addr;
+            while (true) {
+                u64 idx = stack_idx(ht);
+                if (idx == (u64)4294967295) { return none(); }
+                u64 nxt = nx[idx].val.load(memory_order.acquire);
+                u64 ntag = stack_pack(stack_gen(ht) +% (u64)1, nxt);
+                if (self.head.val.compare_exchange_weak(mut ht, ntag, memory_order.acq_rel, memory_order.acquire)) {
+                    T out = __wky_channel_empty_payload();
+                    void* src = (void*)(self.buf_addr + idx * sizeof(T));
+                    memcpy((void*)&out, src, sizeof(T));
+                    memset(src, 0, sizeof(T));
+                    self.free_node(idx);
+                    return some(move(out));
+                }
+            }
+        }
+        return none();
+    }
+
+    @destroy fn void finish(self*) {
+        if (self.buf_addr == (u64)0) { return; }
+        while (true) {
+            option<T> item = (*self).try_pop();
+            match move(item) {
+                some(v) => {},
+                none() => { break; }
+            }
+        }
+        unsafe {
+            free((void*)self.nexts_addr);
+            free((void*)self.buf_addr);
+            self.buf_addr = (u64)0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. work_stealing_deque<T> — Chase-Lev bounded lock-free work-stealing deque
+//    Single owner calls push_bottom / pop_bottom; multiple thieves call steal.
+//    Uses atomic<u64> word slots (Le et al. PPoPP 2013) so speculative reads
+//    in steal() are UB-free and TSan-clean, with zero post-CAS slot zeroing.
+// ---------------------------------------------------------------------------
+@align(64)
+pub unique struct work_stealing_deque<T> {
+    cache_line_i64 top;
+    cache_line_i64 bottom;
+    u64 mask;
+    u64 cap;
+    u64 words;
+    u64 buf_addr;
+}
+
+impl<T> work_stealing_deque<T> {
+    pub fn option<work_stealing_deque<T>> new(u64 requested_cap) {
+        if (requested_cap == (u64)0) { return none(); }
+        u64 cap = conc_next_pow2(requested_cap);
+        u64 sz = sizeof(T);
+        u64 nwords = (sz + (u64)7) >> (u64)3;
+        if (nwords == (u64)0) { nwords = (u64)1; }
+        u64 buf_raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&buf_raw, (u64)64, cap * nwords * (u64)8) != 0 || buf_raw == (u64)0) {
+                return none();
+            }
+            memset((void*)buf_raw, 0, cap * nwords * (u64)8);
+        }
+        return some(work_stealing_deque<T>{
+            top: cache_line_i64{val: atomic_new((i64)0)},
+            bottom: cache_line_i64{val: atomic_new((i64)0)},
+            mask: cap - (u64)1,
+            cap: cap,
+            words: nwords,
+            buf_addr: buf_raw
+        });
+    }
+
+    pub fn u64 capacity(self) { return self.cap; }
+
+    pub fn result<bool, T> push_bottom(self, take T value) {
+        i64 b = self.bottom.val.load(memory_order.relaxed);
+        i64 t = self.top.val.load(memory_order.acquire);
+        i64 sz = b -% t;
+        if (sz >= (i64)self.cap) {
+            return err(move(value));
+        }
+        u64 idx = lossy_u64(b) & self.mask;
+        unsafe {
+            seq_word* base = (seq_word*)(self.buf_addr + idx * self.words * (u64)8);
+            if (self.words == (u64)1) {
+                u64 w = (u64)0;
+                memcpy((void*)&w, (void*)&value, sizeof(T));
+                base[0].val.store(w, memory_order.relaxed);
+            } else {
+                void* scratch = calloc(self.words, (u64)8);
+                memcpy(scratch, (void*)&value, sizeof(T));
+                u64* src = (u64*)scratch;
+                for (u64 i = 0; i < self.words; i += 1) {
+                    base[i].val.store(src[i], memory_order.relaxed);
+                }
+                free(scratch);
+            }
+            __wky_forget(value);
+        }
+        atomic_fence(memory_order.release);
+        self.bottom.val.store(b +% (i64)1, memory_order.release);
+        return ok(true);
+    }
+
+    pub fn option<T> pop_bottom(self) {
+        i64 b = self.bottom.val.load(memory_order.relaxed) -% (i64)1;
+        self.bottom.val.store(b, memory_order.relaxed);
+        atomic_fence(memory_order.seq_cst);
+        i64 t = self.top.val.load(memory_order.relaxed);
+        if (t <= b) {
+            u64 idx = lossy_u64(b) & self.mask;
+            unsafe {
+                seq_word* base = (seq_word*)(self.buf_addr + idx * self.words * (u64)8);
+                T out = __wky_channel_empty_payload();
+                if (self.words == (u64)1) {
+                    u64 w = base[0].val.load(memory_order.relaxed);
+                    memcpy((void*)&out, (void*)&w, sizeof(T));
+                } else {
+                    void* scratch = calloc(self.words, (u64)8);
+                    u64* dst = (u64*)scratch;
+                    for (u64 i = 0; i < self.words; i += 1) {
+                        dst[i] = base[i].val.load(memory_order.relaxed);
+                    }
+                    memcpy((void*)&out, scratch, sizeof(T));
+                    free(scratch);
+                }
+                if (t == b) {
+                    i64 exp = t;
+                    bool won = self.top.val.compare_exchange_strong(mut exp, t +% (i64)1, memory_order.seq_cst, memory_order.relaxed);
+                    self.bottom.val.store(b +% (i64)1, memory_order.relaxed);
+                    if (!won) {
+                        __wky_forget(out);
+                        return none();
+                    }
+                }
+                return some(move(out));
+            }
+        } else {
+            self.bottom.val.store(b +% (i64)1, memory_order.relaxed);
+            return none();
+        }
+    }
+
+    pub fn option<T> steal(self) {
+        i64 t = self.top.val.load(memory_order.acquire);
+        atomic_fence(memory_order.seq_cst);
+        i64 b = self.bottom.val.load(memory_order.acquire);
+        if (t < b) {
+            u64 idx = lossy_u64(t) & self.mask;
+            unsafe {
+                seq_word* base = (seq_word*)(self.buf_addr + idx * self.words * (u64)8);
+                T out = __wky_channel_empty_payload();
+                if (self.words == (u64)1) {
+                    u64 w = base[0].val.load(memory_order.relaxed);
+                    memcpy((void*)&out, (void*)&w, sizeof(T));
+                } else {
+                    void* scratch = calloc(self.words, (u64)8);
+                    u64* dst = (u64*)scratch;
+                    for (u64 i = 0; i < self.words; i += 1) {
+                        dst[i] = base[i].val.load(memory_order.relaxed);
+                    }
+                    memcpy((void*)&out, scratch, sizeof(T));
+                    free(scratch);
+                }
+                i64 exp = t;
+                if (!self.top.val.compare_exchange_strong(mut exp, t +% (i64)1, memory_order.seq_cst, memory_order.relaxed)) {
+                    __wky_forget(out);
+                    return none();
+                }
+                return some(move(out));
+            }
+        }
+        return none();
+    }
+
+    @destroy fn void finish(self*) {
+        if (self.buf_addr == (u64)0) { return; }
+        while (true) {
+            option<T> item = (*self).pop_bottom();
+            match move(item) {
+                some(v) => {},
+                none() => { break; }
+            }
+        }
+        unsafe {
+            free((void*)self.buf_addr);
+            self.buf_addr = (u64)0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. concurrent_map_u64 — fixed-capacity 3-state lock-free open-addressing map
+//     State per slot: 0=empty, 1=writing, 2=live, 3=tombstone.
+//     Supports ALL 2^64 u64 keys cleanly without lost values during insert.
+// ---------------------------------------------------------------------------
+struct cmap_slot {
+    atomic<u64> state;
+    atomic<u64> key;
+    atomic<u64> val;
+}
+
+@align(64)
+pub unique struct concurrent_map_u64 {
+    u64 cap;
+    u64 mask;
+    cache_line_u64 count;
+    u64 slots_addr;
+}
+
+impl concurrent_map_u64 {
+    pub fn option<concurrent_map_u64> new(u64 requested_cap) {
+        if (requested_cap == (u64)0) { return none(); }
+        u64 cap = conc_next_pow2(requested_cap);
+        u64 raw = (u64)0;
+        unsafe {
+            if (posix_memalign(&raw, (u64)64, cap * sizeof(cmap_slot)) != 0 || raw == (u64)0) {
+                return none();
+            }
+            memset((void*)raw, 0, cap * sizeof(cmap_slot));
+            return some(concurrent_map_u64{
+                cap: cap,
+                mask: cap - (u64)1,
+                count: cache_line_u64{val: atomic_new((u64)0)},
+                slots_addr: raw
+            });
+        }
+    }
+
+    pub fn u64 capacity(self) { return self.cap; }
+    pub fn u64 len(self) { return self.count.val.load(memory_order.acquire); }
+
+    pub fn bool insert(self, u64 key, u64 val) {
+        u64 h = conc_splitmix64(key);
+        unsafe {
+            cmap_slot* sl = (cmap_slot*)self.slots_addr;
+            u64 retries = (u64)0;
+            while (retries < (u64)1024) {
+                retries = retries +% (u64)1;
+                u64 first_tomb = self.cap;
+                bool restarted = false;
+                for (u64 step = 0; step < self.cap; step += 1) {
+                    u64 idx = (h +% step) & self.mask;
+                    u64 st = sl[idx].state.load(memory_order.acquire);
+                    if (st == (u64)1) {
+                        restarted = true;
+                        break;
+                    }
+                    if (st == (u64)2) {
+                        if (sl[idx].key.load(memory_order.acquire) == key) {
+                            u64 exp = (u64)2;
+                            if (sl[idx].state.compare_exchange_strong(mut exp, (u64)1, memory_order.acq_rel, memory_order.acquire)) {
+                                if (sl[idx].key.load(memory_order.relaxed) == key) {
+                                    sl[idx].val.store(val, memory_order.relaxed);
+                                    sl[idx].state.store((u64)2, memory_order.release);
+                                    return true;
+                                }
+                                sl[idx].state.store((u64)2, memory_order.release);
+                            }
+                            restarted = true;
+                            break;
+                        }
+                    } else if (st == (u64)3) {
+                        if (first_tomb == self.cap) { first_tomb = idx; }
+                    } else if (st == (u64)0) {
+                        u64 target = (first_tomb < self.cap) ? first_tomb : idx;
+                        u64 target_st = (first_tomb < self.cap) ? (u64)3 : (u64)0;
+                        u64 exp = target_st;
+                        if (sl[target].state.compare_exchange_strong(mut exp, (u64)1, memory_order.acq_rel, memory_order.acquire)) {
+                            sl[target].key.store(key, memory_order.relaxed);
+                            sl[target].val.store(val, memory_order.relaxed);
+                            sl[target].state.store((u64)2, memory_order.release);
+                            self.count.val.fetch_add((u64)1, memory_order.acq_rel);
+                            return true;
+                        }
+                        restarted = true;
+                        break;
+                    }
+                }
+                if (!restarted && first_tomb < self.cap) {
+                    u64 exp = (u64)3;
+                    if (sl[first_tomb].state.compare_exchange_strong(mut exp, (u64)1, memory_order.acq_rel, memory_order.acquire)) {
+                        sl[first_tomb].key.store(key, memory_order.relaxed);
+                        sl[first_tomb].val.store(val, memory_order.relaxed);
+                        sl[first_tomb].state.store((u64)2, memory_order.release);
+                        self.count.val.fetch_add((u64)1, memory_order.acq_rel);
+                        return true;
+                    }
+                } else if (!restarted) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn option<u64> get(self, u64 key) {
+        u64 h = conc_splitmix64(key);
+        unsafe {
+            cmap_slot* sl = (cmap_slot*)self.slots_addr;
+            for (u64 step = 0; step < self.cap; step += 1) {
+                u64 idx = (h +% step) & self.mask;
+                u64 st = sl[idx].state.load(memory_order.acquire);
+                if (st == (u64)0) { return none(); }
+                if (st == (u64)2 && sl[idx].key.load(memory_order.acquire) == key) {
+                    u64 v = sl[idx].val.load(memory_order.acquire);
+                    if (sl[idx].state.load(memory_order.acquire) == (u64)2 &&
+                        sl[idx].key.load(memory_order.acquire) == key) {
+                        return some(v);
+                    }
+                }
+            }
+        }
+        return none();
+    }
+
+    pub fn option<u64> remove(self, u64 key) {
+        u64 h = conc_splitmix64(key);
+        unsafe {
+            cmap_slot* sl = (cmap_slot*)self.slots_addr;
+            for (u64 step = 0; step < self.cap; step += 1) {
+                u64 idx = (h +% step) & self.mask;
+                u64 st = sl[idx].state.load(memory_order.acquire);
+                if (st == (u64)0) { return none(); }
+                if (st == (u64)2 && sl[idx].key.load(memory_order.acquire) == key) {
+                    u64 exp = (u64)2;
+                    if (sl[idx].state.compare_exchange_strong(mut exp, (u64)1, memory_order.acq_rel, memory_order.acquire)) {
+                        u64 k2 = sl[idx].key.load(memory_order.relaxed);
+                        if (k2 == key) {
+                            u64 v = sl[idx].val.load(memory_order.relaxed);
+                            sl[idx].state.store((u64)3, memory_order.release);
+                            self.count.val.fetch_sub((u64)1, memory_order.acq_rel);
+                            return some(v);
+                        }
+                        sl[idx].state.store((u64)2, memory_order.release);
+                    }
+                }
+            }
+        }
+        return none();
+    }
+
+    @destroy fn void finish(self*) {
+        unsafe {
+            if (self.slots_addr != (u64)0) {
+                free((void*)self.slots_addr);
+                self.slots_addr = (u64)0;
+            }
+        }
+    }
+}

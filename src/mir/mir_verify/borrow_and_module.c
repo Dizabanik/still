@@ -437,7 +437,10 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
     /* Transitive @effects check: @boundary cannot call helpers with undeclared effects. */
     if (fn->assurance.is_boundary) {
         uint32_t teff = mir_func_effect_mask(m, fn);
-        uint32_t undecl = teff & ~fn->assurance.effect_mask;
+        uint32_t eff_cmp = teff;
+        if ((fn->assurance.effect_mask & WKY_EFF_SYNC) != 0 && !fn->assurance.is_no_syscall)
+            eff_cmp &= ~WKY_EFF_SYSCALL;
+        uint32_t undecl = eff_cmp & ~fn->assurance.effect_mask;
         if (undecl != 0) {
             char msg[256];
             snprintf(msg, sizeof(msg),
@@ -665,18 +668,86 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                      "slice copy destination must be a checked writable range", NULL);
                 }
             }
-            if (in->op == MIR_OP_LOAD && in->has_src_path &&
-                mir_type_contains_owner(m, mir_resolve_path_type(m, fn, &in->src_path)))
-                mir_diag_add(diags, MIR_ERR_OWNERSHIP, in->line, fn->name,
-                             "cannot copy an owning value; use move to transfer ownership", NULL);
+            if (in->op == MIR_OP_LOAD && in->has_src_path) {
+                const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                if (st && st->kind == MIR_TY_ATOMIC) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "non-atomic read of atomic<T> is forbidden",
+                                 "use `.load([memory_order])`");
+                } else if (mir_type_contains_owner(m, st)) {
+                    mir_diag_add(diags, MIR_ERR_OWNERSHIP, in->line, fn->name,
+                                 "cannot copy an owning value; use move to transfer ownership", NULL);
+                }
+            }
+            if (in->op == MIR_OP_COPY && in->has_src_path) {
+                const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                if (st && st->kind == MIR_TY_ATOMIC) {
+                    mir_diag_add(diags, MIR_ERR_OWNERSHIP, in->line, fn->name,
+                                 "atomic<T> is non-copyable; borrow it by shared reference or move it explicitly", NULL);
+                }
+            }
+            if (in->op == MIR_OP_STORE && in->has_dst_path) {
+                const MirType *dt = mir_resolve_path_type(m, fn, &in->dst_path);
+                if (dt && dt->kind == MIR_TY_ATOMIC) {
+                    int is_init = (in->int_imm == 1 &&
+                                   in->dst_path.root_local < fn->local_count &&
+                                   fn->locals[in->dst_path.root_local].is_temp);
+                    if (!is_init) {
+                        mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                     "non-atomic write to atomic<T> is forbidden",
+                                     "use `.store(value[, memory_order])` or `atomic_new(value)`");
+                    }
+                }
+            }
+            if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_WAIT) {
+                if (in->mem_order == WKY_ORD_RELEASE || in->mem_order == WKY_ORD_ACQ_REL) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 in->op == MIR_OP_ATOMIC_WAIT
+                                     ? "atomic.wait forbids release/acq_rel memory ordering"
+                                     : "atomic.load forbids release/acq_rel memory ordering",
+                                 "use relaxed, acquire, or seq_cst");
+                }
+            } else if (in->op == MIR_OP_ATOMIC_STORE) {
+                if (in->mem_order == WKY_ORD_ACQUIRE || in->mem_order == WKY_ORD_ACQ_REL) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "atomic.store forbids acquire/acq_rel memory ordering",
+                                 "use relaxed, release, or seq_cst");
+                }
+            } else if (in->op == MIR_OP_ATOMIC_FENCE) {
+                if (in->mem_order == WKY_ORD_RELAXED) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "atomic_fence forbids relaxed memory ordering",
+                                 "use acquire, release, acq_rel, or seq_cst");
+                }
+            } else if (in->op == MIR_OP_ATOMIC_CAS && in->atomic_from_typed) {
+                WkyMemOrder s = in->mem_order, f = in->fail_order;
+                int bad = (f == WKY_ORD_RELEASE || f == WKY_ORD_ACQ_REL) ||
+                          (s == WKY_ORD_RELAXED && f != WKY_ORD_RELAXED) ||
+                          (s == WKY_ORD_RELEASE && f != WKY_ORD_RELAXED) ||
+                          (s == WKY_ORD_ACQUIRE && f != WKY_ORD_RELAXED && f != WKY_ORD_ACQUIRE) ||
+                          (s == WKY_ORD_ACQ_REL && f != WKY_ORD_RELAXED && f != WKY_ORD_ACQUIRE);
+                if (bad) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "invalid compare_exchange failure memory ordering (cannot be release/acq_rel or stronger than success ordering)",
+                                 "use relaxed, acquire (when success >= acquire), or seq_cst (when success == seq_cst)");
+                }
+            }
             if (in->has_src_path &&
                 (in->op == MIR_OP_LOAD || in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_FIELD_MOVE ||
                  in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE)) {
                 const MirType *dst = in->has_dst_path ? mir_resolve_path_type(m, fn, &in->dst_path) :
                     in->dst_local < fn->local_count ? fn->locals[in->dst_local].type : NULL;
                 const MirType *src = mir_resolve_path_type(m, fn, &in->src_path);
-                check_nominal_value_type(fn, dst, src, in->line, diags);
-                check_borrow_value_type(fn, dst, src, in->line, diags);
+                int is_atomic_init = (in->op == MIR_OP_STORE && in->int_imm == 1 &&
+                                      dst && dst->kind == MIR_TY_ATOMIC && src &&
+                                      in->dst_path.proj_count == 0 &&
+                                      in->dst_path.root_local < fn->local_count &&
+                                      fn->locals[in->dst_path.root_local].is_temp &&
+                                      mir_types_equal(dst->inner, src));
+                if (!is_atomic_init) {
+                    check_nominal_value_type(fn, dst, src, in->line, diags);
+                    check_borrow_value_type(fn, dst, src, in->line, diags);
+                }
             }
             check_borrow_instruction(m, fn, in, diags);
             if (in->has_src2_path) check_path_bounds(m, fn, &in->src2_path, in->line, "src2_path", diags);
@@ -742,6 +813,8 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                  in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
                  in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
                  in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS ||
+                 in->op == MIR_OP_ATOMIC_RMW || in->op == MIR_OP_ATOMIC_FENCE ||
+                 in->op == MIR_OP_ATOMIC_WAIT || in->op == MIR_OP_ATOMIC_NOTIFY ||
                  in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
                  in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_CANCEL_CHECK ||
                  in->op == MIR_OP_REQUEST_CANCEL || in->op == MIR_OP_CHAN_RECV ||
@@ -792,7 +865,9 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 (in->op == MIR_OP_SEND || in->op == MIR_OP_GLOBAL_STORE ||
                  in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE ||
                  in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
-                 in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_TASK_SCOPE_BEGIN ||
+                 in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+                 in->op == MIR_OP_ATOMIC_FENCE || in->op == MIR_OP_ATOMIC_WAIT ||
+                 in->op == MIR_OP_ATOMIC_NOTIFY || in->op == MIR_OP_TASK_SCOPE_BEGIN ||
                  in->op == MIR_OP_TASK_SPAWN || in->op == MIR_OP_TASK_SCOPE_JOIN ||
                  in->op == MIR_OP_CANCEL_CHECK || in->op == MIR_OP_REQUEST_CANCEL ||
                  in->op == MIR_OP_CHAN_RECV)) {
@@ -970,6 +1045,11 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->line, s->name,
                          "destructors require an owning Whisky struct", NULL);
         for (uint32_t i = 0; i < s->field_count; ++i) {
+            if (s->fields[i].type && s->fields[i].type->kind == MIR_TY_ATOMIC &&
+                !mir_type_is_atomic_value(s->fields[i].type->inner)) {
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->fields[i].line, s->name,
+                             "atomic<T> only supports bool, i8..i64, u8..u64, and raw pointer types", NULL);
+            }
             check_cleanup_storage(m, s->fields[i].type, s->fields[i].line, s->name, diags);
             if ((s->is_c_layout || s->is_c_union) && mir_type_has_destructor(m, s->fields[i].type))
                 mir_diag_add(diags, MIR_ERR_STRUCTURAL, s->fields[i].line, s->name,

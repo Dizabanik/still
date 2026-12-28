@@ -819,9 +819,10 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
         if (LLVMGetTypeKind(pt) != LLVMPointerTypeKind) continue;
         if ((p->mode == MIR_MODE_MUT || p->mode == MIR_MODE_TAKE || p->mode == MIR_MODE_OUT) && !is_sync_fn && !fn->is_c_abi) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, noalias_k, 0));
-        } else if (p->mode == MIR_MODE_READ ||
-                   (p->mode == MIR_MODE_COPY && p->type &&
-                    (p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT))) {
+        } else if ((p->mode == MIR_MODE_READ ||
+                    (p->mode == MIR_MODE_COPY && p->type &&
+                     (p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT))) &&
+                   !mir_type_contains_atomic(cg->mir, p->type)) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, readonly_k, 0));
         }
     }

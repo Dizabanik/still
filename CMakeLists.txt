@@ -543,6 +543,12 @@ add_test(NAME slice-ranges COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_slice_ranges.py $<TARGET_FILE:still>)
 add_test(NAME branding COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_branding.py $<TARGET_FILE:still>)
+add_test(NAME atomics-and-lockfree COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_atomics_and_lockfree.py $<TARGET_FILE:still>)
+add_test(NAME bmc-concurrent-queues COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/bmc_concurrent_queues.py)
+add_test(NAME weak-memory-litmus COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_weak_memory_litmus.py $<TARGET_FILE:still>)
 add_test(NAME optimization-report COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_optimization_report.py $<TARGET_FILE:still>)
 

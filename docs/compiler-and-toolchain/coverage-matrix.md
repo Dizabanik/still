@@ -80,9 +80,13 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_ATOMIC_LOAD` | `verified` | memory order rules (`concurrency_check.c`) | fresh opaque value |
 | `MIR_OP_ATOMIC_STORE` | `verified` | memory order rules (`concurrency_check.c`) | none |
 | `MIR_OP_ATOMIC_CAS` | `verified` | canonical lock-free CAS rules (`concurrency_check.c`) | fresh opaque bool |
+| `MIR_OP_ATOMIC_RMW` | `verified` | memory order & progress rules (`concurrency_check.c`) | fresh opaque value |
+| `MIR_OP_ATOMIC_FENCE` | `verified` | memory order rules (`concurrency_check.c`) | none |
+| `MIR_OP_ATOMIC_WAIT` | `verified` | blocking/syscall rules (`concurrency_check.c`) | none |
+| `MIR_OP_ATOMIC_NOTIFY` | `verified` | syscall/blocking rules (`concurrency_check.c`) | none |
 | `MIR_OP_FINISH_STRUCT` | `verified` | check struct `@inv` (including nested fields) | destructor flag / verified `@inv` |
 | `MIR_OP_TASK_SCOPE_BEGIN` | `verified` | structured task scope balance & no lock held (`concurrency_check.c`) | opaque scope handle |
-| `MIR_OP_TASK_SPAWN` | `verified` | no detached spawn, `Send`/origin==empty, sibling disjointness (`concurrency_check.c`) | havoc shared state |
+| `MIR_OP_TASK_SPAWN` | `verified` | no detached spawn, `Send`/origin==empty, `Shareable` read args, sibling disjointness (`concurrency_check.c`) | havoc shared state |
 | `MIR_OP_TASK_SCOPE_JOIN` | `verified` | mandatory join on all exits & no lock held (`concurrency_check.c`) | havoc shared state; fresh `i32` status |
 | `MIR_OP_CANCEL_CHECK` | `verified` | cooperative cancellation point (`concurrency_check.c`) | havoc shared state; fresh opaque `bool` |
 | `MIR_OP_REQUEST_CANCEL` | `verified` | cooperative cancellation request (`concurrency_check.c`) | havoc shared state |

@@ -118,6 +118,8 @@ static uint64_t type_align_depth(MirCodegen *cg, const MirType *t, int depth) {
     }
     case MIR_TY_ARRAY:
         return type_align_depth(cg, t->inner, depth + 1);
+    case MIR_TY_ATOMIC:
+        return type_align_depth(cg, t->inner, depth + 1);
     case MIR_TY_SIMD:
     case MIR_TY_SIMD_MASK: {
         LLVMTypeRef vt = wky_cg_lower_type(cg, t);
@@ -166,6 +168,8 @@ static uint64_t type_size_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_VEC: return 24;
     case MIR_TY_ARRAY:
         return t->array_len * type_size_depth(cg, t->inner, depth + 1);
+    case MIR_TY_ATOMIC:
+        return type_size_depth(cg, t->inner, depth + 1);
     case MIR_TY_SIMD:
     case MIR_TY_SIMD_MASK: {
         LLVMTypeRef vt = wky_cg_lower_type(cg, t);
@@ -442,6 +446,9 @@ LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_VIEW_SLICE: return wky_cg_slice_type(cg);
     case MIR_TY_STRIDE: return wky_cg_stride_type(cg);
     case MIR_TY_VEC:        return wky_cg_vec_type(cg);
+    case MIR_TY_ATOMIC:
+        if (t->inner && t->inner->kind == MIR_TY_BOOL) return cg->i8_ty;
+        return t->inner ? wky_cg_lower_type(cg, t->inner) : cg->i64_ty;
     case MIR_TY_ARRAY: {
         LLVMTypeRef elem = wky_cg_lower_type(cg, t->inner);
         if (LLVMGetTypeKind(elem) == LLVMVoidTypeKind) elem = cg->i8_ty;
@@ -521,12 +528,14 @@ int is_ptr_like_param(const MirType *t, MirAccessMode mode) {
 
 int pass_by_ptr(const MirType *t, MirAccessMode mode) {
     if (!t) return 0;
+    if (t->kind == MIR_TY_RAW_PTR && (mode == MIR_MODE_MUT || mode == MIR_MODE_OUT))
+        return 1;
     if (t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_OWNER ||
         t->kind == MIR_TY_HEAP || t->kind == MIR_TY_SHARED ||
         t->kind == MIR_TY_ATOMIC_SHARED || t->kind == MIR_TY_RAW_PTR)
         return 0;
     return (mode == MIR_MODE_MUT || mode == MIR_MODE_OUT ||
-            (mode == MIR_MODE_READ && (t->kind == MIR_TY_VEC || t->kind == MIR_TY_STRUCT)) ||
+            (mode == MIR_MODE_READ && (t->kind == MIR_TY_VEC || t->kind == MIR_TY_STRUCT || t->kind == MIR_TY_ATOMIC)) ||
             ((mode == MIR_MODE_READ || mode == MIR_MODE_COPY) && t->kind == MIR_TY_ARRAY));
 }
 

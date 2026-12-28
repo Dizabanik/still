@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky concurrency microbenchmarks: atomic_counter, spsc_ring, mpsc_queue,
+// mpmc_queue, cas_contention, false_sharing (padded vs adjacent), sharded_counter.
+import std.atomic;
+import std.concurrent;
+import std.time;
+
+fn u64 monotonic_ns() {
+    match (instant_now()) {
+        ok(t) => { return t.ns; },
+        err(_) => { return (u64)0; }
+    }
+}
+
+@align(64)
+struct bench_cl_u64 {
+    atomic<u64> val;
+}
+
+@align(64)
+struct padded_pair {
+    bench_cl_u64 a;
+    bench_cl_u64 b;
+}
+
+struct unpadded_pair {
+    atomic<u64> a;
+    atomic<u64> b;
+}
+
+@align(64)
+struct sharded4_counter {
+    [4]bench_cl_u64 shards;
+}
+
+fn i32 cnt_worker(atomic_counter c, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) { c.inc(); }
+    return 0;
+}
+
+fn i32 cnt_relaxed_worker(atomic_counter c, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) { c.inc_relaxed(); }
+    return 0;
+}
+
+fn i32 cas_worker(atomic<u64> target, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) {
+        u64 cur = target.load(memory_order.acquire);
+        while (!target.compare_exchange_weak(mut cur, cur +% (u64)1, memory_order.acq_rel, memory_order.acquire)) {}
+    }
+    return 0;
+}
+
+fn i32 pad_w0(padded_pair p, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) { p.a.val.fetch_add((u64)1, memory_order.relaxed); }
+    return 0;
+}
+fn i32 pad_w1(padded_pair p, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) { p.b.val.fetch_add((u64)1, memory_order.relaxed); }
+    return 0;
+}
+fn i32 unpad_w0(unpadded_pair p, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) { p.a.fetch_add((u64)1, memory_order.relaxed); }
+    return 0;
+}
+fn i32 unpad_w1(unpadded_pair p, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) { p.b.fetch_add((u64)1, memory_order.relaxed); }
+    return 0;
+}
+fn i32 shard_w(sharded4_counter sc, u64 sid, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) { sc.shards[sid].val.fetch_add((u64)1, memory_order.relaxed); }
+    return 0;
+}
+
+fn i32 spsc_p(spsc_ring<u64> q, u64 n) {
+    for (u64 i = 1; i <= n; i += 1) {
+        u64 v = i;
+        while (true) {
+            match (q.try_push(take v)) {
+                ok(_) => { break; },
+                err(b) => { v = b; }
+            }
+        }
+    }
+    return 0;
+}
+fn i32 spsc_c(spsc_ring<u64> q, u64 n) {
+    u64 got = (u64)0;
+    while (got < n) {
+        match (q.try_pop()) {
+            some(_) => { got += (u64)1; },
+            none() => {}
+        }
+    }
+    return 0;
+}
+
+fn i32 mpsc_p(mpsc_queue<u64> q, u64 n) {
+    for (u64 i = 1; i <= n; i += 1) {
+        u64 v = i;
+        while (true) {
+            match (q.try_push(take v)) {
+                ok(_) => { break; },
+                err(b) => { v = b; }
+            }
+        }
+    }
+    return 0;
+}
+fn i32 mpsc_c(mpsc_queue<u64> q, u64 n) {
+    u64 got = (u64)0;
+    while (got < n) {
+        match (q.try_pop()) {
+            some(_) => { got += (u64)1; },
+            none() => {}
+        }
+    }
+    return 0;
+}
+
+fn i32 mpmc_p(mpmc_queue<u64> q, u64 n) {
+    for (u64 i = 1; i <= n; i += 1) {
+        u64 v = i;
+        while (true) {
+            match (q.try_push(take v)) {
+                ok(_) => { break; },
+                err(b) => { v = b; }
+            }
+        }
+    }
+    return 0;
+}
+fn i32 mpmc_c(mpmc_queue<u64> q, atomic<u64> rem) {
+    while (true) {
+        if (rem.load(memory_order.acquire) == (u64)0) { break; }
+        match (q.try_pop()) {
+            some(_) => { rem.fetch_sub((u64)1, memory_order.acq_rel); },
+            none() => {}
+        }
+    }
+    return 0;
+}
+
+pub fn i32 main() {
+    u64 n_cnt = (u64)200000;
+    u64 n_q = (u64)400000;
+
+    // 1. atomic_counter 1T acq_rel
+    auto c1 = atomic_counter.new((u64)0);
+    u64 t0 = monotonic_ns();
+    cnt_worker(c1, n_cnt);
+    u64 dt_c1 = monotonic_ns() -% t0;
+    println("atomic_counter_1t_acqrel ops={n_cnt} ns={dt_c1}");
+
+    // 2. atomic_counter 4T acq_rel
+    auto c4 = atomic_counter.new((u64)0);
+    t0 = monotonic_ns();
+    parallel {
+        cnt_worker(c4, n_cnt / (u64)4);
+        cnt_worker(c4, n_cnt / (u64)4);
+        cnt_worker(c4, n_cnt / (u64)4);
+        cnt_worker(c4, n_cnt / (u64)4);
+    }
+    u64 dt_c4 = monotonic_ns() -% t0;
+    println("atomic_counter_4t_acqrel ops={n_cnt} ns={dt_c4}");
+
+    // 3. atomic_counter 4T relaxed
+    auto c4r = atomic_counter.new((u64)0);
+    t0 = monotonic_ns();
+    parallel {
+        cnt_relaxed_worker(c4r, n_cnt / (u64)4);
+        cnt_relaxed_worker(c4r, n_cnt / (u64)4);
+        cnt_relaxed_worker(c4r, n_cnt / (u64)4);
+        cnt_relaxed_worker(c4r, n_cnt / (u64)4);
+    }
+    u64 dt_c4r = monotonic_ns() -% t0;
+    println("atomic_counter_4t_relaxed ops={n_cnt} ns={dt_c4r}");
+
+    // 4. cas_contention 4T
+    atomic<u64> cas_t = atomic_new((u64)0);
+    u64 n_cas = (u64)100000;
+    t0 = monotonic_ns();
+    parallel {
+        cas_worker(cas_t, n_cas / (u64)4);
+        cas_worker(cas_t, n_cas / (u64)4);
+        cas_worker(cas_t, n_cas / (u64)4);
+        cas_worker(cas_t, n_cas / (u64)4);
+    }
+    u64 dt_cas = monotonic_ns() -% t0;
+    println("cas_contention_4t ops={n_cas} ns={dt_cas}");
+
+    // 5. false_sharing: unpadded vs padded
+    auto up = unpadded_pair{a: atomic_new((u64)0), b: atomic_new((u64)0)};
+    u64 n_fs = (u64)1000000;
+    t0 = monotonic_ns();
+    parallel { unpad_w0(up, n_fs); unpad_w1(up, n_fs); }
+    u64 dt_unpad = monotonic_ns() -% t0;
+    u64 tot_fs = n_fs * (u64)2;
+    println("false_sharing_unpadded ops={tot_fs} ns={dt_unpad}");
+
+    auto pp = padded_pair{
+        a: bench_cl_u64{val: atomic_new((u64)0)},
+        b: bench_cl_u64{val: atomic_new((u64)0)}
+    };
+    t0 = monotonic_ns();
+    parallel { pad_w0(pp, n_fs); pad_w1(pp, n_fs); }
+    u64 dt_pad = monotonic_ns() -% t0;
+    println("false_sharing_padded ops={tot_fs} ns={dt_pad}");
+
+    // 6. sharded_counter 4T
+    auto sc = sharded4_counter{
+        shards: {
+            bench_cl_u64{val: atomic_new((u64)0)},
+            bench_cl_u64{val: atomic_new((u64)0)},
+            bench_cl_u64{val: atomic_new((u64)0)},
+            bench_cl_u64{val: atomic_new((u64)0)}
+        }
+    };
+    t0 = monotonic_ns();
+    parallel {
+        shard_w(sc, (u64)0, n_cnt / (u64)4);
+        shard_w(sc, (u64)1, n_cnt / (u64)4);
+        shard_w(sc, (u64)2, n_cnt / (u64)4);
+        shard_w(sc, (u64)3, n_cnt / (u64)4);
+    }
+    u64 dt_sh = monotonic_ns() -% t0;
+    println("sharded_counter_4t ops={n_cnt} ns={dt_sh}");
+
+    // 7. spsc_ring 1P1C
+    auto spsc_opt = spsc_ring<u64>.new((u64)1024);
+    match move(spsc_opt) {
+        some(q) => {
+            t0 = monotonic_ns();
+            parallel { spsc_p(q, n_q); spsc_c(q, n_q); }
+            u64 dt_spsc = monotonic_ns() -% t0;
+            println("spsc_ring_1p1c ops={n_q} ns={dt_spsc}");
+        },
+        none() => { return 1; }
+    }
+
+    // 8. mpsc_queue 3P1C
+    u64 n_mpsc = (u64)150000;
+    auto mpsc_opt = mpsc_queue<u64>.new((u64)1024);
+    match move(mpsc_opt) {
+        some(mq) => {
+            t0 = monotonic_ns();
+            parallel {
+                mpsc_p(mq, n_mpsc / (u64)3);
+                mpsc_p(mq, n_mpsc / (u64)3);
+                mpsc_p(mq, n_mpsc / (u64)3);
+                mpsc_c(mq, n_mpsc);
+            }
+            u64 dt_mpsc = monotonic_ns() -% t0;
+            println("mpsc_queue_3p1c ops={n_mpsc} ns={dt_mpsc}");
+        },
+        none() => { return 2; }
+    }
+
+    // 9. mpmc_queue 2P2C
+    u64 n_mpmc = (u64)150000;
+    auto mpmc_opt = mpmc_queue<u64>.new((u64)1024);
+    match move(mpmc_opt) {
+        some(q) => {
+            atomic<u64> rem = atomic_new(n_mpmc);
+            t0 = monotonic_ns();
+            parallel {
+                mpmc_p(q, n_mpmc / (u64)2);
+                mpmc_p(q, n_mpmc / (u64)2);
+                mpmc_c(q, rem);
+                mpmc_c(q, rem);
+            }
+            u64 dt_mpmc = monotonic_ns() -% t0;
+            println("mpmc_queue_2p2c ops={n_mpmc} ns={dt_mpmc}");
+        },
+        none() => { return 3; }
+    }
+    return 0;
+}

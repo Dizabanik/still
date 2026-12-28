@@ -346,6 +346,8 @@ static LLVMMetadataRef di_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_VIEW_REF:
     case MIR_TY_RAW_PTR:
         return di_ptr_to(cg, t->inner ? di_type(cg, t->inner) : di_scalar(cg, "u8", 8, 0x07));
+    case MIR_TY_ATOMIC:
+        return t->inner ? di_type(cg, t->inner) : di_scalar(cg, "u64", 64, 0x07);
     case MIR_TY_VIEW_SLICE: {
         const char *disp = di_type_display(cg, t, 0);
         char key[256];

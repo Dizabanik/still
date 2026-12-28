@@ -831,3 +831,87 @@ void wky_mutex_wait(WkyMutex *mu) {
 void wky_mutex_notify_all(WkyMutex *mu) {
     if (mu) pthread_cond_broadcast(&mu->cv);
 }
+
+/* --- 6. Portable Atomic Wait / Notify Table (zero busy-spin, TSan-clean) --- */
+#define WKY_ATOMIC_WAIT_STRIPES 64u
+
+typedef struct {
+    _Alignas(64) pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint64_t seq;
+    uint32_t initialized;
+} WkyAtomicWaitStripe;
+
+static pthread_once_t g_atomic_wait_once = PTHREAD_ONCE_INIT;
+static WkyAtomicWaitStripe g_atomic_wait_stripes[WKY_ATOMIC_WAIT_STRIPES];
+
+static void atomic_wait_init_once(void) {
+    for (uint32_t i = 0; i < WKY_ATOMIC_WAIT_STRIPES; ++i) {
+        pthread_mutex_init(&g_atomic_wait_stripes[i].mu, NULL);
+        pthread_cond_init(&g_atomic_wait_stripes[i].cv, NULL);
+        g_atomic_wait_stripes[i].seq = 0;
+        g_atomic_wait_stripes[i].initialized = 1;
+    }
+}
+
+static WkyAtomicWaitStripe *atomic_wait_stripe(const void *addr) {
+    pthread_once(&g_atomic_wait_once, atomic_wait_init_once);
+    uintptr_t h = (uintptr_t)addr;
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    return &g_atomic_wait_stripes[h & (WKY_ATOMIC_WAIT_STRIPES - 1u)];
+}
+
+static memory_order map_c11_order(int32_t order) {
+    switch (order) {
+    case 0: return memory_order_relaxed;
+    case 1: return memory_order_acquire;
+    case 4: return memory_order_seq_cst;
+    default: return memory_order_acquire;
+    }
+}
+
+static uint64_t atomic_load_bits(const void *addr, uint32_t byte_width, memory_order ord) {
+    switch (byte_width) {
+    case 1: return (uint64_t)atomic_load_explicit((const _Atomic uint8_t *)addr, ord);
+    case 2: return (uint64_t)atomic_load_explicit((const _Atomic uint16_t *)addr, ord);
+    case 4: return (uint64_t)atomic_load_explicit((const _Atomic uint32_t *)addr, ord);
+    case 8: return atomic_load_explicit((const _Atomic uint64_t *)addr, ord);
+    default: return 0;
+    }
+}
+
+void wky_atomic_wait_bits(const void *addr, uint64_t expected, uint32_t byte_width, int32_t order) {
+    if (!addr || (byte_width != 1 && byte_width != 2 && byte_width != 4 && byte_width != 8))
+        return;
+    memory_order ord = map_c11_order(order);
+    if (atomic_load_bits(addr, byte_width, ord) != expected) return;
+    WkyAtomicWaitStripe *st = atomic_wait_stripe(addr);
+    for (;;) {
+        pthread_mutex_lock(&st->mu);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_bits(addr, byte_width, ord) != expected) {
+            pthread_mutex_unlock(&st->mu);
+            return;
+        }
+        uint64_t observed = st->seq;
+        while (st->seq == observed)
+            pthread_cond_wait(&st->cv, &st->mu);
+        pthread_mutex_unlock(&st->mu);
+    }
+}
+
+void wky_atomic_notify_one(const void *addr) {
+    if (!addr) return;
+    atomic_thread_fence(memory_order_seq_cst);
+    WkyAtomicWaitStripe *st = atomic_wait_stripe(addr);
+    pthread_mutex_lock(&st->mu);
+    st->seq++;
+    pthread_cond_broadcast(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+void wky_atomic_notify_all(const void *addr) {
+    wky_atomic_notify_one(addr);
+}

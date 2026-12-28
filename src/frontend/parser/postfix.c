@@ -72,6 +72,28 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			const char *sname = expr->data.var_ref.name;
             parser_require_impls(p, sname);
 			Token next_tok = lexer_peek(p->lexer);
+			if (!strcmp(sname, "memory_order") && next_tok.type == TOK_IDENTIFIER) {
+				long ord_val = -1;
+				if (!strcmp(next_tok.text, "relaxed")) ord_val = 0;
+				else if (!strcmp(next_tok.text, "acquire")) ord_val = 1;
+				else if (!strcmp(next_tok.text, "release")) ord_val = 2;
+				else if (!strcmp(next_tok.text, "acq_rel")) ord_val = 3;
+				else if (!strcmp(next_tok.text, "seq_cst")) ord_val = 4;
+				if (ord_val >= 0) {
+					parser_advance(p); // eat '.'
+					parser_advance(p); // eat order name
+					ASTNode *lit = arena_alloc(p->arena, sizeof(ASTNode));
+					lit->type = NODE_LITERAL;
+					lit->line = p->prev.line;
+					lit->data.literal.i64_val = ord_val;
+					Type *mt = arena_alloc(p->arena, sizeof(Type));
+					mt->kind = TYPE_ENUM;
+					mt->name = "memory_order";
+					lit->data_type = mt;
+					expr = lit;
+					continue;
+				}
+			}
 			if (parser_is_enum_name(p, sname) && next_tok.type == TOK_IDENTIFIER) {
 				EnumVariant *ev = parser_find_enum_variant_in_parser(p, sname, next_tok.text);
 				if (ev) {
@@ -884,21 +906,30 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					        : "ordered_map_entry_mut");
 					self_obj->next = head;
 					head = self_obj;
-				} else if (receiver && receiver->kind == TYPE_STRUCT && receiver->name &&
-				           !strncmp(receiver->name, "wky_atomic$$", 12) &&
-				           (!strcmp(method_name, "load") ||
-				            !strcmp(method_name, "store") ||
-				            !strcmp(method_name, "cas"))) {
-					name = !strcmp(method_name, "load") ? "atomic_load_seqcst"
-					     : (!strcmp(method_name, "store") ? "atomic_store_seqcst"
-					        : "atomic_cas_seqcst");
-					ASTNode *val_acc = arena_alloc(p->arena, sizeof(*val_acc));
-					val_acc->type = NODE_MEMBER_ACCESS;
-					val_acc->line = self_obj->line;
-					val_acc->data.member_access.object = self_obj;
-					val_acc->data.member_access.member = "val";
-					val_acc->next = head;
-					head = val_acc;
+				} else if (receiver && receiver->kind == TYPE_ATOMIC) {
+					if (!strcmp(method_name, "load")) name = "__wky_atomic_load";
+					else if (!strcmp(method_name, "store")) name = "__wky_atomic_store";
+					else if (!strcmp(method_name, "exchange")) name = "__wky_atomic_exchange";
+					else if (!strcmp(method_name, "cas")) name = "__wky_atomic_cas";
+					else if (!strcmp(method_name, "compare_exchange_strong")) name = "__wky_atomic_cas_strong";
+					else if (!strcmp(method_name, "compare_exchange_weak")) name = "__wky_atomic_cas_weak";
+					else if (!strcmp(method_name, "fetch_add")) name = "__wky_atomic_fetch_add";
+					else if (!strcmp(method_name, "fetch_sub")) name = "__wky_atomic_fetch_sub";
+					else if (!strcmp(method_name, "fetch_and")) name = "__wky_atomic_fetch_and";
+					else if (!strcmp(method_name, "fetch_or")) name = "__wky_atomic_fetch_or";
+					else if (!strcmp(method_name, "fetch_xor")) name = "__wky_atomic_fetch_xor";
+					else if (!strcmp(method_name, "fetch_min")) name = "__wky_atomic_fetch_min";
+					else if (!strcmp(method_name, "fetch_max")) name = "__wky_atomic_fetch_max";
+					else if (!strcmp(method_name, "wait")) name = "__wky_atomic_wait";
+					else if (!strcmp(method_name, "notify_one")) name = "__wky_atomic_notify_one";
+					else if (!strcmp(method_name, "notify_all")) name = "__wky_atomic_notify_all";
+					else if (!strcmp(method_name, "is_lock_free")) name = "__wky_atomic_is_lock_free";
+					else if (!strcmp(method_name, "is_always_lock_free")) name = "__wky_atomic_is_always_lock_free";
+					if (name) {
+						call->data.call.compiler_generated = 1;
+						self_obj->next = head;
+						head = self_obj;
+					}
 				} else if (self_obj->type == NODE_MEMBER_ACCESS) {
 					ASTNode *root = self_obj->data.member_access.object;
 					if (root && root->type == NODE_VAR_REF && !strcmp(root->data.var_ref.name, "std") &&
@@ -1167,6 +1198,28 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					int k = !strcmp(name, "unzip3") ? 3 : 2;
 					Type *ts[3] = { std_call->data_type, std_call->data_type, std_call->data_type };
 					call->data_type = parser_get_or_create_tuple_type(p, ts, k);
+				} else if (!strcmp(name, "atomic_new") && arg) {
+					Type *at = arena_alloc(p->arena, sizeof(Type));
+					at->kind = TYPE_ATOMIC;
+					at->inner = arg;
+					call->data_type = at;
+				} else if (!strcmp(name, "__wky_atomic_load") || !strcmp(name, "__wky_atomic_exchange") ||
+				           !strcmp(name, "__wky_atomic_fetch_add") || !strcmp(name, "__wky_atomic_fetch_sub") ||
+				           !strcmp(name, "__wky_atomic_fetch_and") || !strcmp(name, "__wky_atomic_fetch_or") ||
+				           !strcmp(name, "__wky_atomic_fetch_xor") || !strcmp(name, "__wky_atomic_fetch_min") ||
+				           !strcmp(name, "__wky_atomic_fetch_max")) {
+					if (arg && arg->kind == TYPE_ATOMIC && arg->inner) call->data_type = arg->inner;
+				} else if (!strcmp(name, "__wky_atomic_cas") || !strcmp(name, "__wky_atomic_cas_strong") ||
+				           !strcmp(name, "__wky_atomic_cas_weak") || !strcmp(name, "__wky_atomic_is_lock_free") ||
+				           !strcmp(name, "__wky_atomic_is_always_lock_free") ||
+				           !strcmp(name, "atomic_is_lock_free") || !strcmp(name, "atomic_always_lock_free")) {
+					call->data_type = parser_bool_result_type(p);
+				} else if (!strcmp(name, "__wky_atomic_store") || !strcmp(name, "__wky_atomic_wait") ||
+				           !strcmp(name, "__wky_atomic_notify_one") || !strcmp(name, "__wky_atomic_notify_all") ||
+				           !strcmp(name, "atomic_fence")) {
+					Type *vt = arena_alloc(p->arena, sizeof(Type));
+					vt->kind = TYPE_VOID;
+					call->data_type = vt;
 				} else if (!strcmp(name, "mem_len") || !strcmp(name, "mem_metric") || !strcmp(name,"mem_capacity") ||
 					!strcmp(name,"try_resize") || !strcmp(name,"resize") ||
 					!strcmp(name, "allocated") || !strcmp(name, "ref_overlaps") || !strcmp(name, "arena")) {

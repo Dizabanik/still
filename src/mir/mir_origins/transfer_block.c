@@ -922,10 +922,14 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_LOCK_ACQUIRE:
         case MIR_OP_LOCK_RELEASE:
         case MIR_OP_ATOMIC_STORE:
+        case MIR_OP_ATOMIC_FENCE:
+        case MIR_OP_ATOMIC_WAIT:
+        case MIR_OP_ATOMIC_NOTIFY:
             break;
 
         case MIR_OP_ATOMIC_LOAD:
         case MIR_OP_ATOMIC_CAS:
+        case MIR_OP_ATOMIC_RMW:
         case MIR_OP_TASK_SCOPE_BEGIN:
         case MIR_OP_TASK_SCOPE_JOIN:
         case MIR_OP_CANCEL_CHECK:

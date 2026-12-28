@@ -1069,6 +1069,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 if (val != MIR_NO_LOCAL) {
                     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                         .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                        .int_imm = (lit_ty->inner && lit_ty->inner->kind == MIR_TY_ATOMIC) ? 1 : 0,
                         .has_dst_path = 1,
                         .dst_path = mir_path_index(ctx->arena, mir_path_local(dst), mir_sym_const((int64_t)pos)),
                         .has_src_path = 1, .src_path = mir_path_local(val)
@@ -1176,6 +1177,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             }
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .int_imm = (fty->kind == MIR_TY_ATOMIC) ? 1 : 0,
                 .has_dst_path = 1, .dst_path = field,
                 .has_src_path = 1, .src_path = mir_path_local(val)
             });
@@ -1192,6 +1194,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                     if (dv != MIR_NO_LOCAL) {
                         mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                             .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                            .int_imm = (ms->fields[fi].type && ms->fields[fi].type->kind == MIR_TY_ATOMIC) ? 1 : 0,
                             .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(dst), fi),
                             .has_src_path = 1, .src_path = mir_path_local(dv)
                         });
@@ -1266,6 +1269,11 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             if (obj == MIR_NO_LOCAL) return MIR_NO_LOCAL;
             p = mir_path_local(obj);
             MirType *ot = ctx->fn->locals[obj].type;
+            if (ot && ot->kind == MIR_TY_ATOMIC) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "atomic<T> storage is opaque; use .load()/.store()/.exchange()/.compare_exchange_strong()/.fetch_*()");
+                return MIR_NO_LOCAL;
+            }
             if (!append_struct_field_path(ctx, ot, mem, &p, 0)) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "no member '%s' on expression", mem ? mem : "?");
@@ -2377,25 +2385,278 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             });
             return MIR_NO_LOCAL;
         }
+        if (cname && !strcmp(cname, "__wky_forget") &&
+            n->data.call.args && !n->data.call.args->next) {
+            if (!ctx->in_unsafe && !ctx->fn->is_unsafe) {
+                mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
+                                       "__wky_forget requires an unsafe block");
+                return MIR_NO_LOCAL;
+            }
+            MirPath fp;
+            if (!lower_path(ctx, n->data.call.args, &fp)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "__wky_forget requires an addressable value");
+                return MIR_NO_LOCAL;
+            }
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_INTRINSIC, .line = line, .dst_local = MIR_NO_LOCAL,
+                .callee_name = "__wky_forget",
+                .has_src_path = 1, .src_path = fp
+            });
+            return MIR_NO_LOCAL;
+        }
         if (cname && !strcmp(cname, "atomic_new") && n->data.call.args && !n->data.call.args->next) {
             MirType *val_ty = NULL;
-            if (expected_ty && expected_ty->kind == MIR_TY_STRUCT && expected_ty->name) {
+            if (expected_ty && expected_ty->kind == MIR_TY_ATOMIC) {
+                val_ty = expected_ty->inner;
+            } else if (expected_ty && expected_ty->kind == MIR_TY_STRUCT && expected_ty->name) {
                 MirStruct *ms = mir_find_struct(ctx->mod, expected_ty->name);
                 if (ms && ms->field_count >= 1) val_ty = ms->fields[0].type;
             }
             uint32_t iv = lower_expr_as(ctx, n->data.call.args, val_ty);
-            uint32_t dst = new_temp(ctx, expected_ty ? expected_ty : ty, line);
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_CONST_NULL, .line = line, .dst_local = dst, .is_static_origin = 1
-            });
-            if (iv != MIR_NO_LOCAL) {
-                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                    .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
-                    .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(dst), 0),
-                    .has_src_path = 1, .src_path = mir_path_local(iv)
-                });
+            if (!val_ty && iv != MIR_NO_LOCAL) val_ty = ctx->fn->locals[iv].type;
+            if (!val_ty || !mir_type_is_atomic_value(val_ty)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "atomic<T> only supports bool, i8..i64, u8..u64, and raw pointer types");
+                return MIR_NO_LOCAL;
             }
+            MirType *at_ty = (expected_ty && expected_ty->kind == MIR_TY_ATOMIC)
+                                 ? expected_ty : mir_type_atomic(ctx->mod, val_ty);
+            uint32_t dst = new_temp(ctx, at_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .int_imm = 1, /* atomic_init marker (allowed only on fresh temp inside atomic_new) */
+                .has_dst_path = 1, .dst_path = mir_path_local(dst),
+                .has_src_path = (iv != MIR_NO_LOCAL),
+                .src_path = mir_path_local(iv != MIR_NO_LOCAL ? iv : 0)
+            });
             return dst;
+        }
+        if (cname && !strcmp(cname, "atomic_fence")) {
+            WkyMemOrder ord = WKY_ORD_SEQ_CST;
+            if (n->data.call.args) {
+                if (n->data.call.args->next ||
+                    !(n->data.call.args->type == NODE_LITERAL &&
+                      n->data.call.args->data_type &&
+                      n->data.call.args->data_type->kind == TYPE_ENUM &&
+                      n->data.call.args->data_type->name &&
+                      !strcmp(n->data.call.args->data_type->name, "memory_order") &&
+                      n->data.call.args->data.literal.i64_val >= 0 &&
+                      n->data.call.args->data.literal.i64_val <= 4)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "atomic_fence expects optional constant memory_order argument");
+                    return MIR_NO_LOCAL;
+                }
+                ord = (WkyMemOrder)n->data.call.args->data.literal.i64_val;
+            }
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_ATOMIC_FENCE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .mem_order = ord, .atomic_from_typed = 1
+            });
+            return MIR_NO_LOCAL;
+        }
+        if (cname && (!strcmp(cname, "atomic_is_lock_free") ||
+                      !strcmp(cname, "atomic_always_lock_free")) &&
+            n->data.call.args && !n->data.call.args->next) {
+            MirPath ap;
+            MirType *lt = NULL;
+            if (lower_path(ctx, n->data.call.args, &ap)) lt = mir_path_type(ctx, &ap);
+            if (!lt) lt = deduce_ast_type(ctx, n->data.call.args, line);
+            int lf = mir_type_size_lock_free(lt);
+            uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_BOOL, .line = line, .dst_local = dst, .int_imm = lf ? 1 : 0
+            });
+            return dst;
+        }
+        if (cname && !strncmp(cname, "__wky_atomic_", 13) && n->data.call.args) {
+            const char *op = cname + 13;
+            MirPath ap;
+            if (!lower_path(ctx, n->data.call.args, &ap)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "atomic method receiver must be an addressable atomic<T> place");
+                return MIR_NO_LOCAL;
+            }
+            MirType *at = mir_path_type(ctx, &ap);
+            if (at && at->kind == MIR_TY_VIEW_REF && at->inner && at->inner->kind == MIR_TY_ATOMIC)
+                at = at->inner;
+            if (!at || at->kind != MIR_TY_ATOMIC || !at->inner) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "atomic method requires receiver of type atomic<T>");
+                return MIR_NO_LOCAL;
+            }
+            MirType *vt = at->inner;
+            ASTNode *a1 = n->data.call.args->next;
+            ASTNode *a2 = a1 ? a1->next : NULL;
+            ASTNode *a3 = a2 ? a2->next : NULL;
+            ASTNode *a4 = a3 ? a3->next : NULL;
+            #define PARSE_ORD(node_ptr, dst_ord) do { \
+                if (!(node_ptr)) { (dst_ord) = WKY_ORD_SEQ_CST; } \
+                else if ((node_ptr)->type == NODE_LITERAL && (node_ptr)->data_type && \
+                         (node_ptr)->data_type->kind == TYPE_ENUM && (node_ptr)->data_type->name && \
+                         !strcmp((node_ptr)->data_type->name, "memory_order") && \
+                         (node_ptr)->data.literal.i64_val >= 0 && (node_ptr)->data.literal.i64_val <= 4) { \
+                    (dst_ord) = (WkyMemOrder)(node_ptr)->data.literal.i64_val; \
+                } else { \
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, \
+                                           "atomic memory ordering argument must be a constant memory_order.{relaxed,acquire,release,acq_rel,seq_cst}"); \
+                    return MIR_NO_LOCAL; \
+                } \
+            } while (0)
+            if (!strcmp(op, "is_lock_free") || !strcmp(op, "is_always_lock_free")) {
+                uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CONST_BOOL, .line = line, .dst_local = dst,
+                    .int_imm = mir_type_size_lock_free(vt) ? 1 : 0
+                });
+                return dst;
+            }
+            if (!strcmp(op, "load")) {
+                if (a2) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "atomic.load takes at most 1 memory_order argument");
+                    return MIR_NO_LOCAL;
+                }
+                WkyMemOrder ord = WKY_ORD_SEQ_CST;
+                PARSE_ORD(a1, ord);
+                uint32_t dst = new_temp(ctx, vt, line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_ATOMIC_LOAD, .line = line, .dst_local = dst,
+                    .has_src_path = 1, .src_path = ap, .mem_order = ord, .atomic_from_typed = 1
+                });
+                return dst;
+            }
+            if (!strcmp(op, "store")) {
+                if (!a1 || a3) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "atomic.store takes (value[, memory_order])");
+                    return MIR_NO_LOCAL;
+                }
+                WkyMemOrder ord = WKY_ORD_SEQ_CST;
+                PARSE_ORD(a2, ord);
+                uint32_t val = lower_expr_as(ctx, a1, vt);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_ATOMIC_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_dst_path = 1, .dst_path = ap,
+                    .has_src_path = (val != MIR_NO_LOCAL),
+                    .src_path = mir_path_local(val != MIR_NO_LOCAL ? val : 0),
+                    .mem_order = ord, .atomic_from_typed = 1
+                });
+                return MIR_NO_LOCAL;
+            }
+            if (!strcmp(op, "exchange") || !strncmp(op, "fetch_", 6)) {
+                if (!a1 || a3) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "atomic RMW method takes (operand[, memory_order])");
+                    return MIR_NO_LOCAL;
+                }
+                MirAtomicRmwOp rop = MIR_RMW_XCHG;
+                if (!strcmp(op, "fetch_add")) rop = MIR_RMW_ADD;
+                else if (!strcmp(op, "fetch_sub")) rop = MIR_RMW_SUB;
+                else if (!strcmp(op, "fetch_and")) rop = MIR_RMW_AND;
+                else if (!strcmp(op, "fetch_or")) rop = MIR_RMW_OR;
+                else if (!strcmp(op, "fetch_xor")) rop = MIR_RMW_XOR;
+                else if (!strcmp(op, "fetch_min")) rop = MIR_RMW_MIN;
+                else if (!strcmp(op, "fetch_max")) rop = MIR_RMW_MAX;
+                WkyMemOrder ord = WKY_ORD_SEQ_CST;
+                PARSE_ORD(a2, ord);
+                uint32_t val = lower_expr_as(ctx, a1, vt);
+                uint32_t dst = new_temp(ctx, vt, line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_ATOMIC_RMW, .line = line, .dst_local = dst,
+                    .rmw_op = rop,
+                    .has_dst_path = 1, .dst_path = ap,
+                    .has_src_path = (val != MIR_NO_LOCAL),
+                    .src_path = mir_path_local(val != MIR_NO_LOCAL ? val : 0),
+                    .mem_order = ord, .atomic_from_typed = 1
+                });
+                return dst;
+            }
+            if (!strcmp(op, "cas") || !strcmp(op, "cas_strong") ||
+                !strcmp(op, "cas_weak")) {
+                int is_ce = strcmp(op, "cas") != 0;
+                int is_weak = !strcmp(op, "cas_weak");
+                if (!a1 || !a2 || (is_ce && a4 && a4->next) || (!is_ce && a3 && a3->next)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           is_ce ? "compare_exchange takes (mut expected, desired[, success[, failure]])"
+                                                 : "atomic.cas takes (expected, desired[, memory_order])");
+                    return MIR_NO_LOCAL;
+                }
+                WkyMemOrder succ = WKY_ORD_SEQ_CST;
+                WkyMemOrder fail = WKY_ORD_SEQ_CST;
+                if (is_ce) {
+                    PARSE_ORD(a3, succ);
+                    if (a4) {
+                        PARSE_ORD(a4, fail);
+                    } else {
+                        if (succ == WKY_ORD_ACQ_REL) fail = WKY_ORD_ACQUIRE;
+                        else if (succ == WKY_ORD_RELEASE) fail = WKY_ORD_RELAXED;
+                        else fail = succ;
+                    }
+                } else {
+                    PARSE_ORD(a3, succ);
+                    if (succ == WKY_ORD_ACQ_REL) fail = WKY_ORD_ACQUIRE;
+                    else if (succ == WKY_ORD_RELEASE) fail = WKY_ORD_RELAXED;
+                    else fail = succ;
+                }
+                MirPath exp_p;
+                if (is_ce) {
+                    if (a1->arg_mode != 2 || !lower_path(ctx, a1, &exp_p)) {
+                        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                               "compare_exchange_strong/weak requires `mut expected` addressable variable");
+                        return MIR_NO_LOCAL;
+                    }
+                } else {
+                    uint32_t exp_l = lower_expr_as(ctx, a1, vt);
+                    exp_p = mir_path_local(exp_l != MIR_NO_LOCAL ? exp_l : 0);
+                }
+                uint32_t des_l = lower_expr_as(ctx, a2, vt);
+                uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_ATOMIC_CAS, .line = line, .dst_local = dst,
+                    .has_dst_path = 1, .dst_path = ap,
+                    .has_src_path = 1, .src_path = exp_p,
+                    .has_src2_path = (des_l != MIR_NO_LOCAL),
+                    .src2_path = mir_path_local(des_l != MIR_NO_LOCAL ? des_l : 0),
+                    .mem_order = succ, .fail_order = fail,
+                    .is_weak_cas = is_weak, .cas_has_expected_out = is_ce,
+                    .atomic_from_typed = 1
+                });
+                return dst;
+            }
+            if (!strcmp(op, "wait")) {
+                if (!a1 || a3) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "atomic.wait takes (expected[, memory_order])");
+                    return MIR_NO_LOCAL;
+                }
+                WkyMemOrder ord = WKY_ORD_SEQ_CST;
+                PARSE_ORD(a2, ord);
+                uint32_t exp_l = lower_expr_as(ctx, a1, vt);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_ATOMIC_WAIT, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_src_path = 1, .src_path = ap,
+                    .has_src2_path = (exp_l != MIR_NO_LOCAL),
+                    .src2_path = mir_path_local(exp_l != MIR_NO_LOCAL ? exp_l : 0),
+                    .mem_order = ord, .atomic_from_typed = 1
+                });
+                return MIR_NO_LOCAL;
+            }
+            if (!strcmp(op, "notify_one") || !strcmp(op, "notify_all")) {
+                if (a1) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "atomic.notify_one/all takes no arguments");
+                    return MIR_NO_LOCAL;
+                }
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_ATOMIC_NOTIFY, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_src_path = 1, .src_path = ap,
+                    .int_imm = !strcmp(op, "notify_all") ? 1 : 0,
+                    .atomic_from_typed = 1
+                });
+                return MIR_NO_LOCAL;
+            }
+            #undef PARSE_ORD
         }
         if (cname && (!strcmp(cname, "atomic_load_relaxed") ||
                       !strcmp(cname, "atomic_load_acq") ||

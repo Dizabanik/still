@@ -86,6 +86,14 @@ static void step_inst(const MirModule *m, const MirFunc *fn, const MirInst *in, 
         if (in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < fn->local_count)
             st[in->src_path.root_local] = DS_MOVED;
         break;
+    case MIR_OP_INTRINSIC:
+        if (in->callee_name && !strcmp(in->callee_name, "__wky_forget") &&
+            in->has_src_path && in->src_path.proj_count == 0 &&
+            in->src_path.root_local < fn->local_count)
+            st[in->src_path.root_local] = DS_MOVED;
+        else if (in->dst_local != MIR_NO_LOCAL && needs_drop(m, fn, in->dst_local))
+            st[in->dst_local] = DS_LIVE;
+        break;
     case MIR_OP_SIMD_SPLAT:
     case MIR_OP_SIMD_IOTA:
     case MIR_OP_SIMD_LOAD:

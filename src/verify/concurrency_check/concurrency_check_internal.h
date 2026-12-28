@@ -22,7 +22,10 @@ typedef struct {
     uint32_t max_lvl;
     int has_any_lock;
     int has_global_lock;
-    int has_wait_op; /* channel send/recv, task scope/spawn/join (forbidden under lock & in @total) */
+    int has_wait_op; /* channel send/recv, task scope/spawn/join, atomic_wait (forbidden under lock & in @total) */
+    int has_alloc;
+    int has_syscall;
+    int has_indirect_call;
     int color; /* 0=unvisited, 1=visiting, 2=done */
 } FnLockSummary;
 typedef struct {
@@ -43,7 +46,7 @@ WkyConcStatus check_cas_semantic_progress(Arena *arena, const MirFunc *fn,
                                                  uint32_t hdr, uint32_t cas_bb, uint32_t cas_ii,
                                                  uint32_t cas_target,
                                                  char *err_buf, size_t err_cap);
-WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
+WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                               FnLockSummary *summaries, uint32_t sum_n,
                                               WkyConcReport *rep,
                                               char *err_buf, size_t err_cap);

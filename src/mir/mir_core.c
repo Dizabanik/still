@@ -48,6 +48,50 @@ MirType *mir_type_shared(MirModule *m, MirType *inner, int is_atomic) {
     return t;
 }
 
+MirType *mir_type_atomic(MirModule *m, MirType *inner) {
+    MirType *t = alloc_type(m, MIR_TY_ATOMIC);
+    t->inner = inner;
+    t->is_view = 0;
+    t->is_secret = inner ? inner->is_secret : 0;
+    return t;
+}
+
+int mir_type_is_atomic_value(const MirType *t) {
+    if (!t) return 0;
+    switch (t->kind) {
+    case MIR_TY_BOOL:
+    case MIR_TY_I8:
+    case MIR_TY_I16:
+    case MIR_TY_I32:
+    case MIR_TY_I64:
+    case MIR_TY_U8:
+    case MIR_TY_U16:
+    case MIR_TY_U32:
+    case MIR_TY_U64:
+    case MIR_TY_RAW_PTR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int mir_type_size_lock_free(const MirType *t) {
+    if (!t) return 0;
+    const MirType *v = (t->kind == MIR_TY_ATOMIC) ? t->inner : t;
+    if (!v) return 0;
+    switch (v->kind) {
+    case MIR_TY_BOOL:
+    case MIR_TY_I8: case MIR_TY_U8:
+    case MIR_TY_I16: case MIR_TY_U16:
+    case MIR_TY_I32: case MIR_TY_U32:
+    case MIR_TY_I64: case MIR_TY_U64:
+    case MIR_TY_RAW_PTR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 MirType *mir_type_view_ref(MirModule *m, MirOriginAccess access, MirType *inner) {
     MirType *t = alloc_type(m, MIR_TY_VIEW_REF);
     t->access = access;
@@ -322,6 +366,7 @@ static int type_is_unique_depth(const MirModule *m, const MirType *t, uint32_t d
     case MIR_TY_HEAP:
     case MIR_TY_VEC:
     case MIR_TY_FAULT:
+    case MIR_TY_ATOMIC:
         return 1;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -573,6 +618,7 @@ static int type_is_copy_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_HEAP:
     case MIR_TY_SHARED:
     case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_ATOMIC:
     case MIR_TY_VEC:
     case MIR_TY_FAULT:
         return 0;
@@ -631,6 +677,8 @@ static int type_is_send_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
         return type_is_send_depth(m, t->inner, depth + 1);
+    case MIR_TY_ATOMIC:
+        return t->inner && t->inner->kind != MIR_TY_RAW_PTR && mir_type_is_atomic_value(t->inner);
     case MIR_TY_RESULT:
         return type_is_send_depth(m, t->inner, depth + 1) &&
                type_is_send_depth(m, t->error, depth + 1);
@@ -662,6 +710,100 @@ int mir_type_is_send(const MirModule *m, const MirType *t) {
     return type_is_send_depth(m, t, 0);
 }
 
+static int type_contains_atomic_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_ATOMIC:
+        return 1;
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
+    case MIR_TY_OWNER:
+    case MIR_TY_HEAP:
+    case MIR_TY_SHARED:
+    case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_VEC:
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_contains_atomic_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_contains_atomic_depth(m, t->inner, depth + 1) ||
+               type_contains_atomic_depth(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        if (!s) return 0;
+        for (uint32_t i = 0; i < s->field_count; ++i)
+            if (type_contains_atomic_depth(m, s->fields[i].type, depth + 1)) return 1;
+        return 0;
+    }
+    case MIR_TY_ENUM: {
+        MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_contains_atomic_depth(m, e->variants[i].payload_types[j], depth + 1)) return 1;
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+int mir_type_contains_atomic(const MirModule *m, const MirType *t) {
+    return type_contains_atomic_depth(m, t, 0);
+}
+
+/* Shareable (analogous to Rust Sync): safe to access concurrently via shared
+ * read references across parallel/tasks siblings without external locking. */
+static int type_is_shareable_depth(const MirModule *m, const MirType *t, uint32_t depth) {
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+    case MIR_TY_SHARED:
+    case MIR_TY_RAW_PTR:
+    case MIR_TY_CALLBACK:
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
+        return 0;
+    case MIR_TY_ATOMIC:
+        return mir_type_is_atomic_value(t->inner);
+    case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_HEAP:
+    case MIR_TY_OWNER:
+    case MIR_TY_VEC:
+    case MIR_TY_ARRAY:
+    case MIR_TY_OPTION:
+        return type_is_shareable_depth(m, t->inner, depth + 1);
+    case MIR_TY_RESULT:
+        return type_is_shareable_depth(m, t->inner, depth + 1) &&
+               type_is_shareable_depth(m, t->error, depth + 1);
+    case MIR_TY_ENUM: {
+        const MirEnum *e = mir_find_enum(m, t->name);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (!type_is_shareable_depth(m, e->variants[i].payload_types[j], depth + 1)) return 0;
+        return 1;
+    }
+    case MIR_TY_STRUCT: {
+        MirStruct *s = mir_find_struct(m, t->name);
+        if (!s || s->is_view || s->is_opaque) return 0;
+        if (s->field_count == 2 && !strncmp(s->name, "wky_mutex$$", 11))
+            return type_is_send_depth(m, s->fields[1].type, depth + 1);
+        for (uint32_t i = 0; i < s->field_count; ++i) {
+            if (!type_is_shareable_depth(m, s->fields[i].type, depth + 1)) return 0;
+        }
+        return 1;
+    }
+    default:
+        return 1;
+    }
+}
+
+int mir_type_is_shareable(const MirModule *m, const MirType *t) {
+    return type_is_shareable_depth(m, t, 0);
+}
+
 int mir_types_equal(const MirType *a, const MirType *b) {
     if (a == b) return 1;
     if (!a || !b || a->kind != b->kind) return 0;
@@ -675,6 +817,7 @@ int mir_types_equal(const MirType *a, const MirType *b) {
     case MIR_TY_HEAP:
     case MIR_TY_SHARED:
     case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_ATOMIC:
     case MIR_TY_VEC:
     case MIR_TY_OPTION:
         return mir_types_equal(a->inner, b->inner);
@@ -749,6 +892,7 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_HEAP: return "heap";
     case MIR_TY_SHARED: return "shared";
     case MIR_TY_ATOMIC_SHARED: return "atomic_shared";
+    case MIR_TY_ATOMIC: return "atomic";
     case MIR_TY_VIEW_REF: return "view_ref";
     case MIR_TY_VIEW_SLICE: return "view_slice";
     case MIR_TY_STRIDE: return "stride";

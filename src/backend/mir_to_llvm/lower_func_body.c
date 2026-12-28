@@ -1237,6 +1237,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
 
             case MIR_OP_INTRINSIC:
                 if (in->callee_name) {
+                    if (!strcmp(in->callee_name, "__wky_forget")) break;
                     if (!strcmp(in->callee_name, "wky_chan_create_owned") && in->cast_type &&
                         in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
                         const MirType *element = in->cast_type;
@@ -2033,13 +2034,23 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 if (in->has_src_path && in->dst_local != MIR_NO_LOCAL) {
                     const MirType *sty = NULL;
                     LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &sty, ll_fn);
+                    const MirType *val_ty = (sty && sty->kind == MIR_TY_ATOMIC && sty->inner) ? sty->inner : sty;
                     LLVMTypeRef lt = wky_cg_lower_type(cg, sty ? sty : fn->locals[in->dst_local].type);
                     if (LLVMGetTypeKind(lt) == LLVMVoidTypeKind) lt = cg->i64_ty;
-                    LLVMValueRef ld = LLVMBuildLoad2(cg->builder, lt, addr, "at_ld");
-                    LLVMSetOrdering(ld, map_llvm_atomic_order(in->mem_order));
-                    LLVMSetAlignment(ld, (unsigned)type_byte_size(cg, lt));
-                    LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
-                    LLVMBuildStore(cg->builder, coerce_val(cg, ld, dt, is_signed_mir_type(sty)), slots[in->dst_local]);
+                    if (LLVMGetTypeKind(lt) == LLVMPointerTypeKind) {
+                        /* Atomic pointer: load as i64 then inttoptr for strict LLVM atomic IR compatibility. */
+                        LLVMValueRef ld = LLVMBuildLoad2(cg->builder, cg->i64_ty, addr, "at_ldp");
+                        LLVMSetOrdering(ld, map_llvm_atomic_order(in->mem_order));
+                        LLVMSetAlignment(ld, 8);
+                        LLVMBuildStore(cg->builder, LLVMBuildIntToPtr(cg->builder, ld, cg->ptr_ty, "at_i2p"),
+                                       slots[in->dst_local]);
+                    } else {
+                        LLVMValueRef ld = LLVMBuildLoad2(cg->builder, lt, addr, "at_ld");
+                        LLVMSetOrdering(ld, map_llvm_atomic_order(in->mem_order));
+                        LLVMSetAlignment(ld, (unsigned)type_byte_size(cg, lt));
+                        LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
+                        LLVMBuildStore(cg->builder, coerce_val(cg, ld, dt, is_signed_mir_type(val_ty)), slots[in->dst_local]);
+                    }
                 }
                 break;
 
@@ -2047,12 +2058,23 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 if (in->has_dst_path && in->has_src_path) {
                     const MirType *dty = NULL;
                     LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->dst_path, &dty, ll_fn);
+                    const MirType *val_ty = (dty && dty->kind == MIR_TY_ATOMIC && dty->inner) ? dty->inner : dty;
                     LLVMTypeRef dt = wky_cg_lower_type(cg, dty);
                     if (LLVMGetTypeKind(dt) == LLVMVoidTypeKind) dt = cg->i64_ty;
-                    LLVMValueRef val = coerce_val(cg, load_path(cg, fn, slots, &in->src_path, ll_fn), dt, is_signed_mir_type(dty));
-                    LLVMValueRef st = LLVMBuildStore(cg->builder, val, addr);
-                    LLVMSetOrdering(st, map_llvm_atomic_order(in->mem_order));
-                    LLVMSetAlignment(st, (unsigned)type_byte_size(cg, dt));
+                    LLVMValueRef raw = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                    if (LLVMGetTypeKind(dt) == LLVMPointerTypeKind) {
+                        LLVMValueRef iv = (LLVMGetTypeKind(LLVMTypeOf(raw)) == LLVMPointerTypeKind)
+                                              ? LLVMBuildPtrToInt(cg->builder, raw, cg->i64_ty, "at_p2i")
+                                              : coerce_val(cg, raw, cg->i64_ty, 0);
+                        LLVMValueRef st = LLVMBuildStore(cg->builder, iv, addr);
+                        LLVMSetOrdering(st, map_llvm_atomic_order(in->mem_order));
+                        LLVMSetAlignment(st, 8);
+                    } else {
+                        LLVMValueRef val = coerce_val(cg, raw, dt, is_signed_mir_type(val_ty));
+                        LLVMValueRef st = LLVMBuildStore(cg->builder, val, addr);
+                        LLVMSetOrdering(st, map_llvm_atomic_order(in->mem_order));
+                        LLVMSetAlignment(st, (unsigned)type_byte_size(cg, dt));
+                    }
                 }
                 break;
 
@@ -2060,16 +2082,130 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 if (in->has_dst_path && in->has_src_path && in->has_src2_path) {
                     const MirType *dty = NULL;
                     LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->dst_path, &dty, ll_fn);
+                    const MirType *val_ty = (dty && dty->kind == MIR_TY_ATOMIC && dty->inner) ? dty->inner : dty;
                     LLVMTypeRef dt = wky_cg_lower_type(cg, dty);
                     if (LLVMGetTypeKind(dt) == LLVMVoidTypeKind) dt = cg->i64_ty;
-                    LLVMValueRef exp = coerce_val(cg, load_path(cg, fn, slots, &in->src_path, ll_fn), dt, is_signed_mir_type(dty));
-                    LLVMValueRef des = coerce_val(cg, load_path(cg, fn, slots, &in->src2_path, ll_fn), dt, is_signed_mir_type(dty));
+                    int is_ptr = (LLVMGetTypeKind(dt) == LLVMPointerTypeKind);
+                    LLVMTypeRef op_ty = is_ptr ? cg->i64_ty : dt;
+                    LLVMValueRef exp_addr = NULL;
+                    LLVMValueRef exp_raw;
+                    if (in->cas_has_expected_out) {
+                        const MirType *ety = NULL;
+                        exp_addr = resolve_path_addr(cg, fn, slots, &in->src_path, &ety, ll_fn);
+                        LLVMTypeRef elt = wky_cg_lower_type(cg, ety ? ety : val_ty);
+                        exp_raw = LLVMBuildLoad2(cg->builder, elt, exp_addr, "cas_exp");
+                    } else {
+                        exp_raw = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                    }
+                    LLVMValueRef des_raw = load_path(cg, fn, slots, &in->src2_path, ll_fn);
+                    LLVMValueRef exp = is_ptr
+                        ? (LLVMGetTypeKind(LLVMTypeOf(exp_raw)) == LLVMPointerTypeKind
+                               ? LLVMBuildPtrToInt(cg->builder, exp_raw, cg->i64_ty, "cexp_p2i")
+                               : coerce_val(cg, exp_raw, cg->i64_ty, 0))
+                        : coerce_val(cg, exp_raw, op_ty, is_signed_mir_type(val_ty));
+                    LLVMValueRef des = is_ptr
+                        ? (LLVMGetTypeKind(LLVMTypeOf(des_raw)) == LLVMPointerTypeKind
+                               ? LLVMBuildPtrToInt(cg->builder, des_raw, cg->i64_ty, "cdes_p2i")
+                               : coerce_val(cg, des_raw, cg->i64_ty, 0))
+                        : coerce_val(cg, des_raw, op_ty, is_signed_mir_type(val_ty));
+                    LLVMAtomicOrdering fail_ord = in->atomic_from_typed
+                        ? map_llvm_atomic_order(in->fail_order)
+                        : map_llvm_cmpxchg_fail_order(in->mem_order);
                     LLVMValueRef pair = LLVMBuildAtomicCmpXchg(
                         cg->builder, addr, exp, des,
-                        map_llvm_atomic_order(in->mem_order), map_llvm_cmpxchg_fail_order(in->mem_order), 0);
-                    LLVMSetAlignment(pair, (unsigned)type_byte_size(cg, dt));
+                        map_llvm_atomic_order(in->mem_order), fail_ord, 0);
+                    if (in->is_weak_cas) LLVMSetWeak(pair, 1);
+                    LLVMSetAlignment(pair, (unsigned)type_byte_size(cg, op_ty));
+                    LLVMValueRef ok = LLVMBuildExtractValue(cg->builder, pair, 1, "cas_ok");
+                    if (in->cas_has_expected_out && exp_addr) {
+                        LLVMValueRef obs = LLVMBuildExtractValue(cg->builder, pair, 0, "cas_obs");
+                        LLVMTypeRef vt_ll = wky_cg_lower_type(cg, val_ty);
+                        LLVMValueRef wb = is_ptr ? LLVMBuildIntToPtr(cg->builder, obs, cg->ptr_ty, "cas_i2p")
+                                                 : coerce_val(cg, obs, vt_ll, is_signed_mir_type(val_ty));
+                        LLVMBasicBlockRef fail_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "cas_fail");
+                        LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "cas_cont");
+                        LLVMBuildCondBr(cg->builder, ok, cont_bb, fail_bb);
+                        LLVMPositionBuilderAtEnd(cg->builder, fail_bb);
+                        LLVMBuildStore(cg->builder, wb, exp_addr);
+                        LLVMBuildBr(cg->builder, cont_bb);
+                        LLVMPositionBuilderAtEnd(cg->builder, cont_bb);
+                    }
                     if (in->dst_local != MIR_NO_LOCAL)
-                        LLVMBuildStore(cg->builder, LLVMBuildExtractValue(cg->builder, pair, 1, "cas_ok"), slots[in->dst_local]);
+                        LLVMBuildStore(cg->builder, ok, slots[in->dst_local]);
+                }
+                break;
+
+            case MIR_OP_ATOMIC_RMW:
+                if (in->has_dst_path && in->has_src_path) {
+                    const MirType *dty = NULL;
+                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->dst_path, &dty, ll_fn);
+                    const MirType *val_ty = (dty && dty->kind == MIR_TY_ATOMIC && dty->inner) ? dty->inner : dty;
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, dty);
+                    if (LLVMGetTypeKind(dt) == LLVMVoidTypeKind) dt = cg->i64_ty;
+                    int is_ptr = (LLVMGetTypeKind(dt) == LLVMPointerTypeKind);
+                    LLVMTypeRef op_ty = is_ptr ? cg->i64_ty : dt;
+                    LLVMValueRef raw = load_path(cg, fn, slots, &in->src_path, ll_fn);
+                    LLVMValueRef val = is_ptr
+                        ? (LLVMGetTypeKind(LLVMTypeOf(raw)) == LLVMPointerTypeKind
+                               ? LLVMBuildPtrToInt(cg->builder, raw, cg->i64_ty, "rmw_p2i")
+                               : coerce_val(cg, raw, cg->i64_ty, 0))
+                        : coerce_val(cg, raw, op_ty, is_signed_mir_type(val_ty));
+                    int is_sgn = is_signed_mir_type(val_ty);
+                    LLVMAtomicRMWBinOp rop = LLVMAtomicRMWBinOpXchg;
+                    switch (in->rmw_op) {
+                    case MIR_RMW_ADD:  rop = LLVMAtomicRMWBinOpAdd; break;
+                    case MIR_RMW_SUB:  rop = LLVMAtomicRMWBinOpSub; break;
+                    case MIR_RMW_AND:  rop = LLVMAtomicRMWBinOpAnd; break;
+                    case MIR_RMW_OR:   rop = LLVMAtomicRMWBinOpOr; break;
+                    case MIR_RMW_XOR:  rop = LLVMAtomicRMWBinOpXor; break;
+                    case MIR_RMW_XCHG: rop = LLVMAtomicRMWBinOpXchg; break;
+                    case MIR_RMW_MIN:  rop = is_sgn ? LLVMAtomicRMWBinOpMin : LLVMAtomicRMWBinOpUMin; break;
+                    case MIR_RMW_MAX:  rop = is_sgn ? LLVMAtomicRMWBinOpMax : LLVMAtomicRMWBinOpUMax; break;
+                    }
+                    LLVMValueRef rmw = LLVMBuildAtomicRMW(
+                        cg->builder, rop, addr, val, map_llvm_atomic_order(in->mem_order), 0);
+                    LLVMSetAlignment(rmw, (unsigned)type_byte_size(cg, op_ty));
+                    if (in->dst_local != MIR_NO_LOCAL) {
+                        LLVMTypeRef res_ty = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
+                        LLVMValueRef rv = is_ptr ? LLVMBuildIntToPtr(cg->builder, rmw, cg->ptr_ty, "rmw_i2p")
+                                                 : coerce_val(cg, rmw, res_ty, is_sgn);
+                        LLVMBuildStore(cg->builder, rv, slots[in->dst_local]);
+                    }
+                }
+                break;
+
+            case MIR_OP_ATOMIC_FENCE:
+                LLVMBuildFence(cg->builder, map_llvm_atomic_order(in->mem_order), 0, "");
+                break;
+
+            case MIR_OP_ATOMIC_WAIT:
+                if (in->has_src_path && in->has_src2_path) {
+                    const MirType *sty = NULL;
+                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &sty, ll_fn);
+                    const MirType *val_ty = (sty && sty->kind == MIR_TY_ATOMIC && sty->inner) ? sty->inner : sty;
+                    LLVMTypeRef vt = wky_cg_lower_type(cg, sty ? sty : val_ty);
+                    uint32_t bw = (uint32_t)type_byte_size(cg, vt);
+                    LLVMValueRef raw = load_path(cg, fn, slots, &in->src2_path, ll_fn);
+                    LLVMValueRef exp64 = (LLVMGetTypeKind(LLVMTypeOf(raw)) == LLVMPointerTypeKind)
+                        ? LLVMBuildPtrToInt(cg->builder, raw, cg->i64_ty, "wexp_p2i")
+                        : coerce_val(cg, raw, cg->i64_ty, 0);
+                    LLVMTypeRef ps[4] = { cg->ptr_ty, cg->i64_ty, cg->i32_ty, cg->i32_ty };
+                    LLVMValueRef wfn = get_rt_conc_fn(cg, "wky_atomic_wait_bits", LLVMVoidTypeInContext(cg->ctx), ps, 4);
+                    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(wfn), wfn,
+                                   (LLVMValueRef[]){ addr, exp64,
+                                                     LLVMConstInt(cg->i32_ty, bw, 0),
+                                                     LLVMConstInt(cg->i32_ty, (uint64_t)in->mem_order, 0) }, 4, "");
+                }
+                break;
+
+            case MIR_OP_ATOMIC_NOTIFY:
+                if (in->has_src_path) {
+                    const MirType *sty = NULL;
+                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &sty, ll_fn);
+                    LLVMTypeRef ps[1] = { cg->ptr_ty };
+                    const char *nm = in->int_imm ? "wky_atomic_notify_all" : "wky_atomic_notify_one";
+                    LLVMValueRef nfn = get_rt_conc_fn(cg, nm, LLVMVoidTypeInContext(cg->ctx), ps, 1);
+                    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(nfn), nfn, &addr, 1, "");
                 }
                 break;
 

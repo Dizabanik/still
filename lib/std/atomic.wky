@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.atomic — first-class lock-free atomic primitives built directly on
+// the compiler's opaque, non-copyable, shareable `atomic<T>` type and built-in
+// `memory_order` ({relaxed, acquire, release, acq_rel, seq_cst}).
+// Zero mutexes anywhere in this module.
+
+pub struct atomic_flag {
+    atomic<bool> state;
+}
+
+impl atomic_flag {
+    pub fn atomic_flag new() {
+        return atomic_flag{state: atomic_new(false)};
+    }
+
+    pub fn bool test_and_set(self) {
+        return self.state.exchange(true, memory_order.seq_cst);
+    }
+
+    pub fn bool test_and_set_acquire(self) {
+        return self.state.exchange(true, memory_order.acquire);
+    }
+
+    pub fn bool test_and_set_acq_rel(self) {
+        return self.state.exchange(true, memory_order.acq_rel);
+    }
+
+    pub fn void clear(self) {
+        self.state.store(false, memory_order.seq_cst);
+    }
+
+    pub fn void clear_release(self) {
+        self.state.store(false, memory_order.release);
+    }
+
+    pub fn void clear_relaxed(self) {
+        self.state.store(false, memory_order.relaxed);
+    }
+
+    pub fn bool test(self) {
+        return self.state.load(memory_order.seq_cst);
+    }
+
+    pub fn bool test_acquire(self) {
+        return self.state.load(memory_order.acquire);
+    }
+
+    pub fn bool test_relaxed(self) {
+        return self.state.load(memory_order.relaxed);
+    }
+
+    pub fn void wait(self, bool expected) {
+        self.state.wait(expected, memory_order.seq_cst);
+    }
+
+    pub fn void notify_one(self) {
+        self.state.notify_one();
+    }
+
+    pub fn void notify_all(self) {
+        self.state.notify_all();
+    }
+}
+
+@align(64)
+pub struct atomic_counter {
+    atomic<u64> value;
+}
+
+impl atomic_counter {
+    pub fn atomic_counter new(u64 initial) {
+        return atomic_counter{value: atomic_new(initial)};
+    }
+
+    pub fn u64 get(self) {
+        return self.value.load(memory_order.seq_cst);
+    }
+
+    pub fn u64 get_acquire(self) {
+        return self.value.load(memory_order.acquire);
+    }
+
+    pub fn u64 get_relaxed(self) {
+        return self.value.load(memory_order.relaxed);
+    }
+
+    pub fn void set(self, u64 v) {
+        self.value.store(v, memory_order.seq_cst);
+    }
+
+    pub fn void set_release(self, u64 v) {
+        self.value.store(v, memory_order.release);
+    }
+
+    pub fn void set_relaxed(self, u64 v) {
+        self.value.store(v, memory_order.relaxed);
+    }
+
+    pub fn u64 inc(self) {
+        return self.value.fetch_add((u64)1, memory_order.acq_rel);
+    }
+
+    pub fn u64 inc_relaxed(self) {
+        return self.value.fetch_add((u64)1, memory_order.relaxed);
+    }
+
+    pub fn u64 dec(self) {
+        return self.value.fetch_sub((u64)1, memory_order.acq_rel);
+    }
+
+    pub fn u64 add(self, u64 delta) {
+        return self.value.fetch_add(delta, memory_order.acq_rel);
+    }
+
+    pub fn u64 add_relaxed(self, u64 delta) {
+        return self.value.fetch_add(delta, memory_order.relaxed);
+    }
+
+    pub fn u64 sub(self, u64 delta) {
+        return self.value.fetch_sub(delta, memory_order.acq_rel);
+    }
+
+    pub fn u64 fetch_max(self, u64 candidate) {
+        return self.value.fetch_max(candidate, memory_order.acq_rel);
+    }
+
+    pub fn u64 fetch_min(self, u64 candidate) {
+        return self.value.fetch_min(candidate, memory_order.acq_rel);
+    }
+
+    pub fn bool compare_exchange(self, mut u64 expected, u64 desired) {
+        return self.value.compare_exchange_strong(mut expected, desired, memory_order.acq_rel, memory_order.acquire);
+    }
+
+    pub fn u64 reset(self) {
+        return self.value.exchange((u64)0, memory_order.acq_rel);
+    }
+}
+
+pub struct atomic_ptr<T> {
+    atomic<T*> ptr;
+}
+
+impl<T> atomic_ptr<T> {
+    pub fn atomic_ptr<T> new(T* initial) {
+        return atomic_ptr<T>{ptr: atomic_new(initial)};
+    }
+
+    pub fn atomic_ptr<T> null_ptr() {
+        unsafe { return atomic_ptr<T>{ptr: atomic_new((T*)0)}; }
+    }
+
+    pub fn T* load(self) {
+        return self.ptr.load(memory_order.seq_cst);
+    }
+
+    pub fn T* load_acquire(self) {
+        return self.ptr.load(memory_order.acquire);
+    }
+
+    pub fn void store(self, T* value) {
+        self.ptr.store(value, memory_order.seq_cst);
+    }
+
+    pub fn void store_release(self, T* value) {
+        self.ptr.store(value, memory_order.release);
+    }
+
+    pub fn T* exchange(self, T* value) {
+        return self.ptr.exchange(value, memory_order.acq_rel);
+    }
+
+    pub fn bool compare_exchange_strong(self, mut T* expected, T* desired) {
+        return self.ptr.compare_exchange_strong(mut expected, desired, memory_order.acq_rel, memory_order.acquire);
+    }
+
+    pub fn bool compare_exchange_weak(self, mut T* expected, T* desired) {
+        return self.ptr.compare_exchange_weak(mut expected, desired, memory_order.acq_rel, memory_order.acquire);
+    }
+
+    pub fn bool is_null(self) {
+        unsafe { return self.ptr.load(memory_order.acquire) == (T*)0; }
+    }
+}
+
+pub fn bool atomic_bit_set(atomic<u64> target, u64 bit) {
+    u64 mask = (u64)1 << (bit & (u64)63);
+    u64 prev = target.fetch_or(mask, memory_order.acq_rel);
+    return (prev & mask) != (u64)0;
+}
+
+pub fn bool atomic_bit_clear(atomic<u64> target, u64 bit) {
+    u64 mask = (u64)1 << (bit & (u64)63);
+    u64 prev = target.fetch_and(~mask, memory_order.acq_rel);
+    return (prev & mask) != (u64)0;
+}
+
+pub fn bool atomic_bit_toggle(atomic<u64> target, u64 bit) {
+    u64 mask = (u64)1 << (bit & (u64)63);
+    u64 prev = target.fetch_xor(mask, memory_order.acq_rel);
+    return (prev & mask) != (u64)0;
+}
+
+pub fn bool atomic_bit_test(atomic<u64> target, u64 bit) {
+    u64 mask = (u64)1 << (bit & (u64)63);
+    return (target.load(memory_order.acquire) & mask) != (u64)0;
+}
+
+pub fn void fence_acquire() { atomic_fence(memory_order.acquire); }
+pub fn void fence_release() { atomic_fence(memory_order.release); }
+pub fn void fence_acq_rel() { atomic_fence(memory_order.acq_rel); }
+pub fn void fence_seq_cst() { atomic_fence(memory_order.seq_cst); }
+
+pub fn bool is_bool_lock_free() { return atomic_is_lock_free(false); }
+pub fn bool is_u8_lock_free()   { return atomic_is_lock_free((u8)0); }
+pub fn bool is_u16_lock_free()  { return atomic_is_lock_free((u16)0); }
+pub fn bool is_u32_lock_free()  { return atomic_is_lock_free((u32)0); }
+pub fn bool is_u64_lock_free()  { return atomic_is_lock_free((u64)0); }
+pub fn bool is_ptr_lock_free()  { unsafe { return atomic_is_lock_free((u8*)0); } }

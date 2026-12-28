@@ -5,7 +5,7 @@ static MirAccessMode param_access_mode(MirModule *m, const ASTNode *arg, const M
     if (arg->data.var_decl.access_mode == 3) return MIR_MODE_TAKE;
     if (arg->data.var_decl.access_mode == 4) return MIR_MODE_OUT;
     if (arg->data_type && arg->data_type->borrowed) return MIR_MODE_MUT;
-    if (mir_type_contains_owner(m, pt) || mir_type_is_unique(m, pt)) return MIR_MODE_READ;
+    if (mir_type_contains_owner(m, pt) || mir_type_is_unique(m, pt) || mir_type_contains_atomic(m, pt)) return MIR_MODE_READ;
     if (mir_type_is_view(m, pt)) return (pt->access == MIR_ORIGIN_MUT) ? MIR_MODE_MUT : MIR_MODE_READ;
     return MIR_MODE_COPY;
 }
@@ -303,6 +303,10 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->assurance.progress_shards = node->data.func.progress_shards;
     fn->assurance.shard_struct_name = node->data.func.shard_struct_name
         ? arena_strdup(arena, node->data.func.shard_struct_name) : NULL;
+    fn->assurance.is_no_blocking = node->data.func.is_no_blocking;
+    fn->assurance.is_no_syscall = node->data.func.is_no_syscall;
+    fn->assurance.has_bounded_steps = node->data.func.has_bounded_steps;
+    fn->assurance.bounded_steps = (uint64_t)node->data.func.bounded_steps;
     fn->assurance.is_certified_binary = node->data.func.is_certified_binary;
     fn->assurance.is_asm_verified = node->data.func.is_asm_verified;
     fn->assurance.asm_verified_arch = node->data.func.asm_verified_arch

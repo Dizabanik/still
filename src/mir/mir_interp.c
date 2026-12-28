@@ -117,10 +117,46 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                     uint64_t des = mask_bits(locals[in->src2_path.root_local], w);
                     int ok = (cur == exp);
                     if (ok) locals[dl] = des;
+                    else if (in->cas_has_expected_out) locals[in->src_path.root_local] = cur;
                     if (in->dst_local != MIR_NO_LOCAL) locals[in->dst_local] = ok ? 1u : 0u;
                 }
                 break;
 
+            case MIR_OP_ATOMIC_RMW:
+                if (in->has_dst_path && in->has_src_path) {
+                    uint32_t dl = in->dst_path.root_local;
+                    uint32_t w = type_bits(fn->locals[dl].type);
+                    uint64_t cur = mask_bits(locals[dl], w);
+                    uint64_t rhs = mask_bits(locals[in->src_path.root_local], w);
+                    uint64_t nv = cur;
+                    switch (in->rmw_op) {
+                    case MIR_RMW_ADD:  nv = cur + rhs; break;
+                    case MIR_RMW_SUB:  nv = cur - rhs; break;
+                    case MIR_RMW_AND:  nv = cur & rhs; break;
+                    case MIR_RMW_OR:   nv = cur | rhs; break;
+                    case MIR_RMW_XOR:  nv = cur ^ rhs; break;
+                    case MIR_RMW_XCHG: nv = rhs; break;
+                    case MIR_RMW_MIN:
+                        nv = type_signed(fn->locals[dl].type)
+                                 ? (as_signed(cur, fn->locals[dl].type) < as_signed(rhs, fn->locals[dl].type) ? cur : rhs)
+                                 : ((cur < rhs) ? cur : rhs);
+                        break;
+                    case MIR_RMW_MAX:
+                        nv = type_signed(fn->locals[dl].type)
+                                 ? (as_signed(cur, fn->locals[dl].type) > as_signed(rhs, fn->locals[dl].type) ? cur : rhs)
+                                 : ((cur > rhs) ? cur : rhs);
+                        break;
+                    }
+                    locals[dl] = mask_bits(nv, w);
+                    if (in->dst_local != MIR_NO_LOCAL) locals[in->dst_local] = cur;
+                }
+                break;
+
+            case MIR_OP_ATOMIC_FENCE:
+                break;
+
+            case MIR_OP_ATOMIC_WAIT:
+            case MIR_OP_ATOMIC_NOTIFY:
             case MIR_OP_TASK_SCOPE_BEGIN:
             case MIR_OP_TASK_SPAWN:
             case MIR_OP_TASK_SCOPE_JOIN:

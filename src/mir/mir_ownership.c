@@ -572,6 +572,13 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
 
         case MIR_OP_ENUM_CONSTRUCT:
         case MIR_OP_INTRINSIC:
+            if (in->op == MIR_OP_INTRINSIC && in->callee_name &&
+                !strcmp(in->callee_name, "__wky_forget") && in->has_src_path) {
+                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
+                if (!path_type_is_copy(m, fn, &in->src_path))
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
+                break;
+            }
             for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                 if (emit_diags) check_require_live(fn, env, &in->args[ai].path, in->line, diags);
                 if (in->op == MIR_OP_ENUM_CONSTRUCT &&
@@ -702,10 +709,38 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 check_require_live(fn, env, &in->src_path, in->line, diags);
             if (in->has_src2_path && emit_diags)
                 check_require_live(fn, env, &in->src2_path, in->line, diags);
+            if (in->cas_has_expected_out && in->has_src_path)
+                mark_live(env, &in->src_path);
             if (in->dst_local != MIR_NO_LOCAL) {
                 MirPath dst = mir_path_local(in->dst_local);
                 mark_live(env, &dst);
             }
+            break;
+
+        case MIR_OP_ATOMIC_RMW:
+            if (in->has_dst_path && emit_diags)
+                check_require_live(fn, env, &in->dst_path, in->line, diags);
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_ATOMIC_FENCE:
+            break;
+
+        case MIR_OP_ATOMIC_WAIT:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->has_src2_path && emit_diags)
+                check_require_live(fn, env, &in->src2_path, in->line, diags);
+            break;
+
+        case MIR_OP_ATOMIC_NOTIFY:
+            if (in->has_src_path && emit_diags)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
             break;
 
         case MIR_OP_TASK_SCOPE_BEGIN:

@@ -71,6 +71,10 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_ATOMIC_LOAD,    "atomic_load",    WKY_COV_VERIFIED, "memory order rules (concurrency_check.c)", "fresh opaque value" },
     { MIR_OP_ATOMIC_STORE,   "atomic_store",   WKY_COV_VERIFIED, "memory order rules (concurrency_check.c)", "none" },
     { MIR_OP_ATOMIC_CAS,     "atomic_cas",     WKY_COV_VERIFIED, "canonical lock-free CAS rules (concurrency_check.c)", "fresh opaque bool" },
+    { MIR_OP_ATOMIC_RMW,     "atomic_rmw",     WKY_COV_VERIFIED, "memory order & progress rules (concurrency_check.c)", "fresh opaque value" },
+    { MIR_OP_ATOMIC_FENCE,   "atomic_fence",   WKY_COV_VERIFIED, "memory order rules (concurrency_check.c)", "none" },
+    { MIR_OP_ATOMIC_WAIT,    "atomic_wait",    WKY_COV_VERIFIED, "blocking/syscall rules (concurrency_check.c)", "none" },
+    { MIR_OP_ATOMIC_NOTIFY,  "atomic_notify",  WKY_COV_VERIFIED, "syscall/blocking rules (concurrency_check.c)", "none" },
     { MIR_OP_FINISH_STRUCT,  "finish_struct",  WKY_COV_VERIFIED, "check struct @inv (including nested fields)", "destructor flag / verified @inv" },
     { MIR_OP_TASK_SCOPE_BEGIN,"task_scope_begin",WKY_COV_VERIFIED, "structured task scope balance & no lock held (concurrency_check.c)", "opaque scope handle" },
     { MIR_OP_TASK_SPAWN,     "task_spawn",     WKY_COV_VERIFIED, "no detached spawn, Send/origin==empty, sibling disjointness (concurrency_check.c)", "havoc shared state" },
@@ -997,9 +1001,13 @@ int inst_writes_local(const MirInst *in, uint32_t lid) {
         return 1;
     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
          in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_ATOMIC_STORE ||
-         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
          in->op == MIR_OP_VEC_EDIT) &&
         in->has_dst_path && in->dst_path.root_local == lid)
+        return 1;
+    if (in->op == MIR_OP_ATOMIC_CAS && in->cas_has_expected_out &&
+        in->has_src_path && in->src_path.root_local == lid)
         return 1;
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
         for (uint32_t a = 0; a < in->arg_count; ++a) {
@@ -1045,9 +1053,13 @@ void record_inst_mod_locals(const MirFunc *fn, const MirInst *in, unsigned char 
     if (in->has_dst_path && in->dst_path.root_local < lc &&
         (in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
          in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_ATOMIC_STORE ||
-         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
          in->op == MIR_OP_VEC_EDIT))
         mod[in->dst_path.root_local] = 1;
+    if (in->op == MIR_OP_ATOMIC_CAS && in->cas_has_expected_out &&
+        in->has_src_path && in->src_path.root_local < lc)
+        mod[in->src_path.root_local] = 1;
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
         for (uint32_t a = 0; a < in->arg_count; ++a) {
             if ((in->args[a].mode == MIR_MODE_MUT || in->args[a].mode == MIR_MODE_OUT) &&

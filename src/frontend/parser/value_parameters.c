@@ -194,7 +194,7 @@ static uint64_t value_alignof(Parser *p, const Type *type, unsigned depth) {
     case TYPE_I16: case TYPE_U16: case TYPE_F16: case TYPE_BF16: return 2;
     case TYPE_I32: case TYPE_U32: case TYPE_F32: return 4;
     case TYPE_I64: case TYPE_U64: case TYPE_F64: case TYPE_OWNER: case TYPE_HEAP:
-    case TYPE_SHARED: case TYPE_ATOMIC_SHARED: case TYPE_PTR: case TYPE_AMP:
+    case TYPE_SHARED: case TYPE_ATOMIC_SHARED: case TYPE_ATOMIC: case TYPE_PTR: case TYPE_AMP:
     case TYPE_REF: case TYPE_SLICE: case TYPE_VEC: case TYPE_CALLBACK: return 8;
     case TYPE_ARRAY: case TYPE_OPTION:
         return value_alignof(p, type->inner, depth + 1);

@@ -154,6 +154,7 @@ static int trace_mir_invocation(const MirFunc *fn, uint64_t key_arg, uint64_t va
                 break;
             case MIR_OP_ATOMIC_STORE:
             case MIR_OP_ATOMIC_CAS:
+            case MIR_OP_ATOMIC_RMW:
                 if (in->op == MIR_OP_ATOMIC_CAS && in->dst_local < fn->local_count)
                     locals[in->dst_local] = 1u; /* simulate commit */
                 if (*ev_cnt_out < max_ev) {

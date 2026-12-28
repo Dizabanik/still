@@ -44,6 +44,7 @@ typedef enum {
 	TYPE_HEAP,
 	TYPE_SHARED,
 	TYPE_ATOMIC_SHARED,
+	TYPE_ATOMIC,
 	TYPE_SEQ,
 	TYPE_SIMD,
 	TYPE_SIMD_MASK,
@@ -331,9 +332,13 @@ struct ASTNode {
 			int has_lock_level;
 			unsigned lock_level;
 			const char *linearizable_state;
-			int progress_class;       /* 0=none, 1=wait_free, 2=lock_free, 3=sharded */
+			int progress_class;       /* 0=none, 1=wait_free, 2=lock_free, 3=sharded, 4=obstruction_free */
 			unsigned long long progress_shards;
 			const char *shard_struct_name;
+			int is_no_blocking;
+			int is_no_syscall;
+			int has_bounded_steps;
+			unsigned long long bounded_steps;
 			/* Phase 5: Lean-verified backend (@certified_binary) & @asm_verified */
 			int is_certified_binary;
 			int is_asm_verified;

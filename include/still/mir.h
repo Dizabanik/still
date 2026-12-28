@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 29u
+#define WKY_MIR_CHECKER_VERSION 30u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -69,6 +69,7 @@ typedef enum {
     MIR_TY_HEAP,         /* explicit Heap<T> box for plain copyable values */
     MIR_TY_SHARED,       /* immutable single-thread RC Shared<T> */
     MIR_TY_ATOMIC_SHARED,/* immutable thread-safe AtomicShared<T> */
+    MIR_TY_ATOMIC,       /* first-class opaque non-copyable shareable atomic<T> */
     MIR_TY_VIEW_REF,     /* borrowed reference to inner (access = READ/MUT) */
     MIR_TY_VIEW_SLICE,   /* borrowed slice { ptr, len } (access = READ/MUT) */
     MIR_TY_STRIDE,       /* borrowed strided view { ptr, len, step } */
@@ -250,11 +251,23 @@ typedef struct MirHoldsDep {
 } MirHoldsDep;
 
 typedef enum {
-    WKY_PROG_NONE      = 0,
-    WKY_PROG_WAIT_FREE = 1,
-    WKY_PROG_LOCK_FREE = 2,
-    WKY_PROG_SHARDED   = 3
+    WKY_PROG_NONE             = 0,
+    WKY_PROG_WAIT_FREE        = 1,
+    WKY_PROG_LOCK_FREE        = 2,
+    WKY_PROG_SHARDED          = 3,
+    WKY_PROG_OBSTRUCTION_FREE = 4
 } WkyProgressClass;
+
+typedef enum {
+    MIR_RMW_ADD = 0,
+    MIR_RMW_SUB,
+    MIR_RMW_AND,
+    MIR_RMW_OR,
+    MIR_RMW_XOR,
+    MIR_RMW_XCHG,
+    MIR_RMW_MIN,
+    MIR_RMW_MAX
+} MirAtomicRmwOp;
 
 typedef enum {
     WKY_ORD_RELAXED = 0,
@@ -310,6 +323,10 @@ typedef struct MirAssurance {
     WkyProgressClass progress_class;
     uint64_t progress_shards;
     const char *shard_struct_name;
+    int is_no_blocking;
+    int is_no_syscall;
+    int has_bounded_steps;
+    uint64_t bounded_steps;
     /* Phase 5: Verified backend wky-vcc & @asm_verified escape valve */
     int is_certified_binary;
     int is_asm_verified;
@@ -335,7 +352,8 @@ enum {
     WKY_EFF_CLOCK   = 1u << 5,
     WKY_EFF_METRICS = 1u << 6,
     WKY_EFF_FFI     = 1u << 7,
-    WKY_EFF_SYNC    = 1u << 8
+    WKY_EFF_SYNC    = 1u << 8,
+    WKY_EFF_SYSCALL = 1u << 9
 };
 
 /* --- Instructions --- */
@@ -403,6 +421,10 @@ typedef enum {
     MIR_OP_ATOMIC_LOAD,         /* atomic load from src_path with mem_order -> dst_local */
     MIR_OP_ATOMIC_STORE,        /* atomic store src_path into dst_path with mem_order */
     MIR_OP_ATOMIC_CAS,          /* atomic CAS on dst_path (expected=src_path, desired=src2_path) -> bool dst_local */
+    MIR_OP_ATOMIC_RMW,          /* atomic RMW rmw_op on dst_path with operand src_path -> old dst_local */
+    MIR_OP_ATOMIC_FENCE,        /* atomic memory fence with mem_order */
+    MIR_OP_ATOMIC_WAIT,         /* atomic wait on src_path while == src2_path with mem_order */
+    MIR_OP_ATOMIC_NOTIFY,       /* atomic notify on src_path (int_imm: 0=one, 1=all) */
     MIR_OP_FINISH_STRUCT,       /* src_path is a completed struct with a destructor or @inv */
     /* Phase 6: Structured concurrency */
     MIR_OP_TASK_SCOPE_BEGIN,    /* open structured task scope -> opaque ptr dst_local (int_imm=stack_bytes) */
@@ -553,7 +575,12 @@ struct MirInst {
     int is_scoped_suspend;      /* 1 when LOAN_MUT suspends src_path root for `with` block */
     int address_of_storage;     /* Explicit `&place`, including the address of a raw pointer slot */
     uint32_t lock_level;        /* for LOCK_ACQUIRE / LOCK_RELEASE (1..64) */
-    WkyMemOrder mem_order;      /* for ATOMIC_LOAD / ATOMIC_STORE / ATOMIC_CAS */
+    WkyMemOrder mem_order;      /* for ATOMIC_LOAD / STORE / CAS / RMW / FENCE / WAIT */
+    WkyMemOrder fail_order;     /* failure ordering for ATOMIC_CAS */
+    int is_weak_cas;            /* 1 for compare_exchange_weak */
+    int cas_has_expected_out;   /* 1 when CAS writes observed value back to mut expected (src_path) on failure */
+    int atomic_from_typed;      /* 1 when lowered from first-class atomic<T> method */
+    MirAtomicRmwOp rmw_op;      /* for MIR_OP_ATOMIC_RMW */
     MirType *cast_type;
     const char *callee_name;    /* for MIR_OP_CALL */
     const MirFunc *tensor_signature; /* Known Whisky signature for Torch forward dispatch. */
@@ -842,6 +869,11 @@ MirType *mir_type_prim(MirModule *m, MirTypeKind kind);
 MirType *mir_type_owner(MirModule *m, MirType *inner);
 MirType *mir_type_heap(MirModule *m, MirType *inner);
 MirType *mir_type_shared(MirModule *m, MirType *inner, int is_atomic);
+MirType *mir_type_atomic(MirModule *m, MirType *inner);
+int mir_type_is_atomic_value(const MirType *t);
+int mir_type_is_shareable(const MirModule *m, const MirType *t);
+int mir_type_contains_atomic(const MirModule *m, const MirType *t);
+int mir_type_size_lock_free(const MirType *t);
 MirType *mir_type_view_ref(MirModule *m, MirOriginAccess access, MirType *inner);
 MirType *mir_type_view_slice(MirModule *m, MirOriginAccess access, MirType *inner);
 MirType *mir_type_stride(MirModule *m, MirOriginAccess access, MirType *inner);

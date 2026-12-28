@@ -314,11 +314,15 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
                  (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN))
                 e |= WKY_EFF_ALLOC;
             else if (in->op == MIR_OP_SEND || in->op == MIR_OP_LOCK_ACQUIRE ||
-                     in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_ATOMIC_LOAD ||
-                     in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS ||
+                     in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_CHAN_RECV ||
                      in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
-                     in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_CANCEL_CHECK ||
-                     in->op == MIR_OP_REQUEST_CANCEL || in->op == MIR_OP_CHAN_RECV)
+                     in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_ATOMIC_WAIT ||
+                     in->op == MIR_OP_ATOMIC_NOTIFY)
+                e |= WKY_EFF_SYNC | WKY_EFF_SYSCALL;
+            else if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
+                     in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+                     in->op == MIR_OP_ATOMIC_FENCE ||
+                     in->op == MIR_OP_CANCEL_CHECK || in->op == MIR_OP_REQUEST_CANCEL)
                 e |= WKY_EFF_SYNC;
             else if (in->op == MIR_OP_FREEZE)
                 e |= WKY_EFF_ALLOC;
@@ -329,7 +333,33 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
                 e |= WKY_EFF_STDOUT;
             else if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
-                if (callee) e |= effect_dfs(m, callee, visited);
+                if (callee) {
+                    e |= effect_dfs(m, callee, visited);
+                    if (callee->is_extern &&
+                        (!strncmp(in->callee_name, "wky_fs_", 7) ||
+                         !strncmp(in->callee_name, "wky_net_", 8) ||
+                         !strncmp(in->callee_name, "wky_proc_", 9) ||
+                         !strncmp(in->callee_name, "wky_clock_", 10) ||
+                         !strncmp(in->callee_name, "wky_mutex_", 10) ||
+                         !strncmp(in->callee_name, "wky_chan_", 9) ||
+                         !strncmp(in->callee_name, "wky_shard_", 10) ||
+                         !strncmp(in->callee_name, "wky_atomic_wait", 15) ||
+                         !strncmp(in->callee_name, "wky_atomic_notify", 17) ||
+                         !strncmp(in->callee_name, "pthread_", 8) ||
+                         !strcmp(in->callee_name, "printf") ||
+                         !strcmp(in->callee_name, "puts") ||
+                         !strcmp(in->callee_name, "open") ||
+                         !strcmp(in->callee_name, "read") ||
+                         !strcmp(in->callee_name, "write") ||
+                         !strcmp(in->callee_name, "close") ||
+                         !strcmp(in->callee_name, "sleep") ||
+                         !strcmp(in->callee_name, "usleep") ||
+                         !strcmp(in->callee_name, "nanosleep") ||
+                         !strcmp(in->callee_name, "syscall") ||
+                         !strcmp(in->callee_name, "mmap") ||
+                         !strcmp(in->callee_name, "munmap")))
+                        e |= WKY_EFF_SYSCALL;
+                }
             }
         }
     }
@@ -848,6 +878,8 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
     case MIR_TY_I64: case MIR_TY_U64: case MIR_TY_F64:
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK: return 8;
+    case MIR_TY_ATOMIC:
+        return mir_type_est_bytes(m, t->inner, depth + 1);
     case MIR_TY_VIEW_SLICE: return 16;
     case MIR_TY_STRIDE: return 24;
     case MIR_TY_VEC: return 24;

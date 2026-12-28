@@ -37,6 +37,8 @@ static int mir_type_abi_sa(const MirModule *mod, const MirType *t,
     case MIR_TY_RAW_PTR:
     case MIR_TY_CALLBACK:
         *size_out = 8; *align_out = 8; return 1;
+    case MIR_TY_ATOMIC:
+        return mir_type_abi_sa(mod, t->inner, size_out, align_out, depth + 1);
     case MIR_TY_VIEW_SLICE:
         *size_out = 16; *align_out = 8; return 1;
     case MIR_TY_VEC:

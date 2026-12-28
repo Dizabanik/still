@@ -9,7 +9,10 @@ checks model those operations separately.
 ## Channels
 
 Import `std.sync` and call `channel<T>.new(capacity)` for a bounded
-FIFO queue. Use `share()` to give another task an owning handle to
+FIFO queue. `channel<T>` (including `try_send` and `try_recv`) is
+mutex-backed, not lock-free or wait-free. For lock-free and wait-free
+message passing, use `std.concurrent` (`spsc_ring<T>`, `mpsc_queue<T>`,
+and `mpmc_queue<T>`). Use `share()` to give another task an owning handle to
 the same queue. Messages must be sendable. A successful send transfers
 the payload to the queue. An unsuccessful send returns a
 `send_error<T>` containing both the reason and the original value.
@@ -60,21 +63,102 @@ Still links the concurrency runtime when building an executable that uses
 `libwky_concurrency.a` and the platform thread library.
 [Runnable runtime fixtures](../../scripts/test_phase10_net_sync_http.py)
 
+## First-class `atomic<T>` and `memory_order`
+
+`atomic<T>` is a first-class, opaque, non-copyable MIR type (`MIR_TY_ATOMIC`)
+with natural alignment (`bool` stored as `i8`) and no accessible `.val` field.
+Ordinary loads, stores, and copies of `atomic<T>` storage are rejected by
+the verifier; access goes strictly through atomic methods:
+
+- `atomic_new(val)` — initialize a new atomic storage slot.
+- `load(order)`, `store(val, order)`, `exchange(val, order)`
+- `cas(expected, desired)` (seq_cst), `compare_exchange_strong(mut expected, desired, success, fail)`,
+  `compare_exchange_weak(mut expected, desired, success, fail)`
+- `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_min`, `fetch_max`
+- `wait(expected, order)`, `notify_one()`, `notify_all()` (backed by a
+  64-stripe wait/notify table in `wky_concurrency.c` with `seq_cst` fences)
+- `is_lock_free()`, `is_always_lock_free()`, `atomic_is_lock_free<T>()`,
+  `atomic_always_lock_free<T>()`, and `atomic_fence(order)`
+
+`memory_order` provides `relaxed`, `acquire`, `release`, `acq_rel`, and
+`seq_cst`. The verifier rejects invalid orderings statically (for example,
+`release` or `acq_rel` on loads, `acquire` or `acq_rel` on stores, `relaxed`
+on `atomic_fence`, and CAS `fail` orders that are `release`/`acq_rel` or
+stronger than `success`).
+
+`Send` and `Shareable` are tracked separately:
+
+- `atomic<T>` is `!Copy`, `Shareable` when `T` is a supported atomic value,
+  and `Send` when `T` is a supported non-raw-pointer atomic value.
+- Sibling tasks in a `parallel` scope require `Shareable` for read-only
+  shared parameters and `Send` for transferred values.
+
+## `std.atomic` and `std.concurrent`
+
+`std.atomic` builds on `atomic<T>` with:
+
+- `atomic_flag`, cache-line-aligned `atomic_counter`, `atomic_ptr<T>`
+- `atomic_bit_set`, `atomic_bit_clear`, `atomic_bit_toggle`, `atomic_bit_test`
+- `fence_acquire`, `fence_release`, `fence_acq_rel`, `fence_seq_cst`
+- `is_bool_lock_free`, `is_u8_lock_free`, `is_u16_lock_free`, `is_u32_lock_free`,
+  `is_u64_lock_free`, `is_ptr_lock_free`
+
+`std.concurrent` provides 10 mutex-free concurrent data structures:
+
+1. `atomic_bitset` — 1024-bit inline wait-free bitset
+2. `seqlock<T>` — sequence lock using `atomic<u64>` payload words (TSan-clean)
+3. `spsc_ring<T>` — wait-free bounded SPSC ring with cache-line-isolated
+   producer/consumer indices, cached remote indices, and `err(move(value))` on full
+4. `mpsc_queue<T>` — bounded Vyukov lock-free MPSC queue
+5. `mpmc_queue<T>` — bounded Vyukov lock-free MPMC queue
+6. `epoch_domain` — 3-epoch epoch-based reclamation (64B-aligned tables)
+7. `hazard_domain` — fixed-capacity 64-slot hazard pointers (64B-aligned tables)
+8. `atomic_stack<T>` — preallocated pool stack with ABA-safe 32-bit generation +
+   32-bit index tagged head and freelist
+9. `work_stealing_deque<T>` — bounded Chase-Lev deque using atomic slot words
+10. `concurrent_map_u64` — fixed-capacity 3-state tombstone-aware lock-free
+    open-addressing map supporting all `u64` keys
+
 ## Verify a synchronization claim
 
 Suppose one function acquires a lock while its caller already holds
 another. The important ordering is across the call path. The
 `@lock_level(N)` annotation gives the checker the acquisition level,
 and `--check-concurrency` checks supported paths against that order. The checker inspects
-modeled paths for inversions and unreleased locks. Use
-`@linearizable(State)` and `@progress(...)` for the supported
-linearizability and progress patterns. The [verifier fixtures](../../scripts/test_phase4.py)
-include calls rejected for lock ordering, sendability or progress.
+modeled paths for inversions and unreleased locks. Use:
+
+- `@progress(lock_free)`, `@progress(wait_free)`, `@progress(obstruction_free)`,
+  and `@progress(sharded(K))` (alias `@sharded(K)`)
+- `@no_blocking` — forbids lock acquisitions, channel waits, `atomic.wait`,
+  and blocking runtime calls transitively
+- `@no_syscall` — forbids `syscall`-effect operations transitively (tracked
+  separately from `@effects(sync)`)
+- `@bounded_steps(N)` — enforces constant-bounded loops and rejects unbounded
+  loops or indirect calls
+- `@linearizable(State)` — checks linearizability against the named specification
+  (requiring `@ensures` or `@ensures_ok`)
+
+Under `@progress(wait_free)` and `@progress(lock_free)`, the verifier also
+checks target lock-free atomic widths, rejects weak CAS in `wait_free`,
+rejects non-atomic shared reads and all-relaxed synchronization, and accepts
+`MIR_OP_ATOMIC_RMW` as a progress operation as well as canonical constant-bounded
+loops in `wait_free`.
+
+The [verifier fixtures](../../scripts/test_phase4.py) and
+[atomics and lock-free suite](../../scripts/test_atomics_and_lockfree.py)
+cover lock ordering, sendability, progress classes, `-O0`/`-O3`, TSan,
+ASan+UBSan, and move-only destructor counts. Exhaustive bounded model checking
+lives in [`scripts/bmc_concurrent_queues.py`](../../scripts/bmc_concurrent_queues.py),
+weak-memory litmus tests (`MP`, `SB`, `LB`, `IRIW`) live in
+[`scripts/test_weak_memory_litmus.py`](../../scripts/test_weak_memory_litmus.py),
+and Whisky vs C++20 vs Rust benchmarks live in
+[`bench/concurrency/`](../../bench/concurrency/README.md).
 
 Use `--sanitize-thread` to request LLVM thread sanitizer instrumentation.
-Link the platform TSan runtime and exercise actual concurrent work. This
-checks the workloads you run. Static checking follows the verifier's
-modeled patterns.
+Link the platform TSan runtime and exercise actual concurrent work. On macOS
+ARM64, link with `/usr/bin/clang -fsanitize=thread` (Apple Clang's TSan
+runtime) using `--emit-mir-ir` and `wky_concurrency.c`/`wky_floor.c`. Static
+checking follows the verifier's modeled patterns.
 
 ## Model contention
 

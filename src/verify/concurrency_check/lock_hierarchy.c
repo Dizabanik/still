@@ -71,8 +71,49 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
             }
             if (in->op == MIR_OP_SEND || in->op == MIR_OP_CHAN_RECV ||
                 in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
-                in->op == MIR_OP_TASK_SCOPE_JOIN) {
+                in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_ATOMIC_WAIT) {
                 cur->has_wait_op = 1;
+            }
+            if (in->op == MIR_OP_SEND || in->op == MIR_OP_CHAN_RECV ||
+                in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
+                in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_ATOMIC_WAIT ||
+                in->op == MIR_OP_ATOMIC_NOTIFY || in->op == MIR_OP_LOCK_ACQUIRE ||
+                in->op == MIR_OP_LOCK_RELEASE) {
+                cur->has_syscall = 1;
+            }
+            if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+                in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+                in->op == MIR_OP_FREEZE ||
+                (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN)) {
+                cur->has_alloc = 1;
+            }
+            if (in->op == MIR_OP_CALL_INDIRECT) cur->has_indirect_call = 1;
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *ce = mir_find_func(mod, in->callee_name);
+                if (ce && ce->is_extern &&
+                    (!strncmp(in->callee_name, "wky_fs_", 7) ||
+                     !strncmp(in->callee_name, "wky_net_", 8) ||
+                     !strncmp(in->callee_name, "wky_proc_", 9) ||
+                     !strncmp(in->callee_name, "wky_clock_", 10) ||
+                     !strncmp(in->callee_name, "wky_mutex_", 10) ||
+                     !strncmp(in->callee_name, "wky_chan_", 9) ||
+                     !strncmp(in->callee_name, "wky_shard_", 10) ||
+                     !strncmp(in->callee_name, "wky_atomic_wait", 15) ||
+                     !strncmp(in->callee_name, "wky_atomic_notify", 17) ||
+                     !strncmp(in->callee_name, "pthread_", 8) ||
+                     !strcmp(in->callee_name, "printf") ||
+                     !strcmp(in->callee_name, "puts") ||
+                     !strcmp(in->callee_name, "open") ||
+                     !strcmp(in->callee_name, "read") ||
+                     !strcmp(in->callee_name, "write") ||
+                     !strcmp(in->callee_name, "close") ||
+                     !strcmp(in->callee_name, "sleep") ||
+                     !strcmp(in->callee_name, "usleep") ||
+                     !strcmp(in->callee_name, "nanosleep") ||
+                     !strcmp(in->callee_name, "syscall") ||
+                     !strcmp(in->callee_name, "mmap") ||
+                     !strcmp(in->callee_name, "munmap")))
+                    cur->has_syscall = 1;
             }
         }
     }
@@ -95,6 +136,9 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                 if (cs->has_any_lock) cur->has_any_lock = 1;
                 if (cs->has_global_lock) cur->has_global_lock = 1;
                 if (cs->has_wait_op) cur->has_wait_op = 1;
+                if (cs->has_alloc) cur->has_alloc = 1;
+                if (cs->has_syscall) cur->has_syscall = 1;
+                if (cs->has_indirect_call) cur->has_indirect_call = 1;
             }
         }
     }
@@ -105,7 +149,7 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
 }
 
 /* --- Pass 2: Intra-CFG lock ordering, balance, secret isolation & linearizable fast path --- */
-WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
+WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                               FnLockSummary *summaries, uint32_t sum_n,
                                               WkyConcReport *rep,
                                               char *err_buf, size_t err_cap) {
@@ -132,6 +176,21 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
     if (fn->assurance.has_explicit_total && my_sum && (my_sum->has_any_lock || my_sum->has_wait_op)) {
         snprintf(err_buf, err_cap,
                  "concurrency: @total function '%s' performs blocking concurrency op (lock/channel/task join); mark @partial or remove blocking",
+                 fn->name);
+        return WKY_CONC_LOCK_FREE_VIOLATION;
+    }
+
+    /* Standalone composable annotations: @no_blocking and @no_syscall. */
+    if (fn->assurance.is_no_blocking && my_sum &&
+        (my_sum->has_any_lock || my_sum->has_wait_op || my_sum->has_indirect_call)) {
+        snprintf(err_buf, err_cap,
+                 "concurrency: @no_blocking function '%s' performs blocking op (lock/channel/task/atomic_wait/indirect call)",
+                 fn->name);
+        return WKY_CONC_LOCK_FREE_VIOLATION;
+    }
+    if (fn->assurance.is_no_syscall && my_sum && my_sum->has_syscall) {
+        snprintf(err_buf, err_cap,
+                 "concurrency: @no_syscall function '%s' performs OS syscall or blocking runtime op (direct or transitive)",
                  fn->name);
         return WKY_CONC_LOCK_FREE_VIOLATION;
     }
@@ -307,6 +366,25 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                             return WKY_CONC_LINEARIZABLE_VIOLATION;
                         }
                         int is_w = (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT);
+                        if (!is_w && rl < lc) {
+                            const MirType *at = mir_resolve_path_type(mod, fn, &in->args[ai].path);
+                            if (at && (at->kind == MIR_TY_SHARED || at->kind == MIR_TY_RAW_PTR)) {
+                                rep->err_line = in->line; rep->err_col = in->col;
+                                snprintf(err_buf, err_cap,
+                                         "concurrency: '%s' (line %u) shares non-Shareable `%s` across parallel/tasks sibling (use atomic<T> or atomic_shared<T>)",
+                                         fn->name, in->line,
+                                         fn->locals[rl].name ? fn->locals[rl].name : "?");
+                                return WKY_CONC_LINEARIZABLE_VIOLATION;
+                            }
+                            if (at && !mir_type_is_shareable(mod, at) && mir_type_contains_atomic(mod, at)) {
+                                rep->err_line = in->line; rep->err_col = in->col;
+                                snprintf(err_buf, err_cap,
+                                         "concurrency: '%s' (line %u) shares `%s` containing non-Shareable field across parallel/tasks sibling",
+                                         fn->name, in->line,
+                                         fn->locals[rl].name ? fn->locals[rl].name : "?");
+                                return WKY_CONC_LINEARIZABLE_VIOLATION;
+                            }
+                        }
                         for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
                             if (ta_buf[ti].scope_lvl != sc_depth) continue;
                             if (ta_buf[ti].spawn_bb == bi && ta_buf[ti].spawn_ii == ii) continue;
@@ -573,6 +651,16 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirFunc *fn,
                              fn->assurance.linearizable_state, fn->name, t->line);
                     return WKY_CONC_LINEARIZABLE_VIOLATION;
                 }
+                if (t->kind == MIR_TERM_RET && fn->assurance.linearizable_state &&
+                    fn->assurance.progress_class == WKY_PROG_NONE) {
+                    const MirFunc *model_fn = mir_find_func(mod, fn->assurance.linearizable_state);
+                    if (model_fn && model_fn->assurance.is_spec_fn && !fn->ensures_expr && !fn->ensures_ok_expr) {
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: @linearizable(%s) '%s' references spec model '%s' but lacks an `@ensures`/`@ensures_ok` refinement postcondition",
+                                 fn->assurance.linearizable_state, fn->name, model_fn->name);
+                        return WKY_CONC_LINEARIZABLE_VIOLATION;
+                    }
+                }
             } else {
                 uint32_t succs[2] = { 0, 0 };
                 uint32_t sc = 0;
@@ -666,8 +754,23 @@ WkyConcStatus check_seqcst_policy(const MirFunc *fn, WkyConcReport *rep,
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->op != MIR_OP_ATOMIC_LOAD && in->op != MIR_OP_ATOMIC_STORE &&
-                in->op != MIR_OP_ATOMIC_CAS) continue;
+                in->op != MIR_OP_ATOMIC_CAS && in->op != MIR_OP_ATOMIC_RMW &&
+                in->op != MIR_OP_ATOMIC_FENCE) continue;
             if (in->mem_order == WKY_ORD_RELAXED) {
+                /* Permit explicit memory_order.relaxed on first-class atomic<T> outside
+                 * @linearizable and @progress(lock_free|wait_free) sync boundaries. */
+                if (in->atomic_from_typed &&
+                    !fn->assurance.linearizable_state &&
+                    fn->assurance.progress_class == WKY_PROG_NONE &&
+                    in->op != MIR_OP_ATOMIC_FENCE) {
+                    continue;
+                }
+                if (in->atomic_from_typed &&
+                    (fn->assurance.progress_class == WKY_PROG_LOCK_FREE ||
+                     fn->assurance.progress_class == WKY_PROG_WAIT_FREE ||
+                     fn->assurance.progress_class == WKY_PROG_OBSTRUCTION_FREE)) {
+                    continue; /* validated strictly inside check_nonblocking_body */
+                }
                 rep->err_line = in->line; rep->err_col = in->col;
                 snprintf(err_buf, err_cap,
                          "concurrency: '%s' (line %u) forbids Relaxed atomic ordering (Phase 6 requires SeqCst outside certified lock-free/wait-free code)",
@@ -676,7 +779,9 @@ WkyConcStatus check_seqcst_policy(const MirFunc *fn, WkyConcReport *rep,
             }
             if (fn->assurance.progress_class != WKY_PROG_LOCK_FREE &&
                 fn->assurance.progress_class != WKY_PROG_WAIT_FREE &&
+                fn->assurance.progress_class != WKY_PROG_OBSTRUCTION_FREE &&
                 in->mem_order != WKY_ORD_SEQ_CST) {
+                if (in->atomic_from_typed && !fn->assurance.linearizable_state) continue;
                 rep->err_line = in->line; rep->err_col = in->col;
                 snprintf(err_buf, err_cap,
                          "concurrency: '%s' (line %u) uses non-SeqCst atomic ordering without @progress(lock_free|wait_free) (@linearizable alone cannot justify weak memory orders)",
@@ -721,22 +826,26 @@ void collect_loop_blocks(const MirFunc *fn, uint32_t hdr, uint32_t src, unsigned
     uint32_t bc = fn->block_count;
     memset(in_loop, 0, bc);
     in_loop[hdr] = 1;
+    if (hdr == src) return;
+    uint32_t *stack = malloc(sizeof(uint32_t) * (bc ? bc : 1));
+    if (!stack) return;
+    uint32_t sp = 0;
     in_loop[src] = 1;
-    int changed = 1;
-    while (changed) {
-        changed = 0;
+    stack[sp++] = src;
+    while (sp > 0) {
+        uint32_t v = stack[--sp];
         for (uint32_t b = 0; b < bc; ++b) {
-            if (in_loop[b] || b == hdr) continue;
+            if (in_loop[b]) continue;
             const MirTerm *t = &fn->blocks[b].term;
-            int hits = 0;
-            if (t->kind == MIR_TERM_BR && t->target < bc && in_loop[t->target]) hits = 1;
-            else if (t->kind == MIR_TERM_COND_BR) {
-                if ((t->target < bc && in_loop[t->target]) ||
-                    (t->else_target < bc && in_loop[t->else_target])) hits = 1;
+            int goes = (t->kind == MIR_TERM_BR && t->target == v) ||
+                       (t->kind == MIR_TERM_COND_BR && (t->target == v || t->else_target == v));
+            if (goes) {
+                in_loop[b] = 1;
+                stack[sp++] = b;
             }
-            if (hits) { in_loop[b] = 1; changed = 1; }
         }
     }
+    free(stack);
 }
 
 /* Check if `fn` (or a transitive callee) writes `param_idx` via ATOMIC_STORE, ATOMIC_CAS,

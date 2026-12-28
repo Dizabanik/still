@@ -151,6 +151,10 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_ATOMIC_LOAD:   return "atomic_load";
     case MIR_OP_ATOMIC_STORE:  return "atomic_store";
     case MIR_OP_ATOMIC_CAS:    return "atomic_cas";
+    case MIR_OP_ATOMIC_RMW:    return "atomic_rmw";
+    case MIR_OP_ATOMIC_FENCE:  return "atomic_fence";
+    case MIR_OP_ATOMIC_WAIT:   return "atomic_wait";
+    case MIR_OP_ATOMIC_NOTIFY: return "atomic_notify";
     case MIR_OP_TASK_SCOPE_BEGIN: return "task_scope_begin";
     case MIR_OP_TASK_SPAWN:    return "task_spawn";
     case MIR_OP_TASK_SCOPE_JOIN: return "task_scope_join";
@@ -196,9 +200,10 @@ static const char *mem_order_name(WkyMemOrder o) {
 static const char *progress_name(WkyProgressClass p) {
     switch (p) {
     case WKY_PROG_NONE:      return "none";
-    case WKY_PROG_WAIT_FREE: return "wait_free";
-    case WKY_PROG_LOCK_FREE: return "lock_free";
-    case WKY_PROG_SHARDED:   return "sharded";
+    case WKY_PROG_WAIT_FREE:        return "wait_free";
+    case WKY_PROG_LOCK_FREE:        return "lock_free";
+    case WKY_PROG_SHARDED:          return "sharded";
+    case WKY_PROG_OBSTRUCTION_FREE: return "obstruction_free";
     }
     return "?";
 }
@@ -215,6 +220,8 @@ static void print_type(Buf *b, const MirType *t) {
         buf_printf(b, "shared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_ATOMIC_SHARED:
         buf_printf(b, "atomic_shared<"); print_type(b, t->inner); buf_printf(b, ">"); break;
+    case MIR_TY_ATOMIC:
+        buf_printf(b, "atomic<"); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VIEW_REF:
         buf_printf(b, "%s ref<", access_name(t->access)); print_type(b, t->inner); buf_printf(b, ">"); break;
     case MIR_TY_VIEW_SLICE:
@@ -445,8 +452,12 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
                 buf_printf(b, " imm=%lld", (long long)in->int_imm);
             if (in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE)
                 buf_printf(b, " lvl=%u", in->lock_level);
-            if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS)
+            if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
+                in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+                in->op == MIR_OP_ATOMIC_FENCE || in->op == MIR_OP_ATOMIC_WAIT)
                 buf_printf(b, " ord=%s", mem_order_name(in->mem_order));
+            if (in->op == MIR_OP_ATOMIC_CAS && in->cas_has_expected_out)
+                buf_printf(b, " fail=%s%s", mem_order_name(in->fail_order), in->is_weak_cas ? " [weak]" : "");
             if (in->op == MIR_OP_CONST_FLOAT)
                 buf_printf(b, " fimm=%.17g", in->float_imm);
             if (in->is_static_origin) buf_printf(b, " [static]");

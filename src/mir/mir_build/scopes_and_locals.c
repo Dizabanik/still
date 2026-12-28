@@ -98,6 +98,7 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
     case TYPE_HEAP:   res = mir_type_heap(m, lower_type_bm(bm, t->inner, line, fn_name)); break;
     case TYPE_SHARED: res = mir_type_shared(m, lower_type_bm(bm, t->inner, line, fn_name), 0); break;
     case TYPE_ATOMIC_SHARED: res = mir_type_shared(m, lower_type_bm(bm, t->inner, line, fn_name), 1); break;
+    case TYPE_ATOMIC: res = mir_type_atomic(m, lower_type_bm(bm, t->inner, line, fn_name)); break;
     case TYPE_VEC:    res = mir_type_vec(m, lower_type_bm(bm, t->inner, line, fn_name)); break;
     case TYPE_REF:
         res = mir_type_view_ref(m, t->origin_access == 2 ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
@@ -168,6 +169,10 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
         break;
     }
     case TYPE_ENUM:
+        if (t->name && !strcmp(t->name, "memory_order")) {
+            res = mir_type_prim(m, MIR_TY_I32);
+            break;
+        }
         res = mir_type_prim(m, MIR_TY_ENUM);
         res->name = t->name ? arena_strdup(m->arena, t->name) : "enum";
         break;
@@ -534,7 +539,8 @@ int field_index_of(const MirModule *m, const MirType *base, const char *field) {
     if (!base || !field) return -1;
     while (base && (base->kind == MIR_TY_VIEW_REF || base->kind == MIR_TY_OWNER ||
                     base->kind == MIR_TY_HEAP || base->kind == MIR_TY_SHARED ||
-                    base->kind == MIR_TY_ATOMIC_SHARED || base->kind == MIR_TY_RAW_PTR))
+                    base->kind == MIR_TY_ATOMIC_SHARED || base->kind == MIR_TY_ATOMIC ||
+                    base->kind == MIR_TY_RAW_PTR))
         base = base->inner;
     if (!base || base->kind != MIR_TY_STRUCT) return -1;
     const MirStruct *s = mir_find_struct(m, base->name);
@@ -551,7 +557,8 @@ int append_struct_field_path(BuildCtx *ctx, const MirType *base, const char *fie
     if (!base || !field || depth > 8) return 0;
     while (base && (base->kind == MIR_TY_VIEW_REF || base->kind == MIR_TY_OWNER ||
                     base->kind == MIR_TY_HEAP || base->kind == MIR_TY_SHARED ||
-                    base->kind == MIR_TY_ATOMIC_SHARED || base->kind == MIR_TY_RAW_PTR))
+                    base->kind == MIR_TY_ATOMIC_SHARED || base->kind == MIR_TY_ATOMIC ||
+                    base->kind == MIR_TY_RAW_PTR))
         base = base->inner;
     if (!base || base->kind != MIR_TY_STRUCT) return 0;
     const MirStruct *s = mir_find_struct(ctx->mod, base->name);
@@ -584,7 +591,8 @@ MirType *mir_path_type(const BuildCtx *ctx, const MirPath *p) {
         if (p->projs[i].kind == MIR_PROJ_FIELD) {
             while (t && (t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_OWNER ||
                          t->kind == MIR_TY_HEAP || t->kind == MIR_TY_SHARED ||
-                         t->kind == MIR_TY_ATOMIC_SHARED || t->kind == MIR_TY_RAW_PTR))
+                         t->kind == MIR_TY_ATOMIC_SHARED || t->kind == MIR_TY_ATOMIC ||
+                         t->kind == MIR_TY_RAW_PTR))
                 t = t->inner;
             if (!t || t->kind != MIR_TY_STRUCT) return NULL;
             const MirStruct *s = mir_find_struct(ctx->mod, t->name);

@@ -175,6 +175,7 @@ int can_contain_raw_pointer(const MirModule *m, const MirType *type, unsigned de
         return 1;
     case MIR_TY_ARRAY: case MIR_TY_OPTION: case MIR_TY_VEC:
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_ATOMIC:
         return can_contain_raw_pointer(m, type->inner, depth + 1);
     case MIR_TY_RESULT:
         return can_contain_raw_pointer(m, type->inner, depth + 1) ||
@@ -294,6 +295,7 @@ int type_carries_alloc_origin(const MirModule *m, const MirType *ty) {
     case MIR_TY_HEAP:
     case MIR_TY_SHARED:
     case MIR_TY_ATOMIC_SHARED:
+    case MIR_TY_ATOMIC:
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
     case MIR_TY_RAW_PTR:

@@ -1471,10 +1471,27 @@ int main(int argc, char **argv) {
 #else
 	int added_native_dir = 0;
 #endif
+	int mir_uses_conc_rt = 0;
+	for (const MirFunc *mf = mir->funcs; mf && !mir_uses_conc_rt; mf = mf->next) {
+		for (uint32_t bi = 0; bi < mf->block_count && !mir_uses_conc_rt; ++bi) {
+			for (uint32_t ii = 0; ii < mf->blocks[bi].inst_count; ++ii) {
+				MirOpcode mop = mf->blocks[bi].insts[ii].op;
+				if (mop == MIR_OP_ATOMIC_WAIT || mop == MIR_OP_ATOMIC_NOTIFY ||
+				    mop == MIR_OP_LOCK_ACQUIRE || mop == MIR_OP_LOCK_RELEASE ||
+				    mop == MIR_OP_SEND || mop == MIR_OP_CHAN_RECV ||
+				    mop == MIR_OP_TASK_SCOPE_BEGIN || mop == MIR_OP_TASK_SPAWN ||
+				    mop == MIR_OP_TASK_SCOPE_JOIN || mop == MIR_OP_CANCEL_CHECK ||
+				    mop == MIR_OP_REQUEST_CANCEL || mop == MIR_OP_FREEZE) {
+					mir_uses_conc_rt = 1;
+					break;
+				}
+			}
+		}
+	}
 	for (size_t i = 0; !archive && i < native_count; ++i) {
 		const char *const *symbol = native_modules[i].symbols;
 		while (*symbol && !mir_find_func(mir, *symbol)) ++symbol;
-		if (!*symbol) continue;
+		if (!*symbol && !(i == 0 && mir_uses_conc_rt)) continue;
 #ifdef WKY_COLLECTIONS_LIB_FROM_BIN
 		if (runtime_link_dir(native_modules[i].archive, native_dirs[i]))
 			eff_flags[eff_flag_count++] = native_dirs[i];
