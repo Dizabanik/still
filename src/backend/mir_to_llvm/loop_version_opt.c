@@ -614,18 +614,12 @@ static int compute_val_range(LoopCtx *lc, LLVMValueRef v, int depth,
             lo = LLVMConstInt(lc->i64_ty, (uint64_t)mn, 1);
             hi = LLVMConstInt(lc->i64_ty, (uint64_t)mx, 1);
         } else if (op == LLVMAdd || op == LLVMSub || op == LLVMMul) {
-            /* Safe for nsw arithmetic OR nuw non-negative arithmetic whose corners fit signed i64. */
-            int is_nsw = LLVMGetNSW(v);
-            int is_nuw = LLVMGetNUW(v);
-            if (!is_nsw && !is_nuw) return 0;
+            /* Two's-complement add/sub/mul equals exact signed arithmetic whenever
+             * all signed interval corners fit in i64 (checked in guard_bb below),
+             * regardless of whether InstCombine preserved nsw/nuw flags. */
             LLVMValueRef alo = NULL, ahi = NULL, blo = NULL, bhi = NULL;
             if (!compute_val_range(lc, LLVMGetOperand(v, 0), depth + 1, &alo, &ahi)) return 0;
             if (!compute_val_range(lc, LLVMGetOperand(v, 1), depth + 1, &blo, &bhi)) return 0;
-            if (!is_nsw) {
-                LLVMValueRef z = LLVMConstNull(lc->i64_ty);
-                guard_and(lc, LLVMBuildICmp(lc->gb, LLVMIntSGE, alo, z, "lv_ann"));
-                guard_and(lc, LLVMBuildICmp(lc->gb, LLVMIntSGE, blo, z, "lv_bnn"));
-            }
             if (op == LLVMAdd) {
                 LLVMValueRef p1 = call_ov64(lc, "llvm.sadd.with.overflow.i64", alo, blo);
                 LLVMValueRef p2 = call_ov64(lc, "llvm.sadd.with.overflow.i64", ahi, bhi);
@@ -1012,6 +1006,124 @@ static LLVMValueRef clone_single_inst(LLVMBuilderRef b, LLVMValueRef inst, ValMa
     return r;
 }
 
+static LLVMBasicBlockRef clone_fast_loop(LLVMContextRef ctx, LLVMTypeRef i1_ty,
+                                         LLVMBasicBlockRef preheader, LLVMBasicBlockRef header,
+                                         LLVMBasicBlockRef entry_pred_bb,
+                                         LLVMBasicBlockRef *loop_bbs, uint32_t lb_count,
+                                         CheckItem *checks, uint32_t check_count) {
+    BBMap bm = { .count = 0 };
+    for (uint32_t bi = 0; bi < lb_count; ++bi) {
+        LLVMBasicBlockRef fbb = LLVMInsertBasicBlockInContext(ctx, header, "lv_fast");
+        bm.entries[bm.count++] = (BBMapEntry){ loop_bbs[bi], fbb };
+    }
+    LLVMBasicBlockRef fast_header = bbmap_find(&bm, header);
+
+    /* Pass 1: clone instructions (skipping proved overflow intrinsics and folding their branches).
+     * Keep original header PHIs intact through Passes 1-3 so every vmap lookup matches! */
+    ValMap vm = { .count = 0 };
+    LLVMBuilderRef cb = LLVMCreateBuilderInContext(ctx);
+    for (uint32_t bi = 0; bi < lb_count; ++bi) {
+        LLVMBasicBlockRef obb = loop_bbs[bi];
+        LLVMBasicBlockRef fbb = bm.entries[bi].mapped;
+        LLVMPositionBuilderAtEnd(cb, fbb);
+        for (LLVMValueRef it = LLVMGetFirstInstruction(obb); it; it = LLVMGetNextInstruction(it)) {
+            int chk_i = find_check_by_inst(checks, check_count, it);
+            if (chk_i >= 0) {
+                if (checks[chk_i].is_grow == 0) {
+                    /* Replace overflow intrinsic directly with nsw binop. */
+                    LLVMValueRef lhs = vmap_get(&vm, LLVMGetOperand(it, 0));
+                    LLVMValueRef rhs = vmap_get(&vm, LLVMGetOperand(it, 1));
+                    LLVMValueRef r = NULL;
+                    if (checks[chk_i].ov_kind == OV_SADD) r = LLVMBuildNSWAdd(cb, lhs, rhs, "lv_add");
+                    else if (checks[chk_i].ov_kind == OV_SSUB) r = LLVMBuildNSWSub(cb, lhs, rhs, "lv_sub");
+                    else r = LLVMBuildNSWMul(cb, lhs, rhs, "lv_mul");
+                    vmap_put(&vm, checks[chk_i].ev_val, r);
+                    vmap_put(&vm, checks[chk_i].ev_flag, LLVMConstInt(i1_ty, 0, 0));
+                    continue;
+                } else {
+                    vmap_put(&vm, it, LLVMConstInt(i1_ty, 0, 0));
+                    continue;
+                }
+            }
+            if (find_check_by_ev_val(checks, check_count, it) >= 0) continue;
+            int skip_flag = 0;
+            for (uint32_t ci = 0; ci < check_count; ++ci) {
+                if (checks[ci].is_grow == 0 && checks[ci].ev_flag == it) { skip_flag = 1; break; }
+            }
+            if (skip_flag) continue;
+
+            int br_i = find_check_by_br(checks, check_count, it);
+            if (br_i >= 0) {
+                LLVMBasicBlockRef mcont = bbmap_find(&bm, checks[br_i].cont_bb);
+                LLVMBuildBr(cb, mcont ? mcont : checks[br_i].cont_bb);
+                continue;
+            }
+            LLVMValueRef cloned = clone_single_inst(cb, it, &vm, &bm);
+            vmap_put(&vm, it, cloned);
+        }
+    }
+    LLVMDisposeBuilder(cb);
+
+    /* Pass 2: wire incoming edges of all cloned PHIs (fixing backedges and preheader -> entry_pred_bb). */
+    for (uint32_t bi = 0; bi < lb_count; ++bi) {
+        LLVMBasicBlockRef obb = loop_bbs[bi];
+        for (LLVMValueRef it = LLVMGetFirstInstruction(obb);
+             it && LLVMGetInstructionOpcode(it) == LLVMPHI;
+             it = LLVMGetNextInstruction(it)) {
+            LLVMValueRef mphi = vmap_get(&vm, it);
+            if (!mphi || mphi == it) continue;
+            unsigned inc = LLVMCountIncoming(it);
+            for (unsigned k = 0; k < inc; ++k) {
+                LLVMValueRef ov = LLVMGetIncomingValue(it, k);
+                LLVMBasicBlockRef ib = LLVMGetIncomingBlock(it, k);
+                LLVMValueRef mv = vmap_get(&vm, ov);
+                LLVMBasicBlockRef mb = (ib == preheader) ? entry_pred_bb : bbmap_find(&bm, ib);
+                if (!mb) mb = ib;
+                LLVMAddIncoming(mphi, &mv, &mb, 1);
+            }
+        }
+    }
+
+    /* Pass 3: add fast-loop outgoing edges to any exit block PHIs outside loop_bbs. */
+    for (uint32_t bi = 0; bi < lb_count; ++bi) {
+        LLVMBasicBlockRef obb = loop_bbs[bi];
+        LLVMBasicBlockRef fbb = bm.entries[bi].mapped;
+        LLVMValueRef oterm = LLVMGetBasicBlockTerminator(obb);
+        if (!oterm || LLVMGetInstructionOpcode(oterm) != LLVMBr) continue;
+        unsigned nsucc = LLVMIsConditional(oterm) ? 2u : 1u;
+        for (unsigned s = 0; s < nsucc; ++s) {
+            LLVMBasicBlockRef succ = LLVMIsConditional(oterm)
+                ? (LLVMBasicBlockRef)LLVMGetOperand(oterm, s == 0 ? 2 : 1)
+                : (LLVMBasicBlockRef)LLVMGetOperand(oterm, 0);
+            if (bb_in_list(loop_bbs, lb_count, succ)) continue;
+            LLVMValueRef fterm = LLVMGetBasicBlockTerminator(fbb);
+            int fast_edges_to_succ = 0;
+            if (fterm && LLVMGetInstructionOpcode(fterm) == LLVMBr) {
+                unsigned fns = LLVMIsConditional(fterm) ? 2u : 1u;
+                for (unsigned fs = 0; fs < fns; ++fs) {
+                    LLVMBasicBlockRef fsucc = LLVMIsConditional(fterm)
+                        ? (LLVMBasicBlockRef)LLVMGetOperand(fterm, fs == 0 ? 2 : 1)
+                        : (LLVMBasicBlockRef)LLVMGetOperand(fterm, 0);
+                    if (fsucc == succ) fast_edges_to_succ = 1;
+                }
+            }
+            if (!fast_edges_to_succ) continue;
+            for (LLVMValueRef phi = LLVMGetFirstInstruction(succ);
+                 phi && LLVMGetInstructionOpcode(phi) == LLVMPHI;
+                 phi = LLVMGetNextInstruction(phi)) {
+                unsigned inc = LLVMCountIncoming(phi);
+                for (unsigned k = 0; k < inc; ++k) {
+                    if (LLVMGetIncomingBlock(phi, k) == obb) {
+                        LLVMValueRef mv = vmap_get(&vm, LLVMGetIncomingValue(phi, k));
+                        LLVMAddIncoming(phi, &mv, &fbb, 1);
+                    }
+                }
+            }
+        }
+    }
+    return fast_header;
+}
+
 static int try_version_loop(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef fn,
                             LLVMBasicBlockRef preheader, LLVMBasicBlockRef header,
                             LLVMBasicBlockRef latch, LLVMBasicBlockRef *loop_bbs,
@@ -1159,34 +1271,21 @@ static int try_version_loop(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef 
             : LLVMBuildSub(lc.gb, diff, LLVMConstInt(lc.i64_ty, 1, 0), "lv_mi");
     }
 
-    /* Filter to checks whose preconditions actually prove out in guard_bb. */
-    CheckItem checks[LV_MAX_CHECKS];
-    uint32_t check_count = 0;
+    /* Pass A: prove overflow and IV-trap checks independently of vec capacity. */
+    CheckItem ov_checks[LV_MAX_CHECKS];
+    uint32_t ov_count = 0;
     for (uint32_t ci = 0; ci < cand_count; ++ci) {
         if (cand[ci].is_grow == 0) {
             LLVMValueRef saved_ok = lc.guard_ok;
             uint32_t saved_memo = lc.memo_count;
             LLVMValueRef lo = NULL, hi = NULL;
             if (compute_val_range(&lc, cand[ci].ev_val, 0, &lo, &hi)) {
-                checks[check_count++] = cand[ci];
+                ov_checks[ov_count++] = cand[ci];
             } else {
                 lc.guard_ok = saved_ok;
                 lc.memo_count = saved_memo;
             }
-        } else if (cand[ci].is_grow == 1) {
-            LLVMValueRef len0 = NULL, next_len = NULL;
-            int64_t lstep = 0;
-            if (match_affine_phi(cand[ci].grow_len_phi, preheader, latch, &len0, &next_len, &lstep) &&
-                lstep == 1) {
-                LLVMValueRef cap = cand[ci].grow_cap_inv;
-                LLVMValueRef has_room = LLVMBuildICmp(lc.gb, LLVMIntULT, len0, cap, "lv_room");
-                LLVMValueRef avail = LLVMBuildSub(lc.gb, cap, len0, "lv_avail");
-                LLVMValueRef fits = LLVMBuildICmp(lc.gb, LLVMIntULT, lc.max_iters, avail, "lv_gfit");
-                guard_and(&lc, has_room);
-                guard_and(&lc, fits);
-                checks[check_count++] = cand[ci];
-            }
-        } else {
+        } else if (cand[ci].is_grow == 2) {
             LLVMValueRef saved_ok = lc.guard_ok;
             uint32_t saved_memo = lc.memo_count;
             LLVMValueRef lo = NULL, hi = NULL;
@@ -1217,7 +1316,7 @@ static int try_version_loop(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef 
                 }
                 if (safe) {
                     guard_and(&lc, safe);
-                    checks[check_count++] = cand[ci];
+                    ov_checks[ov_count++] = cand[ci];
                 } else {
                     lc.guard_ok = saved_ok;
                     lc.memo_count = saved_memo;
@@ -1228,9 +1327,39 @@ static int try_version_loop(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef 
             }
         }
     }
+    LLVMValueRef ov_guard_ok = lc.guard_ok;
 
-    if (check_count == 0) {
+    /* Pass B: check vec_grow capacity predicates separately so unreserved growing loops
+     * still enter an overflow-check-free loop (keeping vec_grow intact). */
+    CheckItem grow_checks[LV_MAX_CHECKS];
+    uint32_t grow_count = 0;
+    LLVMBasicBlockRef guard_grow_bb = NULL;
+    LLVMValueRef grow_guard_ok = LLVMConstInt(lc.i1_ty, 1, 0);
+    for (uint32_t ci = 0; ci < cand_count; ++ci) {
+        if (cand[ci].is_grow != 1) continue;
+        LLVMValueRef len0 = NULL, next_len = NULL;
+        int64_t lstep = 0;
+        if (match_affine_phi(cand[ci].grow_len_phi, preheader, latch, &len0, &next_len, &lstep) &&
+            lstep == 1) {
+            if (ov_count > 0 && !guard_grow_bb) {
+                guard_grow_bb = LLVMInsertBasicBlockInContext(ctx, header, "lv_guard_grow");
+                LLVMPositionBuilderAtEnd(lc.gb, guard_grow_bb);
+                lc.guard_ok = LLVMConstInt(lc.i1_ty, 1, 0);
+            }
+            LLVMValueRef cap = cand[ci].grow_cap_inv;
+            LLVMValueRef has_room = LLVMBuildICmp(lc.gb, LLVMIntULT, len0, cap, "lv_room");
+            LLVMValueRef avail = LLVMBuildSub(lc.gb, cap, len0, "lv_avail");
+            LLVMValueRef fits = LLVMBuildICmp(lc.gb, LLVMIntULT, lc.max_iters, avail, "lv_gfit");
+            guard_and(&lc, has_room);
+            guard_and(&lc, fits);
+            grow_checks[grow_count++] = cand[ci];
+        }
+    }
+    if (grow_count > 0) grow_guard_ok = lc.guard_ok;
+
+    if (ov_count == 0 && grow_count == 0) {
         LLVMDisposeBuilder(lc.gb);
+        if (guard_grow_bb) LLVMDeleteBasicBlock(guard_grow_bb);
         LLVMDeleteBasicBlock(guard_bb);
         return 0;
     }
@@ -1238,121 +1367,36 @@ static int try_version_loop(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef 
     /* Redirect preheader -> guard_bb. */
     LLVMSetOperand(pterm, 0, (LLVMValueRef)guard_bb);
 
-    /* Create cloned fast loop basic blocks. */
-    BBMap bm = { .count = 0 };
-    for (uint32_t bi = 0; bi < lb_count; ++bi) {
-        LLVMBasicBlockRef fbb = LLVMInsertBasicBlockInContext(ctx, header, "lv_fast");
-        bm.entries[bm.count++] = (BBMapEntry){ loop_bbs[bi], fbb };
+    if (ov_count > 0 && grow_count > 0) {
+        /* 2-tier dispatch:
+         *   guard_bb:      if (ov_guard_ok)   -> guard_grow_bb else -> header (ov + grow)
+         *   guard_grow_bb: if (grow_guard_ok) -> fast_all      else -> fast_ov (grow only) */
+        CheckItem all_checks[LV_MAX_CHECKS];
+        uint32_t all_count = 0;
+        for (uint32_t i = 0; i < ov_count && all_count < LV_MAX_CHECKS; ++i)
+            all_checks[all_count++] = ov_checks[i];
+        for (uint32_t i = 0; i < grow_count && all_count < LV_MAX_CHECKS; ++i)
+            all_checks[all_count++] = grow_checks[i];
+        LLVMPositionBuilderAtEnd(lc.gb, guard_bb);
+        LLVMBuildCondBr(lc.gb, ov_guard_ok, guard_grow_bb, header);
+        LLVMBasicBlockRef fast_all = clone_fast_loop(
+            ctx, lc.i1_ty, preheader, header, guard_grow_bb, loop_bbs, lb_count, all_checks, all_count);
+        LLVMBasicBlockRef fast_ov = clone_fast_loop(
+            ctx, lc.i1_ty, preheader, header, guard_grow_bb, loop_bbs, lb_count, ov_checks, ov_count);
+        LLVMPositionBuilderAtEnd(lc.gb, guard_grow_bb);
+        LLVMBuildCondBr(lc.gb, grow_guard_ok, fast_all, fast_ov);
+    } else if (ov_count > 0) {
+        LLVMBasicBlockRef fast_ov = clone_fast_loop(
+            ctx, lc.i1_ty, preheader, header, guard_bb, loop_bbs, lb_count, ov_checks, ov_count);
+        LLVMPositionBuilderAtEnd(lc.gb, guard_bb);
+        LLVMBuildCondBr(lc.gb, ov_guard_ok, fast_ov, header);
+    } else {
+        LLVMBasicBlockRef fast_grow = clone_fast_loop(
+            ctx, lc.i1_ty, preheader, header, guard_bb, loop_bbs, lb_count, grow_checks, grow_count);
+        LLVMPositionBuilderAtEnd(lc.gb, guard_bb);
+        LLVMBuildCondBr(lc.gb, grow_guard_ok, fast_grow, header);
     }
-    LLVMBasicBlockRef fast_header = bbmap_find(&bm, header);
-
-    /* Connect guard_bb -> (fast_header, header). */
-    LLVMBuildCondBr(lc.gb, lc.guard_ok, fast_header, header);
     LLVMDisposeBuilder(lc.gb);
-
-    /* Pass 1: clone instructions (skipping proved overflow intrinsics and folding their branches).
-     * Keep original header PHIs intact through Passes 1-3 so every vmap lookup matches! */
-    ValMap vm = { .count = 0 };
-    LLVMBuilderRef cb = LLVMCreateBuilderInContext(ctx);
-    for (uint32_t bi = 0; bi < lb_count; ++bi) {
-        LLVMBasicBlockRef obb = loop_bbs[bi];
-        LLVMBasicBlockRef fbb = bm.entries[bi].mapped;
-        LLVMPositionBuilderAtEnd(cb, fbb);
-        for (LLVMValueRef it = LLVMGetFirstInstruction(obb); it; it = LLVMGetNextInstruction(it)) {
-            int chk_i = find_check_by_inst(checks, check_count, it);
-            if (chk_i >= 0) {
-                if (checks[chk_i].is_grow == 0) {
-                    /* Replace overflow intrinsic directly with nsw binop. */
-                    LLVMValueRef lhs = vmap_get(&vm, LLVMGetOperand(it, 0));
-                    LLVMValueRef rhs = vmap_get(&vm, LLVMGetOperand(it, 1));
-                    LLVMValueRef r = NULL;
-                    if (checks[chk_i].ov_kind == OV_SADD) r = LLVMBuildNSWAdd(cb, lhs, rhs, "lv_add");
-                    else if (checks[chk_i].ov_kind == OV_SSUB) r = LLVMBuildNSWSub(cb, lhs, rhs, "lv_sub");
-                    else r = LLVMBuildNSWMul(cb, lhs, rhs, "lv_mul");
-                    vmap_put(&vm, checks[chk_i].ev_val, r);
-                    vmap_put(&vm, checks[chk_i].ev_flag, LLVMConstInt(lc.i1_ty, 0, 0));
-                    continue;
-                } else {
-                    vmap_put(&vm, it, LLVMConstInt(lc.i1_ty, 0, 0));
-                    continue;
-                }
-            }
-            if (find_check_by_ev_val(checks, check_count, it) >= 0) continue;
-            int skip_flag = 0;
-            for (uint32_t ci = 0; ci < check_count; ++ci) {
-                if (checks[ci].is_grow == 0 && checks[ci].ev_flag == it) { skip_flag = 1; break; }
-            }
-            if (skip_flag) continue;
-
-            int br_i = find_check_by_br(checks, check_count, it);
-            if (br_i >= 0) {
-                LLVMBasicBlockRef mcont = bbmap_find(&bm, checks[br_i].cont_bb);
-                LLVMBuildBr(cb, mcont ? mcont : checks[br_i].cont_bb);
-                continue;
-            }
-            LLVMValueRef cloned = clone_single_inst(cb, it, &vm, &bm);
-            vmap_put(&vm, it, cloned);
-        }
-    }
-    LLVMDisposeBuilder(cb);
-
-    /* Pass 2: wire incoming edges of all cloned PHIs (fixing backedges and preheader -> guard_bb). */
-    for (uint32_t bi = 0; bi < lb_count; ++bi) {
-        LLVMBasicBlockRef obb = loop_bbs[bi];
-        for (LLVMValueRef it = LLVMGetFirstInstruction(obb);
-             it && LLVMGetInstructionOpcode(it) == LLVMPHI;
-             it = LLVMGetNextInstruction(it)) {
-            LLVMValueRef mphi = vmap_get(&vm, it);
-            if (!mphi || mphi == it) continue;
-            unsigned inc = LLVMCountIncoming(it);
-            for (unsigned k = 0; k < inc; ++k) {
-                LLVMValueRef ov = LLVMGetIncomingValue(it, k);
-                LLVMBasicBlockRef ib = LLVMGetIncomingBlock(it, k);
-                LLVMValueRef mv = vmap_get(&vm, ov);
-                LLVMBasicBlockRef mb = (ib == preheader) ? guard_bb : bbmap_find(&bm, ib);
-                if (!mb) mb = ib;
-                LLVMAddIncoming(mphi, &mv, &mb, 1);
-            }
-        }
-    }
-
-    /* Pass 3: add fast-loop outgoing edges to any exit block PHIs outside loop_bbs. */
-    for (uint32_t bi = 0; bi < lb_count; ++bi) {
-        LLVMBasicBlockRef obb = loop_bbs[bi];
-        LLVMBasicBlockRef fbb = bm.entries[bi].mapped;
-        LLVMValueRef oterm = LLVMGetBasicBlockTerminator(obb);
-        if (!oterm || LLVMGetInstructionOpcode(oterm) != LLVMBr) continue;
-        unsigned nsucc = LLVMIsConditional(oterm) ? 2u : 1u;
-        for (unsigned s = 0; s < nsucc; ++s) {
-            LLVMBasicBlockRef succ = LLVMIsConditional(oterm)
-                ? (LLVMBasicBlockRef)LLVMGetOperand(oterm, s == 0 ? 2 : 1)
-                : (LLVMBasicBlockRef)LLVMGetOperand(oterm, 0);
-            if (bb_in_list(loop_bbs, lb_count, succ)) continue;
-            LLVMValueRef fterm = LLVMGetBasicBlockTerminator(fbb);
-            int fast_edges_to_succ = 0;
-            if (fterm && LLVMGetInstructionOpcode(fterm) == LLVMBr) {
-                unsigned fns = LLVMIsConditional(fterm) ? 2u : 1u;
-                for (unsigned fs = 0; fs < fns; ++fs) {
-                    LLVMBasicBlockRef fsucc = LLVMIsConditional(fterm)
-                        ? (LLVMBasicBlockRef)LLVMGetOperand(fterm, fs == 0 ? 2 : 1)
-                        : (LLVMBasicBlockRef)LLVMGetOperand(fterm, 0);
-                    if (fsucc == succ) fast_edges_to_succ = 1;
-                }
-            }
-            if (!fast_edges_to_succ) continue;
-            for (LLVMValueRef phi = LLVMGetFirstInstruction(succ);
-                 phi && LLVMGetInstructionOpcode(phi) == LLVMPHI;
-                 phi = LLVMGetNextInstruction(phi)) {
-                unsigned inc = LLVMCountIncoming(phi);
-                for (unsigned k = 0; k < inc; ++k) {
-                    if (LLVMGetIncomingBlock(phi, k) == obb) {
-                        LLVMValueRef mv = vmap_get(&vm, LLVMGetIncomingValue(phi, k));
-                        LLVMAddIncoming(phi, &mv, &fbb, 1);
-                    }
-                }
-            }
-        }
-    }
 
     /* Pass 4: rebuild original header PHIs so their entry edge names guard_bb instead of preheader.
      * Note: fast-loop blocks never reference original header PHIs (Pass 1 mapped them all via vm). */

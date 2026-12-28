@@ -467,12 +467,184 @@ def test_vec_pop_range_opt_and_soundness():
         print("  [ok] bounded vec<Record>.pop() range propagation + 5 negative soundness controls")
 
 
+def _find_fast_grow_loop_overflows(ir_text):
+    """Return (has_guard_grow, list of (grow_bb, overflow_calls_in_component))."""
+    import re
+    m = re.search(r"define .*@main\(.*?\n\}\n", ir_text, re.S)
+    if not m:
+        return (False, [])
+    body = m.group(0)
+    has_guard_grow = "lv_guard_grow" in body
+    blocks = {}
+    succs = {}
+    cur = None
+    for line in body.splitlines():
+        lm = re.match(r"^([A-Za-z0-9_.]+):", line)
+        if lm:
+            cur = lm.group(1)
+            blocks[cur] = []
+            succs[cur] = set()
+        elif cur is not None:
+            blocks[cur].append(line)
+            if line.strip().startswith("br "):
+                for tgt in re.findall(r"label %([A-Za-z0-9_.]+)", line):
+                    succs[cur].add(tgt)
+    results = []
+    for name, lines in blocks.items():
+        if not name.startswith("lv_fast"):
+            continue
+        if not any("@__wky_vec_grow_" in ln for ln in lines):
+            continue
+        # Walk backwards/forwards strictly within contiguous lv_fast blocks connected to this grow bb
+        rev = {k: set() for k in blocks}
+        for src, dsts in succs.items():
+            for d in dsts:
+                if d in rev:
+                    rev[d].add(src)
+        seen = {name}
+        stack = [name]
+        while stack:
+            u = stack.pop()
+            for nb in (succs.get(u, set()) | rev.get(u, set())):
+                if nb.startswith("lv_fast") and nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        ovs = []
+        for bname in sorted(seen):
+            for ln in blocks[bname]:
+                if "with.overflow" in ln:
+                    ovs.append((bname, ln.strip()))
+        results.append((name, ovs))
+    return (has_guard_grow, results)
+
+
+def test_decoupled_overflow_and_grow_versioning():
+    env = tool_env()
+    with tempfile.TemporaryDirectory() as td_str:
+        td = Path(td_str)
+        src = td / "decoupled_grow.wky"
+        src.write_text(
+            "import std.vec;\n"
+            "@c_layout struct Rec { i64 a; i64 b; i64 c; i64 d; }\n"
+            "fn i64 arg_i64(i32 id) {\n"
+            "  str t = std.process.arg_at(id);\n"
+            "  i64 v = 0;\n"
+            "  for (i64 i = 0; i < t.len; i += 1) { v = v * 10 + ((i64)t[i] - 48); }\n"
+            "  return v;\n"
+            "}\n"
+            "pub fn i32 main() {\n"
+            "  i64 n = arg_i64(1);\n"
+            "  i64 seed = arg_i64(2);\n"
+            "  i64 mode = arg_i64(3);\n"
+            "  i64 kind = arg_i64(4);\n"
+            "  i64 acc = 0;\n"
+            "  if (kind == 0) {\n"
+            "    vec<i64> xs = std.vec.new();\n"
+            "    if (mode == 1) { xs.reserve(n); } else if (mode == 2) { xs.reserve(4); }\n"
+            "    for (i64 i = 0; i < n; i += 1) { xs.push((i * 17 + seed) & 65535); }\n"
+            "    for (i64 i = 0; i < n; i += 1) {\n"
+            "      match xs.pop() { some(v) => { acc = (acc + v) & 2147483647; }, none => { return 2; } }\n"
+            "    }\n"
+            "  } else {\n"
+            "    vec<Rec> rs = std.vec.new();\n"
+            "    if (mode == 1) { rs.reserve(n); } else if (mode == 2) { rs.reserve(4); }\n"
+            "    for (i64 i = 0; i < n; i += 1) {\n"
+            "      i64 x = (i * 17 + seed) & 65535;\n"
+            "      rs.push(Rec{a: x, b: x ^ 43690, c: (x * 3) & 65535, d: 65535 - x});\n"
+            "    }\n"
+            "    for (i64 i = 0; i < n; i += 1) {\n"
+            "      match rs.pop() { some(r) => { acc = (acc + r.a + 3 * r.b + 5 * r.c + 7 * r.d) & 2147483647; }, none => { return 2; } }\n"
+            "    }\n"
+            "  }\n"
+            "  println(\"{acc}\");\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        ll_o3 = td / "decoupled_o3.ll"
+        exe_o3 = td / "decoupled_o3"
+        rb = run_cmd([str(STILL), "-O3", "--emit-ir", str(ll_o3), "-o", str(exe_o3), str(src)], env=env)
+        assert rb.returncode == 0, rb.stderr
+        has_gg, grow_info = _find_fast_grow_loop_overflows(ll_o3.read_text())
+        assert has_gg, "expected lv_guard_grow 2-tier dispatch in -O3 IR"
+        assert len(grow_info) >= 2, f"expected >=2 fast_ov grow loops (i64 + Rec), got {grow_info}"
+        for gbb, ovs in grow_info:
+            assert not ovs, f"fast_ov loop containing {gbb} still has with.overflow: {ovs}"
+
+        # --draft must never apply loop versioning
+        ll_draft = td / "decoupled_draft.ll"
+        exe_draft = td / "decoupled_draft"
+        rd = run_cmd([str(STILL), "-O3", "--draft", "--emit-ir", str(ll_draft), "-o", str(exe_draft), str(src)], env=env)
+        assert rd.returncode == 0, rd.stderr
+        assert "lv_guard_grow" not in ll_draft.read_text(), "--draft must not emit lv_guard_grow"
+
+        # -O0 binary for parity checks
+        exe_o0 = td / "decoupled_o0"
+        r0 = run_cmd([str(STILL), "-O0", "-o", str(exe_o0), str(src)], env=env)
+        assert r0.returncode == 0, r0.stderr
+
+        def expected_sum(n, seed, kind):
+            acc = 0
+            for i in range(n):
+                x = (i * 17 + seed) & 65535
+                if kind == 0:
+                    acc = (acc + x) & 2147483647
+                else:
+                    acc = (acc + x + 3 * (x ^ 43690) + 5 * ((x * 3) & 65535) + 7 * (65535 - x)) & 2147483647
+            return acc
+
+        I64_MAX = (1 << 63) - 1
+        pos_cases = [
+            (0, 0, 0, 0),
+            (0, 0, 0, 1),
+            (1, I64_MAX, 0, 0),
+            (1, I64_MAX, 0, 1),
+            (10, I64_MAX - 9 * 17, 0, 0),
+            (10, I64_MAX - 9 * 17, 1, 0),
+            (10, I64_MAX - 9 * 17, 2, 0),
+            (10, I64_MAX - 9 * 17, 0, 1),
+            (10, I64_MAX - 9 * 17, 1, 1),
+            (10, I64_MAX - 9 * 17, 2, 1),
+            (4096, 12345, 0, 0),
+            (4096, 12345, 1, 0),
+            (4096, 12345, 2, 0),
+            (4096, 12345, 0, 1),
+            (4096, 12345, 1, 1),
+            (4096, 12345, 2, 1),
+        ]
+        for n, seed, mode, kind in pos_cases:
+            rr = run_cmd([str(exe_o3), str(n), str(seed), str(mode), str(kind)], env=env)
+            assert rr.returncode == 0, f"pos {(n, seed, mode, kind)} failed: {rr.returncode} {rr.stderr}"
+            exp = expected_sum(n, seed, kind)
+            assert int(rr.stdout.strip()) == exp, f"pos {(n, seed, mode, kind)}: got {rr.stdout.strip()}, want {exp}"
+
+        neg_cases = [
+            (2, I64_MAX - 16, 0, 0),
+            (10, I64_MAX - 10, 0, 0),
+            (10, I64_MAX - 10, 1, 0),
+            (10, I64_MAX - 10, 2, 0),
+            (10, I64_MAX - 9 * 17 + 1, 0, 0),
+            (10, I64_MAX - 9 * 17 + 1, 1, 0),
+            (10, I64_MAX - 9 * 17 + 1, 2, 0),
+            (10, I64_MAX - 9 * 17 + 1, 0, 1),
+            (10, I64_MAX - 9 * 17 + 1, 1, 1),
+            (10, I64_MAX - 9 * 17 + 1, 2, 1),
+        ]
+        for n, seed, mode, kind in neg_cases:
+            for label, binp in [("O3", exe_o3), ("O0", exe_o0)]:
+                nr = run_cmd([str(binp), str(n), str(seed), str(mode), str(kind)], env=env)
+                assert nr.returncode == -signal.SIGABRT, (
+                    f"{label} neg {(n, seed, mode, kind)}: expected SIGABRT (-6), got rc={nr.returncode}, out={nr.stdout!r}, err={nr.stderr!r}"
+                )
+        print("  [ok] 2-tier decoupled overflow/grow versioning (IR + 16 pos + 20 O3/O0 SIGABRT neg + --draft)")
+
+
 def main():
     print("Running Part 1 trap-elision & signed div/mod UB suite...")
     test_proved_ir_and_vectorization()
     test_fail_closed_draft_and_unverified()
     test_int_min_div_mod_traps()
     test_vec_pop_range_opt_and_soundness()
+    test_decoupled_overflow_and_grow_versioning()
     print("Part 1 trap-elision suite PASSED.")
 
 
