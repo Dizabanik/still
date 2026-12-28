@@ -1865,29 +1865,69 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
 
             case MIR_OP_CMP:
                 if (in->dst_local != MIR_NO_LOCAL && in->has_src_path && in->has_src2_path) {
-                    const MirType *ltm = fn->locals[in->src_path.root_local].type;
-                    LLVMValueRef lhs = load_path(cg, fn, slots, &in->src_path, ll_fn);
-                    LLVMValueRef rhs = coerce_val(cg, load_path(cg, fn, slots, &in->src2_path, ll_fn),
-                                                  LLVMTypeOf(lhs), is_signed_mir_type(ltm));
+                    const MirType *ltm = NULL;
+                    const MirType *rtm = NULL;
+                    LLVMValueRef laddr = resolve_path_addr(cg, fn, slots, &in->src_path, &ltm, ll_fn);
+                    LLVMValueRef raddr = resolve_path_addr(cg, fn, slots, &in->src2_path, &rtm, ll_fn);
+                    LLVMTypeRef lhs_ty = wky_cg_lower_type(cg, ltm);
+                    LLVMTypeRef rhs_ty = wky_cg_lower_type(cg, rtm);
+                    LLVMValueRef lhs = LLVMBuildLoad2(cg->builder, lhs_ty, laddr, "cmp_l");
+                    LLVMValueRef raw_rhs = LLVMBuildLoad2(cg->builder, rhs_ty, raddr, "cmp_r");
                     LLVMValueRef cmp = NULL;
-                    if (is_float_mir_type(ltm)) {
-                        LLVMRealPredicate pred =
-                            in->sub_op == MIR_CMP_EQ ? LLVMRealOEQ :
-                            in->sub_op == MIR_CMP_NE ? LLVMRealUNE :
-                            in->sub_op == MIR_CMP_LT ? LLVMRealOLT :
-                            in->sub_op == MIR_CMP_LE ? LLVMRealOLE :
-                            in->sub_op == MIR_CMP_GT ? LLVMRealOGT : LLVMRealOGE;
-                        cmp = LLVMBuildFCmp(cg->builder, pred, lhs, rhs, "fcmp");
+                    if (ltm && ltm->kind == MIR_TY_OPTION && rtm && rtm->kind == MIR_TY_OPTION &&
+                        LLVMGetTypeKind(lhs_ty) == LLVMStructTypeKind &&
+                        LLVMCountStructElementTypes(lhs_ty) == 2 &&
+                        (in->sub_op == MIR_CMP_EQ || in->sub_op == MIR_CMP_NE) &&
+                        rhs_ty == lhs_ty) {
+                        LLVMValueRef t1 = LLVMBuildExtractValue(cg->builder, lhs, 0, "opt_t1");
+                        LLVMValueRef t2 = LLVMBuildExtractValue(cg->builder, raw_rhs, 0, "opt_t2");
+                        LLVMValueRef tag_eq = LLVMBuildICmp(cg->builder, LLVMIntEQ, t1, t2, "opt_teq");
+                        LLVMValueRef p1 = LLVMBuildExtractValue(cg->builder, lhs, 1, "opt_p1");
+                        LLVMValueRef p2 = LLVMBuildExtractValue(cg->builder, raw_rhs, 1, "opt_p2");
+                        LLVMTypeKind ptk = LLVMGetTypeKind(LLVMTypeOf(p1));
+                        LLVMValueRef peq = NULL;
+                        if (ptk == LLVMIntegerTypeKind || ptk == LLVMPointerTypeKind) {
+                            peq = LLVMBuildICmp(cg->builder, LLVMIntEQ, p1, p2, "opt_peq");
+                        } else if (ptk == LLVMHalfTypeKind || ptk == LLVMBFloatTypeKind ||
+                                   ptk == LLVMFloatTypeKind || ptk == LLVMDoubleTypeKind) {
+                            peq = LLVMBuildFCmp(cg->builder, LLVMRealOEQ, p1, p2, "opt_fpeq");
+                        } else {
+                            set_err(err_buf, err_cap, "equality comparison on non-scalar option payload is unsupported; use 'match'");
+                            cg->in_secret_fn = prev_secret;
+                            free(local_addr_taken); free(bbs); free(slots);
+                            return 0;
+                        }
+                        LLVMValueRef payload_ok = LLVMBuildSelect(
+                            cg->builder, t1, peq, LLVMConstInt(cg->i1_ty, 1, 0), "opt_psel");
+                        LLVMValueRef eq = LLVMBuildAnd(cg->builder, tag_eq, payload_ok, "opt_eq");
+                        cmp = (in->sub_op == MIR_CMP_NE) ? LLVMBuildNot(cg->builder, eq, "opt_ne") : eq;
+                    } else if (LLVMGetTypeKind(lhs_ty) == LLVMStructTypeKind ||
+                               LLVMGetTypeKind(lhs_ty) == LLVMArrayTypeKind) {
+                        set_err(err_buf, err_cap, "equality comparison on aggregate value is unsupported; use 'match' or compare fields");
+                        cg->in_secret_fn = prev_secret;
+                        free(local_addr_taken); free(bbs); free(slots);
+                        return 0;
                     } else {
-                        int sgn = is_signed_mir_type(ltm);
-                        LLVMIntPredicate pred =
-                            in->sub_op == MIR_CMP_EQ ? LLVMIntEQ :
-                            in->sub_op == MIR_CMP_NE ? LLVMIntNE :
-                            in->sub_op == MIR_CMP_LT ? (sgn ? LLVMIntSLT : LLVMIntULT) :
-                            in->sub_op == MIR_CMP_LE ? (sgn ? LLVMIntSLE : LLVMIntULE) :
-                            in->sub_op == MIR_CMP_GT ? (sgn ? LLVMIntSGT : LLVMIntUGT) :
-                                                       (sgn ? LLVMIntSGE : LLVMIntUGE);
-                        cmp = LLVMBuildICmp(cg->builder, pred, lhs, rhs, "icmp");
+                        LLVMValueRef rhs = coerce_val(cg, raw_rhs, lhs_ty, is_signed_mir_type(ltm));
+                        if (is_float_mir_type(ltm)) {
+                            LLVMRealPredicate pred =
+                                in->sub_op == MIR_CMP_EQ ? LLVMRealOEQ :
+                                in->sub_op == MIR_CMP_NE ? LLVMRealUNE :
+                                in->sub_op == MIR_CMP_LT ? LLVMRealOLT :
+                                in->sub_op == MIR_CMP_LE ? LLVMRealOLE :
+                                in->sub_op == MIR_CMP_GT ? LLVMRealOGT : LLVMRealOGE;
+                            cmp = LLVMBuildFCmp(cg->builder, pred, lhs, rhs, "fcmp");
+                        } else {
+                            int sgn = is_signed_mir_type(ltm);
+                            LLVMIntPredicate pred =
+                                in->sub_op == MIR_CMP_EQ ? LLVMIntEQ :
+                                in->sub_op == MIR_CMP_NE ? LLVMIntNE :
+                                in->sub_op == MIR_CMP_LT ? (sgn ? LLVMIntSLT : LLVMIntULT) :
+                                in->sub_op == MIR_CMP_LE ? (sgn ? LLVMIntSLE : LLVMIntULE) :
+                                in->sub_op == MIR_CMP_GT ? (sgn ? LLVMIntSGT : LLVMIntUGT) :
+                                                           (sgn ? LLVMIntSGE : LLVMIntUGE);
+                            cmp = LLVMBuildICmp(cg->builder, pred, lhs, rhs, "icmp");
+                        }
                     }
                     LLVMBuildStore(cg->builder, cmp, slots[in->dst_local]);
                 }

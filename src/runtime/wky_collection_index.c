@@ -81,6 +81,10 @@ void wky_std_index_destroy(WkyCollectionIndex *index) {
     if (index) index->ops->destroy(index);
 }
 
+int32_t wky_std_index_kind(const WkyCollectionIndex *index) {
+    return index ? index->kind : -1;
+}
+
 int32_t wky_std_index_next(const WkyCollectionIndex *index, uint64_t *position,
                           uint64_t *word, uint64_t *len, int32_t *started,
                           int32_t *kind, uint8_t *bytes, uint64_t capacity,
@@ -96,8 +100,35 @@ int32_t wky_std_index_next(const WkyCollectionIndex *index, uint64_t *position,
         *position = cursor.position;
         *word = cursor.word;
         *len = cursor.len;
-        *started = 1;
+        *started = cursor.started;
         *kind = index->kind;
+    } else if (status == WKY_COL_ERR_NOT_FOUND) {
+        *position = cursor.position;
+        *started = cursor.started;
+    }
+    return status;
+}
+
+int32_t wky_std_index_prev(const WkyCollectionIndex *index, uint64_t *position,
+                          uint64_t *word, uint64_t *len, int32_t *started,
+                          int32_t *kind, uint8_t *bytes, uint64_t capacity,
+                          uint64_t *needed, uint64_t *slot) {
+    if (!index) return WKY_COL_ERR_NOT_FOUND;
+    if (!position || !word || !len || !started || !kind ||
+        (!bytes && capacity) || !needed || !slot || !index->ops->prev)
+        return WKY_COL_ERR_INVALID_ARG;
+    WkyIndexCursor cursor = {*position, *word, *len, *started};
+    *needed = 0;
+    int32_t status = index->ops->prev(index, &cursor, bytes, capacity, needed, slot);
+    if (status == WKY_COL_OK) {
+        *position = cursor.position;
+        *word = cursor.word;
+        *len = cursor.len;
+        *started = cursor.started;
+        *kind = index->kind;
+    } else if (status == WKY_COL_ERR_NOT_FOUND) {
+        *position = cursor.position;
+        *started = cursor.started;
     }
     return status;
 }

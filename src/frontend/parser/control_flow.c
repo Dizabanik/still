@@ -132,6 +132,244 @@ static void parser_bind_iteration(Parser *p, char *name, Type *type) {
 	p->decls[p->decl_count++] = (ParserDeclaration){name, decl};
 }
 
+int parser_struct_has_method(Parser *p, const char *struct_name, const char *method_name, int nparams) {
+	if (!struct_name || !method_name) return 0;
+	parser_require_impls(p, struct_name);
+	size_t sl = strlen(struct_name), ml = strlen(method_name);
+	char *mangled = arena_alloc(p->arena, sl + ml + 3);
+	memcpy(mangled, struct_name, sl);
+	mangled[sl] = '_';
+	mangled[sl + 1] = '_';
+	memcpy(mangled + sl + 2, method_name, ml + 1);
+	for (int i = p->fn_sig_count - 1; i >= 0; --i) {
+		ParserSignature *sig = &p->fn_sigs[i];
+		if (strcmp(sig->name, mangled) == 0 && (nparams < 0 || sig->nparams == nparams))
+			return 1;
+	}
+	return 0;
+}
+
+static Type *lookup_next_item_type(Parser *p, const char *struct_name) {
+	if (!struct_name) return NULL;
+	parser_require_impls(p, struct_name);
+	size_t sl = strlen(struct_name);
+	char *mangled = arena_alloc(p->arena, sl + 7);
+	memcpy(mangled, struct_name, sl);
+	memcpy(mangled + sl, "__next", 7);
+	for (int i = p->fn_sig_count - 1; i >= 0; --i) {
+		ParserSignature *sig = &p->fn_sigs[i];
+		if (strcmp(sig->name, mangled) != 0 || sig->nparams != 1) continue;
+		if (sig->ret && sig->ret->kind == TYPE_OPTION && sig->ret->inner)
+			return sig->ret->inner;
+	}
+	return NULL;
+}
+
+static Type *lookup_iter_method_type(Parser *p, const char *struct_name) {
+	if (!struct_name) return NULL;
+	parser_require_impls(p, struct_name);
+	size_t sl = strlen(struct_name);
+	char *mangled = arena_alloc(p->arena, sl + 7);
+	memcpy(mangled, struct_name, sl);
+	memcpy(mangled + sl, "__iter", 7);
+	for (int i = p->fn_sig_count - 1; i >= 0; --i) {
+		ParserSignature *sig = &p->fn_sigs[i];
+		if (strcmp(sig->name, mangled) != 0 || sig->nparams != 1) continue;
+		if (sig->ret && sig->ret->kind == TYPE_STRUCT && sig->ret->name)
+			return sig->ret;
+	}
+	return NULL;
+}
+
+Type *parser_iter_item_type(Parser *p, Type *t, int *needs_dot_iter) {
+	if (needs_dot_iter) *needs_dot_iter = 0;
+	if (!t) return NULL;
+	if (t->kind == TYPE_REF || t->kind == TYPE_AMP) t = t->inner;
+	if (!t || t->kind != TYPE_STRUCT || !t->name) return NULL;
+	Type *direct = lookup_next_item_type(p, t->name);
+	if (direct) return direct;
+	Type *it_ty = lookup_iter_method_type(p, t->name);
+	if (it_ty) {
+		Type *item = lookup_next_item_type(p, it_ty->name);
+		if (item) {
+			if (needs_dot_iter) *needs_dot_iter = 1;
+			return item;
+		}
+	}
+	return NULL;
+}
+
+static ASTNode *build_iter_protocol_loop(Parser *p, ASTNode *src_expr, Type *src_type,
+                                         int needs_dot_iter, Type *item_type,
+                                         char *first_var, char *second_var, ASTNode *body, int line) {
+	static unsigned long long iter_seq = 0;
+	unsigned long long id = iter_seq++;
+	char it_buf[64];
+	snprintf(it_buf, sizeof(it_buf), "__wky_it_%llu", id);
+	char *it_name = arena_strdup(p->arena, it_buf);
+
+	ASTNode *init_expr = src_expr;
+	Type *iter_struct_type = src_type;
+	if (iter_struct_type && (iter_struct_type->kind == TYPE_REF || iter_struct_type->kind == TYPE_AMP))
+		iter_struct_type = iter_struct_type->inner;
+	if (needs_dot_iter) {
+		Type *it_ret = lookup_iter_method_type(p, iter_struct_type->name);
+		size_t sl = strlen(iter_struct_type->name);
+		char *mangled = arena_alloc(p->arena, sl + 7);
+		memcpy(mangled, iter_struct_type->name, sl);
+		memcpy(mangled + sl, "__iter", 7);
+		ASTNode *callee = arena_alloc(p->arena, sizeof(*callee));
+		callee->type = NODE_VAR_REF;
+		callee->line = line;
+		callee->data.var_ref.name = mangled;
+		ASTNode *icall = arena_alloc(p->arena, sizeof(*icall));
+		icall->type = NODE_CALL;
+		icall->line = line;
+		icall->data.call.callee = callee;
+		src_expr->next = NULL;
+		icall->data.call.args = src_expr;
+		icall->data_type = it_ret;
+		init_expr = icall;
+		iter_struct_type = it_ret;
+	}
+
+	ASTNode *it_decl = arena_alloc(p->arena, sizeof(*it_decl));
+	it_decl->type = NODE_VAR_DECL;
+	it_decl->line = line;
+	it_decl->data.var_decl.name = it_name;
+	it_decl->data.var_decl.init = init_expr;
+	it_decl->data_type = iter_struct_type;
+
+	/* _it.next() */
+	size_t isl = strlen(iter_struct_type->name);
+	char *next_mangled = arena_alloc(p->arena, isl + 7);
+	memcpy(next_mangled, iter_struct_type->name, isl);
+	memcpy(next_mangled + isl, "__next", 7);
+	ASTNode *it_ref = arena_alloc(p->arena, sizeof(*it_ref));
+	it_ref->type = NODE_VAR_REF;
+	it_ref->line = line;
+	it_ref->data.var_ref.name = it_name;
+	it_ref->data_type = iter_struct_type;
+	ASTNode *next_callee = arena_alloc(p->arena, sizeof(*next_callee));
+	next_callee->type = NODE_VAR_REF;
+	next_callee->line = line;
+	next_callee->data.var_ref.name = next_mangled;
+	ASTNode *next_call = arena_alloc(p->arena, sizeof(*next_call));
+	next_call->type = NODE_CALL;
+	next_call->line = line;
+	next_call->data.call.callee = next_callee;
+	next_call->data.call.args = it_ref;
+	Type *opt_t = arena_alloc(p->arena, sizeof(*opt_t));
+	opt_t->kind = TYPE_OPTION;
+	opt_t->inner = item_type;
+	next_call->data_type = opt_t;
+
+	ASTNode *some_body = body;
+	char *bind_name = first_var;
+	if (second_var) {
+		char p_buf[64];
+		snprintf(p_buf, sizeof(p_buf), "__wky_ip_%llu", id);
+		bind_name = arena_strdup(p->arena, p_buf);
+		Type **fields = parser_type_arguments(p, item_type, "$$tuple", 2);
+		ASTNode *p0_ref = arena_alloc(p->arena, sizeof(*p0_ref));
+		p0_ref->type = NODE_VAR_REF;
+		p0_ref->line = line;
+		p0_ref->data.var_ref.name = bind_name;
+		p0_ref->data_type = item_type;
+		ASTNode *m0 = arena_alloc(p->arena, sizeof(*m0));
+		m0->type = NODE_MEMBER_ACCESS;
+		m0->line = line;
+		m0->data.member_access.object = p0_ref;
+		m0->data.member_access.member = "_0";
+		m0->data_type = fields[0];
+		ASTNode *d0 = arena_alloc(p->arena, sizeof(*d0));
+		d0->type = NODE_VAR_DECL;
+		d0->line = line;
+		d0->data.var_decl.name = first_var;
+		d0->data.var_decl.init = m0;
+		d0->data_type = fields[0];
+
+		ASTNode *p1_ref = arena_alloc(p->arena, sizeof(*p1_ref));
+		p1_ref->type = NODE_VAR_REF;
+		p1_ref->line = line;
+		p1_ref->data.var_ref.name = bind_name;
+		p1_ref->data_type = item_type;
+		ASTNode *m1 = arena_alloc(p->arena, sizeof(*m1));
+		m1->type = NODE_MEMBER_ACCESS;
+		m1->line = line;
+		m1->data.member_access.object = p1_ref;
+		m1->data.member_access.member = "_1";
+		m1->data_type = fields[1];
+		ASTNode *d1 = arena_alloc(p->arena, sizeof(*d1));
+		d1->type = NODE_VAR_DECL;
+		d1->line = line;
+		d1->data.var_decl.name = second_var;
+		d1->data.var_decl.init = m1;
+		d1->data_type = fields[1];
+
+		d0->next = d1;
+		d1->next = body;
+		some_body = arena_alloc(p->arena, sizeof(*some_body));
+		some_body->type = NODE_BLOCK;
+		some_body->line = line;
+		some_body->data.block.stmts = d0;
+	}
+
+	ASTNode *bdecl = arena_alloc(p->arena, sizeof(*bdecl));
+	bdecl->type = NODE_VAR_DECL;
+	bdecl->line = line;
+	bdecl->data.var_decl.name = bind_name;
+	bdecl->data_type = item_type;
+
+	ASTNode *arm_some = arena_alloc(p->arena, sizeof(*arm_some));
+	arm_some->type = NODE_MATCH_ARM;
+	arm_some->line = line;
+	arm_some->data.match_arm.variant_name = "some";
+	arm_some->data.match_arm.bindings = bdecl;
+	arm_some->data.match_arm.body = some_body;
+
+	ASTNode *brk = arena_alloc(p->arena, sizeof(*brk));
+	brk->type = NODE_BREAK;
+	brk->line = line;
+	ASTNode *arm_none = arena_alloc(p->arena, sizeof(*arm_none));
+	arm_none->type = NODE_MATCH_ARM;
+	arm_none->line = line;
+	arm_none->data.match_arm.variant_name = "none";
+	arm_none->data.match_arm.body = brk;
+	arm_some->next = arm_none;
+
+	ASTNode *mnode = arena_alloc(p->arena, sizeof(*mnode));
+	mnode->type = NODE_MATCH;
+	mnode->line = line;
+	mnode->data.match_stmt.target = next_call;
+	mnode->data.match_stmt.arms = arm_some;
+
+	ASTNode *wbody = arena_alloc(p->arena, sizeof(*wbody));
+	wbody->type = NODE_BLOCK;
+	wbody->line = line;
+	wbody->data.block.stmts = mnode;
+
+	ASTNode *cond = arena_alloc(p->arena, sizeof(*cond));
+	cond->type = NODE_LITERAL;
+	cond->line = line;
+	cond->data.literal.i_val = 1;
+	cond->data.literal.i64_val = 1;
+	cond->data_type = parser_bool_result_type(p);
+
+	ASTNode *wloop = arena_alloc(p->arena, sizeof(*wloop));
+	wloop->type = NODE_WHILE;
+	wloop->line = line;
+	wloop->data.while_stmt.cond = cond;
+	wloop->data.while_stmt.body = wbody;
+
+	it_decl->next = wloop;
+	ASTNode *outer = arena_alloc(p->arena, sizeof(*outer));
+	outer->type = NODE_BLOCK;
+	outer->line = line;
+	outer->data.block.stmts = it_decl;
+	return outer;
+}
+
 static ASTNode *parser_tuple_iteration(Parser *p, int has_paren) {
 	parser_advance(p);
 	char *first = p->cur.text;
@@ -172,8 +410,21 @@ static ASTNode *parser_tuple_iteration(Parser *p, int has_paren) {
 			}
 		}
 		if (!kind) {
+			int needs_dot_iter = 0;
+			Type *src_ty = parser_deduce_node_type(p, call);
+			Type *item_ty = parser_iter_item_type(p, src_ty, &needs_dot_iter);
+			Type **tfields = item_ty ? parser_type_arguments(p, item_ty, "$$tuple", 2) : NULL;
+			if (tfields) {
+				int outer = p->decl_count;
+				parser_bind_iteration(p, first, tfields[0]);
+				parser_bind_iteration(p, second, tfields[1]);
+				const char *invariant = NULL, *decreases = NULL;
+				ASTNode *body = parser_loop_body(p, &invariant, &decreases);
+				p->decl_count = outer;
+				return build_iter_protocol_loop(p, call, src_ty, needs_dot_iter, item_ty, first, second, body, call->line);
+			}
 			parser_report_error_code(p, STILL_E_TYPE,
-				"tuple iteration needs distinct bindings and enumerate(s), zip(a, b), zip_shortest(a, b), or a sequence pair");
+				"tuple iteration needs distinct bindings and enumerate(s), zip(a, b), zip_shortest(a, b), a sequence pair, or a tuple iterator");
 			return NULL;
 		}
 	} else {
@@ -410,7 +661,10 @@ ASTNode *parser_for_statement(Parser *p) {
 				}
 				parser_bind_iteration(p, iter, iter_type);
 			}
-			if (iter_expr && iter_expr->type != NODE_RANGE && !iter_type) {
+			int proto_needs_iter = 0;
+			Type *proto_src_type = NULL;
+			Type *proto_item_type = NULL;
+			if (iter_expr && iter_expr->type != NODE_RANGE && !sequence_kind && !iter_type) {
 				Type *col_t = parser_deduce_node_type(p, iter_expr);
 				if (col_t && col_t->kind == TYPE_NN_MODULE) {
 					Type *elem_t = NULL;
@@ -434,11 +688,36 @@ ASTNode *parser_for_statement(Parser *p) {
 					bdecl->data_type = elem_t;
 					if (PARSER_GROW(p, decls, p->decl_count + 1))
 						p->decls[p->decl_count++] = (ParserDeclaration){ iter, bdecl };
+				} else {
+					Type *it_item = parser_iter_item_type(p, col_t, &proto_needs_iter);
+					if (it_item) {
+						proto_src_type = col_t;
+						proto_item_type = it_item;
+						parser_bind_iteration(p, iter, it_item);
+					}
+				}
+			} else if (iter_expr && iter_expr->type != NODE_RANGE && !sequence_kind && iter_type) {
+				Type *col_t = parser_deduce_node_type(p, iter_expr);
+				Type *it_item = parser_iter_item_type(p, col_t, &proto_needs_iter);
+				if (it_item) {
+					proto_src_type = col_t;
+					proto_item_type = it_item;
+					parser_bind_iteration(p, iter, iter_type);
 				}
 			}
 			const char *inv_expr = NULL, *dec_expr = NULL;
 			ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
 			p->decl_count = batch_outer_decls;
+
+			if (proto_item_type) {
+				if (iter_mode != 0) {
+					parser_report_error_code(p, STILL_E_TYPE,
+						"iterator protocol loops use read-only bindings (for (x in it))");
+					return NULL;
+				}
+				return build_iter_protocol_loop(p, iter_expr, proto_src_type, proto_needs_iter,
+				                                proto_item_type, iter, NULL, body, iter_expr->line);
+			}
 
 			if (iter_expr && iter_expr->type == NODE_RANGE && !sequence_kind) {
 				if (iter_mode != 0) {

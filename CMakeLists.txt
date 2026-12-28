@@ -320,7 +320,7 @@ install(FILES README.md INSTALL.md IMPLEMENTATION.md DESTINATION ${CMAKE_INSTALL
 install(FILES
     lib/std/text.wky lib/std/fs.wky lib/std/fs_cap.wky lib/std/io.wky lib/std/path.wky
     lib/std/json.wky lib/std/math.wky
-    lib/std/vec.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky
+    lib/std/vec.wky lib/std/iter.wky lib/std/algo.wky lib/std/collection_key.wky lib/std/collection_index.wky
     lib/std/map.wky lib/std/set.wky lib/std/ordered_map.wky lib/std/ordered_set.wky
     lib/std/time.wky lib/std/random.wky lib/std/encoding.wky lib/std/os.wky
     lib/std/process.wky lib/std/log.wky lib/std/sync.wky lib/std/thread.wky
@@ -559,6 +559,8 @@ add_test(NAME language-proposals COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_language_proposals.py $<TARGET_FILE:still>)
 add_test(NAME slice-ranges COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_slice_ranges.py $<TARGET_FILE:still>)
+add_test(NAME iterators COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_iterators.py $<TARGET_FILE:still>)
 add_test(NAME branding COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_branding.py $<TARGET_FILE:still>)
 add_test(NAME atomics-and-lockfree COMMAND ${Python3_EXECUTABLE}

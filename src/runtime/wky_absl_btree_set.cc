@@ -93,4 +93,61 @@ int32_t wky_absl_btree_set_iter_next(const WkyAbslBtreeSet *st, int32_t *io_star
     return WKY_COL_OK;
 }
 
+int32_t wky_absl_btree_set_cursor_next(const WkyAbslBtreeSet *s, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key, uint64_t *out_key) {
+    if (!s || !io_pos || !io_started || !io_key || !out_key)
+        return WKY_COL_ERR_INVALID_ARG;
+    uint64_t st = (*io_started == 0) ? 0 : (*io_pos == 0 ? 1 : *io_pos);
+    if (st == 3) return WKY_COL_ERR_NOT_FOUND;
+    auto it = s->set.end();
+    if (st == 0) it = s->set.begin();
+    else if (st == 1) it = s->set.upper_bound(*io_key);
+    else if (st == 2) it = s->set.lower_bound(*io_key);
+    else return WKY_COL_ERR_INVALID_ARG;
+    if (it == s->set.end()) {
+        *io_pos = 3;
+        *io_started = 1;
+        return WKY_COL_ERR_NOT_FOUND;
+    }
+    *io_pos = 1;
+    *io_started = 1;
+    *io_key = *it;
+    *out_key = *it;
+    return WKY_COL_OK;
+}
+
+int32_t wky_absl_btree_set_cursor_prev(const WkyAbslBtreeSet *s, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key, uint64_t *out_key) {
+    if (!s || !io_pos || !io_started || !io_key || !out_key)
+        return WKY_COL_ERR_INVALID_ARG;
+    uint64_t st = (*io_started == 0) ? 0 : (*io_pos == 0 ? 1 : *io_pos);
+    if (st == 0) return WKY_COL_ERR_NOT_FOUND;
+    auto it = s->set.end();
+    if (st == 3) {
+        if (s->set.empty()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+        it = s->set.end();
+        --it;
+    } else if (st == 1) {
+        it = s->set.lower_bound(*io_key);
+        if (it == s->set.end()) {
+            if (s->set.empty()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+            --it;
+        } else if (*io_key < *it) {
+            if (it == s->set.begin()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+            --it;
+        }
+    } else if (st == 2) {
+        it = s->set.lower_bound(*io_key);
+        if (it == s->set.begin()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+        --it;
+    } else {
+        return WKY_COL_ERR_INVALID_ARG;
+    }
+    *io_pos = 2;
+    *io_started = 1;
+    *io_key = *it;
+    *out_key = *it;
+    return WKY_COL_OK;
+}
+
 } /* extern "C" */

@@ -143,4 +143,65 @@ int32_t wky_absl_btree_map_iter_next(const WkyAbslBtreeMap *map, int32_t *io_sta
     return WKY_COL_OK;
 }
 
+int32_t wky_absl_btree_map_cursor_next(const WkyAbslBtreeMap *map, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key,
+                                       uint64_t *out_key, uint64_t *out_val) {
+    if (!map || !io_pos || !io_started || !io_key || !out_key || !out_val)
+        return WKY_COL_ERR_INVALID_ARG;
+    uint64_t st = (*io_started == 0) ? 0 : (*io_pos == 0 ? 1 : *io_pos);
+    if (st == 3) return WKY_COL_ERR_NOT_FOUND;
+    auto it = map->map.end();
+    if (st == 0) it = map->map.begin();
+    else if (st == 1) it = map->map.upper_bound(*io_key);
+    else if (st == 2) it = map->map.lower_bound(*io_key);
+    else return WKY_COL_ERR_INVALID_ARG;
+    if (it == map->map.end()) {
+        *io_pos = 3;
+        *io_started = 1;
+        return WKY_COL_ERR_NOT_FOUND;
+    }
+    *io_pos = 1;
+    *io_started = 1;
+    *io_key = it->first;
+    *out_key = it->first;
+    *out_val = it->second;
+    return WKY_COL_OK;
+}
+
+int32_t wky_absl_btree_map_cursor_prev(const WkyAbslBtreeMap *map, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key,
+                                       uint64_t *out_key, uint64_t *out_val) {
+    if (!map || !io_pos || !io_started || !io_key || !out_key || !out_val)
+        return WKY_COL_ERR_INVALID_ARG;
+    uint64_t st = (*io_started == 0) ? 0 : (*io_pos == 0 ? 1 : *io_pos);
+    if (st == 0) return WKY_COL_ERR_NOT_FOUND;
+    auto it = map->map.end();
+    if (st == 3) {
+        if (map->map.empty()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+        it = map->map.end();
+        --it;
+    } else if (st == 1) {
+        it = map->map.lower_bound(*io_key);
+        if (it == map->map.end()) {
+            if (map->map.empty()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+            --it;
+        } else if (*io_key < it->first) {
+            if (it == map->map.begin()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+            --it;
+        }
+    } else if (st == 2) {
+        it = map->map.lower_bound(*io_key);
+        if (it == map->map.begin()) { *io_pos = 0; *io_started = 0; return WKY_COL_ERR_NOT_FOUND; }
+        --it;
+    } else {
+        return WKY_COL_ERR_INVALID_ARG;
+    }
+    *io_pos = 2;
+    *io_started = 1;
+    *io_key = it->first;
+    *out_key = it->first;
+    *out_val = it->second;
+    return WKY_COL_OK;
+}
+
 } /* extern "C" */

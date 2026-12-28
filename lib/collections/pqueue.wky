@@ -6,6 +6,7 @@ import alloc.allocator;
 import alloc.vec_buf;
 import collections.contracts;
 import collections.vec_in;
+import std.iter;
 
 pub struct pq_min_order<T> {}
 
@@ -17,6 +18,14 @@ pub unique struct pqueue<T> {
     pub alloc_vec<T> buf;
 }
 
+// Iterates the binary heap in backing-array order (non-destructive; use pqueue_pop for priority order).
+pub struct pqueue_iter<T> {
+    ref<pqueue<T>> src;
+    u64 ptr_addr;
+    i64 count_len;
+    i64 cur;
+}
+
 impl<T> pqueue<T> {
     pub fn pqueue<T> new(u64 provider_id) {
         return pqueue<T>{buf: alloc_vec<T>.new(provider_id)};
@@ -24,6 +33,106 @@ impl<T> pqueue<T> {
     pub fn pqueue<T> new_in(mut alloc_ctx ctx) from(ctx) {
         return pqueue<T>{buf: alloc_vec<T>.new(ctx.provider_id)};
     }
+    @inline
+    pub fn pqueue_iter<T> iter(self) from(self) {
+        return pqueue_iter<T>{
+            src: read_ref(self),
+            ptr_addr: self.buf.ptr_addr,
+            count_len: (i64)self.buf.len,
+            cur: 0
+        };
+    }
+}
+
+impl<T> pqueue_iter<T> : random_iter {
+    alias item = T;
+
+    @inline
+    pub fn option<T> at(self, i64 index) {
+        if (index < 0 || index >= self.count_len || self.ptr_addr == 0) { return none(); }
+        unsafe {
+            T* data = (T*)self.ptr_addr;
+            return some(data[index]);
+        }
+    }
+
+    @inline
+    pub fn option<T> next(self*) {
+        i64 i = self.cur;
+        if (i >= self.count_len || self.ptr_addr == 0) { return none(); }
+        self.cur = i +% 1;
+        unsafe {
+            T* data = (T*)self.ptr_addr;
+            return some(data[i]);
+        }
+    }
+
+    @inline
+    pub fn option<T> prev(self*) {
+        i64 c = self.cur;
+        if (c <= 0 || self.ptr_addr == 0) { return none(); }
+        i64 np = c -% 1;
+        self.cur = np;
+        unsafe {
+            T* data = (T*)self.ptr_addr;
+            return some(data[np]);
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 c = self.cur;
+        i64 n = self.count_len;
+        if (offset >= 0) {
+            if (c > n || offset > n -% c) { return false; }
+            self.cur = c +% offset;
+            return true;
+        }
+        if (offset == -9223372036854775807 - 1) { return false; }
+        i64 back = 0 -% offset;
+        if (c < 0 || back > c) { return false; }
+        self.cur = c -% back;
+        return true;
+    }
+
+    @inline
+    pub fn i64 remaining(self) { return self.cur >= self.count_len ? 0 : self.count_len -% self.cur; }
+}
+
+impl<T> pqueue_iter<T> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<T> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<T> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.count_len; }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
 }
 
 pub fn<T> u64 pqueue_len(pqueue<T> pq) {

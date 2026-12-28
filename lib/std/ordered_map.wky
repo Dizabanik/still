@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import std.collection_index;
+import std.iter;
 
 extern "c" fn i32 wky_std_ordered_index_new(i32 kind, void** index);
 
@@ -57,5 +58,440 @@ impl<K, V> ordered_map<K, V> {
     pub fn void clear(self*) {
         self.index = std_index.empty();
         self.values = std_map_values<V>.new();
+    }
+
+    pub fn ordered_map_word_iter<K, V> iter(self) from(self) {
+        return ordered_map_word_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new()
+        };
+    }
+
+    pub fn ordered_map_word_iter<K, V> entries_word(self) from(self) {
+        return ordered_map_word_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new()
+        };
+    }
+
+    pub fn ordered_map_i64_iter<K, V> entries_i64(self) from(self) {
+        return ordered_map_i64_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new()
+        };
+    }
+
+    pub fn ordered_map_val_iter<K, V> values(self) from(self) {
+        vec<u8> sc = std.vec.new();
+        return ordered_map_val_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new(),
+            scratch: move(sc),
+            is_bytes: self.index.kind() == 1
+        };
+    }
+}
+
+pub struct ordered_map_word_iter<K, V> {
+    ref<ordered_map<K, V>> src;
+    u64 index_handle;
+    []std_map_slot<V> slots;
+    collection_cursor cursor;
+}
+
+impl<K, V> ordered_map_word_iter<K, V> : bidi_iter {
+    alias item = (u64, ref<V>);
+
+    @inline
+    pub fn option<(u64, ref<V>)> next(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.word_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn option<(u64, ref<V>)> prev(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_prev(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.word_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+}
+
+impl<K, V> ordered_map_word_iter<K, V> {
+    @inline
+    pub fn option<(u64, ref<V>)> peek(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.word_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn option<(u64, ref<V>)> peek_prev(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_prev(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.word_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        collection_cursor cur = self.cursor;
+        cur.to_end();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        ordered_map_word_iter<K, V> tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
+
+    @inline
+    pub fn rev_bidi_iter<ordered_map_word_iter<K, V>> rev(self) from(self) {
+        return iter_rev_bidi(self);
+    }
+}
+
+pub struct ordered_map_i64_iter<K, V> {
+    ref<ordered_map<K, V>> src;
+    u64 index_handle;
+    []std_map_slot<V> slots;
+    collection_cursor cursor;
+}
+
+impl<K, V> ordered_map_i64_iter<K, V> : bidi_iter {
+    alias item = (i64, ref<V>);
+
+    @inline
+    pub fn option<(i64, ref<V>)> next(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.signed_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn option<(i64, ref<V>)> prev(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_prev(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.signed_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+}
+
+impl<K, V> ordered_map_i64_iter<K, V> {
+    @inline
+    pub fn option<(i64, ref<V>)> peek(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.signed_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn option<(i64, ref<V>)> peek_prev(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_prev(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.signed_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        collection_cursor cur = self.cursor;
+        cur.to_end();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        ordered_map_i64_iter<K, V> tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
+
+    @inline
+    pub fn rev_bidi_iter<ordered_map_i64_iter<K, V>> rev(self) from(self) {
+        return iter_rev_bidi(self);
+    }
+}
+
+pub unique struct ordered_map_val_iter<K, V> {
+    ref<ordered_map<K, V>> src;
+    u64 index_handle;
+    []std_map_slot<V> slots;
+    collection_cursor cursor;
+    vec<u8> scratch;
+    bool is_bytes;
+}
+
+impl<K, V> ordered_map_val_iter<K, V> : bidi_iter {
+    alias item = ref<V>;
+
+    @inline
+    pub fn option<ref<V>> next(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (!self.is_bytes) {
+            [1]u8 scratch = {0};
+            match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+                ok(slot) => {
+                    self.cursor = cur;
+                    if (slot < 0) { return none(); }
+                    return std_map_slot_ref(self.slots, slot);
+                },
+                err(_) => { return none(); }
+            }
+        }
+        i64 slot = std_index_step_bytes_next(self.index_handle, mut cur, mut self.scratch);
+        self.cursor = cur;
+        if (slot < 0) { return none(); }
+        return std_map_slot_ref(self.slots, slot);
+    }
+
+    @inline
+    pub fn option<ref<V>> prev(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (!self.is_bytes) {
+            [1]u8 scratch = {0};
+            match std_index_handle_prev(self.index_handle, mut cur, mut scratch[..]) {
+                ok(slot) => {
+                    self.cursor = cur;
+                    if (slot < 0) { return none(); }
+                    return std_map_slot_ref(self.slots, slot);
+                },
+                err(_) => { return none(); }
+            }
+        }
+        i64 slot = std_index_step_bytes_prev(self.index_handle, mut cur, mut self.scratch);
+        self.cursor = cur;
+        if (slot < 0) { return none(); }
+        return std_map_slot_ref(self.slots, slot);
+    }
+}
+
+impl<K, V> ordered_map_val_iter<K, V> {
+    @inline
+    pub fn option<ref<V>> peek(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (!self.is_bytes) {
+            [1]u8 scratch = {0};
+            match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+                ok(slot) => {
+                    if (slot < 0) { return none(); }
+                    return std_map_slot_ref(self.slots, slot);
+                },
+                err(_) => { return none(); }
+            }
+        }
+        i64 klen = cur.byte_len();
+        if (klen <= 64) {
+            [64]u8 buf = {0};
+            for (i64 i = 0; i < klen; i += 1) { buf[i] = self.scratch[i]; }
+            match std_index_handle_next(self.index_handle, mut cur, mut buf[..]) {
+                ok(slot) => {
+                    if (slot < 0) { return none(); }
+                    return std_map_slot_ref(self.slots, slot);
+                },
+                err(_) => {}
+            }
+        }
+        vec<u8> tmp = std.vec.new();
+        for (i64 i = 0; i < klen; i += 1) { tmp.push(self.scratch[i]); }
+        i64 slot = std_index_step_bytes_next(self.index_handle, mut cur, mut tmp);
+        if (slot < 0) { return none(); }
+        return std_map_slot_ref(self.slots, slot);
+    }
+
+    @inline
+    pub fn option<ref<V>> peek_prev(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (!self.is_bytes) {
+            [1]u8 scratch = {0};
+            match std_index_handle_prev(self.index_handle, mut cur, mut scratch[..]) {
+                ok(slot) => {
+                    if (slot < 0) { return none(); }
+                    return std_map_slot_ref(self.slots, slot);
+                },
+                err(_) => { return none(); }
+            }
+        }
+        i64 klen = cur.byte_len();
+        if (klen <= 64) {
+            [64]u8 buf = {0};
+            for (i64 i = 0; i < klen; i += 1) { buf[i] = self.scratch[i]; }
+            match std_index_handle_prev(self.index_handle, mut cur, mut buf[..]) {
+                ok(slot) => {
+                    if (slot < 0) { return none(); }
+                    return std_map_slot_ref(self.slots, slot);
+                },
+                err(_) => {}
+            }
+        }
+        vec<u8> tmp = std.vec.new();
+        for (i64 i = 0; i < klen; i += 1) { tmp.push(self.scratch[i]); }
+        i64 slot = std_index_step_bytes_prev(self.index_handle, mut cur, mut tmp);
+        if (slot < 0) { return none(); }
+        return std_map_slot_ref(self.slots, slot);
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        collection_cursor cur = self.cursor;
+        cur.to_end();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        if (self.index_handle == 0) { return 0; }
+        collection_cursor cur = self.cursor;
+        i64 n = 0;
+        if (!self.is_bytes) {
+            [1]u8 scratch = {0};
+            while (true) {
+                match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+                    ok(slot) => {
+                        if (slot < 0) { break; }
+                        n = n +% 1;
+                    },
+                    err(_) => { break; }
+                }
+            }
+            return n;
+        }
+        vec<u8> tmp = std.vec.new();
+        i64 klen = cur.byte_len();
+        for (i64 i = 0; i < klen; i += 1) { tmp.push(self.scratch[i]); }
+        while (true) {
+            i64 slot = std_index_step_bytes_next(self.index_handle, mut cur, mut tmp);
+            if (slot < 0) { break; }
+            n = n +% 1;
+        }
+        return n;
     }
 }

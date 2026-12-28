@@ -1,0 +1,2432 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky std.iter — single-object zero-overhead pull cursors, adapters, and consumers.
+//
+// Cursor invariant (for every cursor-based iterator):
+//   pos lies between elements in [0, len].
+//   - next() returns element at pos and advances pos -> pos + 1 (none at pos == len).
+//   - prev() steps pos -> pos - 1 and returns element at new pos (none at pos == 0).
+//   - jump(offset) moves pos by signed offset iff 0 <= pos + offset <= len (overflow-free);
+//     returns false and leaves pos unchanged when out of bounds.
+
+import std.vec;
+
+extern "c" fn void abort();
+
+// ---- Core iterator interfaces ----
+
+pub interface iter {
+    alias item;
+    fn option<iter::item> next(self*);
+}
+
+pub interface bidi_iter {
+    alias item;
+    fn option<bidi_iter::item> next(self*);
+    fn option<bidi_iter::item> prev(self*);
+}
+
+pub interface random_iter {
+    alias item;
+    fn option<random_iter::item> next(self*);
+    fn option<random_iter::item> prev(self*);
+    fn bool jump(self*, i64 offset);
+    fn option<random_iter::item> at(self, i64 index);
+    fn i64 remaining(self);
+}
+
+pub struct iter_hint {
+    pub i64 min;
+    pub option<i64> max;
+}
+
+// ---- Concrete iterator and adapter types (declared up front for mutual method chaining) ----
+
+pub struct slice_iter<T> {
+    []T data;
+    i64 cur;
+}
+
+pub struct slice_ref_iter<T> {
+    []T data;
+    i64 cur;
+}
+
+pub struct stride_iter<T> {
+    stride<T> data;
+    i64 cur;
+}
+
+pub struct range_iter {
+    i64 start;
+    i64 step;
+    i64 count_len;
+    i64 cur;
+}
+
+pub struct bytes_iter {
+    str data;
+    i64 cur;
+}
+
+pub struct chars_iter {
+    str data;
+    i64 cur;
+}
+
+pub struct rev_iter<I> {
+    I inner;
+}
+
+pub struct rev_bidi_iter<I> {
+    I inner;
+}
+
+pub struct skip_iter<I> {
+    I inner;
+    i64 skip_n;
+    i64 count_len;
+    i64 cur;
+}
+
+pub struct take_iter<I> {
+    I inner;
+    i64 limit;
+    i64 taken;
+}
+
+pub struct step_iter<I> {
+    I inner;
+    i64 step;
+    i64 base;
+    i64 count_len;
+    i64 cur;
+}
+
+pub struct step_fwd_iter<I> {
+    I inner;
+    i64 step;
+    bool first;
+}
+
+pub struct enumerate_iter<I> {
+    I inner;
+    i64 index;
+}
+
+pub struct zip_iter<A, B> {
+    A first;
+    B second;
+    i64 count_len;
+    i64 cur;
+}
+
+pub struct chain_iter<A, B> {
+    A first;
+    B second;
+    i64 first_base;
+    i64 first_len;
+    i64 second_base;
+    i64 total_len;
+    i64 cur;
+}
+
+pub struct chunks_iter<T> {
+    []T data;
+    i64 chunk_size;
+    i64 count_len;
+    i64 cur;
+}
+
+pub struct windows_iter<T> {
+    []T data;
+    i64 width;
+    i64 count_len;
+    i64 cur;
+}
+
+// ---- Shared checked arithmetic helpers & cold traps ----
+
+@inline
+pub fn bool iter_checked_pos(i64 pos, i64 len, i64 offset, mut i64 out) {
+    if (offset >= 0) {
+        if (pos > len || offset > len -% pos) { return false; }
+        out = pos +% offset;
+        return true;
+    }
+    if (offset == -9223372036854775807 - 1) { return false; }
+    i64 back = 0 -% offset;
+    if (pos < 0 || back > pos) { return false; }
+    out = pos -% back;
+    return true;
+}
+
+@inline
+pub fn i64 iter_count_for_step(i64 avail, i64 step) {
+    if (avail <= 0) { return 0; }
+    return ((avail -% 1) / step) +% 1;
+}
+
+@cold
+fn void iter_trap_non_positive_step() {
+    unsafe { abort(); }
+}
+
+@cold
+fn void iter_trap_mismatch_zip() {
+    unsafe { abort(); }
+}
+
+@cold
+fn void iter_trap_overflow() {
+    unsafe { abort(); }
+}
+
+// ---- Random-access contiguous slice iterator (borrows []T) ----
+
+impl<T> slice_iter<T> : random_iter {
+    alias item = T;
+
+    @inline
+    pub fn option<T> next(self*) {
+        i64 i = self.cur;
+        if (i >= self.data.len) { return none(); }
+        unsafe {
+            T val = self.data.data[i];
+            self.cur = i +% 1;
+            return some(val);
+        }
+    }
+
+    @inline
+    pub fn option<T> prev(self*) {
+        i64 c = self.cur;
+        if (c <= 0) { return none(); }
+        unsafe {
+            i64 np = c -% 1;
+            self.cur = np;
+            return some(self.data.data[np]);
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.data.len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<T> at(self, i64 index) {
+        if (index < 0 || index >= self.data.len) { return none(); }
+        unsafe { return some(self.data.data[index]); }
+    }
+
+    @inline
+    pub fn i64 remaining(self) {
+        if (self.cur >= self.data.len) { return 0; }
+        return self.data.len -% self.cur;
+    }
+}
+
+impl<T> slice_iter<T> {
+    @inline
+    pub fn option<ref<T>> next_ref(self*) from(self) {
+        if (self.cur >= self.data.len) { return none(); }
+        unsafe {
+            i64 i = self.cur;
+            self.cur = i +% 1;
+            return some(read_ref(self.data.data[i]));
+        }
+    }
+
+    @inline
+    pub fn option<ref<T>> prev_ref(self*) from(self) {
+        if (self.cur <= 0) { return none(); }
+        unsafe {
+            i64 np = self.cur -% 1;
+            self.cur = np;
+            return some(read_ref(self.data.data[np]));
+        }
+    }
+
+    @inline
+    pub fn option<ref<T>> at_ref(self, i64 index) from(self) {
+        if (index < 0 || index >= self.data.len) { return none(); }
+        unsafe { return some(read_ref(self.data.data[index])); }
+    }
+
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.data.len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<T> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<T> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.data.len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.data.len; }
+
+    @inline
+    pub fn iter_hint size_hint(self) {
+        i64 r = self.remaining();
+        return iter_hint{min: r, max: some(r)};
+    }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.data.len; }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<T> nth(self*, i64 k) {
+        i64 c = self.cur;
+        if (k < 0 || c >= self.data.len || k >= self.data.len -% c) { return none(); }
+        i64 idx = c +% k;
+        unsafe {
+            T val = self.data.data[idx];
+            self.cur = idx +% 1;
+            return some(val);
+        }
+    }
+
+    @inline
+    pub fn option<T> first(self) { return self.at(0); }
+
+    @inline
+    pub fn option<T> last(self) {
+        if (self.data.len == 0) { return none(); }
+        return self.at(self.data.len -% 1);
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn []T as_slice(self) from(self) { return self.data[self.cur..]; }
+
+    // Collapsing skip/take directly onto []T keeps chained slice pipelines flat and zero-overhead.
+    @inline
+    pub fn slice_iter<T> skip(self, i64 n) from(self) {
+        i64 rem = self.remaining();
+        i64 adv = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        i64 start = self.cur +% adv;
+        return slice_iter<T>{data: self.data[start..], cur: 0};
+    }
+
+    @inline
+    pub fn slice_iter<T> take(self, i64 n) from(self) {
+        i64 rem = self.remaining();
+        i64 keep = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        i64 end = self.cur +% keep;
+        return slice_iter<T>{data: self.data[self.cur..end], cur: 0};
+    }
+
+    @inline
+    pub fn stride_iter<T> step_by(self, i64 step) from(self) {
+        if (step <= 0) { iter_trap_non_positive_step(); }
+        return stride_iter<T>{data: self.data[self.cur.. step step], cur: 0};
+    }
+
+    @inline
+    pub fn rev_iter<slice_iter<T>> rev(self) from(self) {
+        return iter_rev(self);
+    }
+
+    @inline
+    pub fn enumerate_iter<slice_iter<T>> enumerate(self) from(self) {
+        return iter_enumerate(self);
+    }
+
+    @inline
+    pub fn chunks_iter<T> chunks(self, i64 size) from(self) {
+        return iter_chunks(self.data[self.cur..], size);
+    }
+
+    @inline
+    pub fn windows_iter<T> windows(self, i64 width) from(self) {
+        return iter_windows(self.data[self.cur..], width);
+    }
+
+    @inline
+    pub fn option<vec<T>> try_collect_vec(self) {
+        i64 n = self.remaining();
+        vec<T> out = std.vec.new();
+        if (n > 0 && !out.try_reserve(n)) { return none(); }
+        for (i64 i = self.cur; i < self.data.len; i = i +% 1) {
+            unsafe { out.push(self.data.data[i]); }
+        }
+        return some(move(out));
+    }
+
+    @inline
+    pub fn vec<T> collect_vec(self) {
+        i64 n = self.remaining();
+        vec<T> out = std.vec.new();
+        if (n > 0) { out.reserve(n); }
+        for (i64 i = self.cur; i < self.data.len; i = i +% 1) {
+            unsafe { out.push(self.data.data[i]); }
+        }
+        return move(out);
+    }
+}
+
+@inline
+pub fn<T> slice_iter<T> iter_slice([]T data) from(data) {
+    return slice_iter<T>{data: data, cur: 0};
+}
+
+@inline
+pub fn<T> slice_iter<T> iter_vec(vec<T> values) from(values) {
+    return slice_iter<T>{data: read_view(values), cur: 0};
+}
+
+// ---- Random-access zero-copy reference slice iterator (works for unique / non-Copy T) ----
+
+impl<T> slice_ref_iter<T> : random_iter {
+    alias item = ref<T>;
+
+    @inline
+    pub fn option<ref<T>> next(self*) from(self) {
+        i64 i = self.cur;
+        if (i >= self.data.len) { return none(); }
+        self.cur = i +% 1;
+        return some(read_ref(self.data[i]));
+    }
+
+    @inline
+    pub fn option<ref<T>> prev(self*) from(self) {
+        i64 c = self.cur;
+        if (c <= 0) { return none(); }
+        i64 np = c -% 1;
+        self.cur = np;
+        return some(read_ref(self.data[np]));
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.data.len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<ref<T>> at(self, i64 index) from(self) {
+        if (index < 0 || index >= self.data.len) { return none(); }
+        return some(read_ref(self.data[index]));
+    }
+
+    @inline
+    pub fn i64 remaining(self) {
+        return self.cur >= self.data.len ? (i64)0 : self.data.len -% self.cur;
+    }
+}
+
+impl<T> slice_ref_iter<T> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.data.len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<ref<T>> peek(self) from(self) {
+        if (self.cur >= self.data.len) { return none(); }
+        return some(read_ref(self.data[self.cur]));
+    }
+
+    @inline
+    pub fn option<ref<T>> peek_prev(self) from(self) {
+        if (self.cur <= 0) { return none(); }
+        return some(read_ref(self.data[self.cur -% 1]));
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.data.len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.data.len; }
+
+    @inline
+    pub fn iter_hint size_hint(self) {
+        i64 r = self.cur >= self.data.len ? (i64)0 : self.data.len -% self.cur;
+        return iter_hint{min: r, max: some(r)};
+    }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.data.len; }
+
+    @inline
+    pub fn option<ref<T>> nth(self*, i64 k) from(self) {
+        i64 c = self.cur;
+        if (k < 0 || c >= self.data.len || k >= self.data.len -% c) { return none(); }
+        i64 idx = c +% k;
+        self.cur = idx +% 1;
+        return some(read_ref(self.data[idx]));
+    }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<ref<T>> first(self) from(self) {
+        if (self.data.len == 0) { return none(); }
+        return some(read_ref(self.data[0]));
+    }
+
+    @inline
+    pub fn option<ref<T>> last(self) from(self) {
+        if (self.data.len == 0) { return none(); }
+        return some(read_ref(self.data[self.data.len -% 1]));
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        return self.cur >= self.data.len ? (i64)0 : self.data.len -% self.cur;
+    }
+
+    @inline
+    pub fn slice_ref_iter<T> skip(self, i64 n) from(self) {
+        i64 rem = self.remaining();
+        i64 s = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        return slice_ref_iter<T>{data: self.data[(self.cur +% s)..], cur: 0};
+    }
+
+    @inline
+    pub fn slice_ref_iter<T> take(self, i64 n) from(self) {
+        i64 rem = self.remaining();
+        i64 keep = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        i64 end = self.cur +% keep;
+        return slice_ref_iter<T>{data: self.data[self.cur..end], cur: 0};
+    }
+
+    @inline
+    pub fn step_iter<slice_ref_iter<T>> step_by(self, i64 step) from(self) {
+        return iter_step(self, step);
+    }
+
+    @inline
+    pub fn rev_iter<slice_ref_iter<T>> rev(self) from(self) {
+        return iter_rev(self);
+    }
+
+    @inline
+    pub fn enumerate_iter<slice_ref_iter<T>> enumerate(self) from(self) {
+        return iter_enumerate(self);
+    }
+}
+
+@inline
+pub fn<T> slice_ref_iter<T> iter_slice_ref([]T data) from(data) {
+    return slice_ref_iter<T>{data: data, cur: 0};
+}
+
+@inline
+pub fn<T> slice_ref_iter<T> iter_vec_ref(vec<T> values) from(values) {
+    return slice_ref_iter<T>{data: read_view(values), cur: 0};
+}
+
+// ---- Random-access strided slice iterator (borrows stride<T>) ----
+
+impl<T> stride_iter<T> : random_iter {
+    alias item = T;
+
+    @inline
+    pub fn option<T> next(self*) {
+        if (self.cur >= self.data.len) { return none(); }
+        i64 i = self.cur;
+        self.cur = i +% 1;
+        return some(self.data[i]);
+    }
+
+    @inline
+    pub fn option<T> prev(self*) {
+        if (self.cur <= 0) { return none(); }
+        i64 np = self.cur -% 1;
+        self.cur = np;
+        return some(self.data[np]);
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.data.len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<T> at(self, i64 index) {
+        if (index < 0 || index >= self.data.len) { return none(); }
+        return some(self.data[index]);
+    }
+
+    @inline
+    pub fn i64 remaining(self) {
+        if (self.cur >= self.data.len) { return 0; }
+        return self.data.len -% self.cur;
+    }
+}
+
+impl<T> stride_iter<T> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.data.len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<T> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<T> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.data.len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.data.len; }
+
+    @inline
+    pub fn iter_hint size_hint(self) {
+        i64 r = self.remaining();
+        return iter_hint{min: r, max: some(r)};
+    }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.data.len; }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<T> nth(self*, i64 k) {
+        i64 c = self.cur;
+        if (k < 0 || c >= self.data.len || k >= self.data.len -% c) { return none(); }
+        i64 idx = c +% k;
+        self.cur = idx +% 1;
+        return some(self.data[idx]);
+    }
+
+    @inline
+    pub fn option<T> first(self) { return self.at(0); }
+
+    @inline
+    pub fn option<T> last(self) {
+        if (self.data.len == 0) { return none(); }
+        return self.at(self.data.len -% 1);
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn skip_iter<stride_iter<T>> skip(self, i64 n) from(self) { return iter_skip(self, n); }
+
+    @inline
+    pub fn take_iter<stride_iter<T>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn step_iter<stride_iter<T>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn rev_iter<stride_iter<T>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn enumerate_iter<stride_iter<T>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<T> stride_iter<T> iter_stride(stride<T> data) from(data) {
+    return stride_iter<T>{data: data, cur: 0};
+}
+
+// ---- Random-access integer range iterator ----
+
+impl range_iter : random_iter {
+    alias item = i64;
+
+    @inline
+    pub fn option<i64> next(self*) {
+        if (self.cur >= self.count_len) { return none(); }
+        i64 i = self.cur;
+        self.cur = i +% 1;
+        return some(self.start +% (i *% self.step));
+    }
+
+    @inline
+    pub fn option<i64> prev(self*) {
+        if (self.cur <= 0) { return none(); }
+        i64 np = self.cur -% 1;
+        self.cur = np;
+        return some(self.start +% (np *% self.step));
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.count_len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<i64> at(self, i64 index) {
+        if (index < 0 || index >= self.count_len) { return none(); }
+        return some(self.start +% (index *% self.step));
+    }
+
+    @inline
+    pub fn i64 remaining(self) {
+        if (self.cur >= self.count_len) { return 0; }
+        return self.count_len -% self.cur;
+    }
+}
+
+impl range_iter {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<i64> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<i64> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn iter_hint size_hint(self) {
+        i64 r = self.remaining();
+        return iter_hint{min: r, max: some(r)};
+    }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.count_len; }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<i64> nth(self*, i64 k) {
+        i64 c = self.cur;
+        if (k < 0 || c >= self.count_len || k >= self.count_len -% c) { return none(); }
+        i64 idx = c +% k;
+        self.cur = idx +% 1;
+        return some(self.start +% (idx *% self.step));
+    }
+
+    @inline
+    pub fn option<i64> first(self) { return self.at(0); }
+
+    @inline
+    pub fn option<i64> last(self) {
+        if (self.count_len == 0) { return none(); }
+        return self.at(self.count_len -% 1);
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn i64 sum(self) {
+        i64 n = self.remaining();
+        if (n <= 0) { return 0; }
+        i64 first_v = self.start +% (self.cur *% self.step);
+        i64 last_v = self.start +% ((self.count_len -% 1) *% self.step);
+        i64 pair = first_v +% last_v;
+        if ((n & 1) == 0) {
+            return (n / 2) * pair;
+        }
+        if ((pair & 1) == 0) {
+            return n * (pair / 2);
+        }
+        i64 acc = 0;
+        for (i64 i = self.cur; i < self.count_len; i = i +% 1) {
+            acc = acc + (self.start +% (i *% self.step));
+        }
+        return acc;
+    }
+
+    @inline
+    pub fn option<i64> min(self) {
+        if (self.cur >= self.count_len) { return none(); }
+        i64 first_v = self.start +% (self.cur *% self.step);
+        i64 last_v = self.start +% ((self.count_len -% 1) *% self.step);
+        return some(first_v < last_v ? first_v : last_v);
+    }
+
+    @inline
+    pub fn option<i64> max(self) {
+        if (self.cur >= self.count_len) { return none(); }
+        i64 first_v = self.start +% (self.cur *% self.step);
+        i64 last_v = self.start +% ((self.count_len -% 1) *% self.step);
+        return some(first_v > last_v ? first_v : last_v);
+    }
+
+    @inline
+    pub fn range_iter skip(self, i64 n) {
+        i64 rem = self.remaining();
+        i64 adv = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        i64 ns = self.start +% ((self.cur +% adv) *% self.step);
+        return range_iter{start: ns, step: self.step, count_len: rem -% adv, cur: 0};
+    }
+
+    @inline
+    pub fn range_iter take(self, i64 n) {
+        i64 rem = self.remaining();
+        i64 keep = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        i64 ns = self.start +% (self.cur *% self.step);
+        return range_iter{start: ns, step: self.step, count_len: keep, cur: 0};
+    }
+
+    @inline
+    pub fn range_iter step_by(self, i64 k) {
+        if (k <= 0) { iter_trap_non_positive_step(); }
+        i64 rem = self.remaining();
+        i64 ns = self.start +% (self.cur *% self.step);
+        return range_iter{start: ns, step: self.step * k, count_len: iter_count_for_step(rem, k), cur: 0};
+    }
+
+    @inline
+    pub fn range_iter rev(self) {
+        i64 rem = self.remaining();
+        if (rem <= 0) { return range_iter{start: 0, step: 0 -% self.step, count_len: 0, cur: 0}; }
+        i64 last_v = self.start +% ((self.count_len -% 1) *% self.step);
+        return range_iter{start: last_v, step: 0 -% self.step, count_len: rem, cur: 0};
+    }
+
+    @inline
+    pub fn enumerate_iter<range_iter> enumerate(self) from(self) { return iter_enumerate(self); }
+
+    @inline
+    pub fn option<vec<i64>> try_collect_vec(self) {
+        i64 n = self.remaining();
+        vec<i64> out = std.vec.new();
+        if (n > 0 && !out.try_reserve(n)) { return none(); }
+        for (i64 i = self.cur; i < self.count_len; i = i +% 1) {
+            out.push(self.start +% (i *% self.step));
+        }
+        return some(move(out));
+    }
+
+    @inline
+    pub fn vec<i64> collect_vec(self) {
+        i64 n = self.remaining();
+        vec<i64> out = std.vec.new();
+        if (n > 0) { out.reserve(n); }
+        for (i64 i = self.cur; i < self.count_len; i = i +% 1) {
+            out.push(self.start +% (i *% self.step));
+        }
+        return move(out);
+    }
+}
+
+@inline
+pub fn range_iter iter_range(i64 start, i64 end) {
+    if (end <= start) { return range_iter{start: start, step: 1, count_len: 0, cur: 0}; }
+    u64 span = (u64)end -% (u64)start;
+    if (span > 9223372036854775807) { iter_trap_overflow(); }
+    return range_iter{start: start, step: 1, count_len: (i64)span, cur: 0};
+}
+
+@inline
+pub fn range_iter iter_range_inclusive(i64 start, i64 end) {
+    if (end < start) { return range_iter{start: start, step: 1, count_len: 0, cur: 0}; }
+    u64 span = (u64)end -% (u64)start;
+    if (span >= 9223372036854775807) { iter_trap_overflow(); }
+    return range_iter{start: start, step: 1, count_len: (i64)(span +% 1), cur: 0};
+}
+
+@inline
+pub fn range_iter iter_range_step(i64 start, i64 end, i64 step) {
+    if (step == 0) { iter_trap_non_positive_step(); }
+    if (step > 0) {
+        if (end <= start) { return range_iter{start: start, step: step, count_len: 0, cur: 0}; }
+        u64 span = (u64)end -% (u64)start;
+        u64 cnt = ((span -% 1) / (u64)step) +% 1;
+        if (cnt > 9223372036854775807) { iter_trap_overflow(); }
+        return range_iter{start: start, step: step, count_len: (i64)cnt, cur: 0};
+    }
+    if (end >= start) { return range_iter{start: start, step: step, count_len: 0, cur: 0}; }
+    if (step == -9223372036854775807 - 1) {
+        return range_iter{start: start, step: step, count_len: 1, cur: 0};
+    }
+    u64 mag = (u64)(0 -% step);
+    u64 span = (u64)start -% (u64)end;
+    u64 cnt = ((span -% 1) / mag) +% 1;
+    if (cnt > 9223372036854775807) { iter_trap_overflow(); }
+    return range_iter{start: start, step: step, count_len: (i64)cnt, cur: 0};
+}
+
+// ---- String byte iterator (random-access over u8) ----
+
+impl bytes_iter : random_iter {
+    alias item = u8;
+
+    @inline
+    pub fn option<u8> next(self*) {
+        i64 i = self.cur;
+        if (i >= self.data.len) { return none(); }
+        unsafe {
+            u8 b = self.data.data[i];
+            self.cur = i +% 1;
+            return some(b);
+        }
+    }
+
+    @inline
+    pub fn option<u8> prev(self*) {
+        i64 c = self.cur;
+        if (c <= 0) { return none(); }
+        unsafe {
+            i64 np = c -% 1;
+            self.cur = np;
+            return some(self.data.data[np]);
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.data.len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<u8> at(self, i64 index) {
+        if (index < 0 || index >= self.data.len) { return none(); }
+        unsafe { return some(self.data.data[index]); }
+    }
+
+    @inline
+    pub fn i64 remaining(self) {
+        if (self.cur >= self.data.len) { return 0; }
+        return self.data.len -% self.cur;
+    }
+}
+
+impl bytes_iter {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.data.len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<u8> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<u8> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.data.len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.data.len; }
+
+    @inline
+    pub fn iter_hint size_hint(self) {
+        i64 r = self.remaining();
+        return iter_hint{min: r, max: some(r)};
+    }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.data.len; }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<u8> nth(self*, i64 k) {
+        i64 c = self.cur;
+        if (k < 0 || c >= self.data.len || k >= self.data.len -% c) { return none(); }
+        i64 idx = c +% k;
+        unsafe {
+            u8 b = self.data.data[idx];
+            self.cur = idx +% 1;
+            return some(b);
+        }
+    }
+
+    @inline
+    pub fn option<u8> first(self) { return self.at(0); }
+
+    @inline
+    pub fn option<u8> last(self) {
+        if (self.data.len == 0) { return none(); }
+        return self.at(self.data.len -% 1);
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn bytes_iter skip(self, i64 n) from(self) {
+        i64 rem = self.remaining();
+        i64 adv = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        i64 start = self.cur +% adv;
+        return bytes_iter{data: self.data[start..], cur: 0};
+    }
+
+    @inline
+    pub fn bytes_iter take(self, i64 n) from(self) {
+        i64 rem = self.remaining();
+        i64 keep = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+        i64 end = self.cur +% keep;
+        return bytes_iter{data: self.data[self.cur..end], cur: 0};
+    }
+
+    @inline
+    pub fn rev_iter<bytes_iter> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn step_iter<bytes_iter> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn enumerate_iter<bytes_iter> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn bytes_iter iter_bytes(str text) from(text) {
+    return bytes_iter{data: text, cur: 0};
+}
+
+// ---- Bidirectional UTF-8 scalar iterator (yields u32 Unicode scalar; invalid bytes -> U+FFFD) ----
+
+fn bool utf8_is_cont(u8 b) { return (b & 192) == 128; }
+
+fn u32 utf8_decode_at(str data, i64 start, mut i64 width) {
+    i64 n = data.len;
+    unsafe {
+        u8 b0 = data.data[start];
+        if (b0 < 128) {
+            width = 1;
+            return (u32)b0;
+        }
+        if (b0 >= 194 && b0 <= 223 && start +% 1 < n) {
+            u8 b1 = data.data[start +% 1];
+            if (utf8_is_cont(b1)) {
+                width = 2;
+                return (((u32)(b0 & 31)) << 6) | (u32)(b1 & 63);
+            }
+        } else if (b0 >= 224 && b0 <= 239 && start +% 2 < n) {
+            u8 b1 = data.data[start +% 1];
+            u8 b2 = data.data[start +% 2];
+            if (utf8_is_cont(b1) && utf8_is_cont(b2)) {
+                u32 cp = (((u32)(b0 & 15)) << 12) | (((u32)(b1 & 63)) << 6) | (u32)(b2 & 63);
+                if (cp >= 2048 && !(cp >= 55296 && cp <= 57343)) {
+                    width = 3;
+                    return cp;
+                }
+            }
+        } else if (b0 >= 240 && b0 <= 244 && start +% 3 < n) {
+            u8 b1 = data.data[start +% 1];
+            u8 b2 = data.data[start +% 2];
+            u8 b3 = data.data[start +% 3];
+            if (utf8_is_cont(b1) && utf8_is_cont(b2) && utf8_is_cont(b3)) {
+                u32 cp = (((u32)(b0 & 7)) << 18) | (((u32)(b1 & 63)) << 12) |
+                         (((u32)(b2 & 63)) << 6) | (u32)(b3 & 63);
+                if (cp >= 65536 && cp <= 1114111) {
+                    width = 4;
+                    return cp;
+                }
+            }
+        }
+    }
+    width = 1;
+    return 65533;
+}
+
+impl chars_iter : bidi_iter {
+    alias item = u32;
+
+    @inline
+    pub fn option<u32> next(self*) {
+        if (self.cur >= self.data.len) { return none(); }
+        i64 w = 0;
+        u32 cp = utf8_decode_at(self.data, self.cur, mut w);
+        self.cur = self.cur +% w;
+        return some(cp);
+    }
+
+    @inline
+    pub fn option<u32> prev(self*) {
+        i64 c = self.cur;
+        if (c <= 0) { return none(); }
+        i64 back = 1;
+        unsafe {
+            while (back < 4 && c -% back > 0 && utf8_is_cont(self.data.data[c -% back])) {
+                back = back +% 1;
+            }
+            i64 start = c -% back;
+            i64 w = 0;
+            u32 cp = utf8_decode_at(self.data, start, mut w);
+            if (w == back) {
+                self.cur = start;
+                return some(cp);
+            }
+        }
+        self.cur = c -% 1;
+        return some(65533);
+    }
+}
+
+impl chars_iter {
+    @inline
+    pub fn option<u32> peek(self) {
+        if (self.cur >= self.data.len) { return none(); }
+        i64 w = 0;
+        return some(utf8_decode_at(self.data, self.cur, mut w));
+    }
+
+    @inline
+    pub fn option<u32> peek_prev(self) {
+        chars_iter tmp = self;
+        return tmp.prev();
+    }
+
+    @inline
+    pub fn i64 byte_pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 byte_len(self) { return self.data.len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.data.len; }
+
+    @inline
+    pub fn iter_hint size_hint(self) {
+        i64 rem_bytes = self.cur >= self.data.len ? (i64)0 : self.data.len -% self.cur;
+        i64 min_c = rem_bytes == 0 ? (i64)0 : ((rem_bytes -% 1) / 4) +% 1;
+        return iter_hint{min: min_c, max: some(rem_bytes)};
+    }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.data.len; }
+
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        for (i64 i = 0; i < k; i = i +% 1) {
+            match self.next() {
+                some(_) => {},
+                none => { return false; }
+            }
+        }
+        return true;
+    }
+
+    pub fn option<u32> nth(self*, i64 k) {
+        if (k < 0) { return none(); }
+        for (i64 i = 0; i < k; i = i +% 1) {
+            match self.next() {
+                some(_) => {},
+                none => { return none(); }
+            }
+        }
+        return self.next();
+    }
+
+    pub fn i64 count(self) {
+        chars_iter tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
+
+    pub fn option<u32> first(self) {
+        chars_iter tmp = chars_iter{data: self.data, cur: 0};
+        return tmp.next();
+    }
+
+    pub fn option<u32> last(self) {
+        chars_iter tmp = chars_iter{data: self.data, cur: self.data.len};
+        return tmp.prev();
+    }
+
+    @inline
+    pub fn rev_bidi_iter<chars_iter> rev(self) from(self) { return iter_rev_bidi(self); }
+
+    @inline
+    pub fn take_iter<chars_iter> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn enumerate_iter<chars_iter> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn chars_iter iter_chars(str text) from(text) {
+    return chars_iter{data: text, cur: 0};
+}
+
+// ---- Lazy composable adapters (zero heap allocation) ----
+
+impl<I> rev_iter<I> : bidi_iter {
+    alias item = I::item;
+
+    @inline
+    pub fn option<I::item> next(self*) { return self.inner.prev(); }
+
+    @inline
+    pub fn option<I::item> prev(self*) { return self.inner.next(); }
+}
+
+impl<I> rev_iter<I> {
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        if (offset == -9223372036854775807 - 1) { return false; }
+        return self.inner.jump(0 -% offset);
+    }
+
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        i64 total = self.inner.len();
+        if (index < 0 || index > total) { return false; }
+        return self.inner.seek(total -% index);
+    }
+
+    @inline
+    pub fn option<I::item> at(self, i64 index) {
+        i64 total = self.inner.len();
+        if (index < 0 || index >= total) { return none(); }
+        return self.inner.at((total -% 1) -% index);
+    }
+
+    @inline
+    pub fn option<I::item> peek(self) { return self.inner.peek_prev(); }
+
+    @inline
+    pub fn option<I::item> peek_prev(self) { return self.inner.peek(); }
+
+    @inline
+    pub fn i64 pos(self) { return self.inner.remaining(); }
+
+    @inline
+    pub fn i64 len(self) { return self.inner.len(); }
+
+    @inline
+    pub fn i64 remaining(self) { return self.inner.pos(); }
+
+    @inline
+    pub fn bool is_empty(self) { return self.inner.pos() <= 0; }
+
+    @inline
+    pub fn void reset(self*) { self.inner.to_end(); }
+
+    @inline
+    pub fn void to_end(self*) { self.inner.reset(); }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<I::item> nth(self*, i64 k) {
+        i64 rem = self.inner.pos();
+        if (k < 0 || k >= rem) { return none(); }
+        if (k > 0 && !self.jump(k)) { return none(); }
+        return self.inner.prev();
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn rev_iter<rev_iter<I>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn skip_iter<rev_iter<I>> skip(self, i64 n) from(self) { return iter_skip(self, n); }
+
+    @inline
+    pub fn take_iter<rev_iter<I>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn step_iter<rev_iter<I>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn enumerate_iter<rev_iter<I>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<I> rev_iter<I> iter_rev(I inner) from(inner) {
+    I copy = inner;
+    copy.to_end();
+    return rev_iter<I>{inner: move(copy)};
+}
+
+@inline
+pub fn<I> rev_iter<I> iter_rev_take(take I inner) from(inner) {
+    inner.to_end();
+    return rev_iter<I>{inner: move(inner)};
+}
+
+impl<I> rev_bidi_iter<I> : bidi_iter {
+    alias item = I::item;
+
+    @inline
+    pub fn option<I::item> next(self*) from(self) { return self.inner.prev(); }
+
+    @inline
+    pub fn option<I::item> prev(self*) from(self) { return self.inner.next(); }
+}
+
+impl<I> rev_bidi_iter<I> {
+    @inline
+    pub fn option<I::item> peek(self) from(self) { return self.inner.peek_prev(); }
+
+    @inline
+    pub fn option<I::item> peek_prev(self) from(self) { return self.inner.peek(); }
+
+    @inline
+    pub fn void reset(self*) { self.inner.to_end(); }
+
+    @inline
+    pub fn void to_end(self*) { self.inner.reset(); }
+}
+
+@inline
+pub fn<I> rev_bidi_iter<I> iter_rev_bidi(I inner) from(inner) {
+    I copy = inner;
+    copy.to_end();
+    return rev_bidi_iter<I>{inner: move(copy)};
+}
+
+@inline
+pub fn<I> rev_bidi_iter<I> iter_rev_bidi_take(take I inner) from(inner) {
+    inner.to_end();
+    return rev_bidi_iter<I>{inner: move(inner)};
+}
+
+impl<I> skip_iter<I> : random_iter {
+    alias item = I::item;
+
+    @inline
+    pub fn option<I::item> next(self*) {
+        if (self.cur >= self.count_len) { return none(); }
+        self.cur = self.cur +% 1;
+        return self.inner.next();
+    }
+
+    @inline
+    pub fn option<I::item> prev(self*) {
+        if (self.cur <= 0) { return none(); }
+        self.cur = self.cur -% 1;
+        return self.inner.prev();
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.count_len, offset, mut np)) { return false; }
+        if (!self.inner.jump(offset)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<I::item> at(self, i64 index) {
+        if (index < 0 || index >= self.count_len) { return none(); }
+        return self.inner.at(self.skip_n +% index);
+    }
+
+    @inline
+    pub fn i64 remaining(self) { return self.count_len -% self.cur; }
+}
+
+impl<I> skip_iter<I> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        if (!self.inner.seek(self.skip_n +% index)) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<I::item> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<I::item> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn void reset(self*) {
+        self.cur = 0;
+        self.inner.seek(self.skip_n);
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        self.cur = self.count_len;
+        self.inner.seek(self.skip_n +% self.count_len);
+    }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<I::item> nth(self*, i64 k) {
+        i64 rem = self.count_len -% self.cur;
+        if (k < 0 || k >= rem) { return none(); }
+        if (k > 0 && !self.jump(k)) { return none(); }
+        self.cur = self.cur +% 1;
+        return self.inner.next();
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn take_iter<skip_iter<I>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn step_iter<skip_iter<I>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn rev_iter<skip_iter<I>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn enumerate_iter<skip_iter<I>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<I> skip_iter<I> iter_skip(I inner, i64 n) from(inner) {
+    I copy = inner;
+    i64 base = copy.pos();
+    i64 rem = copy.remaining();
+    i64 adv = n <= 0 ? (i64)0 : (n >= rem ? rem : n);
+    copy.jump(adv);
+    return skip_iter<I>{inner: move(copy), skip_n: base +% adv, count_len: rem -% adv, cur: 0};
+}
+
+impl<I> take_iter<I> : iter {
+    alias item = I::item;
+
+    @inline
+    pub fn option<I::item> next(self*) {
+        if (self.taken >= self.limit) { return none(); }
+        match self.inner.next() {
+            some(v) => {
+                self.taken = self.taken +% 1;
+                return some(v);
+            },
+            none => { return none(); }
+        }
+    }
+}
+
+impl<I> take_iter<I> {
+    @inline
+    pub fn option<I::item> prev(self*) {
+        if (self.taken <= 0) { return none(); }
+        match self.inner.prev() {
+            some(v) => {
+                self.taken = self.taken -% 1;
+                return some(v);
+            },
+            none => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.taken, self.limit, offset, mut np)) { return false; }
+        if (!self.inner.jump(offset)) { return false; }
+        self.taken = np;
+        return true;
+    }
+
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.limit) { return false; }
+        if (!self.inner.seek(index)) { return false; }
+        self.taken = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<I::item> at(self, i64 index) {
+        if (index < 0 || index >= self.limit) { return none(); }
+        return self.inner.at(index);
+    }
+
+    @inline
+    pub fn option<I::item> peek(self) {
+        if (self.taken >= self.limit) { return none(); }
+        return self.inner.peek();
+    }
+
+    @inline
+    pub fn option<I::item> peek_prev(self) {
+        if (self.taken <= 0) { return none(); }
+        return self.inner.peek_prev();
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.taken; }
+
+    @inline
+    pub fn i64 len(self) { return self.limit; }
+
+    @inline
+    pub fn i64 remaining(self) { return self.limit -% self.taken; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.taken >= self.limit; }
+
+    @inline
+    pub fn void reset(self*) {
+        self.inner.reset();
+        self.taken = 0;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        i64 total = self.inner.len();
+        i64 tgt = self.limit < total ? self.limit : total;
+        self.inner.seek(tgt);
+        self.taken = tgt;
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn rev_iter<take_iter<I>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn step_iter<take_iter<I>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn enumerate_iter<take_iter<I>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<I> take_iter<I> iter_take(I inner, i64 n) from(inner) {
+    i64 lim = n <= 0 ? (i64)0 : n;
+    return take_iter<I>{inner: move(inner), limit: lim, taken: 0};
+}
+
+impl<I> step_iter<I> : random_iter {
+    alias item = I::item;
+
+    @inline
+    pub fn option<I::item> next(self*) {
+        if (self.cur >= self.count_len) { return none(); }
+        i64 idx = self.base +% (self.cur *% self.step);
+        self.cur = self.cur +% 1;
+        return self.inner.at(idx);
+    }
+
+    @inline
+    pub fn option<I::item> prev(self*) {
+        if (self.cur <= 0) { return none(); }
+        i64 np = self.cur -% 1;
+        self.cur = np;
+        return self.inner.at(self.base +% (np *% self.step));
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.count_len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<I::item> at(self, i64 index) {
+        if (index < 0 || index >= self.count_len) { return none(); }
+        return self.inner.at(self.base +% (index *% self.step));
+    }
+
+    @inline
+    pub fn i64 remaining(self) { return self.count_len -% self.cur; }
+}
+
+impl<I> step_iter<I> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<I::item> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<I::item> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.count_len; }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<I::item> nth(self*, i64 k) {
+        i64 c = self.cur;
+        if (k < 0 || c >= self.count_len || k >= self.count_len -% c) { return none(); }
+        i64 idx = c +% k;
+        self.cur = idx +% 1;
+        return self.inner.at(self.base +% (idx *% self.step));
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn rev_iter<step_iter<I>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn skip_iter<step_iter<I>> skip(self, i64 n) from(self) { return iter_skip(self, n); }
+
+    @inline
+    pub fn take_iter<step_iter<I>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn enumerate_iter<step_iter<I>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<I> step_iter<I> iter_step(I inner, i64 step) from(inner) {
+    if (step <= 0) { iter_trap_non_positive_step(); }
+    i64 base = inner.pos();
+    i64 rem = inner.remaining();
+    return step_iter<I>{
+        inner: move(inner),
+        step: step,
+        base: base,
+        count_len: iter_count_for_step(rem, step),
+        cur: 0
+    };
+}
+
+impl<I> step_fwd_iter<I> : iter {
+    alias item = I::item;
+
+    @inline
+    pub fn option<I::item> next(self*) {
+        if (self.first) {
+            self.first = false;
+            return self.inner.next();
+        }
+        for (i64 i = 1; i < self.step; i = i +% 1) {
+            match self.inner.next() {
+                some(_) => {},
+                none => { return none(); }
+            }
+        }
+        return self.inner.next();
+    }
+}
+
+@inline
+pub fn<I> step_fwd_iter<I> iter_step_fwd(I inner, i64 step) from(inner) {
+    if (step <= 0) { iter_trap_non_positive_step(); }
+    return step_fwd_iter<I>{inner: move(inner), step: step, first: true};
+}
+
+impl<I> enumerate_iter<I> : iter {
+    alias item = (i64, I::item);
+
+    @inline
+    pub fn option<(i64, I::item)> next(self*) {
+        match self.inner.next() {
+            some(v) => {
+                i64 i = self.index;
+                self.index = i +% 1;
+                return some((i, v));
+            },
+            none => { return none(); }
+        }
+    }
+}
+
+impl<I> enumerate_iter<I> {
+    @inline
+    pub fn option<(i64, I::item)> prev(self*) {
+        match self.inner.prev() {
+            some(v) => {
+                i64 i = self.index -% 1;
+                self.index = i;
+                return some((i, v));
+            },
+            none => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        if (!self.inner.jump(offset)) { return false; }
+        self.index = self.index +% offset;
+        return true;
+    }
+
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (!self.inner.seek(index)) { return false; }
+        self.index = index;
+        return true;
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.index; }
+
+    @inline
+    pub fn i64 len(self) { return self.inner.len(); }
+
+    @inline
+    pub fn i64 remaining(self) { return self.inner.remaining(); }
+
+    @inline
+    pub fn bool is_empty(self) { return self.inner.is_empty(); }
+
+    @inline
+    pub fn void reset(self*) {
+        self.inner.reset();
+        self.index = 0;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        self.inner.to_end();
+        self.index = self.inner.len();
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+}
+
+@inline
+pub fn<I> enumerate_iter<I> iter_enumerate(I inner) from(inner) {
+    return enumerate_iter<I>{inner: move(inner), index: 0};
+}
+
+impl<A, B> zip_iter<A, B> : iter {
+    alias item = (A::item, B::item);
+
+    @inline
+    pub fn option<(A::item, B::item)> next(self*) {
+        if (self.cur >= self.count_len) { return none(); }
+        match self.first.next() {
+            some(a) => {
+                match self.second.next() {
+                    some(b) => {
+                        self.cur = self.cur +% 1;
+                        return some((a, b));
+                    },
+                    none => { return none(); }
+                }
+            },
+            none => { return none(); }
+        }
+    }
+}
+
+impl<A, B> zip_iter<A, B> {
+    @inline
+    pub fn option<(A::item, B::item)> prev(self*) {
+        if (self.cur <= 0) { return none(); }
+        match self.first.prev() {
+            some(a) => {
+                match self.second.prev() {
+                    some(b) => {
+                        self.cur = self.cur -% 1;
+                        return some((a, b));
+                    },
+                    none => { return none(); }
+                }
+            },
+            none => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.count_len, offset, mut np)) { return false; }
+        if (!self.first.jump(offset)) { return false; }
+        if (!self.second.jump(offset)) {
+            self.first.jump(0 -% offset);
+            return false;
+        }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        return self.jump(index -% self.cur);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn i64 remaining(self) { return self.count_len -% self.cur; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn void reset(self*) {
+        self.first.reset();
+        self.second.reset();
+        self.cur = 0;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        self.jump(self.count_len -% self.cur);
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn rev_iter<zip_iter<A, B>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn skip_iter<zip_iter<A, B>> skip(self, i64 n) from(self) { return iter_skip(self, n); }
+
+    @inline
+    pub fn take_iter<zip_iter<A, B>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn step_iter<zip_iter<A, B>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn enumerate_iter<zip_iter<A, B>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<A, B> zip_iter<A, B> iter_zip(A first, B second) from(first, second) {
+    i64 la = first.remaining();
+    i64 lb = second.remaining();
+    if (la != lb) { iter_trap_mismatch_zip(); }
+    return zip_iter<A, B>{first: move(first), second: move(second), count_len: la, cur: 0};
+}
+
+@inline
+pub fn<A, B> zip_iter<A, B> iter_zip_shortest(A first, B second) from(first, second) {
+    i64 la = first.remaining();
+    i64 lb = second.remaining();
+    i64 n = la < lb ? la : lb;
+    return zip_iter<A, B>{first: move(first), second: move(second), count_len: n, cur: 0};
+}
+
+impl<A, B> chain_iter<A, B> : random_iter {
+    alias item = A::item;
+
+    @inline
+    pub fn option<A::item> next(self*) {
+        if (self.cur >= self.total_len) { return none(); }
+        if (self.cur < self.first_len) {
+            self.cur = self.cur +% 1;
+            return self.first.next();
+        }
+        self.cur = self.cur +% 1;
+        return self.second.next();
+    }
+
+    @inline
+    pub fn option<A::item> prev(self*) {
+        if (self.cur <= 0) { return none(); }
+        self.cur = self.cur -% 1;
+        if (self.cur < self.first_len) {
+            return self.first.prev();
+        }
+        return self.second.prev();
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.total_len, offset, mut np)) { return false; }
+        if (np <= self.first_len) {
+            self.first.seek(self.first_base +% np);
+            self.second.seek(self.second_base);
+        } else {
+            self.first.seek(self.first_base +% self.first_len);
+            self.second.seek(self.second_base +% (np -% self.first_len));
+        }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn option<A::item> at(self, i64 index) {
+        if (index < 0 || index >= self.total_len) { return none(); }
+        if (index < self.first_len) { return self.first.at(self.first_base +% index); }
+        return self.second.at(self.second_base +% (index -% self.first_len));
+    }
+
+    @inline
+    pub fn i64 remaining(self) { return self.total_len -% self.cur; }
+}
+
+impl<A, B> chain_iter<A, B> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.total_len) { return false; }
+        return self.jump(index -% self.cur);
+    }
+
+    @inline
+    pub fn option<A::item> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<A::item> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.total_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.total_len; }
+
+    @inline
+    pub fn void reset(self*) {
+        self.first.seek(self.first_base);
+        self.second.seek(self.second_base);
+        self.cur = 0;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        self.first.seek(self.first_base +% self.first_len);
+        self.second.seek(self.second_base +% (self.total_len -% self.first_len));
+        self.cur = self.total_len;
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn rev_iter<chain_iter<A, B>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn skip_iter<chain_iter<A, B>> skip(self, i64 n) from(self) { return iter_skip(self, n); }
+
+    @inline
+    pub fn take_iter<chain_iter<A, B>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn step_iter<chain_iter<A, B>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn enumerate_iter<chain_iter<A, B>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<A, B> chain_iter<A, B> iter_chain(A first, B second) from(first, second) {
+    i64 fb = first.pos();
+    i64 fl = first.remaining();
+    i64 sb = second.pos();
+    i64 sl = second.remaining();
+    if (sl > 9223372036854775807 -% fl) { iter_trap_overflow(); }
+    return chain_iter<A, B>{
+        first: move(first),
+        second: move(second),
+        first_base: fb,
+        first_len: fl,
+        second_base: sb,
+        total_len: fl +% sl,
+        cur: 0
+    };
+}
+
+// ---- Chunks and Windows random-access slice iterators ----
+
+impl<T> chunks_iter<T> : random_iter {
+    alias item = []T;
+
+    @inline
+    pub fn option<[]T> at(self, i64 index) from(self) {
+        if (index < 0 || index >= self.count_len) { return none(); }
+        i64 start = index *% self.chunk_size;
+        i64 rem = self.data.len -% start;
+        i64 len = rem < self.chunk_size ? rem : self.chunk_size;
+        return some(self.data[start..(start +% len)]);
+    }
+
+    @inline
+    pub fn option<[]T> next(self*) from(self) {
+        i64 i = self.cur;
+        if (i >= self.count_len) { return none(); }
+        self.cur = i +% 1;
+        i64 start = i *% self.chunk_size;
+        i64 rem = self.data.len -% start;
+        i64 len = rem < self.chunk_size ? rem : self.chunk_size;
+        return some(self.data[start..(start +% len)]);
+    }
+
+    @inline
+    pub fn option<[]T> prev(self*) from(self) {
+        i64 c = self.cur;
+        if (c <= 0) { return none(); }
+        i64 np = c -% 1;
+        self.cur = np;
+        i64 start = np *% self.chunk_size;
+        i64 rem = self.data.len -% start;
+        i64 len = rem < self.chunk_size ? rem : self.chunk_size;
+        return some(self.data[start..(start +% len)]);
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.count_len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn i64 remaining(self) { return self.count_len -% self.cur; }
+}
+
+impl<T> chunks_iter<T> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.count_len; }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn option<[]T> peek(self) from(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<[]T> peek_prev(self) from(self) { return self.at(self.cur -% 1); }
+
+    @inline
+    pub fn rev_iter<chunks_iter<T>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn skip_iter<chunks_iter<T>> skip(self, i64 n) from(self) { return iter_skip(self, n); }
+
+    @inline
+    pub fn take_iter<chunks_iter<T>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn step_iter<chunks_iter<T>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn enumerate_iter<chunks_iter<T>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<T> chunks_iter<T> iter_chunks([]T data, i64 size) from(data) {
+    if (size <= 0) { iter_trap_non_positive_step(); }
+    return chunks_iter<T>{
+        data: data,
+        chunk_size: size,
+        count_len: iter_count_for_step(data.len, size),
+        cur: 0
+    };
+}
+
+impl<T> windows_iter<T> : random_iter {
+    alias item = []T;
+
+    @inline
+    pub fn option<[]T> at(self, i64 index) from(self) {
+        if (index < 0 || index >= self.count_len) { return none(); }
+        return some(self.data[index..(index +% self.width)]);
+    }
+
+    @inline
+    pub fn option<[]T> next(self*) from(self) {
+        i64 i = self.cur;
+        if (i >= self.count_len) { return none(); }
+        self.cur = i +% 1;
+        return some(self.data[i..(i +% self.width)]);
+    }
+
+    @inline
+    pub fn option<[]T> prev(self*) from(self) {
+        i64 c = self.cur;
+        if (c <= 0) { return none(); }
+        i64 np = c -% 1;
+        self.cur = np;
+        return some(self.data[np..(np +% self.width)]);
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 np = 0;
+        if (!iter_checked_pos(self.cur, self.count_len, offset, mut np)) { return false; }
+        self.cur = np;
+        return true;
+    }
+
+    @inline
+    pub fn i64 remaining(self) { return self.count_len -% self.cur; }
+}
+
+impl<T> windows_iter<T> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.count_len; }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
+
+    @inline
+    pub fn option<[]T> peek(self) from(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<[]T> peek_prev(self) from(self) { return self.at(self.cur -% 1); }
+
+    @inline
+    pub fn rev_iter<windows_iter<T>> rev(self) from(self) { return iter_rev(self); }
+
+    @inline
+    pub fn skip_iter<windows_iter<T>> skip(self, i64 n) from(self) { return iter_skip(self, n); }
+
+    @inline
+    pub fn take_iter<windows_iter<T>> take(self, i64 n) from(self) { return iter_take(self, n); }
+
+    @inline
+    pub fn step_iter<windows_iter<T>> step_by(self, i64 step) from(self) { return iter_step(self, step); }
+
+    @inline
+    pub fn enumerate_iter<windows_iter<T>> enumerate(self) from(self) { return iter_enumerate(self); }
+}
+
+@inline
+pub fn<T> windows_iter<T> iter_windows([]T data, i64 width) from(data) {
+    if (width <= 0) { iter_trap_non_positive_step(); }
+    i64 cnt = data.len >= width ? ((data.len -% width) +% 1) : 0;
+    return windows_iter<T>{
+        data: data,
+        width: width,
+        count_len: cnt,
+        cur: 0
+    };
+}
+
+// ---- Generic iterator consumers (work on any iterator implementing next()) ----
+
+@inline
+pub fn<I> i64 iter_count(mut I it) {
+    i64 n = 0;
+    while (true) {
+        match it.next() {
+            some(_) => { n = n +% 1; },
+            none => { break; }
+        }
+    }
+    return n;
+}
+
+@inline
+pub fn<I> i64 iter_sum_i64(mut I it) {
+    i64 acc = 0;
+    while (true) {
+        match it.next() {
+            some(v) => { acc = acc + (i64)v; },
+            none => { break; }
+        }
+    }
+    return acc;
+}
+
+@inline
+pub fn<I> u64 iter_sum_u64(mut I it) {
+    u64 acc = 0;
+    while (true) {
+        match it.next() {
+            some(v) => { acc = acc + (u64)v; },
+            none => { break; }
+        }
+    }
+    return acc;
+}
+
+@inline
+pub fn<I> f64 iter_sum_f64(mut I it) {
+    f64 acc = 0.0;
+    while (true) {
+        match it.next() {
+            some(v) => { acc = acc + (f64)v; },
+            none => { break; }
+        }
+    }
+    return acc;
+}
+
+@inline
+pub fn<I> option<I::item> iter_min(mut I it) from(it) {
+    match it.next() {
+        none => { return none(); },
+        some(first_v) => {
+            auto best = first_v;
+            while (true) {
+                match it.next() {
+                    some(v) => { if (v < best) { best = v; } },
+                    none => { break; }
+                }
+            }
+            return some(best);
+        }
+    }
+}
+
+@inline
+pub fn<I> option<I::item> iter_max(mut I it) from(it) {
+    match it.next() {
+        none => { return none(); },
+        some(first_v) => {
+            auto best = first_v;
+            while (true) {
+                match it.next() {
+                    some(v) => { if (v > best) { best = v; } },
+                    none => { break; }
+                }
+            }
+            return some(best);
+        }
+    }
+}
+
+@inline
+pub fn<I> option<I::item> iter_first(mut I it) from(it) {
+    return it.next();
+}
+
+@inline
+pub fn<I> option<I::item> iter_last(mut I it) from(it) {
+    match it.next() {
+        none => { return none(); },
+        some(first_v) => {
+            auto cur = first_v;
+            while (true) {
+                match it.next() {
+                    some(v) => { cur = v; },
+                    none => { break; }
+                }
+            }
+            return some(cur);
+        }
+    }
+}
+
+@inline
+pub fn<I> option<I::item> iter_nth(mut I it, i64 k) from(it) {
+    if (k < 0) { return none(); }
+    for (i64 i = 0; i < k; i = i +% 1) {
+        match it.next() {
+            some(_) => {},
+            none => { return none(); }
+        }
+    }
+    return it.next();
+}
+
+@inline
+pub fn<I> bool iter_advance_by(mut I it, i64 k) {
+    if (k < 0) { return false; }
+    for (i64 i = 0; i < k; i = i +% 1) {
+        match it.next() {
+            some(_) => {},
+            none => { return false; }
+        }
+    }
+    return true;
+}
+
+@inline
+pub fn<I> I iter_skip_fwd(I inner, i64 n) from(inner) {
+    I copy = inner;
+    if (n > 0) {
+        for (i64 i = 0; i < n; i = i +% 1) {
+            match copy.next() {
+                some(_) => {},
+                none => { break; }
+            }
+        }
+    }
+    return copy;
+}
+
+@inline
+pub fn<T, I> vec<T> iter_collect_vec(mut I it) {
+    vec<T> out = std.vec.new();
+    while (true) {
+        match it.next() {
+            some(v) => { out.push(v); },
+            none => { break; }
+        }
+    }
+    return move(out);
+}

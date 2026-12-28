@@ -3,6 +3,7 @@
 // Zero-copy slice key forwarding (`key.data`): handles arbitrary byte lengths up to UINT32_MAX
 // with zero stack staging cap and zero hidden heap copies.
 import collections.contracts;
+import std.iter;
 
 extern "c" fn u64 wky_kama_u64_map_estimate_bytes(u64 entries);
 extern "c" fn i32 wky_kama_u64_map_create(void* ctx, u64 initial_entries, u64 seed, void** out_map);
@@ -63,6 +64,60 @@ pub fn u64 map_u64_estimate_bytes(u64 entries) {
 pub unique struct map_u64 {
     pub u64 handle;
     pub u64 provider_id;
+}
+
+pub struct map_u64_iter {
+    ref<map_u64> src;
+    u64 handle;
+    u64 cur;
+}
+
+impl map_u64 {
+    @inline
+    pub fn map_u64_iter iter(self) from(self) {
+        return map_u64_iter{src: read_ref(self), handle: self.handle, cur: 0};
+    }
+}
+
+impl map_u64_iter : iter {
+    alias item = map_u64_entry;
+
+    @inline
+    pub fn option<map_u64_entry> next(self*) {
+        u64 c = self.cur;
+        u64 k = 0;
+        u64 v = 0;
+        unsafe {
+            i32 rc = wky_kama_u64_map_iter_next((void*)self.handle, &c, &k, &v);
+            self.cur = c;
+            if (rc != 0) { return none(); }
+            return some(map_u64_entry{key: k, val: v});
+        }
+    }
+}
+
+impl map_u64_iter {
+    @inline
+    pub fn option<map_u64_entry> peek(self) {
+        map_u64_iter tmp = self;
+        return tmp.next();
+    }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn i64 count(self) {
+        map_u64_iter tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
 }
 
 pub fn result<map_u64, map_err> map_u64_new(mut alloc_ctx ctx, u64 initial_entries, u64 seed) from(ctx) {

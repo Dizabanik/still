@@ -850,6 +850,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			// syntax goes through the same intrinsic or verified function path.
 			if (self_obj && method_name) {
 				const char *name = NULL;
+				int wrap_rev = 0;
 				Type *receiver = parser_deduce_node_type(p, self_obj);
 				if (receiver && receiver->kind == TYPE_REF) receiver = receiver->inner;
 				if (receiver && receiver->kind == TYPE_VEC) {
@@ -857,10 +858,15 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						{"push", "vec_push"}, {"pop", "std_vec_pop"}, {"get", "std_vec_get"},
 						{"view", "read_view"}, {"len", "vec_len"}, {"capacity", "vec_capacity"},
 						{"empty", "vec_empty"}, {"reserve", "vec_reserve"},
-						{"try_reserve", "vec_try_reserve"}
+						{"try_reserve", "vec_try_reserve"}, {"iter", "iter_vec"},
+						{"iter_ref", "iter_vec_ref"}
 					};
 					for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); ++i)
 						if (!strcmp(methods[i].method, method_name)) { name = methods[i].function; break; }
+					if (!name && !strcmp(method_name, "rev_iter")) {
+						name = "iter_vec";
+						wrap_rev = 1;
+					}
 					if (!name && (!strcmp(method_name, "try_drain") || !strcmp(method_name, "try_splice") ||
 					              !strcmp(method_name, "try_insert") || !strcmp(method_name, "try_extend"))) {
 						Type *len_t = arena_alloc(p->arena, sizeof(*len_t));
@@ -878,7 +884,80 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						self_obj->next = head;
 						head = self_obj;
 					}
-				} else if (receiver && receiver->kind == TYPE_SIMD) {
+				} else if (receiver && receiver->kind == TYPE_SLICE) {
+					if (!strcmp(method_name, "iter") && !head) name = "iter_slice";
+					else if (!strcmp(method_name, "iter_ref") && !head) name = "iter_slice_ref";
+					else if (!strcmp(method_name, "rev_iter") && !head) { name = "iter_slice"; wrap_rev = 1; }
+					else if (!strcmp(method_name, "bytes") && !head &&
+					         (receiver->is_text || (receiver->inner && receiver->inner->kind == TYPE_U8)))
+						name = "iter_bytes";
+					else if (!strcmp(method_name, "chars") && !head && receiver->is_text)
+						name = "iter_chars";
+					if (name) {
+						self_obj->next = head;
+						head = self_obj;
+					}
+				} else if (receiver && receiver->kind == TYPE_STRIDE) {
+					if (!strcmp(method_name, "iter") && !head) name = "iter_stride";
+					else if (!strcmp(method_name, "rev_iter") && !head) { name = "iter_stride"; wrap_rev = 1; }
+					if (name) {
+						self_obj->next = head;
+						head = self_obj;
+					}
+				} else if (receiver && receiver->kind == TYPE_ARRAY) {
+					if (!strcmp(method_name, "iter") && !head) name = "iter_slice";
+					else if (!strcmp(method_name, "iter_ref") && !head) name = "iter_slice_ref";
+					else if (!strcmp(method_name, "rev_iter") && !head) { name = "iter_slice"; wrap_rev = 1; }
+					if (name) {
+						ASTNode *sl = arena_alloc(p->arena, sizeof(*sl));
+						sl->type = NODE_SLICE_INDEX;
+						sl->line = self_obj->line;
+						sl->data.slice_index.object = self_obj;
+						Type *st = arena_alloc(p->arena, sizeof(*st));
+						st->kind = TYPE_SLICE;
+						st->inner = receiver->inner;
+						sl->data_type = st;
+						sl->next = head;
+						head = sl;
+					}
+				} else if (receiver && receiver->kind == TYPE_STRUCT && receiver->name) {
+					int expl_n = 0;
+					for (ASTNode *a = head; a; a = a->next) expl_n++;
+					if (!parser_struct_has_method(p, receiver->name, method_name, expl_n + 1)) {
+						int needs_iter = 0;
+						Type *item_t = parser_iter_item_type(p, receiver, &needs_iter);
+						if (item_t && !needs_iter) {
+							if (!strcmp(method_name, "zip") && expl_n == 1) name = "iter_zip";
+							else if (!strcmp(method_name, "zip_shortest") && expl_n == 1) name = "iter_zip_shortest";
+							else if (!strcmp(method_name, "chain") && expl_n == 1) name = "iter_chain";
+							else if (!strcmp(method_name, "skip") && expl_n == 1) name = "iter_skip_fwd";
+							else if (!strcmp(method_name, "step_by") && expl_n == 1) name = "iter_step_fwd";
+							else if (!strcmp(method_name, "count") && expl_n == 0) name = "iter_count";
+							else if (!strcmp(method_name, "min") && expl_n == 0) name = "iter_min";
+							else if (!strcmp(method_name, "max") && expl_n == 0) name = "iter_max";
+							else if (!strcmp(method_name, "first") && expl_n == 0) name = "iter_first";
+							else if (!strcmp(method_name, "last") && expl_n == 0) name = "iter_last";
+							else if (!strcmp(method_name, "nth") && expl_n == 1) name = "iter_nth";
+							else if (!strcmp(method_name, "advance_by") && expl_n == 1) name = "iter_advance_by";
+							else if (!strcmp(method_name, "collect_vec") && expl_n == 0) name = "iter_collect_vec";
+							else if (!strcmp(method_name, "sum") && expl_n == 0) {
+								if (item_t->kind == TYPE_F32 || item_t->kind == TYPE_F64 ||
+								    item_t->kind == TYPE_F16 || item_t->kind == TYPE_BF16)
+									name = "iter_sum_f64";
+								else if (item_t->kind == TYPE_U8 || item_t->kind == TYPE_U16 ||
+								         item_t->kind == TYPE_U32 || item_t->kind == TYPE_U64)
+									name = "iter_sum_u64";
+								else
+									name = "iter_sum_i64";
+							}
+							if (name) {
+								self_obj->next = head;
+								head = self_obj;
+							}
+						}
+					}
+				}
+				if (!name && receiver && receiver->kind == TYPE_SIMD) {
 					if (!strcmp(method_name, "sum")) name = "simd_sum";
 					else if (!strcmp(method_name, "max")) name = "simd_max";
 					else if (!strcmp(method_name, "min")) name = "simd_min";
@@ -961,9 +1040,39 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					callee->data.var_ref.name = arena_strdup(p->arena, name);
 					call->data.call.callee = callee;
 					call->data.call.args = head;
+					if (!strncmp(name, "iter_", 5)) {
+						int iter_fn_known = parser_fn_sig_known(p, name);
+						for (int gi = 0; gi < p->generic_function_count && !iter_fn_known; ++gi) {
+							if (p->generic_functions[gi]->data.func.name &&
+							    !strcmp(p->generic_functions[gi]->data.func.name, name))
+								iter_fn_known = 1;
+						}
+						if (!iter_fn_known) {
+							parser_report_error_code(p, STILL_E_TYPE,
+								"'.%s()' requires 'import std.iter;'", method_name);
+							expr = call;
+							continue;
+						}
+					}
 					parser_specialize_call(p, call);
 					if (!call->data_type) call->data_type = parser_deduce_node_type(p, call);
-					expr = call;
+					if (wrap_rev && !p->had_error) {
+						ASTNode *rcall = arena_alloc(p->arena, sizeof(*rcall));
+						rcall->type = NODE_CALL;
+						rcall->line = expr->line;
+						ASTNode *rcallee = arena_alloc(p->arena, sizeof(*rcallee));
+						rcallee->type = NODE_VAR_REF;
+						rcallee->line = expr->line;
+						rcallee->module_name = expr->module_name;
+						rcallee->data.var_ref.name = "iter_rev";
+						rcall->data.call.callee = rcallee;
+						rcall->data.call.args = call;
+						parser_specialize_call(p, rcall);
+						if (!rcall->data_type) rcall->data_type = parser_deduce_node_type(p, rcall);
+						expr = rcall;
+					} else {
+						expr = call;
+					}
 					continue;
 				}
 			}
@@ -972,7 +1081,13 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                 expr = call;
                 continue;
             }
-            Type *callee_type = parser_deduce_node_type(p,expr);
+            int known_struct_method = 0;
+            if (is_method_call && struct_name && method_name) {
+                parser_require_impls(p, struct_name);
+                char *mm_check = parser_qualified_name(p, struct_name, "__", method_name);
+                if (parser_fn_sig_known(p, mm_check)) known_struct_method = 1;
+            }
+            Type *callee_type = known_struct_method ? NULL : parser_deduce_node_type(p, expr);
             if (expr->type == NODE_VAR_REF && parser_is_model_name(p, expr->data.var_ref.name) &&
                 !parser_find_decl(p, expr->data.var_ref.name)) {
                 char *ctor = parser_qualified_name(p, expr->data.var_ref.name, "__", "new");

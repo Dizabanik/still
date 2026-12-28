@@ -426,6 +426,124 @@ LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
     return mod;
 }
 
+static LLVMValueRef extract_incoming_field(LLVMBuilderRef b, LLVMBasicBlockRef inc_bb,
+                                           LLVMValueRef val, unsigned idx, int *ok) {
+    LLVMValueRef cur = val;
+    for (int depth = 0; depth < 8; ++depth) {
+        if (LLVMIsConstant(cur)) {
+            LLVMValueRef elem = LLVMGetAggregateElement(cur, idx);
+            if (elem) return elem;
+            break;
+        }
+        if (LLVMIsAInsertValueInst(cur) && LLVMGetNumIndices(cur) == 1) {
+            const unsigned *inds = LLVMGetIndices(cur);
+            if (inds[0] == idx) return LLVMGetOperand(cur, 1);
+            cur = LLVMGetOperand(cur, 0);
+            continue;
+        }
+        break;
+    }
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(inc_bb);
+    if (!term) { *ok = 0; return NULL; }
+    LLVMPositionBuilderBefore(b, term);
+    return LLVMBuildExtractValue(b, val, idx, idx == 0 ? "opt_f0" : "opt_f1");
+}
+
+static int wky_llvm_scalarize_option_phis(LLVMModuleRef mod) {
+    int total_changed = 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(mod));
+    for (int pass = 0; pass < 4; ++pass) {
+        int changed = 0;
+        for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn)) {
+            if (!LLVMCountBasicBlocks(fn)) continue;
+            for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+                for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; ) {
+                    LLVMValueRef next = LLVMGetNextInstruction(inst);
+                    if (!LLVMIsAPHINode(inst)) break;
+                    LLVMTypeRef ty = LLVMTypeOf(inst);
+                    if (LLVMGetTypeKind(ty) != LLVMStructTypeKind ||
+                        LLVMIsOpaqueStruct(ty) ||
+                        LLVMIsPackedStruct(ty) ||
+                        LLVMCountStructElementTypes(ty) != 2) {
+                        inst = next;
+                        continue;
+                    }
+                    unsigned n_inc = LLVMCountIncoming(inst);
+                    if (n_inc == 0) { inst = next; continue; }
+                    LLVMTypeRef f0_ty = LLVMStructGetTypeAtIndex(ty, 0);
+                    LLVMTypeRef f1_ty = LLVMStructGetTypeAtIndex(ty, 1);
+                    if (LLVMGetTypeKind(f0_ty) == LLVMVoidTypeKind ||
+                        LLVMGetTypeKind(f1_ty) == LLVMVoidTypeKind) {
+                        inst = next;
+                        continue;
+                    }
+                    int all_ev = 1;
+                    int has_f0 = 0, has_f1 = 0;
+                    for (LLVMUseRef u = LLVMGetFirstUse(inst); u; u = LLVMGetNextUse(u)) {
+                        LLVMValueRef user = LLVMGetUser(u);
+                        if (!LLVMIsAExtractValueInst(user) || LLVMGetNumIndices(user) != 1) {
+                            all_ev = 0;
+                            break;
+                        }
+                        const unsigned *inds = LLVMGetIndices(user);
+                        if (inds[0] == 0) has_f0 = 1;
+                        else if (inds[0] == 1) has_f1 = 1;
+                        else { all_ev = 0; break; }
+                    }
+                    if (!all_ev) { inst = next; continue; }
+                    if (!has_f0 && !has_f1) {
+                        LLVMInstructionEraseFromParent(inst);
+                        changed = 1;
+                        inst = next;
+                        continue;
+                    }
+                    int ok = 1;
+                    LLVMValueRef *v0 = has_f0 ? (LLVMValueRef *)malloc(sizeof(LLVMValueRef) * n_inc) : NULL;
+                    LLVMValueRef *v1 = has_f1 ? (LLVMValueRef *)malloc(sizeof(LLVMValueRef) * n_inc) : NULL;
+                    LLVMBasicBlockRef *bbs = (LLVMBasicBlockRef *)malloc(sizeof(LLVMBasicBlockRef) * n_inc);
+                    if ((has_f0 && !v0) || (has_f1 && !v1) || !bbs) {
+                        free(v0); free(v1); free(bbs);
+                        continue;
+                    }
+                    for (unsigned k = 0; k < n_inc && ok; ++k) {
+                        bbs[k] = LLVMGetIncomingBlock(inst, k);
+                        LLVMValueRef iv = LLVMGetIncomingValue(inst, k);
+                        if (!bbs[k] || !LLVMGetBasicBlockTerminator(bbs[k])) { ok = 0; break; }
+                        if (has_f0) v0[k] = extract_incoming_field(b, bbs[k], iv, 0, &ok);
+                        if (has_f1 && ok) v1[k] = extract_incoming_field(b, bbs[k], iv, 1, &ok);
+                    }
+                    if (!ok) {
+                        free(v0); free(v1); free(bbs);
+                        inst = next;
+                        continue;
+                    }
+                    LLVMPositionBuilderBefore(b, inst);
+                    LLVMValueRef p0 = has_f0 ? LLVMBuildPhi(b, f0_ty, "opt_phi0") : NULL;
+                    LLVMValueRef p1 = has_f1 ? LLVMBuildPhi(b, f1_ty, "opt_phi1") : NULL;
+                    if (p0) LLVMAddIncoming(p0, v0, bbs, n_inc);
+                    if (p1) LLVMAddIncoming(p1, v1, bbs, n_inc);
+                    free(v0); free(v1); free(bbs);
+                    for (LLVMUseRef u = LLVMGetFirstUse(inst); u; ) {
+                        LLVMValueRef user = LLVMGetUser(u);
+                        LLVMUseRef unext = LLVMGetNextUse(u);
+                        const unsigned *inds = LLVMGetIndices(user);
+                        LLVMReplaceAllUsesWith(user, inds[0] == 0 ? p0 : p1);
+                        LLVMInstructionEraseFromParent(user);
+                        u = unext;
+                    }
+                    LLVMInstructionEraseFromParent(inst);
+                    changed = 1;
+                    total_changed = 1;
+                    inst = next;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    LLVMDisposeBuilder(b);
+    return total_changed;
+}
+
 int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
                               const char *ir_path, const char *obj_path,
                               char *err_buf, size_t err_cap) {
@@ -447,10 +565,19 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
         target, triple, "generic", wky_llvm_features_for_simd(triple, wky_get_simd_target_feature()),
         cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
     if (opt_level > 0 && !getenv("STILL_NO_OPT")) {
-        const char *pipe = opt_level == 1 ? "default<O1>" :
-                           opt_level == 2 ? "default<O2>" : "default<O3>";
         LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
-        LLVMErrorRef err = LLVMRunPasses(mod, pipe, tm, opts);
+        LLVMErrorRef err = NULL;
+        if (opt_level >= 2) {
+            err = LLVMRunPasses(mod, "default<O2>", tm, opts);
+            if (!err && wky_llvm_scalarize_option_phis(mod)) {
+                const char *pipe2 = opt_level == 2
+                    ? "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa),default<O2>"
+                    : "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa),default<O3>";
+                err = LLVMRunPasses(mod, pipe2, tm, opts);
+            }
+        } else {
+            err = LLVMRunPasses(mod, "default<O1>", tm, opts);
+        }
         LLVMDisposePassBuilderOptions(opts);
         if (err) {
             char *msg = LLVMGetErrorMessage(err);
@@ -580,6 +707,18 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
                 LLVMDisposeErrorMessage(msg);
                 ok = 0;
                 goto cleanup;
+            }
+            if (wky_llvm_scalarize_option_phis(mod)) {
+                LLVMPassBuilderOptionsRef sp_opts = LLVMCreatePassBuilderOptions();
+                LLVMErrorRef sp_err = LLVMRunPasses(mod, "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa)", tm, sp_opts);
+                LLVMDisposePassBuilderOptions(sp_opts);
+                if (sp_err) {
+                    char *msg = LLVMGetErrorMessage(sp_err);
+                    set_err(err_buf, err_cap, msg);
+                    LLVMDisposeErrorMessage(msg);
+                    ok = 0;
+                    goto cleanup;
+                }
             }
             wky_llvm_loop_version_module(mod);
             if (opt_level == 2) strcat(pipeline, "default<O2>");

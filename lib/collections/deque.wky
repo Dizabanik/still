@@ -4,6 +4,7 @@
 // failure on reserve/push preserves head, len, cap, and all existing elements.
 import alloc.allocator;
 import collections.contracts;
+import std.iter;
 
 extern "c" fn void* malloc(u64 size);
 extern "c" fn void free(void* ptr);
@@ -25,6 +26,145 @@ impl<T> deque<T> {
     pub fn deque<T> new_in(mut alloc_ctx ctx) from(ctx) {
         return deque<T>{ptr_addr: 0, head: 0, len: 0, cap: 0, provider_id: ctx.provider_id};
     }
+    @inline
+    pub fn deque_iter<T> iter(self) from(self) {
+        return deque_iter<T>{src: read_ref(self), cur: 0};
+    }
+}
+
+pub struct deque_iter<T> {
+    ref<deque<T>> src;
+    i64 cur;
+}
+
+impl<T> deque_iter<T> : random_iter {
+    alias item = T;
+
+    @inline
+    pub fn option<T> at(self, i64 index) {
+        i64 n = (i64)self.src.len;
+        if (index < 0 || index >= n || self.src.ptr_addr == 0 || self.src.cap == 0) { return none(); }
+        u64 slot = (self.src.head +% (u64)index) & (self.src.cap -% 1);
+        unsafe {
+            T* data = (T*)self.src.ptr_addr;
+            return some(data[slot]);
+        }
+    }
+
+    @inline
+    pub fn option<T> next(self*) {
+        i64 i = self.cur;
+        i64 n = (i64)self.src.len;
+        if (i >= n || self.src.ptr_addr == 0 || self.src.cap == 0) { return none(); }
+        u64 slot = (self.src.head +% (u64)i) & (self.src.cap -% 1);
+        self.cur = i +% 1;
+        unsafe {
+            T* data = (T*)self.src.ptr_addr;
+            return some(data[slot]);
+        }
+    }
+
+    @inline
+    pub fn option<T> prev(self*) {
+        i64 c = self.cur;
+        if (c <= 0 || self.src.ptr_addr == 0 || self.src.cap == 0) { return none(); }
+        i64 np = c -% 1;
+        u64 slot = (self.src.head +% (u64)np) & (self.src.cap -% 1);
+        self.cur = np;
+        unsafe {
+            T* data = (T*)self.src.ptr_addr;
+            return some(data[slot]);
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 c = self.cur;
+        i64 n = (i64)self.src.len;
+        if (offset >= 0) {
+            if (c > n || offset > n -% c) { return false; }
+            self.cur = c +% offset;
+            return true;
+        }
+        if (offset == -9223372036854775807 - 1) { return false; }
+        i64 back = 0 -% offset;
+        if (c < 0 || back > c) { return false; }
+        self.cur = c -% back;
+        return true;
+    }
+
+    @inline
+    pub fn i64 remaining(self) {
+        i64 n = (i64)self.src.len;
+        return self.cur >= n ? 0 : n -% self.cur;
+    }
+}
+
+impl<T> deque_iter<T> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        i64 n = (i64)self.src.len;
+        if (index < 0 || index > n) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<T> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<T> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return (i64)self.src.len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= (i64)self.src.len; }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = (i64)self.src.len; }
+
+    @inline
+    pub fn option<T> nth(self*, i64 k) {
+        i64 c = self.cur;
+        i64 n = (i64)self.src.len;
+        if (k < 0 || c >= n || k >= n -% c || self.src.ptr_addr == 0 || self.src.cap == 0) { return none(); }
+        i64 idx = c +% k;
+        u64 slot = (self.src.head +% (u64)idx) & (self.src.cap -% 1);
+        self.cur = idx +% 1;
+        unsafe {
+            T* data = (T*)self.src.ptr_addr;
+            return some(data[slot]);
+        }
+    }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<T> first(self) { return self.at(0); }
+
+    @inline
+    pub fn option<T> last(self) {
+        i64 n = (i64)self.src.len;
+        if (n == 0) { return none(); }
+        return self.at(n -% 1);
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
 }
 
 pub fn<T> result<i32, alloc_err> deque_reserve(

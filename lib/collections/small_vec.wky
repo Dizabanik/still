@@ -3,6 +3,7 @@
 // (isolated C++17 archive member; stores 128 bytes = 8 x 16B aligned slots inline inside the
 // pinned handle before spilling to alloc_ctx).
 import collections.contracts;
+import std.iter;
 
 extern "c" fn i32 wky_absl_small_vec_create(void* ctx, u64 elem_size, void** out_vec);
 extern "c" fn i32 wky_absl_small_vec_destroy(void* v, void* ctx);
@@ -15,10 +16,160 @@ extern "c" fn i32 wky_absl_small_vec_get(void* v, u64 idx, void* out_elem);
 extern "c" fn i32 wky_absl_small_vec_set(void* v, u64 idx, void* elem);
 extern "c" fn i32 wky_absl_small_vec_pop(void* v, void* out_elem);
 extern "c" fn void wky_absl_small_vec_clear(void* v);
+extern "c" fn void* wky_absl_small_vec_data(void* v);
+extern "c" fn u64 wky_absl_small_vec_stride(void* v);
 
 pub unique struct small_vec<T> {
     pub u64 handle;
     pub u64 provider_id;
+}
+
+pub struct small_vec_iter<T> {
+    ref<small_vec<T>> src;
+    u64 base_addr;
+    u64 stride_bytes;
+    i64 count_len;
+    i64 cur;
+}
+
+impl<T> small_vec<T> {
+    @inline
+    pub fn small_vec_iter<T> iter(self) from(self) {
+        unsafe {
+            u64 n = wky_absl_small_vec_len((void*)self.handle);
+            u64 d = (u64)wky_absl_small_vec_data((void*)self.handle);
+            u64 s = wky_absl_small_vec_stride((void*)self.handle);
+            return small_vec_iter<T>{
+                src: read_ref(self),
+                base_addr: d,
+                stride_bytes: s,
+                count_len: (i64)n,
+                cur: 0
+            };
+        }
+    }
+}
+
+impl<T> small_vec_iter<T> : random_iter {
+    alias item = T;
+
+    @inline
+    pub fn option<T> at(self, i64 index) {
+        if (index < 0 || index >= self.count_len || self.base_addr == 0) { return none(); }
+        unsafe {
+            u64 addr = self.base_addr +% ((u64)index *% self.stride_bytes);
+            T* p = (T*)addr;
+            return some(*p);
+        }
+    }
+
+    @inline
+    pub fn option<T> next(self*) {
+        i64 i = self.cur;
+        if (i >= self.count_len || self.base_addr == 0) { return none(); }
+        self.cur = i +% 1;
+        unsafe {
+            u64 addr = self.base_addr +% ((u64)i *% self.stride_bytes);
+            T* p = (T*)addr;
+            return some(*p);
+        }
+    }
+
+    @inline
+    pub fn option<T> prev(self*) {
+        i64 c = self.cur;
+        if (c <= 0 || self.base_addr == 0) { return none(); }
+        i64 np = c -% 1;
+        self.cur = np;
+        unsafe {
+            u64 addr = self.base_addr +% ((u64)np *% self.stride_bytes);
+            T* p = (T*)addr;
+            return some(*p);
+        }
+    }
+
+    @inline
+    pub fn bool jump(self*, i64 offset) {
+        i64 c = self.cur;
+        i64 n = self.count_len;
+        if (offset >= 0) {
+            if (c > n || offset > n -% c) { return false; }
+            self.cur = c +% offset;
+            return true;
+        }
+        if (offset == -9223372036854775807 - 1) { return false; }
+        i64 back = 0 -% offset;
+        if (c < 0 || back > c) { return false; }
+        self.cur = c -% back;
+        return true;
+    }
+
+    @inline
+    pub fn i64 remaining(self) { return self.cur >= self.count_len ? 0 : self.count_len -% self.cur; }
+}
+
+impl<T> small_vec_iter<T> {
+    @inline
+    pub fn bool seek(self*, i64 index) {
+        if (index < 0 || index > self.count_len) { return false; }
+        self.cur = index;
+        return true;
+    }
+
+    @inline
+    pub fn option<T> peek(self) { return self.at(self.cur); }
+
+    @inline
+    pub fn option<T> peek_prev(self) {
+        if (self.cur <= 0) { return none(); }
+        return self.at(self.cur -% 1);
+    }
+
+    @inline
+    pub fn i64 pos(self) { return self.cur; }
+
+    @inline
+    pub fn i64 len(self) { return self.count_len; }
+
+    @inline
+    pub fn bool is_empty(self) { return self.cur >= self.count_len; }
+
+    @inline
+    pub fn void reset(self*) { self.cur = 0; }
+
+    @inline
+    pub fn void to_end(self*) { self.cur = self.count_len; }
+
+    @inline
+    pub fn option<T> nth(self*, i64 k) {
+        i64 c = self.cur;
+        if (k < 0 || c >= self.count_len || k >= self.count_len -% c || self.base_addr == 0) { return none(); }
+        i64 idx = c +% k;
+        self.cur = idx +% 1;
+        unsafe {
+            u64 addr = self.base_addr +% ((u64)idx *% self.stride_bytes);
+            T* p = (T*)addr;
+            return some(*p);
+        }
+    }
+
+    @inline
+    pub fn bool advance_by(self*, i64 k) {
+        if (k < 0) { return false; }
+        return self.jump(k);
+    }
+
+    @inline
+    pub fn option<T> first(self) { return self.at(0); }
+
+    @inline
+    pub fn option<T> last(self) {
+        if (self.count_len == 0) { return none(); }
+        return self.at(self.count_len -% 1);
+    }
+
+    @inline
+    pub fn i64 count(self) { return self.remaining(); }
 }
 
 pub fn<T> result<small_vec<T>, map_err> small_vec_new(mut alloc_ctx ctx, T sample) from(ctx) {

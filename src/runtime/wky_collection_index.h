@@ -35,6 +35,8 @@ typedef struct {
     void (*destroy)(WkyCollectionIndex *);
     int32_t (*upsert)(WkyCollectionIndex *, WkyIndexKey, uint64_t, uint64_t *, int32_t *);
     int32_t (*pop)(WkyCollectionIndex *, WkyIndexKey, uint64_t *);
+    int32_t (*prev)(const WkyCollectionIndex *, WkyIndexCursor *, uint8_t *, uint64_t,
+                     uint64_t *, uint64_t *);
 } WkyIndexOps;
 
 struct WkyCollectionIndex {
@@ -65,7 +67,10 @@ int32_t wky_std_index_lower_bound(const WkyCollectionIndex *, int32_t, uint64_t,
                                   const uint8_t *, uint64_t, uint64_t *);
 int32_t wky_std_index_next(const WkyCollectionIndex *, uint64_t *, uint64_t *, uint64_t *,
                           int32_t *, int32_t *, uint8_t *, uint64_t, uint64_t *, uint64_t *);
+int32_t wky_std_index_prev(const WkyCollectionIndex *, uint64_t *, uint64_t *, uint64_t *,
+                          int32_t *, int32_t *, uint8_t *, uint64_t, uint64_t *, uint64_t *);
 void wky_std_index_destroy(WkyCollectionIndex *);
+int32_t wky_std_index_kind(const WkyCollectionIndex *);
 uint64_t wky_std_float_key(double);
 
 #ifdef __cplusplus

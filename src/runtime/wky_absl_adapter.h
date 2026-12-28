@@ -36,6 +36,12 @@ int32_t wky_absl_btree_map_lower_bound(const WkyAbslBtreeMap *map, uint64_t min_
                                        uint64_t *out_key, uint64_t *out_val);
 int32_t wky_absl_btree_map_iter_next(const WkyAbslBtreeMap *map, int32_t *io_started,
                                      uint64_t *io_last_key, uint64_t *out_key, uint64_t *out_val);
+int32_t wky_absl_btree_map_cursor_next(const WkyAbslBtreeMap *map, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key,
+                                       uint64_t *out_key, uint64_t *out_val);
+int32_t wky_absl_btree_map_cursor_prev(const WkyAbslBtreeMap *map, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key,
+                                       uint64_t *out_key, uint64_t *out_val);
 
 /* --- Ordered Set (u64) backed by absl::btree_set (wky_absl_btree_set.o) --- */
 int32_t wky_absl_btree_set_create(WkyColAllocCtx *ctx, WkyAbslBtreeSet **out_set);
@@ -48,6 +54,10 @@ int32_t wky_absl_btree_set_contains(const WkyAbslBtreeSet *st, uint64_t key);
 int32_t wky_absl_btree_set_delete(WkyAbslBtreeSet *st, WkyColAllocCtx *ctx, uint64_t key);
 int32_t wky_absl_btree_set_iter_next(const WkyAbslBtreeSet *st, int32_t *io_started,
                                      uint64_t *io_last_key, uint64_t *out_key);
+int32_t wky_absl_btree_set_cursor_next(const WkyAbslBtreeSet *st, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key, uint64_t *out_key);
+int32_t wky_absl_btree_set_cursor_prev(const WkyAbslBtreeSet *st, uint64_t *io_pos,
+                                       int32_t *io_started, uint64_t *io_key, uint64_t *out_key);
 
 /* --- SmallVec (inline 8 x 16B slots + spill) backed by absl::InlinedVector (wky_absl_inlined_vec.o) --- */
 int32_t wky_absl_small_vec_create(WkyColAllocCtx *ctx, uint64_t elem_size,

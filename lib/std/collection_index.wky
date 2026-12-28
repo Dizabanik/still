@@ -18,7 +18,11 @@ extern "c" fn i32 wky_std_index_lower_bound(void* index, i32 kind, u64 word, u8*
 extern "c" fn i32 wky_std_index_next(void* index, u64* position, u64* word, u64* len,
                                      i32* started, i32* kind, u8* bytes, u64 capacity,
                                      u64* needed, u64* slot);
+extern "c" fn i32 wky_std_index_prev(void* index, u64* position, u64* word, u64* len,
+                                     i32* started, i32* kind, u8* bytes, u64 capacity,
+                                     u64* needed, u64* slot);
 extern "c" fn void wky_std_index_destroy(void* index);
+extern "c" fn i32 wky_std_index_kind(void* index);
 
 pub enum collection_err {
     invalid_key,
@@ -48,6 +52,24 @@ impl collection_cursor {
         return collection_cursor{position: 0, word: 0, len: 0, started: 0, kind: 0, needed: 0};
     }
 
+    pub fn void reset(self*) {
+        self.position = 0;
+        self.word = 0;
+        self.len = 0;
+        self.started = 0;
+        self.kind = 0;
+        self.needed = 0;
+    }
+
+    pub fn void to_end(self*) {
+        self.position = 3;
+        self.word = 0;
+        self.len = 0;
+        self.started = 1;
+        self.kind = 0;
+        self.needed = 0;
+    }
+
     pub fn u64 word_key(self) { return self.word; }
     pub fn i64 signed_key(self) {
         if (self.word < 9223372036854775808) {
@@ -68,6 +90,8 @@ impl std_index {
     pub unsafe fn std_index adopt(void* handle) { return std_index{handle: (u64)handle}; }
 
     pub fn bool live(self) { return self.handle != 0; }
+    pub fn u64 raw_handle(self) { return self.handle; }
+    pub fn i32 kind(self) { unsafe { return wky_std_index_kind((void*)self.handle); } }
 
     @destroy fn void finish(self*) {
         unsafe { wky_std_index_destroy((void*)self.handle); }
@@ -155,6 +179,19 @@ impl std_index {
             return ok((i64)slot);
         }
     }
+
+    pub fn result<i64, collection_err> prev(self, mut collection_cursor cursor, mut []u8 scratch) {
+        u64 slot = 0;
+        u64 capacity = (u64)scratch.len;
+        unsafe {
+            i32 status = wky_std_index_prev((void*)self.handle, &cursor.position, &cursor.word,
+                                            &cursor.len, &cursor.started, &cursor.kind,
+                                            scratch.data, capacity, &cursor.needed, &slot);
+            if (status == 1) { return ok(-1); }
+            if (status != 0) { return err(std_index_error(status)); }
+            return ok((i64)slot);
+        }
+    }
 }
 
 pub struct std_map_slot<V> {
@@ -182,6 +219,10 @@ impl<V> std_map_values<V> {
     pub fn option<ref<V>> at(self, i64 slot) from(self) {
         if (slot < 0) { return none(); }
         return std_option_payload_ref(self.slots[slot].value);
+    }
+
+    pub fn []std_map_slot<V> slots_view(self) from(self) {
+        return read_view(self.slots);
     }
 
     pub fn result<bool, collection_err> insert(self*, mut std_index index, collection_key key, take V value)
@@ -233,4 +274,82 @@ pub fn<V> option<V> std_map_take(mut std_map_values<V> values, mut std_index ind
     values.free_head = slot;
     values.count -= 1;
     return move(values.slots[slot].value);
+}
+
+pub fn<V> option<ref<V>> std_map_slot_ref([]std_map_slot<V> slots, i64 slot) from(slots) {
+    if (slot < 0 || slot >= slots.len) { return none(); }
+    return std_option_payload_ref(slots[slot].value);
+}
+
+pub fn<V> bool std_map_slot_present([]std_map_slot<V> slots, i64 slot) {
+    if (slot < 0 || slot >= slots.len) { return false; }
+    match std_option_payload_ref(slots[slot].value) {
+        some(_) => { return true; },
+        none => { return false; }
+    }
+}
+
+pub unsafe fn i32 std_hash_word_handle_next_ptr(u64 handle, mut collection_cursor cursor, u64** out_val_ptr) {
+    return wky_std_hash_word_next_ptr((void*)handle, &cursor.position, &cursor.word,
+                                      &cursor.started, &cursor.kind, out_val_ptr);
+}
+
+pub fn result<i64, collection_err> std_index_handle_next(u64 handle, mut collection_cursor cursor, mut []u8 scratch) {
+    u64 slot = 0;
+    u64 capacity = (u64)scratch.len;
+    unsafe {
+        i32 status = wky_std_index_next((void*)handle, &cursor.position, &cursor.word,
+                                        &cursor.len, &cursor.started, &cursor.kind,
+                                        scratch.data, capacity, &cursor.needed, &slot);
+        if (status == 1) { return ok(-1); }
+        if (status != 0) { return err(std_index_error(status)); }
+        return ok((i64)slot);
+    }
+}
+
+pub fn result<i64, collection_err> std_index_handle_prev(u64 handle, mut collection_cursor cursor, mut []u8 scratch) {
+    u64 slot = 0;
+    u64 capacity = (u64)scratch.len;
+    unsafe {
+        i32 status = wky_std_index_prev((void*)handle, &cursor.position, &cursor.word,
+                                        &cursor.len, &cursor.started, &cursor.kind,
+                                        scratch.data, capacity, &cursor.needed, &slot);
+        if (status == 1) { return ok(-1); }
+        if (status != 0) { return err(std_index_error(status)); }
+        return ok((i64)slot);
+    }
+}
+
+pub fn i64 std_index_step_bytes_next(u64 handle, mut collection_cursor cur, mut vec<u8> scratch) {
+    mut []u8 view = mut_view(scratch);
+    match std_index_handle_next(handle, mut cur, mut view) {
+        ok(slot) => { return slot; },
+        err(e) => {
+            i64 need = cur.required_bytes();
+            if (need <= scratch.len) { return -1; }
+            while (scratch.len < need) { scratch.push((u8)0); }
+            mut []u8 view2 = mut_view(scratch);
+            match std_index_handle_next(handle, mut cur, mut view2) {
+                ok(slot2) => { return slot2; },
+                err(_) => { return -1; }
+            }
+        }
+    }
+}
+
+pub fn i64 std_index_step_bytes_prev(u64 handle, mut collection_cursor cur, mut vec<u8> scratch) {
+    mut []u8 view = mut_view(scratch);
+    match std_index_handle_prev(handle, mut cur, mut view) {
+        ok(slot) => { return slot; },
+        err(e) => {
+            i64 need = cur.required_bytes();
+            if (need <= scratch.len) { return -1; }
+            while (scratch.len < need) { scratch.push((u8)0); }
+            mut []u8 view2 = mut_view(scratch);
+            match std_index_handle_prev(handle, mut cur, mut view2) {
+                ok(slot2) => { return slot2; },
+                err(_) => { return -1; }
+            }
+        }
+    }
 }

@@ -7,7 +7,7 @@ and [A first Whisky program](getting-started/hello-world.md).
 ## The language
 
 - [Bindings and types](language-guide/basic-types-and-variables.md), [functions and operators](language-guide/functions-and-operators.md), and [control flow](language-guide/control-flow.md)
-- [Arrays and slices](language-guide/slices-and-arrays.md), [tuples](language-guide/tuples-and-destructuring.md), [records](language-guide/structs-methods-and-impls.md), and [variants](language-guide/enums-and-tagged-unions.md)
+- [Arrays and slices](language-guide/slices-and-arrays.md), [iterators](language-guide/iterators.md), [tuples](language-guide/tuples-and-destructuring.md), [records](language-guide/structs-methods-and-impls.md), and [variants](language-guide/enums-and-tagged-unions.md)
 - [Ownership and views](language-guide/memory-and-errors.md), [typed errors](language-guide/typed-errors.md), and [generic interfaces](language-guide/generics.md)
 - [Printing](language-guide/formatted-io.md), [SIMD](language-guide/simd.md), [threads](language-guide/coroutines-and-channels.md), and [tensors and models](language-guide/tensors.md)
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import std.map;
+import std.iter;
 
 pub unique struct set<T> {
     std_index index;
@@ -57,5 +58,135 @@ impl<T> set<T> {
         self.index = std_index.empty();
         self.reserved = 0;
         self.count = 0;
+    }
+
+    pub fn set_word_iter<T> iter(self) from(self) {
+        return set_word_iter<T>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            cursor: collection_cursor.new()
+        };
+    }
+
+    pub fn set_word_iter<T> keys_word(self) from(self) {
+        return set_word_iter<T>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            cursor: collection_cursor.new()
+        };
+    }
+
+    pub fn set_i64_iter<T> keys_i64(self) from(self) {
+        return set_i64_iter<T>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            cursor: collection_cursor.new()
+        };
+    }
+}
+
+pub struct set_word_iter<T> {
+    ref<set<T>> src;
+    u64 index_handle;
+    collection_cursor cursor;
+}
+
+impl<T> set_word_iter<T> : iter {
+    alias item = u64;
+
+    @inline
+    pub fn option<u64> next(self*) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                return some(cur.word_key());
+            },
+            err(_) => { return none(); }
+        }
+    }
+}
+
+impl<T> set_word_iter<T> {
+    @inline
+    pub fn option<u64> peek(self) {
+        set_word_iter<T> tmp = self;
+        return tmp.next();
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        set_word_iter<T> tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
+}
+
+pub struct set_i64_iter<T> {
+    ref<set<T>> src;
+    u64 index_handle;
+    collection_cursor cursor;
+}
+
+impl<T> set_i64_iter<T> : iter {
+    alias item = i64;
+
+    @inline
+    pub fn option<i64> next(self*) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                return some(cur.signed_key());
+            },
+            err(_) => { return none(); }
+        }
+    }
+}
+
+impl<T> set_i64_iter<T> {
+    @inline
+    pub fn option<i64> peek(self) {
+        set_i64_iter<T> tmp = self;
+        return tmp.next();
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        set_i64_iter<T> tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
     }
 }

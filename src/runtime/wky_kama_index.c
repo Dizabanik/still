@@ -66,7 +66,7 @@ static int32_t pop_key(WkyCollectionIndex *base, WkyIndexKey key, uint64_t *out_
 
 static const WkyIndexOps ops = {
     find_slot, put_slot, remove_key, reserve_index, NULL, next_slot, destroy_index,
-    upsert_slot, pop_key
+    upsert_slot, pop_key, NULL
 };
 
 int32_t wky_std_hash_index_new(int32_t kind, uint64_t reserve, WkyCollectionIndex **out) {

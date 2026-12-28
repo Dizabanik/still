@@ -1,5 +1,11 @@
 #include "mir_origins_internal.h"
 
+static int has_non_alloc_origin(const MirOriginSet *os) {
+    for (uint32_t i = 0; i < os->count; ++i)
+        if (!os->items[i].is_alloc_origin) return 1;
+    return 0;
+}
+
 static int local_slice_constant(const MirFunc *fn, const MirBlock *block, uint32_t before,
                                const MirPath *path, int64_t *value) {
     if (path->proj_count || path->root_local >= fn->local_count || !fn->locals[path->root_local].is_temp)
@@ -775,7 +781,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             // the backing allocation for the returned view.
                             if (ret_is_alloc || !arg_os.count ||
                                 (mir_type_contains_owner(m, storage) &&
-                                 !env->ref_origin[pa->path.root_local].count)) {
+                                 !has_non_alloc_origin(&env->ref_origin[pa->path.root_local]))) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
                                     .access = MIR_ORIGIN_READ,
@@ -795,7 +801,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             mir_origin_set_union(arena, &ret_os, &arg_os);
                             const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
                             if (!arg_os.count || (mir_type_contains_owner(m, storage) &&
-                                                  !env->ref_origin[pa->path.root_local].count)) {
+                                                  !has_non_alloc_origin(&env->ref_origin[pa->path.root_local]))) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
                                     .access = MIR_ORIGIN_READ,

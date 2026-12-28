@@ -2,6 +2,7 @@
 // Whisky collections.ordered_set — ordered set backed by Abseil absl::btree_set
 // (isolated C++17 archive member; all allocations routed through alloc_ctx).
 import collections.contracts;
+import std.iter;
 
 extern "c" fn i32 wky_absl_btree_set_create(void* ctx, void** out_set);
 extern "c" fn i32 wky_absl_btree_set_destroy(void* st, void* ctx);
@@ -11,6 +12,8 @@ extern "c" fn i32 wky_absl_btree_set_insert(void* st, void* ctx, u64 key, i32* o
 extern "c" fn i32 wky_absl_btree_set_contains(void* st, u64 key);
 extern "c" fn i32 wky_absl_btree_set_delete(void* st, void* ctx, u64 key);
 extern "c" fn i32 wky_absl_btree_set_iter_next(void* st, i32* io_started, u64* io_last_key, u64* out_key);
+extern "c" fn i32 wky_absl_btree_set_cursor_next(void* st, u64* io_pos, i32* io_started, u64* io_key, u64* out_key);
+extern "c" fn i32 wky_absl_btree_set_cursor_prev(void* st, u64* io_pos, i32* io_started, u64* io_key, u64* out_key);
 
 pub struct ordered_set_cursor {
     pub i32 started;
@@ -24,6 +27,109 @@ pub fn ordered_set_cursor ordered_set_cursor_begin() {
 pub unique struct ordered_set_u64 {
     pub u64 handle;
     pub u64 provider_id;
+}
+
+pub struct ordered_set_u64_iter {
+    ref<ordered_set_u64> src;
+    u64 handle;
+    u64 position;
+    i32 started;
+    u64 key;
+}
+
+impl ordered_set_u64 {
+    @inline
+    pub fn ordered_set_u64_iter iter(self) from(self) {
+        return ordered_set_u64_iter{
+            src: read_ref(self),
+            handle: self.handle,
+            position: 0,
+            started: 0,
+            key: 0
+        };
+    }
+}
+
+impl ordered_set_u64_iter : bidi_iter {
+    alias item = u64;
+
+    @inline
+    pub fn option<u64> next(self*) {
+        u64 pos = self.position;
+        i32 st = self.started;
+        u64 ck = self.key;
+        u64 k = 0;
+        unsafe {
+            i32 rc = wky_absl_btree_set_cursor_next((void*)self.handle, &pos, &st, &ck, &k);
+            self.position = pos;
+            self.started = st;
+            self.key = ck;
+            if (rc != 0) { return none(); }
+            return some(k);
+        }
+    }
+
+    @inline
+    pub fn option<u64> prev(self*) {
+        u64 pos = self.position;
+        i32 st = self.started;
+        u64 ck = self.key;
+        u64 k = 0;
+        unsafe {
+            i32 rc = wky_absl_btree_set_cursor_prev((void*)self.handle, &pos, &st, &ck, &k);
+            self.position = pos;
+            self.started = st;
+            self.key = ck;
+            if (rc != 0) { return none(); }
+            return some(k);
+        }
+    }
+}
+
+impl ordered_set_u64_iter {
+    @inline
+    pub fn option<u64> peek(self) {
+        ordered_set_u64_iter tmp = self;
+        return tmp.next();
+    }
+
+    @inline
+    pub fn option<u64> peek_prev(self) {
+        ordered_set_u64_iter tmp = self;
+        return tmp.prev();
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        self.position = 0;
+        self.started = 0;
+        self.key = 0;
+    }
+
+    @inline
+    pub fn void to_end(self*) {
+        self.position = 3;
+        self.started = 1;
+        self.key = 0;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        ordered_set_u64_iter tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
+
+    @inline
+    pub fn rev_bidi_iter<ordered_set_u64_iter> rev(self) from(self) {
+        return iter_rev_bidi(self);
+    }
 }
 
 pub fn result<ordered_set_u64, map_err> ordered_set_new(mut alloc_ctx ctx) from(ctx) {

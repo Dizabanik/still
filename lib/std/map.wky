@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import std.collection_index;
+import std.iter;
 
 extern "c" fn i32 wky_std_hash_index_new(i32 kind, u64 reserve, void** index);
 
@@ -124,5 +125,337 @@ impl<K, V> map<K, V> {
         self.index = std_index.empty();
         self.reserved = 0;
         self.values = std_map_values<V>.new();
+    }
+
+    pub fn map_val_iter<K, V> values(self) from(self) {
+        return map_val_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new(),
+            slot_idx: 0,
+            is_inline: std_map_inline_word64(self.values) && self.index.kind() == 0
+        };
+    }
+
+    pub fn map_val_iter<K, V> iter(self) from(self) {
+        return map_val_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new(),
+            slot_idx: 0,
+            is_inline: std_map_inline_word64(self.values) && self.index.kind() == 0
+        };
+    }
+
+    pub fn map_word_iter<K, V> entries_word(self) from(self) {
+        return map_word_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new(),
+            is_inline: std_map_inline_word64(self.values) && self.index.kind() == 0
+        };
+    }
+
+    pub fn map_i64_iter<K, V> entries_i64(self) from(self) {
+        return map_i64_iter<K, V>{
+            src: read_ref(self),
+            index_handle: self.index.raw_handle(),
+            slots: self.values.slots_view(),
+            cursor: collection_cursor.new(),
+            is_inline: std_map_inline_word64(self.values) && self.index.kind() == 0
+        };
+    }
+
+    pub unsafe fn option<ref<V>> word_ptr_ref(self, u64* p) from(self) {
+        return std_map_word_ptr_opt_ref(self, p);
+    }
+}
+
+pub struct map_val_iter<K, V> {
+    ref<map<K, V>> src;
+    u64 index_handle;
+    []std_map_slot<V> slots;
+    collection_cursor cursor;
+    i64 slot_idx;
+    bool is_inline;
+}
+
+impl<K, V> map_val_iter<K, V> : iter {
+    alias item = ref<V>;
+
+    @inline
+    pub fn option<ref<V>> next(self*) from(self) {
+        if (self.is_inline) {
+            if (self.index_handle == 0) { return none(); }
+            collection_cursor cur = self.cursor;
+            unsafe {
+                u64* p = (u64*)0;
+                i32 status = std_hash_word_handle_next_ptr(self.index_handle, mut cur, &p);
+                self.cursor = cur;
+                if (status == 0) {
+                    return (*self.src).word_ptr_ref(p);
+                }
+                return none();
+            }
+        }
+        i64 n = self.slots.len;
+        i64 i = self.slot_idx;
+        while (i < n) {
+            bool hit = std_map_slot_present(self.slots, i);
+            i = i +% 1;
+            if (hit) {
+                self.slot_idx = i;
+                return std_map_slot_ref(self.slots, i -% 1);
+            }
+        }
+        self.slot_idx = i;
+        return none();
+    }
+}
+
+impl<K, V> map_val_iter<K, V> {
+    @inline
+    pub fn option<ref<V>> peek(self) from(self) {
+        if (self.is_inline) {
+            if (self.index_handle == 0) { return none(); }
+            collection_cursor cur = self.cursor;
+            unsafe {
+                u64* p = (u64*)0;
+                i32 status = std_hash_word_handle_next_ptr(self.index_handle, mut cur, &p);
+                if (status == 0) {
+                    return (*self.src).word_ptr_ref(p);
+                }
+                return none();
+            }
+        }
+        i64 n = self.slots.len;
+        i64 i = self.slot_idx;
+        while (i < n) {
+            if (std_map_slot_present(self.slots, i)) {
+                return std_map_slot_ref(self.slots, i);
+            }
+            i = i +% 1;
+        }
+        return none();
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+        self.slot_idx = 0;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        map_val_iter<K, V> tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
+}
+
+pub struct map_word_iter<K, V> {
+    ref<map<K, V>> src;
+    u64 index_handle;
+    []std_map_slot<V> slots;
+    collection_cursor cursor;
+    bool is_inline;
+}
+
+impl<K, V> map_word_iter<K, V> : iter {
+    alias item = (u64, ref<V>);
+
+    @inline
+    pub fn option<(u64, ref<V>)> next(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (self.is_inline) {
+            unsafe {
+                u64* p = (u64*)0;
+                i32 status = std_hash_word_handle_next_ptr(self.index_handle, mut cur, &p);
+                self.cursor = cur;
+                if (status == 0) {
+                    option<ref<V>> ov = (*self.src).word_ptr_ref(p);
+                    match ov {
+                        some(r) => { return some((cur.word_key(), r)); },
+                        none => { return none(); }
+                    }
+                }
+                return none();
+            }
+        }
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.word_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+}
+
+impl<K, V> map_word_iter<K, V> {
+    @inline
+    pub fn option<(u64, ref<V>)> peek(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (self.is_inline) {
+            unsafe {
+                u64* p = (u64*)0;
+                i32 status = std_hash_word_handle_next_ptr(self.index_handle, mut cur, &p);
+                if (status == 0) {
+                    option<ref<V>> ov = (*self.src).word_ptr_ref(p);
+                    match ov {
+                        some(r) => { return some((cur.word_key(), r)); },
+                        none => { return none(); }
+                    }
+                }
+                return none();
+            }
+        }
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.word_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        map_word_iter<K, V> tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
+    }
+}
+
+pub struct map_i64_iter<K, V> {
+    ref<map<K, V>> src;
+    u64 index_handle;
+    []std_map_slot<V> slots;
+    collection_cursor cursor;
+    bool is_inline;
+}
+
+impl<K, V> map_i64_iter<K, V> : iter {
+    alias item = (i64, ref<V>);
+
+    @inline
+    pub fn option<(i64, ref<V>)> next(self*) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (self.is_inline) {
+            unsafe {
+                u64* p = (u64*)0;
+                i32 status = std_hash_word_handle_next_ptr(self.index_handle, mut cur, &p);
+                self.cursor = cur;
+                if (status == 0) {
+                    option<ref<V>> ov = (*self.src).word_ptr_ref(p);
+                    match ov {
+                        some(r) => { return some((cur.signed_key(), r)); },
+                        none => { return none(); }
+                    }
+                }
+                return none();
+            }
+        }
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                self.cursor = cur;
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.signed_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+}
+
+impl<K, V> map_i64_iter<K, V> {
+    @inline
+    pub fn option<(i64, ref<V>)> peek(self) from(self) {
+        if (self.index_handle == 0) { return none(); }
+        collection_cursor cur = self.cursor;
+        if (self.is_inline) {
+            unsafe {
+                u64* p = (u64*)0;
+                i32 status = std_hash_word_handle_next_ptr(self.index_handle, mut cur, &p);
+                if (status == 0) {
+                    option<ref<V>> ov = (*self.src).word_ptr_ref(p);
+                    match ov {
+                        some(r) => { return some((cur.signed_key(), r)); },
+                        none => { return none(); }
+                    }
+                }
+                return none();
+            }
+        }
+        [1]u8 scratch = {0};
+        match std_index_handle_next(self.index_handle, mut cur, mut scratch[..]) {
+            ok(slot) => {
+                if (slot < 0) { return none(); }
+                match std_map_slot_ref(self.slots, slot) {
+                    some(r) => { return some((cur.signed_key(), r)); },
+                    none => { return none(); }
+                }
+            },
+            err(_) => { return none(); }
+        }
+    }
+
+    @inline
+    pub fn void reset(self*) {
+        collection_cursor cur = self.cursor;
+        cur.reset();
+        self.cursor = cur;
+    }
+
+    @inline
+    pub fn i64 count(self) {
+        map_i64_iter<K, V> tmp = self;
+        i64 n = 0;
+        while (true) {
+            match tmp.next() {
+                some(_) => { n = n +% 1; },
+                none => { break; }
+            }
+        }
+        return n;
     }
 }

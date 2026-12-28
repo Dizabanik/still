@@ -150,4 +150,14 @@ void wky_absl_small_vec_clear(WkyAbslSmallVec *vec) {
     vec->len = 0;
 }
 
+const void *wky_absl_small_vec_data(const WkyAbslSmallVec *vec) {
+    if (!vec || vec->len == 0) return nullptr;
+    return static_cast<const void *>(vec->vec.data());
+}
+
+uint64_t wky_absl_small_vec_stride(const WkyAbslSmallVec *vec) {
+    if (!vec) return 0;
+    return vec->blocks_per_elem * 16;
+}
+
 } /* extern "C" */
