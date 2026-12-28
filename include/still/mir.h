@@ -500,11 +500,14 @@ typedef struct MirCallArg {
     uint32_t capture_root_count;
 } MirCallArg;
 
-/* Per-instruction proof flags (set ONLY by contract_check.c when discharged). */
+/* Per-instruction proof flags:
+ * - PROVED_* set ONLY by contract_check.c when discharged.
+ * - OPT_TRAP_FREE set ONLY by sound mir_range_opt.c at -O2/-O3 (never --draft). */
 enum {
     MIR_INSN_PROVED_TRAP_FREE  = 1u << 0,
     MIR_INSN_PROVED_REQUIRES   = 1u << 1,
-    MIR_INSN_PROVED_REFINEMENT = 1u << 2
+    MIR_INSN_PROVED_REFINEMENT = 1u << 2,
+    MIR_INSN_OPT_TRAP_FREE     = 1u << 3
 };
 
 /* Numeric conversion policy in MIR_OP_CAST.int_imm. A plain cast is
@@ -644,6 +647,14 @@ struct MirLocal {
     int is_const;
     int decl_line;
     int decl_col;
+    /* Optimization-only range summaries for non-escaping fixed local arrays
+     * (populated strictly by mir_range_opt at -O2+ when !draft_mode). */
+    uint8_t has_opt_elem_range;
+    int64_t opt_elem_lo;
+    int64_t opt_elem_hi;
+    uint8_t opt_field_range_mask;
+    int64_t opt_field_lo[4];
+    int64_t opt_field_hi[4];
 };
 
 struct MirParam {
@@ -998,5 +1009,6 @@ int mir_verify_module(MirModule *m, MirDiagList *diags);
 /* Run AFTER mir_verify_module: converts live/partial/maybe-moved END_SCOPE
  * and RET/FAULT_RET exits into deterministic MIR_OP_DROP instructions. */
 void mir_elaborate_drops(MirModule *m);
+void mir_range_opt(MirModule *m);
 
 #endif

@@ -19,7 +19,9 @@ impl<K, V> map<K, V> {
 
     pub fn result<bool, collection_err> reserve(self*, i64 entries) {
         if (entries < 0) { return err(collection_err.size_overflow); }
-        if (!self.values.reserve(entries)) { return err(collection_err.out_of_memory); }
+        if (!std_map_inline_word64(self.values)) {
+            if (!self.values.reserve(entries)) { return err(collection_err.out_of_memory); }
+        }
         i32 status = self.index.reserve((u64)entries);
         if (status != 0) { return err(std_index_error(status)); }
         if (entries > self.reserved) { self.reserved = entries; }
@@ -36,26 +38,84 @@ impl<K, V> map<K, V> {
                 self.index = std_index.adopt(raw);
             }
         }
+        if (encoded.kind == 0 && std_map_inline_word64(self.values)) {
+            u64 bits = std_map_word_to_bits(self.values, value);
+            i32 replaced = 0;
+            unsafe {
+                i32 status = self.index.hash_word_put(encoded.word, bits, &replaced);
+                if (status != 0) { return err(std_index_error(status)); }
+            }
+            if (replaced == 0) {
+                self.values.inc_count();
+                return ok(true);
+            }
+            return ok(false);
+        }
         return self.values.insert(mut self.index, encoded, take value);
     }
 
     pub fn option<ref<V>> get(self, K key) from(self) {
-        return self.values.at(self.index.find(collection_key(key)));
+        collection_key encoded = collection_key(key);
+        if (encoded.kind == 0 && std_map_inline_word64(self.values)) {
+            unsafe {
+                u64* p = self.index.hash_word_get_ptr(encoded.word);
+                return std_map_word_ptr_opt_ref(self, p);
+            }
+        }
+        return self.values.at(self.index.find(encoded));
     }
 
     pub fn bool contains(self, K key) {
-        return self.index.find(collection_key(key)) >= 0;
+        collection_key encoded = collection_key(key);
+        if (encoded.kind == 0 && std_map_inline_word64(self.values)) {
+            unsafe {
+                return self.index.hash_word_get_ptr(encoded.word) != (u64*)0;
+            }
+        }
+        return self.index.find(encoded) >= 0;
     }
 
     pub fn option<V> take_value(self*, K key) from(self) {
-        return std_map_take(mut self.values, mut self.index, collection_key(key));
+        collection_key encoded = collection_key(key);
+        if (encoded.kind == 0 && std_map_inline_word64(self.values)) {
+            u64 bits = 0;
+            unsafe {
+                i32 status = self.index.hash_word_pop(encoded.word, &bits);
+                if (status != 0) { return none(); }
+                self.values.dec_count();
+                return std_map_word_bits_to_opt(self.values, bits);
+            }
+        }
+        return std_map_take(mut self.values, mut self.index, encoded);
     }
 
     pub fn bool remove(self*, K key) {
-        return self.values.remove(mut self.index, collection_key(key));
+        collection_key encoded = collection_key(key);
+        if (encoded.kind == 0 && std_map_inline_word64(self.values)) {
+            u64 bits = 0;
+            unsafe {
+                if (self.index.hash_word_pop(encoded.word, &bits) != 0) {
+                    return false;
+                }
+            }
+            self.values.dec_count();
+            return true;
+        }
+        return self.values.remove(mut self.index, encoded);
     }
 
     pub fn result<option<ref<V>>, collection_err> next(self, mut collection_cursor cursor, mut []u8 scratch) from(self) {
+        if (std_map_inline_word64(self.values)) {
+            unsafe {
+                u64* p = (u64*)0;
+                i32 status = self.index.hash_word_next_ptr(mut cursor, &p);
+                if (status == 0) {
+                    return ok(std_map_word_ptr_opt_ref(self, p));
+                }
+                if (status == 1) { return ok(none()); }
+                if (status != 2) { return err(std_index_error(status)); }
+            }
+        }
         i64 slot = try(self.index.next(mut cursor, mut scratch));
         return ok(self.values.at(slot));
     }

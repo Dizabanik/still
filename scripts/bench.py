@@ -72,7 +72,7 @@ def build_commands(entry, compilers, directory, sanitize=False):
         src = str(ROOT / "bench" / source)
         exe = str(directory / lang)
         if lang == "wky":
-            flags = ["-O3", "--bounds-check=safe"]
+            flags = ["-O3", "--target-cpu=native", "--bounds-check=safe"]
         elif lang in {"c", "cpp"}:
             standard = "-std=c++20" if lang == "cpp" else "-std=c11"
             flags = ["-O3", "-march=native", standard, "-ffp-contract=off"]

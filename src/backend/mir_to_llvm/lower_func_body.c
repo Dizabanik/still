@@ -916,8 +916,8 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
             if (in->is_ghost) continue;
             wky_mir_di_set_loc(cg, ll_fn, in->line ? in->line : fn->line, in->col);
             int proved_tf = (!cg->mir->draft_mode && !fn->assurance.is_draft &&
-                             cg->mir->contracts_verified &&
-                             (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE)) ? 1 : 0;
+                             ((cg->mir->contracts_verified && (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE)) ||
+                              (cg->opts && cg->opts->opt_level >= 2 && (in->proof_flags & MIR_INSN_OPT_TRAP_FREE)))) ? 1 : 0;
             int allow_unchecked = (in->is_unchecked && !fn->assurance.is_no_abort &&
                                    !fn->assurance.is_boundary && !cg->mir->strict_cert) ? 1 : 0;
 
@@ -1263,6 +1263,25 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                         };
                         LLVMValueRef value = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(runtime), runtime, args, 4, "channel");
                         LLVMBuildStore(cg->builder, value, slots[in->dst_local]);
+                    } else if (!strcmp(in->callee_name, "__wky_word64_bits") && in->arg_count == 1 &&
+                               in->dst_local != MIR_NO_LOCAL) {
+                        LLVMValueRef v = load_path(cg, fn, slots, &in->args[0].path, ll_fn);
+                        if (LLVMGetTypeKind(LLVMTypeOf(v)) != LLVMIntegerTypeKind)
+                            v = LLVMBuildBitCast(cg->builder, v, cg->i64_ty, "w64_bits");
+                        else if (LLVMGetIntTypeWidth(LLVMTypeOf(v)) != 64)
+                            v = LLVMBuildZExt(cg->builder, v, cg->i64_ty, "w64_zext");
+                        LLVMBuildStore(cg->builder, v, slots[in->dst_local]);
+                    } else if (!strcmp(in->callee_name, "__wky_word64_some") && in->arg_count == 1 &&
+                               in->cast_type && in->dst_local != MIR_NO_LOCAL) {
+                        LLVMValueRef bits = coerce_val(cg, load_path(cg, fn, slots, &in->args[0].path, ll_fn), cg->i64_ty, 0);
+                        LLVMTypeRef vt = wky_cg_lower_type(cg, in->cast_type);
+                        LLVMValueRef val = (LLVMGetTypeKind(vt) == LLVMIntegerTypeKind)
+                            ? bits : LLVMBuildBitCast(cg->builder, bits, vt, "w64_val");
+                        LLVMTypeRef opt_ty = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
+                        LLVMValueRef res = LLVMConstNull(opt_ty);
+                        res = LLVMBuildInsertValue(cg->builder, res, LLVMConstInt(cg->i1_ty, 1, 0), 0, "opt_tag");
+                        res = LLVMBuildInsertValue(cg->builder, res, val, 1, "opt_val");
+                        LLVMBuildStore(cg->builder, res, slots[in->dst_local]);
                     } else if (!strcmp(in->callee_name, "__wky_slice_data") && in->arg_count >= 1 && in->dst_local != MIR_NO_LOCAL) {
                         const MirType *sty = NULL;
                         LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->args[0].path, &sty, ll_fn);
@@ -1551,7 +1570,16 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     const MirType *sty = NULL;
                     LLVMValueRef src_addr = resolve_path_addr_ex(cg, fn, slots, &in->src_path, &sty, ll_fn, proved_tf || allow_unchecked, in->line, in->col);
                     const MirType *dmt = fn->locals[in->dst_local].type;
-                    if (in->op == MIR_OP_LOAN_READ && sty && sty->kind == MIR_TY_OPTION &&
+                    if (in->op == MIR_OP_LOAN_READ && in->has_src2_path &&
+                        dmt && dmt->kind == MIR_TY_OPTION) {
+                        LLVMTypeRef opt_ty = wky_cg_lower_type(cg, dmt);
+                        LLVMValueRef raw_p = load_path(cg, fn, slots, &in->src2_path, ll_fn);
+                        LLVMValueRef tag = LLVMBuildIsNotNull(cg->builder, raw_p, "map_wp_nn");
+                        LLVMValueRef result = LLVMConstNull(opt_ty);
+                        result = LLVMBuildInsertValue(cg->builder, result, tag, 0, "with_tag");
+                        result = LLVMBuildInsertValue(cg->builder, result, raw_p, 1, "with_borrow");
+                        LLVMBuildStore(cg->builder, result, slots[in->dst_local]);
+                    } else if (in->op == MIR_OP_LOAN_READ && sty && sty->kind == MIR_TY_OPTION &&
                         dmt && dmt->kind == MIR_TY_OPTION) {
                         LLVMTypeRef src_ty = wky_cg_lower_type(cg, sty);
                         LLVMTypeRef opt_ty = wky_cg_lower_type(cg, dmt);

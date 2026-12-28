@@ -48,12 +48,12 @@ def main():
         cc_bin = td / "bench_cc"
         rs_bin = td / "bench_rs"
 
-        r = subprocess.run([STILL, "-O3", str(HERE / "bench.wky"), "-o", str(wky_bin)],
+        r = subprocess.run([STILL, "-O3", "--target-cpu=native", str(HERE / "bench.wky"), "-o", str(wky_bin)],
                            capture_output=True, text=True)
         assert r.returncode == 0, f"Whisky bench compile failed:\n{r.stdout}\n{r.stderr}"
         cxx = "/opt/homebrew/opt/llvm/bin/clang++" if Path("/opt/homebrew/opt/llvm/bin/clang++").exists() else "c++"
-        subprocess.run([cxx, "-std=c++20", "-O3", "-pthread", str(HERE / "bench.cc"), "-o", str(cc_bin)], check=True)
-        subprocess.run(["rustc", "-O", str(HERE / "bench.rs"), "-o", str(rs_bin)], check=True)
+        subprocess.run([cxx, "-std=c++20", "-O3", "-march=native", "-pthread", str(HERE / "bench.cc"), "-o", str(cc_bin)], check=True)
+        subprocess.run(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", str(HERE / "bench.rs"), "-o", str(rs_bin)], check=True)
 
         # Warmup once
         for b in (wky_bin, cc_bin, rs_bin):

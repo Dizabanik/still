@@ -268,7 +268,11 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
             int payload = src && src->kind == MIR_TY_OPTION && mir_types_equal(pointee, src->inner);
             int prefix = src && src->kind == MIR_TY_VIEW_SLICE && pointee &&
                 pointee->kind == MIR_TY_ARRAY && mir_types_equal(pointee->inner, src->inner);
-            if (!payload && !prefix)
+            const MirType *raw_src = in->has_src2_path ? mir_resolve_path_type(m, fn, &in->src2_path) : NULL;
+            int raw_ptr = raw_src && raw_src->kind == MIR_TY_RAW_PTR &&
+                raw_src->inner && (raw_src->inner->kind == MIR_TY_U64 || raw_src->inner->kind == MIR_TY_VOID) &&
+                pointee != NULL;
+            if (!payload && !prefix && !raw_ptr)
                 mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
                              "optional read borrow must match its source payload or slice element type", NULL);
             return;

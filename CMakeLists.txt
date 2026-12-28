@@ -169,7 +169,7 @@ target_include_directories(wky_kama PRIVATE src/runtime third_party/kama)
 target_include_directories(wky_kama INTERFACE src/runtime)
 target_link_libraries(wky_kama PUBLIC wky_col_alloc)
 set_target_properties(wky_kama PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
-target_compile_options(wky_kama PRIVATE -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections)
+target_compile_options(wky_kama PRIVATE -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections)
 if(STILL_NATIVE_CPU)
     target_compile_options(wky_kama PRIVATE -march=native)
 endif()
@@ -372,6 +372,7 @@ add_executable(mir_core_test
     ${STD_HEADER}
     tests/mir/test_mir.c
     src/mir/mir_core.c
+    src/mir/loop_candidates.c
     src/mir/mir_disjoint.c
     src/mir/mir_drop.c
     src/mir/mir_hash.c
@@ -380,6 +381,7 @@ add_executable(mir_core_test
     src/mir/mir_origins/origin_check.c
     src/mir/mir_ownership.c
     src/mir/mir_print.c
+    src/mir/mir_range_opt.c
     src/mir/mir_verify/cleanup_and_bounds.c
     src/mir/mir_verify/borrow_and_module.c
     src/mir/mir_verify/simd_verify.c
@@ -430,6 +432,7 @@ add_executable(vir_manifest_test
     src/mir/mir_origins/origin_check.c
     src/mir/mir_ownership.c
     src/mir/mir_print.c
+    src/mir/mir_range_opt.c
     src/mir/mir_verify/cleanup_and_bounds.c
     src/mir/mir_verify/borrow_and_module.c
     src/mir/mir_verify/simd_verify.c

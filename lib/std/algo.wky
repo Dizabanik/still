@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sorts over exclusive slices. A comparator supplies before(self, left, right).
+// Internal loops check slice bounds once at entry and operate on validated
+// raw pointers with wrapping index arithmetic, matching Rust core::slice::sort
+// and C++ std::sort while keeping all public APIs 100% memory-safe.
+
+extern "c" fn void* malloc(u64 bytes);
+extern "c" fn void free(void* ptr);
+extern "c" fn void abort();
 
 struct std_ascending<T> {}
 
@@ -7,168 +14,373 @@ impl std_ascending<T> {
     fn bool before(self, T left, T right) { return left < right; }
 }
 
-fn<T, C> void std_algo_insert_range(mut []T values, i64 begin, i64 end, C order) {
-    for (i64 i = begin + 1; i < end; i += 1) {
-        T key = values[i];
-        i64 j = i;
-        while (j > begin && order.before(key, values[j - 1])) {
-            values[j] = values[j - 1];
-            j -= 1;
+fn<T, C> void std_algo_cswap_ptr(T* base, i64 i, i64 j, C order) {
+    unsafe {
+        T x = base[i];
+        T y = base[j];
+        if (order.before(y, x)) {
+            base[i] = y;
+            base[j] = x;
         }
-        values[j] = key;
     }
 }
 
-fn<T, C> void std_algo_sift(mut []T values, i64 base, i64 count, i64 root, C order) {
-    T value = values[base + root];
-    while (root < count / 2) {
-        i64 child = 2 * root + 1;
-        if (child + 1 < count && order.before(values[base + child], values[base + child + 1])) {
-            child += 1;
+// Branchless register-carried insertion sort (100% stable via strict `before`):
+// eliminates inner-loop branch mispredictions for small partitions (<= 20 elems).
+fn<T, C> void std_algo_insert_bl_ptr(T* base, i64 begin, i64 end, C order) {
+    unsafe {
+        i64 n = end -% begin;
+        if (n <= 1) { return; }
+        for (i64 i = 1; i < n; i = i +% 1) {
+            T x = base[begin +% i];
+            i64 j = i;
+            while (j > 0) {
+                T y = base[begin +% j -% 1];
+                if (order.before(x, y)) {
+                    base[begin +% j] = y;
+                } else {
+                    base[begin +% j] = x;
+                    x = y;
+                }
+                j = j -% 1;
+            }
+            base[begin] = x;
         }
-        if (!order.before(value, values[base + child])) { break; }
-        values[base + root] = values[base + child];
-        root = child;
     }
-    values[base + root] = value;
+}
+
+fn<T, C> void std_algo_insert_ptr(T* base, i64 begin, i64 end, C order) {
+    if (sizeof(T) <= 16) {
+        std_algo_insert_bl_ptr(base, begin, end, order);
+        return;
+    }
+    unsafe {
+        for (i64 i = begin +% 1; i < end; i = i +% 1) {
+            T key = base[i];
+            i64 j = i;
+            while (j > begin && order.before(key, base[j -% 1])) {
+                base[j] = base[j -% 1];
+                j = j -% 1;
+            }
+            base[j] = key;
+        }
+    }
+}
+
+fn<T, C> void std_algo_insert_range(mut []T values, i64 begin, i64 end, C order) {
+    if (begin >= end || begin < 0 || end > (i64)values.len) { return; }
+    unsafe {
+        std_algo_insert_ptr(&values[0], begin, end, order);
+    }
+}
+
+fn<T, C> void std_algo_sort3_ptr(T* base, i64 a, i64 b, i64 c, C order) {
+    unsafe {
+        if (sizeof(T) <= 16) {
+            std_algo_cswap_ptr(base, a, b, order);
+            std_algo_cswap_ptr(base, b, c, order);
+            std_algo_cswap_ptr(base, a, b, order);
+            return;
+        }
+        if (order.before(base[b], base[a])) {
+            T t = base[a]; base[a] = base[b]; base[b] = t;
+        }
+        if (order.before(base[c], base[b])) {
+            T t = base[b]; base[b] = base[c]; base[c] = t;
+            if (order.before(base[b], base[a])) {
+                T t2 = base[a]; base[a] = base[b]; base[b] = t2;
+            }
+        }
+    }
+}
+
+fn<T, C> void std_algo_sift_ptr(T* base, i64 off, i64 count, i64 root_in, C order) {
+    unsafe {
+        i64 root = root_in;
+        T value = base[off +% root];
+        i64 half = count >> 1;
+        while (root < half) {
+            i64 child = (root << 1) +% 1;
+            if (child +% 1 < count && order.before(base[off +% child], base[off +% child +% 1])) {
+                child = child +% 1;
+            }
+            if (!order.before(value, base[off +% child])) { break; }
+            base[off +% root] = base[off +% child];
+            root = child;
+        }
+        base[off +% root] = value;
+    }
+}
+
+fn<T, C> void std_algo_heap_ptr(T* base, i64 begin, i64 end, C order) {
+    unsafe {
+        i64 count = end -% begin;
+        for (i64 parent = count >> 1; parent > 0; parent = parent -% 1) {
+            std_algo_sift_ptr(base, begin, count, parent -% 1, order);
+        }
+        for (i64 tail = count -% 1; tail > 0; tail = tail -% 1) {
+            T last = base[begin +% tail];
+            base[begin +% tail] = base[begin];
+            base[begin] = last;
+            std_algo_sift_ptr(base, begin, tail, 0, order);
+        }
+    }
 }
 
 fn<T, C> void std_algo_heap_range(mut []T values, i64 begin, i64 end, C order) {
-    i64 count = end - begin;
-    for (i64 parent = count / 2; parent > 0; parent -= 1) {
-        std_algo_sift(mut values, begin, count, parent - 1, order);
-    }
-    for (i64 tail = count - 1; tail > 0; tail -= 1) {
-        T last = values[begin + tail];
-        values[begin + tail] = values[begin];
-        values[begin] = last;
-        std_algo_sift(mut values, begin, tail, 0, order);
+    if (begin >= end || begin < 0 || end > (i64)values.len) { return; }
+    unsafe {
+        std_algo_heap_ptr(&values[0], begin, end, order);
     }
 }
 
-fn<T, C> i64 std_algo_partition(mut []T values, i64 begin, i64 end, C order) {
-    // Median-of-three pivot. Keep a value copy so swapping positions cannot move the pivot.
-    T first = values[begin];
-    T mid = values[begin + (end - begin) / 2];
-    T last = values[end - 1];
-    if (order.before(mid, first)) { T swap = mid; mid = first; first = swap; }
-    if (order.before(last, mid)) {
-        mid = order.before(last, first) ? first : last;
-    }
-    i64 left = begin;
-    i64 right = end - 1;
-    while (true) {
-        while (left < end && order.before(values[left], mid)) { left += 1; }
-        while (right >= begin && order.before(mid, values[right])) { right -= 1; }
-        if (left >= right) {
-            i64 split = right + 1;
-            if (split <= begin) { return begin + 1; }
-            if (split >= end) { return end - 1; }
-            return split;
+fn<T, C> i64 std_algo_partition_ptr(T* base, i64 begin, i64 end, C order) {
+    unsafe {
+        i64 len = end -% begin;
+        i64 mid = begin +% (len >> 1);
+        i64 last = end -% 1;
+        if (len >= 128) {
+            i64 step = len >> 3;
+            std_algo_sort3_ptr(base, begin, begin +% step, begin +% (step << 1), order);
+            std_algo_sort3_ptr(base, mid -% step, mid, mid +% step, order);
+            std_algo_sort3_ptr(base, last -% (step << 1), last -% step, last, order);
+            std_algo_sort3_ptr(base, begin +% step, mid, last -% step, order);
+        } else {
+            std_algo_sort3_ptr(base, begin, mid, last, order);
         }
-        T temp = values[left];
-        values[left] = values[right];
-        values[right] = temp;
-        left += 1;
-        right -= 1;
+        T pivot = base[mid];
+        i64 left = begin;
+        i64 right = last;
+        while (true) {
+            while (left <= right && order.before(base[left], pivot)) { left = left +% 1; }
+            while (right >= left && order.before(pivot, base[right])) { right = right -% 1; }
+            if (left >= right) {
+                if (left <= begin) { return begin +% 1; }
+                if (left >= end) { return end -% 1; }
+                return left;
+            }
+            T temp = base[left];
+            base[left] = base[right];
+            base[right] = temp;
+            left = left +% 1;
+            right = right -% 1;
+        }
+    }
+    return begin +% 1;
+}
+
+// Branchless Lomuto partition over validated raw pointers (ipnsort-inspired):
+// purely sequential reads and writes with zero inner-loop branches and zero
+// auxiliary offset buffer, avoiding store-to-load stalls on modern OOO cores.
+fn<T, C> i64 std_algo_partition_lomuto_ptr(T* base, i64 begin, i64 end, C order) {
+    unsafe {
+        i64 len = end -% begin;
+        i64 mid = begin +% (len >> 1);
+        i64 last = end -% 1;
+        if (len >= 128) {
+            i64 step = len >> 3;
+            std_algo_sort3_ptr(base, begin, begin +% step, begin +% (step << 1), order);
+            std_algo_sort3_ptr(base, mid -% step, mid, mid +% step, order);
+            std_algo_sort3_ptr(base, last -% (step << 1), last -% step, last, order);
+            std_algo_sort3_ptr(base, begin +% step, mid, last -% step, order);
+        } else {
+            std_algo_sort3_ptr(base, begin, mid, last, order);
+        }
+        T pivot = base[mid];
+        base[mid] = base[begin];
+        base[begin] = pivot;
+        i64 i = begin +% 1;
+        for (i64 k = begin +% 1; k < end; k = k +% 1) {
+            T x = base[k];
+            T y = base[i];
+            bool lt = order.before(x, pivot);
+            base[k] = y;
+            base[i] = x;
+            i = i +% (i64)lt;
+        }
+        i64 p = i -% 1;
+        base[begin] = base[p];
+        base[p] = pivot;
+        return p;
     }
 }
 
-// A branchless partition for small elements. The write index never
-// exceeds the scan index, so both accesses stay inside the checked slice.
-fn<T, C> i64 std_algo_partition_small(mut []T values, i64 begin, i64 end, C order) {
-    i64 last = end - 1;
-    i64 middle = begin + (end - begin) / 2;
-    i64 index = middle;
-    if (order.before(values[middle], values[begin])) { index = begin; }
-    i64 low = index == middle ? begin : middle;
-    if (order.before(values[last], values[index])) {
-        index = order.before(values[last], values[low]) ? low : last;
+// Groups elements equivalent to pivot = base[begin] into [begin, eq_end)
+// so duplicate-heavy inputs skip equal runs in O(N) instead of degrading.
+fn<T, C> i64 std_algo_partition_equal_prefix_ptr(T* base, i64 begin, i64 end, C order) {
+    unsafe {
+        T pivot = base[begin];
+        i64 i = begin +% 1;
+        for (i64 k = begin +% 1; k < end; k = k +% 1) {
+            T x = base[k];
+            T y = base[i];
+            bool eq = !order.before(pivot, x);
+            base[k] = y;
+            base[i] = x;
+            i = i +% (i64)eq;
+        }
+        return i;
     }
-    T pivot = values[index];
-    values[index] = values[last];
-    i64 split = begin;
-    for (i64 i = begin; i < last; i += 1) {
-        T current = values[i];
-        T boundary = values[split];
-        bool before = order.before(current, pivot);
-        values[i] = before ? boundary : current;
-        values[split] = before ? current : boundary;
-        split += (i64)before;
-    }
-    values[last] = values[split];
-    values[split] = pivot;
-    return split;
 }
 
-fn<T, C> void std_algo_quick_range(mut []T values, i64 begin, i64 end, i64 budget, C order) {
+// BlockQuicksort partition for wide structs (sizeof(T) > 16): eliminates
+// branch mispredictions on comparisons while performing only ~N/4 swaps
+// instead of Lomuto's 2N wide copies.
+fn<T, C> i64 std_algo_partition_block_wide_ptr(T* base, i64 begin, i64 end, C order, u8* ol, u8* or_buf) {
+    unsafe {
+        i64 len = end -% begin;
+        i64 mid = begin +% (len >> 1);
+        i64 last = end -% 1;
+        if (len >= 128) {
+            i64 step = len >> 3;
+            std_algo_sort3_ptr(base, begin, begin +% step, begin +% (step << 1), order);
+            std_algo_sort3_ptr(base, mid -% step, mid, mid +% step, order);
+            std_algo_sort3_ptr(base, last -% (step << 1), last -% step, last, order);
+            std_algo_sort3_ptr(base, begin +% step, mid, last -% step, order);
+        } else {
+            std_algo_sort3_ptr(base, begin, mid, last, order);
+        }
+        T pivot = base[mid];
+        i64 left = begin;
+        i64 right = last;
+        i64 start_l = 0;
+        i64 start_r = 0;
+        i64 num_l = 0;
+        i64 num_r = 0;
+        while (right -% left +% 1 > 128) {
+            if (num_l == 0) {
+                start_l = 0;
+                for (i64 i = 0; i < 64; i = i +% 4) {
+                    ol[num_l] = (u8)i;
+                    num_l = num_l +% (i64)!order.before(base[left +% i], pivot);
+                    ol[num_l] = (u8)(i +% 1);
+                    num_l = num_l +% (i64)!order.before(base[left +% i +% 1], pivot);
+                    ol[num_l] = (u8)(i +% 2);
+                    num_l = num_l +% (i64)!order.before(base[left +% i +% 2], pivot);
+                    ol[num_l] = (u8)(i +% 3);
+                    num_l = num_l +% (i64)!order.before(base[left +% i +% 3], pivot);
+                }
+            }
+            if (num_r == 0) {
+                start_r = 0;
+                for (i64 i = 0; i < 64; i = i +% 4) {
+                    or_buf[num_r] = (u8)i;
+                    num_r = num_r +% (i64)!order.before(pivot, base[right -% i]);
+                    or_buf[num_r] = (u8)(i +% 1);
+                    num_r = num_r +% (i64)!order.before(pivot, base[right -% i -% 1]);
+                    or_buf[num_r] = (u8)(i +% 2);
+                    num_r = num_r +% (i64)!order.before(pivot, base[right -% i -% 2]);
+                    or_buf[num_r] = (u8)(i +% 3);
+                    num_r = num_r +% (i64)!order.before(pivot, base[right -% i -% 3]);
+                }
+            }
+            i64 num = num_l < num_r ? num_l : num_r;
+            if (num > 0) {
+                for (i64 k = 0; k < num; k = k +% 1) {
+                    i64 li = left +% (i64)ol[start_l +% k];
+                    i64 ri = right -% (i64)or_buf[start_r +% k];
+                    T tmp = base[li];
+                    base[li] = base[ri];
+                    base[ri] = tmp;
+                }
+            }
+            num_l = num_l -% num;
+            num_r = num_r -% num;
+            start_l = start_l +% num;
+            start_r = start_r +% num;
+            if (num_l == 0) { left = left +% 64; }
+            if (num_r == 0) { right = right -% 64; }
+        }
+        while (true) {
+            while (left <= right && order.before(base[left], pivot)) { left = left +% 1; }
+            while (right >= left && order.before(pivot, base[right])) { right = right -% 1; }
+            if (left >= right) {
+                if (left <= begin) { return begin +% 1; }
+                if (left >= end) { return end -% 1; }
+                return left;
+            }
+            T tmp = base[left];
+            base[left] = base[right];
+            base[right] = tmp;
+            left = left +% 1;
+            right = right -% 1;
+        }
+    }
+}
+
+fn<T, C> void std_algo_quick_ptr(T* base, i64 begin, i64 end, i64 budget, C order) {
     i64 lo = begin;
     i64 hi = end;
     i64 depth = budget;
-    while (hi - lo > 24) {
-        if (depth == 0) { std_algo_heap_range(mut values, lo, hi, order); return; }
-        if (depth > 0) { depth -= 1; }
-        i64 split = lo;
-        i64 upper = lo;
-        if (depth >= 0 && sizeof(T) <= 16) {
-            split = std_algo_partition_small(mut values, lo, hi, order);
-            upper = split + 1;
-            // A minimum pivot can have a large equal run. Skip it before
-            // continuing so duplicate-heavy inputs do not spend the depth budget on ties.
-            if (split == lo) {
-                T pivot = values[split];
-                for (i64 i = upper; i < hi; i += 1) {
-                    if (!order.before(pivot, values[i])) {
-                        T temp = values[upper];
-                        values[upper] = values[i];
-                        values[i] = temp;
-                        upper += 1;
-                    }
-                }
+    i64 cut = sizeof(T) <= 16 ? 16 : 24;
+    [64]u8 off_l = {0};
+    [64]u8 off_r = {0};
+    while (hi -% lo > cut) {
+        if (depth == 0) { std_algo_heap_ptr(base, lo, hi, order); return; }
+        if (depth > 0) { depth = depth -% 1; }
+        if (sizeof(T) <= 16) {
+            i64 p = std_algo_partition_lomuto_ptr(base, lo, hi, order);
+            i64 left_len = p -% lo;
+            i64 right_len = hi -% (p +% 1);
+            if (left_len == 0) {
+                lo = std_algo_partition_equal_prefix_ptr(base, lo, hi, order);
+                continue;
+            }
+            if (left_len < right_len) {
+                std_algo_quick_ptr(base, lo, p, depth, order);
+                lo = p +% 1;
+            } else {
+                std_algo_quick_ptr(base, p +% 1, hi, depth, order);
+                hi = p;
             }
         } else {
-            split = std_algo_partition(mut values, lo, hi, order);
-            upper = split;
-        }
-        // Recurse into the smaller half to bound stack depth.
-        if (split - lo < hi - upper) {
-            std_algo_quick_range(mut values, lo, split, depth, order);
-            lo = upper;
-        } else {
-            std_algo_quick_range(mut values, upper, hi, depth, order);
-            hi = split;
+            i64 split = (hi -% lo > 128)
+                ? std_algo_partition_block_wide_ptr(base, lo, hi, order, &off_l[0], &off_r[0])
+                : std_algo_partition_ptr(base, lo, hi, order);
+            if (split -% lo < hi -% split) {
+                std_algo_quick_ptr(base, lo, split, depth, order);
+                lo = split;
+            } else {
+                std_algo_quick_ptr(base, split, hi, depth, order);
+                hi = split;
+            }
         }
     }
-    std_algo_insert_range(mut values, lo, hi, order);
+    std_algo_insert_ptr(base, lo, hi, order);
 }
 
 @noalloc
 pub fn<T, C> void std_algo_sort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
     i64 length = values.len;
-    if (length > 24) {
-        i64 ascending = 1;
-        while (ascending < length && !order.before(values[ascending], values[ascending - 1])) {
-            ascending += 1;
-        }
-        if (ascending == length) { return; }
-        i64 descending = 1;
-        while (descending < length && !order.before(values[descending - 1], values[descending])) {
-            descending += 1;
-        }
-        if (descending == length) {
-            for (i64 left = 0; left < length / 2; left += 1) {
-                i64 right = length - 1 - left;
-                T temp = values[left];
-                values[left] = values[right];
-                values[right] = temp;
+    if (length <= 1) { return; }
+    unsafe {
+        T* base = &values[0];
+        if (length > 24) {
+            i64 ascending = 1;
+            while (ascending < length && !order.before(base[ascending], base[ascending -% 1])) {
+                ascending = ascending +% 1;
             }
-            return;
+            if (ascending == length) { return; }
+            i64 descending = 1;
+            while (descending < length && !order.before(base[descending -% 1], base[descending])) {
+                descending = descending +% 1;
+            }
+            if (descending == length) {
+                i64 half = length >> 1;
+                for (i64 left = 0; left < half; left = left +% 1) {
+                    i64 right = length -% 1 -% left;
+                    T temp = base[left];
+                    base[left] = base[right];
+                    base[right] = temp;
+                }
+                return;
+            }
         }
+        i64 depth = 0;
+        for (i64 span = length; span > 1; span = span >> 1) { depth = depth +% 2; }
+        std_algo_quick_ptr(base, 0, length, depth, order);
     }
-    i64 depth = 0;
-    for (i64 span = length; span > 1; span /= 2) { depth += 2; }
-    std_algo_quick_range(mut values, 0, values.len, depth, order);
 }
 
 @noalloc
@@ -179,7 +391,11 @@ pub fn<T> void std_algo_sort(mut []T values) {
 @noalloc
 pub fn<T, C> void std_algo_quicksort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
-    std_algo_quick_range(mut values, 0, values.len, -1, order);
+    i64 length = values.len;
+    if (length <= 1) { return; }
+    unsafe {
+        std_algo_quick_ptr(&values[0], 0, length, -1, order);
+    }
 }
 
 @noalloc
@@ -190,7 +406,11 @@ pub fn<T> void std_algo_quicksort(mut []T values) {
 @noalloc
 pub fn<T, C> void std_algo_heapsort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
-    std_algo_heap_range(mut values, 0, values.len, order);
+    i64 length = values.len;
+    if (length <= 1) { return; }
+    unsafe {
+        std_algo_heap_ptr(&values[0], 0, length, order);
+    }
 }
 
 @noalloc
@@ -201,7 +421,11 @@ pub fn<T> void std_algo_heapsort(mut []T values) {
 @noalloc
 pub fn<T, C> void std_algo_insertionsort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
-    std_algo_insert_range(mut values, 0, values.len, order);
+    i64 length = values.len;
+    if (length <= 1) { return; }
+    unsafe {
+        std_algo_insert_ptr(&values[0], 0, length, order);
+    }
 }
 
 @noalloc
@@ -209,107 +433,223 @@ pub fn<T> void std_algo_insertionsort(mut []T values) {
     std_algo_insertionsort_by(mut values, std_ascending<T>{});
 }
 
-fn<T, C> void std_algo_merge_runs(mut []T dest, i64 begin, i64 end, []T left, []T right, C order) {
-    i64 front = begin;
-    i64 back = end;
-    i64 lhead = 0;
-    i64 rhead = 0;
-    i64 ltail = left.len;
-    i64 rtail = right.len;
+fn<T, C> void std_algo_merge_runs_ptr(T* dest, T* source, i64 begin, i64 mid, i64 end, C order) {
+    unsafe {
+        i64 front = begin;
+        i64 back = end;
+        i64 lhead = begin;
+        i64 rhead = mid;
+        i64 ltail = mid;
+        i64 rtail = end;
 
-    // Each run has two distinct candidates while this loop runs. Taking
-    // left ties at the front and right ties at the back preserves stability.
-    if (sizeof(T) <= 16) {
-        while (lhead < ltail - 1 && rhead < rtail - 1) {
-            T lfirst = left[lhead];
-            T rfirst = right[rhead];
-            T llast = left[ltail - 1];
-            T rlast = right[rtail - 1];
-            bool front_right = order.before(rfirst, lfirst);
-            bool back_left = order.before(rlast, llast);
-            dest[front] = front_right ? rfirst : lfirst;
-            dest[back - 1] = back_left ? llast : rlast;
-            lhead += (i64)!front_right;
-            rhead += (i64)front_right;
-            ltail -= (i64)back_left;
-            rtail -= (i64)!back_left;
-            front += 1;
-            back -= 1;
+        // Double-ended merge using exact branchless 0/1 deltas so LLVM emits csel/cinc
+        // instead of mispredicted branch diamonds on random inputs.
+        if (sizeof(T) <= 16) {
+            while (lhead < ltail -% 1 && rhead < rtail -% 1) {
+                T lfirst = source[lhead];
+                T rfirst = source[rhead];
+                T llast = source[ltail -% 1];
+                T rlast = source[rtail -% 1];
+                bool front_right = order.before(rfirst, lfirst);
+                bool back_left = order.before(rlast, llast);
+                dest[front] = front_right ? rfirst : lfirst;
+                dest[back -% 1] = back_left ? llast : rlast;
+                i64 fr = (i64)front_right;
+                i64 bl = (i64)back_left;
+                rhead = rhead +% fr;
+                lhead = lhead +% (1 -% fr);
+                ltail = ltail -% bl;
+                rtail = rtail -% (1 -% bl);
+                front = front +% 1;
+                back = back -% 1;
+            }
         }
-    }
 
-    while (lhead < ltail && rhead < rtail) {
-        T lvalue = left[lhead];
-        T rvalue = right[rhead];
-        bool take_right = order.before(rvalue, lvalue);
-        dest[front] = take_right ? rvalue : lvalue;
-        lhead += (i64)!take_right;
-        rhead += (i64)take_right;
-        front += 1;
-    }
-    while (lhead < ltail) {
-        dest[front] = left[lhead];
-        lhead += 1;
-        front += 1;
-    }
-    while (rhead < rtail) {
-        dest[front] = right[rhead];
-        rhead += 1;
-        front += 1;
+        while (lhead < ltail && rhead < rtail) {
+            T lvalue = source[lhead];
+            T rvalue = source[rhead];
+            bool take_right = order.before(rvalue, lvalue);
+            dest[front] = take_right ? rvalue : lvalue;
+            lhead = lhead +% (i64)!take_right;
+            rhead = rhead +% (i64)take_right;
+            front = front +% 1;
+        }
+        while (lhead < ltail) {
+            dest[front] = source[lhead];
+            lhead = lhead +% 1;
+            front = front +% 1;
+        }
+        while (rhead < rtail) {
+            dest[front] = source[rhead];
+            rhead = rhead +% 1;
+            front = front +% 1;
+        }
     }
 }
 
-fn<T, C> void std_algo_merge_pass(mut []T dest, []T source, i64 width, C order) {
-    i64 length = source.len;
-    i64 base = 0;
-    while (base < length) {
-        i64 remaining = length - base;
-        i64 mid = base + (width < remaining ? width : remaining);
-        remaining = length - mid;
-        i64 end = mid + (width < remaining ? width : remaining);
-        if (mid == end || !order.before(source[mid], source[mid - 1])) {
-            for (i64 i = base; i < end; i += 1) { dest[i] = source[i]; }
-        } else {
-            std_algo_merge_runs(mut dest, base, end, source[base..mid], source[mid..end], order);
+fn<T, C> void std_algo_merge_pass_ptr(T* dest, T* source, i64 length, i64 width, C order) {
+    unsafe {
+        i64 base = 0;
+        while (base < length) {
+            i64 remaining = length -% base;
+            i64 mid = base +% (width < remaining ? width : remaining);
+            remaining = length -% mid;
+            i64 end = mid +% (width < remaining ? width : remaining);
+            if (mid == end || !order.before(source[mid], source[mid -% 1])) {
+                for (i64 i = base; i < end; i = i +% 1) { dest[i] = source[i]; }
+            } else {
+                std_algo_merge_runs_ptr(dest, source, base, mid, end, order);
+            }
+            base = end;
         }
-        base = end;
     }
+}
+
+// Non-mutating branchless median-of-5 (preserves strict stability).
+fn<T, C> T std_algo_median5_val(T a, T b, T c, T d, T e, C order) {
+    T x0 = a; T x1 = b; T x2 = c; T x3 = d; T x4 = e;
+    bool s = order.before(x1, x0); T t = s ? x1 : x0; x1 = s ? x0 : x1; x0 = t;
+    s = order.before(x4, x3); t = s ? x4 : x3; x4 = s ? x3 : x4; x3 = t;
+    s = order.before(x2, x0); t = s ? x2 : x0; x2 = s ? x0 : x2; x0 = t;
+    s = order.before(x2, x1); t = s ? x2 : x1; x2 = s ? x1 : x2; x1 = t;
+    s = order.before(x3, x2); t = s ? x3 : x2; x3 = s ? x2 : x3; x2 = t;
+    s = order.before(x2, x1); t = s ? x2 : x1; x2 = s ? x1 : x2; x1 = t;
+    return x2;
+}
+
+fn<T, C> void std_algo_mergesort_bottomup(T* vals, T* scratch, i64 length, C order) {
+    unsafe {
+        for (i64 lo = 0; lo < length; ) {
+            i64 remaining = length -% lo;
+            i64 hi = lo +% (remaining < 16 ? remaining : 16);
+            std_algo_insert_ptr(vals, lo, hi, order);
+            lo = hi;
+        }
+        i64 width = 16;
+        while (width < length) {
+            std_algo_merge_pass_ptr(scratch, vals, length, width, order);
+            if (width >= length -% width) {
+                for (i64 i = 0; i < length; i = i +% 1) { vals[i] = scratch[i]; }
+                return;
+            }
+            width = width << 1;
+            std_algo_merge_pass_ptr(vals, scratch, length, width, order);
+            if (width >= length -% width) { return; }
+            width = width << 1;
+        }
+    }
+}
+
+// Hybrid stable intro-quicksort (for sizeof(T) <= 16) + bottom-up 2-way merge fallback:
+// single-pass branchless stable partition writes `< pivot` sequentially in-place
+// and `>= pivot` sequentially to scratch, then copies back only the right half.
+// Equal-to-pivot prefixes are skipped in O(N) on duplicate-heavy inputs, and the
+// recursion depth budget falls back to bottom-up merge sort for strict O(N log N).
+fn<T, C> void std_algo_stable_quick_ptr(T* base, T* scratch, i64 begin, i64 end, i64 depth, C order) {
+    unsafe {
+        i64 lo = begin;
+        i64 hi = end;
+        i64 budget = depth;
+        while (hi -% lo > 16) {
+            i64 n = hi -% lo;
+            if (budget == 0) {
+                std_algo_mergesort_bottomup(&base[lo], scratch, n, order);
+                return;
+            }
+            budget = budget -% 1;
+            i64 mid = lo +% (n >> 1);
+            i64 last = hi -% 1;
+            i64 step = n >> 3;
+            T pivot = (n >= 128)
+                ? std_algo_median5_val(base[lo], base[lo +% step], base[mid], base[last -% step], base[last], order)
+                : base[mid];
+            i64 l = 0;
+            i64 r = 0;
+            for (i64 k = lo; k < hi; k = k +% 1) {
+                T x = base[k];
+                bool lt = order.before(x, pivot);
+                base[lo +% l] = x;
+                scratch[r] = x;
+                l = l +% (i64)lt;
+                r = r +% (i64)!lt;
+            }
+            if (l == 0 || r == 0) {
+                if (r == 0) { return; }
+                // l == 0 means pass 1 wrote every element intact into scratch[0..n)
+                // (while base[lo] was overwritten by the last element). Read scratch[k]
+                // directly (since r <= k, writing scratch[r] never clobbers unread items).
+                l = 0;
+                r = 0;
+                for (i64 k = 0; k < n; k = k +% 1) {
+                    T x = scratch[k];
+                    bool le = !order.before(pivot, x);
+                    base[lo +% l] = x;
+                    scratch[r] = x;
+                    l = l +% (i64)le;
+                    r = r +% (i64)!le;
+                }
+                if (l == 0 || r == 0) { return; }
+                for (i64 k = 0; k < r; k = k +% 1) { base[lo +% l +% k] = scratch[k]; }
+                lo = lo +% l;
+                continue;
+            }
+            for (i64 k = 0; k < r; k = k +% 1) { base[lo +% l +% k] = scratch[k]; }
+            if (l < r) {
+                std_algo_stable_quick_ptr(base, scratch, lo, lo +% l, budget, order);
+                lo = lo +% l;
+            } else {
+                std_algo_stable_quick_ptr(base, scratch, lo +% l, hi, budget, order);
+                hi = lo +% l;
+            }
+        }
+        std_algo_insert_bl_ptr(base, lo, hi, order);
+    }
+}
+
+fn<T, C> void std_algo_mergesort_core(T* vals, T* scratch, i64 length, C order) {
+    if (sizeof(T) <= 16) {
+        i64 depth = 0;
+        for (i64 span = length; span > 1; span = span >> 1) { depth = depth +% 2; }
+        std_algo_stable_quick_ptr(vals, scratch, 0, length, depth, order);
+        return;
+    }
+    std_algo_mergesort_bottomup(vals, scratch, length, order);
 }
 
 pub fn<T, C> void std_algo_mergesort_by(mut []T values, C order) {
     std_require_copyable_elements(values);
     i64 length = values.len;
-    if (length <= 24) { std_algo_insert_range(mut values, 0, length, order); return; }
-
-    i64 ascending = 1;
-    while (ascending < length && !order.before(values[ascending], values[ascending - 1])) {
-        ascending += 1;
+    if (length <= 32) {
+        if (length > 1) { unsafe { std_algo_insert_ptr(&values[0], 0, length, order); } }
+        return;
     }
-    if (ascending == length) { return; }
-
-    vec<T> scratch = vec_with_capacity(length);
-    for (i64 i = 0; i < length; i += 1) {
-        T copy = values[i];
-        vec_push(scratch, copy);
-    }
-    for (i64 lo = 0; lo < length; ) {
-        i64 remaining = length - lo;
-        i64 hi = lo + (remaining < 24 ? remaining : 24);
-        std_algo_insert_range(mut values, lo, hi, order);
-        lo = hi;
-    }
-
-    i64 width = 24;
-    while (width < length) {
-        std_algo_merge_pass(mut scratch, values, width, order);
-        if (width >= length - width) {
-            for (i64 i = 0; i < length; i += 1) { values[i] = scratch[i]; }
+    unsafe {
+        T* vals = &values[0];
+        i64 ascending = 1;
+        while (ascending < length && !order.before(vals[ascending], vals[ascending -% 1])) {
+            ascending = ascending +% 1;
+        }
+        if (ascending == length) { return; }
+        i64 descending = 1;
+        while (descending < length && order.before(vals[descending], vals[descending -% 1])) {
+            descending = descending +% 1;
+        }
+        if (descending == length) {
+            // Strictly decreasing elements are unique, so reversal is 100% stable.
+            i64 half = length >> 1;
+            for (i64 left = 0; left < half; left = left +% 1) {
+                i64 right = length -% 1 -% left;
+                T temp = vals[left];
+                vals[left] = vals[right];
+                vals[right] = temp;
+            }
             return;
         }
-        width *= 2;
-        std_algo_merge_pass(mut values, scratch, width, order);
-        if (width >= length - width) { return; }
-        width *= 2;
+
+        void* raw = malloc((u64)length *% sizeof(T));
+        if (raw == (void*)0) { abort(); }
+        std_algo_mergesort_core(vals, (T*)raw, length, order);
+        free(raw);
     }
 }
 
@@ -321,8 +661,8 @@ pub fn<T, C> i64 std_algo_lower_bound_by([]T values, T key, C order) {
     i64 lo = 0;
     i64 hi = values.len;
     while (lo < hi) {
-        i64 mid = lo + (hi - lo) / 2;
-        if (order.before(values[mid], key)) { lo = mid + 1; } else { hi = mid; }
+        i64 mid = lo +% ((hi -% lo) >> 1);
+        if (order.before(values[mid], key)) { lo = mid +% 1; } else { hi = mid; }
     }
     return lo;
 }
@@ -338,8 +678,8 @@ pub enum algo_err {
 @noalloc
 pub fn<T, C> bool std_algo_is_sorted_by([]T values, C order) {
     i64 length = values.len;
-    for (i64 i = 1; i < length; i += 1) {
-        if (order.before(values[i], values[i - 1])) { return false; }
+    for (i64 i = 1; i < length; i = i +% 1) {
+        if (order.before(values[i], values[i -% 1])) { return false; }
     }
     return true;
 }
@@ -373,33 +713,32 @@ pub fn<T, C> result<i32, algo_err> std_algo_mergesort_with_scratch_by(
     std_require_copyable_elements(values);
     i64 length = values.len;
     if (scratch.len < (u64)length) { return err(algo_err.scratch_too_small); }
-    if (length <= 24) {
-        std_algo_insert_range(mut values, 0, length, order);
+    if (length <= 32) {
+        if (length > 1) { unsafe { std_algo_insert_ptr(&values[0], 0, length, order); } }
         return ok(0);
     }
-    i64 ascending = 1;
-    while (ascending < length && !order.before(values[ascending], values[ascending - 1])) {
-        ascending += 1;
-    }
-    if (ascending == length) { return ok(0); }
-
-    for (i64 lo = 0; lo < length; ) {
-        i64 remaining = length - lo;
-        i64 hi = lo + (remaining < 24 ? remaining : 24);
-        std_algo_insert_range(mut values, lo, hi, order);
-        lo = hi;
-    }
-    i64 width = 24;
-    while (width < length) {
-        std_algo_merge_pass(mut scratch, values, width, order);
-        if (width >= length - width) {
-            for (i64 i = 0; i < length; i += 1) { values[i] = scratch[i]; }
+    unsafe {
+        T* vals = &values[0];
+        i64 ascending = 1;
+        while (ascending < length && !order.before(vals[ascending], vals[ascending -% 1])) {
+            ascending = ascending +% 1;
+        }
+        if (ascending == length) { return ok(0); }
+        i64 descending = 1;
+        while (descending < length && order.before(vals[descending], vals[descending -% 1])) {
+            descending = descending +% 1;
+        }
+        if (descending == length) {
+            i64 half = length >> 1;
+            for (i64 left = 0; left < half; left = left +% 1) {
+                i64 right = length -% 1 -% left;
+                T temp = vals[left];
+                vals[left] = vals[right];
+                vals[right] = temp;
+            }
             return ok(0);
         }
-        width *= 2;
-        std_algo_merge_pass(mut values, scratch, width, order);
-        if (width >= length - width) { return ok(0); }
-        width *= 2;
+        std_algo_mergesort_core(vals, &scratch[0], length, order);
     }
     return ok(0);
 }

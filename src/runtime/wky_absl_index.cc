@@ -129,7 +129,7 @@ struct BtreeIndex : WkyCollectionIndex {
         wky_col_ctx_destroy(ctx);
     }
 
-    static constexpr WkyIndexOps ops = {find_slot, put_slot, remove_key, nullptr, lower_bound, next, destroy};
+    static constexpr WkyIndexOps ops = {find_slot, put_slot, remove_key, nullptr, lower_bound, next, destroy, nullptr, nullptr};
 
     static int32_t create(int32_t kind, WkyCollectionIndex **out) {
         WkyColAllocCtx *ctx = wky_col_ctx_create(0, 0, 0);

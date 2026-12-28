@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
 	const char *emit_mir_obj = NULL;
 	int build_mir = 0;
 	const char *manifest_path = NULL;
+	const char *target_cpu = NULL;
 	int strict_cert = 0;
 	int release_mode = 0;
 	const char *release_policy_path = NULL;
@@ -188,6 +189,12 @@ int main(int argc, char **argv) {
             draft_mode = 1;
         } else if (strncmp(argv[i], "--simd-target=", 14) == 0) {
             wky_set_simd_target_feature(argv[i] + 14);
+        } else if (strncmp(argv[i], "--target-cpu=", 13) == 0) {
+            target_cpu = argv[i] + 13;
+        } else if (strcmp(argv[i], "--target-cpu") == 0 && i + 1 < argc) {
+            target_cpu = argv[++i];
+        } else if (strncmp(argv[i], "-march=", 7) == 0) {
+            target_cpu = argv[i] + 7;
         } else if (strcmp(argv[i], "--simd-target") == 0 && i + 1 < argc) {
             wky_set_simd_target_feature(argv[++i]);
         } else if (strcmp(argv[i], "--verify-contracts") == 0) {
@@ -1240,13 +1247,20 @@ int main(int argc, char **argv) {
 	}
 
 	mir_elaborate_drops(mir);
+	if (opt_level >= 2 && !mir->draft_mode && !check_only)
+		mir_range_opt(mir);
+	int internalize_exe = (link_exe && !final_object && !ir_out && !bc_out &&
+	                       !c_header && !emit_interface && !mir->test_mode &&
+	                       mir_find_func(mir, "main") != NULL) ? 1 : 0;
 	WkyEmitOpts eopts = {
 		.opt_level = opt_level,
 		.enable_lto = enable_lto,
+		.internalize_exe = internalize_exe,
 		.emit_hash = emit_hash,
 		.runtime_external = runtime_external,
 		.check_only = check_only,
 		.target_triple = NULL,
+		.target_cpu = target_cpu,
 		.pgo_gen = pgo_gen,
 		.pgo_use = pgo_use,
 		.ir_path = check_only ? NULL : ir_out,

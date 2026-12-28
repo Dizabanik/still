@@ -66,6 +66,7 @@ void emit_copy_slot(MirCodegen *cg, LLVMValueRef dst, LLVMValueRef src, LLVMType
 void emit_secret_zero_slot(MirCodegen *cg, LLVMValueRef dst, LLVMTypeRef lt);
 void emit_secret_copy_slot(MirCodegen *cg, LLVMValueRef dst, LLVMValueRef src, LLVMTypeRef lt);
 void emit_trap_if(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef cond);
+void wky_cg_set_branch_weights(MirCodegen *cg, LLVMValueRef br, uint32_t true_w, uint32_t false_w);
 void emit_trap_if_site_msg(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef cond,
                                   LLVMMetadataRef site, const char *msg);
 LLVMValueRef emit_vec_pop(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,
@@ -117,6 +118,7 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                                          uint32_t line, uint32_t col);
 void set_err(char *err_buf, size_t err_cap, const char *msg);
 void synthesize_std_helpers(MirCodegen *cg);
+void wky_llvm_loop_version_module(LLVMModuleRef mod);
 uint64_t type_byte_size(MirCodegen *cg, LLVMTypeRef ty);
 LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t);
 LLVMTypeRef wky_cg_slice_type(MirCodegen *cg);

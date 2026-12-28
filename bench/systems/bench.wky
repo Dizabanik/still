@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whisky systems microbenchmark suite: SIMD (dot, newline, grayscale),
+// std.map<u64,u64>, CSV u64 parsing, 128x128 f64 matmul, wide 32B struct sort.
+import std.vec;
+import std.map;
+import std.algo;
+import std.time;
+
+fn u64 monotonic_ns() {
+    match (instant_now()) {
+        ok(t) => { return t.ns; },
+        err(_) => { return (u64)0; }
+    }
+}
+
+@c_layout struct WideItem {
+    i64 key;
+    i64 a;
+    i64 b;
+    i64 c;
+}
+
+struct WideByKey {}
+impl WideByKey {
+    pub fn bool before(self, WideItem left, WideItem right) {
+        return left.key < right.key;
+    }
+}
+
+fn f32 bench_dot_f32x8([]f32 a, []f32 b, u64 n) {
+    f32x8 acc = 0.0f32;
+    for (u64 i = 0; i < n; i = i +% 8) {
+        f32x8 va = a[i..];
+        f32x8 vb = b[i..];
+        acc = acc + va * vb;
+    }
+    return acc.sum();
+}
+
+fn u64 bench_count_newlines([]u8 text) {
+    u64 n = (u64)0;
+    for (u8xN chunk, live in text) {
+        n = n +% (live & (chunk == '\n')).count();
+    }
+    return n;
+}
+
+fn void bench_grayscale([]u8 rgb, mut []u8 gray)
+{
+    if (rgb.len != (i64)3 * gray.len || gray.len % (i64)16 != (i64)0) { return; }
+    for (u64 i = 0; i < gray.len; i += 16) {
+        auto (r, g, b) = unzip3<u8x16>(rgb[3*i..]);
+        u16x16 y = wide(r)*77 + wide(g)*150 + wide(b)*29;
+        gray[i..] = narrow<u8>(y >> 8);
+    }
+}
+
+fn u64 bench_parse_csv([]u8 buf) {
+    u64 sum = (u64)0;
+    u64 val = (u64)0;
+    u64 len = buf.len;
+    for (u64 i = 0; i < len; i = i +% 1) {
+        u8 ch = buf[i];
+        if (ch == ',') {
+            sum = sum +% val;
+            val = (u64)0;
+        } else {
+            val = val *% (u64)10 +% (u64)(ch -% (u8)48);
+        }
+    }
+    return sum +% val;
+}
+
+fn void bench_matmul_128([]f64 a, []f64 b, mut []f64 c) {
+    u64 n = (u64)128;
+    for (u64 i = 0; i < n * n; i = i +% 1) { c[i] = 0.0; }
+    for (u64 i = 0; i < n; i = i +% 1) {
+        u64 io = i *% n;
+        for (u64 k = 0; k < n; k = k +% 1) {
+            f64 aik = a[io +% k];
+            u64 ko = k *% n;
+            for (u64 j = 0; j < n; j = j +% 1) {
+                c[io +% j] = c[io +% j] + aik * b[ko +% j];
+            }
+        }
+    }
+}
+
+pub fn i32 main() {
+    // 1. simd_dot_f32x8: 65536 floats x 2000 reps
+    u64 dot_n = (u64)65536;
+    u64 dot_reps = (u64)2000;
+    vec<f32> va = std.vec.with_capacity((i64)dot_n);
+    vec<f32> vb = std.vec.with_capacity((i64)dot_n);
+    for (u64 i = 0; i < dot_n; i = i +% 1) {
+        va.push((f32)((i & (u64)255) +% (u64)1) * 0.015625f32);
+        vb.push((f32)(((i *% (u64)3) & (u64)255) +% (u64)1) * 0.0078125f32);
+    }
+    f32 dot_acc = 0.0f32;
+    u64 t0 = monotonic_ns();
+    for (u64 r = 0; r < dot_reps; r = r +% 1) {
+        dot_acc = dot_acc + bench_dot_f32x8(va, vb, dot_n);
+    }
+    u64 dt_dot = monotonic_ns() -% t0;
+    println("simd_dot_f32x8 ns={dt_dot} chk={((i64)dot_acc)}");
+
+    // 2. simd_newline_count: 1 MiB x 200 reps
+    u64 nl_n = (u64)1048576;
+    u64 nl_reps = (u64)200;
+    vec<u8> text = std.vec.with_capacity((i64)nl_n);
+    for (u64 i = 0; i < nl_n; i = i +% 1) {
+        u8 ch = ((i % (u64)37) == (u64)0) ? (u8)'\n' : (u8)'x';
+        text.push(ch);
+    }
+    u64 nl_acc = (u64)0;
+    t0 = monotonic_ns();
+    for (u64 r = 0; r < nl_reps; r = r +% 1) {
+        nl_acc = nl_acc +% bench_count_newlines(text);
+    }
+    u64 dt_nl = monotonic_ns() -% t0;
+    println("simd_newline_count ns={dt_nl} chk={nl_acc}");
+
+    // 3. simd_grayscale_rgb: 65536 pixels x 500 reps
+    u64 px_n = (u64)65536;
+    u64 px_reps = (u64)500;
+    vec<u8> rgb = std.vec.with_capacity((i64)(px_n *% (u64)3));
+    vec<u8> gray = std.vec.with_capacity((i64)px_n);
+    for (u64 i = 0; i < px_n; i = i +% 1) {
+        rgb.push((u8)((i *% (u64)7) & (u64)255));
+        rgb.push((u8)((i *% (u64)13) & (u64)255));
+        rgb.push((u8)((i *% (u64)19) & (u64)255));
+        gray.push((u8)0);
+    }
+    u64 g_acc = (u64)0;
+    t0 = monotonic_ns();
+    if (rgb.len != (i64)3 * gray.len || gray.len % (i64)16 != (i64)0) { return 1; }
+    for (u64 r = 0; r < px_reps; r = r +% 1) {
+        bench_grayscale(rgb, mut gray);
+        g_acc = g_acc +% (u64)gray[r & (u64)65535];
+    }
+    u64 dt_gray = monotonic_ns() -% t0;
+    println("simd_grayscale_rgb ns={dt_gray} chk={g_acc}");
+
+    // 4. hashmap_u64_mixed: insert 100k, lookup 200k, remove 50k
+    u64 hm_ins = (u64)100000;
+    map<u64, u64> mp = map<u64, u64>.new();
+    u64 hm_acc = (u64)0;
+    t0 = monotonic_ns();
+    for (u64 i = 0; i < hm_ins; i = i +% 1) {
+        u64 k = (i *% (u64)2654435761) & (u64)1048575;
+        _ = mp.insert(k, i);
+    }
+    for (u64 i = 0; i < hm_ins *% (u64)2; i = i +% 1) {
+        u64 k = ((i % hm_ins) *% (u64)2654435761) & (u64)1048575;
+        match (mp.get(k)) {
+            some(v) => { hm_acc = hm_acc +% *v; },
+            none() => {}
+        }
+    }
+    for (u64 i = 0; i < hm_ins / (u64)2; i = i +% 1) {
+        u64 k = (i *% (u64)2654435761) & (u64)1048575;
+        if (mp.remove(k)) { hm_acc = hm_acc +% (u64)1; }
+    }
+    u64 dt_hm = monotonic_ns() -% t0;
+    println("hashmap_u64_mixed ns={dt_hm} chk={hm_acc}");
+
+    // 5. parse_u64_csv: 200k decimal integers x 10 reps
+    u64 csv_n = (u64)200000;
+    u64 csv_reps = (u64)10;
+    vec<u8> csv = std.vec.with_capacity((i64)(csv_n *% (u64)11));
+    for (u64 i = 0; i < csv_n; i = i +% 1) {
+        if (i > (u64)0) { csv.push((u8)','); }
+        u64 v = (i *% (u64)1103515245 +% (u64)12345) & (u64)99999999;
+        [20]u8 digs = {0};
+        u64 dc = (u64)0;
+        if (v == (u64)0) { digs[0] = (u8)48; dc = (u64)1; }
+        else {
+            while (v > (u64)0) {
+                digs[dc] = (u8)((v % (u64)10) +% (u64)48);
+                dc = dc +% (u64)1;
+                v = v / (u64)10;
+            }
+        }
+        while (dc > (u64)0) {
+            dc = dc -% (u64)1;
+            csv.push(digs[dc]);
+        }
+    }
+    u64 csv_acc = (u64)0;
+    t0 = monotonic_ns();
+    for (u64 r = 0; r < csv_reps; r = r +% 1) {
+        csv_acc = csv_acc +% bench_parse_csv(csv);
+    }
+    u64 dt_csv = monotonic_ns() -% t0;
+    println("parse_u64_csv ns={dt_csv} chk={csv_acc}");
+
+    // 6. matmul_f64_128: 128x128 f64 x 30 reps
+    u64 mm_sz = (u64)16384;
+    u64 mm_reps = (u64)30;
+    vec<f64> ma = std.vec.with_capacity((i64)mm_sz);
+    vec<f64> mb = std.vec.with_capacity((i64)mm_sz);
+    vec<f64> mc = std.vec.with_capacity((i64)mm_sz);
+    for (u64 i = 0; i < mm_sz; i = i +% 1) {
+        ma.push((f64)((i & (u64)63) +% (u64)1) * 0.015625);
+        mb.push((f64)(((i *% (u64)5) & (u64)63) +% (u64)1) * 0.015625);
+        mc.push(0.0);
+    }
+    f64 mm_acc = 0.0;
+    t0 = monotonic_ns();
+    for (u64 r = 0; r < mm_reps; r = r +% 1) {
+        bench_matmul_128(ma, mb, mut mc);
+        mm_acc = mm_acc + mc[r *% (u64)129];
+    }
+    u64 dt_mm = monotonic_ns() -% t0;
+    println("matmul_f64_128 ns={dt_mm} chk={((i64)mm_acc)}");
+
+    // 7. sort_wide_struct_200k: 200k 32B structs
+    i64 wn = 200000;
+    vec<WideItem> items = std.vec.with_capacity(wn);
+    i64 ws = 12345;
+    for (i64 i = 0; i < wn; i = i +% 1) {
+        ws = (ws *% 1103515245 +% 12345) & 2147483647;
+        items.push(WideItem{key: ws, a: i, b: i ^ 43690, c: ws ^ i});
+    }
+    t0 = monotonic_ns();
+    std.algo.sort_by(mut items, WideByKey{});
+    u64 dt_ws = monotonic_ns() -% t0;
+    i64 wchk = 0;
+    for (i64 i = 0; i < wn; i = i +% 1) {
+        wchk = (wchk *% 31 +% items[i].key) & 2147483647;
+    }
+    println("sort_wide_struct_200k ns={dt_ws} chk={wchk}");
+    return 0;
+}

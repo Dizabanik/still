@@ -1,0 +1,1169 @@
+// SPDX-License-Identifier: Apache-2.0
+/* Fast, sound abstract-interpretation range, bitmask, relational, and
+ * fixed-array-element bound analysis over wky_mir.
+ *
+ * Runs strictly at -O2/-O3 when !draft_mode and sets MIR_INSN_OPT_TRAP_FREE
+ * (kept separate from verifier-owned MIR_INSN_PROVED_TRAP_FREE) ONLY when
+ * an instruction's exact overflow/shift/div/cast/bounds obligation is
+ * mathematically proven across ALL reachable executions.
+ *
+ * Soundness invariants:
+ *   1. No optimistic stamping during iteration; flags are stamped strictly
+ *      in a final read-only pass after fixed-point convergence of ALL edges
+ *      (including backedges) and ALL array element stores.
+ *   2. Exact 128-bit intervals (__int128) hold both i64 and u64 without wrap.
+ *   3. Checked arithmetic wraps are impossible on non-trapping continuations,
+ *      so widening keeps proven lower/upper bounds on the reachable domain.
+ *   4. Wrapping arithmetic (WRAP_BINOP) widens to TOP on potential overflow
+ *      except exact bitwise rules (e.g. x & C with C >= 0 -> [0, C]).
+ *   5. Address-taken, mutated-via-call, or global locals are always TOP. */
+
+#include "still/mir.h"
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+
+#define RO_MAX_LOCALS 4096u
+#define RO_MAX_RELS   64u
+#define RO_MAX_ITERS  12u
+
+enum {
+    RV_BOT = 0,
+    RV_RANGE = 1,
+    RV_TOP = 2
+};
+
+typedef struct RangeVal {
+    uint8_t kind;
+    i128 lo;
+    i128 hi;
+} RangeVal;
+
+typedef enum {
+    REL_LT = 0,   /* a < b  (signed) */
+    REL_LE = 1,   /* a <= b (signed) */
+    REL_ULT = 2,  /* a < b  (unsigned) */
+    REL_ULE = 3,  /* a <= b (unsigned) */
+    REL_DIFF = 4, /* d <= a - b (signed, with a >= b >= 0) */
+    REL_EQ = 5    /* a == b */
+} RelKind;
+
+typedef struct RelFact {
+    uint8_t kind;
+    uint32_t a;
+    uint32_t b;
+    uint32_t c; /* for REL_DIFF: c <= a - b, i.e. b + c <= a */
+} RelFact;
+
+typedef struct CmpDef {
+    uint8_t valid;
+    uint8_t sub_op;
+    uint8_t is_signed;
+    uint8_t is_not;
+    uint32_t lhs;
+    uint32_t rhs;
+    uint32_t inner; /* for UN_NOT */
+} CmpDef;
+
+typedef struct Env {
+    uint32_t local_count;
+    uint8_t reachable;
+    RangeVal *vals;
+    RelFact rels[RO_MAX_RELS];
+    uint32_t rel_count;
+    CmpDef *cmps;
+} Env;
+
+static int int_type_bounds(const MirType *ty, int *is_signed, unsigned *bits,
+                           i128 *tmin, i128 *tmax) {
+    if (!ty) return 0;
+    switch (ty->kind) {
+    case MIR_TY_BOOL: *is_signed = 0; *bits = 1;  *tmin = 0; *tmax = 1; return 1;
+    case MIR_TY_I8:   *is_signed = 1; *bits = 8;  *tmin = INT8_MIN;  *tmax = INT8_MAX;  return 1;
+    case MIR_TY_I16:  *is_signed = 1; *bits = 16; *tmin = INT16_MIN; *tmax = INT16_MAX; return 1;
+    case MIR_TY_I32:  *is_signed = 1; *bits = 32; *tmin = INT32_MIN; *tmax = INT32_MAX; return 1;
+    case MIR_TY_I64:  *is_signed = 1; *bits = 64; *tmin = INT64_MIN; *tmax = INT64_MAX; return 1;
+    case MIR_TY_U8:   *is_signed = 0; *bits = 8;  *tmin = 0; *tmax = UINT8_MAX;  return 1;
+    case MIR_TY_U16:  *is_signed = 0; *bits = 16; *tmin = 0; *tmax = UINT16_MAX; return 1;
+    case MIR_TY_U32:  *is_signed = 0; *bits = 32; *tmin = 0; *tmax = UINT32_MAX; return 1;
+    case MIR_TY_U64:  *is_signed = 0; *bits = 64; *tmin = 0; *tmax = (i128)(u128)UINT64_MAX; return 1;
+    default: return 0;
+    }
+}
+
+static RangeVal rv_bot(void) { return (RangeVal){ .kind = RV_BOT, .lo = 0, .hi = 0 }; }
+static RangeVal rv_top(void) { return (RangeVal){ .kind = RV_TOP, .lo = 0, .hi = 0 }; }
+static RangeVal rv_make(i128 lo, i128 hi) {
+    if (lo > hi) return rv_bot();
+    return (RangeVal){ .kind = RV_RANGE, .lo = lo, .hi = hi };
+}
+static RangeVal rv_type_top(const MirType *ty) {
+    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return rv_top();
+    return rv_make(tmin, tmax);
+}
+static int rv_eq(RangeVal a, RangeVal b) {
+    if (a.kind != b.kind) return 0;
+    if (a.kind != RV_RANGE) return 1;
+    return a.lo == b.lo && a.hi == b.hi;
+}
+static RangeVal rv_join(RangeVal a, RangeVal b) {
+    if (a.kind == RV_BOT) return b;
+    if (b.kind == RV_BOT) return a;
+    if (a.kind == RV_TOP || b.kind == RV_TOP) return rv_top();
+    return rv_make(a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi);
+}
+static RangeVal rv_meet(RangeVal a, RangeVal b) {
+    if (a.kind == RV_TOP) return b;
+    if (b.kind == RV_TOP) return a;
+    if (a.kind == RV_BOT || b.kind == RV_BOT) return rv_bot();
+    i128 lo = a.lo > b.lo ? a.lo : b.lo;
+    i128 hi = a.hi < b.hi ? a.hi : b.hi;
+    return lo <= hi ? rv_make(lo, hi) : rv_bot();
+}
+static RangeVal rv_widen(RangeVal old_v, RangeVal new_v, const MirType *ty) {
+    if (old_v.kind == RV_BOT) return new_v;
+    if (new_v.kind == RV_BOT) return old_v;
+    if (old_v.kind == RV_TOP || new_v.kind == RV_TOP) return rv_top();
+    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return rv_top();
+    i128 lo = (new_v.lo < old_v.lo) ? tmin : old_v.lo;
+    i128 hi = (new_v.hi > old_v.hi) ? tmax : old_v.hi;
+    return rv_make(lo, hi);
+}
+
+static i128 norm_const(int64_t raw, const MirType *ty) {
+    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return (i128)raw;
+    if (sgn) {
+        if (bits == 64) return (i128)raw;
+        int64_t sh = 64 - (int64_t)bits;
+        return (i128)(((int64_t)((uint64_t)raw << sh)) >> sh);
+    }
+    if (bits == 64) return (i128)(u128)(uint64_t)raw;
+    uint64_t mask = (bits == 1) ? 1ULL : ((1ULL << bits) - 1ULL);
+    return (i128)(u128)((uint64_t)raw & mask);
+}
+
+static RangeVal rv_clamp_to_type(RangeVal v, const MirType *ty) {
+    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return rv_top();
+    if (v.kind != RV_RANGE) return rv_make(tmin, tmax);
+    return rv_meet(v, rv_make(tmin, tmax));
+}
+
+static int rel_eq(RelFact x, RelFact y) {
+    return x.kind == y.kind && x.a == y.a && x.b == y.b && x.c == y.c;
+}
+
+static void rel_add(Env *e, RelKind k, uint32_t a, uint32_t b, uint32_t c) {
+    if (k == REL_LT && a == b) return;
+    if (k == REL_ULT && a == b) return;
+    if ((k == REL_LE || k == REL_ULE || k == REL_EQ) && a == b) return;
+    RelFact rf = { .kind = (uint8_t)k, .a = a, .b = b, .c = c };
+    for (uint32_t i = 0; i < e->rel_count; ++i)
+        if (rel_eq(e->rels[i], rf)) return;
+    if (e->rel_count < RO_MAX_RELS) e->rels[e->rel_count++] = rf;
+}
+
+static int rel_has(const Env *e, RelKind k, uint32_t a, uint32_t b) {
+    for (uint32_t i = 0; i < e->rel_count; ++i) {
+        if (e->rels[i].kind == (uint8_t)k && e->rels[i].a == a && e->rels[i].b == b)
+            return 1;
+    }
+    return 0;
+}
+
+static int rel_implies_lt(const Env *e, uint32_t a, uint32_t b, int is_signed) {
+    RelKind klt = is_signed ? REL_LT : REL_ULT;
+    RelKind kle = is_signed ? REL_LE : REL_ULE;
+    if (rel_has(e, klt, a, b)) return 1;
+    for (uint32_t i = 0; i < e->rel_count; ++i) {
+        RelFact r = e->rels[i];
+        if (r.kind == (uint8_t)klt && r.a == a && (rel_has(e, kle, r.b, b) || rel_has(e, klt, r.b, b)))
+            return 1;
+        if (r.kind == (uint8_t)kle && r.a == a && rel_has(e, klt, r.b, b))
+            return 1;
+        if (r.kind == (uint8_t)REL_EQ && r.a == a && rel_has(e, klt, r.b, b))
+            return 1;
+        if (r.kind == (uint8_t)REL_EQ && r.b == a && rel_has(e, klt, r.a, b))
+            return 1;
+    }
+    return 0;
+}
+
+static int rel_implies_le(const Env *e, uint32_t a, uint32_t b, int is_signed) {
+    if (a == b) return 1;
+    RelKind klt = is_signed ? REL_LT : REL_ULT;
+    RelKind kle = is_signed ? REL_LE : REL_ULE;
+    if (rel_has(e, kle, a, b) || rel_has(e, klt, a, b) || rel_has(e, REL_EQ, a, b) || rel_has(e, REL_EQ, b, a))
+        return 1;
+    for (uint32_t i = 0; i < e->rel_count; ++i) {
+        RelFact r = e->rels[i];
+        if ((r.kind == (uint8_t)kle || r.kind == (uint8_t)klt) && r.a == a &&
+            (rel_has(e, kle, r.b, b) || rel_has(e, klt, r.b, b)))
+            return 1;
+    }
+    return 0;
+}
+
+/* Prove a + b <= bound (signed, non-negative a, b) via REL_DIFF facts:
+ *   c <= bound - a   and   b <= c  (or b < c)  ==>  a + b <= bound. */
+static int rel_implies_sum_le(const Env *e, uint32_t a, uint32_t b, uint32_t *bound_out) {
+    for (uint32_t i = 0; i < e->rel_count; ++i) {
+        RelFact r = e->rels[i];
+        if (r.kind != REL_DIFF) continue;
+        /* r: r.c <= r.a - r.b  (i.e. r.b + r.c <= r.a) */
+        if (r.b == a && rel_implies_le(e, b, r.c, 1)) {
+            if (bound_out) *bound_out = r.a;
+            return 1;
+        }
+        if (r.b == b && rel_implies_le(e, a, r.c, 1)) {
+            if (bound_out) *bound_out = r.a;
+            return 1;
+        }
+        if (r.c == a && rel_implies_le(e, b, r.b, 1)) {
+            if (bound_out) *bound_out = r.a;
+            return 1;
+        }
+        if (r.c == b && rel_implies_le(e, a, r.b, 1)) {
+            if (bound_out) *bound_out = r.a;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void rel_kill_local(Env *e, uint32_t l) {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < e->rel_count; ++i) {
+        RelFact r = e->rels[i];
+        if (r.a == l || r.b == l || (r.kind == REL_DIFF && r.c == l)) continue;
+        e->rels[out++] = r;
+    }
+    e->rel_count = out;
+    e->cmps[l].valid = 0;
+    for (uint32_t i = 0; i < e->local_count; ++i) {
+        if (!e->cmps[i].valid) continue;
+        if (e->cmps[i].is_not) {
+            if (e->cmps[i].inner == l) e->cmps[i].valid = 0;
+        } else if (e->cmps[i].lhs == l || e->cmps[i].rhs == l) {
+            e->cmps[i].valid = 0;
+        }
+    }
+}
+
+static void env_copy(Env *dst, const Env *src) {
+    dst->reachable = src->reachable;
+    dst->rel_count = src->rel_count;
+    memcpy(dst->vals, src->vals, sizeof(RangeVal) * src->local_count);
+    if (src->rel_count) memcpy(dst->rels, src->rels, sizeof(RelFact) * src->rel_count);
+    memcpy(dst->cmps, src->cmps, sizeof(CmpDef) * src->local_count);
+}
+
+static int env_join_into(Env *dst, const Env *src, const MirFunc *fn, int widen) {
+    if (!src->reachable) return 0;
+    if (!dst->reachable) {
+        env_copy(dst, src);
+        return 1;
+    }
+    int changed = 0;
+    for (uint32_t l = 0; l < dst->local_count; ++l) {
+        RangeVal ov = dst->vals[l];
+        RangeVal nv = widen ? rv_widen(ov, src->vals[l], fn->locals[l].type)
+                            : rv_join(ov, src->vals[l]);
+        if (!rv_eq(ov, nv)) {
+            dst->vals[l] = nv;
+            changed = 1;
+        }
+    }
+    /* Intersect relational facts (keep only facts present in BOTH). */
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < dst->rel_count; ++i) {
+        int found = 0;
+        for (uint32_t j = 0; j < src->rel_count; ++j) {
+            if (rel_eq(dst->rels[i], src->rels[j])) { found = 1; break; }
+        }
+        if (found) dst->rels[kept++] = dst->rels[i];
+    }
+    if (kept != dst->rel_count) {
+        dst->rel_count = kept;
+        changed = 1;
+    }
+    for (uint32_t l = 0; l < dst->local_count; ++l) {
+        if (dst->cmps[l].valid &&
+            (!src->cmps[l].valid || memcmp(&dst->cmps[l], &src->cmps[l], sizeof(CmpDef)) != 0)) {
+            dst->cmps[l].valid = 0;
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+static RangeVal eval_path(const Env *e, const MirModule *mod, const MirFunc *fn, const MirPath *p,
+                          const RangeVal *arr_elem, const uint8_t *arr_ok,
+                          const RangeVal (*arr_f_elem)[4], const uint8_t *arr_f_ok) {
+    if (p->root_local >= fn->local_count) return rv_top();
+    if (p->proj_count == 0) return e->vals[p->root_local];
+    if (p->proj_count == 1 && p->projs && p->projs[0].kind == MIR_PROJ_INDEX) {
+        const MirType *rt = fn->locals[p->root_local].type;
+        if (rt && rt->kind == MIR_TY_ARRAY && arr_ok[p->root_local])
+            return arr_elem[p->root_local];
+    }
+    if (p->proj_count == 2 && p->projs &&
+        p->projs[0].kind == MIR_PROJ_INDEX && p->projs[1].kind == MIR_PROJ_FIELD &&
+        p->projs[1].field_index < 4 && arr_f_ok[p->root_local]) {
+        uint32_t fi = p->projs[1].field_index;
+        if (arr_f_elem[p->root_local][fi].kind == RV_RANGE)
+            return arr_f_elem[p->root_local][fi];
+    }
+    (void)mod;
+    return rv_top();
+}
+
+static int path_bounds_proved(const Env *e, const MirFunc *fn, const MirPath *p) {
+    if (!p->projs || p->proj_count == 0) return 1;
+    const MirType *cur = (p->root_local < fn->local_count) ? fn->locals[p->root_local].type : NULL;
+    for (uint32_t k = 0; k < p->proj_count; ++k) {
+        const MirProj *pr = &p->projs[k];
+        if (!cur) return 0;
+        if (pr->kind == MIR_PROJ_FIELD) {
+            return 0; /* conservative for field projections */
+        }
+        if (pr->kind == MIR_PROJ_DEREF) {
+            if (cur->kind == MIR_TY_VIEW_REF) cur = cur->inner;
+            else return 0;
+            continue;
+        }
+        if (pr->kind == MIR_PROJ_INDEX) {
+            if (cur->kind == MIR_TY_VIEW_REF) cur = cur->inner;
+            if (!cur || cur->kind != MIR_TY_ARRAY) return 0;
+            int64_t len = (int64_t)cur->array_len;
+            if (len <= 0) return 0;
+            if (pr->index_expr.kind == MIR_SYM_CONST) {
+                if (pr->index_expr.value >= 0 && pr->index_expr.value < len) {
+                    cur = cur->inner;
+                    continue;
+                }
+                return 0;
+            }
+            if (pr->index_expr.kind == MIR_SYM_LOCAL && pr->index_expr.local_id < fn->local_count) {
+                RangeVal iv = e->vals[pr->index_expr.local_id];
+                if (iv.kind == RV_RANGE && iv.lo >= 0 && iv.hi < (i128)len) {
+                    cur = cur->inner;
+                    continue;
+                }
+                return 0;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static int binop_is_trap_free(const Env *e, const MirModule *mod, const MirFunc *fn, const MirInst *in,
+                              const RangeVal *arr_elem, const uint8_t *arr_ok,
+                              const RangeVal (*arr_f_elem)[4], const uint8_t *arr_f_ok,
+                              RangeVal *out_rv) {
+    const MirType *dty = (in->dst_local < fn->local_count) ? fn->locals[in->dst_local].type : NULL;
+    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    if (!int_type_bounds(dty, &sgn, &bits, &tmin, &tmax)) {
+        if (out_rv) *out_rv = rv_top();
+        return 0;
+    }
+    RangeVal lv = eval_path(e, mod, fn, &in->src_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok);
+    RangeVal rv = eval_path(e, mod, fn, &in->src2_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok);
+    lv = rv_clamp_to_type(lv, dty);
+    rv = rv_clamp_to_type(rv, dty);
+
+    if (in->op == MIR_OP_WRAP_BINOP) {
+        if (in->sub_op == MIR_BIN_AND) {
+            RangeVal res = rv_make(tmin, tmax);
+            if (rv.kind == RV_RANGE && rv.lo >= 0 && rv.hi >= 0) {
+                i128 hi = rv.hi;
+                if (lv.kind == RV_RANGE && lv.lo >= 0 && lv.hi < hi) hi = lv.hi;
+                res = rv_clamp_to_type(rv_make(0, hi), dty);
+            } else if (lv.kind == RV_RANGE && lv.lo >= 0 && lv.hi >= 0) {
+                res = rv_clamp_to_type(rv_make(0, lv.hi), dty);
+            }
+            if (out_rv) *out_rv = res;
+            return 1;
+        }
+        if (in->sub_op == MIR_BIN_SHL || in->sub_op == MIR_BIN_SHR) {
+            int ok = (rv.kind == RV_RANGE && rv.lo >= 0 && rv.hi < (i128)bits);
+            if (out_rv) {
+                if (ok && in->sub_op == MIR_BIN_SHR && lv.kind == RV_RANGE && lv.lo >= 0) {
+                    i128 nlo = (rv.hi < 127) ? (lv.lo >> (unsigned)rv.hi) : 0;
+                    i128 nhi = (rv.lo < 127) ? (lv.hi >> (unsigned)rv.lo) : 0;
+                    *out_rv = rv_clamp_to_type(rv_make(nlo, nhi), dty);
+                } else {
+                    *out_rv = rv_make(tmin, tmax);
+                }
+            }
+            return ok;
+        }
+        if (out_rv) *out_rv = rv_make(tmin, tmax);
+        return 1;
+    }
+
+    /* MIR_OP_CHECKED_BINOP */
+    int safe = 0;
+    RangeVal res = rv_make(tmin, tmax);
+    if (in->sub_op == MIR_BIN_ADD) {
+        if (lv.kind == RV_RANGE && rv.kind == RV_RANGE) {
+            i128 lo = lv.lo + rv.lo;
+            i128 hi = lv.hi + rv.hi;
+            if (lo >= tmin && hi <= tmax) {
+                safe = 1;
+                res = rv_make(lo, hi);
+            } else {
+                res = rv_make(lo < tmin ? tmin : lo, hi > tmax ? tmax : hi);
+            }
+        }
+        if (!safe && sgn && in->src_path.proj_count == 0 && in->src2_path.proj_count == 0 &&
+            lv.kind == RV_RANGE && rv.kind == RV_RANGE && lv.lo >= 0 && rv.lo >= 0) {
+            uint32_t bnd = MIR_NO_LOCAL;
+            if (rel_implies_sum_le(e, in->src_path.root_local, in->src2_path.root_local, &bnd)) {
+                safe = 1;
+                i128 hi = tmax;
+                if (bnd < fn->local_count && e->vals[bnd].kind == RV_RANGE && e->vals[bnd].hi < hi)
+                    hi = e->vals[bnd].hi;
+                res = rv_make(lv.lo + rv.lo, hi);
+            }
+        }
+    } else if (in->sub_op == MIR_BIN_SUB) {
+        if (lv.kind == RV_RANGE && rv.kind == RV_RANGE) {
+            i128 lo = lv.lo - rv.hi;
+            i128 hi = lv.hi - rv.lo;
+            if (lo >= tmin && hi <= tmax) {
+                safe = 1;
+                res = rv_make(lo, hi);
+            } else {
+                res = rv_make(lo < tmin ? tmin : lo, hi > tmax ? tmax : hi);
+            }
+        }
+        if (!safe && in->src_path.proj_count == 0 && in->src2_path.proj_count == 0) {
+            uint32_t a = in->src_path.root_local, b = in->src2_path.root_local;
+            if (!sgn && rel_implies_le(e, b, a, 0)) {
+                safe = 1;
+                res = rv_make(0, lv.kind == RV_RANGE ? lv.hi : tmax);
+            } else if (sgn && lv.kind == RV_RANGE && rv.kind == RV_RANGE && rv.lo >= 0 &&
+                       rel_implies_le(e, b, a, 1)) {
+                safe = 1;
+                i128 lo = rel_implies_lt(e, b, a, 1) ? 1 : 0;
+                i128 hi = (lv.hi - rv.lo <= tmax) ? (lv.hi - rv.lo) : tmax;
+                res = rv_make(lo, hi);
+            }
+        }
+    } else if (in->sub_op == MIR_BIN_MUL) {
+        if (lv.kind == RV_RANGE && rv.kind == RV_RANGE) {
+            /* Guard __int128 multiplication overflow via magnitude check (max 2^64 * 2^64 overflows signed i128). */
+            i128 lim = ((i128)1 << 62);
+            i128 al = lv.lo < 0 ? -lv.lo : lv.lo;
+            i128 ah = lv.hi < 0 ? -lv.hi : lv.hi;
+            i128 bl = rv.lo < 0 ? -rv.lo : rv.lo;
+            i128 bh = rv.hi < 0 ? -rv.hi : rv.hi;
+            i128 amax = al > ah ? al : ah;
+            i128 bmax = bl > bh ? bl : bh;
+            if (amax <= lim && bmax <= lim) {
+                i128 p0 = lv.lo * rv.lo;
+                i128 p1 = lv.lo * rv.hi;
+                i128 p2 = lv.hi * rv.lo;
+                i128 p3 = lv.hi * rv.hi;
+                i128 lo = p0, hi = p0;
+                if (p1 < lo) lo = p1; if (p1 > hi) hi = p1;
+                if (p2 < lo) lo = p2; if (p2 > hi) hi = p2;
+                if (p3 < lo) lo = p3; if (p3 > hi) hi = p3;
+                if (lo >= tmin && hi <= tmax) {
+                    safe = 1;
+                    res = rv_make(lo, hi);
+                }
+            }
+        }
+    } else if (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD) {
+        if (rv.kind == RV_RANGE) {
+            int nz = (rv.lo > 0 || rv.hi < 0);
+            int no_min_ov = !sgn || !(lv.lo == tmin && rv.lo <= -1 && rv.hi >= -1);
+            if (nz && no_min_ov) {
+                safe = 1;
+                if (in->sub_op == MIR_BIN_MOD && rv.lo > 0) {
+                    if (!sgn || lv.lo >= 0) res = rv_make(0, rv.hi - 1);
+                    else res = rv_make(-(rv.hi - 1), rv.hi - 1);
+                } else if (in->sub_op == MIR_BIN_DIV && rv.lo > 0 && lv.lo >= 0) {
+                    res = rv_make(lv.lo / rv.hi, lv.hi / rv.lo);
+                }
+            }
+        }
+    } else if (in->sub_op == MIR_BIN_AND) {
+        safe = 1;
+        if (rv.kind == RV_RANGE && rv.lo >= 0 && rv.hi >= 0) {
+            i128 hi = rv.hi;
+            if (lv.kind == RV_RANGE && lv.lo >= 0 && lv.hi < hi) hi = lv.hi;
+            res = rv_clamp_to_type(rv_make(0, hi), dty);
+        }
+    } else {
+        safe = 1;
+    }
+
+    if (out_rv) *out_rv = res;
+    return safe;
+}
+
+static int cast_is_trap_free(const Env *e, const MirModule *mod, const MirFunc *fn, const MirInst *in,
+                             const RangeVal *arr_elem, const uint8_t *arr_ok,
+                             const RangeVal (*arr_f_elem)[4], const uint8_t *arr_f_ok,
+                             RangeVal *out_rv) {
+    const MirType *dty = (in->dst_local < fn->local_count) ? fn->locals[in->dst_local].type : NULL;
+    const MirType *sty = (in->src_path.root_local < fn->local_count) ? fn->locals[in->src_path.root_local].type : NULL;
+    int dsgn = 0, ssgn = 0; unsigned db = 0, sb = 0;
+    i128 dmin = 0, dmax = 0, smin = 0, smax = 0;
+    if (!int_type_bounds(dty, &dsgn, &db, &dmin, &dmax) ||
+        !int_type_bounds(sty, &ssgn, &sb, &smin, &smax)) {
+        if (out_rv) *out_rv = rv_top();
+        return 0;
+    }
+    RangeVal sv = rv_clamp_to_type(eval_path(e, mod, fn, &in->src_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok), sty);
+    if (in->int_imm != MIR_CAST_CHECKED) {
+        if (out_rv) *out_rv = (sv.kind == RV_RANGE && sv.lo >= dmin && sv.hi <= dmax) ? sv : rv_make(dmin, dmax);
+        return 1;
+    }
+    if (sv.kind == RV_RANGE && sv.lo >= dmin && sv.hi <= dmax) {
+        if (out_rv) *out_rv = sv;
+        return 1;
+    }
+    if (out_rv) *out_rv = rv_make(dmin, dmax);
+    return 0;
+}
+
+static void apply_branch_refinement(Env *e, const MirFunc *fn, uint32_t cond_local, int taken) {
+    if (cond_local >= fn->local_count) return;
+    CmpDef cd = e->cmps[cond_local];
+    int neg = !taken;
+    while (cd.valid && cd.is_not) {
+        neg = !neg;
+        if (cd.inner >= fn->local_count) { cd.valid = 0; break; }
+        cd = e->cmps[cd.inner];
+    }
+    if (!cd.valid) return;
+    MirSubOp op = (MirSubOp)cd.sub_op;
+    if (neg) {
+        switch (op) {
+        case MIR_CMP_EQ: op = MIR_CMP_NE; break;
+        case MIR_CMP_NE: op = MIR_CMP_EQ; break;
+        case MIR_CMP_LT: op = MIR_CMP_GE; break;
+        case MIR_CMP_LE: op = MIR_CMP_GT; break;
+        case MIR_CMP_GT: op = MIR_CMP_LE; break;
+        case MIR_CMP_GE: op = MIR_CMP_LT; break;
+        default: return;
+        }
+    }
+    uint32_t a = cd.lhs, b = cd.rhs;
+    if (a >= fn->local_count || b >= fn->local_count) return;
+    RangeVal av = e->vals[a], bv = e->vals[b];
+    if (op == MIR_CMP_LT) {
+        rel_add(e, cd.is_signed ? REL_LT : REL_ULT, a, b, 0);
+        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(rv_type_top(fn->locals[a].type).lo, bv.hi - 1));
+        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(av.lo + 1, rv_type_top(fn->locals[b].type).hi));
+    } else if (op == MIR_CMP_LE) {
+        rel_add(e, cd.is_signed ? REL_LE : REL_ULE, a, b, 0);
+        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(rv_type_top(fn->locals[a].type).lo, bv.hi));
+        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(av.lo, rv_type_top(fn->locals[b].type).hi));
+    } else if (op == MIR_CMP_GT) {
+        rel_add(e, cd.is_signed ? REL_LT : REL_ULT, b, a, 0);
+        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(bv.lo + 1, rv_type_top(fn->locals[a].type).hi));
+        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(rv_type_top(fn->locals[b].type).lo, av.hi - 1));
+    } else if (op == MIR_CMP_GE) {
+        rel_add(e, cd.is_signed ? REL_LE : REL_ULE, b, a, 0);
+        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(bv.lo, rv_type_top(fn->locals[a].type).hi));
+        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(rv_type_top(fn->locals[b].type).lo, av.hi));
+    } else if (op == MIR_CMP_EQ) {
+        rel_add(e, REL_EQ, a, b, 0);
+        RangeVal m = rv_meet(av, bv);
+        e->vals[a] = m;
+        e->vals[b] = m;
+    }
+    if (e->vals[a].kind == RV_BOT || e->vals[b].kind == RV_BOT) e->reachable = 0;
+}
+
+static void transfer_inst(Env *e, const MirModule *mod, const MirFunc *fn, MirInst *in,
+                          RangeVal *arr_elem, uint8_t *arr_ok,
+                          RangeVal (*arr_f_elem)[4], uint8_t *arr_f_ok,
+                          int stamp_mode, int *arr_changed) {
+    uint32_t dst = in->dst_local;
+    switch (in->op) {
+    case MIR_OP_CONST_INT:
+        if (dst < fn->local_count) {
+            rel_kill_local(e, dst);
+            i128 c = norm_const(in->int_imm, fn->locals[dst].type);
+            e->vals[dst] = rv_make(c, c);
+        }
+        break;
+    case MIR_OP_CONST_BOOL:
+        if (dst < fn->local_count) {
+            rel_kill_local(e, dst);
+            e->vals[dst] = rv_make(in->int_imm ? 1 : 0, in->int_imm ? 1 : 0);
+        }
+        break;
+    case MIR_OP_CONST_NULL:
+        if (dst < fn->local_count) {
+            rel_kill_local(e, dst);
+            if (fn->locals[dst].type && fn->locals[dst].type->kind == MIR_TY_ARRAY && arr_ok[dst]) {
+                RangeVal nv = rv_join(arr_elem[dst], rv_make(0, 0));
+                if (!rv_eq(nv, arr_elem[dst])) { arr_elem[dst] = nv; *arr_changed = 1; }
+            }
+            if (fn->locals[dst].type && fn->locals[dst].type->kind == MIR_TY_ARRAY && arr_f_ok[dst]) {
+                for (uint32_t f = 0; f < 4; ++f) {
+                    RangeVal nv = rv_join(arr_f_elem[dst][f], rv_make(0, 0));
+                    if (!rv_eq(nv, arr_f_elem[dst][f])) { arr_f_elem[dst][f] = nv; *arr_changed = 1; }
+                }
+            }
+            e->vals[dst] = rv_clamp_to_type(rv_make(0, 0), fn->locals[dst].type);
+        }
+        break;
+    case MIR_OP_SLICE_LEN:
+        if (dst < fn->local_count) {
+            rel_kill_local(e, dst);
+            const MirType *st = (in->has_src_path && in->src_path.root_local < fn->local_count)
+                                    ? fn->locals[in->src_path.root_local].type : NULL;
+            if (st && st->kind == MIR_TY_ARRAY && in->src_path.proj_count == 0)
+                e->vals[dst] = rv_make((i128)st->array_len, (i128)st->array_len);
+            else
+                e->vals[dst] = rv_make(0, INT64_MAX);
+        }
+        break;
+    case MIR_OP_LOAD:
+    case MIR_OP_COPY:
+    case MIR_OP_MOVE: {
+        int b_ok = (!in->has_src_path || path_bounds_proved(e, fn, &in->src_path)) &&
+                   (!in->has_dst_path || path_bounds_proved(e, fn, &in->dst_path));
+        if (stamp_mode && b_ok && ((in->has_src_path && in->src_path.proj_count > 0) ||
+                                   (in->has_dst_path && in->dst_path.proj_count > 0))) {
+            in->proof_flags |= MIR_INSN_OPT_TRAP_FREE;
+        }
+        RangeVal sv = in->has_src_path ? eval_path(e, mod, fn, &in->src_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok) : rv_top();
+        CmpDef sc = (in->has_src_path && in->src_path.proj_count == 0 &&
+                     in->src_path.root_local < fn->local_count) ? e->cmps[in->src_path.root_local] : (CmpDef){0};
+        if (dst < fn->local_count) {
+            rel_kill_local(e, dst);
+            e->vals[dst] = sv;
+            if (in->has_src_path && in->src_path.proj_count == 0) {
+                uint32_t sl = in->src_path.root_local;
+                if (sl != dst && sl < fn->local_count) {
+                    rel_add(e, REL_EQ, dst, sl, 0);
+                    e->cmps[dst] = sc;
+                    /* Propagate simple transitive relations from sl -> dst (including REL_DIFF). */
+                    uint32_t rc = e->rel_count;
+                    for (uint32_t i = 0; i < rc; ++i) {
+                        RelFact r = e->rels[i];
+                        if (r.kind == REL_DIFF) {
+                            if (r.c == sl) rel_add(e, REL_DIFF, r.a, r.b, dst);
+                            continue;
+                        }
+                        if (r.a == sl && r.b != dst) rel_add(e, (RelKind)r.kind, dst, r.b, 0);
+                        if (r.b == sl && r.a != dst) rel_add(e, (RelKind)r.kind, r.a, dst, 0);
+                    }
+                    if (arr_ok[dst] && arr_ok[sl]) {
+                        RangeVal nv = rv_join(arr_elem[dst], arr_elem[sl]);
+                        if (!rv_eq(nv, arr_elem[dst])) { arr_elem[dst] = nv; *arr_changed = 1; }
+                    }
+                    if (arr_f_ok[dst] && arr_f_ok[sl]) {
+                        for (uint32_t f = 0; f < 4; ++f) {
+                            RangeVal nv = rv_join(arr_f_elem[dst][f], arr_f_elem[sl][f]);
+                            if (!rv_eq(nv, arr_f_elem[dst][f])) { arr_f_elem[dst][f] = nv; *arr_changed = 1; }
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case MIR_OP_STORE:
+    case MIR_OP_REINIT: {
+        int b_ok = (!in->has_src_path || path_bounds_proved(e, fn, &in->src_path)) &&
+                   (!in->has_dst_path || path_bounds_proved(e, fn, &in->dst_path));
+        if (stamp_mode && b_ok && ((in->has_src_path && in->src_path.proj_count > 0) ||
+                                   (in->has_dst_path && in->dst_path.proj_count > 0))) {
+            in->proof_flags |= MIR_INSN_OPT_TRAP_FREE;
+        }
+        if (in->has_dst_path && in->dst_path.root_local < fn->local_count) {
+            uint32_t dl = in->dst_path.root_local;
+            RangeVal sv = in->has_src_path ? eval_path(e, mod, fn, &in->src_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok) : rv_top();
+            if (in->dst_path.proj_count == 0) {
+                CmpDef sc = (in->has_src_path && in->src_path.proj_count == 0 &&
+                             in->src_path.root_local < fn->local_count) ? e->cmps[in->src_path.root_local] : (CmpDef){0};
+                uint32_t sl = (in->has_src_path && in->src_path.proj_count == 0) ? in->src_path.root_local : MIR_NO_LOCAL;
+                /* Preserve REL_DIFF(a, b, dl) when dl is clamped downward (new_sv <= old_dl). */
+                RangeVal old_dl = e->vals[dl];
+                RelFact saved_diff[8];
+                uint32_t saved_dc = 0;
+                if (sv.kind == RV_RANGE && old_dl.kind == RV_RANGE && sv.hi <= old_dl.lo) {
+                    for (uint32_t i = 0; i < e->rel_count && saved_dc < 8; ++i) {
+                        if (e->rels[i].kind == REL_DIFF && e->rels[i].c == dl &&
+                            e->rels[i].a != dl && e->rels[i].b != dl)
+                            saved_diff[saved_dc++] = e->rels[i];
+                    }
+                }
+                rel_kill_local(e, dl);
+                e->vals[dl] = sv;
+                for (uint32_t i = 0; i < saved_dc; ++i)
+                    rel_add(e, REL_DIFF, saved_diff[i].a, saved_diff[i].b, dl);
+                if (sl != MIR_NO_LOCAL && sl != dl && sl < fn->local_count) {
+                    rel_add(e, REL_EQ, dl, sl, 0);
+                    e->cmps[dl] = sc;
+                    uint32_t rc = e->rel_count;
+                    for (uint32_t i = 0; i < rc; ++i) {
+                        RelFact r = e->rels[i];
+                        if (r.kind == REL_DIFF) {
+                            if (r.c == sl) rel_add(e, REL_DIFF, r.a, r.b, dl);
+                            continue;
+                        }
+                        if (r.a == sl && r.b != dl) rel_add(e, (RelKind)r.kind, dl, r.b, 0);
+                        if (r.b == sl && r.a != dl) rel_add(e, (RelKind)r.kind, r.a, dl, 0);
+                    }
+                }
+            } else if (in->dst_path.proj_count == 1 && in->dst_path.projs &&
+                       in->dst_path.projs[0].kind == MIR_PROJ_INDEX && arr_ok[dl]) {
+                RangeVal nv = rv_join(arr_elem[dl], sv);
+                if (!rv_eq(nv, arr_elem[dl])) { arr_elem[dl] = nv; *arr_changed = 1; }
+            } else if (in->dst_path.proj_count == 2 && in->dst_path.projs &&
+                       in->dst_path.projs[0].kind == MIR_PROJ_INDEX &&
+                       in->dst_path.projs[1].kind == MIR_PROJ_FIELD &&
+                       in->dst_path.projs[1].field_index < 4 && arr_f_ok[dl]) {
+                uint32_t fi = in->dst_path.projs[1].field_index;
+                RangeVal nv = rv_join(arr_f_elem[dl][fi], sv);
+                if (!rv_eq(nv, arr_f_elem[dl][fi])) { arr_f_elem[dl][fi] = nv; *arr_changed = 1; }
+            }
+        }
+        break;
+    }
+    case MIR_OP_CHECKED_BINOP:
+    case MIR_OP_WRAP_BINOP: {
+        int b_ok = (!in->has_src_path || path_bounds_proved(e, fn, &in->src_path)) &&
+                   (!in->has_src2_path || path_bounds_proved(e, fn, &in->src2_path));
+        RangeVal out = rv_top();
+        int op_ok = binop_is_trap_free(e, mod, fn, in, arr_elem, arr_ok, arr_f_elem, arr_f_ok, &out);
+        if (stamp_mode && b_ok && op_ok) in->proof_flags |= MIR_INSN_OPT_TRAP_FREE;
+        if (dst < fn->local_count) {
+            uint32_t a = (in->has_src_path && in->src_path.proj_count == 0) ? in->src_path.root_local : MIR_NO_LOCAL;
+            uint32_t b = (in->has_src2_path && in->src2_path.proj_count == 0) ? in->src2_path.root_local : MIR_NO_LOCAL;
+            /* Capture diff relation BEFORE killing dst (safe when dst != a && dst != b). */
+            int add_diff = (in->op == MIR_OP_CHECKED_BINOP && in->sub_op == MIR_BIN_SUB &&
+                            a != MIR_NO_LOCAL && b != MIR_NO_LOCAL && a != dst && b != dst &&
+                            op_ok && a < fn->local_count && b < fn->local_count &&
+                            e->vals[b].kind == RV_RANGE && e->vals[b].lo >= 0 &&
+                            e->vals[a].kind == RV_RANGE && e->vals[a].lo >= 0);
+            rel_kill_local(e, dst);
+            e->vals[dst] = out;
+            if (add_diff) rel_add(e, REL_DIFF, a, b, dst);
+        }
+        break;
+    }
+    case MIR_OP_UNOP:
+        if (dst < fn->local_count) {
+            uint32_t sl = (in->has_src_path && in->src_path.proj_count == 0) ? in->src_path.root_local : MIR_NO_LOCAL;
+            RangeVal sv = in->has_src_path ? eval_path(e, mod, fn, &in->src_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok) : rv_top();
+            rel_kill_local(e, dst);
+            if (in->sub_op == MIR_UN_NOT && sl != MIR_NO_LOCAL && sl != dst) {
+                e->cmps[dst] = (CmpDef){ .valid = 1, .is_not = 1, .inner = sl };
+                e->vals[dst] = rv_make(0, 1);
+            } else if (in->sub_op == MIR_UN_NEG && sv.kind == RV_RANGE) {
+                e->vals[dst] = rv_clamp_to_type(rv_make(-sv.hi, -sv.lo), fn->locals[dst].type);
+            } else {
+                e->vals[dst] = rv_type_top(fn->locals[dst].type);
+            }
+        }
+        break;
+    case MIR_OP_CMP:
+        if (dst < fn->local_count && in->has_src_path && in->has_src2_path) {
+            uint32_t a = in->src_path.proj_count == 0 ? in->src_path.root_local : MIR_NO_LOCAL;
+            uint32_t b = in->src2_path.proj_count == 0 ? in->src2_path.root_local : MIR_NO_LOCAL;
+            rel_kill_local(e, dst);
+            e->vals[dst] = rv_make(0, 1);
+            if (a != MIR_NO_LOCAL && b != MIR_NO_LOCAL && a != dst && b != dst && a < fn->local_count) {
+                int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+                if (int_type_bounds(fn->locals[a].type, &sgn, &bits, &tmin, &tmax)) {
+                    e->cmps[dst] = (CmpDef){
+                        .valid = 1, .sub_op = (uint8_t)in->sub_op,
+                        .is_signed = (uint8_t)sgn, .lhs = a, .rhs = b
+                    };
+                }
+            }
+        }
+        break;
+    case MIR_OP_CAST: {
+        int b_ok = !in->has_src_path || path_bounds_proved(e, fn, &in->src_path);
+        RangeVal out = rv_top();
+        int c_ok = cast_is_trap_free(e, mod, fn, in, arr_elem, arr_ok, arr_f_elem, arr_f_ok, &out);
+        if (stamp_mode && b_ok && c_ok && in->int_imm == MIR_CAST_CHECKED)
+            in->proof_flags |= MIR_INSN_OPT_TRAP_FREE;
+        if (dst < fn->local_count) {
+            uint32_t sl = (in->has_src_path && in->src_path.proj_count == 0) ? in->src_path.root_local : MIR_NO_LOCAL;
+            rel_kill_local(e, dst);
+            e->vals[dst] = out;
+            if (c_ok && sl != MIR_NO_LOCAL && sl != dst) rel_add(e, REL_EQ, dst, sl, 0);
+        }
+        break;
+    }
+    case MIR_OP_CALL:
+    case MIR_OP_CALL_INDIRECT:
+        if (dst < fn->local_count) {
+            rel_kill_local(e, dst);
+            e->vals[dst] = rv_type_top(fn->locals[dst].type);
+        }
+        for (uint32_t k = 0; k < in->arg_count; ++k) {
+            const MirCallArg *ca = &in->args[k];
+            if ((ca->mode == MIR_MODE_MUT || ca->mode == MIR_MODE_OUT || ca->mode == MIR_MODE_TAKE) &&
+                ca->path.root_local < fn->local_count) {
+                rel_kill_local(e, ca->path.root_local);
+                e->vals[ca->path.root_local] = rv_type_top(fn->locals[ca->path.root_local].type);
+            }
+        }
+        break;
+    default:
+        if (dst < fn->local_count) {
+            rel_kill_local(e, dst);
+            e->vals[dst] = rv_type_top(fn->locals[dst].type);
+        }
+        if (in->has_dst_path && in->dst_path.root_local < fn->local_count && in->dst_path.proj_count == 0) {
+            rel_kill_local(e, in->dst_path.root_local);
+            e->vals[in->dst_path.root_local] = rv_type_top(fn->locals[in->dst_path.root_local].type);
+        }
+        break;
+    }
+}
+
+typedef struct ScInfo {
+    uint8_t valid;
+    uint8_t is_and; /* 0 = || (false edge => p_rhs & !c_rhs), 1 = && (true edge => p_rhs & c_rhs) */
+    uint32_t p_rhs;
+    uint32_t c_rhs;
+} ScInfo;
+
+/* Returns 1 if block writes a known const_bool (0/1) to target_local and never overwrites it after.
+ * Sets *out_src_local to the assigned local if it is a copy/store from a plain local (not const_bool). */
+static int block_tail_assign_bool(const MirBlock *blk, uint32_t target_local,
+                                  int *out_is_const, int *out_const_val, uint32_t *out_src_local) {
+    *out_is_const = 0;
+    *out_const_val = 0;
+    *out_src_local = MIR_NO_LOCAL;
+    int last_idx = -1;
+    for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+        const MirInst *in = &blk->insts[ii];
+        if (in->dst_local == target_local ||
+            (in->has_dst_path && in->dst_path.proj_count == 0 && in->dst_path.root_local == target_local))
+            last_idx = (int)ii;
+    }
+    if (last_idx < 0) return 0;
+    const MirInst *in = &blk->insts[last_idx];
+    if (in->op == MIR_OP_CONST_BOOL && in->dst_local == target_local) {
+        *out_is_const = 1;
+        *out_const_val = in->int_imm ? 1 : 0;
+        return 1;
+    }
+    if ((in->op == MIR_OP_STORE || in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE) &&
+        in->has_src_path && in->src_path.proj_count == 0) {
+        uint32_t sl = in->src_path.root_local;
+        /* Check if sl was assigned a CONST_BOOL right before without intervening overwrite. */
+        int src_def = -1;
+        for (int jj = last_idx - 1; jj >= 0; --jj) {
+            const MirInst *pj = &blk->insts[jj];
+            if (pj->dst_local == sl ||
+                (pj->has_dst_path && pj->dst_path.proj_count == 0 && pj->dst_path.root_local == sl)) {
+                src_def = jj;
+                break;
+            }
+        }
+        if (src_def >= 0 && blk->insts[src_def].op == MIR_OP_CONST_BOOL) {
+            *out_is_const = 1;
+            *out_const_val = blk->insts[src_def].int_imm ? 1 : 0;
+            return 1;
+        }
+        /* Ensure sl is not overwritten after last_idx. */
+        for (uint32_t jj = (uint32_t)last_idx + 1; jj < blk->inst_count; ++jj) {
+            const MirInst *pj = &blk->insts[jj];
+            if (pj->dst_local == sl ||
+                (pj->has_dst_path && pj->dst_path.proj_count == 0 && pj->dst_path.root_local == sl))
+                return 0;
+        }
+        *out_src_local = sl;
+        return 1;
+    }
+    return 0;
+}
+
+static void build_sc_info(const MirFunc *fn, ScInfo *sc) {
+    uint32_t bc = fn->block_count;
+    uint32_t *pred_cnt = calloc(bc, sizeof(uint32_t));
+    uint32_t *pred0 = calloc(bc, sizeof(uint32_t));
+    uint32_t *pred1 = calloc(bc, sizeof(uint32_t));
+    if (!pred_cnt || !pred0 || !pred1) { free(pred_cnt); free(pred0); free(pred1); return; }
+    for (uint32_t bi = 0; bi < bc; ++bi) {
+        const MirTerm *tm = &fn->blocks[bi].term;
+        uint32_t tgts[2];
+        uint32_t nt = 0;
+        if (tm->kind == MIR_TERM_BR && tm->target < bc) tgts[nt++] = tm->target;
+        else if (tm->kind == MIR_TERM_COND_BR) {
+            if (tm->target < bc) tgts[nt++] = tm->target;
+            if (tm->else_target < bc) tgts[nt++] = tm->else_target;
+        }
+        for (uint32_t k = 0; k < nt; ++k) {
+            uint32_t t = tgts[k];
+            if (pred_cnt[t] == 0) pred0[t] = bi;
+            else if (pred_cnt[t] == 1) pred1[t] = bi;
+            pred_cnt[t]++;
+        }
+    }
+    for (uint32_t bi = 0; bi < bc; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        if (blk->inst_count != 0 || blk->term.kind != MIR_TERM_COND_BR || pred_cnt[bi] != 2) continue;
+        uint32_t cond = blk->term.cond_local;
+        uint32_t pa = pred0[bi], pb = pred1[bi];
+        if (fn->blocks[pa].term.kind != MIR_TERM_BR || fn->blocks[pa].term.target != bi) continue;
+        if (fn->blocks[pb].term.kind != MIR_TERM_BR || fn->blocks[pb].term.target != bi) continue;
+        int ca = 0, va = 0, cb = 0, vb = 0;
+        uint32_t sa = MIR_NO_LOCAL, sb = MIR_NO_LOCAL;
+        if (!block_tail_assign_bool(&fn->blocks[pa], cond, &ca, &va, &sa) ||
+            !block_tail_assign_bool(&fn->blocks[pb], cond, &cb, &vb, &sb)) continue;
+        if (ca && !cb && sb != MIR_NO_LOCAL) {
+            sc[bi] = (ScInfo){ .valid = 1, .is_and = (uint8_t)(va == 0), .p_rhs = pb, .c_rhs = sb };
+        } else if (cb && !ca && sa != MIR_NO_LOCAL) {
+            sc[bi] = (ScInfo){ .valid = 1, .is_and = (uint8_t)(vb == 0), .p_rhs = pa, .c_rhs = sa };
+        }
+    }
+    free(pred_cnt); free(pred0); free(pred1);
+}
+
+static void opt_func(const MirModule *mod, MirFunc *fn) {
+    if (!fn || fn->is_extern || fn->assurance.is_draft || fn->assurance.is_spec_fn ||
+        fn->assurance.is_proof_fn || fn->block_count == 0 || fn->local_count == 0 ||
+        fn->local_count > RO_MAX_LOCALS)
+        return;
+
+    uint32_t lc = fn->local_count;
+    uint32_t bc = fn->block_count;
+
+    uint8_t *arr_ok = calloc(lc, 1);
+    RangeVal *arr_elem = calloc(lc, sizeof(RangeVal));
+    uint8_t *arr_f_ok = calloc(lc, 1);
+    RangeVal (*arr_f_elem)[4] = calloc(lc, sizeof(*arr_f_elem));
+    if (!arr_ok || !arr_elem || !arr_f_ok || !arr_f_elem) {
+        free(arr_ok); free(arr_elem); free(arr_f_ok); free(arr_f_elem);
+        return;
+    }
+
+    for (uint32_t l = 0; l < lc; ++l) {
+        const MirType *ty = fn->locals[l].type;
+        if (ty && ty->kind == MIR_TY_ARRAY && !fn->locals[l].is_global && !fn->locals[l].is_param) {
+            int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+            if (int_type_bounds(ty->inner, &sgn, &bits, &tmin, &tmax)) {
+                arr_ok[l] = 1;
+                arr_elem[l] = rv_bot();
+            } else if (ty->inner && ty->inner->kind == MIR_TY_STRUCT && ty->inner->name) {
+                const MirStruct *sd = mir_find_struct(mod, ty->inner->name);
+                if (sd && sd->field_count > 0 && sd->field_count <= 4) {
+                    int all_int = 1;
+                    for (uint32_t f = 0; f < sd->field_count; ++f) {
+                        if (!int_type_bounds(sd->fields[f].type, &sgn, &bits, &tmin, &tmax)) {
+                            all_int = 0; break;
+                        }
+                    }
+                    if (all_int) {
+                        arr_f_ok[l] = 1;
+                        for (uint32_t f = 0; f < 4; ++f) arr_f_elem[l][f] = rv_bot();
+                    }
+                }
+            }
+        }
+    }
+
+    /* Mark any local array whose address escapes or is mutated outside simple index stores. */
+    for (uint32_t bi = 0; bi < bc; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_LOAN_MUT || in->op == MIR_OP_LOAN_READ ||
+                in->op == MIR_OP_SUBVIEW || in->op == MIR_OP_MUT_PAIR ||
+                in->op == MIR_OP_SLICE_SUB || in->op == MIR_OP_SLICE_SPLIT ||
+                in->op == MIR_OP_SLICE_FILL || in->op == MIR_OP_SLICE_SORT ||
+                in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_ATOMIC_LOAD ||
+                in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS ||
+                in->op == MIR_OP_ATOMIC_RMW || in->op == MIR_OP_FIELD_MOVE ||
+                in->op == MIR_OP_SIMD_STORE || in->op == MIR_OP_SIMD_MASKED_STORE ||
+                in->op == MIR_OP_SIMD_SCATTER ||
+                (in->op == MIR_OP_CAST && in->cast_type && in->cast_type->kind == MIR_TY_RAW_PTR)) {
+                if (in->has_src_path && in->src_path.root_local < lc) {
+                    arr_ok[in->src_path.root_local] = 0;
+                    arr_f_ok[in->src_path.root_local] = 0;
+                }
+                if (in->has_dst_path && in->dst_path.root_local < lc) {
+                    arr_ok[in->dst_path.root_local] = 0;
+                    arr_f_ok[in->dst_path.root_local] = 0;
+                }
+            }
+            if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) && in->has_dst_path &&
+                in->dst_path.root_local < lc && in->dst_path.proj_count == 0 &&
+                in->op == MIR_OP_REINIT) {
+                if (!in->has_src_path || in->src_path.root_local >= lc || !arr_ok[in->src_path.root_local])
+                    arr_ok[in->dst_path.root_local] = 0;
+                if (!in->has_src_path || in->src_path.root_local >= lc || !arr_f_ok[in->src_path.root_local])
+                    arr_f_ok[in->dst_path.root_local] = 0;
+            }
+            if ((in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_TASK_SPAWN)) {
+                for (uint32_t k = 0; k < in->arg_count; ++k) {
+                    const MirCallArg *ca = &in->args[k];
+                    if (ca->path.root_local < lc &&
+                        (ca->mode == MIR_MODE_MUT || ca->mode == MIR_MODE_OUT || ca->mode == MIR_MODE_TAKE)) {
+                        arr_ok[ca->path.root_local] = 0;
+                        arr_f_ok[ca->path.root_local] = 0;
+                    }
+                }
+            }
+            if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) && in->has_dst_path &&
+                in->dst_path.root_local < lc) {
+                if (in->dst_path.proj_count > 1) arr_ok[in->dst_path.root_local] = 0;
+                if (in->dst_path.proj_count == 1 || in->dst_path.proj_count > 2 ||
+                    (in->dst_path.proj_count == 2 && in->dst_path.projs &&
+                     (in->dst_path.projs[0].kind != MIR_PROJ_INDEX ||
+                      in->dst_path.projs[1].kind != MIR_PROJ_FIELD ||
+                      in->dst_path.projs[1].field_index >= 4)))
+                    arr_f_ok[in->dst_path.root_local] = 0;
+            }
+        }
+    }
+
+    Env *in_envs = calloc(bc, sizeof(Env));
+    ScInfo *sc_info = calloc(bc, sizeof(ScInfo));
+    RangeVal *val_pool = calloc((size_t)(bc + 2) * lc, sizeof(RangeVal));
+    CmpDef *cmp_pool = calloc((size_t)(bc + 2) * lc, sizeof(CmpDef));
+    if (!in_envs || !sc_info || !val_pool || !cmp_pool) {
+        free(arr_ok); free(arr_elem); free(arr_f_ok); free(arr_f_elem);
+        free(in_envs); free(sc_info); free(val_pool); free(cmp_pool);
+        return;
+    }
+    build_sc_info(fn, sc_info);
+    for (uint32_t bi = 0; bi < bc; ++bi) {
+        in_envs[bi].local_count = lc;
+        in_envs[bi].vals = val_pool + (size_t)bi * lc;
+        in_envs[bi].cmps = cmp_pool + (size_t)bi * lc;
+        for (uint32_t l = 0; l < lc; ++l) in_envs[bi].vals[l] = rv_bot();
+    }
+    Env cur = { .local_count = lc, .vals = val_pool + (size_t)bc * lc, .cmps = cmp_pool + (size_t)bc * lc };
+    Env edge = { .local_count = lc, .vals = val_pool + (size_t)(bc + 1) * lc, .cmps = cmp_pool + (size_t)(bc + 1) * lc };
+
+    in_envs[0].reachable = 1;
+    for (uint32_t l = 0; l < lc; ++l)
+        in_envs[0].vals[l] = rv_type_top(fn->locals[l].type);
+
+    /* Outer loop lets arr_elem stabilize; inner loop runs abstract interp with widening. */
+    for (unsigned round = 0; round < 3; ++round) {
+        int arr_changed = 0;
+        for (unsigned iter = 0; iter < RO_MAX_ITERS; ++iter) {
+            int changed = 0;
+            for (uint32_t bi = 0; bi < bc; ++bi) {
+                if (!in_envs[bi].reachable) continue;
+                env_copy(&cur, &in_envs[bi]);
+                MirBlock *blk = &fn->blocks[bi];
+                for (uint32_t ii = 0; ii < blk->inst_count; ++ii)
+                    transfer_inst(&cur, mod, fn, &blk->insts[ii], arr_elem, arr_ok, arr_f_elem, arr_f_ok, 0, &arr_changed);
+                const MirTerm *tm = &blk->term;
+                if (tm->kind == MIR_TERM_BR && tm->target < bc) {
+                    int widen = (tm->target <= bi && iter >= 5);
+                    if (env_join_into(&in_envs[tm->target], &cur, fn, widen)) changed = 1;
+                } else if (tm->kind == MIR_TERM_COND_BR) {
+                    if (tm->target < bc) {
+                        if (sc_info[bi].valid && sc_info[bi].is_and && in_envs[sc_info[bi].p_rhs].reachable) {
+                            env_copy(&edge, &in_envs[sc_info[bi].p_rhs]);
+                            int tmp_chg = 0;
+                            MirBlock *pb = &fn->blocks[sc_info[bi].p_rhs];
+                            for (uint32_t jj = 0; jj < pb->inst_count; ++jj)
+                                transfer_inst(&edge, mod, fn, &pb->insts[jj], arr_elem, arr_ok, arr_f_elem, arr_f_ok, 0, &tmp_chg);
+                            apply_branch_refinement(&edge, fn, sc_info[bi].c_rhs, 1);
+                        } else {
+                            env_copy(&edge, &cur);
+                            apply_branch_refinement(&edge, fn, tm->cond_local, 1);
+                        }
+                        int widen = (tm->target <= bi && iter >= 5);
+                        if (env_join_into(&in_envs[tm->target], &edge, fn, widen)) changed = 1;
+                    }
+                    if (tm->else_target < bc) {
+                        if (sc_info[bi].valid && !sc_info[bi].is_and && in_envs[sc_info[bi].p_rhs].reachable) {
+                            env_copy(&edge, &in_envs[sc_info[bi].p_rhs]);
+                            int tmp_chg = 0;
+                            MirBlock *pb = &fn->blocks[sc_info[bi].p_rhs];
+                            for (uint32_t jj = 0; jj < pb->inst_count; ++jj)
+                                transfer_inst(&edge, mod, fn, &pb->insts[jj], arr_elem, arr_ok, arr_f_elem, arr_f_ok, 0, &tmp_chg);
+                            apply_branch_refinement(&edge, fn, sc_info[bi].c_rhs, 0);
+                        } else {
+                            env_copy(&edge, &cur);
+                            apply_branch_refinement(&edge, fn, tm->cond_local, 0);
+                        }
+                        int widen = (tm->else_target <= bi && iter >= 5);
+                        if (env_join_into(&in_envs[tm->else_target], &edge, fn, widen)) changed = 1;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        if (!arr_changed) break;
+    }
+
+    /* Final read-only verification-and-stamp pass using converged envs & arr_elem. */
+    for (uint32_t l = 0; l < lc; ++l) {
+        if (arr_ok[l] && arr_elem[l].kind == RV_BOT) arr_ok[l] = 0;
+        if (arr_ok[l] && arr_elem[l].kind == RV_RANGE) {
+            const MirType *ety = fn->locals[l].type->inner;
+            int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+            if (int_type_bounds(ety, &sgn, &bits, &tmin, &tmax) &&
+                arr_elem[l].lo >= INT64_MIN && arr_elem[l].hi < INT64_MAX &&
+                arr_elem[l].lo <= arr_elem[l].hi &&
+                (arr_elem[l].lo > tmin || arr_elem[l].hi < tmax)) {
+                fn->locals[l].has_opt_elem_range = 1;
+                fn->locals[l].opt_elem_lo = (int64_t)arr_elem[l].lo;
+                fn->locals[l].opt_elem_hi = (int64_t)arr_elem[l].hi;
+            }
+        }
+        if (arr_f_ok[l]) {
+            const MirStruct *sd = mir_find_struct(mod, fn->locals[l].type->inner->name);
+            uint8_t mask = 0;
+            for (uint32_t f = 0; sd && f < sd->field_count && f < 4; ++f) {
+                RangeVal fv = arr_f_elem[l][f];
+                int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+                if (fv.kind == RV_RANGE && int_type_bounds(sd->fields[f].type, &sgn, &bits, &tmin, &tmax) &&
+                    fv.lo >= INT64_MIN && fv.hi < INT64_MAX && fv.lo <= fv.hi &&
+                    (fv.lo > tmin || fv.hi < tmax)) {
+                    mask |= (uint8_t)(1u << f);
+                    fn->locals[l].opt_field_lo[f] = (int64_t)fv.lo;
+                    fn->locals[l].opt_field_hi[f] = (int64_t)fv.hi;
+                }
+            }
+            fn->locals[l].opt_field_range_mask = mask;
+        }
+    }
+    int dummy = 0;
+    for (uint32_t bi = 0; bi < bc; ++bi) {
+        if (!in_envs[bi].reachable) continue;
+        env_copy(&cur, &in_envs[bi]);
+        MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii)
+            transfer_inst(&cur, mod, fn, &blk->insts[ii], arr_elem, arr_ok, arr_f_elem, arr_f_ok, 1, &dummy);
+    }
+
+    free(arr_ok);
+    free(arr_elem);
+    free(arr_f_ok);
+    free(arr_f_elem);
+    free(in_envs);
+    free(sc_info);
+    free(val_pool);
+    free(cmp_pool);
+}
+
+void mir_range_opt(MirModule *m) {
+    if (!m || m->draft_mode) return;
+    for (MirFunc *fn = m->funcs; fn; fn = fn->next) opt_func(m, fn);
+}

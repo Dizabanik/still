@@ -9,10 +9,12 @@
 typedef struct WkyEmitOpts {
     int opt_level;                  /* 0..3 (default 2) */
     int enable_lto;
+    int internalize_exe;            /* standalone executable: internalize non-main, non-@c_abi symbols */
     int emit_hash;
     int runtime_external;           /* --runtime-mode=external */
     int check_only;                 /* --check: verify IR only, emit zero files */
     const char *target_triple;      /* NULL = host triple */
+    const char *target_cpu;         /* NULL = "generic", "native" = host CPU, or explicit LLVM CPU */
     const char *pgo_gen;
     const char *pgo_use;
     const char *ir_path;

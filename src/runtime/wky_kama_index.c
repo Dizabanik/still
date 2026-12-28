@@ -1,15 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "wky_collection_index.h"
-#include "wky_kama_adapter.h"
-
-typedef struct {
-    WkyCollectionIndex base;
-    WkyColAllocCtx *ctx;
-    union {
-        WkyKamaU64Map *words;
-        WkyKamaBytesMap *bytes;
-    } table;
-} KamaIndex;
+#include "wky_kama_index_internal.h"
 
 static int32_t find_slot(const WkyCollectionIndex *base, WkyIndexKey key, uint64_t *slot) {
     const KamaIndex *index = (const KamaIndex *)base;
@@ -59,8 +49,24 @@ static void destroy_index(WkyCollectionIndex *base) {
     wky_col_ctx_destroy(ctx);
 }
 
+static int32_t upsert_slot(WkyCollectionIndex *base, WkyIndexKey key, uint64_t new_slot,
+                           uint64_t *out_slot, int32_t *out_inserted) {
+    KamaIndex *index = (KamaIndex *)base;
+    if (base->kind == WKY_INDEX_WORD)
+        return wky_kama_u64_map_upsert(index->table.words, index->ctx, key.word, new_slot, out_slot, out_inserted);
+    return wky_kama_bytes_map_upsert(index->table.bytes, index->ctx, key.bytes, key.len, new_slot, out_slot, out_inserted);
+}
+
+static int32_t pop_key(WkyCollectionIndex *base, WkyIndexKey key, uint64_t *out_slot) {
+    KamaIndex *index = (KamaIndex *)base;
+    if (base->kind == WKY_INDEX_WORD)
+        return wky_kama_u64_map_pop(index->table.words, index->ctx, key.word, out_slot);
+    return wky_kama_bytes_map_pop(index->table.bytes, index->ctx, key.bytes, key.len, out_slot);
+}
+
 static const WkyIndexOps ops = {
-    find_slot, put_slot, remove_key, reserve_index, NULL, next_slot, destroy_index
+    find_slot, put_slot, remove_key, reserve_index, NULL, next_slot, destroy_index,
+    upsert_slot, pop_key
 };
 
 int32_t wky_std_hash_index_new(int32_t kind, uint64_t reserve, WkyCollectionIndex **out) {

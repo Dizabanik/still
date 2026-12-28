@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "wky_kama_adapter.h"
+#include "wky_kama_index_internal.h"
 #include "wky_kama_common.h"
 
 kama_u64(wk_u64_map, uint64_t)
@@ -83,15 +83,41 @@ int32_t wky_kama_u64_map_put(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
                              uint64_t key, uint64_t val, int32_t *out_replaced) {
     if (!map) return WKY_COL_ERR_INVALID_ARG;
     if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
-    uint64_t *existing = wk_u64_map_get_mut(&map->map, key);
-    if (existing) {
-        *existing = val;
-        if (out_replaced) *out_replaced = 1;
-        return WKY_COL_OK;
-    }
     wky_col_ctx_clear_error(ctx);
-    if (!wk_u64_map_put(&map->map, key, val)) return wky_col_ctx_take_error(ctx);
-    if (out_replaced) *out_replaced = 0;
+    wk_u64_map_entry_t entry = wk_u64_map_entry(&map->map, key);
+    if (!entry.result) return wky_col_ctx_take_error(ctx);
+    *entry.value = val;
+    if (out_replaced) *out_replaced = entry.inserted ? 0 : 1;
+    return WKY_COL_OK;
+}
+
+int32_t wky_kama_u64_map_upsert(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
+                                uint64_t key, uint64_t new_val,
+                                uint64_t *out_val, int32_t *out_inserted) {
+    if (!map || !out_val || !out_inserted) return WKY_COL_ERR_INVALID_ARG;
+    if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
+    wky_col_ctx_clear_error(ctx);
+    wk_u64_map_entry_t entry = wk_u64_map_entry(&map->map, key);
+    if (!entry.result) return wky_col_ctx_take_error(ctx);
+    if (entry.inserted) {
+        *entry.value = new_val;
+        *out_val = new_val;
+        *out_inserted = 1;
+    } else {
+        *out_val = *entry.value;
+        *out_inserted = 0;
+    }
+    return WKY_COL_OK;
+}
+
+int32_t wky_kama_u64_map_pop(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
+                             uint64_t key, uint64_t *out_val) {
+    if (!map || !out_val) return WKY_COL_ERR_INVALID_ARG;
+    if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
+    size_t idx = wk_u64_map_find_idx(&map->map, key);
+    if (idx == map->map.capacity) return WKY_COL_ERR_NOT_FOUND;
+    *out_val = map->map.slots[idx].val;
+    wk_u64_map_erase_idx(&map->map, idx);
     return WKY_COL_OK;
 }
 
@@ -127,6 +153,11 @@ int32_t wky_kama_u64_map_get(const WkyKamaU64Map *map, uint64_t key, uint64_t *o
     return wk_u64_map_get(&map->map, key, out_val) ? WKY_COL_OK : WKY_COL_ERR_NOT_FOUND;
 }
 
+uint64_t *wky_kama_u64_map_get_ptr(const WkyKamaU64Map *map, uint64_t key) {
+    if (!map) return NULL;
+    return wk_u64_map_get_mut((wk_u64_map_t *)&map->map, key);
+}
+
 int32_t wky_kama_u64_map_contains(const WkyKamaU64Map *map, uint64_t key) {
     if (!map) return 0;
     return wk_u64_map_contains(&map->map, key) ? 1 : 0;
@@ -150,5 +181,75 @@ int32_t wky_kama_u64_map_iter_next(const WkyKamaU64Map *map, uint64_t *io_cursor
         }
     }
     *io_cursor = (uint64_t)map->map.capacity;
+    return WKY_COL_ERR_NOT_FOUND;
+}
+
+int32_t wky_kama_u64_map_iter_next_ptr(const WkyKamaU64Map *map, uint64_t *io_cursor,
+                                       uint64_t *out_key, uint64_t **out_val_ptr) {
+    if (!map || !io_cursor || !out_key || !out_val_ptr) return WKY_COL_ERR_INVALID_ARG;
+    for (size_t i = (size_t)*io_cursor; i < map->map.capacity; ++i) {
+        if (map->map.ctrl[i] >= 0) {
+            *out_key = map->map.slots[i].key;
+            *out_val_ptr = (uint64_t *)&map->map.slots[i].val;
+            *io_cursor = (uint64_t)(i + 1);
+            return WKY_COL_OK;
+        }
+    }
+    *io_cursor = (uint64_t)map->map.capacity;
+    return WKY_COL_ERR_NOT_FOUND;
+}
+
+/* Direct owned-index entrypoints: avoid cross-TU wrapper hops and redundant
+ * allocator-provider checks (KamaIndex exclusively owns its context). */
+uint64_t *wky_std_hash_word_get_ptr(const WkyCollectionIndex *base, uint64_t key) {
+    if (!base || base->kind != WKY_INDEX_WORD) return NULL;
+    WkyKamaU64Map *m = ((const KamaIndex *)base)->table.words;
+    return m ? wk_u64_map_get_mut(&m->map, key) : NULL;
+}
+
+int32_t wky_std_hash_word_put(WkyCollectionIndex *base, uint64_t key, uint64_t val, int32_t *out_replaced) {
+    if (!base || base->kind != WKY_INDEX_WORD) return WKY_COL_ERR_INVALID_ARG;
+    KamaIndex *index = (KamaIndex *)base;
+    WkyKamaU64Map *m = index->table.words;
+    if (!m) return WKY_COL_ERR_INVALID_ARG;
+    wky_col_ctx_clear_error(index->ctx);
+    wk_u64_map_entry_t entry = wk_u64_map_entry(&m->map, key);
+    if (!entry.result) return wky_col_ctx_take_error(index->ctx);
+    *entry.value = val;
+    if (out_replaced) *out_replaced = entry.inserted ? 0 : 1;
+    return WKY_COL_OK;
+}
+
+int32_t wky_std_hash_word_pop(WkyCollectionIndex *base, uint64_t key, uint64_t *out_val) {
+    if (!base) return WKY_COL_ERR_NOT_FOUND;
+    if (base->kind != WKY_INDEX_WORD || !out_val) return WKY_COL_ERR_INVALID_ARG;
+    WkyKamaU64Map *m = ((KamaIndex *)base)->table.words;
+    if (!m) return WKY_COL_ERR_INVALID_ARG;
+    size_t idx = wk_u64_map_find_idx(&m->map, key);
+    if (idx == m->map.capacity) return WKY_COL_ERR_NOT_FOUND;
+    *out_val = m->map.slots[idx].val;
+    wk_u64_map_erase_idx(&m->map, idx);
+    return WKY_COL_OK;
+}
+
+int32_t wky_std_hash_word_next_ptr(const WkyCollectionIndex *base, uint64_t *io_pos,
+                                   uint64_t *out_key, int32_t *out_started, int32_t *out_kind,
+                                   uint64_t **out_val_ptr) {
+    if (!base) return WKY_COL_ERR_NOT_FOUND;
+    if (base->kind != WKY_INDEX_WORD || !io_pos || !out_key || !out_val_ptr)
+        return WKY_COL_ERR_INVALID_ARG;
+    WkyKamaU64Map *m = ((const KamaIndex *)base)->table.words;
+    if (!m) return WKY_COL_ERR_INVALID_ARG;
+    for (size_t i = (size_t)*io_pos; i < m->map.capacity; ++i) {
+        if (m->map.ctrl[i] >= 0) {
+            *out_key = m->map.slots[i].key;
+            *out_val_ptr = (uint64_t *)&m->map.slots[i].val;
+            *io_pos = (uint64_t)(i + 1);
+            if (out_started) *out_started = 1;
+            if (out_kind) *out_kind = WKY_INDEX_WORD;
+            return WKY_COL_OK;
+        }
+    }
+    *io_pos = (uint64_t)m->map.capacity;
     return WKY_COL_ERR_NOT_FOUND;
 }

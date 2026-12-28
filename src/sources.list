@@ -2,6 +2,7 @@ src/backend/mir_c_abi.c
 src/backend/mir_debug.c
 src/backend/mir_report.c
 src/backend/mir_to_llvm/entry_wrappers.c
+src/backend/mir_to_llvm/loop_version_opt.c
 src/backend/mir_to_llvm/lower_func_body.c
 src/backend/mir_to_llvm/module_link.c
 src/backend/mir_to_llvm/paths_and_ops.c
@@ -66,6 +67,7 @@ src/mir/mir_origins/origin_check.c
 src/mir/mir_origins/transfer_block.c
 src/mir/mir_ownership.c
 src/mir/mir_print.c
+src/mir/mir_range_opt.c
 src/mir/mir_verify/borrow_and_module.c
 src/mir/mir_verify/cleanup_and_bounds.c
 src/mir/mir_verify/simd_verify.c

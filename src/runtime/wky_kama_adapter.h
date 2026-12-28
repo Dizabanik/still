@@ -38,15 +38,23 @@ int32_t wky_kama_u64_map_shrink_to_fit(WkyKamaU64Map *map, WkyColAllocCtx *ctx);
 int32_t wky_kama_u64_map_clear(WkyKamaU64Map *map, WkyColAllocCtx *ctx);
 int32_t wky_kama_u64_map_put(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
                              uint64_t key, uint64_t val, int32_t *out_replaced);
+int32_t wky_kama_u64_map_upsert(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
+                                uint64_t key, uint64_t new_val,
+                                uint64_t *out_val, int32_t *out_inserted);
+int32_t wky_kama_u64_map_pop(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
+                             uint64_t key, uint64_t *out_val);
 int32_t wky_kama_u64_map_entry_ptr(WkyKamaU64Map *map, WkyColAllocCtx *ctx,
                                    uint64_t key, uint64_t default_val,
                                    uint64_t **out_val_ptr, int32_t *out_inserted);
 uint64_t *wky_kama_u64_map_entry_mut(WkyKamaU64Map *map, uint64_t key, uint64_t default_val);
 int32_t wky_kama_u64_map_get(const WkyKamaU64Map *map, uint64_t key, uint64_t *out_val);
+uint64_t *wky_kama_u64_map_get_ptr(const WkyKamaU64Map *map, uint64_t key);
 int32_t wky_kama_u64_map_contains(const WkyKamaU64Map *map, uint64_t key);
 int32_t wky_kama_u64_map_delete(WkyKamaU64Map *map, WkyColAllocCtx *ctx, uint64_t key);
 int32_t wky_kama_u64_map_iter_next(const WkyKamaU64Map *map, uint64_t *io_cursor,
                                    uint64_t *out_key, uint64_t *out_val);
+int32_t wky_kama_u64_map_iter_next_ptr(const WkyKamaU64Map *map, uint64_t *io_cursor,
+                                       uint64_t *out_key, uint64_t **out_val_ptr);
 
 /* --- u64 Set (wky_kama_u64_set.o) --- */
 uint64_t wky_kama_u64_set_estimate_bytes(uint64_t entries);
@@ -85,6 +93,11 @@ int32_t wky_kama_bytes_map_clear(WkyKamaBytesMap *map, WkyColAllocCtx *ctx);
 int32_t wky_kama_bytes_map_put(WkyKamaBytesMap *map, WkyColAllocCtx *ctx,
                                const uint8_t *key, uint64_t key_len, uint64_t val,
                                int32_t *out_replaced);
+int32_t wky_kama_bytes_map_upsert(WkyKamaBytesMap *map, WkyColAllocCtx *ctx,
+                                  const uint8_t *key, uint64_t key_len, uint64_t new_val,
+                                  uint64_t *out_val, int32_t *out_inserted);
+int32_t wky_kama_bytes_map_pop(WkyKamaBytesMap *map, WkyColAllocCtx *ctx,
+                               const uint8_t *key, uint64_t key_len, uint64_t *out_val);
 int32_t wky_kama_bytes_map_entry_ptr(WkyKamaBytesMap *map, WkyColAllocCtx *ctx,
                                      const uint8_t *key, uint64_t key_len, uint64_t default_val,
                                      uint64_t **out_val_ptr, int32_t *out_inserted);

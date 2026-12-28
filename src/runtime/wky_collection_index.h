@@ -33,6 +33,8 @@ typedef struct {
     int32_t (*next)(const WkyCollectionIndex *, WkyIndexCursor *, uint8_t *, uint64_t,
                      uint64_t *, uint64_t *);
     void (*destroy)(WkyCollectionIndex *);
+    int32_t (*upsert)(WkyCollectionIndex *, WkyIndexKey, uint64_t, uint64_t *, int32_t *);
+    int32_t (*pop)(WkyCollectionIndex *, WkyIndexKey, uint64_t *);
 } WkyIndexOps;
 
 struct WkyCollectionIndex {
@@ -41,12 +43,23 @@ struct WkyCollectionIndex {
 };
 
 int32_t wky_std_hash_index_new(int32_t kind, uint64_t reserve, WkyCollectionIndex **out);
+uint64_t *wky_std_hash_word_get_ptr(const WkyCollectionIndex *base, uint64_t key);
+int32_t wky_std_hash_word_put(WkyCollectionIndex *base, uint64_t key, uint64_t val, int32_t *out_replaced);
+int32_t wky_std_hash_word_pop(WkyCollectionIndex *base, uint64_t key, uint64_t *out_val);
+int32_t wky_std_hash_word_next_ptr(const WkyCollectionIndex *base, uint64_t *io_pos,
+                                   uint64_t *out_key, int32_t *out_started, int32_t *out_kind,
+                                   uint64_t **out_val_ptr);
 int32_t wky_std_ordered_index_new(int32_t kind, WkyCollectionIndex **out);
 int32_t wky_std_index_find(const WkyCollectionIndex *, int32_t, uint64_t,
                            const uint8_t *, uint64_t, uint64_t *);
 int32_t wky_std_index_put(WkyCollectionIndex *, int32_t, uint64_t,
                           const uint8_t *, uint64_t, uint64_t);
+int32_t wky_std_index_upsert(WkyCollectionIndex *, int32_t, uint64_t,
+                             const uint8_t *, uint64_t, uint64_t,
+                             uint64_t *, int32_t *);
 int32_t wky_std_index_remove(WkyCollectionIndex *, int32_t, uint64_t, const uint8_t *, uint64_t);
+int32_t wky_std_index_pop(WkyCollectionIndex *, int32_t, uint64_t,
+                          const uint8_t *, uint64_t, uint64_t *);
 int32_t wky_std_index_reserve(WkyCollectionIndex *, uint64_t);
 int32_t wky_std_index_lower_bound(const WkyCollectionIndex *, int32_t, uint64_t,
                                   const uint8_t *, uint64_t, uint64_t *);

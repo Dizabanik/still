@@ -2151,6 +2151,155 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                                        "sorting requires copyable element types");
             return MIR_NO_LOCAL;
         }
+        if (cname && !strcmp(cname, "std_map_inline_word64")) {
+            int ok = 0;
+            MirPath path;
+            const MirType *mt = NULL;
+            if (n->data.call.args && !n->data.call.args->next && lower_path(ctx, n->data.call.args, &path))
+                mt = mir_path_type(ctx, &path);
+            if (mt && mt->kind == MIR_TY_VIEW_REF) mt = mt->inner;
+            if (mt && mt->kind == MIR_TY_STRUCT && mt->name) {
+                const MirStruct *sd = mir_find_struct(ctx->mod, mt->name);
+                if (sd && sd->field_count >= 1 && sd->fields[0].type &&
+                    sd->fields[0].type->kind == MIR_TY_VEC && sd->fields[0].type->inner &&
+                    sd->fields[0].type->inner->kind == MIR_TY_STRUCT && sd->fields[0].type->inner->name) {
+                    const MirStruct *slot_sd = mir_find_struct(ctx->mod, sd->fields[0].type->inner->name);
+                    if (slot_sd && slot_sd->field_count >= 1 && slot_sd->fields[0].type &&
+                        slot_sd->fields[0].type->kind == MIR_TY_OPTION && slot_sd->fields[0].type->inner) {
+                        MirTypeKind vk = slot_sd->fields[0].type->inner->kind;
+                        ok = (vk == MIR_TY_I64 || vk == MIR_TY_U64 || vk == MIR_TY_F64);
+                    }
+                }
+            }
+            uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_BOOL, .line = line, .dst_local = dst, .int_imm = ok ? 1 : 0
+            });
+            return dst;
+        }
+        if (cname && (!strcmp(cname, "std_map_word_to_bits") || !strcmp(cname, "std_map_word_bits_to_opt"))) {
+            int to_bits = !strcmp(cname, "std_map_word_to_bits");
+            ASTNode *vals_arg = n->data.call.args;
+            ASTNode *src_arg = vals_arg ? vals_arg->next : NULL;
+            MirPath vals_path;
+            if (!vals_arg || !src_arg || src_arg->next || !lower_path(ctx, vals_arg, &vals_path)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "std_map word64 conversion requires (values, value_or_bits)");
+                return MIR_NO_LOCAL;
+            }
+            const MirType *mt = mir_path_type(ctx, &vals_path);
+            if (mt && mt->kind == MIR_TY_VIEW_REF) mt = mt->inner;
+            MirType *vt = NULL;
+            int is_w64 = 0;
+            if (mt && mt->kind == MIR_TY_STRUCT && mt->name) {
+                const MirStruct *sd = mir_find_struct(ctx->mod, mt->name);
+                if (sd && sd->field_count >= 1 && sd->fields[0].type &&
+                    sd->fields[0].type->kind == MIR_TY_VEC && sd->fields[0].type->inner &&
+                    sd->fields[0].type->inner->kind == MIR_TY_STRUCT && sd->fields[0].type->inner->name) {
+                    const MirStruct *slot_sd = mir_find_struct(ctx->mod, sd->fields[0].type->inner->name);
+                    if (slot_sd && slot_sd->field_count >= 1 && slot_sd->fields[0].type &&
+                        slot_sd->fields[0].type->kind == MIR_TY_OPTION && slot_sd->fields[0].type->inner) {
+                        vt = slot_sd->fields[0].type->inner;
+                        is_w64 = (vt->kind == MIR_TY_I64 || vt->kind == MIR_TY_U64 || vt->kind == MIR_TY_F64);
+                    }
+                }
+            }
+            if (to_bits) {
+                uint32_t dst = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_U64), line);
+                if (!is_w64) {
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_CONST_INT, .line = line, .dst_local = dst, .int_imm = 0
+                    });
+                    return dst;
+                }
+                uint32_t src_l = lower_expr_as(ctx, src_arg, vt);
+                if (src_l == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                MirCallArg *arg = arena_alloc(ctx->arena, sizeof(*arg));
+                memset(arg, 0, sizeof(*arg));
+                arg->path = mir_path_local(src_l);
+                arg->mode = MIR_MODE_READ;
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_INTRINSIC, .line = line, .dst_local = dst,
+                    .callee_name = "__wky_word64_bits", .args = arg, .arg_count = 1
+                });
+                return dst;
+            }
+            MirType *opt_ty = (expected_ty && expected_ty->kind == MIR_TY_OPTION)
+                ? expected_ty : (vt ? mir_type_option(ctx->mod, vt) : NULL);
+            if (!opt_ty) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "std_map_word_bits_to_opt could not determine option<V> type");
+                return MIR_NO_LOCAL;
+            }
+            uint32_t dst = new_temp(ctx, opt_ty, line);
+            if (!is_w64) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_ENUM_CONSTRUCT, .line = line, .dst_local = dst,
+                    .int_imm = 0, .has_src_path = 0
+                });
+                return dst;
+            }
+            uint32_t bits_l = lower_expr_as(ctx, src_arg, mir_type_prim(ctx->mod, MIR_TY_U64));
+            if (bits_l == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+            MirCallArg *arg = arena_alloc(ctx->arena, sizeof(*arg));
+            memset(arg, 0, sizeof(*arg));
+            arg->path = mir_path_local(bits_l);
+            arg->mode = MIR_MODE_READ;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_INTRINSIC, .line = line, .dst_local = dst,
+                .callee_name = "__wky_word64_some", .cast_type = vt,
+                .args = arg, .arg_count = 1
+            });
+            return dst;
+        }
+        if (cname && !strcmp(cname, "std_map_word_ptr_opt_ref")) {
+            ASTNode *owner_arg = n->data.call.args;
+            ASTNode *ptr_arg = owner_arg ? owner_arg->next : NULL;
+            MirPath owner_path, ptr_path;
+            if ((!ctx->in_unsafe && !ctx->fn->is_unsafe) ||
+                !owner_arg || !ptr_arg || ptr_arg->next ||
+                !lower_path(ctx, owner_arg, &owner_path) || !lower_path(ctx, ptr_arg, &ptr_path)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "std_map_word_ptr_opt_ref requires unsafe and (self, raw_ptr)");
+                return MIR_NO_LOCAL;
+            }
+            MirType *opt_ty = expected_ty;
+            if (!opt_ty || opt_ty->kind != MIR_TY_OPTION || !opt_ty->inner ||
+                opt_ty->inner->kind != MIR_TY_VIEW_REF) {
+                /* Extract V from map<K, V> -> values (field 2) -> slots (field 0) -> option<V> (field 0). */
+                const MirType *mt = mir_path_type(ctx, &owner_path);
+                if (mt && mt->kind == MIR_TY_VIEW_REF) mt = mt->inner;
+                MirType *vt = NULL;
+                if (mt && mt->kind == MIR_TY_STRUCT && mt->name) {
+                    const MirStruct *msd = mir_find_struct(ctx->mod, mt->name);
+                    if (msd && msd->field_count >= 3 && msd->fields[2].type &&
+                        msd->fields[2].type->kind == MIR_TY_STRUCT && msd->fields[2].type->name) {
+                        const MirStruct *vsd = mir_find_struct(ctx->mod, msd->fields[2].type->name);
+                        if (vsd && vsd->field_count >= 1 && vsd->fields[0].type &&
+                            vsd->fields[0].type->kind == MIR_TY_VEC && vsd->fields[0].type->inner &&
+                            vsd->fields[0].type->inner->kind == MIR_TY_STRUCT && vsd->fields[0].type->inner->name) {
+                            const MirStruct *ssd = mir_find_struct(ctx->mod, vsd->fields[0].type->inner->name);
+                            if (ssd && ssd->field_count >= 1 && ssd->fields[0].type &&
+                                ssd->fields[0].type->kind == MIR_TY_OPTION)
+                                vt = ssd->fields[0].type->inner;
+                        }
+                    }
+                }
+                if (!vt) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "std_map_word_ptr_opt_ref could not determine map value type");
+                    return MIR_NO_LOCAL;
+                }
+                opt_ty = mir_type_option(ctx->mod, mir_type_view_ref(ctx->mod, MIR_ORIGIN_READ, vt));
+            }
+            uint32_t dst = new_temp(ctx, opt_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOAN_READ, .line = line, .dst_local = dst,
+                .has_src_path = 1, .src_path = owner_path,
+                .has_src2_path = 1, .src2_path = ptr_path
+            });
+            return dst;
+        }
         if (cname && (!strcmp(cname, "vec_new") || !strcmp(cname, "vec_with_capacity"))) {
             ASTNode *capacity = n->data.call.args;
             int sized = !strcmp(cname, "vec_with_capacity");

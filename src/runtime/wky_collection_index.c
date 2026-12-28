@@ -31,11 +31,38 @@ int32_t wky_std_index_put(WkyCollectionIndex *index, int32_t kind, uint64_t word
     return index->ops->put(index, (WkyIndexKey){word, bytes, len}, slot);
 }
 
+int32_t wky_std_index_upsert(WkyCollectionIndex *index, int32_t kind, uint64_t word,
+                             const uint8_t *bytes, uint64_t len, uint64_t new_slot,
+                             uint64_t *out_slot, int32_t *out_inserted) {
+    if (!valid_key(index, kind, bytes, len) || !out_slot || !out_inserted)
+        return WKY_COL_ERR_INVALID_ARG;
+    WkyIndexKey key = {word, bytes, len};
+    if (index->ops->upsert) return index->ops->upsert(index, key, new_slot, out_slot, out_inserted);
+    int32_t st = index->ops->find(index, key, out_slot);
+    if (st == WKY_COL_OK) { *out_inserted = 0; return WKY_COL_OK; }
+    st = index->ops->put(index, key, new_slot);
+    if (st != WKY_COL_OK) return st;
+    *out_slot = new_slot;
+    *out_inserted = 1;
+    return WKY_COL_OK;
+}
+
 int32_t wky_std_index_remove(WkyCollectionIndex *index, int32_t kind, uint64_t word,
                             const uint8_t *bytes, uint64_t len) {
     if (!index) return WKY_COL_ERR_NOT_FOUND;
     if (!valid_key(index, kind, bytes, len)) return WKY_COL_ERR_INVALID_ARG;
     return index->ops->remove(index, (WkyIndexKey){word, bytes, len});
+}
+
+int32_t wky_std_index_pop(WkyCollectionIndex *index, int32_t kind, uint64_t word,
+                          const uint8_t *bytes, uint64_t len, uint64_t *out_slot) {
+    if (!index) return WKY_COL_ERR_NOT_FOUND;
+    if (!valid_key(index, kind, bytes, len) || !out_slot) return WKY_COL_ERR_INVALID_ARG;
+    WkyIndexKey key = {word, bytes, len};
+    if (index->ops->pop) return index->ops->pop(index, key, out_slot);
+    int32_t st = index->ops->find(index, key, out_slot);
+    if (st != WKY_COL_OK) return st;
+    return index->ops->remove(index, key);
 }
 
 int32_t wky_std_index_reserve(WkyCollectionIndex *index, uint64_t count) {

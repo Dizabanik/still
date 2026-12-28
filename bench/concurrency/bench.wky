@@ -33,6 +33,145 @@ struct sharded4_counter {
     [4]bench_cl_u64 shards;
 }
 
+@c_layout struct seq_payload {
+    u64 a;
+    u64 b;
+    u64 c;
+    u64 d;
+}
+
+fn i32 flag_spin_worker(atomic_flag fl, atomic<u64> acc, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) {
+        while (fl.test_and_set_acq_rel()) {}
+        u64 v = acc.load(memory_order.relaxed);
+        acc.store(v +% (u64)1, memory_order.relaxed);
+        fl.clear_release();
+    }
+    return 0;
+}
+
+fn i32 bitset_worker(atomic_bitset bs, u64 tid, u64 iters) {
+    for (u64 i = 0; i < iters; i += 1) {
+        u64 bit = (tid *% (u64)131 +% i *% (u64)17) & (u64)1023;
+        if ((i & (u64)3) == (u64)0) {
+            bs.set(bit);
+        } else if ((i & (u64)3) == (u64)1) {
+            bs.clear(bit);
+        } else {
+            bs.test(bit);
+        }
+    }
+    return 0;
+}
+
+fn i32 seqlock_writer(seqlock<seq_payload> sl, atomic<u64> done) {
+    u64 k = (u64)1;
+    while (done.load(memory_order.relaxed) < (u64)3) {
+        sl.write(seq_payload{a: k, b: k +% (u64)1, c: k +% (u64)2, d: k +% (u64)3});
+        k = k +% (u64)1;
+    }
+    return 0;
+}
+
+fn i32 seqlock_reader(seqlock<seq_payload> sl, atomic<u64> done, u64 iters, atomic<u64> sink) {
+    u64 acc = (u64)0;
+    for (u64 i = 0; i < iters; i += 1) {
+        seq_payload p = sl.read();
+        acc = acc +% (p.a ^ p.d);
+    }
+    sink.fetch_add(acc, memory_order.relaxed);
+    done.fetch_add((u64)1, memory_order.acq_rel);
+    return 0;
+}
+
+fn i32 stack_p(atomic_stack<u64> st, u64 n) {
+    for (u64 i = 1; i <= n; i += 1) {
+        u64 v = i;
+        while (true) {
+            match (st.try_push(take v)) {
+                ok(_) => { break; },
+                err(b) => { v = b; }
+            }
+        }
+    }
+    return 0;
+}
+fn i32 stack_c(atomic_stack<u64> st, atomic<u64> rem) {
+    while (true) {
+        if (rem.load(memory_order.acquire) == (u64)0) { break; }
+        match (st.try_pop()) {
+            some(_) => { rem.fetch_sub((u64)1, memory_order.acq_rel); },
+            none() => {}
+        }
+    }
+    return 0;
+}
+
+fn i32 wsd_owner(work_stealing_deque<u64> dq, u64 n, atomic<u64> rem) {
+    for (u64 i = 1; i <= n; i += 1) {
+        u64 v = i;
+        while (true) {
+            match (dq.push_bottom(take v)) {
+                ok(_) => { break; },
+                err(b) => {
+                    v = b;
+                    match (dq.pop_bottom()) {
+                        some(_) => { rem.fetch_sub((u64)1, memory_order.acq_rel); },
+                        none() => {}
+                    }
+                }
+            }
+        }
+        if ((i & (u64)3) == (u64)0) {
+            match (dq.pop_bottom()) {
+                some(_) => { rem.fetch_sub((u64)1, memory_order.acq_rel); },
+                none() => {}
+            }
+        }
+    }
+    while (true) {
+        if (rem.load(memory_order.acquire) == (u64)0) { break; }
+        match (dq.pop_bottom()) {
+            some(_) => { rem.fetch_sub((u64)1, memory_order.acq_rel); },
+            none() => {}
+        }
+    }
+    return 0;
+}
+fn i32 wsd_thief(work_stealing_deque<u64> dq, atomic<u64> rem) {
+    while (true) {
+        if (rem.load(memory_order.acquire) == (u64)0) { break; }
+        match (dq.steal()) {
+            some(_) => { rem.fetch_sub((u64)1, memory_order.acq_rel); },
+            none() => {}
+        }
+    }
+    return 0;
+}
+
+fn i32 cmap_worker(concurrent_map_u64 mp, u64 tid, u64 iters, atomic<u64> sink) {
+    u64 acc = (u64)0;
+    for (u64 i = 0; i < iters; i += 1) {
+        u64 key = ((tid *% (u64)257) +% i) & (u64)1023;
+        u64 mode = i & (u64)7;
+        if (mode == (u64)0) {
+            mp.insert(key, i);
+        } else if (mode == (u64)1) {
+            match (mp.remove(key)) {
+                some(v) => { acc = acc +% v; },
+                none() => {}
+            }
+        } else {
+            match (mp.get(key)) {
+                some(v) => { acc = acc +% v; },
+                none() => {}
+            }
+        }
+    }
+    sink.fetch_add(acc, memory_order.relaxed);
+    return 0;
+}
+
 fn i32 cnt_worker(atomic_counter c, u64 iters) {
     for (u64 i = 0; i < iters; i += 1) { c.inc(); }
     return 0;
@@ -273,6 +412,106 @@ pub fn i32 main() {
             println("mpmc_queue_2p2c ops={n_mpmc} ns={dt_mpmc}");
         },
         none() => { return 3; }
+    }
+
+    // 10. atomic_flag 4T spinlock
+    auto fl = atomic_flag.new();
+    atomic<u64> fl_acc = atomic_new((u64)0);
+    u64 n_fl = (u64)100000;
+    t0 = monotonic_ns();
+    parallel {
+        flag_spin_worker(fl, fl_acc, n_fl / (u64)4);
+        flag_spin_worker(fl, fl_acc, n_fl / (u64)4);
+        flag_spin_worker(fl, fl_acc, n_fl / (u64)4);
+        flag_spin_worker(fl, fl_acc, n_fl / (u64)4);
+    }
+    u64 dt_fl = monotonic_ns() -% t0;
+    println("atomic_flag_4t_spin ops={n_fl} ns={dt_fl}");
+
+    // 11. atomic_bitset 4T
+    auto bs = atomic_bitset.new();
+    u64 n_bs = (u64)200000;
+    t0 = monotonic_ns();
+    parallel {
+        bitset_worker(bs, (u64)0, n_bs / (u64)4);
+        bitset_worker(bs, (u64)1, n_bs / (u64)4);
+        bitset_worker(bs, (u64)2, n_bs / (u64)4);
+        bitset_worker(bs, (u64)3, n_bs / (u64)4);
+    }
+    u64 dt_bs = monotonic_ns() -% t0;
+    println("atomic_bitset_4t ops={n_bs} ns={dt_bs}");
+
+    // 12. seqlock read-heavy (1W + 3R)
+    auto sl = seqlock<seq_payload>.new(seq_payload{a: 0, b: 1, c: 2, d: 3});
+    atomic<u64> sl_done = atomic_new((u64)0);
+    atomic<u64> sl_sink = atomic_new((u64)0);
+    u64 n_sl_r = (u64)200000;
+    u64 tot_sl = n_sl_r * (u64)3;
+    t0 = monotonic_ns();
+    parallel {
+        seqlock_writer(sl, sl_done);
+        seqlock_reader(sl, sl_done, n_sl_r, sl_sink);
+        seqlock_reader(sl, sl_done, n_sl_r, sl_sink);
+        seqlock_reader(sl, sl_done, n_sl_r, sl_sink);
+    }
+    u64 dt_sl = monotonic_ns() -% t0;
+    println("seqlock_read_heavy ops={tot_sl} ns={dt_sl}");
+
+    // 13. atomic_stack 2P2C
+    u64 n_st = (u64)150000;
+    auto st_opt = atomic_stack<u64>.new((u64)1024);
+    match move(st_opt) {
+        some(st) => {
+            atomic<u64> rem_st = atomic_new(n_st);
+            t0 = monotonic_ns();
+            parallel {
+                stack_p(st, n_st / (u64)2);
+                stack_p(st, n_st / (u64)2);
+                stack_c(st, rem_st);
+                stack_c(st, rem_st);
+            }
+            u64 dt_st = monotonic_ns() -% t0;
+            println("atomic_stack_2p2c ops={n_st} ns={dt_st}");
+        },
+        none() => { return 4; }
+    }
+
+    // 14. work_stealing_deque 1O3T
+    u64 n_ws = (u64)150000;
+    auto ws_opt = work_stealing_deque<u64>.new((u64)1024);
+    match move(ws_opt) {
+        some(dq) => {
+            atomic<u64> rem_ws = atomic_new(n_ws);
+            t0 = monotonic_ns();
+            parallel {
+                wsd_owner(dq, n_ws, rem_ws);
+                wsd_thief(dq, rem_ws);
+                wsd_thief(dq, rem_ws);
+                wsd_thief(dq, rem_ws);
+            }
+            u64 dt_ws = monotonic_ns() -% t0;
+            println("work_stealing_deque_1o3t ops={n_ws} ns={dt_ws}");
+        },
+        none() => { return 5; }
+    }
+
+    // 15. concurrent_map_u64 mixed 4T
+    u64 n_cm = (u64)200000;
+    auto cm_opt = concurrent_map_u64.new((u64)4096);
+    match move(cm_opt) {
+        some(mp) => {
+            atomic<u64> cm_sink = atomic_new((u64)0);
+            t0 = monotonic_ns();
+            parallel {
+                cmap_worker(mp, (u64)0, n_cm / (u64)4, cm_sink);
+                cmap_worker(mp, (u64)1, n_cm / (u64)4, cm_sink);
+                cmap_worker(mp, (u64)2, n_cm / (u64)4, cm_sink);
+                cmap_worker(mp, (u64)3, n_cm / (u64)4, cm_sink);
+            }
+            u64 dt_cm = monotonic_ns() -% t0;
+            println("concurrent_map_u64_mixed ops={n_cm} ns={dt_cm}");
+        },
+        none() => { return 6; }
     }
     return 0;
 }

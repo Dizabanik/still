@@ -727,12 +727,24 @@ LLVMValueRef get_null_cb_trap_fn(MirCodegen *cg) {
     return cg->null_cb_trap_fn;
 }
 
+void wky_cg_set_branch_weights(MirCodegen *cg, LLVMValueRef br, uint32_t true_w, uint32_t false_w) {
+    if (!cg || !br || cg->mir->draft_mode) return;
+    unsigned prof_k = LLVMGetMDKindIDInContext(cg->ctx, "prof", 4);
+    LLVMValueRef md_ops[3] = {
+        LLVMMDStringInContext(cg->ctx, "branch_weights", 14),
+        LLVMConstInt(cg->i32_ty, true_w, 0),
+        LLVMConstInt(cg->i32_ty, false_w, 0)
+    };
+    LLVMSetMetadata(br, prof_k, LLVMMDNodeInContext(cg->ctx, md_ops, 3));
+}
+
 void emit_trap_if_site_msg(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef cond,
                                   LLVMMetadataRef site, const char *msg) {
     LLVMValueRef trap = get_wky_trap_fn(cg);
     LLVMBasicBlockRef fail_bb = LLVMAppendBasicBlockInContext(cg->ctx, fn, "trap");
     LLVMBasicBlockRef ok_bb = LLVMAppendBasicBlockInContext(cg->ctx, fn, "ok");
     LLVMValueRef br = LLVMBuildCondBr(cg->builder, cond, fail_bb, ok_bb);
+    wky_cg_set_branch_weights(cg, br, 1, 100000);
     wky_mir_report_attach(cg, br, site);
     LLVMPositionBuilderAtEnd(cg->builder, fail_bb);
     if (msg && *msg) {

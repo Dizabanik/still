@@ -4,7 +4,15 @@ import std.vec;
 
 extern "c" fn i32 wky_std_index_find(void* index, i32 kind, u64 word, u8* bytes, u64 len, u64* slot);
 extern "c" fn i32 wky_std_index_put(void* index, i32 kind, u64 word, u8* bytes, u64 len, u64 slot);
+extern "c" fn i32 wky_std_index_upsert(void* index, i32 kind, u64 word, u8* bytes, u64 len, u64 new_slot,
+                                       u64* out_slot, i32* out_inserted);
 extern "c" fn i32 wky_std_index_remove(void* index, i32 kind, u64 word, u8* bytes, u64 len);
+extern "c" fn i32 wky_std_index_pop(void* index, i32 kind, u64 word, u8* bytes, u64 len, u64* out_slot);
+extern "c" fn u64* wky_std_hash_word_get_ptr(void* index, u64 key);
+extern "c" fn i32 wky_std_hash_word_put(void* index, u64 key, u64 val, i32* out_replaced);
+extern "c" fn i32 wky_std_hash_word_pop(void* index, u64 key, u64* out_val);
+extern "c" fn i32 wky_std_hash_word_next_ptr(void* index, u64* io_pos, u64* out_key,
+                                             i32* out_started, i32* out_kind, u64** out_val_ptr);
 extern "c" fn i32 wky_std_index_reserve(void* index, u64 count);
 extern "c" fn i32 wky_std_index_lower_bound(void* index, i32 kind, u64 word, u8* bytes, u64 len, u64* slot);
 extern "c" fn i32 wky_std_index_next(void* index, u64* position, u64* word, u64* len,
@@ -81,11 +89,45 @@ impl std_index {
         }
     }
 
+    pub fn i32 upsert(self*, collection_key key, u64 new_slot, mut u64 out_slot, mut i32 out_inserted) {
+        unsafe {
+            return wky_std_index_upsert((void*)self.handle, key.kind, key.word,
+                                        key.bytes.data, (u64)key.bytes.len, new_slot,
+                                        &out_slot, &out_inserted);
+        }
+    }
+
     pub fn bool remove(self*, collection_key key) {
         unsafe {
             return wky_std_index_remove((void*)self.handle, key.kind, key.word,
                                         key.bytes.data, (u64)key.bytes.len) == 0;
         }
+    }
+
+    pub fn i64 pop(self*, collection_key key) {
+        u64 slot = 0;
+        unsafe {
+            i32 status = wky_std_index_pop((void*)self.handle, key.kind, key.word,
+                                           key.bytes.data, (u64)key.bytes.len, &slot);
+            return status == 0 ? (i64)slot : -1;
+        }
+    }
+
+    pub unsafe fn u64* hash_word_get_ptr(self, u64 key) {
+        return wky_std_hash_word_get_ptr((void*)self.handle, key);
+    }
+
+    pub unsafe fn i32 hash_word_put(self*, u64 key, u64 val, i32* out_replaced) {
+        return wky_std_hash_word_put((void*)self.handle, key, val, out_replaced);
+    }
+
+    pub unsafe fn i32 hash_word_pop(self*, u64 key, u64* out_val) {
+        return wky_std_hash_word_pop((void*)self.handle, key, out_val);
+    }
+
+    pub unsafe fn i32 hash_word_next_ptr(self, mut collection_cursor cursor, u64** out_val_ptr) {
+        return wky_std_hash_word_next_ptr((void*)self.handle, &cursor.position, &cursor.word,
+                                          &cursor.started, &cursor.kind, out_val_ptr);
     }
 
     pub fn i32 reserve(self*, u64 count) {
@@ -133,6 +175,8 @@ impl<V> std_map_values<V> {
     }
 
     pub fn i64 len(self) { return self.count; }
+    pub fn void inc_count(self*) { self.count += 1; }
+    pub fn void dec_count(self*) { self.count -= 1; }
     pub fn bool reserve(self*, i64 entries) { return self.slots.try_reserve(entries); }
 
     pub fn option<ref<V>> at(self, i64 slot) from(self) {
@@ -143,37 +187,37 @@ impl<V> std_map_values<V> {
     pub fn result<bool, collection_err> insert(self*, mut std_index index, collection_key key, take V value)
         holds(self <- value)
     {
-        i64 slot = index.find(key);
-        if (slot >= 0) {
-            self.slots[slot].value = some(move(value));
-            return ok(false);
-        }
         i64 free_head = self.free_head;
+        i64 cand_slot = free_head;
         if (free_head < 0) {
-            slot = self.slots.len();
-            if (slot == 9223372036854775807) { return err(collection_err.size_overflow); }
-            if (slot == self.slots.capacity()) {
-                i64 next_cap = slot == 0 ? 8 : (slot <= 4611686018427387903 ? slot * 2 : slot + 1);
+            cand_slot = self.slots.len();
+            if (cand_slot == 9223372036854775807) { return err(collection_err.size_overflow); }
+            if (cand_slot == self.slots.capacity()) {
+                i64 next_cap = cand_slot == 0 ? 8 : (cand_slot <= 4611686018427387903 ? cand_slot * 2 : cand_slot + 1);
                 if (!self.slots.try_reserve(next_cap)) { return err(collection_err.out_of_memory); }
             }
-        } else {
-            slot = free_head;
         }
-        i32 status = index.put(key, (u64)slot);
+        u64 out_slot = 0;
+        i32 inserted = 0;
+        i32 status = index.upsert(key, (u64)cand_slot, mut out_slot, mut inserted);
         if (status != 0) { return err(std_index_error(status)); }
+        if (inserted == 0) {
+            self.slots[(i64)out_slot].value = some(move(value));
+            return ok(false);
+        }
         if (free_head < 0) {
             self.slots.push(std_map_slot<V>{value: some(move(value)), next_free: -1});
         } else {
-            self.free_head = self.slots[slot].next_free;
-            self.slots[slot].value = some(move(value));
+            self.free_head = self.slots[cand_slot].next_free;
+            self.slots[cand_slot].value = some(move(value));
         }
         self.count += 1;
         return ok(true);
     }
 
     pub fn bool remove(self*, mut std_index index, collection_key key) {
-        i64 slot = index.find(key);
-        if (slot < 0 || !index.remove(key)) { return false; }
+        i64 slot = index.pop(key);
+        if (slot < 0) { return false; }
         self.slots[slot].value = none();
         self.slots[slot].next_free = self.free_head;
         self.free_head = slot;
@@ -183,8 +227,8 @@ impl<V> std_map_values<V> {
 }
 
 pub fn<V> option<V> std_map_take(mut std_map_values<V> values, mut std_index index, collection_key key) from(values) {
-    i64 slot = index.find(key);
-    if (slot < 0 || !index.remove(key)) { return none(); }
+    i64 slot = index.pop(key);
+    if (slot < 0) { return none(); }
     values.slots[slot].next_free = values.free_head;
     values.free_head = slot;
     values.count -= 1;

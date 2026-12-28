@@ -108,15 +108,45 @@ int32_t wky_kama_bytes_map_put(WkyKamaBytesMap *map, WkyColAllocCtx *ctx,
     if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
     const char *k = NULL;
     if (!wky_kama_validate_bytes(key, key_len, &k)) return WKY_COL_ERR_INVALID_ARG;
-    uint64_t *existing = wk_bytes_map_get_mut(&map->map, k, (size_t)key_len);
-    if (existing) {
-        *existing = val;
-        if (out_replaced) *out_replaced = 1;
-        return WKY_COL_OK;
-    }
     wky_col_ctx_clear_error(ctx);
-    if (!wk_bytes_map_put(&map->map, k, (size_t)key_len, val)) return wky_col_ctx_take_error(ctx);
-    if (out_replaced) *out_replaced = 0;
+    wk_bytes_map_entry_t entry = wk_bytes_map_entry(&map->map, k, (size_t)key_len);
+    if (!entry.result) return wky_col_ctx_take_error(ctx);
+    *entry.value = val;
+    if (out_replaced) *out_replaced = entry.inserted ? 0 : 1;
+    return WKY_COL_OK;
+}
+
+int32_t wky_kama_bytes_map_upsert(WkyKamaBytesMap *map, WkyColAllocCtx *ctx,
+                                  const uint8_t *key, uint64_t key_len, uint64_t new_val,
+                                  uint64_t *out_val, int32_t *out_inserted) {
+    if (!map || !out_val || !out_inserted) return WKY_COL_ERR_INVALID_ARG;
+    if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
+    const char *k = NULL;
+    if (!wky_kama_validate_bytes(key, key_len, &k)) return WKY_COL_ERR_INVALID_ARG;
+    wky_col_ctx_clear_error(ctx);
+    wk_bytes_map_entry_t entry = wk_bytes_map_entry(&map->map, k, (size_t)key_len);
+    if (!entry.result) return wky_col_ctx_take_error(ctx);
+    if (entry.inserted) {
+        *entry.value = new_val;
+        *out_val = new_val;
+        *out_inserted = 1;
+    } else {
+        *out_val = *entry.value;
+        *out_inserted = 0;
+    }
+    return WKY_COL_OK;
+}
+
+int32_t wky_kama_bytes_map_pop(WkyKamaBytesMap *map, WkyColAllocCtx *ctx,
+                               const uint8_t *key, uint64_t key_len, uint64_t *out_val) {
+    if (!map || !out_val) return WKY_COL_ERR_INVALID_ARG;
+    if (!wky_col_ctx_provider_ok(map->ctx, map->provider_id, ctx)) return WKY_COL_ERR_MISMATCH;
+    const char *k = NULL;
+    if (!wky_kama_validate_bytes(key, key_len, &k)) return WKY_COL_ERR_INVALID_ARG;
+    size_t idx = wk_bytes_map_find_idx(&map->map, k, (size_t)key_len);
+    if (idx == map->map.capacity) return WKY_COL_ERR_NOT_FOUND;
+    *out_val = map->map.slots[idx].val;
+    wk_bytes_map_erase_idx(&map->map, idx);
     return WKY_COL_OK;
 }
 

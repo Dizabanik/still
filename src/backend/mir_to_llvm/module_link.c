@@ -261,8 +261,9 @@ static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
             ft = function_llvm_type(cg, fn);
         }
         LLVMValueRef ll_fn = LLVMAddFunction(cg->mod, fn->name, ft);
-        LLVMSetLinkage(ll_fn, (fn->is_pub || fn->is_extern || !strcmp(fn->name, "main"))
-                                  ? LLVMExternalLinkage : LLVMInternalLinkage);
+        int keep_ext = (fn->is_extern || !strcmp(fn->name, "main") || fn->is_c_abi ||
+                        (!(cg->opts && cg->opts->internalize_exe) && fn->is_pub));
+        LLVMSetLinkage(ll_fn, keep_ext ? LLVMExternalLinkage : LLVMInternalLinkage);
         attach_param_attrs(cg, ll_fn, fn);
         if (mir_func_needs_checked_entry(cg->arena, cg->mir, fn)) {
             char *pname = make_proven_func_name(cg->arena, fn->name);
@@ -422,6 +423,29 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
     return 1;
 }
 
+static char *resolve_target_cpu_and_features(const char *triple, const char *req_cpu,
+                                               const char *simd_feat, char *feat_out, size_t feat_cap,
+                                               int *need_free_cpu) {
+    *need_free_cpu = 0;
+    const char *sfeat = wky_llvm_features_for_simd(triple, simd_feat);
+    if (req_cpu && !strcmp(req_cpu, "native")) {
+        char *hcpu = LLVMGetHostCPUName();
+        char *hfeat = LLVMGetHostCPUFeatures();
+        snprintf(feat_out, feat_cap, "%s%s%s",
+                 hfeat ? hfeat : "",
+                 (hfeat && *hfeat && sfeat && *sfeat) ? "," : "",
+                 sfeat ? sfeat : "");
+        if (hfeat) LLVMDisposeMessage(hfeat);
+        if (hcpu && *hcpu) {
+            *need_free_cpu = 1;
+            return hcpu;
+        }
+        if (hcpu) LLVMDisposeMessage(hcpu);
+    }
+    snprintf(feat_out, feat_cap, "%s", sfeat ? sfeat : "");
+    return (char *)((req_cpu && *req_cpu && strcmp(req_cpu, "native") != 0) ? req_cpu : "generic");
+}
+
 int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
                      char *target_out, size_t target_cap,
                      char *err_buf, size_t err_cap) {
@@ -442,9 +466,14 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
     LLVMCodeGenOptLevel cg_opt = opt_level <= 0 ? LLVMCodeGenLevelNone :
                                  opt_level == 1 ? LLVMCodeGenLevelLess :
                                  opt_level == 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
+    char cpu_feats[2048] = "";
+    int free_cpu = 0;
+    char *cpu_name = resolve_target_cpu_and_features(triple, opts ? opts->target_cpu : NULL,
+                                                     m->target_simd_feature, cpu_feats, sizeof(cpu_feats), &free_cpu);
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-        target, triple, "generic", wky_llvm_features_for_simd(triple, m->target_simd_feature),
+        target, triple, cpu_name, cpu_feats,
         cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
+    if (free_cpu) LLVMDisposeMessage(cpu_name);
     LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
     LLVMContextRef ctx = LLVMContextCreate();
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(m->name ? m->name : "wky_mir", ctx);
@@ -481,9 +510,23 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
             LLVMParseCommandLineOptions(2, pgo_argv, "");
             strcat(pipeline, "pgo-instr-use,");
         }
-        if (opt_level == 1) strcat(pipeline, "default<O1>");
-        else if (opt_level == 2) strcat(pipeline, "default<O2>");
-        else if (opt_level >= 3) strcat(pipeline, "default<O3>");
+        if (opt_level >= 2 && !m->draft_mode) {
+            LLVMPassBuilderOptionsRef pre_opts = LLVMCreatePassBuilderOptions();
+            LLVMErrorRef pre_err = LLVMRunPasses(mod, "default<O2>,function(loop-simplify,lcssa)", tm, pre_opts);
+            LLVMDisposePassBuilderOptions(pre_opts);
+            if (pre_err) {
+                char *msg = LLVMGetErrorMessage(pre_err);
+                set_err(err_buf, err_cap, msg);
+                LLVMDisposeErrorMessage(msg);
+                ok = 0;
+                goto cleanup;
+            }
+            wky_llvm_loop_version_module(mod);
+            if (opt_level == 2) strcat(pipeline, "default<O2>");
+            else strcat(pipeline, "default<O3>");
+        } else if (opt_level == 1) {
+            strcat(pipeline, "default<O1>");
+        }
         if (opts && (opts->enable_lto || opt_level >= 3)) {
             char lbuf[32];
             snprintf(lbuf, sizeof(lbuf), "%slto<O%d>", *pipeline ? "," : "", opt_level > 0 ? opt_level : 2);

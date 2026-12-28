@@ -44,17 +44,17 @@ fn i64 input(i32 id) {
     return value;
 }
 
-fn generic(C) i64 exercise(i64 count, i64 seed, bool reserve, i64 batches, C codec) where C: SampleCodec {
+fn <C> i64 exercise(i64 count, i64 seed, bool reserve, i64 batches, C codec) where C: SampleCodec {
     i64 total = 0;
     for (i64 iteration = 0; iteration < batches; iteration += 1) {
-        vec(C::Item) values = std.vec.new();
+        vec<C::Item> values = std.vec.new();
         if (reserve) { values.reserve(count); }
         for (i64 i = 0; i < count; i += 1) {
             i64 raw = (i * 17 + seed + (iteration & 3)) & 65535;
             values.push(codec.encode(raw));
         }
         for (i64 i = count; i > 0; i -= 1) {
-            let item = values.pop();
+            auto item = values.pop();
             match item {
                 some(value) => { total = (total + i * codec.checksum(value)) & 2147483647; },
                 none => { return -1; },
