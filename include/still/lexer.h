@@ -161,6 +161,8 @@ typedef struct {
 	int prev_ends_expr;
 	int attr_paren_depth;
 	int in_attr_header;
+	int attr_after_item;
+	int expect_attr_name;
 } Lexer;
 
 void lexer_init(Lexer *l, char *src, Arena *a, char *filename);

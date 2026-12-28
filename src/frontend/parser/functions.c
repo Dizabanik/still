@@ -126,6 +126,8 @@ char *parser_capture_attr_expr(Parser *p) {
 	/* Advance past the raw body + closing ')' so p->cur is the next token. */
 	p->lexer->attr_paren_depth = 0;
 	p->lexer->in_attr_header = 0;
+	p->lexer->attr_after_item = 1;
+	p->lexer->expect_attr_name = 0;
 	p->lexer->prev_ends_expr = 0;
 	parser_advance(p);
 	return out;
@@ -279,7 +281,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	int attr_certified_binary = 0, attr_asm_verified = 0, attr_kernel = 0;
 	const char *attr_asm_arch = NULL, *attr_asm_hex = NULL;
 	const char *attr_target_feature = NULL;
-	while (p->cur.type == TOK_ATTRIBUTE) {
+	int in_attr_list = 0;
+	while (!p->had_error && parser_next_attr(p, &in_attr_list)) {
 		if (strcmp(p->cur.text, "test") == 0)
 			attr_is_test = 1;
 		else if (strcmp(p->cur.text, "ignore") == 0)

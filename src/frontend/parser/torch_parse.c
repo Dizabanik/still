@@ -528,7 +528,8 @@ ASTNode *parser_hook_stmt(Parser *p) {
 static ASTNode *parse_model_method(Parser *p, char *model_name, int is_pub, int is_override) {
     int line = p->cur.line;
     int is_kernel = 0;
-    while (p->cur.type == TOK_ATTRIBUTE) {
+    int in_attr_list = 0;
+    while (!p->had_error && parser_next_attr(p, &in_attr_list)) {
         if (!strcmp(p->cur.text, "kernel")) { is_kernel = 1; parser_advance(p); }
         else { parser_report_error_code(p, STILL_E_TYPE, "unsupported attribute '@%s' on model method", p->cur.text); return NULL; }
     }

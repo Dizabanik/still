@@ -1076,7 +1076,110 @@ pub fn i32 main() {{
             )
     print("  @inline/@cold (alwaysinline at -O0/-O3, >96 insts, generic, impl, cold+noinline, secret+cold, MIR, 12 neg): PASS")
 
-    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset, sret >64B, @inline/@cold)")
+    # 14. Comma-separated attribute lists: @a, b, c(x), d (plus multi-line / mixed forms)
+    with tempfile.TemporaryDirectory(prefix="wky-attr-list-") as tmp:
+        src = Path(tmp) / "attrs.wky"
+        ll = Path(tmp) / "attrs.ll"
+        exe = Path(tmp) / "attrs"
+        src.write_text(
+            "@c_layout, packed, align(16)\n"
+            "struct Padded {\n"
+            "    u8 a;\n"
+            "    u32 b;\n"
+            "}\n"
+            "@inv(x >= 0), align(8)\n"
+            "struct InvSt {\n"
+            "    i32 x;\n"
+            "}\n"
+            "@inline, noalloc, nocapture\n"
+            "@fp_contract,fp_reassoc\n"
+            "pub fn f64 hot_calc(f64 a, f64 b, f64 c) {\n"
+            "    return a * b + c;\n"
+            "}\n"
+            "@noalloc, requires(n >= 0 && n <= 100), ensures(ret == n), no_abort\n"
+            "@total\n"
+            "pub fn i64 count_loop(i64 n) {\n"
+            "    i64 i = 0;\n"
+            "    while (i < n) @invariant(i >= 0 && i <= n), decreases(n - i) {\n"
+            "        i += 1;\n"
+            "    }\n"
+            "    return i;\n"
+            "}\n"
+            "@noalloc, space(2, 0, 64), boundary, effects(pure)\n"
+            "pub fn i64 bound_ok(i64 x) {\n"
+            "    return x;\n"
+            "}\n"
+            "trusted module tm {\n"
+            "    @no_abort, total, noalloc extern \"c\" fn i32 abs(i32 x);\n"
+            "}\n"
+            "pub fn i32 main() {\n"
+            "    Padded p = Padded{ a: 1, b: 2 };\n"
+            "    InvSt s = InvSt{ x: 5 };\n"
+            "    f64 r = hot_calc(2.0, 3.0, 4.0);\n"
+            "    i64 c = count_loop(10);\n"
+            "    i64 b = bound_ok(7);\n"
+            "    return (p.a == 1 && p.b == 2 && s.x == 5 && r == 10.0 && c == 10 && b == 7) ? 0 : 1;\n"
+            "}\n"
+        )
+        r_mir = subprocess.run([str(STILL), "--emit-mir", "-O2", "--emit-ir", str(ll), "-o", str(exe), str(src)],
+                               capture_output=True, text=True)
+        assert r_mir.returncode == 0, f"comma-attr build failed:\n{r_mir.stderr}"
+        assert "inline=1" in r_mir.stdout and "noalloc=1" in r_mir.stdout, r_mir.stdout
+        assert "c1=2,c2=0,c0=64" in r_mir.stdout, r_mir.stdout
+        r_run = subprocess.run([str(exe)], capture_output=True, text=True)
+        assert r_run.returncode == 0, f"comma-attr run rc={r_run.returncode}"
+        import re as _re
+        ir_txt = ll.read_text()
+        m = _re.search(r"define [^\n]*@hot_calc\([^\n]*#(\d+)", ir_txt)
+        assert m, "missing @hot_calc"
+        am = _re.search(rf"^attributes #{m.group(1)} = \{{([^}}]*)\}}", ir_txt, _re.M)
+        assert am and "alwaysinline" in am.group(1).split(), am.group(1) if am else None
+
+        # Mixed multi-line where @c follows a bare comma-list item `noalloc` (tests lexer prev_ends_expr fix)
+        src_ext = Path(tmp) / "ext_attr.wky"
+        exe_ext = Path(tmp) / "ext_attr"
+        src_ext.write_text(
+            "@no_abort, total\n"
+            "@noalloc\n"
+            "extern \"c\" fn i32 abs(i32 x);\n"
+            "@inline, noalloc\n"
+            "@cold\n"
+            "fn i32 bad() { return 0; }\n"
+            "pub fn i32 main() { return 0; }\n"
+        )
+        r_bad_ml = subprocess.run([str(STILL), "-O0", "-o", str(exe_ext), str(src_ext)],
+                                  capture_output=True, text=True)
+        assert r_bad_ml.returncode != 0 and "@inline and @cold cannot be combined" in r_bad_ml.stderr, r_bad_ml.stderr
+
+        # Negative comma-list syntax & validation cases
+        bad_lists = [
+            ("trailing_comma", "@inline, fn i32 f() { return 0; }\npub fn i32 main() { return f(); }\n",
+             "Expected attribute name after ','"),
+            ("comma_then_at", "@inline, @noalloc fn i32 f() { return 0; }\npub fn i32 main() { return f(); }\n",
+             "Expected attribute name after ','"),
+            ("double_comma", "@inline,, noalloc fn i32 f() { return 0; }\npub fn i32 main() { return f(); }\n",
+             "Expected attribute name after ','"),
+            ("conflict_in_list", "@inline, cold fn i32 f() { return 0; }\npub fn i32 main() { return f(); }\n",
+             "@inline and @cold cannot be combined"),
+            ("unknown_in_list", "@inline, bogus_attr fn i32 f() { return 0; }\npub fn i32 main() { return f(); }\n",
+             "Unknown function attribute"),
+            ("struct_trailing", "@c_layout, struct S { i32 x; }\npub fn i32 main() { return 0; }\n",
+             "Expected attribute name after ','"),
+            ("struct_unknown", "@c_layout, bogus struct S { i32 x; }\npub fn i32 main() { return 0; }\n",
+             "Only @soa, @inv, and C layout attributes are supported"),
+        ]
+        for cname, csrc, needle in bad_lists:
+            cf = Path(tmp) / f"{cname}.wky"
+            co = Path(tmp) / cname
+            cf.write_text(csrc)
+            rr = subprocess.run([str(STILL), "-O0", "-o", str(co), str(cf)],
+                                capture_output=True, text=True)
+            assert rr.returncode != 0 and needle in rr.stderr, (
+                f"{cname}: expected {needle!r}, rc={rr.returncode}, stderr={rr.stderr!r}"
+            )
+    print("  comma-separated attrs (@a, b, c(x), d + multi-line + struct/extern/loop + 8 neg): PASS")
+
+    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset, sret >64B, @inline/@cold, comma-attrs)")
 
 
 ALLOC_SPY_C = r"""

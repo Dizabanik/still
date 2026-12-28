@@ -32,24 +32,9 @@ static int is_loop_clause_kw(const char *s) {
 
 static void parser_parse_loop_contracts(Parser *p, const char **inv_out, const char **dec_out,
                                         int allow_bare) {
+		int in_attr_list = 0;
 		while (!p->had_error) {
-			if (p->cur.type == TOK_AT) {
-				Token nx = lexer_peek(p->lexer);
-				if (nx.type == TOK_IDENTIFIER && nx.text &&
-				    (!strcmp(nx.text, "invariant") || !strcmp(nx.text, "decreases"))) {
-					parser_advance(p);
-					const char *kw = p->cur.text;
-					parser_advance(p);
-					char *expr = parser_capture_attr_expr(p);
-					if (!strcmp(kw, "invariant"))
-						*inv_out = parser_conjoin_expr(p->arena, *inv_out, expr);
-					else if (expr && *expr)
-						*dec_out = expr;
-					continue;
-				}
-				break;
-			}
-			if (p->cur.type == TOK_ATTRIBUTE) {
+			if (parser_next_attr(p, &in_attr_list)) {
 				if (p->cur.text && !strcmp(p->cur.text, "invariant")) {
 					parser_advance(p);
 					char *expr = parser_capture_attr_expr(p);
@@ -63,7 +48,26 @@ static void parser_parse_loop_contracts(Parser *p, const char **inv_out, const c
 					                    p->cur.text ? p->cur.text : "");
 					break;
 				}
-			} else if (allow_bare && p->cur.type == TOK_IDENTIFIER &&
+				continue;
+			}
+			if (p->cur.type == TOK_AT) {
+				Token nx = lexer_peek(p->lexer);
+				if (nx.type == TOK_IDENTIFIER && nx.text &&
+				    (!strcmp(nx.text, "invariant") || !strcmp(nx.text, "decreases"))) {
+					parser_advance(p);
+					const char *kw = p->cur.text;
+					parser_advance(p);
+					char *expr = parser_capture_attr_expr(p);
+					if (!strcmp(kw, "invariant"))
+						*inv_out = parser_conjoin_expr(p->arena, *inv_out, expr);
+					else if (expr && *expr)
+						*dec_out = expr;
+					in_attr_list = 1;
+					continue;
+				}
+				break;
+			}
+			if (allow_bare && p->cur.type == TOK_IDENTIFIER &&
 			           is_loop_clause_kw(p->cur.text)) {
 				const char *kw = p->cur.text;
 				parser_advance(p);

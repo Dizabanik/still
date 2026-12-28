@@ -22,6 +22,8 @@ void lexer_init(Lexer *l, char *src, Arena *a, char *filename) {
 	l->prev_ends_expr = 0;
 	l->attr_paren_depth = 0;
 	l->in_attr_header = 0;
+	l->attr_after_item = 0;
+	l->expect_attr_name = 0;
 }
 
 static inline char advance(Lexer *l) { return l->src[l->pos++]; }
@@ -704,6 +706,18 @@ Token lexer_next(Lexer *l) {
 	Token t = lexer_next_inner(l);
 	if (t.type == TOK_ATTRIBUTE) {
 		l->in_attr_header = 1;
+		l->attr_after_item = 1;
+		l->expect_attr_name = 0;
+		l->prev_ends_expr = 0;
+	} else if (t.type == TOK_COMMA && l->attr_after_item && l->attr_paren_depth == 0) {
+		l->expect_attr_name = 1;
+		l->in_attr_header = 1;
+		l->attr_after_item = 0;
+		l->prev_ends_expr = 0;
+	} else if (t.type == TOK_IDENTIFIER && l->expect_attr_name && l->attr_paren_depth == 0) {
+		l->expect_attr_name = 0;
+		l->in_attr_header = 1;
+		l->attr_after_item = 1;
 		l->prev_ends_expr = 0;
 	} else if (t.type == TOK_LPAREN && l->in_attr_header) {
 		l->attr_paren_depth++;
@@ -711,23 +725,33 @@ Token lexer_next(Lexer *l) {
 	} else if (t.type == TOK_RPAREN) {
 		if (l->attr_paren_depth > 0) {
 			l->attr_paren_depth--;
-			if (l->attr_paren_depth == 0)
+			if (l->attr_paren_depth == 0) {
 				l->in_attr_header = 0;
+				l->attr_after_item = 1;
+			}
 			l->prev_ends_expr = 0;
 		} else {
 			l->in_attr_header = 0;
+			l->attr_after_item = 0;
+			l->expect_attr_name = 0;
 			l->prev_ends_expr = 1;
 		}
 	} else if (t.type == TOK_IDENTIFIER || t.type == TOK_INT_LIT ||
 	           t.type == TOK_FLOAT_LIT || t.type == TOK_STRING_LIT ||
 	           t.type == TOK_CHAR_LIT || t.type == TOK_TRUE ||
 	           t.type == TOK_FALSE || t.type == TOK_RBRACKET) {
-		if (l->attr_paren_depth == 0)
+		if (l->attr_paren_depth == 0) {
 			l->in_attr_header = 0;
+			l->attr_after_item = 0;
+			l->expect_attr_name = 0;
+		}
 		l->prev_ends_expr = 1;
 	} else {
-		if (l->attr_paren_depth == 0)
+		if (l->attr_paren_depth == 0) {
 			l->in_attr_header = 0;
+			l->attr_after_item = 0;
+			l->expect_attr_name = 0;
+		}
 		l->prev_ends_expr = 0;
 	}
 	return t;

@@ -176,6 +176,26 @@ static inline int parser_is_ident_like(TokenType t) {
 		   t == TOK_SIP || t == TOK_ALIAS;
 }
 
+static inline int parser_next_attr(Parser *p, int *in_attr_list) {
+	if (*in_attr_list) {
+		if (p->cur.type == TOK_COMMA) {
+			parser_advance(p);
+			if (p->cur.type != TOK_IDENTIFIER && !parser_is_ident_like(p->cur.type)) {
+				parser_report_error(p, "Expected attribute name after ','");
+				*in_attr_list = 0;
+				return 0;
+			}
+			return 1;
+		}
+		*in_attr_list = 0;
+	}
+	if (p->cur.type == TOK_ATTRIBUTE) {
+		*in_attr_list = 1;
+		return 1;
+	}
+	return 0;
+}
+
 ASTNode *parser_variables_statement(Parser *p, int stmt_line, int is_c_style_decl);
 
 ASTNode *parser_if_statement(Parser *p);

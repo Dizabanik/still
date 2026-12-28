@@ -55,7 +55,8 @@ to an `unsafe { ... }` block. [Raw pointers](memory-and-errors.md#raw-pointers)
 ## Attributes
 
 Write attributes before declarations. Several attributes can precede
-the same function.
+the same function, either on separate lines/`@` tags or in a single
+comma-separated list such as `@inline, noalloc, requires(x > 0), nocapture`.
 
 | Attribute | Use |
 | --- | --- |

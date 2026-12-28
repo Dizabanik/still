@@ -62,7 +62,7 @@ ASTNode *parse_program(Parser *p) {
 			if (p->cur.type == TOK_ATTRIBUTE) {
 				Lexer la = *p->lexer;
 				Token nt = lexer_next(&la);
-				/* Skip balanced (...) arguments belonging to p->cur's attribute too. */
+				/* Skip balanced (...) arguments and comma-separated attribute lists. */
 				if (nt.type == TOK_LPAREN) {
 					int depth = 1;
 					nt = lexer_next(&la);
@@ -72,7 +72,12 @@ ASTNode *parse_program(Parser *p) {
 						nt = lexer_next(&la);
 					}
 				}
-				while (nt.type == TOK_ATTRIBUTE) {
+				while (nt.type == TOK_ATTRIBUTE || nt.type == TOK_COMMA) {
+					if (nt.type == TOK_COMMA) {
+						nt = lexer_next(&la);
+						if (nt.type != TOK_IDENTIFIER && !parser_is_ident_like(nt.type))
+							break;
+					}
 					nt = lexer_next(&la);
 					if (nt.type == TOK_LPAREN) {
 						int depth = 1;
@@ -105,7 +110,8 @@ ASTNode *parse_program(Parser *p) {
 			int ext_no_abort = 0, ext_total = 0, ext_noalloc = 0, ext_fallible_alloc = 0;
 			unsigned long long ext_max_depth = 0;
 			char *ext_req = NULL, *ext_ens = NULL, *ext_ens_ok = NULL, *ext_ens_err = NULL;
-			while (p->cur.type == TOK_ATTRIBUTE) {
+			int ext_in_attr_list = 0;
+			while (!p->had_error && parser_next_attr(p, &ext_in_attr_list)) {
 				if (!strcmp(p->cur.text, "no_abort")) { ext_no_abort = 1; parser_advance(p); }
 				else if (!strcmp(p->cur.text, "total")) { ext_total = 1; parser_advance(p); }
 				else if (!strcmp(p->cur.text, "noalloc")) { ext_noalloc = 1; parser_advance(p); }
@@ -285,7 +291,8 @@ parse_soa_struct:;
             const char *align_parameter = NULL;
 			int is_view_struct = 0, is_unique_struct = 0;
 			const char *struct_inv_expr = NULL;
-			while (p->cur.type == TOK_ATTRIBUTE) {
+			int st_in_attr_list = 0;
+			while (!p->had_error && parser_next_attr(p, &st_in_attr_list)) {
 				if (strcmp(p->cur.text, "soa") == 0)
 					soa_attr = 1;
                 else if (!strcmp(p->cur.text,"c_layout")) c_attr = 1;
@@ -312,6 +319,11 @@ parse_soa_struct:;
                     if (e > s) memcpy(inv, p->lexer->src + s, e - s);
                     inv[e - s] = '\0';
                     struct_inv_expr = inv;
+                    p->lexer->attr_paren_depth = 0;
+                    p->lexer->in_attr_header = 0;
+                    p->lexer->attr_after_item = 1;
+                    p->lexer->expect_attr_name = 0;
+                    p->lexer->prev_ends_expr = 0;
                     parser_advance(p);
                     continue;
                 }
@@ -712,7 +724,8 @@ parse_soa_struct:;
 					break;
 				}
 				int e_no_abort = 0, e_total = 0, e_noalloc = 0, e_fallible = 0;
-				while (p->cur.type == TOK_ATTRIBUTE) {
+				int tm_in_attr_list = 0;
+				while (!p->had_error && parser_next_attr(p, &tm_in_attr_list)) {
 					if (!strcmp(p->cur.text, "no_abort")) { e_no_abort = 1; parser_advance(p); }
 					else if (!strcmp(p->cur.text, "total")) { e_total = 1; parser_advance(p); }
 					else if (!strcmp(p->cur.text, "noalloc")) { e_noalloc = 1; parser_advance(p); }
