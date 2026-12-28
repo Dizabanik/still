@@ -237,6 +237,8 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->is_c_abi = node->data.func.is_c_abi;
     fn->is_test = node->data.func.is_test;
     fn->is_ignored = node->data.func.is_ignored;
+    fn->is_inline = node->data.func.is_inline;
+    fn->is_cold = node->data.func.is_cold;
     fn->fp_permissions = node->data.func.fp_permissions;
     fn->is_unsafe = node->data.func.is_unsafe;
     fn->is_pure = node->data.func.is_pure;

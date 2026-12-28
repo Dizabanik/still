@@ -928,7 +928,155 @@ pub fn i32 main() {
     assert br_elapsed < 3.0, f"stack buf_reader -O2 took {br_elapsed:.2f}s"
     print(f"  sret stack buf_reader (4KB @noalloc, -O2): PASS in {br_elapsed:.3f}s")
 
-    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset, sret >64B)")
+    # 13. @inline (enforced alwaysinline, even >96 MIR insts & at -O0) and @cold (cold + noinline)
+    big_steps = "\n".join([f"    v = (v +% {k}) ^ (v >> {(k % 7) + 1});" for k in range(1, 55)])
+    inline_cold_src = f"""
+struct Boxed {{
+    i64 val;
+}}
+
+impl Boxed {{
+    @inline
+    fn i64 get(self) {{
+        return self.val;
+    }}
+}}
+
+@inline
+fn u64 big_hot_helper(u64 x) {{
+    u64 v = x;
+{big_steps}
+    return v;
+}}
+
+@inline
+fn<T> T gen_double(T x) {{
+    return x + x;
+}}
+
+@cold
+fn i64 slow_path(i64 x) {{
+    return x * 3 + 7;
+}}
+
+@secret
+@cold
+fn u64 secret_cold(u64 k) {{
+    return k ^ 0x5A;
+}}
+
+pub fn i32 main() {{
+    u64 seed = (u64)std.process.arg_at(0).len;
+    Boxed b = Boxed{{ val: (i64)seed }};
+    u64 h = big_hot_helper(seed +% 123);
+    i64 g = gen_double(b.get());
+    i64 s = g;
+    if (seed > 999999) {{
+        s = slow_path(g);
+    }}
+    u64 sc = secret_cold(seed);
+    if (sc != (seed ^ 0x5A)) {{ return 1; }}
+    return (s == (i64)(seed + seed) && h != 0) ? 0 : 2;
+}}
+"""
+    for opt in ("-O0", "-O3"):
+        ir_ic = compile_and_run(f"inline_cold_{opt}", inline_cold_src, opt=opt, expect_exit=0)
+        # Check @big_hot_helper is completely inlined into @main even at -O0 and >96 MIR insts!
+        main_body = ir_ic.split("define ")[0]
+        for chunk in ir_ic.split("define ")[1:]:
+            if chunk.splitlines()[0].find("@main(") >= 0:
+                main_body = chunk
+                break
+        assert "@big_hot_helper(" not in main_body, f"@inline big_hot_helper was not inlined at {opt}:\n{main_body[:1500]}"
+        assert "@Boxed__get(" not in main_body, f"@inline impl method was not inlined at {opt}"
+        assert "@gen_double" not in main_body, f"@inline generic fn was not inlined at {opt}"
+        assert "@slow_path(" in main_body, f"@cold slow_path was unexpectedly inlined at {opt}"
+        # Check LLVM attribute groups on @slow_path and @secret_cold
+        import re as _re
+        def _fn_attrs(ir_txt, sym):
+            m = _re.search(rf"define [^\n]*@{_re.escape(sym)}\([^\n]*#(\d+)", ir_txt)
+            assert m, f"missing definition for @{sym} at {opt}"
+            am = _re.search(rf"^attributes #{m.group(1)} = \{{([^}}]*)\}}", ir_txt, _re.M)
+            assert am, f"missing attributes #{m.group(1)} for @{sym}"
+            return am.group(1).split()
+        sp_attrs = _fn_attrs(ir_ic, "slow_path")
+        assert "cold" in sp_attrs and "noinline" in sp_attrs, f"slow_path attrs={sp_attrs} at {opt}"
+        assert "inlinehint" not in sp_attrs and "alwaysinline" not in sp_attrs, f"slow_path attrs={sp_attrs} at {opt}"
+        sc_attrs = _fn_attrs(ir_ic, "secret_cold")
+        assert "cold" in sc_attrs and "noinline" in sc_attrs, f"secret_cold attrs={sc_attrs} at {opt}"
+        # Verify @inline function has alwaysinline (not inlinehint/noinline) in --draft where it stays defined
+    with tempfile.TemporaryDirectory(prefix="wky-inline-attr-") as tmp:
+        src = Path(tmp) / "ic.wky"
+        ll = Path(tmp) / "ic.ll"
+        exe = Path(tmp) / "ic"
+        src.write_text(
+            "@inline pub fn i64 pub_hot(i64 x) { return x + 1; }\n"
+            "@cold pub fn i64 pub_cold(i64 x) { return x + 2; }\n"
+            "pub fn i32 main() { return (pub_hot(1) == 2 && pub_cold(1) == 3) ? 0 : 1; }\n"
+        )
+        r_mir = subprocess.run([str(STILL), "--emit-mir", "-O0", "-o", str(exe), str(src)],
+                               capture_output=True, text=True)
+        assert r_mir.returncode == 0, r_mir.stderr
+        assert "inline=1" in r_mir.stdout and "cold=1" in r_mir.stdout, r_mir.stdout
+        r_ir = subprocess.run([str(STILL), "-O2", "--emit-ir", str(ll), "-o", str(exe), str(src)],
+                              capture_output=True, text=True)
+        assert r_ir.returncode == 0, r_ir.stderr
+        txt_ir = ll.read_text()
+        import re as _re
+        def _attrs_of(sym):
+            m = _re.search(rf"define [^\n]*@{_re.escape(sym)}\([^\n]*#(\d+)", txt_ir)
+            assert m, f"missing @{sym}"
+            am = _re.search(rf"^attributes #{m.group(1)} = \{{([^}}]*)\}}", txt_ir, _re.M)
+            assert am, f"missing attributes #{m.group(1)}"
+            return am.group(1).split()
+        ph = _attrs_of("pub_hot")
+        assert "alwaysinline" in ph and "inlinehint" not in ph and "noinline" not in ph, ph
+        pc = _attrs_of("pub_cold")
+        assert "cold" in pc and "noinline" in pc and "inlinehint" not in pc, pc
+
+        # Verify @cold runtime path actually executes and returns the exact value
+        r_cold = subprocess.run([str(exe)], capture_output=True, text=True)
+        assert r_cold.returncode == 0, r_cold.returncode
+
+        # Negative validation matrix for @inline and @cold
+        bad_cases = [
+            ("inline_and_cold", "@inline @cold fn i32 f() { return 0; }\npub fn i32 main() { return f(); }\n",
+             "@inline and @cold cannot be combined"),
+            ("inline_secret", "@inline @secret fn u64 f(u64 x) { return x; }\npub fn i32 main() { return 0; }\n",
+             "@inline cannot be combined with @secret"),
+            ("inline_boundary", "@inline @boundary fn i32 f(i32 x) { return x; }\npub fn i32 main() { return 0; }\n",
+             "@inline cannot be combined with @boundary"),
+            ("inline_c_abi", "@inline @c_abi pub fn i32 f(i32 x) { return x; }\npub fn i32 main() { return 0; }\n",
+             "@inline cannot be combined with @c_abi"),
+            ("inline_test", "@inline @test fn void t() {}\npub fn i32 main() { return 0; }\n",
+             "@inline cannot be applied to @test"),
+            ("inline_main", "@inline pub fn i32 main() { return 0; }\n",
+             "@inline cannot be applied to main"),
+            ("inline_rec", "@inline fn i32 r(i32 n) { if (n <= 0) { return 0; } return r(n - 1); }\npub fn i32 main() { return r(3); }\n",
+             "cannot be directly recursive"),
+            ("inline_drip", "@inline fn drip c() {}\npub fn i32 main() { return 0; }\n",
+             "@inline cannot be applied to coroutines"),
+            ("inline_spec", "@inline spec fn i64 s(i64 x) = x;\npub fn i32 main() { return 0; }\n",
+             "cannot be applied to spec or proof"),
+            ("cold_spec", "@cold spec fn i64 s(i64 x) = x;\npub fn i32 main() { return 0; }\n",
+             "cannot be applied to spec or proof"),
+            ("inline_iface", "interface I { @inline fn i32 m(self); }\npub fn i32 main() { return 0; }\n",
+             "cannot be applied to interface method declarations"),
+            ("cold_iface", "interface I { @cold fn i32 m(self); }\npub fn i32 main() { return 0; }\n",
+             "cannot be applied to interface method declarations"),
+        ]
+        for cname, csrc, needle in bad_cases:
+            cf = Path(tmp) / f"{cname}.wky"
+            co = Path(tmp) / cname
+            cf.write_text(csrc)
+            rr = subprocess.run([str(STILL), "-O0", "-o", str(co), str(cf)],
+                                capture_output=True, text=True)
+            assert rr.returncode != 0 and needle in rr.stderr, (
+                f"{cname}: expected failure containing {needle!r}, rc={rr.returncode}, stderr={rr.stderr!r}"
+            )
+    print("  @inline/@cold (alwaysinline at -O0/-O3, >96 insts, generic, impl, cold+noinline, secret+cold, MIR, 12 neg): PASS")
+
+    print("PASS: mir-codegen (fib, vec growth+pop, noalias/readonly IR, in-place swap, owner calloc/free, gate, overflow trap, autodrop leak checks, dynamic own, optional wky.toml, large zero-init llvm.memset, sret >64B, @inline/@cold)")
 
 
 ALLOC_SPY_C = r"""

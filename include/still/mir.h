@@ -712,6 +712,8 @@ struct MirFunc {
     int is_c_abi;
     int is_test;
     int is_ignored;
+    int is_inline;
+    int is_cold;
     unsigned fp_permissions;    /* 1=contract, 2=reassoc, 4=finite-only */
     int is_unsafe;
     int is_pure;

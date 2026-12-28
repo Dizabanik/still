@@ -373,6 +373,8 @@ static void print_func_sig_into(Buf *b, const MirFunc *fn) {
                (unsigned long long)a->space_c1, (unsigned long long)a->space_c2,
                (unsigned long long)a->space_c0, a->effect_mask);
     if (a->is_noalloc) buf_printf(b, ",noalloc=1");
+    if (fn->is_inline) buf_printf(b, ",inline=1");
+    if (fn->is_cold) buf_printf(b, ",cold=1");
     if (fn->is_runtime_builtin) buf_printf(b, ",runtime_builtin=1");
     if (a->is_secret) buf_printf(b, ",secret=1");
     if (a->is_lemma) buf_printf(b, ",lemma=1");

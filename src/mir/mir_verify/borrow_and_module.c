@@ -388,6 +388,29 @@ static int has_unmodeled_cleanup(const MirModule *m, const MirFunc *root_fn,
 static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     check_c_signature(m, fn, diags);
+    if (fn->is_inline && fn->is_cold) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "@inline and @cold cannot be combined on the same function",
+                     "choose either @inline to force inlining or @cold to keep it out of line");
+    }
+    if (fn->is_inline) {
+        int self_rec = 0;
+        for (uint32_t b = 0; b < fn->block_count && !self_rec; ++b) {
+            for (uint32_t i = 0; i < fn->blocks[b].inst_count; ++i) {
+                const MirInst *in = &fn->blocks[b].insts[i];
+                if (in->op == MIR_OP_CALL && in->callee_name &&
+                    !strcmp(in->callee_name, fn->name)) {
+                    self_rec = 1;
+                    break;
+                }
+            }
+        }
+        if (self_rec) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "@inline function cannot be directly recursive",
+                         "remove @inline or move recursion into a non-@inline helper");
+        }
+    }
     if (m->strict_cert || fn->requires_expr || fn->ensures_expr || fn->assurance.is_boundary || fn->assurance.is_secret ||
         fn->assurance.is_no_abort || fn->assurance.is_total || fn->assurance.is_noalloc || fn->is_pure) {
         const MirStruct *s = m->structs;

@@ -586,6 +586,13 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
             else strcat(pipeline, "default<O3>");
         } else if (opt_level == 1) {
             strcat(pipeline, "default<O1>");
+        } else {
+            int has_inline = 0;
+            for (const MirFunc *mf = m->funcs; mf; mf = mf->next) {
+                if (!mf->is_extern && mf->is_inline) { has_inline = 1; break; }
+            }
+            if (has_inline)
+                strcat(pipeline, *pipeline ? ",always-inline" : "always-inline");
         }
         if (opts && (opts->enable_lto || opt_level >= 3)) {
             char lbuf[32];

@@ -273,6 +273,8 @@ struct ASTNode {
 			int is_ignored; // @ignore
 			int is_noalloc;
 			int is_nocapture;
+			int is_inline;
+			int is_cold;
 			unsigned fp_permissions; // 1 contraction, 2 reassociation, 4 finite-only
 			const char *target_feature; // @target("avx2"|"avx512f"|"neon"|"sse4.2")
 			void *body_tokens; // declaration pass: saved parser input for lazy generic bodies

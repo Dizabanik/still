@@ -250,6 +250,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	int attr_is_ignored = 0;
 	int attr_noalloc = 0;
 	int attr_nocapture = 0;
+	int attr_inline = 0;
+	int attr_cold = 0;
 	int attr_unsafe=0;
     int constructor = 0, destructor = 0, c_abi = 0;
 	unsigned fp_permissions = 0;
@@ -286,6 +288,10 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			attr_noalloc = 1;
 		else if (strcmp(p->cur.text,"nocapture")==0)
 			attr_nocapture=1;
+		else if (strcmp(p->cur.text, "inline") == 0)
+			attr_inline = 1;
+		else if (strcmp(p->cur.text, "cold") == 0)
+			attr_cold = 1;
 		else if (!strcmp(p->cur.text,"unsafe")) attr_unsafe=1;
         else if (!strcmp(p->cur.text,"construct")) constructor=1;
         else if (!strcmp(p->cur.text,"destroy")) destructor=1;
@@ -902,6 +908,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_ignored = attr_is_ignored;
 	fn_node->data.func.is_noalloc = attr_noalloc;
 	fn_node->data.func.is_nocapture = attr_nocapture;
+	fn_node->data.func.is_inline = attr_inline;
+	fn_node->data.func.is_cold = attr_cold;
 	fn_node->data.func.fp_permissions = fp_permissions;
 	fn_node->data.func.target_feature = attr_target_feature;
 	fn_node->data.func.is_boundary = attr_boundary;
@@ -1013,6 +1021,44 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
         return;
     }
     fn_node->data.func.is_c_abi = c_abi;
+	if (attr_inline && attr_cold) {
+		parser_report_error_code(p, STILL_E_TYPE, "@inline and @cold cannot be combined on the same function");
+		return;
+	}
+	if ((attr_inline || attr_cold) && p->reading_interface) {
+		parser_report_error_code(p, STILL_E_TYPE, "@inline and @cold cannot be applied to interface method declarations");
+		return;
+	}
+	if ((attr_inline || attr_cold) && (is_spec_fn || is_proof_fn)) {
+		parser_report_error_code(p, STILL_E_TYPE, "@inline and @cold cannot be applied to spec or proof functions");
+		return;
+	}
+	if (attr_inline) {
+		if (attr_secret) {
+			parser_report_error_code(p, STILL_E_TYPE, "@inline cannot be combined with @secret; secret functions must remain isolated (noinline)");
+			return;
+		}
+		if (attr_boundary) {
+			parser_report_error_code(p, STILL_E_TYPE, "@inline cannot be combined with @boundary");
+			return;
+		}
+		if (c_abi) {
+			parser_report_error_code(p, STILL_E_TYPE, "@inline cannot be combined with @c_abi");
+			return;
+		}
+		if (attr_is_test) {
+			parser_report_error_code(p, STILL_E_TYPE, "@inline cannot be applied to @test functions");
+			return;
+		}
+		if (is_drip) {
+			parser_report_error_code(p, STILL_E_TYPE, "@inline cannot be applied to coroutines");
+			return;
+		}
+		if (!prefix && !strcmp(func_name, "main")) {
+			parser_report_error_code(p, STILL_E_TYPE, "@inline cannot be applied to main");
+			return;
+		}
+	}
 
 	if (is_drip && (p->reading_interface || (args_head && args_head->data_type->borrowed))) {
 		parser_report_error(p,"coroutines require a checked ref receiver instead of borrowing self* across suspension");

@@ -62,6 +62,8 @@ the same function.
 | `@test`, `@ignore` | Select or skip functions in the `still --test` runner. |
 | `@unsafe` | Declare an unsafe function. |
 | `@noalloc`, `@nocapture` | Check allocation effects or whether pointer arguments escape. Unknown calls can prevent verification. |
+| `@inline` | **Enforce** inlining at direct call sites (`alwaysinline`, even at `-O0`). Generally not recommended; see below. |
+| `@cold` | Mark a function as rarely executed (`cold` + `noinline`) so slow or error paths stay out of hot loops. |
 | `@fp_contract` | Permit floating-point contraction. |
 | `@fp_reassoc` | Permit reassociation, which may change the result of rounding. |
 | `@fp_finite` | Permit finite-only floating-point assumptions. |
@@ -70,6 +72,27 @@ the same function.
 
 For [function contracts](../compiler-and-toolchain/verification.md#check-a-function-contract),
 write `requires` and `ensures` after the signature.
+
+### `@inline` and `@cold`
+
+`@inline` **enforces** inlining (it emits LLVM's `alwaysinline` attribute and
+runs the `always-inline` pass even at `-O0`). It is generally **not
+recommended** for ordinary code: at `-O2+`, Still already hints small
+non-recursive functions for inlining automatically, and LLVM inlines them when
+profitable. Forcing inlining on large or frequently repeated helpers can bloat
+code size and hurt instruction-cache locality. Reserve `@inline` for rare hot
+paths where profiling shows a missed inline.
+
+`@inline` cannot be combined with `@cold`, `@secret`, `@boundary`, `@c_abi`,
+`@test`, `main`, coroutines (`drip`), `spec`/`proof` functions, interface
+method declarations, or direct self-recursion. It also cannot force inlining
+across `extern` calls, indirect function-pointer calls, or mutual recursion
+cycles.
+
+`@cold` marks a function as unlikely to execute (`cold` and `noinline`) so
+LLVM keeps slow paths and error handlers out of line and optimizes callers for
+the hot path. It cannot be applied to `spec`/`proof` functions or interface
+method declarations, and cannot be combined with `@inline`.
 
 ## Operator methods
 

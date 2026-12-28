@@ -886,6 +886,7 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
     unsigned nw = LLVMGetEnumAttributeKindForName("nounwind", 8);
     LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(cg->ctx, nw, 0));
     if (!fn->is_extern && !fn->assurance.is_secret && !fn->is_c_abi &&
+        !fn->is_inline && !fn->is_cold &&
         strcmp(fn->name, "main") != 0 && strcmp(fn->name, "__wky_globals_init") != 0 &&
         cg->opts && cg->opts->opt_level >= 2 && fn->block_count > 0) {
         uint32_t icnt = 0;
@@ -966,6 +967,24 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
                      (p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT))) &&
                    !mir_type_contains_atomic(cg->mir, p->type)) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, readonly_k, 0));
+        }
+    }
+    if (!fn->is_extern && fn->is_inline && !fn->assurance.is_secret && !fn->is_cold) {
+        unsigned ai = LLVMGetEnumAttributeKindForName("alwaysinline", 12);
+        if (ai)
+            LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                    LLVMCreateEnumAttribute(cg->ctx, ai, 0));
+    }
+    if (fn->is_cold) {
+        unsigned ck = LLVMGetEnumAttributeKindForName("cold", 4);
+        if (ck)
+            LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                    LLVMCreateEnumAttribute(cg->ctx, ck, 0));
+        if (!fn->is_extern && !fn->is_inline && !fn->assurance.is_secret) {
+            unsigned ni = LLVMGetEnumAttributeKindForName("noinline", 8);
+            if (ni)
+                LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                        LLVMCreateEnumAttribute(cg->ctx, ni, 0));
         }
     }
     if (fn->assurance.is_secret) {
