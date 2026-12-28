@@ -165,8 +165,22 @@ static int eval_shuffle_lambda(ASTNode *expr, const char *param, int64_t val, in
     }
 }
 
-static int lower_slice_load_target(BuildCtx *ctx, ASTNode *slice_node, uint32_t line,
-                                   MirPath *out_base, uint32_t *out_offset) {
+static int lower_simd_slice_target(BuildCtx *ctx, ASTNode *slice_node, uint32_t line,
+                                   uint64_t lanes, int writable, MirPath *out_base, uint32_t *out_offset) {
+    if (slice_node->data.slice_index.step) {
+        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                               "SIMD memory operations require a contiguous range");
+        return 0;
+    }
+    if (slice_node->data.slice_index.end || slice_node->data.slice_index.range_value) {
+        ASTNode slice = *slice_node;
+        slice.arg_mode = writable ? 2 : 0;
+        uint32_t sub = lower_slice_value(ctx, &slice, lanes, 0);
+        if (sub == MIR_NO_LOCAL) return 0;
+        *out_base = mir_path_local(sub);
+        *out_offset = ensure_i64_local(ctx, MIR_NO_LOCAL, line);
+        return 1;
+    }
     ASTNode *obj = slice_node->data.slice_index.object;
     MirPath base;
     if (!lower_path(ctx, obj, &base)) {
@@ -175,8 +189,13 @@ static int lower_slice_load_target(BuildCtx *ctx, ASTNode *slice_node, uint32_t 
         base = mir_path_local(oid);
     }
     uint32_t off = MIR_NO_LOCAL;
-    if (slice_node->data.slice_index.start)
-        off = lower_expr_as(ctx, slice_node->data.slice_index.start, mir_type_prim(ctx->mod, MIR_TY_I64));
+    ASTNode *start = slice_node->data.slice_index.start;
+    if (start) {
+        off = start->type == NODE_FROM_END
+            ? lower_from_end_index(ctx, &base, obj, start->data.deref.expr, line)
+            : lower_expr_as(ctx, start, mir_type_prim(ctx->mod, MIR_TY_I64));
+        if (off == MIR_NO_LOCAL) return 0;
+    }
     off = ensure_i64_local(ctx, off, line);
     *out_base = base;
     *out_offset = off;
@@ -192,7 +211,7 @@ int simd_try_lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, uint
     if (n->type == NODE_SLICE_INDEX) {
         MirPath base;
         uint32_t off = MIR_NO_LOCAL;
-        if (!lower_slice_load_target(ctx, n, line, &base, &off)) {
+        if (!lower_simd_slice_target(ctx, n, line, vec_ty->array_len, 0, &base, &off)) {
             *out_id = MIR_NO_LOCAL;
             return 1;
         }
@@ -399,20 +418,20 @@ int simd_try_lower_assign(BuildCtx *ctx, ASTNode *target, ASTNode *value, uint32
     if (target->type == NODE_SLICE_INDEX) {
         MirPath base;
         uint32_t off = MIR_NO_LOCAL;
-        if (!lower_slice_load_target(ctx, target, line, &base, &off)) return 1;
-        MirType *bt = mir_path_type(ctx, &base);
-        MirType *unw = (bt && bt->kind == MIR_TY_VIEW_REF && bt->inner) ? bt->inner : bt;
-        if (unw && unw->kind == MIR_TY_VIEW_SLICE && unw->access == MIR_ORIGIN_READ) {
-            mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name,
-                                   "cannot SIMD-store through a read-only slice; declare parameter `mut []T`");
-            return 1;
-        }
         uint32_t rhs = lower_expr(ctx, value);
         if (rhs == MIR_NO_LOCAL) return 1;
         MirType *rt = ctx->fn->locals[rhs].type;
         if (!rt || rt->kind != MIR_TY_SIMD) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                    "slice assignment requires a SIMD vector on the right-hand side");
+            return 1;
+        }
+        if (!lower_simd_slice_target(ctx, target, line, rt->array_len, 1, &base, &off)) return 1;
+        MirType *bt = mir_path_type(ctx, &base);
+        MirType *unw = (bt && bt->kind == MIR_TY_VIEW_REF && bt->inner) ? bt->inner : bt;
+        if (unw && unw->kind == MIR_TY_VIEW_SLICE && unw->access == MIR_ORIGIN_READ) {
+            mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name,
+                                   "cannot SIMD-store through a read-only slice; declare parameter `mut []T`");
             return 1;
         }
         mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
@@ -777,7 +796,7 @@ int simd_try_lower_call(BuildCtx *ctx, const char *cname, ASTNode *n, MirType *e
         uint32_t off = MIR_NO_LOCAL;
         ASTNode *arg0 = n->data.call.args;
         if (arg0->type == NODE_SLICE_INDEX) {
-            if (!lower_slice_load_target(ctx, arg0, line, &base, &off)) {
+            if (!lower_simd_slice_target(ctx, arg0, line, k * vty->array_len, 0, &base, &off)) {
                 *out_id = MIR_NO_LOCAL;
                 return 1;
             }

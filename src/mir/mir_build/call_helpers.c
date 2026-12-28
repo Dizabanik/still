@@ -354,7 +354,18 @@ uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         r = checked_conversion(ctx, mir_path_local(r), expected_ty, resolve_src_line(n->line));
     if (expected_ty && expected_ty->kind == MIR_TY_RAW_PTR && r != MIR_NO_LOCAL) {
         MirType *actual = ctx->fn->locals[r].type;
-        if (actual->kind == MIR_TY_ARRAY && mir_types_equal(expected_ty->inner, actual->inner)) {
+        MirTypeKind pointee = expected_ty->inner ? expected_ty->inner->kind : MIR_TY_VOID;
+        if (n->type == NODE_STRING_LIT && (pointee == MIR_TY_VOID || pointee == MIR_TY_CHAR ||
+                                          pointee == MIR_TY_U8 || pointee == MIR_TY_I8)) {
+            uint32_t pointer = new_temp(ctx, expected_ty, resolve_src_line(n->line));
+            MirCallArg *arg = arena_alloc(ctx->arena, sizeof(*arg));
+            *arg = (MirCallArg){.mode = MIR_MODE_READ, .path = mir_path_local(r)};
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_INTRINSIC, .line = resolve_src_line(n->line), .dst_local = pointer,
+                .callee_name = "__wky_slice_data", .args = arg, .arg_count = 1, .is_static_origin = 1
+            });
+            r = pointer;
+        } else if (actual->kind == MIR_TY_ARRAY && mir_types_equal(expected_ty->inner, actual->inner)) {
             if (ctx->fn->locals[r].is_const) {
                 mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, resolve_src_line(n->line),
                                        ctx->fn->name, "cannot decay an immutable binding to a raw pointer");

@@ -18,6 +18,7 @@ typedef struct WkyEmitOpts {
     const char *ir_path;
     const char *bc_path;
     const char *obj_path;
+    const char *published_obj_path; /* final name when obj_path is private to the linker */
     const char *c_header_path;
     const char *interface_path;
     const char *opt_report_path;

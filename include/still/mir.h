@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 25u
+#define WKY_MIR_CHECKER_VERSION 26u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -71,6 +71,7 @@ typedef enum {
     MIR_TY_ATOMIC_SHARED,/* immutable thread-safe AtomicShared<T> */
     MIR_TY_VIEW_REF,     /* borrowed reference to inner (access = READ/MUT) */
     MIR_TY_VIEW_SLICE,   /* borrowed slice { ptr, len } (access = READ/MUT) */
+    MIR_TY_STRIDE,       /* borrowed strided view { ptr, len, step } */
     MIR_TY_ARRAY,        /* fixed-size [N]inner */
     MIR_TY_VEC,          /* owned growable vec(inner) (origin-polymorphic) */
     MIR_TY_STRUCT,       /* named struct (may be declared `view struct`) */
@@ -191,13 +192,15 @@ typedef struct MirSymExpr {
 typedef enum {
     MIR_PROJ_FIELD = 0,
     MIR_PROJ_INDEX = 1,
-    MIR_PROJ_DEREF = 2
+    MIR_PROJ_DEREF = 2,
+    MIR_PROJ_RANGE = 3          /* internal origin paths only */
 } MirProjKind;
 
 typedef struct MirProj {
     MirProjKind kind;
     uint32_t field_index;       /* for MIR_PROJ_FIELD */
     MirSymExpr index_expr;      /* for MIR_PROJ_INDEX */
+    int64_t range_end;         /* for MIR_PROJ_RANGE, with start in index_expr.value */
 } MirProj;
 
 struct MirPath {
@@ -359,6 +362,7 @@ typedef enum {
     MIR_OP_VEC_PUSH,            /* push src (may be view!) into mut dst vec */
     MIR_OP_VEC_POP,             /* pop from mut vec (does NOT shrink origins!) */
     MIR_OP_VEC_RESERVE,         /* mut dst_path, requested capacity in src_path, optional bool dst */
+    MIR_OP_VEC_EDIT,            /* replace a contiguous range in a vec of Copy values */
     MIR_OP_VEC_CAPACITY,        /* read vec capacity -> dst_local */
     MIR_OP_LOAD,                /* load value at src_path -> dst */
     MIR_OP_STORE,               /* store src into dst_path (overwrites!) */
@@ -374,6 +378,13 @@ typedef enum {
     MIR_OP_ENUM_PAYLOAD,        /* extract payload field of enum / option / result -> dst_local */
     MIR_OP_SLICE_LEN,           /* .len of slice / vec / array -> dst_local */
     MIR_OP_SLICE_SUB,           /* subslice obj[start..end] -> dst_local */
+    MIR_OP_SLICE_COPY,          /* overlap-safe copy between contiguous ranges */
+    MIR_OP_SLICE_FILL,          /* fill a writable range with a Copy value */
+    MIR_OP_SLICE_SPLIT,         /* checked partition into two disjoint slice locals */
+    MIR_OP_SLICE_COMPARE,       /* scalar element equality or lexicographic comparison */
+    MIR_OP_SLICE_QUERY,         /* first matching index, count or membership */
+    MIR_OP_SLICE_SORT,          /* in-place non-allocating sort of scalar elements */
+    MIR_OP_RANGE_GUARD,         /* trap unless the boolean source is true */
     MIR_OP_INTRINSIC,           /* compiler intrinsic (qadd/qsub/qmul/sum/max/min/dot/...) */
     MIR_OP_CALL,                /* direct call to callee_name */
     MIR_OP_CALL_INDIRECT,       /* indirect call through callback local */
@@ -480,6 +491,38 @@ enum {
     MIR_CAST_PLAIN = 0,
     MIR_CAST_CHECKED = 1,
     MIR_CAST_LOSSY = 2
+};
+
+enum {
+    MIR_SLICE_START = 1u << 0,
+    MIR_SLICE_END = 1u << 1,
+    MIR_SLICE_INCLUSIVE = 1u << 2,
+    MIR_SLICE_START_FROM_END = 1u << 3,
+    MIR_SLICE_END_FROM_END = 1u << 4,
+    MIR_SLICE_COUNT = 1u << 5,
+    MIR_SLICE_UTF8 = 1u << 6,
+    MIR_SLICE_OPTION = 1u << 7,
+    MIR_SLICE_CLAMP = 1u << 8,
+    MIR_SLICE_ELEMENT = 1u << 9,
+    MIR_SLICE_WRITE_TARGET = 1u << 10,
+    MIR_SLICE_STEP = 1u << 11,
+    MIR_SLICE_UNSIGNED_START = 1u << 12,
+    MIR_SLICE_UNSIGNED_END = 1u << 13,
+};
+
+enum {
+    MIR_SLICE_FIND,
+    MIR_SLICE_COUNT_MATCHES,
+    MIR_SLICE_CONTAINS,
+};
+
+enum {
+    MIR_VEC_DRAIN,
+    MIR_VEC_SPLICE,
+    MIR_VEC_INSERT,
+    MIR_VEC_EXTEND,
+    MIR_VEC_EDIT_KIND_MASK = 3,
+    MIR_VEC_EDIT_RANGE_SHIFT = 2,
 };
 
 struct MirInst {
@@ -798,6 +841,7 @@ MirType *mir_type_heap(MirModule *m, MirType *inner);
 MirType *mir_type_shared(MirModule *m, MirType *inner, int is_atomic);
 MirType *mir_type_view_ref(MirModule *m, MirOriginAccess access, MirType *inner);
 MirType *mir_type_view_slice(MirModule *m, MirOriginAccess access, MirType *inner);
+MirType *mir_type_stride(MirModule *m, MirOriginAccess access, MirType *inner);
 MirType *mir_type_vec(MirModule *m, MirType *inner);
 MirType *mir_type_array(MirModule *m, MirType *inner, uint64_t len);
 MirType *mir_type_simd(MirModule *m, MirType *elem, uint64_t lanes, int is_native);
@@ -864,6 +908,7 @@ void mir_set_holds_deps(MirModule *m, MirFunc *fn, const MirHoldsDep *deps, uint
 MirPath mir_path_local(uint32_t local_id);
 MirPath mir_path_field(Arena *arena, MirPath base, uint32_t field_index);
 MirPath mir_path_index(Arena *arena, MirPath base, MirSymExpr idx);
+MirPath mir_path_range(Arena *arena, MirPath base, int64_t start, int64_t end);
 MirPath mir_path_deref(Arena *arena, MirPath base);
 int mir_path_equal(const MirPath *a, const MirPath *b);
 int mir_path_is_prefix(const MirPath *prefix, const MirPath *full);

@@ -128,7 +128,7 @@ const MirType *resolve_field_type(const MirModule *mod, const MirType *base,
     if (!mod || !base || !field) return NULL;
     if (base->kind == MIR_TY_VIEW_REF || base->kind == MIR_TY_OWNER) base = base->inner;
     if (!base) return NULL;
-    if ((base->kind == MIR_TY_VIEW_SLICE || base->kind == MIR_TY_VEC) &&
+    if ((base->kind == MIR_TY_VIEW_SLICE || base->kind == MIR_TY_STRIDE || base->kind == MIR_TY_VEC) &&
         !strcmp(field, "len")) {
         return mir_type_prim((MirModule *)mod, MIR_TY_I64);
     }

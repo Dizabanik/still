@@ -1,1 +1,9 @@
-fn i32 main() { [2]i32 a = {1,2}; []i32 s = a[0..1000]; println("{s.len}"); return 0; }
+fn i64 slice_length([]i32 values, i64 bound) {
+    return values[0..bound].len;
+}
+
+pub fn i32 main() {
+    [2]i32 a = {};
+    println("{slice_length(a, 1000)}");
+    return 0;
+}

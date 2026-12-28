@@ -99,7 +99,7 @@ Type *parser_type(Parser *p) {
 	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "read")) {
 		Token nx = lexer_peek(p->lexer);
 		if (nx.type == TOK_LBRACKET || nx.type == TOK_STR ||
-		    (nx.type == TOK_IDENTIFIER && !strcmp(nx.text, "ref"))) {
+		    (nx.type == TOK_IDENTIFIER && (!strcmp(nx.text, "ref") || !strcmp(nx.text, "stride")))) {
 			parser_report_error_code(p, STILL_E_TYPE,
 				"immutable read-only is now the silent default; remove the 'read' keyword");
 			return t;
@@ -108,7 +108,7 @@ Type *parser_type(Parser *p) {
 	if (p->cur.type == TOK_MUT) {
 		Token nx = lexer_peek(p->lexer);
 		if (nx.type == TOK_LBRACKET || nx.type == TOK_STR ||
-		    (nx.type == TOK_IDENTIFIER && !strcmp(nx.text, "ref"))) {
+		    (nx.type == TOK_IDENTIFIER && (!strcmp(nx.text, "ref") || !strcmp(nx.text, "stride")))) {
 			view_access = 2;
 			parser_advance(p);
 		}
@@ -192,9 +192,28 @@ Type *parser_type(Parser *p) {
 	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "tensor")) {
 		return parser_tensor_type(p);
 	}
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "range") &&
+	    lexer_peek(p->lexer).type != TOK_LANGLE) {
+		parser_advance(p);
+		Type *bound = arena_alloc(p->arena, sizeof(*bound));
+		bound->kind = TYPE_I64;
+		Type *bounds[] = {bound, bound};
+		t = parser_get_or_create_tuple_type(p, bounds, 2);
+		t->is_range = 1;
+		goto handle_type_postfix;
+	}
 	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }
 	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "vec") && lexer_peek(p->lexer).type == TOK_LANGLE) {
 		t->kind = TYPE_VEC;
+		parser_advance(p);
+		parser_advance(p);
+		t->inner = parser_type(p);
+		parser_consume_type_end(p);
+		goto handle_type_postfix;
+	}
+	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "stride") && lexer_peek(p->lexer).type == TOK_LANGLE) {
+		t->kind = TYPE_STRIDE;
+		t->origin_access = view_access;
 		parser_advance(p);
 		parser_advance(p);
 		t->inner = parser_type(p);
@@ -373,6 +392,7 @@ Type *parser_type(Parser *p) {
 		t->kind = TYPE_SLICE;
 		t->origin_access = view_access;
 		t->inner = ch;
+		t->is_text = 1;
 	} else if (tok == TOK_IDENTIFIER && strcmp(p->cur.text, "chan") == 0 &&
 			   lexer_peek(p->lexer).type == TOK_LANGLE) {
 		// chan<T>: a buffered channel over T (IDEAS 3). Cooperative

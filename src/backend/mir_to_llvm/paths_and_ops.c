@@ -56,6 +56,17 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                 LLVMValueRef idxs[2] = { zero, idx };
                 addr = LLVMBuildGEP2(cg->builder, at, addr, idxs, 2, "aelem");
                 ty = ty->inner;
+            } else if (ty && ty->kind == MIR_TY_SIMD) {
+                int static_ok = LLVMIsAConstantInt(idx) && LLVMConstIntGetZExtValue(idx) < ty->array_len;
+                if (!static_ok && !proved_bounds && cg->mir->bounds_check_mode >= 0) {
+                    LLVMValueRef limit = LLVMConstInt(cg->i64_ty, ty->array_len, 0);
+                    emit_trap_if_site_msg(cg, ll_fn,
+                        LLVMBuildICmp(cg->builder, LLVMIntUGE, idx, limit, "lane_oob"),
+                        NULL, "Whisky: trap: SIMD lane index out of bounds\n");
+                }
+                LLVMTypeRef element = wky_cg_lower_type(cg, ty->inner);
+                addr = LLVMBuildGEP2(cg->builder, element, addr, &idx, 1, "lane");
+                ty = ty->inner;
             } else if (ty && ty->kind == MIR_TY_VEC) {
                 LLVMTypeRef vt = wky_cg_vec_type(cg);
                 LLVMValueRef data_ptr = LLVMBuildLoad2(cg->builder, cg->ptr_ty,
@@ -73,8 +84,8 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                 if (LLVMGetTypeKind(et) == LLVMVoidTypeKind) et = cg->i8_ty;
                 addr = LLVMBuildGEP2(cg->builder, et, data_ptr, &idx, 1, "velem");
                 ty = ty->inner;
-            } else if (ty && ty->kind == MIR_TY_VIEW_SLICE) {
-                LLVMTypeRef st = wky_cg_slice_type(cg);
+            } else if (ty && (ty->kind == MIR_TY_VIEW_SLICE || ty->kind == MIR_TY_STRIDE)) {
+                LLVMTypeRef st = ty->kind == MIR_TY_STRIDE ? wky_cg_stride_type(cg) : wky_cg_slice_type(cg);
                 LLVMValueRef data_ptr = LLVMBuildLoad2(cg->builder, cg->ptr_ty,
                     LLVMBuildStructGEP2(cg->builder, st, addr, 0, "sdata_p"), "sdata");
                 if (!proved_bounds && cg->mir->bounds_check_mode >= 0) {
@@ -88,6 +99,11 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                 }
                 LLVMTypeRef et = wky_cg_lower_type(cg, ty->inner);
                 if (LLVMGetTypeKind(et) == LLVMVoidTypeKind) et = cg->i8_ty;
+                if (ty->kind == MIR_TY_STRIDE) {
+                    LLVMValueRef step = LLVMBuildLoad2(cg->builder, cg->i64_ty,
+                        LLVMBuildStructGEP2(cg->builder, st, addr, 2, "step_pointer"), "stride_step");
+                    idx = LLVMBuildMul(cg->builder, idx, step, "strided_index");
+                }
                 addr = LLVMBuildGEP2(cg->builder, et, data_ptr, &idx, 1, "selem");
                 ty = ty->inner;
             } else if (ty && (ty->kind == MIR_TY_OWNER || ty->kind == MIR_TY_HEAP || ty->kind == MIR_TY_RAW_PTR)) {
@@ -624,8 +640,8 @@ void extract_slice_ptr_len(MirCodegen *cg, LLVMValueRef addr, const MirType *sty
         addr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "ref_sl");
         sty = sty->inner;
     }
-    if (sty && sty->kind == MIR_TY_VIEW_SLICE) {
-        LLVMTypeRef st = wky_cg_slice_type(cg);
+    if (sty && (sty->kind == MIR_TY_VIEW_SLICE || sty->kind == MIR_TY_STRIDE)) {
+        LLVMTypeRef st = sty->kind == MIR_TY_STRIDE ? wky_cg_stride_type(cg) : wky_cg_slice_type(cg);
         *ptr_out = LLVMBuildLoad2(cg->builder, cg->ptr_ty, LLVMBuildStructGEP2(cg->builder, st, addr, 0, "sp"), "sptr");
         *len_out = LLVMBuildLoad2(cg->builder, cg->i64_ty, LLVMBuildStructGEP2(cg->builder, st, addr, 1, "sl"), "slen");
     } else if (sty && sty->kind == MIR_TY_VEC) {

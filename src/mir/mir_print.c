@@ -109,6 +109,7 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_VEC_PUSH:      return "vec_push";
     case MIR_OP_VEC_POP:       return "vec_pop";
     case MIR_OP_VEC_RESERVE:   return "vec_reserve";
+    case MIR_OP_VEC_EDIT:      return "vec_edit";
     case MIR_OP_VEC_CAPACITY:  return "vec_capacity";
     case MIR_OP_LOAD:          return "load";
     case MIR_OP_STORE:         return "store";
@@ -124,6 +125,13 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_ENUM_PAYLOAD:  return "enum_payload";
     case MIR_OP_SLICE_LEN:     return "slice_len";
     case MIR_OP_SLICE_SUB:     return "slice_sub";
+    case MIR_OP_SLICE_COPY:    return "slice_copy";
+    case MIR_OP_SLICE_FILL:    return "slice_fill";
+    case MIR_OP_SLICE_SPLIT:   return "slice_split";
+    case MIR_OP_SLICE_COMPARE: return "slice_compare";
+    case MIR_OP_SLICE_QUERY:   return "slice_query";
+    case MIR_OP_SLICE_SORT:    return "slice_sort";
+    case MIR_OP_RANGE_GUARD:   return "range_guard";
     case MIR_OP_INTRINSIC:     return "intrinsic";
     case MIR_OP_CALL:          return "call";
     case MIR_OP_CALL_INDIRECT: return "call_indirect";

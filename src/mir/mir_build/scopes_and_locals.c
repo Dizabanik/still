@@ -103,6 +103,10 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
         res = mir_type_view_ref(m, t->origin_access == 2 ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
                                 lower_type_bm(bm, t->inner, line, fn_name));
         break;
+    case TYPE_STRIDE:
+        res = mir_type_stride(m, t->origin_access == 2 ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
+                              lower_type_bm(bm, t->inner, line, fn_name));
+        break;
     case TYPE_SLICE:
         res = mir_type_view_slice(m, t->origin_access == 2 ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
                                   lower_type_bm(bm, t->inner, line, fn_name));
@@ -695,7 +699,7 @@ int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path) {
                 MirType *bt = mir_path_type(ctx, &probe);
                 MirType *unw = bt;
                 if (unw && unw->kind == MIR_TY_VIEW_REF && unw->inner) unw = unw->inner;
-                if (unw && (unw->kind == MIR_TY_VIEW_SLICE || unw->kind == MIR_TY_VEC ||
+                if (unw && (unw->kind == MIR_TY_VIEW_SLICE || unw->kind == MIR_TY_STRIDE || unw->kind == MIR_TY_VEC ||
                             unw->kind == MIR_TY_ARRAY))
                     return 0; /* Handled as MIR_OP_SLICE_LEN / __wky_slice_data in lower_expr */
             }
@@ -722,10 +726,19 @@ int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path) {
         if (base_type && base_type->kind == MIR_TY_RAW_PTR && !ctx->in_unsafe && !ctx->fn->is_unsafe)
             mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, resolve_src_line(n->line), ctx->fn->name,
                                    "indexing a raw pointer requires an unsafe block");
-        MirSymExpr sym = lower_sym_index(ctx, n->data.index.index);
+        ASTNode *index = n->data.index.index;
+        MirSymExpr sym;
+        if (index && index->type == NODE_FROM_END) {
+            uint32_t local = lower_from_end_index(ctx, &base, n->data.index.object,
+                                                  index->data.deref.expr, resolve_src_line(n->line));
+            if (local == MIR_NO_LOCAL) return 0;
+            sym = mir_sym_local(local);
+        } else {
+            sym = lower_sym_index(ctx, index);
+        }
         if (base_type && base_type->kind == MIR_TY_VIEW_REF && base_type->inner &&
             base_type->inner->kind != MIR_TY_ARRAY && base_type->inner->kind != MIR_TY_VEC &&
-            base_type->inner->kind != MIR_TY_VIEW_SLICE) {
+            base_type->inner->kind != MIR_TY_VIEW_SLICE && base_type->inner->kind != MIR_TY_STRIDE) {
             if (sym.kind != MIR_SYM_CONST || sym.value != 0)
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, resolve_src_line(n->line), ctx->fn->name,
                                        "borrowed pointer addresses one value; only index zero is allowed");

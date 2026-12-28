@@ -117,6 +117,7 @@ ASTNode *parser_primary(Parser *p) {
 		Type *st = arena_alloc(p->arena, sizeof(Type));
 		st->kind = TYPE_SLICE;
 		st->inner = ch;
+		st->is_text = 1;
 		n->data_type = st;
 		parser_advance(p);
 	} else if (p->cur.type == TOK_TRUE) {

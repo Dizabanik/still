@@ -49,11 +49,16 @@ static int bitset_get(const unsigned char *bs, uint32_t id) { return (bs[id >> 3
 void inst_use_def(const MirInst *in, unsigned char *use, unsigned char *def, uint32_t lc) {
     if (in->has_src_path && in->src_path.root_local < lc) bitset_set(use, in->src_path.root_local);
     if (in->has_src2_path && in->src2_path.root_local < lc) bitset_set(use, in->src2_path.root_local);
-    if ((in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE || in->op == MIR_OP_ORIGIN_JOIN || in->dst_path.proj_count) &&
+    if ((in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE || in->op == MIR_OP_ORIGIN_JOIN ||
+         in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_SLICE_FILL || in->op == MIR_OP_SLICE_SORT ||
+         in->op == MIR_OP_VEC_EDIT || in->op == MIR_OP_SIMD_STORE || in->op == MIR_OP_SIMD_MASKED_STORE ||
+         in->op == MIR_OP_SIMD_SCATTER ||
+         in->dst_path.proj_count) &&
         in->has_dst_path && in->dst_path.root_local < lc)
         bitset_set(use, in->dst_path.root_local);
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
-        in->op == MIR_OP_ENUM_CONSTRUCT || in->op == MIR_OP_SLICE_SUB ||
+        in->op == MIR_OP_ENUM_CONSTRUCT || in->op == MIR_OP_SLICE_SUB || in->op == MIR_OP_SLICE_COPY ||
+        in->op == MIR_OP_VEC_EDIT ||
         in->op == MIR_OP_INTRINSIC) {
         for (uint32_t i = 0; i < in->arg_count; ++i) {
             if (in->args[i].path.root_local < lc) bitset_set(use, in->args[i].path.root_local);
@@ -66,7 +71,7 @@ void inst_use_def(const MirInst *in, unsigned char *use, unsigned char *def, uin
         return;
     }
     if (in->op == MIR_OP_END_SCOPE) return;
-    if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
+    if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_SLICE_SPLIT) &&
         in->has_dst_path && in->dst_path.proj_count == 0 && in->dst_path.root_local < lc) {
         bitset_set(def, in->dst_path.root_local);
     }
@@ -143,6 +148,13 @@ int paths_syntactically_overlap(const MirPath *a, const MirPath *b) {
             pa->index_expr.kind == MIR_SYM_CONST && pb->index_expr.kind == MIR_SYM_CONST &&
             pa->index_expr.value != pb->index_expr.value)
             return 0;
+        if (pa->kind == MIR_PROJ_RANGE && pb->kind == MIR_PROJ_RANGE)
+            return pa->index_expr.value < pb->range_end && pb->index_expr.value < pa->range_end;
+        if (pa->kind == MIR_PROJ_RANGE && pb->kind == MIR_PROJ_INDEX && pb->index_expr.kind == MIR_SYM_CONST)
+            return pa->index_expr.value <= pb->index_expr.value && pb->index_expr.value < pa->range_end;
+        if (pb->kind == MIR_PROJ_RANGE && pa->kind == MIR_PROJ_INDEX && pa->index_expr.kind == MIR_SYM_CONST)
+            return pb->index_expr.value <= pa->index_expr.value && pa->index_expr.value < pb->range_end;
+        if (pa->kind != pb->kind) return 1;
     }
     return 1;
 }

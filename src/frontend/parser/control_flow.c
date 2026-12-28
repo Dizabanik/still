@@ -112,6 +112,71 @@ ASTNode *parser_while_statement(Parser *p) {
 		return loop;
 	}
 
+static Type *iteration_sequence_type(Parser *p, ASTNode *expression) {
+	Type *type = parser_deduce_node_type(p, expression);
+	if (type && (type->kind == TYPE_REF || type->kind == TYPE_AMP)) type = type->inner;
+	return type && (type->kind == TYPE_ARRAY || type->kind == TYPE_SLICE ||
+	                type->kind == TYPE_STRIDE || type->kind == TYPE_VEC) ? type : NULL;
+}
+
+static void parser_bind_iteration(Parser *p, char *name, Type *type) {
+	ASTNode *decl = arena_alloc(p->arena, sizeof(*decl));
+	decl->type = NODE_VAR_DECL;
+	decl->data.var_decl.name = name;
+	decl->data_type = type;
+	PARSER_GROW(p, decls, p->decl_count + 1);
+	p->decls[p->decl_count++] = (ParserDeclaration){name, decl};
+}
+
+static ASTNode *parser_tuple_iteration(Parser *p, int has_paren) {
+	parser_advance(p);
+	char *first = p->cur.text;
+	parser_consume(p, TOK_IDENTIFIER, "Expected first iteration binding");
+	parser_consume(p, TOK_COMMA, "Expected ',' between iteration bindings");
+	char *second = p->cur.text;
+	parser_consume(p, TOK_IDENTIFIER, "Expected second iteration binding");
+	parser_consume(p, TOK_RPAREN, "Expected ')' after iteration bindings");
+	parser_consume(p, TOK_IN, "Expected 'in'");
+	ASTNode *call = parser_expr(p);
+	if (has_paren) parser_consume(p, TOK_RPAREN, "Expected ')'");
+	ASTNode *callee = call && call->type == NODE_CALL ? call->data.call.callee : NULL;
+	const char *name = callee && callee->type == NODE_VAR_REF ? callee->data.var_ref.name : "";
+	int kind = !strcmp(name, "enumerate") ? WKY_ITER_ENUMERATE : !strcmp(name, "zip") ? WKY_ITER_ZIP :
+	           !strcmp(name, "zip_shortest") ? WKY_ITER_ZIP_SHORTEST : WKY_ITER_PLAIN;
+	ASTNode *left = callee ? call->data.call.args : NULL;
+	ASTNode *right = left ? left->next : NULL;
+	if (!kind || !left || (kind == WKY_ITER_ENUMERATE ? right != NULL : !right || right->next) ||
+	    !strcmp(first, second)) {
+		parser_report_error_code(p, STILL_E_TYPE,
+			"tuple iteration needs distinct bindings and enumerate(s), zip(a, b) or zip_shortest(a, b)");
+		return NULL;
+	}
+	Type *left_type = iteration_sequence_type(p, left);
+	Type *right_type = right ? iteration_sequence_type(p, right) : NULL;
+	if (!left_type || (right && !right_type)) {
+		parser_report_error_code(p, STILL_E_TYPE, "tuple iteration needs arrays, slices or vecs");
+		return NULL;
+	}
+	Type *index = arena_alloc(p->arena, sizeof(*index));
+	index->kind = TYPE_I64;
+	int outer = p->decl_count;
+	parser_bind_iteration(p, first, kind == WKY_ITER_ENUMERATE ? index : left_type->inner);
+	parser_bind_iteration(p, second, kind == WKY_ITER_ENUMERATE ? left_type->inner : right_type->inner);
+	const char *invariant = NULL, *decreases = NULL;
+	ASTNode *body = parser_loop_body(p, &invariant, &decreases);
+	p->decl_count = outer;
+	ASTNode *loop = arena_alloc(p->arena, sizeof(*loop));
+	loop->type = NODE_BATCH;
+	loop->line = call->line;
+	loop->data.batch.iterator_var = first;
+	loop->data.batch.second_var = second;
+	loop->data.batch.sequence_kind = kind;
+	loop->data.batch.collection = left;
+	loop->data.batch.second_collection = right;
+	loop->data.batch.body = body;
+	return loop;
+}
+
 ASTNode *parser_for_statement(Parser *p) {
 		parser_advance(p);
 		int has_paren = 0;
@@ -139,6 +204,7 @@ ASTNode *parser_for_statement(Parser *p) {
 		if (is_for_in) {
 			if (has_paren)
 				parser_advance(p); // eat '('
+			if (p->cur.type == TOK_LPAREN) return parser_tuple_iteration(p, has_paren);
 			int iter_mode = 0;
 			Type *iter_type = NULL;
 			if (p->cur.type == TOK_AUTO) {
@@ -249,9 +315,49 @@ ASTNode *parser_for_statement(Parser *p) {
 				return NULL;
 			}
 			ASTNode *iter_expr = parser_expr(p);
+			int sequence_kind = WKY_ITER_PLAIN;
+			ASTNode *iter_parameter = NULL;
+			if (iter_expr && iter_expr->type == NODE_RANGE && p->cur.type == TOK_IDENTIFIER &&
+			    !strcmp(p->cur.text, "step")) {
+				parser_advance(p);
+				iter_expr->data.range.step = parser_expr(p);
+			}
+			if (iter_expr && iter_expr->type == NODE_RANGE &&
+			    (iter_expr->data.range.step || iter_expr->data.range.has_length))
+				sequence_kind = WKY_ITER_STEPPED_RANGE;
+			ASTNode *callee = iter_expr && iter_expr->type == NODE_CALL ? iter_expr->data.call.callee : NULL;
+			if (callee && callee->type == NODE_MEMBER_ACCESS) {
+				ASTNode *base = callee->data.member_access.object;
+				Type *type = iteration_sequence_type(p, base);
+				const char *method = callee->data.member_access.member;
+				if (type && (!strcmp(method, "chunks") || !strcmp(method, "windows"))) {
+					iter_parameter = iter_expr->data.call.args;
+					if (!iter_parameter || iter_parameter->next) {
+						parser_report_error_code(p, STILL_E_TYPE, "chunks and windows expect one size");
+						return NULL;
+					}
+					sequence_kind = !strcmp(method, "chunks") ? WKY_ITER_CHUNKS : WKY_ITER_WINDOWS;
+					iter_type = arena_alloc(p->arena, sizeof(*iter_type));
+					iter_type->kind = TYPE_SLICE;
+					iter_type->inner = type->inner;
+					iter_type->is_text = type->is_text;
+					iter_expr = base;
+				}
+			}
 			if (has_paren)
 				parser_consume(p, TOK_RPAREN, "Expected ')'");
 			int batch_outer_decls = p->decl_count;
+			if (sequence_kind) {
+				if (iter_mode) {
+					parser_report_error_code(p, STILL_E_TYPE, "range adapters use read-only iteration bindings");
+					return NULL;
+				}
+				if (!iter_type) {
+					iter_type = arena_alloc(p->arena, sizeof(*iter_type));
+					iter_type->kind = TYPE_I64;
+				}
+				parser_bind_iteration(p, iter, iter_type);
+			}
 			if (iter_expr && iter_expr->type != NODE_RANGE && !iter_type) {
 				Type *col_t = parser_deduce_node_type(p, iter_expr);
 				if (col_t && col_t->kind == TYPE_NN_MODULE) {
@@ -282,7 +388,7 @@ ASTNode *parser_for_statement(Parser *p) {
 			ASTNode *body = parser_loop_body(p, &inv_expr, &dec_expr);
 			p->decl_count = batch_outer_decls;
 
-			if (iter_expr && iter_expr->type == NODE_RANGE) {
+			if (iter_expr && iter_expr->type == NODE_RANGE && !sequence_kind) {
 				if (iter_mode != 0) {
 					parser_report_error_code(p, STILL_E_TYPE,
 						"mut/take loop modes require a collection, not a range");
@@ -367,6 +473,8 @@ ASTNode *parser_for_statement(Parser *p) {
 				batch->data.batch.iter_mode = iter_mode;
 				batch->data.batch.coll_mode = coll_mode;
 				batch->data.batch.iter_type = iter_type;
+				batch->data.batch.sequence_kind = sequence_kind;
+				batch->data.batch.parameter = iter_parameter;
 				batch->data.batch.collection = iter_expr;
 				batch->data.batch.body = body;
 				return batch;

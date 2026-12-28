@@ -62,6 +62,11 @@ static uint64_t align_up(uint64_t v, uint64_t a) {
     return a ? ((v + a - 1u) & ~(a - 1u)) : v;
 }
 
+LLVMTypeRef wky_cg_stride_type(MirCodegen *cg) {
+    LLVMTypeRef members[] = {cg->ptr_ty, cg->i64_ty, cg->i64_ty};
+    return LLVMStructTypeInContext(cg->ctx, members, 3, 0);
+}
+
 LLVMTypeRef wky_cg_slice_type(MirCodegen *cg) {
     LLVMTypeRef fields[2] = { cg->ptr_ty, cg->i64_ty };
     return LLVMStructTypeInContext(cg->ctx, fields, 2, 0);
@@ -103,7 +108,7 @@ static uint64_t type_align_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_I64: case MIR_TY_U64: case MIR_TY_F64:
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK:
-    case MIR_TY_VIEW_SLICE: case MIR_TY_VEC:
+    case MIR_TY_VIEW_SLICE: case MIR_TY_STRIDE: case MIR_TY_VEC:
     case MIR_TY_TENSOR: case MIR_TY_NN_MODULE: case MIR_TY_OPTIM: case MIR_TY_DATALOADER:
     case MIR_TY_LR_SCHEDULER: case MIR_TY_GRAD_SCALER:
         return 8;
@@ -157,6 +162,7 @@ static uint64_t type_size_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_LR_SCHEDULER: case MIR_TY_GRAD_SCALER:
         return 8;
     case MIR_TY_VIEW_SLICE: return 16;
+    case MIR_TY_STRIDE: return 24;
     case MIR_TY_VEC: return 24;
     case MIR_TY_ARRAY:
         return t->array_len * type_size_depth(cg, t->inner, depth + 1);
@@ -434,6 +440,7 @@ LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_GRAD_SCALER:
         return cg->ptr_ty;
     case MIR_TY_VIEW_SLICE: return wky_cg_slice_type(cg);
+    case MIR_TY_STRIDE: return wky_cg_stride_type(cg);
     case MIR_TY_VEC:        return wky_cg_vec_type(cg);
     case MIR_TY_ARRAY: {
         LLVMTypeRef elem = wky_cg_lower_type(cg, t->inner);

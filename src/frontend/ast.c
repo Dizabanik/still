@@ -97,7 +97,7 @@ static ASTNode *node_copy(Clone *c,ASTNode *source) {
     case NODE_FOR: NODE(for_stmt.init); NODE(for_stmt.cond); NODE(for_stmt.step); NODE(for_stmt.body); break;
     case NODE_SWITCH: NODE(switch_stmt.value); LIST(switch_stmt.cases); break;
     case NODE_CASE: NODE(case_stmt.expr); NODE(case_stmt.body); break;
-    case NODE_BATCH: NODE(batch.collection); NODE(batch.body); break;
+    case NODE_BATCH: NODE(batch.collection); NODE(batch.second_collection); NODE(batch.parameter); NODE(batch.body); break;
     case NODE_DEFER: NODE(defer.stmt); LIST(defer.captures); break;
     case NODE_FILTER: NODE(filter.try_block); NODE(filter.catch_block); TYPE(filter.err_type); break;
     case NODE_PRESS: NODE(press.target); break;
@@ -125,9 +125,14 @@ static ASTNode *node_copy(Clone *c,ASTNode *source) {
     case NODE_CAST: NODE(cast.val); break;
     case NODE_MATCH: NODE(match_stmt.target); LIST(match_stmt.arms); break;
     case NODE_MATCH_ARM: LIST(match_arm.bindings); NODE(match_arm.body); break;
-    case NODE_RANGE: NODE(range.left); NODE(range.right); break;
-    case NODE_SLICE_INDEX: NODE(slice_index.object); NODE(slice_index.start); NODE(slice_index.end); break;
+    case NODE_RANGE: NODE(range.left); NODE(range.right); NODE(range.step); break;
+    case NODE_SLICE_INDEX: NODE(slice_index.object); NODE(slice_index.start); NODE(slice_index.end);
+        NODE(slice_index.step); NODE(slice_index.range_value); break;
+    case NODE_FROM_END: NODE(deref.expr); break;
+    case NODE_SLICE_SPLIT: NODE(slice_split.object); NODE(slice_split.index);
+        NODE(slice_split.left); NODE(slice_split.right); break;
     case NODE_STRUCT_LITERAL: {
+        NODE(struct_lit.repeat_count);
         copy->data.struct_lit.items=NULL;
         StructInitItem **tail=&copy->data.struct_lit.items;
         for (StructInitItem *s=source->data.struct_lit.items; s; s=s->next) {

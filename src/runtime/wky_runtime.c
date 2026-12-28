@@ -11,6 +11,158 @@
 #include <math.h>
 #include <unistd.h>
 
+static uint64_t slice_word(const unsigned char *data, unsigned width) {
+    switch (width) {
+        case 1: return *data;
+        case 2: { uint16_t x; memcpy(&x, data, sizeof(x)); return x; }
+        case 4: { uint32_t x; memcpy(&x, data, sizeof(x)); return x; }
+        default: { uint64_t x; memcpy(&x, data, sizeof(x)); return x; }
+    }
+}
+
+/* Numeric category is unsigned, signed, floating point, or bool. */
+static int32_t slice_scalar_order(const unsigned char *a, const unsigned char *b,
+                                   unsigned width, unsigned category) {
+    if (category == 2) {
+        double x, y;
+        if (width == 4) {
+            float left, right;
+            memcpy(&left, a, sizeof(left));
+            memcpy(&right, b, sizeof(right));
+            x = left;
+            y = right;
+        } else {
+            memcpy(&x, a, sizeof(x));
+            memcpy(&y, b, sizeof(y));
+        }
+        if (isnan(x) || isnan(y)) return 2;
+        return (x > y) - (x < y);
+    }
+    uint64_t x = slice_word(a, width), y = slice_word(b, width);
+    if (category == 1) {
+        uint64_t sign = UINT64_C(1) << (width * 8 - 1);
+        x ^= sign;
+        y ^= sign;
+    } else if (category == 3) {
+        x &= 1;
+        y &= 1;
+    }
+    return (x > y) - (x < y);
+}
+
+int32_t __wky_slice_compare(const unsigned char *a, uint64_t a_len, const unsigned char *b,
+                           uint64_t b_len, uint32_t width, uint32_t category) {
+    uint64_t count = a_len < b_len ? a_len : b_len;
+    for (uint64_t i = 0; i < count; ++i) {
+        int32_t order = slice_scalar_order(a + i * width, b + i * width, width, category);
+        if (order) return order;
+    }
+    return (a_len > b_len) - (a_len < b_len);
+}
+
+int32_t __wky_slice_ct_eq(const volatile unsigned char *a, uint64_t a_len,
+                         const volatile unsigned char *b, uint64_t b_len, uint32_t width, uint32_t category) {
+    if (a_len != b_len) return 0;
+    unsigned difference = 0;
+    unsigned mask = category == 3 ? 1u : 255u;
+    for (uint64_t i = 0; i < a_len * width; ++i)
+        difference |= (a[i] ^ b[i]) & mask;
+    return difference == 0;
+}
+
+uint64_t __wky_slice_search(const unsigned char *data, uint64_t len, const unsigned char *needle,
+                           uint64_t needle_len, uint32_t width, uint32_t category, uint32_t count) {
+    if (!needle_len) return count ? len + 1 : 0;
+    if (needle_len > len) return count ? 0 : UINT64_MAX;
+    uint64_t matches = 0;
+    for (uint64_t i = 0; i <= len - needle_len; ++i) {
+        int match = needle_len > 1
+            ? !memcmp(data + i * width, needle, needle_len)
+            : slice_scalar_order(data + i * width, needle, width, category) == 0;
+        if (!match) continue;
+        if (!count) return i;
+        ++matches;
+        i += needle_len - 1;
+    }
+    return count ? matches : UINT64_MAX;
+}
+
+static int slice_is_nan(const unsigned char *data, unsigned width) {
+    if (width == 4) {
+        float value;
+        memcpy(&value, data, sizeof(value));
+        return isnan(value);
+    }
+    double value;
+    memcpy(&value, data, sizeof(value));
+    return isnan(value);
+}
+
+static int slice_sort_less(const unsigned char *a, const unsigned char *b, unsigned width, unsigned category) {
+    int32_t result = slice_scalar_order(a, b, width, category);
+    return result == 2 ? !slice_is_nan(a, width) && slice_is_nan(b, width) : result < 0;
+}
+
+static void slice_swap(unsigned char *a, unsigned char *b, unsigned width) {
+    unsigned char temp[8];
+    memcpy(temp, a, width);
+    memcpy(a, b, width);
+    memcpy(b, temp, width);
+}
+
+static void slice_sift(unsigned char *data, uint64_t root, uint64_t len, unsigned width, unsigned category) {
+    while (root < len / 2) {
+        uint64_t child = 2 * root + 1;
+        if (child + 1 < len && slice_sort_less(data + child * width, data + (child + 1) * width, width, category))
+            ++child;
+        if (!slice_sort_less(data + root * width, data + child * width, width, category)) return;
+        slice_swap(data + root * width, data + child * width, width);
+        root = child;
+    }
+}
+
+void __wky_slice_sort(unsigned char *data, uint64_t len, uint32_t width, uint32_t category) {
+    for (uint64_t root = len / 2; root; --root)
+        slice_sift(data, root - 1, len, width, category);
+    while (len > 1) {
+        --len;
+        slice_swap(data, data + len * width, width);
+        slice_sift(data, 0, len, width, category);
+    }
+}
+
+int32_t __wky_vec_replace(void *slot, uint64_t lo, uint64_t hi, const unsigned char *source,
+                           uint64_t count, uint64_t width) {
+    void *data;
+    uint64_t len, cap;
+    /* The vec descriptor uses the native pointer followed by two u64s. */
+    unsigned char *state = slot;
+    memcpy(&data, state, sizeof(data));
+    memcpy(&len, state + sizeof(data), sizeof(len));
+    memcpy(&cap, state + sizeof(data) + sizeof(len), sizeof(cap));
+    if (lo > hi || hi > len || !width) return 1;
+    uint64_t remaining = len - (hi - lo);
+    uint64_t maximum = INT64_MAX / width;
+    if (remaining > maximum || count > maximum - remaining) return 1;
+    uint64_t next_len = remaining + count;
+    if (next_len > cap) {
+        uint64_t next_cap = cap > maximum / 2 ? maximum : cap * 2;
+        if (next_cap < next_len) next_cap = next_len;
+        void *larger = realloc(data, next_cap * width);
+        if (!larger) return 2;
+        data = larger;
+        cap = next_cap;
+    }
+    unsigned char *bytes = data;
+    if (len != hi)
+        memmove(bytes + (lo + count) * width, bytes + hi * width, (len - hi) * width);
+    if (count) memcpy(bytes + lo * width, source, count * width);
+    memcpy(state, &data, sizeof(data));
+    memcpy(state + sizeof(data), &next_len, sizeof(next_len));
+    memcpy(state + sizeof(data) + sizeof(len), &cap, sizeof(cap));
+    return 0;
+}
+
 /* Locale-independent primitives for the Whisky string library. */
 int32_t wky_text_parse_f64(const char *text, uint64_t len, double *out) {
     char small[128];

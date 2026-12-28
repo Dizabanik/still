@@ -444,6 +444,15 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 check_require_live(fn, env, &in->src_path, in->line, diags);
             break;
 
+        case MIR_OP_VEC_EDIT:
+            if (emit_diags && in->has_dst_path)
+                check_require_live(fn, env, &in->dst_path, in->line, diags);
+            if (emit_diags && in->has_src_path)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            for (uint32_t i = 0; emit_diags && i < in->arg_count; ++i)
+                check_require_live(fn, env, &in->args[i].path, in->line, diags);
+            break;
+
         case MIR_OP_VEC_PUSH:
             if (in->has_dst_path && emit_diags)
                 check_require_live(fn, env, &in->dst_path, in->line, diags);
@@ -491,6 +500,7 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_ENUM_TAG:
         case MIR_OP_ENUM_PAYLOAD:
         case MIR_OP_SLICE_LEN:
+        case MIR_OP_RANGE_GUARD:
         case MIR_OP_VEC_CAPACITY:
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
@@ -510,6 +520,29 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             if (in->dst_local != MIR_NO_LOCAL) {
                 MirPath dst = mir_path_local(in->dst_local);
                 mark_live(env, &dst);
+            }
+            break;
+
+        case MIR_OP_SLICE_COPY:
+        case MIR_OP_SLICE_FILL:
+        case MIR_OP_SLICE_SORT:
+            if (emit_diags && in->has_dst_path)
+                check_require_live(fn, env, &in->dst_path, in->line, diags);
+            if (emit_diags && in->has_src_path)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            break;
+
+        case MIR_OP_SLICE_COMPARE:
+        case MIR_OP_SLICE_QUERY:
+        case MIR_OP_SLICE_SPLIT:
+            if (emit_diags && in->has_src_path)
+                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (emit_diags && in->has_src2_path)
+                check_require_live(fn, env, &in->src2_path, in->line, diags);
+            if (in->has_dst_path) mark_live(env, &in->dst_path);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath first = mir_path_local(in->dst_local);
+                mark_live(env, &first);
             }
             break;
 

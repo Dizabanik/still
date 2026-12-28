@@ -14,7 +14,7 @@ int wky_types_same(Type *a, Type *b) {
 		if (a->is_secret != b->is_secret ||
 		    ((a->kind == TYPE_PTR || a->kind == TYPE_AMP) && a->borrowed != b->borrowed))
 			return 0;
-		if ((a->kind == TYPE_REF || a->kind == TYPE_SLICE) &&
+        if ((a->kind == TYPE_REF || a->kind == TYPE_SLICE || a->kind == TYPE_STRIDE) &&
 		    a->origin_access != b->origin_access)
 			return 0;
 		if (a->kind==TYPE_RESULT && !wky_types_same(a->error,b->error)) return 0;

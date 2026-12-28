@@ -50,10 +50,18 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_FUNC_ADDR` | `verified` | reject non-runtime-evaluable `@requires`/param `@inv` targets | points to checked entry wrapper |
 | `MIR_OP_SIZEOF` | `verified` | none | fresh opaque integer |
 | `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | fresh opaque enum |
-| `MIR_OP_ENUM_TAG` | `verified` | none | fresh opaque tag |
-| `MIR_OP_ENUM_PAYLOAD` | `verified` | none | fresh opaque payload |
+| `MIR_OP_ENUM_TAG` | `verified` | none | presence condition for a modeled slice `get`, otherwise opaque |
+| `MIR_OP_ENUM_PAYLOAD` | `verified` | none | view length for a modeled slice `get`, otherwise opaque |
 | `MIR_OP_SLICE_LEN` | `verified` | none | length of a tracked slice or fixed array |
 | `MIR_OP_SLICE_SUB` | `verified` | endpoint bounds under `@no_abort` | symbolic length for a tracked source |
+| `MIR_OP_SLICE_COPY` | `verified` | equal lengths under `@no_abort` | modified elements become unknown |
+| `MIR_OP_SLICE_FILL` | `verified` | none | modified elements become unknown |
+| `MIR_OP_SLICE_SPLIT` | `verified` | split index and UTF-8 boundary under `@no_abort` | symbolic lengths of both halves |
+| `MIR_OP_SLICE_COMPARE` | `verified` | none | comparison result is an unknown boolean |
+| `MIR_OP_SLICE_QUERY` | `verified` | none | query result is unknown |
+| `MIR_OP_SLICE_SORT` | `verified` | none | modified elements become unknown |
+| `MIR_OP_RANGE_GUARD` | `verified` | boolean guard under `@no_abort` | no state change |
+| `MIR_OP_VEC_EDIT` | `verified` | rejects unmodeled resize bounds and capacity under `@no_abort` | vec value becomes unknown |
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
 | `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out` & globals (unless `pure`), assume `@ensures` w/ `post()` & `@inv` |
 | `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |

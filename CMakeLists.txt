@@ -539,6 +539,8 @@ add_test(NAME imports COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_imports.py $<TARGET_FILE:still>)
 add_test(NAME language-proposals COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_language_proposals.py $<TARGET_FILE:still>)
+add_test(NAME slice-ranges COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_slice_ranges.py $<TARGET_FILE:still>)
 add_test(NAME branding COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_branding.py $<TARGET_FILE:still>)
 add_test(NAME optimization-report COMMAND ${Python3_EXECUTABLE}

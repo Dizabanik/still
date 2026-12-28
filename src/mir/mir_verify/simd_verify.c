@@ -289,6 +289,29 @@ static int prove_slice_access(const MirFunc *fn, uint32_t slice_local, uint32_t 
     return 0;
 }
 
+static const MirInst *slice_operand_def(const MirBlock *block, uint32_t before, uint32_t local) {
+    while (before) {
+        const MirInst *inst = &block->insts[--before];
+        if (inst->op == MIR_OP_CALL || inst->op == MIR_OP_CALL_INDIRECT ||
+            (inst->has_dst_path && inst->dst_path.root_local == local))
+            return NULL;
+        if (inst->dst_local == local) return inst;
+    }
+    return NULL;
+}
+
+static int exact_slice_window(const MirFunc *fn, const MirBlock *block, uint32_t before,
+                              const MirPath *base, const MirPath *offset, uint64_t lanes) {
+    if (base->proj_count || offset->proj_count || base->root_local >= fn->local_count ||
+        offset->root_local >= fn->local_count || !fn->locals[base->root_local].is_temp ||
+        !fn->locals[offset->root_local].is_temp) return 0;
+    const MirInst *zero = slice_operand_def(block, before, offset->root_local);
+    const MirInst *slice = slice_operand_def(block, before, base->root_local);
+    return zero && zero->op == MIR_OP_CONST_INT && zero->int_imm == 0 &&
+           slice && slice->op == MIR_OP_SLICE_SUB && slice->cast_type &&
+           slice->cast_type->array_len == lanes;
+}
+
 static int target_feature_satisfies(const char *fn_feat, const char *needed) {
     if (!fn_feat || !fn_feat[0]) return 0;
     if (!strcmp(needed, "neon")) return strstr(fn_feat, "neon") != NULL;
@@ -698,7 +721,8 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 }
                 const MirType *vt = (in->dst_local < lc) ? fn->locals[in->dst_local].type : NULL;
                 uint64_t lanes = (vt && vt->kind == MIR_TY_SIMD) ? vt->array_len : 0;
-                int proved = prove_slice_access(fn, in->src_path.root_local, in->src2_path.root_local,
+                int proved = exact_slice_window(fn, blk, ii, &in->src_path, &in->src2_path, lanes) ||
+                             prove_slice_access(fn, in->src_path.root_local, in->src2_path.root_local,
                                                 lanes, ranges, aff, facts, fc, param_mod, param_lt_len);
                 if (proved && !disallow_elide) {
                     in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
@@ -714,7 +738,8 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 const MirType *vt = (in->has_src_path && in->src_path.root_local < lc)
                                         ? fn->locals[in->src_path.root_local].type : NULL;
                 uint64_t lanes = (vt && vt->kind == MIR_TY_SIMD) ? vt->array_len : 0;
-                int proved = prove_slice_access(fn, in->dst_path.root_local, in->src2_path.root_local,
+                int proved = exact_slice_window(fn, blk, ii, &in->dst_path, &in->src2_path, lanes) ||
+                             prove_slice_access(fn, in->dst_path.root_local, in->src2_path.root_local,
                                                 lanes, ranges, aff, facts, fc, param_mod, param_lt_len);
                 if (proved && !disallow_elide) {
                     in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
@@ -730,7 +755,8 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 const MirType *vt = (in->dst_local < lc) ? fn->locals[in->dst_local].type : NULL;
                 uint64_t lanes = (vt && vt->kind == MIR_TY_SIMD) ? vt->array_len : 0;
                 uint64_t k = (in->int_imm == 3) ? 3u : 2u;
-                int proved = prove_slice_access(fn, in->src_path.root_local, in->src2_path.root_local,
+                int proved = exact_slice_window(fn, blk, ii, &in->src_path, &in->src2_path, lanes * k) ||
+                             prove_slice_access(fn, in->src_path.root_local, in->src2_path.root_local,
                                                 lanes * k, ranges, aff, facts, fc, param_mod, param_lt_len);
                 if (proved && !disallow_elide) {
                     in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;

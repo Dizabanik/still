@@ -97,6 +97,25 @@ ASTNode *parser_destructuring_let(Parser *p) {
 	ASTNode *rhs = parser_expr(p);
 	parser_consume(p, TOK_SEMICOLON, "Expected ';' after destructuring auto");
 
+	if (rhs && rhs->type == NODE_SLICE_SPLIT) {
+		if (!is_tuple || item_count != 2 || !strcmp(items[0].var_name, items[1].var_name)) {
+			parser_report_error_code(p, STILL_E_TYPE, "split_at needs two distinct tuple bindings");
+			return NULL;
+		}
+		ASTNode **bindings[] = {&rhs->data.slice_split.left, &rhs->data.slice_split.right};
+		for (int i = 0; i < 2; ++i) {
+			ASTNode *decl = arena_alloc(p->arena, sizeof(*decl));
+			decl->type = NODE_VAR_DECL;
+			decl->line = rhs->line;
+			decl->data.var_decl.name = items[i].var_name;
+			decl->data_type = rhs->data_type;
+			*bindings[i] = decl;
+			PARSER_GROW(p, decls, p->decl_count + 1);
+			p->decls[p->decl_count++] = (ParserDeclaration){items[i].var_name, decl};
+		}
+		return rhs;
+	}
+
 	static int s_destruct_id = 0;
 	char tmp_name[64];
 	snprintf(tmp_name, sizeof(tmp_name), "__destruct_%d", ++s_destruct_id);
@@ -270,7 +289,7 @@ int parser_is_c_style_declaration(Parser *p) {
 	if (p->cur.type == TOK_MUT) {
 		Token nx = lexer_peek(p->lexer);
 		if (nx.type == TOK_LBRACKET || nx.type == TOK_STR ||
-		    (nx.type == TOK_IDENTIFIER && !strcmp(nx.text, "ref")))
+		    (nx.type == TOK_IDENTIFIER && (!strcmp(nx.text, "ref") || !strcmp(nx.text, "stride"))))
 			return 1;
 	}
 	if (p->cur.type == TOK_LBRACKET) {
@@ -311,7 +330,7 @@ int parser_is_c_style_declaration(Parser *p) {
 	}
 	if (p->cur.type != TOK_IDENTIFIER) return next.type == TOK_LBRACKET;
 	if (next.type == TOK_LANGLE &&
-		(!strcmp(name.text, "owner") || !strcmp(name.text, "ref") || !strcmp(name.text, "simd") ||
+		(!strcmp(name.text, "owner") || !strcmp(name.text, "ref") || !strcmp(name.text, "simd") || !strcmp(name.text, "stride") ||
 		 !strcmp(name.text, "heap") ||
 		 !strcmp(name.text, "shared") || !strcmp(name.text, "atomic_shared") ||
 		 !strcmp(name.text, "frozen") || !strcmp(name.text, "atomic") || !strcmp(name.text, "mutex") ||

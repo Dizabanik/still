@@ -30,6 +30,7 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_VEC_PUSH,       "vec_push",       WKY_COV_VERIFIED, "@noalloc/@fallible_alloc", "opaque updated vec" },
     { MIR_OP_VEC_POP,        "vec_pop",        WKY_COV_VERIFIED, "non-empty proof required (fail-closed under @no_abort)", "fresh opaque elem outside @no_abort" },
     { MIR_OP_VEC_RESERVE,    "vec_reserve",    WKY_COV_VERIFIED, "forbid trapping reserve under @no_abort/@strong_fault_rollback", "opaque bool" },
+    { MIR_OP_VEC_EDIT,       "vec_edit",       WKY_COV_VERIFIED, "reject unmodeled resize bounds and capacity under @no_abort", "vec value becomes unknown" },
     { MIR_OP_VEC_CAPACITY,   "vec_capacity",   WKY_COV_VERIFIED, "none", "fresh opaque i64" },
     { MIR_OP_LOAD,           "load",           WKY_COV_VERIFIED, "array index bounds on src path", "loaded local/field/element" },
     { MIR_OP_STORE,          "store",          WKY_COV_VERIFIED, "array index bounds on dst path", "updated local/field/element" },
@@ -45,6 +46,13 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_ENUM_PAYLOAD,   "enum_payload",   WKY_COV_VERIFIED, "none", "fresh opaque payload" },
     { MIR_OP_SLICE_LEN,      "slice_len",      WKY_COV_VERIFIED, "none", "length of tracked slice or fixed array" },
     { MIR_OP_SLICE_SUB,      "slice_sub",      WKY_COV_VERIFIED, "slice endpoint bounds under @no_abort", "symbolic length for tracked source" },
+    { MIR_OP_SLICE_COPY,     "slice_copy",     WKY_COV_VERIFIED, "equal range lengths under @no_abort", "modified elements are havoced" },
+    { MIR_OP_SLICE_FILL,     "slice_fill",     WKY_COV_VERIFIED, "none", "modified elements are havoced" },
+    { MIR_OP_SLICE_SPLIT,    "slice_split",    WKY_COV_VERIFIED, "split index and UTF-8 boundary under @no_abort", "symbolic lengths" },
+    { MIR_OP_SLICE_COMPARE,  "slice_compare",  WKY_COV_VERIFIED, "none", "result is an unknown boolean" },
+    { MIR_OP_SLICE_QUERY,    "slice_query",    WKY_COV_VERIFIED, "none", "result is unknown" },
+    { MIR_OP_SLICE_SORT,     "slice_sort",     WKY_COV_VERIFIED, "none", "modified elements are havoced" },
+    { MIR_OP_RANGE_GUARD,    "range_guard",    WKY_COV_VERIFIED, "boolean guard under @no_abort", "no state change" },
     { MIR_OP_INTRINSIC,      "intrinsic",      WKY_COV_VERIFIED, "none (saturating/math intrinsics)", "fresh opaque result" },
     { MIR_OP_CALL,           "call",           WKY_COV_VERIFIED, "callee @requires, arg & global @inv, SCC @decreases, extern/@partial bans", "havoc mut/out & globals (unless pure), assume @ensures w/ post() & @inv" },
     { MIR_OP_CALL_INDIRECT,  "call_indirect",  WKY_COV_REJECTED_IN_VERIFIED, "callback contract type not yet designed", "none" },
@@ -971,7 +979,8 @@ int inst_writes_local(const MirInst *in, uint32_t lid) {
         return 1;
     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
          in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_ATOMIC_STORE ||
-         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE) &&
+         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+         in->op == MIR_OP_VEC_EDIT) &&
         in->has_dst_path && in->dst_path.root_local == lid)
         return 1;
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
@@ -979,6 +988,31 @@ int inst_writes_local(const MirInst *in, uint32_t lid) {
             if ((in->args[a].mode == MIR_MODE_MUT || in->args[a].mode == MIR_MODE_OUT) &&
                 in->args[a].path.root_local == lid)
                 return 1;
+        }
+    }
+    return 0;
+}
+
+static int path_uses_range_view(const MirModule *mod, const MirFunc *fn,
+                                 MirPath path, uint32_t prefixes) {
+    for (uint32_t i = 0; i < prefixes; ++i) {
+        path.proj_count = i;
+        const MirType *type = mir_resolve_path_type(mod, fn, &path);
+        if (type && (type->kind == MIR_TY_VIEW_SLICE || type->kind == MIR_TY_STRIDE)) return 1;
+    }
+    return 0;
+}
+
+int inst_may_write_borrowed_range(const MirModule *mod, const MirFunc *fn, const MirInst *in) {
+    if (in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_SLICE_FILL || in->op == MIR_OP_SLICE_SORT ||
+        in->op == MIR_OP_VEC_EDIT) return 1;
+    if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) && in->has_dst_path)
+        return path_uses_range_view(mod, fn, in->dst_path, in->dst_path.proj_count);
+    if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
+        for (uint32_t i = 0; i < in->arg_count; ++i) {
+            const MirCallArg *arg = &in->args[i];
+            if ((arg->mode == MIR_MODE_MUT || arg->mode == MIR_MODE_OUT) &&
+                path_uses_range_view(mod, fn, arg->path, arg->path.proj_count + 1)) return 1;
         }
     }
     return 0;
@@ -993,7 +1027,8 @@ void record_inst_mod_locals(const MirFunc *fn, const MirInst *in, unsigned char 
     if (in->has_dst_path && in->dst_path.root_local < lc &&
         (in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
          in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_ATOMIC_STORE ||
-         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE))
+         in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+         in->op == MIR_OP_VEC_EDIT))
         mod[in->dst_path.root_local] = 1;
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
         for (uint32_t a = 0; a < in->arg_count; ++a) {

@@ -85,6 +85,7 @@ typedef enum {
 	TOK_DOT,	  // . (Member access)
 	TOK_DOTDOT, // .. (struct-literal spread / range)
 	TOK_DOTDOTEQ, // ..= (inclusive range)
+	TOK_DOTDOTPLUS, // ..+ (start and length)
 	TOK_LBRACE,
 	TOK_RBRACE,
 	TOK_LPAREN,

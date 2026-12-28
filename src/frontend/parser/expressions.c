@@ -17,13 +17,35 @@ ASTNode *parser_unary(Parser *p) {
 }
 
 static ASTNode *parser_unary_inner(Parser *p) {
+	if (p->cur.type == TOK_CARET) {
+		ASTNode *bound = arena_alloc(p->arena, sizeof(*bound));
+		bound->type = NODE_FROM_END;
+		bound->line = p->cur.line;
+		parser_advance(p);
+		bound->data.deref.expr = parser_binop_rhs(p, 4, parser_unary(p));
+		bound->data_type = bound->data.deref.expr ? bound->data.deref.expr->data_type : NULL;
+		return bound;
+	}
+	if (p->cur.type == TOK_MUT) {
+		parser_advance(p);
+		ASTNode *view = parser_unary(p);
+		if (!view || (view->type != NODE_SLICE_INDEX && view->type != NODE_SLICE_SPLIT)) {
+			parser_report_error_code(p, STILL_E_TYPE, "'mut' expression needs a slice range");
+			return view;
+		}
+		view->arg_mode = 2;
+		if (view->data_type) view->data_type->origin_access = 2;
+		return view;
+	}
 	if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ) {
 		int is_inc = (p->cur.type == TOK_DOTDOTEQ);
 		parser_advance(p);
 		ASTNode *rnode = arena_alloc(p->arena, sizeof(ASTNode));
 		rnode->type = NODE_RANGE;
 		rnode->data.range.left = NULL;
-		rnode->data.range.right = parser_unary(p);
+		if (p->cur.type != TOK_RBRACKET && p->cur.type != TOK_RPAREN && p->cur.type != TOK_COMMA &&
+		    !(p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")))
+			rnode->data.range.right = parser_binop_rhs(p, 4, parser_unary(p));
 		rnode->data.range.is_inclusive = is_inc;
 		rnode->data_type = rnode->data.range.right ? rnode->data.range.right->data_type : NULL;
 		return rnode;
@@ -161,7 +183,7 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			tok_prec = 3;
 		if (p->cur.type == TOK_OROR)
 			tok_prec = 2;
-		if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ)
+		if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ || p->cur.type == TOK_DOTDOTPLUS)
 			tok_prec = 3;
 		if (p->cur.type == TOK_PIPE)
 			tok_prec = 4; // bitwise: | < ^ < & < compare (C convention)
@@ -181,7 +203,7 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			tok_prec = 20;
 		if (p->cur.type == TOK_LANGLE || p->cur.type == TOK_RANGLE ||
 			p->cur.type == TOK_ISEQ || p->cur.type == TOK_NOTEQ ||
-			p->cur.type == TOK_LEQ || p->cur.type == TOK_REQ)
+			p->cur.type == TOK_LEQ || p->cur.type == TOK_REQ || p->cur.type == TOK_IN)
 			tok_prec = 5;
 		if (p->cur.type == TOK_RECV && lhs) {
 			// `ch <- v` channel send: the RECV token in operator position
@@ -228,17 +250,19 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 		// the comparison into the RHS of ||.
 		ASTNode *rhs = NULL;
 		if (op == TOK_DOTDOT && (p->cur.type == TOK_RBRACKET || p->cur.type == TOK_RPAREN ||
+								 (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) ||
 								 p->cur.type == TOK_SEMICOLON || p->cur.type == TOK_COMMA)) {
 			rhs = NULL;
 		} else {
 			rhs = parser_binop_rhs(p, tok_prec + 1, parser_unary(p));
 		}
-		if (op == TOK_DOTDOT || op == TOK_DOTDOTEQ) {
+		if (op == TOK_DOTDOT || op == TOK_DOTDOTEQ || op == TOK_DOTDOTPLUS) {
 			ASTNode *rnode = arena_alloc(p->arena, sizeof(ASTNode));
 			rnode->type = NODE_RANGE;
 			rnode->data.range.left = lhs;
 			rnode->data.range.right = rhs;
 			rnode->data.range.is_inclusive = (op == TOK_DOTDOTEQ);
+			rnode->data.range.has_length = (op == TOK_DOTDOTPLUS);
 			rnode->data_type = lhs ? lhs->data_type : (rhs ? rhs->data_type : NULL);
 			lhs = rnode;
 		} else {
@@ -257,6 +281,9 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			bin->data.bin_op.left = lhs;
 			bin->data.bin_op.right = rhs;
 			switch (op) {
+			case TOK_IN:
+				bin->data_type = parser_bool_result_type(p);
+				break;
 			case TOK_LANGLE: case TOK_RANGLE: case TOK_LEQ:
 			case TOK_REQ: case TOK_ISEQ: case TOK_NOTEQ:
 			case TOK_ANDAND: case TOK_OROR: {

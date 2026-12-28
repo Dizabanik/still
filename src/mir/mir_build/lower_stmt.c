@@ -482,6 +482,9 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         });
         break;
     }
+    case NODE_SLICE_SPLIT:
+        lower_slice_split(ctx, n, line);
+        break;
     case NODE_CONST_DECL:
     case NODE_VAR_DECL: {
         if (n->data.var_decl.is_orbit) {
@@ -590,6 +593,13 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         if (target->type == NODE_INDEX && target->data.index.setter_name) {
             lower_index_assignment(ctx, target, n->data.assign.value, line);
             break;
+        }
+        if (target->type == NODE_SLICE_INDEX) {
+            const MirType *rhs = deduce_ast_type(ctx, n->data.assign.value, line);
+            if (!rhs || rhs->kind != MIR_TY_SIMD) {
+                lower_slice_copy_assignment(ctx, target, n->data.assign.value, line);
+                break;
+            }
         }
         if (simd_try_lower_assign(ctx, target, n->data.assign.value, line))
             break;
@@ -928,6 +938,10 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         simd_lower_for(ctx, n, line);
         break;
     case NODE_BATCH: {
+        if (n->data.batch.sequence_kind) {
+            lower_slice_iteration(ctx, n, line);
+            break;
+        }
         ASTNode *col_ast = n->data.batch.collection;
         LocalBind *saved = ctx->binds;
         DeferEntry *saved_d = ctx->defers;

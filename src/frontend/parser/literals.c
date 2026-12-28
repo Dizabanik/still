@@ -73,6 +73,10 @@ ASTNode *parser_struct_literal(Parser *p) {
 		// `..base` spread (IDEAS 1.3): remaining fields copy from `base`.
 		if (p->cur.type == TOK_DOTDOT) {
 			parser_advance(p);
+			if (p->cur.type == TOK_DOT) {
+				item->is_sequence_spread = 1;
+				parser_advance(p);
+			}
 			item->spread_from = parser_expr(p);
 			item->next = NULL;
 			*tail = item;
@@ -125,6 +129,10 @@ ASTNode *parser_struct_literal(Parser *p) {
 
 		if (p->cur.type == TOK_COMMA) {
 			parser_advance(p);
+		} else if (p->cur.type == TOK_SEMICOLON && head == item && !item->field_name) {
+			parser_advance(p);
+			n->data.struct_lit.repeat_count = parser_expr(p);
+			break;
 		} else if (p->cur.type != TOK_RBRACE) {
 			parser_report_error(p, "Expected ',' or '}' in struct literal");
 			break;

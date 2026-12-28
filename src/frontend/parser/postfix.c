@@ -271,8 +271,10 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 			ASTNode *idx = NULL;
 			int is_slice = 0;
 			int is_inclusive = 0;
+			int has_length = 0;
 			ASTNode *start_node = NULL;
 			ASTNode *end_node = NULL;
+			ASTNode *range_value = NULL;
 
 			// SIMD shuffle lambda: v[i => i ^ 1]
 			if (p->cur.type == TOK_IDENTIFIER && lexer_peek(p->lexer).type == TOK_FAT_ARROW) {
@@ -329,7 +331,8 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				is_slice = 1;
 				is_inclusive = (p->cur.type == TOK_DOTDOTEQ);
 				parser_advance(p);
-				if (p->cur.type != TOK_RBRACKET) {
+				if (p->cur.type != TOK_RBRACKET &&
+					!(p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step"))) {
 					end_node = parser_expr(p);
 				}
 			} else {
@@ -426,9 +429,21 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				} else if (idx && idx->type == NODE_RANGE) {
 					is_slice = 1;
 					is_inclusive = idx->data.range.is_inclusive;
+					has_length = idx->data.range.has_length;
 					start_node = idx->data.range.left;
 					end_node = idx->data.range.right;
+				} else if (idx) {
+					Type *index_type = parser_deduce_node_type(p, idx);
+					if (index_type && index_type->is_range) {
+						is_slice = 1;
+						range_value = idx;
+					}
 				}
+			}
+			ASTNode *step_node = NULL;
+			if (is_slice && p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
+				parser_advance(p);
+				step_node = parser_expr(p);
 			}
 			parser_consume(p, TOK_RBRACKET, "Expected ']' after index");
 
@@ -439,33 +454,23 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				sindex->data.slice_index.object = expr;
 				sindex->data.slice_index.start = start_node;
 				sindex->data.slice_index.end = end_node;
+				sindex->data.slice_index.step = step_node;
+				sindex->data.slice_index.range_value = range_value;
 				sindex->data.slice_index.is_inclusive = is_inclusive;
+				sindex->data.slice_index.has_length = has_length;
 
-				Type *elem_t = NULL;
-				if (expr->data_type && (expr->data_type->kind == TYPE_ARRAY ||
-										expr->data_type->kind == TYPE_PTR ||
-										expr->data_type->kind == TYPE_SLICE ||
-										expr->data_type->kind == TYPE_AMP ||
-                     expr->data_type->kind == TYPE_OWNER || expr->data_type->kind == TYPE_REF)) {
-					elem_t = expr->data_type->inner;
-				} else if (expr->type == NODE_VAR_REF) {
-					ASTNode *decl = parser_find_decl(p, expr->data.var_ref.name);
-					if (decl && decl->data_type &&
-						(decl->data_type->kind == TYPE_ARRAY ||
-						 decl->data_type->kind == TYPE_PTR ||
-						 decl->data_type->kind == TYPE_SLICE ||
-						 decl->data_type->kind == TYPE_AMP ||
-                         decl->data_type->kind == TYPE_OWNER || decl->data_type->kind == TYPE_REF)) {
-						elem_t = decl->data_type->inner;
-					}
-				}
+				Type *base = parser_deduce_node_type(p, expr);
+				if (base && (base->kind == TYPE_REF || base->kind == TYPE_AMP) && base->inner)
+					base = base->inner;
+				Type *elem_t = base ? base->inner : NULL;
 				if (!elem_t) {
 					elem_t = arena_alloc(p->arena, sizeof(Type));
 					elem_t->kind = TYPE_I32;
 				}
 				Type *slice_t = arena_alloc(p->arena, sizeof(Type));
-				slice_t->kind = TYPE_SLICE;
+				slice_t->kind = step_node ? TYPE_STRIDE : TYPE_SLICE;
 				slice_t->inner = elem_t;
+				slice_t->is_text = base && base->is_text;
 				sindex->data_type = slice_t;
 				expr = sindex;
 				continue;
@@ -705,6 +710,10 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				} else {
 					arg = parser_expr(p);
 				}
+				if (arg && arg->type == NODE_RANGE && p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
+					parser_advance(p);
+					arg->data.range.step = parser_expr(p);
+				}
 				if (arg && call_arg_mode) arg->arg_mode = call_arg_mode;
 				*tail = arg;
 				if (arg) {
@@ -715,6 +724,90 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					break;
 			}
 			parser_consume(p, TOK_RPAREN, "Expected ')' after arguments");
+
+			if (self_obj && method_name && !is_method_call) {
+				Type *base = parser_deduce_node_type(p, self_obj);
+				if (base && (base->kind == TYPE_REF || base->kind == TYPE_AMP)) base = base->inner;
+				if (base && (base->kind == TYPE_ARRAY || base->kind == TYPE_SLICE) &&
+					(!strcmp(method_name, "find") || !strcmp(method_name, "count") || !strcmp(method_name, "ct_eq"))) {
+					Type *result = arena_alloc(p->arena, sizeof(*result));
+					result->kind = !strcmp(method_name, "count") ? TYPE_U64 : TYPE_BOOL;
+					if (!strcmp(method_name, "find")) {
+						Type *index = arena_alloc(p->arena, sizeof(*index));
+						index->kind = TYPE_I64;
+						result->kind = TYPE_OPTION;
+						result->inner = index;
+					}
+					call->data_type = result;
+					call->data.call.callee = expr;
+					call->data.call.args = head;
+					expr = call;
+					continue;
+				}
+				if (base && (base->kind == TYPE_ARRAY || base->kind == TYPE_SLICE) &&
+					!strcmp(method_name, "split_at")) {
+					if (!head || head->next || head->type == NODE_RANGE) {
+						parser_report_error_code(p, STILL_E_TYPE, "split_at expects one index");
+						return expr;
+					}
+					Type *view = arena_alloc(p->arena, sizeof(*view));
+					view->kind = TYPE_SLICE;
+					view->inner = base->inner;
+					view->is_text = base->is_text;
+					call->type = NODE_SLICE_SPLIT;
+					call->data.slice_split.object = self_obj;
+					call->data.slice_split.index = head;
+					call->data_type = view;
+					expr = call;
+					continue;
+				}
+				if (base && (base->kind == TYPE_ARRAY || base->kind == TYPE_SLICE) &&
+					(!strcmp(method_name, "get") || !strcmp(method_name, "clamp"))) {
+					int clamp = !strcmp(method_name, "clamp");
+					Type *arg_type = head ? parser_deduce_node_type(p, head) : NULL;
+					int reusable = arg_type && arg_type->is_range;
+					if (!head || head->next || (clamp && head->type != NODE_RANGE && !reusable)) {
+						parser_report_error_code(p, STILL_E_TYPE,
+							clamp ? "clamp expects one range" : "get expects one index or range");
+						return expr;
+					}
+					ASTNode *slice = arena_alloc(p->arena, sizeof(*slice));
+					Type *view = arena_alloc(p->arena, sizeof(*view));
+					slice->type = NODE_SLICE_INDEX;
+					slice->line = call->line;
+					slice->data.slice_index.object = self_obj;
+					slice->data.slice_index.clamp_range = clamp;
+					slice->data_type = view;
+					view->kind = TYPE_SLICE;
+					view->inner = base->inner;
+					view->is_text = base->is_text;
+					if (head->type == NODE_RANGE) {
+						slice->data.slice_index.start = head->data.range.left;
+						slice->data.slice_index.end = head->data.range.right;
+						slice->data.slice_index.is_inclusive = head->data.range.is_inclusive;
+						slice->data.slice_index.has_length = head->data.range.has_length;
+						slice->data.slice_index.step = head->data.range.step;
+						if (head->data.range.step) view->kind = TYPE_STRIDE;
+						slice->data.slice_index.get_range = !clamp;
+					} else if (reusable) {
+						slice->data.slice_index.range_value = head;
+						slice->data.slice_index.get_range = !clamp;
+					} else {
+						slice->data.slice_index.start = head;
+						slice->data.slice_index.get_element = 1;
+						view->kind = TYPE_REF;
+						view->is_text = 0;
+					}
+					if (!clamp) {
+						Type *option = arena_alloc(p->arena, sizeof(*option));
+						option->kind = TYPE_OPTION;
+						option->inner = view;
+						slice->data_type = option;
+					}
+					expr = slice;
+					continue;
+				}
+			}
 
 			// Rewrite standard collection calls before specialization, so method
 			// syntax goes through the same intrinsic or verified function path.

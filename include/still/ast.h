@@ -28,6 +28,7 @@ typedef enum {
 	TYPE_PTR,
 	TYPE_AMP,
 	TYPE_SLICE,
+	TYPE_STRIDE,
 	TYPE_CHAN,
 	TYPE_ENUM,
 	TYPE_OWNER,
@@ -81,6 +82,8 @@ typedef struct Type {
 	int borrowed; // compiler-checked, non-escaping pointer to one live value
 	int origin_access; // 0 = unspecified (silent read-only), 2 = mut
 	int is_secret;     // 1 when wrapped in Secret<T>
+	int is_text;       // str spelling of a byte view, for UTF-8 slicing
+	int is_range;      // range spelling of a reusable pair of bounds
 	int is_signed; // 1 for signed integer/float (i8/16/32/64, f32/f64),
 				   // 0 for unsigned integer (u8/16/32/64), bool, char, void,
 				   // and any other kind. Conservatively defaults to 0.
@@ -135,8 +138,19 @@ typedef struct StructInitItem {
 	// `..base` spread: copy remaining fields from this expression. The
 	// item carrying it is ignored as a value source.
 	struct ASTNode *spread_from;
+	int is_sequence_spread;
 	struct StructInitItem *next;
 } StructInitItem;
+
+enum {
+    WKY_ITER_PLAIN,
+    WKY_ITER_ENUMERATE,
+    WKY_ITER_ZIP,
+    WKY_ITER_ZIP_SHORTEST,
+    WKY_ITER_CHUNKS,
+    WKY_ITER_WINDOWS,
+    WKY_ITER_STEPPED_RANGE,
+};
 
 // --- NODES ---
 typedef enum {
@@ -189,6 +203,8 @@ typedef enum {
 	NODE_MATCH_ARM,
 	NODE_RANGE,
 	NODE_SLICE_INDEX,
+	NODE_FROM_END,
+	NODE_SLICE_SPLIT,
 
 	// --- Internal / Lowering ---
 	NODE_STRUCT_LITERAL,
@@ -368,6 +384,7 @@ struct ASTNode {
 			char *name;
 			ASTNode *init;
 			int is_orbit;
+			int is_slice_pattern_rest;
 			int is_const;
 			int is_ghost;
 			int is_local_stack_only;
@@ -388,6 +405,7 @@ struct ASTNode {
 		} assign;
 		struct {
 			StructInitItem *items;
+			ASTNode *repeat_count;
 		} struct_lit;
 		struct {
 			int op;
@@ -473,11 +491,15 @@ struct ASTNode {
 		} case_stmt;
 		struct {
 			char *iterator_var;
+			char *second_var;
 			int iter_mode;       // 0 = read/copy, 2 = mut, 3 = take
 			int coll_mode;       // 0 = read/copy, 2 = mut, 3 = take
 			int is_parallel;     // 1 for `par for (i in lo..hi)`
+			int sequence_kind;
 			Type *iter_type;     // optional explicit element type
 			ASTNode *collection;
+			ASTNode *second_collection;
+			ASTNode *parameter;
 			ASTNode *body;
 		} batch;
 		struct {
@@ -552,7 +574,9 @@ struct ASTNode {
 		struct {
 			ASTNode *left;
 			ASTNode *right;
+			ASTNode *step;
 			int is_inclusive; // 1 for ..=, 0 for ..
+			int has_length;
 		} range;
 		struct {
 			ASTNode *target;
@@ -563,14 +587,25 @@ struct ASTNode {
 			char *variant_name;
 			ASTNode *bindings;
 			int is_else;
+			int is_slice_pattern;
+			unsigned slice_fixed_count;
+			int slice_has_rest;
 			ASTNode *body;
 		} match_arm;
 		struct {
 			ASTNode *object;
 			ASTNode *start;
 			ASTNode *end;
+			ASTNode *step;
+			ASTNode *range_value;
 			int is_inclusive;
+			int has_length;
+			int get_range, get_element, clamp_range;
 		} slice_index;
+		struct {
+			ASTNode *object, *index;
+			ASTNode *left, *right;
+		} slice_split;
 		struct {
 			ASTNode *stmt;
 		} errdefer;

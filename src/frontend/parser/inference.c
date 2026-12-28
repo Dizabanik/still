@@ -312,7 +312,7 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 				if (!ot->inner) break;
 				ot = ot->inner;
 			}
-			if ((ot->kind == TYPE_SLICE || ot->kind == TYPE_ARRAY || ot->kind == TYPE_VEC) &&
+			if ((ot->kind == TYPE_SLICE || ot->kind == TYPE_STRIDE || ot->kind == TYPE_ARRAY || ot->kind == TYPE_VEC) &&
 				n->data.member_access.member &&
 				strcmp(n->data.member_access.member, "len") == 0) {
 				Type *t = arena_alloc(p->arena, sizeof(Type));

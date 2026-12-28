@@ -1,5 +1,71 @@
 #include "mir_origins_internal.h"
 
+static int local_slice_constant(const MirFunc *fn, const MirBlock *block, uint32_t before,
+                               const MirPath *path, int64_t *value) {
+    if (path->proj_count || path->root_local >= fn->local_count || !fn->locals[path->root_local].is_temp)
+        return 0;
+    while (before) {
+        const MirInst *inst = &block->insts[--before];
+        if (inst->has_dst_path && inst->dst_path.root_local == path->root_local) return 0;
+        if (inst->dst_local != path->root_local) continue;
+        if (inst->op != MIR_OP_CONST_INT || inst->int_imm < 0) return 0;
+        *value = inst->int_imm;
+        return 1;
+    }
+    return 0;
+}
+
+static MirPath slice_origin_path(Arena *arena, const MirModule *m, const MirFunc *fn,
+                                 const MirBlock *block, uint32_t pos) {
+    const MirInst *inst = &block->insts[pos];
+    MirPath path = inst->src_path;
+    unsigned flags = (unsigned)inst->int_imm;
+    if (flags & MIR_SLICE_CLAMP) return path;
+    const MirType *base = mir_resolve_path_type(m, fn, &path);
+    if (!base || (base->kind != MIR_TY_ARRAY && base->kind != MIR_TY_VIEW_SLICE && base->kind != MIR_TY_VEC))
+        return path;
+    int64_t lo = 0, hi = 0;
+    if ((flags & MIR_SLICE_START) && !local_slice_constant(fn, block, pos, &inst->src2_path, &lo))
+        return path;
+    int from_end = flags & (MIR_SLICE_START_FROM_END | MIR_SLICE_END_FROM_END);
+    if (from_end && (base->kind != MIR_TY_ARRAY || base->array_len > INT64_MAX)) return path;
+    if (flags & MIR_SLICE_START_FROM_END) lo = (int64_t)base->array_len - lo;
+    if (flags & MIR_SLICE_END) {
+        if (!inst->arg_count || !local_slice_constant(fn, block, pos, &inst->args[0].path, &hi))
+            return path;
+        if (flags & MIR_SLICE_END_FROM_END) hi = (int64_t)base->array_len - hi;
+        if ((flags & MIR_SLICE_COUNT) && __builtin_add_overflow(lo, hi, &hi)) return path;
+        if ((flags & MIR_SLICE_INCLUSIVE) && __builtin_add_overflow(hi, (int64_t)1, &hi)) return path;
+    } else {
+        if (base->kind != MIR_TY_ARRAY || base->array_len > INT64_MAX) return path;
+        hi = (int64_t)base->array_len;
+    }
+    return lo >= 0 && hi >= lo ? mir_path_range(arena, path, lo, hi) : path;
+}
+
+static int edit_reaches_caller_storage(const MirFunc *fn, const OrigEnv *env,
+                                       uint32_t root, unsigned char *seen) {
+    if (root >= fn->local_count || seen[root]) return 0;
+    seen[root] = 1;
+    const MirLocal *local = &fn->locals[root];
+    if (local->is_global || (local->is_param && local->param_mode != MIR_MODE_TAKE)) return 1;
+    const MirOriginSet *refs = &env->ref_origin[root];
+    for (uint32_t i = 0; i < refs->count; ++i) {
+        if (edit_reaches_caller_storage(fn, env, refs->items[i].root_local, seen)) return 1;
+    }
+    return 0;
+}
+
+static void check_pure_edit(Arena *arena, const MirFunc *fn, const OrigEnv *env,
+                            uint32_t root, uint32_t line, MirDiagList *diags) {
+    if (!fn->is_pure || fn->assurance.is_boundary) return;
+    unsigned char *seen = arena_alloc(arena, fn->local_count);
+    memset(seen, 0, fn->local_count);
+    if (edit_reaches_caller_storage(fn, env, root, seen))
+        mir_diag_add(diags, MIR_ERR_HYGIENE, line, fn->name,
+                     "`pure` function may perform an externally visible write through a parameter or global", NULL);
+}
+
 void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                                   const MirBlock *blk, OrigEnv *env,
                                   const unsigned char *block_live_out, uint32_t bytes,
@@ -29,6 +95,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             check_cleanup_global_loans(arena, m, fn, in, env, la, diags);
         switch (in->op) {
         case MIR_OP_NOP:
+        case MIR_OP_RANGE_GUARD:
         case MIR_OP_FINISH_STRUCT:
         case MIR_OP_COUNT:
         case MIR_OP_CONST_INT:
@@ -77,15 +144,17 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_SUBVIEW:
         case MIR_OP_SLICE_SUB:
             if (in->has_src_path && in->dst_local != MIR_NO_LOCAL) {
+                MirPath origin_path = in->op == MIR_OP_SLICE_SUB
+                    ? slice_origin_path(arena, m, fn, blk, ii) : in->src_path;
                 MirOriginAccess acc = (in->op == MIR_OP_LOAN_MUT) ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ;
-                if (in->op == MIR_OP_SUBVIEW && fn->locals[in->dst_local].type &&
+                if ((in->op == MIR_OP_SUBVIEW || in->op == MIR_OP_SLICE_SUB) && fn->locals[in->dst_local].type &&
                     fn->locals[in->dst_local].type->access == MIR_ORIGIN_MUT &&
                     fn->locals[in->dst_local].type->kind != MIR_TY_STRUCT) {
                     acc = MIR_ORIGIN_MUT;
                 }
                 if (emit_diags) {
                     check_not_suspended(fn, env, in->src_path.root_local, in->dst_local, in->line, in->col, diags);
-                    check_lock_conflict(fn, env, la, &in->src_path, acc == MIR_ORIGIN_MUT,
+                    check_lock_conflict(fn, env, la, &origin_path, acc == MIR_ORIGIN_MUT,
                                         in->dst_local, in->line, in->col, diags);
                 }
                 /* Two-slot setup:
@@ -98,7 +167,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     MirOrigin self_o = {
                         .root_local = in->src_path.root_local,
                         .access = MIR_ORIGIN_MUT,
-                        .path = mir_path_clone(arena, &in->src_path)
+                        .path = origin_path
                     };
                     mir_origin_set_add(arena, &new_ref, self_o);
                     /* Propagate element origins from src, keeping mut link alive! */
@@ -113,6 +182,9 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                         for (uint32_t k = 0; k < carried.count; ++k) {
                             MirOrigin co = carried.items[k];
                             co.access = MIR_ORIGIN_READ;
+                            if (in->op == MIR_OP_SLICE_SUB && co.root_local == in->src_path.root_local &&
+                                !co.path.proj_count && !co.is_alloc_origin)
+                                co.path = origin_path;
                             mir_origin_set_add(arena, &new_ref, co);
                         }
                     }
@@ -122,12 +194,15 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     const MirType *dst = fn->locals[in->dst_local].type;
                     int option_payload = in->op == MIR_OP_LOAN_READ && dst && dst->kind == MIR_TY_OPTION &&
                         source && source->kind == MIR_TY_OPTION;
-                    if (option_payload || !carried.count || (!env->ref_origin[root].count &&
+                    int from_mut_view = in->op == MIR_OP_SLICE_SUB && source &&
+                        (source->kind == MIR_TY_VIEW_SLICE || source->kind == MIR_TY_VIEW_REF) &&
+                        source->access == MIR_ORIGIN_MUT;
+                    if (option_payload || from_mut_view || !carried.count || (!env->ref_origin[root].count &&
                         ((base && base->kind == MIR_TY_VEC) || (source && source->kind == MIR_TY_VEC)))) {
                         MirOrigin o = {
                             .root_local = in->src_path.root_local,
                             .access = MIR_ORIGIN_READ,
-                            .path = mir_path_clone(arena, &in->src_path)
+                            .path = origin_path
                         };
                         mir_origin_set_add(arena, &new_ref, o);
                     }
@@ -137,6 +212,71 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 env->loan_line[in->dst_local] = in->line;
                 env->loan_col[in->dst_local] = in->col;
                 env->ended_loans[in->dst_local] = 0;
+            }
+            break;
+
+        case MIR_OP_SLICE_SPLIT:
+            if (in->has_src_path && in->has_dst_path && in->dst_local < lc && in->dst_path.root_local < lc) {
+                uint32_t root = in->src_path.root_local;
+                MirOriginAccess access = fn->locals[in->dst_local].type->access;
+                if (emit_diags) {
+                    check_not_suspended(fn, env, root, in->dst_local, in->line, in->col, diags);
+                    check_lock_conflict(fn, env, la, &in->src_path, access == MIR_ORIGIN_MUT,
+                                        in->dst_local, in->line, in->col, diags);
+                }
+                MirOriginSet origins;
+                mir_origin_set_init(&origins);
+                if (access == MIR_ORIGIN_READ) collect_combined_origins(arena, env, root, &origins);
+                if (!origins.count || access == MIR_ORIGIN_MUT)
+                    mir_origin_set_add(arena, &origins, (MirOrigin){
+                        .root_local = root, .path = in->src_path, .access = access
+                    });
+                uint32_t results[] = {in->dst_local, in->dst_path.root_local};
+                for (uint32_t i = 0; i < 2; ++i) {
+                    uint32_t local = results[i];
+                    env->ref_origin[local] = origins;
+                    mir_origin_set_init(&env->elem_origin[local]);
+                    mir_origin_set_union(arena, &env->elem_origin[local], &env->elem_origin[root]);
+                    env->loan_line[local] = in->line;
+                    env->loan_col[local] = in->col;
+                    env->ended_loans[local] = 0;
+                }
+            }
+            break;
+
+        case MIR_OP_SLICE_COMPARE:
+        case MIR_OP_SLICE_QUERY:
+            if (emit_diags) {
+                check_lock_conflict(fn, env, la, &in->src_path, 0, MIR_NO_LOCAL, in->line, in->col, diags);
+                check_lock_conflict(fn, env, la, &in->src2_path, 0, MIR_NO_LOCAL, in->line, in->col, diags);
+            }
+            if (in->dst_local < lc) {
+                mir_origin_set_init(&env->ref_origin[in->dst_local]);
+                mir_origin_set_init(&env->elem_origin[in->dst_local]);
+            }
+            break;
+
+        case MIR_OP_SLICE_COPY:
+        case MIR_OP_SLICE_FILL:
+        case MIR_OP_SLICE_SORT:
+            if (emit_diags && in->has_dst_path) {
+                MirPath target = in->dst_path;
+                OrigEnv writable = *env;
+                if (in->arg_count && ii && blk->insts[ii - 1].op == MIR_OP_SLICE_SUB) {
+                    target = slice_origin_path(arena, m, fn, blk, ii - 1);
+                    writable.ended_loans = arena_alloc(arena, lc ? lc : 1);
+                    memcpy(writable.ended_loans, env->ended_loans, lc);
+                    writable.ended_loans[in->dst_path.root_local] = 1;
+                    if (fn->locals[in->src_path.root_local].is_temp) {
+                        /* Range assignment consumes its temporary source as part of the same copy. */
+                        writable.ended_loans[in->src_path.root_local] = 1;
+                    }
+                }
+                check_pure_edit(arena, fn, env, target.root_local, in->line, diags);
+                check_not_suspended(fn, env, target.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
+                check_lock_conflict(fn, &writable, la, &target, 1, MIR_NO_LOCAL, in->line, in->col, diags);
+                if (in->has_src_path)
+                    check_lock_conflict(fn, env, la, &in->src_path, 0, MIR_NO_LOCAL, in->line, in->col, diags);
             }
             break;
 
@@ -204,6 +344,11 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_REINIT:
         case MIR_OP_STORE:
             if (in->has_dst_path && emit_diags) {
+                uint32_t root = in->dst_path.root_local;
+                const MirLocal *target = &fn->locals[root];
+                if (in->dst_path.proj_count && !target->is_param && target->type &&
+                    (target->type->kind == MIR_TY_VIEW_SLICE || target->type->kind == MIR_TY_STRIDE))
+                    check_pure_edit(arena, fn, env, root, in->line, diags);
                 check_not_suspended(fn, env, in->dst_path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
                 check_lock_conflict_ex(fn, env, la, &in->dst_path, 1,
                                        in->op == MIR_OP_REINIT && in->dst_path.proj_count == 0,
@@ -260,6 +405,25 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             if (in->has_src_path && in->src_path.proj_count == 0) {
                 mir_origin_set_init(&env->ref_origin[in->src_path.root_local]);
                 mir_origin_set_init(&env->elem_origin[in->src_path.root_local]);
+            }
+            break;
+
+        case MIR_OP_VEC_EDIT:
+            if (in->has_dst_path && emit_diags) {
+                uint32_t root = in->dst_path.root_local;
+                check_pure_edit(arena, fn, env, root, in->line, diags);
+                check_not_suspended(fn, env, root, MIR_NO_LOCAL, in->line, in->col, diags);
+                check_lock_conflict(fn, env, la, &in->dst_path, 1, MIR_NO_LOCAL, in->line, in->col, diags);
+                if (in->has_src_path) {
+                    MirOriginSet source;
+                    collect_combined_origins(arena, env, in->src_path.root_local, &source);
+                    int aliases = paths_syntactically_overlap(&in->dst_path, &in->src_path);
+                    for (uint32_t j = 0; j < source.count; ++j)
+                        aliases |= paths_syntactically_overlap(&in->dst_path, &source.items[j].path);
+                    if (aliases)
+                        mir_diag_add(diags, MIR_ERR_ORIGIN_LOCK, in->line, fn->name,
+                                     "vec edit source borrows from its destination", NULL);
+                }
             }
             break;
 
@@ -671,6 +835,13 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_SIMD_REDUCE:
         case MIR_OP_SIMD_UNZIP:
         case MIR_OP_SIMD_TARGET_INTRIN:
+            if (emit_diags && in->has_dst_path &&
+                (in->op == MIR_OP_SIMD_STORE || in->op == MIR_OP_SIMD_MASKED_STORE || in->op == MIR_OP_SIMD_SCATTER))
+                check_lock_conflict(fn, env, la, &in->dst_path, 1, MIR_NO_LOCAL, in->line, in->col, diags);
+            if (emit_diags && in->has_src_path &&
+                (in->op == MIR_OP_SIMD_LOAD || in->op == MIR_OP_SIMD_MASKED_LOAD ||
+                 in->op == MIR_OP_SIMD_GATHER || in->op == MIR_OP_SIMD_UNZIP))
+                check_lock_conflict(fn, env, la, &in->src_path, 0, MIR_NO_LOCAL, in->line, in->col, diags);
             if (in->dst_local != MIR_NO_LOCAL) {
                 mir_origin_set_init(&env->ref_origin[in->dst_local]);
                 mir_origin_set_init(&env->elem_origin[in->dst_local]);

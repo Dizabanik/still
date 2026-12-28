@@ -52,6 +52,16 @@ def test_parallel_isolated_outputs(still, work):
     assert any(s["name"] == "Pt" and s["c_layout"] for s in iface["public_structs"]), iface
     assert any(e["name"] == "Mode" and e["variants"] == ["Fast", "Exact"] for e in iface["public_enums"]), iface
 
+    def build_default(index):
+        executable = work / f"default-{index}"
+        tag, expected = ("a", b"17\n") if index % 2 == 0 else ("b", b"42\n")
+        run([still, f"{tag}.wky", "-o", executable], work)
+        assert run([executable], work).stdout == expected
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(build_default, range(12)))
+    assert (work / "output.o").is_file()
+
 
 def test_shared_runtime_identity(still, build_dir, cc, work):
     runtime_lib = build_dir / "libwky_runtime.a"

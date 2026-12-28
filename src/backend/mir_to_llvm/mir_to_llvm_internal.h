@@ -120,6 +120,7 @@ void synthesize_std_helpers(MirCodegen *cg);
 uint64_t type_byte_size(MirCodegen *cg, LLVMTypeRef ty);
 LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t);
 LLVMTypeRef wky_cg_slice_type(MirCodegen *cg);
+LLVMTypeRef wky_cg_stride_type(MirCodegen *cg);
 MirStructLayout *wky_cg_struct_layout(MirCodegen *cg, const char *name);
 uint64_t wky_cg_type_align(MirCodegen *cg, const MirType *t);
 uint64_t wky_cg_type_size(MirCodegen *cg, const MirType *t);

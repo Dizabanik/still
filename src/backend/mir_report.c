@@ -236,7 +236,7 @@ int wky_mir_report_write(MirCodegen *cg, MirOptSnapshot *before, const char *pip
     struct stat rst;
     int rexists = !stat(rpath, &rst);
     const char *checks[] = {
-        cg->opts->source_file, cg->opts->bc_path, cg->opts->ir_path, cg->opts->obj_path,
+        cg->opts->source_file, cg->opts->bc_path, cg->opts->ir_path, cg->opts->obj_path, cg->opts->published_obj_path,
         cg->opts->executable_path, cg->opts->c_header_path, cg->opts->deps_path, cg->opts->interface_path
     };
     for (size_t i = 0; i < sizeof(checks) / sizeof(*checks); ++i)

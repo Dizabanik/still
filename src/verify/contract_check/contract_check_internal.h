@@ -28,6 +28,8 @@ typedef struct {
     int valid;
     int is_smt_arr;
     int is_slice_len;
+    int is_checked_view;
+    const char *checked_view_len;
 } SymVal;
 typedef struct {
     const char *pc;
@@ -127,6 +129,7 @@ typedef struct {
     int is_canon_total_ok; /* 1 if LOOP_ANNOTATED is also canonical counted */
     unsigned char *in_loop;   /* [block_count] */
     unsigned char *mod_locals;/* [local_count] */
+    int writes_borrowed_range;
     /* For LOOP_ANNOTATED: */
     const char *inv_expr;
     const char *dec_expr;
@@ -339,6 +342,7 @@ void record_contract_diag(Arena *arena, WkyContractDiag *diag_out,
                                  const char *kind, const char *expr,
                                  const char *ce, const char *hint);
 void record_inst_mod_locals(const MirFunc *fn, const MirInst *in, unsigned char *mod);
+int inst_may_write_borrowed_range(const MirModule *mod, const MirFunc *fn, const MirInst *in);
 const char *resolve_sym_idx64(Arena *arena, uint32_t lc, const SymVal *state,
                                      const MirSymExpr *ix);
 WkyContractStatus run_obligations_z3(Arena *arena,

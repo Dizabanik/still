@@ -120,7 +120,7 @@ pub fn result<string, text_err> utf8_from_bytes(str raw) {
     return string.from_str(raw);
 }
 
-pub fn result<string, text_err> utf8_from_buf(str raw, i64 n) {
+pub fn result<string, text_err> utf8_from_buf([]u8 raw, i64 n) {
     if (n < 0 || n > raw.len) { return err(text_err.out_of_range); }
     return utf8_from_bytes(raw[0..n]);
 }
@@ -253,7 +253,7 @@ pub fn result<i64, text_err> utf8_concat_into(mut []u8 dst, []u8 a, []u8 b) {
     return ok((i64)(a.len + b.len));
 }
 
-fn i64 text_find_from(str text, str needle, i64 start) {
+fn i64 text_find_from([]u8 text, []u8 needle, i64 start) {
     if (needle.len > text.len - start) { return -1; }
     if (needle.len == 0) { return start; }
     i64 last = text.len - needle.len;

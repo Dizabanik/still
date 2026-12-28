@@ -127,12 +127,14 @@ int check_path_bounds(const MirModule *m, const MirFunc *fn, const MirPath *p, u
             ty = ty->inner;
         } else if (pr->kind == MIR_PROJ_INDEX) {
             if (ty->kind == MIR_TY_VIEW_REF && ty->inner) ty = ty->inner;
-            if (ty->kind == MIR_TY_ARRAY && pr->index_expr.kind == MIR_SYM_CONST) {
+            if ((ty->kind == MIR_TY_ARRAY || ty->kind == MIR_TY_SIMD) && pr->index_expr.kind == MIR_SYM_CONST) {
                 if (pr->index_expr.value < 0 || (uint64_t)pr->index_expr.value >= ty->array_len) {
                     char msg[256];
                     snprintf(msg, sizeof(msg),
-                             "constant array index %lld out of bounds for fixed array of length %llu",
-                             (long long)pr->index_expr.value, (unsigned long long)ty->array_len);
+                             "constant %s index %lld out of bounds for %s of length %llu",
+                             ty->kind == MIR_TY_ARRAY ? "array" : "SIMD lane",
+                             (long long)pr->index_expr.value, ty->kind == MIR_TY_ARRAY ? "fixed array" : "vector",
+                             (unsigned long long)ty->array_len);
                     mir_diag_add(diags, MIR_ERR_HYGIENE, line, fn->name, msg,
                                  "array index must satisfy 0 <= index < length");
                     return 0;
@@ -237,7 +239,8 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
-                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE)
+                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+                 (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN))
                 e |= WKY_EFF_ALLOC;
             else if (in->op == MIR_OP_SEND || in->op == MIR_OP_LOCK_ACQUIRE ||
                      in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_ATOMIC_LOAD ||
@@ -302,6 +305,7 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_VEC_RESERVE && in->dst_local == MIR_NO_LOCAL) return 1;
             if (in->op == MIR_OP_VEC_PUSH) return 1;
+            if (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN) return 1;
             if (in->op == MIR_OP_ALLOC) {
                 int is_try = in->callee_name &&
                     (!strcmp(in->callee_name, "try_own") || !strcmp(in->callee_name, "try_heap"));
@@ -754,6 +758,7 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK: return 8;
     case MIR_TY_VIEW_SLICE: return 16;
+    case MIR_TY_STRIDE: return 24;
     case MIR_TY_VEC: return 24;
     case MIR_TY_ARRAY: {
         uint64_t elem_bytes = mir_type_est_bytes(m, t->inner, depth + 1);
@@ -776,7 +781,7 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
 void check_nominal_value_type(const MirFunc *fn, const MirType *dst, const MirType *src,
                                      uint32_t line, MirDiagList *diags) {
     if (!dst || !src || mir_types_equal(dst, src)) return;
-    if (dst->kind == MIR_TY_ARRAY) {
+    if (dst->kind == MIR_TY_ARRAY || src->kind == MIR_TY_ARRAY) {
         mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name,
                      "fixed array length and element type must match", NULL);
         return;
@@ -786,7 +791,15 @@ void check_nominal_value_type(const MirFunc *fn, const MirType *dst, const MirTy
                      "container type and element type must match", NULL);
         return;
     }
-    if (dst->kind != src->kind) return;
+    if (dst->kind != src->kind) {
+        if (mir_type_is_scalar(dst) && mir_type_is_scalar(src) &&
+            dst->kind != MIR_TY_ENUM && src->kind != MIR_TY_ENUM) return;
+        char message[160];
+        snprintf(message, sizeof(message), "cannot implicitly convert %s to %s",
+                 mir_type_kind_name(src->kind), mir_type_kind_name(dst->kind));
+        mir_diag_add(diags, MIR_ERR_STRUCTURAL, line, fn->name, message, NULL);
+        return;
+    }
     if (dst->kind == MIR_TY_OPTION || dst->kind == MIR_TY_RESULT) {
         check_nominal_value_type(fn, dst->inner, src->inner, line, diags);
         if (dst->kind == MIR_TY_RESULT)
@@ -800,7 +813,7 @@ void check_nominal_value_type(const MirFunc *fn, const MirType *dst, const MirTy
 }
 
 int is_borrow_type(const MirType *type) {
-    return type && (type->kind == MIR_TY_VIEW_REF || type->kind == MIR_TY_VIEW_SLICE);
+    return type && (type->kind == MIR_TY_VIEW_REF || type->kind == MIR_TY_VIEW_SLICE || type->kind == MIR_TY_STRIDE);
 }
 
 int path_crosses_readonly_view(const MirModule *m, const MirFunc *fn, const MirPath *path) {

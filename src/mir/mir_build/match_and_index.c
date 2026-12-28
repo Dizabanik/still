@@ -1,11 +1,163 @@
 #include "mir_build_internal.h"
 
+static int slice_pattern_coverage(BuildCtx *ctx, ASTNode *arms, const MirType *type, uint32_t line) {
+    unsigned char exact[129] = {0};
+    unsigned tail = 129;
+    for (ASTNode *arm = arms; arm; arm = arm->next) {
+        if (arm->data.match_arm.is_else) {
+            tail = 0;
+        } else if (arm->data.match_arm.is_slice_pattern) {
+            unsigned count = arm->data.match_arm.slice_fixed_count;
+            if (arm->data.match_arm.slice_has_rest) {
+                if (count < tail) tail = count;
+            } else {
+                exact[count] = 1;
+            }
+        } else {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "slice match needs bracket patterns or a wildcard");
+            return 0;
+        }
+    }
+    if (type->kind == MIR_TY_ARRAY) {
+        if (type->array_len >= tail && tail <= 128) return 1;
+        if (type->array_len < 129 && exact[type->array_len]) return 1;
+    } else if (tail <= 128) {
+        unsigned count = 0;
+        while (count < tail && exact[count]) ++count;
+        if (count == tail) return 1;
+    }
+    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                           "non-exhaustive slice match: cover every possible length");
+    return 0;
+}
+
+static uint32_t pattern_number(BuildCtx *ctx, int64_t number, uint32_t line) {
+    uint32_t value = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_CONST_INT, .line = line, .dst_local = value, .int_imm = number
+    });
+    return value;
+}
+
+static void bind_slice_pattern(BuildCtx *ctx, ASTNode *arm, uint32_t target, uint32_t length, uint32_t line) {
+    MirType *source = ctx->fn->locals[target].type;
+    unsigned position = 0, fixed = arm->data.match_arm.slice_fixed_count;
+    int after_rest = 0;
+    for (ASTNode *binding = arm->data.match_arm.bindings; binding; binding = binding->next) {
+        const char *name = binding->data.var_decl.name;
+        int rest = binding->data.var_decl.is_slice_pattern_rest;
+        if (!strcmp(name, "_")) {
+            position += !rest;
+            after_rest |= rest;
+            continue;
+        }
+        MirType *type = rest ? mir_type_view_slice(ctx->mod, MIR_ORIGIN_READ, source->inner) : source->inner;
+        uint32_t value = mir_add_local(ctx->mod, ctx->fn, name, type, 0, MIR_MODE_COPY, (int)line);
+        if (rest) {
+            uint32_t suffix = pattern_number(ctx, fixed - position, line);
+            uint32_t begin = pattern_number(ctx, position, line);
+            uint32_t end = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_WRAP_BINOP, .sub_op = MIR_BIN_SUB, .line = line, .dst_local = end,
+                .has_src_path = 1, .src_path = mir_path_local(length),
+                .has_src2_path = 1, .src2_path = mir_path_local(suffix)
+            });
+            MirCallArg *bound = arena_alloc(ctx->arena, sizeof(*bound));
+            *bound = (MirCallArg){.mode = MIR_MODE_COPY, .path = mir_path_local(end)};
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_SLICE_SUB, .line = line, .dst_local = value,
+                .has_src_path = 1, .src_path = mir_path_local(target),
+                .has_src2_path = 1, .src2_path = mir_path_local(begin),
+                .args = bound, .arg_count = 1, .int_imm = MIR_SLICE_START | MIR_SLICE_END
+            });
+            after_rest = 1;
+        } else {
+            MirSymExpr index = after_rest ? mir_sym_affine(length, 1, -(int64_t)(fixed - position))
+                                         : mir_sym_const(position);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = mir_type_is_view(ctx->mod, type) ? MIR_OP_SUBVIEW : MIR_OP_LOAD,
+                .line = line, .dst_local = value, .has_src_path = 1,
+                .src_path = mir_path_index(ctx->arena, mir_path_local(target), index)
+            });
+            ++position;
+        }
+        bind_local(ctx, name, value);
+    }
+}
+
+static uint32_t lower_slice_match(BuildCtx *ctx, ASTNode *n, uint32_t target, MirType *expected,
+                                  int want_value, uint32_t line) {
+    MirType *type = ctx->fn->locals[target].type;
+    ASTNode *arms = n->data.match_stmt.arms;
+    if (!slice_pattern_coverage(ctx, arms, type, line)) return MIR_NO_LOCAL;
+    MirType *result_type = expected ? expected : n->data_type ? lower_type(ctx, n->data_type, line)
+        : mir_type_prim(ctx->mod, MIR_TY_I32);
+    uint32_t result = want_value && result_type->kind != MIR_TY_VOID ? new_temp(ctx, result_type, line) : MIR_NO_LOCAL;
+    uint32_t length = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_SLICE_LEN, .line = line, .dst_local = length,
+        .has_src_path = 1, .src_path = mir_path_local(target)
+    });
+    uint32_t merge = mir_add_block(ctx->mod, ctx->fn, "slice_match_merge");
+    for (ASTNode *arm = arms; arm; arm = arm->next) {
+        unsigned count = arm->data.match_arm.slice_fixed_count;
+        int rest = arm->data.match_arm.slice_has_rest, fallback = arm->data.match_arm.is_else;
+        if (!fallback && type->kind == MIR_TY_ARRAY &&
+            (rest ? type->array_len < count : type->array_len != count)) continue;
+        uint32_t next = mir_add_block(ctx->mod, ctx->fn, "slice_match_next");
+        if (!fallback) {
+            uint32_t size = pattern_number(ctx, count, line);
+            uint32_t condition = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CMP, .sub_op = rest ? MIR_CMP_GE : MIR_CMP_EQ, .line = line, .dst_local = condition,
+                .has_src_path = 1, .src_path = mir_path_local(length),
+                .has_src2_path = 1, .src2_path = mir_path_local(size)
+            });
+            uint32_t body = mir_add_block(ctx->mod, ctx->fn, "slice_match_arm");
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                .kind = MIR_TERM_COND_BR, .line = line, .cond_local = condition, .target = body, .else_target = next
+            };
+            ctx->cur_bb = body;
+        }
+
+        LocalBind *saved = ctx->binds;
+        uint32_t depth = ++ctx->scope_depth;
+        bind_slice_pattern(ctx, arm, target, length, line);
+        ASTNode *body = arm->data.match_arm.body;
+        if (result != MIR_NO_LOCAL && body && body->type != NODE_BLOCK) {
+            uint32_t value = lower_expr_as(ctx, body, result_type);
+            if (value != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_dst_path = 1, .dst_path = mir_path_local(result), .has_dst_overwrite = 1,
+                    .has_src_path = 1, .src_path = mir_path_local(value)
+                });
+        } else {
+            lower_stmt(ctx, body);
+        }
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            emit_scope_drops_down_to(ctx, depth, line);
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){.kind = MIR_TERM_BR, .line = line, .target = merge};
+        }
+        ctx->scope_depth--;
+        ctx->binds = saved;
+        ctx->cur_bb = next;
+        if (fallback) break;
+    }
+    ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){.kind = MIR_TERM_UNREACHABLE, .line = line};
+    ctx->cur_bb = merge;
+    return result;
+}
+
 /* Real `match` lowering for BOTH statements and expressions (MirEnum, Option, Result). */
 uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int want_value) {
     uint32_t line = resolve_src_line(n->line);
     uint32_t tgt = lower_expr(ctx, n->data.match_stmt.target);
     if (tgt == MIR_NO_LOCAL) return MIR_NO_LOCAL;
     MirType *tgt_ty = ctx->fn->locals[tgt].type;
+    if (tgt_ty && (tgt_ty->kind == MIR_TY_ARRAY || tgt_ty->kind == MIR_TY_VIEW_SLICE))
+        return lower_slice_match(ctx, n, tgt, expected_ty, want_value, line);
 
     int is_opt = (tgt_ty && tgt_ty->kind == MIR_TY_OPTION);
     int is_res = (tgt_ty && tgt_ty->kind == MIR_TY_RESULT);

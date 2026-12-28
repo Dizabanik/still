@@ -1212,9 +1212,11 @@ int main(int argc, char **argv) {
 
 	char temp_dir_buf[PATH_MAX] = "";
 	const char *temp_obj_path = NULL;
-	const char *obj_for_compiler = final_object;
+	/* A link must read the object from this invocation even when several
+	 * builds publish the legacy output.o in the same working directory. */
+	const char *obj_for_compiler = link_exe && !emit_obj ? NULL : final_object;
 	if (!check_only && !obj_for_compiler && link_exe) {
-		const char *tmp_base = getenv("TMPDIR");
+		const char *tmp_base = final_object ? "." : getenv("TMPDIR");
 		if (!tmp_base || !*tmp_base) tmp_base = "/tmp";
 		int created = 0;
 		for (unsigned attempt = 0; attempt < 64; ++attempt) {
@@ -1249,6 +1251,7 @@ int main(int argc, char **argv) {
 		.ir_path = check_only ? NULL : ir_out,
 		.bc_path = check_only ? NULL : bc_out,
 		.obj_path = check_only ? NULL : obj_for_compiler,
+		.published_obj_path = temp_obj_path ? final_object : NULL,
 		.c_header_path = check_only ? NULL : c_header,
 		.interface_path = check_only ? NULL : emit_interface,
 		.opt_report_path = check_only ? NULL : optimization_report,
@@ -1487,6 +1490,10 @@ int main(int argc, char **argv) {
         link_object(link_obj,out_name,enable_lto,pgo_gen!=NULL,target_triple,
                     link_inputs,link_input_count,eff_flags,eff_flag_count,link_cxx,shared);
 	if (temp_obj_path) {
+		if (!rc && final_object && rename(temp_obj_path, final_object) != 0) {
+			fprintf(stderr, "still: cannot publish object '%s': %s\n", final_object, strerror(errno));
+			rc = 2;
+		}
 		unlink(temp_obj_path);
 		rmdir(temp_dir_buf);
 	}

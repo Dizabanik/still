@@ -1,5 +1,352 @@
 #include "mir_to_llvm_internal.h"
 
+static LLVMValueRef clamp_slice_bound(MirCodegen *cg, LLVMValueRef value, LLVMValueRef length, int unsigned_value) {
+    LLVMValueRef zero = LLVMConstNull(cg->i64_ty);
+    LLVMValueRef low = unsigned_value ? LLVMConstNull(cg->i1_ty) :
+        LLVMBuildICmp(cg->builder, LLVMIntSLT, value, zero, "clamp_low");
+    LLVMValueRef high = LLVMBuildICmp(cg->builder, unsigned_value ? LLVMIntUGT : LLVMIntSGT, value, length, "clamp_high");
+    return LLVMBuildSelect(cg->builder, low, zero,
+        LLVMBuildSelect(cg->builder, high, length, value, "clamp_max"), "clamp_min");
+}
+
+static LLVMValueRef slice_utf8_continuation(MirCodegen *cg, LLVMValueRef base, LLVMValueRef size,
+                                           LLVMValueRef index) {
+    LLVMValueRef interior = LLVMBuildAnd(cg->builder,
+        LLVMBuildICmp(cg->builder, LLVMIntULT, index, size, "interior_lt_len"),
+        LLVMBuildICmp(cg->builder, LLVMIntNE, index, LLVMConstNull(cg->i64_ty), "interior_nonzero"),
+        "interior");
+    LLVMValueRef address = LLVMBuildGEP2(cg->builder, cg->i8_ty, base, &index, 1, "boundary_byte");
+    LLVMValueRef safe_address = LLVMBuildSelect(cg->builder, interior, address,
+        make_const_cstr(cg, "", 0), "safe_boundary_byte");
+    LLVMValueRef byte = LLVMBuildLoad2(cg->builder, cg->i8_ty, safe_address, "boundary");
+    LLVMValueRef tag = LLVMBuildAnd(cg->builder, byte, LLVMConstInt(cg->i8_ty, 0xc0, 0), "utf8_tag");
+    return LLVMBuildICmp(cg->builder, LLVMIntEQ, tag, LLVMConstInt(cg->i8_ty, 0x80, 0), "continuation");
+}
+
+static void lower_slice_sub(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
+                            LLVMValueRef *slots, const MirInst *in, int proved, int unchecked) {
+    const MirType *source = NULL;
+    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &source, ll_fn);
+    LLVMValueRef pointer = NULL, length = NULL;
+    if (source && source->kind == MIR_TY_VIEW_REF && source->inner &&
+        source->inner->kind == MIR_TY_RAW_PTR) {
+        addr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "slice_ref");
+        source = source->inner;
+    }
+    if (source && source->kind == MIR_TY_RAW_PTR) {
+        pointer = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "slice_raw");
+        length = LLVMConstInt(cg->i64_ty, INT64_MAX, 0);
+    } else {
+        extract_slice_ptr_len(cg, addr, source, &pointer, &length);
+    }
+
+    unsigned flags = (unsigned)in->int_imm;
+    int unsigned_lo = (flags & MIR_SLICE_UNSIGNED_START) != 0;
+    int unsigned_hi = (flags & MIR_SLICE_UNSIGNED_END) != 0;
+    LLVMValueRef zero = LLVMConstNull(cg->i64_ty);
+    LLVMValueRef one = LLVMConstInt(cg->i64_ty, 1, 0);
+    LLVMValueRef lo = flags & MIR_SLICE_START ? load_path(cg, fn, slots, &in->src2_path, ll_fn) : zero;
+    LLVMValueRef hi = flags & MIR_SLICE_END ? load_path(cg, fn, slots, &in->args[0].path, ll_fn) : length;
+    LLVMValueRef invalid = LLVMConstNull(cg->i1_ty);
+    if (flags & MIR_SLICE_START_FROM_END) {
+        invalid = LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, length, "start_offset_oob");
+        LLVMValueRef offset = flags & MIR_SLICE_CLAMP ? clamp_slice_bound(cg, lo, length, unsigned_lo) : lo;
+        lo = LLVMBuildSub(cg->builder, length, offset, "start_from_end");
+        unsigned_lo = 0;
+    }
+    if (flags & MIR_SLICE_END_FROM_END) {
+        invalid = LLVMBuildOr(cg->builder, invalid,
+            LLVMBuildICmp(cg->builder, LLVMIntUGT, hi, length, "end_offset_oob"), "offset_oob");
+        if (flags & MIR_SLICE_CLAMP) {
+            LLVMValueRef negative = unsigned_hi ? LLVMConstNull(cg->i1_ty) :
+                LLVMBuildICmp(cg->builder, LLVMIntSLT, hi, zero, "negative_end_offset");
+            LLVMValueRef above = LLVMBuildICmp(cg->builder, unsigned_hi ? LLVMIntUGT : LLVMIntSGT, hi, length, "large_end_offset");
+            hi = LLVMBuildSelect(cg->builder, negative, length,
+                LLVMBuildSelect(cg->builder, above, LLVMConstAllOnes(cg->i64_ty),
+                    LLVMBuildSub(cg->builder, length, hi, "end_from_end"), "end_above_clamp"),
+                "end_below_clamp");
+        } else {
+            hi = LLVMBuildSub(cg->builder, length, hi, "end_from_end");
+        }
+        unsigned_hi = 0;
+    }
+
+    if (flags & MIR_SLICE_CLAMP) {
+        lo = clamp_slice_bound(cg, lo, length, unsigned_lo);
+        if (flags & MIR_SLICE_COUNT) {
+            LLVMValueRef available = LLVMBuildSub(cg->builder, length, lo, "available");
+            hi = LLVMBuildAdd(cg->builder, lo, clamp_slice_bound(cg, hi, available, unsigned_hi), "end_clamp_count");
+        } else {
+            if ((flags & (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) == (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) {
+                LLVMValueRef below_limit = LLVMBuildICmp(cg->builder, unsigned_hi ? LLVMIntULT : LLVMIntSLT,
+                                                         hi, length, "clamp_can_increment");
+                hi = LLVMBuildSelect(cg->builder, below_limit, LLVMBuildAdd(cg->builder, hi, one, "inclusive"), hi, "clamp_inclusive");
+            }
+            hi = clamp_slice_bound(cg, hi, length, unsigned_hi);
+            hi = LLVMBuildSelect(cg->builder, LLVMBuildICmp(cg->builder, LLVMIntULT, hi, lo, "reversed"),
+                                 lo, hi, "clamped_end");
+        }
+        invalid = LLVMConstNull(cg->i1_ty);
+    } else {
+        LLVMValueRef bad_start = LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, length, "start_oob");
+        invalid = LLVMBuildOr(cg->builder, invalid, bad_start, "bad_start");
+        if (flags & MIR_SLICE_COUNT) {
+            LLVMValueRef available = LLVMBuildSub(cg->builder, length, lo, "available");
+            LLVMValueRef bad_count = LLVMBuildICmp(cg->builder, LLVMIntUGT, hi, available, "count_oob");
+            invalid = LLVMBuildOr(cg->builder, invalid, bad_count, "bad_count");
+            hi = LLVMBuildAdd(cg->builder, lo, hi, "end_from_count");
+        } else {
+            int inclusive = (flags & (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) ==
+                            (MIR_SLICE_INCLUSIVE | MIR_SLICE_END);
+            LLVMValueRef bad_end = LLVMBuildICmp(cg->builder, inclusive ? LLVMIntUGE : LLVMIntUGT, hi, length, "end_oob");
+            invalid = LLVMBuildOr(cg->builder, invalid, bad_end, "bad_end");
+            invalid = LLVMBuildOr(cg->builder, invalid,
+                LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, hi, "reversed"), "invalid_range");
+            if (inclusive) hi = LLVMBuildAdd(cg->builder, hi, one, "inclusive_end");
+        }
+    }
+    LLVMValueRef size = LLVMBuildSub(cg->builder, hi, lo, "subslice_len");
+    if (in->cast_type)
+        invalid = LLVMBuildOr(cg->builder, invalid,
+            LLVMBuildICmp(cg->builder, LLVMIntNE, size,
+                LLVMConstInt(cg->i64_ty, in->cast_type->array_len, 0), "range_length_mismatch"),
+            "invalid_exact_range");
+    if (flags & MIR_SLICE_UTF8) {
+        LLVMValueRef bad = slice_utf8_continuation(cg, pointer, length, lo);
+        if (!(flags & MIR_SLICE_ELEMENT))
+            bad = LLVMBuildOr(cg->builder, bad, slice_utf8_continuation(cg, pointer, length, hi), "bad_utf8_bounds");
+        invalid = LLVMBuildOr(cg->builder, invalid, bad, "invalid_text_range");
+    }
+
+    LLVMValueRef step = NULL;
+    if (flags & MIR_SLICE_STEP) {
+        step = load_path(cg, fn, slots, &in->args[in->arg_count - 1].path, ll_fn);
+        invalid = LLVMBuildOr(cg->builder, invalid,
+            LLVMBuildICmp(cg->builder, LLVMIntEQ, step, zero, "zero_step"), "invalid_stride");
+    }
+    const MirType *dst = fn->locals[in->dst_local].type;
+    int optional = (flags & MIR_SLICE_OPTION) != 0;
+    const MirType *slice = optional ? dst->inner : dst;
+    if (!optional && !proved && (in->cast_type || (flags & (MIR_SLICE_UTF8 | MIR_SLICE_WRITE_TARGET | MIR_SLICE_STEP)) ||
+        (!unchecked && cg->mir->bounds_check_mode >= 0)))
+        emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, (flags & MIR_SLICE_UTF8)
+            ? "Whisky: trap: str range must be in bounds and end at UTF-8 character boundaries\n"
+            : step ? "Whisky: trap: invalid strided range or zero step\n"
+            : in->cast_type ? "Whisky: trap: slice range out of bounds or wrong SIMD length\n"
+                            : "Whisky: trap: slice range out of bounds\n");
+    if (step) {
+        LLVMValueRef nonempty = LLVMBuildICmp(cg->builder, LLVMIntNE, size, zero, "stride_nonempty");
+        LLVMValueRef negative = LLVMBuildICmp(cg->builder, LLVMIntSLT, step, zero, "negative_step");
+        LLVMValueRef backward = LLVMBuildAnd(cg->builder, negative, nonempty, "stride_backward");
+        lo = LLVMBuildSelect(cg->builder, backward, LLVMBuildSub(cg->builder, hi, one, "last"), lo, "stride_start");
+        LLVMValueRef magnitude = LLVMBuildSelect(cg->builder, negative,
+            LLVMBuildSub(cg->builder, zero, step, "negated_step"), step, "step_magnitude");
+        if (optional)
+            magnitude = LLVMBuildSelect(cg->builder, invalid, one, magnitude, "safe_step");
+        LLVMValueRef count = LLVMBuildAdd(cg->builder, one, LLVMBuildUDiv(cg->builder,
+            LLVMBuildSub(cg->builder, size, one, "span_minus_one"), magnitude, "whole_steps"), "stepped_length");
+        size = LLVMBuildSelect(cg->builder, nonempty, count, zero, "stride_length");
+    }
+    LLVMTypeRef elem = wky_cg_lower_type(cg, slice->inner);
+    LLVMValueRef start = LLVMBuildGEP2(cg->builder, elem, pointer, &lo, 1, "subslice_start");
+    LLVMValueRef view = start;
+    if (!(flags & MIR_SLICE_ELEMENT)) {
+        view = LLVMConstNull(step ? wky_cg_stride_type(cg) : wky_cg_slice_type(cg));
+        view = LLVMBuildInsertValue(cg->builder, view, start, 0, "with_pointer");
+        view = LLVMBuildInsertValue(cg->builder, view, size, 1, "with_length");
+        if (step) view = LLVMBuildInsertValue(cg->builder, view, step, 2, "with_step");
+    }
+    if (optional) {
+        LLVMTypeRef opt_ty = wky_cg_lower_type(cg, dst);
+        LLVMValueRef payload = LLVMBuildSelect(cg->builder, invalid, LLVMConstNull(LLVMTypeOf(view)),
+                                               view, "checked_slice");
+        LLVMValueRef result = LLVMConstNull(opt_ty);
+        result = LLVMBuildInsertValue(cg->builder, result, LLVMBuildNot(cg->builder, invalid, "present"), 0, "with_tag");
+        view = LLVMBuildInsertValue(cg->builder, result, payload, 1, "with_payload");
+    }
+    LLVMBuildStore(cg->builder, view, slots[in->dst_local]);
+}
+
+static void lower_slice_write(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
+                              LLVMValueRef *slots, const MirInst *in) {
+    const MirType *dst_type = NULL;
+    LLVMValueRef dst_addr = resolve_path_addr(cg, fn, slots, &in->dst_path, &dst_type, ll_fn);
+    LLVMValueRef dst = NULL, length = NULL;
+    extract_slice_ptr_len(cg, dst_addr, dst_type, &dst, &length);
+    if (in->op == MIR_OP_SLICE_SORT) {
+        const MirType *element = dst_type->inner;
+        unsigned kind = is_float_mir_type(element) ? 2 : is_signed_mir_type(element) ? 1 :
+                        element->kind == MIR_TY_BOOL ? 3 : 0;
+        LLVMTypeRef params[] = {cg->ptr_ty, cg->i64_ty, cg->i32_ty, cg->i32_ty};
+        LLVMValueRef args[] = {dst, length, LLVMConstInt(cg->i32_ty, wky_cg_type_size(cg, element), 0),
+                              LLVMConstInt(cg->i32_ty, kind, 0)};
+        LLVMTypeRef result = LLVMVoidTypeInContext(cg->ctx);
+        LLVMValueRef sort = get_rt_conc_fn(cg, "__wky_slice_sort", result, params, 4);
+        LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(sort), sort, args, 4, "");
+        return;
+    }
+    if (in->op == MIR_OP_SLICE_COPY) {
+        const MirType *src_type = NULL;
+        LLVMValueRef src_addr = resolve_path_addr(cg, fn, slots, &in->src_path, &src_type, ll_fn);
+        LLVMValueRef src = NULL, src_length = NULL;
+        extract_slice_ptr_len(cg, src_addr, src_type, &src, &src_length);
+        emit_trap_if_site_msg(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntNE, length, src_length, "unequal"),
+                              NULL, "Whisky: trap: slice copy requires equal lengths\n");
+        LLVMValueRef bytes = LLVMBuildMul(cg->builder, length,
+            LLVMConstInt(cg->i64_ty, wky_cg_type_size(cg, dst_type->inner), 0), "copy_bytes");
+        LLVMBuildMemMove(cg->builder, dst, 1, src, 1, bytes);
+        return;
+    }
+
+    LLVMTypeRef elem = wky_cg_lower_type(cg, dst_type->inner);
+    LLVMValueRef value = load_path(cg, fn, slots, &in->src_path, ll_fn);
+    LLVMBasicBlockRef entry = LLVMGetInsertBlock(cg->builder);
+    LLVMBasicBlockRef head = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_head");
+    LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_body");
+    LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_done");
+    LLVMBuildBr(cg->builder, head);
+    LLVMPositionBuilderAtEnd(cg->builder, head);
+    LLVMValueRef index = LLVMBuildPhi(cg->builder, cg->i64_ty, "fill_index");
+    LLVMBuildCondBr(cg->builder, LLVMBuildICmp(cg->builder, LLVMIntULT, index, length, "fill_more"), body, done);
+    LLVMPositionBuilderAtEnd(cg->builder, body);
+    LLVMValueRef address = LLVMBuildGEP2(cg->builder, elem, dst, &index, 1, "fill_element");
+    LLVMBuildStore(cg->builder, value, address);
+    LLVMValueRef next = LLVMBuildAdd(cg->builder, index, LLVMConstInt(cg->i64_ty, 1, 0), "fill_next");
+    LLVMBuildBr(cg->builder, head);
+    LLVMAddIncoming(index, (LLVMValueRef[]){LLVMConstNull(cg->i64_ty), next}, (LLVMBasicBlockRef[]){entry, body}, 2);
+    LLVMPositionBuilderAtEnd(cg->builder, done);
+}
+
+static void lower_slice_split(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
+                              LLVMValueRef *slots, const MirInst *in) {
+    const MirType *type = NULL;
+    LLVMValueRef address = resolve_path_addr(cg, fn, slots, &in->src_path, &type, ll_fn);
+    LLVMValueRef pointer = NULL, length = NULL;
+    extract_slice_ptr_len(cg, address, type, &pointer, &length);
+    LLVMValueRef point = load_path(cg, fn, slots, &in->src2_path, ll_fn);
+    LLVMValueRef invalid = LLVMBuildICmp(cg->builder, LLVMIntUGT, point, length, "split_out_of_bounds");
+    if (in->int_imm & MIR_SLICE_START_FROM_END)
+        point = LLVMBuildSub(cg->builder, length, point, "split_from_end");
+    if (in->int_imm & MIR_SLICE_UTF8)
+        invalid = LLVMBuildOr(cg->builder, invalid,
+            slice_utf8_continuation(cg, pointer, length, point), "invalid_split");
+    emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, "Whisky: trap: invalid split_at index\n");
+    LLVMTypeRef element = wky_cg_lower_type(cg, fn->locals[in->dst_local].type->inner);
+    LLVMValueRef right = LLVMBuildGEP2(cg->builder, element, pointer, &point, 1, "right_start");
+    LLVMValueRef rest = LLVMBuildSub(cg->builder, length, point, "right_len");
+    LLVMValueRef empty = LLVMConstNull(wky_cg_slice_type(cg));
+    LLVMValueRef left_view = LLVMBuildInsertValue(cg->builder,
+        LLVMBuildInsertValue(cg->builder, empty, pointer, 0, "left_pointer"), point, 1, "left_view");
+    LLVMValueRef right_view = LLVMBuildInsertValue(cg->builder,
+        LLVMBuildInsertValue(cg->builder, empty, right, 0, "right_pointer"), rest, 1, "right_view");
+    LLVMBuildStore(cg->builder, left_view, slots[in->dst_local]);
+    LLVMBuildStore(cg->builder, right_view, slots[in->dst_path.root_local]);
+}
+
+static void lower_slice_search_or_compare(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
+                                          LLVMValueRef *slots, const MirInst *in) {
+    const MirType *left = NULL, *right = NULL;
+    LLVMValueRef lhs = resolve_path_addr(cg, fn, slots, &in->src_path, &left, ll_fn);
+    LLVMValueRef rhs = resolve_path_addr(cg, fn, slots, &in->src2_path, &right, ll_fn);
+    LLVMValueRef data = NULL, len = NULL;
+    extract_slice_ptr_len(cg, lhs, left, &data, &len);
+    LLVMValueRef other = rhs, other_len = LLVMConstInt(cg->i64_ty, 1, 0);
+    if (right->kind == MIR_TY_VIEW_SLICE || right->kind == MIR_TY_ARRAY)
+        extract_slice_ptr_len(cg, rhs, right, &other, &other_len);
+    const MirType *element = left->inner;
+    unsigned category = is_float_mir_type(element) ? 2 : is_signed_mir_type(element) ? 1 :
+                        element->kind == MIR_TY_BOOL ? 3 : 0;
+    LLVMTypeRef params[] = {cg->ptr_ty, cg->i64_ty, cg->ptr_ty, cg->i64_ty, cg->i32_ty, cg->i32_ty, cg->i32_ty};
+    LLVMValueRef args[] = {data, len, other, other_len,
+        LLVMConstInt(cg->i32_ty, wky_cg_type_size(cg, element), 0),
+        LLVMConstInt(cg->i32_ty, category, 0), LLVMConstInt(cg->i32_ty, in->int_imm == MIR_SLICE_COUNT_MATCHES, 0)};
+    LLVMValueRef result;
+    if (in->op == MIR_OP_SLICE_QUERY) {
+        LLVMValueRef f = get_rt_conc_fn(cg, "__wky_slice_search", cg->i64_ty, params, 7);
+        result = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(f), f, args, 7, "slice_search");
+        if (in->int_imm != MIR_SLICE_COUNT_MATCHES) {
+            LLVMValueRef found = LLVMBuildICmp(cg->builder, LLVMIntNE, result, LLVMConstAllOnes(cg->i64_ty), "found");
+            if (in->int_imm == MIR_SLICE_CONTAINS) {
+                result = found;
+            } else {
+                LLVMTypeRef option = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
+                LLVMValueRef tagged = LLVMBuildInsertValue(cg->builder, LLVMConstNull(option), found, 0, "tag");
+                LLVMValueRef payload = LLVMBuildSelect(cg->builder, found, result, LLVMConstNull(cg->i64_ty), "offset");
+                result = LLVMBuildInsertValue(cg->builder, tagged, payload, 1, "find_result");
+            }
+        }
+    } else {
+        int constant_time = in->int_imm != 0;
+        LLVMValueRef f = get_rt_conc_fn(cg, constant_time ? "__wky_slice_ct_eq" : "__wky_slice_compare",
+                                        cg->i32_ty, params, 6);
+        LLVMValueRef order = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(f), f, args, 6, "slice_compare");
+        LLVMIntPredicate cmp = constant_time ? LLVMIntNE : in->sub_op == MIR_CMP_EQ ? LLVMIntEQ :
+            in->sub_op == MIR_CMP_NE ? LLVMIntNE : in->sub_op == MIR_CMP_LT ? LLVMIntSLT :
+            in->sub_op == MIR_CMP_LE ? LLVMIntSLE : in->sub_op == MIR_CMP_GT ? LLVMIntSGT : LLVMIntSGE;
+        result = LLVMBuildICmp(cg->builder, cmp, order, LLVMConstNull(cg->i32_ty), "compare_result");
+        if (category == 2 && in->sub_op >= MIR_CMP_LT)
+            result = LLVMBuildAnd(cg->builder, result,
+                LLVMBuildICmp(cg->builder, LLVMIntNE, order, LLVMConstInt(cg->i32_ty, 2, 0), "ordered"),
+                "ordered_result");
+    }
+    LLVMBuildStore(cg->builder, result, slots[in->dst_local]);
+}
+
+static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
+                           LLVMValueRef *slots, const MirInst *in) {
+    const MirType *vec = NULL;
+    LLVMValueRef place = resolve_path_addr(cg, fn, slots, &in->dst_path, &vec, ll_fn);
+    LLVMValueRef data = NULL, length = NULL;
+    extract_slice_ptr_len(cg, place, vec, &data, &length);
+    unsigned kind = (unsigned)in->int_imm & MIR_VEC_EDIT_KIND_MASK;
+    unsigned flags = (unsigned)in->int_imm >> MIR_VEC_EDIT_RANGE_SHIFT;
+    unsigned next = 0;
+    LLVMValueRef lo = flags & MIR_SLICE_START ? load_path(cg, fn, slots, &in->args[next++].path, ll_fn)
+        : kind == MIR_VEC_EXTEND ? length : LLVMConstNull(cg->i64_ty);
+    LLVMValueRef hi = flags & MIR_SLICE_END ? load_path(cg, fn, slots, &in->args[next].path, ll_fn) : length;
+    LLVMValueRef invalid = LLVMConstNull(cg->i1_ty);
+    if (flags & MIR_SLICE_START_FROM_END) {
+        invalid = LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, length, "start_offset_oob");
+        lo = LLVMBuildSub(cg->builder, length, lo, "start_from_end");
+    }
+    if (flags & MIR_SLICE_END_FROM_END) {
+        invalid = LLVMBuildOr(cg->builder, invalid,
+            LLVMBuildICmp(cg->builder, LLVMIntUGT, hi, length, "end_offset_oob"), "span_oob");
+        hi = LLVMBuildSub(cg->builder, length, hi, "end_from_end");
+    }
+    if (kind == MIR_VEC_INSERT) hi = lo;
+    if (flags & MIR_SLICE_COUNT) {
+        LLVMValueRef available = LLVMBuildSub(cg->builder, length, lo, "vec_available");
+        invalid = LLVMBuildOr(cg->builder, invalid,
+            LLVMBuildICmp(cg->builder, LLVMIntUGT, hi, available, "count_oob"), "span_oob");
+        hi = LLVMBuildAdd(cg->builder, lo, hi, "end_from_count");
+    } else if ((flags & (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) == (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) {
+        LLVMValueRef end_oob = LLVMBuildICmp(cg->builder, LLVMIntUGE, hi, length, "inclusive_oob");
+        LLVMValueRef reversed = LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, hi, "reversed");
+        invalid = LLVMBuildOr(cg->builder, invalid, LLVMBuildOr(cg->builder, end_oob, reversed, "end_oob"), "span_oob");
+        hi = LLVMBuildAdd(cg->builder, hi, LLVMConstInt(cg->i64_ty, 1, 0), "inclusive_end");
+    }
+    emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, "Whisky: trap: vec edit range out of bounds\n");
+    LLVMValueRef source = LLVMConstNull(cg->ptr_ty), count = LLVMConstNull(cg->i64_ty);
+    if (in->has_src_path) {
+        const MirType *source_type = NULL;
+        LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &source_type, ll_fn);
+        if (kind == MIR_VEC_INSERT) {
+            source = addr;
+            count = LLVMConstInt(cg->i64_ty, 1, 0);
+        } else {
+            extract_slice_ptr_len(cg, addr, source_type, &source, &count);
+        }
+    }
+    LLVMTypeRef params[] = {cg->ptr_ty, cg->i64_ty, cg->i64_ty, cg->ptr_ty, cg->i64_ty, cg->i64_ty};
+    LLVMValueRef f = get_rt_conc_fn(cg, "__wky_vec_replace", cg->i32_ty, params, 6);
+    uint64_t size = wky_cg_type_size(cg, vec->inner);
+    LLVMValueRef args[] = {place, lo, hi, source, count, LLVMConstInt(cg->i64_ty, size ? size : 1, 0)};
+    LLVMValueRef status = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(f), f, args, 6, "vec_edit");
+    emit_trap_if_site_msg(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntNE, status, LLVMConstNull(cg->i32_ty), "failed"),
+                          NULL, "Whisky: trap: vec edit failed (invalid range or capacity)\n");
+}
+
 int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                            int capture_args, char *err_buf, size_t err_cap) {
     if (!ll_fn || fn->is_extern) return 1;
@@ -407,55 +754,39 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 break;
 
             case MIR_OP_SLICE_SUB:
-                if (in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
-                    const MirType *sty = NULL;
-                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &sty, ll_fn);
-                    LLVMValueRef base_ptr = NULL, base_len = NULL;
-                    if (sty && sty->kind == MIR_TY_VIEW_REF && sty->inner &&
-                        sty->inner->kind == MIR_TY_RAW_PTR) {
-                        addr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "slice_ref");
-                        sty = sty->inner;
-                    }
-                    if (sty && sty->kind == MIR_TY_RAW_PTR) {
-                        /* The caller supplies the extent in unsafe code. Check only
-                         * that the range fits in the signed index representation. */
-                        base_ptr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "slice_raw");
-                        base_len = LLVMConstInt(cg->i64_ty, INT64_MAX, 0);
-                    } else {
-                        extract_slice_ptr_len(cg, addr, sty, &base_ptr, &base_len);
-                    }
-                    LLVMValueRef st_v = (in->int_imm & 1) && in->has_src2_path
-                        ? coerce_val(cg, load_path(cg, fn, slots, &in->src2_path, ll_fn), cg->i64_ty, 1)
-                        : LLVMConstNull(cg->i64_ty);
-                    LLVMValueRef en_v = (in->int_imm & 2) && in->arg_count >= 1
-                        ? coerce_val(cg, load_path(cg, fn, slots, &in->args[0].path, ll_fn), cg->i64_ty, 1)
-                        : base_len;
-                    LLVMValueRef bad_end = LLVMConstNull(cg->i1_ty);
-                    if ((in->int_imm & 4) && (in->int_imm & 2)) {
-                        bad_end = LLVMBuildICmp(cg->builder, LLVMIntUGE, en_v, base_len, "end_oob");
-                        en_v = LLVMBuildAdd(cg->builder, en_v, LLVMConstInt(cg->i64_ty, 1, 0), "inc_end");
-                    }
-                    if (!proved_tf && !allow_unchecked && cg->mir->bounds_check_mode >= 0) {
-                        LLVMValueRef c1 = LLVMBuildICmp(cg->builder, LLVMIntSLT, st_v, LLVMConstNull(cg->i64_ty), "sneg");
-                        LLVMValueRef c2 = LLVMBuildICmp(cg->builder, LLVMIntSGT, st_v, en_v, "sgt");
-                        LLVMValueRef c3 = LLVMBuildICmp(cg->builder, LLVMIntUGT, en_v, base_len, "egtl");
-                        LLVMValueRef out_of_bounds = LLVMBuildOr(cg->builder,
-                            LLVMBuildOr(cg->builder, c1, c2, "b1"),
-                            LLVMBuildOr(cg->builder, c3, bad_end, "b2"), "soob");
-                        emit_trap_if_site_msg(cg, ll_fn, out_of_bounds, NULL,
-                                              "Whisky: trap: slice range out of bounds\n");
-                    }
-                    const MirType *dmt = fn->locals[in->dst_local].type;
-                    LLVMTypeRef et = (dmt && dmt->inner) ? wky_cg_lower_type(cg, dmt->inner) : cg->i8_ty;
-                    if (LLVMGetTypeKind(et) == LLVMVoidTypeKind) et = cg->i8_ty;
-                    LLVMValueRef new_p = LLVMBuildGEP2(cg->builder, et, base_ptr, &st_v, 1, "subp");
-                    LLVMValueRef new_l = LLVMBuildSub(cg->builder, en_v, st_v, "subl");
-                    LLVMValueRef sl = LLVMConstNull(wky_cg_slice_type(cg));
-                    sl = LLVMBuildInsertValue(cg->builder, sl, new_p, 0, "sl0");
-                    sl = LLVMBuildInsertValue(cg->builder, sl, new_l, 1, "sl1");
-                    LLVMBuildStore(cg->builder, sl, slots[in->dst_local]);
-                }
+                if (in->dst_local != MIR_NO_LOCAL && in->has_src_path)
+                    lower_slice_sub(cg, fn, ll_fn, slots, in, proved_tf, allow_unchecked);
                 break;
+            case MIR_OP_SLICE_COPY:
+            case MIR_OP_SLICE_FILL:
+            case MIR_OP_SLICE_SORT:
+                lower_slice_write(cg, fn, ll_fn, slots, in);
+                break;
+            case MIR_OP_SLICE_SPLIT:
+                lower_slice_split(cg, fn, ll_fn, slots, in);
+                break;
+            case MIR_OP_SLICE_COMPARE:
+            case MIR_OP_SLICE_QUERY:
+                lower_slice_search_or_compare(cg, fn, ll_fn, slots, in);
+                break;
+            case MIR_OP_VEC_EDIT:
+                lower_vec_edit(cg, fn, ll_fn, slots, in);
+                break;
+            case MIR_OP_RANGE_GUARD: {
+                LLVMValueRef invalid;
+                if (in->int_imm & MIR_SLICE_UTF8) {
+                    const MirType *type = NULL;
+                    LLVMValueRef addr = resolve_path_addr(cg, fn, slots, &in->src_path, &type, ll_fn);
+                    LLVMValueRef data = NULL, length = NULL;
+                    extract_slice_ptr_len(cg, addr, type, &data, &length);
+                    LLVMValueRef offset = load_path(cg, fn, slots, &in->src2_path, ll_fn);
+                    invalid = slice_utf8_continuation(cg, data, length, offset);
+                } else {
+                    invalid = LLVMBuildNot(cg->builder, load_path(cg, fn, slots, &in->src_path, ll_fn), "invalid_range");
+                }
+                emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, in->str_imm);
+                break;
+            }
 
             case MIR_OP_INTRINSIC:
                 if (in->callee_name) {

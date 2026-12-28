@@ -66,6 +66,12 @@ MirType *mir_type_view_slice(MirModule *m, MirOriginAccess access, MirType *inne
     return t;
 }
 
+MirType *mir_type_stride(MirModule *m, MirOriginAccess access, MirType *inner) {
+    MirType *t = mir_type_view_slice(m, access, inner);
+    t->kind = MIR_TY_STRIDE;
+    return t;
+}
+
 MirType *mir_type_vec(MirModule *m, MirType *inner) {
     MirType *t = alloc_type(m, MIR_TY_VEC);
     t->inner = inner;
@@ -279,6 +285,7 @@ static int type_is_view_depth(const MirModule *m, const MirType *t, uint32_t dep
     switch (t->kind) {
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
         return 1;
     case MIR_TY_OWNER:
     case MIR_TY_HEAP:
@@ -483,6 +490,7 @@ static int type_has_inv_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_ARRAY:
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
     case MIR_TY_VEC:
     case MIR_TY_OWNER:
     case MIR_TY_HEAP:
@@ -524,6 +532,7 @@ static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint3
         return 1;
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
         return 0;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -569,6 +578,7 @@ static int type_is_copy_depth(const MirModule *m, const MirType *t, uint32_t dep
         return 0;
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
         return t->access == MIR_ORIGIN_READ;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -610,6 +620,7 @@ static int type_is_send_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_SHARED:
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
     case MIR_TY_RAW_PTR:
     case MIR_TY_CALLBACK:
         return 0;
@@ -658,6 +669,7 @@ int mir_types_equal(const MirType *a, const MirType *b) {
     switch (a->kind) {
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
         return a->access == b->access && mir_types_equal(a->inner, b->inner);
     case MIR_TY_OWNER:
     case MIR_TY_HEAP:
@@ -739,6 +751,7 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_ATOMIC_SHARED: return "atomic_shared";
     case MIR_TY_VIEW_REF: return "view_ref";
     case MIR_TY_VIEW_SLICE: return "view_slice";
+    case MIR_TY_STRIDE: return "stride";
     case MIR_TY_ARRAY: return "array";
     case MIR_TY_VEC: return "vec";
     case MIR_TY_STRUCT: return "struct";
@@ -938,6 +951,12 @@ MirPath mir_path_index(Arena *arena, MirPath base, MirSymExpr idx) {
     return path_append(arena, base, (MirProj){ .kind = MIR_PROJ_INDEX, .index_expr = idx });
 }
 
+MirPath mir_path_range(Arena *arena, MirPath base, int64_t start, int64_t end) {
+    return path_append(arena, base, (MirProj){
+        .kind = MIR_PROJ_RANGE, .index_expr = mir_sym_const(start), .range_end = end
+    });
+}
+
 MirPath mir_path_deref(Arena *arena, MirPath base) {
     return path_append(arena, base, (MirProj){ .kind = MIR_PROJ_DEREF });
 }
@@ -948,6 +967,7 @@ static int proj_equal(const MirProj *a, const MirProj *b) {
     case MIR_PROJ_FIELD: return a->field_index == b->field_index;
     case MIR_PROJ_INDEX: return mir_sym_equal(&a->index_expr, &b->index_expr);
     case MIR_PROJ_DEREF: return 1;
+    case MIR_PROJ_RANGE: return a->index_expr.value == b->index_expr.value && a->range_end == b->range_end;
     }
     return 0;
 }

@@ -457,8 +457,10 @@ int detect_natural_loops(Arena *arena, const MirModule *mod, const MirFunc *fn,
             if (!lp->in_loop[bi]) continue;
             const MirBlock *blk = &fn->blocks[bi];
             for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
-                if (!blk->insts[ii].is_ghost)
-                    record_inst_mod_locals(fn, &blk->insts[ii], lp->mod_locals);
+                const MirInst *in = &blk->insts[ii];
+                if (in->is_ghost) continue;
+                record_inst_mod_locals(fn, in, lp->mod_locals);
+                lp->writes_borrowed_range |= inst_may_write_borrowed_range(mod, fn, in);
             }
         }
 

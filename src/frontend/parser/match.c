@@ -1,5 +1,44 @@
 #include "internal.h"
 
+static void parser_slice_pattern(Parser *p, ASTNode *arm, Type *type) {
+	parser_advance(p);
+	arm->data.match_arm.is_slice_pattern = 1;
+	ASTNode **tail = &arm->data.match_arm.bindings;
+	while (!p->had_error && p->cur.type != TOK_RBRACKET && p->cur.type != TOK_EOF) {
+		int rest = p->cur.type == TOK_DOTDOT;
+		if (rest) {
+			parser_advance(p);
+			parser_consume(p, TOK_DOT, "Expected '...' before the remaining slice");
+			if (arm->data.match_arm.slice_has_rest) {
+				parser_report_error_code(p, STILL_E_TYPE, "slice pattern can bind only one remainder");
+				return;
+			}
+			arm->data.match_arm.slice_has_rest = 1;
+		} else if (++arm->data.match_arm.slice_fixed_count > 128) {
+			parser_report_error_code(p, STILL_E_ARITY, "slice pattern supports up to 128 fixed elements");
+			return;
+		}
+		ASTNode *binding = arena_alloc(p->arena, sizeof(*binding));
+		binding->type = NODE_VAR_DECL;
+		binding->line = p->cur.line;
+		binding->data.var_decl.name = p->cur.text;
+		binding->data_type = type->inner;
+		if (rest) {
+			Type *slice = arena_alloc(p->arena, sizeof(*slice));
+			slice->kind = TYPE_SLICE;
+			slice->inner = type->inner;
+			binding->data_type = slice;
+			binding->data.var_decl.is_slice_pattern_rest = 1;
+		}
+		parser_consume(p, TOK_IDENTIFIER, "Expected binding name or '_' in slice pattern");
+		*tail = binding;
+		tail = &binding->next;
+		if (p->cur.type != TOK_COMMA) break;
+		parser_advance(p);
+	}
+	parser_consume(p, TOK_RBRACKET, "Expected ']' after slice pattern");
+}
+
 ASTNode *parser_match(Parser *p) {
 	parser_advance(p); // eat `match`
 	ASTNode *target = parser_expr(p);
@@ -19,6 +58,12 @@ ASTNode *parser_match(Parser *p) {
 			(p->cur.type == TOK_IDENTIFIER && strcmp(p->cur.text, "_") == 0)) {
 			arm->data.match_arm.is_else = 1;
 			parser_advance(p);
+		} else if (p->cur.type == TOK_LBRACKET) {
+			if (!target_type || (target_type->kind != TYPE_ARRAY && target_type->kind != TYPE_SLICE)) {
+				parser_report_error_code(p, STILL_E_TYPE, "slice pattern requires a contiguous array or slice");
+				return NULL;
+			}
+			parser_slice_pattern(p, arm, target_type);
 		} else {
 			const char *module = parser_import_reference(p, &p->cur, p->lexer, 1);
 			if (!module && p->cur.type == TOK_IDENTIFIER && lexer_peek(p->lexer).type == TOK_DOT)
@@ -88,6 +133,7 @@ ASTNode *parser_match(Parser *p) {
 		// Register pattern bindings into parser decls for scope resolution in arm body
 		int saved_decls = p->decl_count;
 		for (ASTNode *b = arm->data.match_arm.bindings; b; b = b->next) {
+			if (arm->data.match_arm.is_slice_pattern && !strcmp(b->data.var_decl.name, "_")) continue;
 			if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 				p->decls[p->decl_count].name = b->data.var_decl.name;
 				p->decls[p->decl_count].node = b;

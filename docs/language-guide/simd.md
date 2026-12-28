@@ -11,6 +11,11 @@ A vector is an ordinary value in a function. Here the type annotation
 on `lanes` selects a four-element load and `+` acts lane by lane. The
 source slice must cover the four elements.
 
+An explicit range such as `prices[i..+4]` must have exactly four elements
+for an `f32x4` load or store. The compiler checks a known range length at
+build time and checks a dynamic range at runtime. In `prices[i..]` the
+vector type supplies the length from the starting offset.
+
 ```wky
 pub fn i32 main() {
     [4]f32 prices = {1.0f32, 2.0f32, 3.0f32, 4.0f32};
