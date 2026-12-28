@@ -446,19 +446,27 @@ impl<T> spsc_ring<T> {
     pub fn bool is_empty(self) { return self.len() == (u64)0; }
 
     pub fn result<bool, T> try_push(self, take T value) {
+        u64 cap = self.cap;
         u64 tail = self.prod.primary.load(memory_order.relaxed);
         u64 head = self.prod.cached.load(memory_order.relaxed);
-        if ((tail -% head) >= self.cap) {
+        if ((tail -% head) >= cap) {
             head = self.cons.primary.load(memory_order.acquire);
             self.prod.cached.store(head, memory_order.relaxed);
-            if ((tail -% head) >= self.cap) {
+            if ((tail -% head) >= cap) {
                 return err(move(value));
             }
         }
         u64 idx = tail & self.mask;
         unsafe {
             void* dst = (void*)(self.buf_addr +% (idx *% sizeof(T)));
-            memcpy(dst, (void*)&value, sizeof(T));
+            if (sizeof(T) == (u64)8) {
+                u64 w = (u64)0;
+                memcpy((void*)&w, (void*)&value, (u64)8);
+                u64* slot = (u64*)dst;
+                *slot = w;
+            } else {
+                memcpy(dst, (void*)&value, sizeof(T));
+            }
             __wky_forget(value);
         }
         self.prod.primary.store(tail +% (u64)1, memory_order.release);
@@ -479,7 +487,13 @@ impl<T> spsc_ring<T> {
         unsafe {
             T out = __wky_channel_empty_payload();
             void* src = (void*)(self.buf_addr +% (idx *% sizeof(T)));
-            memcpy((void*)&out, src, sizeof(T));
+            if (sizeof(T) == (u64)8) {
+                u64* slot = (u64*)src;
+                u64 w = *slot;
+                memcpy((void*)&out, (void*)&w, (u64)8);
+            } else {
+                memcpy((void*)&out, src, sizeof(T));
+            }
             self.cons.primary.store(head +% (u64)1, memory_order.release);
             return some(move(out));
         }
@@ -548,18 +562,27 @@ impl<T> mpsc_queue<T> {
 
     pub fn result<bool, T> try_push(self, take T value) {
         u64 stride = (sizeof(T) <= (u64)48) ? (u64)64 : (((u64)16 + sizeof(T) + (u64)63) & ~(u64)63);
+        u64 mask = self.mask;
+        u64 slots = self.slots_addr;
         u64 pos = self.enqueue_pos.val.load(memory_order.relaxed);
         unsafe {
             while (true) {
-                u64 idx = pos & self.mask;
-                u64 cell = self.slots_addr +% (idx *% stride);
+                u64 idx = pos & mask;
+                u64 cell = slots +% (idx *% stride);
                 seq_word* sq = (seq_word*)cell;
                 u64 seq = sq[0].val.load(memory_order.acquire);
                 u64 diff = seq -% pos;
                 if (diff == (u64)0) {
                     if (self.enqueue_pos.val.compare_exchange_weak(mut pos, pos +% (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
                         void* dst = (void*)(cell +% (u64)16);
-                        memcpy(dst, (void*)&value, sizeof(T));
+                        if (sizeof(T) == (u64)8) {
+                            u64 w = (u64)0;
+                            memcpy((void*)&w, (void*)&value, (u64)8);
+                            u64* slot = (u64*)dst;
+                            *slot = w;
+                        } else {
+                            memcpy(dst, (void*)&value, sizeof(T));
+                        }
                         __wky_forget(value);
                         sq[0].val.store(pos +% (u64)1, memory_order.release);
                         return ok(true);
@@ -576,10 +599,13 @@ impl<T> mpsc_queue<T> {
 
     pub fn option<T> try_pop(self) {
         u64 stride = (sizeof(T) <= (u64)48) ? (u64)64 : (((u64)16 + sizeof(T) + (u64)63) & ~(u64)63);
+        u64 mask = self.mask;
+        u64 cap = self.cap;
+        u64 slots = self.slots_addr;
         u64 pos = self.dequeue_pos.val.load(memory_order.relaxed);
-        u64 idx = pos & self.mask;
+        u64 idx = pos & mask;
         unsafe {
-            u64 cell = self.slots_addr +% (idx *% stride);
+            u64 cell = slots +% (idx *% stride);
             seq_word* sq = (seq_word*)cell;
             u64 seq = sq[0].val.load(memory_order.acquire);
             u64 diff = seq -% (pos +% (u64)1);
@@ -588,8 +614,14 @@ impl<T> mpsc_queue<T> {
             }
             T out = __wky_channel_empty_payload();
             void* src = (void*)(cell +% (u64)16);
-            memcpy((void*)&out, src, sizeof(T));
-            sq[0].val.store(pos +% self.cap, memory_order.release);
+            if (sizeof(T) == (u64)8) {
+                u64* slot = (u64*)src;
+                u64 w = *slot;
+                memcpy((void*)&out, (void*)&w, (u64)8);
+            } else {
+                memcpy((void*)&out, src, sizeof(T));
+            }
+            sq[0].val.store(pos +% cap, memory_order.release);
             self.dequeue_pos.val.store(pos +% (u64)1, memory_order.relaxed);
             return some(move(out));
         }
@@ -653,18 +685,27 @@ impl<T> mpmc_queue<T> {
 
     pub fn result<bool, T> try_push(self, take T value) {
         u64 stride = (sizeof(T) <= (u64)48) ? (u64)64 : (((u64)16 + sizeof(T) + (u64)63) & ~(u64)63);
+        u64 mask = self.mask;
+        u64 slots = self.slots_addr;
         u64 pos = self.enqueue_pos.val.load(memory_order.relaxed);
         unsafe {
             while (true) {
-                u64 idx = pos & self.mask;
-                u64 cell = self.slots_addr +% (idx *% stride);
+                u64 idx = pos & mask;
+                u64 cell = slots +% (idx *% stride);
                 seq_word* sq = (seq_word*)cell;
                 u64 seq = sq[0].val.load(memory_order.acquire);
                 u64 diff = seq -% pos;
                 if (diff == (u64)0) {
                     if (self.enqueue_pos.val.compare_exchange_weak(mut pos, pos +% (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
                         void* dst = (void*)(cell +% (u64)16);
-                        memcpy(dst, (void*)&value, sizeof(T));
+                        if (sizeof(T) == (u64)8) {
+                            u64 w = (u64)0;
+                            memcpy((void*)&w, (void*)&value, (u64)8);
+                            u64* slot = (u64*)dst;
+                            *slot = w;
+                        } else {
+                            memcpy(dst, (void*)&value, sizeof(T));
+                        }
                         __wky_forget(value);
                         sq[0].val.store(pos +% (u64)1, memory_order.release);
                         return ok(true);
@@ -681,11 +722,14 @@ impl<T> mpmc_queue<T> {
 
     pub fn option<T> try_pop(self) {
         u64 stride = (sizeof(T) <= (u64)48) ? (u64)64 : (((u64)16 + sizeof(T) + (u64)63) & ~(u64)63);
+        u64 mask = self.mask;
+        u64 cap = self.cap;
+        u64 slots = self.slots_addr;
         u64 pos = self.dequeue_pos.val.load(memory_order.relaxed);
         unsafe {
             while (true) {
-                u64 idx = pos & self.mask;
-                u64 cell = self.slots_addr +% (idx *% stride);
+                u64 idx = pos & mask;
+                u64 cell = slots +% (idx *% stride);
                 seq_word* sq = (seq_word*)cell;
                 u64 seq = sq[0].val.load(memory_order.acquire);
                 u64 diff = seq -% (pos +% (u64)1);
@@ -693,8 +737,14 @@ impl<T> mpmc_queue<T> {
                     if (self.dequeue_pos.val.compare_exchange_weak(mut pos, pos +% (u64)1, memory_order.acq_rel, memory_order.relaxed)) {
                         T out = __wky_channel_empty_payload();
                         void* src = (void*)(cell +% (u64)16);
-                        memcpy((void*)&out, src, sizeof(T));
-                        sq[0].val.store(pos +% self.cap, memory_order.release);
+                        if (sizeof(T) == (u64)8) {
+                            u64* slot = (u64*)src;
+                            u64 w = *slot;
+                            memcpy((void*)&out, (void*)&w, (u64)8);
+                        } else {
+                            memcpy((void*)&out, src, sizeof(T));
+                        }
+                        sq[0].val.store(pos +% cap, memory_order.release);
                         return some(move(out));
                     }
                 } else if ((diff >> (u64)63) != (u64)0) {
@@ -1098,18 +1148,33 @@ pub unique struct atomic_stack<T> {
 impl<T> atomic_stack<T> {
     pub fn option<atomic_stack<T>> new(u64 cap) {
         if (cap == (u64)0 || cap >= (u64)4294967295) { return none(); }
-        u64 off = (sizeof(T) <= (u64)8) ? (u64)8 : (u64)16;
-        u64 stride = (sizeof(T) <= (u64)8) ? (u64)16 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
         u64 raw = (u64)0;
         unsafe {
-            if (posix_memalign(&raw, (u64)64, cap * stride) != 0 || raw == (u64)0) {
-                return none();
-            }
-            memset((void*)raw, 0, cap * stride);
-            for (u64 i = 0; i < cap; i += 1) {
-                seq_word* nx = (seq_word*)(raw +% (i *% stride));
-                u64 nxt = (i + (u64)1 < cap) ? (i + (u64)1) : (u64)4294967295;
-                nx[0].val.store(nxt, memory_order.relaxed);
+            if (sizeof(T) <= (u64)8) {
+                // Separate next[] and val[] arrays in one 64B-aligned allocation to avoid
+                // false sharing between atomic next-links and payloads of adjacent nodes.
+                u64 val_off = (cap *% (u64)8 +% (u64)63) & ~(u64)63;
+                u64 total = val_off +% (cap *% (u64)8);
+                if (posix_memalign(&raw, (u64)64, total) != 0 || raw == (u64)0) {
+                    return none();
+                }
+                memset((void*)raw, 0, total);
+                seq_word* nexts = (seq_word*)raw;
+                for (u64 i = 0; i < cap; i += 1) {
+                    u64 nxt = (i + (u64)1 < cap) ? (i + (u64)1) : (u64)4294967295;
+                    nexts[i].val.store(nxt, memory_order.relaxed);
+                }
+            } else {
+                u64 stride = ((u64)16 + sizeof(T) + (u64)15) & ~(u64)15;
+                if (posix_memalign(&raw, (u64)64, cap * stride) != 0 || raw == (u64)0) {
+                    return none();
+                }
+                memset((void*)raw, 0, cap * stride);
+                for (u64 i = 0; i < cap; i += 1) {
+                    seq_word* nx = (seq_word*)(raw +% (i *% stride));
+                    u64 nxt = (i + (u64)1 < cap) ? (i + (u64)1) : (u64)4294967295;
+                    nx[0].val.store(nxt, memory_order.relaxed);
+                }
             }
             return some(atomic_stack<T>{
                 head: cache_line_u64{val: atomic_new(stack_pack((u64)0, (u64)4294967295))},
@@ -1123,13 +1188,14 @@ impl<T> atomic_stack<T> {
     pub fn u64 capacity(self) { return self.cap; }
 
     fn option<u64> alloc_node(self) {
-        u64 stride = (sizeof(T) <= (u64)8) ? (u64)16 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
+        u64 slots = self.slots_addr;
+        u64 stride = (sizeof(T) <= (u64)8) ? (u64)8 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
         u64 ft = self.free_head.val.load(memory_order.acquire);
         unsafe {
             while (true) {
                 u64 idx = stack_idx(ft);
                 if (idx == (u64)4294967295) { return none(); }
-                seq_word* nx = (seq_word*)(self.slots_addr +% (idx *% stride));
+                seq_word* nx = (seq_word*)(slots +% (idx *% stride));
                 u64 nxt = nx[0].val.load(memory_order.acquire);
                 u64 ntag = stack_pack(stack_gen(ft) +% (u64)1, nxt);
                 if (self.free_head.val.compare_exchange_weak(mut ft, ntag, memory_order.acq_rel, memory_order.acquire)) {
@@ -1141,14 +1207,15 @@ impl<T> atomic_stack<T> {
     }
 
     fn void free_node(self, u64 idx) {
-        u64 stride = (sizeof(T) <= (u64)8) ? (u64)16 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
-        u64 ft = self.free_head.val.load(memory_order.acquire);
+        u64 slots = self.slots_addr;
+        u64 stride = (sizeof(T) <= (u64)8) ? (u64)8 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
+        u64 ft = self.free_head.val.load(memory_order.relaxed);
         unsafe {
-            seq_word* nx = (seq_word*)(self.slots_addr +% (idx *% stride));
+            seq_word* nx = (seq_word*)(slots +% (idx *% stride));
             while (true) {
-                nx[0].val.store(stack_idx(ft), memory_order.release);
+                nx[0].val.store(stack_idx(ft), memory_order.relaxed);
                 u64 ntag = stack_pack(stack_gen(ft) +% (u64)1, idx);
-                if (self.free_head.val.compare_exchange_weak(mut ft, ntag, memory_order.acq_rel, memory_order.acquire)) {
+                if (self.free_head.val.compare_exchange_weak(mut ft, ntag, memory_order.acq_rel, memory_order.relaxed)) {
                     return;
                 }
             }
@@ -1162,19 +1229,33 @@ impl<T> atomic_stack<T> {
             some(i) => { idx = i; },
             none() => { return err(move(value)); }
         }
-        u64 off = (sizeof(T) <= (u64)8) ? (u64)8 : (u64)16;
-        u64 stride = (sizeof(T) <= (u64)8) ? (u64)16 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
+        u64 slots = self.slots_addr;
         unsafe {
-            u64 cell = self.slots_addr +% (idx *% stride);
-            seq_word* nx = (seq_word*)cell;
-            void* dst = (void*)(cell +% off);
-            memcpy(dst, (void*)&value, sizeof(T));
+            seq_word* nx;
+            if (sizeof(T) <= (u64)8) {
+                u64 val_off = (self.cap *% (u64)8 +% (u64)63) & ~(u64)63;
+                nx = (seq_word*)(slots +% (idx *% (u64)8));
+                void* dst = (void*)(slots +% val_off +% (idx *% (u64)8));
+                if (sizeof(T) == (u64)8) {
+                    u64 w = (u64)0;
+                    memcpy((void*)&w, (void*)&value, (u64)8);
+                    u64* p = (u64*)dst;
+                    *p = w;
+                } else {
+                    memcpy(dst, (void*)&value, sizeof(T));
+                }
+            } else {
+                u64 stride = ((u64)16 + sizeof(T) + (u64)15) & ~(u64)15;
+                u64 cell = slots +% (idx *% stride);
+                nx = (seq_word*)cell;
+                memcpy((void*)(cell +% (u64)16), (void*)&value, sizeof(T));
+            }
             __wky_forget(value);
-            u64 ht = self.head.val.load(memory_order.acquire);
+            u64 ht = self.head.val.load(memory_order.relaxed);
             while (true) {
-                nx[0].val.store(stack_idx(ht), memory_order.release);
+                nx[0].val.store(stack_idx(ht), memory_order.relaxed);
                 u64 ntag = stack_pack(stack_gen(ht) +% (u64)1, idx);
-                if (self.head.val.compare_exchange_weak(mut ht, ntag, memory_order.acq_rel, memory_order.acquire)) {
+                if (self.head.val.compare_exchange_weak(mut ht, ntag, memory_order.acq_rel, memory_order.relaxed)) {
                     return ok(true);
                 }
             }
@@ -1183,21 +1264,33 @@ impl<T> atomic_stack<T> {
     }
 
     pub fn option<T> try_pop(self) {
-        u64 off = (sizeof(T) <= (u64)8) ? (u64)8 : (u64)16;
-        u64 stride = (sizeof(T) <= (u64)8) ? (u64)16 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
+        u64 slots = self.slots_addr;
+        u64 cap = self.cap;
+        u64 stride = (sizeof(T) <= (u64)8) ? (u64)8 : (((u64)16 + sizeof(T) + (u64)15) & ~(u64)15);
         u64 ht = self.head.val.load(memory_order.acquire);
         unsafe {
             while (true) {
                 u64 idx = stack_idx(ht);
                 if (idx == (u64)4294967295) { return none(); }
-                u64 cell = self.slots_addr +% (idx *% stride);
+                u64 cell = slots +% (idx *% stride);
                 seq_word* nx = (seq_word*)cell;
                 u64 nxt = nx[0].val.load(memory_order.acquire);
                 u64 ntag = stack_pack(stack_gen(ht) +% (u64)1, nxt);
                 if (self.head.val.compare_exchange_weak(mut ht, ntag, memory_order.acq_rel, memory_order.acquire)) {
                     T out = __wky_channel_empty_payload();
-                    void* src = (void*)(cell +% off);
-                    memcpy((void*)&out, src, sizeof(T));
+                    if (sizeof(T) <= (u64)8) {
+                        u64 val_off = (cap *% (u64)8 +% (u64)63) & ~(u64)63;
+                        void* src = (void*)(slots +% val_off +% (idx *% (u64)8));
+                        if (sizeof(T) == (u64)8) {
+                            u64* p = (u64*)src;
+                            u64 w = *p;
+                            memcpy((void*)&out, (void*)&w, (u64)8);
+                        } else {
+                            memcpy((void*)&out, src, sizeof(T));
+                        }
+                    } else {
+                        memcpy((void*)&out, (void*)(cell +% (u64)16), sizeof(T));
+                    }
                     self.free_node(idx);
                     return some(move(out));
                 }

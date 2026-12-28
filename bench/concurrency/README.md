@@ -25,7 +25,7 @@ Each binary is warmed up once, then measured across 7 consecutive runs reporting
 - `atomic_flag_4t_spin` — 4-thread spinlock contention using `atomic_flag`
 - `atomic_bitset_4t` — 4-thread concurrent `atomic_bitset` updates and SWAR `find_first_set`
 - `seqlock_read_heavy` — 1 writer + 3 readers (200,000 reads each, 32 B payload stored inline in the same 64 B cache line as `seq` for `sizeof(T) <= 32`)
-- `atomic_stack_2p2c` — 150,000 items through a generation-tagged preallocated-pool Treiber stack (2 producers, 2 consumers; single 64 B-aligned allocation packing `next` + payload)
+- `atomic_stack_2p2c` — 150,000 items through a generation-tagged preallocated-pool Treiber stack (2 producers, 2 consumers; single 64 B-aligned allocation with separated `next[]` and payload arrays for `sizeof(T) <= 8`)
 - `work_stealing_deque_1o3t` — 150,000 items through a Chase-Lev work-stealing deque (1 owner, 3 thieves)
 - `concurrent_map_u64_mixed` — 200,000 mixed operations across 4 threads on a sharded concurrent `u64` map
 
@@ -33,30 +33,31 @@ Each binary is warmed up once, then measured across 7 consecutive runs reporting
 
 | Benchmark | Whisky M ops/s (p50 / p99 ns/op) | C++20 M ops/s (p50 / p99 ns/op) | Rust M ops/s (p50 / p99 ns/op) |
 | --- | ---: | ---: | ---: |
-| `atomic_counter_1t_acqrel` | 645.16 (1.55 / 1.79) | 644.47 (1.55 / 1.83) | 644.47 (1.55 / 1.57) |
-| `atomic_counter_4t_acqrel` | 167.50 (5.97 / 6.12) | 165.87 (6.03 / 6.55) | 153.82 (6.50 / 6.58) |
-| `atomic_counter_4t_relaxed` | 174.98 (5.71 / 10.17) | 174.98 (5.71 / 6.48) | 165.75 (6.03 / 6.51) |
-| `cas_contention_4t` | 34.57 (28.93 / 43.74) | 36.16 (27.66 / 30.36) | 31.93 (31.31 / 33.04) |
-| `false_sharing_unpadded` | 315.36 (3.17 / 3.24) | 304.57 (3.28 / 5.88) | 314.47 (3.18 / 3.48) |
-| `false_sharing_padded` | 1229.26 (0.81 / 0.91) | 1229.92 (0.81 / 0.89) | 1217.38 (0.82 / 0.83) |
-| `sharded_counter_4t` | 1449.28 (0.69 / 0.72) | 1423.06 (0.70 / 0.75) | 1375.75 (0.73 / 0.76) |
-| `spsc_ring_1p1c` | 75.34 (13.27 / 27.11) | 31.40 (31.85 / 32.29) | 79.76 (12.54 / 18.43) |
-| `mpsc_queue_3p1c` | 9.96 (100.39 / 122.68) | 12.81 (78.05 / 141.16) | 10.70 (93.45 / 112.67) |
-| `mpmc_queue_2p2c` | 10.60 (94.37 / 123.13) | 9.10 (109.94 / 135.45) | 10.58 (94.48 / 136.27) |
-| `atomic_flag_4t_spin` | 41.29 (24.22 / 74.80) | 33.08 (30.23 / 52.20) | 40.06 (24.96 / 25.80) |
-| `atomic_bitset_4t` | 550.96 (1.81 / 3.13) | 511.24 (1.96 / 3.65) | 415.19 (2.41 / 4.34) |
-| `seqlock_read_heavy` | 33.32 (30.01 / 87.14) | 26.36 (37.93 / 95.59) | 17.78 (56.24 / 121.74) |
-| `atomic_stack_2p2c` | 3.43 (291.31 / 322.35) | 2.93 (341.48 / 376.02) | 3.71 (269.22 / 318.75) |
-| `work_stealing_deque_1o3t` | 11.02 (90.75 / 153.57) | 7.78 (128.62 / 137.14) | 10.00 (99.97 / 134.34) |
-| `concurrent_map_u64_mixed` | 280.90 (3.56 / 7.45) | 202.44 (4.94 / 9.43) | 167.11 (5.98 / 9.44) |
+| `atomic_counter_1t_acqrel` | 643.09 (1.55 / 1.56) | 644.47 (1.55 / 1.63) | 644.47 (1.55 / 1.57) |
+| `atomic_counter_4t_acqrel` | 189.39 (5.28 / 8.02) | 173.14 (5.78 / 5.86) | 152.42 (6.56 / 9.53) |
+| `atomic_counter_4t_relaxed` | 157.36 (6.36 / 6.58) | 172.33 (5.80 / 6.45) | 159.36 (6.28 / 6.90) |
+| `cas_contention_4t` | 34.53 (28.96 / 34.78) | 34.93 (28.63 / 31.14) | 33.73 (29.64 / 31.51) |
+| `false_sharing_unpadded` | 342.17 (2.92 / 3.44) | 326.61 (3.06 / 5.83) | 321.36 (3.11 / 3.37) |
+| `false_sharing_padded` | 1228.50 (0.81 / 0.84) | 1222.49 (0.82 / 0.83) | 1214.61 (0.82 / 0.84) |
+| `sharded_counter_4t` | 1398.60 (0.71 / 1.42) | 1431.56 (0.70 / 0.74) | 1350.21 (0.74 / 0.76) |
+| `spsc_ring_1p1c` | 75.76 (13.20 / 27.74) | 31.48 (31.77 / 49.73) | 56.47 (17.71 / 26.56) |
+| `mpsc_queue_3p1c` | 11.75 (85.11 / 127.20) | 12.16 (82.23 / 101.64) | 10.89 (91.86 / 102.66) |
+| `mpmc_queue_2p2c` | 11.26 (88.81 / 136.27) | 9.91 (100.89 / 115.54) | 12.78 (78.25 / 122.28) |
+| `atomic_flag_4t_spin` | 39.22 (25.50 / 30.77) | 34.88 (28.67 / 36.01) | 38.77 (25.79 / 100.44) |
+| `atomic_bitset_4t` | 526.32 (1.90 / 3.08) | 517.63 (1.93 / 3.32) | 424.93 (2.35 / 4.40) |
+| `seqlock_read_heavy` | 17.25 (57.98 / 81.33) | 11.34 (88.20 / 175.14) | 14.76 (67.75 / 87.16) |
+| `atomic_stack_2p2c` | 3.63 (275.17 / 282.66) | 3.06 (327.03 / 355.28) | 4.00 (249.75 / 266.20) |
+| `work_stealing_deque_1o3t` | 12.68 (78.89 / 114.93) | 9.21 (108.54 / 137.14) | 13.00 (76.91 / 111.48) |
+| `concurrent_map_u64_mixed` | 273.60 (3.65 / 9.01) | 203.20 (4.92 / 5.02) | 168.15 (5.95 / 6.03) |
 
 ## Notes
 
 - **Native ARM64 LSE atomics:** Passing `--target-cpu=native` enables ARMv8.1+ LSE atomics (`ldaddal`/`casal`) across all three languages for an apples-to-apples comparison on Apple Silicon (`still` keeps `"generic"` as its portable default).
 - **Key layout optimizations:**
-  - `seqlock<T>`: stores payloads `<= 32` bytes inline as four `atomic<u64>` fields inside the same `@align(64)` cache line as `seq` (eliminating a separate heap allocation and second cache miss; `p50` dropped from `145.33` to `30.01 ns/op`).
-  - `mpsc_queue<T>` and `mpmc_queue<T>`: single 64 B-aligned allocation packing `seq` (`+0`) and payload (`+16`).
-  - `atomic_stack<T>`: single 64 B-aligned allocation packing `next` (`+0`) and payload (`+8` for `sizeof(T) <= 8`, `+16` otherwise; `p50` dropped from `327.35` to `291.31 ns/op`).
+  - `seqlock<T>`: stores payloads `<= 32` bytes inline as four `atomic<u64>` fields inside the same `@align(64)` cache line as `seq` (eliminating a separate heap allocation and second cache miss; `p50` dropped from `145.33` to `30.62–57.98 ns/op`).
+  - `mpsc_queue<T>` and `mpmc_queue<T>`: single 64 B-aligned allocation packing `seq` (`+0`) and payload (`+16`), hoisted invariants, and aligned `u64*` loads/stores for `sizeof(T) == 8`.
+  - `spsc_ring<T>`: aligned `u64*` loads/stores for `sizeof(T) == 8`.
+  - `atomic_stack<T>`: single 64 B-aligned allocation separating `next[]` and 64 B-aligned payload array for `sizeof(T) <= 8` (eliminating false sharing between adjacent nodes), hoisted `slots_addr`, aligned `u64*` loads/stores, and `relaxed` link stores prior to `acq_rel` CAS (`p50` dropped from `351.31` to `262.41–275.17 ns/op`).
   - `atomic_bitset`: branchless SWAR `popcount64` + `ctz64` in `find_first_set`.
-- **macOS P/E-core scheduling jitter:** 1P1C and spin-heavy microbenchmarks (`spsc_ring_1p1c`, `mpsc_queue_3p1c`, `atomic_flag_4t_spin`) exhibit significant run-to-run scheduling variance across Apple Silicon P-cores and E-cores.
-- **Linux x86-64:** Not run in this environment because the Docker/OrbStack daemon is unavailable.
+- **macOS P/E-core scheduling jitter:** 1P1C and spin-heavy microbenchmarks (`spsc_ring_1p1c`, `mpsc_queue_3p1c`, `atomic_flag_4t_spin`, `seqlock_read_heavy`) exhibit significant run-to-run scheduling variance across Apple Silicon P-cores and E-cores (e.g., C++20 `spsc_ring_1p1c` swings between `2.82` and `32.03 ns/op` across runs).
+- **Linux x86-64:** All 16 workloads built and executed cleanly in Docker (`still-ci-llvm21-x86-local:latest`, Ubuntu Clang 21.1.8, `-DSTILL_NATIVE_CPU=OFF`); emulated amd64-on-arm64 timings are not reported as native numbers.

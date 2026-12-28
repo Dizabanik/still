@@ -388,11 +388,91 @@ def test_int_min_div_mod_traps():
         print("  [ok] legacy --vcc-* flags rejected cleanly (rc=2)")
 
 
+def test_vec_pop_range_opt_and_soundness():
+    env = tool_env()
+    with tempfile.TemporaryDirectory(prefix="wky-vec-range-") as d:
+        td = Path(d)
+        # Positive: bounded vec<Record> push/pop emits llvm.assume and removes checksum overflow traps.
+        pos = td / "pos_rec.wky"
+        pos.write_text(
+            "import std.vec;\n"
+            "@c_layout struct Record { i64 a; i64 b; i64 c; i64 d; }\n"
+            "fn Record encode(i64 v) { return Record{a: v, b: v ^ 43690, c: (v * 3) & 65535, d: 65535 - v}; }\n"
+            "fn i64 checksum(Record r) { return r.a + 3 * r.b + 5 * r.c + 7 * r.d; }\n"
+            "pub fn i32 main() {\n"
+            "  vec<Record> xs = std.vec.new();\n"
+            "  for (i64 i = 0; i < 64; i += 1) { xs.push(encode(i & 65535)); }\n"
+            "  i64 acc = 0;\n"
+            "  for (i64 i = 0; i < 64; i += 1) {\n"
+            "    match xs.pop() { some(r) => { acc = (acc + checksum(r)) & 2147483647; }, none => { return 1; } }\n"
+            "  }\n"
+            "  println(\"{acc}\");\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        ll = td / "pos_rec.ll"
+        exe = td / "pos_rec"
+        rb = run_cmd([str(STILL), "-O3", "--emit-ir", str(ll), "-o", str(exe), str(pos)], env=env)
+        assert rb.returncode == 0, rb.stderr
+        assert "call void @llvm.assume(" in ll.read_text(), "expected llvm.assume for bounded vec<Record>.pop()"
+        rr = run_cmd([str(exe)], env=env)
+        assert rr.returncode == 0 and int(rr.stdout.strip()) > 0, (rr.returncode, rr.stdout, rr.stderr)
+
+        # Negative soundness controls: every escape/unbounded/fake-pop/overwrite case MUST trap at -O3!
+        neg_cases = [
+            ("unbounded_push",
+             "import std.vec;\n"
+             "fn i64 arg_i64(i32 id) { str t = std.process.arg_at(id); i64 v = 0; "
+             "for (i64 i = 0; i < t.len; i += 1) { v = v * 10 + (i64)t[i] - 48; } return v; }\n"
+             "pub fn i32 main() { vec<i64> xs = std.vec.new(); xs.push(1); xs.push(arg_i64(1)); "
+             "i64 v = match xs.pop() { some(x) => x, none => 0 }; i64 r = v + 1; println(\"{r}\"); return 0; }\n",
+             ["9223372036854775807"]),
+            ("mut_escape",
+             "import std.vec;\n"
+             "fn void sneak(mut vec<i64> xs) { xs.push(9223372036854775807); }\n"
+             "pub fn i32 main() { vec<i64> xs = std.vec.new(); xs.push(1); sneak(mut xs); "
+             "i64 v = match xs.pop() { some(x) => x, none => 0 }; i64 r = v + 1; println(\"{r}\"); return 0; }\n",
+             []),
+            ("fake_pop",
+             "import std.vec;\n"
+             "fn option<i64> fake_pop(mut vec<i64> xs) { return some(9223372036854775807); }\n"
+             "pub fn i32 main() { vec<i64> xs = std.vec.new(); xs.push(1); "
+             "i64 v = match fake_pop(mut xs) { some(x) => x, none => 0 }; i64 r = v + 1; println(\"{r}\"); return 0; }\n",
+             []),
+            ("array_elem_push",
+             "import std.vec;\n"
+             "pub fn i32 main() { [2]i64 arr = {1, 9223372036854775807}; vec<i64> xs = std.vec.new(); "
+             "xs.push(1); xs.push(arr[1]); i64 v = match xs.pop() { some(x) => x, none => 0 }; "
+             "i64 r = v + 1; println(\"{r}\"); return 0; }\n",
+             []),
+            ("record_escape",
+             "import std.vec;\n"
+             "@c_layout struct Rec { i64 a; i64 b; i64 c; i64 d; }\n"
+             "fn void corrupt(mut vec<Rec> xs) { xs.push(Rec{a: 9223372036854775807, b: 0, c: 0, d: 0}); }\n"
+             "pub fn i32 main() { vec<Rec> xs = std.vec.new(); xs.push(Rec{a: 1, b: 2, c: 3, d: 4}); "
+             "corrupt(mut xs); Rec r = match xs.pop() { some(x) => x, none => Rec{a: 0, b: 0, c: 0, d: 0} }; "
+             "i64 s = r.a + 1; println(\"{s}\"); return 0; }\n",
+             []),
+        ]
+        for name, src_text, args in neg_cases:
+            nf = td / f"{name}.wky"
+            ne = td / name
+            nf.write_text(src_text)
+            nb = run_cmd([str(STILL), "-O3", "-o", str(ne), str(nf)], env=env)
+            assert nb.returncode == 0, f"{name} compile failed:\n{nb.stderr}"
+            nr = run_cmd([str(ne)] + args, env=env)
+            assert nr.returncode == -signal.SIGABRT, (
+                f"{name}: expected SIGABRT (-6), got rc={nr.returncode}, out={nr.stdout!r}, err={nr.stderr!r}"
+            )
+        print("  [ok] bounded vec<Record>.pop() range propagation + 5 negative soundness controls")
+
+
 def main():
     print("Running Part 1 trap-elision & signed div/mod UB suite...")
     test_proved_ir_and_vectorization()
     test_fail_closed_draft_and_unverified()
     test_int_min_div_mod_traps()
+    test_vec_pop_range_opt_and_soundness()
     print("Part 1 trap-elision suite PASSED.")
 
 

@@ -334,9 +334,44 @@ static LLVMValueRef get_vec_grow_fn(MirCodegen *cg, uint64_t esize) {
     LLVMValueRef fits = LLVMConstInt(cg->i64_ty, INT64_MAX / esize, 0);
     emit_trap_if(cg, gfn, LLVMBuildICmp(cg->builder, LLVMIntUGT, new_cap, fits, "vec_capacity_overflow"));
     LLVMValueRef bytes = LLVMBuildMul(cg->builder, new_cap, LLVMConstInt(cg->i64_ty, esize, 0), "vec_bytes");
-    LLVMValueRef new_ptr = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->realloc_fn),
-        cg->realloc_fn, (LLVMValueRef[]){ old_ptr, bytes }, 2, "new_ptr");
-    emit_trap_if(cg, gfn, LLVMBuildIsNull(cg->builder, new_ptr, "oom"));
+    LLVMValueRef malloc_fn = LLVMGetNamedFunction(cg->mod, "malloc");
+    if (!malloc_fn) {
+        LLVMTypeRef mps[1] = { cg->i64_ty };
+        malloc_fn = LLVMAddFunction(cg->mod, "malloc", LLVMFunctionType(cg->ptr_ty, mps, 1, 0));
+    }
+    /* For buffers >= 16 KiB, malloc+memcpy+free avoids severe macOS realloc vm_copy overhead
+     * (matching libc++ std::vector) while keeping in-place realloc fast for small buffers. */
+    LLVMValueRef has_old = LLVMBuildIsNotNull(cg->builder, old_ptr, "has_old");
+    LLVMValueRef is_large = LLVMBuildICmp(cg->builder, LLVMIntUGE, bytes,
+                                          LLVMConstInt(cg->i64_ty, 16384, 0), "is_large");
+    LLVMValueRef use_copy = LLVMBuildAnd(cg->builder, has_old, is_large, "use_copy");
+    LLVMBasicBlockRef bb_copy = LLVMAppendBasicBlockInContext(cg->ctx, gfn, "grow_copy");
+    LLVMBasicBlockRef bb_real = LLVMAppendBasicBlockInContext(cg->ctx, gfn, "grow_realloc");
+    LLVMBasicBlockRef bb_done = LLVMAppendBasicBlockInContext(cg->ctx, gfn, "grow_done");
+    LLVMBuildCondBr(cg->builder, use_copy, bb_copy, bb_real);
+
+    LLVMPositionBuilderAtEnd(cg->builder, bb_copy);
+    LLVMValueRef cp_ptr = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(malloc_fn),
+        malloc_fn, (LLVMValueRef[]){ bytes }, 1, "cp_ptr");
+    emit_trap_if(cg, gfn, LLVMBuildIsNull(cg->builder, cp_ptr, "oom_copy"));
+    LLVMValueRef old_bytes = LLVMBuildMul(cg->builder, cap, LLVMConstInt(cg->i64_ty, esize, 0), "old_bytes");
+    LLVMBuildMemCpy(cg->builder, cp_ptr, 1, old_ptr, 1, old_bytes);
+    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->free_fn), cg->free_fn,
+                   (LLVMValueRef[]){ old_ptr }, 1, "");
+    LLVMBasicBlockRef bb_copy_ok = LLVMGetInsertBlock(cg->builder);
+    LLVMBuildBr(cg->builder, bb_done);
+
+    LLVMPositionBuilderAtEnd(cg->builder, bb_real);
+    LLVMValueRef rl_ptr = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->realloc_fn),
+        cg->realloc_fn, (LLVMValueRef[]){ old_ptr, bytes }, 2, "rl_ptr");
+    emit_trap_if(cg, gfn, LLVMBuildIsNull(cg->builder, rl_ptr, "oom"));
+    LLVMBasicBlockRef bb_real_ok = LLVMGetInsertBlock(cg->builder);
+    LLVMBuildBr(cg->builder, bb_done);
+
+    LLVMPositionBuilderAtEnd(cg->builder, bb_done);
+    LLVMValueRef new_ptr = LLVMBuildPhi(cg->builder, cg->ptr_ty, "new_ptr");
+    LLVMAddIncoming(new_ptr, (LLVMValueRef[]){ cp_ptr, rl_ptr },
+                    (LLVMBasicBlockRef[]){ bb_copy_ok, bb_real_ok }, 2);
     LLVMValueRef agg = LLVMGetUndef(ret_ty);
     agg = LLVMBuildInsertValue(cg->builder, agg, new_ptr, 0, "g_ptr");
     agg = LLVMBuildInsertValue(cg->builder, agg, new_cap, 1, "g_cap");

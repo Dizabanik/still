@@ -60,6 +60,65 @@ static int link_embedded_io_runtime(MirCodegen *cg, char *err_buf, size_t err_ca
     return 1;
 }
 
+static int link_embedded_kama_u64_runtime(MirCodegen *cg, int opt_level, char *err_buf, size_t err_cap) {
+    if (opt_level < 2 || (cg->mir && cg->mir->draft_mode)) return 1;
+    if (cg->opts && cg->opts->runtime_external) return 1;
+    int needed = 0;
+    const char *targets[4] = {
+        "wky_std_hash_word_get_ptr", "wky_std_hash_word_put",
+        "wky_std_hash_word_pop", "wky_std_hash_word_next_ptr"
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        LLVMValueRef f = LLVMGetNamedFunction(cg->mod, targets[i]);
+        if (f && !LLVMCountBasicBlocks(f)) { needed = 1; break; }
+    }
+    if (!needed) return 1;
+    LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRange(
+        (const char *)wky_kama_u64_fast_bc, sizeof(wky_kama_u64_fast_bc), "wky_kama_u64_fast.bc", 0);
+    LLVMModuleRef rt_mod = NULL;
+    if (LLVMParseBitcodeInContext2(cg->ctx, buf, &rt_mod)) {
+        LLVMDisposeMemoryBuffer(buf);
+        set_err(err_buf, err_cap, "failed to parse embedded wky_kama_u64_fast bitcode");
+        return 0;
+    }
+    LLVMDisposeMemoryBuffer(buf);
+    wky_cg_match_module_target(cg, rt_mod);
+    const char *rt_fns[256];
+    size_t rt_fn_cnt = 0;
+    const char *rt_globs[64];
+    size_t rt_glob_cnt = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(rt_mod); f; f = LLVMGetNextFunction(f)) {
+        if (LLVMCountBasicBlocks(f) && rt_fn_cnt < 256)
+            rt_fns[rt_fn_cnt++] = arena_strdup(cg->arena, LLVMGetValueName(f));
+    }
+    for (LLVMValueRef g = LLVMGetFirstGlobal(rt_mod); g; g = LLVMGetNextGlobal(g)) {
+        if (LLVMGetInitializer(g) && rt_glob_cnt < 64)
+            rt_globs[rt_glob_cnt++] = arena_strdup(cg->arena, LLVMGetValueName(g));
+    }
+    if (LLVMLinkModules2(cg->mod, rt_mod)) {
+        set_err(err_buf, err_cap, "failed to link embedded wky_kama_u64_fast bitcode");
+        return 0;
+    }
+    unsigned ai = LLVMGetEnumAttributeKindForName("alwaysinline", 12);
+    for (size_t i = 0; i < rt_fn_cnt; ++i) {
+        LLVMValueRef f = LLVMGetNamedFunction(cg->mod, rt_fns[i]);
+        if (f && LLVMCountBasicBlocks(f)) {
+            LLVMSetLinkage(f, LLVMInternalLinkage);
+            if (ai && (!strcmp(rt_fns[i], "wky_std_hash_word_get_ptr") ||
+                       !strcmp(rt_fns[i], "wky_std_hash_word_put") ||
+                       !strcmp(rt_fns[i], "wky_std_hash_word_pop"))) {
+                LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex,
+                                        LLVMCreateEnumAttribute(cg->ctx, ai, 0));
+            }
+        }
+    }
+    for (size_t i = 0; i < rt_glob_cnt; ++i) {
+        LLVMValueRef g = LLVMGetNamedGlobal(cg->mod, rt_globs[i]);
+        if (g && LLVMGetInitializer(g)) LLVMSetLinkage(g, LLVMInternalLinkage);
+    }
+    return 1;
+}
+
 static int link_native_bitcode_files(MirCodegen *cg, char *err_buf, size_t err_cap) {
     if (!cg->opts || !cg->opts->native_bitcode_count) return 1;
     for (size_t i = 0; i < cg->opts->native_bitcode_count; ++i) {
@@ -497,6 +556,7 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
 
     if (ok) ok = wky_mir_emit_c_abi(&cg, err_buf, err_cap);
     if (ok) ok = link_native_bitcode_files(&cg, err_buf, err_cap);
+    if (ok) ok = link_embedded_kama_u64_runtime(&cg, opt_level, err_buf, err_cap);
     if (!ok) goto cleanup;
 
     MirOptSnapshot *report_before = wky_mir_report_snapshot(&cg);

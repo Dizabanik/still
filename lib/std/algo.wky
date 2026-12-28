@@ -247,10 +247,10 @@ fn<T, C> i64 std_algo_partition_block_wide_ptr(T* base, i64 begin, i64 end, C or
         i64 start_r = 0;
         i64 num_l = 0;
         i64 num_r = 0;
-        while (right -% left +% 1 > 128) {
+        while (right -% left +% 1 > 64) {
             if (num_l == 0) {
                 start_l = 0;
-                for (i64 i = 0; i < 64; i = i +% 4) {
+                for (i64 i = 0; i < 32; i = i +% 4) {
                     ol[num_l] = (u8)i;
                     num_l = num_l +% (i64)!order.before(base[left +% i], pivot);
                     ol[num_l] = (u8)(i +% 1);
@@ -263,7 +263,7 @@ fn<T, C> i64 std_algo_partition_block_wide_ptr(T* base, i64 begin, i64 end, C or
             }
             if (num_r == 0) {
                 start_r = 0;
-                for (i64 i = 0; i < 64; i = i +% 4) {
+                for (i64 i = 0; i < 32; i = i +% 4) {
                     or_buf[num_r] = (u8)i;
                     num_r = num_r +% (i64)!order.before(pivot, base[right -% i]);
                     or_buf[num_r] = (u8)(i +% 1);
@@ -288,10 +288,11 @@ fn<T, C> i64 std_algo_partition_block_wide_ptr(T* base, i64 begin, i64 end, C or
             num_r = num_r -% num;
             start_l = start_l +% num;
             start_r = start_r +% num;
-            if (num_l == 0) { left = left +% 64; }
-            if (num_r == 0) { right = right -% 64; }
+            if (num_l == 0) { left = left +% 32; }
+            if (num_r == 0) { right = right -% 32; }
         }
-        while (true) {
+        // Drain any remaining buffered offsets cleanly into the opposite side before Hoare tail.
+        while (left <= right) {
             while (left <= right && order.before(base[left], pivot)) { left = left +% 1; }
             while (right >= left && order.before(pivot, base[right])) { right = right -% 1; }
             if (left >= right) {
@@ -305,16 +306,17 @@ fn<T, C> i64 std_algo_partition_block_wide_ptr(T* base, i64 begin, i64 end, C or
             left = left +% 1;
             right = right -% 1;
         }
+        if (left <= begin) { return begin +% 1; }
+        if (left >= end) { return end -% 1; }
+        return left;
     }
 }
 
-fn<T, C> void std_algo_quick_ptr(T* base, i64 begin, i64 end, i64 budget, C order) {
+fn<T, C> void std_algo_quick_ptr(T* base, i64 begin, i64 end, i64 budget, C order, u8* ol, u8* or_buf) {
     i64 lo = begin;
     i64 hi = end;
     i64 depth = budget;
-    i64 cut = sizeof(T) <= 16 ? 16 : 24;
-    [64]u8 off_l = {0};
-    [64]u8 off_r = {0};
+    i64 cut = sizeof(T) <= 16 ? 16 : 48;
     while (hi -% lo > cut) {
         if (depth == 0) { std_algo_heap_ptr(base, lo, hi, order); return; }
         if (depth > 0) { depth = depth -% 1; }
@@ -327,21 +329,21 @@ fn<T, C> void std_algo_quick_ptr(T* base, i64 begin, i64 end, i64 budget, C orde
                 continue;
             }
             if (left_len < right_len) {
-                std_algo_quick_ptr(base, lo, p, depth, order);
+                std_algo_quick_ptr(base, lo, p, depth, order, ol, or_buf);
                 lo = p +% 1;
             } else {
-                std_algo_quick_ptr(base, p +% 1, hi, depth, order);
+                std_algo_quick_ptr(base, p +% 1, hi, depth, order, ol, or_buf);
                 hi = p;
             }
         } else {
-            i64 split = (hi -% lo > 128)
-                ? std_algo_partition_block_wide_ptr(base, lo, hi, order, &off_l[0], &off_r[0])
+            i64 split = (hi -% lo > 64)
+                ? std_algo_partition_block_wide_ptr(base, lo, hi, order, ol, or_buf)
                 : std_algo_partition_ptr(base, lo, hi, order);
             if (split -% lo < hi -% split) {
-                std_algo_quick_ptr(base, lo, split, depth, order);
+                std_algo_quick_ptr(base, lo, split, depth, order, ol, or_buf);
                 lo = split;
             } else {
-                std_algo_quick_ptr(base, split, hi, depth, order);
+                std_algo_quick_ptr(base, split, hi, depth, order, ol, or_buf);
                 hi = split;
             }
         }
@@ -379,7 +381,9 @@ pub fn<T, C> void std_algo_sort_by(mut []T values, C order) {
         }
         i64 depth = 0;
         for (i64 span = length; span > 1; span = span >> 1) { depth = depth +% 2; }
-        std_algo_quick_ptr(base, 0, length, depth, order);
+        [32]u8 off_l = {0};
+        [32]u8 off_r = {0};
+        std_algo_quick_ptr(base, 0, length, depth, order, &off_l[0], &off_r[0]);
     }
 }
 
@@ -394,7 +398,9 @@ pub fn<T, C> void std_algo_quicksort_by(mut []T values, C order) {
     i64 length = values.len;
     if (length <= 1) { return; }
     unsafe {
-        std_algo_quick_ptr(&values[0], 0, length, -1, order);
+        [32]u8 off_l = {0};
+        [32]u8 off_r = {0};
+        std_algo_quick_ptr(&values[0], 0, length, -1, order, &off_l[0], &off_r[0]);
     }
 }
 

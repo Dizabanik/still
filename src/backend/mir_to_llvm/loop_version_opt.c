@@ -461,8 +461,71 @@ static int compute_val_range(LoopCtx *lc, LLVMValueRef v, int depth,
         }
         if (!lo) { lo = v; hi = v; }
     } else {
+        /* Also check unconditional llvm.assume(icmp ule/ult v, hi) or
+         * llvm.assume(icmp ule/ult (sub/add v, off), span) in the same basic block as v. */
+        if (LLVMIsAInstruction(v)) {
+            LLVMBasicBlockRef vbb = LLVMGetInstructionParent(v);
+            for (LLVMUseRef u = LLVMGetFirstUse(v); u; u = LLVMGetNextUse(u)) {
+                LLVMValueRef usr = LLVMGetUser(u);
+                if (!LLVMIsAInstruction(usr) || LLVMGetInstructionParent(usr) != vbb) continue;
+                LLVMValueRef cmp = NULL;
+                int64_t base_lo = 0;
+                int is_ult = 0;
+                LLVMOpcode uop = LLVMGetInstructionOpcode(usr);
+                if (uop == LLVMICmp && LLVMGetOperand(usr, 0) == v &&
+                    LLVMIsAConstantInt(LLVMGetOperand(usr, 1))) {
+                    LLVMIntPredicate pr = LLVMGetICmpPredicate(usr);
+                    if (pr == LLVMIntULE || pr == LLVMIntULT) {
+                        cmp = usr;
+                        is_ult = (pr == LLVMIntULT);
+                    }
+                } else if ((uop == LLVMSub || uop == LLVMAdd) &&
+                           LLVMGetOperand(usr, 0) == v &&
+                           LLVMIsAConstantInt(LLVMGetOperand(usr, 1))) {
+                    int64_t off = LLVMConstIntGetSExtValue(LLVMGetOperand(usr, 1));
+                    base_lo = (uop == LLVMSub) ? off : -off;
+                    for (LLVMUseRef su = LLVMGetFirstUse(usr); su; su = LLVMGetNextUse(su)) {
+                        LLVMValueRef susr = LLVMGetUser(su);
+                        if (LLVMIsAInstruction(susr) && LLVMGetInstructionParent(susr) == vbb &&
+                            LLVMGetInstructionOpcode(susr) == LLVMICmp &&
+                            LLVMGetOperand(susr, 0) == usr &&
+                            LLVMIsAConstantInt(LLVMGetOperand(susr, 1))) {
+                            LLVMIntPredicate pr = LLVMGetICmpPredicate(susr);
+                            if (pr == LLVMIntULE || pr == LLVMIntULT) {
+                                cmp = susr;
+                                is_ult = (pr == LLVMIntULT);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!cmp) continue;
+                for (LLVMUseRef cu = LLVMGetFirstUse(cmp); cu; cu = LLVMGetNextUse(cu)) {
+                    LLVMValueRef call = LLVMGetUser(cu);
+                    if (LLVMIsAInstruction(call) && LLVMGetInstructionParent(call) == vbb &&
+                        LLVMGetInstructionOpcode(call) == LLVMCall) {
+                        LLVMValueRef callee = LLVMGetCalledValue(call);
+                        const char *nm = (callee && LLVMIsAFunction(callee)) ? LLVMGetValueName(callee) : NULL;
+                        if (nm && strcmp(nm, "llvm.assume") == 0) {
+                            uint64_t raw_span = LLVMConstIntGetZExtValue(LLVMGetOperand(cmp, 1));
+                            if (is_ult && raw_span == 0) continue;
+                            uint64_t span = is_ult ? (raw_span - 1u) : raw_span;
+                            __int128 hi128 = (__int128)base_lo + (__int128)span;
+                            if (hi128 >= INT64_MIN && hi128 <= INT64_MAX) {
+                                lo = LLVMConstInt(lc->i64_ty, (uint64_t)base_lo, 1);
+                                hi = LLVMConstInt(lc->i64_ty, (uint64_t)(int64_t)hi128, 1);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (lo) break;
+            }
+        }
         LLVMOpcode op = LLVMGetInstructionOpcode(v);
-        if (op == LLVMPHI && LLVMGetInstructionParent(v) == lc->header) {
+        if (lo) {
+            /* Resolved via unconditional same-block llvm.assume above. */
+        } else if (op == LLVMPHI && LLVMGetInstructionParent(v) == lc->header) {
             LLVMValueRef init = NULL, next = NULL;
             int64_t step = 0;
             if (match_affine_phi(v, lc->preheader, lc->latch, &init, &next, &step)) {
@@ -525,6 +588,12 @@ static int compute_val_range(LoopCtx *lc, LLVMValueRef v, int depth,
             } else {
                 return 0;
             }
+        } else if (op == LLVMSelect) {
+            LLVMValueRef tlo = NULL, thi = NULL, flo = NULL, fhi = NULL;
+            if (!compute_val_range(lc, LLVMGetOperand(v, 1), depth + 1, &tlo, &thi)) return 0;
+            if (!compute_val_range(lc, LLVMGetOperand(v, 2), depth + 1, &flo, &fhi)) return 0;
+            lo = LLVMBuildSelect(lc->gb, LLVMBuildICmp(lc->gb, LLVMIntSLT, tlo, flo, ""), tlo, flo, "lv_mlo");
+            hi = LLVMBuildSelect(lc->gb, LLVMBuildICmp(lc->gb, LLVMIntSGT, thi, fhi, ""), thi, fhi, "lv_mhi");
         } else if (op == LLVMAnd && LLVMIsAConstantInt(LLVMGetOperand(v, 1))) {
             int64_t m = LLVMConstIntGetSExtValue(LLVMGetOperand(v, 1));
             if (m < 0) return 0;
@@ -883,13 +952,27 @@ static LLVMValueRef clone_single_inst(LLVMBuilderRef b, LLVMValueRef inst, ValMa
         return r;
     }
     if (op == LLVMExtractValue) {
-        return LLVMBuildExtractValue(b, vmap_get(vm, LLVMGetOperand(inst, 0)),
-                                     LLVMGetIndices(inst)[0], "");
+        unsigned ni = LLVMGetNumIndices(inst);
+        const unsigned *idxs = LLVMGetIndices(inst);
+        LLVMValueRef cur = vmap_get(vm, LLVMGetOperand(inst, 0));
+        for (unsigned k = 0; k < ni; ++k)
+            cur = LLVMBuildExtractValue(b, cur, idxs[k], "");
+        return cur;
     }
     if (op == LLVMInsertValue) {
-        return LLVMBuildInsertValue(b, vmap_get(vm, LLVMGetOperand(inst, 0)),
-                                    vmap_get(vm, LLVMGetOperand(inst, 1)),
-                                    LLVMGetIndices(inst)[0], "");
+        unsigned ni = LLVMGetNumIndices(inst);
+        const unsigned *idxs = LLVMGetIndices(inst);
+        LLVMValueRef agg = vmap_get(vm, LLVMGetOperand(inst, 0));
+        LLVMValueRef val = vmap_get(vm, LLVMGetOperand(inst, 1));
+        if (ni == 1) return LLVMBuildInsertValue(b, agg, val, idxs[0], "");
+        LLVMValueRef chain[8];
+        chain[0] = agg;
+        for (unsigned k = 0; k + 1 < ni; ++k)
+            chain[k + 1] = LLVMBuildExtractValue(b, chain[k], idxs[k], "");
+        LLVMValueRef cur = val;
+        for (unsigned k = ni; k > 0; --k)
+            cur = LLVMBuildInsertValue(b, chain[k - 1], cur, idxs[k - 1], "");
+        return cur;
     }
     if (op == LLVMExtractElement) {
         return LLVMBuildExtractElement(b, vmap_get(vm, LLVMGetOperand(inst, 0)),
@@ -946,8 +1029,8 @@ static int try_version_loop(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef 
             LLVMOpcode op = LLVMGetInstructionOpcode(it);
             if (op == LLVMCall && LLVMGetNumArgOperands(it) > 32) return 0;
             if (op == LLVMGetElementPtr && LLVMGetNumOperands(it) > 17) return 0;
-            if (op == LLVMExtractValue && LLVMGetNumIndices(it) != 1) return 0;
-            if (op == LLVMInsertValue && LLVMGetNumIndices(it) != 1) return 0;
+            if (op == LLVMExtractValue && (LLVMGetNumIndices(it) == 0 || LLVMGetNumIndices(it) > 8)) return 0;
+            if (op == LLVMInsertValue && (LLVMGetNumIndices(it) == 0 || LLVMGetNumIndices(it) > 8)) return 0;
             if (op == LLVMPHI && bb != header) {
                 unsigned inc = LLVMCountIncoming(it);
                 for (unsigned k = 0; k < inc; ++k) {

@@ -10,6 +10,7 @@ struct WkyKamaU64Map {
     uint64_t provider_id;
 };
 
+#ifndef WKY_KAMA_FAST_BC
 uint64_t wky_kama_u64_map_estimate_bytes(uint64_t entries) {
     return wky_kama_estimate_table(entries, sizeof(wk_u64_map_pair_t), 0, wk_u64_map_alignment());
 }
@@ -198,16 +199,12 @@ int32_t wky_kama_u64_map_iter_next_ptr(const WkyKamaU64Map *map, uint64_t *io_cu
     *io_cursor = (uint64_t)map->map.capacity;
     return WKY_COL_ERR_NOT_FOUND;
 }
+#endif /* !WKY_KAMA_FAST_BC */
 
 /* Direct owned-index entrypoints: avoid cross-TU wrapper hops and redundant
  * allocator-provider checks (KamaIndex exclusively owns its context). */
-uint64_t *wky_std_hash_word_get_ptr(const WkyCollectionIndex *base, uint64_t key) {
-    if (!base || base->kind != WKY_INDEX_WORD) return NULL;
-    WkyKamaU64Map *m = ((const KamaIndex *)base)->table.words;
-    return m ? wk_u64_map_get_mut(&m->map, key) : NULL;
-}
-
-int32_t wky_std_hash_word_put(WkyCollectionIndex *base, uint64_t key, uint64_t val, int32_t *out_replaced) {
+#ifndef WKY_KAMA_FAST_BC
+int32_t wky_std_hash_word_put_slow(WkyCollectionIndex *base, uint64_t key, uint64_t val, int32_t *out_replaced) {
     if (!base || base->kind != WKY_INDEX_WORD) return WKY_COL_ERR_INVALID_ARG;
     KamaIndex *index = (KamaIndex *)base;
     WkyKamaU64Map *m = index->table.words;
@@ -218,6 +215,16 @@ int32_t wky_std_hash_word_put(WkyCollectionIndex *base, uint64_t key, uint64_t v
     *entry.value = val;
     if (out_replaced) *out_replaced = entry.inserted ? 0 : 1;
     return WKY_COL_OK;
+}
+
+uint64_t *wky_std_hash_word_get_ptr(const WkyCollectionIndex *base, uint64_t key) {
+    if (!base || base->kind != WKY_INDEX_WORD) return NULL;
+    WkyKamaU64Map *m = ((const KamaIndex *)base)->table.words;
+    return m ? wk_u64_map_get_mut(&m->map, key) : NULL;
+}
+
+int32_t wky_std_hash_word_put(WkyCollectionIndex *base, uint64_t key, uint64_t val, int32_t *out_replaced) {
+    return wky_std_hash_word_put_slow(base, key, val, out_replaced);
 }
 
 int32_t wky_std_hash_word_pop(WkyCollectionIndex *base, uint64_t key, uint64_t *out_val) {
@@ -231,6 +238,117 @@ int32_t wky_std_hash_word_pop(WkyCollectionIndex *base, uint64_t key, uint64_t *
     wk_u64_map_erase_idx(&m->map, idx);
     return WKY_COL_OK;
 }
+#else
+/* Embedded bitcode fast path: WkyKamaU64Map never installs custom hash/equal callbacks,
+ * so probing omits the dead options.hash / options.equal indirect branches and keeps
+ * the IR compact enough to inline cleanly into caller loops. */
+extern int32_t wky_std_hash_word_put_slow(WkyCollectionIndex *base, uint64_t key, uint64_t val, int32_t *out_replaced);
+
+static inline size_t wky_u64_find_fast(const wk_u64_map_t *m, uint64_t key) {
+    size_t cap = m->capacity;
+    if (!cap) return 0;
+    uint64_t hash = kama_hash_u64(key ^ m->options.seed);
+    size_t mask = cap - 1;
+    size_t pos = (size_t)hash & mask;
+    size_t stride = 0;
+    int8_t h2 = KAMA_H2(hash);
+    const int8_t *ctrl = m->ctrl;
+    const wk_u64_map_pair_t *slots = m->slots;
+    for (;;) {
+        KAMA_PREFETCH(slots + pos);
+        kama_group_t g = kama_group_load(ctrl + pos);
+        uint64_t match = kama_group_match(g, h2);
+        while (match) {
+            size_t idx = (pos + kama_mask_first(match)) & mask;
+            if (slots[idx].key == key) return idx;
+            match &= match - 1;
+        }
+        if (kama_group_match(g, KAMA_CTRL_EMPTY)) return cap;
+        pos = kama_probe_next(pos, &stride, mask);
+    }
+}
+
+uint64_t *wky_std_hash_word_get_ptr(const WkyCollectionIndex *base, uint64_t key) {
+    if (!base || base->kind != WKY_INDEX_WORD) return NULL;
+    WkyKamaU64Map *m = ((const KamaIndex *)base)->table.words;
+    if (!m) return NULL;
+    size_t idx = wky_u64_find_fast(&m->map, key);
+    return idx < m->map.capacity ? &m->map.slots[idx].val : NULL;
+}
+
+int32_t wky_std_hash_word_put(WkyCollectionIndex *base, uint64_t key, uint64_t val, int32_t *out_replaced) {
+    if (!base || base->kind != WKY_INDEX_WORD) return WKY_COL_ERR_INVALID_ARG;
+    WkyKamaU64Map *wm = ((KamaIndex *)base)->table.words;
+    if (!wm) return WKY_COL_ERR_INVALID_ARG;
+    wk_u64_map_t *m = &wm->map;
+    size_t cap = m->capacity;
+    if (!cap) return wky_std_hash_word_put_slow(base, key, val, out_replaced);
+    uint64_t hash = kama_hash_u64(key ^ m->options.seed);
+    size_t mask = cap - 1;
+    size_t pos = (size_t)hash & mask;
+    size_t stride = 0;
+    size_t first_del = cap;
+    int8_t h2 = KAMA_H2(hash);
+    int8_t *ctrl = m->ctrl;
+    wk_u64_map_pair_t *slots = m->slots;
+    for (;;) {
+        KAMA_PREFETCH(slots + pos);
+        kama_group_t g = kama_group_load(ctrl + pos);
+        uint64_t match = kama_group_match(g, h2);
+        while (match) {
+            size_t idx = (pos + kama_mask_first(match)) & mask;
+            if (slots[idx].key == key) {
+                slots[idx].val = val;
+                if (out_replaced) *out_replaced = 1;
+                return WKY_COL_OK;
+            }
+            match &= match - 1;
+        }
+        if (first_del == cap) {
+            uint64_t del = kama_group_match(g, KAMA_CTRL_DELETED);
+            if (del) first_del = (pos + kama_mask_first(del)) & mask;
+        }
+        uint64_t empty = kama_group_match(g, KAMA_CTRL_EMPTY);
+        if (empty) {
+            if (m->size >= m->resize_threshold)
+                return wky_std_hash_word_put_slow(base, key, val, out_replaced);
+            size_t dst = first_del != cap ? first_del : (pos + kama_mask_first(empty)) & mask;
+            if (first_del == cap && m->size + m->tombstones >= m->resize_threshold)
+                return wky_std_hash_word_put_slow(base, key, val, out_replaced);
+            if (first_del != cap) --m->tombstones;
+            slots[dst].key = key;
+            slots[dst].val = val;
+            kama_set_ctrl(ctrl, cap, dst, h2);
+            ++m->size;
+            if (out_replaced) *out_replaced = 0;
+            return WKY_COL_OK;
+        }
+        pos = kama_probe_next(pos, &stride, mask);
+    }
+}
+
+int32_t wky_std_hash_word_pop(WkyCollectionIndex *base, uint64_t key, uint64_t *out_val) {
+    if (!base) return WKY_COL_ERR_NOT_FOUND;
+    if (base->kind != WKY_INDEX_WORD || !out_val) return WKY_COL_ERR_INVALID_ARG;
+    WkyKamaU64Map *wm = ((KamaIndex *)base)->table.words;
+    if (!wm) return WKY_COL_ERR_INVALID_ARG;
+    wk_u64_map_t *m = &wm->map;
+    size_t cap = m->capacity;
+    size_t idx = wky_u64_find_fast(m, key);
+    if (idx == cap) return WKY_COL_ERR_NOT_FOUND;
+    *out_val = m->slots[idx].val;
+    int8_t tag = kama_can_erase_empty(m->ctrl, cap, idx) ? KAMA_CTRL_EMPTY : KAMA_CTRL_DELETED;
+    kama_set_ctrl(m->ctrl, cap, idx, tag);
+    --m->size;
+    if (tag == KAMA_CTRL_DELETED) ++m->tombstones;
+    if (!m->size) {
+        memset(m->ctrl, KAMA_CTRL_EMPTY, cap + KAMA_GROUP_WIDTH);
+        m->tombstones = 0;
+        m->put_streak = 0;
+    }
+    return WKY_COL_OK;
+}
+#endif /* WKY_KAMA_FAST_BC */
 
 int32_t wky_std_hash_word_next_ptr(const WkyCollectionIndex *base, uint64_t *io_pos,
                                    uint64_t *out_key, int32_t *out_started, int32_t *out_kind,

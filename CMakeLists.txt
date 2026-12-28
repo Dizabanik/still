@@ -37,6 +37,7 @@ if(STILL_NATIVE_CPU)
     list(APPEND RUNTIME_CPU_ARGS --native)
 endif()
 set(IO_HEADER ${CMAKE_BINARY_DIR}/generated/wky_runtime_bc.h)
+set(KAMA_U64_FAST_HEADER ${CMAKE_BINARY_DIR}/generated/wky_kama_u64_fast_bc.h)
 set(STD_HEADER ${CMAKE_BINARY_DIR}/generated/wky_stdlib.h)
 file(GLOB_RECURSE STD_EMBED_SOURCES RELATIVE ${CMAKE_SOURCE_DIR} CONFIGURE_DEPENDS
     lib/std/*.wky lib/core/*.wky lib/alloc/*.wky lib/collections/*.wky)
@@ -51,6 +52,16 @@ add_custom_command(OUTPUT ${IO_HEADER}
         --clang ${LLVM_BINDIR}/clang --source ${CMAKE_SOURCE_DIR}/src/runtime/wky_runtime.c
         --output ${IO_HEADER} --symbol wky_runtime_bc ${RUNTIME_CPU_ARGS}
     DEPENDS src/runtime/wky_runtime.c scripts/embed_runtime.py
+    VERBATIM)
+add_custom_command(OUTPUT ${KAMA_U64_FAST_HEADER}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/embed_runtime.py
+        --clang ${LLVM_BINDIR}/clang --source ${CMAKE_SOURCE_DIR}/src/runtime/wky_kama_u64_map.c
+        --output ${KAMA_U64_FAST_HEADER} --symbol wky_kama_u64_fast_bc
+        --include ${CMAKE_SOURCE_DIR}/src/runtime
+        --include ${CMAKE_SOURCE_DIR}/third_party/kama
+        --define WKY_KAMA_FAST_BC=1 ${RUNTIME_CPU_ARGS}
+    DEPENDS src/runtime/wky_kama_u64_map.c src/runtime/wky_kama_index_internal.h
+            src/runtime/wky_kama_common.h third_party/kama/kama.h scripts/embed_runtime.py
     VERBATIM)
 
 set(CMAKE_C_STANDARD 11)
@@ -87,6 +98,7 @@ file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/sources.list" STILL_SRC REGEX "^[^
 
 add_executable(still
 	${IO_HEADER}
+	${KAMA_U64_FAST_HEADER}
 	${STD_HEADER}
 	${STILL_SRC}
 	timbr/timbr.c)
@@ -336,6 +348,7 @@ install(FILES
 # Debug variant with runtime checks (bounds traps) -- mirrors `make debug`.
 add_executable(still_debug EXCLUDE_FROM_ALL
 	${IO_HEADER}
+	${KAMA_U64_FAST_HEADER}
 	${STD_HEADER}
 	${STILL_SRC}
 	timbr/timbr.c)
@@ -401,6 +414,7 @@ add_executable(mir_core_test
     src/verify/holdout.c
     src/verify/mesi_meter.c
     src/driver/package.c
+    ${STD_HEADER}
     src/driver/imports.c
     src/support/arena.c
     src/support/sha256.c)
@@ -440,6 +454,7 @@ add_executable(vir_manifest_test
     src/verify/concurrency_check/lock_hierarchy.c
     src/verify/concurrency_check/lockfree_and_waitfree.c
     src/verify/concurrency_check/sharded_verify.c
+    ${STD_HEADER}
     src/driver/imports.c
     src/support/arena.c
     src/support/sha256.c)

@@ -12,13 +12,16 @@ p.add_argument('--output', required=True)
 p.add_argument('--symbol', default='wky_memory_bc')
 p.add_argument('--metrics', action='store_true')
 p.add_argument('--native', action='store_true', help='optimize for the build CPU; omit for distribution')
+p.add_argument('--include', action='append', default=[], help='extra -I include directory')
+p.add_argument('--define', action='append', default=[], help='extra -D macro definition')
 a = p.parse_args()
 with tempfile.TemporaryDirectory(prefix='wky-runtime-') as d:
     bc = pathlib.Path(d) / 'runtime.bc'
     # Local native builds match the benchmark CPU policy. Distribution builds
     # must not bake the GitHub runner's instruction set into embedded bitcode.
+    extra = [f'-I{inc}' for inc in a.include] + [f'-D{df}' for df in a.define]
     subprocess.run([a.clang, '-std=c11', '-O3', *(['-march=native'] if a.native else []), '-fPIC', '-emit-llvm', '-c',
-                    *(['-DWKY_MEMORY_METRICS'] if a.metrics else []),
+                    *(['-DWKY_MEMORY_METRICS'] if a.metrics else []), *extra,
                     a.source, '-o', str(bc)], check=True)
     data = bc.read_bytes()
 out = pathlib.Path(a.output)

@@ -16,6 +16,7 @@
 #include "still/delta_expr.h"
 #include "support/sha256.h"
 #include "wky_runtime_bc.h"
+#include "wky_kama_u64_fast_bc.h"
 #include <llvm-c/Analysis.h>
 #include <llvm-c/BitReader.h>
 #include <llvm-c/BitWriter.h>

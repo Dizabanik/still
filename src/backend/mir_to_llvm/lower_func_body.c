@@ -1149,7 +1149,37 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                             emit_copy_slot(cg, slots[in->dst_local], fp, dt);
                         } else {
                             LLVMValueRef v = LLVMBuildLoad2(cg->builder, ft, fp, "ov");
-                            LLVMBuildStore(cg->builder, coerce_val(cg, v, dt, is_signed_mir_type(sty->inner)), slots[in->dst_local]);
+                            v = coerce_val(cg, v, dt, is_signed_mir_type(sty->inner));
+                            LLVMBuildStore(cg->builder, v, slots[in->dst_local]);
+                            if (cg->opts && cg->opts->opt_level >= 2 && (!cg->mir || !cg->mir->draft_mode)) {
+                                const MirLocal *dloc = &fn->locals[in->dst_local];
+                                LLVMValueRef assume_fn = LLVMGetIntrinsicDeclaration(
+                                    cg->mod, LLVMLookupIntrinsicID("llvm.assume", 11), NULL, 0);
+                                if (dloc->has_opt_elem_range && LLVMGetTypeKind(dt) == LLVMIntegerTypeKind &&
+                                    dloc->opt_elem_lo <= dloc->opt_elem_hi) {
+                                    uint64_t span = (uint64_t)dloc->opt_elem_hi - (uint64_t)dloc->opt_elem_lo;
+                                    LLVMValueRef adj = (dloc->opt_elem_lo == 0) ? v
+                                        : LLVMBuildSub(cg->builder, v, LLVMConstInt(dt, (uint64_t)dloc->opt_elem_lo, 1), "ar_sh");
+                                    LLVMValueRef cond = LLVMBuildICmp(cg->builder, LLVMIntULE, adj,
+                                                                      LLVMConstInt(dt, span, 0), "ar_ule");
+                                    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(assume_fn), assume_fn, &cond, 1, "");
+                                } else if (dloc->opt_field_range_mask && LLVMGetTypeKind(dt) == LLVMStructTypeKind) {
+                                    unsigned nf = LLVMCountStructElementTypes(dt);
+                                    for (unsigned f = 0; f < nf && f < 4; ++f) {
+                                        if (!(dloc->opt_field_range_mask & (uint8_t)(1u << f))) continue;
+                                        if (dloc->opt_field_lo[f] > dloc->opt_field_hi[f]) continue;
+                                        LLVMTypeRef fty = LLVMStructGetTypeAtIndex(dt, f);
+                                        if (LLVMGetTypeKind(fty) != LLVMIntegerTypeKind) continue;
+                                        LLVMValueRef fv = LLVMBuildExtractValue(cg->builder, v, f, "ar_fv");
+                                        uint64_t span = (uint64_t)dloc->opt_field_hi[f] - (uint64_t)dloc->opt_field_lo[f];
+                                        LLVMValueRef adj = (dloc->opt_field_lo[f] == 0) ? fv
+                                            : LLVMBuildSub(cg->builder, fv, LLVMConstInt(fty, (uint64_t)dloc->opt_field_lo[f], 1), "ar_sh");
+                                        LLVMValueRef cond = LLVMBuildICmp(cg->builder, LLVMIntULE, adj,
+                                                                          LLVMConstInt(fty, span, 0), "ar_ule");
+                                        LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(assume_fn), assume_fn, &cond, 1, "");
+                                    }
+                                }
+                            }
                         }
                         zero_if_owning(cg, fp, sty->inner);
                     } else if (sty && sty->kind == MIR_TY_RESULT) {
