@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 28u
+#define WKY_MIR_CHECKER_VERSION 29u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -878,6 +878,9 @@ int mir_type_is_owner(const MirModule *m, const MirType *t);
 int mir_type_is_unique(const MirModule *m, const MirType *t);
 int mir_type_has_heap_drop(const MirModule *m, const MirType *t);
 int mir_type_has_destructor(const MirModule *m, const MirType *t);
+int mir_destructor_verified_for_caller(const MirModule *m, const MirFunc *caller, const MirFunc *dtor);
+int mir_type_has_unverified_destructor(const MirModule *m, const MirFunc *caller, const MirType *t);
+int mir_type_has_impure_destructor(const MirModule *m, const MirType *t);
 int mir_type_drops_struct(const MirModule *m, const MirType *type, const MirStruct *s);
 int mir_struct_has_inv(const MirModule *m, const MirStruct *s);
 int mir_type_has_inv(const MirModule *m, const MirType *type);

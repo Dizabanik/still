@@ -962,10 +962,15 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                 te->next = ctx->task_scopes;
                 ctx->task_scopes = te;
             }
-            /* `[par] for (let x : lo..hi)` or `lo..=hi` */
-            uint32_t lo = col_ast->data.range.left ? lower_expr(ctx, col_ast->data.range.left) : MIR_NO_LOCAL;
-            MirType *rty = (lo != MIR_NO_LOCAL && ctx->fn->locals[lo].type)
-                               ? ctx->fn->locals[lo].type : mir_type_prim(ctx->mod, MIR_TY_I32);
+            /* `[par] for (auto x : lo..hi)` or `lo..=hi` */
+            MirType *explicit_rty = n->data.batch.iter_type ? lower_type(ctx, n->data.batch.iter_type, line) : NULL;
+            uint32_t lo = col_ast->data.range.left
+                ? (explicit_rty ? lower_expr_as(ctx, col_ast->data.range.left, explicit_rty)
+                                : lower_expr(ctx, col_ast->data.range.left))
+                : MIR_NO_LOCAL;
+            MirType *rty = explicit_rty ? explicit_rty
+                                        : ((lo != MIR_NO_LOCAL && ctx->fn->locals[lo].type)
+                                               ? ctx->fn->locals[lo].type : mir_type_prim(ctx->mod, MIR_TY_I32));
             uint32_t hi = col_ast->data.range.right ? lower_expr_as(ctx, col_ast->data.range.right, rty) : MIR_NO_LOCAL;
             if (lo == MIR_NO_LOCAL) {
                 if (hi != MIR_NO_LOCAL && ctx->fn->locals[hi].type) rty = ctx->fn->locals[hi].type;

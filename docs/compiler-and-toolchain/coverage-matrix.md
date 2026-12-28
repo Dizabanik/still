@@ -53,15 +53,15 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_ENUM_TAG` | `verified` | none | presence condition for modeled `option` results, otherwise opaque |
 | `MIR_OP_ENUM_PAYLOAD` | `verified` | none | length, offset view, `i64` outcome, or pair lengths for modeled `option` results |
 | `MIR_OP_SLICE_LEN` | `verified` | none | length of a tracked slice, tuple-pair view, vec, or fixed array |
-| `MIR_OP_SLICE_SUB` | `verified` | endpoint bounds (including reusable `range` values) under `@no_abort` | symbolic length and `QF_AUFBV` offset view for tracked read-only source |
-| `MIR_OP_SLICE_COPY` | `verified` | equal lengths under `@no_abort` (fallible `try_copy_from` trap-free); custom destructor drops fail closed | modified elements become unknown; `option<i64>` tracks outcome |
+| `MIR_OP_SLICE_SUB` | `verified` | endpoint bounds (including reusable `range` values; `step == 1` contiguous) under `@no_abort` | symbolic length and `QF_AUFBV` offset view for tracked read-only source |
+| `MIR_OP_SLICE_COPY` | `verified` | equal lengths under `@no_abort` (fallible `try_copy_from` trap-free); requires `@no_abort` custom destructors | modified elements become unknown; impure destructors havoc globals; `option<i64>` tracks outcome |
 | `MIR_OP_SLICE_FILL` | `verified` | none | modified elements become unknown; read-only origins tracked |
 | `MIR_OP_SLICE_SPLIT` | `verified` | split index and UTF-8 boundary under `@no_abort` (`try_split_at` trap-free) | symbolic lengths and `QF_AUFBV` offset views |
 | `MIR_OP_SLICE_COMPARE` | `verified` | none | comparison result is an unknown boolean |
 | `MIR_OP_SLICE_QUERY` | `verified` | none | query result is unknown |
 | `MIR_OP_SLICE_SORT` | `verified` | none | modified elements become unknown |
 | `MIR_OP_RANGE_GUARD` | `verified` | boolean guard under `@no_abort` | no state change |
-| `MIR_OP_VEC_EDIT` | `verified` | fallible `try_*` trap-free; infallible proves bounds and cap (`drain` needs bounds only); custom destructor drops fail closed | updates tracked `len`/`cap`, `option<i64>`, and read-only element origins |
+| `MIR_OP_VEC_EDIT` | `verified` | fallible `try_*` trap-free; infallible proves bounds and cap (`drain` needs bounds only, incl. strided); requires `@no_abort` custom destructors | updates tracked `len`/`cap` (exact strided drain count), `option<i64>`, read-only element origins; impure destructors havoc globals |
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
 | `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out` & globals (unless `pure`), assume `@ensures` w/ `post()` & `@inv` |
 | `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |

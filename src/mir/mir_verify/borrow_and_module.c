@@ -361,14 +361,21 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
                      "cannot write through a read-only view", NULL);
 }
 
-static int has_unmodeled_cleanup(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+static int has_unmodeled_cleanup(const MirModule *m, const MirFunc *root_fn,
+                                 const MirFunc *fn, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
-    for (const MirStruct *s = m->structs; s; s = s->next)
-        if (s->destructor && mir_func_may_drop_struct(m, fn, s)) return 1;
+    for (const MirStruct *s = m->structs; s; s = s->next) {
+        if (s->destructor && mir_func_may_drop_struct(m, fn, s)) {
+            if (!mir_destructor_verified_for_caller(m, root_fn, s->destructor))
+                return 1;
+            if (has_unmodeled_cleanup(m, root_fn, s->destructor, visited))
+                return 1;
+        }
+    }
     for (uint32_t b = 0; b < fn->block_count; ++b) {
         for (uint32_t i = 0; i < fn->blocks[b].inst_count; ++i) {
             const MirInst *in = &fn->blocks[b].insts[i];
-            if (in->op == MIR_OP_CALL && has_unmodeled_cleanup(m, mir_find_func(m, in->callee_name), visited)) return 1;
+            if (in->op == MIR_OP_CALL && has_unmodeled_cleanup(m, root_fn, mir_find_func(m, in->callee_name), visited)) return 1;
         }
     }
     return 0;
@@ -384,7 +391,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         if (s) {
             TaintVisited visited = { .cap = 256 };
             visited.items = visited.inline_buf;
-            if (has_unmodeled_cleanup(m, fn, &visited))
+            if (has_unmodeled_cleanup(m, fn, fn, &visited))
                 mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                              "this assurance cannot verify implicit destructor calls", NULL);
             if (visited.heap_owned) free(visited.items);

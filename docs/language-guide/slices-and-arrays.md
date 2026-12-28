@@ -52,13 +52,20 @@ open-ended bounds (`lo..`, `..hi`, `..`), `..+count`, `..=`, `step k`,
 and unsigned `u64` bounds. Pass `selected` to `values[selected]`,
 `mut values[selected]`, `values.get(selected)`, `values.clamp(selected)`,
 `v.drain(selected)`, `v.try_drain(selected)`, `v.splice(selected, src)`,
-`v.try_splice(selected, src)`, or `for (i in selected)`. On contiguous
-slices and `vec` edits, a `range` carrying a dynamic `step` traps (or
-returns `none` in `get`/`try_*`); override with `values[selected step k]`
-when a `stride<T>` is needed. In `for (i in selected)`, open-ended,
-from-end, and `> i64::MAX` bounds trap safely. On `str`, offsets count
-bytes. Slicing and from-end indexing check UTF-8 character boundaries.
-Use a `[]u8` binding when an operation works on raw bytes.
+`v.try_splice(selected, src)`, or `for (i in selected)`. A dynamic `step == 1`
+is accepted everywhere a contiguous range is expected. On `v.drain`/`v.try_drain`,
+any nonzero `step` (positive or negative) drains every `step`-th index in place
+(dropping removed non-`Copy` elements with zero heap allocation). On contiguous
+`s[selected]`, `s.clamp(selected)`, and `v.splice(selected, src)`, a dynamic
+`step != 1` traps (or returns `none` in `get`/`try_*`); override with
+`values[selected step k]` when a `stride<T>` is needed. In `for (i in selected)`,
+open-ended ranges (`1..`, `..`, `0.. step 2`, `5.. step -2`) iterate until `break`
+or `return` (trapping only on integer overflow), and `for (u64 i in selected)`
+iterates across the full `0..=u64::MAX` range. Static `^n` in integer `for` loops
+is rejected at compile time (and traps when passed via a dynamic `range` value
+without a slice/array length). On `str`, offsets count bytes. Slicing and
+from-end indexing check UTF-8 character boundaries. Use a `[]u8` binding when an
+operation works on raw bytes.
 
 ## Choosing how a range fails
 
@@ -188,8 +195,13 @@ non-`Copy` owning elements, `drain`/`try_drain` drop removed elements,
 `try_*`) move from owning `vec<T>` or `[N]T` sources (borrowed `[]T`
 sources and non-`Copy` `fill` are rejected). Fallible `try_*` reserve
 capacity before dropping replaced elements and drop moved inputs on
-failure. Under `@no_abort`, unmodeled custom destructors dropped by
-bulk edits fail closed. Live views prevent resizing.
+failure. Under `@no_abort`, structs with a verified `@destroy @no_abort`
+destructor are allowed in bulk edits and drops (with globals conservatively
+havoced for impure destructors); unverified destructors (or non-`@total`
+destructors dropped inside `@total` functions) fail closed. Non-`Copy` `fill`
+and borrowed-slice (`[]T`) sources remain rejected until a `Clone` trait exists
+(avoiding double-frees), and live views prevent resizing `vec` to prevent
+use-after-free.
 
 See [borrow origins](memory-and-errors.md#views-stored-by-a-call) and
 [SIMD](simd.md).

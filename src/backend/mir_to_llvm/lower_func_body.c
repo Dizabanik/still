@@ -125,7 +125,15 @@ static void emit_resolve_dyn_range(MirCodegen *cg, LLVMValueRef range_addr, cons
         hi = hi_val;
         invalid = LLVMBuildOr(cg->builder, invalid, LLVMBuildOr(cg->builder, bad_s, hi_bad, ""), "bad_rng");
     }
-    if (is_vec) invalid = LLVMBuildOr(cg->builder, invalid, has_step, "vec_step_bad");
+    if (is_vec == 1) {
+        LLVMValueRef bad_step = LLVMBuildAnd(cg->builder, has_step,
+            LLVMBuildICmp(cg->builder, LLVMIntNE, raw_step, one, ""), "vec_step_bad");
+        invalid = LLVMBuildOr(cg->builder, invalid, bad_step, "vec_step_inv");
+    } else if (is_vec == 2) {
+        LLVMValueRef zero_step = LLVMBuildAnd(cg->builder, has_step,
+            LLVMBuildICmp(cg->builder, LLVMIntEQ, raw_step, zero, ""), "drain_step_zero");
+        invalid = LLVMBuildOr(cg->builder, invalid, zero_step, "drain_step_inv");
+    }
     *lo_out = lo;
     *hi_out = hi;
     *step_out = raw_step;
@@ -154,14 +162,18 @@ static void lower_slice_sub(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_f
     LLVMValueRef zero = LLVMConstNull(cg->i64_ty);
     LLVMValueRef one = LLVMConstInt(cg->i64_ty, 1, 0);
     LLVMValueRef lo = NULL, hi = NULL, invalid = LLVMConstNull(cg->i1_ty);
+    LLVMValueRef dyn_unexpected_step = LLVMConstNull(cg->i1_ty);
     if (flags & MIR_SLICE_DYN_RANGE) {
         const MirType *rty = NULL;
         LLVMValueRef raddr = resolve_path_addr(cg, fn, slots, &in->src2_path, &rty, ll_fn);
         LLVMValueRef dyn_step = NULL, has_dyn_step = NULL;
         emit_resolve_dyn_range(cg, raddr, rty, length, (flags & MIR_SLICE_CLAMP) != 0, 0,
                                &lo, &hi, &dyn_step, &has_dyn_step, &invalid);
-        if (!(flags & MIR_SLICE_STEP))
-            invalid = LLVMBuildOr(cg->builder, invalid, has_dyn_step, "dyn_unexpected_step");
+        if (!(flags & MIR_SLICE_STEP)) {
+            dyn_unexpected_step = LLVMBuildAnd(cg->builder, has_dyn_step,
+                LLVMBuildICmp(cg->builder, LLVMIntNE, dyn_step, one, "dyn_step_ne1"), "dyn_unexpected_step");
+            invalid = LLVMBuildOr(cg->builder, invalid, dyn_unexpected_step, "dyn_inv_step");
+        }
     } else {
         int unsigned_lo = (flags & MIR_SLICE_UNSIGNED_START) != 0;
         int unsigned_hi = (flags & MIR_SLICE_UNSIGNED_END) != 0;
@@ -248,12 +260,16 @@ static void lower_slice_sub(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_f
     int optional = (flags & MIR_SLICE_OPTION) != 0;
     const MirType *slice = optional ? dst->inner : dst;
     if (!optional && !proved && (in->cast_type || (flags & (MIR_SLICE_UTF8 | MIR_SLICE_WRITE_TARGET | MIR_SLICE_STEP)) ||
-        (!unchecked && cg->mir->bounds_check_mode >= 0)))
+        (!unchecked && cg->mir->bounds_check_mode >= 0))) {
+        if (flags & MIR_SLICE_DYN_RANGE && !(flags & MIR_SLICE_STEP))
+            emit_trap_if_site_msg(cg, ll_fn, dyn_unexpected_step, NULL,
+                "Whisky: trap: contiguous slice range requires step == 1; use s[r step k] for stride<T>\n");
         emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, (flags & MIR_SLICE_UTF8)
             ? "Whisky: trap: str range must be in bounds and end at UTF-8 character boundaries\n"
             : step ? "Whisky: trap: invalid strided range or zero step\n"
             : in->cast_type ? "Whisky: trap: slice range out of bounds or wrong SIMD length\n"
                             : "Whisky: trap: slice range out of bounds\n");
+    }
     if (step) {
         LLVMValueRef nonempty = LLVMBuildICmp(cg->builder, LLVMIntNE, size, zero, "stride_nonempty");
         LLVMValueRef negative = LLVMBuildICmp(cg->builder, LLVMIntSLT, step, zero, "negative_step");
@@ -503,6 +519,85 @@ static void lower_slice_search_or_compare(MirCodegen *cg, const MirFunc *fn, LLV
     LLVMBuildStore(cg->builder, result, slots[in->dst_local]);
 }
 
+static void emit_vec_drain_strided(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef place,
+                                   const MirType *vec_ty, LLVMValueRef lo, LLVMValueRef hi,
+                                   LLVMValueRef dyn_step, uint64_t width) {
+    LLVMTypeRef vt = wky_cg_vec_type(cg);
+    LLVMValueRef data = NULL, len = NULL;
+    extract_slice_ptr_len(cg, place, vec_ty, &data, &len);
+    LLVMValueRef zero = LLVMConstNull(cg->i64_ty);
+    LLVMValueRef one = LLVMConstInt(cg->i64_ty, 1, 0);
+    LLVMValueRef neg = LLVMBuildICmp(cg->builder, LLVMIntSLT, dyn_step, zero, "ds_neg");
+    LLVMValueRef mag = LLVMBuildSelect(cg->builder, neg,
+        LLVMBuildSub(cg->builder, zero, dyn_step, "ds_nstep"), dyn_step, "ds_mag");
+    LLVMValueRef anchor = LLVMBuildSelect(cg->builder, neg,
+        LLVMBuildSub(cg->builder, hi, one, "ds_hi1"), lo, "ds_anchor");
+    LLVMValueRef read_s = build_entry_alloca(cg, ll_fn, cg->i64_ty, NULL, "ds_r");
+    LLVMValueRef write_s = build_entry_alloca(cg, ll_fn, cg->i64_ty, NULL, "ds_w");
+    LLVMBuildStore(cg->builder, lo, read_s);
+    LLVMBuildStore(cg->builder, lo, write_s);
+    LLVMBasicBlockRef hdr = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_hdr");
+    LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_body");
+    LLVMBasicBlockRef drop_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_drop");
+    LLVMBasicBlockRef keep_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_keep");
+    LLVMBasicBlockRef copy_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_copy");
+    LLVMBasicBlockRef step_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_step");
+    LLVMBasicBlockRef tail_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_tail");
+    LLVMBasicBlockRef tail_mv = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_tail_mv");
+    LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "ds_done");
+    LLVMValueRef w_val = LLVMConstInt(cg->i64_ty, width, 0);
+    LLVMTypeRef et = wky_cg_lower_type(cg, vec_ty->inner);
+    int has_drop = mir_type_has_heap_drop(cg->mir, vec_ty->inner);
+    LLVMBuildBr(cg->builder, hdr);
+    LLVMPositionBuilderAtEnd(cg->builder, hdr);
+    LLVMValueRef iv = LLVMBuildLoad2(cg->builder, cg->i64_ty, read_s, "ds_i");
+    LLVMBuildCondBr(cg->builder, LLVMBuildICmp(cg->builder, LLVMIntULT, iv, hi, "ds_more"), body, tail_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, body);
+    LLVMValueRef dist = LLVMBuildSelect(cg->builder, neg,
+        LLVMBuildSub(cg->builder, anchor, iv, "ds_dn"),
+        LLVMBuildSub(cg->builder, iv, anchor, "ds_dp"), "ds_dist");
+    LLVMValueRef rem = LLVMBuildURem(cg->builder, dist, mag, "ds_rem");
+    LLVMBuildCondBr(cg->builder, LLVMBuildICmp(cg->builder, LLVMIntEQ, rem, zero, "ds_hit"), drop_bb, keep_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, drop_bb);
+    if (has_drop) {
+        LLVMValueRef ep = LLVMBuildGEP2(cg->builder, et, data, &iv, 1, "ds_dep");
+        emit_drop_value(cg, ll_fn, ep, vec_ty->inner, 0);
+    }
+    LLVMBuildBr(cg->builder, step_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, keep_bb);
+    LLVMValueRef wv = LLVMBuildLoad2(cg->builder, cg->i64_ty, write_s, "ds_wv");
+    LLVMValueRef wnext = LLVMBuildAdd(cg->builder, wv, one, "ds_wnext");
+    LLVMBuildStore(cg->builder, wnext, write_s);
+    LLVMBuildCondBr(cg->builder, LLVMBuildICmp(cg->builder, LLVMIntNE, wv, iv, "ds_shift"), copy_bb, step_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, copy_bb);
+    LLVMValueRef src_b = LLVMBuildGEP2(cg->builder, cg->i8_ty, data,
+        (LLVMValueRef[]){LLVMBuildMul(cg->builder, iv, w_val, "")}, 1, "ds_srcb");
+    LLVMValueRef dst_b = LLVMBuildGEP2(cg->builder, cg->i8_ty, data,
+        (LLVMValueRef[]){LLVMBuildMul(cg->builder, wv, w_val, "")}, 1, "ds_dstb");
+    LLVMBuildMemMove(cg->builder, dst_b, 1, src_b, 1, w_val);
+    LLVMBuildBr(cg->builder, step_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, step_bb);
+    LLVMBuildStore(cg->builder, LLVMBuildAdd(cg->builder, iv, one, "ds_i1"), read_s);
+    LLVMBuildBr(cg->builder, hdr);
+    LLVMPositionBuilderAtEnd(cg->builder, tail_bb);
+    LLVMValueRef final_w = LLVMBuildLoad2(cg->builder, cg->i64_ty, write_s, "ds_fw");
+    LLVMValueRef tail_n = LLVMBuildSub(cg->builder, len, hi, "ds_tn");
+    LLVMValueRef mv_tail = LLVMBuildAnd(cg->builder,
+        LLVMBuildICmp(cg->builder, LLVMIntNE, tail_n, zero, "ds_ht"),
+        LLVMBuildICmp(cg->builder, LLVMIntNE, final_w, hi, "ds_td"), "ds_mvt");
+    LLVMBuildCondBr(cg->builder, mv_tail, tail_mv, done_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, tail_mv);
+    LLVMValueRef tsrc = LLVMBuildGEP2(cg->builder, cg->i8_ty, data,
+        (LLVMValueRef[]){LLVMBuildMul(cg->builder, hi, w_val, "")}, 1, "ds_tsrc");
+    LLVMValueRef tdst = LLVMBuildGEP2(cg->builder, cg->i8_ty, data,
+        (LLVMValueRef[]){LLVMBuildMul(cg->builder, final_w, w_val, "")}, 1, "ds_tdst");
+    LLVMBuildMemMove(cg->builder, tdst, 1, tsrc, 1, LLVMBuildMul(cg->builder, tail_n, w_val, "ds_tb"));
+    LLVMBuildBr(cg->builder, done_bb);
+    LLVMPositionBuilderAtEnd(cg->builder, done_bb);
+    LLVMValueRef lp = LLVMBuildStructGEP2(cg->builder, vt, place, 1, "ds_lp");
+    LLVMBuildStore(cg->builder, LLVMBuildAdd(cg->builder, final_w, tail_n, "ds_nlen"), lp);
+}
+
 static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                            LLVMValueRef *slots, const MirInst *in) {
     const MirType *vec = NULL;
@@ -512,12 +607,17 @@ static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn
     unsigned kind = (unsigned)in->int_imm & MIR_VEC_EDIT_KIND_MASK;
     unsigned flags = (unsigned)in->int_imm >> MIR_VEC_EDIT_RANGE_SHIFT;
     LLVMValueRef lo = NULL, hi = NULL, invalid = LLVMConstNull(cg->i1_ty);
+    LLVMValueRef dyn_step = NULL, has_dyn_step = NULL;
+    LLVMValueRef is_strided_drain = LLVMConstNull(cg->i1_ty);
     if (flags & MIR_SLICE_DYN_RANGE) {
         const MirType *rty = NULL;
         LLVMValueRef raddr = resolve_path_addr(cg, fn, slots, &in->args[0].path, &rty, ll_fn);
-        LLVMValueRef dyn_step = NULL, has_dyn_step = NULL;
-        emit_resolve_dyn_range(cg, raddr, rty, length, 0, 1,
+        emit_resolve_dyn_range(cg, raddr, rty, length, 0, kind == MIR_VEC_DRAIN ? 2 : 1,
                                &lo, &hi, &dyn_step, &has_dyn_step, &invalid);
+        if (kind == MIR_VEC_DRAIN)
+            is_strided_drain = LLVMBuildAnd(cg->builder, has_dyn_step,
+                LLVMBuildICmp(cg->builder, LLVMIntNE, dyn_step, LLVMConstInt(cg->i64_ty, 1, 0), ""),
+                "is_strided_drain");
     } else {
         unsigned next = 0;
         lo = flags & MIR_SLICE_START ? load_path(cg, fn, slots, &in->args[next++].path, ll_fn)
@@ -564,11 +664,22 @@ static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn
     if (in->dst_local != MIR_NO_LOCAL) {
         LLVMTypeRef opt_ty = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
         LLVMBasicBlockRef run_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_edit_call");
+        LLVMBasicBlockRef contig_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_edit_contig");
         LLVMBasicBlockRef ok_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_edit_ok");
         LLVMBasicBlockRef fail_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_edit_fail");
         LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_edit_done");
         LLVMBuildCondBr(cg->builder, invalid, fail_bb, run_bb);
         LLVMPositionBuilderAtEnd(cg->builder, run_bb);
+        if (kind == MIR_VEC_DRAIN && (flags & MIR_SLICE_DYN_RANGE)) {
+            LLVMBasicBlockRef sd_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_drain_strided");
+            LLVMBuildCondBr(cg->builder, is_strided_drain, sd_bb, contig_bb);
+            LLVMPositionBuilderAtEnd(cg->builder, sd_bb);
+            emit_vec_drain_strided(cg, ll_fn, place, vec, lo, hi, dyn_step, width);
+            LLVMBuildBr(cg->builder, ok_bb);
+        } else {
+            LLVMBuildBr(cg->builder, contig_bb);
+        }
+        LLVMPositionBuilderAtEnd(cg->builder, contig_bb);
         if (non_copy) {
             LLVMValueRef bad_span = LLVMBuildOr(cg->builder,
                 LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, hi, "nc_lo_gt_hi"),
@@ -624,6 +735,30 @@ static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn
         return;
     }
     emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, "Whisky: trap: vec edit range out of bounds\n");
+    if (kind == MIR_VEC_DRAIN && (flags & MIR_SLICE_DYN_RANGE)) {
+        LLVMBasicBlockRef sd_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_drain_strided");
+        LLVMBasicBlockRef ct_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_drain_contig");
+        LLVMBasicBlockRef dn_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_drain_done");
+        LLVMBuildCondBr(cg->builder, is_strided_drain, sd_bb, ct_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, sd_bb);
+        emit_vec_drain_strided(cg, ll_fn, place, vec, lo, hi, dyn_step, width);
+        LLVMBuildBr(cg->builder, dn_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, ct_bb);
+        if (non_copy && mir_type_has_heap_drop(cg->mir, vec->inner)) {
+            LLVMValueRef cur_data = NULL, cur_len = NULL;
+            extract_slice_ptr_len(cg, place, vec, &cur_data, &cur_len);
+            emit_drop_range(cg, ll_fn, cur_data, vec->inner, lo, hi);
+        }
+        LLVMTypeRef params[] = {cg->ptr_ty, cg->i64_ty, cg->i64_ty, cg->ptr_ty, cg->i64_ty, cg->i64_ty};
+        LLVMValueRef f = get_rt_conc_fn(cg, "__wky_vec_replace", cg->i32_ty, params, 6);
+        LLVMValueRef args[] = {place, lo, hi, source, count, LLVMConstInt(cg->i64_ty, width, 0)};
+        LLVMValueRef status = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(f), f, args, 6, "vec_edit");
+        emit_trap_if_site_msg(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntNE, status, LLVMConstNull(cg->i32_ty), "failed"),
+                              NULL, "Whisky: trap: vec edit failed (invalid range or capacity)\n");
+        LLVMBuildBr(cg->builder, dn_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, dn_bb);
+        return;
+    }
     if (non_copy) {
         LLVMValueRef bad_span = LLVMBuildOr(cg->builder,
             LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, hi, "nc_lo_gt_hi"),

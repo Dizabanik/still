@@ -352,7 +352,11 @@ ASTNode *parser_for_statement(Parser *p) {
 				iter_expr->data.range.step = parser_expr(p);
 			}
 			if (iter_expr && iter_expr->type == NODE_RANGE &&
-			    (iter_expr->data.range.step || iter_expr->data.range.has_length))
+			    (iter_expr->data.range.step || iter_expr->data.range.has_length ||
+			     !iter_expr->data.range.right ||
+			     (iter_type && iter_type->kind == TYPE_U64) ||
+			     (iter_expr->data.range.left && iter_expr->data.range.left->type == NODE_FROM_END) ||
+			     (iter_expr->data.range.right && iter_expr->data.range.right->type == NODE_FROM_END)))
 				sequence_kind = WKY_ITER_STEPPED_RANGE;
 			if (iter_expr && iter_expr->type != NODE_RANGE) {
 				Type *rt = parser_deduce_node_type(p, iter_expr);

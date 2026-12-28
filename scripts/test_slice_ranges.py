@@ -635,13 +635,24 @@ pub fn i32 main() {
     for (i in r_fin_rev step 1) { ov_sum += i; }
     if (ov_sum != 6) { return 20; }
 
-    // vec edits with reusable ranges
+    // vec edits with reusable ranges (including step == 1 and strided drain)
+    range r_one = 1..4 step 1;
+    auto s_one = a[r_one];
+    if (s_one.len != 3 || s_one[0] != 20 || s_one[2] != 40) { return 21; }
+    if (match a.get(r_one) { none => true, some(v1) => v1.len != 3 }) { return 21; }
+    if (a.clamp(r_one).len != 3) { return 21; }
     vec<i32> v = {...a};
-    if (match v.try_drain(r_step) { none => false, some(_) => true }) { return 21; }
+    if (match v.try_splice(r_step, a[0..1]) { none => false, some(_) => true }) { return 21; }
+    if (match v.try_drain(r_step) { none => true, some(n) => n != 3 }) { return 21; }
+    if (v.len != 3 || v[0] != 20 || v[1] != 40 || v[2] != 60) { return 21; }
+    v = {...a};
     if (match v.try_drain(r_tail) { none => true, some(n) => n != 4 }) { return 22; }
     [2]i32 rep = {77, 88};
     if (match v.try_splice(r_inc, rep) { none => true, some(n) => n != 3 }) { return 23; }
     if (v[0] != 10 || v[1] != 77 || v[2] != 88) { return 24; }
+    range r_one_sp = 0..2 step 1;
+    v.splice(r_one_sp, rep);
+    if (v.len != 3 || v[0] != 77 || v[1] != 88 || v[2] != 88) { return 25; }
     v.splice(r_all, rep);
     if (v.len != 2 || v[0] != 77 || v[1] != 88) { return 25; }
     v.drain(r_all);
@@ -656,7 +667,7 @@ pub fn i32 main() {
     auto s = a[r];
     return (i32)s.len;
 }
-""", b"slice range out of bounds")
+""", b"contiguous slice range requires step == 1")
         run_case("dyn_range_clamp_step_trap", """
 pub fn i32 main() {
     [4]i32 a = {1, 2, 3, 4};
@@ -664,12 +675,21 @@ pub fn i32 main() {
     auto s = a.clamp(r);
     return (i32)s.len;
 }
-""", b"slice range out of bounds")
-        run_case("dyn_range_drain_step_trap", """
+""", b"contiguous slice range requires step == 1")
+        run_case("dyn_range_drain_zero_step_trap", """
 pub fn i32 main() {
     vec<i32> v = {1, 2, 3, 4};
-    range r = 0..2 step 2;
+    range r = 0..2 step 0;
     v.drain(r);
+    return 0;
+}
+""", b"vec edit range out of bounds")
+        run_case("dyn_range_splice_step_trap", """
+pub fn i32 main() {
+    vec<i32> v = {1, 2, 3, 4};
+    [1]i32 rep = {9};
+    range r = 0..4 step 2;
+    v.splice(r, rep);
     return 0;
 }
 """, b"vec edit range out of bounds")
@@ -681,14 +701,21 @@ pub fn i32 main() {
     return (i32)n;
 }
 """, b"from-end range bounds require a slice or array")
-        run_case("dyn_range_iter_open_trap", """
+        reject("static_iter_from_end_reject", """
 pub fn i32 main() {
-    range r = 1..;
     i64 n = 0;
-    for (i in r) { n += i; }
+    for (i in ^2..4) { n += i; }
     return (i32)n;
 }
-""", b"integer range needs an upper bound")
+""", b"from-end range bounds require a slice or array")
+        run_case("dyn_range_iter_open_overflow_trap", """
+pub fn i32 main() {
+    range r = 9223372036854775806..;
+    i64 n = 0;
+    for (i in r) { n = i; }
+    return (i32)n;
+}
+""", b"overflow")
         run_case("dyn_range_iter_u64_trap", """
 pub fn i32 main() {
     u64 big = 18446744073709551615;
@@ -698,6 +725,116 @@ pub fn i32 main() {
     return (i32)n;
 }
 """, b"unsigned range bound exceeds i64 range")
+        run_case("dyn_range_iter_u64_neg_trap", """
+pub fn i32 main() {
+    i64 neg = -1;
+    range r = neg..4;
+    u64 n = 0;
+    for (u64 i in r) { n = i; }
+    return (i32)n;
+}
+""", b"negative range bound for u64 iteration")
+        run_case("open_and_u64_ranges_and_strided_drain", """
+i64 g_sd = 0;
+unique struct SD { i32 id; }
+impl SD { @destroy fn void drop_sd(self*) { g_sd = g_sd + 1; } }
+fn SD mk_sd(i32 id) { return SD { id: id }; }
+pub fn i32 main() {
+    // Open-ended literal and reusable range loops
+    i64 s1 = 0;
+    for (i in 1..) { s1 += i; if (i == 4) { break; } }
+    if (s1 != 10) { return 1; }
+    i64 s2 = 0;
+    range r_open = 2.. step 3;
+    for (i in r_open) { s2 += i; if (i == 8) { break; } }
+    if (s2 != 2 + 5 + 8) { return 2; }
+    i64 s3 = 0;
+    range r_down = 5.. step -2;
+    for (i in r_down) { s3 = s3 * 10 + i; if (i == 1) { break; } }
+    if (s3 != 531) { return 3; }
+    i64 s4 = 0;
+    for (i in 9223372036854775806..) { s4 = i; if (i == 9223372036854775807) { break; } }
+    if (s4 != 9223372036854775807) { return 4; }
+
+    // Full u64 iteration above i64::MAX (bounded inclusive, dynamic, open-ended, negative step)
+    u64 umax = 18446744073709551615;
+    u64 cnt = 0;
+    u64 last = 0;
+    for (u64 i in (umax - 2)..=umax) { cnt += 1; last = i; }
+    if (cnt != 3 || last != umax) { return 5; }
+    cnt = 0;
+    range r_hi = (umax - 2)..umax;
+    for (u64 i in r_hi) { cnt += 1; last = i; }
+    if (cnt != 2 || last != umax - 1) { return 6; }
+    cnt = 0;
+    range r_hi_open = (umax - 2)..;
+    for (u64 i in r_hi_open) { cnt += 1; last = i; if (i == umax) { break; } }
+    if (cnt != 3 || last != umax) { return 7; }
+    u64 first = 0;
+    cnt = 0;
+    for (u64 i in (umax - 2)..=umax step -1) { if (cnt == 0) { first = i; } cnt += 1; last = i; }
+    if (cnt != 3 || first != umax || last != umax - 2) { return 8; }
+
+    // Strided drain: positive, negative, subrange, empty, INT64_MIN, zero-step none
+    vec<i32> dv = {10, 20, 30, 40, 50, 60};
+    range r_neg_sub = 1..5 step -2;
+    dv.drain(r_neg_sub);
+    if (dv.len != 4 || dv[0] != 10 || dv[1] != 20 || dv[2] != 40 || dv[3] != 60) { return 9; }
+    range r_empty = 2..2 step -2;
+    dv.drain(r_empty);
+    if (dv.len != 4) { return 10; }
+    range r_zero = 0..2 step 0;
+    if (match dv.try_drain(r_zero) { none => false, some(_) => true }) { return 11; }
+    if (dv.len != 4) { return 12; }
+    range r_min = 0..4 step (-9223372036854775807 - 1);
+    dv.drain(r_min);
+    if (dv.len != 3 || dv[0] != 10 || dv[1] != 20 || dv[2] != 40) { return 13; }
+
+    // Strided drain on non-Copy Tracked with exact drop counts
+    g_sd = 0;
+    {
+        vec<SD> tv = {};
+        tv.insert(0, mk_sd(0));
+        tv.insert(1, mk_sd(1));
+        tv.insert(2, mk_sd(2));
+        tv.insert(3, mk_sd(3));
+        tv.insert(4, mk_sd(4));
+        tv.insert(5, mk_sd(5));
+        range r_ev = 0..6 step 2;
+        if (match tv.try_drain(r_ev) { none => true, some(n) => n != 3 }) { return 14; }
+        if (g_sd != 3 || tv.len != 3 || tv[0].id != 1 || tv[1].id != 3 || tv[2].id != 5) { return 15; }
+    }
+    if (g_sd != 6) { return 16; }
+
+    // Strided drain on nested vec<vec<i32>>
+    vec<vec<i32>> nv = {};
+    nv.insert(0, {1});
+    nv.insert(1, {2});
+    nv.insert(2, {3});
+    nv.insert(3, {4});
+    range r_n = 0..4 step -2;
+    nv.drain(r_n);
+    return nv.len == 2 && nv[0][0] == 1 && nv[1][0] == 3 ? 0 : 17;
+}
+""")
+        reject("open_iter_total_reject", """
+@total pub fn i64 bad() {
+    i64 n = 0;
+    for (i in 1..) { n = i; if (i == 5) { break; } }
+    return n;
+}
+""", b"loop", "--verify-contracts", "--no-vc-cache")
+        strided_drain_ok = compile_case("strided_drain_no_abort_ok", """
+@no_abort pub fn i64 sd_ok(mut vec<i32> v)
+    requires v.len == 6
+    ensures v.len == 3
+{
+    range r = 0..6 step 2;
+    v.drain(r);
+    return v.len;
+}
+""", "--verify-contracts", "--no-vc-cache", "--check")
+        assert strided_drain_ok.returncode == 0, strided_drain_ok
         dyn_range_ok = compile_case("dyn_range_no_abort_ok", """
 @no_abort pub fn []i32 last_two([]i32 s) from(s)
     requires s.len >= 2
@@ -909,7 +1046,56 @@ impl T { @destroy fn void drop_t(self*) { g_d = g_d + 1; } }
 @no_abort pub fn void bad(mut vec<T> v) requires v.len >= 1 {
     v.drain(0..1);
 }
-""", b"unmodeled destructors", "--verify-contracts", "--no-vc-cache")
+""", b"implicit destructor", "--verify-contracts", "--no-vc-cache")
+        verified_dtor_ok = compile_case("verified_dtor_no_abort_ok", """
+i64 g_ok_d = 0;
+unique struct SafeT { i32 x; }
+impl SafeT { @destroy @no_abort fn void drop_safe(self*) { g_ok_d = g_ok_d +% 1; } }
+@no_abort pub fn i64 ok_drain(mut vec<SafeT> v) requires v.len >= 1 {
+    v.drain(0..1);
+    return v.len;
+}
+@no_abort pub fn i64 ok_try_drain(mut vec<SafeT> v) {
+    return match v.try_drain(0..1) { none => -1, some(n) => n };
+}
+@no_abort pub fn i64 ok_try_copy(mut []SafeT dst, take vec<SafeT> src) {
+    return match dst.try_copy_from(src) { none => -1, some(n) => n };
+}
+@no_abort pub fn i32 ok_scope() {
+    SafeT s = SafeT { x: 7 };
+    return s.x;
+}
+""", "--verify-contracts", "--no-vc-cache", "--check")
+        assert verified_dtor_ok.returncode == 0, verified_dtor_ok
+        reject("verified_dtor_trapping_body", """
+i64 g_bad_d = 0;
+unique struct BadT { i32 x; }
+impl BadT { @destroy @no_abort fn void drop_bad(self*) { g_bad_d = g_bad_d + 1; } }
+@no_abort pub fn void use_bad(mut vec<BadT> v) requires v.len >= 1 {
+    v.drain(0..1);
+}
+""", b"overflow", "--verify-contracts", "--no-vc-cache")
+        reject("verified_dtor_global_havoc", """
+i64 g_h = 0;
+unique struct SideT { i32 x; }
+impl SideT { @destroy @no_abort fn void drop_side(self*) { g_h = g_h +% 1; } }
+@no_abort pub fn bool use_side(mut vec<SideT> v)
+    requires v.len >= 1
+    ensures return == true
+{
+    g_h = 0;
+    v.drain(0..1);
+    return g_h == 0;
+}
+""", b"postcondition", "--verify-contracts", "--no-vc-cache")
+        reject("verified_dtor_not_total", """
+i64 g_nt = 0;
+unique struct NonTot { i32 x; }
+impl NonTot { @destroy @no_abort fn void drop_nt(self*) { g_nt = g_nt +% 1; } }
+@no_abort @total pub fn void use_nt(mut vec<NonTot> v) requires v.len >= 1 {
+    v.drain(0..1);
+}
+""", b"implicit destructor", "--verify-contracts", "--no-vc-cache")
         owner_no_abort = compile_case("non_copy_owner_no_abort", """
 @no_abort pub fn i64 ok(mut vec<owner<i32>> v) {
     return match v.try_drain(0..1) { none => -1, some(n) => n };

@@ -44,6 +44,67 @@ const MirType *mir_resolve_path_type(const MirModule *m, const MirFunc *fn, cons
     return ty;
 }
 
+int mir_destructor_verified_for_caller(const MirModule *m, const MirFunc *caller, const MirFunc *dtor) {
+    if (!m || !caller || !dtor || dtor->is_extern || dtor->assurance.is_draft) return 0;
+    if (caller->assurance.is_secret) return 0;
+    if ((m->strict_cert || m->verify_all || caller->assurance.is_no_abort ||
+         caller->assurance.is_boundary || caller->requires_expr || caller->ensures_expr) &&
+        !dtor->assurance.is_no_abort)
+        return 0;
+    if (caller->assurance.is_total && !dtor->assurance.is_total) return 0;
+    if (caller->assurance.is_noalloc && !dtor->assurance.is_noalloc) return 0;
+    if (caller->is_pure && !dtor->is_pure) return 0;
+    return 1;
+}
+
+static int type_has_destructor_pred(const MirModule *m, const MirFunc *caller,
+                                    const MirType *type, int check_impure,
+                                    const MirType **parents, uint32_t depth) {
+    if (!type || depth > 64) return 0;
+    for (uint32_t i = 0; i < depth; ++i)
+        if (parents[i] == type) return 0;
+    parents[depth] = type;
+    switch (type->kind) {
+    case MIR_TY_ARRAY: case MIR_TY_VEC: case MIR_TY_OPTION:
+        return type_has_destructor_pred(m, caller, type->inner, check_impure, parents, depth + 1);
+    case MIR_TY_RESULT:
+        return type_has_destructor_pred(m, caller, type->inner, check_impure, parents, depth + 1) ||
+               type_has_destructor_pred(m, caller, type->error, check_impure, parents, depth + 1);
+    case MIR_TY_STRUCT: {
+        const MirStruct *s = mir_find_struct(m, type->name);
+        if (s && s->destructor) {
+            if (check_impure ? !s->destructor->is_pure
+                             : !mir_destructor_verified_for_caller(m, caller, s->destructor))
+                return 1;
+        }
+        for (uint32_t i = 0; s && i < s->field_count; ++i)
+            if (type_has_destructor_pred(m, caller, s->fields[i].type, check_impure, parents, depth + 1))
+                return 1;
+        return 0;
+    }
+    case MIR_TY_ENUM: {
+        const MirEnum *e = mir_find_enum(m, type->name);
+        for (uint32_t i = 0; e && i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_has_destructor_pred(m, caller, e->variants[i].payload_types[j], check_impure, parents, depth + 1))
+                    return 1;
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+int mir_type_has_unverified_destructor(const MirModule *m, const MirFunc *caller, const MirType *t) {
+    const MirType *parents[65];
+    return type_has_destructor_pred(m, caller, t, 0, parents, 0);
+}
+
+int mir_type_has_impure_destructor(const MirModule *m, const MirType *t) {
+    const MirType *parents[65];
+    return type_has_destructor_pred(m, NULL, t, 1, parents, 0);
+}
+
 int mir_func_may_drop_struct(const MirModule *m, const MirFunc *fn, const MirStruct *s) {
     for (uint32_t i = 0; i < fn->local_count; ++i) {
         const MirLocal *local = &fn->locals[i];
@@ -58,6 +119,16 @@ int mir_func_may_drop_struct(const MirModule *m, const MirFunc *fn, const MirStr
             if ((in->op == MIR_OP_DROP || in->op == MIR_OP_FREE) && in->has_src_path) path = &in->src_path;
             if ((in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) && in->has_dst_path) path = &in->dst_path;
             if (path && mir_type_drops_struct(m, mir_resolve_path_type(m, fn, path), s)) return 1;
+            if (in->op == MIR_OP_VEC_EDIT && in->has_dst_path) {
+                const MirType *vt = mir_resolve_path_type(m, fn, &in->dst_path);
+                if (vt && mir_type_drops_struct(m, vt->inner, s)) return 1;
+            }
+            if (in->op == MIR_OP_SLICE_COPY) {
+                const MirType *dt = in->has_dst_path ? mir_resolve_path_type(m, fn, &in->dst_path) : NULL;
+                const MirType *st = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                if ((dt && mir_type_drops_struct(m, dt->inner, s)) ||
+                    (st && mir_type_drops_struct(m, st->inner, s))) return 1;
+            }
         }
     }
     return 0;

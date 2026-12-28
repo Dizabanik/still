@@ -119,10 +119,16 @@ static uint32_t trip_count(BuildCtx *ctx, uint32_t span, uint32_t step, int incl
     return binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_ADD, quotient, extra, line);
 }
 
-static uint32_t stepped_range(BuildCtx *ctx, ASTNode *range, uint32_t *start, uint32_t *step, uint32_t line) {
+static uint32_t stepped_range(BuildCtx *ctx, ASTNode *range, int is_u64,
+                              uint32_t *start, uint32_t *step, uint32_t *has_limit, uint32_t line) {
     MirType *i64 = mir_type_prim(ctx->mod, MIR_TY_I64), *u64 = mir_type_prim(ctx->mod, MIR_TY_U64);
+    MirType *bool_ty = mir_type_prim(ctx->mod, MIR_TY_BOOL);
+    MirType *val_ty = is_u64 ? u64 : i64;
     uint32_t zero = number(ctx, i64, 0, line);
     uint32_t one = number(ctx, i64, 1, line);
+    uint32_t zero_u = number(ctx, u64, 0, line);
+    uint32_t one_u = number(ctx, u64, 1, line);
+    *has_limit = MIR_NO_LOCAL;
     int is_dyn = range->type != NODE_RANGE ||
                  (range->data.range.left && !range->data.range.right &&
                   deduce_ast_type(ctx, range->data.range.left, line) &&
@@ -142,7 +148,6 @@ static uint32_t stepped_range(BuildCtx *ctx, ASTNode *range, uint32_t *start, ui
                 .has_src_path = 1, .src_path = mir_path_field(ctx->arena, mir_path_local(rlocal), i)
             });
         }
-        uint32_t zero_u = number(ctx, u64, 0, line);
         uint32_t f_start = binary(ctx, MIR_OP_CMP, MIR_CMP_NE,
             binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_AND, f[3], number(ctx, u64, MIR_SLICE_START, line), line),
             zero_u, line);
@@ -168,73 +173,125 @@ static uint32_t stepped_range(BuildCtx *ctx, ASTNode *range, uint32_t *start, ui
         uint32_t f_uhi = binary(ctx, MIR_OP_CMP, MIR_CMP_NE,
             binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_AND, f[3], number(ctx, u64, MIR_SLICE_UNSIGNED_END, line), line),
             zero_u, line);
-        guard(ctx, f_end, "Whisky: trap: integer range needs an upper bound\n", line);
-        guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_EQ, f_rel,
-                          number(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), 0, line), line),
+        guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_EQ, f_rel, number(ctx, bool_ty, 0, line), line),
               "Whisky: trap: from-end range bounds require a slice or array\n", line);
-        uint32_t lo_ok = choose(ctx, f_ulo, binary(ctx, MIR_OP_CMP, MIR_CMP_GE, f[0], zero, line),
-                                number(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), 1, line), line);
-        uint32_t hi_ok = choose(ctx, f_uhi, binary(ctx, MIR_OP_CMP, MIR_CMP_GE, f[1], zero, line),
-                                number(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), 1, line), line);
-        guard(ctx, lo_ok, "Whisky: trap: unsigned range bound exceeds i64 range\n", line);
-        guard(ctx, hi_ok, "Whisky: trap: unsigned range bound exceeds i64 range\n", line);
-        uint32_t lo = choose(ctx, f_start, f[0], zero, line);
-        uint32_t hi = new_temp(ctx, i64, line);
-        uint32_t cnt_yes = mir_add_block(ctx->mod, ctx->fn, "rng_cnt_yes");
-        uint32_t cnt_no = mir_add_block(ctx->mod, ctx->fn, "rng_cnt_no");
-        uint32_t cnt_join = mir_add_block(ctx->mod, ctx->fn, "rng_cnt_join");
-        branch(ctx, f_cnt, cnt_yes, cnt_no, line);
-        ctx->cur_bb = cnt_yes;
-        write_local(ctx, hi, binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_ADD, lo, f[1], line), line);
-        jump(ctx, cnt_join, line);
-        ctx->cur_bb = cnt_no;
-        write_local(ctx, hi, f[1], line);
-        jump(ctx, cnt_join, line);
-        ctx->cur_bb = cnt_join;
+        if (is_u64) {
+            uint32_t neg_s = binary(ctx, MIR_OP_CMP, MIR_CMP_LT, f[0], zero, line);
+            uint32_t lo_bad = choose(ctx, f_start, choose(ctx, f_ulo, number(ctx, bool_ty, 0, line), neg_s, line),
+                                     number(ctx, bool_ty, 0, line), line);
+            uint32_t neg_e = binary(ctx, MIR_OP_CMP, MIR_CMP_LT, f[1], zero, line);
+            uint32_t hi_bad = choose(ctx, f_end, choose(ctx, f_uhi, number(ctx, bool_ty, 0, line), neg_e, line),
+                                     number(ctx, bool_ty, 0, line), line);
+            guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_EQ, lo_bad, number(ctx, bool_ty, 0, line), line),
+                  "Whisky: trap: negative range bound for u64 iteration\n", line);
+            guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_EQ, hi_bad, number(ctx, bool_ty, 0, line), line),
+                  "Whisky: trap: negative range bound for u64 iteration\n", line);
+        } else {
+            uint32_t lo_ok = choose(ctx, f_ulo, binary(ctx, MIR_OP_CMP, MIR_CMP_GE, f[0], zero, line),
+                                    number(ctx, bool_ty, 1, line), line);
+            uint32_t hi_ok = choose(ctx, f_end,
+                                    choose(ctx, f_uhi, binary(ctx, MIR_OP_CMP, MIR_CMP_GE, f[1], zero, line),
+                                           number(ctx, bool_ty, 1, line), line),
+                                    number(ctx, bool_ty, 1, line), line);
+            guard(ctx, lo_ok, "Whisky: trap: unsigned range bound exceeds i64 range\n", line);
+            guard(ctx, hi_ok, "Whisky: trap: unsigned range bound exceeds i64 range\n", line);
+        }
         if (step_override) {
             *step = lower_slice_endpoint(ctx, step_override, line);
             if (*step == MIR_NO_LOCAL) return MIR_NO_LOCAL;
         } else {
             *step = choose(ctx, f_stp, f[2], one, line);
         }
+        guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_NE, *step, zero, line),
+              "Whisky: trap: range step cannot be zero\n", line);
+        uint32_t lo = choose(ctx, f_start, is_u64 ? bits(ctx, u64, f[0], line) : f[0], number(ctx, val_ty, 0, line), line);
+        *has_limit = f_end;
+        *start = new_temp(ctx, val_ty, line);
+        uint32_t lim_out = new_temp(ctx, u64, line);
+        uint32_t lim_yes = mir_add_block(ctx->mod, ctx->fn, "rng_lim_yes");
+        uint32_t lim_no = mir_add_block(ctx->mod, ctx->fn, "rng_lim_no");
+        uint32_t lim_join = mir_add_block(ctx->mod, ctx->fn, "rng_lim_join");
+        branch(ctx, f_end, lim_yes, lim_no, line);
+        ctx->cur_bb = lim_yes;
+        uint32_t hi = new_temp(ctx, val_ty, line);
+        uint32_t cnt_yes = mir_add_block(ctx->mod, ctx->fn, "rng_cnt_yes");
+        uint32_t cnt_no = mir_add_block(ctx->mod, ctx->fn, "rng_cnt_no");
+        uint32_t cnt_join = mir_add_block(ctx->mod, ctx->fn, "rng_cnt_join");
+        branch(ctx, f_cnt, cnt_yes, cnt_no, line);
+        ctx->cur_bb = cnt_yes;
+        uint32_t raw_cnt = is_u64 ? bits(ctx, u64, f[1], line) : f[1];
+        write_local(ctx, hi, binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_ADD, lo, raw_cnt, line), line);
+        jump(ctx, cnt_join, line);
+        ctx->cur_bb = cnt_no;
+        write_local(ctx, hi, is_u64 ? bits(ctx, u64, f[1], line) : f[1], line);
+        jump(ctx, cnt_join, line);
+        ctx->cur_bb = cnt_join;
         guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_LE, lo, hi, line), "Whisky: trap: reversed integer range\n", line);
-        guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_NE, *step, zero, line), "Whisky: trap: range step cannot be zero\n", line);
-        uint32_t last = choose(ctx, f_inc, hi, binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, hi, one, line), line);
+        uint32_t last = choose(ctx, f_inc, hi, binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, hi, number(ctx, val_ty, 1, line), line), line);
         uint32_t negative = binary(ctx, MIR_OP_CMP, MIR_CMP_LT, *step, zero, line);
-        *start = choose(ctx, negative, last, lo, line);
+        write_local(ctx, *start, choose(ctx, negative, last, lo, line), line);
         uint32_t reversed = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, zero, *step, line);
         uint32_t magnitude = choose(ctx, negative, reversed, *step, line);
         uint32_t span = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, bits(ctx, u64, hi, line), bits(ctx, u64, lo, line), line);
         uint32_t mag_u = bits(ctx, u64, magnitude, line);
-        uint32_t one_u = number(ctx, u64, 1, line);
         uint32_t q = binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_DIV, span, mag_u, line);
         uint32_t rem = binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_MOD, span, mag_u, line);
         uint32_t extra = choose(ctx, f_inc, one_u,
             choose(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_NE, rem, zero_u, line), one_u, zero_u, line), line);
-        return binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_ADD, q, extra, line);
+        write_local(ctx, lim_out, binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_ADD, q, extra, line), line);
+        jump(ctx, lim_join, line);
+        ctx->cur_bb = lim_no;
+        write_local(ctx, *start, lo, line);
+        write_local(ctx, lim_out, zero_u, line);
+        jump(ctx, lim_join, line);
+        ctx->cur_bb = lim_join;
+        return lim_out;
     }
-    ASTNode *stride = range->data.range.step;
-    if (!range->data.range.right || (stride && stride->type == NODE_LITERAL && !stride->data.literal.i64_val)) {
+    if ((range->data.range.left && range->data.range.left->type == NODE_FROM_END) ||
+        (range->data.range.right && range->data.range.right->type == NODE_FROM_END)) {
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "stepped integer range needs an upper bound and a nonzero step");
+                               "from-end range bounds require a slice or array");
         return MIR_NO_LOCAL;
     }
-    uint32_t lo = range->data.range.left ? lower_slice_endpoint(ctx, range->data.range.left, line) : zero;
-    uint32_t hi = lower_slice_endpoint(ctx, range->data.range.right, line);
+    ASTNode *stride = range->data.range.step;
+    if (stride && stride->type == NODE_LITERAL && !stride->data.literal.i64_val) {
+        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                               "range step cannot be zero");
+        return MIR_NO_LOCAL;
+    }
     *step = stride ? lower_slice_endpoint(ctx, stride, line) : one;
-    if (lo == MIR_NO_LOCAL || hi == MIR_NO_LOCAL || *step == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+    if (*step == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+    if (!range->data.range.right) {
+        *start = range->data.range.left
+            ? (is_u64 ? lower_expr_as(ctx, range->data.range.left, u64)
+                      : lower_slice_endpoint(ctx, range->data.range.left, line))
+            : number(ctx, val_ty, 0, line);
+        if (*start == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+        guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_NE, *step, zero, line),
+              "Whisky: trap: range step cannot be zero\n", line);
+        *has_limit = number(ctx, bool_ty, 0, line);
+        return zero_u;
+    }
+    uint32_t lo = range->data.range.left
+        ? (is_u64 ? lower_expr_as(ctx, range->data.range.left, u64)
+                  : lower_slice_endpoint(ctx, range->data.range.left, line))
+        : number(ctx, val_ty, 0, line);
+    uint32_t hi = is_u64 ? lower_expr_as(ctx, range->data.range.right, u64)
+                         : lower_slice_endpoint(ctx, range->data.range.right, line);
+    if (lo == MIR_NO_LOCAL || hi == MIR_NO_LOCAL) return MIR_NO_LOCAL;
     if (range->data.range.has_length)
         hi = binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_ADD, lo, hi, line);
     guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_LE, lo, hi, line), "Whisky: trap: reversed integer range\n", line);
     guard(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_NE, *step, zero, line), "Whisky: trap: range step cannot be zero\n", line);
     int inclusive = range->data.range.is_inclusive;
-    uint32_t last = inclusive ? hi : binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, hi, one, line);
+    uint32_t last = inclusive ? hi : binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, hi, number(ctx, val_ty, 1, line), line);
     uint32_t negative = binary(ctx, MIR_OP_CMP, MIR_CMP_LT, *step, zero, line);
     *start = choose(ctx, negative, last, lo, line);
     uint32_t reversed = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, zero, *step, line);
     uint32_t magnitude = choose(ctx, negative, reversed, *step, line);
     uint32_t low_bits = bits(ctx, u64, lo, line), high_bits = bits(ctx, u64, hi, line);
     uint32_t span = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, high_bits, low_bits, line);
+    if (is_u64) *has_limit = number(ctx, bool_ty, 1, line);
     return trip_count(ctx, span, bits(ctx, u64, magnitude, line), inclusive, line);
 }
 
@@ -275,11 +332,15 @@ void lower_slice_iteration(BuildCtx *ctx, ASTNode *loop, uint32_t line) {
     int kind = loop->data.batch.sequence_kind;
     int windows = kind == WKY_ITER_WINDOWS, chunks = kind == WKY_ITER_CHUNKS;
     int numeric = kind == WKY_ITER_STEPPED_RANGE;
+    int is_u64 = numeric && loop->data.batch.iter_type && loop->data.batch.iter_type->kind == TYPE_U64;
     MirType *i64 = mir_type_prim(ctx->mod, MIR_TY_I64);
+    MirType *u64 = mir_type_prim(ctx->mod, MIR_TY_U64);
+    MirType *val_ty = is_u64 ? u64 : i64;
     uint32_t start = MIR_NO_LOCAL, width = MIR_NO_LOCAL, left = MIR_NO_LOCAL, right = MIR_NO_LOCAL;
+    uint32_t has_limit = MIR_NO_LOCAL;
     uint32_t limit;
     if (numeric) {
-        limit = stepped_range(ctx, loop->data.batch.collection, &start, &width, line);
+        limit = stepped_range(ctx, loop->data.batch.collection, is_u64, &start, &width, &has_limit, line);
     } else if (kind == WKY_ITER_ZIP_PAIR) {
         uint32_t pair = lower_expr(ctx, loop->data.batch.collection);
         if (pair == MIR_NO_LOCAL) return;
@@ -342,6 +403,11 @@ void lower_slice_iteration(BuildCtx *ctx, ASTNode *loop, uint32_t line) {
     if (limit == MIR_NO_LOCAL) return;
     MirType *counter = ctx->fn->locals[limit].type;
     uint32_t index = number(ctx, counter, 0, line);
+    uint32_t cur = MIR_NO_LOCAL;
+    if (numeric && has_limit != MIR_NO_LOCAL) {
+        cur = new_temp(ctx, val_ty, line);
+        write_local(ctx, cur, start, line);
+    }
     uint32_t header = mir_add_block(ctx->mod, ctx->fn, "sequence_header");
     uint32_t body = mir_add_block(ctx->mod, ctx->fn, "sequence_body");
     uint32_t advance = mir_add_block(ctx->mod, ctx->fn, "sequence_advance");
@@ -351,7 +417,10 @@ void lower_slice_iteration(BuildCtx *ctx, ASTNode *loop, uint32_t line) {
     });
     jump(ctx, header, line);
     ctx->cur_bb = header;
-    branch(ctx, binary(ctx, MIR_OP_CMP, MIR_CMP_LT, index, limit, line), body, end, line);
+    uint32_t more = binary(ctx, MIR_OP_CMP, MIR_CMP_LT, index, limit, line);
+    if (has_limit != MIR_NO_LOCAL)
+        more = choose(ctx, has_limit, more, number(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), 1, line), line);
+    branch(ctx, more, body, end, line);
 
     int old_loop = ctx->has_loop;
     uint32_t old_break = ctx->break_bb, old_continue = ctx->continue_bb, old_depth = ctx->loop_scope_depth;
@@ -365,10 +434,14 @@ void lower_slice_iteration(BuildCtx *ctx, ASTNode *loop, uint32_t line) {
     ctx->cur_bb = body;
     const char *name = loop->data.batch.iterator_var;
     if (numeric) {
-        uint32_t ordinal = bits(ctx, i64, index, line);
-        uint32_t delta = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_MUL, width, ordinal, line);
-        uint32_t value = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_ADD, start, delta, line);
-        bind_value(ctx, name, i64, mir_path_local(value), MIR_OP_COPY, line);
+        if (has_limit != MIR_NO_LOCAL) {
+            bind_value(ctx, name, val_ty, mir_path_local(cur), MIR_OP_COPY, line);
+        } else {
+            uint32_t ordinal = bits(ctx, i64, index, line);
+            uint32_t delta = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_MUL, width, ordinal, line);
+            uint32_t value = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_ADD, start, delta, line);
+            bind_value(ctx, name, i64, mir_path_local(value), MIR_OP_COPY, line);
+        }
     } else if (kind == WKY_ITER_ENUMERATE) {
         bind_value(ctx, name, i64, mir_path_local(index), MIR_OP_COPY, line);
         bind_element(ctx, loop->data.batch.second_var, left, index, line);
@@ -387,6 +460,41 @@ void lower_slice_iteration(BuildCtx *ctx, ASTNode *loop, uint32_t line) {
             jump(ctx, advance, line);
     }
     ctx->cur_bb = advance;
+    if (numeric && has_limit != MIR_NO_LOCAL) {
+        uint32_t zero_i = number(ctx, i64, 0, line);
+        uint32_t adv_lim = mir_add_block(ctx->mod, ctx->fn, "rng_adv_lim");
+        uint32_t adv_open = mir_add_block(ctx->mod, ctx->fn, "rng_adv_open");
+        uint32_t adv_join = mir_add_block(ctx->mod, ctx->fn, "rng_adv_join");
+        branch(ctx, has_limit, adv_lim, adv_open, line);
+        ctx->cur_bb = adv_lim;
+        if (is_u64) {
+            uint32_t neg = binary(ctx, MIR_OP_CMP, MIR_CMP_LT, width, zero_i, line);
+            uint32_t mag = bits(ctx, u64, choose(ctx, neg, binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, zero_i, width, line), width, line), line);
+            write_local(ctx, cur, choose(ctx, neg,
+                binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, cur, mag, line),
+                binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_ADD, cur, mag, line), line), line);
+        } else {
+            write_local(ctx, cur, binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_ADD, cur, width, line), line);
+        }
+        jump(ctx, adv_join, line);
+        ctx->cur_bb = adv_open;
+        if (is_u64) {
+            uint32_t neg = binary(ctx, MIR_OP_CMP, MIR_CMP_LT, width, zero_i, line);
+            uint32_t mag = bits(ctx, u64, choose(ctx, neg, binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, zero_i, width, line), width, line), line);
+            uint32_t umax = number(ctx, u64, -1, line);
+            uint32_t ok = choose(ctx, neg,
+                binary(ctx, MIR_OP_CMP, MIR_CMP_GE, cur, mag, line),
+                binary(ctx, MIR_OP_CMP, MIR_CMP_LE, cur, binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, umax, mag, line), line), line);
+            guard(ctx, ok, "Whisky: trap: integer range overflow\n", line);
+            write_local(ctx, cur, choose(ctx, neg,
+                binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, cur, mag, line),
+                binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_ADD, cur, mag, line), line), line);
+        } else {
+            write_local(ctx, cur, binary(ctx, MIR_OP_CHECKED_BINOP, MIR_BIN_ADD, cur, width, line), line);
+        }
+        jump(ctx, adv_join, line);
+        ctx->cur_bb = adv_join;
+    }
     uint32_t one = number(ctx, counter, 1, line);
     write_local(ctx, index, binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_ADD, index, one, line), line);
     jump(ctx, header, line);
