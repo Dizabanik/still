@@ -187,6 +187,7 @@ uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty);
 uint32_t lower_slice_value(BuildCtx *ctx, ASTNode *n, uint64_t exact_length, unsigned flags);
 void lower_slice_copy_assignment(BuildCtx *ctx, ASTNode *target, ASTNode *source, uint32_t line);
 void lower_slice_split(BuildCtx *ctx, ASTNode *split, uint32_t line);
+uint32_t lower_slice_split_value(BuildCtx *ctx, ASTNode *split, uint32_t line);
 uint32_t lower_slice_endpoint(BuildCtx *ctx, ASTNode *expr, uint32_t line);
 void lower_slice_iteration(BuildCtx *ctx, ASTNode *loop, uint32_t line);
 uint32_t lower_from_end_index(BuildCtx *ctx, const MirPath *base, ASTNode *object, ASTNode *offset, uint32_t line);

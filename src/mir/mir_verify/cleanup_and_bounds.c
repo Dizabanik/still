@@ -297,7 +297,8 @@ const char *find_unknown_alloc_effect(const MirModule *m, const MirFunc *fn, Tai
 
 
 /* Transitive check for trapping heap allocations (`own`/`heap`/`shared`/`vec_push`/unchecked `vec_reserve`) under @fallible_alloc. */
-static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited,
+                                  int allow_proved_vec_edit) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
@@ -305,7 +306,9 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_VEC_RESERVE && in->dst_local == MIR_NO_LOCAL) return 1;
             if (in->op == MIR_OP_VEC_PUSH) return 1;
-            if (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN) return 1;
+            if (in->op == MIR_OP_VEC_EDIT && in->dst_local == MIR_NO_LOCAL &&
+                (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN &&
+                !allow_proved_vec_edit) return 1;
             if (in->op == MIR_OP_ALLOC) {
                 int is_try = in->callee_name &&
                     (!strcmp(in->callee_name, "try_own") || !strcmp(in->callee_name, "try_heap"));
@@ -316,7 +319,7 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
             }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
-                if (callee && has_trapping_alloc_dfs(m, callee, visited)) return 1;
+                if (callee && has_trapping_alloc_dfs(m, callee, visited, allow_proved_vec_edit)) return 1;
             }
         }
     }
@@ -354,15 +357,19 @@ int mir_func_has_unknown_alloc(const MirModule *m, const MirFunc *fn) {
     return hit;
 }
 
-int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn) {
+int mir_func_has_trapping_alloc_ex(const MirModule *m, const MirFunc *fn, int allow_proved_vec_edit) {
     TaintVisited visited;
     visited.items = visited.inline_buf;
     visited.count = 0;
     visited.cap = 256;
     visited.heap_owned = 0;
-    int hit = has_trapping_alloc_dfs(m, fn, &visited);
+    int hit = has_trapping_alloc_dfs(m, fn, &visited, allow_proved_vec_edit);
     if (visited.heap_owned) free(visited.items);
     return hit;
+}
+
+int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn) {
+    return mir_func_has_trapping_alloc_ex(m, fn, 0);
 }
 
 /* Transitive check for mutable module-global access (forbidden in @secret). */
@@ -519,7 +526,7 @@ void space_alloc_dfs(const MirModule *m, const MirFunc *fn,
 
 int type_has_mut_view(const MirModule *m, const MirType *t, uint32_t depth) {
     if (!t || depth > 32) return 0;
-    if ((t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE) &&
+    if ((t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE || t->kind == MIR_TY_STRIDE) &&
         t->access == MIR_ORIGIN_MUT)
         return 1;
     if (t->kind == MIR_TY_VEC || t->kind == MIR_TY_ARRAY || t->kind == MIR_TY_OPTION ||
@@ -529,6 +536,16 @@ int type_has_mut_view(const MirModule *m, const MirType *t, uint32_t depth) {
     if (t->kind == MIR_TY_RESULT)
         return type_has_mut_view(m, t->inner, depth + 1) ||
                type_has_mut_view(m, t->error, depth + 1);
+    if (t->kind == MIR_TY_STRUCT && m) {
+        const MirStruct *s = mir_find_struct(m, t->name);
+        for (uint32_t i = 0; s && i < s->field_count; ++i)
+            if (type_has_mut_view(m, s->fields[i].type, depth + 1)) return 1;
+    } else if (t->kind == MIR_TY_ENUM && m) {
+        const MirEnum *e = mir_find_enum(m, t->name);
+        for (uint32_t i = 0; e && i < e->variant_count; ++i)
+            for (uint32_t j = 0; j < e->variants[i].payload_count; ++j)
+                if (type_has_mut_view(m, e->variants[i].payload_types[j], depth + 1)) return 1;
+    }
     return 0;
 }
 
@@ -712,8 +729,11 @@ int check_struct_laws(const MirModule *m, MirDiagList *diags) {
                              "duplicate field declaration in struct", NULL);
                 break;
             }
-            /* Read-only view law: forbid mut borrows stored inside `view struct`s. */
-            if (s->is_view && type_has_mut_view(m, ft, 0)) {
+            /* Read-only view law: forbid mut borrows stored inside `view struct`s.
+             * Anonymous $$tuple pairs returned by `mut s.split_at`/`try_split_at` are not view structs;
+             * outer named structs still recurse via type_has_mut_view and remain strictly read-only. */
+            if (s->is_view && (!s->name || strncmp(s->name, "$$tuple$$", 9) != 0) &&
+                type_has_mut_view(m, ft, 0)) {
                 mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, 0, s->name,
                              "view struct cannot contain `mut` borrowed fields (views are strictly read-only)",
                              "store immutable slices/refs or indices instead");

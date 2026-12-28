@@ -447,10 +447,23 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_VEC_EDIT:
             if (emit_diags && in->has_dst_path)
                 check_require_live(fn, env, &in->dst_path, in->line, diags);
-            if (emit_diags && in->has_src_path)
-                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->has_src_path) {
+                if (emit_diags) {
+                    check_require_live(fn, env, &in->src_path, in->line, diags);
+                    if (in->has_dst_path &&
+                        mir_paths_may_overlap(&in->dst_path, &in->src_path, env->facts))
+                        mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                                     "vec edit source overlaps its destination", NULL);
+                }
+                if (!path_type_is_copy(m, fn, &in->src_path))
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
+            }
             for (uint32_t i = 0; emit_diags && i < in->arg_count; ++i)
                 check_require_live(fn, env, &in->args[i].path, in->line, diags);
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
             break;
 
         case MIR_OP_VEC_PUSH:
@@ -528,8 +541,19 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
         case MIR_OP_SLICE_SORT:
             if (emit_diags && in->has_dst_path)
                 check_require_live(fn, env, &in->dst_path, in->line, diags);
-            if (emit_diags && in->has_src_path)
-                check_require_live(fn, env, &in->src_path, in->line, diags);
+            if (in->has_src_path) {
+                if (emit_diags) check_require_live(fn, env, &in->src_path, in->line, diags);
+                if (in->op == MIR_OP_SLICE_COPY) {
+                    const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                    if (st && (st->kind == MIR_TY_ARRAY || st->kind == MIR_TY_VEC) &&
+                        !mir_type_is_copy(m, st->inner))
+                        mark_moved_at(arena, env, &in->src_path, in->line, in->col);
+                }
+            }
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
             break;
 
         case MIR_OP_SLICE_COMPARE:

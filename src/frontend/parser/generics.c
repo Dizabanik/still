@@ -33,7 +33,7 @@ static char *type_key(Arena *arena, Type *type) {
     }
     char *key = arena_alloc(arena, size);
     int borrow = (type->kind == TYPE_PTR || type->kind == TYPE_AMP) && type->borrowed;
-    int access = (type->kind == TYPE_REF || type->kind == TYPE_SLICE) ? type->origin_access : 0;
+    int access = (type->kind == TYPE_REF || type->kind == TYPE_SLICE || type->kind == TYPE_STRIDE) ? type->origin_access : 0;
     char *tail = key + sprintf(key,"%d_%d_%d_%d_%d_%llu_%zu_%s_%ld_%zu_%s_%zu_%s_%s",
                                type->kind, borrow, access, !!type->is_secret,
                                !!type->is_const_param, (unsigned long long)type->const_val,
@@ -114,6 +114,54 @@ Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count) {
 	Type *t = arena_alloc(p->arena, sizeof(Type));
 	t->kind = TYPE_STRUCT;
 	t->name = name;
+	return t;
+}
+
+Type *parser_get_or_create_range_type(Parser *p) {
+	static const char *const field_names[4] = {"_start", "_end", "_step", "_flags"};
+	static const TypeKind field_kinds[4] = {TYPE_I64, TYPE_I64, TYPE_I64, TYPE_U64};
+	char *name = arena_strdup(p->arena, "$$range");
+	for (int i = 0; i < p->struct_name_count; i++) {
+		if (strcmp(p->struct_names[i], name) == 0) {
+			Type *t = arena_alloc(p->arena, sizeof(Type));
+			t->kind = TYPE_STRUCT;
+			t->name = name;
+			t->is_range = 1;
+			return t;
+		}
+	}
+	ASTNode *st = arena_alloc(p->arena, sizeof(ASTNode));
+	st->type = NODE_STRUCT_DECL;
+	st->data.struct_decl.name = name;
+	st->is_pub = 1;
+	st->module_name = p->cur_module;
+	ASTNode *f_head = NULL, **f_tail = &f_head;
+	for (int i = 0; i < 4; i++) {
+		Type *ft = arena_alloc(p->arena, sizeof(Type));
+		ft->kind = field_kinds[i];
+		ASTNode *f = arena_alloc(p->arena, sizeof(ASTNode));
+		f->type = NODE_VAR_DECL;
+		f->data.var_decl.name = arena_strdup(p->arena, field_names[i]);
+		f->data_type = ft;
+		f->is_pub = 1;
+		f->module_name = p->cur_module;
+		*f_tail = f;
+		f_tail = &f->next;
+	}
+	st->data.struct_decl.fields = f_head;
+	if (PARSER_STRUCTS(p)) {
+		p->struct_names[p->struct_name_count] = name;
+		p->struct_nodes[p->struct_name_count] = st;
+		p->struct_name_count++;
+	}
+	if (p->prog_tail && *p->prog_tail) {
+		**p->prog_tail = st;
+		*p->prog_tail = &st->next;
+	}
+	Type *t = arena_alloc(p->arena, sizeof(Type));
+	t->kind = TYPE_STRUCT;
+	t->name = name;
+	t->is_range = 1;
 	return t;
 }
 

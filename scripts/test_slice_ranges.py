@@ -243,6 +243,679 @@ pub fn i32 main() { [2]i32 a = {}; return count(a, a[1..]); }
 fn i32 count([]i32 a, i64 k) { stride<i32> view = a[.. step k]; return (i32)view.len; }
 pub fn i32 main() { [2]i32 a = {}; return count(a, 0); }
 """, b"zero step")
+
+        # --- Expanded fallible API, non-destructured split_at, windows, and borrow rejections ---
+        reject("noalloc_try_splice", """
+@noalloc fn i64 bad(mut vec<i32> v, []i32 s) {
+    return match v.try_splice(0..0, s) { none => 0, some(n) => n };
+}
+""", b"noalloc")
+        reject("noalloc_try_insert", """
+@noalloc fn i64 bad(mut vec<i32> v) {
+    return match v.try_insert(0, 1) { none => 0, some(n) => n };
+}
+""", b"noalloc")
+        reject("noalloc_try_extend", """
+@noalloc fn i64 bad(mut vec<i32> v, []i32 s) {
+    return match v.try_extend(s) { none => 0, some(n) => n };
+}
+""", b"noalloc")
+        reject("self_extend_origin", """
+fn void bad(mut vec<i32> v) { v.extend(v); }
+""", b"borrows from its destination")
+        reject("mutate_under_split_tuple", """
+fn i64 bad(mut []i32 s) {
+    auto parts = s.split_at(1);
+    s[0] = 9;
+    return parts.0.len + parts.1.len;
+}
+""", b"cannot mutate")
+        reject("mutate_under_try_split", """
+fn i64 bad(mut []i32 s) {
+    auto opt = s.try_split_at(1);
+    s[0] = 9;
+    return match opt { none => 0, some(p) => p.0.len };
+}
+""", b"cannot mutate")
+        reject("mutate_under_try_zip", """
+fn i64 bad(mut []i32 a, []i32 b) {
+    auto opt = try_zip(a, b);
+    a[0] = 9;
+    return match opt { none => 0, some(p) => p.0.len };
+}
+""", b"cannot mutate")
+        reject("slice_rb_unrestored_elem", """
+@boundary @strong_fault_rollback
+pub fn i32 fail(mut []i32 s) requires s.len > 0 { s[0] = 7; return err(1); }
+""", b"@strong_fault_rollback", "--verify-contracts", "--no-vc-cache")
+        reject("slice_ret_elem_wrong", """
+@no_abort pub fn []i32 bad([]i32 s) from(s)
+    requires s.len >= 2 && s[0] == 42
+    ensures return[0] == 42
+{ return s[1..]; }
+""", b"postcondition", "--verify-contracts", "--no-vc-cache")
+        reject("slice_mut_subslice_invalidates", """
+@no_abort pub fn i32 bad(mut []i32 s)
+    requires s.len >= 2 && s[0] == 0
+    ensures return == 0
+{
+    mut []i32 part = mut s[0..2];
+    return s[0];
+}
+""", b"postcondition", "--verify-contracts", "--no-vc-cache")
+        reject("vec_unproved_insert", """
+@no_abort pub fn void bad() {
+    vec<i32> v = {};
+    v.insert(0, 7);
+}
+""", b"vec edit", "--verify-contracts", "--no-vc-cache")
+        reject("vec_unproved_drain", """
+@no_abort pub fn void bad(mut vec<i32> v) {
+    v.drain(0..1);
+}
+""", b"vec drain", "--verify-contracts", "--no-vc-cache")
+        reject("vec_oob_drain", """
+@no_abort pub fn void bad() {
+    vec<i32> v = {};
+    v.drain(0..1);
+}
+""", b"vec drain", "--verify-contracts", "--no-vc-cache")
+        reject("vec_param_unmodeled_extend", """
+@no_abort pub fn void bad(mut vec<i32> v, []i32 s) {
+    v.extend(s);
+}
+""", b"vec edit", "--verify-contracts", "--no-vc-cache")
+
+        expanded_proof = compile_case("proof_expanded", """
+@noalloc @no_abort pub fn i64 try_drain_noalloc(mut vec<i32> v) {
+    return match v.try_drain(0..1) { none => -1, some(n) => n };
+}
+@fallible_alloc @no_abort pub fn i64 try_vec_ops_ok([]i32 s) {
+    vec<i32> v = {};
+    i64 n0 = match v.try_extend(s) { none => 0, some(n) => n };
+    i64 n1 = match v.try_insert(0, 5) { none => n0, some(n) => n };
+    i64 n2 = match v.try_splice(0..1, s) { none => n1, some(n) => n };
+    return match v.try_drain(0..1) { none => n2, some(n) => n };
+}
+@no_abort pub fn i64 vec_reserve_then_edit([]i32 s)
+    requires s.len == 2
+    ensures return == 3
+{
+    vec<i32> v = {};
+    if (!vec_try_reserve(v, 4)) { return 3; }
+    v.extend(s);
+    v.insert(0, 9);
+    v.drain(0..0);
+    return vec_len(v);
+}
+@no_abort pub fn i64 copy_try(mut []i32 dst, []i32 src) {
+    return match dst.try_copy_from(src) { none => -1, some(n) => n };
+}
+@no_abort pub fn i64 split_tuple_lens([]i32 s)
+    requires s.len >= 2
+    ensures return == s.len
+{
+    auto parts = s.split_at(2);
+    return parts.0.len + parts.1.len;
+}
+@no_abort pub fn i64 try_split_lens([]i32 s, i64 m)
+    ensures return == 0 || return == s.len
+{
+    return match s.try_split_at(m) {
+        none => 0,
+        some(parts) => parts.0.len + parts.1.len
+    };
+}
+@no_abort pub fn []i32 tail_zero([]i32 s) from(s)
+    requires s.len >= 3
+    requires forall(j in 0..s.len) s[j] == 0
+    ensures forall(k in 0..return.len) return[k] == 0
+{ return s[3..]; }
+@no_abort pub fn []i32 tail_elem([]i32 s) from(s)
+    requires s.len >= 2 && s[1] == 42
+    ensures return[0] == 42
+{ return s[1..]; }
+@no_abort pub fn i32 get_sub_elem([]i32 s, i64 i)
+    requires forall(j in 0..s.len) s[j] == 0
+    ensures return == 0
+{
+    return match s.get(i..+2) { none => 0, some(v) => v[0] };
+}
+@boundary @strong_fault_rollback
+pub fn i32 slice_rb_restored(mut []i32 s) requires s.len > 0 {
+    i32 prev = s[0];
+    errdefer { s[0] = prev; }
+    s[0] = 7;
+    return err(1);
+}
+@no_abort pub fn i64 try_zip_eq_lens([]i32 a, []i32 b)
+    ensures return == -1 || (return == a.len && a.len == b.len)
+{
+    return match try_zip(a, b) {
+        none => -1,
+        some(p) => p.0.len == p.1.len ? p.0.len : -2
+    };
+}
+""", "--verify-contracts", "--no-vc-cache", "--check")
+        assert expanded_proof.returncode == 0, expanded_proof
+
+        run_case("fallible_slices_and_vecs", """
+pub fn i32 main() {
+    [4]i32 a = {10, 20, 30, 40};
+    u64 max_u = 18446744073709551615;
+    // try_split_at: valid, OOB, from-end, u64 max, UTF-8
+    if (match a.try_split_at(2) { none => true, some(p) => p.0.len != 2 || p.1[0] != 30 }) { return 1; }
+    if (match a.try_split_at(5) { none => false, some(_) => true }) { return 2; }
+    if (match a.try_split_at(^1) { none => true, some(p) => p.0.len != 3 || p.1[0] != 40 }) { return 3; }
+    if (match a.try_split_at(max_u) { none => false, some(_) => true }) { return 4; }
+    if (match "héllo".try_split_at(2) { none => false, some(_) => true }) { return 5; }
+    if (match "héllo".try_split_at(3) { none => true, some(p) => p.0.len != 3 || p.1.len != 3 }) { return 6; }
+
+    // Non-destructured split_at (read-only and mutable)
+    auto ro = a.split_at(2);
+    if (ro.0[1] != 20 || ro.1[1] != 40) { return 7; }
+    [4]i32 mut_arr = {1, 2, 3, 4};
+    auto rw = mut mut_arr.split_at(2);
+    rw.0[0] = 11;
+    rw.1[1] = 44;
+    if (mut_arr[0] != 11 || mut_arr[3] != 44) { return 8; }
+    match mut mut_arr.try_split_at(3) {
+        none => { return 9; }
+        some(p) => { p.1[0] = 99; }
+    }
+    if (mut_arr[3] != 99) { return 10; }
+
+    // try_zip: equal, unequal, stride, direct match
+    [4]i32 b = {1, 2, 3, 4};
+    i64 sum = 0;
+    match try_zip(a, b) {
+        none => { return 11; }
+        some(p) => { for ((x, y) in p) { sum += x + y; } }
+    }
+    if (sum != 110) { return 12; }
+    if (match try_zip(a, a[1..]) { none => false, some(_) => true }) { return 13; }
+    i64 ssum = 0;
+    match try_zip(a[.. step 2], b[.. step -2]) {
+        none => { return 14; }
+        some(p) => { for ((x, y) in p) { ssum += x * y; } }
+    }
+    if (ssum != 10 * 4 + 30 * 2) { return 15; }
+
+    // try_copy_from: equal (including overlap) and unequal
+    [4]i32 dst = {0, 0, 0, 0};
+    if (match dst[..].try_copy_from(a[..]) { none => true, some(n) => n != 4 }) { return 16; }
+    if (dst[2] != 30) { return 17; }
+    if (match dst[0..2].try_copy_from(a[..]) { none => false, some(_) => true }) { return 18; }
+    if (dst[0] != 10 || dst[1] != 20) { return 19; }
+    if (match dst[0..3].try_copy_from(dst[1..4]) { none => true, some(n) => n != 3 }) { return 20; }
+    if (dst[0] != 20 || dst[1] != 30 || dst[2] != 40) { return 21; }
+
+    // try_drain / try_splice / try_insert / try_extend
+    vec<i32> v = {...a};
+    if (match v.try_drain(5..6) { none => false, some(_) => true }) { return 22; }
+    if (match v.try_drain(max_u..+2) { none => false, some(_) => true }) { return 23; }
+    if (match v.try_drain(1..=4) { none => false, some(_) => true }) { return 24; }
+    if (v.len != 4) { return 25; }
+    if (match v.try_drain(1..=2) { none => true, some(n) => n != 2 }) { return 26; }
+    if (v[0] != 10 || v[1] != 40) { return 27; }
+    if (match v.try_insert(3, 55) { none => false, some(_) => true }) { return 28; }
+    if (match v.try_insert(1, 25) { none => true, some(n) => n != 3 }) { return 29; }
+    [2]i32 mid = {30, 35};
+    if (match v.try_splice(2..+5, mid) { none => false, some(_) => true }) { return 30; }
+    if (match v.try_splice(2..+0, mid) { none => true, some(n) => n != 5 }) { return 31; }
+    if (match v.try_extend(a[0..2]) { none => true, some(n) => n != 7 }) { return 32; }
+    if (v[0] != 10 || v[1] != 25 || v[2] != 30 || v[3] != 35 || v[4] != 40 || v[6] != 20) { return 33; }
+
+    // windows(w) when s.len < w yields 0 iterations (no underflow trap)
+    i64 wc = 0;
+    for (w in a[0..2].windows(5)) { wc += w.sum(); }
+    if (wc != 0) { return 34; }
+    for (w in a[0..2].windows(2)) { wc += w.sum(); }
+    return wc == 30 ? 0 : 35;
+}
+""")
+
+        # --- Task 1: Canonical sequence_header loops under @no_abort @total ---
+        seq_loops = compile_case("seq_loops_verified", """
+@no_abort @total
+pub fn i64 try_zip_loop([]i32 a, []i32 b) {
+    return match try_zip(a, b) {
+        none => 0,
+        some(p) => {
+            i64 n = 0;
+            for ((x, y) in p) { n = n +% (i64)x +% (i64)y; }
+            return n;
+        }
+    };
+}
+@no_abort @total
+pub fn i64 try_zip_loop_expr([]i32 a, []i32 b) {
+    auto opt = try_zip(a, b);
+    return match opt {
+        none => 0,
+        some(p) => {
+            i64 n = 0;
+            for ((x, y) in p) { n = n +% (i64)x +% (i64)y; }
+            return n;
+        }
+    };
+}
+@no_abort @total
+pub fn i64 zip_ok([]i32 a, []i32 b) requires a.len == b.len {
+    i64 n = 0;
+    for ((x, y) in zip(a, b)) { n = n +% (i64)x +% (i64)y; }
+    return n;
+}
+@no_abort @total
+pub fn i64 pair_ok([]i32 a, []i32 b) requires a.len == b.len {
+    auto p = (a, b);
+    i64 n = 0;
+    for ((x, y) in p) { n = n +% (i64)x +% (i64)y; }
+    return n;
+}
+@no_abort @total
+pub fn i64 zip_short_loop([]i32 a, []i32 b) {
+    i64 n = 0;
+    for ((x, y) in zip_shortest(a, b)) { n = n +% (i64)x +% (i64)y; }
+    return n;
+}
+@no_abort @total
+pub fn i64 enum_loop([]i32 a) {
+    i64 n = 0;
+    for ((i, x) in enumerate(a)) { n = n +% i +% (i64)x; }
+    return n;
+}
+@no_abort @total
+pub fn i64 win_loop([]i32 a) {
+    i64 n = 0;
+    for (w in a.windows(2)) { n = n +% (i64)w[0]; }
+    return n;
+}
+@no_abort @total
+pub fn i64 chunk_loop([]i32 a) {
+    i64 n = 0;
+    for (c in a.chunks(2)) { n = n +% c.len; }
+    return n;
+}
+@no_abort @total
+pub fn i64 stepped_loop() {
+    i64 n = 0;
+    for (i in 0..10 step 2) { n = n +% i; }
+    return n;
+}
+""", "--verify-contracts", "--no-vc-cache", "--check")
+        assert seq_loops.returncode == 0, seq_loops
+        reject("zip_bad_loop", """
+@no_abort @total
+pub fn i64 zip_bad([]i32 a, []i32 b) {
+    i64 n = 0;
+    for ((x, y) in zip(a, b)) { n = n +% (i64)x +% (i64)y; }
+    return n;
+}
+""", b"iteration range guard may trap under @no_abort", "--verify-contracts", "--no-vc-cache")
+        reject("pair_bad_loop", """
+@no_abort @total
+pub fn i64 pair_bad([]i32 a, []i32 b) {
+    auto p = (a, b);
+    i64 n = 0;
+    for ((x, y) in p) { n = n +% (i64)x +% (i64)y; }
+    return n;
+}
+""", b"iteration range guard may trap under @no_abort", "--verify-contracts", "--no-vc-cache")
+
+        # --- Task 2: Generalized reusable range values ---
+        run_case("generalized_ranges", """
+fn range make_tail() { return ^2..; }
+fn range take_range(range r) { return r; }
+pub fn i32 main() {
+    [6]i32 a = {10, 20, 30, 40, 50, 60};
+    range r_tail = make_tail();
+    range r_mid = 1..^1;
+    range r_cnt = 2..+3;
+    range r_inc = 1..=3;
+    range r_pre = ..3;
+    range r_all = ..;
+    range r_step = 0..6 step 2;
+    range r_rev = .. step -1;
+    u64 small_u = 3;
+    u64 big_u = 18446744073709551615;
+    range r_usmall = 0..small_u;
+    range r_ubig = 0..big_u;
+
+    auto s_tail = a[take_range(r_tail)];
+    if (s_tail.len != 2 || s_tail[0] != 50 || s_tail[1] != 60) { return 1; }
+    auto s_mid = a[r_mid];
+    if (s_mid.len != 4 || s_mid[0] != 20 || s_mid[3] != 50) { return 2; }
+    auto s_cnt = a[r_cnt];
+    if (s_cnt.len != 3 || s_cnt[0] != 30 || s_cnt[2] != 50) { return 3; }
+    auto s_inc = a[r_inc];
+    if (s_inc.len != 3 || s_inc[0] != 20 || s_inc[2] != 40) { return 4; }
+    auto s_pre = a[r_pre];
+    if (s_pre.len != 3 || s_pre[2] != 30) { return 5; }
+    auto s_all = a[r_all];
+    if (s_all.len != 6 || s_all[5] != 60) { return 6; }
+
+    // Mut slicing via reusable range
+    mut []i32 m_mid = mut a[r_tail];
+    m_mid[0] = 55;
+    if (a[4] != 55) { return 7; }
+
+    // Clamping and get with generalized ranges + u64 bounds
+    auto c_big = a.clamp(r_ubig);
+    if (c_big.len != 6) { return 8; }
+    if (match a.get(r_ubig) { none => false, some(_) => true }) { return 9; }
+    if (match a.get(r_usmall) { none => true, some(v) => v.len != 3 }) { return 10; }
+    if (match a.get(r_step) { none => false, some(_) => true }) { return 11; }
+    if (match a.get(r_mid) { none => true, some(v) => v.len != 4 }) { return 12; }
+
+    // Override step on reusable range for stride slicing
+    auto st = a[r_mid step 2];
+    if (st.len != 2 || st[0] != 20 || st[1] != 40) { return 13; }
+    auto st_rev = a[r_all step -2];
+    if (st_rev.len != 3 || st_rev[0] != 60 || st_rev[2] != 20) { return 14; }
+
+    // Integer iteration with reusable ranges
+    i64 sum = 0;
+    for (i in r_step) { sum += i; }
+    if (sum != 6) { return 15; }
+    i64 rsum = 0;
+    for (i in r_pre step -1) { rsum = rsum * 10 + i; }
+    if (rsum != 210) { return 16; }
+    i64 usum = 0;
+    for (i in r_usmall) { usum += i; }
+    if (usum != 3) { return 17; }
+    i64 inc_sum = 0;
+    for (i in r_inc) { inc_sum += i; }
+    if (inc_sum != 6) { return 18; }
+    i64 cnt_sum = 0;
+    for (i in r_cnt) { cnt_sum += i; }
+    if (cnt_sum != 9) { return 19; }
+    i64 ov_sum = 0;
+    range r_fin_rev = 1..4 step -1;
+    for (i in r_fin_rev step 1) { ov_sum += i; }
+    if (ov_sum != 6) { return 20; }
+
+    // vec edits with reusable ranges
+    vec<i32> v = {...a};
+    if (match v.try_drain(r_step) { none => false, some(_) => true }) { return 21; }
+    if (match v.try_drain(r_tail) { none => true, some(n) => n != 4 }) { return 22; }
+    [2]i32 rep = {77, 88};
+    if (match v.try_splice(r_inc, rep) { none => true, some(n) => n != 3 }) { return 23; }
+    if (v[0] != 10 || v[1] != 77 || v[2] != 88) { return 24; }
+    v.splice(r_all, rep);
+    if (v.len != 2 || v[0] != 77 || v[1] != 88) { return 25; }
+    v.drain(r_all);
+    return v.len == 0 ? 0 : 26;
+}
+""")
+        # Runtime traps on invalid reusable range uses
+        run_case("dyn_range_slice_step_trap", """
+pub fn i32 main() {
+    [4]i32 a = {1, 2, 3, 4};
+    range r = 0..4 step 2;
+    auto s = a[r];
+    return (i32)s.len;
+}
+""", b"slice range out of bounds")
+        run_case("dyn_range_clamp_step_trap", """
+pub fn i32 main() {
+    [4]i32 a = {1, 2, 3, 4};
+    range r = 0..4 step 2;
+    auto s = a.clamp(r);
+    return (i32)s.len;
+}
+""", b"slice range out of bounds")
+        run_case("dyn_range_drain_step_trap", """
+pub fn i32 main() {
+    vec<i32> v = {1, 2, 3, 4};
+    range r = 0..2 step 2;
+    v.drain(r);
+    return 0;
+}
+""", b"vec edit range out of bounds")
+        run_case("dyn_range_iter_from_end_trap", """
+pub fn i32 main() {
+    range r = ^2..4;
+    i64 n = 0;
+    for (i in r) { n += i; }
+    return (i32)n;
+}
+""", b"from-end range bounds require a slice or array")
+        run_case("dyn_range_iter_open_trap", """
+pub fn i32 main() {
+    range r = 1..;
+    i64 n = 0;
+    for (i in r) { n += i; }
+    return (i32)n;
+}
+""", b"integer range needs an upper bound")
+        run_case("dyn_range_iter_u64_trap", """
+pub fn i32 main() {
+    u64 big = 18446744073709551615;
+    range r = 0..big;
+    i64 n = 0;
+    for (i in r) { n += i; }
+    return (i32)n;
+}
+""", b"unsigned range bound exceeds i64 range")
+        dyn_range_ok = compile_case("dyn_range_no_abort_ok", """
+@no_abort pub fn []i32 last_two([]i32 s) from(s)
+    requires s.len >= 2
+    ensures return.len == 2
+{
+    range r = ^2..;
+    return s[r];
+}
+""", "--verify-contracts", "--no-vc-cache", "--check")
+        assert dyn_range_ok.returncode == 0, dyn_range_ok
+        reject("dyn_range_no_abort_bad", """
+@no_abort pub fn []i32 last_two([]i32 s) from(s)
+    ensures return.len == 2
+{
+    range r = ^2..;
+    return s[r];
+}
+""", b"subslice operation may trap under @no_abort", "--verify-contracts", "--no-vc-cache")
+
+        # --- Task 3A: Read-only borrow origins in bulk copy, fill, and vec edits ---
+        run_case("borrow_origin_bulk_ops", """
+fn void copy_views(mut [][]u8 dst, [][]u8 src) holds(dst <- src) {
+    dst[0..2] = src[0..2];
+}
+fn void fill_view(mut [][]u8 dst, []u8 val) holds(dst <- val) {
+    dst[..].fill(val);
+}
+fn void extend_from_local_holder(mut vec<[]u8> out, []u8 p) holds(out <- p) {
+    [2][]u8 tmp = {p, p};
+    out.extend(tmp[0..2]);
+}
+pub fn i32 main() {
+    [3]u8 a = {1, 2, 3};
+    [3]u8 b = {4, 5, 6};
+    [2][]u8 src = {a[..], b[..]};
+    [2][]u8 dst = {a[..], a[..]};
+    copy_views(mut dst, src);
+    if (dst[0][0] != 1 || dst[1][0] != 4) { return 1; }
+    if (match dst.try_copy_from(src) { none => true, some(n) => n != 2 }) { return 2; }
+    fill_view(mut dst, b[..]);
+    if (dst[0][0] != 4 || dst[1][2] != 6) { return 3; }
+
+    vec<[]u8> v = {};
+    v.insert(0, a[..]);
+    v.extend(src[..]);
+    v.splice(1..2, dst[0..1]);
+    extend_from_local_holder(mut v, b[..]);
+    if (v.len != 5) { return 4; }
+    if (v[0][0] != 1 || v[1][0] != 4 || v[2][0] != 4 || v[3][0] != 4 || v[4][2] != 6) { return 5; }
+    return 0;
+}
+""")
+        reject("escape_extend_local", """
+fn void bad(mut vec<[]u8> out) {
+    [2]u8 local = {1, 2};
+    [2][]u8 tmp = {local[..], local[..]};
+    out.extend(tmp[0..2]);
+}
+""", b"local")
+        reject("escape_extend_missing_holds", """
+fn void bad(mut vec<[]u8> out, [][]u8 src) {
+    out.extend(src);
+}
+""", b"holds")
+        reject("escape_fill_local", """
+fn void bad(mut [][]u8 dst) {
+    [2]u8 local = {1, 2};
+    dst[..].fill(local[..]);
+}
+""", b"local")
+        reject("escape_copy_local", """
+fn void bad(mut [][]u8 dst) {
+    [2]u8 local = {1, 2};
+    [1][]u8 src = {local[..]};
+    dst[0..1] = src[0..1];
+}
+""", b"local")
+        reject("mut_view_vec_edit", """
+struct MutHolder { mut []u8 s; }
+fn void bad(mut vec<MutHolder> v, mut vec<MutHolder> src) {
+    v.extend(src);
+}
+""", b"mutable borrows")
+        reject("mut_stride_slice_copy", """
+struct StrideHolder { mut stride<u8> s; }
+fn void bad(mut []StrideHolder dst, []StrideHolder src) {
+    dst[0..1] = src[0..1];
+}
+""", b"mutable borrows")
+        reject("mut_view_slice_fill", """
+struct MutHolder { mut []u8 s; }
+fn void bad(mut []MutHolder dst, MutHolder val) {
+    dst[..].fill(val);
+}
+""", b"mutable borrows")
+        reject("self_extend_subslice", """
+fn void bad(mut vec<[]u8> v) {
+    v.extend(v[0..1]);
+}
+""", b"borrows from its destination")
+
+        # --- Task 3B: Non-Copy owned elements in bulk copy and vec edits ---
+        run_case("non_copy_owned_vec_edits", """
+i64 g_drops = 0;
+unique struct Tracked { i32 id; }
+impl Tracked {
+    @destroy fn void drop_tracked(self*) {
+        g_drops = g_drops + 1;
+    }
+}
+fn Tracked mk(i32 id) { return Tracked { id: id }; }
+pub fn i32 main() {
+    g_drops = 0;
+    {
+        vec<Tracked> v = {};
+        v.insert(0, mk(1));
+        v.insert(1, mk(2));
+        v.insert(2, mk(3));
+        v.insert(3, mk(4));
+        // try_insert OOB must drop moved item exactly once and leave v unchanged
+        if (match v.try_insert(9, mk(99)) { none => false, some(_) => true }) { return 1; }
+        if (g_drops != 1 || v.len != 4) { return 2; }
+        // try_drain OOB must drop nothing
+        if (match v.try_drain(2..9) { none => false, some(_) => true }) { return 3; }
+        if (g_drops != 1 || v.len != 4) { return 4; }
+        // drain(1..3) drops 2 items (ids 2, 3)
+        v.drain(1..3);
+        if (g_drops != 3 || v.len != 2 || v[0].id != 1 || v[1].id != 4) { return 5; }
+        // try_extend from vec<Tracked> moves ownership without dropping moved items
+        vec<Tracked> extra = {};
+        extra.insert(0, mk(5));
+        extra.insert(1, mk(6));
+        if (match v.try_extend(extra) { none => true, some(n) => n != 4 }) { return 6; }
+        if (g_drops != 3 || v.len != 4 || v[2].id != 5 || v[3].id != 6) { return 7; }
+        // try_splice OOB drops moved source vec (2 items) and keeps v intact
+        vec<Tracked> bad_rep = {};
+        bad_rep.insert(0, mk(70));
+        bad_rep.insert(1, mk(80));
+        if (match v.try_splice(9..10, bad_rep) { none => false, some(_) => true }) { return 8; }
+        if (g_drops != 5 || v.len != 4) { return 9; }
+        // try_splice(1..3, rep) drops ids 4, 5 (2 items) and moves [2]Tracked in
+        [2]Tracked rep = {mk(10), mk(20)};
+        if (match v.try_splice(1..3, rep) { none => true, some(n) => n != 4 }) { return 10; }
+        if (g_drops != 7 || v[0].id != 1 || v[1].id != 10 || v[2].id != 20 || v[3].id != 6) { return 11; }
+        // try_copy_from unequal drops moved source (1 item) and keeps dst intact
+        vec<Tracked> wrong_len = {};
+        wrong_len.insert(0, mk(55));
+        if (match v[0..2].try_copy_from(wrong_len) { none => false, some(_) => true }) { return 12; }
+        if (g_drops != 8 || v[0].id != 1 || v[1].id != 10) { return 13; }
+        // try_copy_from equal drops overwritten dst[0..2] (2 items) and moves src without double drop
+        vec<Tracked> same_len = {};
+        same_len.insert(0, mk(100));
+        same_len.insert(1, mk(200));
+        if (match v[0..2].try_copy_from(same_len) { none => true, some(n) => n != 2 }) { return 14; }
+        if (g_drops != 10 || v[0].id != 100 || v[1].id != 200 || v[2].id != 20 || v[3].id != 6) { return 15; }
+        // infallible slice copy from [2]Tracked drops overwritten dst[2..4] (2 items)
+        [2]Tracked tail = {mk(300), mk(400)};
+        v[2..4] = tail;
+        if (g_drops != 12 || v[2].id != 300 || v[3].id != 400) { return 16; }
+        // try_drain valid drops 1 item
+        if (match v.try_drain(0..1) { none => true, some(n) => n != 3 }) { return 17; }
+        if (g_drops != 13 || v[0].id != 200) { return 18; }
+    }
+    // Scope exit drops remaining 3 items -> 16 total allocations, 16 total drops
+    if (g_drops != 16) { return 19; }
+
+    // Nested heap-allocated vec<vec<i32>>
+    vec<vec<i32>> nested = {};
+    nested.insert(0, {1, 2});
+    nested.insert(1, {3, 4, 5});
+    vec<vec<i32>> more = {};
+    more.insert(0, {6, 7});
+    nested.splice(0..1, more);
+    if (nested.len != 2 || nested[0][1] != 7 || nested[1][2] != 5) { return 20; }
+    nested.drain(0..1);
+    return nested.len == 1 && nested[0][0] == 3 ? 0 : 21;
+}
+""")
+        reject("non_copy_fill_reject", """
+unique struct U { i32 x; }
+fn void bad(mut []U dst, U val) { dst[..].fill(val); }
+""", b"range fill needs a Copy element type")
+        reject("non_copy_slice_src_extend_reject", """
+unique struct U { i32 x; }
+fn void bad(mut vec<U> dst, []U src) { dst.extend(src); }
+""", b"owning arrays or vecs")
+        reject("non_copy_slice_src_copy_reject", """
+unique struct U { i32 x; }
+fn void bad(mut []U dst, []U src) { dst[0..1] = src[0..1]; }
+""", b"owning arrays or vecs")
+        reject("non_copy_double_move_reject", """
+unique struct U { i32 x; }
+fn void bad(mut vec<U> a, mut vec<U> b) {
+    vec<U> src = {};
+    a.extend(src);
+    b.extend(src);
+}
+""", b"moved")
+        reject("non_copy_readonly_param_move", """
+unique struct U { i32 x; }
+fn void bad(mut vec<U> dst, vec<U> src) {
+    dst.extend(src);
+}
+""", b"immutable")
+        reject("non_copy_dtor_no_abort", """
+i64 g_d = 0;
+unique struct T { i32 x; }
+impl T { @destroy fn void drop_t(self*) { g_d = g_d + 1; } }
+@no_abort pub fn void bad(mut vec<T> v) requires v.len >= 1 {
+    v.drain(0..1);
+}
+""", b"unmodeled destructors", "--verify-contracts", "--no-vc-cache")
+        owner_no_abort = compile_case("non_copy_owner_no_abort", """
+@no_abort pub fn i64 ok(mut vec<owner<i32>> v) {
+    return match v.try_drain(0..1) { none => -1, some(n) => n };
+}
+""", "--verify-contracts", "--no-vc-cache", "--check")
+        assert owner_no_abort.returncode == 0, owner_no_abort
         print("PASS slice range syntax, checked borrows, adapters and vec edits")
 
 

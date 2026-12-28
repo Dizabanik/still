@@ -145,18 +145,33 @@ int32_t __wky_vec_replace(void *slot, uint64_t lo, uint64_t hi, const unsigned c
     uint64_t maximum = INT64_MAX / width;
     if (remaining > maximum || count > maximum - remaining) return 1;
     uint64_t next_len = remaining + count;
+    unsigned char *scratch = NULL;
+    const unsigned char *copy_src = source;
+    if (count && source && data) {
+        uintptr_t src_addr = (uintptr_t)source;
+        uintptr_t data_addr = (uintptr_t)data;
+        size_t old_bytes = (size_t)(len * width);
+        if (src_addr >= data_addr && src_addr - data_addr < old_bytes) {
+            size_t copy_bytes = (size_t)(count * width);
+            scratch = malloc(copy_bytes);
+            if (!scratch) return 2;
+            memcpy(scratch, source, copy_bytes);
+            copy_src = scratch;
+        }
+    }
     if (next_len > cap) {
         uint64_t next_cap = cap > maximum / 2 ? maximum : cap * 2;
         if (next_cap < next_len) next_cap = next_len;
         void *larger = realloc(data, next_cap * width);
-        if (!larger) return 2;
+        if (!larger) { free(scratch); return 2; }
         data = larger;
         cap = next_cap;
     }
     unsigned char *bytes = data;
     if (len != hi)
         memmove(bytes + (lo + count) * width, bytes + hi * width, (len - hi) * width);
-    if (count) memcpy(bytes + lo * width, source, count * width);
+    if (count) memcpy(bytes + lo * width, copy_src, count * width);
+    free(scratch);
     memcpy(state, &data, sizeof(data));
     memcpy(state + sizeof(data), &next_len, sizeof(next_len));
     memcpy(state + sizeof(data) + sizeof(len), &cap, sizeof(cap));

@@ -76,10 +76,19 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
                              "SIMD lanes must match the backing storage element type", NULL);
         }
     }
+    const MirType *split_pair = (in->op == MIR_OP_SLICE_SPLIT && (in->int_imm & MIR_SLICE_OPTION))
+        ? (dst && dst->kind == MIR_TY_OPTION ? dst->inner : NULL)
+        : dst;
+    const MirStruct *split_st = (in->op == MIR_OP_SLICE_SPLIT &&
+                                 (in->int_imm & (MIR_SLICE_TUPLE | MIR_SLICE_OPTION)) &&
+                                 split_pair && split_pair->kind == MIR_TY_STRUCT)
+        ? mir_find_struct(m, split_pair->name) : NULL;
     int mut_borrow = in->op == MIR_OP_LOAN_MUT || in->op == MIR_OP_MUT_PAIR ||
                      ((in->op == MIR_OP_SUBVIEW || in->op == MIR_OP_SLICE_SUB || in->op == MIR_OP_SLICE_SPLIT) &&
-                      is_borrow_type(dst) && (dst->access == MIR_ORIGIN_MUT ||
-                        (in->op == MIR_OP_SLICE_SUB && (in->int_imm & MIR_SLICE_WRITE_TARGET))));
+                      ((is_borrow_type(dst) && dst->access == MIR_ORIGIN_MUT) ||
+                       (in->op == MIR_OP_SLICE_SUB && (in->int_imm & MIR_SLICE_WRITE_TARGET)) ||
+                       (split_st && split_st->field_count == 2 && split_st->fields[0].type &&
+                        split_st->fields[0].type->access == MIR_ORIGIN_MUT)));
     if (mut_borrow && src &&
         ((is_borrow_type(src) && src->access != MIR_ORIGIN_MUT) ||
          path_crosses_readonly_view(m, fn, &in->src_path) ||
@@ -91,22 +100,42 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
                      "cannot create a mutable borrow of an immutable binding or view", NULL);
     if (in->op == MIR_OP_SLICE_SPLIT) {
         const MirType *base = src && src->kind == MIR_TY_VIEW_REF ? src->inner : src;
-        const MirType *second = in->has_dst_path ? mir_resolve_path_type(m, fn, &in->dst_path) : NULL;
-        if (!dst || dst->kind != MIR_TY_VIEW_SLICE || !mir_types_equal(dst, second) ||
-            in->dst_path.proj_count || in->dst_path.root_local == in->dst_local ||
-            !base || (base->kind != MIR_TY_VIEW_SLICE && base->kind != MIR_TY_ARRAY) ||
-            !mir_types_equal(dst->inner, base->inner) || !in->has_src2_path ||
-            takes_unaligned_packed_address(m, fn, &in->src_path) ||
-            (mut_borrow && base->kind == MIR_TY_VIEW_SLICE && base->access != MIR_ORIGIN_MUT))
-            mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
-                         "split_at needs two matching slice bindings and compatible backing storage", NULL);
+        int optional = (in->int_imm & MIR_SLICE_OPTION) != 0;
+        int tuple_out = optional || (in->int_imm & MIR_SLICE_TUPLE) != 0;
+        if (tuple_out) {
+            const MirType *pair = optional ? (dst && dst->kind == MIR_TY_OPTION ? dst->inner : NULL) : dst;
+            const MirStruct *st = pair && pair->kind == MIR_TY_STRUCT ? mir_find_struct(m, pair->name) : NULL;
+            const MirType *v0 = st && st->field_count == 2 ? st->fields[0].type : NULL;
+            const MirType *v1 = st && st->field_count == 2 ? st->fields[1].type : NULL;
+            if (!v0 || v0->kind != MIR_TY_VIEW_SLICE || !mir_types_equal(v0, v1) ||
+                in->has_dst_path || !base || (base->kind != MIR_TY_VIEW_SLICE && base->kind != MIR_TY_ARRAY) ||
+                !mir_types_equal(v0->inner, base->inner) || !in->has_src2_path ||
+                takes_unaligned_packed_address(m, fn, &in->src_path) ||
+                (mut_borrow && base->kind == MIR_TY_VIEW_SLICE && base->access != MIR_ORIGIN_MUT))
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                             "split_at needs a matching slice pair and compatible backing storage", NULL);
+        } else {
+            const MirType *second = in->has_dst_path ? mir_resolve_path_type(m, fn, &in->dst_path) : NULL;
+            if (!dst || dst->kind != MIR_TY_VIEW_SLICE || !mir_types_equal(dst, second) ||
+                in->dst_path.proj_count || in->dst_path.root_local == in->dst_local ||
+                !base || (base->kind != MIR_TY_VIEW_SLICE && base->kind != MIR_TY_ARRAY) ||
+                !mir_types_equal(dst->inner, base->inner) || !in->has_src2_path ||
+                takes_unaligned_packed_address(m, fn, &in->src_path) ||
+                (mut_borrow && base->kind == MIR_TY_VIEW_SLICE && base->access != MIR_ORIGIN_MUT))
+                mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
+                             "split_at needs two matching slice bindings and compatible backing storage", NULL);
+        }
     } else if (in->op == MIR_OP_SLICE_SUB) {
         const MirType *container = src && src->kind == MIR_TY_VIEW_REF ? src->inner : src;
         const MirType *slice = (in->int_imm & MIR_SLICE_OPTION) && dst && dst->kind == MIR_TY_OPTION
             ? dst->inner : dst;
         MirTypeKind slice_kind = (in->int_imm & MIR_SLICE_ELEMENT) ? MIR_TY_VIEW_REF :
                                  (in->int_imm & MIR_SLICE_STEP) ? MIR_TY_STRIDE : MIR_TY_VIEW_SLICE;
-        unsigned operand_count = ((in->int_imm & MIR_SLICE_END) != 0) + ((in->int_imm & MIR_SLICE_STEP) != 0);
+        int dyn_range = (in->int_imm & MIR_SLICE_DYN_RANGE) != 0;
+        const MirType *rng_ty = (dyn_range && in->has_src2_path) ? mir_resolve_path_type(m, fn, &in->src2_path) : NULL;
+        unsigned operand_count = dyn_range
+            ? ((in->int_imm & MIR_SLICE_STEP) != 0)
+            : (((in->int_imm & MIR_SLICE_END) != 0) + ((in->int_imm & MIR_SLICE_STEP) != 0));
         if (!slice || slice->kind != slice_kind ||
             !container ||
             (container->kind != MIR_TY_ARRAY && container->kind != MIR_TY_VIEW_SLICE &&
@@ -114,7 +143,8 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
             !mir_types_equal(slice->inner, container->inner) ||
             takes_unaligned_packed_address(m, fn, &in->src_path) ||
             in->arg_count != operand_count ||
-            ((in->int_imm & MIR_SLICE_START) && !in->has_src2_path) ||
+            (dyn_range ? (!rng_ty || rng_ty->kind != MIR_TY_STRUCT || !rng_ty->name || strcmp(rng_ty->name, "$$range") != 0)
+                       : ((in->int_imm & MIR_SLICE_START) && !in->has_src2_path)) ||
             ((in->int_imm & MIR_SLICE_OPTION) && (!dst || dst->kind != MIR_TY_OPTION ||
                                                  slice->access != MIR_ORIGIN_READ)) ||
             (in->cast_type && (in->cast_type->kind != MIR_TY_ARRAY ||
@@ -155,12 +185,31 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
             target->kind == MIR_TY_VIEW_SLICE) ? target->inner : NULL;
         const MirType *value = src;
         if (in->op == MIR_OP_SLICE_COPY)
-            value = src && (src->kind == MIR_TY_ARRAY || src->kind == MIR_TY_VIEW_SLICE) ? src->inner : NULL;
-        if (!element || !value || !mir_types_equal(element, value) ||
-            !mir_type_is_copy(m, element) || !mir_type_is_send(m, element) ||
-            (in->op == MIR_OP_SLICE_FILL && (target->kind != MIR_TY_VIEW_SLICE || target->access != MIR_ORIGIN_MUT)))
+            value = src && (src->kind == MIR_TY_ARRAY || src->kind == MIR_TY_VIEW_SLICE ||
+                            src->kind == MIR_TY_VEC) ? src->inner : NULL;
+        int is_copy = element && mir_type_is_copy(m, element);
+        int has_mut = element && type_has_mut_view(m, element, 0);
+        int non_copy_ok = in->op == MIR_OP_SLICE_COPY && src &&
+            (src->kind == MIR_TY_ARRAY || src->kind == MIR_TY_VEC);
+        if (!element || !value || !mir_types_equal(element, value) || has_mut ||
+            (!is_copy && !non_copy_ok) ||
+            (in->op == MIR_OP_SLICE_FILL && (target->kind != MIR_TY_VIEW_SLICE || target->access != MIR_ORIGIN_MUT)) ||
+            (in->op == MIR_OP_SLICE_COPY && in->dst_local != MIR_NO_LOCAL &&
+             (!dst || dst->kind != MIR_TY_OPTION || !dst->inner || dst->inner->kind != MIR_TY_I64))) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
-                         "range copy or fill needs matching Copy element types without borrow origins", NULL);
+                         in->op == MIR_OP_SLICE_FILL
+                             ? "range fill needs a Copy element type without mutable borrows"
+                             : "range copy needs matching element types without mutable borrows, and non-Copy sources must be owning arrays or vecs",
+                         NULL);
+        } else if (in->op == MIR_OP_SLICE_COPY && !is_copy && in->has_src_path) {
+            if (fn->locals[in->src_path.root_local].is_const ||
+                (fn->locals[in->src_path.root_local].is_param &&
+                 fn->locals[in->src_path.root_local].param_mode == MIR_MODE_READ) ||
+                path_crosses_readonly_view(m, fn, &in->src_path))
+                mir_diag_add(diags, MIR_ERR_OWNERSHIP, in->line, fn->name,
+                             "cannot move non-Copy elements from an immutable binding or borrowed view", NULL);
+            check_cleanup_partial_move(m, fn, &in->src_path, in->line, diags);
+        }
     } else if (in->op == MIR_OP_RANGE_GUARD) {
         const MirType *base = src && src->kind == MIR_TY_VIEW_REF ? src->inner : src;
         const MirType *offset = in->has_src2_path ? mir_resolve_path_type(m, fn, &in->src2_path) : NULL;
@@ -174,16 +223,34 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
         const MirType *vec = in->has_dst_path ? mir_resolve_path_type(m, fn, &in->dst_path) : NULL;
         unsigned kind = (unsigned)in->int_imm & MIR_VEC_EDIT_KIND_MASK;
         unsigned flags = (unsigned)in->int_imm >> MIR_VEC_EDIT_RANGE_SHIFT;
-        unsigned operands = ((flags & MIR_SLICE_START) != 0) + ((flags & MIR_SLICE_END) != 0);
+        int dyn_range = (flags & MIR_SLICE_DYN_RANGE) != 0;
+        unsigned operands = dyn_range ? 1u : (((flags & MIR_SLICE_START) != 0) + ((flags & MIR_SLICE_END) != 0));
+        const MirType *rng_ty = (dyn_range && in->arg_count == 1) ? mir_resolve_path_type(m, fn, &in->args[0].path) : NULL;
+        int dyn_ok = !dyn_range || (rng_ty && rng_ty->kind == MIR_TY_STRUCT && rng_ty->name && !strcmp(rng_ty->name, "$$range"));
+        int is_copy = vec && vec->inner && mir_type_is_copy(m, vec->inner);
+        int has_mut = vec && vec->inner && type_has_mut_view(m, vec->inner, 0);
         int source_ok = kind == MIR_VEC_DRAIN ? !in->has_src_path :
             vec && src && (kind == MIR_VEC_INSERT ? mir_types_equal(vec->inner, src) :
-                (src->kind == MIR_TY_VIEW_SLICE || src->kind == MIR_TY_ARRAY || src->kind == MIR_TY_VEC) &&
+                (src->kind == MIR_TY_ARRAY || src->kind == MIR_TY_VEC ||
+                 (is_copy && src->kind == MIR_TY_VIEW_SLICE)) &&
                 mir_types_equal(vec->inner, src->inner));
-        if (!vec || vec->kind != MIR_TY_VEC || !vec->inner || !mir_type_is_copy(m, vec->inner) ||
-            !mir_type_is_send(m, vec->inner) || !source_ok || in->arg_count != operands ||
-            (kind == MIR_VEC_INSERT && !(flags & MIR_SLICE_START)))
+        if (!vec || vec->kind != MIR_TY_VEC || !vec->inner || has_mut ||
+            !source_ok || !dyn_ok || in->arg_count != operands ||
+            (kind == MIR_VEC_INSERT && !(flags & MIR_SLICE_START)) ||
+            (in->dst_local != MIR_NO_LOCAL &&
+             (!dst || dst->kind != MIR_TY_OPTION || !dst->inner || dst->inner->kind != MIR_TY_I64))) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
-                         "vec edit needs matching Copy element types without borrow origins", NULL);
+                         "vec edit needs matching element types without mutable borrows, and non-Copy extend/splice sources must be owning arrays or vecs",
+                         NULL);
+        } else if (!is_copy && kind != MIR_VEC_DRAIN && in->has_src_path) {
+            if (fn->locals[in->src_path.root_local].is_const ||
+                (fn->locals[in->src_path.root_local].is_param &&
+                 fn->locals[in->src_path.root_local].param_mode == MIR_MODE_READ) ||
+                path_crosses_readonly_view(m, fn, &in->src_path))
+                mir_diag_add(diags, MIR_ERR_OWNERSHIP, in->line, fn->name,
+                             "cannot move non-Copy elements from an immutable binding or borrowed view", NULL);
+            check_cleanup_partial_move(m, fn, &in->src_path, in->line, diags);
+        }
         if (vec && (fn->locals[in->dst_path.root_local].is_const ||
             (fn->locals[in->dst_path.root_local].is_param &&
              fn->locals[in->dst_path.root_local].param_mode == MIR_MODE_READ) ||
@@ -412,7 +479,9 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                   fn->assurance.is_no_abort ||
                                   m->verify_all) &&
                                  !fn->assurance.is_abort_on_oom;
-    if (require_fallible_alloc && mir_func_has_trapping_alloc(m, fn)) {
+    int defer_vec_edit = m->verify_contracts && !fn->assurance.is_fallible_alloc &&
+                         (fn->assurance.is_no_abort || m->verify_all);
+    if (require_fallible_alloc && mir_func_has_trapping_alloc_ex(m, fn, defer_vec_edit)) {
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                      "trapping `own(n)` / `heap(n)` / `vec_push` / `shared` allocation or unchecked `vec_reserve` is forbidden under @fallible_alloc/@no_abort/--verify-all (directly or transitively)",
                      "use `try_own(n)` / `try_heap(n)` or `bool ok = vec_try_reserve(v, n);`, or opt out with @abort_on_oom");
@@ -932,14 +1001,17 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
             int req_fallible = (fn->assurance.is_fallible_alloc ||
                                 fn->assurance.is_no_abort ||
                                 m->verify_all);
+            int defer_vec_edit = m->verify_contracts && !fn->assurance.is_fallible_alloc &&
+                                 (fn->assurance.is_no_abort || m->verify_all);
             if (!req_fallible) {
                 fn->evidence.fallible_alloc = WKY_PROP_NOT_REQUESTED;
-            } else if (mir_func_has_trapping_alloc(m, fn)) {
+            } else if (mir_func_has_trapping_alloc_ex(m, fn, defer_vec_edit)) {
                 fn->evidence.fallible_alloc = WKY_PROP_FAILED;
             } else if (mir_func_has_unknown_alloc(m, fn)) {
                 fn->evidence.fallible_alloc = WKY_PROP_UNRESOLVED;
             } else {
-                fn->evidence.fallible_alloc = WKY_PROP_VERIFIED;
+                fn->evidence.fallible_alloc = (defer_vec_edit && mir_func_has_trapping_alloc(m, fn))
+                    ? WKY_PROP_UNRESOLVED : WKY_PROP_VERIFIED;
             }
         }
     }

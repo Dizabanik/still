@@ -47,6 +47,7 @@ uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn);
 int mir_func_has_global_access(const MirModule *m, const MirFunc *fn);
 int mir_func_has_thread_send(const MirModule *m, const MirFunc *fn);
 int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn);
+int mir_func_has_trapping_alloc_ex(const MirModule *m, const MirFunc *fn, int allow_proved_vec_edit);
 int mir_func_has_unknown_alloc(const MirModule *m, const MirFunc *fn);
 int mir_func_may_drop_struct(const MirModule *m, const MirFunc *fn, const MirStruct *s);
 uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn);

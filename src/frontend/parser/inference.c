@@ -173,6 +173,29 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
                 result->kind = (!strcmp(name, "vec_len") || !strcmp(name, "vec_capacity")) ? TYPE_I64 : TYPE_BOOL;
                 return result;
             }
+            if (!strcmp(name, "try_zip") && n->data.call.args && n->data.call.args->next &&
+                !n->data.call.args->next->next) {
+                Type *t0 = parser_deduce_node_type(p, n->data.call.args);
+                Type *t1 = parser_deduce_node_type(p, n->data.call.args->next);
+                if (t0 && (t0->kind == TYPE_REF || t0->kind == TYPE_AMP)) t0 = t0->inner;
+                if (t1 && (t1->kind == TYPE_REF || t1->kind == TYPE_AMP)) t1 = t1->inner;
+                if (t0 && t1 &&
+                    (t0->kind == TYPE_ARRAY || t0->kind == TYPE_SLICE || t0->kind == TYPE_VEC || t0->kind == TYPE_STRIDE) &&
+                    (t1->kind == TYPE_ARRAY || t1->kind == TYPE_SLICE || t1->kind == TYPE_VEC || t1->kind == TYPE_STRIDE)) {
+                    Type *v0 = arena_alloc(p->arena, sizeof(*v0));
+                    Type *v1 = arena_alloc(p->arena, sizeof(*v1));
+                    v0->kind = (t0->kind == TYPE_STRIDE) ? TYPE_STRIDE : TYPE_SLICE;
+                    v0->origin_access = 1; v0->inner = t0->inner; v0->is_text = t0->is_text;
+                    v1->kind = (t1->kind == TYPE_STRIDE) ? TYPE_STRIDE : TYPE_SLICE;
+                    v1->origin_access = 1; v1->inner = t1->inner; v1->is_text = t1->is_text;
+                    Type *pair = parser_get_or_create_tuple_type(p, (Type *[]){v0, v1}, 2);
+                    Type *opt = arena_alloc(p->arena, sizeof(*opt));
+                    opt->kind = TYPE_OPTION;
+                    opt->inner = pair;
+                    n->data_type = opt;
+                    return opt;
+                }
+            }
             int signature=parser_select_signature(p,name,n->data.call.args,callee->data.var_ref.import_module);
             if (signature>=0) {
                 if (p->fn_sigs[signature].declaration &&

@@ -247,39 +247,81 @@ static uint32_t slice_i64(BuildCtx *ctx, int64_t value, uint32_t line) {
 }
 
 static int range_storage(BuildCtx *ctx, const MirType *type) {
-    const MirStruct *tuple = type && type->kind == MIR_TY_STRUCT && type->name &&
-        !strncmp(type->name, "$$tuple", 7) ? mir_find_struct(ctx->mod, type->name) : NULL;
-    return tuple && tuple->field_count == 2 && tuple->fields[0].type->kind == MIR_TY_I64 &&
-           tuple->fields[1].type->kind == MIR_TY_I64;
+    const MirStruct *st = type && type->kind == MIR_TY_STRUCT && type->name &&
+        !strcmp(type->name, "$$range") ? mir_find_struct(ctx->mod, type->name) : NULL;
+    return st && st->field_count == 4 &&
+           st->fields[0].type->kind == MIR_TY_I64 &&
+           st->fields[1].type->kind == MIR_TY_I64 &&
+           st->fields[2].type->kind == MIR_TY_I64 &&
+           st->fields[3].type->kind == MIR_TY_U64;
 }
 
+static uint32_t lower_range_bound(BuildCtx *ctx, ASTNode *expr, unsigned *flags,
+                                   unsigned unsigned_bit, uint32_t line);
+
 static uint32_t lower_range_pair(BuildCtx *ctx, ASTNode *range, MirType *storage, uint32_t line) {
-    ASTNode *lo = range->data.range.left, *hi = range->data.range.right;
-    if (!range_storage(ctx, storage) || !hi || range->data.range.step ||
-        (lo && lo->type == NODE_FROM_END) || hi->type == NODE_FROM_END) {
+    if (!range_storage(ctx, storage)) {
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "a stored range needs an explicit upper bound and absolute endpoints");
+                               "range expression requires an expected `range` type");
         return MIR_NO_LOCAL;
     }
-    uint32_t begin = lo ? lower_slice_endpoint(ctx, lo, line) : slice_i64(ctx, 0, line);
-    uint32_t end = lower_slice_endpoint(ctx, hi, line);
-    if (begin == MIR_NO_LOCAL || end == MIR_NO_LOCAL) return MIR_NO_LOCAL;
-    if (range->data.range.has_length || range->data.range.is_inclusive) {
-        uint32_t add = range->data.range.has_length ? begin : slice_i64(ctx, 1, line);
-        uint32_t next = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
-        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-            .op = MIR_OP_CHECKED_BINOP, .sub_op = MIR_BIN_ADD, .line = line, .dst_local = next,
-            .has_src_path = 1, .src_path = mir_path_local(end),
-            .has_src2_path = 1, .src2_path = mir_path_local(add)
-        });
-        end = next;
+    ASTNode *lo = range->data.range.left, *hi = range->data.range.right, *step = range->data.range.step;
+    unsigned flags = (range->data.range.is_inclusive ? MIR_SLICE_INCLUSIVE : 0) |
+                     (range->data.range.has_length ? MIR_SLICE_COUNT : 0);
+    if (lo) {
+        flags |= MIR_SLICE_START;
+        if (lo->type == NODE_FROM_END) {
+            flags |= MIR_SLICE_START_FROM_END;
+            lo = lo->data.deref.expr;
+        }
     }
+    if (hi) {
+        flags |= MIR_SLICE_END;
+        if (hi->type == NODE_FROM_END) {
+            if (range->data.range.has_length) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "the length after '..+' is a count");
+                return MIR_NO_LOCAL;
+            }
+            flags |= MIR_SLICE_END_FROM_END;
+            hi = hi->data.deref.expr;
+        }
+    }
+    if (step) flags |= MIR_SLICE_STEP;
+    unsigned bound_flags = flags | MIR_SLICE_OPTION;
+    uint32_t begin = lo ? lower_range_bound(ctx, lo, &bound_flags, MIR_SLICE_UNSIGNED_START, line) : slice_i64(ctx, 0, line);
+    uint32_t end = hi ? lower_range_bound(ctx, hi, &bound_flags, MIR_SLICE_UNSIGNED_END, line) : slice_i64(ctx, 0, line);
+    flags |= bound_flags & (MIR_SLICE_UNSIGNED_START | MIR_SLICE_UNSIGNED_END);
+    if (begin != MIR_NO_LOCAL && ctx->fn->locals[begin].type->kind == MIR_TY_U64) {
+        uint32_t bits = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_CAST, .line = line, .dst_local = bits,
+            .cast_type = mir_type_prim(ctx->mod, MIR_TY_I64), .int_imm = MIR_CAST_LOSSY,
+            .has_src_path = 1, .src_path = mir_path_local(begin)
+        });
+        begin = bits;
+    }
+    if (end != MIR_NO_LOCAL && ctx->fn->locals[end].type->kind == MIR_TY_U64) {
+        uint32_t bits = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_CAST, .line = line, .dst_local = bits,
+            .cast_type = mir_type_prim(ctx->mod, MIR_TY_I64), .int_imm = MIR_CAST_LOSSY,
+            .has_src_path = 1, .src_path = mir_path_local(end)
+        });
+        end = bits;
+    }
+    uint32_t stride = step ? lower_slice_endpoint(ctx, step, line) : slice_i64(ctx, 0, line);
+    if (begin == MIR_NO_LOCAL || end == MIR_NO_LOCAL || stride == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+    uint32_t flag_val = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_U64), line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_CONST_INT, .line = line, .dst_local = flag_val, .int_imm = (int64_t)flags
+    });
     uint32_t result = new_temp(ctx, storage, line);
     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
         .op = MIR_OP_CONST_NULL, .line = line, .dst_local = result, .is_static_origin = 1
     });
-    uint32_t values[] = {begin, end};
-    for (uint32_t i = 0; i < 2; ++i)
+    uint32_t values[] = {begin, end, stride, flag_val};
+    for (uint32_t i = 0; i < 4; ++i)
         mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
             .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
             .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(result), i),
@@ -358,52 +400,20 @@ static uint32_t lower_range_bound(BuildCtx *ctx, ASTNode *expr, unsigned *flags,
     return lower_slice_endpoint(ctx, expr, line);
 }
 
-static void emit_vec_edit(BuildCtx *ctx, MirPath destination, uint32_t source,
-                          unsigned kind, ASTNode *lo, ASTNode *hi, unsigned flags, uint32_t line) {
-    MirCallArg *bounds = (lo || hi) ? arena_alloc(ctx->arena, 2 * sizeof(*bounds)) : NULL;
-    uint32_t count = 0;
-    ASTNode *ends[] = {lo, hi};
-    unsigned present[] = {MIR_SLICE_START, MIR_SLICE_END};
-    unsigned from_end[] = {MIR_SLICE_START_FROM_END, MIR_SLICE_END_FROM_END};
-    for (unsigned i = 0; i < 2; ++i) {
-        ASTNode *bound = ends[i];
-        if (!bound) continue;
-        flags |= present[i];
-        if (bound->type == NODE_FROM_END) {
-            if (i == 1 && (flags & MIR_SLICE_COUNT)) {
-                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                       "the length after '..+' is a count");
-                return;
-            }
-            flags |= from_end[i];
-            bound = bound->data.deref.expr;
-        }
-        int64_t constant;
-        if (slice_constant(bound, &constant) && constant < 0) {
-            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                   "constant vec edit bound is negative");
-            return;
-        }
-        uint32_t local = lower_slice_endpoint(ctx, bound, line);
-        if (local == MIR_NO_LOCAL) return;
-        bounds[count++] = (MirCallArg){.mode = MIR_MODE_COPY, .path = mir_path_local(local)};
-    }
-    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-        .op = MIR_OP_VEC_EDIT, .line = line, .dst_local = MIR_NO_LOCAL,
-        .has_dst_path = 1, .dst_path = destination,
-        .has_src_path = source != MIR_NO_LOCAL, .src_path = mir_path_local(source),
-        .args = bounds, .arg_count = count, .int_imm = kind | (flags << MIR_VEC_EDIT_RANGE_SHIFT)
-    });
-}
-
-static int lower_vec_edit_method(BuildCtx *ctx, const char *name, ASTNode *receiver, ASTNode *arg, uint32_t line) {
-    int kind = !strcmp(name, "drain") ? MIR_VEC_DRAIN : !strcmp(name, "splice") ? MIR_VEC_SPLICE :
-               !strcmp(name, "insert") ? MIR_VEC_INSERT : !strcmp(name, "extend") ? MIR_VEC_EXTEND : -1;
+static int lower_vec_edit_method(BuildCtx *ctx, const char *name, ASTNode *receiver,
+                                 ASTNode *arg, uint32_t line, uint32_t *out_id) {
+    int is_try = !strncmp(name, "try_", 4);
+    const char *base_name = is_try ? name + 4 : name;
+    int kind = !strcmp(base_name, "drain") ? MIR_VEC_DRAIN : !strcmp(base_name, "splice") ? MIR_VEC_SPLICE :
+               !strcmp(base_name, "insert") ? MIR_VEC_INSERT : !strcmp(base_name, "extend") ? MIR_VEC_EXTEND : -1;
     if (kind < 0) return 0;
+    *out_id = MIR_NO_LOCAL;
     int needs_two = kind == MIR_VEC_SPLICE || kind == MIR_VEC_INSERT;
     int needs_range = kind == MIR_VEC_SPLICE || kind == MIR_VEC_DRAIN;
+    MirType *arg_ty = (needs_range && arg && arg->type != NODE_RANGE) ? deduce_ast_type(ctx, arg, line) : NULL;
+    int dyn_range = needs_range && arg && arg->type != NODE_RANGE && range_storage(ctx, arg_ty);
     if (!arg || (needs_two ? !arg->next || arg->next->next : arg->next != NULL) ||
-        (needs_range && arg->type != NODE_RANGE)) {
+        (needs_range && arg->type != NODE_RANGE && !dyn_range)) {
         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                "vec edit needs the expected range, index or source sequence");
         return 1;
@@ -418,11 +428,66 @@ static int lower_vec_edit_method(BuildCtx *ctx, const char *name, ASTNode *recei
     ASTNode *value = kind == MIR_VEC_DRAIN ? NULL : needs_two ? arg->next : arg;
     uint32_t src = value ? lower_expr_as(ctx, value, kind == MIR_VEC_INSERT ? vec->inner : NULL) : MIR_NO_LOCAL;
     if (value && src == MIR_NO_LOCAL) return 1;
+    if (dyn_range) {
+        uint32_t rlocal = lower_expr(ctx, arg);
+        if (rlocal == MIR_NO_LOCAL) return 1;
+        unsigned flags = MIR_SLICE_DYN_RANGE | (is_try ? MIR_SLICE_OPTION : 0);
+        MirCallArg *rarg = arena_alloc(ctx->arena, sizeof(*rarg));
+        *rarg = (MirCallArg){.mode = MIR_MODE_COPY, .path = mir_path_local(rlocal)};
+        uint32_t dst = is_try ? new_temp(ctx, mir_type_option(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_I64)), line)
+                              : MIR_NO_LOCAL;
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_VEC_EDIT, .line = line, .dst_local = dst,
+            .has_dst_path = 1, .dst_path = destination,
+            .has_src_path = src != MIR_NO_LOCAL, .src_path = mir_path_local(src),
+            .args = rarg, .arg_count = 1, .int_imm = (unsigned)kind | (flags << MIR_VEC_EDIT_RANGE_SHIFT)
+        });
+        *out_id = dst;
+        return 1;
+    }
     ASTNode *lo = needs_range ? arg->data.range.left : kind == MIR_VEC_INSERT ? arg : NULL;
     ASTNode *hi = needs_range ? arg->data.range.right : NULL;
     unsigned flags = needs_range ? (arg->data.range.is_inclusive ? MIR_SLICE_INCLUSIVE : 0) |
                                    (arg->data.range.has_length ? MIR_SLICE_COUNT : 0) : 0;
-    emit_vec_edit(ctx, destination, src, (unsigned)kind, lo, hi, flags, line);
+    if (is_try) flags |= MIR_SLICE_OPTION;
+    MirCallArg *bounds = (lo || hi) ? arena_alloc(ctx->arena, 2 * sizeof(*bounds)) : NULL;
+    uint32_t count = 0;
+    ASTNode *ends[] = {lo, hi};
+    unsigned present[] = {MIR_SLICE_START, MIR_SLICE_END};
+    unsigned from_end[] = {MIR_SLICE_START_FROM_END, MIR_SLICE_END_FROM_END};
+    unsigned uns_bits[] = {MIR_SLICE_UNSIGNED_START, MIR_SLICE_UNSIGNED_END};
+    for (unsigned i = 0; i < 2; ++i) {
+        ASTNode *bound = ends[i];
+        if (!bound) continue;
+        flags |= present[i];
+        if (bound->type == NODE_FROM_END) {
+            if (i == 1 && (flags & MIR_SLICE_COUNT)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "the length after '..+' is a count");
+                return 1;
+            }
+            flags |= from_end[i];
+            bound = bound->data.deref.expr;
+        }
+        int64_t constant;
+        if (!is_try && slice_constant(bound, &constant) && constant < 0) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "constant vec edit bound is negative");
+            return 1;
+        }
+        uint32_t local = lower_range_bound(ctx, bound, &flags, uns_bits[i], line);
+        if (local == MIR_NO_LOCAL) return 1;
+        bounds[count++] = (MirCallArg){.mode = MIR_MODE_COPY, .path = mir_path_local(local)};
+    }
+    uint32_t dst = is_try ? new_temp(ctx, mir_type_option(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_I64)), line)
+                          : MIR_NO_LOCAL;
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_VEC_EDIT, .line = line, .dst_local = dst,
+        .has_dst_path = 1, .dst_path = destination,
+        .has_src_path = src != MIR_NO_LOCAL, .src_path = mir_path_local(src),
+        .args = bounds, .arg_count = count, .int_imm = (unsigned)kind | (flags << MIR_VEC_EDIT_RANGE_SHIFT)
+    });
+    *out_id = dst;
     return 1;
 }
 
@@ -451,7 +516,8 @@ void lower_slice_split(BuildCtx *ctx, ASTNode *split, uint32_t line) {
         return;
     }
     MirOriginAccess access = split->arg_mode == 2 ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ;
-    int text = split->data_type && split->data_type->is_text;
+    int text = split->data.slice_split.view_type ? split->data.slice_split.view_type->is_text
+                                                 : (split->data_type && split->data_type->is_text);
     if (text && access == MIR_ORIGIN_MUT) {
         mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name,
                                "str cannot split into writable views");
@@ -472,6 +538,54 @@ void lower_slice_split(BuildCtx *ctx, ASTNode *split, uint32_t line) {
     });
     bind_local(ctx, left, first);
     bind_local(ctx, right, second);
+}
+
+uint32_t lower_slice_split_value(BuildCtx *ctx, ASTNode *split, uint32_t line) {
+    ASTNode *object = split->data.slice_split.object, *index = split->data.slice_split.index;
+    int fallible = split->data.slice_split.is_fallible;
+    MirPath base;
+    if (!lower_path(ctx, object, &base)) {
+        uint32_t local = lower_expr(ctx, object);
+        if (local == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+        base = mir_path_local(local);
+    }
+    MirType *storage = mir_path_type(ctx, &base);
+    if (storage && storage->kind == MIR_TY_VIEW_REF) storage = storage->inner;
+    if (!storage || (storage->kind != MIR_TY_VIEW_SLICE && storage->kind != MIR_TY_ARRAY)) {
+        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                               fallible ? "try_split_at requires a contiguous array or slice"
+                                        : "split_at requires a contiguous array or slice");
+        return MIR_NO_LOCAL;
+    }
+    int from_end = index->type == NODE_FROM_END;
+    if (from_end) index = index->data.deref.expr;
+    int64_t constant;
+    if (!fallible && slice_constant(index, &constant) && (constant < 0 ||
+        (storage->kind == MIR_TY_ARRAY && (uint64_t)constant > storage->array_len))) {
+        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                               "constant split index is out of bounds");
+        return MIR_NO_LOCAL;
+    }
+    MirOriginAccess access = split->arg_mode == 2 ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ;
+    int text = split->data.slice_split.view_type && split->data.slice_split.view_type->is_text;
+    if (text && access == MIR_ORIGIN_MUT) {
+        mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name,
+                               "str cannot split into writable views");
+        return MIR_NO_LOCAL;
+    }
+    unsigned flags = (fallible ? MIR_SLICE_OPTION : MIR_SLICE_TUPLE) |
+                     (from_end ? MIR_SLICE_START_FROM_END : 0) |
+                     (text ? MIR_SLICE_UTF8 : 0);
+    uint32_t point = lower_range_bound(ctx, index, &flags, MIR_SLICE_UNSIGNED_START, line);
+    if (point == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+    MirType *result_ty = lower_type(ctx, split->data_type, line);
+    uint32_t dst = new_temp(ctx, result_ty, line);
+    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+        .op = MIR_OP_SLICE_SPLIT, .line = line, .dst_local = dst,
+        .has_src_path = 1, .src_path = base, .has_src2_path = 1, .src2_path = mir_path_local(point),
+        .int_imm = flags
+    });
+    return dst;
 }
 
 static int ast_is_text(const ASTNode *object) {
@@ -661,27 +775,22 @@ uint32_t lower_slice_value(BuildCtx *ctx, ASTNode *n, uint64_t exact_length, uns
         flags &= ~MIR_SLICE_UTF8;
     }
 
-    uint32_t start_local = lower_range_bound(ctx, start, &flags, MIR_SLICE_UNSIGNED_START, line);
-    uint32_t end_local = lower_range_bound(ctx, end, &flags, MIR_SLICE_UNSIGNED_END, line);
+    uint32_t start_local = MIR_NO_LOCAL, end_local = MIR_NO_LOCAL, range_local = MIR_NO_LOCAL;
     if (range_value) {
-        uint32_t range = lower_expr(ctx, range_value);
-        if (range == MIR_NO_LOCAL) return MIR_NO_LOCAL;
-        if (!range_storage(ctx, ctx->fn->locals[range].type)) {
+        range_local = lower_expr(ctx, range_value);
+        if (range_local == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+        if (!range_storage(ctx, ctx->fn->locals[range_local].type)) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                    "subscript range has an invalid type");
             return MIR_NO_LOCAL;
         }
-        uint32_t *bounds[] = {&start_local, &end_local};
-        for (uint32_t i = 0; i < 2; ++i) {
-            *bounds[i] = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
-            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
-                .op = MIR_OP_LOAD, .line = line, .dst_local = *bounds[i],
-                .has_src_path = 1, .src_path = mir_path_field(ctx->arena, mir_path_local(range), i)
-            });
-        }
+        flags |= MIR_SLICE_DYN_RANGE;
+    } else {
+        start_local = lower_range_bound(ctx, start, &flags, MIR_SLICE_UNSIGNED_START, line);
+        end_local = lower_range_bound(ctx, end, &flags, MIR_SLICE_UNSIGNED_END, line);
     }
     uint32_t step_local = step ? lower_slice_endpoint(ctx, step, line) : MIR_NO_LOCAL;
-    if ((start && start_local == MIR_NO_LOCAL) || (end && end_local == MIR_NO_LOCAL) ||
+    if ((!range_value && ((start && start_local == MIR_NO_LOCAL) || (end && end_local == MIR_NO_LOCAL))) ||
         (step && step_local == MIR_NO_LOCAL)) return MIR_NO_LOCAL;
     MirType *elem = container->inner;
     MirType *type = flags & MIR_SLICE_ELEMENT ? mir_type_view_ref(ctx->mod, access, elem)
@@ -691,20 +800,30 @@ uint32_t lower_slice_value(BuildCtx *ctx, ASTNode *n, uint64_t exact_length, uns
     MirInst inst = {
         .op = MIR_OP_SLICE_SUB, .line = line, .dst_local = dst,
         .has_src_path = 1, .src_path = path,
-        .int_imm = flags | (start_local != MIR_NO_LOCAL ? MIR_SLICE_START : 0) |
-                          (end_local != MIR_NO_LOCAL ? MIR_SLICE_END : 0),
+        .int_imm = flags | (range_value ? 0 :
+                           ((start_local != MIR_NO_LOCAL ? MIR_SLICE_START : 0) |
+                            (end_local != MIR_NO_LOCAL ? MIR_SLICE_END : 0))),
         .cast_type = exact_length ? mir_type_array(ctx->mod, elem, exact_length) : NULL,
         .is_unchecked = ctx->in_unchecked
     };
-    if (start_local != MIR_NO_LOCAL) {
+    if (range_value) {
         inst.has_src2_path = 1;
-        inst.src2_path = mir_path_local(start_local);
-    }
-    if (end_local != MIR_NO_LOCAL || step) {
-        inst.args = arena_alloc(ctx->arena, sizeof(*inst.args) * ((end_local != MIR_NO_LOCAL) + (step != NULL)));
-        if (end_local != MIR_NO_LOCAL)
-            inst.args[inst.arg_count++] = (MirCallArg){.path = mir_path_local(end_local), .mode = MIR_MODE_COPY};
-        if (step) inst.args[inst.arg_count++] = (MirCallArg){.path = mir_path_local(step_local), .mode = MIR_MODE_COPY};
+        inst.src2_path = mir_path_local(range_local);
+        if (step) {
+            inst.args = arena_alloc(ctx->arena, sizeof(*inst.args));
+            inst.args[inst.arg_count++] = (MirCallArg){.path = mir_path_local(step_local), .mode = MIR_MODE_COPY};
+        }
+    } else {
+        if (start_local != MIR_NO_LOCAL) {
+            inst.has_src2_path = 1;
+            inst.src2_path = mir_path_local(start_local);
+        }
+        if (end_local != MIR_NO_LOCAL || step) {
+            inst.args = arena_alloc(ctx->arena, sizeof(*inst.args) * ((end_local != MIR_NO_LOCAL) + (step != NULL)));
+            if (end_local != MIR_NO_LOCAL)
+                inst.args[inst.arg_count++] = (MirCallArg){.path = mir_path_local(end_local), .mode = MIR_MODE_COPY};
+            if (step) inst.args[inst.arg_count++] = (MirCallArg){.path = mir_path_local(step_local), .mode = MIR_MODE_COPY};
+        }
     }
     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, inst);
     return dst;
@@ -863,7 +982,12 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 if (item->is_sequence_spread) {
                     uint32_t source = lower_expr(ctx, item->spread_from);
                     if (source == MIR_NO_LOCAL) return MIR_NO_LOCAL;
-                    emit_vec_edit(ctx, mir_path_local(dst), source, MIR_VEC_EXTEND, NULL, NULL, 0, line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_VEC_EDIT, .line = line, .dst_local = MIR_NO_LOCAL,
+                        .has_dst_path = 1, .dst_path = mir_path_local(dst),
+                        .has_src_path = 1, .src_path = mir_path_local(source),
+                        .int_imm = MIR_VEC_EXTEND
+                    });
                 } else {
                     if (item->spread_from || (item->field_name && !item->is_shorthand)) {
                         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
@@ -1243,9 +1367,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                                "from-end bounds are only allowed in an index or slice range");
         return MIR_NO_LOCAL;
     case NODE_SLICE_SPLIT:
-        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                               "bind both split_at results with 'auto(left, right) = ...'");
-        return MIR_NO_LOCAL;
+        return lower_slice_split_value(ctx, n, line);
     case NODE_AMP: {
         ASTNode *target = n->data.deref.expr;
         /* Function address `&fn` for callbacks */
@@ -1691,11 +1813,41 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             MirType *receiver_type = deduce_ast_type(ctx, receiver, line);
             if (receiver_type && receiver_type->kind == MIR_TY_VIEW_REF) receiver_type = receiver_type->inner;
             const char *name = callee->data.member_access.member;
+            uint32_t vec_res = MIR_NO_LOCAL;
             if (receiver_type && receiver_type->kind == MIR_TY_VEC &&
-                lower_vec_edit_method(ctx, name, receiver, n->data.call.args, line))
-                return MIR_NO_LOCAL;
+                lower_vec_edit_method(ctx, name, receiver, n->data.call.args, line, &vec_res))
+                return vec_res;
             if (receiver_type && (receiver_type->kind == MIR_TY_VIEW_SLICE || receiver_type->kind == MIR_TY_ARRAY)) {
                 ASTNode *other = n->data.call.args;
+                if (other && !other->next && !strcmp(name, "try_copy_from")) {
+                    MirPath src;
+                    if (!lower_path(ctx, other, &src)) {
+                        uint32_t sv = lower_expr(ctx, other);
+                        if (sv == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                        src = mir_path_local(sv);
+                    }
+                    ASTNode full = {.type = NODE_SLICE_INDEX, .line = receiver->line,
+                                    .arg_mode = 0, .data_type = receiver->data_type};
+                    full.data.slice_index.object = receiver;
+                    if (receiver->type == NODE_SLICE_INDEX) {
+                        full = *receiver;
+                        full.arg_mode = 0;
+                    }
+                    uint32_t dst_view = lower_slice_value(ctx, &full, 0, MIR_SLICE_WRITE_TARGET);
+                    if (dst_view == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                    const MirBlock *blk = &ctx->fn->blocks[ctx->cur_bb];
+                    MirPath backing = blk->insts[blk->inst_count - 1].src_path;
+                    uint32_t opt = new_temp(ctx, mir_type_option(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_I64)), line);
+                    MirCallArg *bk = arena_alloc(ctx->arena, sizeof(*bk));
+                    *bk = (MirCallArg){.mode = MIR_MODE_MUT, .path = backing};
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_SLICE_COPY, .line = line, .dst_local = opt,
+                        .has_dst_path = 1, .dst_path = mir_path_local(dst_view),
+                        .has_src_path = 1, .src_path = src,
+                        .args = bk, .arg_count = 1
+                    });
+                    return opt;
+                }
                 if (other && !other->next && (!strcmp(name, "find") || !strcmp(name, "count") || !strcmp(name, "ct_eq"))) {
                     uint32_t base = lower_expr(ctx, receiver);
                     if (base == MIR_NO_LOCAL) return MIR_NO_LOCAL;
@@ -1764,6 +1916,88 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             }
         }
 
+        if (cname && !import_module && !strcmp(cname, "try_zip")) {
+            ASTNode *a0 = n->data.call.args, *a1 = a0 ? a0->next : NULL;
+            if (!a0 || !a1 || a1->next || (!n->data_type && !expected_ty)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "try_zip expects two arrays, slices, vecs or strides");
+                return MIR_NO_LOCAL;
+            }
+            MirType *opt_ty = n->data_type ? lower_type(ctx, n->data_type, line) : expected_ty;
+            MirType *pair_ty = opt_ty && opt_ty->kind == MIR_TY_OPTION ? opt_ty->inner : NULL;
+            const MirStruct *tuple = pair_ty && pair_ty->kind == MIR_TY_STRUCT ? mir_find_struct(ctx->mod, pair_ty->name) : NULL;
+            if (!opt_ty || !tuple || tuple->field_count != 2) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "try_zip expects two arrays, slices, vecs or strides");
+                return MIR_NO_LOCAL;
+            }
+            uint32_t views[2];
+            uint32_t lens[2];
+            ASTNode *inputs[2] = {a0, a1};
+            for (int k = 0; k < 2; ++k) {
+                MirPath p;
+                if (!lower_path(ctx, inputs[k], &p)) {
+                    uint32_t lv = lower_expr(ctx, inputs[k]);
+                    if (lv == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                    p = mir_path_local(lv);
+                }
+                const MirType *st = mir_path_type(ctx, &p);
+                if (st && st->kind == MIR_TY_VIEW_REF) st = st->inner;
+                if (st && st->kind == MIR_TY_STRIDE) {
+                    views[k] = p.proj_count ? lower_expr(ctx, inputs[k]) : p.root_local;
+                } else {
+                    views[k] = new_temp(ctx, tuple->fields[k].type, line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_SLICE_SUB, .line = line, .dst_local = views[k],
+                        .has_src_path = 1, .src_path = p
+                    });
+                }
+                lens[k] = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_SLICE_LEN, .line = line, .dst_local = lens[k],
+                    .has_src_path = 1, .src_path = mir_path_local(views[k])
+                });
+            }
+            uint32_t eq = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CMP, .sub_op = MIR_CMP_EQ, .line = line, .dst_local = eq,
+                .has_src_path = 1, .src_path = mir_path_local(lens[0]),
+                .has_src2_path = 1, .src2_path = mir_path_local(lens[1])
+            });
+            uint32_t dst = new_temp(ctx, opt_ty, line);
+            uint32_t yes = mir_add_block(ctx->mod, ctx->fn, "try_zip_some");
+            uint32_t no = mir_add_block(ctx->mod, ctx->fn, "try_zip_none");
+            uint32_t done = mir_add_block(ctx->mod, ctx->fn, "try_zip_done");
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                .kind = MIR_TERM_COND_BR, .line = line, .cond_local = eq, .target = yes, .else_target = no
+            };
+            ctx->cur_bb = yes;
+            uint32_t pair = new_temp(ctx, pair_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_NULL, .line = line, .dst_local = pair, .is_static_origin = 1
+            });
+            for (uint32_t k = 0; k < 2; ++k)
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(pair), k),
+                    .has_src_path = 1, .src_path = mir_path_local(views[k])
+                });
+            MirCallArg *pa = arena_alloc(ctx->arena, sizeof(*pa));
+            *pa = (MirCallArg){.mode = MIR_MODE_COPY, .path = mir_path_local(pair)};
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_ENUM_CONSTRUCT, .line = line, .dst_local = dst,
+                .variant_index = 1, .int_imm = 1, .args = pa, .arg_count = 1
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){.kind = MIR_TERM_BR, .line = line, .target = done};
+            ctx->cur_bb = no;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_ENUM_CONSTRUCT, .line = line, .dst_local = dst,
+                .variant_index = 0, .int_imm = 0
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){.kind = MIR_TERM_BR, .line = line, .target = done};
+            ctx->cur_bb = done;
+            return dst;
+        }
         /* Reject removed legacy descriptor/coroutine/interface builtins cleanly. */
         if (cname && (!strcmp(cname, "ref_of") || !strcmp(cname, "ref_slice") ||
                       !strcmp(cname, "arena") || !strcmp(cname, "mem_metric") ||

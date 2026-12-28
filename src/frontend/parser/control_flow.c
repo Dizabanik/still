@@ -145,17 +145,46 @@ static ASTNode *parser_tuple_iteration(Parser *p, int has_paren) {
 	           !strcmp(name, "zip_shortest") ? WKY_ITER_ZIP_SHORTEST : WKY_ITER_PLAIN;
 	ASTNode *left = callee ? call->data.call.args : NULL;
 	ASTNode *right = left ? left->next : NULL;
-	if (!kind || !left || (kind == WKY_ITER_ENUMERATE ? right != NULL : !right || right->next) ||
-	    !strcmp(first, second)) {
-		parser_report_error_code(p, STILL_E_TYPE,
-			"tuple iteration needs distinct bindings and enumerate(s), zip(a, b) or zip_shortest(a, b)");
+	Type *left_type = NULL, *right_type = NULL;
+	if (!kind && !strcmp(first, second)) {
+		parser_report_error_code(p, STILL_E_TYPE, "tuple iteration needs distinct bindings");
 		return NULL;
 	}
-	Type *left_type = iteration_sequence_type(p, left);
-	Type *right_type = right ? iteration_sequence_type(p, right) : NULL;
-	if (!left_type || (right && !right_type)) {
-		parser_report_error_code(p, STILL_E_TYPE, "tuple iteration needs arrays, slices or vecs");
-		return NULL;
+	if (!kind) {
+		Type *pair_type = parser_deduce_node_type(p, call);
+		Type **fields = pair_type ? parser_type_arguments(p, pair_type, "$$tuple", 2) : NULL;
+		if (fields) {
+			Type *f0 = fields[0], *f1 = fields[1];
+			if (f0 && (f0->kind == TYPE_REF || f0->kind == TYPE_AMP)) f0 = f0->inner;
+			if (f1 && (f1->kind == TYPE_REF || f1->kind == TYPE_AMP)) f1 = f1->inner;
+			if (f0 && f1 &&
+			    (f0->kind == TYPE_ARRAY || f0->kind == TYPE_SLICE || f0->kind == TYPE_VEC || f0->kind == TYPE_STRIDE) &&
+			    (f1->kind == TYPE_ARRAY || f1->kind == TYPE_SLICE || f1->kind == TYPE_VEC || f1->kind == TYPE_STRIDE)) {
+				kind = WKY_ITER_ZIP_PAIR;
+				left = call;
+				right = NULL;
+				left_type = f0;
+				right_type = f1;
+			}
+		}
+		if (!kind) {
+			parser_report_error_code(p, STILL_E_TYPE,
+				"tuple iteration needs distinct bindings and enumerate(s), zip(a, b), zip_shortest(a, b), or a sequence pair");
+			return NULL;
+		}
+	} else {
+		if (!left || (kind == WKY_ITER_ENUMERATE ? right != NULL : !right || right->next) ||
+		    !strcmp(first, second)) {
+			parser_report_error_code(p, STILL_E_TYPE,
+				"tuple iteration needs distinct bindings and enumerate(s), zip(a, b) or zip_shortest(a, b)");
+			return NULL;
+		}
+		left_type = iteration_sequence_type(p, left);
+		right_type = right ? iteration_sequence_type(p, right) : NULL;
+		if (!left_type || (right && !right_type)) {
+			parser_report_error_code(p, STILL_E_TYPE, "tuple iteration needs arrays, slices or vecs");
+			return NULL;
+		}
 	}
 	Type *index = arena_alloc(p->arena, sizeof(*index));
 	index->kind = TYPE_I64;
@@ -317,14 +346,29 @@ ASTNode *parser_for_statement(Parser *p) {
 			ASTNode *iter_expr = parser_expr(p);
 			int sequence_kind = WKY_ITER_PLAIN;
 			ASTNode *iter_parameter = NULL;
-			if (iter_expr && iter_expr->type == NODE_RANGE && p->cur.type == TOK_IDENTIFIER &&
-			    !strcmp(p->cur.text, "step")) {
+			if (iter_expr && iter_expr->type == NODE_RANGE && !iter_expr->data.range.step &&
+			    p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
 				parser_advance(p);
 				iter_expr->data.range.step = parser_expr(p);
 			}
 			if (iter_expr && iter_expr->type == NODE_RANGE &&
 			    (iter_expr->data.range.step || iter_expr->data.range.has_length))
 				sequence_kind = WKY_ITER_STEPPED_RANGE;
+			if (iter_expr && iter_expr->type != NODE_RANGE) {
+				Type *rt = parser_deduce_node_type(p, iter_expr);
+				if (rt && rt->is_range) {
+					if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
+						parser_advance(p);
+						ASTNode *wrap = arena_alloc(p->arena, sizeof(*wrap));
+						wrap->type = NODE_RANGE;
+						wrap->line = iter_expr->line;
+						wrap->data.range.left = iter_expr;
+						wrap->data.range.step = parser_expr(p);
+						iter_expr = wrap;
+					}
+					sequence_kind = WKY_ITER_STEPPED_RANGE;
+				}
+			}
 			ASTNode *callee = iter_expr && iter_expr->type == NODE_CALL ? iter_expr->data.call.callee : NULL;
 			if (callee && callee->type == NODE_MEMBER_ACCESS) {
 				ASTNode *base = callee->data.member_access.object;

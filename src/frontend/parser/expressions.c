@@ -34,7 +34,23 @@ static ASTNode *parser_unary_inner(Parser *p) {
 			return view;
 		}
 		view->arg_mode = 2;
-		if (view->data_type) view->data_type->origin_access = 2;
+		if (view->type == NODE_SLICE_SPLIT && view->data.slice_split.view_type) {
+			Type *mv = arena_alloc(p->arena, sizeof(*mv));
+			*mv = *view->data.slice_split.view_type;
+			mv->origin_access = 2;
+			view->data.slice_split.view_type = mv;
+			Type *pair = parser_get_or_create_tuple_type(p, (Type *[]){mv, mv}, 2);
+			if (view->data.slice_split.is_fallible) {
+				Type *opt = arena_alloc(p->arena, sizeof(*opt));
+				opt->kind = TYPE_OPTION;
+				opt->inner = pair;
+				view->data_type = opt;
+			} else {
+				view->data_type = pair;
+			}
+		} else if (view->data_type) {
+			view->data_type->origin_access = 2;
+		}
 		return view;
 	}
 	if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ) {
@@ -44,8 +60,13 @@ static ASTNode *parser_unary_inner(Parser *p) {
 		rnode->type = NODE_RANGE;
 		rnode->data.range.left = NULL;
 		if (p->cur.type != TOK_RBRACKET && p->cur.type != TOK_RPAREN && p->cur.type != TOK_COMMA &&
+		    p->cur.type != TOK_SEMICOLON && p->cur.type != TOK_RBRACE &&
 		    !(p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")))
 			rnode->data.range.right = parser_binop_rhs(p, 4, parser_unary(p));
+		if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
+			parser_advance(p);
+			rnode->data.range.step = parser_binop_rhs(p, 4, parser_unary(p));
+		}
 		rnode->data.range.is_inclusive = is_inc;
 		rnode->data_type = rnode->data.range.right ? rnode->data.range.right->data_type : NULL;
 		return rnode;
@@ -263,6 +284,10 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			rnode->data.range.right = rhs;
 			rnode->data.range.is_inclusive = (op == TOK_DOTDOTEQ);
 			rnode->data.range.has_length = (op == TOK_DOTDOTPLUS);
+			if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
+				parser_advance(p);
+				rnode->data.range.step = parser_binop_rhs(p, 4, parser_unary(p));
+			}
 			rnode->data_type = lhs ? lhs->data_type : (rhs ? rhs->data_type : NULL);
 			lhs = rnode;
 		} else {

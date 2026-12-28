@@ -150,6 +150,7 @@ enum {
     WKY_ITER_CHUNKS,
     WKY_ITER_WINDOWS,
     WKY_ITER_STEPPED_RANGE,
+    WKY_ITER_ZIP_PAIR,
 };
 
 // --- NODES ---
@@ -605,6 +606,8 @@ struct ASTNode {
 		struct {
 			ASTNode *object, *index;
 			ASTNode *left, *right;
+			int is_fallible;
+			Type *view_type;
 		} slice_split;
 		struct {
 			ASTNode *stmt;

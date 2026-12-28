@@ -26,12 +26,12 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_END_LOAN,       "end_loan",       WKY_COV_VERIFIED, "none", "loan released" },
     { MIR_OP_SUBVIEW,        "subview",        WKY_COV_VERIFIED, "origin bounds (mir_origins)", "fresh opaque view" },
     { MIR_OP_ORIGIN_JOIN,    "origin_join",    WKY_COV_VERIFIED, "origin monotone join (mir_origins)", "none" },
-    { MIR_OP_VEC_NEW,        "vec_new",        WKY_COV_VERIFIED, "@noalloc (mir_verify)", "empty vec" },
-    { MIR_OP_VEC_PUSH,       "vec_push",       WKY_COV_VERIFIED, "@noalloc/@fallible_alloc", "opaque updated vec" },
+    { MIR_OP_VEC_NEW,        "vec_new",        WKY_COV_VERIFIED, "@noalloc (mir_verify)", "empty vec (len=0, cap=0)" },
+    { MIR_OP_VEC_PUSH,       "vec_push",       WKY_COV_VERIFIED, "@noalloc/@fallible_alloc", "opaque updated vec (metadata cleared)" },
     { MIR_OP_VEC_POP,        "vec_pop",        WKY_COV_VERIFIED, "non-empty proof required (fail-closed under @no_abort)", "fresh opaque elem outside @no_abort" },
-    { MIR_OP_VEC_RESERVE,    "vec_reserve",    WKY_COV_VERIFIED, "forbid trapping reserve under @no_abort/@strong_fault_rollback", "opaque bool" },
-    { MIR_OP_VEC_EDIT,       "vec_edit",       WKY_COV_VERIFIED, "reject unmodeled resize bounds and capacity under @no_abort", "vec value becomes unknown" },
-    { MIR_OP_VEC_CAPACITY,   "vec_capacity",   WKY_COV_VERIFIED, "none", "fresh opaque i64" },
+    { MIR_OP_VEC_RESERVE,    "vec_reserve",    WKY_COV_VERIFIED, "forbid trapping reserve under @no_abort/@strong_fault_rollback", "bool ok; tracks cap on try_reserve" },
+    { MIR_OP_VEC_EDIT,       "vec_edit",       WKY_COV_VERIFIED, "fallible try_* trap-free; infallible proves bounds and cap (drain needs bounds only)", "updates tracked len/cap and option<i64>" },
+    { MIR_OP_VEC_CAPACITY,   "vec_capacity",   WKY_COV_VERIFIED, "none", "tracked vec capacity or opaque i64" },
     { MIR_OP_LOAD,           "load",           WKY_COV_VERIFIED, "array index bounds on src path", "loaded local/field/element" },
     { MIR_OP_STORE,          "store",          WKY_COV_VERIFIED, "array index bounds on dst path", "updated local/field/element" },
     { MIR_OP_CHECKED_BINOP,  "checked_binop",  WKY_COV_VERIFIED, "overflow/underflow/div0/INT_MIN%-1 (int); none (float)", "exact BV op; umod tautology; opaque float" },
@@ -45,10 +45,10 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_ENUM_TAG,       "enum_tag",       WKY_COV_VERIFIED, "none", "fresh opaque tag" },
     { MIR_OP_ENUM_PAYLOAD,   "enum_payload",   WKY_COV_VERIFIED, "none", "fresh opaque payload" },
     { MIR_OP_SLICE_LEN,      "slice_len",      WKY_COV_VERIFIED, "none", "length of tracked slice or fixed array" },
-    { MIR_OP_SLICE_SUB,      "slice_sub",      WKY_COV_VERIFIED, "slice endpoint bounds under @no_abort", "symbolic length for tracked source" },
-    { MIR_OP_SLICE_COPY,     "slice_copy",     WKY_COV_VERIFIED, "equal range lengths under @no_abort", "modified elements are havoced" },
+    { MIR_OP_SLICE_SUB,      "slice_sub",      WKY_COV_VERIFIED, "slice endpoint bounds under @no_abort", "symbolic length and QF_AUFBV offset view for tracked read-only source" },
+    { MIR_OP_SLICE_COPY,     "slice_copy",     WKY_COV_VERIFIED, "equal range lengths under @no_abort (fallible try_copy_from trap-free)", "modified elements are havoced; option<i64> tracks equal-length outcome" },
     { MIR_OP_SLICE_FILL,     "slice_fill",     WKY_COV_VERIFIED, "none", "modified elements are havoced" },
-    { MIR_OP_SLICE_SPLIT,    "slice_split",    WKY_COV_VERIFIED, "split index and UTF-8 boundary under @no_abort", "symbolic lengths" },
+    { MIR_OP_SLICE_SPLIT,    "slice_split",    WKY_COV_VERIFIED, "split index and UTF-8 boundary under @no_abort (try_split_at trap-free)", "symbolic lengths and QF_AUFBV offset views" },
     { MIR_OP_SLICE_COMPARE,  "slice_compare",  WKY_COV_VERIFIED, "none", "result is an unknown boolean" },
     { MIR_OP_SLICE_QUERY,    "slice_query",    WKY_COV_VERIFIED, "none", "result is unknown" },
     { MIR_OP_SLICE_SORT,     "slice_sort",     WKY_COV_VERIFIED, "none", "modified elements are havoced" },
@@ -206,6 +206,24 @@ void substvec_push(SubstVec *v, const char *name, const char *raw_smt, DxSort so
     }
     uint32_t idx = v->count++;
     v->nodes[idx] = (DxNode){ .kind = DX_VAR, .name = raw_smt, .is_raw_smt = 1, .sort = sort };
+    v->subs[idx] = (DxSubst){ .name = name, .expr = &v->nodes[idx] };
+}
+
+void substvec_push_slice(SubstVec *v, const char *name, const char *arr_sym,
+                         const char *base_off, DxSort elem_sort) {
+    if (v->count == v->cap) {
+        uint32_t nc = v->cap ? v->cap * 2 : 64;
+        DxSubst *ns = realloc(v->subs, sizeof(*ns) * nc);
+        DxNode *nn = realloc(v->nodes, sizeof(*nn) * nc);
+        if (!ns || !nn) abort();
+        for (uint32_t i = 0; i < v->count; ++i) ns[i].expr = &nn[i];
+        v->subs = ns;
+        v->nodes = nn;
+        v->cap = nc;
+    }
+    uint32_t idx = v->count++;
+    v->nodes[idx] = (DxNode){ .kind = DX_VAR, .name = arr_sym, .is_raw_smt = 1,
+                              .sort = elem_sort, .arr_base_off = base_off };
     v->subs[idx] = (DxSubst){ .name = name, .expr = &v->nodes[idx] };
 }
 

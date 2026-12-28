@@ -490,9 +490,9 @@ static Token lexer_next_inner(Lexer *l) {
 				if (peek(l) == '.') {
 					if (peek2(l) == '.')
 						break;
-					// Second '.' ends the number: `1.f` member access and
-					// `arr[0].len` must lex as number-then-dot.
-					if (saw_fp)
+					// Second '.' or identifier char after '.' ends the number:
+					// `1.f` / `parts.0.len` must lex as number-then-dot.
+					if (saw_fp || isalpha((unsigned char)peek2(l)) || peek2(l) == '_')
 						break;
 					saw_fp = 1;
 				}

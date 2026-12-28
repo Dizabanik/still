@@ -274,7 +274,13 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
         fputs("(select ", f);
         dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, 1);
         fputc(' ', f);
-        dx_emit_smt_as(f, n->rhs, idx_s, var_prefix, substs, subst_count);
+        if (arr_sub && arr_sub->arr_base_off && idx_s.kind == DX_SORT_BV && idx_s.width == 64) {
+            fprintf(f, "(bvadd %s ", arr_sub->arr_base_off);
+            dx_emit_smt_as(f, n->rhs, idx_s, var_prefix, substs, subst_count);
+            fputc(')', f);
+        } else {
+            dx_emit_smt_as(f, n->rhs, idx_s, var_prefix, substs, subst_count);
+        }
         fputc(')', f);
         break;
     }

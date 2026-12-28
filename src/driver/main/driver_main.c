@@ -725,6 +725,7 @@ int main(int argc, char **argv) {
 	                  asm_gate || anchor_base || anchor_release || check_concurrency ||
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 	mir->verify_all = verify_all;
+	mir->verify_contracts = verify_contracts;
 	mir->explain_facts = explain_facts;
 	load_generic_metadata(&a, mir, &p);
     if (!draft_mode && !diags.count && !verify_generic_templates(&a, mir, &p)) {

@@ -401,7 +401,18 @@ static void collect_dx_idx_rec(Arena *arena, const DxNode *n,
                 DxSort u64s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
                 dx_emit_smt_as(mf, n->rhs, u64s, "v_", substs, subst_cnt);
                 fclose(mf);
-                strvec_push_unique(terms, arena_strdup(arena, buf));
+                char *idx_s = arena_strdup(arena, buf);
+                strvec_push_unique(terms, idx_s);
+                if (n->lhs && n->lhs->kind == DX_VAR && !n->lhs->is_raw_smt && n->lhs->name) {
+                    for (uint32_t si = 0; si < subst_cnt; ++si) {
+                        if (!strcmp(substs[si].name, n->lhs->name) && substs[si].expr &&
+                            substs[si].expr->arr_base_off) {
+                            strvec_push_unique(terms,
+                                fmt_arena(arena, "(bvadd %s %s)", substs[si].expr->arr_base_off, idx_s));
+                            break;
+                        }
+                    }
+                }
                 free(buf);
             }
         }

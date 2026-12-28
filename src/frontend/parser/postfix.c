@@ -440,8 +440,8 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					}
 				}
 			}
-			ASTNode *step_node = NULL;
-			if (is_slice && p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
+			ASTNode *step_node = (idx && idx->type == NODE_RANGE) ? idx->data.range.step : NULL;
+			if (is_slice && !step_node && p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
 				parser_advance(p);
 				step_node = parser_expr(p);
 			}
@@ -710,7 +710,8 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				} else {
 					arg = parser_expr(p);
 				}
-				if (arg && arg->type == NODE_RANGE && p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
+				if (arg && arg->type == NODE_RANGE && !arg->data.range.step &&
+				    p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "step")) {
 					parser_advance(p);
 					arg->data.range.step = parser_expr(p);
 				}
@@ -729,10 +730,11 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 				Type *base = parser_deduce_node_type(p, self_obj);
 				if (base && (base->kind == TYPE_REF || base->kind == TYPE_AMP)) base = base->inner;
 				if (base && (base->kind == TYPE_ARRAY || base->kind == TYPE_SLICE) &&
-					(!strcmp(method_name, "find") || !strcmp(method_name, "count") || !strcmp(method_name, "ct_eq"))) {
+					(!strcmp(method_name, "find") || !strcmp(method_name, "count") ||
+					 !strcmp(method_name, "ct_eq") || !strcmp(method_name, "try_copy_from"))) {
 					Type *result = arena_alloc(p->arena, sizeof(*result));
 					result->kind = !strcmp(method_name, "count") ? TYPE_U64 : TYPE_BOOL;
-					if (!strcmp(method_name, "find")) {
+					if (!strcmp(method_name, "find") || !strcmp(method_name, "try_copy_from")) {
 						Type *index = arena_alloc(p->arena, sizeof(*index));
 						index->kind = TYPE_I64;
 						result->kind = TYPE_OPTION;
@@ -745,19 +747,32 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					continue;
 				}
 				if (base && (base->kind == TYPE_ARRAY || base->kind == TYPE_SLICE) &&
-					!strcmp(method_name, "split_at")) {
+					(!strcmp(method_name, "split_at") || !strcmp(method_name, "try_split_at"))) {
+					int fallible = !strcmp(method_name, "try_split_at");
 					if (!head || head->next || head->type == NODE_RANGE) {
-						parser_report_error_code(p, STILL_E_TYPE, "split_at expects one index");
+						parser_report_error_code(p, STILL_E_TYPE,
+							fallible ? "try_split_at expects one index" : "split_at expects one index");
 						return expr;
 					}
 					Type *view = arena_alloc(p->arena, sizeof(*view));
 					view->kind = TYPE_SLICE;
+					view->origin_access = 1;
 					view->inner = base->inner;
 					view->is_text = base->is_text;
+					Type *pair = parser_get_or_create_tuple_type(p, (Type *[]){view, view}, 2);
 					call->type = NODE_SLICE_SPLIT;
 					call->data.slice_split.object = self_obj;
 					call->data.slice_split.index = head;
-					call->data_type = view;
+					call->data.slice_split.is_fallible = fallible;
+					call->data.slice_split.view_type = view;
+					if (fallible) {
+						Type *opt = arena_alloc(p->arena, sizeof(*opt));
+						opt->kind = TYPE_OPTION;
+						opt->inner = pair;
+						call->data_type = opt;
+					} else {
+						call->data_type = pair;
+					}
 					expr = call;
 					continue;
 				}
@@ -824,6 +839,19 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					};
 					for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); ++i)
 						if (!strcmp(methods[i].method, method_name)) { name = methods[i].function; break; }
+					if (!name && (!strcmp(method_name, "try_drain") || !strcmp(method_name, "try_splice") ||
+					              !strcmp(method_name, "try_insert") || !strcmp(method_name, "try_extend"))) {
+						Type *len_t = arena_alloc(p->arena, sizeof(*len_t));
+						len_t->kind = TYPE_I64;
+						Type *opt_t = arena_alloc(p->arena, sizeof(*opt_t));
+						opt_t->kind = TYPE_OPTION;
+						opt_t->inner = len_t;
+						call->data_type = opt_t;
+						call->data.call.callee = expr;
+						call->data.call.args = head;
+						expr = call;
+						continue;
+					}
 					if (name) {
 						self_obj->next = head;
 						head = self_obj;

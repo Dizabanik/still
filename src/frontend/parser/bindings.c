@@ -97,18 +97,19 @@ ASTNode *parser_destructuring_let(Parser *p) {
 	ASTNode *rhs = parser_expr(p);
 	parser_consume(p, TOK_SEMICOLON, "Expected ';' after destructuring auto");
 
-	if (rhs && rhs->type == NODE_SLICE_SPLIT) {
+	if (rhs && rhs->type == NODE_SLICE_SPLIT && !rhs->data.slice_split.is_fallible) {
 		if (!is_tuple || item_count != 2 || !strcmp(items[0].var_name, items[1].var_name)) {
 			parser_report_error_code(p, STILL_E_TYPE, "split_at needs two distinct tuple bindings");
 			return NULL;
 		}
+		Type *elem_view = rhs->data.slice_split.view_type ? rhs->data.slice_split.view_type : rhs->data_type;
 		ASTNode **bindings[] = {&rhs->data.slice_split.left, &rhs->data.slice_split.right};
 		for (int i = 0; i < 2; ++i) {
 			ASTNode *decl = arena_alloc(p->arena, sizeof(*decl));
 			decl->type = NODE_VAR_DECL;
 			decl->line = rhs->line;
 			decl->data.var_decl.name = items[i].var_name;
-			decl->data_type = rhs->data_type;
+			decl->data_type = elem_view;
 			*bindings[i] = decl;
 			PARSER_GROW(p, decls, p->decl_count + 1);
 			p->decls[p->decl_count++] = (ParserDeclaration){items[i].var_name, decl};
@@ -555,6 +556,7 @@ ASTNode *parser_variables_statement(Parser *p, int stmt_line, int is_c_style_dec
                 parser_report_error(p,"inferred and const declarations require an initializer"); return NULL;
             }
             if (type && init && init->type==NODE_CALL && !init->data_type) init->data_type=type;
+            if (!type && init && init->type == NODE_RANGE) type = parser_get_or_create_range_type(p);
             if (!type) type=parser_deduce_node_type(p,init);
             if (!type) {
                 type=arena_alloc(p->arena,sizeof(*type)); type->kind=TYPE_U32;

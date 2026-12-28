@@ -65,6 +65,7 @@ typedef struct DxNode {
     int is_wrap;          /* 1 for explicit wrap_add/wrap_sub/wrap_mul (machine BV wrapping) */
     const char *const *arr_elems; /* non-NULL for scalarized fixed-size arrays in Vir/QF_BV */
     uint64_t arr_len;
+    const char *arr_base_off;     /* optional 64-bit BV base offset for sub-slice SMT arrays */
     struct DxNode *cond;  /* for DX_ITE: cond ? lhs : rhs */
     struct DxNode *lhs;
     struct DxNode *rhs;

@@ -46,11 +46,19 @@ must live through the last read or write.
 | `values[^3..]` | Last three elements |
 | `values[..^1]` | Everything before the last element |
 
-Use `range selected = 1..3;` when the same pair of absolute endpoints
-is used more than once. Then `values[selected]` makes a view of that range.
-On `str`, offsets count bytes. Slicing and from-end indexing check UTF-8
-character boundaries. Use a `[]u8` binding when an operation works on raw
-bytes.
+Use `range selected = 1..3;` when the same range specification is used
+more than once. Reusable `range` values preserve `^n` from-end bounds,
+open-ended bounds (`lo..`, `..hi`, `..`), `..+count`, `..=`, `step k`,
+and unsigned `u64` bounds. Pass `selected` to `values[selected]`,
+`mut values[selected]`, `values.get(selected)`, `values.clamp(selected)`,
+`v.drain(selected)`, `v.try_drain(selected)`, `v.splice(selected, src)`,
+`v.try_splice(selected, src)`, or `for (i in selected)`. On contiguous
+slices and `vec` edits, a `range` carrying a dynamic `step` traps (or
+returns `none` in `get`/`try_*`); override with `values[selected step k]`
+when a `stride<T>` is needed. In `for (i in selected)`, open-ended,
+from-end, and `> i64::MAX` bounds trap safely. On `str`, offsets count
+bytes. Slicing and from-end indexing check UTF-8 character boundaries.
+Use a `[]u8` binding when an operation works on raw bytes.
 
 ## Choosing how a range fails
 
@@ -66,29 +74,56 @@ A reversed clamped range yields an empty view at the clamped start.
 For a stepped range, `get` returns `option<stride<T>>`. The `some`
 arm of a checked range carries the length of the resulting view.
 
-Still tracks lengths through supported slice operations during contract
-verification. A guard such as `if (s.len < 2) { return 0; }` establishes
-that `s[1..][0]` is safe on the remaining path. You can state a returned
-view's length with a postcondition such as
-`ensures return.len == s.len - 1`.
-It also uses the length of a view unpacked from `get`. For example,
-`some(view)` from `s.get(i..+2)` establishes that `view[0]` is in bounds.
+Still tracks lengths and element contents through supported slice
+operations during contract verification. A guard such as
+`if (s.len < 2) { return 0; }` establishes that `s[1..][0]` is safe on
+the remaining path. You can state a returned view's length or elements
+with postconditions such as `ensures return.len == s.len - 1`,
+`ensures return[0] == 42`, or
+`ensures forall(k in 0..return.len) return[k] == 0`.
+It also uses the length and element offset of a view unpacked from
+`get`. For example, `some(view)` from `s.get(i..+2)` establishes that
+`view[0]` is in bounds and preserves quantified facts over the backing
+slice. On `mut []T` parameters, direct element writes are modeled
+element-wise so `@strong_fault_rollback` verifies `errdefer` restores of
+modified elements, while bulk writes (`fill`, `copy`, `sort`) and
+mutable sub-slice creation conservatively forget element contents.
+
+| Operation | Trapping form | Fallible / clamping form | Notes |
+| --- | --- | --- | --- |
+| Element access | `s[i]`, `s[^n]` | `s.get(i)` -> `option<ref<T>>` | `str` checks UTF-8 boundaries |
+| Sub-slice / stride | `s[lo..hi]`, `s[lo..+n]`, `s[lo..hi step k]` | `s.get(...)` -> `option<[]T>` / `option<stride<T>>`, `s.clamp(...)` | `get` returns `none` on `step == 0`, OOB, or bad UTF-8 boundary |
+| Split | `s.split_at(mid)` -> `([]T, []T)` | `s.try_split_at(mid)` -> `option<([]T, []T)>` | Supports immediate destructuring or `parts.0` / `parts.1` |
+| Equal-length copy | `dst[..] = src[..]` | `dst.try_copy_from(src)` -> `option<i64>` | Overlap-safe; returns `none` without writing on length mismatch |
+| Paired iteration | `zip(a, b)` | `try_zip(a, b)` -> `option<(viewA, viewB)>`, `zip_shortest(a, b)` | Iterate a pair with `for ((x, y) in p)`; canonical counted loops verify under `@no_abort @total` |
+| Windows / chunks | `s.windows(w)`, `s.chunks(n)` | — | Traps only when size `<= 0`; `windows(w)` yields 0 items when `s.len < w` |
+| Stepped integer range | `for (i in lo..hi step k)` | — | Traps if `lo > hi` or `k == 0` |
+| `vec` pop / reserve | `vec_pop(v)`, `vec_reserve(v, n)` | `std_vec_pop(v)` -> `option<T>`, `vec_try_reserve(v, n)` -> `bool` | `vec_try_reserve` updates tracked capacity for `@no_abort` |
+| `vec` edits | `drain`, `splice`, `insert`, `extend` | `try_drain`, `try_splice`, `try_insert`, `try_extend` -> `option<i64>` | `try_*` return `some(new_len)` or `none` leaving `v` unchanged |
 
 ## Writable ranges
 
 Write `mut values[1..3]` to borrow a writable subrange. The source must
 allow writes. Two constant ranges can coexist when Still can prove that
 they are disjoint. For a runtime split point, use
-`auto(left, right) = mut values.split_at(mid);`. The two bindings
+`auto(left, right) = mut values.split_at(mid);` or bind the tuple with
+`auto parts = mut values.split_at(mid);` and access `parts.0` and
+`parts.1` (or `parts._0` and `parts._1`). Use `try_split_at(mid)` when
+the split point or UTF-8 boundary can fail at runtime. The two views
 exclusively borrow disjoint parts of the source. The split point must
 be in `0..=values.len`.
 
-Use `values[1..3] = source[0..2]` to copy between equal-length ranges.
+Use `values[1..3] = source[0..2]` to copy between equal-length ranges,
+or `dst.try_copy_from(src)` to return `option<i64>` without trapping.
 An overlapping copy behaves as if the source were read before any
 destination elements were written. Use `values[..].fill(0)` to write the
 same value to each element. `values.sort()` sorts a writable range of
 scalar values in place. These operations need no heap storage of their
-own. Copy and fill require Copy elements without borrow origins.
+own. Copy and fill support `Copy` elements including read-only borrow
+origins (forbidding mutable borrows). Range copies also accept owning
+`vec<T>` or `[N]T` sources for non-`Copy` elements by moving ownership,
+dropping overwritten destination elements after the length check (or
+dropping the moved source on `try_copy_from` mismatch).
 
 ## Traversing data
 
@@ -104,6 +139,7 @@ step, as in `for (i in 0..10 step 2)`.
 | --- | --- |
 | `for ((i, x) in enumerate(values))` | Index and value |
 | `for ((x, y) in zip(a, b))` | Pairs with one length check before the loop |
+| `for ((x, y) in p)` | Pairs from a 2-tuple of sequence views such as `try_zip(a, b)` |
 | `for ((x, y) in zip_shortest(a, b))` | Pairs up to the shorter length |
 | `for (chunk in values.chunks(4))` | Consecutive views, including a possible short tail |
 | `for (pair in values.windows(2))` | Overlapping views of length two |
@@ -135,9 +171,25 @@ should have its own contiguous storage.
 compile-time lengths. A `vec<i32>` literal with spreads materializes
 an owning copy and may allocate. Use `vec<T>` for changes in length.
 `drain` removes a range, `splice` replaces a range, `insert` adds one
-element and `extend` appends a sequence. Those methods require Copy
-elements without borrow origins. Live views prevent resizing. Invalid
-edit ranges and allocation failures trap.
+element and `extend` appends a sequence. Their fallible forms
+`try_drain`, `try_splice`, `try_insert`, and `try_extend` return
+`option<i64>` with the new length, or `none` without modifying the vec
+on out-of-bounds ranges, overflow, or allocation failure. `try_drain`
+never allocates and is allowed under `@noalloc`; the other three may
+allocate and are allowed under `@fallible_alloc` and `@no_abort`. Under
+`--verify-contracts` and `@no_abort`, infallible `drain` requires proved
+range bounds and infallible `splice`/`insert`/`extend` require proved
+bounds and `new_len <= vec_capacity(v)` (for example after
+`vec_try_reserve`). Bulk copies, fills, and `vec` edits support `Copy`
+elements with read-only borrow origins while tracking element origins
+across slices and rejecting mutable borrows or escaping lifetimes. For
+non-`Copy` owning elements, `drain`/`try_drain` drop removed elements,
+`insert`/`try_insert` move a single value, and `extend`/`splice` (plus
+`try_*`) move from owning `vec<T>` or `[N]T` sources (borrowed `[]T`
+sources and non-`Copy` `fill` are rejected). Fallible `try_*` reserve
+capacity before dropping replaced elements and drop moved inputs on
+failure. Under `@no_abort`, unmodeled custom destructors dropped by
+bulk edits fail closed. Live views prevent resizing.
 
 See [borrow origins](memory-and-errors.md#views-stored-by-a-call) and
 [SIMD](simd.md).

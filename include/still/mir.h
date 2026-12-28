@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 26u
+#define WKY_MIR_CHECKER_VERSION 28u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -508,6 +508,8 @@ enum {
     MIR_SLICE_STEP = 1u << 11,
     MIR_SLICE_UNSIGNED_START = 1u << 12,
     MIR_SLICE_UNSIGNED_END = 1u << 13,
+    MIR_SLICE_TUPLE = 1u << 14,
+    MIR_SLICE_DYN_RANGE = 1u << 15,
 };
 
 enum {
@@ -774,6 +776,7 @@ struct MirModule {
     const char *target_simd_feature; /* optional --simd-target override (neon|sse4.2|avx2|avx512f) */
     uint32_t target_simd_bytes; /* resolved native vector byte width (16, 32, or 64) */
     int verify_all;             /* treat all non-extern functions as @no_abort (+ @total unless @partial) */
+    int verify_contracts;       /* contract_check will run on this module */
     int explain_facts;          /* emit inferred-fact provenance diagnostics */
     int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
     int forbid_entry_traps;     /* Phase 2.1: reject any wrapper reaching __wky_precond_trap */

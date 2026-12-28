@@ -30,6 +30,26 @@ typedef struct {
     int is_slice_len;
     int is_checked_view;
     const char *checked_view_len;
+    const char *checked_opt_i64;
+    int has_vec_meta;
+    const char *vec_len;
+    const char *vec_cap;
+    int is_checked_split;
+    const char *split_left_len;
+    const char *split_right_len;
+    int has_tuple_lens;
+    const char *tuple_len0;
+    const char *tuple_len1;
+    const char *checked_tuple_len0;
+    const char *checked_tuple_len1;
+    const char *slice_arr_sym;
+    DxSort slice_elem_sort;
+    const char *slice_base_off;
+    uint32_t slice_src_sa;
+    const char *checked_view_arr_sym;
+    DxSort checked_view_elem_sort;
+    const char *checked_view_base_off;
+    uint32_t checked_view_src_sa;
 } SymVal;
 typedef struct {
     const char *pc;
@@ -360,6 +380,8 @@ void strvec_free(StrVec *v);
 void strvec_push_unique(StrVec *v, const char *s);
 void substvec_free(SubstVec *v);
 void substvec_push(SubstVec *v, const char *name, const char *raw_smt, DxSort sort);
+void substvec_push_slice(SubstVec *v, const char *name, const char *arr_sym,
+                         const char *base_off, DxSort elem_sort);
 void substvec_push_arr(SubstVec *v, const char *name,
                               const char *const *elems, uint64_t len, DxSort elem_sort);
 void tfl_push(TrackedFieldList *l, TrackedField tf);

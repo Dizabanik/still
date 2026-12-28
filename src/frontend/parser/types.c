@@ -195,11 +195,7 @@ Type *parser_type(Parser *p) {
 	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "range") &&
 	    lexer_peek(p->lexer).type != TOK_LANGLE) {
 		parser_advance(p);
-		Type *bound = arena_alloc(p->arena, sizeof(*bound));
-		bound->kind = TYPE_I64;
-		Type *bounds[] = {bound, bound};
-		t = parser_get_or_create_tuple_type(p, bounds, 2);
-		t->is_range = 1;
+		t = parser_get_or_create_range_type(p);
 		goto handle_type_postfix;
 	}
 	if (tok==TOK_IDENTIFIER && !strcmp(p->cur.text,"handle")) { parser_advance(p); t->kind=TYPE_HANDLE; return t; }

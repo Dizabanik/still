@@ -35,11 +35,11 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_END_LOAN` | `verified` | none | loan released |
 | `MIR_OP_SUBVIEW` | `verified` | origin bounds (`mir_origins`) | fresh opaque view |
 | `MIR_OP_ORIGIN_JOIN` | `verified` | origin monotone join (`mir_origins`) | none |
-| `MIR_OP_VEC_NEW` | `verified` | `@noalloc` (`mir_verify`) | empty vec |
-| `MIR_OP_VEC_PUSH` | `verified` | `@noalloc`/`@fallible_alloc` | opaque updated vec |
+| `MIR_OP_VEC_NEW` | `verified` | `@noalloc` (`mir_verify`) | empty vec (`len=0`, `cap=0`) |
+| `MIR_OP_VEC_PUSH` | `verified` | `@noalloc`/`@fallible_alloc` | opaque updated vec (metadata cleared) |
 | `MIR_OP_VEC_POP` | `rejected_in_verified` (under `@no_abort`) | non-empty proof required (fail-closed under `@no_abort`) | fresh opaque elem outside `@no_abort` |
-| `MIR_OP_VEC_RESERVE` | `verified` | forbid trapping reserve under `@no_abort`/`@strong_fault_rollback` | opaque bool |
-| `MIR_OP_VEC_CAPACITY` | `verified` | none | fresh opaque `i64` |
+| `MIR_OP_VEC_RESERVE` | `verified` | forbid trapping reserve under `@no_abort`/`@strong_fault_rollback` | `bool` ok; tracks `cap` on `try_reserve` |
+| `MIR_OP_VEC_CAPACITY` | `verified` | none | tracked vec capacity or opaque `i64` |
 | `MIR_OP_LOAD` | `verified` | array index bounds on src path | loaded local/field/element |
 | `MIR_OP_STORE` | `verified` | array index bounds on dst path | updated local/field/element |
 | `MIR_OP_CHECKED_BINOP` | `verified` | overflow/underflow/div0/`INT_MIN % -1` (int); none (float) | exact BV op; `BitVec.umod_lt` tautology; opaque float |
@@ -49,19 +49,19 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_CAST` | `verified` | range fits on checked casts (fail closed on float-to-int) | exact BV cast; opaque float cast |
 | `MIR_OP_FUNC_ADDR` | `verified` | reject non-runtime-evaluable `@requires`/param `@inv` targets | points to checked entry wrapper |
 | `MIR_OP_SIZEOF` | `verified` | none | fresh opaque integer |
-| `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | fresh opaque enum |
-| `MIR_OP_ENUM_TAG` | `verified` | none | presence condition for a modeled slice `get`, otherwise opaque |
-| `MIR_OP_ENUM_PAYLOAD` | `verified` | none | view length for a modeled slice `get`, otherwise opaque |
-| `MIR_OP_SLICE_LEN` | `verified` | none | length of a tracked slice or fixed array |
-| `MIR_OP_SLICE_SUB` | `verified` | endpoint bounds under `@no_abort` | symbolic length for a tracked source |
-| `MIR_OP_SLICE_COPY` | `verified` | equal lengths under `@no_abort` | modified elements become unknown |
-| `MIR_OP_SLICE_FILL` | `verified` | none | modified elements become unknown |
-| `MIR_OP_SLICE_SPLIT` | `verified` | split index and UTF-8 boundary under `@no_abort` | symbolic lengths of both halves |
+| `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | `option` tag and `try_zip` pair lengths, otherwise opaque enum |
+| `MIR_OP_ENUM_TAG` | `verified` | none | presence condition for modeled `option` results, otherwise opaque |
+| `MIR_OP_ENUM_PAYLOAD` | `verified` | none | length, offset view, `i64` outcome, or pair lengths for modeled `option` results |
+| `MIR_OP_SLICE_LEN` | `verified` | none | length of a tracked slice, tuple-pair view, vec, or fixed array |
+| `MIR_OP_SLICE_SUB` | `verified` | endpoint bounds (including reusable `range` values) under `@no_abort` | symbolic length and `QF_AUFBV` offset view for tracked read-only source |
+| `MIR_OP_SLICE_COPY` | `verified` | equal lengths under `@no_abort` (fallible `try_copy_from` trap-free); custom destructor drops fail closed | modified elements become unknown; `option<i64>` tracks outcome |
+| `MIR_OP_SLICE_FILL` | `verified` | none | modified elements become unknown; read-only origins tracked |
+| `MIR_OP_SLICE_SPLIT` | `verified` | split index and UTF-8 boundary under `@no_abort` (`try_split_at` trap-free) | symbolic lengths and `QF_AUFBV` offset views |
 | `MIR_OP_SLICE_COMPARE` | `verified` | none | comparison result is an unknown boolean |
 | `MIR_OP_SLICE_QUERY` | `verified` | none | query result is unknown |
 | `MIR_OP_SLICE_SORT` | `verified` | none | modified elements become unknown |
 | `MIR_OP_RANGE_GUARD` | `verified` | boolean guard under `@no_abort` | no state change |
-| `MIR_OP_VEC_EDIT` | `verified` | rejects unmodeled resize bounds and capacity under `@no_abort` | vec value becomes unknown |
+| `MIR_OP_VEC_EDIT` | `verified` | fallible `try_*` trap-free; infallible proves bounds and cap (`drain` needs bounds only); custom destructor drops fail closed | updates tracked `len`/`cap`, `option<i64>`, and read-only element origins |
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
 | `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out` & globals (unless `pure`), assume `@ensures` w/ `post()` & `@inv` |
 | `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |

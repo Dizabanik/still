@@ -97,6 +97,7 @@ Type *parser_find_field_type(Parser *p, Type *struct_t, const char *field);
 Type *parser_find_struct_type_by_name(Parser *p, const char *name);
 void parser_pack_format_args(Parser *p, ASTNode *call);
 Type *parser_get_or_create_tuple_type(Parser *p, Type **types, int count);
+Type *parser_get_or_create_range_type(Parser *p);
 Type *parser_clone_and_subst_type(Arena *arena, Type *src, int param_count,
 								   char **params, Type **concretes,
 								   const char *gen_struct,
