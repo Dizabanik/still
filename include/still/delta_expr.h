@@ -33,6 +33,7 @@ typedef enum {
     DX_INDEX,
     DX_ITE,
     DX_UNOP,
+    DX_CAST,
     DX_BINOP,
     DX_FORALL,
     DX_EXISTS,

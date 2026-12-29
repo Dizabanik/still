@@ -59,6 +59,18 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	en_t->name = name;
 
 	while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
+		int is_from = 0;
+		int attr_list = 0;
+		while (!p->had_error && parser_next_attr(p, &attr_list)) {
+			if (!strcmp(p->cur.text, "from")) {
+				is_from = 1;
+				parser_advance(p);
+			} else {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"unsupported attribute '@%s' on enum variant", p->cur.text);
+				return;
+			}
+		}
 		char *member = p->cur.text;
 		parser_consume(p, TOK_IDENTIFIER, "Expected enum member name");
 
@@ -85,6 +97,22 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 					break;
 			}
 			parser_consume(p, TOK_RPAREN, "Expected ')' after variant payload");
+		}
+		if (is_from) {
+			if (payload_count != 1) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"@from variant '%s.%s' must have exactly one payload field", name, member);
+				return;
+			}
+			for (EnumVariant *prev = variants_head; prev; prev = prev->next) {
+				if (prev->is_from && prev->payload_count == 1 &&
+				    wky_types_same(prev->payload_types[0], payload_types[0])) {
+					parser_report_error_code(p, STILL_E_TYPE,
+						"duplicate @from variant for the same source type in enum '%s' ('%s' and '%s')",
+						name, prev->name, member);
+					return;
+				}
+			}
 		}
 
 		long value = next_value;
@@ -116,6 +144,7 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 		ev->name = member;
 		ev->tag = (int)value;
 		ev->payload_count = payload_count;
+		ev->is_from = is_from;
 		for (int i = 0; i < payload_count; i++) {
 			ev->payload_types[i] = payload_types[i];
 			ev->payload_names[i] = payload_names[i];

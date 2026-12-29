@@ -297,11 +297,124 @@ static int writes_external_memory(const MirModule *m, const MirFunc *fn, const M
     return 0;
 }
 
+static uint32_t extern_inferred_effects(const MirFunc *fn) {
+    if (!fn || !fn->is_extern) return 0u;
+    if (fn->assurance.has_explicit_effects) return fn->assurance.effect_mask;
+    if (fn->is_runtime_builtin) return fn->assurance.effect_mask;
+    return fn->assurance.is_noalloc ? (WKY_EFF_ALL & ~WKY_EFF_ALLOC) : WKY_EFF_ALL;
+}
+
+static uint32_t callee_call_effects(const MirFunc *callee, const char *name) {
+    uint32_t e = 0u;
+    if (!name) return e;
+    if (!strncmp(name, "wky_fs_", 7)) e |= WKY_EFF_FS | WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "wky_net_", 8)) e |= WKY_EFF_NET | WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "wky_proc_", 9)) e |= WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "wky_clock_", 10)) e |= WKY_EFF_CLOCK | WKY_EFF_SYSCALL;
+    else if (!strcmp(name, "wky_mutex_lock") || !strcmp(name, "wky_mutex_lock_pair") ||
+             !strcmp(name, "wky_mutex_wait") || !strcmp(name, "wky_shard_lock"))
+        e |= WKY_EFF_SYNC | WKY_EFF_BLOCKING | WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "wky_mutex_", 10) || !strncmp(name, "wky_shard_", 10))
+        e |= WKY_EFF_SYNC | WKY_EFF_SYSCALL;
+    else if (!strcmp(name, "wky_chan_recv") || !strcmp(name, "wky_chan_send"))
+        e |= WKY_EFF_SYNC | WKY_EFF_BLOCKING | WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "wky_chan_", 9))
+        e |= WKY_EFF_SYNC | WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "wky_atomic_wait", 15))
+        e |= WKY_EFF_SYNC | WKY_EFF_BLOCKING | WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "wky_atomic_notify", 17))
+        e |= WKY_EFF_SYNC | WKY_EFF_SYSCALL;
+    else if (!strcmp(name, "pthread_mutex_lock") || !strcmp(name, "pthread_cond_wait") ||
+             !strcmp(name, "pthread_join"))
+        e |= WKY_EFF_SYNC | WKY_EFF_BLOCKING | WKY_EFF_SYSCALL;
+    else if (!strncmp(name, "pthread_", 8))
+        e |= WKY_EFF_SYNC | WKY_EFF_SYSCALL;
+    else if (!strcmp(name, "printf") || !strcmp(name, "puts") || !strcmp(name, "putchar"))
+        e |= WKY_EFF_STDOUT | WKY_EFF_SYSCALL;
+    else if (!strcmp(name, "open") || !strcmp(name, "read") ||
+             !strcmp(name, "write") || !strcmp(name, "close"))
+        e |= WKY_EFF_FS | WKY_EFF_SYSCALL;
+    else if (!strcmp(name, "sleep") || !strcmp(name, "usleep") || !strcmp(name, "nanosleep"))
+        e |= WKY_EFF_BLOCKING | WKY_EFF_SYSCALL;
+    else if (!strcmp(name, "syscall") || !strcmp(name, "mmap") || !strcmp(name, "munmap"))
+        e |= WKY_EFF_SYSCALL;
+    if (callee && !callee->is_extern) return 0u;
+    return e;
+}
+
+static int inst_touches_mutable_global(const MirFunc *fn, const MirInst *in) {
+    if (in->op == MIR_OP_GLOBAL_STORE) return 1;
+    if (in->has_dst_path && in->dst_path.root_local < fn->local_count &&
+        fn->locals[in->dst_path.root_local].is_global &&
+        !fn->locals[in->dst_path.root_local].is_const)
+        return 1;
+    if (in->has_src_path && in->src_path.root_local < fn->local_count &&
+        fn->locals[in->src_path.root_local].is_global &&
+        !fn->locals[in->src_path.root_local].is_const)
+        return 1;
+    if (in->has_src2_path && in->src2_path.root_local < fn->local_count &&
+        fn->locals[in->src2_path.root_local].is_global &&
+        !fn->locals[in->src2_path.root_local].is_const)
+        return 1;
+    for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+        if (in->args[ai].path.root_local < fn->local_count &&
+            fn->locals[in->args[ai].path.root_local].is_global &&
+            !fn->locals[in->args[ai].path.root_local].is_const)
+            return 1;
+    }
+    return 0;
+}
+
+static int term_touches_mutable_global(const MirFunc *fn, const MirTerm *t) {
+    if (t->kind == MIR_TERM_COND_BR && t->cond_local < fn->local_count &&
+        fn->locals[t->cond_local].is_global && !fn->locals[t->cond_local].is_const)
+        return 1;
+    if ((t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) &&
+        t->has_ret_path && t->ret_path.root_local < fn->local_count &&
+        fn->locals[t->ret_path.root_local].is_global && !fn->locals[t->ret_path.root_local].is_const)
+        return 1;
+    return 0;
+}
+
+static uint32_t inst_direct_effects(const MirModule *m, const MirFunc *fn, const MirInst *in) {
+    uint32_t e = 0u;
+    if (inst_touches_mutable_global(fn, in)) e |= WKY_EFF_GLOBAL;
+    if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+        in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+        (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN) ||
+        in->op == MIR_OP_FREEZE)
+        e |= WKY_EFF_ALLOC;
+    else if (in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_CHAN_RECV ||
+             in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_ATOMIC_WAIT)
+        e |= WKY_EFF_SYNC | WKY_EFF_BLOCKING | WKY_EFF_SYSCALL;
+    else if (in->op == MIR_OP_SEND || in->op == MIR_OP_LOCK_RELEASE ||
+             in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
+             in->op == MIR_OP_ATOMIC_NOTIFY)
+        e |= WKY_EFF_SYNC | WKY_EFF_SYSCALL;
+    else if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
+             in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+             in->op == MIR_OP_ATOMIC_FENCE ||
+             in->op == MIR_OP_CANCEL_CHECK || in->op == MIR_OP_REQUEST_CANCEL)
+        e |= WKY_EFF_SYNC;
+    else if (in->op == MIR_OP_CALL_INDIRECT) {
+        const MirType *ct = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+        if (ct && ct->kind == MIR_TY_CALLBACK && ct->has_effect_bound)
+            e |= ct->effect_bound;
+        else
+            e |= WKY_EFF_FFI;
+    } else if (in->op != MIR_OP_GLOBAL_STORE && writes_external_memory(m, fn, in)) {
+        e |= WKY_EFF_FFI;
+    }
+    else if (in->op == MIR_OP_INTRINSIC && in->callee_name &&
+             !strncmp(in->callee_name, "__wky_print_", 12))
+        e |= WKY_EFF_STDOUT;
+    return e;
+}
+
 static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
-    uint32_t e = (fn->is_extern || fn->assurance.has_explicit_effects || fn->assurance.is_boundary)
-                     ? fn->assurance.effect_mask
-                     : 0u;
+    uint32_t e = fn->is_extern ? extern_inferred_effects(fn)
+                               : (fn->block_count == 0 ? fn->assurance.effect_mask : 0u);
     if (!m) return e;
     for (const MirStruct *s = m->structs; s; s = s->next)
         if (s->destructor && mir_func_may_drop_struct(m, fn, s)) e |= effect_dfs(m, s->destructor, visited);
@@ -309,59 +422,16 @@ static uint32_t effect_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
-            if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
-                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
-                 (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN))
-                e |= WKY_EFF_ALLOC;
-            else if (in->op == MIR_OP_SEND || in->op == MIR_OP_LOCK_ACQUIRE ||
-                     in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_CHAN_RECV ||
-                     in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
-                     in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_ATOMIC_WAIT ||
-                     in->op == MIR_OP_ATOMIC_NOTIFY)
-                e |= WKY_EFF_SYNC | WKY_EFF_SYSCALL;
-            else if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
-                     in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
-                     in->op == MIR_OP_ATOMIC_FENCE ||
-                     in->op == MIR_OP_CANCEL_CHECK || in->op == MIR_OP_REQUEST_CANCEL)
-                e |= WKY_EFF_SYNC;
-            else if (in->op == MIR_OP_FREEZE)
-                e |= WKY_EFF_ALLOC;
-            else if (in->op == MIR_OP_CALL_INDIRECT || writes_external_memory(m, fn, in))
-                e |= WKY_EFF_FFI;
-            else if (in->op == MIR_OP_INTRINSIC && in->callee_name &&
-                     !strcmp(in->callee_name, "__wky_print_view"))
-                e |= WKY_EFF_STDOUT;
-            else if (in->op == MIR_OP_CALL && in->callee_name) {
+            e |= inst_direct_effects(m, fn, in);
+            if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
                 if (callee) {
                     e |= effect_dfs(m, callee, visited);
-                    if (callee->is_extern &&
-                        (!strncmp(in->callee_name, "wky_fs_", 7) ||
-                         !strncmp(in->callee_name, "wky_net_", 8) ||
-                         !strncmp(in->callee_name, "wky_proc_", 9) ||
-                         !strncmp(in->callee_name, "wky_clock_", 10) ||
-                         !strncmp(in->callee_name, "wky_mutex_", 10) ||
-                         !strncmp(in->callee_name, "wky_chan_", 9) ||
-                         !strncmp(in->callee_name, "wky_shard_", 10) ||
-                         !strncmp(in->callee_name, "wky_atomic_wait", 15) ||
-                         !strncmp(in->callee_name, "wky_atomic_notify", 17) ||
-                         !strncmp(in->callee_name, "pthread_", 8) ||
-                         !strcmp(in->callee_name, "printf") ||
-                         !strcmp(in->callee_name, "puts") ||
-                         !strcmp(in->callee_name, "open") ||
-                         !strcmp(in->callee_name, "read") ||
-                         !strcmp(in->callee_name, "write") ||
-                         !strcmp(in->callee_name, "close") ||
-                         !strcmp(in->callee_name, "sleep") ||
-                         !strcmp(in->callee_name, "usleep") ||
-                         !strcmp(in->callee_name, "nanosleep") ||
-                         !strcmp(in->callee_name, "syscall") ||
-                         !strcmp(in->callee_name, "mmap") ||
-                         !strcmp(in->callee_name, "munmap")))
-                        e |= WKY_EFF_SYSCALL;
+                    if (callee->is_extern) e |= callee_call_effects(callee, in->callee_name);
                 }
             }
         }
+        if (term_touches_mutable_global(fn, &blk->term)) e |= WKY_EFF_GLOBAL;
     }
     return e;
 }
@@ -375,6 +445,109 @@ uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn) {
     uint32_t e = effect_dfs(m, fn, &visited);
     if (visited.heap_owned) free(visited.items);
     return e;
+}
+
+static const char *eff_base_file(const MirModule *m) {
+    const char *f = (m && m->source_file && m->source_file[0]) ? m->source_file : "<source>";
+    const char *sl = strrchr(f, '/');
+    return sl ? sl + 1 : f;
+}
+
+typedef struct {
+    const char *caller;
+    const char *target;
+    uint32_t line;
+} EffPathFrame;
+
+static const char *describe_direct_inst_effect(const MirInst *in, uint32_t hit) {
+    if (hit & WKY_EFF_GLOBAL) return "mutable global";
+    if (hit & WKY_EFF_ALLOC) return in->callee_name ? in->callee_name : "allocation";
+    if (hit & WKY_EFF_BLOCKING) {
+        if (in->op == MIR_OP_LOCK_ACQUIRE) return "lock acquire";
+        if (in->op == MIR_OP_CHAN_RECV) return "channel receive";
+        if (in->op == MIR_OP_TASK_SCOPE_JOIN) return "task scope join";
+        if (in->op == MIR_OP_ATOMIC_WAIT) return "atomic_wait";
+        return in->callee_name ? in->callee_name : "blocking op";
+    }
+    if (hit & WKY_EFF_STDOUT) return in->callee_name ? in->callee_name : "stdout";
+    if (hit & WKY_EFF_STDERR) return in->callee_name ? in->callee_name : "stderr";
+    if (hit & WKY_EFF_FFI) return in->op == MIR_OP_CALL_INDIRECT ? "<indirect call>" : "raw memory write";
+    if (hit & WKY_EFF_SYNC) return "sync op";
+    return in->callee_name ? in->callee_name : "effectful op";
+}
+
+static int find_effect_path_dfs(const MirModule *m, const MirFunc *fn, uint32_t want_mask,
+                                TaintVisited *visited, EffPathFrame *frames,
+                                uint32_t depth, uint32_t max_depth, uint32_t *out_depth) {
+    if (!fn || !want_mask || depth >= max_depth || !taint_visited_add(visited, fn)) return 0;
+    const char *fname = fn->name ? fn->name : "<fn>";
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            uint32_t de = inst_direct_effects(m, fn, in);
+            if ((de & want_mask) != 0) {
+                frames[depth] = (EffPathFrame){ fname, describe_direct_inst_effect(in, de & want_mask), in->line };
+                *out_depth = depth + 1;
+                return 1;
+            }
+            if (in->op == MIR_OP_CALL && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                if (!callee) continue;
+                uint32_t ce = callee->is_extern
+                    ? (extern_inferred_effects(callee) | callee_call_effects(callee, in->callee_name))
+                    : 0u;
+                if (callee->is_extern && (ce & want_mask) != 0) {
+                    frames[depth] = (EffPathFrame){ fname, in->callee_name, in->line };
+                    *out_depth = depth + 1;
+                    return 1;
+                }
+                if (!callee->is_extern) {
+                    frames[depth] = (EffPathFrame){ fname, in->callee_name, in->line };
+                    if (find_effect_path_dfs(m, callee, want_mask, visited, frames,
+                                             depth + 1, max_depth, out_depth))
+                        return 1;
+                }
+            }
+        }
+        if ((want_mask & WKY_EFF_GLOBAL) && term_touches_mutable_global(fn, &blk->term)) {
+            frames[depth] = (EffPathFrame){ fname, "mutable global", blk->term.line };
+            *out_depth = depth + 1;
+            return 1;
+        }
+    }
+    for (const MirStruct *s = m ? m->structs : NULL; s; s = s->next) {
+        if (s->destructor && mir_func_may_drop_struct(m, fn, s)) {
+            frames[depth] = (EffPathFrame){ fname, s->destructor->name ? s->destructor->name : "destroy", fn->line };
+            if (find_effect_path_dfs(m, s->destructor, want_mask, visited, frames,
+                                     depth + 1, max_depth, out_depth))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+int mir_find_effect_path(const MirModule *m, const MirFunc *fn, uint32_t want_mask,
+                         char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+    if (!m || !fn || !want_mask) return 0;
+    TaintVisited visited = {0};
+    visited.items = visited.inline_buf;
+    visited.cap = sizeof(visited.inline_buf) / sizeof(*visited.inline_buf);
+    EffPathFrame frames[32];
+    uint32_t depth = 0;
+    int found = find_effect_path_dfs(m, fn, want_mask, &visited, frames, 0, 32, &depth);
+    if (visited.heap_owned) free(visited.items);
+    if (!found || depth == 0) return 0;
+    const char *file = eff_base_file(m);
+    size_t pos = 0;
+    for (uint32_t i = 0; i < depth && pos + 1 < cap; ++i) {
+        pos += (size_t)snprintf(buf + pos, cap - pos,
+                                "\n  %s calls %s    %s:%u",
+                                frames[i].caller, frames[i].target, file, frames[i].line);
+    }
+    return 1;
 }
 
 const char *find_unknown_alloc_effect(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {

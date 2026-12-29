@@ -115,6 +115,23 @@ Type *parser_type(Parser *p) {
 			parser_advance(p);
 		}
 	}
+	int cb_has_effects = 0;
+	unsigned cb_effect_mask = 0;
+	if (p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text, "effects")) {
+		parser_advance(p);
+		char *raw = parser_capture_attr_expr(p);
+		const char *bad = NULL; size_t bad_len = 0;
+		cb_effect_mask = parser_parse_effects_mask_ex(raw, &bad, &bad_len);
+		if (bad) {
+			parser_report_error_code(p, STILL_E_TYPE,
+				"unknown effect '%.*s' in `@effects(...)`", (int)bad_len, bad);
+			return t;
+		}
+		cb_has_effects = 1;
+		p->lexer->in_attr_header = 0;
+		p->lexer->attr_after_item = 0;
+		p->lexer->expect_attr_name = 0;
+	}
 	TokenType tok = p->cur.type;
 	if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "secret") &&
 	    lexer_peek(p->lexer).type == TOK_LANGLE) {
@@ -127,6 +144,8 @@ Type *parser_type(Parser *p) {
 	}
     if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text,"callback") && lexer_peek(p->lexer).type == TOK_LANGLE) {
         t->kind = TYPE_CALLBACK;
+        t->has_effect_bound = cb_has_effects;
+        t->effect_bound = cb_effect_mask;
         parser_advance(p);
         parser_advance(p);
         t->inner = parser_type(p);
@@ -146,6 +165,10 @@ Type *parser_type(Parser *p) {
         parser_consume_type_end(p);
         goto handle_type_postfix;
     }
+	if (cb_has_effects) {
+		parser_report_error_code(p, STILL_E_TYPE, "@effects(...) on a type is only supported on callback<...>");
+		return t;
+	}
 	if (tok==TOK_IDENTIFIER && (!strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result") || !strcmp(p->cur.text,"seq")) &&
 	    lexer_peek(p->lexer).type==TOK_LANGLE) {
 		t->kind=!strcmp(p->cur.text,"option") ? TYPE_OPTION : (!strcmp(p->cur.text,"seq") ? TYPE_SEQ : TYPE_RESULT);

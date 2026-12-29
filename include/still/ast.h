@@ -102,6 +102,9 @@ typedef struct Type {
 	const char *refinement_name; // e.g. "Price" for `type Price = u64 where it > 0;`
 	struct Type **arguments; // unresolved arguments of a generic struct application
 	int argument_count;
+	int has_effect_bound;
+	unsigned effect_bound;
+	int fn_param_modes[16];
 	/* PyTorch tensor shape metadata (optional; checked statically when present). */
 	int has_tensor_shape;
 	int shape_rank;
@@ -113,6 +116,11 @@ typedef struct Type {
 typedef struct TypeRequirement {
     const char *interface_name;
     int parameter;
+    int is_fn_bound;
+    Type *fn_ret;
+    Type *fn_params[16];
+    int fn_param_modes[16];
+    int fn_param_count;
     struct TypeRequirement *next;
 } TypeRequirement;
 
@@ -131,6 +139,7 @@ typedef struct EnumVariant {
 	Type *payload_types[16];
 	char *payload_names[16];
 	int payload_count;
+	int is_from;
 	struct EnumVariant *next;
 } EnumVariant;
 
@@ -209,6 +218,7 @@ typedef enum {
 	NODE_SLICE_INDEX,
 	NODE_FROM_END,
 	NODE_SLICE_SPLIT,
+	NODE_ELSE_UNWRAP,
 
 	// --- Internal / Lowering ---
 	NODE_STRUCT_LITERAL,
@@ -570,6 +580,8 @@ struct ASTNode {
 			int is_total;
 			int is_noalloc;
 			int is_fallible_alloc;
+			int has_explicit_effects;
+			unsigned effect_mask;
 			unsigned long long max_depth;
 			char *requires_expr;
 			char *ensures_expr;
@@ -716,6 +728,12 @@ struct ASTNode {
 			int param_count;
 			ASTNode *body;
 		} hook_stmt;
+		struct {
+			ASTNode *expr;
+			char *bind_name;
+			int has_binding;
+			ASTNode *else_body;
+		} else_unwrap;
 	} data;
 
 	ASTNode *next;

@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 32u
+#define WKY_MIR_CHECKER_VERSION 33u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -118,6 +118,8 @@ struct MirType {
     MirType *cb_ret;
     uint32_t *cb_ret_from;      /* parameter indices returning origin */
     uint32_t cb_ret_from_count;
+    int has_effect_bound;
+    uint32_t effect_bound;
     /* Canonical structural type ID assigned per module (0 = unassigned) */
     uint32_t type_id;
     /* Optional PyTorch tensor shape metadata */
@@ -161,6 +163,7 @@ struct MirEnumVariant {
     int64_t tag;
     MirType *payload_types[16];
     uint32_t payload_count;
+    int is_from;
 };
 
 struct MirEnum {
@@ -345,17 +348,21 @@ enum {
 };
 
 enum {
-    WKY_EFF_PURE    = 0u,
-    WKY_EFF_ALLOC   = 1u << 0,
-    WKY_EFF_STDOUT  = 1u << 1,
-    WKY_EFF_STDERR  = 1u << 2,
-    WKY_EFF_FS      = 1u << 3,
-    WKY_EFF_NET     = 1u << 4,
-    WKY_EFF_CLOCK   = 1u << 5,
-    WKY_EFF_METRICS = 1u << 6,
-    WKY_EFF_FFI     = 1u << 7,
-    WKY_EFF_SYNC    = 1u << 8,
-    WKY_EFF_SYSCALL = 1u << 9
+    WKY_EFF_PURE     = 0u,
+    WKY_EFF_ALLOC    = 1u << 0,
+    WKY_EFF_STDOUT   = 1u << 1,
+    WKY_EFF_STDERR   = 1u << 2,
+    WKY_EFF_FS       = 1u << 3,
+    WKY_EFF_NET      = 1u << 4,
+    WKY_EFF_CLOCK    = 1u << 5,
+    WKY_EFF_METRICS  = 1u << 6,
+    WKY_EFF_FFI      = 1u << 7,
+    WKY_EFF_SYNC     = 1u << 8,
+    WKY_EFF_SYSCALL  = 1u << 9,
+    WKY_EFF_BLOCKING = 1u << 10,
+    WKY_EFF_GLOBAL   = 1u << 11,
+    WKY_EFF_IO       = (WKY_EFF_FS | WKY_EFF_NET | WKY_EFF_STDOUT | WKY_EFF_STDERR),
+    WKY_EFF_ALL      = 0x0FFFu
 };
 
 /* --- Instructions --- */
@@ -950,6 +957,7 @@ int mir_infer_interval_loop(Arena *, const MirFunc *, uint32_t header, const uns
 const char *mir_loop_prefix_candidate(Arena *, const MirFunc *, uint32_t header,
                                       const unsigned char *in_loop);
 int mir_types_equal(const MirType *a, const MirType *b);
+int mir_callback_sig_equal(const MirType *a, const MirType *b);
 const char *mir_type_kind_name(MirTypeKind kind);
 const char *wky_prop_status_str(WkyPropStatus status);
 
@@ -1001,6 +1009,9 @@ int mir_paths_may_overlap(const MirPath *a, const MirPath *b, const MirFact *fac
 int mir_trust_runtime_builtin(const MirModule *mod, const MirFunc *fn);
 uint32_t mir_func_taint_mask(const MirModule *m, const MirFunc *fn);
 uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn);
+void mir_effect_mask_format(uint32_t mask, char *buf, size_t cap);
+int mir_find_effect_path(const MirModule *m, const MirFunc *fn, uint32_t want_mask,
+                         char *buf, size_t cap);
 char *mir_print_module(Arena *arena, const MirModule *m);
 char *mir_print_func(Arena *arena, const MirFunc *fn);
 char *mir_print_func_sig(Arena *arena, const MirFunc *fn);

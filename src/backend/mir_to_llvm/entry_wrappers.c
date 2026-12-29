@@ -460,6 +460,15 @@ static LLVMValueRef eval_dx_llvm_ex(MirCodegen *cg, LLVMValueRef ll_fn,
         LLVMAddIncoming(phi, vals, bbs, 2);
         return phi;
     }
+    case DX_CAST: {
+        DxSort ds = n->sort;
+        LLVMValueRef v = eval_dx_llvm_ex(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct,
+                                         cur_struct_addr, it_name, it_val, in_bv_wrap);
+        if (ds.kind == DX_SORT_BOOL) {
+            return LLVMBuildICmp(cg->builder, LLVMIntNE, v, LLVMConstNull(LLVMTypeOf(v)), "dx_cb");
+        }
+        return coerce_val(cg, v, dx_sort_llvm_type(cg, ds), dx_eff_sort_rt(n->lhs).is_signed);
+    }
     case DX_UNOP: {
         if (n->op == DOP_NOT) {
             LLVMValueRef v = eval_dx_llvm_ex(cg, ll_fn, n->lhs, fn, param_addrs, cur_struct,

@@ -200,22 +200,38 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
     instance->data.func.args = NULL;
     ASTNode **tail = &instance->data.func.args;
     int count = 0;
-    for (ASTNode *arg = function->data.func.args; arg && !p->had_error; arg = arg->next) {
-        ASTNode *copy = arena_alloc(p->arena, sizeof(*copy));
-        *copy = *arg;
-        copy->next = NULL;
-        copy->data_type = parser_specialize_type(p, arg->data_type);
-        *tail = copy;
-        tail = &copy->next;
-        ++count;
-    }
+    int orig_idx = 0;
+    uint32_t erased_mask = 0u;
     ParserBody *body = arena_alloc(p->arena, sizeof(*body));
     *body = *original;
     body->concretes = arguments;
     body->specialization_depth = p->specialization_depth;
+    body->fn_subst_count = 0;
+    for (ASTNode *arg = function->data.func.args; arg && !p->had_error; arg = arg->next, ++orig_idx) {
+        Type *spec_ty = parser_specialize_type(p, arg->data_type);
+        if (spec_ty && spec_ty->kind == TYPE_CALLBACK && spec_ty->name &&
+            arg->data_type && arg->data_type->kind == TYPE_STRUCT && arg->data_type->name &&
+            parser_type_parameter_index(p, arg->data_type->name) >= 0) {
+            if (orig_idx < 32) erased_mask |= (1u << orig_idx);
+            if (body->fn_subst_count < 8) {
+                body->fn_substs[body->fn_subst_count].param_name = arg->data.var_decl.name;
+                body->fn_substs[body->fn_subst_count].target_fn_name = spec_ty->name;
+                body->fn_subst_count++;
+            }
+            continue;
+        }
+        ASTNode *copy = arena_alloc(p->arena, sizeof(*copy));
+        *copy = *arg;
+        copy->next = NULL;
+        copy->data_type = spec_ty;
+        *tail = copy;
+        tail = &copy->next;
+        ++count;
+    }
     instance->data.func.body_tokens = body;
     PARSER_GROW(p, function_instances, p->function_instance_count + 1);
-    p->function_instances[p->function_instance_count++] = (ParserFunctionInstance){function, instance, arguments};
+    p->function_instances[p->function_instance_count++] =
+        (ParserFunctionInstance){function, instance, arguments, erased_mask};
     PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1);
     p->fn_sigs[p->fn_sig_count++] = (ParserSignature){instance->data.func.name, instance->data.func.ret_type,
         instance->data.func.args, instance, count};
@@ -233,6 +249,200 @@ ASTNode *parser_read_field_default(Parser *p, void *saved_input) {
     return value;
 }
 
+static void rewrite_fn_substs_ast(ASTNode *n, ParserBody *body,
+                                  const char **shadowed, int shadow_count) {
+    if (!n || !body || body->fn_subst_count <= 0) return;
+    switch (n->type) {
+    case NODE_VAR_REF: {
+        const char *nm = n->data.var_ref.name;
+        if (!nm) return;
+        for (int i = 0; i < shadow_count; ++i)
+            if (shadowed[i] && !strcmp(shadowed[i], nm)) return;
+        for (int i = 0; i < body->fn_subst_count; ++i) {
+            if (body->fn_substs[i].param_name && !strcmp(body->fn_substs[i].param_name, nm)) {
+                n->data.var_ref.name = (char *)body->fn_substs[i].target_fn_name;
+                return;
+            }
+        }
+        return;
+    }
+    case NODE_BLOCK: {
+        int sc = shadow_count;
+        for (ASTNode *s = n->data.block.stmts; s; s = s->next) {
+            rewrite_fn_substs_ast(s, body, shadowed, sc);
+            if ((s->type == NODE_VAR_DECL || s->type == NODE_CONST_DECL) &&
+                s->data.var_decl.name && sc < 64) {
+                shadowed[sc++] = s->data.var_decl.name;
+            }
+        }
+        return;
+    }
+    case NODE_VAR_DECL: case NODE_CONST_DECL:
+        rewrite_fn_substs_ast(n->data.var_decl.init, body, shadowed, shadow_count);
+        return;
+    case NODE_ASSIGN:
+        rewrite_fn_substs_ast(n->data.assign.target, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.assign.value, body, shadowed, shadow_count);
+        return;
+    case NODE_RETURN:
+        rewrite_fn_substs_ast(n->data.ret_stmt.expr, body, shadowed, shadow_count);
+        return;
+    case NODE_BINARY_OP:
+        rewrite_fn_substs_ast(n->data.bin_op.left, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.bin_op.right, body, shadowed, shadow_count);
+        return;
+    case NODE_TERNARY:
+        rewrite_fn_substs_ast(n->data.ternary.cond, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.ternary.then_expr, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.ternary.else_expr, body, shadowed, shadow_count);
+        return;
+    case NODE_ELSE_UNWRAP:
+        rewrite_fn_substs_ast(n->data.else_unwrap.expr, body, shadowed, shadow_count);
+        if (n->data.else_unwrap.has_binding && n->data.else_unwrap.bind_name && shadow_count < 64) {
+            shadowed[shadow_count] = n->data.else_unwrap.bind_name;
+            rewrite_fn_substs_ast(n->data.else_unwrap.else_body, body, shadowed, shadow_count + 1);
+        } else {
+            rewrite_fn_substs_ast(n->data.else_unwrap.else_body, body, shadowed, shadow_count);
+        }
+        return;
+    case NODE_CALL:
+        rewrite_fn_substs_ast(n->data.call.callee, body, shadowed, shadow_count);
+        for (ASTNode *a = n->data.call.args; a; a = a->next)
+            rewrite_fn_substs_ast(a, body, shadowed, shadow_count);
+        return;
+    case NODE_MEMBER_ACCESS:
+        rewrite_fn_substs_ast(n->data.member_access.object, body, shadowed, shadow_count);
+        return;
+    case NODE_INDEX:
+        rewrite_fn_substs_ast(n->data.index.object, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.index.index, body, shadowed, shadow_count);
+        return;
+    case NODE_IF:
+        rewrite_fn_substs_ast(n->data.if_stmt.cond, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.if_stmt.then_block, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.if_stmt.else_block, body, shadowed, shadow_count);
+        return;
+    case NODE_WHILE:
+        rewrite_fn_substs_ast(n->data.while_stmt.cond, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.while_stmt.body, body, shadowed, shadow_count);
+        return;
+    case NODE_FOR: {
+        int sc = shadow_count;
+        rewrite_fn_substs_ast(n->data.for_stmt.init, body, shadowed, sc);
+        if (n->data.for_stmt.init && n->data.for_stmt.init->type == NODE_VAR_DECL &&
+            n->data.for_stmt.init->data.var_decl.name && sc < 64)
+            shadowed[sc++] = n->data.for_stmt.init->data.var_decl.name;
+        rewrite_fn_substs_ast(n->data.for_stmt.cond, body, shadowed, sc);
+        rewrite_fn_substs_ast(n->data.for_stmt.step, body, shadowed, sc);
+        rewrite_fn_substs_ast(n->data.for_stmt.body, body, shadowed, sc);
+        return;
+    }
+    case NODE_MATCH:
+        rewrite_fn_substs_ast(n->data.match_stmt.target, body, shadowed, shadow_count);
+        for (ASTNode *a = n->data.match_stmt.arms; a; a = a->next)
+            rewrite_fn_substs_ast(a, body, shadowed, shadow_count);
+        return;
+    case NODE_MATCH_ARM: {
+        int sc = shadow_count;
+        for (ASTNode *b = n->data.match_arm.bindings; b; b = b->next)
+            if (b->data.var_decl.name && sc < 64) shadowed[sc++] = b->data.var_decl.name;
+        rewrite_fn_substs_ast(n->data.match_arm.body, body, shadowed, sc);
+        return;
+    }
+    case NODE_DEFER:
+        rewrite_fn_substs_ast(n->data.defer.stmt, body, shadowed, shadow_count);
+        return;
+    case NODE_ERRDEFER:
+        rewrite_fn_substs_ast(n->data.errdefer.stmt, body, shadowed, shadow_count);
+        return;
+    case NODE_AMP: case NODE_DEREF:
+        rewrite_fn_substs_ast(n->data.deref.expr, body, shadowed, shadow_count);
+        return;
+    case NODE_CAST:
+        rewrite_fn_substs_ast(n->data.cast.val, body, shadowed, shadow_count);
+        return;
+    case NODE_UNCHECKED_BLOCK: case NODE_UNSAFE_BLOCK:
+        rewrite_fn_substs_ast(n->data.block.stmts, body, shadowed, shadow_count);
+        return;
+    case NODE_SLICE_INDEX:
+        rewrite_fn_substs_ast(n->data.slice_index.object, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.slice_index.start, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.slice_index.end, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.slice_index.step, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.slice_index.range_value, body, shadowed, shadow_count);
+        return;
+    case NODE_RANGE:
+        rewrite_fn_substs_ast(n->data.range.left, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.range.right, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.range.step, body, shadowed, shadow_count);
+        return;
+    case NODE_BATCH: {
+        int sc = shadow_count;
+        rewrite_fn_substs_ast(n->data.batch.collection, body, shadowed, sc);
+        rewrite_fn_substs_ast(n->data.batch.second_collection, body, shadowed, sc);
+        if (n->data.batch.parameter && n->data.batch.parameter->data.var_decl.name && sc < 64)
+            shadowed[sc++] = n->data.batch.parameter->data.var_decl.name;
+        rewrite_fn_substs_ast(n->data.batch.body, body, shadowed, sc);
+        return;
+    }
+    case NODE_FOR_SIMD: {
+        int sc = shadow_count;
+        rewrite_fn_substs_ast(n->data.for_simd.src_expr, body, shadowed, sc);
+        if (n->data.for_simd.chunk_name && sc < 64) shadowed[sc++] = n->data.for_simd.chunk_name;
+        if (n->data.for_simd.live_name && sc < 64) shadowed[sc++] = n->data.for_simd.live_name;
+        rewrite_fn_substs_ast(n->data.for_simd.body, body, shadowed, sc);
+        return;
+    }
+    case NODE_WITH_MUT: {
+        int sc = shadow_count;
+        rewrite_fn_substs_ast(n->data.with_mut.expr, body, shadowed, sc);
+        if (n->data.with_mut.name && sc < 64) shadowed[sc++] = n->data.with_mut.name;
+        rewrite_fn_substs_ast(n->data.with_mut.body, body, shadowed, sc);
+        return;
+    }
+    case NODE_TASKS:
+        rewrite_fn_substs_ast(n->data.tasks.body, body, shadowed, shadow_count);
+        return;
+    case NODE_GO:
+        rewrite_fn_substs_ast(n->data.go_stmt.call, body, shadowed, shadow_count);
+        return;
+    case NODE_LOCK: {
+        int sc = shadow_count;
+        rewrite_fn_substs_ast(n->data.lock_stmt.mutex_a, body, shadowed, sc);
+        rewrite_fn_substs_ast(n->data.lock_stmt.mutex_b, body, shadowed, sc);
+        if (n->data.lock_stmt.bind_a && sc < 64) shadowed[sc++] = n->data.lock_stmt.bind_a;
+        if (n->data.lock_stmt.bind_b && sc < 64) shadowed[sc++] = n->data.lock_stmt.bind_b;
+        rewrite_fn_substs_ast(n->data.lock_stmt.when_cond, body, shadowed, sc);
+        rewrite_fn_substs_ast(n->data.lock_stmt.body, body, shadowed, sc);
+        return;
+    }
+    case NODE_SWITCH:
+        rewrite_fn_substs_ast(n->data.switch_stmt.value, body, shadowed, shadow_count);
+        for (ASTNode *cs = n->data.switch_stmt.cases; cs; cs = cs->next)
+            rewrite_fn_substs_ast(cs, body, shadowed, shadow_count);
+        return;
+    case NODE_CASE:
+        rewrite_fn_substs_ast(n->data.case_stmt.expr, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.case_stmt.body, body, shadowed, shadow_count);
+        return;
+    case NODE_STRUCT_LITERAL:
+        rewrite_fn_substs_ast(n->data.struct_lit.repeat_count, body, shadowed, shadow_count);
+        for (StructInitItem *it = n->data.struct_lit.items; it; it = it->next) {
+            rewrite_fn_substs_ast(it->value, body, shadowed, shadow_count);
+            rewrite_fn_substs_ast(it->spread_from, body, shadowed, shadow_count);
+        }
+        return;
+    case NODE_SLICE_SPLIT:
+        rewrite_fn_substs_ast(n->data.slice_split.object, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.slice_split.index, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.slice_split.left, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.slice_split.right, body, shadowed, shadow_count);
+        return;
+    default:
+        return;
+    }
+}
+
 void parser_materialize_body(Parser *p, ASTNode *function) {
     ParserBody *body = function->data.func.body_tokens;
     if (function->data.func.body || !body || p->had_error) return;
@@ -245,11 +455,24 @@ void parser_materialize_body(Parser *p, ASTNode *function) {
     p->specialization_depth = body->specialization_depth;
     p->generic_self = body->generic_struct;
     p->concrete_self = body->instance_struct;
+    int saved_decls = p->decl_count;
     for (ASTNode *arg = function->data.func.args; arg; arg = arg->next) {
         PARSER_GROW(p, decls, p->decl_count + 1);
         p->decls[p->decl_count++] = (ParserDeclaration){arg->data.var_decl.name, arg};
     }
+    for (int i = 0; i < body->fn_subst_count; ++i) {
+        ASTNode *target_decl = parser_find_decl(p, body->fn_substs[i].target_fn_name);
+        if (target_decl) {
+            PARSER_GROW(p, decls, p->decl_count + 1);
+            p->decls[p->decl_count++] = (ParserDeclaration){(char *)body->fn_substs[i].param_name, target_decl};
+        }
+    }
     if (!function->data.func.spec_body_expr) function->data.func.body = parser_block(p);
+    if (function->data.func.body && body->fn_subst_count > 0) {
+        const char *shadowed[64];
+        rewrite_fn_substs_ast(function->data.func.body, body, shadowed, 0);
+    }
+    p->decl_count = saved_decls;
     end_replay(p, saved);
 }
 

@@ -292,6 +292,8 @@ static uint32_t stepped_range(BuildCtx *ctx, ASTNode *range, int is_u64,
     uint32_t low_bits = bits(ctx, u64, lo, line), high_bits = bits(ctx, u64, hi, line);
     uint32_t span = binary(ctx, MIR_OP_WRAP_BINOP, MIR_BIN_SUB, high_bits, low_bits, line);
     if (is_u64) *has_limit = number(ctx, bool_ty, 1, line);
+    if (!inclusive && stride && stride->type == NODE_LITERAL && stride->data.literal.i64_val == 1)
+        return span;
     return trip_count(ctx, span, bits(ctx, u64, magnitude, line), inclusive, line);
 }
 

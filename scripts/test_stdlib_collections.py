@@ -349,7 +349,7 @@ def main():
 
         for declaration, diagnostic in [
             ("fn void f(vec<i32> v) { vec_push(v, 42); }", "immutable binding or view"),
-            ("@noalloc fn void f(mut vec<i32> v) { v.try_reserve(42); }", "allocates heap memory"),
+            ("@noalloc fn void f(mut vec<i32> v) { v.try_reserve(42); }", "is @noalloc, but allocates"),
             ("fn option<ref<i32>> f() { vec<i32> v = std.vec.new(); return v.get(0); }", "returned view"),
         ]:
             fixture = work / "reject.wky"

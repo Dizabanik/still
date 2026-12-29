@@ -4745,6 +4745,48 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             if (sa_elems) memcpy(eastate, astate, sizeof(*eastate) * sa_elems);
             for (uint32_t li = 0; li < lc; ++li) {
                 if (!lp->mod_locals[li]) continue;
+                /* Writing elements through a slice/stride (`buf[i] = ...`) never changes its length. */
+                if (fn->locals[li].type &&
+                    (fn->locals[li].type->kind == MIR_TY_VIEW_SLICE ||
+                     fn->locals[li].type->kind == MIR_TY_STRIDE) &&
+                    state[li].valid && state[li].is_slice_len) {
+                    int whole_written = 0;
+                    for (uint32_t lbi = 0; lbi < nb && !whole_written; ++lbi) {
+                        if (!lp->in_loop[lbi]) continue;
+                        for (uint32_t lii = 0; lii < fn->blocks[lbi].inst_count; ++lii) {
+                            const MirInst *lin = &fn->blocks[lbi].insts[lii];
+                            if (lin->is_ghost || lin->op == MIR_OP_END_LOAN || lin->op == MIR_OP_END_SCOPE) continue;
+                            if (lin->dst_local == li) { whole_written = 1; break; }
+                            if ((lin->op == MIR_OP_STORE || lin->op == MIR_OP_REINIT) &&
+                                lin->has_dst_path && lin->dst_path.root_local == li &&
+                                lin->dst_path.proj_count == 0) { whole_written = 1; break; }
+                            if (lin->op == MIR_OP_CALL || lin->op == MIR_OP_CALL_INDIRECT) {
+                                for (uint32_t ai = 0; ai < lin->arg_count; ++ai) {
+                                    if ((lin->args[ai].mode == MIR_MODE_MUT || lin->args[ai].mode == MIR_MODE_OUT) &&
+                                        lin->args[ai].path.root_local == li &&
+                                        lin->args[ai].path.proj_count == 0) {
+                                        /* Even passing a slice mut cannot change its fat-pointer length. */
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!whole_written) {
+                        bstate[li].slice_arr_sym = NULL;
+                        bstate[li].slice_base_off = NULL;
+                        bstate[li].slice_src_sa = UINT32_MAX;
+                        bstate[li].checked_view_arr_sym = NULL;
+                        bstate[li].checked_view_base_off = NULL;
+                        bstate[li].checked_view_src_sa = UINT32_MAX;
+                        estate[li].slice_arr_sym = NULL;
+                        estate[li].slice_base_off = NULL;
+                        estate[li].slice_src_sa = UINT32_MAX;
+                        estate[li].checked_view_arr_sym = NULL;
+                        estate[li].checked_view_base_off = NULL;
+                        estate[li].checked_view_src_sa = UINT32_MAX;
+                        continue;
+                    }
+                }
                 DxSort ls;
                 if (contract_val_sort(fn->locals[li].type, &ls) &&
                     (ls.kind == DX_SORT_BV || ls.kind == DX_SORT_BOOL || ls.kind == DX_SORT_FLOAT)) {
@@ -5183,25 +5225,28 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
             }
             if (t->has_ret_path) {
-                DxSort esort;
-                if (t->ret_path.proj_count == 0 && t->ret_path.root_local < lc &&
-                    state[t->ret_path.root_local].valid &&
-                    bv_int_sort(fn->ret_type, &esort) && esort.kind == DX_SORT_BV) {
-                    const char *cs = coerce_sym_bv(arena, state[t->ret_path.root_local], esort);
-                    if (cs) {
-                        PUSH_OB_EX(pc_sym, fmt_arena(arena, "(distinct %s (_ bv0 %u))", cs, esort.width),
-                                   t->line, t->col, "fault_code", "err_code != 0",
-                                   "err(code) error code may be 0 (forging ok(0) forbidden)",
-                                   "return a strictly non-zero error code inside err(...)");
+                MirTypeKind rk_fc = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;
+                if (rk_fc != MIR_TY_RESULT && rk_fc != MIR_TY_FAULT) {
+                    DxSort esort;
+                    if (t->ret_path.proj_count == 0 && t->ret_path.root_local < lc &&
+                        state[t->ret_path.root_local].valid &&
+                        bv_int_sort(fn->ret_type, &esort) && esort.kind == DX_SORT_BV) {
+                        const char *cs = coerce_sym_bv(arena, state[t->ret_path.root_local], esort);
+                        if (cs) {
+                            PUSH_OB_EX(pc_sym, fmt_arena(arena, "(distinct %s (_ bv0 %u))", cs, esort.width),
+                                       t->line, t->col, "fault_code", "err_code != 0",
+                                       "err(code) error code may be 0 (forging ok(0) forbidden)",
+                                       "return a strictly non-zero error code inside err(...)");
+                        } else {
+                            PUSH_OB_EX(pc_sym, "false", t->line, t->col, "fault_code", "err_code != 0",
+                                       "err(code) error code sort unmodeled (must be non-zero)",
+                                       "pass a modeled non-zero integer to err(...)");
+                        }
                     } else {
                         PUSH_OB_EX(pc_sym, "false", t->line, t->col, "fault_code", "err_code != 0",
-                                   "err(code) error code sort unmodeled (must be non-zero)",
+                                   "err(code) error code is unmodeled; cannot prove non-zero",
                                    "pass a modeled non-zero integer to err(...)");
                     }
-                } else {
-                    PUSH_OB_EX(pc_sym, "false", t->line, t->col, "fault_code", "err_code != 0",
-                               "err(code) error code is unmodeled; cannot prove non-zero",
-                               "pass a modeled non-zero integer to err(...)");
                 }
             }
             MirTypeKind rk = fn->ret_type ? fn->ret_type->kind : MIR_TY_VOID;

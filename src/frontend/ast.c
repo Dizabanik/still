@@ -85,6 +85,7 @@ static ASTNode *node_copy(Clone *c,ASTNode *source) {
     case NODE_RETURN: NODE(ret_stmt.expr); break;
     case NODE_BINARY_OP: NODE(bin_op.left); NODE(bin_op.right); break;
     case NODE_TERNARY: NODE(ternary.cond); NODE(ternary.then_expr); NODE(ternary.else_expr); break;
+    case NODE_ELSE_UNWRAP: NODE(else_unwrap.expr); NODE(else_unwrap.else_body); break;
     case NODE_VAR_REF: copy->data.var_ref.name=rename_symbol(c,source->data.var_ref.name); break;
     case NODE_MEMBER_ACCESS: NODE(member_access.object); break;
     case NODE_INDEX: NODE(index.object); NODE(index.index); break;

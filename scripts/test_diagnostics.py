@@ -201,7 +201,7 @@ def test_surface2_ownership_and_concurrency():
         conc_f = td / "deadlock_order.wky"
         conc_f.write_text(
             "@boundary\n"
-            "@effects(sync)\n"
+            "@effects(sync, blocking)\n"
             "@lock_level(2)\n"
             "pub fn invert_locks() -> void {\n"
             "    lock_acquire(2);\n"

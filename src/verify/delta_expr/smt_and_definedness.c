@@ -51,6 +51,8 @@ DxSort dx_math_bv_sort(const DxNode *n) {
         uint32_t sr = rs.is_signed ? rs.width : rs.width + 1u;
         return (DxSort){ .kind = DX_SORT_BV, .width = dx_clamp_math_w(sl >= sr ? sl : sr), .is_signed = 1 };
     }
+    if (n->kind == DX_CAST)
+        return n->sort;
     if (n->kind == DX_UNOP) {
         if (n->op == DOP_NEG && !n->is_wrap) {
             DxSort ls = dx_math_bv_sort(n->lhs);
@@ -338,6 +340,68 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
         else if (!in_bv_wrap && s.kind == DX_SORT_BV) dx_emit_smt_math_as(f, n->rhs, s, var_prefix, substs, subst_count);
         else dx_emit_smt_as(f, n->rhs, s, var_prefix, substs, subst_count);
         fputc(')', f);
+        break;
+    }
+    case DX_CAST: {
+        DxSort dst = n->sort;
+        DxSort src = effective_sort(n->lhs);
+        if (dst.kind == DX_SORT_BOOL) {
+            if (src.kind == DX_SORT_BOOL) dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+            else if (src.kind == DX_SORT_INT) {
+                fputs("(distinct ", f);
+                dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                fputs(" 0)", f);
+            } else {
+                fputs("(distinct ", f);
+                dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                fprintf(f, " (_ bv0 %u))", src.width ? src.width : 64u);
+            }
+            break;
+        }
+        if (dst.kind == DX_SORT_INT) {
+            if (src.kind == DX_SORT_INT) dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+            else if (src.kind == DX_SORT_BOOL) {
+                fputs("(ite ", f);
+                dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                fputs(" 1 0)", f);
+            } else {
+                fprintf(f, "(%s ", src.is_signed ? "sbv_to_int" : "ubv_to_int");
+                dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                fputc(')', f);
+            }
+            break;
+        }
+        if (dst.kind == DX_SORT_BV) {
+            if (n->lhs->kind == DX_INT) {
+                fputs("(_ bv", f);
+                dx_fprint_node_u128(f, n->lhs);
+                fprintf(f, " %u)", dst.width);
+            } else if (src.kind == DX_SORT_BOOL) {
+                fprintf(f, "(ite ");
+                dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                fprintf(f, " (_ bv1 %u) (_ bv0 %u))", dst.width, dst.width);
+            } else if (src.kind == DX_SORT_INT) {
+                fprintf(f, "((_ int2bv %u) ", dst.width);
+                dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                fputc(')', f);
+            } else if (src.kind == DX_SORT_BV) {
+                if (dst.width == src.width) {
+                    dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                } else if (dst.width > src.width) {
+                    fprintf(f, "((_ %s %u) ", src.is_signed ? "sign_extend" : "zero_extend", dst.width - src.width);
+                    dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                    fputc(')', f);
+                } else {
+                    fprintf(f, "((_ extract %u 0) ", dst.width - 1u);
+                    dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+                    fputc(')', f);
+                }
+            } else {
+                dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
+            }
+            break;
+        }
+        dx_emit_smt_ex(f, n->lhs, var_prefix, substs, subst_count, in_bv_wrap);
         break;
     }
     case DX_UNOP: {

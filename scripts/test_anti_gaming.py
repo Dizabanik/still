@@ -435,7 +435,8 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
             ["--check-mir", "eff.wky"], tmp,
             {
                 "eff.wky": (
-                    "@effects(fs)\nfn helper(u64 x) -> u64 { return x; }\n"
+                    "@effects(fs)\n@no_abort\n@total\nextern \"c\" fn u64 ext_fs(u64 x);\n"
+                    "@effects(fs)\nfn helper(u64 x) -> u64 { unsafe { return ext_fs(x); } }\n"
                     "@boundary\npub fn f(u64 x) -> u64 { return helper(x); }\n"
                 )
             },

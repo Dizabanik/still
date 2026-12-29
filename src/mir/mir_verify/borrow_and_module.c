@@ -391,6 +391,182 @@ static int has_unmodeled_cleanup(const MirModule *m, const MirFunc *root_fn,
     return 0;
 }
 
+static void check_callback_effect_flow(const MirModule *m, const MirFunc *fn,
+                                       const MirType *dst_ty, uint32_t src_eff,
+                                       const MirFunc *origin_fn, uint32_t line,
+                                       MirDiagList *diags) {
+    if (!dst_ty || dst_ty->kind != MIR_TY_CALLBACK || !dst_ty->has_effect_bound) return;
+    uint32_t eff_cmp = src_eff;
+    if ((dst_ty->effect_bound & WKY_EFF_SYNC) != 0 && !fn->assurance.is_no_syscall)
+        eff_cmp &= ~WKY_EFF_SYSCALL;
+    uint32_t excess = eff_cmp & ~dst_ty->effect_bound;
+    if (excess == 0) return;
+    char bound_s[160], excess_s[160], trace[1024], msg[1536];
+    mir_effect_mask_format(dst_ty->effect_bound, bound_s, sizeof(bound_s));
+    mir_effect_mask_format(excess, excess_s, sizeof(excess_s));
+    trace[0] = '\0';
+    if (origin_fn)
+        mir_find_effect_path(m, origin_fn, excess, trace, sizeof(trace));
+    snprintf(msg, sizeof(msg),
+             "callback expects @effects(%s) but value may perform (%s)%s",
+             bound_s, excess_s, trace);
+    mir_diag_add(diags, MIR_ERR_HYGIENE, line, fn->name, msg,
+                 "pass a function whose effects stay within the callback bound");
+}
+
+static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
+                                         MirDiagList *diags) {
+    if (!m || !fn || fn->is_extern || !fn->local_count || !fn->block_count) return;
+    int any_cb = (fn->ret_type && fn->ret_type->kind == MIR_TY_CALLBACK && fn->ret_type->has_effect_bound);
+    for (uint32_t i = 0; !any_cb && i < fn->local_count; ++i)
+        if (fn->locals[i].type && fn->locals[i].type->kind == MIR_TY_CALLBACK) any_cb = 1;
+    if (!any_cb) {
+        for (uint32_t bi = 0; !any_cb && bi < fn->block_count; ++bi) {
+            const MirBlock *blk = &fn->blocks[bi];
+            for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                const MirInst *in = &blk->insts[ii];
+                if ((in->op == MIR_OP_CALL || in->op == MIR_OP_TASK_SPAWN) && in->callee_name) {
+                    const MirFunc *c = mir_find_func(m, in->callee_name);
+                    for (uint32_t ai = 0; c && ai < c->param_count; ++ai)
+                        if (c->params[ai].type && c->params[ai].type->kind == MIR_TY_CALLBACK &&
+                            c->params[ai].type->has_effect_bound) { any_cb = 1; break; }
+                }
+                if (any_cb) break;
+            }
+        }
+    }
+    if (!any_cb) return;
+
+    uint32_t lc = fn->local_count;
+    uint32_t *eff = calloc(lc, sizeof(*eff));
+    const MirFunc **orig = calloc(lc, sizeof(*orig));
+    if (!eff || !orig) { free(eff); free(orig); return; }
+
+    for (uint32_t i = 0; i < lc; ++i) {
+        if (fn->locals[i].is_param && fn->locals[i].type &&
+            fn->locals[i].type->kind == MIR_TY_CALLBACK) {
+            eff[i] = fn->locals[i].type->has_effect_bound
+                         ? fn->locals[i].type->effect_bound : WKY_EFF_ALL;
+        }
+    }
+    for (int pass = 0; pass < 8; ++pass) {
+        int changed = 0;
+        for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+            const MirBlock *blk = &fn->blocks[bi];
+            for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                const MirInst *in = &blk->insts[ii];
+                if (in->op == MIR_OP_FUNC_ADDR && in->dst_local < lc) {
+                    const MirFunc *callee = in->callee_name ? mir_find_func(m, in->callee_name) : NULL;
+                    uint32_t ce = callee ? mir_func_effect_mask(m, callee) : WKY_EFF_ALL;
+                    if ((ce & ~eff[in->dst_local]) != 0 || (callee && !orig[in->dst_local])) {
+                        eff[in->dst_local] |= ce;
+                        if (callee) orig[in->dst_local] = callee;
+                        changed = 1;
+                    }
+                } else if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_LOAD) &&
+                           in->dst_local < lc && in->has_src_path &&
+                           fn->locals[in->dst_local].type &&
+                           fn->locals[in->dst_local].type->kind == MIR_TY_CALLBACK) {
+                    uint32_t se = WKY_EFF_ALL;
+                    const MirFunc *so = NULL;
+                    if (in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
+                        se = eff[in->src_path.root_local];
+                        so = orig[in->src_path.root_local];
+                    } else {
+                        const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                        if (st && st->kind == MIR_TY_CALLBACK && st->has_effect_bound)
+                            se = st->effect_bound;
+                    }
+                    int grew = (se & ~eff[in->dst_local]) != 0;
+                    if (grew || (so && !orig[in->dst_local])) {
+                        eff[in->dst_local] |= se;
+                        if (so && (grew || !orig[in->dst_local])) orig[in->dst_local] = so;
+                        changed = 1;
+                    }
+                } else if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
+                           in->has_dst_path && in->dst_path.proj_count == 0 &&
+                           in->dst_path.root_local < lc && in->has_src_path &&
+                           fn->locals[in->dst_path.root_local].type &&
+                           fn->locals[in->dst_path.root_local].type->kind == MIR_TY_CALLBACK) {
+                    uint32_t dl = in->dst_path.root_local;
+                    uint32_t se = WKY_EFF_ALL;
+                    const MirFunc *so = NULL;
+                    if (in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
+                        se = eff[in->src_path.root_local];
+                        so = orig[in->src_path.root_local];
+                    } else {
+                        const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                        if (st && st->kind == MIR_TY_CALLBACK && st->has_effect_bound)
+                            se = st->effect_bound;
+                    }
+                    int grew = (se & ~eff[dl]) != 0;
+                    if (grew || (so && !orig[dl])) {
+                        eff[dl] |= se;
+                        if (so && (grew || !orig[dl])) orig[dl] = so;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            const MirInst *in = &blk->insts[ii];
+            if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) &&
+                in->has_dst_path && in->has_src_path) {
+                const MirType *dt = mir_resolve_path_type(m, fn, &in->dst_path);
+                if (dt && dt->kind == MIR_TY_CALLBACK && dt->has_effect_bound) {
+                    uint32_t se = WKY_EFF_ALL;
+                    const MirFunc *so = NULL;
+                    if (in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
+                        se = eff[in->src_path.root_local];
+                        so = orig[in->src_path.root_local];
+                    } else {
+                        const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                        if (st && st->kind == MIR_TY_CALLBACK && st->has_effect_bound)
+                            se = st->effect_bound;
+                    }
+                    check_callback_effect_flow(m, fn, dt, se, so, in->line, diags);
+                }
+            } else if ((in->op == MIR_OP_CALL || in->op == MIR_OP_TASK_SPAWN) && in->callee_name) {
+                const MirFunc *callee = mir_find_func(m, in->callee_name);
+                for (uint32_t ai = 0; callee && ai < callee->param_count && ai < in->arg_count; ++ai) {
+                    const MirType *pt = callee->params[ai].type;
+                    if (!pt || pt->kind != MIR_TY_CALLBACK || !pt->has_effect_bound) continue;
+                    const MirPath *ap = &in->args[ai].path;
+                    uint32_t se = WKY_EFF_ALL;
+                    const MirFunc *so = NULL;
+                    if (ap->proj_count == 0 && ap->root_local < lc) {
+                        se = eff[ap->root_local];
+                        so = orig[ap->root_local];
+                    } else {
+                        const MirType *st = mir_resolve_path_type(m, fn, ap);
+                        if (st && st->kind == MIR_TY_CALLBACK && st->has_effect_bound)
+                            se = st->effect_bound;
+                    }
+                    check_callback_effect_flow(m, fn, pt, se, so, in->line, diags);
+                }
+            }
+        }
+        if (blk->term.kind == MIR_TERM_RET && blk->term.has_ret_path &&
+            fn->ret_type && fn->ret_type->kind == MIR_TY_CALLBACK && fn->ret_type->has_effect_bound) {
+            const MirPath *rp = &blk->term.ret_path;
+            uint32_t se = WKY_EFF_ALL;
+            const MirFunc *so = NULL;
+            if (rp->proj_count == 0 && rp->root_local < lc) {
+                se = eff[rp->root_local];
+                so = orig[rp->root_local];
+            }
+            check_callback_effect_flow(m, fn, fn->ret_type, se, so, blk->term.line, diags);
+        }
+    }
+    free(eff);
+    free(orig);
+}
+
 static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     check_c_signature(m, fn, diags);
@@ -475,11 +651,15 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             eff_cmp &= ~WKY_EFF_SYSCALL;
         uint32_t undecl = eff_cmp & ~fn->assurance.effect_mask;
         if (undecl != 0) {
-            char msg[256];
+            char decl_s[160], actual_s[160], trace[1024], msg[1536];
+            mir_effect_mask_format(fn->assurance.effect_mask, decl_s, sizeof(decl_s));
+            mir_effect_mask_format(undecl, actual_s, sizeof(actual_s));
+            mir_find_effect_path(m, fn, undecl, trace, sizeof(trace));
             snprintf(msg, sizeof(msg),
-                     "%s declares @effects(0x%x) but transitively performs undeclared effects (0x%x)",
+                     "%s `%s` declares @effects(%s) but transitively performs undeclared effects (%s)%s",
                      fn->assurance.is_boundary ? "@boundary" : "function",
-                     fn->assurance.effect_mask, teff);
+                     fn->name ? fn->name : "?",
+                     decl_s, actual_s, trace);
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
                          "declare the required effects or remove the effectful call");
         }
@@ -564,10 +744,16 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                          "`spec fn` / `proof fn` forbids `unsafe`", NULL);
         }
-        if (mir_func_effect_mask(m, fn) != 0) {
-            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
-                         "`spec fn` / `proof fn` must be pure, allocation-free, sync-free, and FFI-free",
-                         "remove side effects, heap allocations, global writes, or effectful calls");
+        uint32_t sp_eff = mir_func_effect_mask(m, fn);
+        if (sp_eff != 0) {
+            char eff_s[160], trace[1024], msg[1280];
+            mir_effect_mask_format(sp_eff, eff_s, sizeof(eff_s));
+            mir_find_effect_path(m, fn, sp_eff, trace, sizeof(trace));
+            snprintf(msg, sizeof(msg),
+                     "`spec fn` / `proof fn` must be pure, but performs (%s)%s",
+                     eff_s, trace);
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
+                         "remove side effects, heap allocations, global accesses, or effectful calls");
         }
         if (mir_func_has_global_access(m, fn)) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
@@ -575,8 +761,11 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         }
     }
     if (fn->assurance.is_noalloc && (mir_func_effect_mask(m, fn) & WKY_EFF_ALLOC) != 0) {
-        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
-                     "`@noalloc` function directly or transitively allocates heap memory",
+        char trace[1024], msg[1280];
+        mir_find_effect_path(m, fn, WKY_EFF_ALLOC, trace, sizeof(trace));
+        snprintf(msg, sizeof(msg), "`%s` is @noalloc, but allocates%s",
+                 fn->name ? fn->name : "?", trace);
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
                      "remove heap allocations or drop @noalloc");
     }
     if (fn->assurance.is_noalloc) {
@@ -591,15 +780,26 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg, NULL);
         }
     }
-    if (fn->is_pure && !fn->assurance.is_boundary &&
-        (mir_func_effect_mask(m, fn) & ~WKY_EFF_ALLOC) != 0) {
-        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
-                     "`pure` function may perform an externally visible write or call an effectful function", NULL);
+    if (fn->is_pure && !fn->assurance.is_boundary) {
+        uint32_t peff = mir_func_effect_mask(m, fn) & ~WKY_EFF_ALLOC;
+        if (peff != 0) {
+            char eff_s[160], trace[1024], msg[1280];
+            mir_effect_mask_format(peff, eff_s, sizeof(eff_s));
+            mir_find_effect_path(m, fn, peff, trace, sizeof(trace));
+            snprintf(msg, sizeof(msg),
+                     "`pure` function `%s` performs forbidden effects (%s)%s",
+                     fn->name ? fn->name : "?", eff_s, trace);
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg, NULL);
+        }
     }
     if ((fn->is_pure || (fn->assurance.has_explicit_effects && fn->assurance.is_pure)) &&
         mir_func_has_mutable_global_access(m, fn)) {
-        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
-                     "`pure` function cannot read or mutate mutable module globals (directly or transitively)",
+        char trace[1024], msg[1280];
+        mir_find_effect_path(m, fn, WKY_EFF_GLOBAL, trace, sizeof(trace));
+        snprintf(msg, sizeof(msg),
+                 "`pure` function `%s` cannot read or mutate mutable module globals (directly or transitively)%s",
+                 fn->name ? fn->name : "?", trace);
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
                      "pass data as parameters or declare the global `const`");
     }
     for (uint32_t i = 0; i < fn->from_dep_count; ++i) {
@@ -1040,6 +1240,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             }
         }
     }
+    check_callback_effect_bounds(m, fn, diags);
     (void)m;
     return (diags ? diags->count : 0) == before;
 }

@@ -452,7 +452,7 @@ fn i32 add_worker(atomic<u128> c) {{
     return 0;
 }}
 
-@effects(sync)
+@effects(sync, blocking)
 fn i32 waiter128(atomic<u128> flag, atomic<u32> ok) {{
     u128 expected = ((u128)1 << 100) + 1;
     flag.wait(expected, memory_order.acquire);

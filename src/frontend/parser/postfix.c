@@ -1231,7 +1231,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                 expr = call;
                 continue;
             }
-            if (callee_type && callee_type->kind == TYPE_CALLBACK) {
+            if (callee_type && callee_type->kind == TYPE_CALLBACK && !callee_type->name) {
                 expr->data_type = callee_type;
                 call->data.call.callee = expr;
                 call->data.call.args = head;

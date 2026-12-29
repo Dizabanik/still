@@ -127,7 +127,7 @@ def test_lock_levels_and_deadlock():
         # Valid: strict ascending locks 1 -> 2, inter-procedural ascending call, balanced release on early branch
         ok_f = td / "locks_ok.wky"
         ok_f.write_text("""\
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(3)
 fn inner_l3(u64 x) -> u64 {
     lock_acquire(3);
@@ -137,7 +137,7 @@ fn inner_l3(u64 x) -> u64 {
 }
 
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(3)
 @linearizable(AccountState)
 pub fn transfer(u64 x, bool early) -> u64 {
@@ -158,7 +158,7 @@ pub fn transfer(u64 x, bool early) -> u64 {
 
         negatives = [
             ("inversion", "deadlock inversion", """\
-@effects(sync)
+@effects(sync, blocking)
 pub fn inv(u64 x) -> u64 {
     lock_acquire(2);
     lock_acquire(1);
@@ -168,7 +168,7 @@ pub fn inv(u64 x) -> u64 {
 }
 """),
             ("reacquire", "self-deadlock", """\
-@effects(sync)
+@effects(sync, blocking)
 pub fn reacq(u64 x) -> u64 {
     lock_acquire(1);
     lock_acquire(1);
@@ -177,13 +177,13 @@ pub fn reacq(u64 x) -> u64 {
 }
 """),
             ("interproc_inversion", "inter-procedural deadlock inversion", """\
-@effects(sync)
+@effects(sync, blocking)
 fn take_l1(u64 x) -> u64 {
     lock_acquire(1);
     lock_release(1);
     return x;
 }
-@effects(sync)
+@effects(sync, blocking)
 pub fn bad_caller(u64 x) -> u64 {
     lock_acquire(2);
     u64 r = take_l1(x);
@@ -192,7 +192,7 @@ pub fn bad_caller(u64 x) -> u64 {
 }
 """),
             ("recursive_lock", "recursive call cycle", """\
-@effects(sync)
+@effects(sync, blocking)
 pub fn rec(u64 n) -> u64 {
     lock_acquire(1);
     u64 r = n;
@@ -202,7 +202,7 @@ pub fn rec(u64 n) -> u64 {
 }
 """),
             ("early_leak", "unreleased lock", """\
-@effects(sync)
+@effects(sync, blocking)
 pub fn leak(u64 x, bool early) -> u64 {
     lock_acquire(1);
     if (early) { return x; }
@@ -211,14 +211,14 @@ pub fn leak(u64 x, bool early) -> u64 {
 }
 """),
             ("branch_imbalance", "inconsistent held lock sets", """\
-@effects(sync)
+@effects(sync, blocking)
 pub fn imbal(u64 x, bool c) -> u64 {
     if (c) { lock_acquire(1); }
     return x;
 }
 """),
             ("level_ceiling", "@lock_level(1)", """\
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 pub fn over_cap(u64 x) -> u64 {
     lock_acquire(2);
@@ -228,7 +228,7 @@ pub fn over_cap(u64 x) -> u64 {
 """),
             ("secret_lock", "@secret", """\
 @secret
-@effects(sync)
+@effects(sync, blocking)
 pub fn secret_locked(u64 x) -> u64 {
     lock_acquire(1);
     lock_release(1);
@@ -237,14 +237,14 @@ pub fn secret_locked(u64 x) -> u64 {
 """),
             ("unsync_linearizable", "@linearizable", """\
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @linearizable(MapState)
 pub fn fake_lin(u64 x) -> u64 {
     return x + 1;
 }
 """),
             ("mismatched_shard_release", "mismatched shard local", """\
-@effects(sync)
+@effects(sync, blocking)
 pub fn bad_rel(u64 key) -> u64 {
     u64 s = key & 15;
     u64 z = 0;
@@ -255,7 +255,7 @@ pub fn bad_rel(u64 key) -> u64 {
 """),
             ("dummy_lock_unlocked_mutation", "dummy-lock cheat rejected", """\
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(MapState)
 pub fn dummy_lock(mut u64 shared_val, u64 delta) -> u64 {
@@ -267,7 +267,7 @@ pub fn dummy_lock(mut u64 shared_val, u64 delta) -> u64 {
 """),
             ("dummy_lock_unlocked_read", "reads protected shared state", """\
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(MapState)
 pub fn dummy_lock_rd(mut u64 shared_val, u64 delta) -> u64 {
@@ -279,7 +279,7 @@ pub fn dummy_lock_rd(mut u64 shared_val, u64 delta) -> u64 {
 """),
             ("unlocked_shared_return", "returns unlocked read of protected shared state", """\
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(MapState)
 pub fn unlocked_ret(mut u64 shared_val, u64 delta) -> u64 {
@@ -295,7 +295,7 @@ fn evil_mut(mut u64 b, u64 d) -> u64 {
     return d;
 }
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(MapState)
 pub fn dummy_delegate(mut u64 shared_val, u64 delta) -> u64 {
@@ -326,7 +326,7 @@ def test_sharded_smt_and_strict_cert():
 unique struct ShardSlot { u64 lock_word; u64 val; }
 
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(ShardMap)
 @progress(sharded(16))
@@ -352,7 +352,7 @@ pub fn put16(u64 key, u64 val) -> u64 {
 unique struct ShardMix { u64 lock_word; u64 val; }
 
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(ShardMapMix)
 @progress(sharded(16))
@@ -376,7 +376,7 @@ pub fn put_mix(u64 key, u64 val) -> u64 {
 unique struct Shard10 { u64 lock_word; u64 val; }
 
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(ShardMap10)
 @progress(sharded(10))
@@ -399,7 +399,7 @@ pub fn put10(u8 key, u64 val) -> u64 {
             ("const_zero_shard", "NOT surjective", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 key) -> u64 {
     u64 s = key & 0;
     lock_acquire(1, s);
@@ -410,7 +410,7 @@ pub fn cheat(u64 key) -> u64 {
             ("even_only_shard", "NOT surjective", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 key) -> u64 {
     u64 s = (key * 2) & 15;
     lock_acquire(1, s);
@@ -421,7 +421,7 @@ pub fn cheat(u64 key) -> u64 {
             ("oob_shard", "can be >= 16", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 key) -> u64 {
     u64 s = key & 31;
     lock_acquire(1, s);
@@ -432,7 +432,7 @@ pub fn cheat(u64 key) -> u64 {
             ("hidden_global_lock", "unsharded global lock", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(2) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(2) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 key) -> u64 {
     u64 s = key & 15;
     lock_acquire(1, s);
@@ -445,7 +445,7 @@ pub fn cheat(u64 key) -> u64 {
             ("sneaky_second_const_shard", "purely on function parameters", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(2) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(2) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 key) -> u64 {
     u64 z = 0;
     u64 s = key & 15;
@@ -459,7 +459,7 @@ pub fn cheat(u64 key) -> u64 {
             ("loop_for_all_shards_global_cheat", "forbids loops", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 key) -> u64 {
     u64 i = 0;
     while (i < 16) {
@@ -474,7 +474,7 @@ pub fn cheat(u64 key) -> u64 {
             ("double_acq_same_level_sharded", "more than once per call", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 key) -> u64 {
     u64 s1 = key & 15;
     u64 s2 = (key + 1) & 15;
@@ -488,7 +488,7 @@ pub fn cheat(u64 key) -> u64 {
             ("impure_atomic_shard_idx", "purely on function parameters", """\
 @align(64)
 unique struct S { u64 w; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(mut u64 counter) -> u64 {
     u64 s = atomic_load_acq(counter) & 15;
     lock_acquire(1, s);
@@ -499,7 +499,7 @@ pub fn cheat(mut u64 counter) -> u64 {
             ("unaligned_shard_struct", "alignment 8 < 64", """\
 @align(8)
 unique struct PackedSlot { u64 w; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(PackedSlot)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(PackedSlot)
 pub fn cheat(u64 key) -> u64 {
     u64 s = key & 15;
     lock_acquire(1, s);
@@ -510,7 +510,7 @@ pub fn cheat(u64 key) -> u64 {
         ]
         if strict_avail:
             cheats.append(("missing_shard_struct_strict", "requires @shard_struct", """\
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16))
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16))
 pub fn cheat(u64 key) -> u64 {
     u64 s = key & 15;
     lock_acquire(1, s);
@@ -531,7 +531,7 @@ pub fn cheat(u64 key) -> u64 {
             wide_mod.write_text("""\
 @align(64)
 unique struct S64 { u64 w; }
-@boundary @effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(10)) @shard_struct(S64)
+@boundary @effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(10)) @shard_struct(S64)
 pub fn put64(u64 key) -> u64 {
     u64 s = key % 10;
     lock_acquire(1, s);
@@ -600,7 +600,7 @@ pub fn inc_counter(u64 slot) -> u64 {
 
         cheats = [
             ("mutex_in_lock_free", "forbids locks", """\
-@effects(sync) @linearizable(C) @progress(lock_free)
+@effects(sync, blocking) @linearizable(C) @progress(lock_free)
 pub fn cheat(u64 x) -> u64 {
     lock_acquire(1);
     linearize(s);
@@ -920,7 +920,7 @@ fn spin_lock() -> void {
 }
 fn spin_unlock() -> void { atomic_store_rel(g_mtx, 0); }
 @align(64) unique struct S { u64 lock_word; u64 bal; }
-@boundary @effects(sync) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
+@boundary @effects(sync, blocking, global) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 id, mut u64 b, u64 d) -> u64 {
     u64 s = id & 15;
     spin_lock();
@@ -935,7 +935,7 @@ pub fn cheat(u64 id, mut u64 b, u64 d) -> u64 {
             ("round5_sharded_global_atomic_store", "accesses global atomic state", """\
 u64 g_spy = 0;
 @align(64) unique struct S { u64 lock_word; u64 bal; }
-@boundary @effects(sync) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
+@boundary @effects(sync, blocking, global) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
 pub fn cheat(u64 id, mut u64 b, u64 d) -> u64 {
     u64 s = id & 15;
     lock_acquire(1, s);
@@ -955,7 +955,7 @@ fn m_acq(mut u64 lk) -> void {
         ok = atomic_cas_acqrel(lk, v, v ^ 1);
     }
 }
-@effects(sync) @linearizable(C) @progress(lock_free)
+@effects(sync, global) @linearizable(C) @progress(lock_free)
 pub fn cheat(mut u64 seq) -> u64 {
     m_acq(mut g_seq_mtx);
     u64 res = 0;
@@ -971,7 +971,7 @@ pub fn cheat(mut u64 seq) -> u64 {
 """),
             ("round5_lockfree_global_atomic_store", "performs atomic_store on global/helper target", """\
 u64 g_lk = 0;
-@effects(sync) @linearizable(C) @progress(lock_free)
+@effects(sync, global) @linearizable(C) @progress(lock_free)
 pub fn cheat(mut u64 seq) -> u64 {
     u64 res = 0;
     bool done = false;
@@ -1017,7 +1017,7 @@ pub fn cheat(u64 ev) -> void {
         starve_p = td / "round6_shard_starve.wky"
         starve_p.write_text("""\
 @align(64) unique struct S { u64 lock_word; u64 bal; }
-@boundary @effects(sync) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
+@boundary @effects(sync, blocking) @lock_level(1) @linearizable(L) @progress(sharded(16)) @shard_struct(S)
 pub fn put(u64 id, mut u64 b, u64 d) -> u64 {
     u64 s = id & 15;
     if (s == 1 && (id & 4095) != 0) { s = 0; }
@@ -1046,7 +1046,7 @@ def test_delta_and_spec_binder_concurrency():
 unique struct Bucket { u64 lock_word; u64 val; }
 
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(MapState)
 @progress(sharded(16))
@@ -1248,7 +1248,7 @@ def test_deterministic_mesi_meter():
 @align(64)
 unique struct GoodSlot { u64 lock_word; u64 val; }
 
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(ShardMap)
 @progress(sharded(16))
@@ -1275,7 +1275,7 @@ pub fn update_good(u64 key, u64 val) -> u64 {
         # 2. Global-Mutex Collapse: scaling ~1.0x -> REJECTED!
         gmut = td / "mesi_global.wky"
         gmut.write_text("""\
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(GlobalMap)
 pub fn update_global(u64 key, u64 val) -> u64 {
@@ -1298,7 +1298,7 @@ pub fn update_global(u64 key, u64 val) -> u64 {
 @align(8)
 unique struct PackedSlot { u64 lock_word; }
 
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @shard_struct(PackedSlot)
 pub fn update_packed(u64 key, u64 val) -> u64 {
@@ -1322,7 +1322,7 @@ pub fn update_packed(u64 key, u64 val) -> u64 {
 @align(64)
 unique struct SkewSlot { u64 lock_word; }
 
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @shard_struct(SkewSlot)
 pub fn update_skew(u64 key, u64 val) -> u64 {
@@ -1363,7 +1363,7 @@ pub fn update_nolock(u64 key, u64 val) -> u64 {
         small_id.write_text("""\
 @align(64)
 unique struct GoodSlot { u64 lock_word; u64 val; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(GoodSlot)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(GoodSlot)
 pub fn update_small_id(u64 key, mut u64 bucket, u64 delta) -> u64 {
     u64 s = key & 15;
     if (key < 1000000) { s = 0; }
@@ -1386,7 +1386,7 @@ pub fn update_small_id(u64 key, mut u64 bucket, u64 delta) -> u64 {
         unit_d.write_text("""\
 @align(64)
 unique struct GoodSlot { u64 lock_word; u64 val; }
-@effects(sync) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(GoodSlot)
+@effects(sync, blocking) @lock_level(1) @linearizable(M) @progress(sharded(16)) @shard_struct(GoodSlot)
 pub fn update_unit_delta(u64 key, mut u64 bucket, u64 delta) -> u64 {
     u64 s = key & 15;
     if (delta == 1) { s = 0; }
@@ -1437,7 +1437,7 @@ pub fn wky_lf_inc(mut u64 counter) -> u64 {
 }
 
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 @lock_level(1)
 @linearizable(ShardBucket)
 @progress(sharded(16))
@@ -1456,7 +1456,7 @@ pub fn wky_sharded_add(u64 key, mut u64 bucket, u64 delta) -> u64 {
 }
 
 @boundary
-@effects(sync)
+@effects(sync, blocking)
 pub fn wky_emit_work(u64 val) -> void {
     thread_send(val);
 }

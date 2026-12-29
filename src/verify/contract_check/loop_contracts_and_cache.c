@@ -41,24 +41,80 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
     uint32_t cond_l = hb->term.cond_local;
     MirSubOp cmp_op = MIR_CMP_EQ;
     uint32_t hi_local = MIR_NO_LOCAL;
+    uint32_t hi_slice_src = MIR_NO_LOCAL;
+    uint32_t hi_slice_cast = MIR_NO_LOCAL;
+    uint32_t mixed_ge_local = MIR_NO_LOCAL;
+    uint32_t mixed_cmp_local = MIR_NO_LOCAL;
     int found_cmp = 0;
+    uint32_t iv_cast_local = MIR_NO_LOCAL;
     for (uint32_t ii = 0; ii < hb->inst_count; ++ii) {
         const MirInst *in = &hb->insts[ii];
         if (in->is_ghost || in->op == MIR_OP_NOP) continue;
         if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL) continue;
         if ((in->op == MIR_OP_COPY || in->op == MIR_OP_LOAD) &&
             in->has_src_path && in->src_path.proj_count == 0) continue;
-        if (in->op == MIR_OP_CMP && in->dst_local == cond_l &&
+        if (in->op == MIR_OP_SLICE_LEN && in->has_src_path && in->src_path.proj_count == 0 &&
+            in->src_path.root_local < lc && in->dst_local < lc) {
+            const MirType *sty = fn->locals[in->src_path.root_local].type;
+            if (sty && (sty->kind == MIR_TY_VIEW_SLICE || sty->kind == MIR_TY_ARRAY || sty->kind == MIR_TY_STRIDE)) {
+                hi_slice_src = in->dst_local;
+                continue;
+            }
+            return 0;
+        }
+        if (in->op == MIR_OP_CAST && in->has_src_path && in->src_path.proj_count == 0 &&
+            in->src_path.root_local == iv && in->dst_local < lc) {
+            DxSort cs;
+            if (bv_int_sort(fn->locals[in->dst_local].type, &cs) && cs.kind == DX_SORT_BV &&
+                cs.width >= iv_sort.width) {
+                iv_cast_local = in->dst_local;
+                continue;
+            }
+            return 0;
+        }
+        if (in->op == MIR_OP_CAST && in->has_src_path && in->src_path.proj_count == 0 &&
+            hi_slice_src != MIR_NO_LOCAL && in->src_path.root_local == hi_slice_src &&
+            in->dst_local < lc) {
+            hi_slice_cast = in->dst_local;
+            continue;
+        }
+        if (in->op == MIR_OP_CMP && in->sub_op == MIR_CMP_GE &&
+            hi_slice_src != MIR_NO_LOCAL && in->has_src_path && in->src_path.proj_count == 0 &&
+            in->src_path.root_local == hi_slice_src && in->has_src2_path &&
+            in->src2_path.proj_count == 0) {
+            mixed_ge_local = in->dst_local;
+            continue;
+        }
+        if (in->op == MIR_OP_WRAP_BINOP && in->sub_op == MIR_BIN_AND &&
+            in->dst_local == cond_l && mixed_ge_local != MIR_NO_LOCAL &&
+            mixed_cmp_local != MIR_NO_LOCAL &&
+            in->has_src_path && in->src_path.proj_count == 0 &&
+            in->has_src2_path && in->src2_path.proj_count == 0 &&
+            ((in->src_path.root_local == mixed_ge_local && in->src2_path.root_local == mixed_cmp_local) ||
+             (in->src_path.root_local == mixed_cmp_local && in->src2_path.root_local == mixed_ge_local))) {
+            found_cmp = 1;
+            continue;
+        }
+        if (in->op == MIR_OP_CMP &&
             (in->sub_op == MIR_CMP_LT || in->sub_op == MIR_CMP_LE ||
              in->sub_op == MIR_CMP_GT || in->sub_op == MIR_CMP_GE) &&
             in->has_src_path && in->src_path.proj_count == 0 &&
             in->has_src2_path && in->src2_path.proj_count == 0 &&
-            in->src_path.root_local == iv &&
+            (in->src_path.root_local == iv ||
+             (iv_cast_local != MIR_NO_LOCAL && in->src_path.root_local == iv_cast_local)) &&
             in->src2_path.root_local < lc) {
             cmp_op = in->sub_op;
-            hi_local = in->src2_path.root_local;
-            found_cmp = 1;
-            continue;
+            hi_local = (hi_slice_cast != MIR_NO_LOCAL && in->src2_path.root_local == hi_slice_cast)
+                           ? hi_slice_src : in->src2_path.root_local;
+            if (in->dst_local == cond_l) {
+                found_cmp = 1;
+                continue;
+            }
+            if (mixed_ge_local != MIR_NO_LOCAL) {
+                mixed_cmp_local = in->dst_local;
+                continue;
+            }
+            return 0;
         }
         return 0;
     }
@@ -139,8 +195,8 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
         }
     }
     if (hi_written_in_body) {
-        int hi_is_hdr_const = 0;
-        for (uint32_t ii = 0; ii < hb->inst_count; ++ii) {
+        int hi_is_hdr_const = (hi_slice_src == hi_local);
+        for (uint32_t ii = 0; ii < hb->inst_count && !hi_is_hdr_const; ++ii) {
             if (hb->insts[ii].op == MIR_OP_CONST_INT && hb->insts[ii].dst_local == hi_local) {
                 hi_is_hdr_const = 1;
                 break;

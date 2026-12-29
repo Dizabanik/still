@@ -134,7 +134,24 @@ MirFunc *ensure_stdc_fn(MirModule *m, const char *name) {
     fn->is_extern = 1;
     fn->is_stdc_builtin = 1;
     fn->assurance.has_unverified_ffi = 1;
-    fn->assurance.effect_mask |= WKY_EFF_FFI;
+    fn->assurance.has_explicit_effects = 1;
+    if (!strcmp(name, "system")) {
+        fn->assurance.effect_mask = WKY_EFF_ALL;
+    } else if (!strcmp(name, "printf") || !strcmp(name, "puts") || !strcmp(name, "putchar")) {
+        fn->assurance.effect_mask = WKY_EFF_STDOUT | WKY_EFF_SYSCALL | WKY_EFF_FFI;
+    } else if (!strcmp(name, "malloc") || !strcmp(name, "calloc") || !strcmp(name, "realloc")) {
+        fn->assurance.effect_mask = WKY_EFF_ALLOC | WKY_EFF_FFI;
+    } else if (!strcmp(name, "fopen") || !strcmp(name, "fclose") || !strcmp(name, "fread") ||
+               !strcmp(name, "fwrite") || !strcmp(name, "fseek") || !strcmp(name, "ftell") ||
+               !strcmp(name, "read") || !strcmp(name, "write") || !strcmp(name, "close") ||
+               !strcmp(name, "remove") || !strcmp(name, "unlink") || !strcmp(name, "rmdir")) {
+        fn->assurance.effect_mask = WKY_EFF_FS | WKY_EFF_SYSCALL | WKY_EFF_FFI;
+    } else if (!strcmp(name, "fprintf") || !strcmp(name, "fflush") || !strcmp(name, "scanf") ||
+               !strcmp(name, "getenv") || !strcmp(name, "exit") || !strcmp(name, "abort")) {
+        fn->assurance.effect_mask = WKY_EFF_SYSCALL | WKY_EFF_FFI;
+    } else {
+        fn->assurance.effect_mask = WKY_EFF_FFI;
+    }
     return fn;
 }
 
@@ -179,6 +196,9 @@ MirFunc *ensure_std_fn(MirModule *m, const char *qual) {
         if (!fn) {
             fn = mir_add_func(m, "__wky_arg_count", i32, 0);
             fn->is_extern = 1;
+            fn->is_runtime_builtin = 1;
+            fn->assurance.has_explicit_effects = 1;
+            fn->assurance.effect_mask = WKY_EFF_PURE;
         }
         return fn;
     }
@@ -188,6 +208,9 @@ MirFunc *ensure_std_fn(MirModule *m, const char *qual) {
             fn = mir_add_func(m, "__wky_arg_at", u8s, 0);
             mir_add_local(m, fn, "idx", i32, 1, MIR_MODE_COPY, 0);
             fn->is_extern = 1;
+            fn->is_runtime_builtin = 1;
+            fn->assurance.has_explicit_effects = 1;
+            fn->assurance.effect_mask = WKY_EFF_PURE;
             /* The OS keeps argv storage alive for the process. */
             fn->has_explicit_from = 1;
         }

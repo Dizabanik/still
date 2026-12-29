@@ -126,6 +126,26 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
         return;
     }
     int parameters = function->data.func.type_param_count;
+    /* Infer any remaining generic parameters mentioned only in `where F: Fn(...) -> R` bounds. */
+    for (int pass = 0; pass < 4; ++pass) {
+        int inferred = 0;
+        for (TypeRequirement *req = function->data.func.requirements; req; req = req->next) {
+            if (!req->is_fn_bound) continue;
+            Type *actual = bindings[req->parameter];
+            if (!actual || actual->kind != TYPE_CALLBACK || !actual->name) continue;
+            if (actual->argument_count != req->fn_param_count) continue;
+            int before = 0;
+            for (int i = 0; i < parameters; ++i) if (bindings[i]) before++;
+            for (int k = 0; k < req->fn_param_count; ++k)
+                (void)infer_types(p, function, req->fn_params[k], actual->arguments[k], bindings);
+            if (req->fn_ret && actual->inner)
+                (void)infer_types(p, function, req->fn_ret, actual->inner, bindings);
+            int after = 0;
+            for (int i = 0; i < parameters; ++i) if (bindings[i]) after++;
+            if (after > before) inferred = 1;
+        }
+        if (!inferred) break;
+    }
     for (int i = 0; i < parameters; ++i)
         if (!bindings[i]) {
             parser_report_error_code(p, STILL_E_TYPE, "cannot infer generic parameter '%s'", function->data.func.type_params[i]);
@@ -133,12 +153,17 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
         }
 
     ASTNode *instance = NULL;
+    uint32_t erased_mask = 0u;
     for (int i = 0; i < p->function_instance_count; ++i) {
         ParserFunctionInstance *entry = &p->function_instances[i];
         if (entry->template != function) continue;
         int j = 0;
         while (j < parameters && wky_types_same(entry->arguments[j], bindings[j])) ++j;
-        if (j == parameters) { instance = entry->function; break; }
+        if (j == parameters) {
+            instance = entry->function;
+            erased_mask = entry->erased_fn_params_mask;
+            break;
+        }
     }
     if (!instance) {
         if (p->specialization_depth >= 64 || p->function_instance_count >= 4096) {
@@ -147,11 +172,46 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
         }
         ++p->specialization_depth;
         parser_validate_requirements(p, function->data.func.requirements, function->module_name);
-        if (!p->had_error && !parser_requirements_apply(p, function->data.func.requirements, bindings))
-            parser_report_error_code(p, STILL_E_TYPE, "type arguments for '%s' do not satisfy its interface constraints", name);
+        if (!p->had_error && !parser_requirements_apply_fn(p, function->data.func.requirements, bindings, function)) {
+            int has_fn = 0;
+            for (TypeRequirement *rq = function->data.func.requirements; rq; rq = rq->next)
+                if (rq->is_fn_bound) { has_fn = 1; break; }
+            parser_report_error_code(p, STILL_E_TYPE,
+                                     has_fn ? "type arguments for '%s' do not satisfy its Fn constraints"
+                                            : "type arguments for '%s' do not satisfy its interface constraints",
+                                     name);
+        }
         if (!p->had_error) instance = parser_instantiate_function(p, function, bindings);
+        if (instance && p->function_instance_count > 0)
+            erased_mask = p->function_instances[p->function_instance_count - 1].erased_fn_params_mask;
         --p->specialization_depth;
         if (p->had_error || !instance) return;
+    }
+    if (erased_mask) {
+        ASTNode *kept_head = NULL, **kept_tail = &kept_head;
+        ASTNode *pos = call->data.call.args;
+        int fi = 0;
+        for (ASTNode *formal = function->data.func.args; formal; formal = formal->next, ++fi) {
+            ASTNode *arg = NULL;
+            for (ASTNode *a = call->data.call.args; a; a = a->next)
+                if (a->has_arg_label && !strcmp(a->arg_label, formal->data.var_decl.name)) {
+                    arg = a;
+                    break;
+                }
+            if (!arg) {
+                while (pos && pos->has_arg_label) pos = pos->next;
+                arg = pos;
+                if (pos) pos = pos->next;
+            }
+            if (arg && (fi >= 32 || !(erased_mask & (1u << fi)))) {
+                ASTNode *ac = arena_alloc(p->arena, sizeof(*ac));
+                *ac = *arg;
+                ac->next = NULL;
+                *kept_tail = ac;
+                kept_tail = &ac->next;
+            }
+        }
+        call->data.call.args = kept_head;
     }
     callee->data.var_ref.name = instance->data.func.name;
     call->data_type = instance->data.func.ret_type;

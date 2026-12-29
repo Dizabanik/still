@@ -39,6 +39,44 @@ TypeRequirement *parser_type_requirements(Parser *p, char **parameters, int coun
         }
         do {
             if (p->cur.type == TOK_PLUS) parser_advance(p);
+            if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "Fn") &&
+                lexer_peek(p->lexer).type == TOK_LPAREN) {
+                parser_advance(p);
+                parser_advance(p);
+                TypeRequirement *requirement = arena_alloc(p->arena, sizeof(*requirement));
+                memset(requirement, 0, sizeof(*requirement));
+                requirement->interface_name = "Fn";
+                requirement->parameter = parameter;
+                requirement->is_fn_bound = 1;
+                while (!p->had_error && p->cur.type != TOK_RPAREN && p->cur.type != TOK_EOF) {
+                    if (requirement->fn_param_count == 16) {
+                        parser_report_error_code(p, STILL_E_ARITY, "Fn(...) bound supports up to 16 parameters");
+                        break;
+                    }
+                    int mode = 0;
+                    if (p->cur.type == TOK_MUT) { mode = 2; parser_advance(p); }
+                    else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "take")) { mode = 3; parser_advance(p); }
+                    Type *pt = parser_type(p);
+                    if (mode == 2 && (pt->kind == TYPE_SLICE || pt->kind == TYPE_REF) && !pt->origin_access)
+                        pt->origin_access = 2;
+                    requirement->fn_param_modes[requirement->fn_param_count] = mode;
+                    requirement->fn_params[requirement->fn_param_count++] = pt;
+                    if (p->cur.type == TOK_COMMA) parser_advance(p);
+                    else break;
+                }
+                parser_consume(p, TOK_RPAREN, "Expected ')' after Fn(...) parameter list");
+                if (p->cur.type == TOK_ARROW) {
+                    parser_advance(p);
+                    requirement->fn_ret = parser_type(p);
+                } else {
+                    Type *vt = arena_alloc(p->arena, sizeof(*vt));
+                    vt->kind = TYPE_VOID;
+                    requirement->fn_ret = vt;
+                }
+                requirement->next = requirements;
+                requirements = requirement;
+                continue;
+            }
             const char *interface = p->cur.text;
             parser_consume(p, TOK_IDENTIFIER, "Expected interface constraint");
             if (p->had_error) break;
@@ -47,7 +85,10 @@ TypeRequirement *parser_type_requirements(Parser *p, char **parameters, int coun
                 break;
             }
             TypeRequirement *requirement = arena_alloc(p->arena, sizeof(*requirement));
-            *requirement = (TypeRequirement){interface, parameter, requirements};
+            memset(requirement, 0, sizeof(*requirement));
+            requirement->interface_name = interface;
+            requirement->parameter = parameter;
+            requirement->next = requirements;
             requirements = requirement;
         } while (!p->had_error && p->cur.type == TOK_PLUS);
     } while (!p->had_error && p->cur.type == TOK_COMMA);
@@ -130,11 +171,33 @@ void parser_impl_contract(Parser *p, ASTNode *block) {
     p->checked_impls[p->checked_impl_count++] = block;
 }
 
-int parser_requirements_apply(Parser *p, TypeRequirement *requirements, Type **arguments) {
+int parser_requirements_apply_fn(Parser *p, TypeRequirement *requirements, Type **arguments, ASTNode *function) {
     for (TypeRequirement *required = requirements; required; required = required->next) {
+        if (required->is_fn_bound) {
+            Type *actual = arguments[required->parameter];
+            if (!actual || actual->kind != TYPE_CALLBACK || !actual->name) return 0;
+            if (actual->argument_count != required->fn_param_count) return 0;
+            int pc = function ? function->data.func.type_param_count : 0;
+            char **ps = function ? function->data.func.type_params : NULL;
+            Type *exp_ret = required->fn_ret
+                ? parser_clone_and_subst_type(p->arena, required->fn_ret, pc, ps, arguments, NULL, NULL)
+                : NULL;
+            Type *act_ret = actual->inner;
+            if (exp_ret && exp_ret->kind != TYPE_VOID) {
+                if (!act_ret || !wky_types_same(exp_ret, act_ret)) return 0;
+            } else if (act_ret && act_ret->kind != TYPE_VOID) {
+                return 0;
+            }
+            for (int k = 0; k < required->fn_param_count; ++k) {
+                Type *exp_p = parser_clone_and_subst_type(p->arena, required->fn_params[k], pc, ps, arguments, NULL, NULL);
+                if (actual->fn_param_modes[k] != required->fn_param_modes[k]) return 0;
+                if (!wky_types_same(exp_p, actual->arguments[k])) return 0;
+            }
+            continue;
+        }
         const char *interface = required->interface_name;
         Type *type = arguments[required->parameter];
-        if (type->kind != TYPE_STRUCT || !type->name) return 0;
+        if (!type || type->kind != TYPE_STRUCT || !type->name) return 0;
         parser_require_impls(p, type->name);
         int found = 0;
         for (int j = 0; j < p->checked_impl_count; ++j) {
@@ -148,6 +211,10 @@ int parser_requirements_apply(Parser *p, TypeRequirement *requirements, Type **a
         if (!found) return 0;
     }
     return 1;
+}
+
+int parser_requirements_apply(Parser *p, TypeRequirement *requirements, Type **arguments) {
+    return parser_requirements_apply_fn(p, requirements, arguments, NULL);
 }
 
 Type *parser_associated_type(Parser *p, Type *receiver, const char *member) {
@@ -233,6 +300,8 @@ static int matches_requirement(Parser *p, ParserInterface *interface, ASTNode *b
         (required->data.func.is_pure && !provided->data.func.is_pure) ||
         (required->data.func.is_noalloc && !provided->data.func.is_noalloc) ||
         (required->data.func.is_nocapture && !provided->data.func.is_nocapture)) return 0;
+    if (required->data.func.has_explicit_effects && provided->data.func.has_explicit_effects &&
+        (provided->data.func.effect_mask & ~required->data.func.effect_mask) != 0) return 0;
     ASTNode *argument = provided->data.func.args;
     for (ASTNode *expect = required->data.func.args; expect; expect = expect->next) {
         if (!argument) return 0;
@@ -530,9 +599,11 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
 }
 
 void parser_validate_requirements(Parser *p, TypeRequirement *requirements, const char *module) {
-    for (TypeRequirement *required = requirements; required; required = required->next)
+    for (TypeRequirement *required = requirements; required; required = required->next) {
+        if (required->is_fn_bound) continue;
         if (!interface_visible(find_interface(p, required->interface_name), module))
             parser_report_error_code(p, STILL_E_TYPE, "unknown or private interface constraint '%s'", required->interface_name);
+    }
 }
 
 void parser_validate_interfaces(Parser *p) {
@@ -603,12 +674,22 @@ void parser_validate_interfaces(Parser *p) {
             const char *name = required->data.func.name + strlen(interface->name) + 2;
             const char *qualified = parser_qualified_name(p, block->data.impl.struct_name, "__", name);
             int found = 0;
+            ASTNode *matched_method = NULL;
             for (ASTNode *method = block->data.impl.methods; method; method = method->next)
                 if (method->type == NODE_FUNC_DECL && !strcmp(method->data.func.name, qualified) &&
-                    matches_requirement(p, interface, block, required, method)) ++found;
-            if (found != 1)
+                    matches_requirement(p, interface, block, required, method)) {
+                    matched_method = method;
+                    ++found;
+                }
+            if (found != 1) {
                 parser_report_error_code(p, STILL_E_TYPE, "impl of '%s' requires one matching method '%s'",
                     interface->name, name);
+            } else if (required->data.func.has_explicit_effects && matched_method) {
+                if (!matched_method->data.func.has_explicit_effects) {
+                    matched_method->data.func.has_explicit_effects = 1;
+                    matched_method->data.func.effect_mask = required->data.func.effect_mask;
+                }
+            }
         }
     }
 }

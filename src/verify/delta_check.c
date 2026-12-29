@@ -216,12 +216,20 @@ static void check_assurance_diff(const MirModule *old_m, const MirFunc *old_f,
     if (oa->is_fallible_alloc && !na->is_fallible_alloc) ADD_ISSUE("dropped @fallible_alloc; ");
     if (oa->is_strong_fault_rollback && !na->is_strong_fault_rollback) ADD_ISSUE("dropped @strong_fault_rollback; ");
     if (oa->is_pure && !na->is_pure) ADD_ISSUE("dropped @effects(pure); ");
-    if ((na->effect_mask & ~oa->effect_mask) != 0)
-        ADD_ISSUE("widened @effects (0x%x -> 0x%x); ", oa->effect_mask, na->effect_mask);
+    if ((na->effect_mask & ~oa->effect_mask) != 0) {
+        char os[160], ns[160];
+        mir_effect_mask_format(oa->effect_mask, os, sizeof(os));
+        mir_effect_mask_format(na->effect_mask, ns, sizeof(ns));
+        ADD_ISSUE("widened @effects (%s -> %s); ", os, ns);
+    }
     uint32_t oeff = mir_func_effect_mask(old_m, old_f);
     uint32_t neff = mir_func_effect_mask(new_m, new_f);
-    if ((neff & ~oeff) != 0)
-        ADD_ISSUE("widened transitive @effects (0x%x -> 0x%x); ", oeff, neff);
+    if ((neff & ~oeff) != 0) {
+        char os[160], ns[160];
+        mir_effect_mask_format(oeff, os, sizeof(os));
+        mir_effect_mask_format(neff, ns, sizeof(ns));
+        ADD_ISSUE("widened transitive @effects (%s -> %s); ", os, ns);
+    }
     if (!oa->is_draft && na->is_draft) ADD_ISSUE("added @draft; ");
     if (!oa->is_abort_on_oom && na->is_abort_on_oom) ADD_ISSUE("added @abort_on_oom; ");
     if (oa->is_secret && !na->is_secret) ADD_ISSUE("dropped @secret; ");
@@ -748,6 +756,82 @@ static WkyDeltaStatus check_generic_domain(Arena *arena, const MirModule *mod,
     return status;
 }
 
+static int type_references_enum(const MirModule *m, const MirType *t, const char *ename, uint32_t depth) {
+    if (!t || !ename || depth > 32) return 0;
+    if (t->kind == MIR_TY_ENUM && t->name && !strcmp(t->name, ename)) return 1;
+    if (type_references_enum(m, t->inner, ename, depth + 1)) return 1;
+    if (type_references_enum(m, t->error, ename, depth + 1)) return 1;
+    if (type_references_enum(m, t->cb_ret, ename, depth + 1)) return 1;
+    for (uint32_t i = 0; i < t->cb_param_count; ++i)
+        if (type_references_enum(m, t->cb_params[i].type, ename, depth + 1)) return 1;
+    if (t->kind == MIR_TY_STRUCT && t->name && m) {
+        const MirStruct *s = mir_find_struct(m, t->name);
+        for (uint32_t i = 0; s && i < s->field_count; ++i)
+            if (type_references_enum(m, s->fields[i].type, ename, depth + 1)) return 1;
+    }
+    return 0;
+}
+
+static int enum_is_public_api(const MirModule *m, const MirEnum *e) {
+    if (!m || !e || !e->name) return 0;
+    if (e->is_pub) return 1;
+    for (const MirFunc *f = m->funcs; f; f = f->next) {
+        if (!f->is_pub && !f->assurance.is_boundary) continue;
+        if (type_references_enum(m, f->ret_type, e->name, 0)) return 1;
+        for (uint32_t i = 0; i < f->param_count; ++i)
+            if (type_references_enum(m, f->params[i].type, e->name, 0)) return 1;
+    }
+    return 0;
+}
+
+static WkyDeltaStatus check_public_enums(const char *anchor_label,
+                                         const MirModule *anchor_mod,
+                                         const MirModule *new_mod,
+                                         char *err_buf, size_t err_cap) {
+    for (const MirEnum *oe = anchor_mod->enums; oe; oe = oe->next) {
+        if (!enum_is_public_api(anchor_mod, oe)) continue;
+        const MirEnum *ne = mir_find_enum(new_mod, oe->name);
+        if (!ne) {
+            snprintf(err_buf, err_cap, "[%s] public enum '%s' was removed", anchor_label, oe->name);
+            return WKY_DELTA_REJECTED;
+        }
+        for (uint32_t i = 0; i < oe->variant_count; ++i) {
+            const MirEnumVariant *ov = &oe->variants[i];
+            const MirEnumVariant *nv = mir_find_enum_variant(ne, ov->name);
+            if (!nv) {
+                snprintf(err_buf, err_cap,
+                         "[%s] public enum '%s' removed or renamed variant '%s'",
+                         anchor_label, oe->name, ov->name);
+                return WKY_DELTA_REJECTED;
+            }
+            if (nv->tag != ov->tag || nv->payload_count != ov->payload_count ||
+                nv->is_from != ov->is_from) {
+                snprintf(err_buf, err_cap,
+                         "[%s] public enum '%s' changed variant '%s' layout",
+                         anchor_label, oe->name, ov->name);
+                return WKY_DELTA_REJECTED;
+            }
+            for (uint32_t j = 0; j < ov->payload_count; ++j) {
+                if (!mir_types_equal(ov->payload_types[j], nv->payload_types[j])) {
+                    snprintf(err_buf, err_cap,
+                             "[%s] public enum '%s' changed payload type of variant '%s'",
+                             anchor_label, oe->name, ov->name);
+                    return WKY_DELTA_REJECTED;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < ne->variant_count; ++i) {
+            if (!mir_find_enum_variant(oe, ne->variants[i].name)) {
+                snprintf(err_buf, err_cap,
+                         "[%s] public enum '%s' added variant '%s', breaking callers' exhaustive match",
+                         anchor_label, oe->name, ne->variants[i].name);
+                return WKY_DELTA_REJECTED;
+            }
+        }
+    }
+    return WKY_DELTA_OK;
+}
+
 WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        const char *anchor_label,
                                        const MirModule *anchor_mod,
@@ -755,6 +839,8 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                                        const WkyDeltaSpec *delta,
                                        FILE *card_out,
                                        char *err_buf, size_t err_cap) {
+    WkyDeltaStatus est = check_public_enums(anchor_label, anchor_mod, new_mod, err_buf, err_cap);
+    if (est != WKY_DELTA_OK) return est;
     int matched_instance_delta = 0;
     for (const MirGenericFunction *old = anchor_mod->generic_functions; old; old = old->next) {
         if (!old->is_pub || !old->value_parameters || old->is_library) continue;

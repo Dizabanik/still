@@ -530,7 +530,7 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             }
             if (val != MIR_NO_LOCAL && ctx->fn->locals[val].type &&
                 ctx->fn->locals[val].type->kind == MIR_TY_CALLBACK &&
-                !mir_types_equal(decl_ty, ctx->fn->locals[val].type)) {
+                !mir_callback_sig_equal(decl_ty, ctx->fn->locals[val].type)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                        "callback values require matching signatures");
             }

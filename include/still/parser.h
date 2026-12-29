@@ -26,6 +26,7 @@ typedef struct {
     ASTNode *template;
     ASTNode *function;
     Type **arguments;
+    uint32_t erased_fn_params_mask;
 } ParserFunctionInstance;
 typedef struct { char *name; EnumVariant *variants; int variant_count; ASTNode *node; } ParserEnum;
 typedef struct {

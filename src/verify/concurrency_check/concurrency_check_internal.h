@@ -23,6 +23,7 @@ typedef struct {
     int has_any_lock;
     int has_global_lock;
     int has_wait_op; /* channel send/recv, task scope/spawn/join, atomic_wait (forbidden under lock & in @total) */
+    int has_blocking; /* blocking op forbidden while holding any lock (excludes ordered mutex lock acquisition) */
     int has_alloc;
     int has_syscall;
     int has_indirect_call;

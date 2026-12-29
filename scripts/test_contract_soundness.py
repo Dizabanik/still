@@ -1354,7 +1354,7 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
     r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
     assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
     mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
-    assert "#define WKY_MIR_CHECKER_VERSION 32u" in mir_h
+    assert "#define WKY_MIR_CHECKER_VERSION 33u" in mir_h
 
     # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
     for op in ("min", "max"):

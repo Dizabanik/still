@@ -108,6 +108,8 @@ ASTNode *parse_program(Parser *p) {
 		} else if (p->cur.type == TOK_EXTERN) {
 		parse_extern_decl:;
 			int ext_no_abort = 0, ext_total = 0, ext_noalloc = 0, ext_fallible_alloc = 0;
+			int ext_has_effects = 0;
+			unsigned ext_effect_mask = 0;
 			unsigned long long ext_max_depth = 0;
 			char *ext_req = NULL, *ext_ens = NULL, *ext_ens_ok = NULL, *ext_ens_err = NULL;
 			int ext_in_attr_list = 0;
@@ -116,7 +118,19 @@ ASTNode *parse_program(Parser *p) {
 				else if (!strcmp(p->cur.text, "total")) { ext_total = 1; parser_advance(p); }
 				else if (!strcmp(p->cur.text, "noalloc")) { ext_noalloc = 1; parser_advance(p); }
 				else if (!strcmp(p->cur.text, "fallible_alloc")) { ext_fallible_alloc = 1; parser_advance(p); }
-				else if (!strcmp(p->cur.text, "requires")) {
+				else if (!strcmp(p->cur.text, "effects")) {
+					parser_advance(p);
+					char *raw = parser_capture_attr_expr(p);
+					const char *bad = NULL; size_t bad_len = 0;
+					unsigned m = parser_parse_effects_mask_ex(raw, &bad, &bad_len);
+					if (bad) {
+						parser_report_error_code(p, STILL_E_TYPE,
+							"unknown effect '%.*s' in `@effects(...)`", (int)bad_len, bad);
+						break;
+					}
+					ext_has_effects = 1;
+					ext_effect_mask = m;
+				} else if (!strcmp(p->cur.text, "requires")) {
 					parser_advance(p); ext_req = parser_capture_attr_expr(p);
 				} else if (!strcmp(p->cur.text, "ensures")) {
 					parser_advance(p); ext_ens = parser_capture_attr_expr(p);
@@ -263,6 +277,8 @@ ASTNode *parse_program(Parser *p) {
 			node->data.extern_fn.is_total = ext_total;
 			node->data.extern_fn.is_noalloc = ext_noalloc;
 			node->data.extern_fn.is_fallible_alloc = ext_fallible_alloc;
+			node->data.extern_fn.has_explicit_effects = ext_has_effects;
+			node->data.extern_fn.effect_mask = ext_effect_mask;
 			node->data.extern_fn.max_depth = ext_max_depth;
 			node->data.extern_fn.requires_expr = ext_req;
 			node->data.extern_fn.ensures_expr = ext_ens;

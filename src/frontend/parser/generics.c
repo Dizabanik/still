@@ -34,14 +34,17 @@ static char *type_key(Arena *arena, Type *type) {
     char *key = arena_alloc(arena, size);
     int borrow = (type->kind == TYPE_PTR || type->kind == TYPE_AMP) && type->borrowed;
     int access = (type->kind == TYPE_REF || type->kind == TYPE_SLICE || type->kind == TYPE_STRIDE) ? type->origin_access : 0;
-    char *tail = key + sprintf(key,"%d_%d_%d_%d_%d_%llu_%zu_%s_%ld_%zu_%s_%zu_%s_%s",
+    char *tail = key + sprintf(key,"%d_%d_%d_%d_%d_%d_%u_%llu_%zu_%s_%ld_%zu_%s_%zu_%s_%s",
                                type->kind, borrow, access, !!type->is_secret,
+                               !!type->has_effect_bound, type->effect_bound,
                                !!type->is_const_param, (unsigned long long)type->const_val,
                                strlen(name), name, type->array_len,
                                strlen(value_key), value_key,
                                strlen(inner), inner, error);
     for (int i = 0; i < type->argument_count; ++i)
-        tail += sprintf(tail,"_t%zu_%s",strlen(arguments[i]),arguments[i]);
+        tail += sprintf(tail,"_t%d_%zu_%s",
+                        type->kind == TYPE_CALLBACK ? type->fn_param_modes[i] : 0,
+                        strlen(arguments[i]),arguments[i]);
     return key;
 }
 

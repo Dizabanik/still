@@ -133,7 +133,7 @@ char *parser_capture_attr_expr(Parser *p) {
 	return out;
 }
 
-static unsigned parse_effects_mask_ex(const char *raw, const char **bad_tok_out, size_t *bad_len_out) {
+unsigned parser_parse_effects_mask_ex(const char *raw, const char **bad_tok_out, size_t *bad_len_out) {
 	unsigned mask = 0;
 	if (bad_tok_out) *bad_tok_out = NULL;
 	if (bad_len_out) *bad_len_out = 0;
@@ -145,18 +145,23 @@ static unsigned parse_effects_mask_ex(const char *raw, const char **bad_tok_out,
 		const char *start = s;
 		while (*s && *s != ' ' && *s != '\t' && *s != ',') s++;
 		size_t n = (size_t)(s - start);
-		if (n == 4 && !strncmp(start, "pure", 4)) mask |= 0u;
+		if (n == 4 && !strncmp(start, "none", 4)) mask |= 0u;
+		else if (n == 4 && !strncmp(start, "pure", 4)) mask |= 0u;
 		else if (n == 5 && !strncmp(start, "alloc", 5)) mask |= 1u << 0;
 		else if (n == 6 && !strncmp(start, "stdout", 6)) mask |= 1u << 1;
 		else if (n == 6 && !strncmp(start, "stderr", 6)) mask |= 1u << 2;
 		else if (n == 2 && !strncmp(start, "fs", 2)) mask |= 1u << 3;
 		else if (n == 3 && !strncmp(start, "net", 3)) mask |= 1u << 4;
+		else if (n == 2 && !strncmp(start, "io", 2))
+			mask |= (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
 		else if (n == 5 && !strncmp(start, "clock", 5)) mask |= 1u << 5;
 		else if (n == 7 && !strncmp(start, "metrics", 7)) mask |= 1u << 6;
 		else if (n == 3 && !strncmp(start, "ffi", 3)) mask |= 1u << 7;
 		else if ((n == 4 && !strncmp(start, "sync", 4)) ||
 		         (n == 11 && !strncmp(start, "concurrency", 11))) mask |= 1u << 8;
 		else if (n == 7 && !strncmp(start, "syscall", 7)) mask |= 1u << 9;
+		else if (n == 8 && !strncmp(start, "blocking", 8)) mask |= 1u << 10;
+		else if (n == 6 && !strncmp(start, "global", 6)) mask |= 1u << 11;
 		else if (bad_tok_out && !*bad_tok_out) {
 			*bad_tok_out = start;
 			if (bad_len_out) *bad_len_out = n;
@@ -488,7 +493,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			char *raw = parser_capture_attr_expr(p);
 			const char *bad = NULL;
 			size_t bad_len = 0;
-			unsigned m = parse_effects_mask_ex(raw, &bad, &bad_len);
+			unsigned m = parser_parse_effects_mask_ex(raw, &bad, &bad_len);
 			if (bad) {
 				parser_report_error_code(p, STILL_E_TYPE,
 					"unknown effect '%.*s' in `@effects(...)`", (int)bad_len, bad);
@@ -709,7 +714,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 				   lexer_peek(p->lexer).type == TOK_COLON && !parser_peek_projection(p)) {
 			parser_report_declaration_style_error(p);
 			return;
-		} else if (parser_is_type_token(p->cur.type) || p->cur.type == TOK_LPAREN) {
+		} else if (parser_is_type_token(p->cur.type) || p->cur.type == TOK_LPAREN ||
+		           (p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text, "effects"))) {
 			arg_type = parser_type(p);
 			arg_name = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Arg name");
@@ -848,7 +854,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			char *raw = parser_capture_bare_clause(p, 0, is_fn_clause_kw);
 			if (raw) {
 				const char *bad = NULL; size_t bad_len = 0;
-				unsigned m = parse_effects_mask_ex(raw, &bad, &bad_len);
+				unsigned m = parser_parse_effects_mask_ex(raw, &bad, &bad_len);
 				if (bad) {
 					parser_report_error_code(p, STILL_E_TYPE,
 						"unknown effect '%.*s' in `uses` clause", (int)bad_len, bad);

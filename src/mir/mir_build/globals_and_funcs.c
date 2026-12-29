@@ -618,8 +618,25 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             vars[vi].name = ev->name;
             vars[vi].tag = ev->tag;
             vars[vi].payload_count = ev->payload_count > 0 ? (uint32_t)ev->payload_count : 0;
+            vars[vi].is_from = ev->is_from;
             for (uint32_t pi = 0; pi < vars[vi].payload_count && pi < 16; ++pi)
                 vars[vi].payload_types[pi] = lower_type_bm(&bm, ev->payload_types[pi], resolve_src_line(n->line), n->data.enum_decl.name);
+            if (vars[vi].is_from) {
+                if (vars[vi].payload_count != 1) {
+                    mir_record_build_error(m, MIR_ERR_STRUCTURAL, resolve_src_line(n->line),
+                                           n->data.enum_decl.name,
+                                           "@from enum variant must have exactly one payload field");
+                } else {
+                    for (uint32_t pj = 0; pj < vi; ++pj) {
+                        if (vars[pj].is_from && vars[pj].payload_count == 1 &&
+                            mir_types_equal(vars[pj].payload_types[0], vars[vi].payload_types[0])) {
+                            mir_record_build_error(m, MIR_ERR_STRUCTURAL, resolve_src_line(n->line),
+                                                   n->data.enum_decl.name,
+                                                   "duplicate @from variant for the same source type in enum");
+                        }
+                    }
+                }
+            }
         }
         mir_add_enum(m, n->data.enum_decl.name, vars, vc, n->is_pub, resolve_src_line(n->line));
     }
@@ -740,7 +757,12 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                 fn->ensures_err_expr = arena_strdup(arena, n->data.extern_fn.ensures_err_expr);
             fn->assurance.has_unverified_ffi = 1;
             fn->assurance.is_trusted_extern = n->data.extern_fn.is_trusted;
-            fn->assurance.effect_mask |= WKY_EFF_FFI;
+            if (n->data.extern_fn.has_explicit_effects) {
+                fn->assurance.has_explicit_effects = 1;
+                fn->assurance.effect_mask = n->data.extern_fn.effect_mask;
+            } else {
+                fn->assurance.effect_mask = WKY_EFF_ALL;
+            }
             for (ASTNode *arg = n->data.extern_fn.args; arg; arg = arg->next) {
                 MirType *pt = lower_type_bm(&bm, arg->data_type, resolve_src_line(arg->line), fn->name);
                 MirAccessMode mode = param_access_mode(m, arg, pt);

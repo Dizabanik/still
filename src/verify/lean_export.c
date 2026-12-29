@@ -88,6 +88,16 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
         emit_lean_val(f, n->rhs);
         fputc(')', f);
         break;
+    case DX_CAST:
+        if (n->sort.kind == DX_SORT_BV && n->lhs && n->lhs->sort.kind == DX_SORT_BV) {
+            fprintf(f, "(BitVec.%s %u ",
+                    n->lhs->sort.is_signed ? "signExtend" : "zeroExtend", n->sort.width);
+            emit_lean_val(f, n->lhs);
+            fputc(')', f);
+        } else {
+            emit_lean_val(f, n->lhs);
+        }
+        break;
     case DX_UNOP:
         if (n->op == DOP_NOT) { fputs("(!", f); emit_lean_val(f, n->lhs); fputc(')', f); }
         else if (n->op == DOP_BNOT) { fputs("(~~~", f); emit_lean_val(f, n->lhs); fputc(')', f); }
@@ -298,6 +308,7 @@ static int lean_dx_all_bound(const DxNode *n, const DxVar *vars, uint32_t vc, co
         }
         if (bad_out) *bad_out = n->name ? n->name : "?";
         return 0;
+    case DX_CAST:
     case DX_UNOP:
         return lean_dx_all_bound(n->lhs, vars, vc, bad_out);
     case DX_FIELD:

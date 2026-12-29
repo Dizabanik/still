@@ -741,6 +741,14 @@ ASTNode *parser_for_statement(Parser *p) {
 
 				Type *idx_type = start->data_type ? start->data_type
 								: (end && end->data_type ? end->data_type : NULL);
+				if (start->type == NODE_LITERAL && start->data.literal.i64_val >= 0 &&
+				    end && end->data_type &&
+				    (end->data_type->kind == TYPE_I64 || end->data_type->kind == TYPE_U64 ||
+				     end->data_type->kind == TYPE_I128 || end->data_type->kind == TYPE_U128) &&
+				    (!idx_type || (idx_type->kind != TYPE_U64 && idx_type->kind != TYPE_I64 &&
+				                   idx_type->kind != TYPE_I128 && idx_type->kind != TYPE_U128))) {
+					idx_type = end->data_type;
+				}
 				if (!idx_type) {
 					idx_type = arena_alloc(p->arena, sizeof(Type));
 					idx_type->kind = TYPE_I64;

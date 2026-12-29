@@ -259,10 +259,47 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			n->data.send.value = parser_expr(p);
 			return n;
 		}
+		if (p->cur.type == TOK_ELSE) {
+			Token nxt = lexer_peek(p->lexer);
+			if (nxt.type == TOK_LPAREN || nxt.type == TOK_LBRACE)
+				tok_prec = 1;
+		}
 		if (p->cur.type == TOK_QUESTION)
 			tok_prec = 1; // ternary: lowest, checked below
 		if (tok_prec < expr_prec)
 			return lhs;
+		if (p->cur.type == TOK_ELSE) {
+			Token else_tok = p->cur;
+			parser_advance(p);
+			char *bind_name = NULL;
+			int has_binding = 0;
+			if (p->cur.type == TOK_LPAREN) {
+				parser_advance(p);
+				bind_name = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected error binding name inside else (...)");
+				parser_consume(p, TOK_RPAREN, "Expected ')' after else binding name");
+				has_binding = 1;
+			}
+			if (p->cur.type != TOK_LBRACE) {
+				parser_report_error(p, "Expected '{' for else block");
+				return lhs;
+			}
+			ASTNode *else_body = parser_block(p);
+			ASTNode *eu = arena_alloc(p->arena, sizeof(ASTNode));
+			eu->type = NODE_ELSE_UNWRAP;
+			eu->line = else_tok.line;
+			eu->column = (int)else_tok.posA;
+			eu->span_length = (int)else_tok.len;
+			eu->data.else_unwrap.expr = lhs;
+			eu->data.else_unwrap.bind_name = bind_name;
+			eu->data.else_unwrap.has_binding = has_binding;
+			eu->data.else_unwrap.else_body = else_body;
+			Type *lt = parser_deduce_node_type(p, lhs);
+			if (lt && (lt->kind == TYPE_RESULT || lt->kind == TYPE_OPTION))
+				eu->data_type = lt->inner;
+			lhs = eu;
+			continue;
+		}
 		// Ternary: lowest precedence, right-associative. `a ? b : c ? d
 		// : e` parses as `a ? b : (c ? d : e)` -- the else branch is
 		// itself parsed as a full expression.

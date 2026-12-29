@@ -856,20 +856,28 @@ int mir_types_equal(const MirType *a, const MirType *b) {
     case MIR_TY_FAULT:
         return a->name && b->name && !strcmp(a->name, b->name);
     case MIR_TY_CALLBACK:
-        if (a->cb_param_count != b->cb_param_count ||
-            a->cb_ret_from_count != b->cb_ret_from_count ||
-            !mir_types_equal(a->cb_ret, b->cb_ret)) return 0;
-        for (uint32_t i = 0; i < a->cb_param_count; ++i) {
-            if (a->cb_params[i].mode != b->cb_params[i].mode ||
-                !mir_types_equal(a->cb_params[i].type, b->cb_params[i].type)) return 0;
-        }
-        for (uint32_t i = 0; i < a->cb_ret_from_count; ++i) {
-            if (a->cb_ret_from[i] != b->cb_ret_from[i]) return 0;
-        }
+        if (!mir_callback_sig_equal(a, b)) return 0;
+        if (a->has_effect_bound != b->has_effect_bound ||
+            (a->has_effect_bound && a->effect_bound != b->effect_bound)) return 0;
         return 1;
     default:
         return 1;
     }
+}
+
+int mir_callback_sig_equal(const MirType *a, const MirType *b) {
+    if (!a || !b || a->kind != MIR_TY_CALLBACK || b->kind != MIR_TY_CALLBACK) return 0;
+    if (a->cb_param_count != b->cb_param_count ||
+        a->cb_ret_from_count != b->cb_ret_from_count ||
+        !mir_types_equal(a->cb_ret, b->cb_ret)) return 0;
+    for (uint32_t i = 0; i < a->cb_param_count; ++i) {
+        if (a->cb_params[i].mode != b->cb_params[i].mode ||
+            !mir_types_equal(a->cb_params[i].type, b->cb_params[i].type)) return 0;
+    }
+    for (uint32_t i = 0; i < a->cb_ret_from_count; ++i) {
+        if (a->cb_ret_from[i] != b->cb_ret_from[i]) return 0;
+    }
+    return 1;
 }
 
 const char *mir_type_kind_name(MirTypeKind kind) {
@@ -1223,4 +1231,41 @@ int mir_has_incomplete_generic_coverage(const MirModule *module) {
     for (const MirGenericFunction *generic = module->generic_functions; generic; generic = generic->next)
         if (!generic->proved_all) return 1;
     return 0;
+}
+
+void mir_effect_mask_format(uint32_t mask, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (mask == 0) {
+        snprintf(buf, cap, "none");
+        return;
+    }
+    if ((mask & WKY_EFF_ALL) == WKY_EFF_ALL) {
+        snprintf(buf, cap, "all");
+        return;
+    }
+    static const struct { uint32_t bit; const char *name; } kEff[] = {
+        { WKY_EFF_ALLOC,    "alloc" },
+        { WKY_EFF_STDOUT,   "stdout" },
+        { WKY_EFF_STDERR,   "stderr" },
+        { WKY_EFF_FS,       "fs" },
+        { WKY_EFF_NET,      "net" },
+        { WKY_EFF_CLOCK,    "clock" },
+        { WKY_EFF_METRICS,  "metrics" },
+        { WKY_EFF_FFI,      "ffi" },
+        { WKY_EFF_SYNC,     "sync" },
+        { WKY_EFF_SYSCALL,  "syscall" },
+        { WKY_EFF_BLOCKING, "blocking" },
+        { WKY_EFF_GLOBAL,   "global" }
+    };
+    size_t pos = 0;
+    buf[0] = '\0';
+    for (size_t i = 0; i < sizeof(kEff) / sizeof(kEff[0]); ++i) {
+        if ((mask & kEff[i].bit) == 0) continue;
+        if (pos > 0 && pos + 2 < cap) {
+            pos += (size_t)snprintf(buf + pos, cap - pos, ", ");
+        }
+        if (pos + 1 < cap) {
+            pos += (size_t)snprintf(buf + pos, cap - pos, "%s", kEff[i].name);
+        }
+    }
 }

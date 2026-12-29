@@ -44,6 +44,52 @@ static uint32_t lower_mixed_sign_cmp(BuildCtx *ctx, MirSubOp cmp, uint32_t lhs,
     return dst;
 }
 
+static int ast_definitely_diverges(const ASTNode *s) {
+    if (!s) return 0;
+    switch (s->type) {
+    case NODE_RETURN:
+    case NODE_BREAK:
+    case NODE_CONTINUE:
+        return 1;
+    case NODE_BLOCK:
+        for (const ASTNode *st = s->data.block.stmts; st; st = st->next)
+            if (ast_definitely_diverges(st)) return 1;
+        return 0;
+    case NODE_IF:
+        return s->data.if_stmt.else_block &&
+               ast_definitely_diverges(s->data.if_stmt.then_block) &&
+               ast_definitely_diverges(s->data.if_stmt.else_block);
+    case NODE_MATCH:
+        if (!s->data.match_stmt.arms) return 0;
+        for (const ASTNode *a = s->data.match_stmt.arms; a; a = a->next)
+            if (!ast_definitely_diverges(a->data.match_arm.body)) return 0;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int find_from_variant(const MirModule *m, const MirType *enum_ty, const MirType *src_ty,
+                             const MirEnum **enum_out, uint32_t *vidx_out, int *ambig_out) {
+    *enum_out = NULL;
+    *vidx_out = 0;
+    *ambig_out = 0;
+    if (!m || !enum_ty || enum_ty->kind != MIR_TY_ENUM || !enum_ty->name || !src_ty) return 0;
+    const MirEnum *e = mir_find_enum(m, enum_ty->name);
+    if (!e) return 0;
+    int found = 0;
+    for (uint32_t i = 0; i < e->variant_count; ++i) {
+        if (!e->variants[i].is_from || e->variants[i].payload_count != 1) continue;
+        if (mir_types_equal(e->variants[i].payload_types[0], src_ty)) {
+            if (found) { *ambig_out = 1; return 0; }
+            *enum_out = e;
+            *vidx_out = i;
+            found = 1;
+        }
+    }
+    return found;
+}
+
 static int sequence_type(const MirType *type) {
     return type && (type->kind == MIR_TY_VIEW_SLICE || type->kind == MIR_TY_ARRAY ||
                     type->kind == MIR_TY_STRIDE);
@@ -1790,6 +1836,124 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, in);
         return dst;
     }
+    case NODE_ELSE_UNWRAP: {
+        uint32_t v = lower_expr(ctx, n->data.else_unwrap.expr);
+        if (v == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+        MirType *vt = ctx->fn->locals[v].type;
+        if (!vt || (vt->kind != MIR_TY_RESULT && vt->kind != MIR_TY_OPTION)) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "`else` expects a result<T, E> or option<T> expression");
+            return MIR_NO_LOCAL;
+        }
+        if (vt->kind == MIR_TY_OPTION && n->data.else_unwrap.has_binding) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "`else (e)` cannot bind an error value for option<T>; use `else { ... }`");
+            return MIR_NO_LOCAL;
+        }
+        if (!ctx->fn->locals[v].is_temp && mir_type_has_heap_drop(ctx->mod, vt)) {
+            mir_record_build_error(ctx->mod, MIR_ERR_OWNERSHIP, line, ctx->fn->name,
+                                   "use move(...) to unwrap an owning result or option");
+            return MIR_NO_LOCAL;
+        }
+        MirType *ok_ty = vt->inner ? vt->inner : mir_type_prim(ctx->mod, MIR_TY_VOID);
+        uint32_t tag_l = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_ENUM_TAG, .line = line, .dst_local = tag_l,
+            .has_src_path = 1, .src_path = mir_path_local(v)
+        });
+        uint32_t zero = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_I64), line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_CONST_INT, .line = line, .dst_local = zero, .int_imm = 0
+        });
+        uint32_t is_err = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_CMP, .sub_op = MIR_CMP_EQ, .line = line, .dst_local = is_err,
+            .has_src_path = 1, .src_path = mir_path_local(tag_l),
+            .has_src2_path = 1, .src2_path = mir_path_local(zero)
+        });
+        uint32_t err_bb = mir_add_block(ctx->mod, ctx->fn, "else_err");
+        uint32_t ok_bb = mir_add_block(ctx->mod, ctx->fn, "else_ok");
+        ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+            .kind = MIR_TERM_COND_BR, .line = line, .cond_local = is_err,
+            .target = err_bb, .else_target = ok_bb
+        };
+        ctx->cur_bb = err_bb;
+        LocalBind *saved_b = ctx->binds;
+        ErrDeferEntry *saved_ed = ctx->errdefers;
+        DeferEntry *saved_d = ctx->defers;
+        HookGuardEntry *saved_hg = ctx->hook_guards;
+        ctx->scope_depth++;
+        if (n->data.else_unwrap.has_binding && vt->kind == MIR_TY_RESULT &&
+            vt->error && vt->error->kind != MIR_TY_VOID) {
+            uint32_t el = mir_add_local(ctx->mod, ctx->fn, n->data.else_unwrap.bind_name,
+                                        vt->error, 0, MIR_MODE_COPY, (int)line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_ENUM_PAYLOAD, .line = line, .dst_local = el,
+                .variant_index = 0, .field_index = 0,
+                .has_src_path = 1, .src_path = mir_path_local(v)
+            });
+            if (mir_type_has_heap_drop(ctx->mod, vt)) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_INTRINSIC, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "__wky_forget",
+                    .has_src_path = 1, .src_path = mir_path_local(v)
+                });
+            }
+            bind_local(ctx, n->data.else_unwrap.bind_name, el);
+        }
+        ASTNode *eb = n->data.else_unwrap.else_body;
+        if (eb && eb->type == NODE_BLOCK) {
+            for (ASTNode *s = eb->data.block.stmts; s; s = s->next) {
+                lower_stmt(ctx, s);
+                if (ctx->fn->blocks[ctx->cur_bb].term.kind != MIR_TERM_NONE) break;
+            }
+        } else {
+            lower_stmt(ctx, eb);
+        }
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            if (ast_definitely_diverges(eb)) {
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                    .kind = MIR_TERM_UNREACHABLE, .line = line
+                };
+            } else {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "`else` block must diverge (return, break, or continue)");
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                    .kind = MIR_TERM_UNREACHABLE, .line = line
+                };
+            }
+        }
+        ctx->scope_depth--;
+        ctx->binds = saved_b;
+        ctx->errdefers = saved_ed;
+        ctx->defers = saved_d;
+        ctx->hook_guards = saved_hg;
+        ctx->cur_bb = ok_bb;
+        if (ok_ty->kind == MIR_TY_VOID) {
+            if (mir_type_has_heap_drop(ctx->mod, vt)) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_INTRINSIC, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "__wky_forget",
+                    .has_src_path = 1, .src_path = mir_path_local(v)
+                });
+            }
+            return MIR_NO_LOCAL;
+        }
+        uint32_t dst = new_temp(ctx, ok_ty, line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_ENUM_PAYLOAD, .line = line, .dst_local = dst,
+            .variant_index = 1, .field_index = 0,
+            .has_src_path = 1, .src_path = mir_path_local(v)
+        });
+        if (mir_type_has_heap_drop(ctx->mod, vt)) {
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_INTRINSIC, .line = line, .dst_local = MIR_NO_LOCAL,
+                .callee_name = "__wky_forget",
+                .has_src_path = 1, .src_path = mir_path_local(v)
+            });
+        }
+        return dst;
+    }
     case NODE_TERNARY: {
         uint32_t simd_sel = MIR_NO_LOCAL;
         if (simd_try_lower_ternary(ctx, n, line, &simd_sel)) return simd_sel;
@@ -1826,10 +1990,18 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             MirType *tt = ctx->fn->locals[dst].type;
             MirType *et = (ev < ctx->fn->local_count) ? ctx->fn->locals[ev].type : NULL;
             if (tt && et && tt->kind == MIR_TY_CALLBACK && et->kind == MIR_TY_CALLBACK &&
-                !mir_types_equal(tt, et)) {
+                !mir_callback_sig_equal(tt, et)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                        "callback branches require matching signatures");
                 return MIR_NO_LOCAL;
+            }
+            if (tt && et && tt->kind == MIR_TY_CALLBACK && et->kind == MIR_TY_CALLBACK) {
+                if (!tt->has_effect_bound || !et->has_effect_bound) {
+                    ctx->fn->locals[dst].type->has_effect_bound = 0;
+                    ctx->fn->locals[dst].type->effect_bound = 0;
+                } else {
+                    ctx->fn->locals[dst].type->effect_bound = tt->effect_bound | et->effect_bound;
+                }
             }
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
@@ -3164,11 +3336,32 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 return MIR_NO_LOCAL;
             }
             MirType *ret_ty = ctx->fn->ret_type;
-            if (!ret_ty || ret_ty->kind != vt->kind ||
-                (vt->kind == MIR_TY_RESULT && !mir_types_equal(ret_ty->error, vt->error))) {
+            const MirEnum *from_enum = NULL;
+            uint32_t from_vidx = 0;
+            int need_from = 0;
+            if (!ret_ty || ret_ty->kind != vt->kind) {
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                        "try propagation requires a matching fallible return type");
                 return MIR_NO_LOCAL;
+            }
+            if (vt->kind == MIR_TY_RESULT && !mir_types_equal(ret_ty->error, vt->error)) {
+                int ambig = 0;
+                if (find_from_variant(ctx->mod, ret_ty->error, vt->error,
+                                      &from_enum, &from_vidx, &ambig)) {
+                    need_from = 1;
+                } else if (ambig) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "ambiguous @from conversion for error type in try(...)");
+                    return MIR_NO_LOCAL;
+                } else if (ret_ty->error && ret_ty->error->kind == MIR_TY_ENUM) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "no @from variant converts this error type into the return error enum (conversions do not chain)");
+                    return MIR_NO_LOCAL;
+                } else {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "try propagation requires a matching fallible return type");
+                    return MIR_NO_LOCAL;
+                }
             }
             if (!ctx->fn->locals[v].is_temp && mir_type_has_heap_drop(ctx->mod, vt)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_OWNERSHIP, line, ctx->fn->name,
@@ -3206,9 +3399,32 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                     .variant_index = 0, .field_index = 0,
                     .has_src_path = 1, .src_path = mir_path_local(v)
                 });
+                if (mir_type_has_heap_drop(ctx->mod, vt)) {
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_INTRINSIC, .line = line, .dst_local = MIR_NO_LOCAL,
+                        .callee_name = "__wky_forget",
+                        .has_src_path = 1, .src_path = mir_path_local(v)
+                    });
+                }
+                uint32_t err_payload = ev;
+                if (need_from && from_enum) {
+                    uint32_t wrapped = new_temp(ctx, ret_ty->error, line);
+                    MirCallArg *fa = arena_alloc(ctx->arena, sizeof(*fa));
+                    memset(fa, 0, sizeof(*fa));
+                    fa->path = mir_path_local(ev);
+                    fa->mode = MIR_MODE_TAKE;
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_ENUM_CONSTRUCT, .line = line, .dst_local = wrapped,
+                        .int_imm = from_enum->variants[from_vidx].tag,
+                        .variant_index = from_vidx,
+                        .args = fa, .arg_count = 1
+                    });
+                    err_payload = wrapped;
+                }
                 MirCallArg *ea = arena_alloc(ctx->arena, sizeof(*ea));
                 memset(ea, 0, sizeof(*ea));
-                ea->path = mir_path_local(ev); ea->mode = MIR_MODE_COPY;
+                ea->path = mir_path_local(err_payload);
+                ea->mode = MIR_MODE_TAKE;
                 mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                     .op = MIR_OP_ENUM_CONSTRUCT, .line = line, .dst_local = eret,
                     .int_imm = 0, .variant_index = 0, .args = ea, .arg_count = 1
@@ -3226,13 +3442,29 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 .has_ret_path = 1, .ret_path = mir_path_local(eret)
             };
             ctx->cur_bb = ok_bb;
-            if (ok_ty->kind == MIR_TY_VOID) return MIR_NO_LOCAL;
+            if (ok_ty->kind == MIR_TY_VOID) {
+                if (mir_type_has_heap_drop(ctx->mod, vt)) {
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_INTRINSIC, .line = line, .dst_local = MIR_NO_LOCAL,
+                        .callee_name = "__wky_forget",
+                        .has_src_path = 1, .src_path = mir_path_local(v)
+                    });
+                }
+                return MIR_NO_LOCAL;
+            }
             uint32_t dst = new_temp(ctx, ok_ty, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_ENUM_PAYLOAD, .line = line, .dst_local = dst,
                 .variant_index = 1, .field_index = 0,
                 .has_src_path = 1, .src_path = mir_path_local(v)
             });
+            if (mir_type_has_heap_drop(ctx->mod, vt)) {
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_INTRINSIC, .line = line, .dst_local = MIR_NO_LOCAL,
+                    .callee_name = "__wky_forget",
+                    .has_src_path = 1, .src_path = mir_path_local(v)
+                });
+            }
             return dst;
         }
         /* Option / Result constructors: Some/some(x), None/none(), Ok/ok(x), Err/err(e) */
@@ -3435,7 +3667,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 memset(&args[ai], 0, sizeof(*args));
                 uint32_t v = lower_expr_as(ctx, a, ev->payload_types[ai]);
                 args[ai].path = mir_path_local(v != MIR_NO_LOCAL ? v : 0);
-                args[ai].mode = MIR_MODE_COPY;
+                args[ai].mode = a->arg_mode == 3 ? MIR_MODE_TAKE : MIR_MODE_COPY;
             }
             MirType *et = mir_type_prim(ctx->mod, MIR_TY_ENUM);
             et->name = en_ctor->name;
@@ -3781,7 +4013,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 MirType *pt = target_fn->params[ai].type;
                 MirType *at = arg_tys[ai];
                 if (pt && pt->kind == MIR_TY_CALLBACK && at &&
-                    (at->kind != MIR_TY_CALLBACK || !mir_types_equal(pt, at))) {
+                    (at->kind != MIR_TY_CALLBACK || !mir_callback_sig_equal(pt, at))) {
                     mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
                                            "callback values require matching signatures");
                     return MIR_NO_LOCAL;

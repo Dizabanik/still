@@ -36,6 +36,24 @@ FnLockSummary *find_summary(FnLockSummary *arr, uint32_t n, const char *name) {
     return NULL;
 }
 
+static int is_direct_blocking_extern(const MirFunc *ce, const char *name) {
+    if (!name) return 0;
+    if (!strcmp(name, "wky_mutex_lock") || !strcmp(name, "wky_mutex_lock_pair") ||
+        !strcmp(name, "wky_mutex_wait") || !strcmp(name, "wky_mutex_unlock") ||
+        !strcmp(name, "wky_mutex_unlock_pair") || !strcmp(name, "wky_mutex_notify_all") ||
+        !strcmp(name, "wky_shard_lock") || !strcmp(name, "wky_shard_unlock"))
+        return 0;
+    if (!strcmp(name, "wky_chan_recv") || !strcmp(name, "wky_chan_send") ||
+        !strncmp(name, "wky_atomic_wait", 15) ||
+        !strcmp(name, "sleep") || !strcmp(name, "usleep") || !strcmp(name, "nanosleep") ||
+        !strcmp(name, "pthread_cond_wait") || !strcmp(name, "pthread_join"))
+        return 1;
+    if (ce && ce->is_extern && ce->assurance.has_explicit_effects &&
+        (ce->assurance.effect_mask & WKY_EFF_BLOCKING) != 0)
+        return 1;
+    return 0;
+}
+
 WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                                               FnLockSummary *arr, uint32_t n,
                                               FnLockSummary *cur,
@@ -75,6 +93,10 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                 cur->has_wait_op = 1;
             }
             if (in->op == MIR_OP_SEND || in->op == MIR_OP_CHAN_RECV ||
+                in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_ATOMIC_WAIT) {
+                cur->has_blocking = 1;
+            }
+            if (in->op == MIR_OP_SEND || in->op == MIR_OP_CHAN_RECV ||
                 in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
                 in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_ATOMIC_WAIT ||
                 in->op == MIR_OP_ATOMIC_NOTIFY || in->op == MIR_OP_LOCK_ACQUIRE ||
@@ -90,6 +112,8 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
             if (in->op == MIR_OP_CALL_INDIRECT) cur->has_indirect_call = 1;
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *ce = mir_find_func(mod, in->callee_name);
+                if (is_direct_blocking_extern(ce, in->callee_name))
+                    cur->has_blocking = 1;
                 if (ce && ce->is_extern &&
                     (!strncmp(in->callee_name, "wky_fs_", 7) ||
                      !strncmp(in->callee_name, "wky_net_", 8) ||
@@ -136,6 +160,7 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                 if (cs->has_any_lock) cur->has_any_lock = 1;
                 if (cs->has_global_lock) cur->has_global_lock = 1;
                 if (cs->has_wait_op) cur->has_wait_op = 1;
+                if (cs->has_blocking) cur->has_blocking = 1;
                 if (cs->has_alloc) cur->has_alloc = 1;
                 if (cs->has_syscall) cur->has_syscall = 1;
                 if (cs->has_indirect_call) cur->has_indirect_call = 1;
@@ -278,8 +303,14 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                 if (mask != 0) {
                     if (in->op == MIR_OP_SEND || in->op == MIR_OP_CHAN_RECV ||
                         in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_TASK_SPAWN ||
-                        in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_CANCEL_CHECK) {
+                        in->op == MIR_OP_TASK_SCOPE_JOIN || in->op == MIR_OP_CANCEL_CHECK ||
+                        in->op == MIR_OP_ATOMIC_WAIT) {
+                        uint32_t max_h = max_level_in_mask(mask);
                         rep->err_line = in->line; rep->err_col = in->col;
+                        rep->sec_line = max_h ? lk_line[max_h - 1] : 0;
+                        rep->sec_col = max_h ? lk_col[max_h - 1] : 0;
+                        rep->sec_msg = "lock acquired here";
+                        rep->err_hint = "move blocking operations outside the lock critical section";
                         snprintf(err_buf, err_cap,
                                  "concurrency: '%s' (line %u) executes blocking/channel/task/cancel op while holding lock(s) (mask 0x%llx)",
                                  fn->name, in->line, (unsigned long long)mask);
@@ -293,12 +324,32 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                         return WKY_CONC_DEADLOCK_ORDER;
                     }
                     if (in->op == MIR_OP_CALL && in->callee_name) {
+                        const MirFunc *ce = mir_find_func(mod, in->callee_name);
                         const FnLockSummary *cs = find_summary(summaries, sum_n, in->callee_name);
-                        if (cs && cs->has_wait_op) {
+                        if (is_direct_blocking_extern(ce, in->callee_name)) {
+                            uint32_t max_h = max_level_in_mask(mask);
                             rep->err_line = in->line; rep->err_col = in->col;
+                            rep->sec_line = max_h ? lk_line[max_h - 1] : 0;
+                            rep->sec_col = max_h ? lk_col[max_h - 1] : 0;
+                            rep->sec_msg = "lock acquired here";
+                            rep->err_hint = "move blocking calls outside the lock critical section";
                             snprintf(err_buf, err_cap,
-                                     "concurrency: '%s' (line %u) calls '%s' (performs blocking channel/task op) while holding lock(s) (mask 0x%llx)",
-                                     fn->name, in->line, in->callee_name, (unsigned long long)mask);
+                                     "concurrency: '%s' (line %u) calls blocking '%s' while holding lock level %u",
+                                     fn->name, in->line, in->callee_name, max_h);
+                            return WKY_CONC_DEADLOCK_ORDER;
+                        }
+                        if (cs && (cs->has_wait_op || cs->has_blocking)) {
+                            uint32_t max_h = max_level_in_mask(mask);
+                            char trace[1024];
+                            mir_find_effect_path(mod, cs->fn, WKY_EFF_BLOCKING, trace, sizeof(trace));
+                            rep->err_line = in->line; rep->err_col = in->col;
+                            rep->sec_line = max_h ? lk_line[max_h - 1] : 0;
+                            rep->sec_col = max_h ? lk_col[max_h - 1] : 0;
+                            rep->sec_msg = "lock acquired here";
+                            rep->err_hint = "move blocking calls outside the lock critical section";
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: '%s' (line %u) calls '%s' (performs blocking channel/task op) while holding lock(s) (mask 0x%llx)%s",
+                                     fn->name, in->line, in->callee_name, (unsigned long long)mask, trace);
                             return WKY_CONC_DEADLOCK_ORDER;
                         }
                     }

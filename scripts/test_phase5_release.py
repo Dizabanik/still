@@ -392,7 +392,7 @@ pub fn i32 add_two_checked(i32 a) {
     eff_pol = td / "eff_policy.toml"
     eff_pol.write_text('allow_effects = ["pure"]\n')
     eff_src = td / "eff_fn.wky"
-    eff_src.write_text("@boundary\n@no_abort\n@total\n@effects(alloc)\npub fn i32 f(i32 x) { return x; }\n")
+    eff_src.write_text("@boundary\n@no_abort\n@total\n@effects(alloc)\npub fn i32 f(i32 x) { owner<i32> p = try_own(1); return x; }\n")
     r_ep = run(["--release", "--release-policy", str(eff_pol), str(eff_src)])
     assert r_ep.returncode != 0 and "allow_effects" in r_ep.stderr, (r_ep.stdout, r_ep.stderr)
 

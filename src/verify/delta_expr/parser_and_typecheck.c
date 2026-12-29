@@ -2,6 +2,37 @@
 
 static DxNode *dx_parse_or(DxParser *dp);
 static DxNode *dx_parse_cmp(DxParser *dp);
+static DxNode *dx_parse_unary(DxParser *dp);
+
+static int dx_parse_cast_type(const char *name, int force_math_int, DxSort *out) {
+    if (!name || !out) return 0;
+    if (!strcmp(name, "math_int")) { *out = (DxSort){ .kind = DX_SORT_INT }; return 1; }
+    if (!strcmp(name, "bool")) { *out = (DxSort){ .kind = DX_SORT_BOOL }; return 1; }
+    if (force_math_int) {
+        if (!strcmp(name, "i8") || !strcmp(name, "u8") || !strcmp(name, "i16") || !strcmp(name, "u16") ||
+            !strcmp(name, "i32") || !strcmp(name, "u32") || !strcmp(name, "i64") || !strcmp(name, "u64") ||
+            !strcmp(name, "i128") || !strcmp(name, "u128") || !strcmp(name, "isize") || !strcmp(name, "usize")) {
+            *out = (DxSort){ .kind = DX_SORT_INT };
+            return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "i8"))    { *out = (DxSort){ .kind = DX_SORT_BV, .width = 8, .is_signed = 1 }; return 1; }
+    if (!strcmp(name, "u8"))    { *out = (DxSort){ .kind = DX_SORT_BV, .width = 8, .is_signed = 0 }; return 1; }
+    if (!strcmp(name, "i16"))   { *out = (DxSort){ .kind = DX_SORT_BV, .width = 16, .is_signed = 1 }; return 1; }
+    if (!strcmp(name, "u16"))   { *out = (DxSort){ .kind = DX_SORT_BV, .width = 16, .is_signed = 0 }; return 1; }
+    if (!strcmp(name, "i32"))   { *out = (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 1 }; return 1; }
+    if (!strcmp(name, "u32"))   { *out = (DxSort){ .kind = DX_SORT_BV, .width = 32, .is_signed = 0 }; return 1; }
+    if (!strcmp(name, "i64") || !strcmp(name, "isize")) {
+        *out = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 1 }; return 1;
+    }
+    if (!strcmp(name, "u64") || !strcmp(name, "usize")) {
+        *out = (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 }; return 1;
+    }
+    if (!strcmp(name, "i128"))  { *out = (DxSort){ .kind = DX_SORT_BV, .width = 128, .is_signed = 1 }; return 1; }
+    if (!strcmp(name, "u128"))  { *out = (DxSort){ .kind = DX_SORT_BV, .width = 128, .is_signed = 0 }; return 1; }
+    return 0;
+}
 static DxNode *dx_parse_seq_postfix(DxParser *dp, DxNode *n) {
     for (;;) {
         if (dx_match(dp, ".")) {
@@ -96,7 +127,37 @@ static DxNode *dx_parse_primary(DxParser *dp) {
         return dx_parse_seq_postfix(dp, sq);
     }
     if (*dp->p == '(') {
+        const char *saved = dp->p;
         dp->p++;
+        dx_skip_ws(dp);
+        if (isalpha((unsigned char)*dp->p) || *dp->p == '_') {
+            const char *ts = dp->p;
+            while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
+            size_t tlen = (size_t)(dp->p - ts);
+            if (tlen > 0 && tlen < 32) {
+                char tname[32];
+                memcpy(tname, ts, tlen);
+                tname[tlen] = '\0';
+                dx_skip_ws(dp);
+                DxSort cast_sort = {0};
+                if (*dp->p == ')' && !find_var(dp, tname) &&
+                    dx_parse_cast_type(tname, dp->force_math_int, &cast_sort)) {
+                    dp->p++;
+                    dx_skip_ws(dp);
+                    char nx = *dp->p;
+                    if (nx == '(' || nx == '[' || nx == '-' || nx == '!' || nx == '~' ||
+                        isdigit((unsigned char)nx) || isalpha((unsigned char)nx) || nx == '_') {
+                        DxNode *arg = dx_parse_unary(dp);
+                        if (!arg || dp->failed) return NULL;
+                        DxNode *cn = dx_new(dp, DX_CAST);
+                        cn->lhs = arg;
+                        cn->sort = cast_sort;
+                        return cn;
+                    }
+                }
+            }
+        }
+        dp->p = saved + 1;
         DxNode *e = dx_parse_or_pub(dp);
         dx_skip_ws(dp);
         if (*dp->p != ')') { dx_fail(dp, "expected ')'"); return NULL; }
@@ -1174,6 +1235,18 @@ int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
         n->sort = common;
         return 1;
     }
+    case DX_CAST:
+        if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
+        if (n->lhs->sort.kind == DX_SORT_LIT_INT && n->sort.kind == DX_SORT_BV) {
+            resolve_lit_sort(n->lhs, n->sort);
+            return 1;
+        }
+        if (n->lhs->sort.kind == DX_SORT_FLOAT || n->lhs->sort.kind == DX_SORT_SEQ ||
+            n->lhs->sort.kind == DX_SORT_UNKNOWN) {
+            snprintf(err, err_cap, "cast operand must be an integer or bool in verification contract");
+            return 0;
+        }
+        return 1;
     case DX_UNOP:
         if (!dx_typecheck(n->lhs, force_math_int, err, err_cap)) return 0;
         if (n->op == DOP_NOT) {

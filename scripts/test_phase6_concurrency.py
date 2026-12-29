@@ -57,7 +57,7 @@ fn void bump(mut u64 dst, u64 delta) {
     dst = dst + delta;
 }
 
-@effects(sync, alloc)
+@effects(sync, blocking, alloc)
 pub fn void run_ok(mut u64 a, mut u64 b, take Cfg c) {
     atomic_shared<Cfg> fc = freeze(c);
     parallel {
@@ -95,14 +95,14 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     expect_fail(
         td, "overlap_mut_mut", ["--check-concurrency"],
         "fn void w(mut u64 x) { x = 1; }\n"
-        "@effects(sync) pub fn void f(mut u64 a) { parallel { w(mut a); w(mut a); } }\n",
+        "@effects(sync, blocking) pub fn void f(mut u64 a) { parallel { w(mut a); w(mut a); } }\n",
         "overlapping mut/mut access",
     )
     expect_fail(
         td, "overlap_mut_read", ["--check-concurrency"],
         "fn void wr(mut u64 x) { x = 1; }\n"
         "fn void rd(u64 x) {}\n"
-        "@effects(sync) pub fn void f(mut u64 a) { parallel { wr(mut a); rd(a); } }\n",
+        "@effects(sync, blocking) pub fn void f(mut u64 a) { parallel { wr(mut a); rd(a); } }\n",
         "overlapping mut/read access",
     )
 
@@ -110,13 +110,13 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     expect_fail(
         td, "spawn_shared", ["--check-mir"],
         "fn void w(take shared<u64> rc) {}\n"
-        "@effects(sync) pub fn void f(take shared<u64> rc) { tasks { go w(take rc); } }\n",
+        "@effects(sync, blocking) pub fn void f(take shared<u64> rc) { tasks { go w(take rc); } }\n",
         "non-Send type",
     )
     expect_fail(
         td, "spawn_view", ["--check-mir"],
         "fn void w([]u8 v) {}\n"
-        "@effects(sync) pub fn void f([8]u8 buf) { []u8 v = read_view(buf); tasks { go w(v); } }\n",
+        "@effects(sync, blocking) pub fn void f([8]u8 buf) { []u8 v = read_view(buf); tasks { go w(v); } }\n",
         "non-empty origins",
     )
     expect_fail(
@@ -139,46 +139,46 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     # 4. Forbidden blocking / task / channel / cancel / indirect callback under lock
     expect_fail(
         td, "send_under_lock", ["--check-concurrency"],
-        "@effects(sync) pub fn void f(u64 x) { lock_acquire(1); thread_send(x); lock_release(1); }\n",
+        "@effects(sync, blocking) pub fn void f(u64 x) { lock_acquire(1); thread_send(x); lock_release(1); }\n",
         "blocking/channel/task/cancel op while holding lock",
     )
     expect_fail(
         td, "recv_under_lock", ["--check-concurrency"],
-        "@effects(sync) pub fn u64 f() { lock_acquire(1); u64 v = chan_recv(); lock_release(1); return v; }\n",
+        "@effects(sync, blocking) pub fn u64 f() { lock_acquire(1); u64 v = chan_recv(); lock_release(1); return v; }\n",
         "blocking/channel/task/cancel op while holding lock",
     )
     expect_fail(
         td, "tasks_under_lock", ["--check-concurrency"],
         "fn void w(u64 x) {}\n"
-        "@effects(sync) pub fn void f(u64 x) { lock_acquire(1); tasks { go w(x); } lock_release(1); }\n",
+        "@effects(sync, blocking) pub fn void f(u64 x) { lock_acquire(1); tasks { go w(x); } lock_release(1); }\n",
         "blocking/channel/task/cancel op while holding lock",
     )
     expect_fail(
         td, "cancel_under_lock", ["--check-concurrency"],
-        "@effects(sync) pub fn bool f() { lock_acquire(1); bool c = cancel_check(); lock_release(1); return c; }\n",
+        "@effects(sync, blocking) pub fn bool f() { lock_acquire(1); bool c = cancel_check(); lock_release(1); return c; }\n",
         "blocking/channel/task/cancel op while holding lock",
     )
     expect_fail(
         td, "transitive_wait_under_lock", ["--check-concurrency"],
-        "@effects(sync) fn u64 recv_helper() { return chan_recv(); }\n"
-        "@effects(sync) pub fn u64 f() { lock_acquire(1); u64 v = recv_helper(); lock_release(1); return v; }\n",
+        "@effects(sync, blocking) fn u64 recv_helper() { return chan_recv(); }\n"
+        "@effects(sync, blocking) pub fn u64 f() { lock_acquire(1); u64 v = recv_helper(); lock_release(1); return v; }\n",
         "performs blocking channel/task op",
     )
     expect_fail(
         td, "callback_under_lock", ["--check-concurrency"],
-        "@effects(sync, ffi) pub fn u64 f(callback<u64, u64> cb, u64 x) { lock_acquire(1); u64 r = 0; unsafe { r = cb(x); } lock_release(1); return r; }\n",
+        "@effects(sync, blocking, ffi) pub fn u64 f(callback<u64, u64> cb, u64 x) { lock_acquire(1); u64 r = 0; unsafe { r = cb(x); } lock_release(1); return r; }\n",
         "invokes indirect callback while holding lock",
     )
 
     # 5. Blocking inside explicit @total / @boundary @total
     expect_fail(
         td, "total_lock", ["--check-concurrency"],
-        "@total @effects(sync) pub fn void f() { lock_acquire(1); lock_release(1); }\n",
+        "@total @effects(sync, blocking) pub fn void f() { lock_acquire(1); lock_release(1); }\n",
         "@total function 'f' performs blocking concurrency op",
     )
     expect_fail(
         td, "boundary_total_recv", ["--check-concurrency"],
-        "@boundary @total @effects(sync) pub fn u64 f() { return chan_recv(); }\n",
+        "@boundary @total @effects(sync, blocking) pub fn u64 f() { return chan_recv(); }\n",
         "@total function 'f' performs blocking concurrency op",
     )
 
@@ -202,7 +202,7 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     # 7. Escaping locked views
     expect_fail(
         td, "escape_locked_with_mut_release", ["--check-concurrency"],
-        "@effects(sync) pub fn void f(mut [4]u32 a) {\n"
+        "@effects(sync, blocking) pub fn void f(mut [4]u32 a) {\n"
         "    lock_acquire(1);\n"
         "    with (mut a as r) {\n"
         "        lock_release(1);\n"
@@ -212,7 +212,7 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     )
     expect_fail(
         td, "escape_locked_slice_release", ["--check-concurrency"],
-        "@effects(sync) pub fn void f(mut [4]u32 a) {\n"
+        "@effects(sync, blocking) pub fn void f(mut [4]u32 a) {\n"
         "    lock_acquire(1);\n"
         "    []u32 s = read_view(a);\n"
         "    lock_release(1);\n"
@@ -223,7 +223,7 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     expect_fail(
         td, "escape_locked_slice_spawn", ["--check-concurrency"],
         "fn void w([]u32 s) {}\n"
-        "@effects(sync) pub fn void f(mut [4]u32 a) {\n"
+        "@effects(sync, blocking) pub fn void f(mut [4]u32 a) {\n"
         "    lock_acquire(1);\n"
         "    []u32 s = read_view(a);\n"
         "    tasks { go w(s); }\n"
@@ -235,7 +235,7 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     # 8. Contract verifier interference: stale facts across unlock/re-lock, atomics, and @inv on release
     expect_fail(
         td, "stale_across_locks", ["--verify-contracts", "--no-vc-cache", "--check"],
-        "@effects(sync) pub fn u64 stale(mut u64 shared_v) ensures return == 1 {\n"
+        "@effects(sync, blocking) pub fn u64 stale(mut u64 shared_v) ensures return == 1 {\n"
         "    lock_acquire(1);\n"
         "    shared_v = 1;\n"
         "    lock_release(1);\n"
@@ -260,7 +260,7 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     expect_fail(
         td, "broken_inv_on_unlock", ["--verify-contracts", "--no-vc-cache", "--check"],
         "@inv(a <= b)\nstruct Pair { u32 a; u32 b; }\n"
-        "@effects(sync) pub fn void bad(mut Pair p) {\n"
+        "@effects(sync, blocking) pub fn void bad(mut Pair p) {\n"
         "    lock_acquire(1);\n"
         "    p.a = 99;\n"
         "    p.b = 1;\n"
@@ -272,7 +272,7 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     ok_inv = td / "good_inv_unlock.wky"
     ok_inv.write_text(
         "@inv(a <= b)\nstruct Pair { u32 a; u32 b; }\n"
-        "@effects(sync) pub fn void good(mut Pair p) {\n"
+        "@effects(sync, blocking) pub fn void good(mut Pair p) {\n"
         "    lock_acquire(1);\n"
         "    p.a = 5;\n"
         "    p.b = 10;\n"
@@ -293,7 +293,7 @@ fn void add_loop(mut u64 slot, u64 iters) {
     }
 }
 
-@effects(sync)
+@effects(sync, blocking)
 pub fn u64 parallel_sum(u64 iters) {
     u64 a = 0;
     u64 b = 0;
@@ -311,7 +311,7 @@ fn void produce_vals(u64 n) {
     }
 }
 
-@effects(sync)
+@effects(sync, blocking)
 fn void consume_vals(mut u64 out_sum, u64 n) {
     u64 s = 0;
     for (u64 i = 0; i < n; i += 1) {
@@ -320,7 +320,7 @@ fn void consume_vals(mut u64 out_sum, u64 n) {
     out_sum = s;
 }
 
-@effects(sync)
+@effects(sync, blocking)
 pub fn u64 task_pipe_sum(u64 n) {
     u64 sum = 0;
     tasks {
@@ -336,7 +336,7 @@ fn i32 cancel_trigger() {
     return 7;
 }
 
-@effects(sync)
+@effects(sync, blocking)
 pub fn u64 test_cancel_and_defer(mut u64 cleaned) {
     u64 res = 0;
     tasks {
@@ -348,7 +348,7 @@ pub fn u64 test_cancel_and_defer(mut u64 cleaned) {
     return res;
 }
 
-@effects(sync, alloc)
+@effects(sync, blocking, alloc)
 pub fn void poison_test_lock() {
     lock_acquire(5);
     lock_release(5);

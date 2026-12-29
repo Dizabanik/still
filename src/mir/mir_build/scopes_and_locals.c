@@ -186,6 +186,8 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
             ps[i].mode = (t->arguments[i] && t->arguments[i]->borrowed) ? MIR_MODE_MUT : MIR_MODE_COPY;
         }
         res = mir_type_callback(m, ps, cnt, lower_type_bm(bm, t->inner, line, fn_name), NULL, 0);
+        res->has_effect_bound = t->has_effect_bound;
+        res->effect_bound = t->effect_bound;
         break;
     }
     case TYPE_CHAN:
@@ -654,6 +656,19 @@ MirFunc *ensure_runtime_extern(BuildCtx *ctx, const char *name, MirType *ret,
     ef = mir_add_func(ctx->mod, name, ret, line);
     ef->is_extern = 1;
     ef->is_pub = 0;
+    ef->is_runtime_builtin = 1;
+    if (!strcmp(name, "wky_mutex_new") || !strcmp(name, "wky_chan_create_owned")) {
+        ef->assurance.has_explicit_effects = 1;
+        ef->assurance.effect_mask = WKY_EFF_ALLOC | WKY_EFF_SYNC;
+    } else if (!strcmp(name, "wky_mutex_destroy") || !strcmp(name, "wky_mutex_unlock") ||
+               !strcmp(name, "wky_mutex_unlock_pair") || !strcmp(name, "wky_mutex_notify_all")) {
+        ef->assurance.has_explicit_effects = 1;
+        ef->assurance.effect_mask = WKY_EFF_SYNC;
+    } else if (!strcmp(name, "wky_mutex_lock") || !strcmp(name, "wky_mutex_lock_pair") ||
+               !strcmp(name, "wky_mutex_wait")) {
+        ef->assurance.has_explicit_effects = 1;
+        ef->assurance.effect_mask = WKY_EFF_SYNC | WKY_EFF_BLOCKING | WKY_EFF_SYSCALL;
+    }
     for (uint32_t i = 0; i < argc; ++i) {
         char pn[16];
         snprintf(pn, sizeof(pn), "p%u", i);

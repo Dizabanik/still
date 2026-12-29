@@ -31,16 +31,20 @@ static int rm_parse_bool(const char *val, int *out) {
 }
 
 static int rm_parse_effect_name(const char *tok, uint32_t *bit) {
-    if (!strcmp(tok, "pure"))    { *bit = WKY_EFF_PURE;    return 1; }
-    if (!strcmp(tok, "alloc"))   { *bit = WKY_EFF_ALLOC;   return 1; }
-    if (!strcmp(tok, "stdout"))  { *bit = WKY_EFF_STDOUT;  return 1; }
-    if (!strcmp(tok, "stderr"))  { *bit = WKY_EFF_STDERR;  return 1; }
-    if (!strcmp(tok, "fs"))      { *bit = WKY_EFF_FS;      return 1; }
-    if (!strcmp(tok, "net"))     { *bit = WKY_EFF_NET;     return 1; }
-    if (!strcmp(tok, "clock"))   { *bit = WKY_EFF_CLOCK;   return 1; }
-    if (!strcmp(tok, "metrics")) { *bit = WKY_EFF_METRICS; return 1; }
-    if (!strcmp(tok, "ffi"))     { *bit = WKY_EFF_FFI;     return 1; }
-    if (!strcmp(tok, "sync"))    { *bit = WKY_EFF_SYNC;    return 1; }
+    if (!strcmp(tok, "pure") || !strcmp(tok, "none")) { *bit = WKY_EFF_PURE; return 1; }
+    if (!strcmp(tok, "alloc"))    { *bit = WKY_EFF_ALLOC;    return 1; }
+    if (!strcmp(tok, "stdout"))   { *bit = WKY_EFF_STDOUT;   return 1; }
+    if (!strcmp(tok, "stderr"))   { *bit = WKY_EFF_STDERR;   return 1; }
+    if (!strcmp(tok, "fs"))       { *bit = WKY_EFF_FS;       return 1; }
+    if (!strcmp(tok, "net"))      { *bit = WKY_EFF_NET;      return 1; }
+    if (!strcmp(tok, "io"))       { *bit = WKY_EFF_IO;       return 1; }
+    if (!strcmp(tok, "clock"))    { *bit = WKY_EFF_CLOCK;    return 1; }
+    if (!strcmp(tok, "metrics"))  { *bit = WKY_EFF_METRICS;  return 1; }
+    if (!strcmp(tok, "ffi"))      { *bit = WKY_EFF_FFI;      return 1; }
+    if (!strcmp(tok, "sync"))     { *bit = WKY_EFF_SYNC;     return 1; }
+    if (!strcmp(tok, "syscall"))  { *bit = WKY_EFF_SYSCALL;  return 1; }
+    if (!strcmp(tok, "blocking")) { *bit = WKY_EFF_BLOCKING; return 1; }
+    if (!strcmp(tok, "global"))   { *bit = WKY_EFF_GLOBAL;   return 1; }
     return 0;
 }
 
@@ -268,8 +272,11 @@ static void rm_emit_effects_json(FILE *f, uint32_t mask) {
         { WKY_EFF_NET,     "net" },
         { WKY_EFF_CLOCK,   "clock" },
         { WKY_EFF_METRICS, "metrics" },
-        { WKY_EFF_FFI,     "ffi" },
-        { WKY_EFF_SYNC,    "sync" }
+        { WKY_EFF_FFI,      "ffi" },
+        { WKY_EFF_SYNC,     "sync" },
+        { WKY_EFF_SYSCALL,  "syscall" },
+        { WKY_EFF_BLOCKING, "blocking" },
+        { WKY_EFF_GLOBAL,   "global" }
     };
     fputc('[', f);
     int first = 1;
@@ -424,9 +431,12 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
                 rm_push_violation(arena, &violations, msg);
             }
             if (pol && pol->has_allow_effects && (fe & ~pol->allow_effects_mask) != 0) {
+                char fs[160], as[160];
+                mir_effect_mask_format(fe, fs, sizeof(fs));
+                mir_effect_mask_format(pol->allow_effects_mask, as, sizeof(as));
                 snprintf(msg, sizeof(msg),
-                         "function '%s' transitive effects 0x%x exceed policy allow_effects 0x%x",
-                         fn->name, fe, pol->allow_effects_mask);
+                         "function '%s' transitive effects (%s) exceed policy allow_effects (%s)",
+                         fn->name, fs, as);
                 rm_push_violation(arena, &violations, msg);
             }
         }

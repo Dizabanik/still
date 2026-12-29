@@ -196,7 +196,7 @@ pub fn void f() {
     expect_fail(td, "neg_share_non_shareable_shared", ["--check-concurrency"], """
 @effects(sync)
 fn i32 reader(shared<u64> s) { return 0; }
-@effects(sync, alloc)
+@effects(sync, blocking, alloc)
 pub fn void f() {
     shared<u64> s = shared(1);
     parallel {
@@ -220,7 +220,7 @@ pub fn u64 f(atomic<u64> a) {
 """, "forbids allocation")
 
     expect_fail(td, "vf_wf_wait", ["--check-concurrency"], """
-@effects(sync) @linearizable(S) @progress(wait_free)
+@effects(sync, blocking) @linearizable(S) @progress(wait_free)
 pub fn void f(atomic<u64> a) {
     a.wait((u64)0, memory_order.acquire);
     linearize(S);
@@ -257,7 +257,7 @@ pub fn u64 f(atomic<u64> a) {
 """, "uses only Relaxed atomics")
 
     expect_fail(td, "vf_no_blocking_lock", ["--check-concurrency"], """
-@no_blocking @effects(sync)
+@no_blocking @effects(sync, blocking)
 pub fn void f() {
     lock_acquire(1);
     lock_release(1);
@@ -265,7 +265,7 @@ pub fn void f() {
 """, "@no_blocking")
 
     expect_fail(td, "vf_no_syscall_wait", ["--check-concurrency"], """
-@no_syscall @effects(sync)
+@no_syscall @effects(sync, blocking)
 pub fn void f(atomic<u64> a) {
     a.wait((u64)0, memory_order.seq_cst);
 }
@@ -322,7 +322,7 @@ pub fn u64 metric_inc(atomic<u64> m) {
     expect_pass(td, "vf_sharded_alias_ok", ["--check-concurrency"], """
 @align(64)
 struct shard_s { u64 val; }
-@effects(sync) @sharded(16) @shard_struct(shard_s)
+@effects(sync, blocking) @sharded(16) @shard_struct(shard_s)
 pub fn u64 bump(u64 id) {
     u64 s = id & (u64)15;
     lock_acquire(1, s);
@@ -337,7 +337,7 @@ fn i32 worker(atomic<u64> c) {
     c.fetch_add((u64)1, memory_order.acq_rel);
     return 0;
 }
-@effects(sync, alloc)
+@effects(sync, blocking, alloc)
 pub fn u64 run_par() {
     atomic<u64> c = atomic_new((u64)0);
     parallel {

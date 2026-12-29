@@ -11,10 +11,44 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 		if (decl && decl->data_type) return decl->data_type;
 		if (decl && decl->type == NODE_VAR_DECL && decl->data.var_decl.init)
 			return parser_deduce_node_type(p, decl->data.var_decl.init);
+		if (decl && decl->type == NODE_FUNC_DECL && !decl->data.func.type_param_count) {
+			Type *cb = arena_alloc(p->arena, sizeof(*cb));
+			memset(cb, 0, sizeof(*cb));
+			cb->kind = TYPE_CALLBACK;
+			cb->name = decl->data.func.name;
+			if (decl->data.func.ret_type) {
+				cb->inner = decl->data.func.ret_type;
+			} else {
+				Type *vt = arena_alloc(p->arena, sizeof(*vt));
+				memset(vt, 0, sizeof(*vt));
+				vt->kind = TYPE_VOID;
+				cb->inner = vt;
+			}
+			cb->has_effect_bound = decl->data.func.has_explicit_effects;
+			cb->effect_bound = decl->data.func.effect_mask;
+			int cnt = 0;
+			for (ASTNode *a = decl->data.func.args; a && cnt < 16; a = a->next) cnt++;
+			cb->argument_count = cnt;
+			if (cnt) {
+				cb->arguments = arena_alloc(p->arena, sizeof(*cb->arguments) * cnt);
+				int i = 0;
+				for (ASTNode *a = decl->data.func.args; a && i < cnt; a = a->next, ++i) {
+					cb->arguments[i] = a->data_type;
+					int m = a->data.var_decl.access_mode;
+					cb->fn_param_modes[i] = (m == 2 || m == 3) ? m : 0;
+				}
+			}
+			return cb;
+		}
 	}
 	if (n->type == NODE_LITERAL) {
 		return n->data_type;
 	}
+    if (n->type == NODE_ELSE_UNWRAP) {
+        Type *et = parser_deduce_node_type(p, n->data.else_unwrap.expr);
+        if (et && (et->kind == TYPE_RESULT || et->kind == TYPE_OPTION)) return et->inner;
+        return NULL;
+    }
     if (n->type == NODE_TERNARY) {
         Type *cond = parser_deduce_node_type(p,n->data.ternary.cond);
         Type *left = parser_deduce_node_type(p,n->data.ternary.then_expr);

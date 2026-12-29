@@ -20,8 +20,13 @@ int wky_types_same(Type *a, Type *b) {
 		if (a->kind==TYPE_RESULT && !wky_types_same(a->error,b->error)) return 0;
         if (a->kind == TYPE_CALLBACK) {
             if (a->argument_count != b->argument_count) return 0;
+            if (a->has_effect_bound != b->has_effect_bound ||
+                (a->has_effect_bound && a->effect_bound != b->effect_bound)) return 0;
+            if ((a->name != b->name) && (!a->name || !b->name || strcmp(a->name, b->name) != 0))
+                return 0;
             for (int i = 0; i < a->argument_count; ++i)
-                if (!wky_types_same(a->arguments[i],b->arguments[i])) return 0;
+                if (a->fn_param_modes[i] != b->fn_param_modes[i] ||
+                    !wky_types_same(a->arguments[i],b->arguments[i])) return 0;
         }
         if (a->kind == TYPE_STRUCT || a->kind == TYPE_ALIAS || a->kind == TYPE_ENUM ||
 			a->kind == TYPE_CHAN || a->kind == TYPE_INTERFACE_BOX || a->kind == TYPE_INTERFACE_VIEW) {

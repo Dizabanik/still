@@ -614,6 +614,10 @@ static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
         return dx_node_runtime_evaluable(n->cond, depth + 1) &&
                dx_node_runtime_evaluable(n->lhs, depth + 1) &&
                dx_node_runtime_evaluable(n->rhs, depth + 1);
+    case DX_CAST:
+        if (n->sort.kind == DX_SORT_INT || (n->sort.kind == DX_SORT_BV && n->sort.width > 128u))
+            return 0;
+        return dx_node_runtime_evaluable(n->lhs, depth + 1);
     case DX_UNOP:
         return dx_node_runtime_evaluable(n->lhs, depth + 1);
     case DX_BINOP:
