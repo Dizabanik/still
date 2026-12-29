@@ -44,7 +44,7 @@ building a distributable compiler.
 
 CMake looks for LibTorch by default, including the installation advertised
 by the selected Python interpreter's `torch` package. Set
-`-DSTILL_WITH_TORCH=OFF` to skip it. [Tensor setup](docs/language-guide/tensors.md#enable-libtorch)
+`-DSTILL_WITH_TORCH=OFF` to skip it. [Tensor setup](docs/ml/tensors.md#enable-libtorch)
 
 ## Install a release
 
@@ -69,6 +69,6 @@ ctest --test-dir build-cmake --output-on-failure --parallel 2
 
 A plain program can build without Lean. Contract proofs, certificate
 checking, and Lean workflows have different tool requirements.
-[Verification tools](docs/compiler-and-toolchain/verification.md#choose-a-proof-mode)
+[Verification tools](docs/verification/modes.md#choose-a-proof-mode)
 
-[Build your first program](docs/getting-started/hello-world.md).
+[Build your first program](docs/learn/first-program.md).

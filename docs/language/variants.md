@@ -1,0 +1,54 @@
+# When a value has several shapes
+
+[Whisky manual](../README.md) / [The language](../README.md#the-language)
+
+A sensor can go missing. Returning zero for a missing reading loses
+information if the sensor can actually read zero. Where in this
+program do we first lose that distinction?
+
+<!-- run: 42 -->
+```wky
+enum Reading {
+    Value(i32),
+    OutOfRange(i32, i32),
+    Missing,
+}
+
+fn i32 value_or_zero(Reading reading) {
+    return match reading {
+        Value(number) => number,
+        OutOfRange(low, high) => 0,
+        Missing => 0,
+    };
+}
+
+pub fn i32 main() {
+    auto reading = Reading.Value(42);
+    println("{value_or_zero(reading)}");
+    return 0;
+}
+```
+
+It's `value_or_zero` that makes the choice. A caller that wants to
+retry instead can match on `Missing` and still tell it apart from
+`Value(0)`. Try adding `Calibrating` to `Reading`. Without a catch-all
+arm, the compiler points out the places where you need to decide
+what to do with it.
+
+Construct a variant with its type name. A match arm can use the qualified
+`Reading.Value` or the unqualified `Value` when the selector determines
+the type. Bind as many fields as the active variant declares. Use one arm
+per variant or add `else`. Different enum types have distinct identities
+even when they share variant names.
+
+## Owning variants
+
+An enum can carry an owned buffer as comfortably as an integer, but the
+whole enum then becomes move-only, even when the active variant is empty. For a variant
+declared as `Data(owner<u8>)`, use `Message.Data(move(bytes))` to move the
+buffer into it. Use `match move(message)` to transfer the active payload
+to the selected arm. Cleanup visits only the active variant and drops any
+payload its arm still owns on exit.
+
+Whisky controls the layout of tagged values. For absence and fallible
+operations, use the built-in [option and result types](errors.md).

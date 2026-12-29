@@ -616,6 +616,297 @@ static int wky_llvm_scalarize_option_phis(LLVMModuleRef mod) {
     return total_changed;
 }
 
+static int is_wide_int_vec(LLVMTypeRef ty) {
+    if (!ty || LLVMGetTypeKind(ty) != LLVMVectorTypeKind) return 0;
+    LLVMTypeRef et = LLVMGetElementType(ty);
+    if (!et || LLVMGetTypeKind(et) != LLVMIntegerTypeKind || LLVMGetIntTypeWidth(et) <= 64u)
+        return 0;
+    unsigned lanes = LLVMGetVectorSize(ty);
+    return lanes >= 2u && lanes <= 16u;
+}
+
+static LLVMValueRef extract_vec_lane(LLVMBuilderRef b, LLVMBasicBlockRef inc_bb,
+                                     LLVMValueRef val, unsigned lane, LLVMTypeRef i32_ty,
+                                     LLVMValueRef self_phi, LLVMValueRef self_lane_phi,
+                                     int *ok) {
+    if (val == self_phi) return self_lane_phi;
+    LLVMValueRef idx_c = LLVMConstInt(i32_ty, lane, 0);
+    LLVMValueRef cur = val;
+    for (int depth = 0; depth < 8; ++depth) {
+        if (LLVMIsConstant(cur)) {
+            return LLVMConstExtractElement(cur, idx_c);
+        }
+        if (LLVMIsAInsertElementInst(cur)) {
+            LLVMValueRef ins_idx = LLVMGetOperand(cur, 2);
+            if (LLVMIsAConstantInt(ins_idx)) {
+                if ((unsigned)LLVMConstIntGetZExtValue(ins_idx) == lane)
+                    return LLVMGetOperand(cur, 1);
+                cur = LLVMGetOperand(cur, 0);
+                continue;
+            }
+        }
+        break;
+    }
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(inc_bb);
+    if (!term || val == term) { *ok = 0; return NULL; }
+    LLVMPositionBuilderBefore(b, term);
+    return LLVMBuildExtractElement(b, val, idx_c, "wvl");
+}
+
+/* Scalarize <N x i128> PHIs and integer vector reductions while leaving memory
+ * load/store vectors and all <=64-bit / float SIMD vectors intact. Neither ARM64
+ * NEON nor x86-64 SSE/AVX2/AVX-512 has native 128-bit vector integer ALU ops;
+ * exposing scalar i128 lanes unlocks LLVM SCEV closed-form folding,
+ * IndVarSimplify, and optimal add/adc scheduling. */
+static int wky_llvm_scalarize_i128_vectors(LLVMModuleRef mod) {
+    int total_changed = 0;
+    LLVMContextRef ctx = LLVMGetModuleContext(mod);
+    LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+
+    for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn)) {
+        if (!LLVMCountBasicBlocks(fn)) continue;
+
+        /* Phase 1: split <N x i128> PHIs into N scalar i128 PHIs. */
+        size_t phi_cap = 16, phi_cnt = 0;
+        LLVMValueRef *phis = malloc(phi_cap * sizeof(*phis));
+        if (!phis) continue;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (!LLVMIsAPHINode(inst)) break;
+                if (is_wide_int_vec(LLVMTypeOf(inst)) && LLVMCountIncoming(inst) > 0) {
+                    if (phi_cnt == phi_cap) {
+                        size_t nc = phi_cap * 2;
+                        LLVMValueRef *np = realloc(phis, nc * sizeof(*np));
+                        if (!np) break;
+                        phis = np; phi_cap = nc;
+                    }
+                    phis[phi_cnt++] = inst;
+                }
+            }
+        }
+        for (size_t pi = 0; pi < phi_cnt; ++pi) {
+            LLVMValueRef phi = phis[pi];
+            LLVMBasicBlockRef bb = LLVMGetInstructionParent(phi);
+            LLVMValueRef first_non_phi = LLVMGetFirstInstruction(bb);
+            while (first_non_phi && LLVMIsAPHINode(first_non_phi))
+                first_non_phi = LLVMGetNextInstruction(first_non_phi);
+            if (!first_non_phi || LLVMIsALandingPadInst(first_non_phi) || LLVMIsACatchSwitchInst(first_non_phi))
+                continue;
+            LLVMTypeRef vty = LLVMTypeOf(phi);
+            LLVMTypeRef ety = LLVMGetElementType(vty);
+            unsigned lanes = LLVMGetVectorSize(vty);
+            unsigned n_inc = LLVMCountIncoming(phi);
+            int safe = 1;
+            for (unsigned i = 0; i < n_inc; ++i) {
+                LLVMBasicBlockRef inc_bb = LLVMGetIncomingBlock(phi, i);
+                LLVMValueRef inc_v = LLVMGetIncomingValue(phi, i);
+                LLVMValueRef term = LLVMGetBasicBlockTerminator(inc_bb);
+                if (!term || (inc_v != phi && inc_v == term)) { safe = 0; break; }
+            }
+            if (!safe) continue;
+
+            LLVMValueRef lane_phis[16] = {0};
+            LLVMValueRef inc_vals[16][64];
+            LLVMValueRef *dyn_inc = NULL;
+            if (n_inc > 64) {
+                dyn_inc = malloc((size_t)lanes * n_inc * sizeof(*dyn_inc));
+                if (!dyn_inc) continue;
+            }
+            int ok = 1;
+            for (unsigned k = 0; k < lanes && ok; ++k) {
+                LLVMPositionBuilderBefore(b, phi);
+                lane_phis[k] = LLVMBuildPhi(b, ety, "wvp");
+                for (unsigned i = 0; i < n_inc && ok; ++i) {
+                    LLVMValueRef ev = extract_vec_lane(
+                        b, LLVMGetIncomingBlock(phi, i), LLVMGetIncomingValue(phi, i),
+                        k, i32_ty, phi, lane_phis[k], &ok);
+                    if (dyn_inc) dyn_inc[(size_t)k * n_inc + i] = ev;
+                    else inc_vals[k][i] = ev;
+                }
+            }
+            if (!ok) {
+                for (unsigned k = 0; k < lanes; ++k)
+                    if (lane_phis[k]) LLVMInstructionEraseFromParent(lane_phis[k]);
+                free(dyn_inc);
+                continue;
+            }
+            for (unsigned k = 0; k < lanes; ++k) {
+                for (unsigned i = 0; i < n_inc; ++i) {
+                    LLVMValueRef ev = dyn_inc ? dyn_inc[(size_t)k * n_inc + i] : inc_vals[k][i];
+                    LLVMBasicBlockRef inc_bb = LLVMGetIncomingBlock(phi, i);
+                    LLVMAddIncoming(lane_phis[k], &ev, &inc_bb, 1);
+                }
+            }
+            free(dyn_inc);
+            LLVMPositionBuilderBefore(b, first_non_phi);
+            LLVMValueRef rebuilt = LLVMGetPoison(vty);
+            for (unsigned k = 0; k < lanes; ++k) {
+                rebuilt = LLVMBuildInsertElement(b, rebuilt, lane_phis[k],
+                                                 LLVMConstInt(i32_ty, k, 0), "wvr");
+            }
+            LLVMReplaceAllUsesWith(phi, rebuilt);
+            LLVMInstructionEraseFromParent(phi);
+            total_changed = 1;
+        }
+        free(phis);
+
+        /* Phase 1b: scalarize lane-wise <N x i128> ALU, select, and shufflevector ops
+         * (leaving vector load/store intact). Without this, InstCombine folds
+         * extractelement(add <N x i128> rebuilt_a, rebuilt_b) back into vector PHIs
+         * before IndVarSimplify/SCEV can analyze the scalar lanes. */
+        size_t alu_cap = 32, alu_cnt = 0;
+        LLVMValueRef *alus = malloc(alu_cap * sizeof(*alus));
+        if (alus) {
+            for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+                for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                    if (!is_wide_int_vec(LLVMTypeOf(inst))) continue;
+                    LLVMOpcode op = LLVMGetInstructionOpcode(inst);
+                    int match = (op == LLVMAdd || op == LLVMSub || op == LLVMMul ||
+                                 op == LLVMAnd || op == LLVMOr  || op == LLVMXor ||
+                                 op == LLVMShl || op == LLVMLShr || op == LLVMAShr ||
+                                 op == LLVMUDiv || op == LLVMSDiv || op == LLVMURem || op == LLVMSRem ||
+                                 op == LLVMSelect || op == LLVMShuffleVector);
+                    if (match) {
+                        if (alu_cnt == alu_cap) {
+                            size_t nc = alu_cap * 2;
+                            LLVMValueRef *na = realloc(alus, nc * sizeof(*na));
+                            if (!na) break;
+                            alus = na; alu_cap = nc;
+                        }
+                        alus[alu_cnt++] = inst;
+                    }
+                }
+            }
+            for (size_t ai = 0; ai < alu_cnt; ++ai) {
+                LLVMValueRef inst = alus[ai];
+                LLVMOpcode op = LLVMGetInstructionOpcode(inst);
+                LLVMTypeRef vty = LLVMTypeOf(inst);
+                unsigned lanes = LLVMGetVectorSize(vty);
+                LLVMPositionBuilderBefore(b, inst);
+                LLVMValueRef rebuilt = LLVMGetPoison(vty);
+                if (op == LLVMShuffleVector) {
+                    LLVMValueRef v0 = LLVMGetOperand(inst, 0);
+                    LLVMValueRef v1 = LLVMGetOperand(inst, 1);
+                    unsigned n0 = LLVMGetVectorSize(LLVMTypeOf(v0));
+                    for (unsigned k = 0; k < lanes; ++k) {
+                        int mv = LLVMGetMaskValue(inst, k);
+                        LLVMValueRef el;
+                        if (mv == LLVMGetUndefMaskElem()) {
+                            el = LLVMGetPoison(LLVMGetElementType(vty));
+                        } else if ((unsigned)mv < n0) {
+                            LLVMValueRef ic = LLVMConstInt(i32_ty, (unsigned)mv, 0);
+                            el = LLVMIsConstant(v0) ? LLVMConstExtractElement(v0, ic)
+                                                    : LLVMBuildExtractElement(b, v0, ic, "wvsl");
+                        } else {
+                            LLVMValueRef ic = LLVMConstInt(i32_ty, (unsigned)mv - n0, 0);
+                            el = LLVMIsConstant(v1) ? LLVMConstExtractElement(v1, ic)
+                                                    : LLVMBuildExtractElement(b, v1, ic, "wvsr");
+                        }
+                        rebuilt = LLVMBuildInsertElement(b, rebuilt, el, LLVMConstInt(i32_ty, k, 0), "wvs");
+                    }
+                } else if (op == LLVMSelect) {
+                    LLVMValueRef m = LLVMGetOperand(inst, 0);
+                    LLVMValueRef a = LLVMGetOperand(inst, 1);
+                    LLVMValueRef c = LLVMGetOperand(inst, 2);
+                    int m_vec = (LLVMGetTypeKind(LLVMTypeOf(m)) == LLVMVectorTypeKind);
+                    for (unsigned k = 0; k < lanes; ++k) {
+                        LLVMValueRef ic = LLVMConstInt(i32_ty, k, 0);
+                        LLVMValueRef mk = !m_vec ? m : (LLVMIsConstant(m) ? LLVMConstExtractElement(m, ic)
+                                                                          : LLVMBuildExtractElement(b, m, ic, "wvsm"));
+                        LLVMValueRef ak = LLVMIsConstant(a) ? LLVMConstExtractElement(a, ic)
+                                                            : LLVMBuildExtractElement(b, a, ic, "wvsa");
+                        LLVMValueRef ck = LLVMIsConstant(c) ? LLVMConstExtractElement(c, ic)
+                                                            : LLVMBuildExtractElement(b, c, ic, "wvsc");
+                        LLVMValueRef sel = LLVMBuildSelect(b, mk, ak, ck, "wvsel");
+                        rebuilt = LLVMBuildInsertElement(b, rebuilt, sel, ic, "wvs");
+                    }
+                } else {
+                    LLVMValueRef a = LLVMGetOperand(inst, 0);
+                    LLVMValueRef c = LLVMGetOperand(inst, 1);
+                    int is_nuw = (op == LLVMAdd || op == LLVMSub || op == LLVMMul || op == LLVMShl) ? LLVMGetNUW(inst) : 0;
+                    int is_nsw = (op == LLVMAdd || op == LLVMSub || op == LLVMMul || op == LLVMShl) ? LLVMGetNSW(inst) : 0;
+                    int is_ex  = (op == LLVMLShr || op == LLVMAShr || op == LLVMUDiv || op == LLVMSDiv) ? LLVMGetExact(inst) : 0;
+                    for (unsigned k = 0; k < lanes; ++k) {
+                        LLVMValueRef ic = LLVMConstInt(i32_ty, k, 0);
+                        LLVMValueRef ak = LLVMIsConstant(a) ? LLVMConstExtractElement(a, ic)
+                                                            : LLVMBuildExtractElement(b, a, ic, "wva");
+                        LLVMValueRef ck = LLVMIsConstant(c) ? LLVMConstExtractElement(c, ic)
+                                                            : LLVMBuildExtractElement(b, c, ic, "wvb");
+                        LLVMValueRef rk = LLVMBuildBinOp(b, op, ak, ck, "wvop");
+                        if (is_nuw) LLVMSetNUW(rk, 1);
+                        if (is_nsw) LLVMSetNSW(rk, 1);
+                        if (is_ex)  LLVMSetExact(rk, 1);
+                        rebuilt = LLVMBuildInsertElement(b, rebuilt, rk, ic, "wvr");
+                    }
+                }
+                LLVMReplaceAllUsesWith(inst, rebuilt);
+                LLVMInstructionEraseFromParent(inst);
+                total_changed = 1;
+            }
+            free(alus);
+        }
+
+        /* Phase 2: expand llvm.vector.reduce.{add,and,or,xor,smin,smax,umin,umax}.vNi128. */
+        size_t red_cap = 8, red_cnt = 0;
+        LLVMValueRef *reds = malloc(red_cap * sizeof(*reds));
+        if (!reds) continue;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (!LLVMIsACallInst(inst) || LLVMGetNumArgOperands(inst) != 1) continue;
+                LLVMValueRef callee = LLVMGetCalledValue(inst);
+                const char *nm = callee ? LLVMGetValueName(callee) : NULL;
+                if (!nm || strncmp(nm, "llvm.vector.reduce.", 19) != 0) continue;
+                if (!is_wide_int_vec(LLVMTypeOf(LLVMGetOperand(inst, 0)))) continue;
+                const char *op = nm + 19;
+                if (!strncmp(op, "add.", 4) || !strncmp(op, "and.", 4) ||
+                    !strncmp(op, "or.", 3)  || !strncmp(op, "xor.", 4) ||
+                    !strncmp(op, "smin.", 5) || !strncmp(op, "smax.", 5) ||
+                    !strncmp(op, "umin.", 5) || !strncmp(op, "umax.", 5)) {
+                    if (red_cnt == red_cap) {
+                        size_t nc = red_cap * 2;
+                        LLVMValueRef *nr = realloc(reds, nc * sizeof(*nr));
+                        if (!nr) break;
+                        reds = nr; red_cap = nc;
+                    }
+                    reds[red_cnt++] = inst;
+                }
+            }
+        }
+        for (size_t ri = 0; ri < red_cnt; ++ri) {
+            LLVMValueRef call = reds[ri];
+            LLVMValueRef vec = LLVMGetOperand(call, 0);
+            LLVMTypeRef vty = LLVMTypeOf(vec);
+            unsigned lanes = LLVMGetVectorSize(vty);
+            const char *op = LLVMGetValueName(LLVMGetCalledValue(call)) + 19;
+            LLVMPositionBuilderBefore(b, call);
+            LLVMValueRef vals[16];
+            for (unsigned k = 0; k < lanes; ++k)
+                vals[k] = LLVMBuildExtractElement(b, vec, LLVMConstInt(i32_ty, k, 0), "wvre");
+            LLVMValueRef acc = vals[0];
+            for (unsigned k = 1; k < lanes; ++k) {
+                if (!strncmp(op, "add.", 4)) acc = LLVMBuildAdd(b, acc, vals[k], "wvra");
+                else if (!strncmp(op, "and.", 4)) acc = LLVMBuildAnd(b, acc, vals[k], "wvrand");
+                else if (!strncmp(op, "or.", 3)) acc = LLVMBuildOr(b, acc, vals[k], "wvror");
+                else if (!strncmp(op, "xor.", 4)) acc = LLVMBuildXor(b, acc, vals[k], "wvrxor");
+                else {
+                    LLVMIntPredicate p = !strncmp(op, "smin.", 5) ? LLVMIntSLT
+                                       : !strncmp(op, "smax.", 5) ? LLVMIntSGT
+                                       : !strncmp(op, "umin.", 5) ? LLVMIntULT : LLVMIntUGT;
+                    LLVMValueRef c = LLVMBuildICmp(b, p, vals[k], acc, "wvrc");
+                    acc = LLVMBuildSelect(b, c, vals[k], acc, "wvrs");
+                }
+            }
+            LLVMReplaceAllUsesWith(call, acc);
+            LLVMInstructionEraseFromParent(call);
+            total_changed = 1;
+        }
+        free(reds);
+    }
+    LLVMDisposeBuilder(b);
+    return total_changed;
+}
+
 int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
                               const char *ir_path, const char *obj_path,
                               char *err_buf, size_t err_cap) {
@@ -646,11 +937,15 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
         LLVMErrorRef err = NULL;
         if (opt_level >= 2) {
             err = LLVMRunPasses(mod, "default<O2>", tm, opts);
-            if (!err && wky_llvm_scalarize_option_phis(mod)) {
-                const char *pipe2 = opt_level == 2
-                    ? "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa),default<O2>"
-                    : "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa),default<O3>";
-                err = LLVMRunPasses(mod, pipe2, tm, opts);
+            if (!err) {
+                int chg = wky_llvm_scalarize_option_phis(mod);
+                chg |= wky_llvm_scalarize_i128_vectors(mod);
+                if (chg) {
+                    const char *pipe2 = opt_level == 2
+                        ? "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa),default<O2>"
+                        : "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa),default<O3>";
+                    err = LLVMRunPasses(mod, pipe2, tm, opts);
+                }
             }
         } else {
             err = LLVMRunPasses(mod, "default<O1>", tm, opts);
@@ -790,7 +1085,9 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
                 ok = 0;
                 goto cleanup;
             }
-            if (wky_llvm_scalarize_option_phis(mod)) {
+            int chg = wky_llvm_scalarize_option_phis(mod);
+            chg |= wky_llvm_scalarize_i128_vectors(mod);
+            if (chg) {
                 LLVMPassBuilderOptionsRef sp_opts = LLVMCreatePassBuilderOptions();
                 LLVMErrorRef sp_err = LLVMRunPasses(mod, "function(jump-threading,simplifycfg,instcombine<no-verify-fixpoint>,loop-simplify,lcssa)", tm, sp_opts);
                 LLVMDisposePassBuilderOptions(sp_opts);

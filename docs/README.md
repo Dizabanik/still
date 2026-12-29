@@ -1,42 +1,81 @@
-# Whisky documentation
+# The Whisky manual
 
-Whisky programs run as native executables. The compiler is called Still.
-If you're new to the language, start with [Getting Still](getting-started/installation.md)
-and [A first Whisky program](getting-started/hello-world.md).
+A message arrives in a buffer. Its first byte says how many more to read.
+What if the sender stops halfway through? And when can we reuse the buffer?
+
+[Install Still](learn/install.md), the Whisky compiler, then [write your first program](learn/first-program.md).
+We'll start with three bytes and end up with [a decoder](learn/decoder.md)
+that returns part of the input without copying it. Along the way we'll
+see one bug Still catches by default and one we can ask it to find.
+
+If you're here to look something up, try the [safety rules](verification/rules.md),
+[attributes](language/attributes.md), [library declarations](api/README.md)
+or [command-line options](tools/commands.md).
+
+## Writing safe programs
+
+* **Who can use this memory?** [Borrow, copy or move](ownership/intro.md) ·
+  [Returning and storing views](ownership/views.md) · [Access modes and cleanup](ownership/reference.md) ·
+  [Fixing borrow errors](ownership/pitfalls.md)
+* **What if the input is bad?** [Typed errors](language/errors.md) ·
+  [Bounds and fallible slices](sequences/reference.md) · [Unsafe operations](interop/unsafe.md)
+* **What should the compiler prove?** [Your first contract](verification/intro.md) ·
+  [Choosing a rule](verification/rules.md) · [Mutable state and rollback](verification/state.md) ·
+  [Loops, recursion and lemmas](verification/loops.md)
+* **What did it prove?** [Proof modes](verification/modes.md) ·
+  [Reading the evidence](verification/review.md) · [Limits of the guarantees](compiler/status.md)
 
 ## The language
 
-- [Bindings and types](language-guide/basic-types-and-variables.md), [functions and operators](language-guide/functions-and-operators.md), and [control flow](language-guide/control-flow.md)
-- [Arrays and slices](language-guide/slices-and-arrays.md), [iterators](language-guide/iterators.md), [tuples](language-guide/tuples-and-destructuring.md), [records](language-guide/structs-methods-and-impls.md), and [variants](language-guide/enums-and-tagged-unions.md)
-- [Ownership and views](language-guide/memory-and-errors.md), [typed errors](language-guide/typed-errors.md), and [generic interfaces](language-guide/generics.md)
-- [Printing](language-guide/formatted-io.md), [SIMD](language-guide/simd.md), [threads](language-guide/coroutines-and-channels.md), and [tensors and models](language-guide/tensors.md)
+* [Names, numbers and conversions](language/numbers.md) · [Functions and operators](language/functions.md) ·
+  [Control flow](language/control.md) · [Formatted output](language/printing.md)
+* [Tuples and destructuring](language/tuples.md) · [Structs and methods](language/records.md) ·
+  [Enums, tagged unions and patterns](language/variants.md)
+* [Arrays and slices](sequences/intro.md) · [Range syntax](sequences/reference.md) ·
+  [Editing a sequence](sequences/edits.md) · [Iterators](sequences/iterators.md) ·
+  [Iterator reference](sequences/iterator-reference.md)
+* [Generics and interfaces](generics/intro.md) · [Compile-time values](generics/values.md)
+* [Parallel calls, tasks and cancellation](concurrency/intro.md) · [Channels, locks, atomics and progress](concurrency/checks.md)
+* [SIMD and masks](performance/simd.md) · [Vector operations](performance/vectors.md)
+* [Built-in names](language/builtins.md) · [Attributes](language/attributes.md)
 
-For a function that returns part of its input, start with
-[ownership and views](language-guide/memory-and-errors.md). For one whose
-caller relies on an exact result or on the absence of a trap, start with
-[contracts](compiler-and-toolchain/verification.md).
+## Low-latency systems and HFT
 
-## Libraries and interop
+For a market data feed, [compute a midpoint in integer ticks](performance/quotes.md).
+Find the quote that breaks the calculation, decide what to do with it,
+and ask Still to keep allocation and blocking out of the arithmetic.
+Then [receive a quote over UDP](performance/feed.md),
+[hand prices to another thread](performance/queue.md) and see what
+happens when the queue fills. [Measure the native program](performance/measurement.md)
+to see the cost of the checks that remain.
 
-The [library guide](stdlib/README.md) explains how source imports and
-native archives fit together. See
-[collections](stdlib/collections.md), [allocators](stdlib/allocators.md),
-[streams](stdlib/std-io.md), [text, files and math](stdlib/text-fs-math.md),
-[processes](stdlib/std-process.md), and [host services](stdlib/services.md).
-Native interfaces are covered in [C and C++ interop](design/c-cpp-interop.md)
-and [C library calls](stdlib/stdc.md).
+## Machine learning
 
-## Reference
+[Multiply a batch by a weight matrix](ml/tensors.md) and see how Still
+finds a shape mismatch. [Train and reload a classifier](ml/training.md)
+using LibTorch and exchange data with Python through SafeTensors.
+For a custom layer see [model state, hooks and kernels](ml/reference.md)
+and [Torch operations](ml/operations.md).
 
-- [Command-line options](compiler-and-toolchain/cli-reference.md), [project manifests](compiler-and-toolchain/projects-and-modules.md), and [diagnostics](compiler-and-toolchain/diagnostics-and-errors.md)
-- [Parameter access and MIR](compiler-and-toolchain/mir.md), [concurrency checks](design/concurrency-and-threads.md), and [verification and release checks](compiler-and-toolchain/verification.md)
-- [Optimization](compiler-and-toolchain/performance-guide.md) and [reviewing safety evidence](compiler-and-toolchain/reviewing-safety.md)
+## Libraries and native code
 
-## Compiler development
+* [Library guide](library/README.md) · [All module declarations](api/README.md)
+* [Vectors](library/collections.md) · [Sorting and searching](library/sorting.md) ·
+  [Maps and sets](library/maps.md) · [Allocators and arenas](library/allocators.md)
+* [Streams](library/streams.md) · [Text, files, JSON and math](library/data.md) ·
+  [Processes](library/processes.md) · [Networking and host services](library/services.md)
+* [C and C++ interop](interop/c.md) · [C library calls](interop/libc.md)
 
-[Source map](compiler-and-toolchain/source-architecture.md) ·
-[Verifier coverage](compiler-and-toolchain/coverage-matrix.md) ·
-[Vir](compiler-and-toolchain/d1-vir-experiment.md) ·
-[Struct audit](compiler-and-toolchain/struct-readiness.md) ·
-[Implementation status](../IMPLEMENTATION.md) ·
-[Project direction](vision-and-roadmap.md)
+## Building and shipping a program
+
+* [Modules and projects](tools/projects.md) · [Testing](tools/testing.md) ·
+  [Diagnostics](tools/diagnostics.md) · [Still command line](tools/commands.md)
+* [Compatibility with existing callers](verification/compatibility.md) ·
+  [Checking certificates and Lean proofs](verification/certificates.md) · [Release policy](verification/release.md)
+
+## Inside Still
+
+[Reading MIR](compiler/mir.md) · [Verifier coverage](compiler-and-toolchain/coverage-matrix.md) ·
+[Vir](compiler/vir.md) · [Compiler source map](compiler/source.md) ·
+[Testing changes to structs and interfaces](compiler/structs.md) ·
+[Implementation status](../IMPLEMENTATION.md) · [Contributing](../CONTRIBUTING.md)

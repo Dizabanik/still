@@ -8,6 +8,8 @@ that passes the tests can still be rejected for weakening a public
 guarantee, shrinking the accepted input domain or leaving a proof
 obligation unmet.
 
+[Read the manual](docs/README.md) · [Install Still](INSTALL.md) · [Choose a safety rule](docs/verification/rules.md)
+
 ## Where Whisky fits
 
 A service that decodes binary messages needs to handle untrusted lengths
@@ -20,17 +22,41 @@ the buffer while a view is still in use. Contracts can express which
 formats the decoder accepts, what it returns on failure, and how its
 offsets stay within bounds. When Still proves a bounds check redundant,
 it can omit that check on the verified path. LLVM 21 is the trusted
-native backend. [Ownership and views](docs/language-guide/memory-and-errors.md) ·
-[Verification](docs/compiler-and-toolchain/verification.md)
+native backend. [Ownership and views](docs/ownership/intro.md) ·
+[Verification](docs/verification/intro.md)
 
 Whisky has built-in tensor syntax for PyTorch through an optional LibTorch
 runtime, including shape annotations, indexed tensor equations and
 differentiable kernels. SIMD vectors and masks are language types. The
 standard collections use Abseil for some ordered containers and Kama
-for some hash containers. [Tensors](docs/language-guide/tensors.md) ·
-[SIMD](docs/language-guide/simd.md) · [Collections](docs/stdlib/collections.md)
+for some hash containers. [Tensors](docs/ml/tensors.md) ·
+[SIMD](docs/performance/simd.md) · [Collections](docs/library/collections.md)
 
-## Example code in Whisky
+## A midpoint in whole ticks
+
+A market feed reports unsigned bid and ask prices. Adding them before
+dividing by two can overflow even when the answer fits. For an ordered
+quote we can halve the spread first.
+
+```wky
+@noalloc, no_abort, no_blocking, no_syscall
+fn u64 midpoint(u64 bid, u64 ask)
+    requires bid <= ask
+    ensures result >= bid && result <= ask
+{
+    return bid + (ask - bid) / 2;
+}
+```
+
+The [HFT example](docs/performance/quotes.md) handles crossed quotes at
+the feed boundary. Try changing the formula to `return bid;`. It still
+satisfies the range guarantee. The example shows how to specify the
+rounding rule and [hand prices to another thread](docs/performance/queue.md).
+
+## From SIMD to a tensor projection
+
+This example uses the optional LibTorch runtime. See [setting up Torch](docs/ml/tensors.md)
+and [training and reloading a classifier](docs/ml/training.md).
 
 ```wky
 import torch;
@@ -85,8 +111,8 @@ results, gaps in the input domain and specifications that admit stubs.
 Strict certificate mode requires independent checking of solver proofs
 where applicable. The release workflow combines proof and policy checks
 with inspection of the emitted object and can tie the results to that
-artifact in a manifest. [Specification checks](docs/compiler-and-toolchain/verification.md#compare-public-specifications) ·
-[Release checks](docs/compiler-and-toolchain/verification.md#build-for-release)
+artifact in a manifest. [Specification checks](docs/verification/compatibility.md#compare-public-specifications) ·
+[Release checks](docs/verification/release.md)
 
 ## Build and explore
 

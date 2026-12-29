@@ -678,6 +678,81 @@ pub fn u128 bad_add(u128x2 a, u128x2 b) {
     print(f"PASS: i128xN / u128xN SIMD ops, wide/narrow, traps, and @no_abort verify ({opt})")
 
 
+def test_scalarize_i128_vectors(tmp: Path):
+    src = tmp / "sc128_const.wky"
+    ll = tmp / "sc128_const.ll"
+    exe = tmp / "sc128_const"
+    src.write_text("""
+fn i32 main() {
+    [2]u128 init_a = { ((u128)1 << 64) + 3, ((u128)2 << 64) + 5 };
+    [2]u128 init_b = { ((u128)3 << 64) + 7, ((u128)5 << 64) + 11 };
+    u128x2 a = init_a[0..];
+    u128x2 b = init_b[0..];
+    u128x2 step = 1;
+    for (u64 i = 0; i < 20000000; i += 1) {
+        a = a +% b;
+        b = b +% step;
+    }
+    println("{a.sum():x}");
+    return 0;
+}
+""")
+    r = run([STILL, "-O3", "--emit-mir-ir", str(ll), str(src)])
+    assert r.returncode == 0, f"sc128_const IR failed:\n{r.stdout}\n{r.stderr}"
+    ir = ll.read_text()
+    idx = ir.find("@main(")
+    main_ir = ir[idx:ir.find("\n}", idx) + 2]
+    assert "phi" not in main_ir and "br label" not in main_ir, f"u128x2 loop not folded:\n{main_ir}"
+    assert run([STILL, "-O3", str(src), "-o", str(exe)]).returncode == 0
+    rr = run([str(exe)])
+    assert rr.returncode == 0 and rr.stdout.strip() == "989680300016bcc562cfd08", rr.stdout
+
+    # Mixed function: keep <16 x i8> vectorized while scalarizing <2 x i128>.
+    mix = tmp / "sc128_mix.wky"
+    mix_ll = tmp / "sc128_mix.ll"
+    mix.write_text("""
+pub fn u128 mixed_fn([]u8 bytes, u64 n) {
+    u8x16 acc8 = 0;
+    for (u64 i = 0; i + 16 <= bytes.len; i += 16) {
+        u8x16 c = bytes[i..];
+        acc8 = acc8 +% c;
+    }
+    u128x2 a = 0;
+    u128x2 b = 1;
+    for (u64 j = 0; j < n; j += 1) {
+        a = a +% b;
+        b = b +% (u128x2)1;
+    }
+    return a.sum() +% (u128)acc8.sum();
+}
+""")
+    rm = run([STILL, "-O3", "--emit-mir-ir", str(mix_ll), str(mix)])
+    assert rm.returncode == 0, f"sc128_mix IR failed:\n{rm.stdout}\n{rm.stderr}"
+    mir = mix_ll.read_text()
+    mi = mir.find("@mixed_fn(")
+    mf = mir[mi:mir.find("\n}", mi) + 2]
+    assert "<16 x i8>" in mf, f"u8x16 was wrongly scalarized:\n{mf}"
+    assert "phi <2 x i128>" not in mf, f"<2 x i128> PHI was not scalarized:\n{mf}"
+    assert "vector.reduce.add.v2i128" not in mf, f"vector.reduce.add.v2i128 was not scalarized:\n{mf}"
+    # --draft must retain runtime overflow checks (scalarizer never elides traps or adds nuw/nsw).
+    draft_src = tmp / "sc128_draft.wky"
+    draft_ll = tmp / "sc128_draft.ll"
+    draft_src.write_text("""
+pub fn u128 checked_u128x2(u128x2 a, u128x2 b) {
+    u128x2 c = a + b;
+    return c.sum();
+}
+""")
+    rd = run([STILL, "-O3", "--draft", "--emit-mir-ir", str(draft_ll), str(draft_src)])
+    assert rd.returncode == 0, f"sc128_draft IR failed:\n{rd.stdout}\n{rd.stderr}"
+    di = draft_ll.read_text()
+    didx = di.find("@checked_u128x2(")
+    dmain = di[didx:di.find("\n}", didx) + 2]
+    assert "with.overflow" in dmain and "wky_trap" in dmain, f"--draft lost overflow trap:\n{dmain}"
+    assert "add nuw" not in dmain and "add nsw" not in dmain, f"--draft emitted nuw/nsw:\n{dmain}"
+    print("PASS: i128 vector scalarization (SCEV loop fold, mixed u8x16 preserved, --draft traps retained)")
+
+
 def test_iter_sum_128(tmp: Path, opt: str):
     code = f"""
 import std.iter;
@@ -857,6 +932,7 @@ def main():
         test_mir_interp(tmp)
         test_lean_export_128(tmp)
         test_range_opt_128(tmp)
+        test_scalarize_i128_vectors(tmp)
         test_contracts(tmp)
         test_loop_infer_and_ce_replay_128(tmp)
         test_negatives(tmp)

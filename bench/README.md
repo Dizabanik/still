@@ -94,4 +94,4 @@ historical checkout.
 Published measurements apply to the workload, flags and toolchain used
 at the time. [September 2026 measurements](COMPILER_FIXES_2026-09-12.md) ·
 [Future workload scenarios](future-contracts.json) ·
-[Optimization guide](../docs/compiler-and-toolchain/performance-guide.md)
+[Optimization guide](../docs/performance/measurement.md)

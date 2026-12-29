@@ -1,0 +1,166 @@
+# Ranges and slices
+
+[Whisky manual](../README.md) / [The language](../README.md#the-language)
+
+[Arrays or slices?](intro.md) · [Editing a vector](edits.md)
+
+Take the middle of `[10, 20, 30, 40]`. Both `values[1..3]` and
+`values[1..+2]` give us `20, 30`. The first spelling is handy when
+we know where to stop. The second matches the offset and length in
+a packet header.
+
+| Expression | Range |
+| --- | --- |
+| `values[start..end]` | Start included, end excluded |
+| `values[..end]` | Zero through the excluded end |
+| `values[start..]` | Start through the end of the storage |
+| `values[start..=end]` | Both endpoints included |
+| `values[start..+count]` | Exactly `count` elements starting at `start` |
+| `values[^1]` | Last element |
+| `values[^3..]` | Last three elements |
+| `values[..^1]` | Everything before the last element |
+
+## Saving a range
+
+<!-- run: 20 30 -->
+```wky
+pub fn i32 main() {
+    [4]i32 values = {10, 20, 30, 40};
+    range middle = 1..^1;
+    auto part = values[middle];
+    println("{part[0]} {part[1]}");
+    return 0;
+}
+```
+
+`middle` remembers the endpoints. `part` borrows the array.
+Use the same range on a longer array and `^1` will mean a different
+index. That also explains why a plain integer loop can't resolve
+`^1`. Still rejects a literal from-end bound there. Supplying it via
+a dynamic range can trap.
+
+You can save open endpoints, `..+count`, `..=`, unsigned `u64` bounds
+and `step k`. In a loop `1..` keeps going until a control transfer
+or arithmetic overflow. Give the loop an explicit `u64` index to
+cover the full unsigned width, as in `for (u64 i in selected)` with
+`selected` set to `0..=u64::MAX`. Open ranges like `5.. step -2`
+can run downwards too. A slice supplies its own missing end.
+
+A dynamic step of one works for contiguous operations. Other steps
+require a stride, for example `values[middle step 2]`. A non-unit
+dynamic step on contiguous indexing, clamping or splicing can trap.
+The fallible forms report `none`. Draining supports nonzero steps in
+either direction.
+
+## Choosing how a range fails
+
+Bracket syntax requires an in-bounds index or range. Still reports a
+constant invalid range at compile time. A dynamic invalid range traps.
+`^n` means `values.len - n`. A negative index is out of bounds.
+
+Use `values.get(i)` when the caller can recover from a missing element.
+It returns `option<ref<T>>`. Use `values.get(lo..hi)` to check a whole
+range and receive `option<[]T>`. Use `values.clamp(lo..hi)` when you want
+the intersection of the requested offsets with the available storage.
+A reversed clamped range yields an empty view at the clamped start.
+For a stepped range, `get` returns `option<stride<T>>`. The `some`
+arm of a checked range carries the length of the resulting view.
+
+Still tracks lengths and element contents through supported slice
+operations during contract verification. A guard such as
+`if (s.len < 2) { return 0; }` establishes that `s[1..][0]` is safe on
+the remaining path. You can state a returned view's length or elements
+with postconditions such as `ensures return.len == s.len - 1`,
+`ensures return[0] == 42`, or
+`ensures forall(k in 0..return.len) return[k] == 0`.
+It also uses the length and element offset of a view unpacked from
+`get`. For example, `some(view)` from `s.get(i..+2)` establishes that
+`view[0]` is in bounds and preserves quantified facts over the backing
+slice. On `mut []T` parameters, direct element writes are modeled
+element-wise so `@strong_fault_rollback` verifies `errdefer` restores of
+modified elements, while bulk writes (`fill`, `copy`, `sort`) and
+mutable sub-slice creation conservatively forget element contents.
+
+| Operation | Trapping form | Fallible / clamping form | Notes |
+| --- | --- | --- | --- |
+| Element access | `s[i]`, `s[^n]` | `s.get(i)` -> `option<ref<T>>` | `str` checks UTF-8 boundaries |
+| Sub-slice / stride | `s[lo..hi]`, `s[lo..+n]`, `s[lo..hi step k]` | `s.get(...)` -> `option<[]T>` / `option<stride<T>>`, `s.clamp(...)` | `get` returns `none` on `step == 0`, OOB, or bad UTF-8 boundary |
+| Split | `s.split_at(mid)` -> `([]T, []T)` | `s.try_split_at(mid)` -> `option<([]T, []T)>` | Supports immediate destructuring or `parts.0` / `parts.1` |
+| Equal-length copy | `dst[..] = src[..]` | `dst.try_copy_from(src)` -> `option<i64>` | Overlap is allowed. Returns `none` without writing on length mismatch |
+| Paired iteration | `zip(a, b)` | `try_zip(a, b)` -> `option<(viewA, viewB)>`, `zip_shortest(a, b)` | Iterate a pair with `for ((x, y) in p)`. Canonical counted loops verify under `@no_abort @total` |
+| Windows / chunks | `s.windows(w)`, `s.chunks(n)` | — | Traps only when size `<= 0`. `windows(w)` yields 0 items when `s.len < w` |
+| Stepped integer range | `for (i in lo..hi step k)` | — | Traps if `lo > hi` or `k == 0` |
+| `vec` pop / reserve | `vec_pop(v)`, `vec_reserve(v, n)` | `std_vec_pop(v)` -> `option<T>`, `vec_try_reserve(v, n)` -> `bool` | `vec_try_reserve` updates tracked capacity for `@no_abort` |
+| `vec` edits | `drain`, `splice`, `insert`, `extend` | `try_drain`, `try_splice`, `try_insert`, `try_extend` -> `option<i64>` | `try_*` return `some(new_len)` or `none` leaving `v` unchanged |
+
+## Writable ranges
+
+Write `mut values[1..3]` to borrow a writable subrange. The source must
+allow writes. Two constant ranges can coexist when Still can prove that
+they are disjoint. For a runtime split point, use
+`auto(left, right) = mut values.split_at(mid);` or bind the tuple with
+`auto parts = mut values.split_at(mid);` and access `parts.0` and
+`parts.1` (or `parts._0` and `parts._1`). Use `try_split_at(mid)` when
+the split point or UTF-8 boundary can fail at runtime. The two views
+exclusively borrow disjoint parts of the source. The split point must
+be in `0..=values.len`.
+
+Use `values[1..3] = source[0..2]` to copy between equal-length ranges,
+or `dst.try_copy_from(src)` to return `option<i64>` without trapping.
+An overlapping copy behaves as if the source were read before any
+destination elements were written. Use `values[..].fill(0)` to write the
+same value to each element. `values.sort()` sorts a writable range of
+scalar values in place. These operations need no heap storage of their
+own. Copy and fill support `Copy` elements including read-only borrow
+origins (forbidding mutable borrows). Range copies also accept owning
+`vec<T>` or `[N]T` sources for non-`Copy` elements by moving ownership,
+dropping overwritten destination elements after the length check (or
+dropping the moved source on `try_copy_from` mismatch).
+
+## Traversing data
+
+`values[1..4 step -1]` walks indices 3, 2 and 1. A stepped range returns
+`stride<T>`. Its length counts the elements visited. Use a negative step
+to start at the high end of a range, or use `step 2` to skip every second
+element. The step must be nonzero. A writable stride uses
+`mut stride<T>` and the same exclusive borrowing rules as a slice.
+Use contiguous slices for SIMD and FFI. Integer ranges can also use a
+step, as in `for (i in 0..10 step 2)`.
+
+| Loop | Iteration |
+| --- | --- |
+| `for ((i, x) in enumerate(values))` | Index and value |
+| `for ((x, y) in zip(a, b))` | Pairs with one length check before the loop |
+| `for ((x, y) in p)` | Pairs from a 2-tuple of sequence views such as `try_zip(a, b)` |
+| `for ((x, y) in zip_shortest(a, b))` | Pairs up to the shorter length |
+| `for (chunk in values.chunks(4))` | Consecutive views, including a possible short tail |
+| `for (pair in values.windows(2))` | Overlapping views of length two |
+| `for (mut x in mut values)` | An exclusive element binding for each iteration |
+
+Use a slice pattern when each length calls for different handling.
+`[]` matches an empty view, `[only]` binds a single element, and
+`[first, ...middle, last]` matches lengths of at least two. The middle
+binding borrows the remaining contiguous range. Every possible length
+must match a pattern.
+
+## Searching, comparing and copying values
+
+`needle in values` tests membership. `values.find(needle)` returns
+the first matching index as `option<i64>`, and `values.count(needle)`
+counts matches. A text needle searches for a substring. On comparable
+scalar slices, equality compares lengths and elements, and ordering is
+lexicographic. Use `a.ct_eq(b)` for integer or boolean elements when
+element contents are secret and the lengths are public.
+
+Use `values.sum()`, `values.min()` and `values.max()` for supported
+numeric slices. The function forms `sum(values)`, `min(values)` and
+`max(values)` also work. `dot(a, b)` sums corresponding products up to
+the shorter length. Use `@soa` for field-wise processing when each field
+should have its own contiguous storage.
+
+`[16]u8 zeros = {0; 16};` repeats a value into fixed storage.
+`[4]i32 ends = {...a[0..+2], ...a[^2..]};` copies two ranges with
+compile-time lengths. A `vec<i32>` literal with spreads materializes
+an owning copy and may allocate. Use `vec<T>` for changes in length.
+
+[How vector edits affect borrowed and owned elements](edits.md) · [SIMD](../performance/simd.md)

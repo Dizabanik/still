@@ -2,7 +2,7 @@
 
 Compiler changes often reach more than one representation. For example,
 changing when an argument moves may affect the parser, MIR verification,
-and cleanup. The [source map](docs/compiler-and-toolchain/source-architecture.md)
+and cleanup. The [source map](docs/compiler/source.md)
 points to those stages. The [installation guide](INSTALL.md) covers the
 local LLVM build, and the [code conventions](CODE_STYLE.md) describe
 names and example syntax.
@@ -36,7 +36,7 @@ toolchain and sample statistics. [Benchmark guide](bench/README.md)
 State the behavior you changed and the evidence that covers it. For
 verification work, include the command, compiler revision, external tool
 versions and the artifacts examined.
-[Review safety evidence](docs/compiler-and-toolchain/reviewing-safety.md) · [Maintainer workflow](.github/REPOSITORY_SETUP.md)
+[Review safety evidence](docs/verification/review.md) · [Maintainer workflow](.github/REPOSITORY_SETUP.md)
 
 Contributions submitted for inclusion are provided under [Apache 2.0](LICENSE).
 Preserve existing attribution and the [timbr license](third_party/timbr.LICENSE).

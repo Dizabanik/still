@@ -43,4 +43,4 @@ runtime headers and build reports in the build directory.
 When changing a value's representation, check its layout, moves,
 replacement and drops together. Derive test outputs and benchmark oracles
 independently of the compiler.
-[Compiler source map](docs/compiler-and-toolchain/source-architecture.md)
+[Compiler source map](docs/compiler/source.md)

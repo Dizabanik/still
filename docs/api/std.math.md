@@ -1,0 +1,73 @@
+# `std.math`
+
+[Library index](README.md) · [Guide](../library/data.md) · [Source](../../lib/std/math.wky)
+
+`import std.math;`
+
+## Constants
+
+- [`pub const f64 PI = 3.14159265358979323846;`](../../lib/std/math.wky#L28)
+- [`pub const f64 TAU = 6.28318530717958647692;`](../../lib/std/math.wky#L29)
+- [`pub const f64 E = 2.71828182845904523536;`](../../lib/std/math.wky#L30)
+- [`pub const f64 SQRT2 = 1.41421356237309504880;`](../../lib/std/math.wky#L31)
+- [`pub const f64 LN2 = 0.69314718055994530942;`](../../lib/std/math.wky#L32)
+
+## Types
+
+- [`@c_layout pub struct complex64 { pub f64 re; pub f64 im; }`](../../lib/std/math.wky#L34)
+- [`@c_layout pub struct complex32 { pub f32 re; pub f32 im; }`](../../lib/std/math.wky#L39)
+- [`pub enum num_err { invalid_shape, size_mismatch, alias_overlap }`](../../lib/std/math.wky#L44)
+
+## Functions
+
+- [`pub fn complex64 c64_add(complex64 a, complex64 b)`](../../lib/std/math.wky#L50)
+- [`pub fn complex64 c64_sub(complex64 a, complex64 b)`](../../lib/std/math.wky#L54)
+- [`pub fn complex64 c64_mul(complex64 a, complex64 b)`](../../lib/std/math.wky#L58)
+- [`pub fn complex64 c64_conj(complex64 a)`](../../lib/std/math.wky#L65)
+- [`pub fn f64 c64_abs(complex64 a)`](../../lib/std/math.wky#L69)
+- [`pub fn complex64 c64_div(complex64 a, complex64 b)`](../../lib/std/math.wky#L83)
+- [`pub fn complex32 c32_add(complex32 a, complex32 b)`](../../lib/std/math.wky#L102)
+- [`pub fn complex32 c32_sub(complex32 a, complex32 b)`](../../lib/std/math.wky#L106)
+- [`pub fn complex32 c32_mul(complex32 a, complex32 b)`](../../lib/std/math.wky#L110)
+- [`pub fn complex32 c32_conj(complex32 a)`](../../lib/std/math.wky#L117)
+- [`@noalloc pub fn result<i32, num_err> matmul_into(mut []f64 c, i64 c_rows, i64 c_cols, []f64 a, i64 a_rows, i64 a_cols, []f64 b, i64 b_rows, i64 b_cols)`](../../lib/std/math.wky#L132)
+- [`@noalloc pub fn u64 f64_to_bits(f64 x)`](../../lib/std/math.wky#L172)
+- [`@noalloc pub fn f64 f64_from_bits(u64 bits)`](../../lib/std/math.wky#L181)
+- [`@noalloc pub fn f64 inf_f64()`](../../lib/std/math.wky#L190)
+- [`@noalloc pub fn f64 neg_inf_f64()`](../../lib/std/math.wky#L191)
+- [`@noalloc pub fn f64 nan_f64()`](../../lib/std/math.wky#L192)
+- [`@noalloc pub fn bool is_nan_f64(f64 x)`](../../lib/std/math.wky#L194)
+- [`@noalloc pub fn bool is_inf_f64(f64 x)`](../../lib/std/math.wky#L202)
+- [`@noalloc pub fn bool is_finite_f64(f64 x)`](../../lib/std/math.wky#L210)
+- [`@noalloc pub fn bool is_normal_f64(f64 x)`](../../lib/std/math.wky#L217)
+- [`@noalloc pub fn bool is_subnormal_f64(f64 x)`](../../lib/std/math.wky#L224)
+- [`@noalloc pub fn bool is_sign_negative_f64(f64 x)`](../../lib/std/math.wky#L232)
+- [`@noalloc pub fn f64 abs_f64(f64 x)`](../../lib/std/math.wky#L237)
+- [`@noalloc pub fn f64 min_f64(f64 a, f64 b)`](../../lib/std/math.wky#L239)
+- [`@noalloc pub fn f64 max_f64(f64 a, f64 b)`](../../lib/std/math.wky#L249)
+- [`@noalloc pub fn result<f64, num_err> clamp_f64(f64 x, f64 lo, f64 hi)`](../../lib/std/math.wky#L259)
+- [`@noalloc pub fn f64 sign_f64(f64 x)`](../../lib/std/math.wky#L268)
+- [`@noalloc pub fn f64 midpoint_f64(f64 a, f64 b)`](../../lib/std/math.wky#L277)
+- [`@noalloc pub fn f64 lerp_f64(f64 a, f64 b, f64 t)`](../../lib/std/math.wky#L287)
+- [`@noalloc pub fn f64 sqrt_f64(f64 x)`](../../lib/std/math.wky#L295)
+- [`@noalloc pub fn f64 cbrt_f64(f64 x)`](../../lib/std/math.wky#L296)
+- [`@noalloc pub fn f64 pow_f64(f64 x, f64 y)`](../../lib/std/math.wky#L297)
+- [`@noalloc pub fn f64 exp_f64(f64 x)`](../../lib/std/math.wky#L298)
+- [`@noalloc pub fn f64 exp2_f64(f64 x)`](../../lib/std/math.wky#L299)
+- [`@noalloc pub fn f64 log_f64(f64 x)`](../../lib/std/math.wky#L300)
+- [`@noalloc pub fn f64 log2_f64(f64 x)`](../../lib/std/math.wky#L301)
+- [`@noalloc pub fn f64 log10_f64(f64 x)`](../../lib/std/math.wky#L302)
+- [`@noalloc pub fn f64 sin_f64(f64 x)`](../../lib/std/math.wky#L303)
+- [`@noalloc pub fn f64 cos_f64(f64 x)`](../../lib/std/math.wky#L304)
+- [`@noalloc pub fn f64 tan_f64(f64 x)`](../../lib/std/math.wky#L305)
+- [`@noalloc pub fn f64 asin_f64(f64 x)`](../../lib/std/math.wky#L306)
+- [`@noalloc pub fn f64 acos_f64(f64 x)`](../../lib/std/math.wky#L307)
+- [`@noalloc pub fn f64 atan_f64(f64 x)`](../../lib/std/math.wky#L308)
+- [`@noalloc pub fn f64 atan2_f64(f64 y, f64 x)`](../../lib/std/math.wky#L309)
+- [`@noalloc pub fn f64 floor_f64(f64 x)`](../../lib/std/math.wky#L310)
+- [`@noalloc pub fn f64 ceil_f64(f64 x)`](../../lib/std/math.wky#L311)
+- [`@noalloc pub fn f64 round_f64(f64 x)`](../../lib/std/math.wky#L312)
+- [`@noalloc pub fn f64 trunc_f64(f64 x)`](../../lib/std/math.wky#L313)
+- [`@noalloc pub fn f64 hypot_f64(f64 x, f64 y)`](../../lib/std/math.wky#L314)
+- [`@noalloc pub fn f64 fma_f64(f64 x, f64 y, f64 z)`](../../lib/std/math.wky#L315)
+- [`@noalloc pub fn f64 fract_f64(f64 x)`](../../lib/std/math.wky#L317)

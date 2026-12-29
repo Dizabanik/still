@@ -1,5 +1,7 @@
 # What the MIR verifier models
 
+[Whisky manual](../README.md) / [Inside Still](../README.md#inside-still)
+
 An operation can pass MIR's structural checks even when the solver has
 no precise model of the value it produces. For instance, an intrinsic
 can yield an opaque value, which the checker can carry through later
@@ -125,4 +127,4 @@ The checker also derives facts from branch conditions, counted loop
 bounds, explicit invariants and supported struct invariants checked across
 construction, calls and exits. Internal assume markers have no source
 syntax. Extern and unsafe operations have separate verification policies.
-[Track a proof into code generation](verification.md#follow-facts-into-code-generation)
+[Track a proof into code generation](../verification/modes.md#follow-facts-into-code-generation)
