@@ -1339,8 +1339,68 @@ void interproc_finalize_summaries(Arena *arena, MirModule *mod, const ContractCa
     }
 }
 
+typedef struct {
+    const MirFunc **slots;
+    uint32_t cap;
+    uint32_t count;
+} MirFuncPtrSet;
+
+static uint32_t mf_ptr_hash(const MirFunc *fn) {
+    uintptr_t x = (uintptr_t)fn;
+    x ^= x >> 16;
+    x *= 0x45d9f3bu;
+    x ^= x >> 16;
+    return (uint32_t)x;
+}
+
+static int mf_ptr_set_init(MirFuncPtrSet *s, uint32_t cap) {
+    s->slots = calloc(cap, sizeof(*s->slots));
+    if (!s->slots) { s->cap = 0; s->count = 0; return 0; }
+    s->cap = cap;
+    s->count = 0;
+    return 1;
+}
+
+static void mf_ptr_set_free(MirFuncPtrSet *s) {
+    free(s->slots);
+    s->slots = NULL;
+    s->cap = 0;
+    s->count = 0;
+}
+
+/* Returns: 1 if newly inserted, 0 if already present, -1 on OOM. */
+static int mf_ptr_set_insert(MirFuncPtrSet *s, const MirFunc *fn) {
+    if (!s->slots) {
+        if (!mf_ptr_set_init(s, 64u)) return -1;
+    } else if ((s->count + 1u) * 10u >= s->cap * 7u) {
+        if (s->cap > (UINT32_MAX / 2u)) return -1;
+        uint32_t ncap = s->cap * 2u;
+        const MirFunc **nslots = calloc(ncap, sizeof(*nslots));
+        if (!nslots) return -1;
+        uint32_t nmask = ncap - 1u;
+        for (uint32_t i = 0; i < s->cap; ++i) {
+            if (!s->slots[i]) continue;
+            uint32_t h = mf_ptr_hash(s->slots[i]) & nmask;
+            while (nslots[h]) h = (h + 1u) & nmask;
+            nslots[h] = s->slots[i];
+        }
+        free(s->slots);
+        s->slots = nslots;
+        s->cap = ncap;
+    }
+    uint32_t mask = s->cap - 1u;
+    uint32_t h = mf_ptr_hash(fn) & mask;
+    while (s->slots[h]) {
+        if (s->slots[h] == fn) return 0;
+        h = (h + 1u) & mask;
+    }
+    s->slots[h] = fn;
+    s->count++;
+    return 1;
+}
+
 static const char *classify_root_status_rec(const MirModule *mod, const MirFunc *fn,
-                                              const char **vis, uint32_t *vis_cnt, uint32_t vis_cap) {
+                                            MirFuncPtrSet *vis) {
     if (!fn) return "incomplete";
     if (fn->is_extern) {
         int contracted = (fn->requires_expr || fn->ensures_expr ||
@@ -1349,9 +1409,9 @@ static const char *classify_root_status_rec(const MirModule *mod, const MirFunc 
                 fn->evidence.contracts == WKY_PROP_TRUSTED)
                    ? "proved_under_assumptions" : "incomplete";
     }
-    for (uint32_t i = 0; i < *vis_cnt; ++i)
-        if (fn->name && vis[i] && !strcmp(vis[i], fn->name)) return "proved";
-    if (*vis_cnt < vis_cap) vis[(*vis_cnt)++] = fn->name ? fn->name : "";
+    int ins = mf_ptr_set_insert(vis, fn);
+    if (ins < 0) return "incomplete";
+    if (ins == 0) return "proved";
 
     if (fn->evidence.no_abort == WKY_PROP_FAILED || fn->evidence.total == WKY_PROP_FAILED ||
         fn->evidence.contracts == WKY_PROP_FAILED || fn->evidence.fallible_alloc == WKY_PROP_FAILED)
@@ -1377,7 +1437,7 @@ static const char *classify_root_status_rec(const MirModule *mod, const MirFunc 
             if (in->op != MIR_OP_CALL || !in->callee_name) continue;
             const MirFunc *cf = mir_find_func(mod, in->callee_name);
             if (!cf) { incomplete = 1; continue; }
-            const char *cs = classify_root_status_rec(mod, cf, vis, vis_cnt, vis_cap);
+            const char *cs = classify_root_status_rec(mod, cf, vis);
             if (!strcmp(cs, "refuted")) return "refuted";
             if (!strcmp(cs, "incomplete")) incomplete = 1;
             else if (!strcmp(cs, "proved_under_assumptions")) assumed = 1;
@@ -1389,9 +1449,10 @@ static const char *classify_root_status_rec(const MirModule *mod, const MirFunc 
 }
 
 const char *wky_func_root_status(const MirModule *mod, const MirFunc *fn) {
-    const char *vis[256];
-    uint32_t vis_cnt = 0;
-    return classify_root_status_rec(mod, fn, vis, &vis_cnt, 256u);
+    MirFuncPtrSet vis = {0};
+    const char *st = classify_root_status_rec(mod, fn, &vis);
+    mf_ptr_set_free(&vis);
+    return st;
 }
 
 static const char *classify_root_status(const MirModule *mod, const MirFunc *fn) {

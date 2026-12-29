@@ -11,6 +11,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -280,6 +281,29 @@ pub fn i32 main() { return 0; }
     assert by_name["service"]["root_status"] == "incomplete", by_name["service"]
     print("  [ok] stage5 root_status closure (clean=proved, trusted=proved_under_assumptions, uncontracted=incomplete)")
 
+    # >300-node chain and cycle verifying dynamic visited set (no fixed 256 cap).
+    lines = ["fn i32 fn_0(i32 x) { return x; }"]
+    for i in range(1, 310):
+        lines.append(f"fn i32 fn_{i}(i32 x) {{ return fn_{i-1}(x); }}")
+    lines.append("extern fn i32 ext_leaf(i32 x);")
+    lines.append("fn i32 cyc_0(i32 x) { if (x == 0) { unsafe { return ext_leaf(x); } } return cyc_309(x - 1); }")
+    for i in range(1, 310):
+        lines.append(f"fn i32 cyc_{i}(i32 x) {{ if (x == 0) {{ return 0; }} return cyc_{i-1}(x - 1); }}")
+    lines.append("@no_abort pub fn i32 main() { return fn_309(0); }")
+    r300 = expect_rc(still, td, "s5_cycle310.wky", "\n".join(lines) + "\n",
+                     ["--verify-contracts", "--verify-inventory", "--diag-json", "--no-vc-cache", "--check"],
+                     True, "", "stage5 310-node cycle inventory")
+    inv300 = None
+    for line in (r300.stdout + r300.stderr).splitlines():
+        s = line.strip()
+        if s.startswith('{"type":"verify_inventory"'):
+            inv300 = json.loads(s)
+    assert inv300 is not None
+    by300 = {f["name"]: f for f in inv300["functions"]}
+    assert by300["cyc_309"]["root_status"] == "incomplete", by300["cyc_309"]
+    assert by300["main"]["root_status"] == "proved", by300["main"]
+    print("  [ok] stage5 310-node cycle root_status past 256 limit")
+
 
 def test_stage6_math_fn(still: str, td: Path):
     exec_ok = """
@@ -378,6 +402,120 @@ pub fn i32 main() { return 0; }
               "@induction(a) proof fn void t(IntList a) ensures list_len(a) >= 0 {}\n"
               "pub fn i32 main() { return 0; }\n",
               ["--verify-all", "--no-vc-cache", "--check"], False, "", "stage7 @induction missing ctor rejected")
+
+    # Generic recursive enum List<T>, 2-param MapList<K, V>, and executable concrete instantiations.
+    gen_ok = """
+enum List<T> { Nil, Cons(T, owner<List<T>>) }
+spec fn<T> i64 list_len(List<T> a) = match a { Nil => 0, Cons(x, rest) => 1 + list_len(rest) };
+spec fn<T> List<T> list_append(List<T> a, List<T> b) = match a { Nil => b, Cons(x, rest) => Cons(x, list_append(rest, b)) };
+@induction(a)
+proof fn<T> void append_length(List<T> a, List<T> b)
+    ensures list_len(list_append(a, b)) == list_len(a) + list_len(b)
+{}
+pub fn i32 main() { return 0; }
+"""
+    expect_rc(still, td, "s7_gen_ind_ok.wky", gen_ok,
+              ["--verify-all", "--no-vc-cache", "--check"], True, "", "stage7 generic List<T> @induction ok (Z3)")
+    expect_rc(still, td, "s7_gen_ind_bad.wky", gen_ok.replace("list_len(b)", "list_len(b) + 1"),
+              ["--verify-all", "--no-vc-cache", "--check"], False, "", "stage7 generic List<T> wrong rhs rejected")
+    expect_rc(still, td, "s7_gen_ind_miss.wky", gen_ok.replace(", Cons(x, rest) => 1 + list_len(rest)", ""),
+              ["--verify-all", "--no-vc-cache", "--check"], False, "", "stage7 generic List<T> missing ctor rejected")
+    expect_rc(still, td, "s7_gen_ind_nonstruct.wky", gen_ok.replace("list_len(rest)", "list_len(a)"),
+              ["--verify-all", "--no-vc-cache", "--check"], False, "", "stage7 generic List<T> non-structural rec rejected")
+    expect_rc(still, td, "s7_gen_ind_arity.wky", gen_ok.replace("List<T> b", "List<T, T> b"),
+              ["--verify-all", "--no-vc-cache", "--check"], False, "", "stage7 generic List<T> arity mismatch rejected")
+
+    exec_gen = """
+enum List<T> { Nil, Cons(T, owner<List<T>>) }
+enum Either<A, B> { Left(A), Right(B) }
+pub fn i32 main() {
+    owner<List<i64>> tail0 = own(1);
+    tail0[0] = List<i64>.Nil;
+    owner<List<i64>> tail1 = own(1);
+    tail1[0] = List<i64>.Cons(20, take tail0);
+    List<i64> a = List<i64>.Cons(10, take tail1);
+    owner<List<u32>> utail = own(1);
+    utail[0] = List<u32>.Nil;
+    List<u32> b = List<u32>.Cons(7, take utail);
+    Either<i64, bool> e = Either<i64, bool>.Left(42);
+    i64 ev = match e { Either<i64, bool>.Left(x) => x, Either<i64, bool>.Right(flag) => 0 };
+    i64 s = match move(a) {
+        List<i64>.Nil => 0,
+        List<i64>.Cons(h, rest) => h + (match move(rest[0]) {
+            List<i64>.Nil => 0,
+            List<i64>.Cons(h2, r2) => h2,
+        }),
+    };
+    i64 bl = match move(b) { List<u32>.Nil => 0, List<u32>.Cons(x, rest) => (i64)x };
+    if (ev == 42 && s == 30 && bl == 7) { return 0; }
+    return 1;
+}
+"""
+    egp = td / "s7_exec_gen.wky"
+    egp.write_text(exec_gen)
+    egb = td / "s7_exec_gen_bin"
+    assert subprocess.run([still, "-O2", "--no-vc-cache", "-o", str(egb), str(egp)], capture_output=True).returncode == 0
+    assert subprocess.run([str(egb)]).returncode == 0
+    print("  [ok] stage7 executable generic List<i64>, List<u32>, Either<i64, bool>")
+
+    # --strict-cert cvc5 CPC -> Ethos replay for both concrete and generic @induction.
+    env_cpc = dict(os.environ)
+    extra_bins = []
+    for p_cand in (
+        ROOT / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin",
+        ROOT / "third_party" / "ethos-bin",
+    ):
+        if p_cand.is_dir():
+            extra_bins.append(str(p_cand))
+    if extra_bins:
+        env_cpc["PATH"] = ":".join(extra_bins) + ":" + env_cpc.get("PATH", "")
+    # Always verify fail-closed when cvc5/ethos are absent.
+    env_no_cpc = dict(os.environ)
+    env_no_cpc["PATH"] = "/usr/bin:/bin"
+    r_miss = subprocess.run([still, "--verify-all", "--strict-cert", "--no-vc-cache", "--check", str(td / "s7_gen_ind_ok.wky")],
+                            env=env_no_cpc, capture_output=True, text=True, timeout=30)
+    assert r_miss.returncode != 0, "strict-cert @induction must fail closed without cvc5/ethos"
+    print("  [ok] stage7 @induction --strict-cert fails closed without cvc5/ethos")
+    if shutil.which("cvc5", path=env_cpc["PATH"]) and shutil.which("ethos", path=env_cpc["PATH"]):
+        for nm, src in [("s7_ind_ok.wky", ind_ok), ("s7_gen_ind_ok.wky", gen_ok),
+                        ("s7_gen_ind_expl.wky", gen_ok.replace("list_len(rest)", "list_len<T>(rest)").replace("list_append(rest, b)", "list_append<T>(rest, b)"))]:
+            p = td / nm
+            p.write_text(src)
+            r_cpc = subprocess.run([still, "--verify-all", "--strict-cert", "--no-vc-cache", "--check", str(p)],
+                                   env=env_cpc, capture_output=True, text=True, timeout=60)
+            assert r_cpc.returncode == 0, f"{nm} strict-cert CPC failed:\n{r_cpc.stdout}{r_cpc.stderr}"
+        # Wrong theorem must fail closed under --strict-cert too.
+        r_bad = subprocess.run([still, "--verify-all", "--strict-cert", "--no-vc-cache", "--check", str(td / "s7_gen_ind_bad.wky")],
+                               env=env_cpc, capture_output=True, text=True, timeout=60)
+        assert r_bad.returncode != 0, "wrong @induction passed under --strict-cert!"
+        print("  [ok] stage7 concrete + generic @induction verified via cvc5 CPC -> Ethos")
+
+    # Widening u16/u8 dot/square & vectorized fill differential edge check (lengths 0..40, 65535^2).
+    sq_edge = """
+fn u64 sq_u16([]u16 xs) { u64 s = 0; for (x in xs) { u64 y = (u64)x; s = s +% (y * y); } return s; }
+fn u64 dot_u16([]u16 a, []u16 b) { u64 s = 0; for (u64 i = 0; i < a.len; i += 1) { s = s +% ((u64)a[i] * (u64)b[i]); } return s; }
+fn u64 sq_u8([]u8 xs) { u64 s = 0; for (x in xs) { u64 y = (u64)x; s = s +% (y * y); } return s; }
+pub fn i32 main() {
+    [40]u16 a = {65535; 40};
+    [40]u16 b = {3; 40};
+    [40]u8  c = {200; 40};
+    u64 max_sq = (u64)65535 * (u64)65535;
+    u64 dot_one = (u64)65535 * (u64)3;
+    u64 u8_sq = (u64)200 * (u64)200;
+    for (u64 n = 0; n <= 40; n += 1) {
+        if (sq_u16(a[0..n]) != n * max_sq) { return 1; }
+        if (dot_u16(a[0..n], b[0..n]) != n * dot_one) { return 2; }
+        if (sq_u8(c[0..n]) != n * u8_sq) { return 3; }
+    }
+    return 0;
+}
+"""
+    sep = td / "s7_sq_edge.wky"
+    sep.write_text(sq_edge)
+    seb = td / "s7_sq_edge_bin"
+    assert subprocess.run([still, "-O2", "--no-vc-cache", "-o", str(seb), str(sep)], capture_output=True).returncode == 0
+    assert subprocess.run([str(seb)]).returncode == 0
+    print("  [ok] stage7 widening sq_u16/dot_u16/sq_u8 + fill edge lengths 0..40")
 
     pipe_ok = """
 math fn u64 sum_squares([]u16 xs) {

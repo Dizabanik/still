@@ -1687,6 +1687,656 @@ static int annotate_periodic_unroll_loops(LLVMContextRef ctx, LLVMValueRef fn) {
     return changed;
 }
 
+static int is_value_from_elem_base(LLVMValueRef ptr, LLVMValueRef base, uint64_t elem_bytes, LLVMValueRef idx) {
+    if (!ptr || LLVMGetInstructionOpcode(ptr) != LLVMGetElementPtr) return 0;
+    if (LLVMGetNumOperands(ptr) != 2) return 0;
+    if (LLVMGetOperand(ptr, 1) != idx) return 0;
+    LLVMValueRef op0 = LLVMGetOperand(ptr, 0);
+    if (elem_bytes == 0) return op0 == base;
+    if (!LLVMIsAInstruction(op0) || LLVMGetInstructionOpcode(op0) != LLVMGetElementPtr) return 0;
+    if (LLVMGetNumOperands(op0) != 2) return 0;
+    if (LLVMGetOperand(op0, 0) != base) return 0;
+    LLVMValueRef off = LLVMGetOperand(op0, 1);
+    if (!LLVMIsAConstantInt(off)) return 0;
+    LLVMTypeRef src_ty = LLVMGetGEPSourceElementType(op0);
+    if (LLVMGetTypeKind(src_ty) != LLVMIntegerTypeKind) return 0;
+    uint64_t stride = LLVMGetIntTypeWidth(src_ty) / 8u;
+    return stride * (uint64_t)LLVMConstIntGetZExtValue(off) == elem_bytes;
+}
+
+static int match_zext_load_from_idx(LLVMValueRef zval, LLVMValueRef *base_out,
+                                    uint64_t *ebytes_out, LLVMTypeRef *elem_ty_out,
+                                    LLVMValueRef idx, int is_lane1,
+                                    LLVMValueRef expected_base,
+                                    LLVMTypeRef expected_elem_ty) {
+    if (!zval || !LLVMIsAInstruction(zval) || LLVMGetInstructionOpcode(zval) != LLVMZExt) return 0;
+    if (LLVMGetTypeKind(LLVMTypeOf(zval)) != LLVMIntegerTypeKind ||
+        LLVMGetIntTypeWidth(LLVMTypeOf(zval)) != 64) return 0;
+    LLVMValueRef ld = LLVMGetOperand(zval, 0);
+    if (!ld || !LLVMIsAInstruction(ld) || LLVMGetInstructionOpcode(ld) != LLVMLoad) return 0;
+    if (LLVMGetVolatile(ld) || LLVMGetOrdering(ld) != LLVMAtomicOrderingNotAtomic) return 0;
+    LLVMTypeRef ety = LLVMTypeOf(ld);
+    if (LLVMGetTypeKind(ety) != LLVMIntegerTypeKind) return 0;
+    unsigned ew = LLVMGetIntTypeWidth(ety);
+    if (ew != 8 && ew != 16) return 0;
+    if (expected_elem_ty && ety != expected_elem_ty) return 0;
+    uint64_t eb = ew / 8u;
+    LLVMValueRef ptr = LLVMGetOperand(ld, 0);
+    if (!ptr || !LLVMIsAInstruction(ptr) || LLVMGetInstructionOpcode(ptr) != LLVMGetElementPtr) return 0;
+    if (LLVMGetNumOperands(ptr) != 2) return 0;
+    LLVMTypeRef gty = LLVMGetGEPSourceElementType(ptr);
+    if (gty != ety) return 0;
+    if (!is_lane1) {
+        if (LLVMGetOperand(ptr, 1) != idx) return 0;
+        LLVMValueRef b = LLVMGetOperand(ptr, 0);
+        if (expected_base && b != expected_base) return 0;
+        *base_out = b;
+        *ebytes_out = eb;
+        *elem_ty_out = ety;
+        return 1;
+    }
+    if (is_value_from_elem_base(ptr, expected_base, eb, idx)) {
+        *base_out = expected_base;
+        *ebytes_out = eb;
+        *elem_ty_out = ety;
+        return 1;
+    }
+    /* Also allow gep elem_ty, base, (idx | 1) or (idx + 1). */
+    LLVMValueRef op0 = LLVMGetOperand(ptr, 0);
+    LLVMValueRef op1 = LLVMGetOperand(ptr, 1);
+    if (op0 == expected_base && LLVMIsAInstruction(op1)) {
+        LLVMOpcode opc = LLVMGetInstructionOpcode(op1);
+        if ((opc == LLVMAdd || opc == LLVMOr) &&
+            ((LLVMGetOperand(op1, 0) == idx && LLVMIsAConstantInt(LLVMGetOperand(op1, 1)) &&
+              LLVMConstIntGetZExtValue(LLVMGetOperand(op1, 1)) == 1) ||
+             (LLVMGetOperand(op1, 1) == idx && LLVMIsAConstantInt(LLVMGetOperand(op1, 0)) &&
+              LLVMConstIntGetZExtValue(LLVMGetOperand(op1, 0)) == 1))) {
+            *base_out = expected_base;
+            *ebytes_out = eb;
+            *elem_ty_out = ety;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bb_unique_pred(LLVMBasicBlockRef target, LLVMBasicBlockRef expected) {
+    int saw = 0;
+    LLVMValueRef fn = LLVMGetBasicBlockParent(target);
+    for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(fn); b; b = LLVMGetNextBasicBlock(b)) {
+        LLVMValueRef t = LLVMGetBasicBlockTerminator(b);
+        if (!t) continue;
+        unsigned ns = LLVMGetNumSuccessors(t);
+        for (unsigned i = 0; i < ns; ++i) {
+            if (LLVMGetSuccessor(t, i) == target) {
+                if (b != expected) return 0;
+                saw = 1;
+            }
+        }
+    }
+    return saw;
+}
+
+static int bb_find_two_preds(LLVMBasicBlockRef target, LLVMBasicBlockRef self,
+                             LLVMBasicBlockRef *pre_out) {
+    LLVMBasicBlockRef pre = NULL;
+    int saw_self = 0;
+    LLVMValueRef fn = LLVMGetBasicBlockParent(target);
+    for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(fn); b; b = LLVMGetNextBasicBlock(b)) {
+        LLVMValueRef t = LLVMGetBasicBlockTerminator(b);
+        if (!t) continue;
+        unsigned ns = LLVMGetNumSuccessors(t);
+        for (unsigned i = 0; i < ns; ++i) {
+            if (LLVMGetSuccessor(t, i) != target) continue;
+            if (b == self) saw_self = 1;
+            else if (!pre) pre = b;
+            else if (pre != b) return 0;
+        }
+    }
+    if (!pre || !saw_self) return 0;
+    *pre_out = pre;
+    return 1;
+}
+
+static int vals_only_used_in_blocks(LLVMValueRef v, LLVMBasicBlockRef b0, LLVMBasicBlockRef b1) {
+    for (LLVMUseRef u = LLVMGetFirstUse(v); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef usr = LLVMGetUser(u);
+        if (!LLVMIsAInstruction(usr)) return 0;
+        LLVMBasicBlockRef ub = LLVMGetInstructionParent(usr);
+        if (ub != b0 && ub != b1) return 0;
+    }
+    return 1;
+}
+
+static LLVMValueRef build_widen_u16_mul_acc(LLVMBuilderRef b, LLVMModuleRef mod,
+                                            LLVMContextRef ctx, int is_aarch64,
+                                            LLVMValueRef a, LLVMValueRef c,
+                                            LLVMValueRef acc2) {
+    LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx);
+    LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx);
+    LLVMTypeRef v4i32 = LLVMVectorType(i32_ty, 4);
+    LLVMTypeRef v2i64 = LLVMVectorType(i64_ty, 2);
+    LLVMValueRef az = LLVMBuildZExt(b, a, v4i32, "wz_a");
+    LLVMValueRef cz = (a == c) ? az : LLVMBuildZExt(b, c, v4i32, "wz_c");
+    LLVMValueRef p = LLVMBuildMul(b, az, cz, "wmul");
+    if (is_aarch64) {
+        const char *iname = "llvm.aarch64.neon.uaddlp.v2i64.v4i32";
+        LLVMValueRef fn = LLVMGetNamedFunction(mod, iname);
+        if (!fn) {
+            LLVMTypeRef ft = LLVMFunctionType(v2i64, &v4i32, 1, 0);
+            fn = LLVMAddFunction(mod, iname, ft);
+        }
+        LLVMValueRef pw = LLVMBuildCall2(b, LLVMGlobalGetValueType(fn), fn, &p, 1, "uaddlp");
+        return LLVMBuildAdd(b, acc2, pw, "wacc");
+    }
+    LLVMTypeRef v4i64 = LLVMVectorType(i64_ty, 4);
+    LLVMValueRef pw4 = LLVMBuildZExt(b, p, v4i64, "wz_p");
+    LLVMValueRef m_lo[2] = { LLVMConstInt(i32_ty, 0, 0), LLVMConstInt(i32_ty, 2, 0) };
+    LLVMValueRef m_hi[2] = { LLVMConstInt(i32_ty, 1, 0), LLVMConstInt(i32_ty, 3, 0) };
+    LLVMValueRef p_lo = LLVMBuildShuffleVector(b, pw4, LLVMGetUndef(v4i64), LLVMConstVector(m_lo, 2), "plo");
+    LLVMValueRef p_hi = LLVMBuildShuffleVector(b, pw4, LLVMGetUndef(v4i64), LLVMConstVector(m_hi, 2), "phi");
+    return LLVMBuildAdd(b, LLVMBuildAdd(b, acc2, p_lo, "wacc0"), p_hi, "wacc1");
+}
+
+static int exit_phis_only_use_two(LLVMBasicBlockRef exit_bb, LLVMValueRef v0, LLVMValueRef v1) {
+    for (LLVMValueRef it = LLVMGetFirstInstruction(exit_bb); it; it = LLVMGetNextInstruction(it)) {
+        if (LLVMGetInstructionOpcode(it) != LLVMPHI) break;
+        if (LLVMCountIncoming(it) != 1) return 0;
+        LLVMValueRef iv = LLVMGetIncomingValue(it, 0);
+        if (iv != v0 && iv != v1) return 0;
+    }
+    return 1;
+}
+
+static void patch_exit_merge_values(LLVMBuilderRef b, LLVMBasicBlockRef exit_bb,
+                                    LLVMBasicBlockRef loop_bb, LLVMBasicBlockRef alt_bb,
+                                    LLVMValueRef v0, LLVMValueRef alt0,
+                                    LLVMValueRef v1, LLVMValueRef alt1,
+                                    LLVMTypeRef ty) {
+    int need0 = 0, need1 = 0;
+    for (LLVMValueRef it = LLVMGetFirstInstruction(exit_bb); it; it = LLVMGetNextInstruction(it)) {
+        if (LLVMGetInstructionOpcode(it) == LLVMPHI) {
+            LLVMValueRef iv = LLVMGetIncomingValue(it, 0);
+            if (iv == v0) LLVMAddIncoming(it, &alt0, &alt_bb, 1);
+            else if (iv == v1) LLVMAddIncoming(it, &alt1, &alt_bb, 1);
+            continue;
+        }
+        unsigned nops = LLVMGetNumOperands(it);
+        for (unsigned oi = 0; oi < nops; ++oi) {
+            LLVMValueRef op = LLVMGetOperand(it, oi);
+            if (op == v0) need0 = 1;
+            else if (op == v1) need1 = 1;
+        }
+    }
+    LLVMValueRef first = LLVMGetFirstInstruction(exit_bb);
+    if (need0) {
+        LLVMPositionBuilderBefore(b, first);
+        LLVMValueRef p0 = LLVMBuildPhi(b, ty, "ex_m0");
+        for (LLVMValueRef usr = LLVMGetFirstInstruction(exit_bb); usr; usr = LLVMGetNextInstruction(usr)) {
+            if (LLVMGetInstructionOpcode(usr) == LLVMPHI) continue;
+            for (unsigned oi = 0; oi < LLVMGetNumOperands(usr); ++oi)
+                if (LLVMGetOperand(usr, oi) == v0) LLVMSetOperand(usr, oi, p0);
+        }
+        LLVMAddIncoming(p0, (LLVMValueRef[]){ alt0, v0 }, (LLVMBasicBlockRef[]){ alt_bb, loop_bb }, 2);
+    }
+    if (need1) {
+        LLVMPositionBuilderBefore(b, LLVMGetFirstInstruction(exit_bb));
+        LLVMValueRef p1 = LLVMBuildPhi(b, ty, "ex_m1");
+        for (LLVMValueRef usr = LLVMGetFirstInstruction(exit_bb); usr; usr = LLVMGetNextInstruction(usr)) {
+            if (LLVMGetInstructionOpcode(usr) == LLVMPHI) continue;
+            for (unsigned oi = 0; oi < LLVMGetNumOperands(usr); ++oi)
+                if (LLVMGetOperand(usr, oi) == v1) LLVMSetOperand(usr, oi, p1);
+        }
+        LLVMAddIncoming(p1, (LLVMValueRef[]){ alt1, v1 }, (LLVMBasicBlockRef[]){ alt_bb, loop_bb }, 2);
+    }
+}
+
+static int try_widen_u16_u8_dot_loop(LLVMContextRef ctx, LLVMModuleRef mod,
+                                     LLVMValueRef fn, LLVMBasicBlockRef bb,
+                                     int is_aarch64) {
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(bb);
+    if (!term || LLVMGetInstructionOpcode(term) != LLVMBr || LLVMGetNumSuccessors(term) != 2)
+        return 0;
+    LLVMBasicBlockRef s0 = LLVMGetSuccessor(term, 0);
+    LLVMBasicBlockRef s1 = LLVMGetSuccessor(term, 1);
+    LLVMBasicBlockRef exit_bb = NULL;
+    int exit_on_true = 0;
+    if (s0 == bb && s1 != bb) { exit_bb = s1; exit_on_true = 0; }
+    else if (s1 == bb && s0 != bb) { exit_bb = s0; exit_on_true = 1; }
+    else return 0;
+
+    LLVMBasicBlockRef pre_bb = NULL;
+    if (!bb_find_two_preds(bb, bb, &pre_bb)) return 0;
+    if (!bb_unique_pred(exit_bb, bb)) return 0;
+
+    /* Exactly 3 PHIs of i64: idx, acc0, acc1. */
+    LLVMValueRef phis[3];
+    unsigned nphi = 0;
+    for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it; it = LLVMGetNextInstruction(it)) {
+        if (LLVMGetInstructionOpcode(it) != LLVMPHI) break;
+        if (nphi >= 3) return 0;
+        if (LLVMTypeOf(it) != LLVMInt64TypeInContext(ctx)) return 0;
+        if (LLVMCountIncoming(it) != 2) return 0;
+        phis[nphi++] = it;
+    }
+    if (nphi != 3) return 0;
+
+    /* Reject side effects, calls, stores, or nested values escaping outside bb/exit_bb. */
+    for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it && it != term; it = LLVMGetNextInstruction(it)) {
+        LLVMOpcode opc = LLVMGetInstructionOpcode(it);
+        if (opc == LLVMStore || opc == LLVMCall || opc == LLVMInvoke ||
+            opc == LLVMAtomicRMW || opc == LLVMAtomicCmpXchg || opc == LLVMFence)
+            return 0;
+        if (!vals_only_used_in_blocks(it, bb, exit_bb)) return 0;
+    }
+
+    /* Identify induction PHI (idx_next = idx + 2, start == 0, cond compares idx_next to n_vec). */
+    LLVMValueRef cond = LLVMGetCondition(term);
+    if (!cond || !LLVMIsAInstruction(cond) || LLVMGetInstructionOpcode(cond) != LLVMICmp) return 0;
+    LLVMIntPredicate pred = LLVMGetICmpPredicate(cond);
+    if (!((exit_on_true && pred == LLVMIntEQ) || (!exit_on_true && pred == LLVMIntNE))) return 0;
+    int idx_i = -1;
+    LLVMValueRef idx_next = NULL, n_vec = NULL;
+    for (int i = 0; i < 3; ++i) {
+        LLVMValueRef init_v = (LLVMGetIncomingBlock(phis[i], 0) == pre_bb)
+            ? LLVMGetIncomingValue(phis[i], 0) : LLVMGetIncomingValue(phis[i], 1);
+        LLVMValueRef back_v = (LLVMGetIncomingBlock(phis[i], 0) == bb)
+            ? LLVMGetIncomingValue(phis[i], 0) : LLVMGetIncomingValue(phis[i], 1);
+        if (!LLVMIsAConstantInt(init_v) || LLVMConstIntGetZExtValue(init_v) != 0) continue;
+        if (!LLVMIsAInstruction(back_v) || LLVMGetInstructionOpcode(back_v) != LLVMAdd) continue;
+        LLVMValueRef a0 = LLVMGetOperand(back_v, 0), a1 = LLVMGetOperand(back_v, 1);
+        int step2 = ((a0 == phis[i] && LLVMIsAConstantInt(a1) && LLVMConstIntGetZExtValue(a1) == 2) ||
+                     (a1 == phis[i] && LLVMIsAConstantInt(a0) && LLVMConstIntGetZExtValue(a0) == 2));
+        if (!step2) continue;
+        LLVMValueRef c0 = LLVMGetOperand(cond, 0), c1 = LLVMGetOperand(cond, 1);
+        if (c0 == back_v) { idx_i = i; idx_next = back_v; n_vec = c1; break; }
+        if (c1 == back_v) { idx_i = i; idx_next = back_v; n_vec = c0; break; }
+    }
+    if (idx_i < 0 || !n_vec) return 0;
+    if (LLVMIsAInstruction(n_vec) && LLVMGetInstructionParent(n_vec) == bb) return 0;
+
+    LLVMValueRef idx_phi = phis[idx_i];
+    LLVMValueRef acc_phi[2], acc_init[2], acc_next[2], prod[2];
+    int ai = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (i == idx_i) continue;
+        acc_phi[ai] = phis[i];
+        acc_init[ai] = (LLVMGetIncomingBlock(phis[i], 0) == pre_bb)
+            ? LLVMGetIncomingValue(phis[i], 0) : LLVMGetIncomingValue(phis[i], 1);
+        acc_next[ai] = (LLVMGetIncomingBlock(phis[i], 0) == bb)
+            ? LLVMGetIncomingValue(phis[i], 0) : LLVMGetIncomingValue(phis[i], 1);
+        if (!LLVMIsAInstruction(acc_next[ai]) || LLVMGetInstructionOpcode(acc_next[ai]) != LLVMAdd) return 0;
+        LLVMValueRef o0 = LLVMGetOperand(acc_next[ai], 0), o1 = LLVMGetOperand(acc_next[ai], 1);
+        if (o0 == acc_phi[ai]) prod[ai] = o1;
+        else if (o1 == acc_phi[ai]) prod[ai] = o0;
+        else return 0;
+        ai++;
+    }
+    if (!exit_phis_only_use_two(exit_bb, acc_next[0], acc_next[1])) return 0;
+    /* Ensure only acc_next[0] and acc_next[1] escape into exit_bb. */
+    for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it && it != term; it = LLVMGetNextInstruction(it)) {
+        if (it == acc_next[0] || it == acc_next[1]) continue;
+        if (!vals_only_used_in_blocks(it, bb, bb)) return 0;
+    }
+
+    /* Match prod[0] = zext(A[i]) * zext(B[i]), prod[1] = zext(A[i+1]) * zext(B[i+1]). */
+    if (!LLVMIsAInstruction(prod[0]) || LLVMGetInstructionOpcode(prod[0]) != LLVMMul ||
+        !LLVMIsAInstruction(prod[1]) || LLVMGetInstructionOpcode(prod[1]) != LLVMMul)
+        return 0;
+    LLVMValueRef baseA = NULL, baseB = NULL;
+    uint64_t eb = 0;
+    LLVMTypeRef elem_ty = NULL;
+    if (!match_zext_load_from_idx(LLVMGetOperand(prod[0], 0), &baseA, &eb, &elem_ty, idx_phi, 0, NULL, NULL))
+        return 0;
+    if (!match_zext_load_from_idx(LLVMGetOperand(prod[0], 1), &baseB, &eb, &elem_ty, idx_phi, 0, NULL, elem_ty))
+        return 0;
+    LLVMValueRef bA1 = NULL, bB1 = NULL;
+    uint64_t eb1 = 0;
+    LLVMTypeRef et1 = NULL;
+    if (!(match_zext_load_from_idx(LLVMGetOperand(prod[1], 0), &bA1, &eb1, &et1, idx_phi, 1, baseA, elem_ty) &&
+          match_zext_load_from_idx(LLVMGetOperand(prod[1], 1), &bB1, &eb1, &et1, idx_phi, 1, baseB, elem_ty)) &&
+        !(match_zext_load_from_idx(LLVMGetOperand(prod[1], 1), &bA1, &eb1, &et1, idx_phi, 1, baseA, elem_ty) &&
+          match_zext_load_from_idx(LLVMGetOperand(prod[1], 0), &bB1, &eb1, &et1, idx_phi, 1, baseB, elem_ty)))
+        return 0;
+    if (LLVMIsAInstruction(baseA) && LLVMGetInstructionParent(baseA) == bb) return 0;
+    if (LLVMIsAInstruction(baseB) && LLVMGetInstructionParent(baseB) == bb) return 0;
+    int is_sq = (baseA == baseB);
+
+    LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx);
+    LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx);
+    LLVMTypeRef v8e = LLVMVectorType(elem_ty, 8);
+    LLVMTypeRef v2i64 = LLVMVectorType(i64_ty, 2);
+    unsigned align_v = (unsigned)eb;
+
+    LLVMBasicBlockRef check_bb = LLVMInsertBasicBlockInContext(ctx, bb, "wdot16_chk");
+    LLVMBasicBlockRef vbody_bb = LLVMInsertBasicBlockInContext(ctx, bb, "wdot16_body");
+    LLVMBasicBlockRef vdone_bb = LLVMInsertBasicBlockInContext(ctx, bb, "wdot16_done");
+
+    /* Redirect pre_bb -> check_bb (replacing edge to bb). */
+    LLVMValueRef pterm = LLVMGetBasicBlockTerminator(pre_bb);
+    for (unsigned s = 0; s < LLVMGetNumSuccessors(pterm); ++s) {
+        if (LLVMGetSuccessor(pterm, s) == bb) LLVMSetSuccessor(pterm, s, check_bb);
+    }
+
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMPositionBuilderAtEnd(b, check_bb);
+    LLVMValueRef n16 = LLVMBuildAnd(b, n_vec, LLVMConstInt(i64_ty, ~(uint64_t)15u, 0), "wdot_n16");
+    LLVMValueRef has16 = LLVMBuildICmp(b, LLVMIntUGE, n_vec, LLVMConstInt(i64_ty, 16, 0), "wdot_has16");
+    LLVMBuildCondBr(b, has16, vbody_bb, bb);
+
+    LLVMPositionBuilderAtEnd(b, vbody_bb);
+    LLVMValueRef vidx = LLVMBuildPhi(b, i64_ty, "wdot_i");
+    LLVMValueRef a0 = LLVMBuildPhi(b, v2i64, "wdot_a0");
+    LLVMValueRef a1 = LLVMBuildPhi(b, v2i64, "wdot_a1");
+    LLVMValueRef a2 = LLVMBuildPhi(b, v2i64, "wdot_a2");
+    LLVMValueRef a3 = LLVMBuildPhi(b, v2i64, "wdot_a3");
+
+    LLVMValueRef pA0 = LLVMBuildGEP2(b, elem_ty, baseA, &vidx, 1, "wA0_p");
+    LLVMValueRef vidx8 = LLVMBuildAdd(b, vidx, LLVMConstInt(i64_ty, 8, 0), "widx8");
+    LLVMValueRef pA1 = LLVMBuildGEP2(b, elem_ty, baseA, &vidx8, 1, "wA1_p");
+    LLVMValueRef lA0 = LLVMBuildLoad2(b, v8e, pA0, "wA0"); LLVMSetAlignment(lA0, align_v);
+    LLVMValueRef lA1 = LLVMBuildLoad2(b, v8e, pA1, "wA1"); LLVMSetAlignment(lA1, align_v);
+    LLVMValueRef lB0 = lA0, lB1 = lA1;
+    if (!is_sq) {
+        LLVMValueRef pB0 = LLVMBuildGEP2(b, elem_ty, baseB, &vidx, 1, "wB0_p");
+        LLVMValueRef pB1 = LLVMBuildGEP2(b, elem_ty, baseB, &vidx8, 1, "wB1_p");
+        lB0 = LLVMBuildLoad2(b, v8e, pB0, "wB0"); LLVMSetAlignment(lB0, align_v);
+        lB1 = LLVMBuildLoad2(b, v8e, pB1, "wB1"); LLVMSetAlignment(lB1, align_v);
+    }
+    LLVMValueRef mlo[4] = { LLVMConstInt(i32_ty, 0, 0), LLVMConstInt(i32_ty, 1, 0),
+                            LLVMConstInt(i32_ty, 2, 0), LLVMConstInt(i32_ty, 3, 0) };
+    LLVMValueRef mhi[4] = { LLVMConstInt(i32_ty, 4, 0), LLVMConstInt(i32_ty, 5, 0),
+                            LLVMConstInt(i32_ty, 6, 0), LLVMConstInt(i32_ty, 7, 0) };
+    LLVMValueRef mask_lo = LLVMConstVector(mlo, 4);
+    LLVMValueRef mask_hi = LLVMConstVector(mhi, 4);
+
+    LLVMValueRef A0_lo = LLVMBuildShuffleVector(b, lA0, LLVMGetUndef(v8e), mask_lo, "A0_lo");
+    LLVMValueRef A0_hi = LLVMBuildShuffleVector(b, lA0, LLVMGetUndef(v8e), mask_hi, "A0_hi");
+    LLVMValueRef A1_lo = LLVMBuildShuffleVector(b, lA1, LLVMGetUndef(v8e), mask_lo, "A1_lo");
+    LLVMValueRef A1_hi = LLVMBuildShuffleVector(b, lA1, LLVMGetUndef(v8e), mask_hi, "A1_hi");
+    LLVMValueRef B0_lo = is_sq ? A0_lo : LLVMBuildShuffleVector(b, lB0, LLVMGetUndef(v8e), mask_lo, "B0_lo");
+    LLVMValueRef B0_hi = is_sq ? A0_hi : LLVMBuildShuffleVector(b, lB0, LLVMGetUndef(v8e), mask_hi, "B0_hi");
+    LLVMValueRef B1_lo = is_sq ? A1_lo : LLVMBuildShuffleVector(b, lB1, LLVMGetUndef(v8e), mask_lo, "B1_lo");
+    LLVMValueRef B1_hi = is_sq ? A1_hi : LLVMBuildShuffleVector(b, lB1, LLVMGetUndef(v8e), mask_hi, "B1_hi");
+
+    LLVMValueRef na0 = build_widen_u16_mul_acc(b, mod, ctx, is_aarch64, A0_lo, B0_lo, a0);
+    LLVMValueRef na1 = build_widen_u16_mul_acc(b, mod, ctx, is_aarch64, A0_hi, B0_hi, a1);
+    LLVMValueRef na2 = build_widen_u16_mul_acc(b, mod, ctx, is_aarch64, A1_lo, B1_lo, a2);
+    LLVMValueRef na3 = build_widen_u16_mul_acc(b, mod, ctx, is_aarch64, A1_hi, B1_hi, a3);
+
+    LLVMValueRef vnext = LLVMBuildAdd(b, vidx, LLVMConstInt(i64_ty, 16, 0), "wdot_next");
+    LLVMValueRef vdone = LLVMBuildICmp(b, LLVMIntEQ, vnext, n16, "wdot_done");
+    LLVMBuildCondBr(b, vdone, vdone_bb, vbody_bb);
+
+    LLVMValueRef z2 = LLVMConstNull(v2i64);
+    LLVMAddIncoming(vidx, (LLVMValueRef[]){ LLVMConstNull(i64_ty), vnext },
+                    (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(a0, (LLVMValueRef[]){ z2, na0 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(a1, (LLVMValueRef[]){ z2, na1 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(a2, (LLVMValueRef[]){ z2, na2 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(a3, (LLVMValueRef[]){ z2, na3 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+
+    LLVMPositionBuilderAtEnd(b, vdone_bb);
+    LLVMValueRef s01 = LLVMBuildAdd(b, na0, na1, "ws01");
+    LLVMValueRef s23 = LLVMBuildAdd(b, na2, na3, "ws23");
+    LLVMValueRef sall = LLVMBuildAdd(b, s01, s23, "wsall");
+    LLVMValueRef e0 = LLVMBuildExtractElement(b, sall, LLVMConstInt(i32_ty, 0, 0), "we0");
+    LLVMValueRef e1 = LLVMBuildExtractElement(b, sall, LLVMConstInt(i32_ty, 1, 0), "we1");
+    LLVMValueRef wsum = LLVMBuildAdd(b, e0, e1, "wsum");
+    LLVMValueRef wacc0 = LLVMBuildAdd(b, acc_init[0], wsum, "wacc0_fin");
+    LLVMValueRef more2 = LLVMBuildICmp(b, LLVMIntULT, n16, n_vec, "wdot_more2");
+    LLVMBuildCondBr(b, more2, bb, exit_bb);
+
+    /* Update bb PHIs: replace pre_bb incoming with check_bb and add vdone_bb. */
+    LLVMPositionBuilderBefore(b, idx_phi);
+    LLVMValueRef n_idx_phi = LLVMBuildPhi(b, i64_ty, "idx_r");
+    LLVMAddIncoming(n_idx_phi, (LLVMValueRef[]){ LLVMConstNull(i64_ty), n16, idx_next },
+                    (LLVMBasicBlockRef[]){ check_bb, vdone_bb, bb }, 3);
+    LLVMReplaceAllUsesWith(idx_phi, n_idx_phi);
+    LLVMInstructionEraseFromParent(idx_phi);
+
+    LLVMPositionBuilderBefore(b, acc_phi[0]);
+    LLVMValueRef n_a0_phi = LLVMBuildPhi(b, i64_ty, "acc0_r");
+    LLVMAddIncoming(n_a0_phi, (LLVMValueRef[]){ acc_init[0], wacc0, acc_next[0] },
+                    (LLVMBasicBlockRef[]){ check_bb, vdone_bb, bb }, 3);
+    LLVMReplaceAllUsesWith(acc_phi[0], n_a0_phi);
+    LLVMInstructionEraseFromParent(acc_phi[0]);
+
+    LLVMPositionBuilderBefore(b, acc_phi[1]);
+    LLVMValueRef n_a1_phi = LLVMBuildPhi(b, i64_ty, "acc1_r");
+    LLVMAddIncoming(n_a1_phi, (LLVMValueRef[]){ acc_init[1], acc_init[1], acc_next[1] },
+                    (LLVMBasicBlockRef[]){ check_bb, vdone_bb, bb }, 3);
+    LLVMReplaceAllUsesWith(acc_phi[1], n_a1_phi);
+    LLVMInstructionEraseFromParent(acc_phi[1]);
+
+    /* Update exit_bb LCSSA PHIs / direct uses for acc_next[0] and acc_next[1]. */
+    patch_exit_merge_values(b, exit_bb, bb, vdone_bb,
+                            acc_next[0], wacc0, acc_next[1], acc_init[1], i64_ty);
+    LLVMDisposeBuilder(b);
+    return 1;
+}
+
+static int vectorize_widening_sq_dot_loops(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef fn) {
+    if (!fn || fn_is_excluded(fn)) return 0;
+    const char *triple = LLVMGetTarget(mod);
+    int is_aarch64 = triple && (!strncmp(triple, "aarch64", 7) || !strncmp(triple, "arm64", 5));
+    int changed = 0;
+    LLVMBasicBlockRef bbs[LV_MAX_BLOCKS];
+    uint32_t nb = 0;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb && nb < LV_MAX_BLOCKS; bb = LLVMGetNextBasicBlock(bb))
+        bbs[nb++] = bb;
+    for (uint32_t i = 0; i < nb; ++i) {
+        if (try_widen_u16_u8_dot_loop(ctx, mod, fn, bbs[i], is_aarch64))
+            changed = 1;
+    }
+    return changed;
+}
+
+static int try_double_interleave_pure_vec_loop(LLVMContextRef ctx, LLVMValueRef fn,
+                                               LLVMBasicBlockRef bb) {
+    (void)fn;
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(bb);
+    if (!term || LLVMGetInstructionOpcode(term) != LLVMBr || LLVMGetNumSuccessors(term) != 2)
+        return 0;
+    LLVMBasicBlockRef s0 = LLVMGetSuccessor(term, 0);
+    LLVMBasicBlockRef s1 = LLVMGetSuccessor(term, 1);
+    LLVMBasicBlockRef exit_bb = NULL;
+    int exit_on_true = 0;
+    if (s0 == bb && s1 != bb) { exit_bb = s1; exit_on_true = 0; }
+    else if (s1 == bb && s0 != bb) { exit_bb = s0; exit_on_true = 1; }
+    else return 0;
+    LLVMBasicBlockRef pre_bb = NULL;
+    if (!bb_find_two_preds(bb, bb, &pre_bb)) return 0;
+    if (!bb_unique_pred(exit_bb, bb)) return 0;
+
+    LLVMValueRef cond = LLVMGetCondition(term);
+    if (!cond || !LLVMIsAInstruction(cond) || LLVMGetInstructionOpcode(cond) != LLVMICmp) return 0;
+    LLVMIntPredicate pred = LLVMGetICmpPredicate(cond);
+    if (!((exit_on_true && pred == LLVMIntEQ) || (!exit_on_true && pred == LLVMIntNE))) return 0;
+
+    /* Recognize tiny pure 2-accumulator vector loop (e.g. UF=2 -> UF=4 on generic AArch64):
+     * 1 scalar i64 countdown/countup phi, 1 vector iv phi (add const step), 2 vector acc phis (add). */
+    LLVMValueRef phis[8];
+    unsigned nphi = 0;
+    for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it; it = LLVMGetNextInstruction(it)) {
+        if (LLVMGetInstructionOpcode(it) != LLVMPHI) break;
+        if (nphi >= 8 || LLVMCountIncoming(it) != 2) return 0;
+        phis[nphi++] = it;
+    }
+    if (nphi != 4) return 0;
+    unsigned ninst = 0;
+    for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it && it != term; it = LLVMGetNextInstruction(it)) {
+        LLVMOpcode opc = LLVMGetInstructionOpcode(it);
+        if (opc == LLVMPHI) continue;
+        ninst++;
+        if (ninst > 16) return 0;
+        if (it == cond && opc == LLVMICmp) continue;
+        if (opc != LLVMAdd && opc != LLVMSub && opc != LLVMMul && opc != LLVMAnd &&
+            opc != LLVMOr && opc != LLVMXor && opc != LLVMShl && opc != LLVMLShr &&
+            opc != LLVMAShr)
+            return 0;
+    }
+    LLVMValueRef idx_phi = NULL, idx_next = NULL, n_vec = NULL, idx_init = NULL;
+    uint64_t step = 0;
+    LLVMValueRef iv_phi = NULL, iv_next = NULL, iv_init = NULL, iv_step = NULL;
+    LLVMValueRef acc_phi[2], acc_next[2], acc_init[2];
+    int acc_cnt = 0;
+    for (unsigned i = 0; i < nphi; ++i) {
+        LLVMValueRef init_v = (LLVMGetIncomingBlock(phis[i], 0) == pre_bb)
+            ? LLVMGetIncomingValue(phis[i], 0) : LLVMGetIncomingValue(phis[i], 1);
+        LLVMValueRef back_v = (LLVMGetIncomingBlock(phis[i], 0) == bb)
+            ? LLVMGetIncomingValue(phis[i], 0) : LLVMGetIncomingValue(phis[i], 1);
+        LLVMTypeRef ty = LLVMTypeOf(phis[i]);
+        if (ty == LLVMInt64TypeInContext(ctx) && !idx_phi) {
+            if (!LLVMIsAConstantInt(init_v) || LLVMConstIntGetZExtValue(init_v) != 0) return 0;
+            if (!LLVMIsAInstruction(back_v) || LLVMGetInstructionOpcode(back_v) != LLVMAdd) return 0;
+            LLVMValueRef a0 = LLVMGetOperand(back_v, 0), a1 = LLVMGetOperand(back_v, 1);
+            if (a0 == phis[i] && LLVMIsAConstantInt(a1)) step = LLVMConstIntGetZExtValue(a1);
+            else if (a1 == phis[i] && LLVMIsAConstantInt(a0)) step = LLVMConstIntGetZExtValue(a0);
+            else return 0;
+            if (step == 0 || (step & (step - 1u)) != 0 || step > 16) return 0;
+            LLVMValueRef c0 = LLVMGetOperand(cond, 0), c1 = LLVMGetOperand(cond, 1);
+            if (c0 == back_v) n_vec = c1;
+            else if (c1 == back_v) n_vec = c0;
+            else return 0;
+            idx_phi = phis[i]; idx_next = back_v; idx_init = init_v;
+        } else if (LLVMGetTypeKind(ty) == LLVMVectorTypeKind &&
+                   LLVMIsAInstruction(back_v) && LLVMGetInstructionOpcode(back_v) == LLVMAdd) {
+            LLVMValueRef o0 = LLVMGetOperand(back_v, 0), o1 = LLVMGetOperand(back_v, 1);
+            LLVMValueRef other = (o0 == phis[i]) ? o1 : (o1 == phis[i] ? o0 : NULL);
+            if (!other) return 0;
+            int other_inv = (!LLVMIsAInstruction(other) || LLVMGetInstructionParent(other) != bb);
+            if (other_inv && !iv_phi) {
+                iv_phi = phis[i]; iv_next = back_v; iv_init = init_v; iv_step = other;
+            } else if (!other_inv && acc_cnt < 2) {
+                acc_phi[acc_cnt] = phis[i]; acc_next[acc_cnt] = back_v; acc_init[acc_cnt] = init_v;
+                acc_cnt++;
+            } else return 0;
+        } else return 0;
+    }
+    if (!idx_phi || !iv_phi || acc_cnt != 2 || !n_vec) return 0;
+    if (LLVMIsAInstruction(n_vec) && LLVMGetInstructionParent(n_vec) == bb) return 0;
+    if (LLVMTypeOf(acc_phi[0]) != LLVMTypeOf(iv_phi) || LLVMTypeOf(acc_phi[1]) != LLVMTypeOf(iv_phi)) return 0;
+    if (!exit_phis_only_use_two(exit_bb, acc_next[0], acc_next[1])) return 0;
+    /* Only acc_next[0..1] may be used in exit_bb. */
+    for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it && it != term; it = LLVMGetNextInstruction(it)) {
+        if (it == acc_next[0] || it == acc_next[1]) continue;
+        if (!vals_only_used_in_blocks(it, bb, bb)) return 0;
+    }
+    LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx);
+    LLVMTypeRef vty = LLVMTypeOf(iv_phi);
+    uint64_t step2 = step * 2u;
+
+    /* Collect non-phi, non-cond, non-iv_next instructions in topological order. */
+    LLVMValueRef body_insts[16];
+    unsigned body_cnt = 0;
+    for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it && it != term; it = LLVMGetNextInstruction(it)) {
+        LLVMOpcode opc = LLVMGetInstructionOpcode(it);
+        if (opc == LLVMPHI || it == cond || it == idx_next || it == iv_next) continue;
+        body_insts[body_cnt++] = it;
+    }
+
+    LLVMBasicBlockRef check_bb = LLVMInsertBasicBlockInContext(ctx, bb, "pv4_chk");
+    LLVMBasicBlockRef vbody_bb = LLVMInsertBasicBlockInContext(ctx, bb, "pv4_body");
+    LLVMBasicBlockRef vdone_bb = LLVMInsertBasicBlockInContext(ctx, bb, "pv4_done");
+
+    LLVMValueRef pterm = LLVMGetBasicBlockTerminator(pre_bb);
+    for (unsigned s = 0; s < LLVMGetNumSuccessors(pterm); ++s)
+        if (LLVMGetSuccessor(pterm, s) == bb) LLVMSetSuccessor(pterm, s, check_bb);
+
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMPositionBuilderAtEnd(b, check_bb);
+    LLVMValueRef n2 = LLVMBuildAnd(b, n_vec, LLVMConstInt(i64_ty, ~(step2 - 1u), 0), "pv4_n2");
+    LLVMValueRef has2 = LLVMBuildICmp(b, LLVMIntUGE, n_vec, LLVMConstInt(i64_ty, step2, 0), "pv4_has2");
+    LLVMBuildCondBr(b, has2, vbody_bb, bb);
+
+    LLVMPositionBuilderAtEnd(b, vbody_bb);
+    LLVMValueRef vi = LLVMBuildPhi(b, i64_ty, "pv4_i");
+    LLVMValueRef viv = LLVMBuildPhi(b, vty, "pv4_iv");
+    LLVMValueRef va0 = LLVMBuildPhi(b, vty, "pv4_a0");
+    LLVMValueRef va1 = LLVMBuildPhi(b, vty, "pv4_a1");
+    LLVMValueRef vb0 = LLVMBuildPhi(b, vty, "pv4_b0");
+    LLVMValueRef vb1 = LLVMBuildPhi(b, vty, "pv4_b1");
+
+    /* Clone body twice: pass 0 uses (viv, va0, va1); pass 1 uses (viv+iv_step, vb0, vb1). */
+    LLVMValueRef viv2 = LLVMBuildAdd(b, viv, iv_step, "pv4_iv2");
+    LLVMValueRef nviv = LLVMBuildAdd(b, viv2, iv_step, "pv4_iv_next");
+    ValMap m0 = {0}, m1 = {0};
+    vmap_put(&m0, iv_phi, viv); vmap_put(&m0, acc_phi[0], va0); vmap_put(&m0, acc_phi[1], va1);
+    vmap_put(&m1, iv_phi, viv2); vmap_put(&m1, acc_phi[0], vb0); vmap_put(&m1, acc_phi[1], vb1);
+    for (unsigned k = 0; k < body_cnt; ++k) {
+        LLVMValueRef orig = body_insts[k];
+        LLVMOpcode opc = LLVMGetInstructionOpcode(orig);
+        LLVMValueRef l0 = vmap_get(&m0, LLVMGetOperand(orig, 0));
+        LLVMValueRef r0 = vmap_get(&m0, LLVMGetOperand(orig, 1));
+        LLVMValueRef l1 = vmap_get(&m1, LLVMGetOperand(orig, 0));
+        LLVMValueRef r1 = vmap_get(&m1, LLVMGetOperand(orig, 1));
+        LLVMValueRef c0 = LLVMBuildBinOp(b, opc, l0, r0, "pv4_c0");
+        LLVMValueRef c1 = LLVMBuildBinOp(b, opc, l1, r1, "pv4_c1");
+        vmap_put(&m0, orig, c0);
+        vmap_put(&m1, orig, c1);
+    }
+    LLVMValueRef nva0 = vmap_get(&m0, acc_next[0]);
+    LLVMValueRef nva1 = vmap_get(&m0, acc_next[1]);
+    LLVMValueRef nvb0 = vmap_get(&m1, acc_next[0]);
+    LLVMValueRef nvb1 = vmap_get(&m1, acc_next[1]);
+    LLVMValueRef vnext = LLVMBuildAdd(b, vi, LLVMConstInt(i64_ty, step2, 0), "pv4_next");
+    LLVMValueRef vdone = LLVMBuildICmp(b, LLVMIntEQ, vnext, n2, "pv4_done");
+    LLVMBuildCondBr(b, vdone, vdone_bb, vbody_bb);
+
+    LLVMAddIncoming(vi, (LLVMValueRef[]){ idx_init, vnext }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(viv, (LLVMValueRef[]){ iv_init, nviv }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(va0, (LLVMValueRef[]){ acc_init[0], nva0 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(va1, (LLVMValueRef[]){ acc_init[1], nva1 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(vb0, (LLVMValueRef[]){ LLVMConstNull(vty), nvb0 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+    LLVMAddIncoming(vb1, (LLVMValueRef[]){ LLVMConstNull(vty), nvb1 }, (LLVMBasicBlockRef[]){ check_bb, vbody_bb }, 2);
+
+    LLVMPositionBuilderAtEnd(b, vdone_bb);
+    LLVMValueRef ma0 = LLVMBuildAdd(b, nva0, nvb0, "pv4_ma0");
+    LLVMValueRef ma1 = LLVMBuildAdd(b, nva1, nvb1, "pv4_ma1");
+    LLVMValueRef more = LLVMBuildICmp(b, LLVMIntULT, n2, n_vec, "pv4_more");
+    LLVMBuildCondBr(b, more, bb, exit_bb);
+
+    LLVMPositionBuilderBefore(b, idx_phi);
+    LLVMValueRef ridx = LLVMBuildPhi(b, i64_ty, "pv4_ridx");
+    LLVMAddIncoming(ridx, (LLVMValueRef[]){ idx_init, n2, idx_next }, (LLVMBasicBlockRef[]){ check_bb, vdone_bb, bb }, 3);
+    LLVMReplaceAllUsesWith(idx_phi, ridx); LLVMInstructionEraseFromParent(idx_phi);
+
+    LLVMPositionBuilderBefore(b, iv_phi);
+    LLVMValueRef riv = LLVMBuildPhi(b, vty, "pv4_riv");
+    LLVMAddIncoming(riv, (LLVMValueRef[]){ iv_init, nviv, iv_next }, (LLVMBasicBlockRef[]){ check_bb, vdone_bb, bb }, 3);
+    LLVMReplaceAllUsesWith(iv_phi, riv); LLVMInstructionEraseFromParent(iv_phi);
+
+    LLVMPositionBuilderBefore(b, acc_phi[0]);
+    LLVMValueRef ra0 = LLVMBuildPhi(b, vty, "pv4_ra0");
+    LLVMAddIncoming(ra0, (LLVMValueRef[]){ acc_init[0], ma0, acc_next[0] }, (LLVMBasicBlockRef[]){ check_bb, vdone_bb, bb }, 3);
+    LLVMReplaceAllUsesWith(acc_phi[0], ra0); LLVMInstructionEraseFromParent(acc_phi[0]);
+
+    LLVMPositionBuilderBefore(b, acc_phi[1]);
+    LLVMValueRef ra1 = LLVMBuildPhi(b, vty, "pv4_ra1");
+    LLVMAddIncoming(ra1, (LLVMValueRef[]){ acc_init[1], ma1, acc_next[1] }, (LLVMBasicBlockRef[]){ check_bb, vdone_bb, bb }, 3);
+    LLVMReplaceAllUsesWith(acc_phi[1], ra1); LLVMInstructionEraseFromParent(acc_phi[1]);
+
+    patch_exit_merge_values(b, exit_bb, bb, vdone_bb,
+                            acc_next[0], ma0, acc_next[1], ma1, vty);
+    LLVMDisposeBuilder(b);
+    return 1;
+}
+
+static int interleave_pure_vec_loops(LLVMContextRef ctx, LLVMValueRef fn) {
+    if (!fn || fn_is_excluded(fn)) return 0;
+    int changed = 0;
+    LLVMBasicBlockRef bbs[LV_MAX_BLOCKS];
+    uint32_t nb = 0;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb && nb < LV_MAX_BLOCKS; bb = LLVMGetNextBasicBlock(bb))
+        bbs[nb++] = bb;
+    for (uint32_t i = 0; i < nb; ++i) {
+        if (try_double_interleave_pure_vec_loop(ctx, fn, bbs[i]))
+            changed = 1;
+    }
+    return changed;
+}
+
 int wky_llvm_loop_version_module(LLVMModuleRef mod) {
     if (!mod) return 0;
     int periodic_unroll = 0;
@@ -1694,6 +2344,8 @@ int wky_llvm_loop_version_module(LLVMModuleRef mod) {
     for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn)) {
         version_function_loops(ctx, mod, fn);
         periodic_unroll |= annotate_periodic_unroll_loops(ctx, fn);
+        (void)vectorize_widening_sq_dot_loops(ctx, mod, fn);
+        (void)interleave_pure_vec_loops(ctx, fn);
     }
     return periodic_unroll;
 }

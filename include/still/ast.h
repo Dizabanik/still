@@ -418,6 +418,9 @@ struct ASTNode {
 			ASTNode *fields; // NODE_VAR_DECL chain: one i32 const per member
 			EnumVariant *variants;
 			int variant_count;
+			char *type_param;
+			char *type_params[8];
+			int type_param_count;
 		} enum_decl;
 		struct {
 			struct ASTNode *val;

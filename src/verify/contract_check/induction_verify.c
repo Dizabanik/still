@@ -97,6 +97,23 @@ static IndExpr *ind_parse_atom(IndParser *ip) {
         memcpy(nm, s, n);
         nm[n] = '\0';
         ind_ws(ip);
+        /* Skip optional explicit generic type args like `list_len<T>(rest)`. */
+        if (*ip->p == '<') {
+            const char *q = ip->p + 1;
+            int depth = 1;
+            while (*q && depth > 0) {
+                if (*q == '<') depth++;
+                else if (*q == '>') depth--;
+                else if (!isalnum((unsigned char)*q) && *q != '_' && *q != ',' && !isspace((unsigned char)*q))
+                    break;
+                q++;
+            }
+            if (depth == 0) {
+                const char *after = q;
+                while (*after && isspace((unsigned char)*after)) after++;
+                if (*after == '(') ip->p = after;
+            }
+        }
         if (*ip->p == '(') {
             ip->p++;
             IndExpr *c = ind_new(ip, IND_CALL);
@@ -415,7 +432,24 @@ static void emit_ind_expr_smt(FILE *f, const IndExpr *e, const MirEnum *en,
     }
 }
 
+static const char *ind_sort_for_type(Arena *arena, const MirEnum *en, const MirType *t) {
+    const MirType *u = unwrap_rec_enum_type(t);
+    if (u && u->kind == MIR_TY_ENUM && u->name && !strcmp(u->name, en->name))
+        return en->name;
+    if (t && t->kind == MIR_TY_STRUCT && t->name && en->type_param_count > 0) {
+        for (uint32_t k = 0; k < en->type_param_count; ++k) {
+            if (en->type_params[k] && !strcmp(t->name, en->type_params[k])) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "sort_%s", en->type_params[k]);
+                return arena_strdup(arena, buf);
+            }
+        }
+    }
+    return "Int";
+}
+
 WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, MirFunc *fn,
+                                         int *cpc_pin_verified,
                                          WkyContractDiag *diag_out,
                                          char *err_buf, size_t err_cap) {
     const char *iparam = fn->assurance.induction_param;
@@ -494,26 +528,36 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
     }
 
     /* Check each constructor case: base cases (no IH) and inductive cases (IH on direct subvalues ONLY). */
+    char **case_smts = calloc(en->variant_count, sizeof(*case_smts));
+    size_t *case_lens = calloc(en->variant_count, sizeof(*case_lens));
+    if (!case_smts || !case_lens) {
+        free(case_smts); free(case_lens);
+        snprintf(err_buf, err_cap, "OOM allocating @induction queries");
+        return WKY_CONTRACT_SOLVER_ERROR;
+    }
+
     for (uint32_t vi = 0; vi < en->variant_count; ++vi) {
         const MirEnumVariant *ev = &en->variants[vi];
         char *smt = NULL;
         size_t sz = 0;
         FILE *f = open_memstream(&smt, &sz);
         if (!f) {
+            for (uint32_t j = 0; j < vi; ++j) free(case_smts[j]);
+            free(case_smts); free(case_lens);
             snprintf(err_buf, err_cap, "open_memstream failed");
             return WKY_CONTRACT_SOLVER_ERROR;
         }
         fputs("(set-logic ALL)\n", f);
+        for (uint32_t tp = 0; tp < en->type_param_count; ++tp) {
+            fprintf(f, "(declare-sort sort_%s 0)\n", en->type_params[tp]);
+        }
         fprintf(f, "(declare-datatype %s (", en->name);
         for (uint32_t cv = 0; cv < en->variant_count; ++cv) {
             const MirEnumVariant *cev = &en->variants[cv];
             fprintf(f, " (ctor_%s_%s", en->name, cev->name);
             for (uint32_t pi = 0; pi < cev->payload_count; ++pi) {
-                const MirType *ft = unwrap_rec_enum_type(cev->payload_types[pi]);
-                if (ft && ft->kind == MIR_TY_ENUM && ft->name && !strcmp(ft->name, en->name))
-                    fprintf(f, " (sel_%s_%s_%u %s)", en->name, cev->name, pi, en->name);
-                else
-                    fprintf(f, " (sel_%s_%s_%u Int)", en->name, cev->name, pi);
+                fprintf(f, " (sel_%s_%s_%u %s)", en->name, cev->name, pi,
+                        ind_sort_for_type(arena, en, cev->payload_types[pi]));
             }
             fputc(')', f);
         }
@@ -523,25 +567,20 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
             const IndSpecDef *d = &defs[si];
             fprintf(f, "(declare-fun fn_%s (", d->fn->name);
             for (uint32_t pi = 0; pi < d->fn->param_count; ++pi) {
-                const MirType *pt = unwrap_rec_enum_type(d->fn->params[pi].type);
-                fputs((pt && pt->kind == MIR_TY_ENUM && pt->name && !strcmp(pt->name, en->name))
-                          ? en->name : "Int", f);
+                fputs(ind_sort_for_type(arena, en, d->fn->params[pi].type), f);
                 if (pi + 1 < d->fn->param_count) fputc(' ', f);
             }
-            fprintf(f, ") %s)\n", d->returns_enum ? en->name : "Int");
+            fprintf(f, ") %s)\n", d->returns_enum ? en->name : ind_sort_for_type(arena, en, d->fn->ret_type));
         }
 
         /* Declare proof fn parameters (other than the inducted parameter). */
         for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
             if ((int)pi == pidx) continue;
-            const MirType *pt = unwrap_rec_enum_type(fn->params[pi].type);
             fprintf(f, "(declare-const v_%s %s)\n", fn->params[pi].name,
-                    (pt && pt->kind == MIR_TY_ENUM && pt->name && !strcmp(pt->name, en->name))
-                        ? en->name : "Int");
+                    ind_sort_for_type(arena, en, fn->params[pi].type));
         }
 
         /* Declare Skolem payload variables for this constructor case. */
-        const char *sk_names[8];
         const char *sk_syms[8];
         const char *rec_subs[8];
         uint32_t rec_cnt = 0;
@@ -555,9 +594,9 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
             int is_self = (ft && ft->kind == MIR_TY_ENUM && ft->name && !strcmp(ft->name, en->name));
             char snm[64];
             snprintf(snm, sizeof(snm), "ind_%s_%u", ev->name, pi);
-            sk_names[pi] = arena_strdup(arena, snm);
-            sk_syms[pi] = sk_names[pi];
-            fprintf(f, "(declare-const %s %s)\n", sk_syms[pi], is_self ? en->name : "Int");
+            sk_syms[pi] = arena_strdup(arena, snm);
+            fprintf(f, "(declare-const %s %s)\n", sk_syms[pi],
+                    ind_sort_for_type(arena, en, ev->payload_types[pi]));
             cpos += (size_t)snprintf(ctor_term + cpos, sizeof(ctor_term) - cpos, " %s", sk_syms[pi]);
             if (is_self) rec_subs[rec_cnt++] = sk_syms[pi];
         }
@@ -576,8 +615,6 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
                 if (has_q) fputs("(assert (forall (", f);
                 int qfirst = 1;
                 for (uint32_t bi = 0; bi < aev->payload_count; ++bi) {
-                    const MirType *ft = unwrap_rec_enum_type(aev->payload_types[bi]);
-                    int is_s = (ft && ft->kind == MIR_TY_ENUM && ft->name && !strcmp(ft->name, en->name));
                     char qn[64];
                     snprintf(qn, sizeof(qn), "q_%u_%s", si, arm->binders[bi]);
                     bn[bc] = arm->binders[bi];
@@ -585,11 +622,9 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
                     bc++;
                     if (!qfirst) fputc(' ', f);
                     qfirst = 0;
-                    fprintf(f, "(%s %s)", qn, is_s ? en->name : "Int");
+                    fprintf(f, "(%s %s)", qn, ind_sort_for_type(arena, en, aev->payload_types[bi]));
                 }
                 for (uint32_t pi = 1; pi < d->fn->param_count; ++pi) {
-                    const MirType *pt = unwrap_rec_enum_type(d->fn->params[pi].type);
-                    int is_s = (pt && pt->kind == MIR_TY_ENUM && pt->name && !strcmp(pt->name, en->name));
                     char qn[64];
                     snprintf(qn, sizeof(qn), "qp_%u_%u", si, pi);
                     bn[bc] = d->fn->params[pi].name;
@@ -597,7 +632,7 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
                     bc++;
                     if (!qfirst) fputc(' ', f);
                     qfirst = 0;
-                    fprintf(f, "(%s %s)", qn, is_s ? en->name : "Int");
+                    fprintf(f, "(%s %s)", qn, ind_sort_for_type(arena, en, d->fn->params[pi].type));
                 }
                 if (has_q) fputs(") (= ", f);
                 else fputs("(assert (= ", f);
@@ -633,23 +668,115 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
         emit_ind_expr_smt(f, goal, en, gn, gr, 1);
         fputs("))\n(check-sat)\n", f);
         fclose(f);
+        case_smts[vi] = smt;
+        case_lens[vi] = sz;
+    }
 
-        char zerr[256] = "";
-        char ce[256] = "";
-        WkyZ3Status zs = wky_z3_check_smt(smt, ce, sizeof(ce), zerr, sizeof(zerr));
-        free(smt);
-        if (zs != WKY_Z3_UNSAT) {
-            snprintf(err_buf, err_cap,
-                     "%s: @induction(%s) failed on constructor '%s.%s' (%s%s%s)",
-                     fn->name, iparam, en->name, ev->name,
-                     zs == WKY_Z3_SAT ? "counterexample" : "solver unresolved",
-                     zerr[0] ? ": " : "", zerr);
-            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
-                                 "induction", fn->ensures_expr, ce[0] ? ce : NULL, err_buf);
-            fn->evidence.contracts = WKY_PROP_FAILED;
-            fn->evidence.total = WKY_PROP_FAILED;
-            return WKY_CONTRACT_VIOLATED;
+    /* Compute combined proof digest over all constructor SMT obligations. */
+    {
+        char *all = NULL;
+        size_t asz = 0;
+        FILE *af = open_memstream(&all, &asz);
+        if (af) {
+            for (uint32_t vi = 0; vi < en->variant_count; ++vi) {
+                fprintf(af, ";;CASE %u %s\n", vi, en->variants[vi].name);
+                fwrite(case_smts[vi], 1, case_lens[vi], af);
+            }
+            fclose(af);
+            still_sha256_hex((const unsigned char *)all, asz, fn->proof_digest);
+            free(all);
         }
+    }
+
+    if (mod->strict_cert) {
+        if (cpc_pin_verified && !*cpc_pin_verified) {
+            char sig_path[1280], root_h[65] = "", tree_h[65] = "", pin_err[512] = "";
+            if (!wky_cpc_find_sig_path(NULL, sig_path, sizeof(sig_path))) {
+                snprintf(err_buf, err_cap, "%s: --strict-cert failed: Cpc.eo not found for @induction", fn->name);
+                for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+                free(case_smts); free(case_lens);
+                fn->evidence.contracts = WKY_PROP_UNRESOLVED;
+                fn->evidence.total = WKY_PROP_UNRESOLVED;
+                return WKY_CONTRACT_SOLVER_ERROR;
+            }
+            if (!wky_cpc_verify_sig_pin(sig_path, root_h, tree_h, pin_err, sizeof(pin_err))) {
+                snprintf(err_buf, err_cap, "%s: --strict-cert Cpc.eo pin failed: %s", fn->name, pin_err);
+                for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+                free(case_smts); free(case_lens);
+                fn->evidence.contracts = WKY_PROP_UNRESOLVED;
+                fn->evidence.total = WKY_PROP_UNRESOLVED;
+                return WKY_CONTRACT_SOLVER_ERROR;
+            }
+            *cpc_pin_verified = 1;
+        }
+        WkyCpcBatchItem *batch = calloc(en->variant_count, sizeof(*batch));
+        if (!batch) {
+            for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+            free(case_smts); free(case_lens);
+            snprintf(err_buf, err_cap, "OOM allocating CPC batch for @induction");
+            return WKY_CONTRACT_SOLVER_ERROR;
+        }
+        for (uint32_t vi = 0; vi < en->variant_count; ++vi)
+            batch[vi].smt_source = case_smts[vi];
+        wky_cvc5_cpc_prove_batch(batch, en->variant_count, NULL, 1);
+        for (uint32_t vi = 0; vi < en->variant_count; ++vi) {
+            if (batch[vi].status == WKY_ALETHE_OK) continue;
+            const MirEnumVariant *ev = &en->variants[vi];
+            if (batch[vi].status == WKY_ALETHE_SAT) {
+                char ce[256] = "", zerr[256] = "";
+                (void)wky_z3_check_smt(case_smts[vi], ce, sizeof(ce), zerr, sizeof(zerr));
+                snprintf(err_buf, err_cap,
+                         "%s: @induction(%s) failed on constructor '%s.%s' (counterexample)",
+                         fn->name, iparam, en->name, ev->name);
+                record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                     "induction", fn->ensures_expr, ce[0] ? ce : NULL, err_buf);
+                free(batch);
+                for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+                free(case_smts); free(case_lens);
+                fn->evidence.contracts = WKY_PROP_FAILED;
+                fn->evidence.total = WKY_PROP_FAILED;
+                return WKY_CONTRACT_VIOLATED;
+            }
+            snprintf(err_buf, err_cap,
+                     "%s: --strict-cert @induction(%s) cvc5 CPC->Ethos check failed on '%s.%s': %s",
+                     fn->name, iparam, en->name, ev->name, batch[vi].err);
+            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                 "solver", err_buf, NULL,
+                                 "ensure cvc5 1.5.0, ethos 0.3.0, and pinned Cpc.eo are intact");
+            free(batch);
+            for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+            free(case_smts); free(case_lens);
+            fn->evidence.contracts = WKY_PROP_UNRESOLVED;
+            fn->evidence.total = WKY_PROP_UNRESOLVED;
+            return WKY_CONTRACT_SOLVER_ERROR;
+        }
+        free(batch);
+        for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+        free(case_smts); free(case_lens);
+    } else {
+        for (uint32_t vi = 0; vi < en->variant_count; ++vi) {
+            const MirEnumVariant *ev = &en->variants[vi];
+            char zerr[256] = "";
+            char ce[256] = "";
+            WkyZ3Status zs = wky_z3_check_smt(case_smts[vi], ce, sizeof(ce), zerr, sizeof(zerr));
+            if (zs != WKY_Z3_UNSAT) {
+                int is_sat = (zs == WKY_Z3_SAT);
+                snprintf(err_buf, err_cap,
+                         "%s: @induction(%s) failed on constructor '%s.%s' (%s%s%s)",
+                         fn->name, iparam, en->name, ev->name,
+                         is_sat ? "counterexample" : "solver unresolved",
+                         zerr[0] ? ": " : "", zerr);
+                record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                     "induction", fn->ensures_expr, ce[0] ? ce : NULL, err_buf);
+                for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+                free(case_smts); free(case_lens);
+                fn->evidence.contracts = is_sat ? WKY_PROP_FAILED : WKY_PROP_UNRESOLVED;
+                fn->evidence.total = is_sat ? WKY_PROP_FAILED : WKY_PROP_UNRESOLVED;
+                return is_sat ? WKY_CONTRACT_VIOLATED : WKY_CONTRACT_SOLVER_ERROR;
+            }
+        }
+        for (uint32_t j = 0; j < en->variant_count; ++j) free(case_smts[j]);
+        free(case_smts); free(case_lens);
     }
     fn->evidence.contracts = WKY_PROP_VERIFIED;
     fn->evidence.total = WKY_PROP_VERIFIED;

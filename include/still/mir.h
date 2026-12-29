@@ -182,6 +182,8 @@ struct MirEnum {
     int has_payload;
     int is_pub;
     uint32_t line;
+    const char *type_params[8];
+    uint32_t type_param_count;
     struct MirEnum *next;
 };
 
@@ -828,6 +830,8 @@ struct MirFunc {
     int is_kernel;              /* @kernel scalar function fused over tensors */
     const MirGenericFunction *generic_template;
     uint64_t generic_values[8];
+    const char *type_params[8];
+    uint32_t type_param_count;
     /* Per-function inferred/verified facts for diagnostics */
     struct MirFunc *next;
 };

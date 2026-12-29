@@ -435,6 +435,7 @@ void confirm_inferred_call_sites_for_caller(MirModule *mod, const char *caller, 
 void interproc_finalize_summaries(Arena *arena, MirModule *mod, const ContractCallGraph *cg,
                                   int report_only, WkyContractCacheStats *stats);
 WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, MirFunc *fn,
+                                         int *cpc_pin_verified,
                                          WkyContractDiag *diag_out,
                                          char *err_buf, size_t err_cap);
 void interproc_count_all_callers(MirModule *mod, const ContractCallGraph *cg);

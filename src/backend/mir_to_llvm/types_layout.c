@@ -276,7 +276,10 @@ static MirEnumLayout *define_enum_layout(MirCodegen *cg, const MirEnum *e) {
 }
 
 void define_enum_layouts(MirCodegen *cg) {
-    for (const MirEnum *e = cg->mir->enums; e; e = e->next) (void)define_enum_layout(cg, e);
+    for (const MirEnum *e = cg->mir->enums; e; e = e->next) {
+        if (e->type_param_count > 0) continue;
+        (void)define_enum_layout(cg, e);
+    }
 }
 
 static void define_struct_body(MirCodegen *cg, const MirStruct *s) {

@@ -178,7 +178,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         MirFunc *fn = cg.fns[fi];
         if (fn->assurance.induction_param) {
             WkyContractDiag idiag = {0};
-            WkyContractStatus ist = verify_induction_proof(arena, mod, fn, &idiag, err_buf, err_cap);
+            WkyContractStatus ist = verify_induction_proof(arena, mod, fn, &cpc_pin_verified, &idiag, err_buf, err_cap);
             if (ist != WKY_CONTRACT_OK) {
                 record_func_contract_failure(fn, diag_out);
                 if (diag_out) *diag_out = idiag;

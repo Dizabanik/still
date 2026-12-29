@@ -322,6 +322,11 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->assurance.is_pipeline_fused = node->data.func.is_pipeline_fused;
     fn->assurance.induction_param = node->data.func.induction_param
         ? arena_strdup(arena, node->data.func.induction_param) : NULL;
+    fn->type_param_count = node->data.func.type_param_count > 0
+        ? (uint32_t)node->data.func.type_param_count : 0u;
+    for (uint32_t tpi = 0; tpi < fn->type_param_count && tpi < 8u; ++tpi)
+        fn->type_params[tpi] = node->data.func.type_params[tpi]
+            ? arena_strdup(arena, node->data.func.type_params[tpi]) : NULL;
     fn->assurance.has_lemma_version = node->data.func.has_lemma_version;
     fn->assurance.lemma_ver_major = node->data.func.lemma_ver_major;
     fn->assurance.lemma_ver_minor = node->data.func.lemma_ver_minor;
@@ -657,7 +662,13 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
                 }
             }
         }
-        mir_add_enum(m, n->data.enum_decl.name, vars, vc, n->is_pub, resolve_src_line(n->line));
+        MirEnum *me = mir_add_enum(m, n->data.enum_decl.name, vars, vc, n->is_pub, resolve_src_line(n->line));
+        if (me && n->data.enum_decl.type_param_count > 0) {
+            me->type_param_count = (uint32_t)n->data.enum_decl.type_param_count;
+            for (uint32_t tpi = 0; tpi < me->type_param_count && tpi < 8u; ++tpi)
+                me->type_params[tpi] = n->data.enum_decl.type_params[tpi]
+                    ? arena_strdup(arena, n->data.enum_decl.type_params[tpi]) : NULL;
+        }
     }
 
     /* Pass 1b: register refinement aliases (`type Price = u64 where it > 0;`). */
@@ -805,11 +816,14 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             oe->decl = n;
             oe->next = bm.overloads;
             bm.overloads = oe;
-        } else if (n->type == NODE_FUNC_DECL && !n->data.func.type_param_count &&
+        } else if (n->type == NODE_FUNC_DECL &&
                    !n->data.func.is_pipeline_fused &&
-                   (n->data.func.body || n->data.func.spec_body_expr)) {
+                   (n->data.func.body || n->data.func.spec_body_expr) &&
+                   (!n->data.func.type_param_count ||
+                    n->data.func.is_spec_fn ||
+                    (n->data.func.is_proof_fn && n->data.func.induction_param))) {
             OverloadEntry *oe = register_function_signature(&bm, n);
-            if (oe && n->data.func.body) {
+            if (oe && n->data.func.body && !n->data.func.type_param_count) {
                 if (body_count == body_cap) {
                     uint32_t nc = body_cap ? body_cap * 2 : 32;
                     OverloadEntry **grown = arena_alloc(arena, sizeof(*grown) * nc);

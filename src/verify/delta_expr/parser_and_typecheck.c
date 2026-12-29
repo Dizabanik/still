@@ -633,6 +633,7 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                     const MirEnumVariant *found_ev = NULL;
                     int ambig = 0;
                     for (const MirEnum *cand = dp->mod->enums; cand; cand = cand->next) {
+                        if (cand->type_param_count > 0) continue;
                         const MirEnumVariant *ev = mir_find_enum_variant(cand, ident);
                         if (ev) {
                             if (found_ev) { ambig = 1; break; }

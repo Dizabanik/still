@@ -168,8 +168,10 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
             if (a->data.match_arm.is_else) continue;
             if (a->data.match_arm.enum_name) en = mir_find_enum(ctx->mod, a->data.match_arm.enum_name);
             else if (a->data.match_arm.variant_name) {
-                for (const MirEnum *cand = ctx->mod->enums; cand && !en; cand = cand->next)
+                for (const MirEnum *cand = ctx->mod->enums; cand && !en; cand = cand->next) {
+                    if (cand->type_param_count > 0) continue;
                     if (mir_find_enum_variant(cand, a->data.match_arm.variant_name)) en = cand;
+                }
             }
         }
     }

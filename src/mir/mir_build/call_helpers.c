@@ -323,6 +323,7 @@ int find_enum_ctor(const MirModule *m, const char *cname, const MirType *hint_ty
     }
     /* Priority 2: qualified Enum_Variant */
     for (const MirEnum *e = m->enums; e; e = e->next) {
+        if (e->type_param_count > 0) continue;
         size_t elen = strlen(e->name);
         if (!strncmp(cname, e->name, elen) && cname[elen] == '_') {
             const char *vname = cname + elen + 1;
@@ -337,6 +338,7 @@ int find_enum_ctor(const MirModule *m, const char *cname, const MirType *hint_ty
     }
     /* Priority 3: bare Variant */
     for (const MirEnum *e = m->enums; e; e = e->next) {
+        if (e->type_param_count > 0) continue;
         for (uint32_t i = 0; i < e->variant_count; ++i) {
             if (!strcmp(e->variants[i].name, cname)) {
                 *enum_out = e;

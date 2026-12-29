@@ -343,6 +343,8 @@ int parser_is_c_style_declaration(Parser *p) {
 		 !strcmp(name.text,"callback") || !strcmp(name.text,"box_lambda")))
 		return parser_generic_type_decl_follows(&after_name, TOK_LANGLE);
 	if (next.type == TOK_LANGLE) {
+		if (parser_is_generic_enum_name(p, name.text))
+			return parser_generic_type_decl_follows(&after_name, TOK_LANGLE);
 		for (int i = 0; i < p->generic_struct_count; i++)
 			if (!strcmp(p->generic_structs[i].name, name.text))
 				return parser_generic_type_decl_follows(&after_name, TOK_LANGLE);

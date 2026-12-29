@@ -509,6 +509,79 @@ static void lower_slice_write(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll
 
     LLVMTypeRef elem = wky_cg_lower_type(cg, dst_type->inner);
     LLVMValueRef value = load_path(cg, fn, slots, &in->src_path, ll_fn);
+    if (dst_type->kind != MIR_TY_STRIDE) {
+        uint64_t elem_bytes = wky_cg_type_size(cg, dst_type->inner);
+        LLVMTypeKind ek = LLVMGetTypeKind(elem);
+        if (elem_bytes == 1 && (ek == LLVMIntegerTypeKind)) {
+            LLVMValueRef byte_v = (LLVMGetIntTypeWidth(elem) == 8)
+                ? value : LLVMBuildZExt(cg->builder, value, cg->i8_ty, "fill_b");
+            LLVMBuildMemSet(cg->builder, dst, byte_v, length, 1);
+            return;
+        }
+        if (LLVMIsNull(value) && elem_bytes > 0) {
+            LLVMValueRef nbytes = LLVMBuildMul(cg->builder, length,
+                LLVMConstInt(cg->i64_ty, elem_bytes, 0), "fill_bytes");
+            LLVMBuildMemSet(cg->builder, dst, LLVMConstNull(cg->i8_ty), nbytes, 1);
+            return;
+        }
+        uint32_t vec_lanes = 0;
+        if ((ek == LLVMIntegerTypeKind &&
+             (LLVMGetIntTypeWidth(elem) == 16 || LLVMGetIntTypeWidth(elem) == 32 ||
+              LLVMGetIntTypeWidth(elem) == 64)) ||
+            ek == LLVMFloatTypeKind || ek == LLVMDoubleTypeKind) {
+            if (elem_bytes > 0 && (16u % elem_bytes) == 0u)
+                vec_lanes = (uint32_t)(16u / elem_bytes);
+        }
+        if (vec_lanes >= 2u) {
+            LLVMTypeRef vec_ty = LLVMVectorType(elem, vec_lanes);
+            LLVMValueRef splat = LLVMBuildInsertElement(cg->builder, LLVMGetUndef(vec_ty), value,
+                                                        LLVMConstNull(cg->i32_ty), "fill_ins");
+            LLVMValueRef zmask = LLVMConstNull(LLVMVectorType(cg->i32_ty, vec_lanes));
+            splat = LLVMBuildShuffleVector(cg->builder, splat, LLVMGetUndef(vec_ty), zmask, "fill_splat");
+            LLVMValueRef vec_len = LLVMBuildAnd(cg->builder, length,
+                LLVMConstInt(cg->i64_ty, ~(uint64_t)(vec_lanes - 1u), 0), "fill_vlen");
+            LLVMValueRef has_vec = LLVMBuildICmp(cg->builder, LLVMIntUGE, length,
+                LLVMConstInt(cg->i64_ty, vec_lanes, 0), "fill_hasv");
+            LLVMBasicBlockRef v_entry = LLVMGetInsertBlock(cg->builder);
+            LLVMBasicBlockRef v_body = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_vbody");
+            LLVMBasicBlockRef t_head = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_thead");
+            LLVMBasicBlockRef t_body = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_tbody");
+            LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_done");
+            LLVMBuildCondBr(cg->builder, has_vec, v_body, t_head);
+
+            LLVMPositionBuilderAtEnd(cg->builder, v_body);
+            LLVMValueRef vi = LLVMBuildPhi(cg->builder, cg->i64_ty, "fill_vi");
+            LLVMValueRef vptr = LLVMBuildGEP2(cg->builder, elem, dst, &vi, 1, "fill_vptr");
+            LLVMValueRef vst = LLVMBuildStore(cg->builder, splat, vptr);
+            LLVMSetAlignment(vst, 1);
+            LLVMValueRef vnext = LLVMBuildAdd(cg->builder, vi,
+                LLVMConstInt(cg->i64_ty, vec_lanes, 0), "fill_vnext");
+            LLVMBuildCondBr(cg->builder,
+                LLVMBuildICmp(cg->builder, LLVMIntULT, vnext, vec_len, "fill_vmore"), v_body, t_head);
+            LLVMAddIncoming(vi, (LLVMValueRef[]){LLVMConstNull(cg->i64_ty), vnext},
+                            (LLVMBasicBlockRef[]){v_entry, v_body}, 2);
+
+            LLVMPositionBuilderAtEnd(cg->builder, t_head);
+            LLVMValueRef ti_init = LLVMBuildPhi(cg->builder, cg->i64_ty, "fill_ti0");
+            LLVMAddIncoming(ti_init, (LLVMValueRef[]){LLVMConstNull(cg->i64_ty), vec_len},
+                            (LLVMBasicBlockRef[]){v_entry, v_body}, 2);
+            LLVMBasicBlockRef t_cmp = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_tcmp");
+            LLVMBuildBr(cg->builder, t_cmp);
+            LLVMPositionBuilderAtEnd(cg->builder, t_cmp);
+            LLVMValueRef ti = LLVMBuildPhi(cg->builder, cg->i64_ty, "fill_ti");
+            LLVMBuildCondBr(cg->builder,
+                LLVMBuildICmp(cg->builder, LLVMIntULT, ti, length, "fill_tmore"), t_body, done);
+            LLVMPositionBuilderAtEnd(cg->builder, t_body);
+            LLVMValueRef tptr = LLVMBuildGEP2(cg->builder, elem, dst, &ti, 1, "fill_telem");
+            LLVMBuildStore(cg->builder, value, tptr);
+            LLVMValueRef tnext = LLVMBuildAdd(cg->builder, ti, LLVMConstInt(cg->i64_ty, 1, 0), "fill_tnext");
+            LLVMBuildBr(cg->builder, t_cmp);
+            LLVMAddIncoming(ti, (LLVMValueRef[]){ti_init, tnext},
+                            (LLVMBasicBlockRef[]){t_head, t_body}, 2);
+            LLVMPositionBuilderAtEnd(cg->builder, done);
+            return;
+        }
+    }
     LLVMBasicBlockRef entry = LLVMGetInsertBlock(cg->builder);
     LLVMBasicBlockRef head = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_head");
     LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "fill_body");
@@ -518,7 +591,8 @@ static void lower_slice_write(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll
     LLVMValueRef index = LLVMBuildPhi(cg->builder, cg->i64_ty, "fill_index");
     LLVMBuildCondBr(cg->builder, LLVMBuildICmp(cg->builder, LLVMIntULT, index, length, "fill_more"), body, done);
     LLVMPositionBuilderAtEnd(cg->builder, body);
-    LLVMValueRef off = LLVMBuildMul(cg->builder, index, dst_stride, "fill_off");
+    LLVMValueRef off = (dst_type->kind == MIR_TY_STRIDE)
+        ? LLVMBuildMul(cg->builder, index, dst_stride, "fill_off") : index;
     LLVMValueRef address = LLVMBuildGEP2(cg->builder, elem, dst, &off, 1, "fill_element");
     LLVMBuildStore(cg->builder, value, address);
     LLVMValueRef next = LLVMBuildAdd(cg->builder, index, LLVMConstInt(cg->i64_ty, 1, 0), "fill_next");

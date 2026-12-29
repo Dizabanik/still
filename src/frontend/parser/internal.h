@@ -87,6 +87,7 @@ Type *parser_iter_item_type(Parser *p, Type *t, int *needs_dot_iter);
 int parser_struct_has_method(Parser *p, const char *struct_name, const char *method_name, int nparams);
 void parser_replay_impl(Parser *p, ASTNode *template, const char *generic_name, char *instance, Type **arguments);
 int parser_is_enum_name(Parser *p, const char *name);
+int parser_is_generic_enum_name(Parser *p, const char *name);
 EnumVariant *parser_find_enum_variant_in_parser(Parser *p, const char *enum_name, const char *variant_name);
 const char *parser_find_enum_name_by_variant(Parser *p, const char *variant_name);
 Type *parser_type(Parser *p);

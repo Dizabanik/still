@@ -1110,7 +1110,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
         parser_report_error_code(p, STILL_E_TYPE, "@verify_generic requires compile-time value parameters");
         return;
     }
-    if (parameters) {
+    int is_symbolic_ind_template = (parameters && (is_spec_fn || (is_proof_fn && attr_induction_param)));
+    if (parameters && !is_symbolic_ind_template) {
         if (is_drip || attr_is_test) {
             parser_report_error_code(p, STILL_E_TYPE, "explicit generic functions cannot be coroutine or test entry points");
             return;
@@ -1129,12 +1130,19 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
         p->value_parameters = 0;
         return;
     }
+    if (is_symbolic_ind_template) {
+        fn_node->data.func.type_params = parameters;
+        fn_node->data.func.type_param_count = parameter_count;
+        fn_node->data.func.requirements = requirements;
+        fn_node->data.func.value_parameters = value_parameters;
+        fn_node->data.func.value_constraints = value_constraints;
+    }
 
 	// Record the signature BEFORE parsing the body so recursive
 	// `let x = name(...)` calls inside infer the declared return type.
 	// Generic templates (return type is a bare `T`) are excluded: their
 	// concrete type only exists per instantiation.
-	if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1) && (ret_type || is_drip)) {
+	if (!parameters && PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1) && (ret_type || is_drip)) {
 		int np = 0;
 		for (ASTNode *a = args_head; a; a = a->next)
 			np++;
@@ -1213,6 +1221,11 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	} else fn_node->data.func.body = parser_block(p);
 	p->decl_count=file_declarations;
 	p->fn_decl_floor = prev_fn_floor;
+	if (is_symbolic_ind_template) {
+		p->type_parameters = NULL;
+		p->type_parameter_count = 0;
+		p->value_parameters = 0;
+	}
 	if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 		p->decls[p->decl_count].name=func_name;
 		p->decls[p->decl_count++].node=fn_node;

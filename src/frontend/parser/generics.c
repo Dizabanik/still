@@ -214,6 +214,12 @@ static ParserGenericStruct *generic_structure(Parser *p, const char *name) {
     return NULL;
 }
 
+static ParserGenericEnum *generic_enum(Parser *p, const char *name) {
+    for (int i = 0; i < p->generic_enum_count; ++i)
+        if (!strcmp(p->generic_enums[i].name, name)) return &p->generic_enums[i];
+    return NULL;
+}
+
 Type **parser_type_arguments(Parser *p, Type *type, const char *template, int count) {
     if (!type || type->kind != TYPE_STRUCT || !type->name) return NULL;
     if (!strcmp(template, "$$tuple")) {
@@ -298,7 +304,7 @@ Type *parser_specialize_type(Parser *p, Type *type) {
 
 static Type *symbolic_application(Parser *p, char *name, Type **arguments, int count) {
     Type *type = arena_alloc(p->arena, sizeof(*type));
-    type->kind = TYPE_STRUCT;
+    type->kind = generic_enum(p, name) ? TYPE_ENUM : TYPE_STRUCT;
     type->name = name;
     type->argument_count = count;
     type->arguments = arena_alloc(p->arena, sizeof(Type *) * count);
@@ -306,7 +312,144 @@ static Type *symbolic_application(Parser *p, char *name, Type **arguments, int c
     return type;
 }
 
+static Type *apply_generic_enum(Parser *p, ParserGenericEnum *ge, char *name, Type **arguments, int count) {
+    Type *type = arena_alloc(p->arena, sizeof(*type));
+    *type = (Type){.kind = TYPE_ENUM, .name = name};
+    if (count != ge->type_param_count) {
+        parser_report_error_code(p, STILL_E_ARITY, "generic enum '%s' expects %d type arguments, got %d",
+                                 name, ge->type_param_count, count);
+        return type;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (arguments[i]->is_const_param) {
+            parser_report_error_code(p, STILL_E_TYPE, "generic argument %d of enum '%s' must be a type",
+                                     i + 1, name);
+            return type;
+        }
+    }
+    if ((p->reading_interface || (p->type_parameter_count && !p->type_bindings)) && count)
+        return symbolic_application(p, name, arguments, count);
+    for (int i = 0; i < ge->inst_count; ++i) {
+        ParserEnumInstance *inst = &ge->instances[i];
+        int j = 0;
+        while (j < count && wky_types_same(arguments[j], inst->arguments[j])) ++j;
+        if (j == count) {
+            type->name = inst->name;
+            return type;
+        }
+    }
+    char *key = parser_instance_name(p, name, arguments, count);
+    type->name = key;
+    if (p->specialization_depth >= 64 || strlen(key) > 16384) {
+        parser_report_error_code(p, STILL_E_TYPE, "generic specialization of enum '%s' grows without a finite limit", name);
+        return type;
+    }
+    ASTNode *template = ge->node;
+    if (!template) {
+        parser_report_error_code(p, STILL_E_TYPE, "generic enum '%s' must finish its declaration before use", name);
+        return type;
+    }
+    unsigned saved_values = p->value_parameters;
+    char **saved_parameters = p->type_parameters;
+    Type **saved_bindings = p->type_bindings;
+    int saved_count = p->type_parameter_count;
+    p->type_parameters = ge->type_params;
+    p->type_bindings = arguments;
+    p->type_parameter_count = count;
+    p->value_parameters = 0;
+
+    /* Forward-register instance before specializing variant payloads for recursion. */
+    int en_slot = -1;
+    if (PARSER_GROW(p, enums, p->enum_count + 1)) {
+        en_slot = p->enum_count++;
+        p->enums[en_slot].name = key;
+        p->enums[en_slot].variants = NULL;
+        p->enums[en_slot].variant_count = 0;
+        p->enums[en_slot].node = NULL;
+    }
+    wky_parser_reserve(p, (void **)&ge->instances, &ge->instances_capacity,
+                       ge->inst_count + 1, sizeof(*ge->instances));
+    ParserEnumInstance *inst = &ge->instances[ge->inst_count++];
+    inst->name = key;
+    memcpy(inst->arguments, arguments, sizeof(Type *) * count);
+
+    ASTNode *en = arena_alloc(p->arena, sizeof(*en));
+    *en = *template;
+    en->next = NULL;
+    en->data.enum_decl.name = key;
+    en->data.enum_decl.type_param = NULL;
+    en->data.enum_decl.type_param_count = 0;
+    en->data.enum_decl.fields = NULL;
+    en->data.enum_decl.variants = NULL;
+
+    Type *inst_t = arena_alloc(p->arena, sizeof(*inst_t));
+    inst_t->kind = TYPE_ENUM;
+    inst_t->name = key;
+
+    ++p->specialization_depth;
+    EnumVariant *vhead = NULL, **vtail = &vhead;
+    ASTNode *fhead = NULL, **ftail = &fhead;
+    for (EnumVariant *sv = template->data.enum_decl.variants; sv && !p->had_error; sv = sv->next) {
+        EnumVariant *dv = arena_alloc(p->arena, sizeof(*dv));
+        *dv = *sv;
+        dv->next = NULL;
+        for (int pi = 0; pi < sv->payload_count; ++pi)
+            dv->payload_types[pi] = parser_specialize_type(p, sv->payload_types[pi]);
+        *vtail = dv;
+        vtail = &dv->next;
+
+        char *full_name = parser_qualified_name(p, key, "_", dv->name);
+        if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1)) {
+            p->fn_sigs[p->fn_sig_count].name = arena_strdup(p->arena, full_name);
+            p->fn_sigs[p->fn_sig_count].ret = inst_t;
+            p->fn_sigs[p->fn_sig_count].nparams = dv->payload_count;
+            p->fn_sig_count++;
+        }
+        if (dv->payload_count == 0) {
+            Type *i32_t = arena_alloc(p->arena, sizeof(Type));
+            i32_t->kind = TYPE_I32;
+            ASTNode *lit = arena_alloc(p->arena, sizeof(ASTNode));
+            lit->type = NODE_LITERAL;
+            lit->data_type = i32_t;
+            lit->data.literal.i_val = dv->tag;
+            lit->data.literal.i64_val = dv->tag;
+            ASTNode *mdecl = arena_alloc(p->arena, sizeof(ASTNode));
+            mdecl->type = NODE_VAR_DECL;
+            mdecl->data.var_decl.name = arena_strdup(p->arena, full_name);
+            mdecl->data.var_decl.init = lit;
+            mdecl->data.var_decl.is_const = 1;
+            mdecl->data_type = i32_t;
+            if (PARSER_GROW(p, decls, p->decl_count + 1)) {
+                p->decls[p->decl_count].name = mdecl->data.var_decl.name;
+                p->decls[p->decl_count].node = mdecl;
+                p->decl_count++;
+            }
+            *ftail = mdecl;
+            ftail = &mdecl->next;
+            append_declaration(p, mdecl);
+        }
+    }
+    --p->specialization_depth;
+
+    en->data.enum_decl.variants = vhead;
+    en->data.enum_decl.fields = fhead;
+    if (en_slot >= 0) {
+        p->enums[en_slot].variants = vhead;
+        p->enums[en_slot].variant_count = en->data.enum_decl.variant_count;
+        p->enums[en_slot].node = en;
+    }
+    append_declaration(p, en);
+
+    p->type_parameters = saved_parameters;
+    p->type_bindings = saved_bindings;
+    p->type_parameter_count = saved_count;
+    p->value_parameters = saved_values;
+    return type;
+}
+
 Type *parser_apply_type(Parser *p, char *name, Type **arguments, int count) {
+    ParserGenericEnum *ge = generic_enum(p, name);
+    if (ge) return apply_generic_enum(p, ge, name, arguments, count);
     ParserGenericStruct *generic = generic_structure(p, name);
     Type *type = arena_alloc(p->arena, sizeof(*type));
     *type = (Type){.kind = TYPE_STRUCT, .name = name};

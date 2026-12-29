@@ -91,6 +91,7 @@ void parser_init(Parser *p, Lexer *l, Arena *a) {
 	p->struct_name_count = 0;
 	p->cur_module = p->cur.filename ? p->cur.filename : l->filename;
 	p->generic_struct_count = 0;
+	p->generic_enum_count = 0;
 	p->generic_impl_count = 0;
 	p->prog_tail = NULL;
 }

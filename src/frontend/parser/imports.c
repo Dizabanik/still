@@ -28,6 +28,11 @@ static int module_exports(Parser *p, const char *module, const char *name) {
         if (node->is_pub && same_name(node->module_name, module) &&
             same_name(node->data.struct_decl.name, name)) return 1;
     }
+    for (int i = 0; i < p->generic_enum_count; ++i) {
+        ASTNode *node = p->generic_enums[i].node;
+        if (node && node->is_pub && same_name(node->module_name, module) &&
+            same_name(node->data.enum_decl.name, name)) return 1;
+    }
     for (int i = 0; i < p->generic_function_count; ++i) {
         ASTNode *node = p->generic_functions[i];
         if (node->is_pub && same_name(node->module_name, module) &&

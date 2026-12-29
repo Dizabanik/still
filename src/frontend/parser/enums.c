@@ -9,6 +9,15 @@ int parser_is_enum_name(Parser *p, const char *name) {
 	return 0;
 }
 
+int parser_is_generic_enum_name(Parser *p, const char *name) {
+	if (!name) return 0;
+	for (int i = 0; i < p->generic_enum_count; i++) {
+		if (p->generic_enums[i].name && strcmp(p->generic_enums[i].name, name) == 0)
+			return 1;
+	}
+	return 0;
+}
+
 EnumVariant *parser_find_enum_variant_in_parser(Parser *p, const char *enum_name, const char *variant_name) {
 	if (!variant_name) return NULL;
 	for (int i = 0; i < p->enum_count; i++) {
@@ -43,6 +52,15 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	parser_advance(p); // eat `enum`
 	char *name = p->cur.text;
 	parser_consume(p, TOK_IDENTIFIER, "Expected enum name");
+	char *type_params[8] = {0};
+	unsigned value_parameters = 0;
+	int type_param_count = (p->cur.type == TOK_LANGLE)
+		? parser_generic_parameters(p, type_params, &value_parameters, "generic enums support up to 8 type parameters")
+		: 0;
+	if (value_parameters) {
+		parser_report_error_code(p, STILL_E_TYPE, "generic enum '%s' does not support compile-time value parameters", name);
+		return;
+	}
 	parser_consume(p, TOK_LBRACE, "Expected '{' after enum name");
 
 	long next_value = 0;
@@ -58,9 +76,29 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	en_t->kind = TYPE_ENUM;
 	en_t->name = name;
 
-	/* Forward-register enum name so recursive payloads like `owner<IntList>` resolve as TYPE_ENUM. */
+	/* Forward-register enum name so recursive payloads like `owner<IntList>` or
+	 * `owner<List<T>>` resolve as TYPE_ENUM. */
 	int en_slot = -1;
-	if (PARSER_GROW(p, enums, p->enum_count + 1)) {
+	int ge_slot = -1;
+	char **saved_tp = p->type_parameters;
+	Type **saved_tb = p->type_bindings;
+	int saved_tpc = p->type_parameter_count;
+	unsigned saved_vp = p->value_parameters;
+	if (type_param_count > 0) {
+		if (PARSER_GROW(p, generic_enums, p->generic_enum_count + 1)) {
+			ge_slot = p->generic_enum_count++;
+			memset(&p->generic_enums[ge_slot], 0, sizeof(p->generic_enums[ge_slot]));
+			p->generic_enums[ge_slot].name = name;
+			p->generic_enums[ge_slot].type_param = type_params[0];
+			p->generic_enums[ge_slot].type_param_count = type_param_count;
+			for (int tpi = 0; tpi < type_param_count; tpi++)
+				p->generic_enums[ge_slot].type_params[tpi] = type_params[tpi];
+		}
+		p->type_parameters = type_params;
+		p->type_bindings = NULL;
+		p->type_parameter_count = type_param_count;
+		p->value_parameters = 0;
+	} else if (PARSER_GROW(p, enums, p->enum_count + 1)) {
 		en_slot = p->enum_count++;
 		p->enums[en_slot].name = name;
 		p->enums[en_slot].variants = NULL;
@@ -163,21 +201,23 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 		variants_tail = &ev->next;
 		variant_count++;
 
-		// Register constructor signatures
-		if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1)) {
-			p->fn_sigs[p->fn_sig_count].name = arena_strdup(p->arena, full_name);
-			p->fn_sigs[p->fn_sig_count].ret = en_t;
-			p->fn_sigs[p->fn_sig_count].nparams = payload_count;
-			p->fn_sig_count++;
-		}
-		if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1)) {
-			p->fn_sigs[p->fn_sig_count].name = arena_strdup(p->arena, member);
-			p->fn_sigs[p->fn_sig_count].ret = en_t;
-			p->fn_sigs[p->fn_sig_count].nparams = payload_count;
-			p->fn_sig_count++;
+		// Register constructor signatures (concrete enums only; generic enums emit per instantiation).
+		if (type_param_count == 0) {
+			if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1)) {
+				p->fn_sigs[p->fn_sig_count].name = arena_strdup(p->arena, full_name);
+				p->fn_sigs[p->fn_sig_count].ret = en_t;
+				p->fn_sigs[p->fn_sig_count].nparams = payload_count;
+				p->fn_sig_count++;
+			}
+			if (PARSER_GROW(p, fn_sigs, p->fn_sig_count + 1)) {
+				p->fn_sigs[p->fn_sig_count].name = arena_strdup(p->arena, member);
+				p->fn_sigs[p->fn_sig_count].ret = en_t;
+				p->fn_sigs[p->fn_sig_count].nparams = payload_count;
+				p->fn_sig_count++;
+			}
 		}
 
-		if (payload_count == 0) {
+		if (payload_count == 0 && type_param_count == 0) {
 			Type *i32_t = arena_alloc(p->arena, sizeof(Type));
 			i32_t->kind = TYPE_I32;
 
@@ -218,6 +258,11 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	if (p->cur.type == TOK_SEMICOLON)
 		parser_advance(p);
 
+	p->type_parameters = saved_tp;
+	p->type_bindings = saved_tb;
+	p->type_parameter_count = saved_tpc;
+	p->value_parameters = saved_vp;
+
 	ASTNode *en = arena_alloc(p->arena, sizeof(ASTNode));
 	en->type = NODE_ENUM_DECL;
 	en->module_name = module;
@@ -225,7 +270,16 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	en->data.enum_decl.fields = fields_head;
 	en->data.enum_decl.variants = variants_head;
 	en->data.enum_decl.variant_count = variant_count;
+	en->data.enum_decl.type_param = type_param_count ? type_params[0] : NULL;
+	en->data.enum_decl.type_param_count = type_param_count;
+	for (int tpi = 0; tpi < type_param_count; tpi++)
+		en->data.enum_decl.type_params[tpi] = type_params[tpi];
 
+	if (ge_slot >= 0) {
+		p->generic_enums[ge_slot].variants = variants_head;
+		p->generic_enums[ge_slot].variant_count = variant_count;
+		p->generic_enums[ge_slot].node = en;
+	}
 	if (en_slot >= 0) {
 		p->enums[en_slot].variants = variants_head;
 		p->enums[en_slot].variant_count = variant_count;

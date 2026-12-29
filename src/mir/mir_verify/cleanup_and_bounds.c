@@ -925,14 +925,17 @@ static int visit_value_layout(LayoutNode *nodes, uint32_t count, LayoutNode *nod
 }
 
 int check_value_layouts(const MirModule *m, MirDiagList *diags) {
-    uint32_t count = m->struct_count + m->enum_count;
+    uint32_t count = m->struct_count;
+    for (const MirEnum *e = m->enums; e; e = e->next)
+        if (e->type_param_count == 0) count++;
     if (!count) return 1;
     Arena work;
     arena_init(&work, 4096);
     LayoutNode *nodes = arena_alloc(&work, count * sizeof(*nodes));
     uint32_t i = 0;
     for (const MirStruct *s = m->structs; s; s = s->next) nodes[i++] = (LayoutNode){ .record = s };
-    for (const MirEnum *e = m->enums; e; e = e->next) nodes[i++] = (LayoutNode){ .tagged = e };
+    for (const MirEnum *e = m->enums; e; e = e->next)
+        if (e->type_param_count == 0) nodes[i++] = (LayoutNode){ .tagged = e };
     int ok = 1;
     for (i = 0; i < count; ++i) {
         if (visit_value_layout(nodes, count, &nodes[i])) continue;
@@ -1079,7 +1082,7 @@ int check_struct_laws(const MirModule *m, MirDiagList *diags) {
 int check_enum_tags(const MirModule *m, MirDiagList *diags) {
     int ok = 1;
     for (const MirEnum *e = m->enums; e; e = e->next) {
-        if (!e->has_payload) continue;
+        if (e->type_param_count > 0 || !e->has_payload) continue;
         /* Dispatch and drop can recover the payload type only from its tag. */
         for (uint32_t i = 0; i < e->variant_count; ++i) {
             for (uint32_t j = 0; j < i; ++j) {

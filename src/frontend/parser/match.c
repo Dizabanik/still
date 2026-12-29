@@ -71,7 +71,15 @@ ASTNode *parser_match(Parser *p) {
 			char *vname = p->cur.text;
 			parser_consume(p, TOK_IDENTIFIER, "Expected variant name in pattern");
 			char *ename = NULL;
-			if (p->cur.type == TOK_DOT) {
+			if (p->cur.type == TOK_LANGLE && parser_is_generic_enum_name(p, vname)) {
+				Type *concretes[8];
+				int concrete_count = parser_generic_arguments(p, concretes, "generic enums support up to 8 type arguments");
+				Type *inst = parser_apply_type(p, vname, concretes, concrete_count);
+				ename = inst->name;
+				parser_consume(p, TOK_DOT, "Expected '.' after generic enum name in pattern");
+				vname = p->cur.text;
+				parser_consume(p, TOK_IDENTIFIER, "Expected variant name after '.'");
+			} else if (p->cur.type == TOK_DOT) {
 				ename = vname;
 				parser_advance(p); // eat '.'
 				vname = p->cur.text;

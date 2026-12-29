@@ -175,8 +175,8 @@ ASTNode *parser_primary(Parser *p) {
                 (binding && (binding->type == NODE_VAR_DECL || binding->type == NODE_CONST_DECL));
             int generic_type = 0;
             if (next.type == TOK_LANGLE) {
-                if (!strcmp(p->cur.text, "vec")) generic_type = 1;
-                for (int i = 0; i < p->generic_struct_count; ++i)
+                if (!strcmp(p->cur.text, "vec") || parser_is_generic_enum_name(p, name.text)) generic_type = 1;
+                for (int i = 0; !generic_type && i < p->generic_struct_count; ++i)
                     if (!strcmp(p->generic_structs[i].name,name.text)) { generic_type=1; break; }
             }
 			if (!bound_value && (next.type == TOK_RPAREN || next.type == TOK_STAR || generic_type || parser_peek_projection(p)))
@@ -313,8 +313,8 @@ ASTNode *parser_primary(Parser *p) {
 			n->data_type = targ;
 			return n;
 		}
-		int is_gen = 0;
-		for (int gi = 0; gi < p->generic_struct_count; gi++) {
+		int is_gen = parser_is_generic_enum_name(p, id_name);
+		for (int gi = 0; !is_gen && gi < p->generic_struct_count; gi++) {
 			if (strcmp(p->generic_structs[gi].name, id_name) == 0) {
 				is_gen = 1;
 				break;

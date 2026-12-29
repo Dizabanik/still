@@ -62,6 +62,17 @@ typedef struct ParserLambdaScope {
     int ret_type_count;
     int has_void_return;
 } ParserLambdaScope;
+typedef struct {
+    char *name;
+    Type *arguments[8];
+} ParserEnumInstance;
+typedef struct {
+    char *name, *type_param, *type_params[8]; int type_param_count;
+    EnumVariant *variants; int variant_count;
+    ASTNode *node;
+    ParserEnumInstance *instances;
+    int inst_count, instances_capacity;
+} ParserGenericEnum;
 typedef struct { char *name; EnumVariant *variants; int variant_count; ASTNode *node; } ParserEnum;
 typedef struct {
     char *name;
@@ -108,6 +119,7 @@ typedef struct Parser {
     ParserImport *imports; int imports_count, imports_capacity;
 
     ParserGenericStruct *generic_structs; int generic_struct_count, generic_structs_capacity;
+    ParserGenericEnum *generic_enums; int generic_enum_count, generic_enums_capacity;
     ParserGenericImpl *generic_impls; int generic_impl_count, generic_impls_capacity;
     ParserEnum *enums; int enum_count, enums_capacity;
     int declarations_only;

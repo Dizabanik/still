@@ -1431,12 +1431,14 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
                              "foreign layout cannot contain a Whisky destructor", NULL);
         }
     }
-    for (const MirEnum *e = m->enums; e; e = e->next)
+    for (const MirEnum *e = m->enums; e; e = e->next) {
+        if (e->type_param_count > 0) continue;
         for (uint32_t i = 0; i < e->variant_count; ++i)
             for (uint32_t j = 0; j < e->variants[i].payload_count; ++j) {
                 check_type_defined(m, e->variants[i].payload_types[j], e->line, e->name, diags, 0);
                 check_cleanup_storage(m, e->variants[i].payload_types[j], e->line, e->name, diags);
             }
+    }
     for (const MirGlobal *g = m->globals; g; g = g->next) {
         if (m->is_proof_only) {
             mir_diag_add(diags, MIR_ERR_HYGIENE, g->line, g->name,
@@ -1451,6 +1453,9 @@ int mir_verify_module(MirModule *m, MirDiagList *diags) {
     }
     if (diags && diags->count != before_cleanup) ok = 0;
     for (MirFunc *fn = m->funcs; fn; fn = fn->next) {
+        if (fn->type_param_count > 0 &&
+            (fn->assurance.is_spec_fn || (fn->assurance.is_proof_fn && fn->assurance.induction_param)))
+            continue;
         if (!mir_verify_func(m, fn, diags)) ok = 0;
         if (fn->is_extern) {
             fn->evidence.fallible_alloc = (fn->assurance.is_fallible_alloc || fn->assurance.is_noalloc ||
