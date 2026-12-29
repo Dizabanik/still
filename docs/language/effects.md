@@ -160,6 +160,12 @@ definition. The effect annotation doesn't establish memory safety,
 trap freedom or a particular answer. [Native boundaries](../interop/c.md)
 describe the other obligations.
 
-For a function passed as an argument, the choice between
-[`Fn` and `callback`](../generics/functions.md) determines what Still
-knows about the callee.
+For a [generic function argument](../generics/functions.md), Still
+can follow the call into the supplied function. Write
+`where F: @effects(none) lambda<bool(i32)>` to restrict every
+implementation of a price test. Check the [current limitations for
+named functions](../generics/functions.md#current-limitations-with-named-functions).
+For a [boxed function](../generics/boxes.md#which-part-allocates)
+or [callback](../interop/c.md#callbacks), put the bound on the type.
+An effect limit on a box governs the call. Creating the box can itself
+allocate.

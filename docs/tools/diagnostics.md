@@ -37,8 +37,9 @@ effects but only one path. Check again after addressing it.
 
 `none` means an empty set. `all` often points to an unannotated
 foreign declaration or a callback whose target is unknown. A generic
-function in the trace can appear under its specialized name. Follow the
-source lines to see which [function argument](../generics/functions.md)
+function in the trace can appear under its specialized name.
+A name such as `$$lambda_1__call` refers to a [lambda body](../language/lambdas.md).
+Follow the source lines to see which [function argument](../generics/functions.md)
 was passed. These checks can appear as MIR errors even if there's no
 `E0009` diagnostic.
 
@@ -81,10 +82,11 @@ show how to inspect facts with `--explain-facts`.
 
 ## Integer casts in a solver query
 
-If a postcondition such as `ensures (math_int)result == (math_int)x`
-produces `unknown constant ubv_to_int` or `unknown constant sbv_to_int`,
-inspect the [dumped query](../verification/modes.md#inspect-proof-evidence).
-In this version Still can select `QF_UFBV` for a formula that also
-uses mathematical integers. Z3 rejects the conversion in that logic.
-The proof is unresolved. A solver error gives no counterexample to
-the program's behavior.
+In the [sample difference](../verification/intro.md#a-difference-that-can-be-negative),
+the same bits can have different signed and unsigned values. In a
+[dumped query](../verification/modes.md#inspect-proof-evidence),
+`ubv_to_int` interprets the bits as unsigned and `sbv_to_int` as
+signed. A cast back to a fixed width can appear as `int2bv`.
+Still selects `(set-logic ALL)` for these mixed formulas. If a cast
+appears to give the wrong answer, first check whether the arithmetic
+took place before or after the conversion.

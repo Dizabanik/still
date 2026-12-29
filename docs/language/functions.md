@@ -82,9 +82,11 @@ A pure function can still depend on the contents of its arguments
 and use private heap storage. [Effects and purity](effects.md) explains
 why `@effects(none)` also forbids that allocation.
 
-To pass a function to another function, use a [`Fn` bound](../generics/functions.md)
-for a function known at compile time or a `callback` type for a native
-function pointer.
+A [lambda](lambdas.md) can remember local values between calls.
+To pass a function to a generic helper, use [`Fn` for a named function
+or `lambda` for a function that may capture values](../generics/functions.md).
+To store different functions together, use [`box_lambda`](../generics/boxes.md).
+A [`callback`](../interop/c.md#callbacks) holds a native function pointer.
 
 An `unsafe fn` puts raw-access preconditions on the caller. A function
 that can establish those preconditions itself can confine the operation

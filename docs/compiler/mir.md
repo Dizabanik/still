@@ -42,10 +42,29 @@ runtime signature of the specialization. Look for a call to the
 concrete function in its body. A `callback` parameter survives as a
 function pointer and carries an optional effect bound.
 
-The [MIR checker version](../../include/still/mir.h) is 33 for these
-rules. It participates in module hashes and proof cache keys. The
+## Following a lambda
+
+Try `--check-mir --emit-mir` on the [price test](../language/lambdas.md).
+Look for a generated struct such as `$$lambda_1` and its call target
+`$$lambda_1__call`. The fields hold the captures. A [generic lambda
+bound](../generics/functions.md#passing-a-lambda) keeps this target
+known while passing along the captured state.
+
+Now try the [vector of price rules](../generics/boxes.md).
+`box_lambda_new` constructs a value with a call pointer, a drop
+pointer and an environment pointer. A nonempty environment contributes
+to the allocation and space checks. `box_lambda_call` invokes the
+function indirectly. This is where the checker loses the concrete
+target, even if LLVM later recovers it. The [coverage table](../compiler-and-toolchain/coverage-matrix.md)
+describes which state the verifier must forget.
+
+The [MIR checker version](../../include/still/mir.h) is 34. It
+participates in module hashes and proof cache keys. The
+[lambda tests](../../scripts/test_lambdas.py) cover capture lifetimes,
+cleanup, effects and contracts. Run them with
+`python3 scripts/test_lambdas.py build-cmake/still`. The
 [errors and effects tests](../../scripts/test_errors_and_effects.py)
-cover conversion, cleanup, effect inference and contract checking.
+also exercise named function arguments and conversions.
 
 ## What the dump leaves out
 

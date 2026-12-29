@@ -117,6 +117,29 @@ and taking `A` and `B`. Use `callback<R>` for no arguments. A supported
 `@c_abi` function can initialize one with `&function_name`. Calling it
 requires `unsafe`, and a null call traps.
 
+A [lambda](../language/lambdas.md) with an empty capture list can
+supply the pointer directly.
+
+<!-- run: 42 -->
+```wky
+@noalloc
+fn i32 convert(@effects(none) callback<i32, i32> f, i32 n) {
+    unsafe { return f(n); }
+}
+
+pub fn i32 main() {
+    i32 value = convert([](i32 x) { return x * 2; }, 21);
+    println("{value}");
+    return 0;
+}
+```
+
+Still generates the native entry point. A function pointer has no
+place for a saved value such as `[limit]`. Only a read-only lambda
+with no captures converts to `callback`. Neither `mutable` nor `once`
+is allowed. The effect bound rules out allocation in `convert`'s
+indirect call. The `unsafe` block is still required.
+
 Fixed signatures support scalar arguments, pointers and supported complete
 C-layout aggregates. Still uses Clang adapters for signatures that need
 native coercions. A callback can retain a context pointer, so Still rejects

@@ -122,8 +122,140 @@ a move.
 The parameter modes and types must match. A bound can name up to 16
 arguments. Still can pass a statically known function through another
 generic helper before specializing the inner call. Use a named function
-for this form. A function pointer chosen at runtime needs a different
-representation.
+for this form.
+
+## Passing a lambda
+
+Suppose we want to count the prices that fall within a customer's
+limit. Neither the limit nor the count belongs in `visit`. How can we
+get both into the body of the loop?
+
+<!-- run: 2 -->
+```wky
+fn<T, F> void visit([]T items, F consume)
+    where F: lambda<void(T)> mut
+{
+    for (item in items) { consume(item); }
+}
+
+@noalloc
+fn i64 count_bids([]i32 prices, i32 limit) {
+    i64 count = 0;
+    visit(prices, [limit, mut count](i32 price) {
+        if (price <= limit) { count += 1; }
+    });
+    return count;
+}
+
+pub fn i32 main() {
+    [3]i32 prices = {98, 105, 100};
+    println("{count_bids(prices[..], 100)}");
+    return 0;
+}
+```
+
+The [lambda](../language/lambdas.md) carries a copy of `limit` and
+borrows `count`. Still specializes `visit` for this lambda. Each
+iteration calls its body directly, with access to those two captures.
+There's no heap allocation for the captures. If we add an allocation
+inside the lambda, the `@noalloc` check on `count_bids` follows the
+call through `visit` and finds it.
+
+Read `lambda<void(T)> mut` from the inside out. The function takes
+a `T` and returns `void`. The final `mut` lets the function change
+its state between calls. It says nothing about changing the item.
+Write `lambda<void(mut T)>` for a function that takes a writable item.
+The signature can have up to 16 parameters, with `mut`, `take` or
+`out` where needed.
+
+As with `Fn`, Still can infer the result from the supplied function.
+Here's `map_one` again. Both calls infer `R = i64`. Only the first
+needs to pass a captured value.
+
+<!-- run: 42 41 -->
+```wky
+fn<T, R, F> R map_one(T value, F f) where F: lambda<R(T)> {
+    return f(value);
+}
+
+fn i64 widen(i32 n) { return (i64)n; }
+
+pub fn i32 main() {
+    i64 offset = 1;
+    auto adjusted = map_one(41, [offset](i32 n) { return (i64)n + offset; });
+    auto plain = map_one(41, widen);
+    println("{adjusted} {plain}");
+    return 0;
+}
+```
+
+## How often can we call it?
+
+| Bound on `F` | What the helper can do | What the caller can supply |
+| --- | --- | --- |
+| `lambda<R(A)>` | Call repeatedly with read access to the closure | A named function or a read-only lambda |
+| `lambda<R(A)> mut` | Call repeatedly with exclusive access | Either of the above, or a lambda with `mutable` or a `mut` capture |
+| `lambda<R(A)> once` | Consume the function in one call | Any of the above, or a `once` lambda |
+
+A loop might run twice, so `visit` can't take a `once` lambda.
+In the other direction, a helper can promise to call a function at
+most once even when the caller could have used it repeatedly.
+
+<!-- run: 42 -->
+```wky
+fn<F> i32 run(take F job) where F: lambda<i32()> once {
+    return job();
+}
+
+pub fn i32 main() {
+    i32 n = 41;
+    println("{run([n]() { return n + 1; })}");
+    return 0;
+}
+```
+
+A second `job()` inside `run` would be a use after a move, even for
+this read-only argument. `take F` transfers ownership into `run`.
+The `once` bound governs how `run` can use it.
+
+## Limiting the supplied function
+
+Sometimes a library needs a guarantee from *every* caller. Put the
+effect limit on the bound itself.
+
+<!-- reject: undeclared effects (stdout) -->
+```wky
+fn<F> bool test(F rule) where F: @effects(none) lambda<bool(i32)> {
+    return rule(105);
+}
+
+pub fn bool noisy() {
+    return test([](i32 price) {
+        println("{price}");
+        return price > 0;
+    });
+}
+```
+
+Still infers `stdout` from the print, even though the lambda has
+no annotation. Removing the print makes the call legal. A read-only
+lambda can still perform I/O. Its call mode only describes access to
+the closure.
+
+## Current limitations with named functions
+
+Still checks both of the preceding examples as described when you
+pass a lambda. Two checks can be missed when you pass a named function
+directly.
+
+* In `run`, Still can accept a second call to `job()` despite the
+  `once` bound. If the function is called `one`, passing
+  `[]() { return one(); }` makes the check apply.
+* In `test`, a named function with inferred effects can print despite
+  the `@effects(none)` bound on `F`. Declaring `@effects(stdout)` on
+  that function makes Still reject it. If the entire helper must be
+  free of effects, put `@effects(none)` on `test` itself too. That
+  check follows the call into the named function.
 
 ## A callback chosen at runtime
 
@@ -177,4 +309,4 @@ chooses between two targets, **both** must fit the receiving parameter.
 An unknown incoming pointer is treated as `all` for this compatibility
 check.
 
-[Generic interfaces](intro.md) · [Interface method effects](../language/effects.md#effects-on-interface-methods) · [C callbacks](../interop/c.md#callbacks)
+[Storing functions with `box_lambda`](boxes.md) · [Generic interfaces](intro.md) · [Interface method effects](../language/effects.md#effects-on-interface-methods) · [C callbacks](../interop/c.md#callbacks)

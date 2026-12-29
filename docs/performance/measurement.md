@@ -49,6 +49,40 @@ still -O3 --pgo-use=build/run.profdata --emit-obj build/program.o \
   program.wky -o build/program
 ```
 
+## Which function runs next?
+
+Consider a loop that calls four [boxed functions](../generics/boxes.md)
+in turn. If `i` starts at zero and increases by one, `i & 3` picks
+`0, 1, 2, 3, 0, 1, …`. Unrolling four iterations can expose the whole
+cycle to LLVM. Now choose the function with `(acc ^ i) & 3`, where
+`acc` is the previous result. The next choice depends on what the
+last function returned.
+
+The [lambda benchmark](../../scripts/bench_lambdas.py) runs both
+cases. From the repository root, with `clang++` or `g++` and `rustc`
+on your path, run
+
+```sh
+python3 scripts/bench_lambdas.py build-cmake/still 7
+```
+
+Compare `box_lambda_dispatch` with `box_lambda_dynamic_vec`. The
+second case also indexes a vector, so the timing difference includes
+more than the cost of choosing a function. The other cases exercise a
+generic traversal, a mutable generator, a filter and fold, and a native
+callback. For each workload the script checks that Whisky, C++20 and
+Rust print the same checksum, warms up each program, then reports
+median elapsed times for seven runs.
+
+At `-O2` and `-O3` outside draft mode, Still looks for a small LLVM
+`switch` in the loop header. The counter must step by one in either
+direction. Masks `1`, `3` and `7` suggest unrolling by 2, 4 and 8
+respectively. The [pass](../../src/backend/mir_to_llvm/loop_version_opt.c)
+skips loops with existing loop metadata, calls left in the switch
+arms or more than 64 instructions in the matched blocks. This is a
+hint to LLVM. Inspect the optimized code to see whether the dispatch
+survived.
+
 ## Compare equivalent workloads
 
 Check each implementation's result before measuring. Use an idle host

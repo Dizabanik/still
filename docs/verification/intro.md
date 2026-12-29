@@ -120,9 +120,26 @@ can still trap, so establish the range before narrowing. A cast to
 `bool` tests for a nonzero value. In the other direction, false and
 true correspond to zero and one.
 
-**Current limitation.** A cast from a fixed-width integer to `math_int`
-can produce a [solver error](../tools/diagnostics.md#integer-casts-in-a-solver-query)
-even when the formula is true. Fixed-width casts such as `(u64)high`
-above work in the ordinary contract checker.
+## A difference that can be negative
 
-[Mutable arguments and errors](state.md) · [Loops and lemmas](loops.md) · [Proof modes](modes.md)
+Two samples fit in unsigned bytes. Their difference can range from
+−255 to 255. In the contract we can state the subtraction using
+mathematical integers and let the implementation choose a width.
+
+```wky
+@no_abort
+pub fn i16 difference(u8 end, u8 start)
+    ensures (math_int)result == (math_int)end - (math_int)start
+{
+    return (i16)end - (i16)start;
+}
+```
+
+If `end` is 2 and `start` is 5, the contract says the result is −3.
+Cast each operand *before* subtracting. In the body, `i16` gives
+the subtraction enough room. In the contract, `math_int` lets us
+compare the signed result with the difference of two unsigned inputs.
+The [solver query](../tools/diagnostics.md#integer-casts-in-a-solver-query)
+keeps track of the signedness of each conversion.
+
+[Contracts on lambdas](../language/lambdas.md#a-contract-on-a-lambda) · [Mutable arguments and errors](state.md) · [Loops and lemmas](loops.md) · [Proof modes](modes.md)

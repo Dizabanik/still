@@ -37,6 +37,8 @@ contents, take a copy first. An index can change meaning after an insertion.
 
 The same applies to a [cursor](../sequences/iterators.md). Calling
 `next()` later counts as another use of the backing collection.
+A [lambda that captures `[mut total]`](../language/lambdas.md#whose-counter-changes)
+likewise keeps its exclusive borrow until the last use of the lambda.
 
 ## “I only copied it for cleanup”
 
@@ -49,7 +51,7 @@ pub fn i32 main() {
 }
 ```
 
-A capture list copies its values immediately. There's only one owner.
+A `defer(...)` capture list copies its values immediately. There's only one owner.
 Capture a copyable number, or use `defer { println("{a[0]}"); }` and
 keep the buffer available until the deferred read. If all you wanted
 was to free it, remove the defer altogether.

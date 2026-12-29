@@ -4,7 +4,9 @@
 
 Write attributes before the declaration. `@noalloc @no_abort` and
 `@noalloc, no_abort` ask for the same two checks. A parameter
-annotation belongs on the parameter. For help choosing, start with
+annotation belongs on the parameter. On a [lambda](lambdas.md#a-contract-on-a-lambda)
+write `@effects(...)`, `@noalloc`, `@no_abort` or `@total` after the
+signature and before any `requires` or `ensures` clauses. For help choosing, start with
 [Which safety rule do I need?](../verification/rules.md).
 
 ## Contracts
@@ -38,7 +40,7 @@ can have only one such variant per source type.
 
 | Spelling | Meaning |
 | --- | --- |
-| `@effects(sync, alloc)` | [Upper bound](effects.md) for a function, extern, interface method or [callback type](../generics/functions.md#a-callback-chosen-at-runtime). |
+| `@effects(sync, alloc)` | [Upper bound](effects.md) for a function, extern, interface method, [lambda bound](../generics/functions.md#limiting-the-supplied-function), [box](../generics/boxes.md) or [callback type](../generics/functions.md#a-callback-chosen-at-runtime). |
 | `@effects(none)`, `@effects(pure)` | Empty effect budget, including no heap allocation. Ordinary `pure fn` permits private allocation. |
 | `@noalloc`, `@fallible_alloc` | Forbid allocation or require handled allocation failure. |
 | `@abort_on_oom` | Declare a fatal allocation policy. Strict certification rejects it. |

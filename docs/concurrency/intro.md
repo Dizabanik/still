@@ -81,6 +81,24 @@ pub fn void send_packet(take Packet packet) {
 properties. Use `channel<T>` from `std.sync` to queue a typed
 message for another thread. [Runtime APIs and checks](checks.md)
 
+The same test applies to a [lambda](../language/lambdas.md).
+What if we send a price rule to the worker?
+
+<!-- reject: non-empty origins across threads -->
+```wky
+pub fn void send_rule() {
+    i32 limit = 100;
+    auto rule = [&limit](i32 price) { return price <= limit; };
+    thread_send(rule);
+}
+```
+
+`[&limit]` would send a borrow across the thread boundary. So would
+`[mut limit]`. Change the capture to `[limit]` and the worker gets
+its own copy. Moving a value in with `take` only helps if the value
+itself is `Send`. For example, `[take cache]` still fails if `cache`
+has type `shared<i32>`.
+
 Use `tasks { go worker(...); ... }` when the parent also needs to
 coordinate work or check for cancellation inside the scope. `go` must
 belong to a structured task scope. Use `request_cancel(code)` to request

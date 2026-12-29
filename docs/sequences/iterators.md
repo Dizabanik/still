@@ -63,8 +63,11 @@ elements and visit those in reverse. For `0..12` that gives `10, 8,
 6, 4, 2`. Reversing *before* stepping would give a different answer.
 The sum wraps deliberately. Use ordinary addition if overflow is a bug.
 
-Whisky has no general lambdas. Use a loop for a custom predicate or
-transformation. A custom cursor can participate with a method
+For a custom predicate, call a [lambda](../language/lambdas.md)
+inside the loop. To reuse the same loop with several predicates,
+[pass the function as an argument](../generics/functions.md#passing-a-lambda).
+
+A custom cursor can participate with a method
 `next(self*)` returning `option<T>`. [Interfaces and adapters](iterator-reference.md)
 lists the extra operations for backward and random access.
 

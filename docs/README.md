@@ -31,14 +31,16 @@ or [command-line options](tools/commands.md).
 ## The language
 
 * [Names, numbers and conversions](language/numbers.md) · [Functions and operators](language/functions.md) ·
-  [Effects and purity](language/effects.md) · [Control flow](language/control.md) · [Formatted output](language/printing.md)
+  [Lambdas and captures](language/lambdas.md) · [Effects and purity](language/effects.md) ·
+  [Control flow](language/control.md) · [Formatted output](language/printing.md)
 * [Tuples and destructuring](language/tuples.md) · [Structs and methods](language/records.md) ·
   [Enums, tagged unions and patterns](language/variants.md)
 * [Arrays and slices](sequences/intro.md) · [Range syntax](sequences/reference.md) ·
   [Editing a sequence](sequences/edits.md) · [Iterators](sequences/iterators.md) ·
   [Iterator reference](sequences/iterator-reference.md)
 * [Generics and interfaces](generics/intro.md) · [Compile-time values](generics/values.md) ·
-  [Function arguments and effect polymorphism](generics/functions.md)
+  [Function arguments and effect polymorphism](generics/functions.md) ·
+  [Storing functions with `box_lambda`](generics/boxes.md)
 * [Parallel calls, tasks and cancellation](concurrency/intro.md) · [Channels, locks, atomics and progress](concurrency/checks.md)
 * [SIMD and masks](performance/simd.md) · [Vector operations](performance/vectors.md)
 * [Built-in names](language/builtins.md) · [Attributes](language/attributes.md)
@@ -51,7 +53,8 @@ and ask Still to keep allocation and blocking out of the arithmetic.
 Then [receive a quote over UDP](performance/feed.md),
 [hand prices to another thread](performance/queue.md) and see what
 happens when the queue fills. [Measure the native program](performance/measurement.md)
-to see the cost of the checks that remain.
+to see the cost of the checks that remain. For a configurable price
+limit, see [building a rule before the first order arrives](generics/boxes.md#which-part-allocates).
 
 ## Machine learning
 

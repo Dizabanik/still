@@ -83,7 +83,8 @@ parameter modes, visibility, labels and effect requirements as applicable.
 An [effect bound on a method](../language/effects.md#effects-on-interface-methods)
 limits every implementation. For a parameter that is itself a
 function, [`where F: Fn(T) -> R`](functions.md) lets Still specialize
-the caller with the named function and infer its effects.
+the caller with the named function and infer its effects. To accept
+functions with captures too, use [`where F: lambda<R(T)>`](functions.md#passing-a-lambda).
 
 ## Conditional methods and specialization
 

@@ -14,7 +14,9 @@ worker waited for a lock? Those are separate questions.
 | Report bad input to the caller | [`option` or `result`](../language/errors.md) | Try a missing field and a malformed one |
 | Convert a helper's error into the public error type | [`@from` or `else (e)`](../language/propagation.md) | Add two conversions for the same source type |
 | Restrict effects throughout a call | [`@effects(...)`](../language/effects.md) | Read a mutable global in a helper |
-| Limit a supplied function | [`Fn` or a bounded callback](../generics/functions.md) | Pass a function that allocates |
+| Let a function update a running total | [`[mut total]`](../language/lambdas.md#whose-counter-changes) | Read the total between two calls |
+| Give up a resource in a call | [`once`](../language/lambdas.md#giving-a-captured-value-away) | Call the function twice |
+| Limit a supplied function | [`F: @effects(none) lambda<bool(i32)>`](../generics/functions.md#limiting-the-supplied-function) | Pass a lambda that prints |
 | Rule out a checked trap | [`@no_abort`](../learn/decoder.md#could-we-have-missed-a-bounds-check) | Remove an index guard |
 | Specify an answer | [`requires` and `ensures`](intro.md) | Return a plausible constant |
 | Preserve a record's valid states | [`@inv`](state.md) | Break a field relationship at exit |
@@ -49,8 +51,9 @@ heap allocation. An ordinary `pure fn` permits one. Neither establishes
 that arithmetic always fits. A loop without allocation can still wait
 indefinitely.
 
-For functions supplied by a caller, choose a [compile-time function or
-bounded callback](../generics/functions.md). Review [foreign declarations](review.md#review-effects-and-foreign-code)
+For functions supplied by a caller, Still can follow a [specialized
+call](../generics/functions.md). For [boxes](../generics/boxes.md#which-part-allocates)
+and [callbacks](../interop/c.md#callbacks), put the effect bound on the type. Review [foreign declarations](review.md#review-effects-and-foreign-code)
 alongside their native implementations. `@nocapture` constrains pointer
 escape separately.
 
