@@ -145,6 +145,7 @@ typedef struct Parser {
 	int pending_lambda_count, pending_lambda_decls_capacity;
 	int in_lambda_var_decl_rhs;
 	int fn_decl_floor;
+	int in_value_block;
 	ParserLambdaSubst *active_lambda_substs;
 	int active_lambda_subst_count;
 } Parser;

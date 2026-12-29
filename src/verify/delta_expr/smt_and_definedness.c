@@ -720,6 +720,12 @@ static void dx_walk_definedness(Arena *arena, const DxNode *n,
         dx_walk_definedness(arena, n->cond, var_prefix, substs, subst_count, guard, arr, cnt, cap);
         char *cs = dx_smt_to_arena(arena, n->cond, var_prefix, substs, subst_count, NULL);
         char *tg = (!strcmp(guard, "true")) ? cs : dx_fmt_arena(arena, "(and %s %s)", guard, cs);
+        if (n->is_domain_guard) {
+            dx_push_def(arena, arr, cnt, cap, cs, "domain",
+                        "math fn domain precondition may not hold at call site", guard);
+            dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, tg, arr, cnt, cap);
+            return;
+        }
         char *ncs = dx_fmt_arena(arena, "(not %s)", cs);
         char *eg = (!strcmp(guard, "true")) ? ncs : dx_fmt_arena(arena, "(and %s %s)", guard, ncs);
         dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, tg, arr, cnt, cap);
@@ -888,6 +894,35 @@ static void dx_walk_definedness(Arena *arena, const DxNode *n,
             }
         }
     }
+}
+
+static void dx_emit_undef_rec(FILE *f, const DxNode *n, const char **seen, uint32_t *cnt) {
+    if (!n) return;
+    if (n->kind == DX_ITE && n->is_domain_guard && n->rhs &&
+        n->rhs->kind == DX_VAR && n->rhs->is_raw_smt && n->rhs->name) {
+        int dup = 0;
+        for (uint32_t i = 0; i < *cnt; ++i)
+            if (!strcmp(seen[i], n->rhs->name)) { dup = 1; break; }
+        if (!dup && *cnt < 128u) {
+            seen[(*cnt)++] = n->rhs->name;
+            fprintf(f, "(declare-const %s ", n->rhs->name);
+            dx_emit_sort(f, effective_sort(n->rhs));
+            fputs(")\n", f);
+        }
+        dx_emit_undef_rec(f, n->cond, seen, cnt);
+        dx_emit_undef_rec(f, n->lhs, seen, cnt);
+        return;
+    }
+    dx_emit_undef_rec(f, n->cond, seen, cnt);
+    dx_emit_undef_rec(f, n->lhs, seen, cnt);
+    dx_emit_undef_rec(f, n->rhs, seen, cnt);
+}
+
+void dx_emit_undef_decls(FILE *f, const DxNode *n) {
+    if (!f || !n) return;
+    const char *seen[128];
+    uint32_t cnt = 0;
+    dx_emit_undef_rec(f, n, seen, &cnt);
 }
 
 int dx_collect_definedness(Arena *arena, const DxNode *n,

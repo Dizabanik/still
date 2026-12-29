@@ -237,6 +237,32 @@ ASTNode *parser_primary(Parser *p) {
 		}
 	} else if (p->cur.type == TOK_MATCH) {
 		return parser_match(p);
+	} else if (p->cur.type == TOK_IF) {
+		parser_advance(p);
+		parser_consume(p, TOK_LPAREN, "Expected '(' after 'if'");
+		ASTNode *cond = parser_expr(p);
+		parser_consume(p, TOK_RPAREN, "Expected ')' after condition");
+		int saved_vb = p->in_value_block;
+		int branch_decls = p->decl_count;
+		p->in_value_block = 1;
+		ASTNode *then_b = (p->cur.type == TOK_LBRACE) ? parser_block(p) : parser_expr(p);
+		p->decl_count = branch_decls;
+		parser_consume(p, TOK_ELSE, "if expression requires an 'else' branch");
+		ASTNode *else_b = NULL;
+		if (p->cur.type == TOK_IF || p->cur.type != TOK_LBRACE)
+			else_b = parser_expr(p);
+		else
+			else_b = parser_block(p);
+		p->decl_count = branch_decls;
+		p->in_value_block = saved_vb;
+		n->type = NODE_IF;
+		n->data.if_stmt.cond = cond;
+		n->data.if_stmt.then_block = then_b;
+		n->data.if_stmt.else_block = else_b;
+		Type *tt = parser_deduce_node_type(p, then_b);
+		Type *et = parser_deduce_node_type(p, else_b);
+		n->data_type = parser_unify_types(p, tt, et);
+		return n;
 	} else if (p->cur.type == TOK_IDENTIFIER) {
         Type *value = parser_type_binding(p, p->cur.text);
         if (value && value->is_const_param && !value->value_expr) {

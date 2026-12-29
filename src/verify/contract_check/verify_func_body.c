@@ -503,6 +503,20 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         fprintf(df, "(declare-const v_%s ", fn->params[i].name);
         dx_emit_sort(df, s);
         fputs(")\n", df);
+        if (fn->params[i].type && fn->params[i].type->kind == MIR_TY_ENUM && fn->params[i].type->name) {
+            const MirEnum *en = mir_find_enum(mod, fn->params[i].type->name);
+            if (en && en->variant_count > 0 && en->variant_count <= 256) {
+                int all_unit = 1;
+                for (uint32_t vi = 0; vi < en->variant_count; ++vi)
+                    if (en->variants[vi].payload_count != 0) { all_unit = 0; break; }
+                if (all_unit) {
+                    fputs("(assert (or", df);
+                    for (uint32_t vi = 0; vi < en->variant_count; ++vi)
+                        fprintf(df, " (= v_%s (_ bv%llu 64))", fn->params[i].name, (unsigned long long)en->variants[vi].tag);
+                    fputs("))\n", df);
+                }
+            }
+        }
     }
     DxVar *pvars = pvars_v.items;
     uint32_t dx_pc = pvars_v.count;
@@ -527,6 +541,10 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         ens_node = fn->ens_ast;
         ens_ok_node = fn->ens_ok_ast;
         ens_err_node = fn->ens_err_ast;
+        dx_emit_undef_decls(df, req_node);
+        dx_emit_undef_decls(df, ens_node);
+        dx_emit_undef_decls(df, ens_ok_node);
+        dx_emit_undef_decls(df, ens_err_node);
         int ret_shadowed_chk = 0;
         for (uint32_t pi = 0; pi < pc; ++pi)
             if (fn->params[pi].name && !strcmp(fn->params[pi].name, "ret")) { ret_shadowed_chk = 1; break; }
@@ -3923,6 +3941,12 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             .checked_tuple_len1 = psv.tuple_len1,
                             .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX
                         };
+                    } else if (dt && dt->kind == MIR_TY_ENUM && in->arg_count == 0) {
+                        state[in->dst_local] = (SymVal){
+                            .sym = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)in->int_imm),
+                            .sort = slice_len_sort, .valid = 1,
+                            .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX
+                        };
                     } else {
                         state[in->dst_local] = (SymVal){
                             .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX
@@ -3937,7 +3961,11 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 SymVal value = { .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX };
                 if (in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc) {
                     SymVal option = state[in->src_path.root_local];
-                    if (option.valid && option.is_checked_view) {
+                    const MirType *src_ty = fn->locals[in->src_path.root_local].type;
+                    if (in->op == MIR_OP_ENUM_TAG && option.valid && src_ty && src_ty->kind == MIR_TY_ENUM) {
+                        value = (SymVal){ .sym = option.sym, .sort = slice_len_sort, .valid = 1,
+                                          .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX };
+                    } else if (option.valid && option.is_checked_view) {
                         if (in->op == MIR_OP_ENUM_TAG) {
                             value = (SymVal){ .sym = option.sym, .sort = slice_len_sort, .valid = 1,
                                               .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX };

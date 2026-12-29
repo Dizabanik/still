@@ -372,7 +372,7 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                     return wn;
                 }
                 const MirFunc *sf = dp->mod ? mir_find_func(dp->mod, ident) : NULL;
-                if (sf && sf->assurance.is_spec_fn) {
+                if (sf && (sf->assurance.is_spec_fn || sf->assurance.is_math_fn)) {
                     dp->p++; /* '(' */
                     dx_skip_ws(dp);
                     DxNode *sargs[16] = {0};
@@ -601,6 +601,60 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 }
             }
             if (!dv) {
+                /* Resolve payloadless enum variants: `EnumName.Variant` or unique `Variant`. */
+                const MirEnum *en = dp->mod ? mir_find_enum(dp->mod, ident) : NULL;
+                if (en && dx_match(dp, ".")) {
+                    dx_skip_ws(dp);
+                    const char *vs = dp->p;
+                    while (isalnum((unsigned char)*dp->p) || *dp->p == '_') dp->p++;
+                    size_t vl = (size_t)(dp->p - vs);
+                    if (vl > 0) {
+                        char *vn = arena_alloc(dp->arena, vl + 1);
+                        memcpy(vn, vs, vl);
+                        vn[vl] = '\0';
+                        const MirEnumVariant *ev = mir_find_enum_variant(en, vn);
+                        if (ev && ev->payload_count == 0) {
+                            DxNode *ec = dx_new(dp, DX_INT);
+                            ec->uval = (uint64_t)ev->tag;
+                            ec->sort = dp->force_math_int
+                                           ? (DxSort){ .kind = DX_SORT_INT }
+                                           : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                            MirType *et = mir_type_prim((MirModule *)dp->mod, MIR_TY_ENUM);
+                            et->name = en->name;
+                            ec->mir_type = et;
+                            return ec;
+                        }
+                    }
+                    dx_fail(dp, "unknown or payload-carrying enum variant in contract expression");
+                    return NULL;
+                }
+                if (dp->mod) {
+                    const MirEnum *found_en = NULL;
+                    const MirEnumVariant *found_ev = NULL;
+                    int ambig = 0;
+                    for (const MirEnum *cand = dp->mod->enums; cand; cand = cand->next) {
+                        const MirEnumVariant *ev = mir_find_enum_variant(cand, ident);
+                        if (ev) {
+                            if (found_ev) { ambig = 1; break; }
+                            found_en = cand; found_ev = ev;
+                        }
+                    }
+                    if (ambig) {
+                        dx_fail(dp, "ambiguous enum variant in contract expression; qualify as EnumName.Variant");
+                        return NULL;
+                    }
+                    if (found_ev && found_ev->payload_count == 0) {
+                        DxNode *ec = dx_new(dp, DX_INT);
+                        ec->uval = (uint64_t)found_ev->tag;
+                        ec->sort = dp->force_math_int
+                                       ? (DxSort){ .kind = DX_SORT_INT }
+                                       : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                        MirType *et = mir_type_prim((MirModule *)dp->mod, MIR_TY_ENUM);
+                        et->name = found_en->name;
+                        ec->mir_type = et;
+                        return ec;
+                    }
+                }
                 char msg[256];
                 snprintf(msg, sizeof(msg), "identifier '%s' is not a parameter of this boundary", ident);
                 dx_fail(dp, msg);

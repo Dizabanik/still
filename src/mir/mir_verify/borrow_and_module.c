@@ -568,6 +568,47 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
     free(orig);
 }
 
+static int math_fn_type_admissible(const MirModule *m, const MirType *t, int depth) {
+    if (!t || depth > 16) return 0;
+    if (t->access == MIR_ORIGIN_MUT) return 0;
+    switch (t->kind) {
+    case MIR_TY_VOID:
+    case MIR_TY_BOOL:
+    case MIR_TY_CHAR:
+    case MIR_TY_I8: case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64: case MIR_TY_I128:
+    case MIR_TY_U8: case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64: case MIR_TY_U128:
+    case MIR_TY_F16: case MIR_TY_BF16: case MIR_TY_F32: case MIR_TY_F64:
+        return 1;
+    case MIR_TY_ARRAY:
+    case MIR_TY_VIEW_SLICE:
+    case MIR_TY_VIEW_REF:
+    case MIR_TY_OPTION:
+        return t->inner ? math_fn_type_admissible(m, t->inner, depth + 1) : 0;
+    case MIR_TY_RESULT:
+        return t->inner && t->error &&
+               math_fn_type_admissible(m, t->inner, depth + 1) &&
+               math_fn_type_admissible(m, t->error, depth + 1);
+    case MIR_TY_STRUCT: {
+        const MirStruct *st = t->name ? mir_find_struct(m, t->name) : NULL;
+        if (!st || st->is_opaque || st->is_c_union || st->is_lambda || st->destructor) return 0;
+        for (uint32_t i = 0; i < st->field_count; ++i)
+            if (!math_fn_type_admissible(m, st->fields[i].type, depth + 1)) return 0;
+        return 1;
+    }
+    case MIR_TY_ENUM: {
+        const MirEnum *en = t->name ? mir_find_enum(m, t->name) : NULL;
+        if (!en) return 0;
+        for (uint32_t vi = 0; vi < en->variant_count; ++vi)
+            for (uint32_t pi = 0; pi < en->variants[vi].payload_count; ++pi)
+                if (!math_fn_type_admissible(m, en->variants[vi].payload_types[pi], depth + 1)) return 0;
+        return 1;
+    }
+    default:
+        /* Reject math_int, seq, vec, owner, shared, atomic, mutex, chan, raw ptr, tensor, box_lambda. */
+        return 0;
+    }
+}
+
 static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *diags) {
     uint32_t before = diags ? diags->count : 0;
     check_c_signature(m, fn, diags);
@@ -739,6 +780,81 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                 mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                              "ghost type `seq<T>` is only allowed in `spec fn`, `proof fn`, or contract expressions",
                              "use a slice `[]T` or fixed array `[N]T` in runtime code");
+    }
+    if (fn->assurance.is_math_fn) {
+        if (fn->assurance.has_unsafe) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "`math fn` forbids `unsafe`", NULL);
+        }
+        if (fn->assurance.is_draft) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "`math fn` cannot be marked `@draft`", NULL);
+        }
+        if (!fn->ret_type || fn->ret_type->kind == MIR_TY_VOID ||
+            !math_fn_type_admissible(m, fn->ret_type, 0)) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "`math fn` return type must be an immutable value type (no void, math_int, seq, vec, owner, shared, atomic, mutex, raw ptr, or closure)",
+                         "return a scalar, value struct, enum, option, result, fixed array, or immutable slice");
+        }
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT ||
+                fn->params[pi].mode == MIR_MODE_TAKE) {
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                             "`math fn` parameters must be immutable (forbids mut/out/take)", NULL);
+            }
+            if (!math_fn_type_admissible(m, fn->params[pi].type, 0)) {
+                mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                             "`math fn` parameter type must be an immutable value or read-only slice/ref",
+                             "avoid mut views, math_int, vec, owner, shared, atomic, mutex, raw pointers, tensors, or closures");
+            }
+        }
+        uint32_t mf_eff = mir_func_effect_mask(m, fn);
+        if (mf_eff != 0) {
+            char eff_s[160], trace[1024], msg[1280];
+            mir_effect_mask_format(mf_eff, eff_s, sizeof(eff_s));
+            mir_find_effect_path(m, fn, mf_eff, trace, sizeof(trace));
+            snprintf(msg, sizeof(msg),
+                     "`math fn` must be pure and deterministic, but performs (%s)%s",
+                     eff_s, trace);
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
+                         "remove side effects, allocation, I/O, globals, locks, atomics, or effectful calls");
+        }
+        if (mir_func_has_global_access(m, fn)) {
+            mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                         "`math fn` cannot read or mutate module globals", NULL);
+        }
+        for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+            for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
+                const MirInst *in = &fn->blocks[bi].insts[ii];
+                if (in->op == MIR_OP_CALL && in->callee_name) {
+                    const MirFunc *cf = mir_find_func(m, in->callee_name);
+                    if (!cf || !cf->assurance.is_math_fn || cf->is_extern) {
+                        char msg[256];
+                        snprintf(msg, sizeof(msg),
+                                 "`math fn` can only call other `math fn` definitions (rejected call to '%s')",
+                                 in->callee_name);
+                        mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name, msg,
+                                     "declare the helper as `math fn` so both execution and logic share its checked definition");
+                    }
+                } else if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL ||
+                           in->op == MIR_OP_BOX_LAMBDA_NEW ||
+                           in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
+                           in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+                           in->op == MIR_OP_GLOBAL_STORE ||
+                           in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
+                           in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
+                           in->op == MIR_OP_ATOMIC_FENCE || in->op == MIR_OP_ATOMIC_WAIT ||
+                           in->op == MIR_OP_ATOMIC_NOTIFY || in->op == MIR_OP_LOCK_ACQUIRE ||
+                           in->op == MIR_OP_LOCK_RELEASE || in->op == MIR_OP_TASK_SCOPE_BEGIN ||
+                           in->op == MIR_OP_TASK_SPAWN || in->op == MIR_OP_TASK_SCOPE_JOIN ||
+                           in->op == MIR_OP_CHAN_RECV ||
+                           in->op == MIR_OP_SEND) {
+                    mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
+                                 "`math fn` forbids indirect calls, closures, inline asm, globals, allocation, and concurrency operations",
+                                 "use only pure, deterministic expressions and calls to other `math fn` functions");
+                }
+            }
+        }
     }
     if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
         if (fn->assurance.has_unsafe) {

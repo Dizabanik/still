@@ -44,6 +44,20 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 	if (n->type == NODE_LITERAL) {
 		return n->data_type;
 	}
+	if (n->type == NODE_BLOCK) {
+		if (n->data.block.tail_expr)
+			return parser_deduce_node_type(p, n->data.block.tail_expr);
+		ASTNode *last = n->data.block.stmts;
+		while (last && last->next) last = last->next;
+		if (last && (last->type == NODE_MATCH || (last->type == NODE_IF && last->data.if_stmt.else_block)))
+			return parser_deduce_node_type(p, last);
+		return NULL;
+	}
+	if (n->type == NODE_IF && n->data.if_stmt.else_block) {
+		Type *tt = parser_deduce_node_type(p, n->data.if_stmt.then_block);
+		Type *et = parser_deduce_node_type(p, n->data.if_stmt.else_block);
+		return parser_unify_types(p, tt, et);
+	}
     if (n->type == NODE_ELSE_UNWRAP) {
         Type *et = parser_deduce_node_type(p, n->data.else_unwrap.expr);
         if (et && (et->kind == TYPE_RESULT || et->kind == TYPE_OPTION)) return et->inner;

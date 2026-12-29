@@ -318,6 +318,7 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->assurance.is_lemma = node->data.func.is_lemma;
     fn->assurance.is_spec_fn = node->data.func.is_spec_fn;
     fn->assurance.is_proof_fn = node->data.func.is_proof_fn;
+    fn->assurance.is_math_fn = node->data.func.is_math_fn;
     fn->assurance.has_lemma_version = node->data.func.has_lemma_version;
     fn->assurance.lemma_ver_major = node->data.func.lemma_ver_major;
     fn->assurance.lemma_ver_minor = node->data.func.lemma_ver_minor;
@@ -327,12 +328,13 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
         fn->ret_refinement = arena_strdup(arena, node->data.func.ret_type->refinement_name);
     fn->assurance.fuel = node->data.func.fuel;
     fn->assurance.has_explicit_total = node->data.func.is_total;
-    if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn) {
+    if (fn->assurance.is_spec_fn || fn->assurance.is_proof_fn || fn->assurance.is_math_fn) {
         fn->is_pure = 1;
         fn->assurance.is_pure = 1;
         fn->assurance.is_total = 1;
         fn->assurance.is_noalloc = 1;
-        if (fn->assurance.is_spec_fn && fn->assurance.fuel == 0) fn->assurance.fuel = 1;
+        if ((fn->assurance.is_spec_fn || fn->assurance.is_math_fn) && fn->assurance.fuel == 0)
+            fn->assurance.fuel = 1;
     }
     fn->assurance.max_depth = node->data.func.max_depth;
     fn->assurance.max_stack_bytes = node->data.func.max_stack_bytes;
@@ -523,7 +525,21 @@ static void lower_function_body(BuildMod *bm, OverloadEntry *oe, MirDiagList *di
     torch_check_param_shapes(&ctx);
     if (fn->name && !strcmp(fn->name, "main"))
         torch_emit_default_init(&ctx, fn->line);
-    lower_stmt(&ctx, node->data.func.body);
+    if (fn->ret_type->kind != MIR_TY_VOID && node->data.func.body->type == NODE_BLOCK &&
+        (node->data.func.body->data.block.tail_expr != NULL || fn->assurance.is_math_fn)) {
+        uint32_t rv = lower_expr_as(&ctx, node->data.func.body, fn->ret_type);
+        if (fn->blocks[ctx.cur_bb].term.kind == MIR_TERM_NONE) {
+            emit_defers_down_to(&ctx, 0);
+            if (fn->blocks[ctx.cur_bb].term.kind == MIR_TERM_NONE && rv != MIR_NO_LOCAL) {
+                fn->blocks[ctx.cur_bb].term = (MirTerm){
+                    .kind = MIR_TERM_RET, .line = fn->line,
+                    .has_ret_path = 1, .ret_path = mir_path_local(rv)
+                };
+            }
+        }
+    } else {
+        lower_stmt(&ctx, node->data.func.body);
+    }
     if (fn->blocks[ctx.cur_bb].term.kind == MIR_TERM_NONE) {
         emit_defers_down_to(&ctx, 0);
         if (fn->blocks[ctx.cur_bb].term.kind == MIR_TERM_NONE) {

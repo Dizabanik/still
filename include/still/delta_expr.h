@@ -66,6 +66,8 @@ typedef struct DxNode {
     int is_raw_smt;       /* emit `name` verbatim without var_prefix (for SSA subs) */
     int is_post;          /* 1 if inside `post(...)` (exit-state of mut/out param/field) */
     int is_wrap;          /* 1 for explicit wrap_add/wrap_sub/wrap_mul (machine BV wrapping) */
+    int is_domain_guard;  /* 1 for DX_ITE guarding a math fn precondition domain */
+    int is_unreach;       /* 1 for unreachable CFG arm sentinel in math/spec unfolding */
     const char *const *arr_elems; /* non-NULL for scalarized fixed-size arrays in Vir/QF_BV */
     uint64_t arr_len;
     const char *arr_base_off;     /* optional 64-bit BV base offset for sub-slice SMT arrays */
@@ -97,6 +99,9 @@ typedef enum {
 
 /* Derive exact SMT sort from a MirType. Returns 0 if unsupported in contract DSL. */
 int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out);
+
+/* Emit `(declare-const ...)` for uninterpreted domain-guard fallback terms in `n`. */
+void dx_emit_undef_decls(FILE *f, const DxNode *n);
 
 /* Emit SMT-LIB2 sort syntax (e.g. "Bool", "(_ BitVec 32)", "Int"). */
 void dx_emit_sort(FILE *f, DxSort s);

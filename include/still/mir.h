@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 35u
+#define WKY_MIR_CHECKER_VERSION 36u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -315,6 +315,7 @@ typedef struct MirAssurance {
     int is_lemma;
     int is_spec_fn;
     int is_proof_fn;
+    int is_math_fn;
     int has_lemma_version;
     uint32_t lemma_ver_major;
     uint32_t lemma_ver_minor;
@@ -816,6 +817,7 @@ struct MirFunc {
     DxNode *ens_err_ast;
     int contracts_ast_mode;     /* -1 uncompiled, 0 BV, 1 math_int */
     WkyFuncEvidence evidence;   /* per-property verification evidence (replaces sole is_verified) */
+    int math_fn_admitted;       /* 1 ONLY after math fn passes purity, totality & trap-freedom checks */
     WkyInferredSummary *inferred_summary; /* verified private-helper summary (never alters public requires) */
     char proof_digest[65];      /* SHA-256 of verification evidence (empty if unverified) */
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */

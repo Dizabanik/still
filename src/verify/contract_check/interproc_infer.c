@@ -183,7 +183,7 @@ static int func_is_infer_candidate(const MirFunc *fn, const ContractCallGraph *c
     if (cg->self_loop[fi] || cg->scc_size[cg->scc_id[fi]] > 1) return 0;
     if (fn->requires_expr && fn->requires_expr[0]) return 0;
     if (fn->assurance.is_draft || fn->is_unsafe || fn->assurance.is_spec_fn ||
-        fn->assurance.is_proof_fn || fn->assurance.is_boundary) return 0;
+        fn->assurance.is_proof_fn || fn->assurance.is_math_fn || fn->assurance.is_boundary) return 0;
     if (fn->name && !strcmp(fn->name, "__wky_globals_init")) return 0;
     return 1;
 }

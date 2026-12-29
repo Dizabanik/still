@@ -423,7 +423,8 @@ ContractCallGraph build_call_graph(Arena *arena, MirModule *mod) {
     int *q = arena_alloc(arena, sizeof(int) * nf);
     uint32_t qh = 0, qt = 0;
     for (uint32_t u = 0; u < nf; ++u) {
-        if (mod->verify_all || cg.fns[u]->assurance.is_no_abort || cg.fns[u]->assurance.is_boundary) {
+        if (mod->verify_all || cg.fns[u]->assurance.is_no_abort ||
+            cg.fns[u]->assurance.is_boundary || cg.fns[u]->assurance.is_math_fn) {
             cg.eff_no_abort[u] = 1;
             q[qt++] = (int)u;
         }

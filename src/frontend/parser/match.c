@@ -143,15 +143,19 @@ ASTNode *parser_match(Parser *p) {
 
 		ASTNode *body = NULL;
 		if (p->cur.type == TOK_LBRACE) {
+			int saved_vb = p->in_value_block;
+			p->in_value_block = 1;
 			body = parser_block(p);
+			p->in_value_block = saved_vb;
 		} else {
 			body = parser_expr(p);
 		}
 		p->decl_count = saved_decls; // unbind arm pattern variables
 
 		arm->data.match_arm.body = body;
-		if (body && body->data_type) {
-			inferred_arm_type = parser_unify_types(p,inferred_arm_type,body->data_type);
+		Type *bt = body ? parser_deduce_node_type(p, body) : NULL;
+		if (bt) {
+			inferred_arm_type = parser_unify_types(p, inferred_arm_type, bt);
 		}
 
 		*arms_tail = arm;

@@ -125,7 +125,7 @@ static uint32_t lower_slice_match(BuildCtx *ctx, ASTNode *n, uint32_t target, Mi
         uint32_t depth = ++ctx->scope_depth;
         bind_slice_pattern(ctx, arm, target, length, line);
         ASTNode *body = arm->data.match_arm.body;
-        if (result != MIR_NO_LOCAL && body && body->type != NODE_BLOCK) {
+        if (result != MIR_NO_LOCAL && body) {
             uint32_t value = lower_expr_as(ctx, body, result_type);
             if (value != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
                 mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
@@ -384,8 +384,7 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
             });
             bind_local(ctx, b->data.var_decl.name, bid);
         }
-        if (want_value && res_dst != MIR_NO_LOCAL && arm->data.match_arm.body &&
-            arm->data.match_arm.body->type != NODE_BLOCK) {
+        if (want_value && res_dst != MIR_NO_LOCAL && arm->data.match_arm.body) {
             uint32_t av = lower_expr_as(ctx, arm->data.match_arm.body, res_ty);
             if (av != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
                 if (!expected_ty && !n->data_type && av < ctx->fn->local_count && ctx->fn->locals[av].type)
@@ -410,8 +409,7 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
 
     ctx->cur_bb = dispatch_bb;
     if (else_arm) {
-        if (want_value && res_dst != MIR_NO_LOCAL && else_arm->data.match_arm.body &&
-            else_arm->data.match_arm.body->type != NODE_BLOCK) {
+        if (want_value && res_dst != MIR_NO_LOCAL && else_arm->data.match_arm.body) {
             uint32_t av = lower_expr_as(ctx, else_arm->data.match_arm.body, res_ty);
             if (av != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
                 mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){

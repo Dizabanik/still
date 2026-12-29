@@ -53,7 +53,7 @@ ASTNode *parse_program(Parser *p) {
 		}
 		if (p->cur.type == TOK_FN || p->cur.type == TOK_PURE ||
             (p->cur.type==TOK_IDENTIFIER &&
-             (!strcmp(p->cur.text,"unsafe") || !strcmp(p->cur.text,"spec") || !strcmp(p->cur.text,"proof")) &&
+             (!strcmp(p->cur.text,"unsafe") || !strcmp(p->cur.text,"spec") || !strcmp(p->cur.text,"proof") || !strcmp(p->cur.text,"math")) &&
              lexer_peek(p->lexer).type==TOK_FN) ||
 			p->cur.type == TOK_ATTRIBUTE) {
 			// Attribute placement does not depend on declaration visibility.

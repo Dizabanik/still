@@ -271,7 +271,7 @@ int mir_module_has_contract_annotations(const MirModule *m) {
 	for (MirFunc *f = m->funcs; f; f = f->next) {
 		if (f->is_extern || !f->blocks) continue;
 		if (f->assurance.is_no_abort || f->assurance.is_boundary ||
-		    f->assurance.is_total || f->decreases_expr ||
+		    f->assurance.is_total || f->assurance.is_math_fn || f->decreases_expr ||
 		    f->requires_expr || f->ensures_expr ||
 		    f->ensures_ok_expr || f->ensures_err_expr || f->inv_expr ||
 		    f->assurance.has_space_bounds || f->assurance.is_strong_fault_rollback)

@@ -782,7 +782,7 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     const MirInst *in = &sf->blocks[bi].insts[ii];
                     if (in->op == MIR_OP_CALL && in->callee_name) {
                         const MirFunc *sub = mir_find_func(mod, in->callee_name);
-                        if (sub && sub->assurance.is_spec_fn)
+                        if (sub && (sub->assurance.is_spec_fn || sub->assurance.is_math_fn))
                             strvec_push_unique(&spec_bodies, sub->name);
                     }
                 }

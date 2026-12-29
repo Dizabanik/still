@@ -21,6 +21,8 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                 break;
             }
         }
+        if (n->data.block.tail_expr && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+            (void)lower_expr(ctx, n->data.block.tail_expr);
         if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
             emit_defers_down_to(ctx, depth);
             if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)

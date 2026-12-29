@@ -217,6 +217,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                             fn->assurance.is_strong_fault_rollback ||
                             fn->assurance.is_spec_fn ||
                             fn->assurance.is_proof_fn ||
+                            fn->assurance.is_math_fn ||
                             eff_no_abort ||
                             eff_total ||
                             fn->decreases_expr != NULL ||
@@ -363,6 +364,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
         }
         confirm_inferred_call_sites_for_caller(mod, fn->name, 1, 0);
         set_func_contract_evidence(fn, eff_no_abort, eff_total, cand_depth_proved);
+        if (fn->assurance.is_math_fn) fn->math_fn_admitted = 1;
         memcpy(fn->proof_digest, proof_digest, 65);
         fn->depth_bound_proved = cand_depth_proved;
         apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],

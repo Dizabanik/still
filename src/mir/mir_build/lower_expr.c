@@ -1209,11 +1209,6 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         }
         int has_spread = 0;
         for (StructInitItem *it = n->data.struct_lit.items; it; it = it->next) {
-            if (it->is_sequence_spread) {
-                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                       "sequence spread needs a fixed array or vec type");
-                return MIR_NO_LOCAL;
-            }
             if (it->spread_from) {
                 if (has_spread) {
                     mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
@@ -4204,12 +4199,107 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         (void)simd_try_lower_shuffle(ctx, n, line, &simd_sh);
         return simd_sh;
     }
+    case NODE_IF: {
+        uint32_t cond_raw = lower_expr(ctx, n->data.if_stmt.cond);
+        uint32_t cond = ensure_bool(ctx, cond_raw, line);
+        MirType *res_ty = expected_ty ? expected_ty
+                          : (n->data_type ? lower_type(ctx, n->data_type, line) : mir_type_prim(ctx->mod, MIR_TY_I64));
+        if (!n->data.if_stmt.else_block || res_ty->kind == MIR_TY_VOID) {
+            lower_stmt(ctx, n);
+            return MIR_NO_LOCAL;
+        }
+        uint32_t res_dst = new_temp(ctx, res_ty, line);
+        int neg = 0;
+        MirFact *then_fact = extract_cond_fact(ctx, n->data.if_stmt.cond, &neg);
+        uint32_t then_bb = mir_add_block(ctx->mod, ctx->fn, "ifexpr_then");
+        uint32_t else_bb = mir_add_block(ctx->mod, ctx->fn, "ifexpr_else");
+        uint32_t merge_bb = mir_add_block(ctx->mod, ctx->fn, "ifexpr_merge");
+        ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+            .kind = MIR_TERM_COND_BR, .line = line,
+            .cond_local = cond, .target = then_bb, .else_target = else_bb,
+            .then_fact = then_fact
+        };
+        ctx->cur_bb = then_bb;
+        uint32_t tv = lower_expr_as(ctx, n->data.if_stmt.then_block, res_ty);
+        if (tv != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            if (!expected_ty && !n->data_type && tv < ctx->fn->local_count && ctx->fn->locals[tv].type) {
+                res_ty = ctx->fn->locals[tv].type;
+                ctx->fn->locals[res_dst].type = res_ty;
+            }
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_local(res_dst),
+                .has_src_path = 1, .src_path = mir_path_local(tv), .has_dst_overwrite = 1
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+        } else if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+        }
+        ctx->cur_bb = else_bb;
+        uint32_t ev = lower_expr_as(ctx, n->data.if_stmt.else_block, res_ty);
+        if (ev != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_local(res_dst),
+                .has_src_path = 1, .src_path = mir_path_local(ev), .has_dst_overwrite = 1
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+        } else if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = merge_bb };
+        }
+        ctx->cur_bb = merge_bb;
+        return res_dst;
+    }
     case NODE_MATCH:
         return lower_match_common(ctx, n, expected_ty, 1);
     case NODE_BLOCK: {
-        /* Expression block (e.g. from `print`/`println` desugaring) */
-        lower_stmt(ctx, n);
-        return MIR_NO_LOCAL;
+        int want_val = (n->data.block.tail_expr != NULL) ||
+                       (expected_ty && expected_ty->kind != MIR_TY_VOID);
+        if (!want_val) {
+            lower_stmt(ctx, n);
+            return MIR_NO_LOCAL;
+        }
+        LocalBind *saved = ctx->binds;
+        ErrDeferEntry *saved_ed = ctx->errdefers;
+        DeferEntry *saved_d = ctx->defers;
+        HookGuardEntry *saved_hg = ctx->hook_guards;
+        uint32_t depth = ++ctx->scope_depth;
+        uint32_t res_id = MIR_NO_LOCAL;
+        for (ASTNode *s = n->data.block.stmts; s; s = s->next) {
+            int is_last_val = (!s->next && !n->data.block.tail_expr &&
+                               expected_ty && expected_ty->kind != MIR_TY_VOID &&
+                               (s->type == NODE_MATCH || (s->type == NODE_IF && s->data.if_stmt.else_block)));
+            if (is_last_val) {
+                res_id = lower_expr_as(ctx, s, expected_ty);
+                break;
+            }
+            lower_stmt(ctx, s);
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind != MIR_TERM_NONE) break;
+        }
+        if (n->data.block.tail_expr && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            res_id = lower_expr_as(ctx, n->data.block.tail_expr, expected_ty);
+        }
+        uint32_t out_id = MIR_NO_LOCAL;
+        if (res_id != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            MirType *rt = ctx->fn->locals[res_id].type;
+            out_id = new_temp(ctx, rt, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = mir_type_is_copy(ctx->mod, rt) ? MIR_OP_COPY : MIR_OP_MOVE,
+                .line = line, .dst_local = out_id,
+                .has_src_path = 1, .src_path = mir_path_local(res_id)
+            });
+        }
+        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+            emit_defers_down_to(ctx, depth);
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                emit_scope_drops_down_to(ctx, depth, line);
+        }
+        ctx->scope_depth--;
+        ctx->binds = saved;
+        ctx->errdefers = saved_ed;
+        ctx->defers = saved_d;
+        ctx->hook_guards = saved_hg;
+        return out_id;
     }
     case NODE_SEND:
     case NODE_RECV:

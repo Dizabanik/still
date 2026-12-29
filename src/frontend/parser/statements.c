@@ -20,7 +20,22 @@ ASTNode *parser_block(Parser *p) {
 	block->type = NODE_BLOCK;
 	ASTNode **tail = &block->data.block.stmts;
 	while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
-		*tail = parser_statement(p);
+		ASTNode *s = parser_statement(p);
+		if (p->in_value_block && p->cur.type == TOK_RBRACE && s &&
+		    p->prev.type != TOK_SEMICOLON &&
+		    s->type != NODE_ASSIGN && s->type != NODE_VAR_DECL &&
+		    s->type != NODE_CONST_DECL && s->type != NODE_RETURN &&
+		    s->type != NODE_BREAK && s->type != NODE_CONTINUE &&
+		    s->type != NODE_DEFER && s->type != NODE_ERRDEFER &&
+		    s->type != NODE_WHILE && s->type != NODE_FOR &&
+		    s->type != NODE_FOR_SIMD && s->type != NODE_FOR_DATA &&
+		    s->type != NODE_SWITCH && s->type != NODE_IF &&
+		    s->type != NODE_MATCH && s->type != NODE_BLOCK &&
+		    s->type != NODE_ALIAS) {
+			block->data.block.tail_expr = s;
+			break;
+		}
+		*tail = s;
 		while (*tail)
 			tail = &(*tail)->next;
 	}
@@ -753,5 +768,5 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 	if (p->cur.type == TOK_LBRACE)
 		return parser_block(p);
 	ASTNode *expr = parser_expr(p);
-	return parser_expr_stmt_tail(p, expr, 1);
+	return parser_expr_stmt_tail(p, expr, p->in_value_block ? 2 : 1);
 }

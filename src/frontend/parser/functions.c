@@ -537,12 +537,15 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	int is_pure = (p->cur.type == TOK_PURE);
 	if (is_pure)
 		parser_advance(p);
-	int is_spec_fn = 0, is_proof_fn = 0;
+	int is_spec_fn = 0, is_proof_fn = 0, is_math_fn = 0;
 	if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "spec") && lexer_peek(p->lexer).type == TOK_FN) {
 		is_spec_fn = 1; is_pure = 1; attr_total = 1; attr_noalloc = 1;
 		parser_advance(p);
 	} else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "proof") && lexer_peek(p->lexer).type == TOK_FN) {
 		is_proof_fn = 1; is_pure = 1; attr_total = 1; attr_noalloc = 1; attr_lemma = 1;
+		parser_advance(p);
+	} else if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "math") && lexer_peek(p->lexer).type == TOK_FN) {
+		is_math_fn = 1; is_pure = 1; attr_total = 1; attr_noalloc = 1;
 		parser_advance(p);
 	}
 	if (p->cur.type==TOK_IDENTIFIER && !strcmp(p->cur.text,"unsafe")) { attr_unsafe=1; parser_advance(p); }
@@ -954,6 +957,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_lemma = attr_lemma;
 	fn_node->data.func.is_spec_fn = is_spec_fn;
 	fn_node->data.func.is_proof_fn = is_proof_fn;
+	fn_node->data.func.is_math_fn = is_math_fn;
 	fn_node->data.func.has_lemma_version = attr_has_lver;
 	fn_node->data.func.lemma_ver_major = attr_lver_maj;
 	fn_node->data.func.lemma_ver_minor = attr_lver_min;
@@ -1146,7 +1150,28 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		p->decl_count++;
 	}
 	if (p->declarations_only) parser_defer_body(p,fn_node);
-	else if (is_spec_fn && p->cur.type == TOK_ASSIGN) {
+	else if (is_math_fn && p->cur.type == TOK_ASSIGN) {
+		parser_advance(p);
+		int saved_vb = p->in_value_block;
+		p->in_value_block = 1;
+		ASTNode *expr = parser_expr(p);
+		p->in_value_block = saved_vb;
+		parser_consume(p, TOK_SEMICOLON, "Expected ';' after expression-body math fn");
+		ASTNode *ret_n = arena_alloc(p->arena, sizeof(*ret_n));
+		ret_n->type = NODE_RETURN;
+		ret_n->line = fn_node->line;
+		ret_n->data.ret_stmt.expr = expr;
+		ASTNode *blk = arena_alloc(p->arena, sizeof(*blk));
+		blk->type = NODE_BLOCK;
+		blk->line = fn_node->line;
+		blk->data.block.stmts = ret_n;
+		fn_node->data.func.body = blk;
+	} else if (is_math_fn) {
+		int saved_vb = p->in_value_block;
+		p->in_value_block = 1;
+		fn_node->data.func.body = parser_block(p);
+		p->in_value_block = saved_vb;
+	} else if (is_spec_fn && p->cur.type == TOK_ASSIGN) {
 		parser_advance(p);
 		const char *src = p->lexer->src;
 		size_t start = p->cur.pos, end = start;

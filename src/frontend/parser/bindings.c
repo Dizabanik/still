@@ -514,7 +514,7 @@ ASTNode *parser_expr_stmt_tail(Parser *p, ASTNode *expr,
 			parser_consume(p, TOK_SEMICOLON, "Expected ';'");
 		return assign;
 	}
-	if (need_semi)
+	if (need_semi == 1 || (need_semi == 2 && p->cur.type != TOK_RBRACE))
 		parser_consume(p, TOK_SEMICOLON, "Expected ';'");
 	return expr;
 }

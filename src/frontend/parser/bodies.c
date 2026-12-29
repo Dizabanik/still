@@ -20,6 +20,24 @@ void parser_defer_body(Parser *p, ASTNode *function) {
     body->generic_struct = p->generic_self;
     body->instance_struct = p->concrete_self;
     function->data.func.body_tokens = body;
+    if (function->data.func.is_math_fn && p->cur.type == TOK_ASSIGN) {
+        int pd = 0, bd = 0, cd = 0;
+        while (!p->had_error && p->cur.type != TOK_EOF) {
+            if (p->cur.type == TOK_SEMICOLON && pd == 0 && bd == 0 && cd == 0) {
+                parser_advance(p);
+                return;
+            }
+            if (p->cur.type == TOK_LPAREN) pd++;
+            else if (p->cur.type == TOK_RPAREN && pd > 0) pd--;
+            else if (p->cur.type == TOK_LBRACKET) bd++;
+            else if (p->cur.type == TOK_RBRACKET && bd > 0) bd--;
+            else if (p->cur.type == TOK_LBRACE) cd++;
+            else if (p->cur.type == TOK_RBRACE && cd > 0) cd--;
+            parser_advance(p);
+        }
+        if (!p->had_error) parser_report_error(p, "Expected ';' after expression-body math fn");
+        return;
+    }
     if (function->data.func.is_spec_fn && p->cur.type == TOK_ASSIGN) {
         parser_advance(p);
         const char *src = p->lexer->src;
@@ -564,7 +582,28 @@ void parser_materialize_body(Parser *p, ASTNode *function) {
     int prev_lsubst_cnt = p->active_lambda_subst_count;
     p->active_lambda_substs = body->lambda_subst_count ? body->lambda_substs : NULL;
     p->active_lambda_subst_count = body->lambda_subst_count;
-    if (!function->data.func.spec_body_expr) function->data.func.body = parser_block(p);
+    if (function->data.func.is_math_fn && p->cur.type == TOK_ASSIGN) {
+        parser_advance(p);
+        int saved_vb = p->in_value_block;
+        p->in_value_block = 1;
+        ASTNode *expr = parser_expr(p);
+        p->in_value_block = saved_vb;
+        parser_consume(p, TOK_SEMICOLON, "Expected ';' after expression-body math fn");
+        ASTNode *ret_n = arena_alloc(p->arena, sizeof(*ret_n));
+        ret_n->type = NODE_RETURN;
+        ret_n->line = function->line;
+        ret_n->data.ret_stmt.expr = expr;
+        ASTNode *blk = arena_alloc(p->arena, sizeof(*blk));
+        blk->type = NODE_BLOCK;
+        blk->line = function->line;
+        blk->data.block.stmts = ret_n;
+        function->data.func.body = blk;
+    } else if (function->data.func.is_math_fn) {
+        int saved_vb = p->in_value_block;
+        p->in_value_block = 1;
+        function->data.func.body = parser_block(p);
+        p->in_value_block = saved_vb;
+    } else if (!function->data.func.spec_body_expr) function->data.func.body = parser_block(p);
     p->active_lambda_substs = prev_lsubsts;
     p->active_lambda_subst_count = prev_lsubst_cnt;
     if (function->data.func.body && body->fn_subst_count > 0) {

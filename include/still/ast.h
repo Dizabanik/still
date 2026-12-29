@@ -295,6 +295,7 @@ struct ASTNode {
 		struct { ASTNode *reference, *body, *otherwise, *binding; int optional; } stable;
 		struct {
 			ASTNode *stmts;
+			ASTNode *tail_expr;
 		} block;
 		struct {
 			char *name;
@@ -358,6 +359,7 @@ struct ASTNode {
 			int is_lemma;
 			int is_spec_fn;
 			int is_proof_fn;
+			int is_math_fn;
 			int has_lemma_version;
 			unsigned lemma_ver_major, lemma_ver_minor, lemma_ver_patch;
 			int is_contract_v2;
