@@ -222,12 +222,28 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
                 if (in->dst_local < lc) {
                     DxSort ds;
                     if (conc_bv_sort(fn->locals[in->dst_local].type, &ds) && ds.kind == DX_SORT_BV) {
-                        uint64_t uv = (uint64_t)in->int_imm;
-                        if (ds.width < 64) uv &= ((1ULL << ds.width) - 1ULL);
-                        cur_st[in->dst_local] = (ConcSym){
-                            .sym = fmt_s(arena, "(_ bv%llu %u)", (unsigned long long)uv, ds.width),
-                            .sort = ds, .valid = 1, .has_param = 0, .pure_param = 1
-                        };
+                        if (in->has_int_imm_hi || ds.width == 128u) {
+                            unsigned __int128 uv = in->has_int_imm_hi
+                                ? ((((unsigned __int128)in->int_imm_hi) << 64) | (unsigned __int128)(uint64_t)in->int_imm)
+                                : (ds.is_signed ? (unsigned __int128)(__int128)in->int_imm
+                                                : (unsigned __int128)(uint64_t)in->int_imm);
+                            char dbuf[48];
+                            char *dp = dbuf + sizeof(dbuf) - 1;
+                            *dp = '\0';
+                            if (uv == 0) *--dp = '0';
+                            else while (uv > 0) { *--dp = (char)('0' + (uv % 10u)); uv /= 10u; }
+                            cur_st[in->dst_local] = (ConcSym){
+                                .sym = fmt_s(arena, "(_ bv%s %u)", dp, ds.width),
+                                .sort = ds, .valid = 1, .has_param = 0, .pure_param = 1
+                            };
+                        } else {
+                            uint64_t uv = (uint64_t)in->int_imm;
+                            if (ds.width < 64) uv &= ((1ULL << ds.width) - 1ULL);
+                            cur_st[in->dst_local] = (ConcSym){
+                                .sym = fmt_s(arena, "(_ bv%llu %u)", (unsigned long long)uv, ds.width),
+                                .sort = ds, .valid = 1, .has_param = 0, .pure_param = 1
+                            };
+                        }
                     }
                 }
                 break;

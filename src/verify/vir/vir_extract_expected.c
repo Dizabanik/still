@@ -413,7 +413,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 vir_scalar_info(fn->locals[in->dst_local].type, &w, &s, &b);
                 env[in->dst_local] = (VirVal){
                     .sym = (in->op == MIR_OP_CONST_BOOL || b) ? (in->int_imm ? "true" : "false")
-                                                              : vir_const_str(arena, mode, in->int_imm, w, s),
+                                                              : vir_const_str_inst(arena, mode, in, w, s),
                     .width = w, .is_signed = s, .is_bool = (in->op == MIR_OP_CONST_BOOL) ? 1 : b, .valid = 1
                 };
                 if (in->op == MIR_OP_CONST_INT && fn->locals[in->dst_local].refinement_name) {

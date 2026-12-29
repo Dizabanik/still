@@ -108,6 +108,11 @@ void push_vir_edge(Arena *arena, VirEdge **arr, uint32_t *cnt, uint32_t *cap,
                           uint32_t lc, const VirVal *vals);
 const char *smt_int_lit(Arena *arena, int64_t v);
 const char *smt_uint_lit(Arena *arena, uint64_t v);
+const char *vir_smt_signed_min(Arena *arena, uint32_t w);
+const char *vir_smt_signed_max(Arena *arena, uint32_t w);
+const char *vir_smt_unsigned_max(Arena *arena, uint32_t w);
+const char *vir_bv_min_signed_str(Arena *arena, uint32_t w);
+const char *vir_bv_all_ones_str(Arena *arena, uint32_t w);
 void strarr_push(StrArr *v, const char *s);
 int topo_with_loops(const MirFunc *fn, const VirLoop *loops, uint32_t lcnt,
                            uint32_t *order_out, uint32_t *n_out,
@@ -123,6 +128,7 @@ int vir_build_struct_inv_pred(Arena *arena, const MirModule *mod, const MirStruc
 const char *const *vir_clone_elems(Arena *arena, const VirVal *v);
 void vir_compute_func_mir_sha256(Arena *arena, const MirFunc *fn, char out_hex[65]);
 const char *vir_const_str(Arena *arena, VirArithMode mode, int64_t val, uint32_t w, int is_signed);
+const char *vir_const_str_inst(Arena *arena, VirArithMode mode, const MirInst *in, uint32_t w, int is_signed);
 char *vir_dx_to_measure_str(Arena *arena, VirArithMode mode,
                                    const DxNode *n, const DxSubst *subs, uint32_t sc);
 char *vir_dx_to_str(Arena *arena, const DxNode *n, const DxSubst *subs, uint32_t sc);

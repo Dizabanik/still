@@ -449,8 +449,12 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
             if (in->has_dst_path) { buf_printf(b, " dst="); print_path(b, &in->dst_path); }
             if (in->has_src_path) { buf_printf(b, " src="); print_path(b, &in->src_path); }
             if (in->has_src2_path) { buf_printf(b, " src2="); print_path(b, &in->src2_path); }
-            if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL ||
-                (in->op == MIR_OP_ALLOC && !in->has_src_path))
+            if (in->op == MIR_OP_CONST_INT && in->has_int_imm_hi)
+                buf_printf(b, " imm128=0x%016llx%016llx",
+                           (unsigned long long)in->int_imm_hi,
+                           (unsigned long long)(uint64_t)in->int_imm);
+            else if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL ||
+                     (in->op == MIR_OP_ALLOC && !in->has_src_path))
                 buf_printf(b, " imm=%lld", (long long)in->int_imm);
             if (in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE)
                 buf_printf(b, " lvl=%u", in->lock_level);

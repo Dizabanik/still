@@ -209,6 +209,12 @@ static const char *stub_const_expr(DxSort s, int which, char buf[64]) {
     uint32_t w = s.width ? s.width : 64u;
     if (which == 0) { snprintf(buf, 64, "(_ bv0 %u)", w); return buf; }
     if (which == 1) { snprintf(buf, 64, "(_ bv1 %u)", w); return buf; }
+    if (w == 128u) {
+        snprintf(buf, 64, "(_ bv%s 128)",
+                 s.is_signed ? "170141183460469231731687303715884105727"
+                             : "340282366920938463463374607431768211455");
+        return buf;
+    }
     uint64_t mx = s.is_signed
                       ? ((w == 64) ? (uint64_t)INT64_MAX : ((1ULL << (w - 1)) - 1ULL))
                       : ((w == 64) ? UINT64_MAX : ((1ULL << w) - 1ULL));

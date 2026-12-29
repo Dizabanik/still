@@ -38,6 +38,17 @@ static int32_t slice_scalar_order(const unsigned char *a, const unsigned char *b
         if (isnan(x) || isnan(y)) return 2;
         return (x > y) - (x < y);
     }
+    if (width == 16) {
+        unsigned __int128 x, y;
+        memcpy(&x, a, sizeof(x));
+        memcpy(&y, b, sizeof(y));
+        if (category == 1) {
+            unsigned __int128 sign = ((unsigned __int128)1) << 127;
+            x ^= sign;
+            y ^= sign;
+        }
+        return (x > y) - (x < y);
+    }
     uint64_t x = slice_word(a, width), y = slice_word(b, width);
     if (category == 1) {
         uint64_t sign = UINT64_C(1) << (width * 8 - 1);
@@ -104,7 +115,7 @@ static int slice_sort_less(const unsigned char *a, const unsigned char *b, unsig
 }
 
 static void slice_swap(unsigned char *a, unsigned char *b, unsigned width) {
-    unsigned char temp[8];
+    unsigned char temp[16];
     memcpy(temp, a, width);
     memcpy(a, b, width);
     memcpy(b, temp, width);
@@ -412,6 +423,188 @@ void __wky_print_pad_i64(int64_t v, int width, char pad_char) {
     }
     memcpy(__wky_io_buf + __wky_io_pos, p, (size_t)num_len);
     __wky_io_pos += (size_t)num_len;
+}
+
+static uint64_t __wky_udiv128by64_norm(uint64_t un32, uint64_t un10, uint64_t vn) {
+    /* Requires un32 < vn and (vn >> 63) == 1. */
+    static const uint64_t B = UINT64_C(1) << 32;
+    uint64_t vn1 = vn >> 32;
+    uint64_t vn0 = vn & 0xFFFFFFFFULL;
+    uint64_t un1 = un10 >> 32;
+    uint64_t un0 = un10 & 0xFFFFFFFFULL;
+    uint64_t q1 = un32 / vn1;
+    uint64_t rhat = un32 - q1 * vn1;
+    while (q1 >= B || q1 * vn0 > ((rhat << 32) | un1)) {
+        q1--;
+        rhat += vn1;
+        if (rhat >= B) break;
+    }
+    uint64_t un21 = (un32 << 32) + un1 - q1 * vn;
+    uint64_t q0 = un21 / vn1;
+    rhat = un21 - q0 * vn1;
+    while (q0 >= B || q0 * vn0 > ((rhat << 32) | un0)) {
+        q0--;
+        rhat += vn1;
+        if (rhat >= B) break;
+    }
+    return (q1 << 32) | q0;
+}
+
+/* Fast exact 128-bit unsigned division using normalized 2x64 Knuth division.
+ * Caller guarantees d != 0. */
+unsigned __int128 __wky_udiv128(unsigned __int128 n, unsigned __int128 d) {
+    uint64_t nh = (uint64_t)(n >> 64), nl = (uint64_t)n;
+    uint64_t dh = (uint64_t)(d >> 64), dl = (uint64_t)d;
+    if (dh == 0) {
+        if (nh == 0) return (unsigned __int128)(nl / dl);
+        int s = __builtin_clzll(dl);
+        uint64_t vn = dl << s;
+        if (nh < dl) {
+            uint64_t un32 = (s == 0) ? nh : ((nh << s) | (nl >> (64 - s)));
+            return (unsigned __int128)__wky_udiv128by64_norm(un32, nl << s, vn);
+        }
+        uint64_t qh = nh / dl;
+        uint64_t rh = nh - qh * dl;
+        uint64_t un32 = (s == 0) ? rh : ((rh << s) | (nl >> (64 - s)));
+        uint64_t ql = __wky_udiv128by64_norm(un32, nl << s, vn);
+        return (((unsigned __int128)qh) << 64) | (unsigned __int128)ql;
+    }
+    if (dh > nh || d > n) return 0;
+    if (dh >= (UINT64_C(1) << 63)) return 1;
+    int s = __builtin_clzll(dh);
+    unsigned __int128 ds = d << s;
+    unsigned __int128 nhs = n >> (64 - s);
+    uint64_t q = __wky_udiv128by64_norm((uint64_t)(nhs >> 64), (uint64_t)nhs, (uint64_t)(ds >> 64));
+    unsigned __int128 prod;
+    if (q != 0 && (__builtin_mul_overflow((unsigned __int128)q, d, &prod) || prod > n)) {
+        q--;
+        if (q != 0 && (__builtin_mul_overflow((unsigned __int128)q, d, &prod) || prod > n))
+            q--;
+    }
+    return (unsigned __int128)q;
+}
+
+static size_t __wky_fmt_u128(unsigned __int128 u, char tmp[48]) {
+    static const uint64_t P19 = UINT64_C(10000000000000000000);
+    char *p = tmp + 48;
+    if (u == 0) {
+        *--p = '0';
+        return 1;
+    }
+    while (u >= P19) {
+        unsigned __int128 q = u / P19;
+        uint64_t chunk = (uint64_t)(u - q * P19);
+        u = q;
+        for (int i = 0; i < 9; ++i) {
+            uint64_t cq = chunk / 100;
+            uint32_t cr = (uint32_t)(chunk - cq * 100);
+            chunk = cq;
+            p -= 2;
+            memcpy(p, &__wky_digits_2[cr * 2], 2);
+        }
+        *--p = '0' + (char)chunk;
+    }
+    uint64_t rem = (uint64_t)u;
+    while (rem >= 100) {
+        uint64_t rq = rem / 100;
+        uint32_t rr = (uint32_t)(rem - rq * 100);
+        rem = rq;
+        p -= 2;
+        memcpy(p, &__wky_digits_2[rr * 2], 2);
+    }
+    if (rem < 10) {
+        *--p = '0' + (char)rem;
+    } else {
+        p -= 2;
+        memcpy(p, &__wky_digits_2[rem * 2], 2);
+    }
+    return (size_t)((tmp + 48) - p);
+}
+
+void __wky_print_u128(unsigned __int128 u) {
+    if (!__wky_io_inited) __wky_io_init();
+    char tmp[48];
+    size_t n = __wky_fmt_u128(u, tmp);
+    __wky_ensure_cap(n);
+    memcpy(__wky_io_buf + __wky_io_pos, tmp + 48 - n, n);
+    __wky_io_pos += n;
+}
+
+void __wky_print_i128(__int128 v) {
+    if (v < 0) {
+        __wky_print_char('-');
+        __wky_print_u128(((unsigned __int128)0) - (unsigned __int128)v);
+    } else {
+        __wky_print_u128((unsigned __int128)v);
+    }
+}
+
+void __wky_print_hex128(unsigned __int128 u, int uppercase) {
+    if (!__wky_io_inited) __wky_io_init();
+    __wky_ensure_cap(36);
+    static const char hex_lower[] = "0123456789abcdef";
+    static const char hex_upper[] = "0123456789ABCDEF";
+    const char *hex_digits = uppercase ? hex_upper : hex_lower;
+    char tmp[36];
+    char *p = tmp + sizeof(tmp);
+    if (u == 0) {
+        *--p = '0';
+    } else {
+        while (u > 0) {
+            *--p = hex_digits[(unsigned)(u & 0xf)];
+            u >>= 4;
+        }
+    }
+    size_t n = (size_t)((tmp + sizeof(tmp)) - p);
+    memcpy(__wky_io_buf + __wky_io_pos, p, n);
+    __wky_io_pos += n;
+}
+
+static void __wky_print_pad_u128_impl(unsigned __int128 u, int neg, int width, char pad_char) {
+    if (!__wky_io_inited) __wky_io_init();
+    char tmp[48];
+    size_t num_sz = __wky_fmt_u128(u, tmp);
+    const char *p = tmp + 48 - num_sz;
+    int num_len = (int)num_sz;
+    int total_len = num_len + neg;
+    int pad_len = width > total_len ? width - total_len : 0;
+    if ((size_t)total_len + (size_t)pad_len > WKY_IO_BUF_SIZE) {
+        if (neg && pad_char == '0') {
+            __wky_print_char('-');
+            neg = 0;
+        }
+        while (pad_len > 0) {
+            size_t chunk = (size_t)pad_len > WKY_IO_BUF_SIZE ? WKY_IO_BUF_SIZE : (size_t)pad_len;
+            __wky_ensure_cap(chunk);
+            memset(__wky_io_buf + __wky_io_pos, pad_char, chunk);
+            __wky_io_pos += chunk;
+            pad_len -= (int)chunk;
+        }
+        if (neg) __wky_print_char('-');
+        __wky_print_str(p, num_len);
+        return;
+    }
+    __wky_ensure_cap((size_t)(total_len + pad_len));
+    if (neg && pad_char == '0') {
+        __wky_io_buf[__wky_io_pos++] = '-';
+        neg = 0;
+    }
+    memset(__wky_io_buf + __wky_io_pos, pad_char, (size_t)pad_len);
+    __wky_io_pos += (size_t)pad_len;
+    if (neg) __wky_io_buf[__wky_io_pos++] = '-';
+    memcpy(__wky_io_buf + __wky_io_pos, p, (size_t)num_len);
+    __wky_io_pos += (size_t)num_len;
+}
+
+void __wky_print_pad_u128(unsigned __int128 u, int width, char pad_char) {
+    __wky_print_pad_u128_impl(u, 0, width, pad_char);
+}
+
+void __wky_print_pad_i128(__int128 v, int width, char pad_char) {
+    if (v < 0)
+        __wky_print_pad_u128_impl(((unsigned __int128)0) - (unsigned __int128)v, 1, width, pad_char);
+    else
+        __wky_print_pad_u128_impl((unsigned __int128)v, 0, width, pad_char);
 }
 
 static void __wky_print_f64_format(double v, int prec, int fixed) {

@@ -6,6 +6,26 @@ uint32_t dx_lit_min_bits(uint64_t v) {
     return w;
 }
 
+static uint32_t dx_lit_min_bits_node(const DxNode *n) {
+    if (!n->has_uval_hi) return dx_lit_min_bits(n->uval);
+    return 64u + dx_lit_min_bits(n->uval_hi);
+}
+
+static void dx_fprint_node_u128(FILE *f, const DxNode *n) {
+    if (!n->has_uval_hi) {
+        fprintf(f, "%llu", (unsigned long long)n->uval);
+        return;
+    }
+    unsigned __int128 uv = (((unsigned __int128)n->uval_hi) << 64) |
+                           (unsigned __int128)n->uval;
+    char buf[48];
+    char *p = buf + sizeof(buf) - 1;
+    *p = '\0';
+    if (uv == 0) *--p = '0';
+    else while (uv > 0) { *--p = (char)('0' + (uv % 10u)); uv /= 10u; }
+    fputs(p, f);
+}
+
 uint32_t dx_clamp_math_w(uint32_t w) {
     return w > 512u ? 512u : (w == 0 ? 1u : w);
 }
@@ -17,7 +37,7 @@ DxSort dx_math_bv_sort(const DxNode *n) {
     if (!n) return (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
     if (n->kind == DX_INT) {
         if (n->sort.kind == DX_SORT_BV && n->sort.width) return n->sort;
-        return (DxSort){ .kind = DX_SORT_BV, .width = dx_lit_min_bits(n->uval), .is_signed = 0 };
+        return (DxSort){ .kind = DX_SORT_BV, .width = dx_lit_min_bits_node(n), .is_signed = 0 };
     }
     if (n->kind == DX_VAR || n->kind == DX_FIELD || n->kind == DX_INDEX)
         return effective_sort(n);
@@ -108,7 +128,9 @@ static void dx_emit_smt_math_as(FILE *f, const DxNode *n, DxSort target,
                                 uint32_t subst_count) {
     if (!n) { fputs("false", f); return; }
     if (n->kind == DX_INT && target.kind == DX_SORT_BV) {
-        fprintf(f, "(_ bv%llu %u)", (unsigned long long)n->uval, target.width);
+        fputs("(_ bv", f);
+        dx_fprint_node_u128(f, n);
+        fprintf(f, " %u)", target.width);
         return;
     }
     DxSort src = dx_math_bv_sort(n);
@@ -128,14 +150,14 @@ DxSort dx_math_cmp_sort(const DxNode *l, const DxNode *r) {
     if (ls.kind != DX_SORT_BV) return rs;
     if (rs.kind != DX_SORT_BV) return ls;
     if (l && l->kind == DX_INT && l->sort.kind == DX_SORT_LIT_INT) {
-        uint32_t lb = dx_lit_min_bits(l->uval);
+        uint32_t lb = dx_lit_min_bits_node(l);
         if (!rs.is_signed)
             return (DxSort){ .kind = DX_SORT_BV, .width = dx_clamp_math_w(rs.width >= lb ? rs.width : lb), .is_signed = 0 };
         uint32_t need = lb + 1u;
         return (DxSort){ .kind = DX_SORT_BV, .width = dx_clamp_math_w(rs.width >= need ? rs.width : need), .is_signed = 1 };
     }
     if (r && r->kind == DX_INT && r->sort.kind == DX_SORT_LIT_INT) {
-        uint32_t rb = dx_lit_min_bits(r->uval);
+        uint32_t rb = dx_lit_min_bits_node(r);
         if (!ls.is_signed)
             return (DxSort){ .kind = DX_SORT_BV, .width = dx_clamp_math_w(ls.width >= rb ? ls.width : rb), .is_signed = 0 };
         uint32_t need = rb + 1u;
@@ -204,9 +226,12 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
     case DX_INT: {
         DxSort s = effective_sort(n);
         if (s.kind == DX_SORT_INT)
-            fprintf(f, "%llu", (unsigned long long)n->uval);
-        else
-            fprintf(f, "(_ bv%llu %u)", (unsigned long long)n->uval, s.width);
+            dx_fprint_node_u128(f, n);
+        else {
+            fputs("(_ bv", f);
+            dx_fprint_node_u128(f, n);
+            fprintf(f, " %u)", s.width);
+        }
         break;
     }
     case DX_VAR: {
@@ -670,13 +695,21 @@ static void dx_walk_definedness(Arena *arena, const DxNode *n,
                         "div0", "division/modulo divisor in specification may be zero", guard);
             if (cs.is_signed) {
                 char *ls = dx_smt_to_arena(arena, n->lhs, var_prefix, substs, subst_count, &cs);
-                uint64_t imin = (w >= 64u) ? (1ULL << 63) : (1ULL << (w - 1u));
-                uint64_t neg1 = (w >= 64u) ? ~0ULL : ((1ULL << w) - 1ULL);
-                dx_push_def(arena, arr, cnt, cap,
-                            dx_fmt_arena(arena, "(not (and (= %s (_ bv%llu %u)) (= %s (_ bv%llu %u))))",
-                                         ls, (unsigned long long)imin, w,
-                                         rs, (unsigned long long)neg1, w),
-                            "div0", "signed INT_MIN / -1 or INT_MIN % -1 in specification may overflow", guard);
+                if (w == 128u) {
+                    dx_push_def(arena, arr, cnt, cap,
+                                dx_fmt_arena(arena,
+                                             "(not (and (= %s (_ bv170141183460469231731687303715884105728 128)) (= %s (_ bv340282366920938463463374607431768211455 128))))",
+                                             ls, rs),
+                                "div0", "signed INT_MIN / -1 or INT_MIN % -1 in specification may overflow", guard);
+                } else {
+                    uint64_t imin = (w >= 64u) ? (1ULL << 63) : (1ULL << (w - 1u));
+                    uint64_t neg1 = (w >= 64u) ? ~0ULL : ((1ULL << w) - 1ULL);
+                    dx_push_def(arena, arr, cnt, cap,
+                                dx_fmt_arena(arena, "(not (and (= %s (_ bv%llu %u)) (= %s (_ bv%llu %u))))",
+                                             ls, (unsigned long long)imin, w,
+                                             rs, (unsigned long long)neg1, w),
+                                "div0", "signed INT_MIN / -1 or INT_MIN % -1 in specification may overflow", guard);
+                }
             }
         }
     } else if (n->kind == DX_BINOP && (n->op == DOP_SHL || n->op == DOP_SHR)) {

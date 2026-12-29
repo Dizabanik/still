@@ -105,22 +105,43 @@ static DxNode *dx_parse_primary(DxParser *dp) {
     }
     if (isdigit((unsigned char)*dp->p) ||
         (*dp->p == '.' && isdigit((unsigned char)dp->p[1]))) {
-        char *end = NULL;
-        errno = 0;
-        unsigned long long v = strtoull(dp->p, &end, 0);
-        if ((*end == '.' && end[1] != '.') || *end == 'e' || *end == 'E' ||
-            !strncmp(end, "f16", 3) || !strncmp(end, "bf16", 4) ||
-            !strncmp(end, "f32", 3) || !strncmp(end, "f64", 3)) {
+        const char *q = dp->p;
+        unsigned base = 10;
+        if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) { base = 16; q += 2; }
+        else if (q[0] == '0' && (q[1] == 'b' || q[1] == 'B')) { base = 2; q += 2; }
+        else if (q[0] == '0' && (q[1] == 'o' || q[1] == 'O')) { base = 8; q += 2; }
+        unsigned __int128 acc = 0;
+        int saw_digit = 0, overflow = 0;
+        while (*q) {
+            unsigned d = 255;
+            if (*q == '_') { q++; continue; }
+            if (*q >= '0' && *q <= '9') d = (unsigned)(*q - '0');
+            else if (*q >= 'a' && *q <= 'f') d = (unsigned)(*q - 'a' + 10);
+            else if (*q >= 'A' && *q <= 'F') d = (unsigned)(*q - 'A' + 10);
+            else break;
+            if (d >= base) break;
+            saw_digit = 1;
+            if (acc > (~((unsigned __int128)0) - d) / base) overflow = 1;
+            else acc = acc * base + d;
+            q++;
+        }
+        if ((*q == '.' && q[1] != '.') || *q == 'e' || *q == 'E' ||
+            !strncmp(q, "f16", 3) || !strncmp(q, "bf16", 4) ||
+            !strncmp(q, "f32", 3) || !strncmp(q, "f64", 3)) {
             dx_fail(dp, "floating-point literals are not supported in verification contracts");
             return NULL;
         }
-        if (end == dp->p || errno == ERANGE) {
+        if (!saw_digit || overflow) {
             dx_fail(dp, "invalid integer literal");
             return NULL;
         }
-        dp->p = end;
+        dp->p = q;
         DxNode *n = dx_new(dp, DX_INT);
-        n->uval = v;
+        n->uval = (uint64_t)acc;
+        if (acc > UINT64_MAX) {
+            n->uval_hi = (uint64_t)(acc >> 64);
+            n->has_uval_hi = 1;
+        }
         n->sort = (DxSort){ .kind = DX_SORT_LIT_INT };
         return n;
     }
@@ -1463,9 +1484,24 @@ const DxNode *find_subst(const char *name, const DxSubst *substs, uint32_t count
     return NULL;
 }
 
+static void dx_fprint_u128_dec(FILE *f, const DxNode *n) {
+    if (!n->has_uval_hi) {
+        fprintf(f, "%llu", (unsigned long long)n->uval);
+        return;
+    }
+    unsigned __int128 uv = (((unsigned __int128)n->uval_hi) << 64) |
+                           (unsigned __int128)n->uval;
+    char buf[48];
+    char *p = buf + sizeof(buf) - 1;
+    *p = '\0';
+    if (uv == 0) *--p = '0';
+    else while (uv > 0) { *--p = (char)('0' + (uv % 10u)); uv /= 10u; }
+    fputs(p, f);
+}
+
 DxSort effective_sort(const DxNode *n) {
     if (n->sort.kind == DX_SORT_LIT_INT)
-        return (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        return (DxSort){ .kind = DX_SORT_BV, .width = n->has_uval_hi ? 128u : 64u, .is_signed = 0 };
     return n->sort;
 }
 
@@ -1475,10 +1511,12 @@ void dx_emit_smt_as_ex(FILE *f, const DxNode *n, DxSort target, const char *var_
     DxSort src = effective_sort(n);
     if (n->sort.kind == DX_SORT_LIT_INT) {
         if (target.kind == DX_SORT_INT) {
-            fprintf(f, "%llu", (unsigned long long)n->uval);
+            dx_fprint_u128_dec(f, n);
         } else if (target.kind == DX_SORT_BV) {
             if (n->kind == DX_INT) {
-                fprintf(f, "(_ bv%llu %u)", (unsigned long long)n->uval, target.width);
+                fputs("(_ bv", f);
+                dx_fprint_u128_dec(f, n);
+                fprintf(f, " %u)", target.width);
             } else {
                 DxNode tmp = *n;
                 tmp.sort = target;

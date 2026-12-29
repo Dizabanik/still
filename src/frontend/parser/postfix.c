@@ -941,8 +941,10 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 							else if (!strcmp(method_name, "advance_by") && expl_n == 1) name = "iter_advance_by";
 							else if (!strcmp(method_name, "collect_vec") && expl_n == 0) name = "iter_collect_vec";
 							else if (!strcmp(method_name, "sum") && expl_n == 0) {
-								if (item_t->kind == TYPE_F32 || item_t->kind == TYPE_F64 ||
-								    item_t->kind == TYPE_F16 || item_t->kind == TYPE_BF16)
+								if (item_t->kind == TYPE_I128 || item_t->kind == TYPE_U128)
+									name = NULL;
+								else if (item_t->kind == TYPE_F32 || item_t->kind == TYPE_F64 ||
+								         item_t->kind == TYPE_F16 || item_t->kind == TYPE_BF16)
 									name = "iter_sum_f64";
 								else if (item_t->kind == TYPE_U8 || item_t->kind == TYPE_U16 ||
 								         item_t->kind == TYPE_U32 || item_t->kind == TYPE_U64)
@@ -1266,8 +1268,8 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					!strcmp(numeric_op,"mul")) && arg)
 					call->data_type=arg;
 				if (!strncmp(name,"lossy_",6)) {
-					const char *names[]={"i8","u8","i16","u16","i32","u32","i64","u64",NULL};
-					TypeKind kinds[]={TYPE_I8,TYPE_U8,TYPE_I16,TYPE_U16,TYPE_I32,TYPE_U32,TYPE_I64,TYPE_U64};
+					const char *names[]={"i8","u8","i16","u16","i32","u32","i64","u64","i128","u128",NULL};
+					TypeKind kinds[]={TYPE_I8,TYPE_U8,TYPE_I16,TYPE_U16,TYPE_I32,TYPE_U32,TYPE_I64,TYPE_U64,TYPE_I128,TYPE_U128};
 					for (unsigned i=0;names[i];++i) if (!strcmp(name+6,names[i])) {
 						Type *t=arena_alloc(p->arena,sizeof(*t)); t->kind=kinds[i]; call->data_type=t; break;
 					}

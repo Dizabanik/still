@@ -10,31 +10,31 @@ const char *indep_arith_pred(Arena *arena, VirArithMode mode,
                                     uint32_t src_w, int src_sgn,
                                     VirObKind kind) {
     if (mode == VIR_ARITH_MATH_INT) {
-        int64_t slo = 0, shi = 0; int_bounds_signed(w, &slo, &shi);
-        uint64_t uhi = int_max_unsigned(w);
+        const char *slo = vir_smt_signed_min(arena, w);
+        const char *shi = vir_smt_signed_max(arena, w);
+        const char *uhi = vir_smt_unsigned_max(arena, w);
         if (kind == VIR_OB_DIV0) return vir_fmt(arena, "(distinct %s 0)", rs);
         if (kind == VIR_OB_UNDERFLOW) return vir_fmt(arena, "(>= (- %s %s) 0)", ls, rs);
         if (kind == VIR_OB_OVERFLOW) {
             const char *aop = (sub == MIR_BIN_ADD) ? "+" : (sub == MIR_BIN_SUB) ? "-" : "*";
             const char *ex = vir_fmt(arena, "(%s %s %s)", aop, ls, rs);
             return sgn
-                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", smt_int_lit(arena, slo), ex, ex, smt_int_lit(arena, shi))
-                : vir_fmt(arena, "(<= %s %s)", ex, smt_uint_lit(arena, uhi));
+                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", slo, ex, ex, shi)
+                : vir_fmt(arena, "(<= %s %s)", ex, uhi);
         }
         if (kind == VIR_OB_CAST_RANGE) {
             (void)src_w; (void)src_sgn;
             return sgn
-                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", smt_int_lit(arena, slo), ls, ls, smt_int_lit(arena, shi))
-                : vir_fmt(arena, "(and (<= 0 %s) (<= %s %s))", ls, ls, smt_uint_lit(arena, uhi));
+                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", slo, ls, ls, shi)
+                : vir_fmt(arena, "(and (<= 0 %s) (<= %s %s))", ls, ls, uhi);
         }
         return NULL;
     }
     if (kind == VIR_OB_DIV0) return vir_fmt(arena, "(distinct %s (_ bv0 %u))", rs, w);
     if (kind == VIR_OB_INT_MIN_DIV) {
-        uint64_t sbit = (w == 64) ? (1ULL << 63) : (1ULL << (w - 1));
-        uint64_t none = (w == 64) ? UINT64_MAX : ((1ULL << w) - 1ULL);
-        return vir_fmt(arena, "(not (and (= %s (_ bv%llu %u)) (= %s (_ bv%llu %u))))",
-                       ls, (unsigned long long)sbit, w, rs, (unsigned long long)none, w);
+        return vir_fmt(arena, "(not (and (= %s %s) (= %s %s)))",
+                       ls, vir_bv_min_signed_str(arena, w),
+                       rs, vir_bv_all_ones_str(arena, w));
     }
     if (kind == VIR_OB_SHIFT_OOB) return vir_fmt(arena, "(bvult %s (_ bv%u %u))", rs, w, w);
     if (kind == VIR_OB_UNDERFLOW) return vir_fmt(arena, "(bvuge %s %s)", ls, rs);

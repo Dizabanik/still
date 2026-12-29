@@ -385,6 +385,10 @@ Type *parser_type(Parser *p) {
 		t->kind = TYPE_I64;
 	else if (tok == TOK_U64)
 		t->kind = TYPE_U64;
+	else if (tok == TOK_I128)
+		t->kind = TYPE_I128;
+	else if (tok == TOK_U128)
+		t->kind = TYPE_U128;
 	else if (tok == TOK_F64)
 		t->kind = TYPE_F64;
 	else if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text, "math_int")) {
@@ -531,7 +535,7 @@ static int parser_type_is_signed_k(Type *t) {
 	if (!t)
 		return 0;
 	switch (t->kind) {
-	case TYPE_I8: case TYPE_I16: case TYPE_I32: case TYPE_I64:
+	case TYPE_I8: case TYPE_I16: case TYPE_I32: case TYPE_I64: case TYPE_I128:
 		return 1;
 	default:
 		return 0;
@@ -557,9 +561,9 @@ Type *parser_unify_types(Parser *p, Type *a, Type *b) {
 		return b;
 	if (!b)
 		return a;
-	int a_int = (a->kind >= TYPE_I8 && a->kind <= TYPE_U64) ||
+	int a_int = (a->kind >= TYPE_I8 && a->kind <= TYPE_U128) ||
 				a->kind == TYPE_CHAR || a->kind == TYPE_BOOL;
-	int b_int = (b->kind >= TYPE_I8 && b->kind <= TYPE_U64) ||
+	int b_int = (b->kind >= TYPE_I8 && b->kind <= TYPE_U128) ||
 				b->kind == TYPE_CHAR || b->kind == TYPE_BOOL;
 	if (a_int && b_int) {
 		static const int rank[] = {
@@ -567,6 +571,7 @@ Type *parser_unify_types(Parser *p, Type *a, Type *b) {
 			[TYPE_I16] = 2, [TYPE_U16] = 2,
 			[TYPE_I32] = 3, [TYPE_U32] = 3,
 			[TYPE_I64] = 4, [TYPE_U64] = 4,
+			[TYPE_I128] = 5, [TYPE_U128] = 5,
 			[TYPE_BOOL] = 0,
 		};
 		int ra = rank[a->kind];

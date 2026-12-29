@@ -32,7 +32,10 @@ still --link-object triple.o --emit-obj app.o app.wky -o app
 ./app
 ```
 
-The program prints `42`. Use `-L <dir> -l <name>` for a native library. Supported signatures with
+The program prints `42`. Use `-L <dir> -l <name>` for a native library. `i128` and `u128` map to
+`__int128` and `unsigned __int128` (16-byte size and 16-byte alignment on
+AAPCS64 and SysV AMD64) in direct C signatures, `@c_layout` structs, and
+generated headers. Supported signatures with
 records passed by value use Clang ABI lowering. For a scalar-only import,
 `extern "c" @c_abi fn ...;` requests the same adapter path.
 

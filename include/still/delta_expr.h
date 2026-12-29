@@ -57,6 +57,8 @@ typedef struct DxNode {
     DxKind kind;
     DxOp op;
     uint64_t uval;
+    uint64_t uval_hi;
+    int has_uval_hi;
     const char *name;
     const char *field;
     const char *flat_sym; /* for DX_FIELD: a__b (or post_a__b when is_post) */

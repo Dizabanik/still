@@ -112,6 +112,8 @@ static uint64_t type_align_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_TENSOR: case MIR_TY_NN_MODULE: case MIR_TY_OPTIM: case MIR_TY_DATALOADER:
     case MIR_TY_LR_SCHEDULER: case MIR_TY_GRAD_SCALER:
         return 8;
+    case MIR_TY_I128: case MIR_TY_U128:
+        return 16;
     case MIR_TY_ENUM: {
         const MirEnum *e = mir_find_enum(cg->mir, t->name);
         return (e && e->has_payload) ? 8 : 4;
@@ -163,6 +165,7 @@ static uint64_t type_size_depth(MirCodegen *cg, const MirType *t, int depth) {
     case MIR_TY_TENSOR: case MIR_TY_NN_MODULE: case MIR_TY_OPTIM: case MIR_TY_DATALOADER:
     case MIR_TY_LR_SCHEDULER: case MIR_TY_GRAD_SCALER:
         return 8;
+    case MIR_TY_I128: case MIR_TY_U128:
     case MIR_TY_VIEW_SLICE: return 16;
     case MIR_TY_STRIDE: return 24;
     case MIR_TY_VEC: return 24;
@@ -425,6 +428,8 @@ LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_FAULT:      return cg->i32_ty;
     case MIR_TY_I64:
     case MIR_TY_U64:        return cg->i64_ty;
+    case MIR_TY_I128:
+    case MIR_TY_U128:       return LLVMInt128TypeInContext(cg->ctx);
     case MIR_TY_F16:        return LLVMHalfTypeInContext(cg->ctx);
     case MIR_TY_BF16:       return LLVMBFloatTypeInContext(cg->ctx);
     case MIR_TY_F32:        return LLVMFloatTypeInContext(cg->ctx);
@@ -502,6 +507,7 @@ int is_signed_mir_type(const MirType *t) {
     case MIR_TY_I16:
     case MIR_TY_I32:
     case MIR_TY_I64:
+    case MIR_TY_I128:
         return 1;
     default:
         return 0;
@@ -778,6 +784,7 @@ int mir_local_const_in_block(const MirBlock *blk, uint32_t cur_ii,
     for (int k = (int)cur_ii - 1; k >= 0; --k) {
         const MirInst *p = &blk->insts[k];
         if (p->op == MIR_OP_CONST_INT && p->dst_local == lid) {
+            if (p->has_int_imm_hi) return 0;
             *val_out = p->int_imm;
             return 1;
         }

@@ -90,6 +90,8 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
     case TYPE_U16:    res = mir_type_prim(m, MIR_TY_U16); break;
     case TYPE_U32:    res = mir_type_prim(m, MIR_TY_U32); break;
     case TYPE_U64:    res = mir_type_prim(m, MIR_TY_U64); break;
+    case TYPE_I128:   res = mir_type_prim(m, MIR_TY_I128); break;
+    case TYPE_U128:   res = mir_type_prim(m, MIR_TY_U128); break;
     case TYPE_F16:    res = mir_type_prim(m, MIR_TY_F16); break;
     case TYPE_BF16:   res = mir_type_prim(m, MIR_TY_BF16); break;
     case TYPE_F32:    res = mir_type_prim(m, MIR_TY_F32); break;
@@ -287,8 +289,10 @@ uint32_t new_temp(BuildCtx *ctx, MirType *type, uint32_t line) {
 
 int is_int_type(const MirType *t) {
     if (!t) return 0;
-    return t->kind == MIR_TY_I8 || t->kind == MIR_TY_I16 || t->kind == MIR_TY_I32 || t->kind == MIR_TY_I64 ||
-           t->kind == MIR_TY_U8 || t->kind == MIR_TY_U16 || t->kind == MIR_TY_U32 || t->kind == MIR_TY_U64 ||
+    return t->kind == MIR_TY_I8 || t->kind == MIR_TY_I16 || t->kind == MIR_TY_I32 ||
+           t->kind == MIR_TY_I64 || t->kind == MIR_TY_I128 ||
+           t->kind == MIR_TY_U8 || t->kind == MIR_TY_U16 || t->kind == MIR_TY_U32 ||
+           t->kind == MIR_TY_U64 || t->kind == MIR_TY_U128 ||
            t->kind == MIR_TY_CHAR;
 }
 
@@ -311,26 +315,54 @@ int int_rank(const MirType *t) {
     case MIR_TY_I16: case MIR_TY_U16: return 3;
     case MIR_TY_I32: case MIR_TY_U32: case MIR_TY_ENUM: return 4;
     case MIR_TY_I64: case MIR_TY_U64: return 5;
-    case MIR_TY_F16: case MIR_TY_BF16: return 6;
-    case MIR_TY_F32: return 7;
-    case MIR_TY_F64: return 8;
+    case MIR_TY_I128: case MIR_TY_U128: return 6;
+    case MIR_TY_F16: case MIR_TY_BF16: return 7;
+    case MIR_TY_F32: return 8;
+    case MIR_TY_F64: return 9;
     default: return 0;
     }
 }
 
 int signed_integer_type(const MirType *t) {
     return t->kind == MIR_TY_I8 || t->kind == MIR_TY_I16 ||
-           t->kind == MIR_TY_I32 || t->kind == MIR_TY_I64;
+           t->kind == MIR_TY_I32 || t->kind == MIR_TY_I64 ||
+           t->kind == MIR_TY_I128;
 }
 
 static unsigned integer_width(const MirType *t) {
-    return 8u << (int_rank(t) - 2);
+    switch (t->kind) {
+    case MIR_TY_I8: case MIR_TY_U8: case MIR_TY_CHAR: return 8u;
+    case MIR_TY_I16: case MIR_TY_U16: return 16u;
+    case MIR_TY_I32: case MIR_TY_U32: return 32u;
+    case MIR_TY_I64: case MIR_TY_U64: return 64u;
+    case MIR_TY_I128: case MIR_TY_U128: return 128u;
+    default: return 8u << (int_rank(t) - 2);
+    }
+}
+
+int integer_fits_u128(const MirType *t, unsigned __int128 mag, int is_neg) {
+    if (!t || !is_int_type(t)) return 0;
+    int is_signed = signed_integer_type(t);
+    unsigned bw = integer_width(t);
+    if (bw == 128u) {
+        if (!is_signed) return !is_neg;
+        unsigned __int128 i128_max = (((unsigned __int128)1) << 127) - 1u;
+        return is_neg ? (mag <= (((unsigned __int128)1) << 127)) : (mag <= i128_max);
+    }
+    if (is_signed) {
+        unsigned __int128 pos_lim = (((unsigned __int128)1) << (bw - 1u)) - 1u;
+        unsigned __int128 neg_lim = ((unsigned __int128)1) << (bw - 1u);
+        return is_neg ? (mag <= neg_lim) : (mag <= pos_lim);
+    }
+    if (is_neg) return mag == 0;
+    unsigned __int128 umax = (((unsigned __int128)1) << bw) - 1u;
+    return mag <= umax;
 }
 
 int integer_fits(const MirType *t, __int128 value) {
-    int is_signed = signed_integer_type(t);
-    __int128 limit = (__int128)1 << (integer_width(t) - (unsigned)is_signed);
-    return value >= (is_signed ? -limit : 0) && value < limit;
+    if (value < 0)
+        return integer_fits_u128(t, (unsigned __int128)0 - (unsigned __int128)value, 1);
+    return integer_fits_u128(t, (unsigned __int128)value, 0);
 }
 
 __int128 literal_integer_value(const MirType *t, int64_t bits) {
@@ -366,6 +398,7 @@ MirType *promote_numeric(MirModule *m, MirType *a, MirType *b) {
     if (rb > ra) return b;
     /* Same rank: prefer unsigned if one is unsigned and one is signed? In C/Whisky,
      * unsigned wins at same width (e.g. u64 & 15 where 15 is i32 -> u64; u32 + i32 -> u32). */
+    if (a->kind == MIR_TY_U128 || b->kind == MIR_TY_U128) return mir_type_prim(m, MIR_TY_U128);
     if (a->kind == MIR_TY_U64 || b->kind == MIR_TY_U64) return mir_type_prim(m, MIR_TY_U64);
     if (a->kind == MIR_TY_U32 || b->kind == MIR_TY_U32) return mir_type_prim(m, MIR_TY_U32);
     if (a->kind == MIR_TY_U16 || b->kind == MIR_TY_U16) return mir_type_prim(m, MIR_TY_U16);
@@ -841,6 +874,8 @@ MirFunc *ensure_runtime_print_fn(MirModule *m, const char *name) {
     MirType *i32 = mir_type_prim(m, MIR_TY_I32);
     MirType *i64 = mir_type_prim(m, MIR_TY_I64);
     MirType *u64 = mir_type_prim(m, MIR_TY_U64);
+    MirType *i128 = mir_type_prim(m, MIR_TY_I128);
+    MirType *u128 = mir_type_prim(m, MIR_TY_U128);
     MirType *f64 = mir_type_prim(m, MIR_TY_F64);
     MirFunc *fn = NULL;
     if (!strcmp(name, "__wky_flush") || !strcmp(name, "__wky_print_nl")) {
@@ -864,6 +899,12 @@ MirFunc *ensure_runtime_print_fn(MirModule *m, const char *name) {
     } else if (!strcmp(name, "__wky_print_u64")) {
         fn = mir_add_func(m, name, v, 0);
         mir_add_local(m, fn, "v", u64, 1, MIR_MODE_COPY, 0);
+    } else if (!strcmp(name, "__wky_print_i128")) {
+        fn = mir_add_func(m, name, v, 0);
+        mir_add_local(m, fn, "v", i128, 1, MIR_MODE_COPY, 0);
+    } else if (!strcmp(name, "__wky_print_u128")) {
+        fn = mir_add_func(m, name, v, 0);
+        mir_add_local(m, fn, "v", u128, 1, MIR_MODE_COPY, 0);
     } else if (!strcmp(name, "__wky_print_f64")) {
         fn = mir_add_func(m, name, v, 0);
         mir_add_local(m, fn, "v", f64, 1, MIR_MODE_COPY, 0);
@@ -875,9 +916,23 @@ MirFunc *ensure_runtime_print_fn(MirModule *m, const char *name) {
         fn = mir_add_func(m, name, v, 0);
         mir_add_local(m, fn, "u", u64, 1, MIR_MODE_COPY, 0);
         mir_add_local(m, fn, "up", i32, 1, MIR_MODE_COPY, 0);
+    } else if (!strcmp(name, "__wky_print_hex128")) {
+        fn = mir_add_func(m, name, v, 0);
+        mir_add_local(m, fn, "u", u128, 1, MIR_MODE_COPY, 0);
+        mir_add_local(m, fn, "up", i32, 1, MIR_MODE_COPY, 0);
     } else if (!strcmp(name, "__wky_print_pad_i64")) {
         fn = mir_add_func(m, name, v, 0);
         mir_add_local(m, fn, "v", i64, 1, MIR_MODE_COPY, 0);
+        mir_add_local(m, fn, "w", i32, 1, MIR_MODE_COPY, 0);
+        mir_add_local(m, fn, "pad", i8, 1, MIR_MODE_COPY, 0);
+    } else if (!strcmp(name, "__wky_print_pad_i128")) {
+        fn = mir_add_func(m, name, v, 0);
+        mir_add_local(m, fn, "v", i128, 1, MIR_MODE_COPY, 0);
+        mir_add_local(m, fn, "w", i32, 1, MIR_MODE_COPY, 0);
+        mir_add_local(m, fn, "pad", i8, 1, MIR_MODE_COPY, 0);
+    } else if (!strcmp(name, "__wky_print_pad_u128")) {
+        fn = mir_add_func(m, name, v, 0);
+        mir_add_local(m, fn, "v", u128, 1, MIR_MODE_COPY, 0);
         mir_add_local(m, fn, "w", i32, 1, MIR_MODE_COPY, 0);
         mir_add_local(m, fn, "pad", i8, 1, MIR_MODE_COPY, 0);
     } else {

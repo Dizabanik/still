@@ -37,6 +37,9 @@ static int mir_type_abi_sa(const MirModule *mod, const MirType *t,
     case MIR_TY_RAW_PTR:
     case MIR_TY_CALLBACK:
         *size_out = 8; *align_out = 8; return 1;
+    case MIR_TY_I128:
+    case MIR_TY_U128:
+        *size_out = 16; *align_out = 16; return 1;
     case MIR_TY_ATOMIC:
         return mir_type_abi_sa(mod, t->inner, size_out, align_out, depth + 1);
     case MIR_TY_VIEW_SLICE:
@@ -388,10 +391,12 @@ static const char *c_type_name(const MirModule *mod, const MirType *t, char buf[
     case MIR_TY_I16:  return "int16_t";
     case MIR_TY_I32:  return "int32_t";
     case MIR_TY_I64:  return "int64_t";
+    case MIR_TY_I128: return "__int128";
     case MIR_TY_U8:   return "uint8_t";
     case MIR_TY_U16:  return "uint16_t";
     case MIR_TY_U32:  return "uint32_t";
     case MIR_TY_U64:  return "uint64_t";
+    case MIR_TY_U128: return "unsigned __int128";
     case MIR_TY_F32:  return "float";
     case MIR_TY_F64:  return "double";
     case MIR_TY_STRUCT:

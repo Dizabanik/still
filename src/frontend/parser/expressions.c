@@ -130,17 +130,34 @@ static ASTNode *parser_unary_inner(Parser *p) {
 			operand->data_type &&
 			(operand->data_type->kind == TYPE_U32 ||
 			 operand->data_type->kind == TYPE_U64) &&
-			operand->data.literal.i64_val > 0) {
+			operand->data.literal.i64_val != 0 &&
+			(uint64_t)operand->data.literal.i64_val <= (uint64_t)INT64_MAX + 1u) {
 			// Negative int literal: fold to a signed literal directly
 			// instead of `0 - x` (which would keep u32 typing and turn
 			// shifts/comparisons unsigned). u64-typed literals (2147483648
 			// and up) become i64 so -2147483648 keeps its sign.
-			long long neg = -operand->data.literal.i64_val;
+			unsigned __int128 mag = (unsigned __int128)(uint64_t)operand->data.literal.i64_val;
+			long long neg = (long long)(0 - mag);
 			operand->data.literal.i64_val = neg;
+			operand->data.literal.u128_val = (unsigned __int128)(__int128)neg;
+			operand->data.literal.is_u128 = 0;
 			operand->data.literal.i_val = (int)neg;
 			operand->data_type = arena_alloc(p->arena, sizeof(Type));
 			operand->data_type->kind =
 				neg < INT32_MIN ? TYPE_I64 : TYPE_I32;
+			return operand;
+		}
+		if (op == TOK_MINUS && operand->type == NODE_LITERAL &&
+			operand->data_type &&
+			operand->data_type->kind == TYPE_U128 &&
+			operand->data.literal.u128_val == ((unsigned __int128)1 << 127)) {
+			unsigned __int128 min128 = (unsigned __int128)1 << 127;
+			operand->data.literal.u128_val = min128;
+			operand->data.literal.i64_val = (long long)(uint64_t)min128;
+			operand->data.literal.is_u128 = 1;
+			operand->data.literal.i_val = 0;
+			operand->data_type = arena_alloc(p->arena, sizeof(Type));
+			operand->data_type->kind = TYPE_I128;
 			return operand;
 		}
 
@@ -165,6 +182,12 @@ static ASTNode *parser_unary_inner(Parser *p) {
 			ones->type = NODE_LITERAL;
 			ones->data.literal.i_val = -1;
 			ones->data.literal.i64_val = -1;
+			if (operand->data_type &&
+				(operand->data_type->kind == TYPE_I128 ||
+				 operand->data_type->kind == TYPE_U128)) {
+				ones->data.literal.u128_val = ~((unsigned __int128)0);
+				ones->data.literal.is_u128 = 1;
+			}
 			ones->data_type = operand->data_type;
 
 			ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));

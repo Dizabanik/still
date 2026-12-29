@@ -57,6 +57,8 @@ typedef enum {
 	TOK_U16,
 	TOK_U32,
 	TOK_U64,
+	TOK_I128,
+	TOK_U128,
 	TOK_F16,
 	TOK_BF16,
 	TOK_F32,

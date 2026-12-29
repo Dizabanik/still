@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 30u
+#define WKY_MIR_CHECKER_VERSION 31u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -59,6 +59,8 @@ typedef enum {
     MIR_TY_U16,
     MIR_TY_U32,
     MIR_TY_U64,
+    MIR_TY_I128,
+    MIR_TY_U128,
     MIR_TY_F16,
     MIR_TY_BF16,
     MIR_TY_F32,
@@ -563,6 +565,8 @@ struct MirInst {
     MirPath src_path;           /* primary source path */
     MirPath src2_path;          /* secondary source path (BINOP/CMP/LOOP_INDEX hi) */
     int64_t int_imm;
+    uint64_t int_imm_hi;        /* high 64 bits for 128-bit CONST_INT when has_int_imm_hi != 0 */
+    int has_int_imm_hi;
     double float_imm;
     const char *str_imm;
     size_t str_len;
@@ -789,6 +793,8 @@ typedef struct MirGlobal {
     int is_pub;
     int init_kind;              /* 0=zero, 1=int, 2=float, 3=str */
     int64_t init_int;
+    uint64_t init_int_hi;
+    int has_init_int_hi;
     double init_float;
     const char *init_str;
     size_t init_str_len;

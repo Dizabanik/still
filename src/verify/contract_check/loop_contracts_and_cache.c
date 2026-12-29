@@ -90,7 +90,7 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
             int found_c = 0;
             int64_t raw_c = 0;
             for (int k = (int)ii - 1; k >= 0; --k) {
-                if (sb->insts[k].op == MIR_OP_CONST_INT && sb->insts[k].dst_local == c_lid) {
+                if (sb->insts[k].op == MIR_OP_CONST_INT && !sb->insts[k].has_int_imm_hi && sb->insts[k].dst_local == c_lid) {
                     raw_c = sb->insts[k].int_imm;
                     found_c = 1;
                     break;

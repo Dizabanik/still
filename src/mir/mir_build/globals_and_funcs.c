@@ -11,7 +11,10 @@ static MirAccessMode param_access_mode(MirModule *m, const ASTNode *arg, const M
 }
 
 static int eval_const_global(BuildMod *bm, const ASTNode *expr, int *kind_out,
-                             int64_t *i_out, double *f_out, const char **s_out, size_t *slen_out) {
+                             int64_t *i_out, uint64_t *hi_out, int *has_hi_out,
+                             double *f_out, const char **s_out, size_t *slen_out) {
+    if (hi_out) *hi_out = 0;
+    if (has_hi_out) *has_hi_out = 0;
     if (!expr) return 0;
     if (expr->type == NODE_LITERAL) {
         if (expr->data_type &&
@@ -19,7 +22,15 @@ static int eval_const_global(BuildMod *bm, const ASTNode *expr, int *kind_out,
              expr->data_type->kind == TYPE_F32 || expr->data_type->kind == TYPE_F64)) {
             *kind_out = 2; *f_out = expr->data.literal.f_val; return 1;
         }
-        *kind_out = 1; *i_out = (int64_t)expr->data.literal.i64_val; return 1;
+        *kind_out = 1;
+        if (expr->data.literal.is_u128) {
+            *i_out = (int64_t)(uint64_t)expr->data.literal.u128_val;
+            if (hi_out) *hi_out = (uint64_t)(expr->data.literal.u128_val >> 64);
+            if (has_hi_out) *has_hi_out = 1;
+        } else {
+            *i_out = (int64_t)expr->data.literal.i64_val;
+        }
+        return 1;
     }
     if (expr->type == NODE_STRING_LIT) {
         size_t slen = expr->data.str_lit.len;
@@ -31,28 +42,32 @@ static int eval_const_global(BuildMod *bm, const ASTNode *expr, int *kind_out,
     if (expr->type == NODE_VAR_REF && expr->data.var_ref.name) {
         const MirGlobal *g = mir_find_global(bm->mod, expr->data.var_ref.name);
         if (g && g->is_const && g->init_kind != 0) {
-            *kind_out = g->init_kind; *i_out = g->init_int; *f_out = g->init_float;
+            *kind_out = g->init_kind; *i_out = g->init_int;
+            if (hi_out) *hi_out = g->init_int_hi;
+            if (has_hi_out) *has_hi_out = g->has_init_int_hi;
+            *f_out = g->init_float;
             *s_out = g->init_str; *slen_out = g->init_str_len; return 1;
         }
         return 0;
     }
     if (expr->type == NODE_BINARY_OP) {
-        int lk = 0, rk = 0;
+        int lk = 0, rk = 0, lhh = 0, rhh = 0;
         int64_t li = 0, ri = 0;
+        uint64_t lhi = 0, rhi = 0;
         double lf = 0.0, rf = 0.0;
         const char *ls = NULL, *rs = NULL;
         size_t lsl = 0, rsl = 0;
-        if (!eval_const_global(bm, expr->data.bin_op.left, &lk, &li, &lf, &ls, &lsl))
+        if (!eval_const_global(bm, expr->data.bin_op.left, &lk, &li, &lhi, &lhh, &lf, &ls, &lsl))
             return 0;
         int op = expr->data.bin_op.op;
-        if (lk == 1 && ((op == TOK_ANDAND && !li) || (op == TOK_OROR && li))) {
+        if (lk == 1 && !lhh && ((op == TOK_ANDAND && !li) || (op == TOK_OROR && li))) {
             *kind_out = 1;
             *i_out = li != 0;
             return 1;
         }
-        if (!eval_const_global(bm, expr->data.bin_op.right, &rk, &ri, &rf, &rs, &rsl))
+        if (!eval_const_global(bm, expr->data.bin_op.right, &rk, &ri, &rhi, &rhh, &rf, &rs, &rsl))
             return 0;
-        if (lk == 1 && rk == 1) {
+        if (lk == 1 && rk == 1 && !lhh && !rhh) {
             *kind_out = 1;
             switch (expr->data.bin_op.op) {
             case TOK_PLUS:    if (!__builtin_add_overflow(li, ri, i_out)) return 1; break;
@@ -77,7 +92,7 @@ static int eval_const_global(BuildMod *bm, const ASTNode *expr, int *kind_out,
                                    "integer expression is not a valid constant");
             return 0;
         }
-        if ((lk == 1 || lk == 2) && (rk == 1 || rk == 2)) {
+        if ((lk == 1 || lk == 2) && (rk == 1 || rk == 2) && !lhh && !rhh) {
             double a = (lk == 2) ? lf : (double)li;
             double b = (rk == 2) ? rf : (double)ri;
             *kind_out = 2;
@@ -89,10 +104,12 @@ static int eval_const_global(BuildMod *bm, const ASTNode *expr, int *kind_out,
             default: return 0;
             }
         }
+        return 0;
     }
     if (expr->type == NODE_CAST && expr->data.cast.val) {
-        int sk = 0; int64_t si = 0; double sf = 0.0; const char *ss = NULL; size_t ssl = 0;
-        if (!eval_const_global(bm, expr->data.cast.val, &sk, &si, &sf, &ss, &ssl)) return 0;
+        int sk = 0, shh = 0; int64_t si = 0; uint64_t shi = 0; double sf = 0.0; const char *ss = NULL; size_t ssl = 0;
+        if (!eval_const_global(bm, expr->data.cast.val, &sk, &si, &shi, &shh, &sf, &ss, &ssl)) return 0;
+        if (shh) return 0;
         MirType *dt = lower_type_bm(bm, expr->data_type, 0, "<global>");
         if (is_float_type(dt)) { *kind_out = 2; *f_out = (sk == 2) ? sf : (double)si; return 1; }
         if (dt->kind == MIR_TY_BOOL) {
@@ -128,15 +145,43 @@ static int register_global(BuildMod *bm, ASTNode *n) {
     int folded = 0;
     if (n->data.var_decl.init) {
         folded = eval_const_global(bm, n->data.var_decl.init,
-                                   &g->init_kind, &g->init_int, &g->init_float,
-                                   &g->init_str, &g->init_str_len);
+                                   &g->init_kind, &g->init_int, &g->init_int_hi, &g->has_init_int_hi,
+                                   &g->init_float, &g->init_str, &g->init_str_len);
         ASTNode *init = n->data.var_decl.init;
         if (folded && g->init_kind == 1 && is_int_type(g->type)) {
             MirType *source = init->data_type ? lower_type_bm(bm, init->data_type, g->line, g->name)
                                               : g->type;
-            if (is_int_type(source) && !integer_fits(g->type, literal_integer_value(source, g->init_int)))
-                mir_record_build_error(m, MIR_ERR_STRUCTURAL, g->line, g->name,
-                                       "constant numeric conversion out of range");
+            if (is_int_type(source)) {
+                unsigned __int128 mag = 0;
+                int neg = 0;
+                if (g->has_init_int_hi) {
+                    unsigned __int128 raw = (((unsigned __int128)g->init_int_hi) << 64) |
+                                            (unsigned __int128)(uint64_t)g->init_int;
+                    if (signed_integer_type(source) && (raw >> 127)) {
+                        neg = 1;
+                        mag = ((unsigned __int128)0) - raw;
+                    } else {
+                        mag = raw;
+                    }
+                } else if (signed_integer_type(source) && g->init_int < 0) {
+                    neg = 1;
+                    mag = ((unsigned __int128)0) - (unsigned __int128)(__int128)g->init_int;
+                } else {
+                    mag = (unsigned __int128)(uint64_t)g->init_int;
+                }
+                if (!integer_fits_u128(g->type, mag, neg))
+                    mir_record_build_error(m, MIR_ERR_STRUCTURAL, g->line, g->name,
+                                           "constant numeric conversion out of range");
+                else if (g->type->kind == MIR_TY_I128 || g->type->kind == MIR_TY_U128) {
+                    if (!g->has_init_int_hi && neg) {
+                        g->init_int_hi = UINT64_MAX;
+                        g->has_init_int_hi = 1;
+                    } else if (!g->has_init_int_hi && (uint64_t)g->init_int > (uint64_t)INT64_MAX) {
+                        g->init_int_hi = 0;
+                        g->has_init_int_hi = 1;
+                    }
+                }
+            }
         }
     }
     if (!folded) g->init_kind = 0;

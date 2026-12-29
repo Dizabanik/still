@@ -82,6 +82,8 @@ static const char *di_type_display(MirCodegen *cg, const MirType *t, int depth) 
     case MIR_TY_U16: return "u16";
     case MIR_TY_U32: return "u32";
     case MIR_TY_U64: return "u64";
+    case MIR_TY_I128: return "i128";
+    case MIR_TY_U128: return "u128";
     case MIR_TY_F16: return "f16";
     case MIR_TY_BF16: return "bf16";
     case MIR_TY_F32: return "f32";
@@ -332,6 +334,8 @@ static LLVMMetadataRef di_type(MirCodegen *cg, const MirType *t) {
     case MIR_TY_U32:  return di_scalar(cg, "u32", 32, 0x07);
     case MIR_TY_I64:  return di_scalar(cg, "i64", 64, 0x05);
     case MIR_TY_U64:  return di_scalar(cg, "u64", 64, 0x07);
+    case MIR_TY_I128: return di_scalar(cg, "i128", 128, 0x05);
+    case MIR_TY_U128: return di_scalar(cg, "u128", 128, 0x07);
     case MIR_TY_F16:  return di_scalar(cg, "f16", 16, 0x04);
     case MIR_TY_BF16: return di_scalar(cg, "bf16", 16, 0x04);
     case MIR_TY_F32:  return di_scalar(cg, "f32", 32, 0x04);

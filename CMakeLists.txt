@@ -561,6 +561,8 @@ add_test(NAME slice-ranges COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_slice_ranges.py $<TARGET_FILE:still>)
 add_test(NAME iterators COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_iterators.py $<TARGET_FILE:still>)
+add_test(NAME i128 COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_i128.py $<TARGET_FILE:still>)
 add_test(NAME branding COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_branding.py $<TARGET_FILE:still>)
 add_test(NAME atomics-and-lockfree COMMAND ${Python3_EXECUTABLE}

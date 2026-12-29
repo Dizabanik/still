@@ -167,7 +167,9 @@ static void parser_append_print_expr(Parser *p, int line, ASTNode **head, ASTNod
 			int is_upper = (strcmp(spec, "X") == 0);
 			ASTNode *up_node = parser_make_int_lit_node(p, line, is_upper);
 			arg->next = up_node;
-			ASTNode *call = parser_make_call_node(p, line, "__wky_print_hex", arg);
+			const char *hfn = (t && (t->kind == TYPE_I128 || t->kind == TYPE_U128))
+				? "__wky_print_hex128" : "__wky_print_hex";
+			ASTNode *call = parser_make_call_node(p, line, hfn, arg);
 			parser_append_print_stmt(head, tail, call);
 			return;
 		}
@@ -196,7 +198,10 @@ static void parser_append_print_expr(Parser *p, int line, ASTNode **head, ASTNod
 			ASTNode *pad_node = parser_make_char_lit_node(p, line, pad);
 			arg->next = w_node;
 			w_node->next = pad_node;
-			ASTNode *call = parser_make_call_node(p, line, "__wky_print_pad_i64", arg);
+			const char *pfn = (t && t->kind == TYPE_U128) ? "__wky_print_pad_u128"
+			                : (t && t->kind == TYPE_I128) ? "__wky_print_pad_i128"
+			                : "__wky_print_pad_i64";
+			ASTNode *call = parser_make_call_node(p, line, pfn, arg);
 			parser_append_print_stmt(head, tail, call);
 			return;
 		}
@@ -222,11 +227,21 @@ static void parser_append_print_expr(Parser *p, int line, ASTNode **head, ASTNod
 			parser_append_print_stmt(head, tail, call);
 			return;
 		}
+		case TYPE_U128: {
+			ASTNode *call = parser_make_call_node(p, line, "__wky_print_u128", arg);
+			parser_append_print_stmt(head, tail, call);
+			return;
+		}
 		case TYPE_I8:
 		case TYPE_I16:
 		case TYPE_I32:
 		case TYPE_I64: {
 			ASTNode *call = parser_make_call_node(p, line, "__wky_print_i64", arg);
+			parser_append_print_stmt(head, tail, call);
+			return;
+		}
+		case TYPE_I128: {
+			ASTNode *call = parser_make_call_node(p, line, "__wky_print_i128", arg);
 			parser_append_print_stmt(head, tail, call);
 			return;
 		}

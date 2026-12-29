@@ -16,6 +16,8 @@ static uint32_t type_bits(const MirType *t) {
     case MIR_TY_U32:  return 32;
     case MIR_TY_I64:
     case MIR_TY_U64:  return 64;
+    case MIR_TY_I128:
+    case MIR_TY_U128: return 128;
     default:          return 64;
     }
 }
@@ -23,27 +25,28 @@ static uint32_t type_bits(const MirType *t) {
 static int type_signed(const MirType *t) {
     if (!t) return 0;
     return t->kind == MIR_TY_I8 || t->kind == MIR_TY_I16 ||
-           t->kind == MIR_TY_I32 || t->kind == MIR_TY_I64;
+           t->kind == MIR_TY_I32 || t->kind == MIR_TY_I64 ||
+           t->kind == MIR_TY_I128;
 }
 
-static uint64_t mask_bits(uint64_t v, uint32_t w) {
-    return (w >= 64) ? v : (v & ((1ULL << w) - 1ULL));
+static unsigned __int128 mask_bits(unsigned __int128 v, uint32_t w) {
+    return (w >= 128u) ? v : (v & ((((unsigned __int128)1) << w) - 1u));
 }
 
-static int64_t sext_bits(uint64_t v, uint32_t w) {
-    if (w >= 64) return (int64_t)v;
-    uint64_t shift = 64u - w;
-    return (int64_t)(v << shift) >> shift;
+static __int128 sext_bits(unsigned __int128 v, uint32_t w) {
+    if (w >= 128u) return (__int128)v;
+    uint32_t shift = 128u - w;
+    return (__int128)(v << shift) >> shift;
 }
 
-static int64_t as_signed(uint64_t v, const MirType *t) {
+static __int128 as_signed(unsigned __int128 v, const MirType *t) {
     return sext_bits(v, type_bits(t));
 }
 
 static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
-                                 const uint64_t *args, uint32_t arg_count,
+                                 const unsigned __int128 *args, uint32_t arg_count,
                                  uint64_t *steps_left, uint32_t depth,
-                                 uint64_t *result_out,
+                                 unsigned __int128 *result_out,
                                  char *err_buf, size_t err_cap) {
     if (depth > 256) {
         snprintf(err_buf, err_cap, "interpreter recursion depth exceeded in '%s'", fn->name);
@@ -58,7 +61,7 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                  fn->name, arg_count, fn->param_count);
         return WKY_INTERP_ERROR;
     }
-    uint64_t *locals = fn->local_count ? calloc(fn->local_count, sizeof(*locals)) : NULL;
+    unsigned __int128 *locals = fn->local_count ? calloc(fn->local_count, sizeof(*locals)) : NULL;
     if (fn->local_count && !locals) return WKY_INTERP_ERROR;
     for (uint32_t i = 0; i < arg_count; ++i) {
         locals[fn->params[i].local_id] = mask_bits(args[i], type_bits(fn->params[i].type));
@@ -112,9 +115,9 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 if (in->has_dst_path && in->has_src_path && in->has_src2_path) {
                     uint32_t dl = in->dst_path.root_local;
                     uint32_t w = type_bits(fn->locals[dl].type);
-                    uint64_t cur = mask_bits(locals[dl], w);
-                    uint64_t exp = mask_bits(locals[in->src_path.root_local], w);
-                    uint64_t des = mask_bits(locals[in->src2_path.root_local], w);
+                    unsigned __int128 cur = mask_bits(locals[dl], w);
+                    unsigned __int128 exp = mask_bits(locals[in->src_path.root_local], w);
+                    unsigned __int128 des = mask_bits(locals[in->src2_path.root_local], w);
                     int ok = (cur == exp);
                     if (ok) locals[dl] = des;
                     else if (in->cas_has_expected_out) locals[in->src_path.root_local] = cur;
@@ -126,9 +129,9 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 if (in->has_dst_path && in->has_src_path) {
                     uint32_t dl = in->dst_path.root_local;
                     uint32_t w = type_bits(fn->locals[dl].type);
-                    uint64_t cur = mask_bits(locals[dl], w);
-                    uint64_t rhs = mask_bits(locals[in->src_path.root_local], w);
-                    uint64_t nv = cur;
+                    unsigned __int128 cur = mask_bits(locals[dl], w);
+                    unsigned __int128 rhs = mask_bits(locals[in->src_path.root_local], w);
+                    unsigned __int128 nv = cur;
                     switch (in->rmw_op) {
                     case MIR_RMW_ADD:  nv = cur + rhs; break;
                     case MIR_RMW_SUB:  nv = cur - rhs; break;
@@ -183,13 +186,24 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
             case MIR_OP_SIMD_REDUCE:
             case MIR_OP_SIMD_UNZIP:
             case MIR_OP_SIMD_TARGET_INTRIN:
-                return 0; /* Multi-threaded / OS-sync / SIMD ops unsupported in scalar mir_interp. */
+                free(locals);
+                return WKY_INTERP_ERROR; /* Multi-threaded / OS-sync / SIMD ops unsupported in scalar mir_interp. */
 
             case MIR_OP_CONST_INT:
             case MIR_OP_CONST_BOOL:
                 if (in->dst_local != MIR_NO_LOCAL) {
-                    uint32_t w = type_bits(fn->locals[in->dst_local].type);
-                    locals[in->dst_local] = mask_bits((uint64_t)in->int_imm, w);
+                    const MirType *dt = fn->locals[in->dst_local].type;
+                    uint32_t w = type_bits(dt);
+                    unsigned __int128 raw;
+                    if (in->op == MIR_OP_CONST_INT && in->has_int_imm_hi) {
+                        raw = (((unsigned __int128)in->int_imm_hi) << 64) |
+                              (unsigned __int128)(uint64_t)in->int_imm;
+                    } else if (type_signed(dt)) {
+                        raw = (unsigned __int128)(__int128)in->int_imm;
+                    } else {
+                        raw = (unsigned __int128)(uint64_t)in->int_imm;
+                    }
+                    locals[in->dst_local] = mask_bits(raw, w);
                 }
                 break;
 
@@ -236,13 +250,18 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                         status = WKY_INTERP_ERROR;
                         goto done;
                     }
-                    uint64_t sv = locals[in->src_path.root_local];
-                    uint64_t ext = type_signed(st) ? (uint64_t)as_signed(sv, st) : sv;
-                    uint64_t converted = mask_bits(ext, type_bits(dt));
+                    unsigned __int128 sv = locals[in->src_path.root_local];
+                    int s_sgn = type_signed(st), d_sgn = type_signed(dt);
+                    unsigned __int128 ext = s_sgn ? (unsigned __int128)as_signed(sv, st) : sv;
+                    unsigned __int128 converted = mask_bits(ext, type_bits(dt));
                     if (in->int_imm == MIR_CAST_CHECKED) {
-                        __int128 before = type_signed(st) ? (__int128)as_signed(sv, st) : (__int128)sv;
-                        __int128 after = type_signed(dt) ? (__int128)as_signed(converted, dt) : (__int128)converted;
-                        if (before != after) {
+                        int s_neg = s_sgn && (as_signed(sv, st) < 0);
+                        int d_neg = d_sgn && (as_signed(converted, dt) < 0);
+                        unsigned __int128 s_mag = s_neg ? (((unsigned __int128)0) - (unsigned __int128)as_signed(sv, st))
+                                                        : (s_sgn ? (unsigned __int128)as_signed(sv, st) : sv);
+                        unsigned __int128 d_mag = d_neg ? (((unsigned __int128)0) - (unsigned __int128)as_signed(converted, dt))
+                                                        : (d_sgn ? (unsigned __int128)as_signed(converted, dt) : converted);
+                        if (s_neg != d_neg || s_mag != d_mag) {
                             status = WKY_INTERP_TRAP_OVERFLOW;
                             goto done;
                         }
@@ -255,11 +274,11 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 if (in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
                     const MirType *dt = fn->locals[in->dst_local].type;
                     uint32_t w = type_bits(dt);
-                    uint64_t sv = mask_bits(locals[in->src_path.root_local], w);
-                    uint64_t out = sv;
+                    unsigned __int128 sv = mask_bits(locals[in->src_path.root_local], w);
+                    unsigned __int128 out = sv;
                     if (in->sub_op == MIR_UN_NOT) out = sv ? 0u : 1u;
                     else if (in->sub_op == MIR_UN_BNOT) out = mask_bits(~sv, w);
-                    else if (in->sub_op == MIR_UN_NEG) out = mask_bits(0u - sv, w);
+                    else if (in->sub_op == MIR_UN_NEG) out = mask_bits(((unsigned __int128)0) - sv, w);
                     locals[in->dst_local] = out;
                 }
                 break;
@@ -270,34 +289,44 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 const MirType *dt = fn->locals[in->dst_local].type;
                 uint32_t w = type_bits(dt);
                 int sgn = type_signed(dt);
-                uint64_t lu = mask_bits(locals[in->src_path.root_local], w);
-                uint64_t ru = mask_bits(locals[in->src2_path.root_local], w);
-                int64_t ls = sext_bits(lu, w);
-                int64_t rs = sext_bits(ru, w);
-                __int128 res_s = 0;
-                uint64_t out = 0;
+                unsigned __int128 lu = mask_bits(locals[in->src_path.root_local], w);
+                unsigned __int128 ru = mask_bits(locals[in->src2_path.root_local], w);
+                __int128 ls = sext_bits(lu, w);
+                __int128 rs = sext_bits(ru, w);
+                unsigned __int128 out = 0;
                 int checked = (in->op == MIR_OP_CHECKED_BINOP);
-                __int128 smin = (w == 64) ? -((__int128)1 << 63) : -((__int128)1 << (w - 1));
-                __int128 smax = (w == 64) ? (((__int128)1 << 63) - 1) : (((__int128)1 << (w - 1)) - 1);
+                __int128 smin = (w == 128u) ? (__int128)(((unsigned __int128)1) << 127)
+                                            : -((__int128)1 << (w - 1u));
+                __int128 smax = (w == 128u) ? (__int128)((((unsigned __int128)1) << 127) - 1u)
+                                            : (((__int128)1 << (w - 1u)) - 1);
+                unsigned __int128 umax = (w == 128u) ? ~((unsigned __int128)0)
+                                                     : ((((unsigned __int128)1) << w) - 1u);
                 switch (in->sub_op) {
                 case MIR_BIN_ADD:
                     if (checked) {
                         if (sgn) {
-                            res_s = (__int128)ls + (__int128)rs;
-                            if (res_s < smin || res_s > smax) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
-                            out = mask_bits((uint64_t)(int64_t)res_s, w);
+                            __int128 res_s = 0;
+                            if (__builtin_add_overflow(ls, rs, &res_s) || res_s < smin || res_s > smax) {
+                                status = WKY_INTERP_TRAP_OVERFLOW; goto done;
+                            }
+                            out = mask_bits((unsigned __int128)res_s, w);
                         } else {
-                            out = mask_bits(lu + ru, w);
-                            if (out < lu) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
+                            unsigned __int128 res_u = 0;
+                            if (__builtin_add_overflow(lu, ru, &res_u) || res_u > umax) {
+                                status = WKY_INTERP_TRAP_OVERFLOW; goto done;
+                            }
+                            out = res_u;
                         }
                     } else out = mask_bits(lu + ru, w);
                     break;
                 case MIR_BIN_SUB:
                     if (checked) {
                         if (sgn) {
-                            res_s = (__int128)ls - (__int128)rs;
-                            if (res_s < smin || res_s > smax) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
-                            out = mask_bits((uint64_t)(int64_t)res_s, w);
+                            __int128 res_s = 0;
+                            if (__builtin_sub_overflow(ls, rs, &res_s) || res_s < smin || res_s > smax) {
+                                status = WKY_INTERP_TRAP_OVERFLOW; goto done;
+                            }
+                            out = mask_bits((unsigned __int128)res_s, w);
                         } else {
                             if (lu < ru) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
                             out = mask_bits(lu - ru, w);
@@ -307,37 +336,40 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 case MIR_BIN_MUL:
                     if (checked) {
                         if (sgn) {
-                            res_s = (__int128)ls * (__int128)rs;
-                            if (res_s < smin || res_s > smax) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
-                            out = mask_bits((uint64_t)(int64_t)res_s, w);
+                            __int128 res_s = 0;
+                            if (__builtin_mul_overflow(ls, rs, &res_s) || res_s < smin || res_s > smax) {
+                                status = WKY_INTERP_TRAP_OVERFLOW; goto done;
+                            }
+                            out = mask_bits((unsigned __int128)res_s, w);
                         } else {
-                            unsigned __int128 rp = (unsigned __int128)lu * (unsigned __int128)ru;
-                            unsigned __int128 lim = (w == 64) ? ~((unsigned __int128)0) >> 64 : (((unsigned __int128)1 << w) - 1u);
-                            if (rp > lim) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
-                            out = (uint64_t)rp;
+                            unsigned __int128 res_u = 0;
+                            if (__builtin_mul_overflow(lu, ru, &res_u) || res_u > umax) {
+                                status = WKY_INTERP_TRAP_OVERFLOW; goto done;
+                            }
+                            out = res_u;
                         }
                     } else out = mask_bits(lu * ru, w);
                     break;
                 case MIR_BIN_DIV:
                     if (ru == 0) { status = WKY_INTERP_TRAP_DIV0; goto done; }
-                    if (sgn && (__int128)ls == smin && rs == -1) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
-                    out = sgn ? mask_bits((uint64_t)(ls / rs), w) : (lu / ru);
+                    if (sgn && ls == smin && rs == -1) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
+                    out = sgn ? mask_bits((unsigned __int128)(ls / rs), w) : (lu / ru);
                     break;
                 case MIR_BIN_MOD:
                     if (ru == 0) { status = WKY_INTERP_TRAP_DIV0; goto done; }
-                    if (sgn && (__int128)ls == smin && rs == -1) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
-                    out = sgn ? mask_bits((uint64_t)(ls % rs), w) : (lu % ru);
+                    if (sgn && ls == smin && rs == -1) { status = WKY_INTERP_TRAP_OVERFLOW; goto done; }
+                    out = sgn ? mask_bits((unsigned __int128)(ls % rs), w) : (lu % ru);
                     break;
                 case MIR_BIN_AND: out = mask_bits(lu & ru, w); break;
                 case MIR_BIN_OR:  out = mask_bits(lu | ru, w); break;
                 case MIR_BIN_XOR: out = mask_bits(lu ^ ru, w); break;
                 case MIR_BIN_SHL:
                     if (ru >= w) { status = WKY_INTERP_TRAP_SHIFT; goto done; }
-                    out = mask_bits(lu << ru, w);
+                    out = mask_bits(lu << (unsigned)ru, w);
                     break;
                 case MIR_BIN_SHR:
                     if (ru >= w) { status = WKY_INTERP_TRAP_SHIFT; goto done; }
-                    out = sgn ? mask_bits((uint64_t)(ls >> ru), w) : (lu >> ru);
+                    out = sgn ? mask_bits((unsigned __int128)(ls >> (unsigned)ru), w) : (lu >> (unsigned)ru);
                     break;
                 default: break;
                 }
@@ -350,10 +382,10 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 const MirType *lt = fn->locals[in->src_path.root_local].type;
                 uint32_t w = type_bits(lt);
                 int sgn = type_signed(lt);
-                uint64_t lu = mask_bits(locals[in->src_path.root_local], w);
-                uint64_t ru = mask_bits(locals[in->src2_path.root_local], w);
-                int64_t ls = sext_bits(lu, w);
-                int64_t rs = sext_bits(ru, w);
+                unsigned __int128 lu = mask_bits(locals[in->src_path.root_local], w);
+                unsigned __int128 ru = mask_bits(locals[in->src2_path.root_local], w);
+                __int128 ls = sext_bits(lu, w);
+                __int128 rs = sext_bits(ru, w);
                 int c = 0;
                 switch (in->sub_op) {
                 case MIR_CMP_EQ: c = (lu == ru); break;
@@ -375,11 +407,11 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                     status = WKY_INTERP_ERROR;
                     goto done;
                 }
-                uint64_t cargs[16];
+                unsigned __int128 cargs[16];
                 if (in->arg_count > 16) { status = WKY_INTERP_ERROR; goto done; }
                 for (uint32_t ai = 0; ai < in->arg_count; ++ai)
                     cargs[ai] = locals[in->args[ai].path.root_local];
-                uint64_t rval = 0;
+                unsigned __int128 rval = 0;
                 status = exec_func(mod, callee, cargs, in->arg_count, steps_left, depth + 1,
                                    &rval, err_buf, err_cap);
                 if (status != WKY_INTERP_OK) goto done;
@@ -427,6 +459,19 @@ WkyInterpStatus mir_interp_call(const MirModule *mod,
         snprintf(err_buf, err_cap, "function '%s' not found in MIR module", func_name);
         return WKY_INTERP_ERROR;
     }
+    if (arg_count > 16) {
+        snprintf(err_buf, err_cap, "too many arguments calling '%s'", func_name);
+        return WKY_INTERP_ERROR;
+    }
+    unsigned __int128 wargs[16];
+    for (uint32_t i = 0; i < arg_count; ++i) {
+        const MirType *pt = (i < fn->param_count) ? fn->params[i].type : NULL;
+        wargs[i] = type_signed(pt) ? (unsigned __int128)(__int128)(int64_t)args[i]
+                                   : (unsigned __int128)args[i];
+    }
+    unsigned __int128 wres = 0;
     uint64_t steps = max_steps ? max_steps : 1000000u;
-    return exec_func(mod, fn, args, arg_count, &steps, 0, result_out, err_buf, err_cap);
+    WkyInterpStatus st = exec_func(mod, fn, wargs, arg_count, &steps, 0, &wres, err_buf, err_cap);
+    if (result_out) *result_out = (uint64_t)wres;
+    return st;
 }

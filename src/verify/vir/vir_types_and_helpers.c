@@ -78,11 +78,13 @@ int vir_scalar_info_ex(const MirType *ty, uint32_t *width_out, int *signed_out,
     case MIR_TY_I16:  if (width_out) *width_out = 16; if (signed_out) *signed_out = 1; return 1;
     case MIR_TY_I32:  if (width_out) *width_out = 32; if (signed_out) *signed_out = 1; return 1;
     case MIR_TY_I64:  if (width_out) *width_out = 64; if (signed_out) *signed_out = 1; return 1;
+    case MIR_TY_I128: if (width_out) *width_out = 128; if (signed_out) *signed_out = 1; return 1;
     case MIR_TY_U8:
     case MIR_TY_CHAR: if (width_out) *width_out = 8;  if (signed_out) *signed_out = 0; return 1;
     case MIR_TY_U16:  if (width_out) *width_out = 16; if (signed_out) *signed_out = 0; return 1;
     case MIR_TY_U32:  if (width_out) *width_out = 32; if (signed_out) *signed_out = 0; return 1;
     case MIR_TY_U64:  if (width_out) *width_out = 64; if (signed_out) *signed_out = 0; return 1;
+    case MIR_TY_U128: if (width_out) *width_out = 128; if (signed_out) *signed_out = 0; return 1;
     case MIR_TY_F16:
     case MIR_TY_BF16:
         if (width_out) *width_out = 16;
@@ -170,6 +172,37 @@ const char *smt_int_lit(Arena *arena, int64_t v) {
 
 const char *smt_uint_lit(Arena *arena, uint64_t v) {
     return vir_fmt(arena, "%llu", (unsigned long long)v);
+}
+
+const char *vir_smt_signed_min(Arena *arena, uint32_t w) {
+    if (w == 128u) return arena_strdup(arena, "(- 170141183460469231731687303715884105728)");
+    int64_t lo = 0, hi = 0;
+    int_bounds_signed(w, &lo, &hi);
+    return smt_int_lit(arena, lo);
+}
+
+const char *vir_smt_signed_max(Arena *arena, uint32_t w) {
+    if (w == 128u) return arena_strdup(arena, "170141183460469231731687303715884105727");
+    int64_t lo = 0, hi = 0;
+    int_bounds_signed(w, &lo, &hi);
+    return smt_int_lit(arena, hi);
+}
+
+const char *vir_smt_unsigned_max(Arena *arena, uint32_t w) {
+    if (w == 128u) return arena_strdup(arena, "340282366920938463463374607431768211455");
+    return smt_uint_lit(arena, int_max_unsigned(w));
+}
+
+const char *vir_bv_min_signed_str(Arena *arena, uint32_t w) {
+    if (w == 128u) return arena_strdup(arena, "(_ bv170141183460469231731687303715884105728 128)");
+    uint64_t sbit = (w == 64u) ? (1ULL << 63) : (1ULL << (w - 1u));
+    return vir_fmt(arena, "(_ bv%llu %u)", (unsigned long long)sbit, w);
+}
+
+const char *vir_bv_all_ones_str(Arena *arena, uint32_t w) {
+    if (w == 128u) return arena_strdup(arena, "(_ bv340282366920938463463374607431768211455 128)");
+    uint64_t none = (w == 64u) ? UINT64_MAX : ((1ULL << w) - 1ULL);
+    return vir_fmt(arena, "(_ bv%llu %u)", (unsigned long long)none, w);
 }
 
 void vir_compute_func_mir_sha256(Arena *arena, const MirFunc *fn, char out_hex[65]) {
@@ -388,7 +421,7 @@ static void vir_try_synth_canon_for(Arena *arena, const MirFunc *fn, VirLoop *lp
         const MirBlock *bb = &fn->blocks[chain[ci]];
         for (uint32_t ii = 0; ii < bb->inst_count; ++ii) {
             const MirInst *in = &bb->insts[ii];
-            if (in->op == MIR_OP_CONST_INT && in->dst_local < 256u) {
+            if (in->op == MIR_OP_CONST_INT && !in->has_int_imm_hi && in->dst_local < 256u) {
                 tmp_const[in->dst_local] = in->int_imm; tmp_is_c[in->dst_local] = 1;
             } else if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
                        (in->sub_op == MIR_BIN_ADD || in->sub_op == MIR_BIN_SUB) &&
@@ -435,7 +468,7 @@ static void vir_try_synth_canon_for(Arena *arena, const MirFunc *fn, VirLoop *lp
         const MirInst *in = &pb->insts[ii];
         if (in->op == MIR_OP_LOOP_INDEX && in->dst_local == iv) {
             has_loop_index_marker = 1;
-        } else if (in->op == MIR_OP_CONST_INT && in->dst_local < 256u) {
+        } else if (in->op == MIR_OP_CONST_INT && !in->has_int_imm_hi && in->dst_local < 256u) {
             pre_c[in->dst_local] = in->int_imm; pre_is_c[in->dst_local] = 1;
         } else if ((in->op == MIR_OP_STORE || in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE) &&
                    in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < 256u) {
@@ -698,9 +731,34 @@ const char *vir_const_str(Arena *arena, VirArithMode mode, int64_t val, uint32_t
         if (w < 64) uv &= ((1ULL << w) - 1ULL);
         return smt_uint_lit(arena, uv);
     }
+    if (w == 128u && is_signed && val < 0) {
+        unsigned __int128 uv = (unsigned __int128)(__int128)val;
+        char buf[48]; char *p = buf + sizeof(buf) - 1; *p = '\0';
+        while (uv > 0) { *--p = (char)('0' + (uv % 10u)); uv /= 10u; }
+        return vir_fmt(arena, "(_ bv%s 128)", p);
+    }
     uint64_t uv = (uint64_t)val;
     if (w < 64) uv &= ((1ULL << w) - 1ULL);
     return vir_fmt(arena, "(_ bv%llu %u)", (unsigned long long)uv, w);
+}
+
+const char *vir_const_str_inst(Arena *arena, VirArithMode mode, const MirInst *in, uint32_t w, int is_signed) {
+    if (!in || !in->has_int_imm_hi)
+        return vir_const_str(arena, mode, in ? in->int_imm : 0, w, is_signed);
+    unsigned __int128 uv = (((unsigned __int128)in->int_imm_hi) << 64) |
+                           (unsigned __int128)(uint64_t)in->int_imm;
+    if (mode == VIR_ARITH_MATH_INT) {
+        int neg = is_signed && ((uv >> 127) != 0);
+        unsigned __int128 mag = neg ? (((unsigned __int128)0) - uv) : uv;
+        char buf[48]; char *p = buf + sizeof(buf) - 1; *p = '\0';
+        if (mag == 0) *--p = '0';
+        else while (mag > 0) { *--p = (char)('0' + (mag % 10u)); mag /= 10u; }
+        return neg ? vir_fmt(arena, "(- %s)", p) : arena_strdup(arena, p);
+    }
+    char buf[48]; char *p = buf + sizeof(buf) - 1; *p = '\0';
+    if (uv == 0) *--p = '0';
+    else while (uv > 0) { *--p = (char)('0' + (uv % 10u)); uv /= 10u; }
+    return vir_fmt(arena, "(_ bv%s %u)", p, w);
 }
 
 int vir_op_is_math_int_ok(MirOpcode op, MirSubOp sub) {

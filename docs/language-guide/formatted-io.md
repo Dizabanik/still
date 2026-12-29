@@ -29,6 +29,8 @@ id=00042, hex=2A, ratio=3.142
 | `{value:.2f}` | Fixed-point with two digits after the decimal |
 | `{{`, `}}` | A literal brace |
 
+`{value}`, `{value:x}`, `{value:X}`, and width/padding formats (`{value:041u}`,
+`{value:041d}`) also support `i128` and `u128`.
 `print` writes without a trailing newline. `println` adds one, and
 `println()` emits an empty line. These calls use buffered stdout. A byte
 array, byte slice or string contributes its length, so they can write

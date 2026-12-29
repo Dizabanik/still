@@ -882,6 +882,8 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_U16: return "u16";
     case MIR_TY_U32: return "u32";
     case MIR_TY_U64: return "u64";
+    case MIR_TY_I128: return "i128";
+    case MIR_TY_U128: return "u128";
     case MIR_TY_F16: return "f16";
     case MIR_TY_BF16: return "bf16";
     case MIR_TY_F32: return "f32";

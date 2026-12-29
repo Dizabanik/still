@@ -8,8 +8,8 @@ int mir_type_is_scalar(const MirType *t) {
     switch (t->kind) {
     case MIR_TY_BOOL:
     case MIR_TY_CHAR:
-    case MIR_TY_I8:  case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64:
-    case MIR_TY_U8:  case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64:
+    case MIR_TY_I8:  case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64: case MIR_TY_I128:
+    case MIR_TY_U8:  case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64: case MIR_TY_U128:
     case MIR_TY_F16: case MIR_TY_BF16:
     case MIR_TY_F32: case MIR_TY_F64:
     case MIR_TY_ENUM:
@@ -727,8 +727,8 @@ static int is_c_value_type(const MirModule *m, const MirType *type, int allow_vo
     switch (type->kind) {
     case MIR_TY_VOID: return allow_void;
     case MIR_TY_BOOL: case MIR_TY_CHAR:
-    case MIR_TY_I8: case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64:
-    case MIR_TY_U8: case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64:
+    case MIR_TY_I8: case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64: case MIR_TY_I128:
+    case MIR_TY_U8: case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64: case MIR_TY_U128:
     case MIR_TY_F16: case MIR_TY_BF16: case MIR_TY_F32: case MIR_TY_F64:
     case MIR_TY_RAW_PTR:
         return 1;
@@ -878,6 +878,7 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
     case MIR_TY_I64: case MIR_TY_U64: case MIR_TY_F64:
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK: return 8;
+    case MIR_TY_I128: case MIR_TY_U128: return 16;
     case MIR_TY_ATOMIC:
         return mir_type_est_bytes(m, t->inner, depth + 1);
     case MIR_TY_VIEW_SLICE: return 16;

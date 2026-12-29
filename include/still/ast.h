@@ -17,6 +17,8 @@ typedef enum {
 	TYPE_U16,
 	TYPE_U32,
 	TYPE_U64,
+	TYPE_I128,
+	TYPE_U128,
 	TYPE_F16,
 	TYPE_BF16,
 	TYPE_F32,
@@ -430,8 +432,10 @@ struct ASTNode {
             int measure_alignment;
 		} size_of;
 		struct {
-			int i_val;      // legacy small value; i64_val is authoritative
+			int i_val;      // legacy small value; i64_val is authoritative for <= 64-bit
 			long long i64_val;
+			unsigned __int128 u128_val;
+			int is_u128;
 			double f_val;
 		} literal;
 		struct {

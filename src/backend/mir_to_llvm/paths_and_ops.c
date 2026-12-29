@@ -232,7 +232,7 @@ LLVMValueRef emit_numeric_conversion(MirCodegen *cg, LLVMValueRef fn, LLVMValueR
         LLVMValueRef invalid;
         if (is_float_mir_type(from)) {
             unsigned bits = LLVMGetIntTypeWidth(dst) - (unsigned)to_signed;
-            double limit = bits == 64 ? 0x1p64 : (double)(UINT64_C(1) << bits);
+            double limit = bits == 64 ? 0x1p64 : bits == 127 ? 0x1p127 : bits == 128 ? 0x1p128 : (double)(UINT64_C(1) << bits);
             LLVMTypeRef cmp_ty = LLVMDoubleTypeInContext(cg->ctx);
             LLVMValueRef v = coerce_val(cg, value, cmp_ty, 0);
             LLVMValueRef lower = LLVMConstReal(cmp_ty, to_signed ? -limit : 0.0);
@@ -241,9 +241,13 @@ LLVMValueRef emit_numeric_conversion(MirCodegen *cg, LLVMValueRef fn, LLVMValueR
             LLVMValueRef too_high = LLVMBuildFCmp(cg->builder, LLVMRealOGE, v, upper, "conv_ge");
             invalid = LLVMBuildOr(cg->builder, too_low, too_high, "conv_outside");
         } else {
-            /* An extra sign bit allows signed and unsigned 64-bit values
-             * to be compared in the same mathematical range. */
-            LLVMTypeRef wide = LLVMIntTypeInContext(cg->ctx, 65);
+            /* An extra sign bit allows signed and unsigned values of the
+             * widest operand to be compared in the same mathematical range. */
+            unsigned sw = LLVMGetIntTypeWidth(src);
+            unsigned dw = LLVMGetIntTypeWidth(dst);
+            unsigned wide_w = (sw > dw ? sw : dw) + 1u;
+            if (wide_w < 65u) wide_w = 65u;
+            LLVMTypeRef wide = LLVMIntTypeInContext(cg->ctx, wide_w);
             LLVMValueRef wsrc = coerce_val(cg, value, wide, from_signed);
             LLVMValueRef converted = coerce_val(cg, value, dst, from_signed);
             LLVMValueRef wdst = coerce_val(cg, converted, wide, to_signed);
@@ -858,10 +862,20 @@ LLVMValueRef emit_sat_op(MirCodegen *cg, const char *op, const MirType *dmt,
     LLVMValueRef raw = LLVMBuildExtractValue(cg->builder, pair, 0, "smv");
     LLVMValueRef ov = LLVMBuildExtractValue(cg->builder, pair, 1, "smo");
     if (!sgn) return LLVMBuildSelect(cg->builder, ov, LLVMConstAllOnes(dt), raw, "usm");
-    uint64_t smax_u = (bw >= 64) ? ((1ULL << 63) - 1ULL) : ((1ULL << (bw - 1)) - 1ULL);
-    uint64_t smin_u = (bw >= 64) ? (1ULL << 63) : (1ULL << (bw - 1));
+    LLVMValueRef smax_v, smin_v;
+    if (bw == 128) {
+        uint64_t smax_w[2] = { UINT64_MAX, (UINT64_C(1) << 63) - 1ULL };
+        uint64_t smin_w[2] = { 0ULL, UINT64_C(1) << 63 };
+        smax_v = LLVMConstIntOfArbitraryPrecision(dt, 2, smax_w);
+        smin_v = LLVMConstIntOfArbitraryPrecision(dt, 2, smin_w);
+    } else {
+        uint64_t smax_u = (bw >= 64) ? ((1ULL << 63) - 1ULL) : ((1ULL << (bw - 1)) - 1ULL);
+        uint64_t smin_u = (bw >= 64) ? (1ULL << 63) : (1ULL << (bw - 1));
+        smax_v = LLVMConstInt(dt, smax_u, 0);
+        smin_v = LLVMConstInt(dt, smin_u, 0);
+    }
     LLVMValueRef diff_sgn = LLVMBuildICmp(cg->builder, LLVMIntSLT, LLVMBuildXor(cg->builder, l, r, "sx"), LLVMConstNull(dt), "neg");
-    LLVMValueRef clamped = LLVMBuildSelect(cg->builder, diff_sgn, LLVMConstInt(dt, smin_u, 0), LLVMConstInt(dt, smax_u, 0), "scl");
+    LLVMValueRef clamped = LLVMBuildSelect(cg->builder, diff_sgn, smin_v, smax_v, "scl");
     return LLVMBuildSelect(cg->builder, ov, clamped, raw, "ssm");
 }
 

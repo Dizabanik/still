@@ -175,6 +175,7 @@ int int_rank(const MirType *t);
 int signed_integer_type(const MirType *t);
 uint32_t lower_comparison(BuildCtx *ctx, MirSubOp cmp, uint32_t lhs, uint32_t rhs, uint32_t line);
 int integer_fits(const MirType *t, __int128 value);
+int integer_fits_u128(const MirType *t, unsigned __int128 mag, int is_neg);
 int is_byte_slice_type(const MirType *t);
 int is_float_type(const MirType *t);
 int is_int_type(const MirType *t);

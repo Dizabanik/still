@@ -602,6 +602,7 @@ void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
     for (uint32_t k = 0; k < acc_cnt; ++k) {
         const InferredCanonAcc *ac = &accs[k];
         if (!bstate[ac->acc_local].valid || !estate[ac->acc_local].valid) continue;
+        if (ac->acc_sort.width > 64u) continue;
         const char *a0 = bv_ext132(arena, entry_state[ac->acc_local].sym, ac->acc_sort);
         const char *ab = bv_ext132(arena, bstate[ac->acc_local].sym, ac->acc_sort);
         const char *ax = bv_ext132(arena, estate[ac->acc_local].sym, ac->acc_sort);
@@ -683,7 +684,7 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
         return NULL;
     const char *lo_s = coerce_sym_bv(arena, canon_lo_val, iv_sort);
     const char *hi_s = coerce_sym_bv(arena, canon_hi_val, iv_sort);
-    if (!lo_s || !hi_s) return NULL;
+    if (!lo_s || !hi_s || iv_sort.width > 64u) return NULL;
     if (lp->step_const == 0 || lp->step_const == INT64_MIN) return NULL;
 
     int asc = (lp->step_const > 0);
@@ -756,7 +757,7 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
         const char *trips = fmt_arena(arena, "(ite %s %s (_ bv0 132))", has_trips, pos_trips);
         for (uint32_t k = 0; k < acc_cnt; ++k) {
             const InferredCanonAcc *ac = &inf_accs[k];
-            if (!hdr_state[ac->acc_local].valid) continue;
+            if (!hdr_state[ac->acc_local].valid || ac->acc_sort.width > 64u) continue;
             const char *a0 = bv_ext132(arena, entry_state[ac->acc_local].sym, ac->acc_sort);
             const char *ab = bv_ext132(arena, hdr_state[ac->acc_local].sym, ac->acc_sort);
             int64_t mn_d = (int64_t)ac->min_w * ac->delta_k;

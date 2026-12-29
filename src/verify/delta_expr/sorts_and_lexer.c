@@ -25,10 +25,12 @@ int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out) {
     case MIR_TY_I16:  width = 16; is_signed = 1; break;
     case MIR_TY_I32:  width = 32; is_signed = 1; break;
     case MIR_TY_I64:  width = 64; is_signed = 1; break;
+    case MIR_TY_I128: width = 128; is_signed = 1; break;
     case MIR_TY_U8:   width = 8;  is_signed = 0; break;
     case MIR_TY_U16:  width = 16; is_signed = 0; break;
     case MIR_TY_U32:  width = 32; is_signed = 0; break;
     case MIR_TY_U64:  width = 64; is_signed = 0; break;
+    case MIR_TY_U128: width = 128; is_signed = 0; break;
     case MIR_TY_CHAR: width = 8; is_signed = 0; break;
     case MIR_TY_F16:
     case MIR_TY_BF16:
@@ -163,6 +165,7 @@ static int dx_eval_const(const DxNode *n, int *is_bool_out, uint64_t *val_out) {
         return 1;
     }
     if (n->kind == DX_INT) {
+        if (n->has_uval_hi) return 0;
         if (is_bool_out) *is_bool_out = 0;
         *val_out = n->uval;
         return 1;
@@ -176,6 +179,7 @@ static int dx_eval_const(const DxNode *n, int *is_bool_out, uint64_t *val_out) {
         int lb = 0; uint64_t lv = 0;
         if (!dx_eval_const(n->lhs, &lb, &lv)) return 0;
         uint32_t w = (n->sort.kind == DX_SORT_BV && n->sort.width) ? n->sort.width : 64u;
+        if (w > 64u) return 0;
         if (n->op == DOP_NOT && lb) {
             if (is_bool_out) *is_bool_out = 1;
             *val_out = lv ? 0ULL : 1ULL;
@@ -215,6 +219,7 @@ static int dx_eval_const(const DxNode *n, int *is_bool_out, uint64_t *val_out) {
         if (cs.kind == DX_SORT_LIT_INT) cs = n->rhs->sort;
         if (cs.kind == DX_SORT_INT) return 0;
         uint32_t w = (cs.kind == DX_SORT_BV && cs.width) ? cs.width : 64u;
+        if (w > 64u) return 0;
         int sgn = (cs.kind == DX_SORT_BV && cs.is_signed);
         uint64_t m = dx_mask_width(w);
         uint64_t ul = lv & m, ur = rv & m;
@@ -400,6 +405,10 @@ static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
                 c->sort = ds;
                 env[in->dst_local] = c;
             } else {
+                if (in->has_int_imm_hi) {
+                    dx_fail(dp, "spec fn 128-bit constant unsupported in unfolding");
+                    return NULL;
+                }
                 DxNode *c = dx_new(dp, DX_INT);
                 uint64_t v = (uint64_t)in->int_imm;
                 if (ds.kind == DX_SORT_BV && ds.width < 64u) v &= dx_mask_width(ds.width);

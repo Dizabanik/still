@@ -676,6 +676,10 @@ static Token lexer_next_inner(Lexer *l) {
 				type = TOK_U32;
 			else if (strcmp(text, "u64") == 0)
 				type = TOK_U64;
+			else if (strcmp(text, "i128") == 0)
+				type = TOK_I128;
+			else if (strcmp(text, "u128") == 0)
+				type = TOK_U128;
 			else if (strcmp(text, "f16") == 0)
 				type = TOK_F16;
 			else if (strcmp(text, "bf16") == 0)

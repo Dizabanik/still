@@ -31,7 +31,7 @@ static void check_borrow_value_type(const MirFunc *fn, const MirType *dst, const
 
 static int sequence_scalar(const MirType *type) {
     return type && (type->kind == MIR_TY_BOOL || type->kind == MIR_TY_CHAR ||
-                    (type->kind >= MIR_TY_I8 && type->kind <= MIR_TY_U64) ||
+                    (type->kind >= MIR_TY_I8 && type->kind <= MIR_TY_U128) ||
                     type->kind == MIR_TY_F32 || type->kind == MIR_TY_F64);
 }
 

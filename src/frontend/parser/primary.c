@@ -46,7 +46,7 @@ ASTNode *parser_primary(Parser *p) {
 		// error only past UINT64_MAX -- `i64 x = 10000000000` must work.
 		// Radix prefixes (0x/0b/0o) are stripped first; embedded '_'
 		// separators are ignored.
-		char digits[80];
+		char digits[160];
 		const char *dtxt = p->cur.text;
 		int base = 10;
 		if (dtxt[0] == '0' && (dtxt[1] == 'x' || dtxt[1] == 'X')) {
@@ -66,26 +66,48 @@ ASTNode *parser_primary(Parser *p) {
 			if (*q != '_')
 				digits[dn++] = *q;
 		digits[dn] = '\0';
-		errno = 0;
-		char *end = NULL;
-		unsigned long long v = strtoull(digits, &end, base);
-		if (errno == ERANGE || *end) {
-			parser_report_error(p, "Integer literal out of range for u64");
+		unsigned __int128 max128 = ~((unsigned __int128)0);
+		unsigned __int128 i128_max = max128 >> 1;
+		unsigned __int128 v = 0;
+		int overflow = (dn == 0);
+		for (size_t di = 0; di < dn; ++di) {
+			unsigned ch = (unsigned char)digits[di];
+			unsigned dig = 99;
+			if (ch >= '0' && ch <= '9') dig = ch - '0';
+			else if (ch >= 'a' && ch <= 'f') dig = 10u + (ch - 'a');
+			else if (ch >= 'A' && ch <= 'F') dig = 10u + (ch - 'A');
+			if (dig >= (unsigned)base) { overflow = 1; break; }
+			if (v > (max128 - dig) / (unsigned)base) { overflow = 1; break; }
+			v = v * (unsigned)base + dig;
+		}
+		n->data.literal.u128_val = v;
+		n->data.literal.is_u128 = 0;
+		if (overflow) {
+			parser_report_error(p, "Integer literal out of range for u128");
 			n->data_type->kind = TYPE_I64;
 			n->data.literal.i64_val = 0;
-		} else if (v <= INT32_MAX) {
+			n->data.literal.u128_val = 0;
+		} else if (v <= (unsigned __int128)INT32_MAX) {
 			n->data_type->kind = TYPE_I32;
 			n->data.literal.i64_val = (long long)v;
-		} else if (v <= UINT32_MAX) {
+		} else if (v <= (unsigned __int128)UINT32_MAX) {
 			n->data_type->kind = TYPE_U32;
 			n->data.literal.i64_val = (long long)v;
-		} else if (v <= (unsigned long long)INT64_MAX) {
+		} else if (v <= (unsigned __int128)INT64_MAX) {
 			n->data_type->kind = TYPE_I64;
 			n->data.literal.i64_val = (long long)v;
-		} else {
+		} else if (v <= (unsigned __int128)UINT64_MAX) {
 			// Fits only in 64 bits unsigned.
 			n->data_type->kind = TYPE_U64;
-			n->data.literal.i64_val = (long long)v;
+			n->data.literal.i64_val = (long long)(uint64_t)v;
+		} else if (v <= i128_max) {
+			n->data_type->kind = TYPE_I128;
+			n->data.literal.i64_val = (long long)(uint64_t)v;
+			n->data.literal.is_u128 = 1;
+		} else {
+			n->data_type->kind = TYPE_U128;
+			n->data.literal.i64_val = (long long)(uint64_t)v;
+			n->data.literal.is_u128 = 1;
 		}
 		n->data.literal.i_val = (int)n->data.literal.i64_val;
 		parser_advance(p);

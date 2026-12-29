@@ -936,10 +936,19 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
 
             case MIR_OP_CONST_INT:
                 if (in->dst_local != MIR_NO_LOCAL) {
-                    LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
-                    if (LLVMGetTypeKind(dt) == LLVMIntegerTypeKind)
-                        LLVMBuildStore(cg->builder, LLVMConstInt(dt, (unsigned long long)in->int_imm, 1), slots[in->dst_local]);
-                    else if (is_llvm_fp(LLVMGetTypeKind(dt)))
+                    const MirType *dmt = fn->locals[in->dst_local].type;
+                    LLVMTypeRef dt = wky_cg_lower_type(cg, dmt);
+                    if (LLVMGetTypeKind(dt) == LLVMIntegerTypeKind) {
+                        LLVMValueRef cv;
+                        if (LLVMGetIntTypeWidth(dt) == 128 && in->has_int_imm_hi) {
+                            uint64_t words[2] = { (uint64_t)in->int_imm, in->int_imm_hi };
+                            cv = LLVMConstIntOfArbitraryPrecision(dt, 2, words);
+                        } else {
+                            cv = LLVMConstInt(dt, (unsigned long long)in->int_imm,
+                                              is_signed_mir_type(dmt));
+                        }
+                        LLVMBuildStore(cg->builder, cv, slots[in->dst_local]);
+                    } else if (is_llvm_fp(LLVMGetTypeKind(dt)))
                         LLVMBuildStore(cg->builder, LLVMConstReal(dt, (double)in->int_imm), slots[in->dst_local]);
                     else if (LLVMGetTypeKind(dt) == LLVMPointerTypeKind && in->int_imm == 0)
                         LLVMBuildStore(cg->builder, LLVMConstNull(dt), slots[in->dst_local]);
@@ -1813,8 +1822,15 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                                 LLVMValueRef trap_cond = div0;
                                 if (sgn && LLVMGetTypeKind(dt) == LLVMIntegerTypeKind) {
                                     unsigned bw = LLVMGetIntTypeWidth(dt);
-                                    uint64_t min_u = (bw >= 64) ? (1ULL << 63) : (1ULL << (bw - 1));
-                                    LLVMValueRef is_min = LLVMBuildICmp(cg->builder, LLVMIntEQ, lhs, LLVMConstInt(dt, min_u, 0), "is_min");
+                                    LLVMValueRef min_v;
+                                    if (bw == 128) {
+                                        uint64_t min_w[2] = { 0ULL, UINT64_C(1) << 63 };
+                                        min_v = LLVMConstIntOfArbitraryPrecision(dt, 2, min_w);
+                                    } else {
+                                        uint64_t min_u = (bw >= 64) ? (1ULL << 63) : (1ULL << (bw - 1));
+                                        min_v = LLVMConstInt(dt, min_u, 0);
+                                    }
+                                    LLVMValueRef is_min = LLVMBuildICmp(cg->builder, LLVMIntEQ, lhs, min_v, "is_min");
                                     LLVMValueRef is_m1 = LLVMBuildICmp(cg->builder, LLVMIntEQ, rhs, LLVMConstAllOnes(dt), "is_m1");
                                     trap_cond = LLVMBuildOr(cg->builder, div0, LLVMBuildAnd(cg->builder, is_min, is_m1, "sdiv_ov"), "div_trap");
                                 }
@@ -1830,8 +1846,49 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                                                           is_div ? "division trap" : "modulo trap",
                                                           "discharged by MIR/SMT contract verification");
                             }
-                            if (is_div) res = sgn ? LLVMBuildSDiv(cg->builder, lhs, rhs, "sdiv") : LLVMBuildUDiv(cg->builder, lhs, rhs, "udiv");
-                            else res = sgn ? LLVMBuildSRem(cg->builder, lhs, rhs, "srem") : LLVMBuildURem(cg->builder, lhs, rhs, "urem");
+                            if (LLVMGetTypeKind(dt) == LLVMIntegerTypeKind &&
+                                LLVMGetIntTypeWidth(dt) == 128 &&
+                                !LLVMIsAConstantInt(rhs)) {
+                                LLVMTypeRef ps[2] = { dt, dt };
+                                LLVMValueRef dfn = LLVMGetNamedFunction(cg->mod, "__wky_udiv128");
+                                if (!dfn) {
+                                    dfn = LLVMAddFunction(cg->mod, "__wky_udiv128",
+                                                          LLVMFunctionType(dt, ps, 2, 0));
+                                    unsigned nw = LLVMGetEnumAttributeKindForName("nounwind", 8);
+                                    unsigned wr = LLVMGetEnumAttributeKindForName("willreturn", 10);
+                                    unsigned mem = LLVMGetEnumAttributeKindForName("memory", 6);
+                                    if (nw) LLVMAddAttributeAtIndex(dfn, LLVMAttributeFunctionIndex,
+                                                                    LLVMCreateEnumAttribute(cg->ctx, nw, 0));
+                                    if (wr) LLVMAddAttributeAtIndex(dfn, LLVMAttributeFunctionIndex,
+                                                                    LLVMCreateEnumAttribute(cg->ctx, wr, 0));
+                                    if (mem) LLVMAddAttributeAtIndex(dfn, LLVMAttributeFunctionIndex,
+                                                                     LLVMCreateEnumAttribute(cg->ctx, mem, 0));
+                                }
+                                if (sgn) {
+                                    LLVMValueRef zero128 = LLVMConstNull(dt);
+                                    LLVMValueRef lneg = LLVMBuildICmp(cg->builder, LLVMIntSLT, lhs, zero128, "lneg");
+                                    LLVMValueRef rneg = LLVMBuildICmp(cg->builder, LLVMIntSLT, rhs, zero128, "rneg");
+                                    LLVMValueRef al = LLVMBuildSelect(cg->builder, lneg, LLVMBuildNeg(cg->builder, lhs, "al"), lhs, "al");
+                                    LLVMValueRef ar = LLVMBuildSelect(cg->builder, rneg, LLVMBuildNeg(cg->builder, rhs, "ar"), rhs, "ar");
+                                    LLVMValueRef uq = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(dfn), dfn,
+                                                                     (LLVMValueRef[]){ al, ar }, 2, "uq128");
+                                    if (is_div) {
+                                        LLVMValueRef qneg = LLVMBuildXor(cg->builder, lneg, rneg, "qneg");
+                                        res = LLVMBuildSelect(cg->builder, qneg, LLVMBuildNeg(cg->builder, uq, "nq"), uq, "sdiv128");
+                                    } else {
+                                        LLVMValueRef urem = LLVMBuildSub(cg->builder, al, LLVMBuildMul(cg->builder, uq, ar, "qdr"), "ur128");
+                                        res = LLVMBuildSelect(cg->builder, lneg, LLVMBuildNeg(cg->builder, urem, "nr"), urem, "srem128");
+                                    }
+                                } else {
+                                    LLVMValueRef uq = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(dfn), dfn,
+                                                                     (LLVMValueRef[]){ lhs, rhs }, 2, "uq128");
+                                    if (is_div) res = uq;
+                                    else res = LLVMBuildSub(cg->builder, lhs, LLVMBuildMul(cg->builder, uq, rhs, "qdr"), "urem128");
+                                }
+                            } else {
+                                if (is_div) res = sgn ? LLVMBuildSDiv(cg->builder, lhs, rhs, "sdiv") : LLVMBuildUDiv(cg->builder, lhs, rhs, "udiv");
+                                else res = sgn ? LLVMBuildSRem(cg->builder, lhs, rhs, "srem") : LLVMBuildURem(cg->builder, lhs, rhs, "urem");
+                            }
                             break;
                         }
                         case MIR_BIN_AND: res = LLVMBuildAnd(cg->builder, lhs, rhs, "and"); break;
@@ -1842,7 +1899,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                             if (!proved_tf && !allow_unchecked && LLVMGetTypeKind(dt) == LLVMIntegerTypeKind) {
                                 unsigned bw = LLVMGetIntTypeWidth(dt);
                                 int64_t cval = 0;
-                                int static_ok = (LLVMIsAConstantInt(rhs) && LLVMConstIntGetZExtValue(rhs) < bw) ||
+                                int static_ok = (bw <= 64 && LLVMIsAConstantInt(rhs) && LLVMConstIntGetZExtValue(rhs) < bw) ||
                                     (in->src2_path.proj_count == 0 &&
                                      mir_local_const_in_block(blk, ii, in->src2_path.root_local, &cval) &&
                                      cval >= 0 && (uint64_t)cval < bw);

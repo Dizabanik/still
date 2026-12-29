@@ -168,7 +168,8 @@ static uint32_t lower_reduction(BuildCtx *ctx, const char *name, ASTNode *first,
         element = type->inner;
     }
     MirType *result = element;
-    if (!strcmp(name, "sum") || !strcmp(name, "dot"))
+    if ((!strcmp(name, "sum") || !strcmp(name, "dot")) &&
+        element->kind != MIR_TY_I128 && element->kind != MIR_TY_U128)
         result = mir_type_prim(ctx->mod, is_float_type(element) ? MIR_TY_F64 : MIR_TY_I64);
     uint32_t dst = new_temp(ctx, result, line);
     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
@@ -841,8 +842,26 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
 
     switch (n->type) {
     case NODE_LITERAL: {
+        int lit_is_u128 = n->data.literal.is_u128;
+        unsigned __int128 lit_u128 = n->data.literal.u128_val;
+        int64_t lit_i64 = (int64_t)n->data.literal.i64_val;
+        int lit_is_neg = 0;
+        unsigned __int128 lit_mag = 0;
+        if (lit_is_u128) {
+            if (signed_integer_type(ty) && (lit_u128 >> 127)) {
+                lit_is_neg = 1;
+                lit_mag = ((unsigned __int128)0) - lit_u128;
+            } else {
+                lit_mag = lit_u128;
+            }
+        } else if (signed_integer_type(ty) && lit_i64 < 0) {
+            lit_is_neg = 1;
+            lit_mag = ((unsigned __int128)0) - (unsigned __int128)(__int128)lit_i64;
+        } else {
+            lit_mag = (unsigned __int128)(uint64_t)lit_i64;
+        }
         if (expected_ty && (expected_ty->kind == MIR_TY_RAW_PTR || expected_ty->kind == MIR_TY_CALLBACK) &&
-            is_int_type(ty) && n->data.literal.i64_val == 0) {
+            is_int_type(ty) && lit_mag == 0) {
             uint32_t dst = new_temp(ctx, expected_ty, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_CONST_NULL, .line = line, .dst_local = dst, .is_static_origin = 1
@@ -853,23 +872,39 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         /* Respect expected integer/float type on integer/float literals for exact width! */
         if (expected_ty &&
             ((is_int_type(expected_ty) && is_int_type(ty) &&
-              integer_fits(expected_ty, literal_integer_value(ty, (int64_t)n->data.literal.i64_val))) ||
+              integer_fits_u128(expected_ty, lit_mag, lit_is_neg)) ||
              (is_float_type(expected_ty) && (is_float_type(ty) || is_int_type(ty))))) {
             lt = expected_ty;
         }
         uint32_t dst = new_temp(ctx, lt, line);
         MirInst in = { .op = MIR_OP_CONST_INT, .line = line, .dst_local = dst,
-                       .int_imm = (int64_t)n->data.literal.i64_val };
+                       .int_imm = lit_is_u128 ? (int64_t)(uint64_t)lit_u128 : lit_i64 };
         if (is_float_type(lt)) {
             in.op = MIR_OP_CONST_FLOAT;
             in.float_imm = (n->data_type &&
                             (n->data_type->kind == TYPE_F16 || n->data_type->kind == TYPE_BF16 ||
                              n->data_type->kind == TYPE_F32 || n->data_type->kind == TYPE_F64))
                                ? n->data.literal.f_val
-                               : (double)n->data.literal.i64_val;
+                               : (lit_is_u128
+                                      ? (lit_is_neg ? -((double)lit_mag) : (double)lit_mag)
+                                      : (signed_integer_type(ty) ? (double)lit_i64 : (double)(uint64_t)lit_i64));
         } else if (lt->kind == MIR_TY_BOOL) {
             in.op = MIR_OP_CONST_BOOL;
-            in.int_imm = n->data.literal.i64_val ? 1 : 0;
+            in.int_imm = (lit_mag != 0) ? 1 : 0;
+        } else if (lt->kind == MIR_TY_I128 || lt->kind == MIR_TY_U128) {
+            if (lit_is_u128) {
+                in.int_imm = (int64_t)(uint64_t)lit_u128;
+                in.int_imm_hi = (uint64_t)(lit_u128 >> 64);
+                in.has_int_imm_hi = 1;
+            } else if (!lit_is_neg && (uint64_t)lit_i64 > (uint64_t)INT64_MAX) {
+                in.int_imm = lit_i64;
+                in.int_imm_hi = 0;
+                in.has_int_imm_hi = 1;
+            } else if (lit_is_neg) {
+                in.int_imm = lit_i64;
+                in.int_imm_hi = UINT64_MAX;
+                in.has_int_imm_hi = 1;
+            }
         }
         mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, in);
         return dst;
@@ -906,7 +941,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 if (g->init_kind == 1) {
                     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                         .op = (g->type && g->type->kind == MIR_TY_BOOL) ? MIR_OP_CONST_BOOL : MIR_OP_CONST_INT,
-                        .line = line, .dst_local = dst, .int_imm = g->init_int
+                        .line = line, .dst_local = dst, .int_imm = g->init_int,
+                        .int_imm_hi = g->init_int_hi, .has_int_imm_hi = g->has_init_int_hi
                     });
                 } else if (g->init_kind == 2) {
                     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
@@ -2991,6 +3027,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             else if (!strcmp(ts, "u32")) dk = MIR_TY_U32;
             else if (!strcmp(ts, "i64")) dk = MIR_TY_I64;
             else if (!strcmp(ts, "u64")) dk = MIR_TY_U64;
+            else if (!strcmp(ts, "i128")) dk = MIR_TY_I128;
+            else if (!strcmp(ts, "u128")) dk = MIR_TY_U128;
             MirType *dt = mir_type_prim(ctx->mod, dk);
             uint32_t src = lower_expr(ctx, n->data.call.args);
             uint32_t dst = new_temp(ctx, dt, line);

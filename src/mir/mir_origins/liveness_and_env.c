@@ -205,8 +205,8 @@ int retains_origins(const MirModule *m, const MirType *type) {
 int is_integer_storage(const MirType *type) {
     if (!type) return 0;
     switch (type->kind) {
-    case MIR_TY_I8: case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64:
-    case MIR_TY_U8: case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64:
+    case MIR_TY_I8: case MIR_TY_I16: case MIR_TY_I32: case MIR_TY_I64: case MIR_TY_I128:
+    case MIR_TY_U8: case MIR_TY_U16: case MIR_TY_U32: case MIR_TY_U64: case MIR_TY_U128:
         return 1;
     default:
         return 0;

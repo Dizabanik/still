@@ -150,12 +150,11 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
         strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", ps, vir_sort_str(arena, mode, w, ib)));
         if (mode == VIR_ARITH_MATH_INT && !ib) {
             if (sgn) {
-                int64_t lo, hi; int_bounds_signed(w, &lo, &hi);
                 strarr_push(&decls, vir_fmt(arena, "(assert (and (<= %s %s) (<= %s %s)))",
-                                            smt_int_lit(arena, lo), ps, ps, smt_int_lit(arena, hi)));
+                                            vir_smt_signed_min(arena, w), ps, ps, vir_smt_signed_max(arena, w)));
             } else {
                 strarr_push(&decls, vir_fmt(arena, "(assert (and (<= 0 %s) (<= %s %s)))",
-                                            ps, ps, smt_uint_lit(arena, int_max_unsigned(w))));
+                                            ps, ps, vir_smt_unsigned_max(arena, w)));
             }
         }
         if (fn->params[pi].mode != MIR_MODE_OUT && fn->params[pi].refinement_name) {
@@ -398,12 +397,11 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                                    : vir_sort_str(arena, mode, w, ib)));
                 if (mode == VIR_ARITH_MATH_INT && !ib && !is_arr) {
                     if (sgn) {
-                        int64_t lo, hi; int_bounds_signed(w, &lo, &hi);
                         strarr_push(&decls, vir_fmt(arena, "(assert (and (<= %s %s) (<= %s %s)))",
-                                                    smt_int_lit(arena, lo), hv, hv, smt_int_lit(arena, hi)));
+                                                    vir_smt_signed_min(arena, w), hv, hv, vir_smt_signed_max(arena, w)));
                     } else {
                         strarr_push(&decls, vir_fmt(arena, "(assert (and (<= 0 %s) (<= %s %s)))",
-                                                    hv, hv, smt_uint_lit(arena, int_max_unsigned(w))));
+                                                    hv, hv, vir_smt_unsigned_max(arena, w)));
                     }
                 }
                 vals[li] = (VirVal){ .sym = hv, .width = w, .is_signed = sgn, .is_bool = ib, .is_float = isf,
@@ -610,7 +608,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 vir_scalar_info(fn->locals[in->dst_local].type, &w, &sgn, &ib);
                 vals[in->dst_local] = (VirVal){
                     .sym = ib ? (in->int_imm ? "true" : "false")
-                              : vir_const_str(arena, mode, in->int_imm, w, sgn),
+                              : vir_const_str_inst(arena, mode, in, w, sgn),
                     .width = w, .is_signed = sgn, .is_bool = ib, .valid = 1
                 };
                 if (fn->locals[in->dst_local].refinement_name) {
@@ -711,14 +709,15 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 int is_chk = (in->op == MIR_OP_CHECKED_BINOP);
 
                 if (mode == VIR_ARITH_MATH_INT) {
-                    int64_t slo = 0, shi = 0; int_bounds_signed(w, &slo, &shi);
-                    uint64_t uhi = int_max_unsigned(w);
+                    const char *slo = vir_smt_signed_min(arena, w);
+                    const char *shi = vir_smt_signed_max(arena, w);
+                    const char *uhi = vir_smt_unsigned_max(arena, w);
                     if (in->sub_op == MIR_BIN_ADD) {
                         expr = vir_fmt(arena, "(+ %s %s)", lv.sym, rv.sym);
                         if (is_chk) {
                             const char *pred = sgn
-                                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", smt_int_lit(arena, slo), expr, expr, smt_int_lit(arena, shi))
-                                : vir_fmt(arena, "(<= %s %s)", expr, smt_uint_lit(arena, uhi));
+                                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", slo, expr, expr, shi)
+                                : vir_fmt(arena, "(<= %s %s)", expr, uhi);
                             add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, in->sub_op, w, sgn,
                                    in->line, in->col, VIR_OB_OVERFLOW, opsig, pc, entry_vals, vals, pred, ob_assume);
                         }
@@ -726,7 +725,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         expr = vir_fmt(arena, "(- %s %s)", lv.sym, rv.sym);
                         if (is_chk) {
                             const char *pred = sgn
-                                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", smt_int_lit(arena, slo), expr, expr, smt_int_lit(arena, shi))
+                                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", slo, expr, expr, shi)
                                 : vir_fmt(arena, "(>= %s 0)", expr);
                             add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, in->sub_op, w, sgn,
                                    in->line, in->col, sgn ? VIR_OB_OVERFLOW : VIR_OB_UNDERFLOW, opsig, pc, entry_vals, vals, pred, ob_assume);
@@ -735,8 +734,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         expr = vir_fmt(arena, "(* %s %s)", lv.sym, rv.sym);
                         if (is_chk) {
                             const char *pred = sgn
-                                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", smt_int_lit(arena, slo), expr, expr, smt_int_lit(arena, shi))
-                                : vir_fmt(arena, "(<= %s %s)", expr, smt_uint_lit(arena, uhi));
+                                ? vir_fmt(arena, "(and (<= %s %s) (<= %s %s))", slo, expr, expr, shi)
+                                : vir_fmt(arena, "(<= %s %s)", expr, uhi);
                             add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, in->sub_op, w, sgn,
                                    in->line, in->col, VIR_OB_OVERFLOW, opsig, pc, entry_vals, vals, pred, ob_assume);
                         }
@@ -794,12 +793,11 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                in->line, in->col, VIR_OB_DIV0, opsig, pc, entry_vals, vals,
                                vir_fmt(arena, "(distinct %s (_ bv0 %u))", rv.sym, w), ob_assume);
                         if (sgn) {
-                            uint64_t sbit = (w == 64) ? (1ULL << 63) : (1ULL << (w - 1));
-                            uint64_t none = (w == 64) ? UINT64_MAX : ((1ULL << w) - 1ULL);
                             add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, in->sub_op, w, sgn,
                                    in->line, in->col, VIR_OB_INT_MIN_DIV, opsig, pc, entry_vals, vals,
-                                   vir_fmt(arena, "(not (and (= %s (_ bv%llu %u)) (= %s (_ bv%llu %u))))",
-                                           lv.sym, (unsigned long long)sbit, w, rv.sym, (unsigned long long)none, w), ob_assume);
+                                   vir_fmt(arena, "(not (and (= %s %s) (= %s %s)))",
+                                           lv.sym, vir_bv_min_signed_str(arena, w),
+                                           rv.sym, vir_bv_all_ones_str(arena, w)), ob_assume);
                         } else if (in->sub_op == MIR_BIN_MOD) {
                             strarr_push(&decls, vir_fmt(arena, "(assert (=> (distinct %s (_ bv0 %u)) (bvult (bvurem %s %s) %s)))",
                                                         rv.sym, w, lv.sym, rv.sym, rv.sym));
@@ -881,12 +879,11 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     if (in->int_imm == MIR_CAST_CHECKED) {
                         const char *pred = NULL;
                         if (dsgn) {
-                            int64_t lo, hi; int_bounds_signed(dw, &lo, &hi);
                             pred = vir_fmt(arena, "(and (<= %s %s) (<= %s %s))",
-                                           smt_int_lit(arena, lo), sv.sym, sv.sym, smt_int_lit(arena, hi));
+                                           vir_smt_signed_min(arena, dw), sv.sym, sv.sym, vir_smt_signed_max(arena, dw));
                         } else {
                             pred = vir_fmt(arena, "(and (<= 0 %s) (<= %s %s))",
-                                           sv.sym, sv.sym, smt_uint_lit(arena, int_max_unsigned(dw)));
+                                           sv.sym, sv.sym, vir_smt_unsigned_max(arena, dw));
                         }
                         add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, in->sub_op, dw, dsgn,
                                in->line, in->col, VIR_OB_CAST_RANGE, opsig, pc, entry_vals, vals, pred, pc_assume);

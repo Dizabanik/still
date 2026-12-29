@@ -19,16 +19,19 @@ controls writes through a borrow.
 
 | Type | Literals and uses |
 | --- | --- |
-| `i8`, `i16`, `i32`, `i64` | Signed integers such as `-42`. `int` is an alias for `i32`. |
-| `u8`, `u16`, `u32`, `u64` | Unsigned integers for bytes, masks and nonnegative quantities |
+| `i8`, `i16`, `i32`, `i64`, `i128` | Signed integers such as `-42`. `int` is an alias for `i32`. `i128` spans `-2^127` through `2^127 - 1`. |
+| `u8`, `u16`, `u32`, `u64`, `u128` | Unsigned integers for bytes, masks and nonnegative quantities. `u128` spans `0` through `2^128 - 1`. |
 | `f16`, `bf16`, `f32`, `f64` | Examples include `1.5f16`, `1.25bf16`, `0.25f32` and `2.5e-2`. Unsuffixed floating-point literals infer `f64`. |
 | `bool` | `true` and `false` |
 | `char` | Character literals such as `'a'`, `'\n'` and `'\0'` |
 | `str` | Address and byte length, as in `"hello"` |
 
 Integer literals support decimal, hexadecimal (`0x`), binary (`0b`), octal
-(`0o`) and digit separators. Use `alias Id = u64;` to give an existing type
-another name. Use `//` for line comments.
+(`0o`) and digit separators up to `u128::MAX` (and `-170141183460469231731687303715884105728`
+for `i128`). Both `i128` and `u128` have size 16 bytes and alignment 16 bytes;
+`atomic<i128>`/`atomic<u128>` and `i128`/`u128` SIMD lanes are not currently
+supported. Use `alias Id = u64;` to give an existing type another name.
+Use `//` for line comments.
 
 ## Overflow and conversion
 

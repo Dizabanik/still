@@ -73,6 +73,7 @@ static int is_cb_direct(const MirType *t, int allow_void) {
     switch (t->kind) {
     case MIR_TY_VOID: return allow_void;
     case MIR_TY_I32: case MIR_TY_U32: case MIR_TY_I64: case MIR_TY_U64:
+    case MIR_TY_I128: case MIR_TY_U128:
     case MIR_TY_F32: case MIR_TY_F64:
     case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK:
         return 1;
@@ -195,6 +196,8 @@ static const char *c_scalar_name(MirTypeKind k, int public_hdr) {
     case MIR_TY_U32:  return public_hdr ? "uint32_t" : "__UINT32_TYPE__";
     case MIR_TY_I64:  return public_hdr ? "int64_t" : "__INT64_TYPE__";
     case MIR_TY_U64:  return public_hdr ? "uint64_t" : "__UINT64_TYPE__";
+    case MIR_TY_I128: return "__int128";
+    case MIR_TY_U128: return "unsigned __int128";
     case MIR_TY_F32:  return "float";
     case MIR_TY_F64:  return "double";
     case MIR_TY_ENUM: return public_hdr ? "int32_t" : "__INT32_TYPE__";

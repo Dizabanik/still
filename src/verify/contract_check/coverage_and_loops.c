@@ -942,11 +942,13 @@ const char *bv_msb(Arena *arena, const char *e, uint32_t w) {
 }
 
 const char *bv_min_signed(Arena *arena, uint32_t w) {
+    if (w == 128u) return arena_strdup(arena, "(_ bv170141183460469231731687303715884105728 128)");
     uint64_t val = (w == 64) ? (1ULL << 63) : (1ULL << (w - 1));
     return fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)val, w);
 }
 
 const char *bv_all_ones(Arena *arena, uint32_t w) {
+    if (w == 128u) return arena_strdup(arena, "(_ bv340282366920938463463374607431768211455 128)");
     uint64_t val = (w == 64) ? UINT64_MAX : ((1ULL << w) - 1ULL);
     return fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)val, w);
 }

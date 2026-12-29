@@ -11,7 +11,8 @@ static int link_embedded_io_runtime(MirCodegen *cg, char *err_buf, size_t err_ca
         for (LLVMValueRef f = LLVMGetFirstFunction(cg->mod); f; f = LLVMGetNextFunction(f)) {
             const char *nm = LLVMGetValueName(f);
             if (nm && (!strncmp(nm, "__wky_print_", 12) || !strncmp(nm, "wky_text_", 9) ||
-                       !strncmp(nm, "__wky_slice_", 12) || !strcmp(nm, "__wky_vec_replace")) &&
+                       !strncmp(nm, "__wky_slice_", 12) || !strcmp(nm, "__wky_vec_replace") ||
+                       !strcmp(nm, "__wky_udiv128")) &&
                 !LLVMCountBasicBlocks(f)) {
                 needed = 1;
                 break;
@@ -287,8 +288,15 @@ static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
         uint64_t al = wky_cg_type_align(cg, g->type);
         if (al > 1) LLVMSetAlignment(gv, (unsigned)al);
         LLVMValueRef init = LLVMConstNull(gt);
-        if (g->init_kind == 1 && LLVMGetTypeKind(gt) == LLVMIntegerTypeKind)
-            init = LLVMConstInt(gt, (unsigned long long)g->init_int, 1);
+        if (g->init_kind == 1 && LLVMGetTypeKind(gt) == LLVMIntegerTypeKind) {
+            if (LLVMGetIntTypeWidth(gt) == 128 && g->has_init_int_hi) {
+                uint64_t words[2] = { (uint64_t)g->init_int, g->init_int_hi };
+                init = LLVMConstIntOfArbitraryPrecision(gt, 2, words);
+            } else {
+                init = LLVMConstInt(gt, (unsigned long long)g->init_int,
+                                    is_signed_mir_type(g->type));
+            }
+        }
         else if (g->init_kind == 2 && is_llvm_fp(LLVMGetTypeKind(gt)))
             init = LLVMConstReal(gt, g->init_float);
         else if (g->init_kind == 3 && LLVMGetTypeKind(gt) == LLVMPointerTypeKind) {
