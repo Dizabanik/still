@@ -76,6 +76,9 @@ a cast doesn't retroactively widen an expression inside its parentheses.
 See [128-bit products](../performance/quotes.md) and [floating-point
 permissions](functions.md#attributes).
 
+Casts are also available [in contracts](../verification/intro.md#casts-in-contracts).
+For example, `ensures result == (u128)x` specifies a widened result.
+
 ## Derived bindings
 
 Why does the second print give a different answer? No one assigned

@@ -16,7 +16,7 @@ happens on an empty vector.
 | [Views](../ownership/views.md) | `read_ref(x)`, `read_view(x)`, `mut_view(x)`, `prefix(s)`, `with (mut x as y)` |
 | [Vectors](../library/collections.md) | `vec_new()`, `vec_with_capacity(n)`, `vec_push(v,x)`, `vec_pop(v)`, `vec_len(v)`, `vec_capacity(v)`, `vec_empty(v)`, `vec_reserve(v,n)`, `vec_try_reserve(v,n)` |
 | [Iteration and reductions](../sequences/reference.md) | `enumerate`, `zip`, `try_zip`, `zip_shortest`, `sum`, `min`, `max`, `dot` |
-| [Outcomes](errors.md) | `some(x)`, `none()`, `ok(x)`, `ok()`, `err(e)`, `try(expr)` |
+| [Outcomes](errors.md) | `some(x)`, `none()`, `ok(x)`, `ok()`, `err(e)`, [`try(expr)` and `expr else (e) { ... }`](propagation.md) |
 | [Layout](../interop/c.md) | `sizeof(T)`, `alignof(T)`, `offsetof(T, field)` |
 | [Numeric](numbers.md) | `checked_add`, `checked_sub` and `checked_mul` trap on overflow. `wrap_` and `sat_` variants wrap and saturate. Saturating aliases include `qadd`, `qsub`, `qmul`. Explicit lossy conversions include `lossy_u8`. |
 

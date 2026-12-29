@@ -80,6 +80,11 @@ fn str label(i32 count) {
 }
 ```
 
+An [`else` block on a result or option](propagation.md#skipping-a-missing-reading)
+can leave the current path with `return`, `break` or `continue`. A
+failure branch that reaches the end of the block is rejected because
+there would be no success value to bind.
+
 ## Scope cleanup
 
 Cleanup at the bottom of a function is easy to skip when an early return

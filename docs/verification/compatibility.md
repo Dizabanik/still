@@ -56,6 +56,43 @@ Review the excluded inputs and result obligations against what the API is
 supposed to do. A passing shape check still leaves the implementation
 proof to do. [Genesis fixtures](../../scripts/test_phase2.py) · [Delta fixtures](../../scripts/test_anti_gaming.py)
 
+## Public enums
+
+A library can break a caller without changing a single function
+signature. Suppose the caller handles both errors in this interface.
+
+```wky
+pub enum ReadError { Empty, Truncated }
+pub fn result<u8, ReadError> first([]u8 bytes) {
+    if (bytes.len == 0) { return err(ReadError.Empty); }
+    return ok(bytes[0]);
+}
+```
+
+Save the original as `base.wky`. In `next.wky` add a third variant,
+`BadChecksum`. Run `still --anchor-base base.wky next.wky`. The
+existing exhaustive matches would miss a case, even if `first` never
+returns the new error.
+
+The comparison starts from the old API. It checks public enums and
+enums exposed through parameters or results of public or `@boundary`
+functions, even when the enum declaration itself omits `pub`. That
+includes errors inside `result`, callback signatures and record fields.
+It rejects removal of an enum, addition, removal or renaming of a
+variant, and changes to a variant's tag, payload count, payload types
+or [`@from` marker](../language/propagation.md). Reordering variants
+can change their implicit tags. A `drop_inputs` clause doesn't authorize
+a change to an enum.
+
+## Effect changes
+
+An anchor comparison can report a wider declared allowance or a wider
+set of effects inferred through calls. For example, a formerly silent
+operation that starts printing can produce a change from `none` to
+`stdout`. Review both the [public bound](../language/effects.md) and
+the implementation. A helper can widen the inferred set without
+changing the caller's signature.
+
 ## Two easy mistakes
 
 * A delta that excludes too **few** inputs hides a break. One that

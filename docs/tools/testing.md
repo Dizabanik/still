@@ -45,5 +45,10 @@ LibTorch. Plain Whisky blocks go through `--check`. HTML comments
 before a block select `run: expected output`, `reject: diagnostic substring`
 or `fragment`. In an output expectation write `\n` between lines.
 
+To exercise the compiler's error and effect checks directly, use
+`ctest --test-dir build-cmake -R '^errors-and-effects$' --output-on-failure`
+in a test-enabled build. The [suite](../../scripts/test_errors_and_effects.py)
+also checks destructor counts and compatibility diagnostics.
+
 Run `python3 scripts/docs_api.py --check` to check signatures and
 `python3 scripts/docs_api.py` to refresh the [declaration index](../api/README.md).

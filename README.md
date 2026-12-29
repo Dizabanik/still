@@ -1,136 +1,156 @@
 # Whisky
 
-Whisky is a native systems language for writing formally verified programs.
-Its compiler, Still, proves function contracts over supported MIR and
-ships with Lean 4 soundness proofs for parts of that verification model.
-Still also has anti-gaming checks for human- and LLM-written code. A patch
-that passes the tests can still be rejected for weakening a public
-guarantee, shrinking the accepted input domain or leaving a proof
-obligation unmet.
+Whisky is a general-purpose systems programming language. Its compiler,
+Still, can mathematically prove at compile time that a function satisfies
+its contract. Still generates native code through LLVM and supports
+[PyTorch](#native-pytorch-support) through LibTorch.
 
-[Read the manual](docs/README.md) · [Install Still](INSTALL.md) · [Choose a safety rule](docs/verification/rules.md)
+Whisky was designed with low-latency systems and machine learning in
+mind. Its contracts can describe the result of a computation, the
+state a function leaves behind on failure, or whether any of the
+functions it calls can allocate memory. Still can also compare two
+versions of a library's interface and detect changes that invalidate
+assumptions made by existing callers.
 
-## Where Whisky fits
+[Install Still](INSTALL.md) · [First program](docs/learn/first-program.md) ·
+[Manual](docs/README.md) · [Safety rules](docs/verification/rules.md) ·
+[Library reference](docs/api/README.md)
 
-A service that decodes binary messages needs to handle untrusted lengths
-and offsets without copying every field. It also needs to keep accepting
-valid messages from older clients as the decoder evolves.
+## Contracts in a large codebase
 
-Whisky tracks which receive buffer backs each decoded view, even when
-the decoder stores those views in a container. A caller cannot recycle
-the buffer while a view is still in use. Contracts can express which
-formats the decoder accepts, what it returns on failure, and how its
-offsets stay within bounds. When Still proves a bounds check redundant,
-it can omit that check on the verified path. LLVM 21 is the trusted
-native backend. [Ownership and views](docs/ownership/intro.md) ·
-[Verification](docs/verification/intro.md)
+Consider an ML platform where training, inference and data preparation
+share a scheduler. A training job needs four GPUs and 64 GiB of RAM.
+The first machine has four GPUs but only 32 GiB free, so the scheduler
+tries a second machine and the job starts there.
 
-Whisky has built-in tensor syntax for PyTorch through an optional LibTorch
-runtime, including shape annotations, indexed tensor equations and
-differentiable kernels. SIMD vectors and masks are language types. The
-standard collections use Abseil for some ordered containers and Kama
-for some hash containers. [Tensors](docs/ml/tensors.md) ·
-[SIMD](docs/performance/simd.md) · [Collections](docs/library/collections.md)
+An integration test that checks whether the job starts would pass even
+if the reservation library had marked all four GPUs on the first machine
+as busy before discovering the shortage of memory.
 
-## A midpoint in whole ticks
-
-A market feed reports unsigned bid and ask prices. Adding them before
-dividing by two can overflow even when the answer fits. For an ordered
-quote we can halve the spread first.
+The scheduler relies on a property of the reservation library. A
+successful reservation deducts exactly the resources requested. A failed
+one leaves the machine's available capacity unchanged.
 
 ```wky
-@noalloc, no_abort, no_blocking, no_syscall
-fn u64 midpoint(u64 bid, u64 ask)
-    requires bid <= ask
-    ensures result >= bid && result <= ask
+pub struct Capacity {
+    u32 gpus;
+    u32 ram_gib;
+}
+
+@boundary, strong_fault_rollback
+pub fn i32 reserve(mut Capacity free, u32 gpus, u32 ram)
+    ok => gpus <= old(free.gpus) && ram <= old(free.ram_gib) &&
+          free.gpus == old(free.gpus) - gpus &&
+          free.ram_gib == old(free.ram_gib) - ram
+    err => gpus > old(free.gpus) || ram > old(free.ram_gib)
 {
-    return bid + (ask - bid) / 2;
-}
-```
-
-The [HFT example](docs/performance/quotes.md) handles crossed quotes at
-the feed boundary. Try changing the formula to `return bid;`. It still
-satisfies the range guarantee. The example shows how to specify the
-rounding rule and [hand prices to another thread](docs/performance/queue.md).
-
-## From SIMD to a tensor projection
-
-This example uses the optional LibTorch runtime. See [setting up Torch](docs/ml/tensors.md)
-and [training and reloading a classifier](docs/ml/training.md).
-
-```wky
-import torch;
-
-default device = cpu, dtype = f32;
-
-fn f32 rms([4]f32 reference) {
-    f32x4 lanes = reference[0..];
-    return sqrt((lanes * lanes).sum() / 4.0f32);
-}
-
-@kernel
-fn f32 gate(f32 x) {
-    return x * sigmoid(x);
-}
-
-pub fn i32 main() {
-    [4]f32 reference = {1.0f32, 2.0f32, 2.0f32, 1.0f32};
-    f32 scale = rms(reference);
-
-    tensor[2, 4] readings = torch.tensor([
-        [0.2, 1.0, -0.5, 0.4],
-        [1.5, 0.3,  0.7, 0.1],
-    ]);
-    tensor[4, 2] weights = torch.tensor([
-        [ 0.5, -0.2],
-        [ 0.1,  0.8],
-        [-0.3,  0.4],
-        [ 0.2,  0.5],
-    ]);
-
-    auto normalized = readings / scale;
-    ein projected[b, k] = normalized[b, f] * weights[f, k];
-    auto scores = gate(projected);
-    println("scores: {scores[0][0].item():.4f}, {scores[0][1].item():.4f}");
+    if (gpus > free.gpus || ram > free.ram_gib) { return err(1); }
+    free.gpus -= gpus;
+    free.ram_gib -= ram;
     return 0;
 }
 ```
 
-## Checking the specification
+Still proves this property for every possible starting capacity and
+request in the function's input types. The proof covers the in-memory
+update, including every error return. The scheduler can therefore try
+the next machine without having to know whether the library checks
+availability up front or rolls back a partial reservation.
 
-Suppose a decoder patch makes the proof easier by excluding an older
-message format. The new implementation may pass its tests and satisfy
-its narrower contract while existing clients still depend on that format.
-An anchor check compares the accepted inputs and guarantees with the
-previous contract. An intentional compatibility break can be described
-as a delta and checked against the actual difference.
+Now suppose a new version of the library requires every job to request
+at least one GPU. The implementation can satisfy that contract perfectly
+while excluding every CPU-only job the data preparation team runs.
 
-Whisky can check implementation boundaries against a separately maintained
-specification. Genesis checks look for supported cases of ambiguous
-results, gaps in the input domain and specifications that admit stubs.
-Strict certificate mode requires independent checking of solver proofs
-where applicable. The release workflow combines proof and policy checks
-with inspection of the emitted object and can tie the results to that
-artifact in a manifest. [Specification checks](docs/verification/compatibility.md#compare-public-specifications) ·
-[Release checks](docs/verification/release.md)
+Whisky's [compatibility check](docs/verification/compatibility.md)
+catches the break by comparing the two contracts, even if the affected
+callers live in another repository. For an intentional change, Still
+can verify that the inputs excluded or guarantees weakened match
+exactly what the maintainers declared. Projects can also keep the
+[specification and implementation in separate packages](docs/tools/projects.md#project-manifests).
 
-## Build and explore
+## Memory and performance
 
-The source build uses LLVM and Clang 21, CMake and Python. See
-[installation](INSTALL.md) for platform setup and release archives.
-Once the toolchain and submodules are available, build Still from the
-repository root.
+Still checks ownership and borrowing in ordinary builds. A parser can
+return [views into a receive buffer](docs/ownership/views.md) without
+copying the payload. Even if the caller stores those views in a
+collection, Still tracks which buffer backs them and rejects an overwrite
+while the views are still in use.
+
+In a [high-frequency trading system](docs/performance/quotes.md), a
+quote handler can require that its entire call path be free of heap
+allocation, blocking operations and system calls. A change to a helper
+or a destructor can then fail the build at the point where it breaks
+that guarantee. The language also supports [SIMD vectors and masks](docs/performance/simd.md),
+[structured parallelism](docs/concurrency/intro.md) and [C and C++ interop](docs/interop/c.md).
+
+## Native PyTorch support
+
+Whisky has language support for tensor shapes, indexed equations and
+differentiable kernels. The optional LibTorch runtime lets a native
+Whisky executable train and run models without a Python interpreter.
+
+```wky
+import torch;
+
+@kernel
+fn f32 swish(f32 x) {
+    return x * sigmoid(x);
+}
+
+pub fn tensor[B, 2] project(tensor[B, 3] input, tensor[3, 2] weights) {
+    ein scores[b, c] = input[b, f] * weights[f, c];
+    return swish(scores);
+}
+```
+
+Here the batch size can vary, while each sample has three input features
+and two output scores. Still checks dimensions it knows at compile time
+and emits checks for dynamic shapes. The scalar definition of `swish`
+also supplies the tensor operation and its backward pass for PyTorch
+autograd.
+
+[Models and kernels](docs/ml/reference.md) · [Training and checkpoints](docs/ml/training.md) ·
+[Exchanging data with Python](docs/ml/training.md#bring-in-a-dataset-from-python)
+
+## Verification and its scope
+
+Still translates a function's contracts into proof obligations over
+[MIR](docs/compiler/mir.md), the compiler's intermediate representation.
+For each obligation it asks Z3 whether a violation is possible under
+the assumptions of the contract.
+A proof can also affect the generated code. For example, Still can
+[omit a bounds check](docs/performance/measurement.md) where it has
+proved the index is in range.
+
+The verifier currently models a [subset of MIR](docs/compiler-and-toolchain/coverage-matrix.md).
+The [verification inventory](docs/verification/review.md#read-the-inventory)
+records which properties were proved for each function and which
+external implementations were trusted. [Strict certificate mode](docs/verification/modes.md)
+requires independent checking of applicable solver proofs.
+
+This repository includes [Lean 4 soundness proofs](lean/WhiskyVir) for
+selected parts of the [Vir verification model](docs/compiler/vir.md).
+The compiler's lowering, LLVM, the linker and runtime libraries including
+LibTorch remain [trusted](docs/compiler/status.md).
+
+## Build from source
+
+Follow the [platform setup](INSTALL.md) for LLVM and Clang 21, CMake,
+Ninja and Python. From a checkout with submodules initialized, run
 
 ```sh
 cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake --parallel
-./build-cmake/still --version
+export PATH="$PWD/build-cmake:$PATH"
+still examples/hello.wky -o hello
+./hello
 ```
 
-- [Language and toolchain documentation](docs/README.md)
-- [`src/mir`](src/mir) and [`src/verify`](src/verify) for MIR analysis, contract checking and release checks
-- [`lean/WhiskyVir`](lean/WhiskyVir) for soundness models and [`lean/WhiskyProof`](lean/WhiskyProof) for reusable lemmas
-- [Test harness](tests/README.md) and [contributing](CONTRIBUTING.md)
+CMake looks for LibTorch by default. The [installation notes](INSTALL.md)
+cover optional dependencies and release builds.
+
+[Compiler source map](docs/compiler/source.md) · [Tests](tests/README.md) ·
+[Benchmarks](bench/README.md) · [Contributing](CONTRIBUTING.md)
 
 Whisky is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE) and
 [the timbr license](third_party/timbr.LICENSE) for attribution.

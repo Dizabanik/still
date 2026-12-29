@@ -41,6 +41,11 @@ the type. Bind as many fields as the active variant declares. Use one arm
 per variant or add `else`. Different enum types have distinct identities
 even when they share variant names.
 
+For error enums, mark a single-field variant with [`@from`](propagation.md)
+to have `try` construct it on failure. Adding a variant can break
+exhaustive matches in client code. An [anchor comparison](../verification/compatibility.md#public-enums)
+can catch this without compiling the clients.
+
 ## Owning variants
 
 An enum can carry an owned buffer as comfortably as an integer, but the

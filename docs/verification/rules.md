@@ -12,6 +12,9 @@ worker waited for a lock? Those are separate questions.
 | Write to two disjoint pieces | `mut` and [`split_at`](../sequences/reference.md#writable-ranges) | Pass the same slot twice |
 | Return or retain a borrow | [`from` or `holds`](../ownership/views.md) | Substitute a local array for the input |
 | Report bad input to the caller | [`option` or `result`](../language/errors.md) | Try a missing field and a malformed one |
+| Convert a helper's error into the public error type | [`@from` or `else (e)`](../language/propagation.md) | Add two conversions for the same source type |
+| Restrict effects throughout a call | [`@effects(...)`](../language/effects.md) | Read a mutable global in a helper |
+| Limit a supplied function | [`Fn` or a bounded callback](../generics/functions.md) | Pass a function that allocates |
 | Rule out a checked trap | [`@no_abort`](../learn/decoder.md#could-we-have-missed-a-bounds-check) | Remove an index guard |
 | Specify an answer | [`requires` and `ensures`](intro.md) | Return a plausible constant |
 | Preserve a record's valid states | [`@inv`](state.md) | Break a field relationship at exit |
@@ -20,6 +23,7 @@ worker waited for a lock? Those are separate questions.
 | Keep the allocator out of a call path | [`@noalloc`](../performance/quotes.md) | Call an allocating helper in cleanup |
 | Handle allocation failure | `@fallible_alloc` and [fallible operations](../library/allocators.md) | Introduce an infallible reserve |
 | Keep pointers from escaping | [`@nocapture`](../interop/c.md#callbacks) | Save the pointer in a global |
+| Avoid waiting with a lock held | [`--check-concurrency`](../concurrency/checks.md#blocking-under-a-lock) | Move a blocking helper inside the critical section |
 | Keep a worker from waiting | [`@no_blocking`](../concurrency/checks.md) | Call a helper that waits on an atomic |
 | Preserve existing callers' guarantees | [`--anchor-base`](compatibility.md) | Strengthen a public precondition |
 
@@ -39,17 +43,16 @@ fn void clear_pair(mut [2]i32 dest) {
 }
 ```
 
-Use `pure fn` to restrict visible effects, `@effects(...)` to declare
-effects such as synchronization, and `@nocapture` to constrain the escape
-of pointer arguments. Review foreign declarations and their implementations
-together when relying on an external effect promise.
-[Review effects and foreign code](review.md#review-effects-and-foreign-code)
+Use [`@effects(...)`](../language/effects.md) if you know the complete
+set of effects a call may have. `@effects(none)` forbids even a private
+heap allocation. An ordinary `pure fn` permits one. Neither establishes
+that arithmetic always fits. A loop without allocation can still wait
+indefinitely.
 
-`@effects(pure)` specifies an empty effect budget. The effect vocabulary
-includes `alloc`, `stdout`, `stderr`, `fs`, `net`, `clock`, `metrics`,
-`ffi`, `sync` and `syscall`. Narrow the set where you know what should be
-allowed. `@noalloc` alone says nothing about integer overflow. An
-allocation-free loop can still wait indefinitely.
+For functions supplied by a caller, choose a [compile-time function or
+bounded callback](../generics/functions.md). Review [foreign declarations](review.md#review-effects-and-foreign-code)
+alongside their native implementations. `@nocapture` constrains pointer
+escape separately.
 
 ## When the input comes from outside
 

@@ -101,7 +101,18 @@ pub fn i32 main() {
 }
 ```
 
+The same width can be stated in a [contract](../verification/intro.md#casts-in-contracts).
+
+```wky
+@no_abort
+pub fn u128 amount(u64 price, u64 size)
+    ensures result == (u128)price * (u128)size
+{
+    return (u128)price * (u128)size;
+}
+```
+
 You can still overflow a running sum of such products. State a bound on
 the accumulated quantity, or handle overflow at each addition.
 
-[Read a quote over UDP](feed.md) · [Hand the result to another thread](queue.md) · [Measure the native build](measurement.md)
+[Pass a function to a replay loop](../generics/functions.md) · [Read a quote over UDP](feed.md) · [Hand the result to another thread](queue.md) · [Measure the native build](measurement.md)

@@ -117,6 +117,9 @@ origins (forbidding mutable borrows). Range copies also accept owning
 dropping overwritten destination elements after the length check (or
 dropping the moved source on `try_copy_from` mismatch).
 
+For an example of a checked loop that writes a slice without changing
+its length, see [writing every byte](../verification/loops.md#writing-every-byte-of-a-slice).
+
 ## Traversing data
 
 `values[1..4 step -1]` walks indices 3, 2 and 1. A stepped range returns

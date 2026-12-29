@@ -9,7 +9,7 @@ entry traps. Decide how to handle invalid public inputs before turning it on.
 
 ## A small release policy
 
-Save the following as `policy.toml` for a module of pure functions.
+Save the following as `policy.toml` for a module with no allowed effects.
 
 ```toml
 owner = "library-team"
@@ -28,6 +28,19 @@ still --release --release-policy policy.toml --emit-mir-obj arithmetic.o \
 certificates, concurrency and object checks. It disables proof cache
 reuse and rejects `--draft` and `--bounds-check=never`. Have the
 [proof tools](modes.md) and a compatible disassembler available.
+
+## Choosing the allowed effects
+
+`allow_effects = ["pure"]` and `allow_effects = ["none"]` both set
+an empty allowance. Even a `pure fn` that allocates scratch storage
+can exceed it. The policy checks transitive effects, including work
+done in helpers. Diagnostics name the effects on both sides.
+
+`io` expands to `fs`, `net`, `stdout` and `stderr`. Include `syscall`,
+`blocking` or `global` separately if the program needs those permissions.
+Use `sync` for synchronization in the policy. The manifest lists
+individual effects, including system calls that a source-level `sync`
+annotation may have allowed implicitly. [Effect names](../language/effects.md#effect-names)
 
 ## Which dependencies do we trust?
 

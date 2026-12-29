@@ -53,7 +53,7 @@ bit tests, particularly when mixing `|` with comparisons.
 | Bit union | `\|` |
 | Conjunction and ranges | `&&`, `..`, `..=`, `..+` |
 | Disjunction | `\|\|` |
-| Choice | `condition ? yes : no` |
+| Choice and unwrapping | `condition ? yes : no`, [`expr else (e) { ... }`](propagation.md#when-the-call-site-matters) |
 
 Binary arithmetic groups to the left. A nested conditional groups to
 the right. Write `lo <= i && i < hi` to test two bounds. In an
@@ -78,7 +78,13 @@ const AREA = comptime square(12);
 The evaluator checks numeric conversions and arithmetic. A `pure fn`
 can update local values and read borrowed inputs. External writes,
 mutable global reads and calls with incompatible effects violate purity.
-A pure function can still depend on the contents of its arguments.
+A pure function can still depend on the contents of its arguments
+and use private heap storage. [Effects and purity](effects.md) explains
+why `@effects(none)` also forbids that allocation.
+
+To pass a function to another function, use a [`Fn` bound](../generics/functions.md)
+for a function known at compile time or a `callback` type for a native
+function pointer.
 
 An `unsafe fn` puts raw-access preconditions on the caller. A function
 that can establish those preconditions itself can confine the operation
@@ -94,6 +100,7 @@ comma-separated list such as `@inline, noalloc, requires(x > 0), nocapture`.
 | --- | --- |
 | `@test`, `@ignore` | Select or skip functions in the `still --test` runner. |
 | `@unsafe` | Declare an unsafe function. |
+| `@effects(...)` | Limit the effects inferred from the body and its callees. See [effect names](effects.md#effect-names). |
 | `@noalloc`, `@nocapture` | Check allocation effects or whether pointer arguments escape. Unknown calls can prevent verification. |
 | `@inline` | Force inlining at eligible direct calls, even at `-O0`. |
 | `@cold` | Mark a function as rarely executed (`cold` + `noinline`) so slow or error paths stay out of hot loops. |

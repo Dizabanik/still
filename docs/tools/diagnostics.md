@@ -26,6 +26,22 @@ Use `--color=never` when capturing text for logs.
 | `E0010` | A consumed owner, possibly moved on another control-flow path |
 | `W0011`, `W0012` | Unreachable statement or unused binding |
 
+## Follow an effect through calls
+
+A helper can change the behavior of a function several calls away.
+The diagnostic names the effects outside the declared bound and shows
+a path to an operation that contributes one of them. For the
+[printing example](../language/effects.md) it leads from `next`
+through `trace` to the printing helper. A diagnostic may show several
+effects but only one path. Check again after addressing it.
+
+`none` means an empty set. `all` often points to an unannotated
+foreign declaration or a callback whose target is unknown. A generic
+function in the trace can appear under its specialized name. Follow the
+source lines to see which [function argument](../generics/functions.md)
+was passed. These checks can appear as MIR errors even if there's no
+`E0009` diagnostic.
+
 ## Read a contract failure
 
 A verifier diagnostic may report a particular input, such as the largest
@@ -62,3 +78,13 @@ If the diagnostic says `unsupported_semantics`, simplify the operation
 or supply a missing invariant. An unknown solver answer or a timeout
 leaves the question open. [Examples with loops](../verification/loops.md)
 show how to inspect facts with `--explain-facts`.
+
+## Integer casts in a solver query
+
+If a postcondition such as `ensures (math_int)result == (math_int)x`
+produces `unknown constant ubv_to_int` or `unknown constant sbv_to_int`,
+inspect the [dumped query](../verification/modes.md#inspect-proof-evidence).
+In this version Still can select `QF_UFBV` for a formula that also
+uses mathematical integers. Z3 rejects the conversion in that logic.
+The proof is unresolved. A solver error gives no counterexample to
+the program's behavior.

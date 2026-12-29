@@ -18,23 +18,27 @@ or [command-line options](tools/commands.md).
   [Returning and storing views](ownership/views.md) · [Access modes and cleanup](ownership/reference.md) ·
   [Fixing borrow errors](ownership/pitfalls.md)
 * **What if the input is bad?** [Typed errors](language/errors.md) ·
+  [Propagating errors with `try`, `@from` and `else`](language/propagation.md) ·
   [Bounds and fallible slices](sequences/reference.md) · [Unsafe operations](interop/unsafe.md)
 * **What should the compiler prove?** [Your first contract](verification/intro.md) ·
   [Choosing a rule](verification/rules.md) · [Mutable state and rollback](verification/state.md) ·
   [Loops, recursion and lemmas](verification/loops.md)
+* **What can this call do?** [Effect bounds](language/effects.md) ·
+  [Blocking under a lock](concurrency/checks.md#blocking-under-a-lock)
 * **What did it prove?** [Proof modes](verification/modes.md) ·
   [Reading the evidence](verification/review.md) · [Limits of the guarantees](compiler/status.md)
 
 ## The language
 
 * [Names, numbers and conversions](language/numbers.md) · [Functions and operators](language/functions.md) ·
-  [Control flow](language/control.md) · [Formatted output](language/printing.md)
+  [Effects and purity](language/effects.md) · [Control flow](language/control.md) · [Formatted output](language/printing.md)
 * [Tuples and destructuring](language/tuples.md) · [Structs and methods](language/records.md) ·
   [Enums, tagged unions and patterns](language/variants.md)
 * [Arrays and slices](sequences/intro.md) · [Range syntax](sequences/reference.md) ·
   [Editing a sequence](sequences/edits.md) · [Iterators](sequences/iterators.md) ·
   [Iterator reference](sequences/iterator-reference.md)
-* [Generics and interfaces](generics/intro.md) · [Compile-time values](generics/values.md)
+* [Generics and interfaces](generics/intro.md) · [Compile-time values](generics/values.md) ·
+  [Function arguments and effect polymorphism](generics/functions.md)
 * [Parallel calls, tasks and cancellation](concurrency/intro.md) · [Channels, locks, atomics and progress](concurrency/checks.md)
 * [SIMD and masks](performance/simd.md) · [Vector operations](performance/vectors.md)
 * [Built-in names](language/builtins.md) · [Attributes](language/attributes.md)

@@ -48,8 +48,10 @@ the implementation meets the resulting specification.
 
 Follow helpers and destructors when reading an effect budget. A
 nonallocating function body can still drop an object whose cleanup
-allocates. For rollback, inspect every fault exit and compare the
-restored fields to the modeled entry state.
+allocates. Check [function arguments](../generics/functions.md) and
+[extern declarations](../language/effects.md#when-still-cannot-see-the-body)
+when following an effect trace. For rollback, inspect every fault exit
+and compare the restored fields to the modeled entry state.
 
 At a C boundary, check the signature, layout, alignment, pointer extent,
 retention and deallocator. A callback context must stay alive until the

@@ -71,6 +71,31 @@ When `m` is unchanged it must decrease `n`. A `@partial` declaration
 allows divergence under applicable policy. Safety and promised results
 on return still matter.
 
+## Writing every byte of a slice
+
+```wky
+@no_abort
+pub fn void clear(mut []u8 buf) {
+    for (i in 0..buf.len) {
+        buf[i] = 0;
+    }
+}
+```
+
+A write changes an element of `buf`. It leaves `buf.len` alone.
+Still uses that distinction to keep the upper bound throughout this
+loop, including when the input is empty. The same proof works with
+`for (i in 0..buf.len step 1)`. The explicit step here is the literal
+`1`. A runtime step introduces other obligations, including ruling
+out zero.
+
+Still can recognize counted loops over a slice, array or stride,
+including supported comparisons between an unsigned index and a
+length. Keeping the length doesn't imply keeping old facts about the
+elements. For a claim about every byte after the loop, see
+[prefix invariants](#helping-inference). For a loop that writes
+sixteen pixels at a time, see [grayscale conversion](../performance/vectors.md#processing-whole-blocks).
+
 ## Naming a fact
 
 ```wky

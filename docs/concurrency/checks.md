@@ -141,6 +141,42 @@ The [`std.concurrent` module](../api/std.concurrent.md) includes ten concurrent 
 10. `concurrent_map_u64` — fixed-capacity 3-state tombstone-aware lock-free
     open-addressing map supporting all `u64` keys
 
+## Blocking under a lock
+
+A function may have permission to block and still be called at the
+wrong time. Suppose the thread that produces a reply needs the lock
+that the waiting thread holds. Neither can finish.
+
+Save this as `wait.wky` and run `still --check-concurrency --check wait.wky`.
+The numbered lock operations make the acquisition order explicit in
+this verifier example.
+
+<!-- reject: while holding lock -->
+```wky
+@effects(blocking, syscall)
+extern "c" fn void wait_for_reply();
+
+fn void flush() {
+    unsafe { wait_for_reply(); }
+}
+
+@effects(sync, blocking, syscall)
+pub fn void publish() {
+    lock_acquire(1);
+    flush();
+    lock_release(1);
+}
+```
+
+The error points at `flush()` and traces the wait to `wait_for_reply`.
+Moving the call below `lock_release(1)` removes the conflict. If the
+call needs shared data, take a snapshot under the lock first.
+
+The checker follows modeled blocking operations across calls,
+including foreign functions declared with `@effects(blocking)`.
+Widening the caller's [effect budget](../language/effects.md) doesn't
+make a wait safe inside a critical section.
+
 ## Verify a synchronization claim
 
 Suppose one function acquires a lock while its caller already holds

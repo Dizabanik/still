@@ -12,7 +12,7 @@ fn void fill(mut u64 slot, u64 value) {
     slot = value;
 }
 
-@effects(sync)
+@effects(sync, blocking, stdout)
 pub fn i32 main() {
     u64 left = 0;
     u64 right = 0;
@@ -27,6 +27,10 @@ pub fn i32 main() {
 
 What stops `println` from running too soon? The closing brace of
 `parallel` joins both calls. The parent can read the two slots afterwards.
+Joining can wait, so the parent needs `blocking` as well as `sync`.
+The print adds `stdout`. [Effect bounds](../language/effects.md) apply
+to the whole function.
+
 Now let the second worker write to `left` as well.
 
 <!-- reject: concurrency -->
@@ -34,7 +38,7 @@ Now let the second worker write to `left` as well.
 @effects(sync)
 fn void fill(mut u64 slot, u64 value) { slot = value; }
 
-@effects(sync)
+@effects(sync, blocking)
 pub fn i32 main() {
     u64 left = 0;
     parallel {

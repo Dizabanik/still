@@ -28,11 +28,18 @@ annotation belongs on the parameter. For help choosing, start with
 | `@deterministic`, `@nondeterministic` | Declare the intended result behavior for specification checks. |
 | `@unique_mod(OkEq)` | Ask Genesis to compare outcomes modulo success equivalence. An observation expression can select what to compare. |
 
+## Error conversion
+
+[`@from`](propagation.md) on a single-field enum variant lets `try(expr)`
+wrap an error of the field's type in that variant. A destination enum
+can have only one such variant per source type.
+
 ## Effects, resources and review
 
 | Spelling | Meaning |
 | --- | --- |
-| `@effects(sync, alloc)` | [Allowed effects](../verification/rules.md) |
+| `@effects(sync, alloc)` | [Upper bound](effects.md) for a function, extern, interface method or [callback type](../generics/functions.md#a-callback-chosen-at-runtime). |
+| `@effects(none)`, `@effects(pure)` | Empty effect budget, including no heap allocation. Ordinary `pure fn` permits private allocation. |
 | `@noalloc`, `@fallible_alloc` | Forbid allocation or require handled allocation failure. |
 | `@abort_on_oom` | Declare a fatal allocation policy. Strict certification rejects it. |
 | `@nocapture`, `@borrow` | Limit pointer escape or mark a call-scoped borrowed parameter. |

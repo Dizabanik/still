@@ -44,8 +44,11 @@ sees. Try changing `21` to `-1`. No multiplication takes place.
 | `result<void, E>` | `ok()` | `err(error)` | Match the success or handle the error |
 
 `try(expr)` evaluates `expr` once. The enclosing function must be able
-to return the corresponding failure. To translate an error into a
-different type, match it where you know both types.
+to return the corresponding failure. For different error types, a
+single [`@from` variant](propagation.md#one-error-type-for-the-caller)
+can wrap the error automatically. Use [`else (e)`](propagation.md#when-the-call-site-matters)
+to add context at the call site, or `else { continue; }` to skip a
+missing value in a loop. Use `match` when both outcomes need work.
 
 A standalone call that returns `result<T, E>` is a compile error. Use
 `_ = save();` when you intend to ignore either outcome.
@@ -53,6 +56,24 @@ A standalone call that returns `result<T, E>` is a compile error. Use
 To return an owner in a result, move it into the payload with
 `ok(move(value))` or `err(move(error))`. The caller can take the payload
 with `match move(outcome)`.
+
+## Does error code zero mean success?
+
+A tagged `result` distinguishes `ok` from `err` by its tag. Even the
+first variant of an error enum, with tag zero, is a valid failure.
+
+```wky
+enum InputError { Empty, TooLong }
+
+@no_abort
+pub fn result<u8, InputError> fail() {
+    return err(InputError.Empty);
+}
+```
+
+The verifier does not require the payload of a tagged result or fault
+to be a nonzero integer. The [integer status convention](../verification/state.md#make-the-two-outcomes-explicit)
+does require a nonzero code in `err(code)` because zero denotes success.
 
 ## Restore state on failure
 

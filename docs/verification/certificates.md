@@ -21,6 +21,11 @@ For a source-level comparison on supported integer functions, use
 
 ## Export and check Lean obligations
 
+For a boundary with `u32 x` and `ensures result == (u128)x`,
+the Lean exporter represents the widened value as
+`BitVec.zeroExtend 128 x`. It uses sign extension for signed source
+bit vectors. See [casts in contracts](intro.md#casts-in-contracts).
+
 Run `still --emit-lean-challenge Challenge.lean spec.wky` to generate
 digest-locked predicates for supported boundaries and functions marked
 `@proof_shard(lean)`. Use `--only-lean-shards` to select just marked

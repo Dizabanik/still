@@ -91,4 +91,38 @@ Now the constant implementation fails. That's a useful way to review
 a contract. Think of one wrong implementation you really want to rule
 out, then try it.
 
+## Casts in contracts
+
+A network sequence number arrives in two 32-bit words. Its value is
+the high word multiplied by 2³² plus the low word. We'd like to
+implement the final addition with a bitwise OR. Do the two agree?
+
+```wky
+@no_abort
+pub fn u64 pack(u32 high, u32 low)
+    ensures result == ((u64)high << 32) + (u64)low
+{
+    return ((u64)high << 32) | (u64)low;
+}
+```
+
+They do. The shift leaves the bottom 32 bits clear, so adding `low`
+cannot carry into the top half. Both the specification and the body
+widen `high` **before** shifting. A shift by 32 on the original `u32`
+would be out of range.
+
+The contract parser recognizes signed and unsigned integers of
+8, 16, 32, 64 and 128 bits, `isize` and `usize` (both modeled as 64 bits),
+`bool` and `math_int`. The bit-vector model extends a signed operand
+with its sign bit and an unsigned operand with zeros. Narrowing selects
+the low bits. In executable code a [checked conversion](../language/numbers.md#overflow-and-conversion)
+can still trap, so establish the range before narrowing. A cast to
+`bool` tests for a nonzero value. In the other direction, false and
+true correspond to zero and one.
+
+**Current limitation.** A cast from a fixed-width integer to `math_int`
+can produce a [solver error](../tools/diagnostics.md#integer-casts-in-a-solver-query)
+even when the formula is true. Fixed-width casts such as `(u64)high`
+above work in the ordinary contract checker.
+
 [Mutable arguments and errors](state.md) · [Loops and lemmas](loops.md) · [Proof modes](modes.md)

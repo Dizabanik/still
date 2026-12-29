@@ -38,13 +38,34 @@ pub fn u8x16 grayscale(u8x16 r, u8x16 g, u8x16 b) {
 }
 ```
 
-For interleaved input, `auto (r, g, b) = unzip3<u8x16>(rgb[3*i..]);`
-reads 48 bytes for 16 pixels. Check that the input covers all 48
-before loading them. The coefficients add
-to 256. Even pure white gives at most 65280 before the shift, which
+The coefficients add to 256. Even pure white gives at most 65280 before the shift, which
 fits in sixteen bits. Shifting by eight gives at most 255. That's why
 `narrow<u8>` is safe here. Use `narrow_sat<u8>` if you really want
 out-of-range values clipped.
+
+## Processing whole blocks
+
+Each iteration consumes 48 bytes of interleaved RGB data and writes
+16 grayscale values. The caller must supply exactly three input bytes
+per output pixel and a whole number of blocks.
+
+```wky
+pub fn void grayscale([]u8 rgb, mut []u8 gray)
+    requires rgb.len == 3 * gray.len && gray.len % 16 == 0
+{
+    for (u64 i = 0; i < gray.len; i += 16) {
+        auto (r, g, b) = unzip3<u8x16>(rgb[3*i..]);
+        u16x16 y = wide(r)*77 + wide(g)*150 + wide(b)*29;
+        gray[i..] = narrow<u8>(y >> 8);
+    }
+}
+```
+
+`i` counts pixels, so the input offset is `3*i`. Still recognizes the
+[counted loop](../verification/loops.md#writing-every-byte-of-a-slice)
+during contract checking. This example declares input requirements.
+It doesn't ask for a proof of the output values. The [SIMD tests](../../scripts/test_simd.py)
+compare them with a scalar calculation and inspect the generated IR.
 
 For a partial final row, handle the remainder separately or use an
 appropriate [masked loop](simd.md). For floating-point reductions

@@ -28,6 +28,25 @@ the caller, including through a reborrow.
 For the user-facing rules see [parameter modes](../ownership/reference.md)
 and [returned and retained views](../ownership/views.md).
 
+## Following an error or function argument
+
+In a [propagating call](../language/propagation.md), look for the
+branch on the result tag, then follow the active payload. A conversion
+through `@from` constructs the outer variant on the error path. For
+an owned payload, lowering can emit `__wky_forget` to prevent the old
+container from dropping the payload a second time. This is an internal
+cleanup operation. Use `move` and `take` in source.
+
+A [`Fn` parameter](../generics/functions.md) disappears from the
+runtime signature of the specialization. Look for a call to the
+concrete function in its body. A `callback` parameter survives as a
+function pointer and carries an optional effect bound.
+
+The [MIR checker version](../../include/still/mir.h) is 33 for these
+rules. It participates in module hashes and proof cache keys. The
+[errors and effects tests](../../scripts/test_errors_and_effects.py)
+cover conversion, cleanup, effect inference and contract checking.
+
 ## What the dump leaves out
 
 The printed MIR precedes solver results and [drop elaboration](../../src/mir/mir_drop.c).

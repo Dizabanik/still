@@ -36,6 +36,12 @@ generated headers. Supported signatures with
 records passed by value use Clang ABI lowering. For a scalar-only import,
 `extern "c" @c_abi fn ...;` requests the same adapter path.
 
+For effect checking, an unannotated foreign declaration can perform
+all effects. If you've checked that `triple` has no tracked effects,
+put `@effects(none)` before its `extern` declaration. This is a trusted
+claim and says nothing about overflow in C. [Foreign effect bounds](../language/effects.md#when-still-cannot-see-the-body)
+matter even inside `unsafe`.
+
 ## Export Whisky to C
 
 In the other direction, `@c_abi` gives a public Whisky function a C
@@ -117,6 +123,12 @@ native coercions. A callback can retain a context pointer, so Still rejects
 passing a pointer backed by a local stack slot through a callback. For
 asynchronous registration, keep context storage alive until the native
 API has stopped invoking the callback.
+
+A parameter such as `@effects(sync) callback<void, i32> on_item`
+accepts a callback whose effects are a subset of `sync`. The bound
+travels with the callback type. It doesn't change its native calling
+convention or authorize retaining a pointer. See [bounded callbacks](../generics/functions.md#a-callback-chosen-at-runtime)
+for forwarding and branch selection.
 
 ## Link C++ through a C ABI
 
