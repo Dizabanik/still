@@ -26,4 +26,12 @@ WkyInterpStatus mir_interp_call(const MirModule *mod,
                                 uint64_t *result_out,
                                 char *err_buf, size_t err_cap);
 
+WkyInterpStatus mir_interp_call_u128(const MirModule *mod,
+                                     const char *func_name,
+                                     const unsigned __int128 *args,
+                                     uint32_t arg_count,
+                                     uint64_t max_steps,
+                                     unsigned __int128 *result_out,
+                                     char *err_buf, size_t err_cap);
+
 #endif

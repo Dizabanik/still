@@ -2314,6 +2314,30 @@ pub fn<I> u64 iter_sum_u64(mut I it) {
 }
 
 @inline
+pub fn<I> i128 iter_sum_i128(mut I it) {
+    i128 acc = 0;
+    while (true) {
+        match it.next() {
+            some(v) => { acc = acc + (i128)v; },
+            none => { break; }
+        }
+    }
+    return acc;
+}
+
+@inline
+pub fn<I> u128 iter_sum_u128(mut I it) {
+    u128 acc = 0;
+    while (true) {
+        match it.next() {
+            some(v) => { acc = acc + (u128)v; },
+            none => { break; }
+        }
+    }
+    return acc;
+}
+
+@inline
 pub fn<I> f64 iter_sum_f64(mut I it) {
     f64 acc = 0.0;
     while (true) {

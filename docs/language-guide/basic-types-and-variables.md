@@ -28,9 +28,11 @@ controls writes through a borrow.
 
 Integer literals support decimal, hexadecimal (`0x`), binary (`0b`), octal
 (`0o`) and digit separators up to `u128::MAX` (and `-170141183460469231731687303715884105728`
-for `i128`). Both `i128` and `u128` have size 16 bytes and alignment 16 bytes;
-`atomic<i128>`/`atomic<u128>` and `i128`/`u128` SIMD lanes are not currently
-supported. Use `alias Id = u64;` to give an existing type another name.
+for `i128`). Both `i128` and `u128` have size 16 bytes and alignment 16 bytes,
+and work with `atomic<i128>`/`atomic<u128>` (requiring `CMPXCHG16B` on x86-64),
+`i128xN`/`u128xN` SIMD lanes, iterator `.sum()`, Lean 4 `BitVec 128` export,
+range optimization, loop-accumulator inference, and counterexample replay.
+Use `alias Id = u64;` to give an existing type another name.
 Use `//` for line comments.
 
 ## Overflow and conversion

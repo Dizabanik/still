@@ -214,7 +214,7 @@ typedef struct {
 typedef struct {
     uint32_t acc_local;
     DxSort acc_sort;
-    int64_t delta_k;
+    __int128 delta_k;
     uint32_t min_w;
     uint32_t max_w;
     int is_exact;

@@ -39,9 +39,14 @@ enum {
 
 typedef struct RangeVal {
     uint8_t kind;
-    i128 lo;
-    i128 hi;
+    uint8_t is_unsigned;
+    u128 lo; /* raw signed bit-pattern cast to i128 when !is_unsigned */
+    u128 hi;
 } RangeVal;
+
+static inline i128 ro_min_i128(void) { return -(((i128)1) << 126) - (((i128)1) << 126); }
+static inline i128 ro_max_i128(void) { return ((((i128)1) << 126) - 1) + (((i128)1) << 126); }
+static inline u128 ro_max_u128(void) { return ~(u128)0; }
 
 typedef enum {
     REL_LT = 0,   /* a < b  (signed) */
@@ -79,81 +84,159 @@ typedef struct Env {
 } Env;
 
 static int int_type_bounds(const MirType *ty, int *is_signed, unsigned *bits,
-                           i128 *tmin, i128 *tmax) {
+                           u128 *tmin, u128 *tmax) {
     if (!ty) return 0;
     switch (ty->kind) {
-    case MIR_TY_BOOL: *is_signed = 0; *bits = 1;  *tmin = 0; *tmax = 1; return 1;
-    case MIR_TY_I8:   *is_signed = 1; *bits = 8;  *tmin = INT8_MIN;  *tmax = INT8_MAX;  return 1;
-    case MIR_TY_I16:  *is_signed = 1; *bits = 16; *tmin = INT16_MIN; *tmax = INT16_MAX; return 1;
-    case MIR_TY_I32:  *is_signed = 1; *bits = 32; *tmin = INT32_MIN; *tmax = INT32_MAX; return 1;
-    case MIR_TY_I64:  *is_signed = 1; *bits = 64; *tmin = INT64_MIN; *tmax = INT64_MAX; return 1;
-    case MIR_TY_U8:   *is_signed = 0; *bits = 8;  *tmin = 0; *tmax = UINT8_MAX;  return 1;
-    case MIR_TY_U16:  *is_signed = 0; *bits = 16; *tmin = 0; *tmax = UINT16_MAX; return 1;
-    case MIR_TY_U32:  *is_signed = 0; *bits = 32; *tmin = 0; *tmax = UINT32_MAX; return 1;
-    case MIR_TY_U64:  *is_signed = 0; *bits = 64; *tmin = 0; *tmax = (i128)(u128)UINT64_MAX; return 1;
+    case MIR_TY_BOOL: *is_signed = 0; *bits = 1;   *tmin = 0; *tmax = 1; return 1;
+    case MIR_TY_I8:   *is_signed = 1; *bits = 8;   *tmin = (u128)(i128)INT8_MIN;  *tmax = (u128)(i128)INT8_MAX;  return 1;
+    case MIR_TY_I16:  *is_signed = 1; *bits = 16;  *tmin = (u128)(i128)INT16_MIN; *tmax = (u128)(i128)INT16_MAX; return 1;
+    case MIR_TY_I32:  *is_signed = 1; *bits = 32;  *tmin = (u128)(i128)INT32_MIN; *tmax = (u128)(i128)INT32_MAX; return 1;
+    case MIR_TY_I64:  *is_signed = 1; *bits = 64;  *tmin = (u128)(i128)INT64_MIN; *tmax = (u128)(i128)INT64_MAX; return 1;
+    case MIR_TY_I128: *is_signed = 1; *bits = 128; *tmin = (u128)ro_min_i128();   *tmax = (u128)ro_max_i128();   return 1;
+    case MIR_TY_U8:   *is_signed = 0; *bits = 8;   *tmin = 0; *tmax = UINT8_MAX;  return 1;
+    case MIR_TY_U16:  *is_signed = 0; *bits = 16;  *tmin = 0; *tmax = UINT16_MAX; return 1;
+    case MIR_TY_U32:  *is_signed = 0; *bits = 32;  *tmin = 0; *tmax = UINT32_MAX; return 1;
+    case MIR_TY_U64:  *is_signed = 0; *bits = 64;  *tmin = 0; *tmax = UINT64_MAX; return 1;
+    case MIR_TY_U128: *is_signed = 0; *bits = 128; *tmin = 0; *tmax = ro_max_u128(); return 1;
     default: return 0;
     }
 }
 
-static RangeVal rv_bot(void) { return (RangeVal){ .kind = RV_BOT, .lo = 0, .hi = 0 }; }
-static RangeVal rv_top(void) { return (RangeVal){ .kind = RV_TOP, .lo = 0, .hi = 0 }; }
-static RangeVal rv_make(i128 lo, i128 hi) {
+static RangeVal rv_bot(void) { return (RangeVal){ .kind = RV_BOT, .is_unsigned = 0, .lo = 0, .hi = 0 }; }
+static RangeVal rv_top(void) { return (RangeVal){ .kind = RV_TOP, .is_unsigned = 0, .lo = 0, .hi = 0 }; }
+static RangeVal rv_make_s(i128 lo, i128 hi) {
     if (lo > hi) return rv_bot();
-    return (RangeVal){ .kind = RV_RANGE, .lo = lo, .hi = hi };
+    return (RangeVal){ .kind = RV_RANGE, .is_unsigned = 0, .lo = (u128)lo, .hi = (u128)hi };
+}
+static RangeVal rv_make_u(u128 lo, u128 hi) {
+    if (lo > hi) return rv_bot();
+    return (RangeVal){ .kind = RV_RANGE, .is_unsigned = 1, .lo = lo, .hi = hi };
+}
+static RangeVal rv_make_t(u128 lo, u128 hi, int is_unsigned) {
+    return is_unsigned ? rv_make_u(lo, hi) : rv_make_s((i128)lo, (i128)hi);
+}
+static RangeVal rv_make(i128 lo, i128 hi) { return rv_make_s(lo, hi); }
+static int rv_ge_zero(RangeVal v) {
+    return v.kind == RV_RANGE && (v.is_unsigned || (i128)v.lo >= 0);
+}
+static int rv_hi_lt_u128(RangeVal v, u128 lim) {
+    if (v.kind != RV_RANGE) return 0;
+    if (v.is_unsigned) return v.hi < lim;
+    return (i128)v.hi < 0 || (u128)(i128)v.hi < lim;
+}
+static int rv_fits_i64_range(RangeVal v) {
+    if (v.kind != RV_RANGE) return 0;
+    if (v.is_unsigned) return v.hi < (u128)INT64_MAX;
+    return (i128)v.lo >= INT64_MIN && (i128)v.hi < INT64_MAX;
+}
+static int rv_strictly_narrower(RangeVal v, u128 tmin, u128 tmax, int sgn) {
+    if (v.kind != RV_RANGE) return 0;
+    if (!sgn) return rv_ge_zero(v) && (v.lo > tmin || (v.is_unsigned ? v.hi < tmax : (u128)(i128)v.hi < tmax));
+    return !v.is_unsigned && ((i128)v.lo > (i128)tmin || (i128)v.hi < (i128)tmax);
 }
 static RangeVal rv_type_top(const MirType *ty) {
-    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
     if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return rv_top();
-    return rv_make(tmin, tmax);
+    return rv_make_t(tmin, tmax, !sgn);
 }
 static int rv_eq(RangeVal a, RangeVal b) {
     if (a.kind != b.kind) return 0;
     if (a.kind != RV_RANGE) return 1;
-    return a.lo == b.lo && a.hi == b.hi;
+    return a.is_unsigned == b.is_unsigned && a.lo == b.lo && a.hi == b.hi;
 }
 static RangeVal rv_join(RangeVal a, RangeVal b) {
     if (a.kind == RV_BOT) return b;
     if (b.kind == RV_BOT) return a;
     if (a.kind == RV_TOP || b.kind == RV_TOP) return rv_top();
-    return rv_make(a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi);
+    if (a.is_unsigned == b.is_unsigned) {
+        if (a.is_unsigned)
+            return rv_make_u(a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi);
+        i128 lo = (i128)a.lo < (i128)b.lo ? (i128)a.lo : (i128)b.lo;
+        i128 hi = (i128)a.hi > (i128)b.hi ? (i128)a.hi : (i128)b.hi;
+        return rv_make_s(lo, hi);
+    }
+    RangeVal u = a.is_unsigned ? a : b;
+    RangeVal s = a.is_unsigned ? b : a;
+    if ((i128)s.lo >= 0) {
+        u128 slo = (u128)(i128)s.lo, shi = (u128)(i128)s.hi;
+        return rv_make_u(u.lo < slo ? u.lo : slo, u.hi > shi ? u.hi : shi);
+    }
+    if (u.hi <= (u128)ro_max_i128()) {
+        i128 ulo = (i128)u.lo, uhi = (i128)u.hi;
+        return rv_make_s((i128)s.lo < ulo ? (i128)s.lo : ulo, (i128)s.hi > uhi ? (i128)s.hi : uhi);
+    }
+    return rv_top();
 }
 static RangeVal rv_meet(RangeVal a, RangeVal b) {
     if (a.kind == RV_TOP) return b;
     if (b.kind == RV_TOP) return a;
     if (a.kind == RV_BOT || b.kind == RV_BOT) return rv_bot();
-    i128 lo = a.lo > b.lo ? a.lo : b.lo;
-    i128 hi = a.hi < b.hi ? a.hi : b.hi;
-    return lo <= hi ? rv_make(lo, hi) : rv_bot();
+    if (a.is_unsigned == b.is_unsigned) {
+        if (a.is_unsigned) {
+            u128 lo = a.lo > b.lo ? a.lo : b.lo;
+            u128 hi = a.hi < b.hi ? a.hi : b.hi;
+            return lo <= hi ? rv_make_u(lo, hi) : rv_bot();
+        }
+        i128 lo = (i128)a.lo > (i128)b.lo ? (i128)a.lo : (i128)b.lo;
+        i128 hi = (i128)a.hi < (i128)b.hi ? (i128)a.hi : (i128)b.hi;
+        return lo <= hi ? rv_make_s(lo, hi) : rv_bot();
+    }
+    RangeVal u = a.is_unsigned ? a : b;
+    RangeVal s = a.is_unsigned ? b : a;
+    if ((i128)s.hi < 0) return rv_bot();
+    u128 slo = (i128)s.lo < 0 ? 0 : (u128)(i128)s.lo;
+    u128 shi = (u128)(i128)s.hi;
+    u128 lo = u.lo > slo ? u.lo : slo;
+    u128 hi = u.hi < shi ? u.hi : shi;
+    return lo <= hi ? rv_make_u(lo, hi) : rv_bot();
 }
 static RangeVal rv_widen(RangeVal old_v, RangeVal new_v, const MirType *ty) {
     if (old_v.kind == RV_BOT) return new_v;
     if (new_v.kind == RV_BOT) return old_v;
     if (old_v.kind == RV_TOP || new_v.kind == RV_TOP) return rv_top();
-    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
     if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return rv_top();
-    i128 lo = (new_v.lo < old_v.lo) ? tmin : old_v.lo;
-    i128 hi = (new_v.hi > old_v.hi) ? tmax : old_v.hi;
-    return rv_make(lo, hi);
+    if (old_v.is_unsigned != new_v.is_unsigned) return rv_make_t(tmin, tmax, !sgn);
+    if (old_v.is_unsigned) {
+        u128 lo = (new_v.lo < old_v.lo) ? (!sgn ? 0 : tmin) : old_v.lo;
+        u128 hi = (new_v.hi > old_v.hi) ? tmax : old_v.hi;
+        return rv_make_u(lo, hi);
+    }
+    i128 lo = ((i128)new_v.lo < (i128)old_v.lo) ? (i128)tmin : (i128)old_v.lo;
+    i128 hi = ((i128)new_v.hi > (i128)old_v.hi) ? (i128)tmax : (i128)old_v.hi;
+    return rv_make_s(lo, hi);
 }
 
-static i128 norm_const(int64_t raw, const MirType *ty) {
-    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
-    if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return (i128)raw;
-    if (sgn) {
-        if (bits == 64) return (i128)raw;
-        int64_t sh = 64 - (int64_t)bits;
-        return (i128)(((int64_t)((uint64_t)raw << sh)) >> sh);
+static RangeVal norm_const_inst(const MirInst *in, const MirType *ty) {
+    int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
+    if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return rv_top();
+    if (in->has_int_imm_hi) {
+        u128 u = (((u128)in->int_imm_hi) << 64) | (u128)(uint64_t)in->int_imm;
+        return sgn ? rv_make_s((i128)u, (i128)u) : rv_make_u(u, u);
     }
-    if (bits == 64) return (i128)(u128)(uint64_t)raw;
+    if (sgn) {
+        if (bits == 128) return rv_make_s((i128)in->int_imm, (i128)in->int_imm);
+        if (bits == 64) return rv_make_s((i128)in->int_imm, (i128)in->int_imm);
+        int64_t sh = 64 - (int64_t)bits;
+        i128 c = (i128)(((int64_t)((uint64_t)in->int_imm << sh)) >> sh);
+        return rv_make_s(c, c);
+    }
+    if (bits >= 64) return rv_make_u((u128)(uint64_t)in->int_imm, (u128)(uint64_t)in->int_imm);
     uint64_t mask = (bits == 1) ? 1ULL : ((1ULL << bits) - 1ULL);
-    return (i128)(u128)((uint64_t)raw & mask);
+    u128 c = (u128)((uint64_t)in->int_imm & mask);
+    return rv_make_u(c, c);
 }
 
 static RangeVal rv_clamp_to_type(RangeVal v, const MirType *ty) {
-    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+    int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
     if (!int_type_bounds(ty, &sgn, &bits, &tmin, &tmax)) return rv_top();
-    if (v.kind != RV_RANGE) return rv_make(tmin, tmax);
-    return rv_meet(v, rv_make(tmin, tmax));
+    RangeVal t = rv_make_t(tmin, tmax, !sgn);
+    if (v.kind != RV_RANGE) return t;
+    RangeVal m = rv_meet(v, t);
+    if (m.kind != RV_RANGE) return m;
+    if (!sgn && !m.is_unsigned) return rv_make_u((u128)(i128)m.lo, (u128)(i128)m.hi);
+    if (sgn && m.is_unsigned) return rv_make_s((i128)m.lo, (i128)m.hi);
+    return m;
 }
 
 static int rel_eq(RelFact x, RelFact y) {
@@ -270,7 +353,7 @@ static int is_struct_int4(const MirModule *mod, const MirType *ty, uint32_t *out
     const MirStruct *sd = mir_find_struct(mod, ty->name);
     if (!sd || sd->field_count == 0 || sd->field_count > 4) return 0;
     for (uint32_t f = 0; f < sd->field_count; ++f) {
-        int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+        int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
         if (!int_type_bounds(sd->fields[f].type, &sgn, &bits, &tmin, &tmax)) return 0;
     }
     if (out_fc) *out_fc = sd->field_count;
@@ -436,7 +519,7 @@ static int path_bounds_proved(const Env *e, const MirFunc *fn, const MirPath *p)
             }
             if (pr->index_expr.kind == MIR_SYM_LOCAL && pr->index_expr.local_id < fn->local_count) {
                 RangeVal iv = e->vals[pr->index_expr.local_id];
-                if (iv.kind == RV_RANGE && iv.lo >= 0 && iv.hi < (i128)len) {
+                if (rv_ge_zero(iv) && rv_hi_lt_u128(iv, (u128)len)) {
                     cur = cur->inner;
                     continue;
                 }
@@ -454,8 +537,8 @@ static int binop_is_trap_free(const Env *e, const MirModule *mod, const MirFunc 
                               const RangeVal (*arr_f_elem)[4], const uint8_t *arr_f_ok,
                               RangeVal *out_rv) {
     const MirType *dty = (in->dst_local < fn->local_count) ? fn->locals[in->dst_local].type : NULL;
-    int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
-    if (!int_type_bounds(dty, &sgn, &bits, &tmin, &tmax)) {
+    int sgn = 0; unsigned bits = 0; u128 tmin_u = 0, tmax_u = 0;
+    if (!int_type_bounds(dty, &sgn, &bits, &tmin_u, &tmax_u)) {
         if (out_rv) *out_rv = rv_top();
         return 0;
     }
@@ -463,157 +546,212 @@ static int binop_is_trap_free(const Env *e, const MirModule *mod, const MirFunc 
     RangeVal rv = eval_path(e, mod, fn, &in->src2_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok);
     lv = rv_clamp_to_type(lv, dty);
     rv = rv_clamp_to_type(rv, dty);
+    RangeVal full = rv_make_t(tmin_u, tmax_u, !sgn);
+    if (lv.kind == RV_BOT || rv.kind == RV_BOT) {
+        if (out_rv) *out_rv = full;
+        return 0;
+    }
 
     if (in->op == MIR_OP_WRAP_BINOP) {
         if (in->sub_op == MIR_BIN_AND) {
-            RangeVal res = rv_make(tmin, tmax);
-            if (rv.kind == RV_RANGE && rv.lo >= 0 && rv.hi >= 0) {
-                i128 hi = rv.hi;
-                if (lv.kind == RV_RANGE && lv.lo >= 0 && lv.hi < hi) hi = lv.hi;
-                res = rv_clamp_to_type(rv_make(0, hi), dty);
-            } else if (lv.kind == RV_RANGE && lv.lo >= 0 && lv.hi >= 0) {
-                res = rv_clamp_to_type(rv_make(0, lv.hi), dty);
+            RangeVal res = full;
+            if (!sgn) {
+                u128 hi = rv.hi < lv.hi ? rv.hi : lv.hi;
+                res = rv_clamp_to_type(rv_make_u(0, hi), dty);
+            } else if ((i128)rv.lo >= 0) {
+                i128 hi = (i128)rv.hi;
+                if ((i128)lv.lo >= 0 && (i128)lv.hi < hi) hi = (i128)lv.hi;
+                res = rv_clamp_to_type(rv_make_s(0, hi), dty);
+            } else if ((i128)lv.lo >= 0) {
+                res = rv_clamp_to_type(rv_make_s(0, (i128)lv.hi), dty);
             }
             if (out_rv) *out_rv = res;
             return 1;
         }
         if (in->sub_op == MIR_BIN_OR || in->sub_op == MIR_BIN_XOR) {
-            RangeVal res = rv_make(tmin, tmax);
-            if (lv.kind == RV_RANGE && rv.kind == RV_RANGE && lv.lo >= 0 && rv.lo >= 0) {
-                u128 mask = next_pow2_mask((u128)lv.hi | (u128)rv.hi);
-                i128 lo = (in->sub_op == MIR_BIN_OR) ? (lv.lo > rv.lo ? lv.lo : rv.lo) : 0;
-                i128 hi = (mask <= (u128)tmax) ? (i128)mask : tmax;
-                res = rv_clamp_to_type(rv_make(lo, hi), dty);
+            RangeVal res = full;
+            if (!sgn) {
+                u128 mask = next_pow2_mask(lv.hi | rv.hi);
+                u128 lo = (in->sub_op == MIR_BIN_OR) ? (lv.lo > rv.lo ? lv.lo : rv.lo) : 0;
+                u128 hi = mask <= tmax_u ? mask : tmax_u;
+                res = rv_clamp_to_type(rv_make_u(lo, hi), dty);
+            } else if ((i128)lv.lo >= 0 && (i128)rv.lo >= 0) {
+                u128 mask = next_pow2_mask((u128)(i128)lv.hi | (u128)(i128)rv.hi);
+                i128 lo = (in->sub_op == MIR_BIN_OR) ? ((i128)lv.lo > (i128)rv.lo ? (i128)lv.lo : (i128)rv.lo) : 0;
+                i128 hi = mask <= (u128)(i128)tmax_u ? (i128)mask : (i128)tmax_u;
+                res = rv_clamp_to_type(rv_make_s(lo, hi), dty);
             }
             if (out_rv) *out_rv = res;
             return 1;
         }
         if (in->sub_op == MIR_BIN_SHL || in->sub_op == MIR_BIN_SHR) {
-            int ok = (rv.kind == RV_RANGE && rv.lo >= 0 && rv.hi < (i128)bits);
+            int ok = rv_ge_zero(rv) && rv_hi_lt_u128(rv, (u128)bits);
             if (out_rv) {
-                if (ok && in->sub_op == MIR_BIN_SHR && lv.kind == RV_RANGE && lv.lo >= 0) {
-                    i128 nlo = (rv.hi < 127) ? (lv.lo >> (unsigned)rv.hi) : 0;
-                    i128 nhi = (rv.lo < 127) ? (lv.hi >> (unsigned)rv.lo) : 0;
-                    *out_rv = rv_clamp_to_type(rv_make(nlo, nhi), dty);
+                if (ok && in->sub_op == MIR_BIN_SHR && rv_ge_zero(lv)) {
+                    unsigned sh_hi = (unsigned)(rv.is_unsigned ? rv.hi : (u128)(i128)rv.hi);
+                    unsigned sh_lo = (unsigned)(rv.is_unsigned ? rv.lo : (u128)(i128)rv.lo);
+                    if (!sgn) {
+                        u128 nlo = (sh_hi < 128u) ? (lv.lo >> sh_hi) : 0;
+                        u128 nhi = (sh_lo < 128u) ? (lv.hi >> sh_lo) : 0;
+                        *out_rv = rv_clamp_to_type(rv_make_u(nlo, nhi), dty);
+                    } else {
+                        i128 nlo = (sh_hi < 127u) ? ((i128)lv.lo >> sh_hi) : 0;
+                        i128 nhi = (sh_lo < 127u) ? ((i128)lv.hi >> sh_lo) : 0;
+                        *out_rv = rv_clamp_to_type(rv_make_s(nlo, nhi), dty);
+                    }
                 } else {
-                    *out_rv = rv_make(tmin, tmax);
+                    *out_rv = full;
                 }
             }
             return ok;
         }
-        if (out_rv) *out_rv = rv_make(tmin, tmax);
+        if (out_rv) *out_rv = full;
         return 1;
     }
 
     /* MIR_OP_CHECKED_BINOP */
     int safe = 0;
-    RangeVal res = rv_make(tmin, tmax);
-    if (in->sub_op == MIR_BIN_ADD) {
-        if (lv.kind == RV_RANGE && rv.kind == RV_RANGE) {
-            i128 lo = lv.lo + rv.lo;
-            i128 hi = lv.hi + rv.hi;
-            if (lo >= tmin && hi <= tmax) {
+    RangeVal res = full;
+    if (!sgn) {
+        u128 alo = lv.lo, ahi = lv.hi, blo = rv.lo, bhi = rv.hi;
+        if (in->sub_op == MIR_BIN_ADD) {
+            u128 rlo = 0, rhi = 0;
+            if (!__builtin_add_overflow(alo, blo, &rlo) &&
+                !__builtin_add_overflow(ahi, bhi, &rhi) && rhi <= tmax_u) {
                 safe = 1;
-                res = rv_make(lo, hi);
-            } else {
-                res = rv_make(lo < tmin ? tmin : lo, hi > tmax ? tmax : hi);
+                res = rv_make_u(rlo, rhi);
             }
-        }
-        if (!safe && sgn && in->src_path.proj_count == 0 && in->src2_path.proj_count == 0 &&
-            lv.kind == RV_RANGE && rv.kind == RV_RANGE && lv.lo >= 0 && rv.lo >= 0) {
-            uint32_t bnd = MIR_NO_LOCAL;
-            if (rel_implies_sum_le(e, in->src_path.root_local, in->src2_path.root_local, &bnd)) {
+        } else if (in->sub_op == MIR_BIN_SUB) {
+            if (alo >= bhi) {
                 safe = 1;
+                res = rv_make_u(alo - bhi, ahi - blo);
+            } else if (in->src_path.proj_count == 0 && in->src2_path.proj_count == 0 &&
+                       rel_implies_le(e, in->src2_path.root_local, in->src_path.root_local, 0)) {
+                safe = 1;
+                res = rv_make_u(0, ahi);
+            }
+        } else if (in->sub_op == MIR_BIN_MUL) {
+            u128 rlo = 0, rhi = 0;
+            if (!__builtin_mul_overflow(alo, blo, &rlo) &&
+                !__builtin_mul_overflow(ahi, bhi, &rhi) && rhi <= tmax_u) {
+                safe = 1;
+                res = rv_make_u(rlo, rhi);
+            }
+        } else if (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD) {
+            if (blo > 0) {
+                safe = 1;
+                if (in->sub_op == MIR_BIN_MOD) res = rv_make_u(0, bhi - 1u);
+                else res = rv_make_u(alo / bhi, ahi / blo);
+            }
+        } else if (in->sub_op == MIR_BIN_AND) {
+            safe = 1;
+            res = rv_clamp_to_type(rv_make_u(0, ahi < bhi ? ahi : bhi), dty);
+        } else if (in->sub_op == MIR_BIN_OR || in->sub_op == MIR_BIN_XOR) {
+            safe = 1;
+            u128 mask = next_pow2_mask(ahi | bhi);
+            u128 lo = (in->sub_op == MIR_BIN_OR) ? (alo > blo ? alo : blo) : 0;
+            u128 hi = mask <= tmax_u ? mask : tmax_u;
+            res = rv_clamp_to_type(rv_make_u(lo, hi), dty);
+        } else {
+            safe = 1;
+        }
+    } else {
+        i128 tmin = (i128)tmin_u, tmax = (i128)tmax_u;
+        i128 alo = (i128)lv.lo, ahi = (i128)lv.hi;
+        i128 blo = (i128)rv.lo, bhi = (i128)rv.hi;
+        if (in->sub_op == MIR_BIN_ADD) {
+            i128 rlo = 0, rhi = 0;
+            if (!__builtin_add_overflow(alo, blo, &rlo) &&
+                !__builtin_add_overflow(ahi, bhi, &rhi) && rlo >= tmin && rhi <= tmax) {
+                safe = 1;
+                res = rv_make_s(rlo, rhi);
+            } else if (in->src_path.proj_count == 0 && in->src2_path.proj_count == 0 &&
+                       alo >= 0 && blo >= 0) {
+                uint32_t bnd = MIR_NO_LOCAL;
+                if (rel_implies_sum_le(e, in->src_path.root_local, in->src2_path.root_local, &bnd)) {
+                    safe = 1;
+                    i128 hi = tmax;
+                    if (bnd < fn->local_count && e->vals[bnd].kind == RV_RANGE &&
+                        !e->vals[bnd].is_unsigned && (i128)e->vals[bnd].hi < hi)
+                        hi = (i128)e->vals[bnd].hi;
+                    i128 sum_lo = 0;
+                    if (__builtin_add_overflow(alo, blo, &sum_lo) || sum_lo > hi) sum_lo = 0;
+                    res = rv_make_s(sum_lo, hi);
+                }
+            }
+        } else if (in->sub_op == MIR_BIN_SUB) {
+            i128 rlo = 0, rhi = 0;
+            if (!__builtin_sub_overflow(alo, bhi, &rlo) &&
+                !__builtin_sub_overflow(ahi, blo, &rhi) && rlo >= tmin && rhi <= tmax) {
+                safe = 1;
+                res = rv_make_s(rlo, rhi);
+            } else if (in->src_path.proj_count == 0 && in->src2_path.proj_count == 0 &&
+                       blo >= 0 && rel_implies_le(e, in->src2_path.root_local, in->src_path.root_local, 1)) {
+                safe = 1;
+                i128 lo = rel_implies_lt(e, in->src2_path.root_local, in->src_path.root_local, 1) ? 1 : 0;
                 i128 hi = tmax;
-                if (bnd < fn->local_count && e->vals[bnd].kind == RV_RANGE && e->vals[bnd].hi < hi)
-                    hi = e->vals[bnd].hi;
-                res = rv_make(lv.lo + rv.lo, hi);
+                i128 dhi = 0;
+                if (!__builtin_sub_overflow(ahi, blo, &dhi) && dhi < hi) hi = dhi;
+                res = rv_make_s(lo, hi);
             }
-        }
-    } else if (in->sub_op == MIR_BIN_SUB) {
-        if (lv.kind == RV_RANGE && rv.kind == RV_RANGE) {
-            i128 lo = lv.lo - rv.hi;
-            i128 hi = lv.hi - rv.lo;
-            if (lo >= tmin && hi <= tmax) {
-                safe = 1;
-                res = rv_make(lo, hi);
-            } else {
-                res = rv_make(lo < tmin ? tmin : lo, hi > tmax ? tmax : hi);
-            }
-        }
-        if (!safe && in->src_path.proj_count == 0 && in->src2_path.proj_count == 0) {
-            uint32_t a = in->src_path.root_local, b = in->src2_path.root_local;
-            if (!sgn && rel_implies_le(e, b, a, 0)) {
-                safe = 1;
-                res = rv_make(0, lv.kind == RV_RANGE ? lv.hi : tmax);
-            } else if (sgn && lv.kind == RV_RANGE && rv.kind == RV_RANGE && rv.lo >= 0 &&
-                       rel_implies_le(e, b, a, 1)) {
-                safe = 1;
-                i128 lo = rel_implies_lt(e, b, a, 1) ? 1 : 0;
-                i128 hi = (lv.hi - rv.lo <= tmax) ? (lv.hi - rv.lo) : tmax;
-                res = rv_make(lo, hi);
-            }
-        }
-    } else if (in->sub_op == MIR_BIN_MUL) {
-        if (lv.kind == RV_RANGE && rv.kind == RV_RANGE) {
-            /* Guard __int128 multiplication overflow via magnitude check (max 2^64 * 2^64 overflows signed i128). */
-            i128 lim = ((i128)1 << 62);
-            i128 al = lv.lo < 0 ? -lv.lo : lv.lo;
-            i128 ah = lv.hi < 0 ? -lv.hi : lv.hi;
-            i128 bl = rv.lo < 0 ? -rv.lo : rv.lo;
-            i128 bh = rv.hi < 0 ? -rv.hi : rv.hi;
-            i128 amax = al > ah ? al : ah;
-            i128 bmax = bl > bh ? bl : bh;
-            if (amax <= lim && bmax <= lim) {
-                i128 p0 = lv.lo * rv.lo;
-                i128 p1 = lv.lo * rv.hi;
-                i128 p2 = lv.hi * rv.lo;
-                i128 p3 = lv.hi * rv.hi;
+        } else if (in->sub_op == MIR_BIN_MUL) {
+            i128 p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+            if (!__builtin_mul_overflow(alo, blo, &p0) && !__builtin_mul_overflow(alo, bhi, &p1) &&
+                !__builtin_mul_overflow(ahi, blo, &p2) && !__builtin_mul_overflow(ahi, bhi, &p3)) {
                 i128 lo = p0, hi = p0;
                 if (p1 < lo) lo = p1; if (p1 > hi) hi = p1;
                 if (p2 < lo) lo = p2; if (p2 > hi) hi = p2;
                 if (p3 < lo) lo = p3; if (p3 > hi) hi = p3;
                 if (lo >= tmin && hi <= tmax) {
                     safe = 1;
-                    res = rv_make(lo, hi);
+                    res = rv_make_s(lo, hi);
                 }
             }
-        }
-    } else if (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD) {
-        if (rv.kind == RV_RANGE) {
-            int nz = (rv.lo > 0 || rv.hi < 0);
-            int no_min_ov = !sgn || !(lv.lo == tmin && rv.lo <= -1 && rv.hi >= -1);
+        } else if (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD) {
+            int nz = (blo > 0 || bhi < 0);
+            int no_min_ov = !(alo == tmin && blo <= -1 && bhi >= -1);
             if (nz && no_min_ov) {
                 safe = 1;
-                if (in->sub_op == MIR_BIN_MOD && rv.lo > 0) {
-                    if (!sgn || lv.lo >= 0) res = rv_make(0, rv.hi - 1);
-                    else res = rv_make(-(rv.hi - 1), rv.hi - 1);
-                } else if (in->sub_op == MIR_BIN_DIV && rv.lo > 0 && lv.lo >= 0) {
-                    res = rv_make(lv.lo / rv.hi, lv.hi / rv.lo);
+                if (in->sub_op == MIR_BIN_MOD && blo > 0) {
+                    i128 m = bhi - 1;
+                    res = rv_make_s(alo >= 0 ? 0 : -m, m);
+                } else if (in->sub_op == MIR_BIN_DIV && blo > 0 && alo >= 0) {
+                    res = rv_make_s(alo / bhi, ahi / blo);
                 }
             }
+        } else if (in->sub_op == MIR_BIN_AND) {
+            safe = 1;
+            if (blo >= 0 && bhi >= 0) {
+                i128 hi = bhi;
+                if (alo >= 0 && ahi < hi) hi = ahi;
+                res = rv_clamp_to_type(rv_make_s(0, hi), dty);
+            }
+        } else if (in->sub_op == MIR_BIN_OR || in->sub_op == MIR_BIN_XOR) {
+            safe = 1;
+            if (alo >= 0 && blo >= 0) {
+                u128 mask = next_pow2_mask((u128)ahi | (u128)bhi);
+                i128 lo = (in->sub_op == MIR_BIN_OR) ? (alo > blo ? alo : blo) : 0;
+                i128 hi = mask <= (u128)tmax ? (i128)mask : tmax;
+                res = rv_clamp_to_type(rv_make_s(lo, hi), dty);
+            }
+        } else {
+            safe = 1;
         }
-    } else if (in->sub_op == MIR_BIN_AND) {
-        safe = 1;
-        if (rv.kind == RV_RANGE && rv.lo >= 0 && rv.hi >= 0) {
-            i128 hi = rv.hi;
-            if (lv.kind == RV_RANGE && lv.lo >= 0 && lv.hi < hi) hi = lv.hi;
-            res = rv_clamp_to_type(rv_make(0, hi), dty);
-        }
-    } else if (in->sub_op == MIR_BIN_OR || in->sub_op == MIR_BIN_XOR) {
-        safe = 1;
-        if (lv.kind == RV_RANGE && rv.kind == RV_RANGE && lv.lo >= 0 && rv.lo >= 0) {
-            u128 mask = next_pow2_mask((u128)lv.hi | (u128)rv.hi);
-            i128 lo = (in->sub_op == MIR_BIN_OR) ? (lv.lo > rv.lo ? lv.lo : rv.lo) : 0;
-            i128 hi = (mask <= (u128)tmax) ? (i128)mask : tmax;
-            res = rv_clamp_to_type(rv_make(lo, hi), dty);
-        }
-    } else {
-        safe = 1;
     }
 
     if (out_rv) *out_rv = res;
     return safe;
+}
+
+static int rv_fits_bounds(RangeVal sv, int dsgn, u128 dmin, u128 dmax) {
+    if (sv.kind != RV_RANGE) return 0;
+    if (!dsgn) {
+        if (!rv_ge_zero(sv)) return 0;
+        u128 hi = sv.is_unsigned ? sv.hi : (u128)(i128)sv.hi;
+        return hi <= dmax;
+    }
+    if (sv.is_unsigned) return sv.hi <= (u128)(i128)dmax;
+    return (i128)sv.lo >= (i128)dmin && (i128)sv.hi <= (i128)dmax;
 }
 
 static int cast_is_trap_free(const Env *e, const MirModule *mod, const MirFunc *fn, const MirInst *in,
@@ -623,23 +761,47 @@ static int cast_is_trap_free(const Env *e, const MirModule *mod, const MirFunc *
     const MirType *dty = (in->dst_local < fn->local_count) ? fn->locals[in->dst_local].type : NULL;
     const MirType *sty = (in->src_path.root_local < fn->local_count) ? fn->locals[in->src_path.root_local].type : NULL;
     int dsgn = 0, ssgn = 0; unsigned db = 0, sb = 0;
-    i128 dmin = 0, dmax = 0, smin = 0, smax = 0;
+    u128 dmin = 0, dmax = 0, smin = 0, smax = 0;
     if (!int_type_bounds(dty, &dsgn, &db, &dmin, &dmax) ||
         !int_type_bounds(sty, &ssgn, &sb, &smin, &smax)) {
         if (out_rv) *out_rv = rv_top();
         return 0;
     }
     RangeVal sv = rv_clamp_to_type(eval_path(e, mod, fn, &in->src_path, arr_elem, arr_ok, arr_f_elem, arr_f_ok), sty);
+    RangeVal dfull = rv_make_t(dmin, dmax, !dsgn);
+    int fits = rv_fits_bounds(sv, dsgn, dmin, dmax);
     if (in->int_imm != MIR_CAST_CHECKED) {
-        if (out_rv) *out_rv = (sv.kind == RV_RANGE && sv.lo >= dmin && sv.hi <= dmax) ? sv : rv_make(dmin, dmax);
+        if (out_rv) *out_rv = fits ? rv_clamp_to_type(sv, dty) : dfull;
         return 1;
     }
-    if (sv.kind == RV_RANGE && sv.lo >= dmin && sv.hi <= dmax) {
-        if (out_rv) *out_rv = sv;
+    if (fits) {
+        if (out_rv) *out_rv = rv_clamp_to_type(sv, dty);
         return 1;
     }
-    if (out_rv) *out_rv = rv_make(dmin, dmax);
+    if (out_rv) *out_rv = dfull;
     return 0;
+}
+
+static RangeVal rv_sub_one_bound(RangeVal v, const MirType *ty) {
+    RangeVal top = rv_type_top(ty);
+    if (v.kind != RV_RANGE) return rv_bot();
+    if (v.is_unsigned) {
+        if (v.hi == 0) return rv_bot();
+        return rv_meet(rv_make_u(0, v.hi - 1u), top);
+    }
+    if ((i128)v.hi == ro_min_i128()) return rv_bot();
+    return rv_meet(rv_make_s(ro_min_i128(), (i128)v.hi - 1), top);
+}
+
+static RangeVal rv_add_one_bound(RangeVal v, const MirType *ty) {
+    RangeVal top = rv_type_top(ty);
+    if (v.kind != RV_RANGE) return rv_bot();
+    if (v.is_unsigned) {
+        if (v.lo == ro_max_u128()) return rv_bot();
+        return rv_meet(rv_make_u(v.lo + 1u, ro_max_u128()), top);
+    }
+    if ((i128)v.lo == ro_max_i128()) return rv_bot();
+    return rv_meet(rv_make_s((i128)v.lo + 1, ro_max_i128()), top);
 }
 
 static void apply_branch_refinement(Env *e, const MirFunc *fn, uint32_t cond_local, int taken) {
@@ -669,20 +831,32 @@ static void apply_branch_refinement(Env *e, const MirFunc *fn, uint32_t cond_loc
     RangeVal av = e->vals[a], bv = e->vals[b];
     if (op == MIR_CMP_LT) {
         rel_add(e, cd.is_signed ? REL_LT : REL_ULT, a, b, 0);
-        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(rv_type_top(fn->locals[a].type).lo, bv.hi - 1));
-        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(av.lo + 1, rv_type_top(fn->locals[b].type).hi));
+        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_sub_one_bound(bv, fn->locals[a].type));
+        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_add_one_bound(av, fn->locals[b].type));
     } else if (op == MIR_CMP_LE) {
         rel_add(e, cd.is_signed ? REL_LE : REL_ULE, a, b, 0);
-        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(rv_type_top(fn->locals[a].type).lo, bv.hi));
-        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(av.lo, rv_type_top(fn->locals[b].type).hi));
+        if (bv.kind == RV_RANGE) {
+            RangeVal ub = bv.is_unsigned ? rv_make_u(0, bv.hi) : rv_make_s(ro_min_i128(), (i128)bv.hi);
+            e->vals[a] = rv_meet(e->vals[a], rv_meet(ub, rv_type_top(fn->locals[a].type)));
+        }
+        if (av.kind == RV_RANGE) {
+            RangeVal lb = av.is_unsigned ? rv_make_u(av.lo, ro_max_u128()) : rv_make_s((i128)av.lo, ro_max_i128());
+            e->vals[b] = rv_meet(e->vals[b], rv_meet(lb, rv_type_top(fn->locals[b].type)));
+        }
     } else if (op == MIR_CMP_GT) {
         rel_add(e, cd.is_signed ? REL_LT : REL_ULT, b, a, 0);
-        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(bv.lo + 1, rv_type_top(fn->locals[a].type).hi));
-        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(rv_type_top(fn->locals[b].type).lo, av.hi - 1));
+        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_add_one_bound(bv, fn->locals[a].type));
+        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_sub_one_bound(av, fn->locals[b].type));
     } else if (op == MIR_CMP_GE) {
         rel_add(e, cd.is_signed ? REL_LE : REL_ULE, b, a, 0);
-        if (bv.kind == RV_RANGE) e->vals[a] = rv_meet(e->vals[a], rv_make(bv.lo, rv_type_top(fn->locals[a].type).hi));
-        if (av.kind == RV_RANGE) e->vals[b] = rv_meet(e->vals[b], rv_make(rv_type_top(fn->locals[b].type).lo, av.hi));
+        if (bv.kind == RV_RANGE) {
+            RangeVal lb = bv.is_unsigned ? rv_make_u(bv.lo, ro_max_u128()) : rv_make_s((i128)bv.lo, ro_max_i128());
+            e->vals[a] = rv_meet(e->vals[a], rv_meet(lb, rv_type_top(fn->locals[a].type)));
+        }
+        if (av.kind == RV_RANGE) {
+            RangeVal ub = av.is_unsigned ? rv_make_u(0, av.hi) : rv_make_s(ro_min_i128(), (i128)av.hi);
+            e->vals[b] = rv_meet(e->vals[b], rv_meet(ub, rv_type_top(fn->locals[b].type)));
+        }
     } else if (op == MIR_CMP_EQ) {
         rel_add(e, REL_EQ, a, b, 0);
         RangeVal m = rv_meet(av, bv);
@@ -736,8 +910,7 @@ static int eval_leaf_call(const MirModule *mod, const MirFunc *caller, const Env
         switch (in->op) {
         case MIR_OP_CONST_INT:
             if (dst < clc) {
-                i128 c = norm_const(in->int_imm, callee->locals[dst].type);
-                vals[dst] = rv_make(c, c);
+                vals[dst] = norm_const_inst(in, callee->locals[dst].type);
             }
             break;
         case MIR_OP_CONST_BOOL:
@@ -794,9 +967,14 @@ static int eval_leaf_call(const MirModule *mod, const MirFunc *caller, const Env
         case MIR_OP_UNOP:
             if (dst < clc && in->has_src_path && in->src_path.proj_count == 0 &&
                 in->src_path.root_local < clc && in->sub_op == MIR_UN_NEG &&
-                vals[in->src_path.root_local].kind == RV_RANGE) {
+                vals[in->src_path.root_local].kind == RV_RANGE &&
+                !vals[in->src_path.root_local].is_unsigned) {
                 RangeVal sv = vals[in->src_path.root_local];
-                vals[dst] = rv_clamp_to_type(rv_make(-sv.hi, -sv.lo), callee->locals[dst].type);
+                i128 slo = (i128)sv.lo, shi = (i128)sv.hi;
+                if (slo > ro_min_i128() && shi > ro_min_i128())
+                    vals[dst] = rv_clamp_to_type(rv_make_s(-shi, -slo), callee->locals[dst].type);
+                else
+                    vals[dst] = rv_type_top(callee->locals[dst].type);
             } else return 0;
             break;
         case MIR_OP_CAST: {
@@ -833,8 +1011,7 @@ static void transfer_inst(Env *e, const MirModule *mod, const MirFunc *fn, MirIn
     case MIR_OP_CONST_INT:
         if (dst < fn->local_count) {
             rel_kill_local(e, dst);
-            i128 c = norm_const(in->int_imm, fn->locals[dst].type);
-            e->vals[dst] = rv_make(c, c);
+            e->vals[dst] = norm_const_inst(in, fn->locals[dst].type);
         }
         break;
     case MIR_OP_CONST_BOOL:
@@ -987,7 +1164,9 @@ static void transfer_inst(Env *e, const MirModule *mod, const MirFunc *fn, MirIn
                 RangeVal old_dl = e->vals[dl];
                 RelFact saved_diff[8];
                 uint32_t saved_dc = 0;
-                if (sv.kind == RV_RANGE && old_dl.kind == RV_RANGE && sv.hi <= old_dl.lo) {
+                if (sv.kind == RV_RANGE && old_dl.kind == RV_RANGE &&
+                    sv.is_unsigned == old_dl.is_unsigned &&
+                    (sv.is_unsigned ? (sv.hi <= old_dl.lo) : ((i128)sv.hi <= (i128)old_dl.lo))) {
                     for (uint32_t i = 0; i < e->rel_count && saved_dc < 8; ++i) {
                         if (e->rels[i].kind == REL_DIFF && e->rels[i].c == dl &&
                             e->rels[i].a != dl && e->rels[i].b != dl)
@@ -1096,8 +1275,7 @@ static void transfer_inst(Env *e, const MirModule *mod, const MirFunc *fn, MirIn
             int add_diff = (in->op == MIR_OP_CHECKED_BINOP && in->sub_op == MIR_BIN_SUB &&
                             a != MIR_NO_LOCAL && b != MIR_NO_LOCAL && a != dst && b != dst &&
                             op_ok && a < fn->local_count && b < fn->local_count &&
-                            e->vals[b].kind == RV_RANGE && e->vals[b].lo >= 0 &&
-                            e->vals[a].kind == RV_RANGE && e->vals[a].lo >= 0);
+                            rv_ge_zero(e->vals[b]) && rv_ge_zero(e->vals[a]));
             rel_kill_local(e, dst);
             e->vals[dst] = out;
             if (add_diff) rel_add(e, REL_DIFF, a, b, dst);
@@ -1112,8 +1290,9 @@ static void transfer_inst(Env *e, const MirModule *mod, const MirFunc *fn, MirIn
             if (in->sub_op == MIR_UN_NOT && sl != MIR_NO_LOCAL && sl != dst) {
                 e->cmps[dst] = (CmpDef){ .valid = 1, .is_not = 1, .inner = sl };
                 e->vals[dst] = rv_make(0, 1);
-            } else if (in->sub_op == MIR_UN_NEG && sv.kind == RV_RANGE) {
-                e->vals[dst] = rv_clamp_to_type(rv_make(-sv.hi, -sv.lo), fn->locals[dst].type);
+            } else if (in->sub_op == MIR_UN_NEG && sv.kind == RV_RANGE && !sv.is_unsigned &&
+                       (i128)sv.lo > ro_min_i128() && (i128)sv.hi > ro_min_i128()) {
+                e->vals[dst] = rv_clamp_to_type(rv_make_s(-(i128)sv.hi, -(i128)sv.lo), fn->locals[dst].type);
             } else {
                 e->vals[dst] = rv_type_top(fn->locals[dst].type);
             }
@@ -1126,7 +1305,7 @@ static void transfer_inst(Env *e, const MirModule *mod, const MirFunc *fn, MirIn
             rel_kill_local(e, dst);
             e->vals[dst] = rv_make(0, 1);
             if (a != MIR_NO_LOCAL && b != MIR_NO_LOCAL && a != dst && b != dst && a < fn->local_count) {
-                int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+                int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
                 if (int_type_bounds(fn->locals[a].type, &sgn, &bits, &tmin, &tmax)) {
                     e->cmps[dst] = (CmpDef){
                         .valid = 1, .sub_op = (uint8_t)in->sub_op,
@@ -1443,7 +1622,7 @@ static void opt_func(const MirModule *mod, MirFunc *fn) {
     for (uint32_t l = 0; l < lc; ++l) {
         const MirType *ty = fn->locals[l].type;
         if (!ty || fn->locals[l].is_global || fn->locals[l].is_param) continue;
-        int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+        int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
         uint32_t fc = 0;
         if (ty->kind == MIR_TY_ARRAY) {
             if (int_type_bounds(ty->inner, &sgn, &bits, &tmin, &tmax)) {
@@ -1660,14 +1839,13 @@ static void opt_func(const MirModule *mod, MirFunc *fn) {
         if (arr_ok[l] && arr_elem[l].kind == RV_BOT) arr_ok[l] = 0;
         if (arr_ok[l] && arr_elem[l].kind == RV_RANGE) {
             const MirType *ety = fn->locals[l].type->inner;
-            int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+            int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
             if (int_type_bounds(ety, &sgn, &bits, &tmin, &tmax) &&
-                arr_elem[l].lo >= INT64_MIN && arr_elem[l].hi < INT64_MAX &&
-                arr_elem[l].lo <= arr_elem[l].hi &&
-                (arr_elem[l].lo > tmin || arr_elem[l].hi < tmax)) {
+                rv_fits_i64_range(arr_elem[l]) &&
+                rv_strictly_narrower(arr_elem[l], tmin, tmax, sgn)) {
                 fn->locals[l].has_opt_elem_range = 1;
-                fn->locals[l].opt_elem_lo = (int64_t)arr_elem[l].lo;
-                fn->locals[l].opt_elem_hi = (int64_t)arr_elem[l].hi;
+                fn->locals[l].opt_elem_lo = arr_elem[l].is_unsigned ? (int64_t)arr_elem[l].lo : (int64_t)(i128)arr_elem[l].lo;
+                fn->locals[l].opt_elem_hi = arr_elem[l].is_unsigned ? (int64_t)arr_elem[l].hi : (int64_t)(i128)arr_elem[l].hi;
             }
         }
         if (arr_f_ok[l]) {
@@ -1675,26 +1853,23 @@ static void opt_func(const MirModule *mod, MirFunc *fn) {
             uint8_t mask = 0;
             for (uint32_t f = 0; sd && f < sd->field_count && f < 4; ++f) {
                 RangeVal fv = arr_f_elem[l][f];
-                int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+                int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
                 if (fv.kind == RV_RANGE && int_type_bounds(sd->fields[f].type, &sgn, &bits, &tmin, &tmax) &&
-                    fv.lo >= INT64_MIN && fv.hi < INT64_MAX && fv.lo <= fv.hi &&
-                    (fv.lo > tmin || fv.hi < tmax)) {
+                    rv_fits_i64_range(fv) && rv_strictly_narrower(fv, tmin, tmax, sgn)) {
                     mask |= (uint8_t)(1u << f);
-                    fn->locals[l].opt_field_lo[f] = (int64_t)fv.lo;
-                    fn->locals[l].opt_field_hi[f] = (int64_t)fv.hi;
+                    fn->locals[l].opt_field_lo[f] = fv.is_unsigned ? (int64_t)fv.lo : (int64_t)(i128)fv.lo;
+                    fn->locals[l].opt_field_hi[f] = fv.is_unsigned ? (int64_t)fv.hi : (int64_t)(i128)fv.hi;
                 }
             }
             fn->locals[l].opt_field_range_mask = mask;
         }
         if (sc_ass_ok[l] && sc_ass[l].kind == RV_RANGE) {
-            int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+            int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
             if (int_type_bounds(fn->locals[l].type, &sgn, &bits, &tmin, &tmax) &&
-                sc_ass[l].lo >= INT64_MIN && sc_ass[l].hi < INT64_MAX &&
-                sc_ass[l].lo <= sc_ass[l].hi &&
-                (sc_ass[l].lo > tmin || sc_ass[l].hi < tmax)) {
+                rv_fits_i64_range(sc_ass[l]) && rv_strictly_narrower(sc_ass[l], tmin, tmax, sgn)) {
                 fn->locals[l].has_opt_elem_range = 1;
-                fn->locals[l].opt_elem_lo = (int64_t)sc_ass[l].lo;
-                fn->locals[l].opt_elem_hi = (int64_t)sc_ass[l].hi;
+                fn->locals[l].opt_elem_lo = sc_ass[l].is_unsigned ? (int64_t)sc_ass[l].lo : (int64_t)(i128)sc_ass[l].lo;
+                fn->locals[l].opt_elem_hi = sc_ass[l].is_unsigned ? (int64_t)sc_ass[l].hi : (int64_t)(i128)sc_ass[l].hi;
             }
         }
         if (sf_ok[l] && fn->locals[l].type && fn->locals[l].type->kind == MIR_TY_STRUCT) {
@@ -1702,13 +1877,12 @@ static void opt_func(const MirModule *mod, MirFunc *fn) {
             uint8_t mask = 0;
             for (uint32_t f = 0; sd && f < sd->field_count && f < 4; ++f) {
                 RangeVal fv = sf_elem[l][f];
-                int sgn = 0; unsigned bits = 0; i128 tmin = 0, tmax = 0;
+                int sgn = 0; unsigned bits = 0; u128 tmin = 0, tmax = 0;
                 if (fv.kind == RV_RANGE && int_type_bounds(sd->fields[f].type, &sgn, &bits, &tmin, &tmax) &&
-                    fv.lo >= INT64_MIN && fv.hi < INT64_MAX && fv.lo <= fv.hi &&
-                    (fv.lo > tmin || fv.hi < tmax)) {
+                    rv_fits_i64_range(fv) && rv_strictly_narrower(fv, tmin, tmax, sgn)) {
                     mask |= (uint8_t)(1u << f);
-                    fn->locals[l].opt_field_lo[f] = (int64_t)fv.lo;
-                    fn->locals[l].opt_field_hi[f] = (int64_t)fv.hi;
+                    fn->locals[l].opt_field_lo[f] = fv.is_unsigned ? (int64_t)fv.lo : (int64_t)(i128)fv.lo;
+                    fn->locals[l].opt_field_hi[f] = fv.is_unsigned ? (int64_t)fv.hi : (int64_t)(i128)fv.hi;
                 }
             }
             fn->locals[l].opt_field_range_mask = mask;

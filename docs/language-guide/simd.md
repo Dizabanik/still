@@ -26,7 +26,10 @@ pub fn i32 main() {
 }
 ```
 
-The reduction prints `20`. A scalar initializer broadcasts to all lanes
+The reduction prints `20`. Vector types cover `i8`, `u8`, `i16`, `u16`,
+`i32`, `u32`, `i64`, `u64`, `i128`, `u128`, `f32`, and `f64` (including
+`i128x2`/`u128x2` and `i128xN`/`u128xN`, plus `wide()` from `i64`/`u64` lanes).
+A scalar initializer broadcasts to all lanes
 and a range can initialize a vector of indices. For integer lanes,
 ordinary checked operations can trap on overflow. Saturation (`+|`)
 is useful for quantities like pixel intensity. Wrapping (`+%`) is

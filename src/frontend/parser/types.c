@@ -34,6 +34,8 @@ int parser_parse_simd_type_name(const char *name, TypeKind *elem_out, long *lane
 	else if (!strncmp(name, "u32x", 4)) { ek = TYPE_U32; rest = name + 4; }
 	else if (!strncmp(name, "i64x", 4)) { ek = TYPE_I64; rest = name + 4; }
 	else if (!strncmp(name, "u64x", 4)) { ek = TYPE_U64; rest = name + 4; }
+	else if (!strncmp(name, "i128x", 5)) { ek = TYPE_I128; rest = name + 5; }
+	else if (!strncmp(name, "u128x", 5)) { ek = TYPE_U128; rest = name + 5; }
 	else if (!strncmp(name, "f32x", 4)) { ek = TYPE_F32; rest = name + 4; }
 	else if (!strncmp(name, "f64x", 4)) { ek = TYPE_F64; rest = name + 4; }
 	else return 0;
@@ -67,7 +69,7 @@ Type *parser_simd_make_type(Parser *p, TypeKind elem, long lanes, int is_native,
 	Type *et = arena_alloc(p->arena, sizeof(Type));
 	et->kind = elem;
 	et->is_signed = (elem == TYPE_I8 || elem == TYPE_I16 || elem == TYPE_I32 ||
-	                 elem == TYPE_I64 || elem == TYPE_F32 || elem == TYPE_F64);
+	                 elem == TYPE_I64 || elem == TYPE_I128 || elem == TYPE_F32 || elem == TYPE_F64);
 	t->kind = TYPE_SIMD;
 	t->inner = et;
 	t->array_len = lanes;

@@ -58,31 +58,52 @@ static void simd_check_slice_bounds(MirCodegen *cg, LLVMValueRef ll_fn,
     emit_trap_if(cg, ll_fn, oob);
 }
 
-static LLVMValueRef simd_clamp_vec(MirCodegen *cg, LLVMValueRef v, int is_signed,
-                                   int64_t lo, uint64_t hi, int is_unsigned_hi) {
+static LLVMValueRef simd_const_u128(LLVMTypeRef et, unsigned __int128 v, int is_signed) {
+    unsigned bw = LLVMGetIntTypeWidth(et);
+    if (bw > 64u) {
+        uint64_t words[2] = { (uint64_t)v, (uint64_t)(v >> 64) };
+        return LLVMConstIntOfArbitraryPrecision(et, 2, words);
+    }
+    return LLVMConstInt(et, (uint64_t)v, is_signed);
+}
+
+static LLVMValueRef simd_clamp_vec(MirCodegen *cg, LLVMValueRef v, int src_signed,
+                                   unsigned __int128 lo_bits, unsigned __int128 hi_bits,
+                                   int dst_signed) {
     LLVMTypeRef vt = LLVMTypeOf(v);
     LLVMTypeRef et = LLVMGetElementType(vt);
     unsigned lanes = LLVMGetVectorSize(vt);
-    LLVMValueRef lo_s = LLVMConstInt(et, (uint64_t)lo, is_signed);
-    LLVMValueRef hi_s = LLVMConstInt(et, is_unsigned_hi ? hi : (uint64_t)hi, is_signed);
+    LLVMValueRef cur = v;
+    if (!src_signed && dst_signed) {
+        /* Unsigned source is always >= 0, so only clamp upper bound against hi_bits. */
+        LLVMValueRef hi_v = simd_splat_ll(cg, simd_const_u128(et, hi_bits, 0), lanes);
+        LLVMValueRef gt = LLVMBuildICmp(cg->builder, LLVMIntUGT, cur, hi_v, "cgt");
+        return LLVMBuildSelect(cg->builder, gt, hi_v, cur, "clamp");
+    }
+    LLVMValueRef lo_s = simd_const_u128(et, lo_bits, src_signed);
+    LLVMValueRef hi_s = simd_const_u128(et, hi_bits, src_signed);
     LLVMValueRef lo_v = simd_splat_ll(cg, lo_s, lanes);
     LLVMValueRef hi_v = simd_splat_ll(cg, hi_s, lanes);
-    LLVMValueRef lt = LLVMBuildICmp(cg->builder, is_signed ? LLVMIntSLT : LLVMIntULT, v, lo_v, "clt");
-    LLVMValueRef c1 = LLVMBuildSelect(cg->builder, lt, lo_v, v, "cmin");
-    LLVMValueRef gt = LLVMBuildICmp(cg->builder, is_signed ? LLVMIntSGT : LLVMIntUGT, c1, hi_v, "cgt");
+    LLVMValueRef lt = LLVMBuildICmp(cg->builder, src_signed ? LLVMIntSLT : LLVMIntULT, cur, lo_v, "clt");
+    LLVMValueRef c1 = LLVMBuildSelect(cg->builder, lt, lo_v, cur, "cmin");
+    LLVMValueRef gt = LLVMBuildICmp(cg->builder, src_signed ? LLVMIntSGT : LLVMIntUGT, c1, hi_v, "cgt");
     return LLVMBuildSelect(cg->builder, gt, hi_v, c1, "clamp");
 }
 
-static void simd_type_minmax(const MirType *t, int64_t *lo_out, uint64_t *hi_out, int *is_signed_out) {
+static void simd_type_minmax(const MirType *t, unsigned __int128 *lo_out,
+                             unsigned __int128 *hi_out, int *is_signed_out) {
     switch (t->kind) {
-    case MIR_TY_U8:  *lo_out = 0; *hi_out = 255ULL; *is_signed_out = 0; break;
-    case MIR_TY_I8:  *lo_out = -128; *hi_out = 127ULL; *is_signed_out = 1; break;
-    case MIR_TY_U16: *lo_out = 0; *hi_out = 65535ULL; *is_signed_out = 0; break;
-    case MIR_TY_I16: *lo_out = -32768; *hi_out = 32767ULL; *is_signed_out = 1; break;
-    case MIR_TY_U32: *lo_out = 0; *hi_out = 4294967295ULL; *is_signed_out = 0; break;
-    case MIR_TY_I32: *lo_out = -2147483648LL; *hi_out = 2147483647ULL; *is_signed_out = 1; break;
-    case MIR_TY_U64: *lo_out = 0; *hi_out = 0xFFFFFFFFFFFFFFFFULL; *is_signed_out = 0; break;
-    default:         *lo_out = INT64_MIN; *hi_out = (uint64_t)INT64_MAX; *is_signed_out = 1; break;
+    case MIR_TY_U8:   *lo_out = 0; *hi_out = 255ULL; *is_signed_out = 0; break;
+    case MIR_TY_I8:   *lo_out = (unsigned __int128)(__int128)-128; *hi_out = 127ULL; *is_signed_out = 1; break;
+    case MIR_TY_U16:  *lo_out = 0; *hi_out = 65535ULL; *is_signed_out = 0; break;
+    case MIR_TY_I16:  *lo_out = (unsigned __int128)(__int128)-32768; *hi_out = 32767ULL; *is_signed_out = 1; break;
+    case MIR_TY_U32:  *lo_out = 0; *hi_out = 4294967295ULL; *is_signed_out = 0; break;
+    case MIR_TY_I32:  *lo_out = (unsigned __int128)(__int128)-2147483648LL; *hi_out = 2147483647ULL; *is_signed_out = 1; break;
+    case MIR_TY_U64:  *lo_out = 0; *hi_out = 0xFFFFFFFFFFFFFFFFULL; *is_signed_out = 0; break;
+    case MIR_TY_I64:  *lo_out = (unsigned __int128)(__int128)INT64_MIN; *hi_out = (unsigned __int128)INT64_MAX; *is_signed_out = 1; break;
+    case MIR_TY_U128: *lo_out = 0; *hi_out = ~(unsigned __int128)0; *is_signed_out = 0; break;
+    case MIR_TY_I128: *lo_out = ((unsigned __int128)1) << 127; *hi_out = (((unsigned __int128)1) << 127) - 1; *is_signed_out = 1; break;
+    default:          *lo_out = (unsigned __int128)(__int128)INT64_MIN; *hi_out = (unsigned __int128)INT64_MAX; *is_signed_out = 1; break;
     }
 }
 
@@ -137,7 +158,19 @@ static LLVMValueRef simd_emit_binop(MirCodegen *cg, LLVMValueRef ll_fn, const Mi
                                  : LLVMBuildZExt(cg->builder, r, wide_vt, "smr");
         LLVMValueRef pw = LLVMBuildMul(cg->builder, lw, rw, "smp");
         LLVMValueRef lo_s, hi_s;
-        if (is_sgn) {
+        if (bw == 128) {
+            if (is_sgn) {
+                uint64_t lo_w[4] = { 0ULL, 0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL };
+                uint64_t hi_w[4] = { 0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL, 0ULL, 0ULL };
+                lo_s = LLVMConstIntOfArbitraryPrecision(wide_et, 4, lo_w);
+                hi_s = LLVMConstIntOfArbitraryPrecision(wide_et, 4, hi_w);
+            } else {
+                uint64_t lo_w[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+                uint64_t hi_w[4] = { 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0ULL, 0ULL };
+                lo_s = LLVMConstIntOfArbitraryPrecision(wide_et, 4, lo_w);
+                hi_s = LLVMConstIntOfArbitraryPrecision(wide_et, 4, hi_w);
+            }
+        } else if (is_sgn) {
             __int128 lo = -(((__int128)1) << (bw - 1u));
             __int128 hi = (((__int128)1) << (bw - 1u)) - 1;
             uint64_t lo_w[2] = { (uint64_t)lo, (uint64_t)(lo >> 64) };
@@ -215,10 +248,17 @@ static LLVMValueRef simd_emit_binop(MirCodegen *cg, LLVMValueRef ll_fn, const Mi
             LLVMValueRef zv = LLVMConstNull(vt);
             LLVMValueRef dz = LLVMBuildICmp(cg->builder, LLVMIntEQ, r, zv, "vdz");
             if (is_sgn) {
-                unsigned bw = LLVMGetIntTypeWidth(LLVMGetElementType(vt));
-                uint64_t min_u = 1ULL << (bw - 1u);
-                LLVMValueRef minv = simd_splat_ll(cg, LLVMConstInt(LLVMGetElementType(vt), min_u, 1), lanes);
-                LLVMValueRef neg1 = simd_splat_ll(cg, LLVMConstInt(LLVMGetElementType(vt), (uint64_t)-1, 1), lanes);
+                LLVMTypeRef elem_ty = LLVMGetElementType(vt);
+                unsigned bw = LLVMGetIntTypeWidth(elem_ty);
+                LLVMValueRef min_sc;
+                if (bw == 128) {
+                    uint64_t min_w[2] = { 0ULL, 0x8000000000000000ULL };
+                    min_sc = LLVMConstIntOfArbitraryPrecision(elem_ty, 2, min_w);
+                } else {
+                    min_sc = LLVMConstInt(elem_ty, 1ULL << (bw - 1u), 1);
+                }
+                LLVMValueRef minv = simd_splat_ll(cg, min_sc, lanes);
+                LLVMValueRef neg1 = simd_splat_ll(cg, LLVMConstInt(elem_ty, (uint64_t)-1, 1), lanes);
                 LLVMValueRef im = LLVMBuildAnd(
                     cg->builder,
                     LLVMBuildICmp(cg->builder, LLVMIntEQ, l, minv, "imin"),
@@ -426,9 +466,16 @@ int lower_simd_inst(MirCodegen *cg, const MirFunc *fn, LLVMValueRef *slots,
         LLVMTypeRef et = simd_elem_ll_type(cg, dty->inner);
         int is_fp = is_float_mir_type(dty->inner);
         LLVMValueRef *vals = calloc(lanes, sizeof(*vals));
+        unsigned __int128 base_v = in->has_int_imm_hi
+            ? ((((unsigned __int128)in->int_imm_hi) << 64) | (unsigned __int128)(uint64_t)in->int_imm)
+            : (is_signed_mir_type(dty->inner) ? (unsigned __int128)(__int128)in->int_imm
+                                              : (unsigned __int128)(uint64_t)in->int_imm);
         for (unsigned k = 0; k < lanes; ++k) {
-            vals[k] = is_fp ? LLVMConstReal(et, (double)(in->int_imm + (int64_t)k))
-                            : LLVMConstInt(et, (uint64_t)(in->int_imm + (int64_t)k), is_signed_mir_type(dty->inner));
+            if (is_fp) {
+                vals[k] = LLVMConstReal(et, (double)(in->int_imm + (int64_t)k));
+            } else {
+                vals[k] = simd_const_u128(et, base_v + (unsigned __int128)k, is_signed_mir_type(dty->inner));
+            }
         }
         LLVMBuildStore(cg->builder, LLVMConstVector(vals, lanes), slots[in->dst_local]);
         free(vals);
@@ -602,21 +649,25 @@ int lower_simd_inst(MirCodegen *cg, const MirFunc *fn, LLVMValueRef *slots,
         if (is_float_mir_type(dty->inner)) {
             res = LLVMBuildFPTrunc(cg->builder, v, dt, "vfptrunc");
         } else {
-            int64_t lo = 0; uint64_t hi = 0; int dsgn = 0;
+            unsigned __int128 lo = 0, hi = 0; int dsgn = 0;
             simd_type_minmax(dty->inner, &lo, &hi, &dsgn);
             int ssgn = is_signed_mir_type(sty->inner);
             unsigned lanes = (unsigned)dty->array_len;
             LLVMTypeRef src_et = LLVMGetElementType(LLVMTypeOf(v));
             if (in->int_imm == 1) {
-                LLVMValueRef cl = simd_clamp_vec(cg, v, ssgn, lo, hi, !dsgn);
+                LLVMValueRef cl = simd_clamp_vec(cg, v, ssgn, lo, hi, dsgn);
                 res = LLVMBuildTrunc(cg->builder, cl, dt, "vnarrow_sat");
             } else {
                 if (!proved_tf) {
-                    LLVMValueRef lo_v = simd_splat_ll(cg, LLVMConstInt(src_et, (uint64_t)lo, ssgn), lanes);
-                    LLVMValueRef hi_v = simd_splat_ll(cg, LLVMConstInt(src_et, hi, ssgn), lanes);
-                    LLVMValueRef bad_lo = LLVMBuildICmp(cg->builder, ssgn ? LLVMIntSLT : LLVMIntULT, v, lo_v, "nlo");
+                    LLVMValueRef hi_v = simd_splat_ll(cg, simd_const_u128(src_et, hi, ssgn), lanes);
                     LLVMValueRef bad_hi = LLVMBuildICmp(cg->builder, ssgn ? LLVMIntSGT : LLVMIntUGT, v, hi_v, "nhi");
-                    emit_trap_if(cg, ll_fn, simd_reduce_or_i1(cg, LLVMBuildOr(cg->builder, bad_lo, bad_hi, "nbad")));
+                    LLVMValueRef bad = bad_hi;
+                    if (ssgn) {
+                        LLVMValueRef lo_v = simd_splat_ll(cg, simd_const_u128(src_et, lo, 1), lanes);
+                        LLVMValueRef bad_lo = LLVMBuildICmp(cg->builder, LLVMIntSLT, v, lo_v, "nlo");
+                        bad = LLVMBuildOr(cg->builder, bad_lo, bad_hi, "nbad");
+                    }
+                    emit_trap_if(cg, ll_fn, simd_reduce_or_i1(cg, bad));
                 }
                 res = LLVMBuildTrunc(cg->builder, v, dt, "vnarrow");
             }

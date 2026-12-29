@@ -674,6 +674,54 @@ static void ce_format_sym(const char *raw, char *out, size_t cap) {
     out[pos] = '\0';
 }
 
+static int ce_parse_u128_base(const char *s, unsigned base, unsigned __int128 *out) {
+    unsigned __int128 v = 0;
+    int any = 0;
+    while (*s) {
+        unsigned d = 0;
+        if (*s >= '0' && *s <= '9') d = (unsigned)(*s - '0');
+        else if (base == 16 && *s >= 'a' && *s <= 'f') d = (unsigned)(*s - 'a' + 10);
+        else if (base == 16 && *s >= 'A' && *s <= 'F') d = (unsigned)(*s - 'A' + 10);
+        else break;
+        if (d >= base) break;
+        v = v * base + d;
+        any = 1;
+        s++;
+    }
+    if (out) *out = v;
+    return any;
+}
+
+static void ce_fmt_u128(unsigned __int128 v, char *buf, size_t cap) {
+    if (!cap) return;
+    if (v == 0) { snprintf(buf, cap, "0"); return; }
+    char tmp[48];
+    int n = 0;
+    while (v > 0 && n < 47) {
+        tmp[n++] = (char)('0' + (unsigned)(v % 10u));
+        v /= 10u;
+    }
+    size_t out_n = (size_t)n < cap - 1 ? (size_t)n : cap - 1;
+    for (size_t i = 0; i < out_n; ++i) buf[i] = tmp[(size_t)n - 1u - i];
+    buf[out_n] = '\0';
+}
+
+static void ce_fmt_int_bits(unsigned __int128 uv, int is_sgn, uint32_t w, char *buf, size_t cap) {
+    if (w == 0) w = 64u;
+    if (w < 128u) {
+        unsigned __int128 mask = (((unsigned __int128)1) << w) - 1u;
+        uv &= mask;
+    }
+    if (is_sgn && w > 0 && w <= 128u && ((uv >> (w - 1u)) & 1u)) {
+        unsigned __int128 mag = (w == 128u) ? (0u - uv) : ((((unsigned __int128)1) << w) - uv);
+        char mbuf[48];
+        ce_fmt_u128(mag, mbuf, sizeof(mbuf));
+        snprintf(buf, cap, "-%s", mbuf);
+    } else {
+        ce_fmt_u128(uv, buf, cap);
+    }
+}
+
 static int format_human_counterexample(const MirModule *mod, const char *func_name,
                                        const char *raw_ce, char *out, size_t cap) {
     if (!raw_ce || !*raw_ce || !cap) return 0;
@@ -713,37 +761,31 @@ static int format_human_counterexample(const MirModule *mod, const char *func_na
         while (*p == ' ') p++;
         char val[64] = "";
         if (!strncmp(p, "#x", 2)) {
-            char *end = NULL;
-            unsigned long long uv = strtoull(p + 2, &end, 16);
+            unsigned __int128 uv = 0;
+            if (!ce_parse_u128_base(p + 2, 16, &uv)) continue;
             int is_sgn = 0; uint32_t w = 64;
             (void)ce_lookup_signed(mod, fn, bare, &is_sgn, &w);
-            if (is_sgn && w > 0 && w <= 64 && ((uv >> (w - 1u)) & 1ULL)) {
-                int64_t sv = (w == 64u) ? (int64_t)uv : (int64_t)(uv | ~((1ULL << w) - 1ULL));
-                snprintf(val, sizeof(val), "%lld", (long long)sv);
-            } else {
-                snprintf(val, sizeof(val), "%llu", uv);
-            }
+            ce_fmt_int_bits(uv, is_sgn, w, val, sizeof(val));
         } else if (!strncmp(p, "#b", 2)) {
-            char *end = NULL;
-            unsigned long long uv = strtoull(p + 2, &end, 2);
+            unsigned __int128 uv = 0;
+            if (!ce_parse_u128_base(p + 2, 2, &uv)) continue;
             int is_sgn = 0; uint32_t w = 64;
             (void)ce_lookup_signed(mod, fn, bare, &is_sgn, &w);
-            if (is_sgn && w > 0 && w <= 64 && ((uv >> (w - 1u)) & 1ULL)) {
-                int64_t sv = (w == 64u) ? (int64_t)uv : (int64_t)(uv | ~((1ULL << w) - 1ULL));
-                snprintf(val, sizeof(val), "%lld", (long long)sv);
-            } else {
-                snprintf(val, sizeof(val), "%llu", uv);
-            }
+            ce_fmt_int_bits(uv, is_sgn, w, val, sizeof(val));
         } else if (!strncmp(p, "true", 4) && (p[4] == ' ' || p[4] == ')' || p[4] == '\0')) {
             snprintf(val, sizeof(val), "true");
         } else if (!strncmp(p, "false", 5) && (p[5] == ' ' || p[5] == ')' || p[5] == '\0')) {
             snprintf(val, sizeof(val), "false");
         } else if (*p == '(' && p[1] == '-' && p[2] == ' ') {
-            unsigned long long uv = strtoull(p + 3, NULL, 10);
-            snprintf(val, sizeof(val), "-%llu", uv);
+            unsigned __int128 uv = 0;
+            if (!ce_parse_u128_base(p + 3, 10, &uv)) continue;
+            char mbuf[48];
+            ce_fmt_u128(uv, mbuf, sizeof(mbuf));
+            snprintf(val, sizeof(val), "-%s", mbuf);
         } else if (isdigit((unsigned char)*p)) {
-            unsigned long long uv = strtoull(p, NULL, 10);
-            snprintf(val, sizeof(val), "%llu", uv);
+            unsigned __int128 uv = 0;
+            if (!ce_parse_u128_base(p, 10, &uv)) continue;
+            ce_fmt_u128(uv, val, sizeof(val));
         } else {
             continue;
         }
@@ -761,7 +803,7 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
     if (!mod || !func_name || !ce || !*ce || !out || !cap) return 0;
     const MirFunc *fn = mir_find_func(mod, func_name);
     if (!fn || fn->is_extern || !fn->block_count || fn->param_count > 16) return 0;
-    uint64_t args[16] = {0};
+    unsigned __int128 args[16] = {0};
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
         const MirType *pt = fn->params[pi].type;
         if (!pt || fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT)
@@ -772,6 +814,7 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
         case MIR_TY_I16: case MIR_TY_U16:
         case MIR_TY_I32: case MIR_TY_U32:
         case MIR_TY_I64: case MIR_TY_U64:
+        case MIR_TY_I128: case MIR_TY_U128:
             break;
         default:
             return 0;
@@ -803,30 +846,43 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
             while (*p && *p != ' ') p++;
         }
         while (*p == ' ') p++;
-        if (!strncmp(p, "#x", 2)) args[pi] = strtoull(p + 2, NULL, 16);
-        else if (!strncmp(p, "#b", 2)) args[pi] = strtoull(p + 2, NULL, 2);
-        else if (!strncmp(p, "true", 4)) args[pi] = 1ULL;
-        else if (!strncmp(p, "false", 5)) args[pi] = 0ULL;
-        else if (*p == '(' && p[1] == '-' && p[2] == ' ') args[pi] = (uint64_t)(-(int64_t)strtoull(p + 3, NULL, 10));
-        else if (isdigit((unsigned char)*p)) args[pi] = strtoull(p, NULL, 10);
+        if (!strncmp(p, "#x", 2)) (void)ce_parse_u128_base(p + 2, 16, &args[pi]);
+        else if (!strncmp(p, "#b", 2)) (void)ce_parse_u128_base(p + 2, 2, &args[pi]);
+        else if (!strncmp(p, "true", 4)) args[pi] = 1u;
+        else if (!strncmp(p, "false", 5)) args[pi] = 0u;
+        else if (*p == '(' && p[1] == '-' && p[2] == ' ') {
+            unsigned __int128 mag = 0;
+            (void)ce_parse_u128_base(p + 3, 10, &mag);
+            args[pi] = 0u - mag;
+        } else if (isdigit((unsigned char)*p)) {
+            (void)ce_parse_u128_base(p, 10, &args[pi]);
+        }
+        /* Sign-extend narrow signed parameters to 128 bits for mir_interp_call_u128. */
+        if (pt->kind == MIR_TY_I8) args[pi] = (unsigned __int128)(__int128)(int8_t)args[pi];
+        else if (pt->kind == MIR_TY_I16) args[pi] = (unsigned __int128)(__int128)(int16_t)args[pi];
+        else if (pt->kind == MIR_TY_I32) args[pi] = (unsigned __int128)(__int128)(int32_t)args[pi];
+        else if (pt->kind == MIR_TY_I64) args[pi] = (unsigned __int128)(__int128)(int64_t)args[pi];
     }
-    uint64_t rv = 0;
+    unsigned __int128 rv = 0;
     char ierr[256] = "";
-    WkyInterpStatus st = mir_interp_call(mod, func_name, args, fn->param_count, 50000, &rv, ierr, sizeof(ierr));
+    WkyInterpStatus st = mir_interp_call_u128(mod, func_name, args, fn->param_count, 50000, &rv, ierr, sizeof(ierr));
     if (st == WKY_INTERP_ERROR || st == WKY_INTERP_STEP_LIMIT) return 0;
-    char call_s[384];
+    char call_s[512];
     size_t cp = (size_t)snprintf(call_s, sizeof(call_s), "%s(", func_name);
-    for (uint32_t pi = 0; pi < fn->param_count && cp + 32 < sizeof(call_s); ++pi) {
+    for (uint32_t pi = 0; pi < fn->param_count && cp + 48 < sizeof(call_s); ++pi) {
         const MirType *pt = fn->params[pi].type;
         if (pt->kind == MIR_TY_BOOL) {
             cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%s", pi ? ", " : "", args[pi] ? "true" : "false");
-        } else if (pt->kind == MIR_TY_I8 || pt->kind == MIR_TY_I16 ||
-                   pt->kind == MIR_TY_I32 || pt->kind == MIR_TY_I64) {
-            uint32_t w = pt->kind == MIR_TY_I8 ? 8u : (pt->kind == MIR_TY_I16 ? 16u : (pt->kind == MIR_TY_I32 ? 32u : 64u));
-            int64_t sv = (w == 64u) ? (int64_t)args[pi] : (int64_t)(args[pi] << (64u - w)) >> (64u - w);
-            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%lld", pi ? ", " : "", (long long)sv);
         } else {
-            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%llu", pi ? ", " : "", (unsigned long long)args[pi]);
+            int is_sgn = (pt->kind == MIR_TY_I8 || pt->kind == MIR_TY_I16 ||
+                          pt->kind == MIR_TY_I32 || pt->kind == MIR_TY_I64 || pt->kind == MIR_TY_I128);
+            uint32_t w = (pt->kind == MIR_TY_I8 || pt->kind == MIR_TY_U8 || pt->kind == MIR_TY_CHAR) ? 8u
+                       : (pt->kind == MIR_TY_I16 || pt->kind == MIR_TY_U16) ? 16u
+                       : (pt->kind == MIR_TY_I32 || pt->kind == MIR_TY_U32) ? 32u
+                       : (pt->kind == MIR_TY_I64 || pt->kind == MIR_TY_U64) ? 64u : 128u;
+            char abuf[48];
+            ce_fmt_int_bits(args[pi], is_sgn, w, abuf, sizeof(abuf));
+            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%s", pi ? ", " : "", abuf);
         }
     }
     if (cp + 2 < sizeof(call_s)) snprintf(call_s + cp, sizeof(call_s) - cp, ")");
@@ -843,7 +899,17 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
         return 1;
     }
     if (st == WKY_INTERP_OK) {
-        snprintf(out, cap, "replayed counterexample: %s -> %llu", call_s, (unsigned long long)rv);
+        const MirType *rt = fn->ret_type;
+        int rsgn = rt && (rt->kind == MIR_TY_I8 || rt->kind == MIR_TY_I16 ||
+                          rt->kind == MIR_TY_I32 || rt->kind == MIR_TY_I64 || rt->kind == MIR_TY_I128);
+        uint32_t rw = !rt ? 64u
+                    : (rt->kind == MIR_TY_I8 || rt->kind == MIR_TY_U8 || rt->kind == MIR_TY_BOOL || rt->kind == MIR_TY_CHAR) ? 8u
+                    : (rt->kind == MIR_TY_I16 || rt->kind == MIR_TY_U16) ? 16u
+                    : (rt->kind == MIR_TY_I32 || rt->kind == MIR_TY_U32) ? 32u
+                    : (rt->kind == MIR_TY_I64 || rt->kind == MIR_TY_U64) ? 64u : 128u;
+        char rbuf[48];
+        ce_fmt_int_bits(rv, rsgn, rw, rbuf, sizeof(rbuf));
+        snprintf(out, cap, "replayed counterexample: %s -> %s", call_s, rbuf);
         return 2;
     }
     return 0;

@@ -447,6 +447,31 @@ done:
     return status;
 }
 
+WkyInterpStatus mir_interp_call_u128(const MirModule *mod,
+                                     const char *func_name,
+                                     const unsigned __int128 *args,
+                                     uint32_t arg_count,
+                                     uint64_t max_steps,
+                                     unsigned __int128 *result_out,
+                                     char *err_buf, size_t err_cap) {
+    const MirFunc *fn = mir_find_func(mod, func_name);
+    if (!fn) {
+        snprintf(err_buf, err_cap, "function '%s' not found in MIR module", func_name);
+        return WKY_INTERP_ERROR;
+    }
+    if (arg_count > 16) {
+        snprintf(err_buf, err_cap, "too many arguments calling '%s'", func_name);
+        return WKY_INTERP_ERROR;
+    }
+    unsigned __int128 wargs[16];
+    for (uint32_t i = 0; i < arg_count; ++i) wargs[i] = args ? args[i] : 0;
+    unsigned __int128 wres = 0;
+    uint64_t steps = max_steps ? max_steps : 1000000u;
+    WkyInterpStatus st = exec_func(mod, fn, wargs, arg_count, &steps, 0, &wres, err_buf, err_cap);
+    if (result_out) *result_out = wres;
+    return st;
+}
+
 WkyInterpStatus mir_interp_call(const MirModule *mod,
                                 const char *func_name,
                                 const uint64_t *args,

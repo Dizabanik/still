@@ -902,6 +902,46 @@ void wky_atomic_wait_bits(const void *addr, uint64_t expected, uint32_t byte_wid
     }
 }
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+static unsigned __int128 atomic_load_bits128(const void *addr, memory_order ord) {
+#if defined(__x86_64__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16) && !defined(__clang__)
+    /* GCC lowers 16-byte __atomic_load to libatomic (__atomic_load_16);
+     * lock cmpxchg16b matches LLVM's +cx16 atomic i128 lowering directly. */
+    (void)ord;
+    unsigned __int128 zero = 0;
+    return __sync_val_compare_and_swap((unsigned __int128 *)(uintptr_t)addr, zero, zero);
+#else
+    unsigned __int128 out = 0;
+    __atomic_load((const unsigned __int128 *)addr, &out, (int)ord);
+    return out;
+#endif
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+void wky_atomic_wait_bits128(const void *addr, unsigned __int128 expected, int32_t order) {
+    if (!addr) return;
+    memory_order ord = map_c11_order(order);
+    if (atomic_load_bits128(addr, ord) != expected) return;
+    WkyAtomicWaitStripe *st = atomic_wait_stripe(addr);
+    for (;;) {
+        pthread_mutex_lock(&st->mu);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_bits128(addr, ord) != expected) {
+            pthread_mutex_unlock(&st->mu);
+            return;
+        }
+        uint64_t observed = st->seq;
+        while (st->seq == observed)
+            pthread_cond_wait(&st->cv, &st->mu);
+        pthread_mutex_unlock(&st->mu);
+    }
+}
+
 void wky_atomic_notify_one(const void *addr) {
     if (!addr) return;
     atomic_thread_fence(memory_order_seq_cst);

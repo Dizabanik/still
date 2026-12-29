@@ -3,9 +3,49 @@
 
 typedef struct {
     int known;
-    __int128 lo;
-    __int128 hi;
+    int is_unsigned;
+    unsigned __int128 lo; /* raw signed bit-pattern cast to __int128 when !is_unsigned */
+    unsigned __int128 hi;
 } SimdRange;
+
+static inline __int128 sr_min_i128(void) { return -(((__int128)1) << 126) - (((__int128)1) << 126); }
+static inline __int128 sr_max_i128(void) { return (((__int128)1) << 126) - 1 + (((__int128)1) << 126); }
+static inline unsigned __int128 sr_max_u128(void) { return ~(unsigned __int128)0; }
+
+static inline SimdRange sr_from_s(__int128 lo, __int128 hi) {
+    return (SimdRange){ 1, 0, (unsigned __int128)lo, (unsigned __int128)hi };
+}
+static inline SimdRange sr_from_u(unsigned __int128 lo, unsigned __int128 hi) {
+    return (SimdRange){ 1, 1, lo, hi };
+}
+static inline int sr_ge_zero(SimdRange r) {
+    return r.is_unsigned || (__int128)r.lo >= 0;
+}
+static inline int sr_gt_zero(SimdRange r) {
+    return r.is_unsigned ? (r.lo > 0) : ((__int128)r.lo > 0);
+}
+static inline int sr_is_zero(SimdRange r) {
+    return r.known && r.lo == 0 && r.hi == 0;
+}
+static inline int sr_is_const(SimdRange r) {
+    return r.known && r.lo == r.hi;
+}
+static inline int sr_hi_le_u128(SimdRange r, unsigned __int128 lim) {
+    if (r.is_unsigned) return r.hi <= lim;
+    return (__int128)r.hi < 0 || (unsigned __int128)(__int128)r.hi <= lim;
+}
+static inline int sr_hi_lt_u128(SimdRange r, unsigned __int128 lim) {
+    if (r.is_unsigned) return r.hi < lim;
+    return (__int128)r.hi < 0 || (unsigned __int128)(__int128)r.hi < lim;
+}
+static inline int sr_lo_ge_s128(SimdRange r, __int128 lim) {
+    if (!r.is_unsigned) return (__int128)r.lo >= lim;
+    return lim <= 0 || r.lo >= (unsigned __int128)lim;
+}
+static inline int sr_hi_le_s128(SimdRange r, __int128 lim) {
+    if (!r.is_unsigned) return (__int128)r.hi <= lim;
+    return lim >= 0 && r.hi <= (unsigned __int128)lim;
+}
 
 typedef struct {
     const char *slice_a;
@@ -26,36 +66,62 @@ typedef struct {
     int has_lt_bound;
 } AffineInfo;
 
-static int int_type_bounds(const MirType *t, __int128 *lo, __int128 *hi, int *bits, int *is_signed) {
+static int int_type_bounds(const MirType *t, SimdRange *out, int *bits, int *is_signed) {
     if (!t) return 0;
     switch (t->kind) {
-    case MIR_TY_U8:  *lo = 0; *hi = 255; *bits = 8; *is_signed = 0; return 1;
-    case MIR_TY_I8:  *lo = -128; *hi = 127; *bits = 8; *is_signed = 1; return 1;
-    case MIR_TY_U16: *lo = 0; *hi = 65535; *bits = 16; *is_signed = 0; return 1;
-    case MIR_TY_I16: *lo = -32768; *hi = 32767; *bits = 16; *is_signed = 1; return 1;
-    case MIR_TY_U32: *lo = 0; *hi = 4294967295LL; *bits = 32; *is_signed = 0; return 1;
-    case MIR_TY_I32: *lo = -2147483648LL; *hi = 2147483647LL; *bits = 32; *is_signed = 1; return 1;
-    case MIR_TY_U64:
-        *lo = 0;
-        *hi = (((__int128)1) << 64) - 1;
-        *bits = 64; *is_signed = 0; return 1;
-    case MIR_TY_I64:
-        *lo = -(((__int128)1) << 63);
-        *hi = (((__int128)1) << 63) - 1;
-        *bits = 64; *is_signed = 1; return 1;
-    case MIR_TY_BOOL:
-        *lo = 0; *hi = 1; *bits = 1; *is_signed = 0; return 1;
+    case MIR_TY_U8:   *out = sr_from_u(0, 255); *bits = 8; *is_signed = 0; return 1;
+    case MIR_TY_I8:   *out = sr_from_s(-128, 127); *bits = 8; *is_signed = 1; return 1;
+    case MIR_TY_U16:  *out = sr_from_u(0, 65535); *bits = 16; *is_signed = 0; return 1;
+    case MIR_TY_I16:  *out = sr_from_s(-32768, 32767); *bits = 16; *is_signed = 1; return 1;
+    case MIR_TY_U32:  *out = sr_from_u(0, 4294967295ULL); *bits = 32; *is_signed = 0; return 1;
+    case MIR_TY_I32:  *out = sr_from_s(-2147483648LL, 2147483647LL); *bits = 32; *is_signed = 1; return 1;
+    case MIR_TY_U64:  *out = sr_from_u(0, 0xFFFFFFFFFFFFFFFFULL); *bits = 64; *is_signed = 0; return 1;
+    case MIR_TY_I64:  *out = sr_from_s((__int128)INT64_MIN, (__int128)INT64_MAX); *bits = 64; *is_signed = 1; return 1;
+    case MIR_TY_U128: *out = sr_from_u(0, sr_max_u128()); *bits = 128; *is_signed = 0; return 1;
+    case MIR_TY_I128: *out = sr_from_s(sr_min_i128(), sr_max_i128()); *bits = 128; *is_signed = 1; return 1;
+    case MIR_TY_BOOL: *out = sr_from_u(0, 1); *bits = 1; *is_signed = 0; return 1;
     default:
         return 0;
     }
 }
 
+static int sr_fits_range(SimdRange sr, SimdRange target) {
+    if (!sr.known || !target.known) return 0;
+    if (target.is_unsigned)
+        return sr_ge_zero(sr) && sr_hi_le_u128(sr, target.hi);
+    return sr_lo_ge_s128(sr, (__int128)target.lo) && sr_hi_le_s128(sr, (__int128)target.hi);
+}
+
+static SimdRange sr_clamp_to(SimdRange sr, SimdRange target) {
+    if (!target.known) return (SimdRange){ 0, 0, 0, 0 };
+    if (!sr.known) return target;
+    if (target.is_unsigned) {
+        unsigned __int128 lo = sr_ge_zero(sr) ? sr.lo : 0;
+        if (lo > target.hi) lo = target.hi;
+        unsigned __int128 hi = sr_ge_zero(sr)
+            ? (sr.is_unsigned ? sr.hi : ((__int128)sr.hi < 0 ? 0 : (unsigned __int128)(__int128)sr.hi))
+            : target.hi;
+        if (hi > target.hi) hi = target.hi;
+        if (lo > hi) return target;
+        return sr_from_u(lo, hi);
+    }
+    __int128 tlo = (__int128)target.lo, thi = (__int128)target.hi;
+    __int128 lo = sr.is_unsigned ? (sr.lo > (unsigned __int128)thi ? thi : (__int128)sr.lo) : (__int128)sr.lo;
+    __int128 hi = sr.is_unsigned ? (sr.hi > (unsigned __int128)thi ? thi : (__int128)sr.hi) : (__int128)sr.hi;
+    if (lo < tlo) lo = tlo;
+    if (lo > thi) lo = thi;
+    if (hi < tlo) hi = tlo;
+    if (hi > thi) hi = thi;
+    if (lo > hi) return target;
+    return sr_from_s(lo, hi);
+}
+
 static SimdRange type_full_range(const MirType *t) {
-    SimdRange r = { 0, 0, 0 };
+    SimdRange r = { 0, 0, 0, 0 };
     if (!t) return r;
     const MirType *et = (t->kind == MIR_TY_SIMD) ? t->inner : t;
     int bits = 0, sgn = 0;
-    if (int_type_bounds(et, &r.lo, &r.hi, &bits, &sgn)) r.known = 1;
+    if (!int_type_bounds(et, &r, &bits, &sgn)) return (SimdRange){ 0, 0, 0, 0 };
     return r;
 }
 
@@ -228,9 +294,10 @@ static int prove_slice_access(const MirFunc *fn, uint32_t slice_local, uint32_t 
     if (slice_local >= fn->local_count || needed == 0) return 0;
     /* Static constant offset + known array/literal/min length */
     uint64_t min_len = slice_min_len_from_facts(fn, slice_local, facts, fc);
-    if (off_local < fn->local_count && ranges[off_local].known && ranges[off_local].lo >= 0) {
-        if (min_len > 0 && ranges[off_local].hi >= 0 &&
-            ranges[off_local].hi + (__int128)needed <= (__int128)min_len)
+    if (off_local < fn->local_count && ranges[off_local].known && sr_ge_zero(ranges[off_local])) {
+        if (min_len > 0 && sr_hi_le_u128(ranges[off_local], min_len) &&
+            (unsigned __int128)needed <= min_len &&
+            sr_hi_le_u128(ranges[off_local], min_len - (unsigned __int128)needed))
             return 1;
         /* Check `@requires(a.len == mul * b.len && b.len >= ...)` */
         const char *sn = fn->locals[slice_local].name;
@@ -239,8 +306,11 @@ static int prove_slice_access(const MirFunc *fn, uint32_t slice_local, uint32_t 
                 for (uint32_t pj = 0; pj < fn->param_count; ++pj) {
                     if (!strcmp(fn->params[pj].name, facts[i].slice_b)) {
                         uint64_t blen = slice_min_len_from_facts(fn, fn->params[pj].local_id, facts, fc);
+                        unsigned __int128 prod = 0;
                         if (blen > 0 &&
-                            ranges[off_local].hi + (__int128)needed <= facts[i].mul_a * (__int128)blen)
+                            !__builtin_mul_overflow((unsigned __int128)facts[i].mul_a, (unsigned __int128)blen, &prod) &&
+                            (unsigned __int128)needed <= prod &&
+                            sr_hi_le_u128(ranges[off_local], prod - (unsigned __int128)needed))
                             return 1;
                     }
                 }
@@ -322,100 +392,181 @@ static int target_feature_satisfies(const char *fn_feat, const char *needed) {
 }
 
 static int check_binop_range(MirSubOp sub, SimdRange a, SimdRange b, const MirType *elem_ty, SimdRange *out) {
-    __int128 tlo = 0, thi = 0;
+    SimdRange tlim = { 0, 0, 0, 0 };
     int bits = 0, sgn = 0;
-    if (!int_type_bounds(elem_ty, &tlo, &thi, &bits, &sgn)) {
-        *out = (SimdRange){ 0, 0, 0 };
+    if (!int_type_bounds(elem_ty, &tlim, &bits, &sgn)) {
+        *out = (SimdRange){ 0, 0, 0, 0 };
         return 0;
     }
-    if (!a.known) a = (SimdRange){ 1, tlo, thi };
-    if (!b.known) b = (SimdRange){ 1, tlo, thi };
-    __int128 rlo = 0, rhi = 0;
+    if (!a.known) a = tlim;
+    if (!b.known) b = tlim;
+    a = sr_clamp_to(a, tlim);
+    b = sr_clamp_to(b, tlim);
+    SimdRange res = tlim;
     int ok = 0;
-    switch (sub) {
-    case MIR_BIN_ADD:
-        rlo = a.lo + b.lo;
-        rhi = a.hi + b.hi;
-        ok = (rlo >= tlo && rhi <= thi);
-        break;
-    case MIR_BIN_SUB:
-        rlo = a.lo - b.hi;
-        rhi = a.hi - b.lo;
-        ok = (rlo >= tlo && rhi <= thi);
-        break;
-    case MIR_BIN_MUL: {
-        __int128 p1 = a.lo * b.lo, p2 = a.lo * b.hi, p3 = a.hi * b.lo, p4 = a.hi * b.hi;
-        rlo = p1; if (p2 < rlo) rlo = p2; if (p3 < rlo) rlo = p3; if (p4 < rlo) rlo = p4;
-        rhi = p1; if (p2 > rhi) rhi = p2; if (p3 > rhi) rhi = p3; if (p4 > rhi) rhi = p4;
-        ok = (rlo >= tlo && rhi <= thi);
-        break;
-    }
-    case MIR_BIN_SHL:
-        if (b.lo >= 0 && b.hi < bits) {
-            rlo = a.lo << (int)b.lo;
-            rhi = a.hi << (int)b.hi;
-            if (rlo < tlo) rlo = tlo;
-            if (rhi > thi) rhi = thi;
-            ok = 1;
-        }
-        break;
-    case MIR_BIN_SHR:
-        if (b.lo >= 0 && b.hi < bits && a.lo >= 0) {
-            rlo = a.lo >> (int)b.hi;
-            rhi = a.hi >> (int)b.lo;
-            ok = 1;
-        } else if (b.lo >= 0 && b.hi < bits) {
-            rlo = tlo; rhi = thi;
-            ok = 1;
-        }
-        break;
-    case MIR_BIN_AND:
-        if (a.lo >= 0 && b.lo >= 0) {
-            rlo = 0;
-            rhi = (a.hi < b.hi) ? a.hi : b.hi;
-            ok = 1;
-        } else {
-            rlo = tlo; rhi = thi; ok = 1;
-        }
-        break;
-    case MIR_BIN_OR:
-    case MIR_BIN_XOR:
-        if (a.lo >= 0 && b.lo >= 0) {
-            __int128 m = (a.hi > b.hi) ? a.hi : b.hi;
-            __int128 p2 = 1;
-            while (p2 <= m && p2 <= thi) p2 <<= 1;
-            rlo = 0;
-            rhi = p2 - 1;
-            if (rhi > thi) rhi = thi;
-            ok = 1;
-        } else {
-            rlo = tlo; rhi = thi; ok = 1;
-        }
-        break;
-    case MIR_BIN_DIV:
-        if (b.lo > 0 || b.hi < 0) {
-            if (!(sgn && a.lo == tlo && b.lo <= -1 && b.hi >= -1)) {
-                rlo = tlo; rhi = thi;
+    if (!sgn) {
+        unsigned __int128 alo = a.lo, ahi = a.hi, blo = b.lo, bhi = b.hi, thi = tlim.hi;
+        switch (sub) {
+        case MIR_BIN_ADD: {
+            unsigned __int128 rlo = 0, rhi = 0;
+            if (!__builtin_add_overflow(alo, blo, &rlo) && !__builtin_add_overflow(ahi, bhi, &rhi) &&
+                rhi <= thi) {
+                res = sr_from_u(rlo, rhi);
                 ok = 1;
             }
+            break;
         }
-        break;
-    case MIR_BIN_MOD:
-        if (b.lo > 0) {
-            rlo = (a.lo >= 0) ? 0 : -(b.hi - 1);
-            rhi = b.hi - 1;
+        case MIR_BIN_SUB:
+            if (alo >= bhi) {
+                res = sr_from_u(alo - bhi, ahi - blo);
+                ok = 1;
+            }
+            break;
+        case MIR_BIN_MUL: {
+            unsigned __int128 rlo = 0, rhi = 0;
+            if (!__builtin_mul_overflow(alo, blo, &rlo) && !__builtin_mul_overflow(ahi, bhi, &rhi) &&
+                rhi <= thi) {
+                res = sr_from_u(rlo, rhi);
+                ok = 1;
+            }
+            break;
+        }
+        case MIR_BIN_SHL:
+            if (bhi < (unsigned __int128)bits) {
+                unsigned __int128 rlo = alo << (unsigned)blo;
+                unsigned __int128 rhi = (bhi == 0) ? ahi : thi;
+                if (bhi > 0 && bits < 128 && ahi <= (thi >> (unsigned)bhi))
+                    rhi = ahi << (unsigned)bhi;
+                else if (bhi > 0 && bits == 128 && ahi <= (sr_max_u128() >> (unsigned)bhi))
+                    rhi = ahi << (unsigned)bhi;
+                res = sr_from_u(rlo > thi ? thi : rlo, rhi > thi ? thi : rhi);
+                ok = 1;
+            }
+            break;
+        case MIR_BIN_SHR:
+            if (bhi < (unsigned __int128)bits) {
+                res = sr_from_u(alo >> (unsigned)bhi, ahi >> (unsigned)blo);
+                ok = 1;
+            }
+            break;
+        case MIR_BIN_AND:
+            res = sr_from_u(0, ahi < bhi ? ahi : bhi);
             ok = 1;
+            break;
+        case MIR_BIN_OR:
+        case MIR_BIN_XOR: {
+            unsigned __int128 m = (ahi > bhi) ? ahi : bhi;
+            unsigned __int128 mask = 0;
+            while (mask < m && mask < thi) mask = (mask << 1) | 1u;
+            res = sr_from_u(0, mask > thi ? thi : mask);
+            ok = 1;
+            break;
         }
-        break;
-    default:
-        break;
+        case MIR_BIN_DIV:
+            if (blo > 0) { res = tlim; ok = 1; }
+            break;
+        case MIR_BIN_MOD:
+            if (blo > 0) { res = sr_from_u(0, bhi - 1u); ok = 1; }
+            break;
+        default:
+            break;
+        }
+    } else {
+        __int128 alo = (__int128)a.lo, ahi = (__int128)a.hi;
+        __int128 blo = (__int128)b.lo, bhi = (__int128)b.hi;
+        __int128 tlo = (__int128)tlim.lo, thi = (__int128)tlim.hi;
+        switch (sub) {
+        case MIR_BIN_ADD: {
+            __int128 rlo = 0, rhi = 0;
+            if (!__builtin_add_overflow(alo, blo, &rlo) && !__builtin_add_overflow(ahi, bhi, &rhi) &&
+                rlo >= tlo && rhi <= thi) {
+                res = sr_from_s(rlo, rhi);
+                ok = 1;
+            }
+            break;
+        }
+        case MIR_BIN_SUB: {
+            __int128 rlo = 0, rhi = 0;
+            if (!__builtin_sub_overflow(alo, bhi, &rlo) && !__builtin_sub_overflow(ahi, blo, &rhi) &&
+                rlo >= tlo && rhi <= thi) {
+                res = sr_from_s(rlo, rhi);
+                ok = 1;
+            }
+            break;
+        }
+        case MIR_BIN_MUL: {
+            __int128 p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+            if (!__builtin_mul_overflow(alo, blo, &p1) && !__builtin_mul_overflow(alo, bhi, &p2) &&
+                !__builtin_mul_overflow(ahi, blo, &p3) && !__builtin_mul_overflow(ahi, bhi, &p4)) {
+                __int128 rlo = p1, rhi = p1;
+                if (p2 < rlo) rlo = p2;
+                if (p3 < rlo) rlo = p3;
+                if (p4 < rlo) rlo = p4;
+                if (p2 > rhi) rhi = p2;
+                if (p3 > rhi) rhi = p3;
+                if (p4 > rhi) rhi = p4;
+                if (rlo >= tlo && rhi <= thi) {
+                    res = sr_from_s(rlo, rhi);
+                    ok = 1;
+                }
+            }
+            break;
+        }
+        case MIR_BIN_SHL:
+            if (blo >= 0 && bhi < bits) {
+                if (alo >= 0 && bhi < bits - 1) {
+                    __int128 rlo = (alo <= (thi >> (int)blo)) ? (alo << (int)blo) : tlo;
+                    __int128 rhi = (ahi <= (thi >> (int)bhi)) ? (ahi << (int)bhi) : thi;
+                    if (rlo <= rhi && rlo >= tlo && rhi <= thi) res = sr_from_s(rlo, rhi);
+                    else res = tlim;
+                } else {
+                    res = tlim;
+                }
+                ok = 1;
+            }
+            break;
+        case MIR_BIN_SHR:
+            if (blo >= 0 && bhi < bits) {
+                if (alo >= 0) res = sr_from_s(alo >> (int)bhi, ahi >> (int)blo);
+                else res = tlim;
+                ok = 1;
+            }
+            break;
+        case MIR_BIN_AND:
+            if (alo >= 0 && blo >= 0) res = sr_from_s(0, ahi < bhi ? ahi : bhi);
+            else res = tlim;
+            ok = 1;
+            break;
+        case MIR_BIN_OR:
+        case MIR_BIN_XOR:
+            if (alo >= 0 && blo >= 0) {
+                unsigned __int128 m = (unsigned __int128)(ahi > bhi ? ahi : bhi);
+                unsigned __int128 mask = 0;
+                while (mask < m && mask < (unsigned __int128)thi) mask = (mask << 1) | 1u;
+                res = sr_from_s(0, (__int128)(mask > (unsigned __int128)thi ? (unsigned __int128)thi : mask));
+            } else {
+                res = tlim;
+            }
+            ok = 1;
+            break;
+        case MIR_BIN_DIV:
+            if ((blo > 0 || bhi < 0) && !(alo == tlo && blo <= -1 && bhi >= -1)) {
+                res = tlim;
+                ok = 1;
+            }
+            break;
+        case MIR_BIN_MOD:
+            if (blo > 0) {
+                res = sr_from_s(alo >= 0 ? 0 : -(bhi - 1), bhi - 1);
+                ok = 1;
+            }
+            break;
+        default:
+            break;
+        }
     }
-    if (!ok) {
-        *out = (SimdRange){ 1, tlo, thi };
-        return 0;
-    }
-    *out = (SimdRange){ 1, rlo, rhi };
-    return 1;
+    *out = res;
+    return ok;
 }
 
 int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
@@ -443,10 +594,23 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
         ranges[li] = type_full_range(fn->locals[li].type);
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
         uint32_t lid = fn->params[pi].local_id;
-        if (lid < lc && param_min[pi] > 0 && (__int128)param_min[pi] > ranges[lid].lo)
-            ranges[lid].lo = (__int128)param_min[pi];
-        if (lid < lc && param_max[pi] > 0 && (__int128)param_max[pi] < ranges[lid].hi)
-            ranges[lid].hi = (__int128)param_max[pi];
+        if (lid >= lc || !ranges[lid].known) continue;
+        if (param_min[pi] > 0) {
+            if (ranges[lid].is_unsigned) {
+                if ((unsigned __int128)param_min[pi] > ranges[lid].lo)
+                    ranges[lid].lo = (unsigned __int128)param_min[pi];
+            } else if ((__int128)param_min[pi] > (__int128)ranges[lid].lo) {
+                ranges[lid].lo = (unsigned __int128)(__int128)param_min[pi];
+            }
+        }
+        if (param_max[pi] > 0) {
+            if (ranges[lid].is_unsigned) {
+                if ((unsigned __int128)param_max[pi] < ranges[lid].hi)
+                    ranges[lid].hi = (unsigned __int128)param_max[pi];
+            } else if ((__int128)param_max[pi] < (__int128)ranges[lid].hi) {
+                ranges[lid].hi = (unsigned __int128)(__int128)param_max[pi];
+            }
+        }
     }
 
     /* Pass 1: discover constant loop steps (e.g. `i += 16`) for induction variables */
@@ -472,7 +636,22 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_CONST_INT && in->dst_local < lc) {
-                ranges[in->dst_local] = (SimdRange){ 1, (__int128)in->int_imm, (__int128)in->int_imm };
+                const MirType *dt = fn->locals[in->dst_local].type;
+                if (in->has_int_imm_hi) {
+                    unsigned __int128 u = (((unsigned __int128)in->int_imm_hi) << 64) |
+                                          (unsigned __int128)(uint64_t)in->int_imm;
+                    if (dt && dt->kind == MIR_TY_I128)
+                        ranges[in->dst_local] = sr_from_s((__int128)u, (__int128)u);
+                    else
+                        ranges[in->dst_local] = sr_from_u(u, u);
+                } else if (dt && (dt->kind == MIR_TY_U8 || dt->kind == MIR_TY_U16 ||
+                                  dt->kind == MIR_TY_U32 || dt->kind == MIR_TY_U64 ||
+                                  dt->kind == MIR_TY_U128 || dt->kind == MIR_TY_BOOL)) {
+                    unsigned __int128 u = (unsigned __int128)(uint64_t)in->int_imm;
+                    ranges[in->dst_local] = sr_from_u(u, u);
+                } else {
+                    ranges[in->dst_local] = sr_from_s((__int128)in->int_imm, (__int128)in->int_imm);
+                }
             } else if (in->op == MIR_OP_SLICE_LEN && in->dst_local < lc && in->has_src_path) {
                 aff[in->dst_local].is_len_of = 1;
                 aff[in->dst_local].slice_local = in->src_path.root_local;
@@ -518,9 +697,7 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_COPY && in->dst_local < lc && in->has_src_path &&
                 in->src_path.proj_count == 0 && in->src_path.root_local < lc &&
-                ranges[in->src_path.root_local].known &&
-                ranges[in->src_path.root_local].lo == 0 &&
-                ranges[in->src_path.root_local].hi == 0) {
+                sr_is_zero(ranges[in->src_path.root_local])) {
                 init_step[in->dst_local] = 1; /* initialized to 0 */
             }
             if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
@@ -528,7 +705,8 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 in->has_src_path && in->has_src2_path) {
                 uint32_t bl = in->src_path.root_local;
                 uint32_t sr = in->src2_path.root_local;
-                if (bl < lc && sr < lc && ranges[sr].known && ranges[sr].lo == ranges[sr].hi && ranges[sr].lo > 0) {
+                if (bl < lc && sr < lc && sr_is_const(ranges[sr]) && sr_gt_zero(ranges[sr]) &&
+                    sr_hi_le_u128(ranges[sr], UINT64_MAX)) {
                     cand_step[in->dst_local] = (uint64_t)ranges[sr].lo;
                     add_base[in->dst_local] = bl;
                 }
@@ -537,7 +715,7 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 in->dst_path.root_local < lc && in->has_src_path && in->src_path.root_local < lc) {
                 uint32_t dl = in->dst_path.root_local;
                 uint32_t sl = in->src_path.root_local;
-                if (ranges[sl].known && ranges[sl].lo == 0 && ranges[sl].hi == 0)
+                if (sr_is_zero(ranges[sl]))
                     init_step[dl] = 1;
                 if (init_step[dl] == 1 && cand_step[sl] > 0 && add_base[sl] == dl) {
                     aff[dl].step_mod = cand_step[sl];
@@ -585,9 +763,9 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                     in->src_path.root_local < lc && in->src2_path.root_local < lc) {
                     uint32_t sl = in->src_path.root_local, sr = in->src2_path.root_local;
                     uint32_t sc = 0, bl = MIR_NO_LOCAL;
-                    if (ranges[sl].known && ranges[sl].lo == ranges[sl].hi && ranges[sl].lo > 0) {
+                    if (sr_is_const(ranges[sl]) && sr_gt_zero(ranges[sl]) && sr_hi_le_u128(ranges[sl], UINT32_MAX)) {
                         sc = (uint32_t)ranges[sl].lo; bl = sr;
-                    } else if (ranges[sr].known && ranges[sr].lo == ranges[sr].hi && ranges[sr].lo > 0) {
+                    } else if (sr_is_const(ranges[sr]) && sr_gt_zero(ranges[sr]) && sr_hi_le_u128(ranges[sr], UINT32_MAX)) {
                         sc = (uint32_t)ranges[sr].lo; bl = sl;
                     }
                     if (sc > 0 && bl != MIR_NO_LOCAL) {
@@ -600,7 +778,7 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                             for (uint32_t fi = 0; fi < fc; ++fi) {
                                 if (facts[fi].slice_b && !strcmp(facts[fi].slice_b, sb) &&
                                     facts[fi].mul_a == (__int128)sc) {
-                                    ranges[in->dst_local] = (SimdRange){ 1, 0, (((__int128)1) << 63) - 2 };
+                                    ranges[in->dst_local] = sr_from_s(0, (__int128)INT64_MAX - 1);
                                     if (!disallow_elide) in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
                                     break;
                                 }
@@ -619,13 +797,11 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                         aff[in->dst_local].lt_len_local = aff[sl].lt_len_local;
                     }
                     SimdRange sr = ranges[sl];
-                    __int128 tlo = 0, thi = 0; int b = 0, sg = 0;
-                    if (sr.known && int_type_bounds(fn->locals[in->dst_local].type, &tlo, &thi, &b, &sg)) {
-                        if (sr.lo >= tlo && sr.hi <= thi && !disallow_elide)
+                    SimdRange tlim = { 0, 0, 0, 0 }; int b = 0, sg = 0;
+                    if (sr.known && int_type_bounds(fn->locals[in->dst_local].type, &tlim, &b, &sg)) {
+                        if (sr_fits_range(sr, tlim) && !disallow_elide)
                             in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
-                        ranges[in->dst_local].known = 1;
-                        ranges[in->dst_local].lo = sr.lo < tlo ? tlo : sr.lo;
-                        ranges[in->dst_local].hi = sr.hi > thi ? thi : sr.hi;
+                        ranges[in->dst_local] = sr_clamp_to(sr, tlim);
                     }
                 }
                 break;
@@ -635,10 +811,31 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 break;
             case MIR_OP_SIMD_IOTA:
                 if (in->dst_local < lc && fn->locals[in->dst_local].type) {
-                    uint64_t l = fn->locals[in->dst_local].type->array_len;
-                    ranges[in->dst_local] = (SimdRange){
-                        1, (__int128)in->int_imm, (__int128)in->int_imm + (__int128)(l ? l - 1u : 0)
-                    };
+                    const MirType *dty = fn->locals[in->dst_local].type;
+                    const MirType *et = dty->inner;
+                    uint64_t l = dty->array_len;
+                    uint64_t span = l ? l - 1u : 0;
+                    if (et && (et->kind == MIR_TY_U8 || et->kind == MIR_TY_U16 ||
+                               et->kind == MIR_TY_U32 || et->kind == MIR_TY_U64 ||
+                               et->kind == MIR_TY_U128)) {
+                        unsigned __int128 base = in->has_int_imm_hi
+                            ? ((((unsigned __int128)in->int_imm_hi) << 64) | (unsigned __int128)(uint64_t)in->int_imm)
+                            : (unsigned __int128)(uint64_t)in->int_imm;
+                        unsigned __int128 hi = 0;
+                        if (!__builtin_add_overflow(base, (unsigned __int128)span, &hi))
+                            ranges[in->dst_local] = sr_from_u(base, hi);
+                        else
+                            ranges[in->dst_local] = type_full_range(dty);
+                    } else {
+                        __int128 base = in->has_int_imm_hi
+                            ? (__int128)((((unsigned __int128)in->int_imm_hi) << 64) | (unsigned __int128)(uint64_t)in->int_imm)
+                            : (__int128)in->int_imm;
+                        __int128 hi = 0;
+                        if (!__builtin_add_overflow(base, (__int128)span, &hi))
+                            ranges[in->dst_local] = sr_from_s(base, hi);
+                        else
+                            ranges[in->dst_local] = type_full_range(dty);
+                    }
                     if (!disallow_elide) in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
                 }
                 break;
@@ -678,13 +875,13 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 const MirType *dst_t = fn->locals[in->dst_local].type;
                 const MirType *et = (dst_t && dst_t->kind == MIR_TY_SIMD) ? dst_t->inner : dst_t;
                 SimdRange sr = ranges[in->src_path.root_local];
-                __int128 tlo = 0, thi = 0; int b = 0, sg = 0;
+                SimdRange tlim = { 0, 0, 0, 0 }; int b = 0, sg = 0;
                 if (in->int_imm == 1) {
                     ranges[in->dst_local] = type_full_range(dst_t);
                     if (!disallow_elide) in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
-                } else if (int_type_bounds(et, &tlo, &thi, &b, &sg)) {
-                    int proved = sr.known && sr.lo >= tlo && sr.hi <= thi;
-                    ranges[in->dst_local] = (SimdRange){ 1, tlo, thi };
+                } else if (int_type_bounds(et, &tlim, &b, &sg)) {
+                    int proved = sr_fits_range(sr, tlim);
+                    ranges[in->dst_local] = tlim;
                     if (proved && !disallow_elide) {
                         in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
                     } else if (!proved && enforce_no_abort) {
@@ -701,7 +898,7 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 const MirType *tbl_t = fn->locals[in->src_path.root_local].type;
                 uint64_t tbl_lanes = (tbl_t && tbl_t->kind == MIR_TY_SIMD) ? tbl_t->array_len : 0;
                 SimdRange ir = ranges[in->src2_path.root_local];
-                int proved = tbl_lanes > 0 && ir.known && ir.lo >= 0 && ir.hi < (__int128)tbl_lanes;
+                int proved = tbl_lanes > 0 && ir.known && sr_ge_zero(ir) && sr_hi_lt_u128(ir, tbl_lanes);
                 ranges[in->dst_local] = type_full_range(fn->locals[in->dst_local].type);
                 if (proved && !disallow_elide) {
                     in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
@@ -772,8 +969,8 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 uint32_t sl = in->src_path.root_local;
                 uint64_t min_len = slice_min_len_from_facts(fn, sl, facts, fc);
                 SimdRange ir = (in->has_src2_path && in->src2_path.root_local < lc)
-                                   ? ranges[in->src2_path.root_local] : (SimdRange){ 0, 0, 0 };
-                int proved = min_len > 0 && ir.known && ir.lo >= 0 && ir.hi < (__int128)min_len;
+                                   ? ranges[in->src2_path.root_local] : (SimdRange){ 0, 0, 0, 0 };
+                int proved = min_len > 0 && ir.known && sr_ge_zero(ir) && sr_hi_lt_u128(ir, min_len);
                 if (proved && !disallow_elide) {
                     in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
                 } else if (!proved && enforce_no_abort) {
@@ -788,8 +985,8 @@ int mir_verify_simd_func(MirModule *m, MirFunc *fn, MirDiagList *diags) {
                 uint32_t dl = in->dst_path.root_local;
                 uint64_t min_len = slice_min_len_from_facts(fn, dl, facts, fc);
                 SimdRange ir = (in->has_src_path && in->src_path.root_local < lc)
-                                   ? ranges[in->src_path.root_local] : (SimdRange){ 0, 0, 0 };
-                int proved = min_len > 0 && ir.known && ir.lo >= 0 && ir.hi < (__int128)min_len;
+                                   ? ranges[in->src_path.root_local] : (SimdRange){ 0, 0, 0, 0 };
+                int proved = min_len > 0 && ir.known && sr_ge_zero(ir) && sr_hi_lt_u128(ir, min_len);
                 if (proved && !disallow_elide) {
                     in->proof_flags |= MIR_INSN_PROVED_TRAP_FREE;
                 } else if (!proved && enforce_no_abort) {

@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 
 
-RETIRED_SOURCES = {'src/backend/wky_vcc.c'}
+RETIRED_SOURCES = set()
 
 
 def main():

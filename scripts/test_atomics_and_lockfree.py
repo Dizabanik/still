@@ -118,14 +118,14 @@ pub fn void f() {
 pub fn void f() {
     atomic<f64> a = atomic_new(1.5);
 }
-""", "only supports bool, i8..i64, u8..u64, and raw pointer")
+""", "only supports bool, i8..i128, u8..u128, and raw pointer")
 
     expect_fail(td, "neg_atomic_bad_inner_struct", ["--check-mir"], """
 struct pair { u64 a; u64 b; }
 pub fn void f(pair p) {
     atomic<pair> x = atomic_new(p);
 }
-""", "only supports bool, i8..i64, u8..u64, and raw pointer")
+""", "only supports bool, i8..i128, u8..u128, and raw pointer")
 
     expect_fail(td, "neg_atomic_load_release", ["--check-mir"], """
 pub fn u64 f() {

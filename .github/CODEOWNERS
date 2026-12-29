@@ -12,7 +12,7 @@
 /scripts/verify_tools.lock          @whisky-security-reviewers
 /scripts/wky_lean_env_audit.lean    @whisky-security-reviewers
 /scripts/ci/                        @whisky-security-reviewers
-/lean/WkyVcc/                       @whisky-security-reviewers
+/retired/wky_vcc/                   @whisky-security-reviewers
 /lean/lean-toolchain                @whisky-security-reviewers
 /src/verify/                        @whisky-security-reviewers
 /include/still/mir.h                @whisky-security-reviewers

@@ -297,21 +297,62 @@ void emit_refinement_cond(Arena *arena, const MirModule *mod,
     }
 }
 
-static const char *bv_ext132(Arena *arena, const char *sym, DxSort s) {
-    uint32_t w = (s.kind == DX_SORT_BV && s.width) ? s.width : 64u;
-    if (w >= 132u) return sym;
-    return fmt_arena(arena, "((_ %s %u) %s)",
-                     s.is_signed ? "sign_extend" : "zero_extend",
-                     132u - w, sym);
+static const char *fmt_u128_dec_a(Arena *arena, unsigned __int128 v) {
+    char tmp[48];
+    if (v == 0) return "0";
+    int n = 0;
+    while (v > 0 && n < 47) {
+        tmp[n++] = (char)('0' + (unsigned)(v % 10u));
+        v /= 10u;
+    }
+    char *buf = arena_alloc(arena, (size_t)n + 1u);
+    for (int i = 0; i < n; ++i) buf[i] = tmp[n - 1 - i];
+    buf[n] = '\0';
+    return buf;
 }
 
-static const char *bv132_scale(Arena *arena, const char *count_s, int64_t coeff) {
-    if (coeff == 0) return "(_ bv0 132)";
+static const char *fmt_i128_dec_a(Arena *arena, __int128 v) {
+    if (v >= 0) return fmt_u128_dec_a(arena, (unsigned __int128)v);
+    unsigned __int128 mag = 0u - (unsigned __int128)v;
+    return fmt_arena(arena, "-%s", fmt_u128_dec_a(arena, mag));
+}
+
+static const char *bv_ext_w(Arena *arena, const char *sym, DxSort s, uint32_t ext_w) {
+    uint32_t w = (s.kind == DX_SORT_BV && s.width) ? s.width : 64u;
+    if (w >= ext_w) return sym;
+    return fmt_arena(arena, "((_ %s %u) %s)",
+                     s.is_signed ? "sign_extend" : "zero_extend",
+                     ext_w - w, sym);
+}
+
+static const char *bv_w_scale(Arena *arena, const char *count_s, __int128 coeff, uint32_t ext_w) {
+    if (coeff == 0) return fmt_arena(arena, "(_ bv0 %u)", ext_w);
     if (coeff == 1) return count_s;
     if (coeff == -1) return fmt_arena(arena, "(bvneg %s)", count_s);
-    uint64_t mag = (coeff < 0) ? (uint64_t)(-(coeff + 1)) + 1ULL : (uint64_t)coeff;
-    const char *prod = fmt_arena(arena, "(bvmul %s (_ bv%llu 132))", count_s, (unsigned long long)mag);
+    unsigned __int128 mag = (coeff < 0) ? (0u - (unsigned __int128)coeff) : (unsigned __int128)coeff;
+    const char *prod = fmt_arena(arena, "(bvmul %s (_ bv%s %u))",
+                                 count_s, fmt_u128_dec_a(arena, mag), ext_w);
     return (coeff < 0) ? fmt_arena(arena, "(bvneg %s)", prod) : prod;
+}
+
+static unsigned __int128 sort_max_u128(DxSort s) {
+    uint32_t w = s.width ? s.width : 64u;
+    if (s.is_signed) {
+        if (w >= 128u) return (((unsigned __int128)1) << 127) - 1u;
+        return (unsigned __int128)((1ULL << (w - 1u)) - 1ULL);
+    }
+    if (w >= 128u) return ~(unsigned __int128)0;
+    if (w >= 64u) return (unsigned __int128)~0ULL;
+    return (unsigned __int128)((1ULL << w) - 1ULL);
+}
+
+static const char *sort_min_lit_w(Arena *arena, DxSort s, uint32_t ext_w) {
+    if (!s.is_signed) return fmt_arena(arena, "(_ bv0 %u)", ext_w);
+    uint32_t w = s.width ? s.width : 64u;
+    unsigned __int128 mag = (w >= 128u) ? (((unsigned __int128)1) << 127)
+                          : ((w >= 64u) ? (unsigned __int128)(1ULL << 63)
+                                        : (unsigned __int128)(1ULL << (w - 1u)));
+    return fmt_arena(arena, "(bvneg (_ bv%s %u))", fmt_u128_dec_a(arena, mag), ext_w);
 }
 
 
@@ -400,12 +441,13 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
     }
     if (tt != body_n) return 0; /* inner cycle present inside body */
 
-    int64_t *cvals = lc ? arena_alloc(arena, sizeof(*cvals) * lc) : NULL;
+    __int128 *cvals = lc ? arena_alloc(arena, sizeof(*cvals) * lc) : NULL;
     unsigned char *cvalid = lc ? arena_alloc(arena, lc) : NULL;
     uint32_t *min_w = arena_alloc(arena, sizeof(*min_w) * nb);
     uint32_t *max_w = arena_alloc(arena, sizeof(*max_w) * nb);
     unsigned char *seen_b = arena_alloc(arena, nb);
     uint32_t found = 0;
+    const __int128 i128_min = -(((__int128)1) << 126) - (((__int128)1) << 126);
 
     for (uint32_t acc = 0; acc < lc && found < max_accs; ++acc) {
         if (acc == lp->iv_local || !lp->mod_locals[acc] || !entry_state[acc].valid) continue;
@@ -423,7 +465,7 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
         if (bad_write) continue;
 
         int has_delta = 0;
-        int64_t delta_k = 0;
+        __int128 delta_k = 0;
         int ok = 1;
         uint32_t *w_in_blk = arena_alloc(arena, sizeof(*w_in_blk) * nb);
         memset(w_in_blk, 0, sizeof(*w_in_blk) * nb);
@@ -433,13 +475,25 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
             const MirBlock *blk = &fn->blocks[b];
             if (lc) memset(cvalid, 0, lc);
             uint32_t tmp_res = MIR_NO_LOCAL;
-            int64_t tmp_delta = 0;
+            __int128 tmp_delta = 0;
             for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
                 const MirInst *in = &blk->insts[ii];
                 if (in->is_ghost) continue;
                 if (in->op == MIR_OP_CONST_INT && in->dst_local < lc) {
-                    cvalid[in->dst_local] = 1;
-                    cvals[in->dst_local] = in->int_imm;
+                    if (in->has_int_imm_hi) {
+                        unsigned __int128 u = (((unsigned __int128)in->int_imm_hi) << 64) |
+                                              (unsigned __int128)(uint64_t)in->int_imm;
+                        const MirType *dt = fn->locals[in->dst_local].type;
+                        if (dt && dt->kind == MIR_TY_U128 && u > (((unsigned __int128)1) << 127) - 1u) {
+                            cvalid[in->dst_local] = 0;
+                        } else {
+                            cvalid[in->dst_local] = 1;
+                            cvals[in->dst_local] = (__int128)u;
+                        }
+                    } else {
+                        cvalid[in->dst_local] = 1;
+                        cvals[in->dst_local] = (__int128)in->int_imm;
+                    }
                     continue;
                 }
                 if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
@@ -448,13 +502,13 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
                     in->src_path.proj_count == 0 && in->src2_path.proj_count == 0) {
                     uint32_t r1 = in->src_path.root_local, r2 = in->src2_path.root_local;
                     int match = 0;
-                    int64_t k = 0;
-                    if (r1 == acc && r2 < lc && cvalid[r2]) {
+                    __int128 k = 0;
+                    if (r1 == acc && r2 < lc && cvalid[r2] && cvals[r2] != i128_min) {
                         k = (in->sub_op == MIR_BIN_SUB) ? -cvals[r2] : cvals[r2];
-                        match = (cvals[r2] != INT64_MIN && k != 0);
+                        match = (k != 0);
                     } else if (in->sub_op == MIR_BIN_ADD && r2 == acc && r1 < lc && cvalid[r1]) {
                         k = cvals[r1];
-                        match = (k != INT64_MIN && k != 0);
+                        match = (k != i128_min && k != 0);
                     }
                     if (match) {
                         if (!has_delta) { has_delta = 1; delta_k = k; }
@@ -533,9 +587,9 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
             mn = 0;
         }
         if (mx == 0 || mx > 16u) continue;
-        /* Avoid 64-bit signed overflow in mx * delta_k. */
-        int64_t check_prod = 0;
-        if (__builtin_mul_overflow((int64_t)mx, delta_k, &check_prod)) continue;
+        /* Avoid 128-bit signed overflow in mx * delta_k. */
+        __int128 check_prod = 0;
+        if (__builtin_mul_overflow((__int128)mx, delta_k, &check_prod)) continue;
         out_accs[found++] = (InferredCanonAcc){
             .acc_local = acc,
             .acc_sort = acc_s,
@@ -566,60 +620,60 @@ void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
 
     int asc = (lp->step_const > 0);
     uint64_t step_abs = asc ? (uint64_t)lp->step_const : (uint64_t)(-(lp->step_const + 1)) + 1ULL;
-    const char *lo132 = bv_ext132(arena, lo_s, iv_sort);
-    const char *hi132 = bv_ext132(arena, hi_s, iv_sort);
-    const char *ivb132 = bv_ext132(arena, bstate[lp->iv_local].sym, iv_sort);
-    const char *step132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)step_abs);
+    uint32_t max_bw = (iv_sort.kind == DX_SORT_BV && iv_sort.width) ? iv_sort.width : 64u;
+    for (uint32_t k = 0; k < acc_cnt; ++k) {
+        uint32_t aw = accs[k].acc_sort.width ? accs[k].acc_sort.width : 64u;
+        if (aw > max_bw) max_bw = aw;
+    }
+    uint32_t ext_w = (max_bw > 64u) ? 260u : 132u;
+    const char *lo_ext = bv_ext_w(arena, lo_s, iv_sort, ext_w);
+    const char *hi_ext = bv_ext_w(arena, hi_s, iv_sort, ext_w);
+    const char *ivb_ext = bv_ext_w(arena, bstate[lp->iv_local].sym, iv_sort, ext_w);
+    const char *step_ext = fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)step_abs, ext_w);
 
     const char *has_trips = asc
-        ? fmt_arena(arena, "(%s %s %s)", lp->cmp_op == MIR_CMP_LT ? "bvslt" : "bvsle", lo132, hi132)
-        : fmt_arena(arena, "(%s %s %s)", lp->cmp_op == MIR_CMP_GT ? "bvsgt" : "bvsge", lo132, hi132);
+        ? fmt_arena(arena, "(%s %s %s)", lp->cmp_op == MIR_CMP_LT ? "bvslt" : "bvsle", lo_ext, hi_ext)
+        : fmt_arena(arena, "(%s %s %s)", lp->cmp_op == MIR_CMP_GT ? "bvsgt" : "bvsge", lo_ext, hi_ext);
     const char *span = asc
-        ? fmt_arena(arena, "(bvsub %s %s)", hi132, lo132)
-        : fmt_arena(arena, "(bvsub %s %s)", lo132, hi132);
+        ? fmt_arena(arena, "(bvsub %s %s)", hi_ext, lo_ext)
+        : fmt_arena(arena, "(bvsub %s %s)", lo_ext, hi_ext);
     const char *idx_diff = asc
-        ? fmt_arena(arena, "(bvsub %s %s)", ivb132, lo132)
-        : fmt_arena(arena, "(bvsub %s %s)", lo132, ivb132);
+        ? fmt_arena(arena, "(bvsub %s %s)", ivb_ext, lo_ext)
+        : fmt_arena(arena, "(bvsub %s %s)", lo_ext, ivb_ext);
     int is_strict = (lp->cmp_op == MIR_CMP_LT || lp->cmp_op == MIR_CMP_GT);
     const char *pos_trips = NULL;
     const char *idx_expr = NULL;
     if (step_abs == 1ULL) {
-        pos_trips = is_strict ? span : fmt_arena(arena, "(bvadd %s (_ bv1 132))", span);
+        pos_trips = is_strict ? span : fmt_arena(arena, "(bvadd %s (_ bv1 %u))", span, ext_w);
         idx_expr = idx_diff;
     } else {
-        const char *num = is_strict ? fmt_arena(arena, "(bvsub %s (_ bv1 132))", span) : span;
-        pos_trips = fmt_arena(arena, "(bvadd (bvudiv %s %s) (_ bv1 132))", num, step132);
-        idx_expr = fmt_arena(arena, "(bvudiv %s %s)", idx_diff, step132);
+        const char *num = is_strict ? fmt_arena(arena, "(bvsub %s (_ bv1 %u))", span, ext_w) : span;
+        pos_trips = fmt_arena(arena, "(bvadd (bvudiv %s %s) (_ bv1 %u))", num, step_ext, ext_w);
+        idx_expr = fmt_arena(arena, "(bvudiv %s %s)", idx_diff, step_ext);
     }
-    const char *trips = fmt_arena(arena, "(ite %s %s (_ bv0 132))", has_trips, pos_trips);
+    const char *trips = fmt_arena(arena, "(ite %s %s (_ bv0 %u))", has_trips, pos_trips, ext_w);
 
     const char *bc = NULL;
     const char *ec = NULL;
     if (step_abs > 1ULL) {
-        bc = fmt_arena(arena, "(= (bvurem %s %s) (_ bv0 132))", idx_diff, step132);
+        bc = fmt_arena(arena, "(= (bvurem %s %s) (_ bv0 %u))", idx_diff, step_ext, ext_w);
     }
 
     for (uint32_t k = 0; k < acc_cnt; ++k) {
         const InferredCanonAcc *ac = &accs[k];
         if (!bstate[ac->acc_local].valid || !estate[ac->acc_local].valid) continue;
-        if (ac->acc_sort.width > 64u) continue;
-        const char *a0 = bv_ext132(arena, entry_state[ac->acc_local].sym, ac->acc_sort);
-        const char *ab = bv_ext132(arena, bstate[ac->acc_local].sym, ac->acc_sort);
-        const char *ax = bv_ext132(arena, estate[ac->acc_local].sym, ac->acc_sort);
-        int64_t mn_d = (int64_t)ac->min_w * ac->delta_k;
-        int64_t mx_d = (int64_t)ac->max_w * ac->delta_k;
+        const char *a0 = bv_ext_w(arena, entry_state[ac->acc_local].sym, ac->acc_sort, ext_w);
+        const char *ab = bv_ext_w(arena, bstate[ac->acc_local].sym, ac->acc_sort, ext_w);
+        const char *ax = bv_ext_w(arena, estate[ac->acc_local].sym, ac->acc_sort, ext_w);
+        __int128 mn_d = (__int128)ac->min_w * ac->delta_k;
+        __int128 mx_d = (__int128)ac->max_w * ac->delta_k;
 
-        uint64_t amax = ac->acc_sort.is_signed
-            ? ((ac->acc_sort.width >= 64) ? (uint64_t)INT64_MAX : ((1ULL << (ac->acc_sort.width - 1u)) - 1ULL))
-            : ((ac->acc_sort.width >= 64) ? ~0ULL : ((1ULL << ac->acc_sort.width) - 1ULL));
-        const char *max_lit = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)amax);
-        const char *min_lit = ac->acc_sort.is_signed
-            ? fmt_arena(arena, "(bvneg (_ bv%llu 132))",
-                        (unsigned long long)((ac->acc_sort.width >= 64) ? (1ULL << 63) : (1ULL << (ac->acc_sort.width - 1u))))
-            : "(_ bv0 132)";
+        const char *max_lit = fmt_arena(arena, "(_ bv%s %u)",
+                                        fmt_u128_dec_a(arena, sort_max_u128(ac->acc_sort)), ext_w);
+        const char *min_lit = sort_min_lit_w(arena, ac->acc_sort, ext_w);
 
-        const char *end_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mn_d));
-        const char *end_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mx_d));
+        const char *end_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, trips, mn_d, ext_w));
+        const char *end_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, trips, mx_d, ext_w));
         const char *range_ob = fmt_arena(arena, "(and (bvsge %s %s) (and (bvsle %s %s) (and (bvsge %s %s) (bvsle %s %s))))",
                                          end_mn, min_lit, end_mn, max_lit, end_mx, min_lit, end_mx, max_lit);
         if (*ob_cnt_p == *ob_cap_p) {
@@ -637,8 +691,8 @@ void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
             };
         }
 
-        const char *b_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mn_d));
-        const char *b_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mx_d));
+        const char *b_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, idx_expr, mn_d, ext_w));
+        const char *b_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, idx_expr, mx_d, ext_w));
         const char *b_pred = ac->is_exact
             ? fmt_arena(arena, "(= %s %s)", ab, b_mx)
             : (mx_d > 0
@@ -655,11 +709,11 @@ void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
 
         if (explain_facts) {
             fprintf(stdout,
-                    "[fact] %s:%u: inferred %s accumulator %s (step=%lld, delta=%lld, writes=[%u,%u]%s) (source: loop-accumulator inference)\n",
+                    "[fact] %s:%u: inferred %s accumulator %s (step=%lld, delta=%s, writes=[%u,%u]%s) (source: loop-accumulator inference)\n",
                     fn->name, line,
                     ac->is_exact ? "exact" : "bounded",
                     fn->locals[ac->acc_local].name,
-                    (long long)lp->step_const, (long long)ac->delta_k,
+                    (long long)lp->step_const, fmt_i128_dec_a(arena, ac->delta_k),
                     ac->min_w, ac->max_w,
                     ac->has_early_exit ? ", early-exit" : "");
         }
@@ -684,56 +738,60 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
         return NULL;
     const char *lo_s = coerce_sym_bv(arena, canon_lo_val, iv_sort);
     const char *hi_s = coerce_sym_bv(arena, canon_hi_val, iv_sort);
-    if (!lo_s || !hi_s || iv_sort.width > 64u) return NULL;
+    if (!lo_s || !hi_s) return NULL;
     if (lp->step_const == 0 || lp->step_const == INT64_MIN) return NULL;
+
+    InferredCanonAcc inf_accs[16];
+    uint32_t acc_cnt = infer_canon_loop_accs(arena, fn, lp, entry_state, inf_accs, 16);
+    uint32_t max_bw = iv_sort.width ? iv_sort.width : 64u;
+    for (uint32_t k = 0; k < acc_cnt; ++k) {
+        uint32_t aw = inf_accs[k].acc_sort.width ? inf_accs[k].acc_sort.width : 64u;
+        if (aw > max_bw) max_bw = aw;
+    }
+    uint32_t ext_w = (max_bw > 64u) ? 260u : 132u;
 
     int asc = (lp->step_const > 0);
     int is_strict = (lp->cmp_op == MIR_CMP_LT || lp->cmp_op == MIR_CMP_GT);
     uint64_t step_abs = asc ? (uint64_t)lp->step_const
                             : (uint64_t)(-(lp->step_const + 1)) + 1ULL;
-    const char *lo132 = bv_ext132(arena, lo_s, iv_sort);
-    const char *hi132 = bv_ext132(arena, hi_s, iv_sort);
-    const char *ivb132 = bv_ext132(arena, hdr_state[iv].sym, iv_sort);
-    const char *step132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)step_abs);
+    const char *lo_ext = bv_ext_w(arena, lo_s, iv_sort, ext_w);
+    const char *hi_ext = bv_ext_w(arena, hi_s, iv_sort, ext_w);
+    const char *ivb_ext = bv_ext_w(arena, hdr_state[iv].sym, iv_sort, ext_w);
+    const char *step_ext = fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)step_abs, ext_w);
 
-    uint64_t iv_max = iv_sort.is_signed
-        ? ((iv_sort.width >= 64) ? (uint64_t)INT64_MAX : ((1ULL << (iv_sort.width - 1u)) - 1ULL))
-        : ((iv_sort.width >= 64) ? ~0ULL : ((1ULL << iv_sort.width) - 1ULL));
-    const char *iv_max132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)iv_max);
-    const char *iv_min132 = iv_sort.is_signed
-        ? fmt_arena(arena, "(bvneg (_ bv%llu 132))",
-                    (unsigned long long)((iv_sort.width >= 64) ? (1ULL << 63) : (1ULL << (iv_sort.width - 1u))))
-        : "(_ bv0 132)";
+    const char *iv_max_ext = fmt_arena(arena, "(_ bv%s %u)",
+                                       fmt_u128_dec_a(arena, sort_max_u128(iv_sort)), ext_w);
+    const char *iv_min_ext = sort_min_lit_w(arena, iv_sort, ext_w);
 
     uint64_t over = is_strict ? (step_abs - 1ULL) : step_abs;
-    const char *over132 = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)over);
+    const char *over_ext = fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)over, ext_w);
     const char *no_wrap_iv = (over == 0ULL)
         ? "true"
-        : (asc ? fmt_arena(arena, "(bvsle (bvadd %s %s) %s)", hi132, over132, iv_max132)
-               : fmt_arena(arena, "(bvsge (bvsub %s %s) %s)", hi132, over132, iv_min132));
+        : (asc ? fmt_arena(arena, "(bvsle (bvadd %s %s) %s)", hi_ext, over_ext, iv_max_ext)
+               : fmt_arena(arena, "(bvsge (bvsub %s %s) %s)", hi_ext, over_ext, iv_min_ext));
 
     const char *has_trips = asc
-        ? fmt_arena(arena, "(%s %s %s)", is_strict ? "bvslt" : "bvsle", lo132, hi132)
-        : fmt_arena(arena, "(%s %s %s)", is_strict ? "bvsgt" : "bvsge", lo132, hi132);
+        ? fmt_arena(arena, "(%s %s %s)", is_strict ? "bvslt" : "bvsle", lo_ext, hi_ext)
+        : fmt_arena(arena, "(%s %s %s)", is_strict ? "bvsgt" : "bvsge", lo_ext, hi_ext);
     const char *span = asc
-        ? fmt_arena(arena, "(bvsub %s %s)", hi132, lo132)
-        : fmt_arena(arena, "(bvsub %s %s)", lo132, hi132);
+        ? fmt_arena(arena, "(bvsub %s %s)", hi_ext, lo_ext)
+        : fmt_arena(arena, "(bvsub %s %s)", lo_ext, hi_ext);
     const char *idx_diff = asc
-        ? fmt_arena(arena, "(bvsub %s %s)", ivb132, lo132)
-        : fmt_arena(arena, "(bvsub %s %s)", lo132, ivb132);
+        ? fmt_arena(arena, "(bvsub %s %s)", ivb_ext, lo_ext)
+        : fmt_arena(arena, "(bvsub %s %s)", lo_ext, ivb_ext);
 
     const char *iv_range = asc
         ? (over == 0ULL
-               ? fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s %s))", lo132, ivb132, ivb132, hi132)
-               : fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s (bvadd %s %s)))", lo132, ivb132, ivb132, hi132, over132))
+               ? fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s %s))", lo_ext, ivb_ext, ivb_ext, hi_ext)
+               : fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s (bvadd %s %s)))", lo_ext, ivb_ext, ivb_ext, hi_ext, over_ext))
         : (over == 0ULL
-               ? fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s %s))", hi132, ivb132, ivb132, lo132)
-               : fmt_arena(arena, "(and (bvsle (bvsub %s %s) %s) (bvsle %s %s))", hi132, over132, ivb132, ivb132, lo132));
+               ? fmt_arena(arena, "(and (bvsle %s %s) (bvsle %s %s))", hi_ext, ivb_ext, ivb_ext, lo_ext)
+               : fmt_arena(arena, "(and (bvsle (bvsub %s %s) %s) (bvsle %s %s))", hi_ext, over_ext, ivb_ext, ivb_ext, lo_ext));
     if (step_abs > 1ULL) {
-        iv_range = fmt_arena(arena, "(and %s (= (bvurem %s %s) (_ bv0 132)))", iv_range, idx_diff, step132);
+        iv_range = fmt_arena(arena, "(and %s (= (bvurem %s %s) (_ bv0 %u)))", iv_range, idx_diff, step_ext, ext_w);
     }
     const char *b_iv = fmt_arena(arena, "(and (=> (not %s) (= %s %s)) (=> %s %s))",
-                                 has_trips, ivb132, lo132, has_trips, iv_range);
+                                 has_trips, ivb_ext, lo_ext, has_trips, iv_range);
     const char *hint = strcmp(no_wrap_iv, "true") == 0
         ? b_iv
         : fmt_arena(arena, "(=> %s %s)", no_wrap_iv, b_iv);
@@ -741,42 +799,35 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
     /* Also conjoin inferred accumulator invariants, guarded by (no_wrap_iv && range_ob)
      * so true user hints strictly add to inferred facts without introducing spurious
      * overflow obligations when a user invariant constrains a conditional accumulator. */
-    InferredCanonAcc inf_accs[16];
-    uint32_t acc_cnt = infer_canon_loop_accs(arena, fn, lp, entry_state, inf_accs, 16);
     if (acc_cnt > 0) {
         const char *pos_trips = NULL;
         const char *idx_expr = NULL;
         if (step_abs == 1ULL) {
-            pos_trips = is_strict ? span : fmt_arena(arena, "(bvadd %s (_ bv1 132))", span);
+            pos_trips = is_strict ? span : fmt_arena(arena, "(bvadd %s (_ bv1 %u))", span, ext_w);
             idx_expr = idx_diff;
         } else {
-            const char *num = is_strict ? fmt_arena(arena, "(bvsub %s (_ bv1 132))", span) : span;
-            pos_trips = fmt_arena(arena, "(bvadd (bvudiv %s %s) (_ bv1 132))", num, step132);
-            idx_expr = fmt_arena(arena, "(bvudiv %s %s)", idx_diff, step132);
+            const char *num = is_strict ? fmt_arena(arena, "(bvsub %s (_ bv1 %u))", span, ext_w) : span;
+            pos_trips = fmt_arena(arena, "(bvadd (bvudiv %s %s) (_ bv1 %u))", num, step_ext, ext_w);
+            idx_expr = fmt_arena(arena, "(bvudiv %s %s)", idx_diff, step_ext);
         }
-        const char *trips = fmt_arena(arena, "(ite %s %s (_ bv0 132))", has_trips, pos_trips);
+        const char *trips = fmt_arena(arena, "(ite %s %s (_ bv0 %u))", has_trips, pos_trips, ext_w);
         for (uint32_t k = 0; k < acc_cnt; ++k) {
             const InferredCanonAcc *ac = &inf_accs[k];
-            if (!hdr_state[ac->acc_local].valid || ac->acc_sort.width > 64u) continue;
-            const char *a0 = bv_ext132(arena, entry_state[ac->acc_local].sym, ac->acc_sort);
-            const char *ab = bv_ext132(arena, hdr_state[ac->acc_local].sym, ac->acc_sort);
-            int64_t mn_d = (int64_t)ac->min_w * ac->delta_k;
-            int64_t mx_d = (int64_t)ac->max_w * ac->delta_k;
-            uint64_t amax = ac->acc_sort.is_signed
-                ? ((ac->acc_sort.width >= 64) ? (uint64_t)INT64_MAX : ((1ULL << (ac->acc_sort.width - 1u)) - 1ULL))
-                : ((ac->acc_sort.width >= 64) ? ~0ULL : ((1ULL << ac->acc_sort.width) - 1ULL));
-            const char *max_lit = fmt_arena(arena, "(_ bv%llu 132)", (unsigned long long)amax);
-            const char *min_lit = ac->acc_sort.is_signed
-                ? fmt_arena(arena, "(bvneg (_ bv%llu 132))",
-                            (unsigned long long)((ac->acc_sort.width >= 64) ? (1ULL << 63) : (1ULL << (ac->acc_sort.width - 1u))))
-                : "(_ bv0 132)";
-            const char *end_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mn_d));
-            const char *end_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, trips, mx_d));
+            if (!hdr_state[ac->acc_local].valid) continue;
+            const char *a0 = bv_ext_w(arena, entry_state[ac->acc_local].sym, ac->acc_sort, ext_w);
+            const char *ab = bv_ext_w(arena, hdr_state[ac->acc_local].sym, ac->acc_sort, ext_w);
+            __int128 mn_d = (__int128)ac->min_w * ac->delta_k;
+            __int128 mx_d = (__int128)ac->max_w * ac->delta_k;
+            const char *max_lit = fmt_arena(arena, "(_ bv%s %u)",
+                                            fmt_u128_dec_a(arena, sort_max_u128(ac->acc_sort)), ext_w);
+            const char *min_lit = sort_min_lit_w(arena, ac->acc_sort, ext_w);
+            const char *end_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, trips, mn_d, ext_w));
+            const char *end_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, trips, mx_d, ext_w));
             const char *range_ob = fmt_arena(arena,
                 "(and (bvsge %s %s) (and (bvsle %s %s) (and (bvsge %s %s) (bvsle %s %s))))",
                 end_mn, min_lit, end_mn, max_lit, end_mx, min_lit, end_mx, max_lit);
-            const char *b_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mn_d));
-            const char *b_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv132_scale(arena, idx_expr, mx_d));
+            const char *b_mn = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, idx_expr, mn_d, ext_w));
+            const char *b_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, idx_expr, mx_d, ext_w));
             const char *b_pred = ac->is_exact
                 ? fmt_arena(arena, "(= %s %s)", ab, b_mx)
                 : (mx_d > 0
@@ -789,11 +840,11 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
             hint = fmt_arena(arena, "(and %s %s)", hint, acc_hint);
             if (explain_facts) {
                 fprintf(stdout,
-                        "[fact] %s:%u: conjoined inferred %s accumulator %s with loop invariant hint (step=%lld, delta=%lld, writes=[%u,%u]%s)\n",
+                        "[fact] %s:%u: conjoined inferred %s accumulator %s with loop invariant hint (step=%lld, delta=%s, writes=[%u,%u]%s)\n",
                         fn->name, line,
                         ac->is_exact ? "exact" : "bounded",
                         fn->locals[ac->acc_local].name,
-                        (long long)lp->step_const, (long long)ac->delta_k,
+                        (long long)lp->step_const, fmt_i128_dec_a(arena, ac->delta_k),
                         ac->min_w, ac->max_w,
                         ac->has_early_exit ? ", early-exit" : "");
             }

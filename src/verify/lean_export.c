@@ -18,10 +18,12 @@ static const char *lean_type_str(const MirType *t, char buf[64]) {
     case MIR_TY_I16:      return "Int16";
     case MIR_TY_I32:      return "Int32";
     case MIR_TY_I64:      return "Int64";
+    case MIR_TY_I128:     return "BitVec 128";
     case MIR_TY_U8:       return "BitVec 8";
     case MIR_TY_U16:      return "BitVec 16";
     case MIR_TY_U32:      return "BitVec 32";
     case MIR_TY_U64:      return "BitVec 64";
+    case MIR_TY_U128:     return "BitVec 128";
     default:
         snprintf(buf, 64, "BitVec 64");
         return buf;
@@ -30,23 +32,40 @@ static const char *lean_type_str(const MirType *t, char buf[64]) {
 
 static void emit_lean_prop(FILE *f, const DxNode *n);
 
+static void fmt_u128_dec(unsigned __int128 v, char buf[48]) {
+    if (v == 0) { buf[0] = '0'; buf[1] = '\0'; return; }
+    char tmp[48];
+    int n = 0;
+    while (v > 0 && n < 47) {
+        tmp[n++] = (char)('0' + (unsigned)(v % 10u));
+        v /= 10u;
+    }
+    for (int i = 0; i < n; ++i) buf[i] = tmp[n - 1 - i];
+    buf[n] = '\0';
+}
+
 static void emit_lean_val(FILE *f, const DxNode *n) {
     if (!n) { fputs("0", f); return; }
     switch (n->kind) {
     case DX_BOOL:
         fputs(n->uval ? "true" : "false", f);
         break;
-    case DX_INT:
+    case DX_INT: {
+        unsigned __int128 uv = n->has_uval_hi
+            ? ((((unsigned __int128)n->uval_hi) << 64) | (unsigned __int128)n->uval)
+            : (unsigned __int128)n->uval;
+        char dbuf[48];
+        fmt_u128_dec(uv, dbuf);
+        uint32_t w = n->sort.width ? n->sort.width : 64u;
         if (n->sort.kind == DX_SORT_INT) {
-            fprintf(f, "%llu", (unsigned long long)n->uval);
-        } else if (n->sort.is_signed) {
-            uint32_t w = n->sort.width ? n->sort.width : 64u;
-            fprintf(f, "(%llu : Int%u)", (unsigned long long)n->uval, w);
+            fputs(dbuf, f);
+        } else if (n->sort.is_signed && w != 128u) {
+            fprintf(f, "(%s : Int%u)", dbuf, w);
         } else {
-            fprintf(f, "(BitVec.ofNat %u %llu)", n->sort.width ? n->sort.width : 64u,
-                    (unsigned long long)n->uval);
+            fprintf(f, "(BitVec.ofNat %u %s)", w, dbuf);
         }
         break;
+    }
     case DX_VAR:
         fputs(n->name, f);
         break;
@@ -75,6 +94,26 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
         else { fputs("(-", f); emit_lean_val(f, n->lhs); fputc(')', f); }
         break;
     case DX_BINOP: {
+        if (n->lhs && n->lhs->sort.kind == DX_SORT_BV && n->lhs->sort.width == 128u && n->lhs->sort.is_signed) {
+            if (n->op == DOP_DIV) {
+                fputs("(BitVec.sdiv ", f);
+                emit_lean_val(f, n->lhs); fputc(' ', f); emit_lean_val(f, n->rhs);
+                fputc(')', f);
+                break;
+            }
+            if (n->op == DOP_MOD) {
+                fputs("(BitVec.srem ", f);
+                emit_lean_val(f, n->lhs); fputc(' ', f); emit_lean_val(f, n->rhs);
+                fputc(')', f);
+                break;
+            }
+            if (n->op == DOP_SHR) {
+                fputs("(BitVec.sshiftRight ", f);
+                emit_lean_val(f, n->lhs); fputs(" (", f); emit_lean_val(f, n->rhs);
+                fputs(").toNat)", f);
+                break;
+            }
+        }
         const char *op = "+";
         switch (n->op) {
         case DOP_BOR:  op = "|||"; break;
@@ -190,14 +229,18 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
         }
         int is_bv_sgn = (n->lhs && n->lhs->sort.kind == DX_SORT_BV && n->lhs->sort.is_signed);
         if (is_bv_sgn && n->op >= DOP_LT && n->op <= DOP_GE) {
-            /* Lean 4 defines BitVec.slt / BitVec.sle (not sgt / sge). */
+            /* Lean 4 defines BitVec.slt / BitVec.sle (not sgt / sge).
+             * BitVec 128 is already a BitVec (no .toBitVec wrapper). */
             int swap = (n->op == DOP_GT || n->op == DOP_GE);
             const char *fn = (n->op == DOP_LT || n->op == DOP_GT) ? "BitVec.slt" : "BitVec.sle";
+            const char *suf = (n->lhs->sort.width == 128u) ? "" : ".toBitVec";
             fprintf(f, "(%s ", fn);
             emit_lean_val(f, swap ? n->rhs : n->lhs);
-            fputs(".toBitVec ", f);
+            fputs(suf, f);
+            fputc(' ', f);
             emit_lean_val(f, swap ? n->lhs : n->rhs);
-            fputs(".toBitVec = true)", f);
+            fputs(suf, f);
+            fputs(" = true)", f);
             return;
         }
         const char *op = "=";
@@ -307,10 +350,12 @@ static int lean_scalar_supported(const MirType *t) {
     case MIR_TY_I16:
     case MIR_TY_I32:
     case MIR_TY_I64:
+    case MIR_TY_I128:
     case MIR_TY_U8:
     case MIR_TY_U16:
     case MIR_TY_U32:
     case MIR_TY_U64:
+    case MIR_TY_U128:
     case MIR_TY_CHAR:
         return 1;
     default:

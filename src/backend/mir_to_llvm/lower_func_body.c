@@ -2341,15 +2341,29 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     LLVMTypeRef vt = wky_cg_lower_type(cg, sty ? sty : val_ty);
                     uint32_t bw = (uint32_t)type_byte_size(cg, vt);
                     LLVMValueRef raw = load_path(cg, fn, slots, &in->src2_path, ll_fn);
-                    LLVMValueRef exp64 = (LLVMGetTypeKind(LLVMTypeOf(raw)) == LLVMPointerTypeKind)
-                        ? LLVMBuildPtrToInt(cg->builder, raw, cg->i64_ty, "wexp_p2i")
-                        : coerce_val(cg, raw, cg->i64_ty, 0);
-                    LLVMTypeRef ps[4] = { cg->ptr_ty, cg->i64_ty, cg->i32_ty, cg->i32_ty };
-                    LLVMValueRef wfn = get_rt_conc_fn(cg, "wky_atomic_wait_bits", LLVMVoidTypeInContext(cg->ctx), ps, 4);
-                    LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(wfn), wfn,
-                                   (LLVMValueRef[]){ addr, exp64,
-                                                     LLVMConstInt(cg->i32_ty, bw, 0),
-                                                     LLVMConstInt(cg->i32_ty, (uint64_t)in->mem_order, 0) }, 4, "");
+                    if (bw == 16) {
+                        LLVMTypeRef i128_ty = LLVMInt128TypeInContext(cg->ctx);
+                        LLVMValueRef exp128 = coerce_val(cg, raw, i128_ty, 0);
+                        LLVMTypeRef ps[3] = { cg->ptr_ty, i128_ty, cg->i32_ty };
+                        LLVMValueRef wfn = get_rt_conc_fn(cg, "wky_atomic_wait_bits128",
+                                                          LLVMVoidTypeInContext(cg->ctx), ps, 3);
+                        LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(wfn), wfn,
+                                       (LLVMValueRef[]){ addr, exp128,
+                                                         LLVMConstInt(cg->i32_ty, (uint64_t)in->mem_order, 0) },
+                                       3, "");
+                    } else {
+                        LLVMValueRef exp64 = (LLVMGetTypeKind(LLVMTypeOf(raw)) == LLVMPointerTypeKind)
+                            ? LLVMBuildPtrToInt(cg->builder, raw, cg->i64_ty, "wexp_p2i")
+                            : coerce_val(cg, raw, cg->i64_ty, 0);
+                        LLVMTypeRef ps[4] = { cg->ptr_ty, cg->i64_ty, cg->i32_ty, cg->i32_ty };
+                        LLVMValueRef wfn = get_rt_conc_fn(cg, "wky_atomic_wait_bits",
+                                                          LLVMVoidTypeInContext(cg->ctx), ps, 4);
+                        LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(wfn), wfn,
+                                       (LLVMValueRef[]){ addr, exp64,
+                                                         LLVMConstInt(cg->i32_ty, bw, 0),
+                                                         LLVMConstInt(cg->i32_ty, (uint64_t)in->mem_order, 0) },
+                                       4, "");
+                    }
                 }
                 break;
 

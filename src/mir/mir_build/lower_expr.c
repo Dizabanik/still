@@ -2602,7 +2602,7 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             if (!val_ty && iv != MIR_NO_LOCAL) val_ty = ctx->fn->locals[iv].type;
             if (!val_ty || !mir_type_is_atomic_value(val_ty)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                       "atomic<T> only supports bool, i8..i64, u8..u64, and raw pointer types");
+                                       "atomic<T> only supports bool, i8..i128, u8..u128, and raw pointer types");
                 return MIR_NO_LOCAL;
             }
             MirType *at_ty = (expected_ty && expected_ty->kind == MIR_TY_ATOMIC)

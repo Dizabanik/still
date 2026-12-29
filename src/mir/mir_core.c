@@ -64,10 +64,12 @@ int mir_type_is_atomic_value(const MirType *t) {
     case MIR_TY_I16:
     case MIR_TY_I32:
     case MIR_TY_I64:
+    case MIR_TY_I128:
     case MIR_TY_U8:
     case MIR_TY_U16:
     case MIR_TY_U32:
     case MIR_TY_U64:
+    case MIR_TY_U128:
     case MIR_TY_RAW_PTR:
         return 1;
     default:
@@ -85,6 +87,7 @@ int mir_type_size_lock_free(const MirType *t) {
     case MIR_TY_I16: case MIR_TY_U16:
     case MIR_TY_I32: case MIR_TY_U32:
     case MIR_TY_I64: case MIR_TY_U64:
+    case MIR_TY_I128: case MIR_TY_U128:
     case MIR_TY_RAW_PTR:
         return 1;
     default:

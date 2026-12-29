@@ -441,16 +441,406 @@ pub fn u128 bad_add(u128 a, u128 b) {
     print(f"PASS: Z3{vir_msg} 128-bit contract proofs and counterexample rejections")
 
 
+def test_atomics_128(tmp: Path, opt: str):
+    code = f"""
+@effects(sync)
+fn i32 add_worker(atomic<u128> c) {{
+    u128 step = ((u128)1 << 48) + 3;
+    for (u64 i = 0; i < 2000; i += 1) {{
+        c.fetch_add(step, memory_order.acq_rel);
+    }}
+    return 0;
+}}
+
+@effects(sync)
+fn i32 waiter128(atomic<u128> flag, atomic<u32> ok) {{
+    u128 expected = ((u128)1 << 100) + 1;
+    flag.wait(expected, memory_order.acquire);
+    u128 got = flag.load(memory_order.acquire);
+    u128 want = ((u128)1 << 100) + 42;
+    if (got == want) {{ ok.store((u32)1, memory_order.release); }}
+    return 0;
+}}
+
+@effects(sync)
+fn i32 notifier128(atomic<u128> flag) {{
+    u128 next = ((u128)1 << 100) + 42;
+    flag.store(next, memory_order.release);
+    flag.notify_all();
+    return 0;
+}}
+
+fn i32 main() {{
+    u128 hi = (u128)1 << 80;
+    atomic<u128> au = atomic_new(hi);
+    if (!au.is_lock_free() || !au.is_always_lock_free()) {{ return 1; }}
+    if (au.load(memory_order.acquire) != hi) {{ return 2; }}
+    u128 old = au.fetch_add(((u128)1 << 64) + 7, memory_order.acq_rel);
+    if (old != hi || au.load() != (hi + ((u128)1 << 64) + 7)) {{ return 3; }}
+    if (au.fetch_sub(7, memory_order.acq_rel) != (hi + ((u128)1 << 64) + 7)) {{ return 4; }}
+    if (au.fetch_or((u128)0x55, memory_order.acq_rel) != (hi + ((u128)1 << 64))) {{ return 5; }}
+    if (au.fetch_and(~(u128)0x0f, memory_order.acq_rel) != (hi + ((u128)1 << 64) + 0x55)) {{ return 6; }}
+    if (au.fetch_xor((u128)0x50, memory_order.acq_rel) != (hi + ((u128)1 << 64) + 0x50)) {{ return 7; }}
+    if (au.fetch_min(hi + 5, memory_order.acq_rel) != (hi + ((u128)1 << 64))) {{ return 8; }}
+    if (au.fetch_max({UINT128_MAX}, memory_order.acq_rel) != (hi + 5)) {{ return 9; }}
+    if (au.exchange(hi, memory_order.seq_cst) != {UINT128_MAX}) {{ return 10; }}
+
+    u128 exp = hi + 1;
+    if (au.compare_exchange_strong(mut exp, (u128)99, memory_order.acq_rel, memory_order.acquire)) {{ return 11; }}
+    if (exp != hi) {{ return 12; }}
+    if (!au.compare_exchange_strong(mut exp, (u128)99, memory_order.acq_rel, memory_order.acquire)) {{ return 13; }}
+    if (au.load() != 99) {{ return 14; }}
+    if (!au.cas((u128)99, (u128)123, memory_order.seq_cst)) {{ return 15; }}
+
+    // Signed atomic<i128> min/max across negative values
+    i128 neg = -((i128)1 << 90);
+    atomic<i128> ai = atomic_new((i128)10);
+    if (!ai.is_lock_free()) {{ return 16; }}
+    if (ai.fetch_min(neg, memory_order.acq_rel) != 10) {{ return 17; }}
+    if (ai.load() != neg) {{ return 18; }}
+    if (ai.fetch_max((i128)-5, memory_order.acq_rel) != neg) {{ return 19; }}
+    if (ai.load() != -5) {{ return 20; }}
+    if (ai.fetch_add((i128)20, memory_order.seq_cst) != -5) {{ return 21; }}
+    if (ai.load() != 15) {{ return 22; }}
+
+    // Multi-threaded 4-way fetch_add across 64-bit carry boundary
+    atomic<u128> ctr = atomic_new((u128)0);
+    parallel {{
+        add_worker(ctr);
+        add_worker(ctr);
+        add_worker(ctr);
+        add_worker(ctr);
+    }}
+    u128 want_ctr = (((u128)1 << 48) + 3) * 8000;
+    if (ctr.load(memory_order.seq_cst) != want_ctr) {{ return 23; }}
+
+    // Multi-threaded wait/notify_all on 128-bit value
+    atomic<u128> flag = atomic_new(((u128)1 << 100) + 1);
+    atomic<u32> woke_ok = atomic_new((u32)0);
+    parallel {{
+        waiter128(flag, woke_ok);
+        notifier128(flag);
+    }}
+    if (flag.load(memory_order.seq_cst) != (((u128)1 << 100) + 42)) {{ return 24; }}
+    if (woke_ok.load(memory_order.seq_cst) != (u32)1) {{ return 25; }}
+    return 0;
+}}
+"""
+    r = build_and_run(tmp, "atomics128", code, opt)
+    assert r.returncode == 0, f"atomics128 ({opt}) failed rc={r.returncode}:\n{r.stdout}\n{r.stderr}"
+    print(f"PASS: atomic<i128> / atomic<u128> + multi-threaded fetch_add & wait/notify ({opt})")
+
+
+def test_simd_128(tmp: Path, opt: str):
+    code = f"""
+fn i32 main() {{
+    u128 one = 1;
+    [2]u128 ua = {{ (one << 70) + 10, (one << 70) + 20 }};
+    [2]u128 ub = {{ 5, 10 }};
+    u128x2 va = ua[0..];
+    u128x2 vb = ub[0..];
+    u128x2 vsum = va + vb;
+    if (vsum.sum() != ((one << 71) + 45)) {{ return 1; }}
+    if (vsum.min() != ((one << 70) + 15) || vsum.max() != ((one << 70) + 30)) {{ return 2; }}
+
+    // Reverse shuffle, compare, blend, store
+    u128x2 rev = vsum[::-1];
+    [2]u128 rout = {{0, 0}};
+    rout[0..] = rev;
+    if (rout[0] != ((one << 70) + 30) || rout[1] != ((one << 70) + 15)) {{ return 3; }}
+    mask2 m = va > rev;
+    u128x2 bl = m ? va : vb;
+    [2]u128 bout = {{0, 0}};
+    bout[0..] = bl;
+    if (bout[0] != 5 || bout[1] != ((one << 70) + 20)) {{ return 4; }}
+
+    // Wrapping & saturating ops on u128x2
+    u128x2 umaxv = {UINT128_MAX};
+    u128x2 onev = 1;
+    u128x2 wadd = umaxv +% onev;
+    if (wadd.sum() != 0) {{ return 5; }}
+    u128x2 sadd = umaxv +| onev;
+    [2]u128 sout = {{0, 0}};
+    sout[0..] = sadd;
+    if (sout[0] != {UINT128_MAX} || sout[1] != {UINT128_MAX}) {{ return 6; }}
+    u128x2 smul_u = umaxv *| (u128x2)2;
+    sout[0..] = smul_u;
+    if (sout[0] != {UINT128_MAX} || sout[1] != {UINT128_MAX}) {{ return 7; }}
+
+    // Signed i128x2 arithmetic, iota, wide() from i64x2/u64x2, narrow_sat / narrow
+    i128x2 iota = 0..2;
+    if (iota.sum() != 1) {{ return 8; }}
+    [2]i128 sa = {{ {INT128_MIN}, 10 }};
+    [2]i128 sb = {{ 1, 20 }};
+    i128x2 sva = sa[0..];
+    i128x2 svb = sb[0..];
+    i128x2 ssub_sat = sva -| svb;
+    [2]i128 siout = {{0, 0}};
+    siout[0..] = ssub_sat;
+    if (siout[0] != {INT128_MIN} || siout[1] != -10) {{ return 9; }}
+    i128x2 smul_s = sva *| (i128x2)2;
+    siout[0..] = smul_s;
+    if (siout[0] != {INT128_MIN} || siout[1] != 20) {{ return 10; }}
+
+    [2]u64 u64a = {{ 18446744073709551615, 3 }};
+    [2]u64 u64b = {{ 18446744073709551615, 4 }};
+    u64x2 v64a = u64a[0..];
+    u64x2 v64b = u64b[0..];
+    u128x2 wu = wide(v64a) * wide(v64b);
+    if (wu.sum() != ((((u128)18446744073709551614 << 64) | 1) + 12)) {{ return 11; }}
+    u64x2 ns_u = narrow_sat<u64>(wu);
+    [2]u64 nsout = {{0, 0}};
+    nsout[0..] = ns_u;
+    if (nsout[0] != 18446744073709551615 || nsout[1] != 12) {{ return 12; }}
+
+    // Cross-signedness narrow_sat<i64>(u128x2) and narrow_sat<u64>(i128x2)
+    i64x2 ns_su = narrow_sat<i64>(wu);
+    [2]i64 nsiout = {{0, 0}};
+    nsiout[0..] = ns_su;
+    if (nsiout[0] != 9223372036854775807 || nsiout[1] != 12) {{ return 13; }}
+    i128x2 si_vec = siout[0..];
+    u64x2 ns_us = narrow_sat<u64>(si_vec);
+    nsout[0..] = ns_us;
+    if (nsout[0] != 0 || nsout[1] != 20) {{ return 14; }}
+
+    // Native width u128xN / i128xN + div/mod
+    u128xN vn = (u128xN)10;
+    u128xN vd = vn / (u128xN)3;
+    if (vd.min() != 3 || vd.max() != 3) {{ return 15; }}
+
+    [2]i64 i64a = {{ -9223372036854775808, 7 }};
+    i64x2 vi64a = i64a[0..];
+    i128x2 wi = wide(vi64a) * (i128x2)(-2);
+    if (wi.sum() != (((i128)1 << 64) - 14)) {{ return 16; }}
+    // Verify auto inference & print formatting on SIMD reduction and atomic load methods
+    auto vsum_auto = vsum.sum();
+    if (sizeof(vsum_auto) != 16) {{ return 17; }}
+    println("{{vsum.sum():x}}");
+    println("{{vsum_auto}}");
+    atomic<u128> ax = atomic_new((u128)1 << 80);
+    auto ax_val = ax.load();
+    if (sizeof(ax_val) != 16 || ax_val != ((u128)1 << 80)) {{ return 18; }}
+    return 0;
+}}
+"""
+    r = build_and_run(tmp, "simd128", code, opt)
+    assert r.returncode == 0, f"simd128 ({opt}) failed rc={r.returncode}:\n{r.stdout}\n{r.stderr}"
+    slines = r.stdout.strip().splitlines()
+    want_sum = (1 << 71) + 45
+    assert slines == [f"{want_sum:x}", str(want_sum)], f"simd128 print mismatch ({opt}): {slines}"
+
+    # SIMD traps for i128x2 / u128x2
+    expect_trap(tmp, "simd_u128_ov", f"""
+fn i32 main() {{
+    u128x2 a = {UINT128_MAX};
+    u128x2 b = 1;
+    u128x2 c = a + b;
+    println("{{c.sum()}}");
+    return 0;
+}}
+""", opt, "")
+    expect_trap(tmp, "simd_i128_sdiv_min", f"""
+fn i32 main() {{
+    i128x2 a = {INT128_MIN};
+    i128x2 b = -1;
+    i128x2 c = a / b;
+    println("{{c.sum()}}");
+    return 0;
+}}
+""", opt, "")
+    expect_trap(tmp, "simd_u128_narrow_ov", f"""
+fn i32 main() {{
+    u128x2 a = (u128)1 << 70;
+    u64x2 b = narrow<u64>(a);
+    println("{{b.sum()}}");
+    return 0;
+}}
+""", opt, "")
+
+    # Verify @no_abort SIMD verifier accepts safe wide mul and rejects overflowing u128x2 add
+    ok_noabort = tmp / "simd128_ok_na.wky"
+    ok_noabort.write_text("""
+@no_abort
+pub fn u128 safe_wide(u64x2 a, u64x2 b) {
+    u128x2 p = wide(a) * wide(b);
+    return p.min();
+}
+""")
+    ro = run([STILL, "--check-mir", str(ok_noabort)])
+    assert ro.returncode == 0, f"simd128 safe_wide failed:\n{ro.stdout}\n{ro.stderr}"
+    expect_compile_fail(tmp, "simd128_bad_na", """
+@no_abort
+pub fn u128 bad_add(u128x2 a, u128x2 b) {
+    u128x2 c = a + b;
+    return c.min();
+}
+""", extra_args=["--check-mir"])
+    print(f"PASS: i128xN / u128xN SIMD ops, wide/narrow, traps, and @no_abort verify ({opt})")
+
+
+def test_iter_sum_128(tmp: Path, opt: str):
+    code = f"""
+import std.iter;
+
+fn i32 main() {{
+    u128 one = 1;
+    [3]u128 uarr = {{ one << 70, one << 70, 99 }};
+    u128 us = uarr[0..].iter().sum();
+    if (us != ((one << 71) + 99)) {{ return 1; }}
+    [3]i128 iarr = {{ {INT128_MIN}, 100, {INT128_MAX} }};
+    i128 is = iarr[0..].iter().sum();
+    if (is != 99) {{ return 2; }}
+    return 0;
+}}
+"""
+    r = build_and_run(tmp, "iter_sum128", code, opt)
+    assert r.returncode == 0, f"iter_sum128 ({opt}) failed rc={r.returncode}:\n{r.stdout}\n{r.stderr}"
+    expect_trap(tmp, "iter_sum_u128_ov", f"""
+import std.iter;
+
+fn i32 main() {{
+    [2]u128 a = {{ {UINT128_MAX}, 1 }};
+    u128 s = a[0..].iter().sum();
+    println("{{s}}");
+    return 0;
+}}
+""", opt, "arithmetic overflow")
+    print(f"PASS: iterator .sum() for i128 / u128 + overflow trap ({opt})")
+
+
+def test_lean_export_128(tmp: Path):
+    lean_bin = shutil.which("lean")
+    src = tmp / "lean128.wky"
+    out_lean = tmp / "Challenge128.lean"
+    src.write_text(f"""
+@boundary
+@requires(a < 100000000000000000000000000000 && b < 100000000000000000000000000000)
+@ensures(return == a + b)
+pub fn u128 uadd_b(u128 a, u128 b) {{
+    return a + b;
+}}
+
+@boundary
+@requires(b != 0 && !(a == {INT128_MIN} && b == -1) && a > -100000000000000000000000000000)
+@ensures(return == a / b || return != a / b)
+pub fn i128 sdiv_b(i128 a, i128 b) {{
+    return a / b;
+}}
+""")
+    r = run([STILL, "--emit-lean-challenge", str(out_lean), str(src)])
+    assert r.returncode == 0, f"emit-lean-challenge failed:\n{r.stdout}\n{r.stderr}"
+    txt = out_lean.read_text()
+    assert "BitVec 128" in txt and "BitVec.slt" in txt and "BitVec.sdiv" in txt, txt
+    assert ".toBitVec" not in txt, f"unexpected .toBitVec on BitVec 128:\n{txt}"
+    if lean_bin:
+        rl = run([lean_bin, "-DwarningAsError=true", str(out_lean)])
+        assert rl.returncode == 0, f"Lean 4.37 rejected Challenge128.lean:\n{rl.stdout}\n{rl.stderr}\n---\n{txt}"
+        print("PASS: lean_export 128-bit Challenge.lean verified by lean -DwarningAsError=true")
+    else:
+        print("PASS: lean_export 128-bit Challenge.lean emitted (lean binary absent; compile check skipped)")
+
+
+def test_range_opt_128(tmp: Path):
+    src = tmp / "range128.wky"
+    ll = tmp / "range128.ll"
+    src.write_text(f"""
+pub fn u128 proved_u128(u128 x) {{
+    if (x < 100000000000000000000000000000) {{
+        u128 y = x + 42;
+        u128 z = y / 7;
+        return z;
+    }}
+    return 0;
+}}
+
+pub fn i128 proved_i128(i128 x, i128 d) {{
+    if (x > -1000 && x < 1000 && d > 0 && d < 10) {{
+        return (x * 100) / d;
+    }}
+    return 0;
+}}
+
+pub fn u128 unproved_u128(u128 a, u128 b) {{
+    return a + b;
+}}
+""")
+    r = run([STILL, "-O3", "--emit-mir-ir", str(ll), str(src)])
+    assert r.returncode == 0, f"range128 compile failed:\n{r.stdout}\n{r.stderr}"
+    ir = ll.read_text()
+
+    def func_body(name: str) -> str:
+        idx = ir.find(f"@{name}(")
+        assert idx >= 0, f"missing @{name} in IR"
+        end = ir.find("\n}", idx)
+        return ir[idx:end]
+
+    fu = func_body("proved_u128")
+    fi = func_body("proved_i128")
+    fb = func_body("unproved_u128")
+    assert "with.overflow" not in fu and "wky_trap" not in fu, f"expected traps elided in proved_u128:\n{fu}"
+    assert "with.overflow" not in fi and "wky_trap" not in fi, f"expected traps elided in proved_i128:\n{fi}"
+    assert "with.overflow" in fb, f"expected unproved_u128 to keep overflow check:\n{fb}"
+    print("PASS: mir_range_opt 128-bit trap elimination (proved elided, unproved retained)")
+
+
+def test_loop_infer_and_ce_replay_128(tmp: Path):
+    env = make_env()
+    if not shutil.which("z3", path=env["PATH"]):
+        print("SKIP: 128-bit loop-infer & counterexample replay (z3 not installed)")
+        return
+    ok_src = tmp / "loop128_ok.wky"
+    ok_src.write_text("""
+@no_abort
+@requires(n <= 100000000000000000000)
+@ensures(return == n * 2)
+pub fn u128 loop_acc_u128(u128 n) {
+    u128 acc = 0;
+    for (u128 i = 0; i < n; i += 1) {
+        acc = acc + 2;
+    }
+    return acc;
+}
+""")
+    r = run([STILL, "--verify-contracts", "--no-vc-cache", str(ok_src)], env=env)
+    assert r.returncode == 0, f"loop_acc_u128 failed:\n{r.stdout}\n{r.stderr}"
+
+    # Counterexample formatting + replay on >64-bit values
+    bad_src = tmp / "ce128_bad.wky"
+    bad_src.write_text(f"""
+@no_abort
+@requires(a > {UINT128_MAX - 10})
+pub fn u128 ov_big_u128(u128 a, u128 b) {{
+    return a + b;
+}}
+""")
+    rb = run([STILL, "--verify-contracts", "--no-vc-cache", str(bad_src)], env=env)
+    out_b = rb.stdout + rb.stderr
+    assert rb.returncode != 0, f"ov_big_u128 unexpectedly passed:\n{out_b}"
+    assert "replayed counterexample: ov_big_u128(" in out_b and "overflows" in out_b, out_b
+    assert "3402823669209384634633746074317682114" in out_b, f"expected full 128-bit value in CE:\n{out_b}"
+
+    # Postcondition mismatch replay returning full 128-bit decimal
+    bad_post = tmp / "ce128_post.wky"
+    bad_post.write_text("""
+@no_abort
+@requires(a == 100000000000000000000000000000)
+@ensures(return == 0)
+pub fn u128 bad_post128(u128 a) {
+    return a + 7;
+}
+""")
+    rp = run([STILL, "--verify-contracts", "--no-vc-cache", str(bad_post)], env=env)
+    out_p = rp.stdout + rp.stderr
+    assert rp.returncode != 0, f"bad_post128 unexpectedly passed:\n{out_p}"
+    assert "100000000000000000000000000007" in out_p, f"expected exact 128-bit replay output:\n{out_p}"
+    print("PASS: 128-bit loop-accumulator inference and exact counterexample replay")
+
+
 def test_negatives(tmp: Path):
     expect_compile_fail(tmp, "lit_ov", f"fn i32 main() {{ u128 x = {UINT128_MAX + 1}; println(\"{{x}}\"); return 0; }}",
                         substr="out of range")
     expect_compile_fail(tmp, "const_i128_ov", f"const i128 X = {INT128_MAX + 1}; fn i32 main() {{ return 0; }}",
                         substr="out of range")
-    expect_compile_fail(tmp, "atomic_i128", "fn i32 main() { atomic<i128> a = atomic_new((i128)0); return 0; }")
-    expect_compile_fail(tmp, "atomic_u128", "fn i32 main() { atomic<u128> a = atomic_new((u128)0); return 0; }")
-    expect_compile_fail(tmp, "simd_i128", "fn i32 main() { i128x2 v = 0; return 0; }")
-    expect_compile_fail(tmp, "simd_u128", "fn i32 main() { u128x2 v = 0; return 0; }")
-    expect_compile_fail(tmp, "iter_sum_u128", "fn i32 main() { [2]u128 a = {1, 2}; auto s = a[0..].iter().sum(); println(\"{s}\"); return 0; }")
     print("PASS: negative compile checks")
 
 
@@ -461,8 +851,14 @@ def main():
             test_core_semantics(tmp, opt)
             test_traps(tmp, opt)
             test_c_abi(tmp, opt)
+            test_atomics_128(tmp, opt)
+            test_simd_128(tmp, opt)
+            test_iter_sum_128(tmp, opt)
         test_mir_interp(tmp)
+        test_lean_export_128(tmp)
+        test_range_opt_128(tmp)
         test_contracts(tmp)
+        test_loop_infer_and_ce_replay_128(tmp)
         test_negatives(tmp)
     print("ALL i128/u128 tests passed!")
 

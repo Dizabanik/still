@@ -120,7 +120,7 @@ def main():
         "/tools/",
         "/scripts/verify_tools.lock",
         "/scripts/wky_lean_env_audit.lean",
-        "/lean/WkyVcc/",
+        "/retired/wky_vcc/",
         "/.github/workflows/",
         "/.gitmodules",
         "/third_party/",

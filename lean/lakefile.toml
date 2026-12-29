@@ -1,5 +1,5 @@
-# VCC Lean models (lean/WkyVcc/) are retained in the repository for history
-# but excluded from supported default Lake targets (Phase 1.5.A).
+# Retired VCC Lean models are archived in retired/wky_vcc/ and excluded from
+# supported default Lake targets.
 name = "WhiskyProofs"
 version = "0.1.0"
 

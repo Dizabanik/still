@@ -21,6 +21,9 @@ uint32_t simd_elem_bytes(const MirType *t) {
     case MIR_TY_U64:
     case MIR_TY_F64:
         return 8u;
+    case MIR_TY_I128:
+    case MIR_TY_U128:
+        return 16u;
     default:
         return 4u;
     }
@@ -125,6 +128,8 @@ static MirType *widen_elem_type(MirModule *m, const MirType *et) {
     case MIR_TY_I16: return mir_type_prim(m, MIR_TY_I32);
     case MIR_TY_U32: return mir_type_prim(m, MIR_TY_U64);
     case MIR_TY_I32: return mir_type_prim(m, MIR_TY_I64);
+    case MIR_TY_U64: return mir_type_prim(m, MIR_TY_U128);
+    case MIR_TY_I64: return mir_type_prim(m, MIR_TY_I128);
     case MIR_TY_F32: return mir_type_prim(m, MIR_TY_F64);
     default: return NULL;
     }
@@ -727,7 +732,7 @@ int simd_try_lower_call(BuildCtx *ctx, const char *cname, ASTNode *n, MirType *e
         MirType *we = widen_elem_type(ctx->mod, vt->inner);
         if (!we) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                   "wide() cannot widen 64-bit or non-numeric SIMD lane type");
+                                   "wide() cannot widen 128-bit or non-numeric SIMD lane type");
             *out_id = MIR_NO_LOCAL;
             return 1;
         }

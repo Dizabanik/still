@@ -2,6 +2,40 @@
 
 static ASTNode *parser_postfix_inner(Parser *p);
 
+static void stamp_simd_or_atomic_call_type(Parser *p, ASTNode *call, const char *name, Type *arg) {
+	if (!name || !call) return;
+	if (!strcmp(name, "simd_sum") || !strcmp(name, "simd_max") || !strcmp(name, "simd_min")) {
+		if (arg && arg->kind == TYPE_SIMD && arg->inner) call->data_type = arg->inner;
+	} else if (!strcmp(name, "simd_mask_any") || !strcmp(name, "simd_mask_all")) {
+		call->data_type = parser_bool_result_type(p);
+	} else if (!strcmp(name, "simd_mask_first")) {
+		Type *mt = arena_alloc(p->arena, sizeof(Type));
+		mt->kind = TYPE_I64;
+		call->data_type = mt;
+	} else if (!strcmp(name, "simd_mask_count") || !strcmp(name, "simd_mask_bits")) {
+		Type *mt = arena_alloc(p->arena, sizeof(Type));
+		mt->kind = TYPE_U64;
+		call->data_type = mt;
+	} else if (!strcmp(name, "__wky_atomic_load") || !strcmp(name, "__wky_atomic_exchange") ||
+	           !strcmp(name, "__wky_atomic_fetch_add") || !strcmp(name, "__wky_atomic_fetch_sub") ||
+	           !strcmp(name, "__wky_atomic_fetch_and") || !strcmp(name, "__wky_atomic_fetch_or") ||
+	           !strcmp(name, "__wky_atomic_fetch_xor") || !strcmp(name, "__wky_atomic_fetch_min") ||
+	           !strcmp(name, "__wky_atomic_fetch_max")) {
+		if (arg && arg->kind == TYPE_ATOMIC && arg->inner) call->data_type = arg->inner;
+	} else if (!strcmp(name, "__wky_atomic_cas") || !strcmp(name, "__wky_atomic_cas_strong") ||
+	           !strcmp(name, "__wky_atomic_cas_weak") || !strcmp(name, "__wky_atomic_is_lock_free") ||
+	           !strcmp(name, "__wky_atomic_is_always_lock_free") ||
+	           !strcmp(name, "atomic_is_lock_free") || !strcmp(name, "atomic_always_lock_free")) {
+		call->data_type = parser_bool_result_type(p);
+	} else if (!strcmp(name, "__wky_atomic_store") || !strcmp(name, "__wky_atomic_wait") ||
+	           !strcmp(name, "__wky_atomic_notify_one") || !strcmp(name, "__wky_atomic_notify_all") ||
+	           !strcmp(name, "atomic_fence")) {
+		Type *vt = arena_alloc(p->arena, sizeof(Type));
+		vt->kind = TYPE_VOID;
+		call->data_type = vt;
+	}
+}
+
 ASTNode *parser_postfix(Parser *p) {
 	Token start=p->cur;
 	ASTNode *node=parser_postfix_inner(p);
@@ -941,8 +975,10 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 							else if (!strcmp(method_name, "advance_by") && expl_n == 1) name = "iter_advance_by";
 							else if (!strcmp(method_name, "collect_vec") && expl_n == 0) name = "iter_collect_vec";
 							else if (!strcmp(method_name, "sum") && expl_n == 0) {
-								if (item_t->kind == TYPE_I128 || item_t->kind == TYPE_U128)
-									name = NULL;
+								if (item_t->kind == TYPE_I128)
+									name = "iter_sum_i128";
+								else if (item_t->kind == TYPE_U128)
+									name = "iter_sum_u128";
 								else if (item_t->kind == TYPE_F32 || item_t->kind == TYPE_F64 ||
 								         item_t->kind == TYPE_F16 || item_t->kind == TYPE_BF16)
 									name = "iter_sum_f64";
@@ -1057,6 +1093,7 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						}
 					}
 					parser_specialize_call(p, call);
+					stamp_simd_or_atomic_call_type(p, call, name, receiver);
 					if (!call->data_type) call->data_type = parser_deduce_node_type(p, call);
 					if (wrap_rev && !p->had_error) {
 						ASTNode *rcall = arena_alloc(p->arena, sizeof(*rcall));
@@ -1295,18 +1332,13 @@ static ASTNode *parser_postfix_inner(Parser *p) {
                             (arg->kind==TYPE_OWNER || arg->kind==TYPE_REF)) mt->kind=TYPE_OWNER;
 						call->data_type = mt;
 					}
-				} else if (!strcmp(name, "simd_sum") || !strcmp(name, "simd_max") || !strcmp(name, "simd_min")) {
-					if (arg && arg->kind == TYPE_SIMD && arg->inner) call->data_type = arg->inner;
-				} else if (!strcmp(name, "simd_mask_any") || !strcmp(name, "simd_mask_all")) {
-					call->data_type = parser_bool_result_type(p);
-				} else if (!strcmp(name, "simd_mask_first")) {
-					Type *mt = arena_alloc(p->arena, sizeof(Type));
-					mt->kind = TYPE_I64;
-					call->data_type = mt;
-				} else if (!strcmp(name, "simd_mask_count") || !strcmp(name, "simd_mask_bits")) {
-					Type *mt = arena_alloc(p->arena, sizeof(Type));
-					mt->kind = TYPE_U64;
-					call->data_type = mt;
+				} else if (!strcmp(name, "simd_sum") || !strcmp(name, "simd_max") || !strcmp(name, "simd_min") ||
+				           !strcmp(name, "simd_mask_any") || !strcmp(name, "simd_mask_all") ||
+				           !strcmp(name, "simd_mask_first") || !strcmp(name, "simd_mask_count") ||
+				           !strcmp(name, "simd_mask_bits") || !strncmp(name, "__wky_atomic_", 13) ||
+				           !strcmp(name, "atomic_is_lock_free") || !strcmp(name, "atomic_always_lock_free") ||
+				           !strcmp(name, "atomic_fence")) {
+					stamp_simd_or_atomic_call_type(p, call, name, arg);
 				} else if (!strcmp(name, "wide") && arg && arg->kind == TYPE_SIMD && arg->inner) {
 					call->data_type = parser_deduce_node_type(p, call);
 				} else if ((!strcmp(name, "narrow") || !strcmp(name, "narrow_sat")) && std_call->data_type && arg && arg->kind == TYPE_SIMD) {
@@ -1320,23 +1352,6 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					at->kind = TYPE_ATOMIC;
 					at->inner = arg;
 					call->data_type = at;
-				} else if (!strcmp(name, "__wky_atomic_load") || !strcmp(name, "__wky_atomic_exchange") ||
-				           !strcmp(name, "__wky_atomic_fetch_add") || !strcmp(name, "__wky_atomic_fetch_sub") ||
-				           !strcmp(name, "__wky_atomic_fetch_and") || !strcmp(name, "__wky_atomic_fetch_or") ||
-				           !strcmp(name, "__wky_atomic_fetch_xor") || !strcmp(name, "__wky_atomic_fetch_min") ||
-				           !strcmp(name, "__wky_atomic_fetch_max")) {
-					if (arg && arg->kind == TYPE_ATOMIC && arg->inner) call->data_type = arg->inner;
-				} else if (!strcmp(name, "__wky_atomic_cas") || !strcmp(name, "__wky_atomic_cas_strong") ||
-				           !strcmp(name, "__wky_atomic_cas_weak") || !strcmp(name, "__wky_atomic_is_lock_free") ||
-				           !strcmp(name, "__wky_atomic_is_always_lock_free") ||
-				           !strcmp(name, "atomic_is_lock_free") || !strcmp(name, "atomic_always_lock_free")) {
-					call->data_type = parser_bool_result_type(p);
-				} else if (!strcmp(name, "__wky_atomic_store") || !strcmp(name, "__wky_atomic_wait") ||
-				           !strcmp(name, "__wky_atomic_notify_one") || !strcmp(name, "__wky_atomic_notify_all") ||
-				           !strcmp(name, "atomic_fence")) {
-					Type *vt = arena_alloc(p->arena, sizeof(Type));
-					vt->kind = TYPE_VOID;
-					call->data_type = vt;
 				} else if (!strcmp(name, "mem_len") || !strcmp(name, "mem_metric") || !strcmp(name,"mem_capacity") ||
 					!strcmp(name,"try_resize") || !strcmp(name,"resize") ||
 					!strcmp(name, "allocated") || !strcmp(name, "ref_overlaps") || !strcmp(name, "arena")) {

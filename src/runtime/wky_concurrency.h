@@ -120,6 +120,7 @@ void wky_rt_lock_poison(uint32_t level, uint64_t shard_idx, uint32_t is_sharded)
 
 /* --- 6. Portable Atomic Wait / Notify Table (zero busy-spin, TSan-clean) --- */
 void wky_atomic_wait_bits(const void *addr, uint64_t expected, uint32_t byte_width, int32_t order);
+void wky_atomic_wait_bits128(const void *addr, unsigned __int128 expected, int32_t order);
 void wky_atomic_notify_one(const void *addr);
 void wky_atomic_notify_all(const void *addr);
 

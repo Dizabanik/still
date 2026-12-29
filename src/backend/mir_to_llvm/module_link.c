@@ -387,6 +387,66 @@ const char *wky_llvm_features_for_simd(const char *triple, const char *feat) {
     return "";
 }
 
+static int module_uses_atomic128(const MirModule *m) {
+    if (!m) return 0;
+    for (const MirFunc *fn = m->funcs; fn; fn = fn->next) {
+        for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+            const MirBlock *b = &fn->blocks[bi];
+            for (uint32_t ii = 0; ii < b->inst_count; ++ii) {
+                const MirInst *in = &b->insts[ii];
+                if (in->op != MIR_OP_ATOMIC_LOAD && in->op != MIR_OP_ATOMIC_STORE &&
+                    in->op != MIR_OP_ATOMIC_CAS && in->op != MIR_OP_ATOMIC_RMW &&
+                    in->op != MIR_OP_ATOMIC_WAIT)
+                    continue;
+                const MirPath *p = (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_WAIT)
+                    ? (in->has_src_path ? &in->src_path : NULL)
+                    : (in->has_dst_path ? &in->dst_path : NULL);
+                if (!p) continue;
+                const MirType *ty = mir_resolve_path_type(m, fn, p);
+                if (ty && ty->kind == MIR_TY_VIEW_REF) ty = ty->inner;
+                if (ty && ty->kind == MIR_TY_ATOMIC) ty = ty->inner;
+                if (ty && (ty->kind == MIR_TY_I128 || ty->kind == MIR_TY_U128))
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int llvm_module_uses_atomic128(LLVMModuleRef mod) {
+    if (!mod) return 0;
+    for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn)) {
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+            for (LLVMValueRef ins = LLVMGetFirstInstruction(bb); ins; ins = LLVMGetNextInstruction(ins)) {
+                LLVMOpcode op = LLVMGetInstructionOpcode(ins);
+                LLVMTypeRef ty = NULL;
+                if (op == LLVMAtomicRMW) {
+                    ty = LLVMTypeOf(LLVMGetOperand(ins, 1));
+                } else if (op == LLVMAtomicCmpXchg) {
+                    ty = LLVMTypeOf(LLVMGetOperand(ins, 1));
+                } else if (op == LLVMLoad && LLVMGetOrdering(ins) != LLVMAtomicOrderingNotAtomic) {
+                    ty = LLVMTypeOf(ins);
+                } else if (op == LLVMStore && LLVMGetOrdering(ins) != LLVMAtomicOrderingNotAtomic) {
+                    ty = LLVMTypeOf(LLVMGetOperand(ins, 0));
+                }
+                if (ty && LLVMGetTypeKind(ty) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(ty) >= 128u)
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void append_feature_if_missing(char *buf, size_t cap, const char *feat) {
+    if (!buf || !feat || !*feat) return;
+    const char *needle = (*feat == '+' || *feat == '-') ? (feat + 1) : feat;
+    if (strstr(buf, needle)) return;
+    size_t len = strlen(buf);
+    if (len + strlen(feat) + 2 >= cap) return;
+    if (len) { buf[len++] = ','; buf[len] = '\0'; }
+    strcat(buf, feat);
+}
+
 LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
                               const char *target_triple,
                               char *err_buf, size_t err_cap) {
@@ -403,8 +463,12 @@ LLVMModuleRef wky_mir_to_llvm(const MirModule *m, LLVMContextRef ctx,
         free(triple);
         return NULL;
     }
+    char feat_buf[256];
+    snprintf(feat_buf, sizeof(feat_buf), "%s", wky_llvm_features_for_simd(triple, m->target_simd_feature));
+    if (module_uses_atomic128(m) && (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5)))
+        append_feature_if_missing(feat_buf, sizeof(feat_buf), "+cx16");
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-        target, triple, "generic", wky_llvm_features_for_simd(triple, m->target_simd_feature),
+        target, triple, "generic", feat_buf,
         LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
     LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(m->name ? m->name : "wky_mir", ctx);
@@ -569,8 +633,13 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
     LLVMCodeGenOptLevel cg_opt = opt_level <= 0 ? LLVMCodeGenLevelNone :
                                  opt_level == 1 ? LLVMCodeGenLevelLess :
                                  opt_level == 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
+    char feat_buf[256];
+    snprintf(feat_buf, sizeof(feat_buf), "%s", wky_llvm_features_for_simd(triple, wky_get_simd_target_feature()));
+    if (llvm_module_uses_atomic128(mod) && triple &&
+        (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5)))
+        append_feature_if_missing(feat_buf, sizeof(feat_buf), "+cx16");
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-        target, triple, "generic", wky_llvm_features_for_simd(triple, wky_get_simd_target_feature()),
+        target, triple, "generic", feat_buf,
         cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
     if (opt_level > 0 && !getenv("STILL_NO_OPT")) {
         LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
@@ -618,10 +687,12 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
 }
 
 static char *resolve_target_cpu_and_features(const char *triple, const char *req_cpu,
-                                               const char *simd_feat, char *feat_out, size_t feat_cap,
+                                               const char *simd_feat, int need_cx16,
+                                               char *feat_out, size_t feat_cap,
                                                int *need_free_cpu) {
     *need_free_cpu = 0;
     const char *sfeat = wky_llvm_features_for_simd(triple, simd_feat);
+    int is_x86 = triple && (!strncmp(triple, "x86_64", 6) || !strncmp(triple, "amd64", 5));
     if (req_cpu && !strcmp(req_cpu, "native")) {
         char *hcpu = LLVMGetHostCPUName();
         char *hfeat = LLVMGetHostCPUFeatures();
@@ -629,6 +700,7 @@ static char *resolve_target_cpu_and_features(const char *triple, const char *req
                  hfeat ? hfeat : "",
                  (hfeat && *hfeat && sfeat && *sfeat) ? "," : "",
                  sfeat ? sfeat : "");
+        if (need_cx16 && is_x86) append_feature_if_missing(feat_out, feat_cap, "+cx16");
         if (hfeat) LLVMDisposeMessage(hfeat);
         if (hcpu && *hcpu) {
             *need_free_cpu = 1;
@@ -637,6 +709,7 @@ static char *resolve_target_cpu_and_features(const char *triple, const char *req
         if (hcpu) LLVMDisposeMessage(hcpu);
     }
     snprintf(feat_out, feat_cap, "%s", sfeat ? sfeat : "");
+    if (need_cx16 && is_x86) append_feature_if_missing(feat_out, feat_cap, "+cx16");
     return (char *)((req_cpu && *req_cpu && strcmp(req_cpu, "native") != 0) ? req_cpu : "generic");
 }
 
@@ -663,7 +736,8 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
     char cpu_feats[2048] = "";
     int free_cpu = 0;
     char *cpu_name = resolve_target_cpu_and_features(triple, opts ? opts->target_cpu : NULL,
-                                                     m->target_simd_feature, cpu_feats, sizeof(cpu_feats), &free_cpu);
+                                                     m->target_simd_feature, module_uses_atomic128(m),
+                                                     cpu_feats, sizeof(cpu_feats), &free_cpu);
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
         target, triple, cpu_name, cpu_feats,
         cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
