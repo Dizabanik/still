@@ -607,10 +607,41 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 mark_live(env, &in->dst_path);
             break;
 
+        case MIR_OP_BOX_LAMBDA_NEW:
+            if (in->has_src_path) {
+                if (emit_diags) check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+                if (!path_type_is_copy(m, fn, &in->src_path))
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
+            }
+            if (in->dst_local != MIR_NO_LOCAL) {
+                MirPath dst = mir_path_local(in->dst_local);
+                mark_live(env, &dst);
+            }
+            break;
+
         case MIR_OP_CALL:
         case MIR_OP_CALL_INDIRECT:
-            if (in->op == MIR_OP_CALL_INDIRECT && in->has_src_path && emit_diags) {
+        case MIR_OP_BOX_LAMBDA_CALL:
+            if ((in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) &&
+                in->has_src_path && emit_diags) {
                 check_require_live_col(fn, env, &in->src_path, in->line, in->col, diags);
+            }
+            if (in->op == MIR_OP_BOX_LAMBDA_CALL && in->has_src_path) {
+                const MirType *bt = mir_resolve_path_type(m, fn, &in->src_path);
+                int lkind = (bt && bt->kind == MIR_TY_BOX_LAMBDA) ? bt->lambda_kind : (int)in->int_imm;
+                if (emit_diags && lkind == 1 && is_read_only_param(fn, in->src_path.root_local)) {
+                    mir_diag_add_span(diags, MIR_ERR_EXCLUSIVITY, in->line, in->col, 0, 0, NULL, fn->name,
+                                      "cannot invoke mutable box_lambda through immutable parameter",
+                                      "declare the parameter as `mut`");
+                }
+                if (lkind == 2) {
+                    if (emit_diags && is_read_only_param(fn, in->src_path.root_local)) {
+                        mir_diag_add_span(diags, MIR_ERR_OWNERSHIP, in->line, in->col, 0, 0, NULL, fn->name,
+                                          "cannot invoke `once` box_lambda through immutable parameter",
+                                          "declare the parameter as `take`");
+                    }
+                    mark_moved_at(arena, env, &in->src_path, in->line, in->col);
+                }
             }
             if (emit_diags) {
                 for (uint32_t i = 0; i < in->arg_count; ++i) {
@@ -667,7 +698,11 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 }
             }
             for (uint32_t i = 0; i < in->arg_count; ++i) {
-                if (in->args[i].mode == MIR_MODE_TAKE && !path_type_is_copy(m, fn, &in->args[i].path)) {
+                const MirType *at = mir_resolve_path_type(m, fn, &in->args[i].path);
+                const MirStruct *ls = (at && at->kind == MIR_TY_STRUCT && at->name)
+                                          ? mir_find_struct(m, at->name) : NULL;
+                if (in->args[i].mode == MIR_MODE_TAKE &&
+                    (!path_type_is_copy(m, fn, &in->args[i].path) || (ls && ls->is_lambda))) {
                     mark_moved_at(arena, env, &in->args[i].path, in->line, in->col);
                 } else if (in->args[i].mode == MIR_MODE_OUT) {
                     mark_live(env, &in->args[i].path);

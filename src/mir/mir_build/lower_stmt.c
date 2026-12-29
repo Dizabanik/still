@@ -550,7 +550,8 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                  n->data.var_decl.init->type == NODE_MEMBER_ACCESS) &&
                 !mir_type_is_copy(ctx->mod, decl_ty) &&
                 !mir_type_is_view(ctx->mod, decl_ty) &&
-                decl_ty->kind != MIR_TY_VIEW_SLICE) {
+                decl_ty->kind != MIR_TY_VIEW_SLICE &&
+                !(decl_ty->kind == MIR_TY_BOX_LAMBDA && ctx->fn->locals[val].is_temp)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_OWNERSHIP, line, ctx->fn->name,
                                        "cannot copy non-Copy owned value; use explicit `move(...)` to transfer ownership");
             }
@@ -637,7 +638,8 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                  n->data.assign.value->type == NODE_MEMBER_ACCESS) &&
                 dst_ty && !mir_type_is_copy(ctx->mod, dst_ty) &&
                 !mir_type_is_view(ctx->mod, dst_ty) &&
-                dst_ty->kind != MIR_TY_VIEW_SLICE) {
+                dst_ty->kind != MIR_TY_VIEW_SLICE &&
+                !(dst_ty->kind == MIR_TY_BOX_LAMBDA && ctx->fn->locals[val].is_temp)) {
                 mir_record_build_error(ctx->mod, MIR_ERR_OWNERSHIP, line, ctx->fn->name,
                                        "cannot copy non-Copy owned value; use explicit `move(...)` to transfer ownership");
             }

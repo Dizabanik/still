@@ -3701,14 +3701,33 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             if (a->has_arg_label) has_named = 1;
         }
 
-        /* Check if `cname` actually refers to a local callback variable! */
+        /* Check if `cname` (or `callee` place) actually refers to a local callback or box_lambda! */
         uint32_t cb_local = MIR_NO_LOCAL;
+        int is_box_lambda_call = 0;
+        MirPath box_call_path = {0};
+        const MirType *box_call_ty = NULL;
         if (cname && !resolved_builtin_fn && !import_module) {
             uint32_t lid = lookup_or_bind_global(ctx, cname, line);
-            if (lid != MIR_NO_LOCAL && ctx->fn->locals[lid].type &&
-                ctx->fn->locals[lid].type->kind == MIR_TY_CALLBACK) {
-                cb_local = lid;
-                cname = NULL;
+            if (lid != MIR_NO_LOCAL && ctx->fn->locals[lid].type) {
+                if (ctx->fn->locals[lid].type->kind == MIR_TY_CALLBACK) {
+                    cb_local = lid;
+                    cname = NULL;
+                } else if (ctx->fn->locals[lid].type->kind == MIR_TY_BOX_LAMBDA) {
+                    is_box_lambda_call = 1;
+                    box_call_path = mir_path_local(lid);
+                    box_call_ty = ctx->fn->locals[lid].type;
+                    cname = NULL;
+                }
+            }
+        } else if (!cname && !resolved_builtin_fn && callee) {
+            MirPath probe;
+            if (lower_path(ctx, callee, &probe)) {
+                const MirType *pt = mir_path_type(ctx, &probe);
+                if (pt && pt->kind == MIR_TY_BOX_LAMBDA) {
+                    is_box_lambda_call = 1;
+                    box_call_path = probe;
+                    box_call_ty = pt;
+                }
             }
         }
 
@@ -3915,6 +3934,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         MirType *call_ret_ty = ty;
         if (target_fn) {
             call_ret_ty = target_fn->ret_type;
+        } else if (is_box_lambda_call && box_call_ty) {
+            call_ret_ty = box_call_ty->cb_ret ? box_call_ty->cb_ret : mir_type_prim(ctx->mod, MIR_TY_VOID);
         } else if (cb_local != MIR_NO_LOCAL && ctx->fn->locals[cb_local].type &&
                    ctx->fn->locals[cb_local].type->kind == MIR_TY_CALLBACK &&
                    ctx->fn->locals[cb_local].type->cb_ret) {
@@ -3935,12 +3956,37 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         }
         if (call_col == 0) call_col = ctx->mod->cur_build_col;
         MirInst call = {
-            .op = target_fn ? MIR_OP_CALL : MIR_OP_CALL_INDIRECT,
+            .op = target_fn ? MIR_OP_CALL
+                            : (is_box_lambda_call ? MIR_OP_BOX_LAMBDA_CALL : MIR_OP_CALL_INDIRECT),
             .line = line, .col = call_col, .dst_local = dst,
             .callee_name = target_fn ? target_fn->name : NULL,
             .args = args, .arg_count = argc
         };
-        if (!target_fn) {
+        if (is_box_lambda_call && box_call_ty) {
+            if (has_named) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "box_lambda calls require positional arguments");
+                return MIR_NO_LOCAL;
+            }
+            if (argc != box_call_ty->cb_param_count) {
+                char msg[192];
+                snprintf(msg, sizeof(msg), "box_lambda requires %u arguments", box_call_ty->cb_param_count);
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
+                return MIR_NO_LOCAL;
+            }
+            for (uint32_t ai = 0; ai < argc; ++ai) {
+                args[ai].mode = box_call_ty->cb_params[ai].mode;
+                MirType *pt = box_call_ty->cb_params[ai].type;
+                if (pt && requires_checked_conversion(arg_tys[ai], pt)) {
+                    uint32_t cast = checked_conversion(ctx, args[ai].path, pt, line);
+                    args[ai].path = mir_path_local(cast);
+                    arg_tys[ai] = pt;
+                }
+            }
+            call.has_src_path = 1;
+            call.src_path = box_call_path;
+            call.int_imm = box_call_ty->lambda_kind;
+        } else if (!target_fn) {
             if (callee && callee->type == NODE_MEMBER_ACCESS && callee->data.member_access.object) {
                 MirType *rt = deduce_ast_type(ctx, callee->data.member_access.object, line);
                 if (rt && rt->kind == MIR_TY_VOID) {
@@ -4024,6 +4070,122 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         for (uint32_t li = 0; li < temp_loan_cnt; ++li) {
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_END_LOAN, .line = line, .dst_local = temp_loans[li]
+            });
+        }
+        return dst;
+    }
+    case NODE_LAMBDA: {
+        MirStruct *ls = mir_find_struct(ctx->mod, n->data.lambda.struct_name);
+        if (!ls) {
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                   "internal error: missing closure struct for lambda");
+            return MIR_NO_LOCAL;
+        }
+        /* Fast path: non-capturing lambda directly converted to callback<...>. */
+        if (expected_ty && expected_ty->kind == MIR_TY_CALLBACK) {
+            if (n->data.lambda.capture_count != 0 || n->data.lambda.is_mutable || n->data.lambda.is_once) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "capturing, mutable, or once lambda cannot convert to callback<...>");
+                return MIR_NO_LOCAL;
+            }
+            const MirFunc *cfn = mir_find_func(ctx->mod, n->data.lambda.call_fn_name);
+            if (!cfn || cfn->param_count != expected_ty->cb_param_count ||
+                !mir_types_equal(cfn->ret_type, expected_ty->cb_ret)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "lambda signature does not match callback<...>");
+                return MIR_NO_LOCAL;
+            }
+            for (uint32_t pi = 0; pi < cfn->param_count; ++pi) {
+                if (!mir_types_equal(cfn->params[pi].type, expected_ty->cb_params[pi].type)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "lambda parameter type does not match callback<...>");
+                    return MIR_NO_LOCAL;
+                }
+            }
+            uint32_t dst = new_temp(ctx, expected_ty, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_FUNC_ADDR, .line = line, .dst_local = dst,
+                .callee_name = cfn->name
+            });
+            return dst;
+        }
+        MirType *ltype = mir_type_struct(ctx->mod, ls->name, ls->is_view);
+        uint32_t dst = new_temp(ctx, ltype, line);
+        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+            .op = MIR_OP_CONST_NULL, .line = line, .dst_local = dst, .is_static_origin = 1
+        });
+        uint32_t fi = 0;
+        for (LambdaCapture *c = n->data.lambda.captures; c && fi < ls->field_count; c = c->next, ++fi) {
+            MirType *fty = ls->fields[fi].type;
+            uint32_t fv = MIR_NO_LOCAL;
+            if (c->kind == LAMBDA_CAP_REF || c->kind == LAMBDA_CAP_MUT) {
+                MirPath cp;
+                if (!lower_path(ctx, c->init_expr, &cp)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "borrowed lambda capture must name a valid place");
+                    return MIR_NO_LOCAL;
+                }
+                if (c->kind == LAMBDA_CAP_MUT && cp.root_local < ctx->fn->local_count &&
+                    ctx->fn->locals[cp.root_local].is_const) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name,
+                                           "cannot mutably capture immutable binding");
+                    return MIR_NO_LOCAL;
+                }
+                fv = new_temp(ctx, fty, line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = (c->kind == LAMBDA_CAP_MUT) ? MIR_OP_LOAN_MUT : MIR_OP_LOAN_READ,
+                    .line = line, .dst_local = fv, .has_src_path = 1, .src_path = cp
+                });
+            } else if (c->kind == LAMBDA_CAP_TAKE) {
+                MirPath cp;
+                if (!lower_path(ctx, c->init_expr, &cp)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                           "take capture must name a valid place");
+                    return MIR_NO_LOCAL;
+                }
+                fv = new_temp(ctx, fty, line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = mir_type_is_copy(ctx->mod, fty) ? MIR_OP_COPY : MIR_OP_MOVE,
+                    .line = line, .dst_local = fv, .has_src_path = 1, .src_path = cp
+                });
+            } else if (c->kind == LAMBDA_CAP_COPY) {
+                MirPath cp;
+                if (!lower_path(ctx, c->init_expr, &cp)) {
+                    fv = lower_expr_as(ctx, c->init_expr, fty);
+                } else {
+                    if (!mir_type_is_copy(ctx->mod, fty)) {
+                        mir_record_build_error(ctx->mod, MIR_ERR_OWNERSHIP, line, ctx->fn->name,
+                                               "cannot copy non-Copy capture into lambda; use '[take x]', '[&x]', or '[mut x]'");
+                        return MIR_NO_LOCAL;
+                    }
+                    fv = new_temp(ctx, fty, line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_COPY, .line = line, .dst_local = fv,
+                        .has_src_path = 1, .src_path = cp
+                    });
+                }
+            } else {
+                /* LAMBDA_CAP_INIT: `[n = expr]` */
+                if (c->init_expr && c->init_expr->arg_mode == 3) {
+                    MirPath cp;
+                    if (lower_path(ctx, c->init_expr, &cp)) {
+                        fv = new_temp(ctx, fty, line);
+                        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                            .op = mir_type_is_copy(ctx->mod, fty) ? MIR_OP_COPY : MIR_OP_MOVE,
+                            .line = line, .dst_local = fv, .has_src_path = 1, .src_path = cp
+                        });
+                    } else {
+                        fv = lower_expr_as(ctx, c->init_expr, fty);
+                    }
+                } else {
+                    fv = lower_expr_as(ctx, c->init_expr, fty);
+                }
+            }
+            if (fv == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_REINIT, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_field(ctx->arena, mir_path_local(dst), fi),
+                .has_src_path = 1, .src_path = mir_path_local(fv)
             });
         }
         return dst;

@@ -851,6 +851,7 @@ parse_soa_struct:;
 	if (!p->had_error) parser_validate_declarations(p,prog);
 	if (!p->had_error) parser_validate_generic_functions(p);
 	if (!p->had_error) parser_materialize_program(p,prog);
+	if (!p->had_error) parser_flush_pending_lambdas(p);
 	if (!p->had_error) parser_validate_interfaces(p);
 	prog->uses_torch = p->uses_torch;
 	p->prog_tail = NULL;

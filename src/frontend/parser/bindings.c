@@ -258,7 +258,7 @@ static int parser_generic_type_decl_follows(Lexer *lexer, TokenType opening) {
 		if (depth == 0) {
 			Token after = lexer_next(&look);
 			// Named struct instances share parse_type's postfix handling.
-			return after.type == TOK_IDENTIFIER ||
+			return after.type == TOK_IDENTIFIER || after.type == TOK_MUT ||
 				after.type == TOK_STAR || after.type == TOK_AMP || after.type == TOK_LBRACKET ||
 				(after.type == TOK_COLON && lexer_peek(&look).type == TOK_COLON);
 		}
@@ -315,6 +315,7 @@ int parser_is_c_style_declaration(Parser *p) {
 			} else if (token.type == TOK_COMMA) tuple = 1;
 		}
 	}
+	if (p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text, "effects")) return 1;
 	if (parser_is_tensor_type_decl(p)) return 1;
 	if (!parser_is_type_token(p->cur.type)) return 0;
 	Token name = p->cur;
@@ -338,7 +339,8 @@ int parser_is_c_style_declaration(Parser *p) {
 		 !strcmp(name.text, "secret") || !strcmp(name.text, "vec") ||
 		 !strcmp(name.text, "seq") ||
 		 !strcmp(name.text, "chan") || !strcmp(name.text,"dyn") || !strcmp(name.text,"view") ||
-		 !strcmp(name.text,"option") || !strcmp(name.text,"result") || !strcmp(name.text,"callback")))
+		 !strcmp(name.text,"option") || !strcmp(name.text,"result") ||
+		 !strcmp(name.text,"callback") || !strcmp(name.text,"box_lambda")))
 		return parser_generic_type_decl_follows(&after_name, TOK_LANGLE);
 	if (next.type == TOK_LANGLE) {
 		for (int i = 0; i < p->generic_struct_count; i++)
@@ -441,6 +443,8 @@ ASTNode *parser_expr_stmt_tail(Parser *p, ASTNode *expr,
 			    (decl->type == NODE_VAR_DECL && (decl->data.var_decl.is_const || decl->data.var_decl.is_orbit))))
 				parser_report_error_code(p, STILL_E_TYPE, "cannot assign to immutable binding '%s'", expr->data.var_ref.name);
 		}
+		if (p->active_lambda)
+			parser_lambda_check_capture_mut(p, expr);
 
 		ASTNode *assign = arena_alloc(p->arena, sizeof(ASTNode));
 		assign->type = NODE_ASSIGN;

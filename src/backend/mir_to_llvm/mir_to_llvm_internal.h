@@ -122,7 +122,7 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                                          uint32_t line, uint32_t col);
 void set_err(char *err_buf, size_t err_cap, const char *msg);
 void synthesize_std_helpers(MirCodegen *cg);
-void wky_llvm_loop_version_module(LLVMModuleRef mod);
+int wky_llvm_loop_version_module(LLVMModuleRef mod);
 uint64_t type_byte_size(MirCodegen *cg, LLVMTypeRef ty);
 LLVMTypeRef wky_cg_lower_type(MirCodegen *cg, const MirType *t);
 LLVMTypeRef wky_cg_slice_type(MirCodegen *cg);
@@ -131,6 +131,7 @@ MirStructLayout *wky_cg_struct_layout(MirCodegen *cg, const char *name);
 uint64_t wky_cg_type_align(MirCodegen *cg, const MirType *t);
 uint64_t wky_cg_type_size(MirCodegen *cg, const MirType *t);
 LLVMTypeRef wky_cg_vec_type(MirCodegen *cg);
+LLVMTypeRef wky_cg_box_lambda_type(MirCodegen *cg);
 void zero_if_owning(MirCodegen *cg, LLVMValueRef addr, const MirType *ty);
 int lower_simd_inst(MirCodegen *cg, const MirFunc *fn, LLVMValueRef *slots,
                     const MirInst *in, LLVMValueRef ll_fn,

@@ -669,8 +669,24 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             }
             break;
 
+        case MIR_OP_BOX_LAMBDA_NEW:
+            if (in->dst_local != MIR_NO_LOCAL) {
+                mir_origin_set_init(&env->ref_origin[in->dst_local]);
+                mir_origin_set_init(&env->elem_origin[in->dst_local]);
+                env->ended_loans[in->dst_local] = 0;
+                if (in->has_src_path && in->int_imm > 0) {
+                    MirOriginSet origins;
+                    collect_value_origins(arena, m, fn, env, &in->src_path, &origins);
+                    mir_origin_set_union(arena, &env->ref_origin[in->dst_local], &origins);
+                    env->loan_line[in->dst_local] = in->line;
+                    env->loan_col[in->dst_local] = in->col;
+                }
+            }
+            break;
+
         case MIR_OP_CALL:
-        case MIR_OP_CALL_INDIRECT: {
+        case MIR_OP_CALL_INDIRECT:
+        case MIR_OP_BOX_LAMBDA_CALL: {
             const MirFunc *callee = (in->op == MIR_OP_CALL) ? mir_find_func(m, in->callee_name) : NULL;
             const RawCapture *effect = capture ? find_capture(capture, callee) : NULL;
             if (copies_raw_memory(callee))

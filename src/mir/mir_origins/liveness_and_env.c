@@ -57,6 +57,7 @@ void inst_use_def(const MirInst *in, unsigned char *use, unsigned char *def, uin
         in->has_dst_path && in->dst_path.root_local < lc)
         bitset_set(use, in->dst_path.root_local);
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
+        in->op == MIR_OP_BOX_LAMBDA_CALL ||
         in->op == MIR_OP_ENUM_CONSTRUCT || in->op == MIR_OP_SLICE_SUB || in->op == MIR_OP_SLICE_COPY ||
         in->op == MIR_OP_VEC_EDIT ||
         in->op == MIR_OP_INTRINSIC) {
@@ -463,7 +464,7 @@ static int call_accesses_global(const MirModule *m, const MirFunc *callee, const
                         (!writes_only || arg->mode == MIR_MODE_MUT || arg->mode == MIR_MODE_TAKE ||
                          arg->mode == MIR_MODE_OUT)) return 1;
                 }
-                if (in->op == MIR_OP_CALL_INDIRECT && !stable_raw_slot) return 1;
+                if ((in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) && !stable_raw_slot) return 1;
                 if (in->op != MIR_OP_CALL) continue;
                 add_callee(visited, &count, mir_find_func(m, in->callee_name));
             }
@@ -500,7 +501,7 @@ void check_call_global_loans(Arena *arena, const MirModule *m, const MirFunc *fn
                 fn->locals[v].type && fn->locals[v].type->kind == MIR_TY_RAW_PTR &&
                 !mir_type_contains_owner(m, fn->locals[origin.root_local].type);
             if (!visited) visited = arena_alloc(arena, m->func_count * sizeof(*visited));
-            int conflict = in->op == MIR_OP_CALL_INDIRECT ? !stable_raw_slot :
+            int conflict = (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) ? !stable_raw_slot :
                 call_accesses_global(m, callee, global, origin.access != MIR_ORIGIN_MUT, stable_raw_slot, visited);
             if (!conflict) continue;
             char message[256];

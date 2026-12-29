@@ -396,7 +396,15 @@ static uint32_t inst_direct_effects(const MirModule *m, const MirFunc *fn, const
              in->op == MIR_OP_ATOMIC_FENCE ||
              in->op == MIR_OP_CANCEL_CHECK || in->op == MIR_OP_REQUEST_CANCEL)
         e |= WKY_EFF_SYNC;
-    else if (in->op == MIR_OP_CALL_INDIRECT) {
+    else if (in->op == MIR_OP_BOX_LAMBDA_NEW) {
+        if (in->int_imm > 0) e |= WKY_EFF_ALLOC;
+    } else if (in->op == MIR_OP_BOX_LAMBDA_CALL) {
+        const MirType *ct = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+        if (ct && ct->kind == MIR_TY_BOX_LAMBDA && ct->has_effect_bound)
+            e |= ct->effect_bound;
+        else
+            e |= WKY_EFF_FFI;
+    } else if (in->op == MIR_OP_CALL_INDIRECT) {
         const MirType *ct = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
         if (ct && ct->kind == MIR_TY_CALLBACK && ct->has_effect_bound)
             e |= ct->effect_bound;
@@ -559,7 +567,13 @@ const char *find_unknown_alloc_effect(const MirModule *m, const MirFunc *fn, Tai
         const MirBlock *block = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < block->inst_count; ++ii) {
             const MirInst *in = &block->insts[ii];
-            if (in->op == MIR_OP_CALL_INDIRECT) return "<indirect call>";
+            if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                const MirType *ct = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                if (ct && (ct->kind == MIR_TY_CALLBACK || ct->kind == MIR_TY_BOX_LAMBDA) &&
+                    ct->has_effect_bound && !(ct->effect_bound & WKY_EFF_ALLOC))
+                    continue;
+                return "<indirect call>";
+            }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const char *name = find_unknown_alloc_effect(m, mir_find_func(m, in->callee_name), visited);
                 if (name) return name;
@@ -583,6 +597,7 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
             if (in->op == MIR_OP_VEC_EDIT && in->dst_local == MIR_NO_LOCAL &&
                 (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN &&
                 !allow_proved_vec_edit) return 1;
+            if (in->op == MIR_OP_BOX_LAMBDA_NEW && in->int_imm > 0) return 1;
             if (in->op == MIR_OP_ALLOC) {
                 int is_try = in->callee_name &&
                     (!strcmp(in->callee_name, "try_own") || !strcmp(in->callee_name, "try_heap"));
@@ -610,7 +625,13 @@ static int has_unknown_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVis
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
-            if (in->op == MIR_OP_CALL_INDIRECT) return 1;
+            if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                const MirType *ct = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                if (ct && (ct->kind == MIR_TY_CALLBACK || ct->kind == MIR_TY_BOX_LAMBDA) &&
+                    ct->has_effect_bound && !(ct->effect_bound & WKY_EFF_ALLOC))
+                    continue;
+                return 1;
+            }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
                 if (!callee || has_unknown_alloc_dfs(m, callee, visited)) return 1;
@@ -791,6 +812,18 @@ void space_alloc_dfs(const MirModule *m, const MirFunc *fn,
         int in_loop = -1;
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
+            if (in->op == MIR_OP_BOX_LAMBDA_NEW && in->int_imm > 0) {
+                if (in_loop < 0) in_loop = block_in_cfg_loop(fn, bi);
+                if (in_loop) {
+                    acc->has_dyn = 1;
+                } else {
+                    const MirType *st = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                    uint64_t b = st ? mir_type_est_bytes(m, st, 0) : 8;
+                    if (b == 0) b = 1;
+                    if (acc->bytes > UINT64_MAX - b) acc->overflow = 1;
+                    else acc->bytes += b;
+                }
+            }
             if (in->op == MIR_OP_ALLOC) {
                 if (in_loop < 0) in_loop = block_in_cfg_loop(fn, bi);
                 if (in_loop || in->has_src_path) {
@@ -1025,7 +1058,8 @@ int check_struct_laws(const MirModule *m, MirDiagList *diags) {
             /* Read-only view law: forbid mut borrows stored inside `view struct`s.
              * Anonymous $$tuple pairs returned by `mut s.split_at`/`try_split_at` are not view structs;
              * outer named structs still recurse via type_has_mut_view and remain strictly read-only. */
-            if (s->is_view && (!s->name || strncmp(s->name, "$$tuple$$", 9) != 0) &&
+            if (s->is_view && !s->is_lambda &&
+                (!s->name || strncmp(s->name, "$$tuple$$", 9) != 0) &&
                 type_has_mut_view(m, ft, 0)) {
                 mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, 0, s->name,
                              "view struct cannot contain `mut` borrowed fields (views are strictly read-only)",
@@ -1070,6 +1104,7 @@ static uint64_t mir_type_est_bytes(const MirModule *m, const MirType *t, int dep
     case MIR_TY_I64: case MIR_TY_U64: case MIR_TY_F64:
     case MIR_TY_OWNER: case MIR_TY_HEAP: case MIR_TY_SHARED: case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VIEW_REF: case MIR_TY_RAW_PTR: case MIR_TY_CALLBACK: return 8;
+    case MIR_TY_BOX_LAMBDA: return 24;
     case MIR_TY_I128: case MIR_TY_U128: return 16;
     case MIR_TY_ATOMIC:
         return mir_type_est_bytes(m, t->inner, depth + 1);

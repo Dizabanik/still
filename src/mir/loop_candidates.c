@@ -142,7 +142,7 @@ const char *mir_loop_prefix_candidate(Arena *arena, const MirFunc *fn, uint32_t 
     const MirInst *write = NULL;
     for (uint32_t i = 0; i < block->inst_count; ++i) {
         const MirInst *inst = &block->insts[i];
-        if (inst->op == MIR_OP_CALL || inst->op == MIR_OP_CALL_INDIRECT) return NULL;
+        if (inst->op == MIR_OP_CALL || inst->op == MIR_OP_CALL_INDIRECT || inst->op == MIR_OP_BOX_LAMBDA_CALL) return NULL;
         if (!inst->has_dst_path || !inst->dst_path.proj_count) continue;
         if (write || (inst->op != MIR_OP_STORE && inst->op != MIR_OP_REINIT) ||
             !indexed_array_path(fn, &inst->dst_path, iv)) return NULL;

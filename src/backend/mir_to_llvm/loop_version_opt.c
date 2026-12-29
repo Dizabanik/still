@@ -1609,10 +1609,91 @@ static void version_function_loops(LLVMContextRef ctx, LLVMModuleRef mod, LLVMVa
     }
 }
 
-void wky_llvm_loop_version_module(LLVMModuleRef mod) {
-    if (!mod) return;
+static int annotate_periodic_unroll_loops(LLVMContextRef ctx, LLVMValueRef fn) {
+    unsigned loop_md_kind = LLVMGetMDKindIDInContext(ctx, "llvm.loop", 9);
+    LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx);
+    int changed = 0;
+    for (LLVMBasicBlockRef hdr = LLVMGetFirstBasicBlock(fn); hdr; hdr = LLVMGetNextBasicBlock(hdr)) {
+        LLVMValueRef hterm = LLVMGetBasicBlockTerminator(hdr);
+        if (!hterm || LLVMGetInstructionOpcode(hterm) != LLVMSwitch) continue;
+        LLVMValueRef sw_cond = LLVMGetOperand(hterm, 0);
+        if (!sw_cond || !LLVMIsAInstruction(sw_cond) ||
+            LLVMGetInstructionOpcode(sw_cond) != LLVMAnd) continue;
+        LLVMValueRef op0 = LLVMGetOperand(sw_cond, 0), op1 = LLVMGetOperand(sw_cond, 1);
+        LLVMValueRef phi = NULL, cv = NULL;
+        if (LLVMIsAInstruction(op0) && LLVMGetInstructionOpcode(op0) == LLVMPHI && LLVMIsAConstantInt(op1)) {
+            phi = op0; cv = op1;
+        } else if (LLVMIsAInstruction(op1) && LLVMGetInstructionOpcode(op1) == LLVMPHI && LLVMIsAConstantInt(op0)) {
+            phi = op1; cv = op0;
+        }
+        if (!phi || LLVMGetInstructionParent(phi) != hdr || LLVMCountIncoming(phi) != 2) continue;
+        uint64_t mask = LLVMConstIntGetZExtValue(cv);
+        if (mask != 1 && mask != 3 && mask != 7) continue;
+        unsigned period = (unsigned)(mask + 1u);
+
+        LLVMBasicBlockRef b0 = LLVMGetIncomingBlock(phi, 0);
+        LLVMBasicBlockRef b1 = LLVMGetIncomingBlock(phi, 1);
+        LLVMBasicBlockRef pre = NULL, latch = NULL;
+        LLVMValueRef init = NULL, next = NULL;
+        int64_t step = 0;
+        if (match_affine_phi(phi, b0, b1, &init, &next, &step) && (step == 1 || step == -1)) {
+            pre = b0; latch = b1;
+        } else if (match_affine_phi(phi, b1, b0, &init, &next, &step) && (step == 1 || step == -1)) {
+            pre = b1; latch = b0;
+        }
+        if (!pre || !latch) continue;
+        LLVMValueRef lterm = LLVMGetBasicBlockTerminator(latch);
+        if (!lterm || LLVMGetInstructionOpcode(lterm) != LLVMBr) continue;
+        if (LLVMGetMetadata(lterm, loop_md_kind)) continue;
+        int goes_to_hdr = 0;
+        for (unsigned s = 0; s < LLVMGetNumSuccessors(lterm); ++s)
+            if (LLVMGetSuccessor(lterm, s) == hdr) goes_to_hdr = 1;
+        if (!goes_to_hdr) continue;
+
+        unsigned total_insts = 0;
+        int ok = 1;
+        unsigned nsucc = LLVMGetNumSuccessors(hterm);
+        if (nsucc > 16) continue;
+        for (LLVMValueRef in = LLVMGetFirstInstruction(hdr); in; in = LLVMGetNextInstruction(in)) total_insts++;
+        for (LLVMValueRef in = LLVMGetFirstInstruction(latch); in; in = LLVMGetNextInstruction(in)) total_insts++;
+        for (unsigned s = 0; s < nsucc && ok; ++s) {
+            LLVMBasicBlockRef arm = LLVMGetSuccessor(hterm, s);
+            if (arm == latch) continue;
+            LLVMValueRef at = LLVMGetBasicBlockTerminator(arm);
+            if (s == 0 && at && LLVMGetInstructionOpcode(at) == LLVMUnreachable) continue;
+            if (!at || LLVMGetInstructionOpcode(at) != LLVMBr || LLVMGetNumSuccessors(at) != 1 ||
+                LLVMGetSuccessor(at, 0) != latch) {
+                ok = 0; break;
+            }
+            for (LLVMValueRef in = LLVMGetFirstInstruction(arm); in; in = LLVMGetNextInstruction(in)) {
+                total_insts++;
+                if (LLVMGetInstructionOpcode(in) == LLVMCall) { ok = 0; break; }
+            }
+        }
+        if (!ok || total_insts > 64) continue;
+
+        LLVMMetadataRef name_md = LLVMMDStringInContext2(ctx, "llvm.loop.unroll.count", 22);
+        LLVMValueRef cnt_val = LLVMConstInt(i32_ty, period, 0);
+        LLVMMetadataRef cnt_md = LLVMValueAsMetadata(cnt_val);
+        LLVMMetadataRef pair[2] = { name_md, cnt_md };
+        LLVMMetadataRef opt_node = LLVMMDNodeInContext2(ctx, pair, 2);
+        LLVMMetadataRef tmp = LLVMTemporaryMDNode(ctx, NULL, 0);
+        LLVMMetadataRef loop_items[2] = { tmp, opt_node };
+        LLVMMetadataRef loop_node = LLVMMDNodeInContext2(ctx, loop_items, 2);
+        LLVMMetadataReplaceAllUsesWith(tmp, loop_node);
+        LLVMSetMetadata(lterm, loop_md_kind, LLVMMetadataAsValue(ctx, loop_node));
+        changed = 1;
+    }
+    return changed;
+}
+
+int wky_llvm_loop_version_module(LLVMModuleRef mod) {
+    if (!mod) return 0;
+    int periodic_unroll = 0;
     LLVMContextRef ctx = LLVMGetModuleContext(mod);
     for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn)) {
         version_function_loops(ctx, mod, fn);
+        periodic_unroll |= annotate_periodic_unroll_loops(ctx, fn);
     }
+    return periodic_unroll;
 }

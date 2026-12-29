@@ -165,8 +165,12 @@ Type *parser_type(Parser *p) {
         parser_consume_type_end(p);
         goto handle_type_postfix;
     }
+    if (tok == TOK_IDENTIFIER && !strcmp(p->cur.text,"box_lambda") && lexer_peek(p->lexer).type == TOK_LANGLE) {
+        t = parser_parse_box_lambda_type(p, cb_has_effects, cb_effect_mask);
+        goto handle_type_postfix;
+    }
 	if (cb_has_effects) {
-		parser_report_error_code(p, STILL_E_TYPE, "@effects(...) on a type is only supported on callback<...>");
+		parser_report_error_code(p, STILL_E_TYPE, "@effects(...) on a type is only supported on callback<...> or box_lambda<...>");
 		return t;
 	}
 	if (tok==TOK_IDENTIFIER && (!strcmp(p->cur.text,"option") || !strcmp(p->cur.text,"result") || !strcmp(p->cur.text,"seq")) &&

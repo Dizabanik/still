@@ -190,6 +190,18 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
         res->effect_bound = t->effect_bound;
         break;
     }
+    case TYPE_BOX_LAMBDA: {
+        uint32_t cnt = (t->arguments && t->argument_count > 0) ? (uint32_t)t->argument_count : 0;
+        MirCallbackParam *ps = cnt ? arena_alloc(m->arena, sizeof(*ps) * cnt) : NULL;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            ps[i].type = lower_type_bm(bm, t->arguments[i], line, fn_name);
+            int pm = t->fn_param_modes[i];
+            ps[i].mode = (pm == 2) ? MIR_MODE_MUT : ((pm == 3) ? MIR_MODE_TAKE : ((pm == 4) ? MIR_MODE_OUT : MIR_MODE_COPY));
+        }
+        res = mir_type_box_lambda(m, ps, cnt, lower_type_bm(bm, t->inner, line, fn_name),
+                                  t->lambda_kind, t->has_effect_bound, t->effect_bound);
+        break;
+    }
     case TYPE_CHAN:
         mir_record_build_error(m, MIR_ERR_STRUCTURAL, line, fn_name,
                                "legacy `chan<T>` type has been removed; use verified OS-thread `thread_send` channels");

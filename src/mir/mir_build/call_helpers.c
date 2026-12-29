@@ -402,6 +402,104 @@ uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             r = pointer;
         }
     }
+    if (expected_ty && r != MIR_NO_LOCAL && r < ctx->fn->local_count) {
+        MirType *actual = ctx->fn->locals[r].type;
+        uint32_t lline = resolve_src_line(n->line);
+        if (expected_ty->kind == MIR_TY_CALLBACK && actual && actual->kind == MIR_TY_STRUCT) {
+            const MirStruct *ls = mir_find_struct(ctx->mod, actual->name);
+            if (ls && ls->is_lambda) {
+                if (ls->field_count != 0 || ls->lambda_kind != 0) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
+                                           "capturing, mutable, or once lambda cannot convert to callback<...>");
+                    return MIR_NO_LOCAL;
+                }
+                const MirFunc *cfn = mir_find_func(ctx->mod, ls->lambda_call_fn);
+                int sig_ok = cfn && cfn->param_count == expected_ty->cb_param_count &&
+                             mir_types_equal(cfn->ret_type, expected_ty->cb_ret);
+                for (uint32_t pi = 0; sig_ok && pi < cfn->param_count; ++pi)
+                    if (!mir_types_equal(cfn->params[pi].type, expected_ty->cb_params[pi].type))
+                        sig_ok = 0;
+                if (!sig_ok) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
+                                           "lambda signature does not match callback<...>");
+                    return MIR_NO_LOCAL;
+                }
+                uint32_t cb_dst = new_temp(ctx, expected_ty, lline);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_FUNC_ADDR, .line = lline, .dst_local = cb_dst,
+                    .callee_name = cfn->name
+                });
+                r = cb_dst;
+            }
+        } else if (expected_ty->kind == MIR_TY_BOX_LAMBDA && actual && actual->kind == MIR_TY_STRUCT) {
+            const MirStruct *ls = mir_find_struct(ctx->mod, actual->name);
+            if (ls && ls->is_lambda) {
+                if (ls->lambda_kind > expected_ty->lambda_kind) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
+                                           "cannot box mutable/once lambda into a weaker box_lambda kind");
+                    return MIR_NO_LOCAL;
+                }
+                const MirFunc *cfn = mir_find_func(ctx->mod, ls->lambda_call_fn);
+                uint32_t p_off = ls->field_count > 0 ? 1u : 0u;
+                int sig_ok = cfn && cfn->param_count == expected_ty->cb_param_count + p_off &&
+                             mir_types_equal(cfn->ret_type, expected_ty->cb_ret);
+                for (uint32_t pi = 0; sig_ok && pi < expected_ty->cb_param_count; ++pi) {
+                    if (!mir_types_equal(cfn->params[pi + p_off].type, expected_ty->cb_params[pi].type) ||
+                        cfn->params[pi + p_off].mode != expected_ty->cb_params[pi].mode)
+                        sig_ok = 0;
+                }
+                if (!sig_ok) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
+                                           "lambda signature does not match box_lambda<...>");
+                    return MIR_NO_LOCAL;
+                }
+                uint32_t bdst = new_temp(ctx, expected_ty, lline);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_BOX_LAMBDA_NEW, .line = lline, .dst_local = bdst,
+                    .has_src_path = 1, .src_path = mir_path_local(r),
+                    .callee_name = ls->lambda_box_call,
+                    .aux_name = ls->field_count > 0 ? ls->lambda_box_drop : NULL,
+                    .int_imm = ls->field_count > 0 ? 1 : 0
+                });
+                r = bdst;
+            }
+        } else if (expected_ty->kind == MIR_TY_BOX_LAMBDA && actual && actual->kind == MIR_TY_CALLBACK) {
+            /* Plain named function value -> zero-alloc box_lambda. */
+            const char *fn_nm = NULL;
+            const MirBlock *bb = &ctx->fn->blocks[ctx->cur_bb];
+            for (uint32_t ii = bb->inst_count; ii > 0; --ii) {
+                if (bb->insts[ii - 1].dst_local == r && bb->insts[ii - 1].op == MIR_OP_FUNC_ADDR) {
+                    fn_nm = bb->insts[ii - 1].callee_name;
+                    break;
+                }
+            }
+            const MirFunc *cfn = fn_nm ? mir_find_func(ctx->mod, fn_nm) : NULL;
+            if (!cfn || cfn->param_count != expected_ty->cb_param_count ||
+                !mir_types_equal(cfn->ret_type, expected_ty->cb_ret)) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
+                                       "function signature does not match box_lambda<...>");
+                return MIR_NO_LOCAL;
+            }
+            for (uint32_t pi = 0; pi < cfn->param_count; ++pi) {
+                if (!mir_types_equal(cfn->params[pi].type, expected_ty->cb_params[pi].type) ||
+                    cfn->params[pi].mode != expected_ty->cb_params[pi].mode) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
+                                           "function parameter signature does not match box_lambda<...>");
+                    return MIR_NO_LOCAL;
+                }
+            }
+            size_t tn_len = strlen(cfn->name) + 16;
+            char *tname = arena_alloc(ctx->arena, tn_len);
+            snprintf(tname, tn_len, "$$fnbox__%s", cfn->name);
+            uint32_t bdst = new_temp(ctx, expected_ty, lline);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_BOX_LAMBDA_NEW, .line = lline, .dst_local = bdst,
+                .has_src_path = 1, .src_path = mir_path_local(r),
+                .callee_name = tname, .aux_name = cfn->name, .int_imm = 0
+            });
+            r = bdst;
+        }
+    }
     ctx->mod->cur_build_col = saved_col;
     return r;
 }

@@ -202,6 +202,8 @@ ASTNode *parser_primary(Parser *p) {
 		parser_advance(p);
 		return parser_grind(p);
 	} else if (p->cur.type == TOK_LBRACKET) {
+		if (parser_looks_like_lambda(p))
+			return parser_lambda(p);
 		/* Python-style list literal `[a, b, c]` (e.g. `torch.tensor([[1.0, 2.0], [3.0, 4.0]])`). */
 		n->type = NODE_STRUCT_LITERAL;
 		n->module_name = p->cur_module;
@@ -341,6 +343,13 @@ ASTNode *parser_primary(Parser *p) {
             (next_tok.type == TOK_DOT || next_tok.type == TOK_LBRACE))
             n->data.var_ref.name = p->concrete_self;
 		ASTNode *bound_decl = parser_find_decl(p, p->cur.text);
+		if (p->active_lambda && !import_module) {
+			ASTNode *cap_rw = parser_try_rewrite_lambda_capture_ref(p, p->cur.text, p->cur.line);
+			if (cap_rw) {
+				parser_advance(p);
+				return cap_rw;
+			}
+		}
 		if (bound_decl && (bound_decl->type == NODE_VAR_DECL || bound_decl->type == NODE_CONST_DECL))
 			n->data_type = bound_decl->data_type;
 		n->line = p->cur.line; // diagnostics: undefined-variable carets

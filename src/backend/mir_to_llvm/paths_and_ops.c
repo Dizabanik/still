@@ -485,6 +485,31 @@ void emit_drop_value(MirCodegen *cg, LLVMValueRef ll_fn,
         LLVMBuildStore(cg->builder, LLVMConstNull(cg->ptr_ty), addr);
         break;
     }
+    case MIR_TY_BOX_LAMBDA: {
+        LLVMTypeRef bt = wky_cg_box_lambda_type(cg);
+        LLVMValueRef dp = LLVMBuildLoad2(cg->builder, cg->ptr_ty,
+            LLVMBuildStructGEP2(cg->builder, bt, addr, 1, "bl_dp"), "bl_dr");
+        LLVMValueRef ep = LLVMBuildLoad2(cg->builder, cg->ptr_ty,
+            LLVMBuildStructGEP2(cg->builder, bt, addr, 2, "bl_ep"), "bl_ev");
+        LLVMValueRef has_env = LLVMBuildIsNotNull(cg->builder, ep, "bl_has_env");
+        LLVMBasicBlockRef drop_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "bl_drop");
+        LLVMBasicBlockRef call_dp = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "bl_call_dp");
+        LLVMBasicBlockRef free_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "bl_free");
+        LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "bl_done");
+        LLVMBuildCondBr(cg->builder, has_env, drop_bb, done_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, drop_bb);
+        LLVMBuildCondBr(cg->builder, LLVMBuildIsNotNull(cg->builder, dp, "bl_has_dp"), call_dp, free_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, call_dp);
+        LLVMTypeRef dft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), &cg->ptr_ty, 1, 0);
+        LLVMBuildCall2(cg->builder, dft, dp, &ep, 1, "");
+        LLVMBuildBr(cg->builder, free_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, free_bb);
+        LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(cg->free_fn), cg->free_fn, &ep, 1, "");
+        LLVMBuildBr(cg->builder, done_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, done_bb);
+        LLVMBuildStore(cg->builder, LLVMConstNull(bt), addr);
+        break;
+    }
     case MIR_TY_SHARED:
     case MIR_TY_ATOMIC_SHARED: {
         LLVMValueRef p = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "rc_p");

@@ -25,6 +25,8 @@ typedef struct ParserBody {
     unsigned value_parameters, specialization_depth;
     struct { const char *param_name; const char *target_fn_name; } fn_substs[8];
     int fn_subst_count;
+    ParserLambdaSubst lambda_substs[8];
+    int lambda_subst_count;
 } ParserBody;
 int parser_generic_parameters(Parser *, char **names, unsigned *values, const char *arity_error);
 Type *parser_value_argument(Parser *);
@@ -236,5 +238,24 @@ Type *parser_tensor_type(Parser *p);
 int parser_is_tensor_type_decl(Parser *p);
 int parser_is_model_name(Parser *p, const char *name);
 Type *parser_torch_make_type(Parser *p, TypeKind kind, const char *name);
+
+/* Lambda helpers (src/frontend/parser/lambdas.c). */
+int parser_looks_like_lambda(Parser *p);
+ASTNode *parser_lambda(Parser *p);
+Type *parser_parse_box_lambda_type(Parser *p, int has_effects, unsigned effect_mask);
+int parser_parse_lambda_bound(Parser *p, TypeRequirement *req, int has_effects, unsigned effect_mask);
+int parser_is_lambda_struct_name(Parser *p, const char *name, ASTNode **decl_out);
+ASTNode *parser_try_rewrite_lambda_capture_ref(Parser *p, const char *name, int line);
+void parser_note_lambda_return(Parser *p, Type *t, int is_void);
+ASTNode *parser_try_rewrite_lambda_call(Parser *p, ASTNode *callee, ASTNode *args, int line);
+void parser_flush_pending_lambdas(Parser *p);
+ASTNode *parser_lambda_struct_decl(Parser *p, const char *name);
+int parser_lambda_satisfies_bound(Parser *p, Type *actual, TypeRequirement *required,
+                                  Type **bindings, ASTNode *function);
+int parser_lambda_infer_from_bound(Parser *p, ASTNode *function, Type *actual,
+                                   TypeRequirement *req, Type **bindings);
+int parser_lambda_check_capture_mut(Parser *p, ASTNode *target);
+const char *parser_make_lambda_bound_wrapper(Parser *p, ASTNode *lsd, int req_kind,
+                                             int has_eff, unsigned eff_mask);
 
 #endif

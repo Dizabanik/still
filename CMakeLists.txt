@@ -605,6 +605,8 @@ add_test(NAME stdlib-collections COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_stdlib_collections.py $<TARGET_FILE:still>)
 add_test(NAME errors-and-effects COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_errors_and_effects.py $<TARGET_FILE:still>)
+add_test(NAME lambdas COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/test_lambdas.py $<TARGET_FILE:still>)
 endif()
 
 # Benchmarks build every language from source and verify output before timing.

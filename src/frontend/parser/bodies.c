@@ -207,6 +207,7 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
     body->concretes = arguments;
     body->specialization_depth = p->specialization_depth;
     body->fn_subst_count = 0;
+    body->lambda_subst_count = 0;
     for (ASTNode *arg = function->data.func.args; arg && !p->had_error; arg = arg->next, ++orig_idx) {
         Type *spec_ty = parser_specialize_type(p, arg->data_type);
         if (spec_ty && spec_ty->kind == TYPE_CALLBACK && spec_ty->name &&
@@ -224,6 +225,44 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
         *copy = *arg;
         copy->next = NULL;
         copy->data_type = spec_ty;
+        if (spec_ty && spec_ty->kind == TYPE_STRUCT && spec_ty->name &&
+            arg->data_type && arg->data_type->kind == TYPE_STRUCT && arg->data_type->name) {
+            int tp_idx = parser_type_parameter_index(p, arg->data_type->name);
+            ASTNode *lsd = tp_idx >= 0 ? parser_lambda_struct_decl(p, spec_ty->name) : NULL;
+            if (lsd) {
+                int req_kind = -1;
+                int has_eff = 0;
+                unsigned eff_mask = 0;
+                for (TypeRequirement *rq = function->data.func.requirements; rq; rq = rq->next) {
+                    if (rq->is_lambda_bound && rq->parameter == tp_idx) {
+                        if (rq->lambda_kind > req_kind) req_kind = rq->lambda_kind;
+                        if (rq->lambda_has_effects) {
+                            if (!has_eff) { has_eff = 1; eff_mask = rq->lambda_effect_mask; }
+                            else eff_mask &= rq->lambda_effect_mask;
+                        }
+                    }
+                }
+                if (req_kind >= 0) {
+                    int actual_kind = lsd->data.struct_decl.lambda_kind;
+                    if ((req_kind == 2 && actual_kind < 2) || has_eff) {
+                        const char *wrap = parser_make_lambda_bound_wrapper(p, lsd, req_kind, has_eff, eff_mask);
+                        copy->data.var_decl.access_mode = (req_kind == 2) ? 3 : ((req_kind == 1) ? 2 : 0);
+                        if (body->lambda_subst_count < 8 && wrap) {
+                            body->lambda_substs[body->lambda_subst_count].param_name = arg->data.var_decl.name;
+                            body->lambda_substs[body->lambda_subst_count].struct_name = spec_ty->name;
+                            body->lambda_substs[body->lambda_subst_count].call_fn = wrap;
+                            body->lambda_substs[body->lambda_subst_count].req_kind = req_kind;
+                            body->lambda_substs[body->lambda_subst_count].actual_kind = actual_kind;
+                            body->lambda_subst_count++;
+                        }
+                    } else if (req_kind == 1 && lsd->data.struct_decl.fields != NULL) {
+                        copy->data.var_decl.access_mode = 2;
+                    } else if (req_kind == 2 && lsd->data.struct_decl.fields != NULL) {
+                        copy->data.var_decl.access_mode = 3;
+                    }
+                }
+            }
+        }
         *tail = copy;
         tail = &copy->next;
         ++count;
@@ -438,6 +477,11 @@ static void rewrite_fn_substs_ast(ASTNode *n, ParserBody *body,
         rewrite_fn_substs_ast(n->data.slice_split.left, body, shadowed, shadow_count);
         rewrite_fn_substs_ast(n->data.slice_split.right, body, shadowed, shadow_count);
         return;
+    case NODE_LAMBDA:
+        for (LambdaCapture *c = n->data.lambda.captures; c; c = c->next)
+            rewrite_fn_substs_ast(c->init_expr, body, shadowed, shadow_count);
+        rewrite_fn_substs_ast(n->data.lambda.body, body, shadowed, shadow_count);
+        return;
     default:
         return;
     }
@@ -456,6 +500,8 @@ void parser_materialize_body(Parser *p, ASTNode *function) {
     p->generic_self = body->generic_struct;
     p->concrete_self = body->instance_struct;
     int saved_decls = p->decl_count;
+    int prev_fn_floor = p->fn_decl_floor;
+    p->fn_decl_floor = saved_decls;
     for (ASTNode *arg = function->data.func.args; arg; arg = arg->next) {
         PARSER_GROW(p, decls, p->decl_count + 1);
         p->decls[p->decl_count++] = (ParserDeclaration){arg->data.var_decl.name, arg};
@@ -467,12 +513,19 @@ void parser_materialize_body(Parser *p, ASTNode *function) {
             p->decls[p->decl_count++] = (ParserDeclaration){(char *)body->fn_substs[i].param_name, target_decl};
         }
     }
+    ParserLambdaSubst *prev_lsubsts = p->active_lambda_substs;
+    int prev_lsubst_cnt = p->active_lambda_subst_count;
+    p->active_lambda_substs = body->lambda_subst_count ? body->lambda_substs : NULL;
+    p->active_lambda_subst_count = body->lambda_subst_count;
     if (!function->data.func.spec_body_expr) function->data.func.body = parser_block(p);
+    p->active_lambda_substs = prev_lsubsts;
+    p->active_lambda_subst_count = prev_lsubst_cnt;
     if (function->data.func.body && body->fn_subst_count > 0) {
         const char *shadowed[64];
         rewrite_fn_substs_ast(function->data.func.body, body, shadowed, 0);
     }
     p->decl_count = saved_decls;
+    p->fn_decl_floor = prev_fn_floor;
     end_replay(p, saved);
 }
 

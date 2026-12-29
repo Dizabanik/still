@@ -1099,7 +1099,8 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
                     goto cleanup;
                 }
             }
-            wky_llvm_loop_version_module(mod);
+            int periodic_unroll = wky_llvm_loop_version_module(mod);
+            if (periodic_unroll) strcat(pipeline, "function(loop-unroll),");
             if (opt_level == 2) strcat(pipeline, "default<O2>");
             else strcat(pipeline, "default<O3>");
         } else if (opt_level == 1) {

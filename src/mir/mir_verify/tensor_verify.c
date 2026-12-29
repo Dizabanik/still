@@ -387,7 +387,7 @@ static void find_reassigned_tensors(const MirFunc *fn, unsigned char *reassigned
                 !in->dst_path.proj_count && loc < fn->local_count &&
                 fn->locals[loc].type && fn->locals[loc].type->kind == MIR_TY_TENSOR)
                 reassigned[loc] = 1;
-            if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT)
+            if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL)
                 for (uint32_t ai = 0; ai < in->arg_count; ++ai)
                     if (call_arg_changes_tensor(fn, &in->args[ai]))
                         reassigned[in->args[ai].path.root_local] = 1;
@@ -539,7 +539,7 @@ static int verify_func_tensors(const MirModule *m, const MirFunc *fn, MirDiagLis
                         shapes[in->dst_local] = shapes[in->args[sidx].path.root_local];
                 }
             }
-            if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT)
+            if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL)
                 for (uint32_t ai = 0; ai < in->arg_count; ++ai)
                     if (call_arg_changes_tensor(fn, &in->args[ai]))
                         shapes[in->args[ai].path.root_local].valid = 0;

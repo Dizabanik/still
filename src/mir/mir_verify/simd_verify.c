@@ -362,7 +362,7 @@ static int prove_slice_access(const MirFunc *fn, uint32_t slice_local, uint32_t 
 static const MirInst *slice_operand_def(const MirBlock *block, uint32_t before, uint32_t local) {
     while (before) {
         const MirInst *inst = &block->insts[--before];
-        if (inst->op == MIR_OP_CALL || inst->op == MIR_OP_CALL_INDIRECT ||
+        if (inst->op == MIR_OP_CALL || inst->op == MIR_OP_CALL_INDIRECT || inst->op == MIR_OP_BOX_LAMBDA_CALL ||
             (inst->has_dst_path && inst->dst_path.root_local == local))
             return NULL;
         if (inst->dst_local == local) return inst;

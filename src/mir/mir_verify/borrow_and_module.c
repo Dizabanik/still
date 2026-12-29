@@ -395,7 +395,8 @@ static void check_callback_effect_flow(const MirModule *m, const MirFunc *fn,
                                        const MirType *dst_ty, uint32_t src_eff,
                                        const MirFunc *origin_fn, uint32_t line,
                                        MirDiagList *diags) {
-    if (!dst_ty || dst_ty->kind != MIR_TY_CALLBACK || !dst_ty->has_effect_bound) return;
+    if (!dst_ty || (dst_ty->kind != MIR_TY_CALLBACK && dst_ty->kind != MIR_TY_BOX_LAMBDA) ||
+        !dst_ty->has_effect_bound) return;
     uint32_t eff_cmp = src_eff;
     if ((dst_ty->effect_bound & WKY_EFF_SYNC) != 0 && !fn->assurance.is_no_syscall)
         eff_cmp &= ~WKY_EFF_SYSCALL;
@@ -1041,6 +1042,22 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                  "pass secret data explicitly through verified parameters");
                 }
             }
+            /* Effect bounds on box_lambda<...> construction */
+            if (in->op == MIR_OP_BOX_LAMBDA_NEW && in->has_src_path && in->dst_local < fn->local_count) {
+                const MirType *dt = fn->locals[in->dst_local].type;
+                if (dt && dt->kind == MIR_TY_BOX_LAMBDA && dt->has_effect_bound) {
+                    const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                    const MirFunc *target_fn = NULL;
+                    if (in->int_imm == 0 && in->aux_name) {
+                        target_fn = mir_find_func(m, in->aux_name);
+                    } else if (st && st->kind == MIR_TY_STRUCT) {
+                        const MirStruct *ls = mir_find_struct(m, st->name);
+                        if (ls && ls->lambda_call_fn) target_fn = mir_find_func(m, ls->lambda_call_fn);
+                    }
+                    uint32_t se = target_fn ? mir_func_effect_mask(m, target_fn) : WKY_EFF_ALL;
+                    check_callback_effect_flow(m, fn, dt, se, target_fn, in->line, diags);
+                }
+            }
             /* Hygiene: ghost expressions must be pure/erasable (no calls except verified `proof fn` lemmas,
              * no allocs, globals, sends, or sync). */
             int is_ghost_proof_call = (in->is_ghost && in->op == MIR_OP_CALL && in->callee_name &&
@@ -1048,6 +1065,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                        mir_find_func(m, in->callee_name)->assurance.is_proof_fn);
             if (in->is_ghost && !is_ghost_proof_call &&
                 (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
+                 in->op == MIR_OP_BOX_LAMBDA_NEW || in->op == MIR_OP_BOX_LAMBDA_CALL ||
                  in->op == MIR_OP_GLOBAL_STORE || in->op == MIR_OP_SEND ||
                  in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
                  in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||

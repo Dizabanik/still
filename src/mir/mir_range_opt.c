@@ -1396,7 +1396,8 @@ static void transfer_inst(Env *e, const MirModule *mod, const MirFunc *fn, MirIn
         }
         break;
     case MIR_OP_CALL:
-    case MIR_OP_CALL_INDIRECT: {
+    case MIR_OP_CALL_INDIRECT:
+    case MIR_OP_BOX_LAMBDA_CALL: {
         int handled = 0;
         if (in->op == MIR_OP_CALL && vs && dst < fn->local_count && in->arg_count == 1 &&
             in->args[0].path.proj_count == 0 && in->args[0].path.root_local < fn->local_count &&

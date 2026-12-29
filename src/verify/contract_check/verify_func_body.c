@@ -3086,7 +3086,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     state[in->dst_local].valid = 0;
                 break;
 
-            case MIR_OP_CALL_INDIRECT: {
+            case MIR_OP_CALL_INDIRECT:
+            case MIR_OP_BOX_LAMBDA_CALL: {
                 if (check_no_abort) {
                     PUSH_OB_EX(pc_sym, "false", in->line, in->col, "no_abort", "indirect call",
                                "@no_abort function cannot invoke unverified indirect callback/function pointer",
@@ -3099,11 +3100,17 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
                     state[in->dst_local].valid = 0;
+                if (in->op == MIR_OP_BOX_LAMBDA_CALL && in->has_src_path && in->src_path.root_local < lc) {
+                    uint32_t srl = in->src_path.root_local;
+                    state[srl].valid = 0;
+                    invalidate_mut_origin(state, lc, astate, sarrs, sa_count, srl);
+                }
                 for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                     if ((in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT) &&
                         in->args[ai].path.root_local < lc) {
                         uint32_t rl = in->args[ai].path.root_local;
                         state[rl].valid = 0;
+                        invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
                         for (uint32_t fi = 0; fi < tf_count; ++fi)
                             if (tfields[fi].local_id == rl) fstate[fi].valid = 0;
                         for (uint32_t asa = 0; asa < sa_count; ++asa) {
@@ -3113,6 +3120,25 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         }
                     }
                 }
+                break;
+            }
+
+            case MIR_OP_BOX_LAMBDA_NEW: {
+                if (in->int_imm > 0 && check_no_abort && !fn->assurance.is_fallible_alloc && !fn->assurance.is_abort_on_oom) {
+                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "no_abort", "box_lambda allocation",
+                               "allocating box_lambda may trap on OOM under @no_abort",
+                               "use a zero-cost generic `where F: lambda<...>` or mark @abort_on_oom");
+                }
+                if (in->has_src_path && in->src_path.root_local < lc) {
+                    const MirType *st = fn->locals[in->src_path.root_local].type;
+                    if (st && st->kind == MIR_TY_STRUCT) {
+                        const MirStruct *ls = mir_find_struct(mod, st->name);
+                        if (ls && ls->lambda_has_mut_borrow)
+                            invalidate_slice_src(state, lc, astate, sarrs, sa_count, UINT32_MAX);
+                    }
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    state[in->dst_local].valid = 0;
                 break;
             }
 
@@ -4760,7 +4786,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             if ((lin->op == MIR_OP_STORE || lin->op == MIR_OP_REINIT) &&
                                 lin->has_dst_path && lin->dst_path.root_local == li &&
                                 lin->dst_path.proj_count == 0) { whole_written = 1; break; }
-                            if (lin->op == MIR_OP_CALL || lin->op == MIR_OP_CALL_INDIRECT) {
+                            if (lin->op == MIR_OP_CALL || lin->op == MIR_OP_CALL_INDIRECT ||
+                                lin->op == MIR_OP_BOX_LAMBDA_CALL) {
                                 for (uint32_t ai = 0; ai < lin->arg_count; ++ai) {
                                     if ((lin->args[ai].mode == MIR_MODE_MUT || lin->args[ai].mode == MIR_MODE_OUT) &&
                                         lin->args[ai].path.root_local == li &&

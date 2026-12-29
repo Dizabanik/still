@@ -41,8 +41,8 @@ static int infer_types(Parser *p, ASTNode *function, Type *formal, Type *actual,
         if (formal->kind == TYPE_INTERFACE_BOX || formal->kind == TYPE_INTERFACE_VIEW) {
             if (actual && formal->kind == actual->kind && !strcmp(formal->name,actual->name) &&
                 formal->argument_count == actual->argument_count) arguments = actual->arguments;
-        } else if (formal->kind == TYPE_CALLBACK) {
-            if (actual && actual->kind == TYPE_CALLBACK && formal->argument_count == actual->argument_count)
+        } else if (formal->kind == TYPE_CALLBACK || formal->kind == TYPE_BOX_LAMBDA) {
+            if (actual && actual->kind == formal->kind && formal->argument_count == actual->argument_count)
                 arguments = actual->arguments;
         } else {
             arguments = parser_type_arguments(p, actual, formal->name, formal->argument_count);
@@ -126,10 +126,15 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
         return;
     }
     int parameters = function->data.func.type_param_count;
-    /* Infer any remaining generic parameters mentioned only in `where F: Fn(...) -> R` bounds. */
+    /* Infer any remaining generic parameters mentioned only in `where F: Fn(...)` or `lambda<...>` bounds. */
     for (int pass = 0; pass < 4; ++pass) {
         int inferred = 0;
         for (TypeRequirement *req = function->data.func.requirements; req; req = req->next) {
+            if (req->is_lambda_bound) {
+                if (parser_lambda_infer_from_bound(p, function, bindings[req->parameter], req, bindings))
+                    inferred = 1;
+                continue;
+            }
             if (!req->is_fn_bound) continue;
             Type *actual = bindings[req->parameter];
             if (!actual || actual->kind != TYPE_CALLBACK || !actual->name) continue;
@@ -173,12 +178,15 @@ void parser_specialize_call(Parser *p, ASTNode *call) {
         ++p->specialization_depth;
         parser_validate_requirements(p, function->data.func.requirements, function->module_name);
         if (!p->had_error && !parser_requirements_apply_fn(p, function->data.func.requirements, bindings, function)) {
-            int has_fn = 0;
-            for (TypeRequirement *rq = function->data.func.requirements; rq; rq = rq->next)
-                if (rq->is_fn_bound) { has_fn = 1; break; }
+            int has_fn = 0, has_lam = 0;
+            for (TypeRequirement *rq = function->data.func.requirements; rq; rq = rq->next) {
+                if (rq->is_fn_bound) has_fn = 1;
+                if (rq->is_lambda_bound) has_lam = 1;
+            }
             parser_report_error_code(p, STILL_E_TYPE,
-                                     has_fn ? "type arguments for '%s' do not satisfy its Fn constraints"
-                                            : "type arguments for '%s' do not satisfy its interface constraints",
+                                     has_lam ? "type arguments for '%s' do not satisfy its lambda constraints"
+                                     : (has_fn ? "type arguments for '%s' do not satisfy its Fn constraints"
+                                               : "type arguments for '%s' do not satisfy its interface constraints"),
                                      name);
         }
         if (!p->had_error) instance = parser_instantiate_function(p, function, bindings);

@@ -348,6 +348,13 @@ static ASTNode *parser_statement_inner(Parser *p, int stmt_line) {
 		ret->type = NODE_RETURN;
 		ret->data.ret_stmt.expr =
 			(p->cur.type == TOK_SEMICOLON) ? NULL : parser_expr(p);
+		if (p->active_lambda) {
+			Type *rt = ret->data.ret_stmt.expr
+			               ? parser_deduce_node_type(p, ret->data.ret_stmt.expr)
+			               : NULL;
+			if (!rt && ret->data.ret_stmt.expr) rt = ret->data.ret_stmt.expr->data_type;
+			parser_note_lambda_return(p, rt, ret->data.ret_stmt.expr == NULL);
+		}
 		parser_consume(p, TOK_SEMICOLON, "Expected ';'");
 		return ret;
 	}

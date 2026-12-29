@@ -1129,6 +1129,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		p->fn_sig_count++;
 	}
 	int file_declarations=p->decl_count;
+	int prev_fn_floor = p->fn_decl_floor;
+	p->fn_decl_floor = file_declarations;
 	// Register parameters so member/index typing (`argv[0].len`) can see
 	// their declared types.
 	for (ASTNode *a = args_head; a; a = a->next) {
@@ -1168,6 +1170,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		parser_consume(p, TOK_SEMICOLON, "Expected ';' after expression-body spec fn");
 	} else fn_node->data.func.body = parser_block(p);
 	p->decl_count=file_declarations;
+	p->fn_decl_floor = prev_fn_floor;
 	if (PARSER_GROW(p, decls, p->decl_count + 1)) {
 		p->decls[p->decl_count].name=func_name;
 		p->decls[p->decl_count++].node=fn_node;

@@ -39,6 +39,37 @@ TypeRequirement *parser_type_requirements(Parser *p, char **parameters, int coun
         }
         do {
             if (p->cur.type == TOK_PLUS) parser_advance(p);
+            int l_has_eff = 0;
+            unsigned l_eff = 0;
+            if (p->cur.type == TOK_ATTRIBUTE && !strcmp(p->cur.text, "effects")) {
+                parser_advance(p);
+                char *raw = parser_capture_attr_expr(p);
+                const char *bad = NULL; size_t bad_len = 0;
+                l_eff = parser_parse_effects_mask_ex(raw, &bad, &bad_len);
+                if (bad) {
+                    parser_report_error_code(p, STILL_E_TYPE,
+                        "unknown effect '%.*s' in `@effects(...)`", (int)bad_len, bad);
+                    break;
+                }
+                l_has_eff = 1;
+                p->lexer->in_attr_header = 0;
+                p->lexer->attr_after_item = 0;
+                p->lexer->expect_attr_name = 0;
+            }
+            if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "lambda") &&
+                lexer_peek(p->lexer).type == TOK_LANGLE) {
+                TypeRequirement *requirement = arena_alloc(p->arena, sizeof(*requirement));
+                memset(requirement, 0, sizeof(*requirement));
+                requirement->parameter = parameter;
+                parser_parse_lambda_bound(p, requirement, l_has_eff, l_eff);
+                requirement->next = requirements;
+                requirements = requirement;
+                continue;
+            }
+            if (l_has_eff) {
+                parser_report_error_code(p, STILL_E_TYPE, "@effects(...) constraint is only supported on lambda<...>");
+                break;
+            }
             if (p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "Fn") &&
                 lexer_peek(p->lexer).type == TOK_LPAREN) {
                 parser_advance(p);
@@ -173,6 +204,11 @@ void parser_impl_contract(Parser *p, ASTNode *block) {
 
 int parser_requirements_apply_fn(Parser *p, TypeRequirement *requirements, Type **arguments, ASTNode *function) {
     for (TypeRequirement *required = requirements; required; required = required->next) {
+        if (required->is_lambda_bound) {
+            if (!parser_lambda_satisfies_bound(p, arguments[required->parameter], required, arguments, function))
+                return 0;
+            continue;
+        }
         if (required->is_fn_bound) {
             Type *actual = arguments[required->parameter];
             if (!actual || actual->kind != TYPE_CALLBACK || !actual->name) return 0;
@@ -600,7 +636,7 @@ int parser_interface_call(Parser *p, ASTNode *call, ASTNode *callee, ASTNode *ar
 
 void parser_validate_requirements(Parser *p, TypeRequirement *requirements, const char *module) {
     for (TypeRequirement *required = requirements; required; required = required->next) {
-        if (required->is_fn_bound) continue;
+        if (required->is_fn_bound || required->is_lambda_bound) continue;
         if (!interface_visible(find_interface(p, required->interface_name), module))
             parser_report_error_code(p, STILL_E_TYPE, "unknown or private interface constraint '%s'", required->interface_name);
     }

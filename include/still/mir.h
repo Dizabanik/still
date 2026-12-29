@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 33u
+#define WKY_MIR_CHECKER_VERSION 34u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -83,6 +83,7 @@ typedef enum {
     MIR_TY_RESULT,       /* result<inner, error> */
     MIR_TY_FAULT,        /* sealed unforgeable Fault<K> */
     MIR_TY_CALLBACK,     /* function pointer with explicit mode & from deps */
+    MIR_TY_BOX_LAMBDA,   /* type-erased heap-boxed closure { fn_ptr, drop_ptr, env_ptr } */
     MIR_TY_RAW_PTR,      /* unsafe-only raw pointer */
     MIR_TY_GHOST_SET,    /* ghost mathematical container */
     MIR_TY_GHOST_MAP,    /* ghost mathematical map */
@@ -120,6 +121,7 @@ struct MirType {
     uint32_t cb_ret_from_count;
     int has_effect_bound;
     uint32_t effect_bound;
+    int lambda_kind;            /* 0 = read, 1 = mut, 2 = once (for MIR_TY_BOX_LAMBDA) */
     /* Canonical structural type ID assigned per module (0 = unassigned) */
     uint32_t type_id;
     /* Optional PyTorch tensor shape metadata */
@@ -144,6 +146,13 @@ struct MirStruct {
     uint32_t field_count;
     int is_view;                /* strictly read-only origin-bearing aggregate */
     int is_unique;              /* `unique struct` / `resource struct`: move-only deterministic ownership */
+    int is_lambda;              /* anonymous closure struct `$$lambda_N` */
+    int lambda_kind;            /* 0 = read, 1 = mut, 2 = once */
+    int lambda_has_mut_borrow;  /* 1 if any capture is `[mut x]` */
+    const char *lambda_call_fn; /* direct call target `$$lambda_N__call` */
+    const char *lambda_box_call;/* boxed call trampoline `$$lambda_N__box_call` */
+    const char *lambda_box_drop;/* boxed drop trampoline `$$lambda_N__box_drop` */
+    const char *lambda_cb_fn;   /* non-capturing C callback trampoline `$$lambda_N__cb` */
     const char *inv_expr;       /* optional `@inv(...)` refined-type invariant */
     DxNode *inv_ast;            /* canonical typed invariant AST */
     int inv_ast_mode;           /* -1 uncompiled, 0 BV, 1 math_int */
@@ -415,6 +424,8 @@ typedef enum {
     MIR_OP_INTRINSIC,           /* compiler intrinsic (qadd/qsub/qmul/sum/max/min/dot/...) */
     MIR_OP_CALL,                /* direct call to callee_name */
     MIR_OP_CALL_INDIRECT,       /* indirect call through callback local */
+    MIR_OP_BOX_LAMBDA_NEW,      /* box closure/fn into MIR_TY_BOX_LAMBDA (callee_name=box_call, aux_name=box_drop, int_imm=env_size) */
+    MIR_OP_BOX_LAMBDA_CALL,     /* call MIR_TY_BOX_LAMBDA at src_path with args -> dst_local */
     MIR_OP_SEND,                /* send value across OS thread channel (origin==empty) */
     MIR_OP_GLOBAL_STORE,        /* store into global (origin==empty) */
     MIR_OP_LOOP_INDEX,          /* declare fresh induction var in [lo, hi) */
@@ -597,6 +608,7 @@ struct MirInst {
     MirAtomicRmwOp rmw_op;      /* for MIR_OP_ATOMIC_RMW */
     MirType *cast_type;
     const char *callee_name;    /* for MIR_OP_CALL */
+    const char *aux_name;       /* for MIR_OP_BOX_LAMBDA_NEW drop trampoline */
     const MirFunc *tensor_signature; /* Known Whisky signature for Torch forward dispatch. */
     MirCallArg *args;
     uint32_t arg_count;
@@ -920,6 +932,9 @@ MirType *mir_type_fault(MirModule *m, const char *kind_name);
 MirType *mir_type_struct(MirModule *m, const char *name, int is_view);
 MirType *mir_type_callback(MirModule *m, MirCallbackParam *params, uint32_t count,
                            MirType *ret, uint32_t *ret_from, uint32_t ret_from_count);
+MirType *mir_type_box_lambda(MirModule *m, MirCallbackParam *params, uint32_t count,
+                             MirType *ret, int lambda_kind, int has_effect_bound,
+                             uint32_t effect_bound);
 MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view, int is_unique,
                           MirField *fields, uint32_t field_count);
 MirStruct *mir_find_struct(const MirModule *m, const char *name);

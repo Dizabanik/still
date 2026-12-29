@@ -67,6 +67,8 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
 | `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out` & globals (unless `pure`), assume `@ensures` w/ `post()` & `@inv` |
 | `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |
+| `MIR_OP_BOX_LAMBDA_NEW` | `verified` | rejects allocating `box_lambda` under `@noalloc`/`@no_abort` without `@fallible_alloc` | havocs `mut`-borrowed capture origins |
+| `MIR_OP_BOX_LAMBDA_CALL` | `rejected_in_verified` | type-erased indirect closure call not statically resolved | rejected inside verified functions; havocs `mut`/`out` args and origins |
 | `MIR_OP_SEND` | `verified` | `@secret`/origin==empty (`mir_verify`/`mir_origins`) | none |
 | `MIR_OP_GLOBAL_STORE` | `verified` | global `@inv` after store | updated global state |
 | `MIR_OP_LOOP_INDEX` | `verified` | canonical counted loop rules | induction var entry snapshot |

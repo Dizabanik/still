@@ -27,7 +27,41 @@ typedef struct {
     ASTNode *function;
     Type **arguments;
     uint32_t erased_fn_params_mask;
+    uint32_t lambda_param_mask;
+    int lambda_param_kinds[32];
 } ParserFunctionInstance;
+
+typedef struct ParserLambdaCapture {
+    const char *name;
+    const char *field_name;
+    LambdaCaptureKind kind;
+    Type *type;
+    int is_mutable_val;
+} ParserLambdaCapture;
+
+typedef struct ParserLambdaSubst {
+    const char *param_name;
+    const char *struct_name;
+    const char *call_fn;
+    int req_kind;
+    int actual_kind;
+} ParserLambdaSubst;
+
+typedef struct ParserLambdaScope {
+    struct ParserLambdaScope *prev;
+    int decl_floor;
+    int is_mutable;
+    int is_once;
+    int lambda_kind;
+    const char *self_name;
+    const char *struct_name;
+    ParserLambdaCapture *captures;
+    int capture_count;
+    int capture_cap;
+    Type *ret_types[16];
+    int ret_type_count;
+    int has_void_return;
+} ParserLambdaScope;
 typedef struct { char *name; EnumVariant *variants; int variant_count; ASTNode *node; } ParserEnum;
 typedef struct {
     char *name;
@@ -105,6 +139,14 @@ typedef struct Parser {
 	char **model_names; int model_names_capacity;
 	int model_count;
 	Type *bool_type;
+	int lambda_counter;
+	ParserLambdaScope *active_lambda;
+	ASTNode **pending_lambda_decls;
+	int pending_lambda_count, pending_lambda_decls_capacity;
+	int in_lambda_var_decl_rhs;
+	int fn_decl_floor;
+	ParserLambdaSubst *active_lambda_substs;
+	int active_lambda_subst_count;
 } Parser;
 
 int wky_parser_reserve(Parser *p, void **data, int *capacity, int need, size_t element_size);

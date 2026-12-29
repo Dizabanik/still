@@ -687,6 +687,17 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
         s->is_c_layout = n->data.struct_decl.is_c_layout;
         s->is_packed = n->data.struct_decl.is_packed;
         s->is_c_union = n->data.struct_decl.is_c_union;
+        s->is_lambda = n->data.struct_decl.is_lambda;
+        s->lambda_kind = n->data.struct_decl.lambda_kind;
+        s->lambda_has_mut_borrow = n->data.struct_decl.lambda_has_mut_borrow;
+        s->lambda_call_fn = n->data.struct_decl.lambda_call_fn
+            ? arena_strdup(arena, n->data.struct_decl.lambda_call_fn) : NULL;
+        s->lambda_box_call = n->data.struct_decl.lambda_box_call
+            ? arena_strdup(arena, n->data.struct_decl.lambda_box_call) : NULL;
+        s->lambda_box_drop = n->data.struct_decl.lambda_box_drop
+            ? arena_strdup(arena, n->data.struct_decl.lambda_box_drop) : NULL;
+        s->lambda_cb_fn = n->data.struct_decl.lambda_cb_fn
+            ? arena_strdup(arena, n->data.struct_decl.lambda_cb_fn) : NULL;
         s->is_pub = n->is_pub;
         s->line = resolve_src_line(n->line);
         s->align_bytes = (uint32_t)n->data.struct_decl.align_bytes;

@@ -225,7 +225,7 @@ int cc_static_call_depth(const MirModule *mod, const MirFunc *fn,
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
             const MirInst *in = &fn->blocks[bi].insts[ii];
-            if (in->op == MIR_OP_CALL_INDIRECT) return -1;
+            if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) return -1;
             if (in->op != MIR_OP_CALL || !in->callee_name) continue;
             const MirFunc *c = mir_find_func(mod, in->callee_name);
             if (!c) continue;

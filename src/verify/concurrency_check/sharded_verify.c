@@ -371,6 +371,7 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
                 break;
             case MIR_OP_CALL:
             case MIR_OP_CALL_INDIRECT:
+            case MIR_OP_BOX_LAMBDA_CALL:
             case MIR_OP_ATOMIC_LOAD:
             case MIR_OP_ATOMIC_CAS:
                 /* Impure/non-parameter value: invalidate pure-parameter shard provenance! */

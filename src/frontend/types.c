@@ -18,11 +18,13 @@ int wky_types_same(Type *a, Type *b) {
 		    a->origin_access != b->origin_access)
 			return 0;
 		if (a->kind==TYPE_RESULT && !wky_types_same(a->error,b->error)) return 0;
-        if (a->kind == TYPE_CALLBACK) {
+        if (a->kind == TYPE_CALLBACK || a->kind == TYPE_BOX_LAMBDA) {
             if (a->argument_count != b->argument_count) return 0;
+            if (a->kind == TYPE_BOX_LAMBDA && a->lambda_kind != b->lambda_kind) return 0;
             if (a->has_effect_bound != b->has_effect_bound ||
                 (a->has_effect_bound && a->effect_bound != b->effect_bound)) return 0;
-            if ((a->name != b->name) && (!a->name || !b->name || strcmp(a->name, b->name) != 0))
+            if (a->kind == TYPE_CALLBACK &&
+                (a->name != b->name) && (!a->name || !b->name || strcmp(a->name, b->name) != 0))
                 return 0;
             for (int i = 0; i < a->argument_count; ++i)
                 if (a->fn_param_modes[i] != b->fn_param_modes[i] ||

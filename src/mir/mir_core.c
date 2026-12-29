@@ -232,6 +232,22 @@ MirType *mir_type_callback(MirModule *m, MirCallbackParam *params, uint32_t coun
     return t;
 }
 
+MirType *mir_type_box_lambda(MirModule *m, MirCallbackParam *params, uint32_t count,
+                             MirType *ret, int lambda_kind, int has_effect_bound,
+                             uint32_t effect_bound) {
+    MirType *t = alloc_type(m, MIR_TY_BOX_LAMBDA);
+    if (count) {
+        t->cb_params = arena_alloc(m->arena, sizeof(*params) * count);
+        memcpy(t->cb_params, params, sizeof(*params) * count);
+        t->cb_param_count = count;
+    }
+    t->cb_ret = ret;
+    t->lambda_kind = lambda_kind;
+    t->has_effect_bound = has_effect_bound;
+    t->effect_bound = effect_bound;
+    return t;
+}
+
 MirStruct *mir_add_struct(MirModule *m, const char *name, int is_view, int is_unique,
                           MirField *fields, uint32_t field_count) {
     MirStruct *s = arena_alloc(m->arena, sizeof(*s));
@@ -370,6 +386,7 @@ static int type_is_unique_depth(const MirModule *m, const MirType *t, uint32_t d
     case MIR_TY_VEC:
     case MIR_TY_FAULT:
     case MIR_TY_ATOMIC:
+    case MIR_TY_BOX_LAMBDA:
         return 1;
     case MIR_TY_ARRAY:
     case MIR_TY_OPTION:
@@ -439,6 +456,7 @@ static int type_has_heap_drop_depth(const MirModule *m, const MirType *t, uint32
     case MIR_TY_SHARED:
     case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VEC:
+    case MIR_TY_BOX_LAMBDA:
     case MIR_TY_TENSOR:
     case MIR_TY_NN_MODULE:
     case MIR_TY_OPTIM:
@@ -577,6 +595,7 @@ static int type_contains_owner_depth(const MirModule *m, const MirType *t, uint3
     case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_VEC:
     case MIR_TY_FAULT:
+    case MIR_TY_BOX_LAMBDA:
         return 1;
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
@@ -624,6 +643,7 @@ static int type_is_copy_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_ATOMIC:
     case MIR_TY_VEC:
     case MIR_TY_FAULT:
+    case MIR_TY_BOX_LAMBDA:
         return 0;
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
@@ -672,6 +692,7 @@ static int type_is_send_depth(const MirModule *m, const MirType *t, uint32_t dep
     case MIR_TY_STRIDE:
     case MIR_TY_RAW_PTR:
     case MIR_TY_CALLBACK:
+    case MIR_TY_BOX_LAMBDA:
         return 0;
     case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_HEAP:
@@ -856,7 +877,9 @@ int mir_types_equal(const MirType *a, const MirType *b) {
     case MIR_TY_FAULT:
         return a->name && b->name && !strcmp(a->name, b->name);
     case MIR_TY_CALLBACK:
+    case MIR_TY_BOX_LAMBDA:
         if (!mir_callback_sig_equal(a, b)) return 0;
+        if (a->kind == MIR_TY_BOX_LAMBDA && a->lambda_kind != b->lambda_kind) return 0;
         if (a->has_effect_bound != b->has_effect_bound ||
             (a->has_effect_bound && a->effect_bound != b->effect_bound)) return 0;
         return 1;
@@ -866,7 +889,8 @@ int mir_types_equal(const MirType *a, const MirType *b) {
 }
 
 int mir_callback_sig_equal(const MirType *a, const MirType *b) {
-    if (!a || !b || a->kind != MIR_TY_CALLBACK || b->kind != MIR_TY_CALLBACK) return 0;
+    if (!a || !b || a->kind != b->kind ||
+        (a->kind != MIR_TY_CALLBACK && a->kind != MIR_TY_BOX_LAMBDA)) return 0;
     if (a->cb_param_count != b->cb_param_count ||
         a->cb_ret_from_count != b->cb_ret_from_count ||
         !mir_types_equal(a->cb_ret, b->cb_ret)) return 0;
@@ -917,6 +941,7 @@ const char *mir_type_kind_name(MirTypeKind kind) {
     case MIR_TY_RESULT: return "result";
     case MIR_TY_FAULT: return "fault";
     case MIR_TY_CALLBACK: return "callback";
+    case MIR_TY_BOX_LAMBDA: return "box_lambda";
     case MIR_TY_RAW_PTR: return "raw_ptr";
     case MIR_TY_GHOST_SET: return "Set";
     case MIR_TY_GHOST_MAP: return "Map";

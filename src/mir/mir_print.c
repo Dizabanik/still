@@ -135,6 +135,8 @@ static const char *opcode_name(MirOpcode op) {
     case MIR_OP_INTRINSIC:     return "intrinsic";
     case MIR_OP_CALL:          return "call";
     case MIR_OP_CALL_INDIRECT: return "call_indirect";
+    case MIR_OP_BOX_LAMBDA_NEW:return "box_lambda_new";
+    case MIR_OP_BOX_LAMBDA_CALL:return "box_lambda_call";
     case MIR_OP_SEND:          return "send";
     case MIR_OP_GLOBAL_STORE:  return "global_store";
     case MIR_OP_LOOP_INDEX:    return "loop_index";
@@ -257,7 +259,8 @@ static void print_type(Buf *b, const MirType *t) {
     case MIR_TY_ENUM:
         buf_printf(b, "%s", t->name ? t->name : "?"); break;
     case MIR_TY_CALLBACK:
-        buf_printf(b, "callback(");
+    case MIR_TY_BOX_LAMBDA:
+        buf_printf(b, "%s(", t->kind == MIR_TY_BOX_LAMBDA ? "box_lambda" : "callback");
         for (uint32_t i = 0; i < t->cb_param_count; ++i) {
             if (i) buf_printf(b, ", ");
             buf_printf(b, "%s ", mode_name(t->cb_params[i].mode));

@@ -56,6 +56,8 @@ static const WkyMirOpCoverage k_mir_cov[] = {
     { MIR_OP_INTRINSIC,      "intrinsic",      WKY_COV_VERIFIED, "none (saturating/math intrinsics)", "fresh opaque result" },
     { MIR_OP_CALL,           "call",           WKY_COV_VERIFIED, "callee @requires, arg & global @inv, SCC @decreases, extern/@partial bans", "havoc mut/out & globals (unless pure), assume @ensures w/ post() & @inv" },
     { MIR_OP_CALL_INDIRECT,  "call_indirect",  WKY_COV_REJECTED_IN_VERIFIED, "callback contract type not yet designed", "none" },
+    { MIR_OP_BOX_LAMBDA_NEW, "box_lambda_new", WKY_COV_VERIFIED, "rejects allocating box_lambda under @noalloc/@no_abort without @fallible_alloc", "havocs mut-borrowed capture origins" },
+    { MIR_OP_BOX_LAMBDA_CALL,"box_lambda_call",WKY_COV_REJECTED_IN_VERIFIED, "type-erased indirect closure call not statically resolved", "havocs mut/out args and origins" },
     { MIR_OP_SEND,           "send",           WKY_COV_VERIFIED, "@secret/origin==empty (mir_verify/mir_origins)", "none" },
     { MIR_OP_GLOBAL_STORE,   "global_store",   WKY_COV_VERIFIED, "global @inv after store", "updated global state" },
     { MIR_OP_LOOP_INDEX,     "loop_index",     WKY_COV_VERIFIED, "canonical counted loop rules", "induction var entry snapshot" },

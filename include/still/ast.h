@@ -42,6 +42,7 @@ typedef enum {
 	TYPE_INTERFACE_BOX,
 	TYPE_INTERFACE_VIEW,
 	TYPE_CALLBACK,
+	TYPE_BOX_LAMBDA,
 	TYPE_VEC,
 	TYPE_HEAP,
 	TYPE_SHARED,
@@ -105,6 +106,7 @@ typedef struct Type {
 	int has_effect_bound;
 	unsigned effect_bound;
 	int fn_param_modes[16];
+	int lambda_kind; /* 0 = read, 1 = mut, 2 = once (for TYPE_BOX_LAMBDA) */
 	/* PyTorch tensor shape metadata (optional; checked statically when present). */
 	int has_tensor_shape;
 	int shape_rank;
@@ -117,12 +119,32 @@ typedef struct TypeRequirement {
     const char *interface_name;
     int parameter;
     int is_fn_bound;
+    int is_lambda_bound;
+    int lambda_kind; /* 0 = read, 1 = mut, 2 = once */
+    int lambda_has_effects;
+    unsigned lambda_effect_mask;
     Type *fn_ret;
     Type *fn_params[16];
     int fn_param_modes[16];
     int fn_param_count;
     struct TypeRequirement *next;
 } TypeRequirement;
+
+typedef enum {
+    LAMBDA_CAP_COPY = 0,
+    LAMBDA_CAP_REF  = 1,
+    LAMBDA_CAP_MUT  = 2,
+    LAMBDA_CAP_TAKE = 3,
+    LAMBDA_CAP_INIT = 4
+} LambdaCaptureKind;
+
+typedef struct LambdaCapture {
+    char *name;
+    LambdaCaptureKind kind;
+    struct ASTNode *init_expr;
+    Type *type;
+    struct LambdaCapture *next;
+} LambdaCapture;
 
 typedef struct AstFromDep {
 	int param_index;
@@ -238,7 +260,8 @@ typedef enum {
 	NODE_STEP_BLOCK,
 	NODE_FOR_DATA,
 	NODE_MODEL_LIST_COMP,
-	NODE_HOOK_STMT
+	NODE_HOOK_STMT,
+	NODE_LAMBDA
 } NodeType;
 
 typedef struct ASTNode ASTNode;
@@ -369,6 +392,13 @@ struct ASTNode {
 			int is_c_layout, is_packed, is_opaque, is_c_union;
 			int is_view; // `view struct`: strictly read-only origin-bearing aggregate
 			int is_unique; // `unique struct` / `resource struct`: move-only deterministic ownership
+			int is_lambda; // anonymous closure struct `$$lambda_N`
+			int lambda_kind; // 0 = read, 1 = mut, 2 = once
+			int lambda_has_mut_borrow;
+			char *lambda_call_fn;
+			char *lambda_box_call;
+			char *lambda_box_drop;
+			char *lambda_cb_fn;
 			const char *inv_expr; // optional `@inv(...)` refined-type invariant
 			int align_bytes;
 			const char *align_parameter;
@@ -734,6 +764,28 @@ struct ASTNode {
 			int has_binding;
 			ASTNode *else_body;
 		} else_unwrap;
+		struct {
+			char *struct_name;
+			char *call_fn_name;
+			char *box_call_name;
+			char *box_drop_name;
+			char *cb_fn_name;
+			LambdaCapture *captures;
+			int capture_count;
+			ASTNode *args;
+			Type *ret_type;
+			int is_mutable;
+			int is_once;
+			int lambda_kind; /* 0 = read, 1 = mut, 2 = once */
+			int has_explicit_effects;
+			unsigned effect_mask;
+			int is_noalloc;
+			int is_no_abort;
+			int is_total;
+			const char *requires_expr;
+			const char *ensures_expr;
+			ASTNode *body;
+		} lambda;
 	} data;
 
 	ASTNode *next;

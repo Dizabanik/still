@@ -106,10 +106,11 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
             if (in->op == MIR_OP_ALLOC || in->op == MIR_OP_VEC_NEW ||
                 in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
                 in->op == MIR_OP_FREEZE ||
-                (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN)) {
+                (in->op == MIR_OP_VEC_EDIT && (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN) ||
+                (in->op == MIR_OP_BOX_LAMBDA_NEW && in->int_imm > 0)) {
                 cur->has_alloc = 1;
             }
-            if (in->op == MIR_OP_CALL_INDIRECT) cur->has_indirect_call = 1;
+            if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) cur->has_indirect_call = 1;
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *ce = mir_find_func(mod, in->callee_name);
                 if (is_direct_blocking_extern(ce, in->callee_name))

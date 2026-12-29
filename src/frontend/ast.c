@@ -86,6 +86,23 @@ static ASTNode *node_copy(Clone *c,ASTNode *source) {
     case NODE_BINARY_OP: NODE(bin_op.left); NODE(bin_op.right); break;
     case NODE_TERNARY: NODE(ternary.cond); NODE(ternary.then_expr); NODE(ternary.else_expr); break;
     case NODE_ELSE_UNWRAP: NODE(else_unwrap.expr); NODE(else_unwrap.else_body); break;
+    case NODE_LAMBDA: {
+        TYPE(lambda.ret_type);
+        LIST(lambda.args);
+        NODE(lambda.body);
+        LambdaCapture *ch = NULL, **ct = &ch;
+        for (LambdaCapture *src_c = source->data.lambda.captures; src_c; src_c = src_c->next) {
+            LambdaCapture *cc = arena_alloc(c->arena, sizeof(*cc));
+            *cc = *src_c;
+            cc->next = NULL;
+            cc->init_expr = node_copy(c, src_c->init_expr);
+            cc->type = type_copy(c, src_c->type, 1);
+            *ct = cc;
+            ct = &cc->next;
+        }
+        copy->data.lambda.captures = ch;
+        break;
+    }
     case NODE_VAR_REF: copy->data.var_ref.name=rename_symbol(c,source->data.var_ref.name); break;
     case NODE_MEMBER_ACCESS: NODE(member_access.object); break;
     case NODE_INDEX: NODE(index.object); NODE(index.index); break;
