@@ -123,7 +123,7 @@ static LLVMValueRef simd_emit_binop(MirCodegen *cg, LLVMValueRef ll_fn, const Mi
     int is_fp = is_float_mir_type(et);
     int is_sgn = is_signed_mir_type(et);
     int mode = (int)in->int_imm; /* 0=checked, 1=wrapping, 2=saturating */
-    int proved_tf = (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE) && !cg->mir->draft_mode;
+    int proved_tf = (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE) && !cg->mir->draft_mode && !cg->mir->reinstate_checks;
 
     if (is_fp) {
         /* Exact written order — no implicit fast-math or reassociation flags. */
@@ -293,7 +293,7 @@ static LLVMValueRef simd_emit_tbl(MirCodegen *cg, LLVMValueRef ll_fn, const MirI
     LLVMTypeRef elem_ll = simd_elem_ll_type(cg, tbl_ty->inner);
     LLVMTypeRef dst_vt = LLVMVectorType(elem_ll, idx_n);
     LLVMTypeRef idx_et = LLVMGetElementType(LLVMTypeOf(idx));
-    int proved_tf = (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE) && !cg->mir->draft_mode;
+    int proved_tf = (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE) && !cg->mir->draft_mode && !cg->mir->reinstate_checks;
 
     if (!proved_tf) {
         LLVMValueRef lim = simd_splat_ll(cg, LLVMConstInt(idx_et, tbl_n, 0), idx_n);
@@ -451,7 +451,7 @@ static LLVMValueRef simd_emit_target_intrin(MirCodegen *cg, const MirFunc *fn, L
 int lower_simd_inst(MirCodegen *cg, const MirFunc *fn, LLVMValueRef *slots,
                     const MirInst *in, LLVMValueRef ll_fn,
                     char *err_buf, size_t err_cap) {
-    int proved_tf = (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE) && !cg->mir->draft_mode;
+    int proved_tf = (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE) && !cg->mir->draft_mode && !cg->mir->reinstate_checks;
     switch (in->op) {
     case MIR_OP_SIMD_SPLAT: {
         const MirType *dty = fn->locals[in->dst_local].type;

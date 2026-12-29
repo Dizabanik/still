@@ -87,6 +87,7 @@ src/verify/concurrency_check/lockfree_and_waitfree.c
 src/verify/concurrency_check/sharded_verify.c
 src/verify/contract_check/cache_io_and_subst.c
 src/verify/contract_check/coverage_and_loops.c
+src/verify/contract_check/interproc_infer.c
 src/verify/contract_check/loop_contracts_and_cache.c
 src/verify/contract_check/module_verify.c
 src/verify/contract_check/solver_and_loop_infer.c

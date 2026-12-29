@@ -139,6 +139,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
             : WKY_PROP_NOT_REQUESTED;
         fn->depth_bound_proved = 0;
         fn->ret_refinement_proved = 0;
+        fn->inferred_summary = NULL;
         for (uint32_t bi = 0; bi < fn->block_count; ++bi)
             for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii)
                 fn->blocks[bi].insts[ii].proof_flags &=
@@ -167,11 +168,50 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
 
     ContractCallGraph cg = build_call_graph(arena, mod);
 
+    /* Phase 1: bottom-up private-helper precondition & postcondition inference
+     * (never mutates declared public contracts; every candidate is checked by Z3). */
+    if (!mod->draft_mode) {
+        interproc_infer_and_verify(arena, mod, &cg, 0, &stats, err_buf, err_cap);
+    }
+
     for (uint32_t fi = 0; fi < cg.nf; ++fi) {
         MirFunc *fn = cg.fns[fi];
         int eff_no_abort = cg.eff_no_abort[fi];
         int eff_total = cg.eff_total[fi];
         int in_rec = (cg.self_loop[fi] || cg.scc_size[cg.scc_id[fi]] > 1);
+        /* Skip re-checking a private helper under an empty precondition when
+         * interproc_infer already verified it under its conditional domain;
+         * final guard elision vs rejection is decided after ALL callers run. */
+        if (fn->inferred_summary && fn->inferred_summary->verified_under_req &&
+            fn->inferred_summary->has_inferred_req && !fn->ensures_expr &&
+            !fn->ensures_ok_expr && !fn->ensures_err_expr && !fn->assurance.is_no_abort &&
+            !fn->assurance.is_boundary && !fn->assurance.is_total && !fn->decreases_expr) {
+            if (eff_total && !fn->assurance.is_partial) {
+                /* Candidate DAG helpers contain no loops/recursion; verify all callees are total. */
+                int callees_tot = 1;
+                for (uint32_t ei = 0; ei < cg.adj_cnt[fi]; ++ei) {
+                    int cv = cg.adj[fi][ei];
+                    if (cv >= 0 && (uint32_t)cv < cg.nf && cg.fns[cv]->evidence.total == WKY_PROP_FAILED)
+                        callees_tot = 0;
+                }
+                if (callees_tot) fn->evidence.total = WKY_PROP_VERIFIED;
+            }
+            if (fn->evidence.no_abort == WKY_PROP_NOT_REQUESTED)
+                fn->evidence.no_abort = WKY_PROP_UNRESOLVED;
+            if (fn->evidence.contracts == WKY_PROP_NOT_REQUESTED)
+                fn->evidence.contracts = WKY_PROP_NOT_APPLICABLE;
+            continue;
+        }
+        int has_inferred_callee = 0;
+        for (uint32_t ei = 0; ei < cg.adj_cnt[fi]; ++ei) {
+            int cv = cg.adj[fi][ei];
+            if (cv >= 0 && (uint32_t)cv < cg.nf &&
+                cg.fns[cv]->inferred_summary &&
+                cg.fns[cv]->inferred_summary->verified_under_req) {
+                has_inferred_callee = 1;
+                break;
+            }
+        }
         int should_verify = mod->verify_all ||
                             fn->assurance.is_boundary ||
                             fn->assurance.is_strong_fault_rollback ||
@@ -182,6 +222,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                             fn->decreases_expr != NULL ||
                             cg.calls_requires[fi] ||
                             cg.touches_inv[fi] ||
+                            has_inferred_callee ||
                             (verify_all_contracted &&
                              (fn->requires_expr || fn->ensures_expr ||
                               fn->ensures_ok_expr || fn->ensures_err_expr ||
@@ -248,6 +289,22 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                 if (pin_ok) {
                     stats.cache_hits++;
                     memcpy(fn->proof_digest, hit_proof, 65);
+                    /* Credit inferred-helper call sites proven by this cached caller shard
+                     * (VC cache key binds every callee's inferred_req/inferred_ens). */
+                    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+                        for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
+                            const MirInst *in = &fn->blocks[bi].insts[ii];
+                            if (in->op != MIR_OP_CALL || !in->callee_name) continue;
+                            MirFunc *cf = mir_find_func(mod, in->callee_name);
+                            if (cf && cf->inferred_summary && cf->inferred_summary->verified_under_req) {
+                                record_inferred_call_site(mod, fn->name, cf->name,
+                                                          in->line, in->col, bi, ii,
+                                                          cf->inferred_summary->has_inferred_req
+                                                              ? cf->inferred_summary->inferred_req : "true",
+                                                          "cached shard", 1, 0);
+                            }
+                        }
+                    }
                     set_func_contract_evidence(fn, eff_no_abort, eff_total, cand_depth_proved);
                     fn->depth_bound_proved = cand_depth_proved;
                     apply_proved_flags(arena, mod, fn, cg.addr_taken[fi],
@@ -281,6 +338,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                                   &stats.obligations_checked, proof_digest, diag_out, err_buf, err_cap);
         }
         if (st != WKY_CONTRACT_OK) {
+            confirm_inferred_call_sites_for_caller(mod, fn->name, 0, diag_out ? diag_out->line : 0);
             /* Fail-closed: clear any flags set on earlier functions in this module too. */
             for (MirFunc *rf = mod->funcs; rf; rf = rf->next) {
                 if (!rf->is_extern) {
@@ -303,6 +361,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
             if (stats_out) *stats_out = stats;
             return st;
         }
+        confirm_inferred_call_sites_for_caller(mod, fn->name, 1, 0);
         set_func_contract_evidence(fn, eff_no_abort, eff_total, cand_depth_proved);
         memcpy(fn->proof_digest, proof_digest, 65);
         fn->depth_bound_proved = cand_depth_proved;
@@ -312,6 +371,34 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
             if (vc_cache_save(cache_dir, key_hex, mod, fn, total_insts,
                               cand_proved, cand_proved_req, cand_depth_proved, proof_digest))
                 stats.cache_writes++;
+        }
+    }
+
+    /* Finalize inferred helper summaries: ONLY elide shared-body guards if ALL
+     * call sites across the entire module discharged the inferred precondition. */
+    if (!mod->draft_mode) {
+        interproc_finalize_summaries(arena, mod, &cg, 0, &stats);
+        if (mod->verify_all || mod->release_mode) {
+            for (uint32_t fi = 0; fi < cg.nf; ++fi) {
+                MirFunc *fn = cg.fns[fi];
+                WkyInferredSummary *s = fn->inferred_summary;
+                if (s && s->verified_under_req && s->has_inferred_req && !s->all_callers_discharged) {
+                    snprintf(err_buf, err_cap,
+                             "%s (line %u): private helper has unproved conditional domain `%s` (%s)",
+                             fn->name ? fn->name : "?", fn->line,
+                             s->inferred_req,
+                             s->guard_reason ? s->guard_reason : "not discharged by all callers");
+                    record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                         "requires", s->inferred_req, NULL,
+                                         "establish the condition at every caller, handle the failure, or declare an explicit `requires`");
+                    fn->evidence.no_abort = WKY_PROP_UNRESOLVED;
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    stats.elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                                       (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+                    if (stats_out) *stats_out = stats;
+                    return WKY_CONTRACT_VIOLATED;
+                }
+            }
         }
     }
 

@@ -479,6 +479,8 @@ void usage(const char *prog) {
            "  --verify-all               verify every non-extern function as @no_abort + @total (unless @partial)\n"
            "  --verify-inventory         print verified / trusted_extern / unverified inventory\n"
            "  --explain-facts            print inferred facts and provenance during verification\n"
+           "  --explain-contracts        print inferred helper summaries, call discharge, and root closure\n"
+           "  --reinstate-checks         emit every proof-elided check as an independent trap (differential test mode)\n"
            "  --migrate-contracts        rewrite legacy ensures/post(x) clauses to explicit @contract_v2 on stdout\n"
            "  --vir-check                verify scalar M0 subset via custom SSA Vir + independent manifest + CPC/Ethos\n"
            "  --vir-math-int             use mathematical Int (QF_LIA) mode with --vir-check (unsigned/linear subset)\n"

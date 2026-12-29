@@ -380,6 +380,10 @@ ContractCallGraph build_call_graph(Arena *arena, MirModule *mod) {
                     int v = cg_find_func(&cg, in->callee_name);
                     if (v >= 0) cg.addr_taken[v] = 1;
                 }
+                if (in->op == MIR_OP_BOX_LAMBDA_NEW && in->aux_name) {
+                    int v = cg_find_func(&cg, in->aux_name);
+                    if (v >= 0) cg.addr_taken[v] = 1;
+                }
                 if (in->op != MIR_OP_CALL || !in->callee_name) continue;
                 const MirFunc *callee = mir_find_func(mod, in->callee_name);
                 if (callee && callee->requires_expr) cg.calls_requires[u] = 1;

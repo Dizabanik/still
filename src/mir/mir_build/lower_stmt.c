@@ -1193,6 +1193,9 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_CONST_INT, .line = line, .dst_local = idx_l, .int_imm = 0
             });
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_LOOP_INDEX, .line = line, .dst_local = idx_l
+            });
             uint32_t hdr = mir_add_block(ctx->mod, ctx->fn, "iter_hdr");
             uint32_t body = mir_add_block(ctx->mod, ctx->fn, "iter_body");
             uint32_t step = mir_add_block(ctx->mod, ctx->fn, "iter_step");

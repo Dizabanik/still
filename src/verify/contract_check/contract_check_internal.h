@@ -215,6 +215,9 @@ typedef struct {
     uint32_t acc_local;
     DxSort acc_sort;
     __int128 delta_k;
+    int is_range_delta;
+    __int128 delta_lo;
+    __int128 delta_hi;
     uint32_t min_w;
     uint32_t max_w;
     int is_exact;
@@ -418,4 +421,18 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           WkyContractDiag *diag_out,
                                           char *err_buf, size_t err_cap);
 int wky_mir_func_requires_is_runtime_evaluable(Arena *arena, const MirModule *mod, const MirFunc *fn);
+void interproc_infer_and_verify(Arena *arena, MirModule *mod, const ContractCallGraph *cg,
+                                int report_only, WkyContractCacheStats *stats,
+                                char *err_buf, size_t err_cap);
+const char *callee_effective_req(const MirFunc *callee, int *is_v2_out);
+const char *callee_effective_ens(const MirFunc *callee, int *is_v2_out);
+void record_inferred_call_site(MirModule *mod, const char *caller, const char *callee,
+                               uint32_t line, uint32_t col, uint32_t bb, uint32_t ii,
+                               const char *cond_expr, const char *state_note,
+                               int discharged, int is_external_or_unproved);
+void confirm_inferred_call_sites_for_caller(MirModule *mod, const char *caller, int succeeded,
+                                              uint32_t fail_line);
+void interproc_finalize_summaries(Arena *arena, MirModule *mod, const ContractCallGraph *cg,
+                                  int report_only, WkyContractCacheStats *stats);
+void interproc_count_all_callers(MirModule *mod, const ContractCallGraph *cg);
 const WkyMirOpCoverage *wky_mir_opcode_coverage(MirOpcode op);

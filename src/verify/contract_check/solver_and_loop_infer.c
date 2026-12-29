@@ -448,11 +448,19 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
 
     __int128 *cvals = lc ? arena_alloc(arena, sizeof(*cvals) * lc) : NULL;
     unsigned char *cvalid = lc ? arena_alloc(arena, lc) : NULL;
+    unsigned __int128 *rlo = lc ? arena_alloc(arena, sizeof(*rlo) * lc) : NULL;
+    unsigned __int128 *rhi = lc ? arena_alloc(arena, sizeof(*rhi) * lc) : NULL;
+    unsigned char *rvalid = lc ? arena_alloc(arena, lc) : NULL;
+    unsigned __int128 *bb_rlo = (nb && lc) ? arena_alloc(arena, sizeof(*bb_rlo) * nb * lc) : NULL;
+    unsigned __int128 *bb_rhi = (nb && lc) ? arena_alloc(arena, sizeof(*bb_rhi) * nb * lc) : NULL;
+    unsigned char *bb_rvalid = (nb && lc) ? arena_alloc(arena, nb * lc) : NULL;
+    unsigned char *bb_rinit = nb ? arena_alloc(arena, nb) : NULL;
     uint32_t *min_w = arena_alloc(arena, sizeof(*min_w) * nb);
     uint32_t *max_w = arena_alloc(arena, sizeof(*max_w) * nb);
     unsigned char *seen_b = arena_alloc(arena, nb);
     uint32_t found = 0;
     const __int128 i128_min = -(((__int128)1) << 126) - (((__int128)1) << 126);
+    const unsigned __int128 max_safe_delta = ((unsigned __int128)1) << 120;
 
     for (uint32_t acc = 0; acc < lc && found < max_accs; ++acc) {
         if (acc == lp->iv_local || !lp->mod_locals[acc] || !entry_state[acc].valid) continue;
@@ -470,17 +478,31 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
         if (bad_write) continue;
 
         int has_delta = 0;
+        int is_range_delta = 0;
         __int128 delta_k = 0;
+        __int128 rdelta_lo = 0, rdelta_hi = 0;
         int ok = 1;
         uint32_t *w_in_blk = arena_alloc(arena, sizeof(*w_in_blk) * nb);
         memset(w_in_blk, 0, sizeof(*w_in_blk) * nb);
+        if (bb_rvalid) memset(bb_rvalid, 0, nb * lc);
+        if (bb_rinit) memset(bb_rinit, 0, nb);
 
         for (uint32_t ti = 0; ti < body_n && ok; ++ti) {
             uint32_t b = topo[ti];
             const MirBlock *blk = &fn->blocks[b];
-            if (lc) memset(cvalid, 0, lc);
+            if (lc) {
+                memset(cvalid, 0, lc);
+                if (bb_rinit && bb_rinit[b]) {
+                    memcpy(rvalid, bb_rvalid + (size_t)b * lc, lc);
+                    memcpy(rlo, bb_rlo + (size_t)b * lc, sizeof(*rlo) * lc);
+                    memcpy(rhi, bb_rhi + (size_t)b * lc, sizeof(*rhi) * lc);
+                } else {
+                    memset(rvalid, 0, lc);
+                }
+            }
             uint32_t tmp_res = MIR_NO_LOCAL;
             __int128 tmp_delta = 0;
+            int tmp_is_range = 0;
             for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
                 const MirInst *in = &blk->insts[ii];
                 if (in->is_ghost) continue;
@@ -491,15 +513,89 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
                         const MirType *dt = fn->locals[in->dst_local].type;
                         if (dt && dt->kind == MIR_TY_U128 && u > (((unsigned __int128)1) << 127) - 1u) {
                             cvalid[in->dst_local] = 0;
+                            rvalid[in->dst_local] = 0;
                         } else {
                             cvalid[in->dst_local] = 1;
                             cvals[in->dst_local] = (__int128)u;
+                            if (u <= max_safe_delta) { rvalid[in->dst_local] = 1; rlo[in->dst_local] = u; rhi[in->dst_local] = u; }
+                            else rvalid[in->dst_local] = 0;
                         }
                     } else {
                         cvalid[in->dst_local] = 1;
                         cvals[in->dst_local] = (__int128)in->int_imm;
+                        if (in->int_imm >= 0) {
+                            rvalid[in->dst_local] = 1;
+                            rlo[in->dst_local] = (unsigned __int128)(uint64_t)in->int_imm;
+                            rhi[in->dst_local] = (unsigned __int128)(uint64_t)in->int_imm;
+                        } else {
+                            rvalid[in->dst_local] = 0;
+                        }
                     }
                     continue;
+                }
+                /* Track nonnegative unsigned scalar ranges from slice/array loads, casts, mul, add. */
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && in->dst_local != acc) {
+                    if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_LOAD) &&
+                        in->has_src_path && in->src_path.proj_count == 0 &&
+                        in->src_path.root_local < lc && rvalid[in->src_path.root_local]) {
+                        rvalid[in->dst_local] = 1;
+                        rlo[in->dst_local] = rlo[in->src_path.root_local];
+                        rhi[in->dst_local] = rhi[in->src_path.root_local];
+                    } else if (in->op == MIR_OP_LOAD && in->has_src_path &&
+                               in->src_path.proj_count == 1 &&
+                               in->src_path.projs[0].kind == MIR_PROJ_INDEX &&
+                               in->src_path.root_local < lc) {
+                        const MirType *et = fn->locals[in->dst_local].type;
+                        DxSort es;
+                        if (et && bv_int_sort(et, &es) && es.kind == DX_SORT_BV && !es.is_signed && es.width <= 64u) {
+                            rvalid[in->dst_local] = 1;
+                            rlo[in->dst_local] = 0;
+                            rhi[in->dst_local] = (es.width == 64u) ? (unsigned __int128)UINT64_MAX
+                                                                   : (((unsigned __int128)1u << es.width) - 1u);
+                        } else rvalid[in->dst_local] = 0;
+                    } else if (in->op == MIR_OP_CAST && in->has_src_path &&
+                               in->src_path.proj_count == 0 && in->src_path.root_local < lc &&
+                               rvalid[in->src_path.root_local]) {
+                        DxSort ss, ds;
+                        if (bv_int_sort(fn->locals[in->src_path.root_local].type, &ss) &&
+                            bv_int_sort(fn->locals[in->dst_local].type, &ds) &&
+                            ss.kind == DX_SORT_BV && ds.kind == DX_SORT_BV &&
+                            !ss.is_signed && !ds.is_signed && ds.width >= ss.width) {
+                            rvalid[in->dst_local] = 1;
+                            rlo[in->dst_local] = rlo[in->src_path.root_local];
+                            rhi[in->dst_local] = rhi[in->src_path.root_local];
+                        } else rvalid[in->dst_local] = 0;
+                    } else if (in->op == MIR_OP_CHECKED_BINOP && in->sub_op == MIR_BIN_MUL &&
+                               in->has_src_path && in->has_src2_path &&
+                               in->src_path.proj_count == 0 && in->src2_path.proj_count == 0 &&
+                               in->src_path.root_local < lc && in->src2_path.root_local < lc &&
+                               in->src_path.root_local != acc && in->src2_path.root_local != acc &&
+                               rvalid[in->src_path.root_local] && rvalid[in->src2_path.root_local]) {
+                        unsigned __int128 p_lo = 0, p_hi = 0;
+                        if (!__builtin_mul_overflow(rlo[in->src_path.root_local], rlo[in->src2_path.root_local], &p_lo) &&
+                            !__builtin_mul_overflow(rhi[in->src_path.root_local], rhi[in->src2_path.root_local], &p_hi) &&
+                            p_hi <= max_safe_delta) {
+                            rvalid[in->dst_local] = 1;
+                            rlo[in->dst_local] = p_lo;
+                            rhi[in->dst_local] = p_hi;
+                        } else rvalid[in->dst_local] = 0;
+                    } else if (in->op == MIR_OP_CHECKED_BINOP && in->sub_op == MIR_BIN_ADD &&
+                               in->has_src_path && in->has_src2_path &&
+                               in->src_path.proj_count == 0 && in->src2_path.proj_count == 0 &&
+                               in->src_path.root_local < lc && in->src2_path.root_local < lc &&
+                               in->src_path.root_local != acc && in->src2_path.root_local != acc &&
+                               rvalid[in->src_path.root_local] && rvalid[in->src2_path.root_local]) {
+                        unsigned __int128 s_lo = 0, s_hi = 0;
+                        if (!__builtin_add_overflow(rlo[in->src_path.root_local], rlo[in->src2_path.root_local], &s_lo) &&
+                            !__builtin_add_overflow(rhi[in->src_path.root_local], rhi[in->src2_path.root_local], &s_hi) &&
+                            s_hi <= max_safe_delta) {
+                            rvalid[in->dst_local] = 1;
+                            rlo[in->dst_local] = s_lo;
+                            rhi[in->dst_local] = s_hi;
+                        } else rvalid[in->dst_local] = 0;
+                    } else {
+                        rvalid[in->dst_local] = 0;
+                    }
                 }
                 if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
                     (in->sub_op == MIR_BIN_ADD || in->sub_op == MIR_BIN_SUB) &&
@@ -517,18 +613,47 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
                     }
                     if (match) {
                         if (!has_delta) { has_delta = 1; delta_k = k; }
-                        else if (delta_k != k) { ok = 0; break; }
+                        else if (is_range_delta) {
+                            if (k < rdelta_lo) rdelta_lo = k;
+                            if (k > rdelta_hi) rdelta_hi = k;
+                        } else if (delta_k != k) { ok = 0; break; }
                         tmp_res = in->dst_local;
                         tmp_delta = k;
+                        tmp_is_range = is_range_delta;
                         if (in->dst_local == acc) { w_in_blk[b]++; tmp_res = MIR_NO_LOCAL; }
                         continue;
+                    }
+                    /* Bounded nonnegative range delta: `acc + y` where `0 <= y <= rhi[y]`. */
+                    if (in->op == MIR_OP_CHECKED_BINOP && in->sub_op == MIR_BIN_ADD &&
+                        !acc_s.is_signed) {
+                        uint32_t other = (r1 == acc) ? r2 : ((r2 == acc) ? r1 : MIR_NO_LOCAL);
+                        if (other != MIR_NO_LOCAL && other < lc && rvalid[other] && rhi[other] > 0) {
+                            __int128 dlo = (__int128)rlo[other];
+                            __int128 dhi = (__int128)rhi[other];
+                            if (!has_delta) {
+                                has_delta = 1; is_range_delta = 1;
+                                rdelta_lo = dlo; rdelta_hi = dhi;
+                            } else if (!is_range_delta) {
+                                is_range_delta = 1;
+                                rdelta_lo = (delta_k < dlo) ? delta_k : dlo;
+                                rdelta_hi = (delta_k > dhi) ? delta_k : dhi;
+                            } else {
+                                if (dlo < rdelta_lo) rdelta_lo = dlo;
+                                if (dhi > rdelta_hi) rdelta_hi = dhi;
+                            }
+                            tmp_res = in->dst_local;
+                            tmp_delta = dhi;
+                            tmp_is_range = 1;
+                            if (in->dst_local == acc) { w_in_blk[b]++; tmp_res = MIR_NO_LOCAL; }
+                            continue;
+                        }
                     }
                 }
                 if (inst_writes_local(in, acc)) {
                     if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_STORE) &&
                         in->has_src_path && in->src_path.proj_count == 0 &&
                         in->src_path.root_local == tmp_res && tmp_res != MIR_NO_LOCAL &&
-                        tmp_delta == delta_k) {
+                        (tmp_is_range || tmp_delta == delta_k)) {
                         w_in_blk[b]++;
                         tmp_res = MIR_NO_LOCAL;
                     } else {
@@ -538,8 +663,37 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && in->op != MIR_OP_CONST_INT)
                     cvalid[in->dst_local] = 0;
             }
+            if (bb_rvalid && bb_rinit) {
+                const MirTerm *bt = &blk->term;
+                uint32_t succs[2]; uint32_t sc = 0;
+                if (bt->kind == MIR_TERM_BR && bt->target < nb) succs[sc++] = bt->target;
+                else if (bt->kind == MIR_TERM_COND_BR) {
+                    if (bt->target < nb) succs[sc++] = bt->target;
+                    if (bt->else_target < nb && bt->else_target != bt->target) succs[sc++] = bt->else_target;
+                }
+                for (uint32_t si = 0; si < sc; ++si) {
+                    uint32_t s = succs[si];
+                    if (!in_body[s]) continue;
+                    size_t off = (size_t)s * lc;
+                    if (!bb_rinit[s]) {
+                        memcpy(bb_rvalid + off, rvalid, lc);
+                        memcpy(bb_rlo + off, rlo, sizeof(*rlo) * lc);
+                        memcpy(bb_rhi + off, rhi, sizeof(*rhi) * lc);
+                        bb_rinit[s] = 1;
+                    } else {
+                        for (uint32_t li = 0; li < lc; ++li) {
+                            if (bb_rvalid[off + li] && rvalid[li]) {
+                                if (rlo[li] < bb_rlo[off + li]) bb_rlo[off + li] = rlo[li];
+                                if (rhi[li] > bb_rhi[off + li]) bb_rhi[off + li] = rhi[li];
+                            } else {
+                                bb_rvalid[off + li] = 0;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if (!ok || !has_delta || delta_k == 0) continue;
+        if (!ok || !has_delta || (!is_range_delta && delta_k == 0) || (is_range_delta && rdelta_hi <= 0)) continue;
 
         /* DP over body DAG for exact (min_w, max_w) writes per iteration reaching step_bb. */
         memset(seen_b, 0, nb);
@@ -592,16 +746,24 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
             mn = 0;
         }
         if (mx == 0 || mx > 16u) continue;
-        /* Avoid 128-bit signed overflow in mx * delta_k. */
+        /* Avoid 128-bit signed overflow in mx * delta_hi / mx * delta_k. */
         __int128 check_prod = 0;
-        if (__builtin_mul_overflow((__int128)mx, delta_k, &check_prod)) continue;
+        if (is_range_delta) {
+            if (__builtin_mul_overflow((__int128)mx, rdelta_hi, &check_prod)) continue;
+            if (__builtin_mul_overflow((__int128)mn, rdelta_lo, &check_prod)) continue;
+        } else {
+            if (__builtin_mul_overflow((__int128)mx, delta_k, &check_prod)) continue;
+        }
         out_accs[found++] = (InferredCanonAcc){
             .acc_local = acc,
             .acc_sort = acc_s,
-            .delta_k = delta_k,
+            .delta_k = is_range_delta ? rdelta_hi : delta_k,
+            .is_range_delta = is_range_delta,
+            .delta_lo = is_range_delta ? rdelta_lo : delta_k,
+            .delta_hi = is_range_delta ? rdelta_hi : delta_k,
             .min_w = mn,
             .max_w = mx,
-            .is_exact = (step_reached && mn == mx && !has_early_exit),
+            .is_exact = (!is_range_delta && step_reached && mn == mx && !has_early_exit),
             .has_early_exit = has_early_exit || !step_reached
         };
     }
@@ -670,8 +832,8 @@ void emit_canon_loop_acc_formulas(Arena *arena, const MirFunc *fn,
         const char *a0 = bv_ext_w(arena, entry_state[ac->acc_local].sym, ac->acc_sort, ext_w);
         const char *ab = bv_ext_w(arena, bstate[ac->acc_local].sym, ac->acc_sort, ext_w);
         const char *ax = bv_ext_w(arena, estate[ac->acc_local].sym, ac->acc_sort, ext_w);
-        __int128 mn_d = (__int128)ac->min_w * ac->delta_k;
-        __int128 mx_d = (__int128)ac->max_w * ac->delta_k;
+        __int128 mn_d = (__int128)ac->min_w * (ac->is_range_delta ? ac->delta_lo : ac->delta_k);
+        __int128 mx_d = (__int128)ac->max_w * (ac->is_range_delta ? ac->delta_hi : ac->delta_k);
 
         const char *max_lit = fmt_arena(arena, "(_ bv%s %u)",
                                         fmt_u128_dec_a(arena, sort_max_u128(ac->acc_sort)), ext_w);

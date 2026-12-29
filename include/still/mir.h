@@ -9,7 +9,7 @@
  * shard hash. Bump whenever MIR semantics, canonical printing, or verifier
  * rules change. Also binds the pinned cvc5 CPC Eunoia signature tree digest
  * (Cpc.eo + all 35 transitively included .eo files) into CheckerVersionID. */
-#define WKY_MIR_CHECKER_VERSION 34u
+#define WKY_MIR_CHECKER_VERSION 35u
 #define WKY_SEMANTIC_EDITION    "2026.1"
 #define WKY_CPC_SIG_SHA256  "d13767eb873649c9f40482c99242c42081cf25308962f11c1981ce8e878770ad"
 #define WKY_CPC_TREE_SHA256 "1ec032a5f706e5a19789ce8681d78a1f86f633dd923ef04e56e00f4a73fa140c"
@@ -724,6 +724,43 @@ typedef struct MirGenericFunction {
     struct MirGenericFunction *next;
 } MirGenericFunction;
 
+typedef struct WkyInferredCallSite {
+    const char *caller_name;
+    const char *callee_name;
+    uint32_t line;
+    uint32_t col;
+    uint32_t block_id;
+    uint32_t inst_idx;
+    const char *cond_expr;
+    const char *state_note;
+    int discharged;
+    int is_external_or_unproved;
+} WkyInferredCallSite;
+
+typedef struct WkyInferredSummary {
+    int is_candidate;
+    int has_inferred_req;
+    const char *inferred_req;
+    const char *inferred_req_reason;
+    const char *inferred_req_chain;
+    int req_is_inhabited;
+    int has_inferred_ens;
+    const char *inferred_ens;
+    int verified_under_req;
+    int all_callers_discharged;
+    int guards_retained;
+    uint32_t caller_count;
+    uint32_t discharged_count;
+    const char *writes_desc;
+    const char *guard_reason;
+    const char *root_status;
+    unsigned char *saved_cand_proved;
+    uint32_t saved_inst_count;
+    char proof_digest[65];
+    const char *proved_callees[16];
+    uint32_t proved_callee_count;
+} WkyInferredSummary;
+
 struct MirFunc {
     const char *name;
     const char *file;
@@ -779,6 +816,7 @@ struct MirFunc {
     DxNode *ens_err_ast;
     int contracts_ast_mode;     /* -1 uncompiled, 0 BV, 1 math_int */
     WkyFuncEvidence evidence;   /* per-property verification evidence (replaces sole is_verified) */
+    WkyInferredSummary *inferred_summary; /* verified private-helper summary (never alters public requires) */
     char proof_digest[65];      /* SHA-256 of verification evidence (empty if unverified) */
     int depth_bound_proved;     /* transient flag set ONLY when @max_depth(K) is formally discharged */
     const char *target_feature; /* @target("avx2"|"avx512f"|"neon"|"sse4.2") */
@@ -843,6 +881,11 @@ struct MirModule {
     int verify_all;             /* treat all non-extern functions as @no_abort (+ @total unless @partial) */
     int verify_contracts;       /* contract_check will run on this module */
     int explain_facts;          /* emit inferred-fact provenance diagnostics */
+    int explain_contracts;      /* emit interprocedural summary & versioned call-site report */
+    int reinstate_checks;       /* differential test mode: ignore proof flags & emit every check */
+    WkyInferredCallSite *inferred_calls;
+    uint32_t inferred_call_count;
+    uint32_t inferred_call_cap;
     int draft_mode;             /* --draft CLI flag: disables trap elision & nsw/nuw unconditionally */
     int forbid_entry_traps;     /* Phase 2.1: reject any wrapper reaching __wky_precond_trap */
     int contracts_verified;     /* 1 ONLY after wky_verify_module_contracts returns WKY_CONTRACT_OK */

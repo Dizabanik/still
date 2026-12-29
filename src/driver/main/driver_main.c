@@ -56,6 +56,8 @@ int main(int argc, char **argv) {
 	int verify_all = 0;
 	int verify_inventory = 0;
 	int explain_facts = 0;
+	int explain_contracts = 0;
+	int reinstate_checks = 0;
 	int migrate_contracts = 0;
 	int vir_check = 0;
 	int vir_math_int = 0;
@@ -206,6 +208,10 @@ int main(int argc, char **argv) {
             verify_inventory = 1;
         } else if (strcmp(argv[i], "--explain-facts") == 0) {
             explain_facts = 1;
+        } else if (strcmp(argv[i], "--explain-contracts") == 0) {
+            explain_contracts = 1;
+        } else if (strcmp(argv[i], "--reinstate-checks") == 0) {
+            reinstate_checks = 1;
         } else if (strcmp(argv[i], "--migrate-contracts") == 0) {
             migrate_contracts = 1;
         } else if (strcmp(argv[i], "--vir-check") == 0) {
@@ -734,6 +740,8 @@ int main(int argc, char **argv) {
 	mir->verify_all = verify_all;
 	mir->verify_contracts = verify_contracts;
 	mir->explain_facts = explain_facts;
+	mir->explain_contracts = explain_contracts;
+	mir->reinstate_checks = reinstate_checks;
 	load_generic_metadata(&a, mir, &p);
     if (!draft_mode && !diags.count && !verify_generic_templates(&a, mir, &p)) {
         free(expanded);
@@ -864,7 +872,7 @@ int main(int argc, char **argv) {
 	int auto_verify_contracts = (want_default_build && !draft_mode &&
 	                             !emit_mir_ir && !emit_mir_obj &&
 	                             mir_module_has_contract_annotations(mir));
-	if (verify_contracts || strict_cert || auto_verify_contracts) {
+	if (verify_contracts || strict_cert || auto_verify_contracts || explain_contracts) {
 		WkyContractCacheOpts copts = {
 			.enable_cache = vc_cache_enable,
 			.cache_dir = vc_cache_dir
@@ -872,27 +880,35 @@ int main(int argc, char **argv) {
 		WkyContractCacheStats cstats = {0};
 		WkyContractDiag cdiag = {0};
 		char cerr[2048] = "";
-		WkyContractStatus cs = wky_verify_module_contracts_ex(&a, mir,
-		                                                      verify_contracts || auto_verify_contracts,
-		                                                      &copts, &cstats, &cdiag,
-		                                                      cerr, sizeof(cerr));
-		if (cs != WKY_CONTRACT_OK) {
-			if (json_diagnostics) {
-				emit_verify_diag_json_ex(cdiag.kind ? cdiag.kind : "smt",
-				                         cdiag.category, "E0009",
-				                         cdiag.file ? cdiag.file : src_path,
-				                         cdiag.line, cdiag.col,
-				                         cdiag.func_name, cerr,
-				                         cdiag.counterexample, cdiag.hint,
-				                         NULL, 0, 0, NULL);
-			} else {
-				fprintf(stderr, "still: contract verification FAILED (%d) [%s]: %s\n",
-				        (int)cs, cdiag.category ? cdiag.category : "verify", cerr);
+		if (!verify_contracts && !strict_cert && !auto_verify_contracts && explain_contracts) {
+			/* Reporting-only mode: infer summaries without failing ordinary builds. */
+			(void)wky_verify_module_contracts_ex(&a, mir, 0, &copts, &cstats, &cdiag, cerr, sizeof(cerr));
+			wky_verify_print_contract_explain(stdout, mir, json_diagnostics);
+		} else {
+			WkyContractStatus cs = wky_verify_module_contracts_ex(&a, mir,
+			                                                      verify_contracts || auto_verify_contracts,
+			                                                      &copts, &cstats, &cdiag,
+			                                                      cerr, sizeof(cerr));
+			if (cs != WKY_CONTRACT_OK) {
+				if (json_diagnostics) {
+					emit_verify_diag_json_ex(cdiag.kind ? cdiag.kind : "smt",
+					                         cdiag.category, "E0009",
+					                         cdiag.file ? cdiag.file : src_path,
+					                         cdiag.line, cdiag.col,
+					                         cdiag.func_name, cerr,
+					                         cdiag.counterexample, cdiag.hint,
+					                         NULL, 0, 0, NULL);
+				} else {
+					fprintf(stderr, "still: contract verification FAILED (%d) [%s]: %s\n",
+					        (int)cs, cdiag.category ? cdiag.category : "verify", cerr);
+				}
+				if (explain_contracts) wky_verify_print_contract_explain(stdout, mir, json_diagnostics);
+				if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
+				free(expanded);
+				arena_free(&a);
+				return 1;
 			}
-			if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
-			free(expanded);
-			arena_free(&a);
-			return 1;
+			if (explain_contracts) wky_verify_print_contract_explain(stdout, mir, json_diagnostics);
 		}
 		last_cstats = cstats;
 		if (vc_cache_stats) {

@@ -726,6 +726,11 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
         if (cf) {
             char *csig = mir_print_func_sig(arena, cf);
             fputs(csig, f);
+            if (cf->inferred_summary && cf->inferred_summary->verified_under_req) {
+                fprintf(f, "inferred_req=%s\ninferred_ens=%s\n",
+                        cf->inferred_summary->inferred_req ? cf->inferred_summary->inferred_req : "",
+                        cf->inferred_summary->inferred_ens ? cf->inferred_summary->inferred_ens : "");
+            }
             for (uint32_t pi = 0; pi < cf->param_count; ++pi)
                 collect_structs_from_type(mod, cf->params[pi].type, &structs, 0);
             collect_structs_from_type(mod, cf->ret_type, &structs, 0);

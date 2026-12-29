@@ -3348,34 +3348,69 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
                 uint32_t pre_sub_cnt = call_sv.count;
 
-                /* 1. Check callee @requires(...) on pre-call state (fail closed if any referenced arg unmodeled). */
+                /* 1. Check callee @requires(...) (or verified private-helper inferred domain)
+                 *    on pre-call state (fail closed if any referenced arg unmodeled). */
                 int req_discharged_here = 1;
-                if (callee && callee->requires_expr) {
+                int creq_is_v2 = callee ? callee->assurance.is_contract_v2 : 0;
+                const char *creq_expr = callee ? callee_effective_req(callee, &creq_is_v2) : NULL;
+                int creq_is_inferred = (callee && (!callee->requires_expr || !callee->requires_expr[0]) &&
+                                        creq_expr != NULL);
+                if (callee && creq_expr) {
                     req_discharged_here = 0;
                     if (!args_ok) {
-                        PUSH_OB_EX(pc_sym, "false", in->line, in->col, "requires", callee->requires_expr,
-                                   fmt_arena(arena, "cannot verify callee '%s' @requires(%s) on unmodeled call arguments (fail-closed)",
-                                             callee->name, callee->requires_expr),
-                                   "ensure arguments passed to the callee are tracked scalars satisfying its @requires");
+                        PUSH_OB_EX(pc_sym, "false", in->line, in->col, "requires", creq_expr,
+                                   fmt_arena(arena, "cannot verify callee '%s' %s(%s) on unmodeled call arguments (fail-closed)",
+                                             callee->name, creq_is_inferred ? "inferred requires" : "@requires", creq_expr),
+                                   "ensure arguments passed to the callee are tracked scalars satisfying its precondition");
+                        if (creq_is_inferred)
+                            record_inferred_call_site((MirModule *)mod, fn->name, callee->name,
+                                                      in->line, in->col, bi, ii, creq_expr,
+                                                      "unmodeled arguments", 0, 1);
                     } else {
                         DxNode *creq = NULL;
                         int esc = 0;
-                        if (dx_parse_and_check(arena, mod, callee->requires_expr, c_pvars_v.items, c_pvars_v.count,
-                                               0, 0, 1, &creq, NULL, &esc, err_buf, err_cap) &&
+                        if (dx_parse_and_check_v2(arena, mod, creq_expr, c_pvars_v.items, c_pvars_v.count,
+                                                  0, 0, 1, 0, &creq, NULL, &esc, err_buf, err_cap) &&
                             dx_refs_all_bound(creq, call_sv.subs, pre_sub_cnt)) {
                             char *req_s = dx_to_smt_str(arena, creq, call_sv.subs, pre_sub_cnt);
-                            PUSH_OB_EX(pc_sym, req_s, in->line, in->col, "requires", callee->requires_expr,
-                                       fmt_arena(arena, "callee '%s' @requires(%s) may be violated",
-                                                 callee->name, callee->requires_expr),
-                                       "establish the callee's @requires condition before the call");
+                            const char *state_note = creq_is_inferred
+                                ? fmt_arena(arena, "args=%u, pred=%s", in->arg_count, creq_expr)
+                                : NULL;
+                            const char *inf_why = (creq_is_inferred && callee->inferred_summary &&
+                                                   callee->inferred_summary->inferred_req_reason)
+                                ? fmt_arena(arena, " for %s", callee->inferred_summary->inferred_req_reason)
+                                : "";
+                            const char *inf_chain = creq_is_inferred
+                                ? fmt_arena(arena, " [call chain: %s -> %s]", fn->name,
+                                            (callee->inferred_summary &&
+                                             callee->inferred_summary->inferred_req_chain)
+                                                ? callee->inferred_summary->inferred_req_chain
+                                                : callee->name)
+                                : "";
+                            PUSH_OB_EX(pc_sym, req_s, in->line, in->col, "requires", creq_expr,
+                                       fmt_arena(arena, "callee '%s' %s(%s)%s may be violated%s",
+                                                 callee->name, creq_is_inferred ? "inferred requires" : "@requires",
+                                                 creq_expr, inf_why, inf_chain),
+                                       "establish the callee's precondition before the call (state may have changed at an earlier call)");
                             req_discharged_here = 1;
+                            if (creq_is_inferred)
+                                record_inferred_call_site((MirModule *)mod, fn->name, callee->name,
+                                                          in->line, in->col, bi, ii, creq_expr,
+                                                          state_note, -1, 0);
                         } else {
-                            PUSH_OB_EX(pc_sym, "false", in->line, in->col, "requires", callee->requires_expr,
-                                       fmt_arena(arena, "callee '%s' @requires(%s) could not be checked on unmodeled/complex arguments (fail-closed)",
-                                                 callee->name, callee->requires_expr),
-                                       "pass tracked scalar/struct arguments satisfying the callee's @requires");
+                            PUSH_OB_EX(pc_sym, "false", in->line, in->col, "requires", creq_expr,
+                                       fmt_arena(arena, "callee '%s' %s(%s) could not be checked on unmodeled/complex arguments (fail-closed)",
+                                                 callee->name, creq_is_inferred ? "inferred requires" : "@requires", creq_expr),
+                                       "pass tracked scalar/struct arguments satisfying the callee's precondition");
+                            if (creq_is_inferred)
+                                record_inferred_call_site((MirModule *)mod, fn->name, callee->name,
+                                                          in->line, in->col, bi, ii, creq_expr,
+                                                          "unmodeled precondition", 0, 1);
                         }
                     }
+                } else if (callee && callee->inferred_summary && callee->inferred_summary->verified_under_req) {
+                    record_inferred_call_site((MirModule *)mod, fn->name, callee->name,
+                                              in->line, in->col, bi, ii, "true", "", -1, 0);
                 }
                 if (cand_proved_req && callee && !callee->is_extern && req_discharged_here && all_arg_inv_ok) {
                     cand_proved_req[flat_i] = 1;
@@ -3763,9 +3798,12 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                 }
 
-                /* 5. Assume callee @ensures(...) for BOTH void and non-void callees (including post(...)!).
+                /* 5. Assume callee @ensures(...) (or verified inferred summary postcondition)
+                 *    for BOTH void and non-void callees (including post(...)!).
                  *    NEVER assume @ensures if recursion check failed (prevents circular proof cheating!). */
-                if (args_ok && recursion_ok && callee && callee->ensures_expr) {
+                int cens_is_v2 = callee ? callee->assurance.is_contract_v2 : 0;
+                const char *cens_expr = callee ? callee_effective_ens(callee, &cens_is_v2) : NULL;
+                if (args_ok && recursion_ok && callee && cens_expr) {
                     DxVarVec cqv = {0};
                     for (uint32_t i = 0; i < c_pvars_v.count; ++i) dxvarvec_push(&cqv, c_pvars_v.items[i]);
                     if (has_ret_sym && callee->ret_type && callee->ret_type->kind != MIR_TY_VOID) {
@@ -3781,8 +3819,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                     DxNode *cens = NULL;
                     int esc = 0;
-                    if (dx_parse_and_check_v2(arena, mod, callee->ensures_expr, cqv.items, cqv.count,
-                                              0, 0, 1, callee->assurance.is_contract_v2,
+                    if (dx_parse_and_check_v2(arena, mod, cens_expr, cqv.items, cqv.count,
+                                              0, 0, 1, cens_is_v2,
                                               &cens, NULL, &esc, err_buf, err_cap) &&
                         dx_refs_all_bound(cens, call_sv.subs, call_sv.count)) {
                         char *ens_s = dx_to_smt_str(arena, cens, call_sv.subs, call_sv.count);

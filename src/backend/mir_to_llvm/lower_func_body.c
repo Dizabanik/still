@@ -1163,7 +1163,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
             const MirInst *in = &blk->insts[ii];
             if (in->is_ghost) continue;
             wky_mir_di_set_loc(cg, ll_fn, in->line ? in->line : fn->line, in->col);
-            int proved_tf = (!cg->mir->draft_mode && !fn->assurance.is_draft &&
+            int proved_tf = (!cg->mir->draft_mode && !cg->mir->reinstate_checks && !fn->assurance.is_draft &&
                              ((cg->mir->contracts_verified && (in->proof_flags & MIR_INSN_PROVED_TRAP_FREE)) ||
                               (cg->opts && cg->opts->opt_level >= 2 && (in->proof_flags & MIR_INSN_OPT_TRAP_FREE)))) ? 1 : 0;
             int allow_unchecked = (in->is_unchecked && !fn->assurance.is_no_abort &&
@@ -2386,7 +2386,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                 LLVMValueRef fn_val = NULL;
                 if (callee) {
                     LLVMValueRef proven_val = NULL;
-                    if (cg->mir->contracts_verified && !cg->mir->draft_mode &&
+                    if (cg->mir->contracts_verified && !cg->mir->draft_mode && !cg->mir->reinstate_checks &&
                         !fn->assurance.is_draft && (in->proof_flags & MIR_INSN_PROVED_REQUIRES)) {
                         char *pname = make_proven_func_name(cg->arena, callee->name);
                         proven_val = LLVMGetNamedFunction(cg->mod, pname);
@@ -2920,7 +2920,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
             }
             }
             /* Emit runtime refinement check on writes to refined locals unless proved & not --draft. */
-            int proved_ref = (!cg->mir->draft_mode && !fn->assurance.is_draft &&
+            int proved_ref = (!cg->mir->draft_mode && !cg->mir->reinstate_checks && !fn->assurance.is_draft &&
                               cg->mir->contracts_verified &&
                               (in->proof_flags & MIR_INSN_PROVED_REFINEMENT)) ? 1 : 0;
             if (!proved_ref && in->op != MIR_OP_NOP && in->op != MIR_OP_END_SCOPE &&
