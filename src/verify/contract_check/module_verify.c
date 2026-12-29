@@ -489,6 +489,10 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
             else if (fn->assurance.is_partial) reason = "partial";
             unverified++;
         }
+        const char *root_st = wky_func_root_status(mod, fn);
+        int guards_kept = (fn->inferred_summary && fn->inferred_summary->guards_retained) ? 1 : 0;
+        const char *guard_why = (fn->inferred_summary && fn->inferred_summary->guard_reason)
+                                    ? fn->inferred_summary->guard_reason : "";
         if (json) {
             if (!first) fputc(',', out);
             first = 0;
@@ -496,8 +500,13 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
             still_diag_json_string(out, fn->name ? fn->name : "");
             fputs(",\"status\":", out);
             still_diag_json_string(out, status);
+            fputs(",\"root_status\":", out);
+            still_diag_json_string(out, root_st);
             fputs(",\"reason\":", out);
             still_diag_json_string(out, reason);
+            fprintf(out, ",\"guards_retained\":%s,\"guard_reason\":",
+                    guards_kept ? "true" : "false");
+            still_diag_json_string(out, guard_why);
             if (fn->generic_template) {
                 fputs(",\"generic_template\":", out);
                 still_diag_json_string(out, fn->generic_template->name);
@@ -518,9 +527,9 @@ void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json) {
                     wky_prop_status_str(ev->asm_gate));
         } else {
             fprintf(out,
-                    "inventory: %-14s %-24s (%s, line %u) "
+                    "inventory: %-14s %-24s (%s, root=%s, line %u) "
                     "[no_abort=%s total=%s alloc=%s contracts=%s depth=%s conc=%s vir=%s asm=%s]\n",
-                    status, fn->name ? fn->name : "?", reason, fn->line,
+                    status, fn->name ? fn->name : "?", reason, root_st, fn->line,
                     wky_prop_status_str(ev->no_abort),
                     wky_prop_status_str(ev->total),
                     wky_prop_status_str(ev->fallible_alloc),

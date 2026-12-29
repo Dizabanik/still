@@ -3405,11 +3405,15 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                                 ? callee->inferred_summary->inferred_req_chain
                                                 : callee->name)
                                 : "";
+                            const char *inf_hint = (creq_is_inferred && callee->inferred_summary &&
+                                                    callee->inferred_summary->inferred_req_hint)
+                                ? callee->inferred_summary->inferred_req_hint
+                                : "establish the callee's precondition before the call (state may have changed at an earlier call)";
                             PUSH_OB_EX(pc_sym, req_s, in->line, in->col, "requires", creq_expr,
                                        fmt_arena(arena, "callee '%s' %s(%s)%s may be violated%s",
                                                  callee->name, creq_is_inferred ? "inferred requires" : "@requires",
                                                  creq_expr, inf_why, inf_chain),
-                                       "establish the callee's precondition before the call (state may have changed at an earlier call)");
+                                       inf_hint);
                             req_discharged_here = 1;
                             if (creq_is_inferred)
                                 record_inferred_call_site((MirModule *)mod, fn->name, callee->name,

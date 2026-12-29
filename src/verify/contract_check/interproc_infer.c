@@ -384,18 +384,39 @@ static int expr_only_uses_params(const MirFunc *fn, const char *expr) {
     return 1;
 }
 
-static const char *binop_safety_reason(MirSubOp sub) {
-    if (sub == MIR_BIN_DIV || sub == MIR_BIN_MOD) return "division/modulo by zero";
-    if (sub == MIR_BIN_SHL || sub == MIR_BIN_SHR) return "shift count out of range";
-    if (sub == MIR_BIN_SUB) return "unsigned/signed subtraction underflow";
-    return "arithmetic overflow";
+static const char *binop_safety_reason_ex(const MirType *dt, MirSubOp sub) {
+    int sgn = 0;
+    (void)int_type_bounds(dt, &sgn, NULL, NULL, NULL);
+    if (sub == MIR_BIN_DIV || sub == MIR_BIN_MOD) return "division/modulo by zero possible under @no_abort";
+    if (sub == MIR_BIN_SHL || sub == MIR_BIN_SHR) return "shift count out of range possible under @no_abort";
+    if (sub == MIR_BIN_ADD) return sgn ? "checked signed ADD may overflow under @no_abort"
+                                       : "checked unsigned ADD may overflow under @no_abort";
+    if (sub == MIR_BIN_SUB) return sgn ? "checked signed SUB may overflow under @no_abort"
+                                       : "checked unsigned SUB may underflow under @no_abort";
+    if (sub == MIR_BIN_MUL) return sgn ? "checked signed MUL may overflow under @no_abort"
+                                       : "checked unsigned MUL may overflow under @no_abort";
+    return "arithmetic overflow possible under @no_abort";
+}
+
+static const char *binop_safety_hint(MirSubOp sub) {
+    if (sub == MIR_BIN_ADD)
+        return "add `@requires(rhs <= MAX - lhs)` (or guard with `if (rhs <= MAX - lhs)`) before adding";
+    if (sub == MIR_BIN_SUB)
+        return "add `@requires(rhs <= lhs)` (or guard subtraction) before subtracting";
+    if (sub == MIR_BIN_DIV || sub == MIR_BIN_MOD)
+        return "guard divisor != 0 before dividing/taking modulo";
+    if (sub == MIR_BIN_SHL || sub == MIR_BIN_SHR)
+        return "guard shift count < bit width before shifting";
+    return "establish the callee's precondition before the call (state may have changed at an earlier call)";
 }
 
 static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc *fn,
                               const char **req_out, const char **req_reason_out,
+                              const char **req_hint_out,
                               const char **req_chain_out, const char **ens_out) {
     *req_out = NULL;
     if (req_reason_out) *req_reason_out = NULL;
+    if (req_hint_out) *req_hint_out = NULL;
     if (req_chain_out) *req_chain_out = NULL;
     *ens_out = NULL;
     if (!fn || fn->block_count == 0 || func_has_backedge(fn)) return;
@@ -442,6 +463,7 @@ static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc 
 
     const char *req_acc = "true";
     const char *req_reason = NULL;
+    const char *req_hint = NULL;
     const char *req_chain = NULL;
     uint32_t req_terms = 0;
     const char *ret_expr = NULL;
@@ -575,7 +597,8 @@ static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc 
                             if (cond && expr_only_uses_params(fn, cond)) {
                                 const char *g = is_true_expr(pc) ? cond : ifmt(arena, "!(%s) || (%s)", pc, cond);
                                 req_acc = conjoin_clean(arena, req_acc, g);
-                                if (!req_reason) req_reason = binop_safety_reason(in->sub_op);
+                                if (!req_reason) req_reason = binop_safety_reason_ex(dt, in->sub_op);
+                                if (!req_hint) req_hint = binop_safety_hint(in->sub_op);
                                 if (!req_chain) req_chain = fn->name;
                                 req_terms++;
                             }
@@ -660,7 +683,8 @@ static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc 
                     int_type_bounds(in->cast_type, &dsgn, &dw, &dmn, &dmx);
                     int_type_bounds(fn->locals[in->src_path.root_local].type, &ssgn, &sw, NULL, NULL);
                     const char *sx = env[in->src_path.root_local].expr;
-                    if (in->int_imm != MIR_CAST_LOSSY && (dw < sw || dsgn != ssgn) && req_terms < 16) {
+                    int is_widening = (dsgn == ssgn && dw >= sw) || (dsgn && !ssgn && dw > sw);
+                    if (in->int_imm != MIR_CAST_LOSSY && !is_widening && (dw < sw || dsgn != ssgn) && req_terms < 16) {
                         const char *cond = dsgn
                             ? ifmt(arena, "%s <= (%s) && (%s) <= %s",
                                    fmt_s128(arena, dmn), sx, sx, fmt_s128(arena, (__int128)dmx))
@@ -706,6 +730,9 @@ static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc 
                                 req_reason = (callee->inferred_summary && callee->inferred_summary->inferred_req_reason)
                                                  ? callee->inferred_summary->inferred_req_reason
                                                  : "callee precondition";
+                            }
+                            if (!req_hint && callee->inferred_summary && callee->inferred_summary->inferred_req_hint) {
+                                req_hint = callee->inferred_summary->inferred_req_hint;
                             }
                             if (!req_chain || !strcmp(req_chain, fn->name)) {
                                 const char *cchain = (callee->inferred_summary &&
@@ -813,6 +840,7 @@ static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc 
     if (!is_true_expr(req_acc) && expr_only_uses_params(fn, req_acc)) {
         *req_out = req_acc;
         if (req_reason_out) *req_reason_out = req_reason;
+        if (req_hint_out) *req_hint_out = req_hint;
         if (req_chain_out) *req_chain_out = req_chain ? req_chain : fn->name;
     }
 
@@ -887,10 +915,10 @@ static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc 
     }
 }
 
-/* Check `exists params . req_expr` is SAT so we never install a vacuous/contradictory domain. */
-static int check_req_inhabited(Arena *arena, const MirModule *mod, const MirFunc *fn,
-                               const char *req_expr) {
-    if (is_true_expr(req_expr)) return 1;
+/* Check `exists params . req_expr` is SAT (inhabited) and optionally `exists params . !req_expr` is SAT (nontrivial). */
+static int check_req_sat_mode(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                              const char *req_expr, int negate) {
+    if (is_true_expr(req_expr)) return negate ? 0 : 1;
     DxVarVec pv = {0};
     SubstVec sv = {0};
     char *smt = NULL;
@@ -930,7 +958,8 @@ static int check_req_inhabited(Arena *arena, const MirModule *mod, const MirFunc
         return 0;
     }
     char *s = dx_to_smt_str(arena, node, sv.subs, sv.count);
-    fprintf(f, "(assert %s)\n(check-sat)\n", s);
+    if (negate) fprintf(f, "(assert (not %s))\n(check-sat)\n", s);
+    else fprintf(f, "(assert %s)\n(check-sat)\n", s);
     fclose(f);
     free(pv.items);
     substvec_free(&sv);
@@ -938,6 +967,11 @@ static int check_req_inhabited(Arena *arena, const MirModule *mod, const MirFunc
     WkyZ3Status zs = wky_z3_check_smt(smt, NULL, 0, zerr, sizeof(zerr));
     free(smt);
     return zs == WKY_Z3_SAT;
+}
+
+static int check_req_inhabited(Arena *arena, const MirModule *mod, const MirFunc *fn,
+                               const char *req_expr) {
+    return check_req_sat_mode(arena, mod, fn, req_expr, 0);
 }
 
 const char *callee_effective_req(const MirFunc *callee, int *is_v2_out) {
@@ -1085,13 +1119,24 @@ void interproc_infer_and_verify(Arena *arena, MirModule *mod, const ContractCall
         sum->writes_desc = build_writes_desc(arena, mod, fn);
         fn->inferred_summary = sum;
 
-        const char *req_cand = NULL, *req_reason = NULL, *req_chain = NULL, *ens_cand = NULL;
-        infer_dag_summary(arena, mod, fn, &req_cand, &req_reason, &req_chain, &ens_cand);
+        const char *req_cand = NULL, *req_reason = NULL, *req_hint = NULL, *req_chain = NULL, *ens_cand = NULL;
+        infer_dag_summary(arena, mod, fn, &req_cand, &req_reason, &req_hint, &req_chain, &ens_cand);
+        if (!req_cand && !ens_cand) continue;
+
+        if (req_cand && !check_req_sat_mode(arena, mod, fn, req_cand, 1)) {
+            /* Tautological candidate precondition (e.g. a + 0 fits in i32): drop it so
+             * the helper stays unconditional and uses normal VC caching. */
+            req_cand = NULL;
+            req_reason = NULL;
+            req_hint = NULL;
+            req_chain = NULL;
+        }
         if (!req_cand && !ens_cand) continue;
 
         if (req_cand) {
             sum->inferred_req = req_cand;
             sum->inferred_req_reason = req_reason;
+            sum->inferred_req_hint = req_hint;
             sum->inferred_req_chain = req_chain;
             sum->has_inferred_req = 1;
             sum->req_is_inhabited = check_req_inhabited(arena, mod, fn, req_cand);
@@ -1294,24 +1339,63 @@ void interproc_finalize_summaries(Arena *arena, MirModule *mod, const ContractCa
     }
 }
 
-static const char *classify_root_status(const MirModule *mod, const MirFunc *fn) {
-    if (fn->is_extern)
-        return (fn->evidence.no_abort == WKY_PROP_TRUSTED || fn->evidence.contracts == WKY_PROP_TRUSTED)
+static const char *classify_root_status_rec(const MirModule *mod, const MirFunc *fn,
+                                              const char **vis, uint32_t *vis_cnt, uint32_t vis_cap) {
+    if (!fn) return "incomplete";
+    if (fn->is_extern) {
+        int contracted = (fn->requires_expr || fn->ensures_expr ||
+                          fn->ensures_ok_expr || fn->ensures_err_expr);
+        return (contracted || fn->evidence.no_abort == WKY_PROP_TRUSTED ||
+                fn->evidence.contracts == WKY_PROP_TRUSTED)
                    ? "proved_under_assumptions" : "incomplete";
+    }
+    for (uint32_t i = 0; i < *vis_cnt; ++i)
+        if (fn->name && vis[i] && !strcmp(vis[i], fn->name)) return "proved";
+    if (*vis_cnt < vis_cap) vis[(*vis_cnt)++] = fn->name ? fn->name : "";
+
     if (fn->evidence.no_abort == WKY_PROP_FAILED || fn->evidence.total == WKY_PROP_FAILED ||
-        fn->evidence.contracts == WKY_PROP_FAILED)
+        fn->evidence.contracts == WKY_PROP_FAILED || fn->evidence.fallible_alloc == WKY_PROP_FAILED)
         return "refuted";
-    if (fn->evidence.no_abort == WKY_PROP_UNSUPPORTED || fn->evidence.no_abort == WKY_PROP_UNRESOLVED ||
-        fn->evidence.total == WKY_PROP_UNSUPPORTED || fn->evidence.total == WKY_PROP_UNRESOLVED)
-        return "incomplete";
-    if (fn->inferred_summary && fn->inferred_summary->verified_under_req &&
-        fn->inferred_summary->guards_retained)
-        return "incomplete";
-    if (fn->assurance.is_abort_on_oom || (mir_func_taint_mask(mod, fn) & (WKY_TAINT_UNSAFE | WKY_TAINT_UNVERIFIED_FFI)))
-        return fn->evidence.no_abort == WKY_PROP_VERIFIED ? "proved_under_assumptions" : "incomplete";
-    if (fn->evidence.no_abort == WKY_PROP_VERIFIED)
-        return "proved";
-    return "incomplete";
+    int incomplete = (fn->evidence.no_abort == WKY_PROP_UNSUPPORTED ||
+                      fn->evidence.no_abort == WKY_PROP_UNRESOLVED ||
+                      fn->evidence.total == WKY_PROP_UNSUPPORTED ||
+                      fn->evidence.total == WKY_PROP_UNRESOLVED ||
+                      fn->evidence.fallible_alloc == WKY_PROP_UNRESOLVED ||
+                      fn->evidence.fallible_alloc == WKY_PROP_UNSUPPORTED ||
+                      (fn->inferred_summary && fn->inferred_summary->verified_under_req &&
+                       fn->inferred_summary->guards_retained));
+    int assumed = (fn->assurance.is_abort_on_oom ||
+                   (mir_func_taint_mask(mod, fn) & (WKY_TAINT_UNSAFE | WKY_TAINT_UNVERIFIED_FFI | WKY_TAINT_DRAFT)) != 0);
+    if (fn->evidence.no_abort != WKY_PROP_VERIFIED && fn->evidence.no_abort != WKY_PROP_TRUSTED)
+        incomplete = 1;
+    if (fn->evidence.no_abort == WKY_PROP_TRUSTED) assumed = 1;
+
+    /* Transitively propagate weakest root status across every reachable direct callee. */
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        for (uint32_t ii = 0; ii < fn->blocks[bi].inst_count; ++ii) {
+            const MirInst *in = &fn->blocks[bi].insts[ii];
+            if (in->op != MIR_OP_CALL || !in->callee_name) continue;
+            const MirFunc *cf = mir_find_func(mod, in->callee_name);
+            if (!cf) { incomplete = 1; continue; }
+            const char *cs = classify_root_status_rec(mod, cf, vis, vis_cnt, vis_cap);
+            if (!strcmp(cs, "refuted")) return "refuted";
+            if (!strcmp(cs, "incomplete")) incomplete = 1;
+            else if (!strcmp(cs, "proved_under_assumptions")) assumed = 1;
+        }
+    }
+    if (incomplete) return "incomplete";
+    if (assumed) return "proved_under_assumptions";
+    return "proved";
+}
+
+const char *wky_func_root_status(const MirModule *mod, const MirFunc *fn) {
+    const char *vis[256];
+    uint32_t vis_cnt = 0;
+    return classify_root_status_rec(mod, fn, vis, &vis_cnt, 256u);
+}
+
+static const char *classify_root_status(const MirModule *mod, const MirFunc *fn) {
+    return wky_func_root_status(mod, fn);
 }
 
 void wky_verify_print_contract_explain(FILE *out, const MirModule *mod, int json) {

@@ -684,3 +684,8 @@ if(WKY_TORCH_AVAILABLE)
             --still $<TARGET_FILE:still>)
     set_tests_properties(pytorch PROPERTIES DEPENDS "still;wky_torch")
 endif()
+
+add_test(NAME math-fn-and-infer
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_math_fn_and_infer.py
+        $<TARGET_FILE:still>)
+set_tests_properties(math-fn-and-infer PROPERTIES DEPENDS still)

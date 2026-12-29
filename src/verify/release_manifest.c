@@ -1,4 +1,5 @@
 #include "still/release_manifest.h"
+#include "still/contract_check.h"
 #include "still/diagnostics.h"
 #include "support/sha256.h"
 #include <ctype.h>
@@ -594,6 +595,8 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
             still_diag_json_string(jf, fhash);
             fputs(", \"proof_digest\": ", jf);
             still_diag_json_string(jf, fn->proof_digest);
+            fputs(", \"root_status\": ", jf);
+            still_diag_json_string(jf, wky_func_root_status(mod, fn));
             fprintf(jf, ", \"max_stack\": %llu, \"max_depth\": %llu, \"space\": [%llu,%llu,%llu], ",
                     (unsigned long long)fn->assurance.max_stack_bytes,
                     (unsigned long long)fn->assurance.max_depth,

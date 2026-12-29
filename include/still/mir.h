@@ -745,6 +745,7 @@ typedef struct WkyInferredSummary {
     int has_inferred_req;
     const char *inferred_req;
     const char *inferred_req_reason;
+    const char *inferred_req_hint;
     const char *inferred_req_chain;
     int req_is_inhabited;
     int has_inferred_ens;

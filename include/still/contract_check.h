@@ -79,6 +79,7 @@ uint32_t wky_mir_opcode_coverage_count(void);
 int wky_mir_func_requires_is_runtime_evaluable(Arena *arena, const MirModule *mod, const MirFunc *fn);
 void wky_verify_print_inventory(FILE *out, const MirModule *mod, int json);
 void wky_verify_print_contract_explain(FILE *out, const MirModule *mod, int json);
+const char *wky_func_root_status(const MirModule *mod, const MirFunc *fn);
 
 WkyContractStatus wky_verify_module_contracts(Arena *arena,
                                               MirModule *mod,

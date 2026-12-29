@@ -28,6 +28,10 @@ ASTNode *parser_block(Parser *p) {
 		    s->type != NODE_BREAK && s->type != NODE_CONTINUE &&
 		    s->type != NODE_DEFER && s->type != NODE_ERRDEFER &&
 		    s->type != NODE_WHILE && s->type != NODE_FOR &&
+		    s->type != NODE_BATCH && s->type != NODE_WITH_MUT &&
+		    s->type != NODE_LOCK && s->type != NODE_TASKS &&
+		    s->type != NODE_GO && s->type != NODE_HOOK_STMT &&
+		    s->type != NODE_INFER && s->type != NODE_STEP_BLOCK &&
 		    s->type != NODE_FOR_SIMD && s->type != NODE_FOR_DATA &&
 		    s->type != NODE_SWITCH && s->type != NODE_IF &&
 		    s->type != NODE_MATCH && s->type != NODE_BLOCK &&

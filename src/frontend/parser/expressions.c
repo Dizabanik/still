@@ -360,7 +360,8 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			int is_pipe_comb = cname && (!strcmp(cname, "map") || !strcmp(cname, "keep") ||
 			                             !strcmp(cname, "fold") || !strcmp(cname, "scan") ||
 			                             !strcmp(cname, "zip") || !strcmp(cname, "all") ||
-			                             !strcmp(cname, "any"));
+			                             !strcmp(cname, "any") || !strcmp(cname, "map_reuse") ||
+			                             !strcmp(cname, "par_fold"));
 			if (is_pipe_comb) {
 				for (ASTNode *a = call->data.call.args; a; a = a->next) {
 					if (a->type == NODE_LAMBDA && a->data.lambda.call_fn_name) {
@@ -379,6 +380,10 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 					call->data_type = parser_deduce_node_type(p, lhs);
 				} else if (!strcmp(cname, "fold") && call->data.call.args && call->data.call.args->next) {
 					call->data_type = parser_deduce_node_type(p, call->data.call.args->next);
+				} else if (!strcmp(cname, "par_fold") && call->data.call.args && call->data.call.args->next) {
+					call->data_type = parser_deduce_node_type(p, call->data.call.args->next);
+				} else if (!strcmp(cname, "map_reuse")) {
+					call->data_type = parser_deduce_node_type(p, lhs);
 				} else if (!strcmp(cname, "map") && call->data.call.args && call->data.call.args->next &&
 				           call->data.call.args->next->type == NODE_LAMBDA) {
 					Type *rt = call->data.call.args->next->data.lambda.ret_type;

@@ -4255,8 +4255,12 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
     case NODE_MATCH:
         return lower_match_common(ctx, n, expected_ty, 1);
     case NODE_BLOCK: {
+        ASTNode *last_s = n->data.block.stmts;
+        while (last_s && last_s->next) last_s = last_s->next;
+        int last_is_val = (last_s && (last_s->type == NODE_MATCH ||
+                                      (last_s->type == NODE_IF && last_s->data.if_stmt.else_block)));
         int want_val = (n->data.block.tail_expr != NULL) ||
-                       (expected_ty && expected_ty->kind != MIR_TY_VOID);
+                       (expected_ty && expected_ty->kind != MIR_TY_VOID && last_is_val);
         if (!want_val) {
             lower_stmt(ctx, n);
             return MIR_NO_LOCAL;
