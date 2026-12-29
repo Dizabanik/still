@@ -332,6 +332,15 @@ static void emit_var_decls(FILE *f, const DxVar *vars, uint32_t count, const cha
     }
 }
 
+static int dx_uses_bv_int_conv(const DxNode *n) {
+    if (!n) return 0;
+    if (n->kind == DX_CAST && n->lhs &&
+        ((n->sort.kind == DX_SORT_INT && n->lhs->sort.kind == DX_SORT_BV) ||
+         (n->sort.kind == DX_SORT_BV && n->lhs->sort.kind == DX_SORT_INT)))
+        return 1;
+    return dx_uses_bv_int_conv(n->cond) || dx_uses_bv_int_conv(n->lhs) || dx_uses_bv_int_conv(n->rhs);
+}
+
 static int dx_has_div_by_var(const DxNode *n) {
     if (!n) return 0;
     if (n->kind == DX_BINOP && (n->op == DOP_DIV || n->op == DOP_MOD)) {
@@ -368,11 +377,13 @@ static WkyDeltaStatus check_embed_injective(Arena *arena,
         snprintf(err_buf, err_cap, "open_memstream failed");
         return WKY_DELTA_SOLVER_ERROR;
     }
-    int nonlinear = 0;
-    for (uint32_t j = 0; j < new_pc; ++j)
+    int nonlinear = 0, mixed = dx_uses_bv_int_conv(p_old);
+    for (uint32_t j = 0; j < new_pc; ++j) {
         if (dx_is_nonlinear_int(embed_substs[j].expr)) nonlinear = 1;
+        if (dx_uses_bv_int_conv(embed_substs[j].expr)) mixed = 1;
+    }
     fprintf(f, "(set-logic %s)\n",
-            use_math_int ? (nonlinear ? "QF_NIA" : "QF_LIA") : "QF_BV");
+            mixed ? "ALL" : (use_math_int ? (nonlinear ? "QF_NIA" : "QF_LIA") : "QF_BV"));
     emit_var_decls(f, old_vars, old_pc, "a_");
     emit_var_decls(f, old_vars, old_pc, "b_");
     emit_var_decls(f, fvars, fcount, "a_");
@@ -453,8 +464,11 @@ static WkyDeltaStatus check_equiv(Arena *arena,
     int nonlinear = dx_is_nonlinear_int(p_old) || dx_is_nonlinear_int(p_new) ||
                     dx_is_nonlinear_int(q_old) || dx_is_nonlinear_int(q_new) ||
                     dx_is_nonlinear_int(delta_node);
+    int mixed = dx_uses_bv_int_conv(p_old) || dx_uses_bv_int_conv(p_new) ||
+                dx_uses_bv_int_conv(q_old) || dx_uses_bv_int_conv(q_new) ||
+                dx_uses_bv_int_conv(delta_node);
     fprintf(f, "(set-logic %s)\n",
-            use_math_int ? (nonlinear ? "QF_NIA" : "QF_LIA") : "QF_BV");
+            mixed ? "ALL" : (use_math_int ? (nonlinear ? "QF_NIA" : "QF_LIA") : "QF_BV"));
     emit_var_decls(f, old_vars, old_pc, "v_");
     if (include_ret) {
         fputs("(declare-const v_ret ", f);

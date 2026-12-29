@@ -1,12 +1,33 @@
 #!/usr/bin/env python3
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 
 
-def run_cmd(args, cwd=None):
-    return subprocess.run(args, cwd=cwd, text=True, capture_output=True)
+def _strict_env():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    extra = [
+        os.path.join(root, "third_party", "cvc5-bin", "cvc5-macOS-arm64-static", "bin"),
+        os.path.join(root, "third_party", "cvc5-bin", "cvc5-Linux-x86_64-static", "bin"),
+        os.path.join(root, "third_party", "ethos-bin"),
+        os.path.join(root, "third_party", "ethos"),
+    ]
+    env["PATH"] = os.pathsep.join([p for p in extra if os.path.isdir(p)] + [env.get("PATH", "")])
+    cpc = os.path.join(root, "third_party", "cvc5", "proofs", "eo", "cpc", "Cpc.eo")
+    if os.path.isfile(cpc):
+        env.setdefault("WKY_CPC_SIG", cpc)
+    return env
+
+
+STRICT_ENV = _strict_env()
+HAS_STRICT = bool(shutil.which("cvc5", path=STRICT_ENV["PATH"]) and shutil.which("ethos", path=STRICT_ENV["PATH"]))
+
+
+def run_cmd(args, cwd=None, env=None):
+    return subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True)
 
 
 def write_src(td, name, src):
@@ -16,13 +37,13 @@ def write_src(td, name, src):
     return path
 
 
-def expect_pass(still, td, name, src, extra_args=None, run_bin=False, expect_stdout=None):
+def expect_pass(still, td, name, src, extra_args=None, run_bin=False, expect_stdout=None, env=None):
     path = write_src(td, f"{name}.wky", src)
     args = [still] + (extra_args or []) + [path]
     if run_bin:
         out_bin = os.path.join(td, name)
         args = [still] + (extra_args or []) + [path, "-o", out_bin]
-    r = run_cmd(args)
+    r = run_cmd(args, env=env)
     if r.returncode != 0:
         raise AssertionError(
             f"[{name}] expected PASS, got rc={r.returncode}\n"
@@ -944,6 +965,81 @@ pub fn i32 main() {
 }
 """,
             run_bin=True,
+        )
+        # math_int cast verification (unsigned, signed, requires, int2bv, negative controls)
+        expect_pass(
+            still, td, "contract_cast_math_int_z3",
+            """
+@no_abort
+pub fn u32 same_u(u32 x)
+    ensures (math_int)result == (math_int)x
+{
+    return x;
+}
+
+@no_abort
+pub fn i32 same_i(i32 x)
+    ensures (math_int)result == (math_int)x
+{
+    return x;
+}
+
+@no_abort
+pub fn u32 req_math_int(u32 x)
+    requires (math_int)x >= 0 && (math_int)x < 100
+    ensures result == (u32)((math_int)x + 1)
+{
+    return x + 1;
+}
+""",
+            ["--verify-contracts", "--check", "--no-vc-cache"],
+        )
+        if HAS_STRICT:
+            expect_pass(
+                still, td, "contract_cast_math_int_strict",
+                """
+@no_abort
+pub fn u32 same_u(u32 x)
+    ensures (math_int)result == (math_int)x
+{
+    return x;
+}
+
+@no_abort
+pub fn i32 same_i(i32 x)
+    ensures (math_int)result == (math_int)x
+{
+    return x;
+}
+""",
+                ["--verify-contracts", "--strict-cert", "--check", "--no-vc-cache"],
+                env=STRICT_ENV,
+            )
+        else:
+            print("SKIP: contract_cast_math_int_strict (cvc5/ethos unavailable)")
+        expect_fail(
+            still, td, "contract_cast_math_int_signed_negative",
+            """
+@no_abort
+pub fn i32 sign_bad(i32 x)
+    ensures (math_int)x >= 0
+{
+    return x;
+}
+""",
+            ["--verify-contracts", "--check", "--no-vc-cache"],
+        )
+        expect_fail(
+            still, td, "contract_cast_math_int_false_ensures",
+            """
+@no_abort
+pub fn i32 bad(i32 x)
+    ensures (math_int)result > (math_int)x
+{
+    return x;
+}
+""",
+            ["--verify-contracts", "--check", "--no-vc-cache"],
         )
         if failures:
             print(f"\n=== {len(failures)} FAILURE(S) ===")

@@ -1,12 +1,17 @@
 #include "contract_check_internal.h"
 
+static int smt_has_bv_int_op(const char *s) {
+    return s && (strstr(s, "(bv2nat ") || strstr(s, "(ubv_to_int ") ||
+                 strstr(s, "(sbv_to_int ") || strstr(s, "(_ int2bv "));
+}
+
 static int ob_needs_all_logic(const char *decls_and_defs, const Obligation *obs, uint32_t ob_count) {
-    if (strstr(decls_and_defs, " Int") || strstr(decls_and_defs, "(bv2nat ")) return 1;
+    if (strstr(decls_and_defs, " Int") || smt_has_bv_int_op(decls_and_defs)) return 1;
     for (uint32_t i = 0; i < ob_count; ++i) {
         if ((obs[i].cond && (strstr(obs[i].cond, "(+ ") || strstr(obs[i].cond, "(- ") ||
-                             strstr(obs[i].cond, "(* ") || strstr(obs[i].cond, "(bv2nat "))) ||
+                             strstr(obs[i].cond, "(* ") || smt_has_bv_int_op(obs[i].cond))) ||
             (obs[i].pc && (strstr(obs[i].pc, "(+ ") || strstr(obs[i].pc, "(- ") ||
-                           strstr(obs[i].pc, "(* ") || strstr(obs[i].pc, "(bv2nat "))))
+                           strstr(obs[i].pc, "(* ") || smt_has_bv_int_op(obs[i].pc))))
             return 1;
     }
     return 0;

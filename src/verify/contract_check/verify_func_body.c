@@ -6019,15 +6019,24 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             const char *hdr = "";
             const char *body = rraw;
             size_t blen = req_decls_len;
-            if (!strncmp(rraw, "(set-logic QF_UFBV)\n", 20) &&
-                !strstr(rraw + 20, "(declare-fun ") &&
-                !strstr(rraw + 20, "FloatingPoint") &&
-                !strstr(rraw + 20, "Array") &&
-                !strstr(rraw + 20, " Int") &&
-                !strstr(rraw + 20, "fp.")) {
-                hdr = "(set-logic QF_BV)\n";
-                body = rraw + 20;
-                blen = req_decls_len - 20;
+            if (!strncmp(rraw, "(set-logic QF_", 14)) {
+                const char *nl = strchr(rraw, '\n');
+                size_t skip = nl ? (size_t)(nl - rraw) + 1u : 0u;
+                if (skip && (strstr(rraw + skip, " Int") || strstr(rraw + skip, "bv2nat") ||
+                             strstr(rraw + skip, "ubv_to_int") || strstr(rraw + skip, "sbv_to_int") ||
+                             strstr(rraw + skip, "int2bv"))) {
+                    hdr = "(set-logic ALL)\n";
+                    body = rraw + skip;
+                    blen = req_decls_len - skip;
+                } else if (!strncmp(rraw, "(set-logic QF_UFBV)\n", 20) &&
+                           !strstr(rraw + 20, "(declare-fun ") &&
+                           !strstr(rraw + 20, "FloatingPoint") &&
+                           !strstr(rraw + 20, "Array") &&
+                           !strstr(rraw + 20, "fp.")) {
+                    hdr = "(set-logic QF_BV)\n";
+                    body = rraw + 20;
+                    blen = req_decls_len - 20;
+                }
             }
             size_t hlen = strlen(hdr);
             memcpy(rsmt, hdr, hlen);

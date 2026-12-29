@@ -1076,6 +1076,10 @@ void emit_ob_decls_slice(FILE *f, const char *decls_and_defs,
                 !strstr(tmp + 20, "FloatingPoint") &&
                 !strstr(tmp + 20, "Array") &&
                 !strstr(tmp + 20, " Int") &&
+                !strstr(tmp + 20, "bv2nat") &&
+                !strstr(tmp + 20, "ubv_to_int") &&
+                !strstr(tmp + 20, "sbv_to_int") &&
+                !strstr(tmp + 20, "int2bv") &&
                 !strstr(tmp + 20, "fp.")) {
                 fputs("(set-logic QF_BV)\n", f);
                 fwrite(tmp + 20, 1, use_len - 20, f);
