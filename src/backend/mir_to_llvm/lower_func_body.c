@@ -358,19 +358,25 @@ static void emit_box_lambda_trampolines(MirCodegen *cg, const MirType *box_ty,
         LLVMValueRef sret_arg = sret ? LLVMGetParam(tramp, 0) : NULL;
         LLVMValueRef env_arg = LLVMGetParam(tramp, sret ? 1u : 0u);
         LLVMValueRef target_ll = LLVMGetNamedFunction(cg->mod, target_fn->name);
-        uint32_t self_off = has_env ? 1u : 0u;
+        uint32_t self_off = (has_env || (ls && ls->lambda_kind == 2)) ? 1u : 0u;
         uint32_t c_sret = wky_cg_return_via_sret(cg, target_fn);
         uint32_t call_ac = pc + self_off + (c_sret ? 1u : 0u);
         LLVMValueRef *cargs = call_ac ? arena_alloc(cg->arena, sizeof(*cargs) * call_ac) : NULL;
         uint32_t ci = 0;
         if (c_sret) cargs[ci++] = sret_arg;
-        if (has_env) {
+        if (self_off) {
             LLVMTypeRef slt = wky_cg_lower_type(cg, src_ty);
-            LLVMValueRef self_ptr = env_arg;
-            if (consume_once && ls->lambda_kind == 2) {
-                LLVMValueRef tmp_self = build_entry_alloca(cg, tramp, slt, src_ty, "once_self");
-                emit_copy_slot(cg, tmp_self, env_arg, slt);
-                self_ptr = tmp_self;
+            LLVMValueRef self_ptr = NULL;
+            if (has_env) {
+                self_ptr = env_arg;
+                if (consume_once && ls->lambda_kind == 2) {
+                    LLVMValueRef tmp_self = build_entry_alloca(cg, tramp, slt, src_ty, "once_self");
+                    emit_copy_slot(cg, tmp_self, env_arg, slt);
+                    self_ptr = tmp_self;
+                }
+            } else {
+                self_ptr = build_entry_alloca(cg, tramp, slt, src_ty, "once_self");
+                LLVMBuildStore(cg->builder, LLVMConstNull(slt), self_ptr);
             }
             if (wky_cg_pass_by_ptr(cg, target_fn->params[0].type, target_fn->params[0].mode))
                 cargs[ci++] = self_ptr;

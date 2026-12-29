@@ -440,7 +440,7 @@ uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                     return MIR_NO_LOCAL;
                 }
                 const MirFunc *cfn = mir_find_func(ctx->mod, ls->lambda_call_fn);
-                uint32_t p_off = ls->field_count > 0 ? 1u : 0u;
+                uint32_t p_off = (ls->field_count > 0 || ls->lambda_kind == 2) ? 1u : 0u;
                 int sig_ok = cfn && cfn->param_count == expected_ty->cb_param_count + p_off &&
                              mir_types_equal(cfn->ret_type, expected_ty->cb_ret);
                 for (uint32_t pi = 0; sig_ok && pi < expected_ty->cb_param_count; ++pi) {
@@ -467,11 +467,14 @@ uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             const MirStruct *ls = mir_find_struct(ctx->mod, expected_ty->name);
             if (ls && ls->is_lambda && ls->field_count == 0) {
                 const MirFunc *cfn = ls->lambda_call_fn ? mir_find_func(ctx->mod, ls->lambda_call_fn) : NULL;
-                int sig_ok = cfn && cfn->param_count == actual->cb_param_count &&
+                uint32_t p_off = (ls->lambda_kind == 2 || (cfn && cfn->param_count == actual->cb_param_count + 1u &&
+                                  cfn->params[0].type && cfn->params[0].type->kind == MIR_TY_STRUCT &&
+                                  cfn->params[0].type->name && !strcmp(cfn->params[0].type->name, ls->name))) ? 1u : 0u;
+                int sig_ok = cfn && cfn->param_count == actual->cb_param_count + p_off &&
                              mir_types_equal(cfn->ret_type, actual->cb_ret);
-                for (uint32_t pi = 0; sig_ok && pi < cfn->param_count; ++pi) {
-                    if (!mir_types_equal(cfn->params[pi].type, actual->cb_params[pi].type) ||
-                        cfn->params[pi].mode != actual->cb_params[pi].mode)
+                for (uint32_t pi = 0; sig_ok && pi < actual->cb_param_count; ++pi) {
+                    if (!mir_types_equal(cfn->params[pi + p_off].type, actual->cb_params[pi].type) ||
+                        cfn->params[pi + p_off].mode != actual->cb_params[pi].mode)
                         sig_ok = 0;
                 }
                 const char *fn_nm = NULL;
@@ -482,7 +485,8 @@ uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                         break;
                     }
                 }
-                if (!sig_ok || (fn_nm && strcmp(fn_nm, cfn->name) != 0)) {
+                if (!sig_ok || !ls->lambda_cb_fn ||
+                    (fn_nm && strcmp(fn_nm, ls->lambda_cb_fn) != 0)) {
                     mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
                                            "function does not match lambda bound wrapper");
                     return MIR_NO_LOCAL;

@@ -489,7 +489,8 @@ ASTNode *parser_try_rewrite_lambda_call(Parser *p, ASTNode *callee, ASTNode *arg
         fn_ref->line = line;
         fn_ref->data.var_ref.name = (char *)target_fn;
         call->data.call.callee = fn_ref;
-        if (self_mode >= 0 || sd->data.struct_decl.fields != NULL) {
+        if (self_mode >= 0 || sd->data.struct_decl.fields != NULL ||
+            sd->data.struct_decl.lambda_kind == 2) {
             int lkind = sd->data.struct_decl.lambda_kind;
             callee->arg_mode = (self_mode >= 0) ? self_mode : ((lkind == 2) ? 3 : ((lkind == 1) ? 2 : 0));
             callee->next = args;
@@ -891,9 +892,10 @@ ASTNode *parser_lambda(Parser *p) {
         p->struct_name_count++;
     }
 
-    /* Build `$$lambda_N__call` function declaration. */
+    /* Build `$$lambda_N__call` function declaration. Always include `__self`
+     * when capturing OR `once`, so calling a 0-capture `once` lambda moves it. */
     ASTNode *call_args = args_head;
-    if (cap_count > 0) {
+    if (cap_count > 0 || is_once) {
         ASTNode *self_arg = arena_alloc(p->arena, sizeof(*self_arg));
         self_arg->type = NODE_VAR_DECL;
         self_arg->line = start.line;
@@ -991,7 +993,8 @@ int parser_lambda_infer_from_bound(Parser *p, ASTNode *function, Type *actual,
         if (!sig) return 0;
         ret_ty = sig->ret;
         ASTNode *a = sig->parameters;
-        if (sd->data.struct_decl.fields != NULL && a) a = a->next; /* skip __self */
+        if ((sd->data.struct_decl.fields != NULL || sd->data.struct_decl.lambda_kind == 2) && a)
+            a = a->next; /* skip __self */
         for (; a && pc < 16; a = a->next) params[pc++] = a->data_type;
     } else if (actual->kind == TYPE_CALLBACK && actual->name) {
         ret_ty = actual->inner;
@@ -1049,7 +1052,8 @@ int parser_lambda_satisfies_bound(Parser *p, Type *actual, TypeRequirement *requ
             eff_mask = sig->declaration->data.func.effect_mask;
         }
         ASTNode *a = sig->parameters;
-        if (sd->data.struct_decl.fields != NULL && a) a = a->next; /* skip __self */
+        if ((sd->data.struct_decl.fields != NULL || sd->data.struct_decl.lambda_kind == 2) && a)
+            a = a->next; /* skip __self */
         for (; a && pc < 16; a = a->next) {
             params[pc] = a->data_type;
             int m = a->data.var_decl.access_mode;
@@ -1094,7 +1098,8 @@ int parser_lambda_satisfies_bound(Parser *p, Type *actual, TypeRequirement *requ
     return 1;
 }
 
-ASTNode *parser_make_fn_lambda_wrapper(Parser *p, const char *fn_name, int req_kind, int line) {
+ASTNode *parser_make_fn_lambda_wrapper(Parser *p, const char *fn_name, int req_kind,
+                                       int has_eff, unsigned eff_mask, int line) {
     ParserSignature *sig = find_fn_sig(p, fn_name);
     if (!sig) {
         parser_report_error_code(p, STILL_E_SCOPE,
@@ -1119,15 +1124,22 @@ ASTNode *parser_make_fn_lambda_wrapper(Parser *p, const char *fn_name, int req_k
     sdecl->is_pub = 1;
     sdecl->data.struct_decl.name = sname;
     sdecl->data.struct_decl.is_lambda = 1;
-    sdecl->data.struct_decl.lambda_kind = req_kind;
+    sdecl->data.struct_decl.lambda_kind = 0; /* orig fn_name takes no __self while building wrapper */
     sdecl->data.struct_decl.lambda_has_mut_borrow = 0;
     sdecl->data.struct_decl.is_view = 0;
     sdecl->data.struct_decl.is_unique = (req_kind > 0);
     sdecl->data.struct_decl.lambda_call_fn = (char *)fn_name;
     sdecl->data.struct_decl.lambda_box_call = bcname;
     sdecl->data.struct_decl.lambda_box_drop = bdname;
-    sdecl->data.struct_decl.lambda_cb_fn = (req_kind == 0) ? (char *)fn_name : NULL;
+    sdecl->data.struct_decl.lambda_cb_fn = (char *)fn_name;
     sdecl->data.struct_decl.is_complete = 1;
+
+    if (req_kind == 2 || has_eff) {
+        const char *wrap = parser_make_lambda_bound_wrapper(p, sdecl, req_kind, has_eff, eff_mask);
+        if (!wrap) return NULL;
+        sdecl->data.struct_decl.lambda_call_fn = (char *)wrap;
+    }
+    sdecl->data.struct_decl.lambda_kind = req_kind;
 
     if (PARSER_STRUCTS(p)) {
         p->struct_names[p->struct_name_count] = sname;
@@ -1144,8 +1156,8 @@ const char *parser_make_lambda_bound_wrapper(Parser *p, ASTNode *lsd, int req_ki
     const char *orig_name = lsd->data.struct_decl.lambda_call_fn;
     ParserSignature *sig = find_fn_sig(p, orig_name);
     if (!sig) return orig_name;
-    int has_env = (lsd->data.struct_decl.fields != NULL);
     int actual_kind = lsd->data.struct_decl.lambda_kind;
+    int has_self = (lsd->data.struct_decl.fields != NULL || actual_kind == 2);
     static int s_bw_id = 0;
     char wbuf[128];
     snprintf(wbuf, sizeof(wbuf), "%s__bw_%d", lsd->data.struct_decl.name, ++s_bw_id);
@@ -1163,9 +1175,9 @@ const char *parser_make_lambda_bound_wrapper(Parser *p, ASTNode *lsd, int req_ki
     self_p->data.var_decl.access_mode = (req_kind == 2) ? 3 : ((req_kind == 1) ? 2 : 0);
 
     ASTNode *params_head = self_p, **params_tail = &self_p->next;
-    ASTNode *src_a = has_env && sig->parameters ? sig->parameters->next : sig->parameters;
+    ASTNode *src_a = has_self && sig->parameters ? sig->parameters->next : sig->parameters;
     ASTNode *cargs_head = NULL, **cargs_tail = &cargs_head;
-    if (has_env) {
+    if (has_self) {
         ASTNode *sa = arena_alloc(p->arena, sizeof(*sa));
         sa->type = NODE_VAR_REF;
         sa->line = lsd->line;

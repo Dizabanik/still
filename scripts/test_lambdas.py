@@ -1081,6 +1081,165 @@ pub fn i32 main() {
         )
 
         # ------------------------------------------------------------------
+        # Standalone 0-capture `once` lambdas & generic `once` return values
+        # ------------------------------------------------------------------
+        fail(
+            "zero_cap_once_called_twice",
+            """
+pub fn i32 main() {
+    auto f = []() once -> i32 { return 1; };
+    i32 a = f();
+    i32 b = f();
+    return a + b;
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "zero_cap_once_void_called_twice",
+            """
+pub fn i32 main() {
+    auto f = []() once { println("hi"); };
+    f();
+    f();
+    return 0;
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "zero_cap_once_with_param_and_mutable_twice",
+            """
+pub fn i32 main() {
+    auto f = [](i32 x) mutable once -> i32 { return x + 1; };
+    return f(1) + f(2);
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "zero_cap_once_branch_then_call",
+            """
+pub fn i32 main() {
+    auto f = []() once -> i32 { return 1; };
+    bool c = true;
+    if (c) { i32 _ = f(); }
+    return f();
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "zero_cap_once_in_loop",
+            """
+pub fn i32 main() {
+    auto f = []() once -> i32 { return 1; };
+    i32 s = 0;
+    for (i in 0..2) { s += f(); }
+    return s;
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "zero_cap_once_box_called_twice",
+            """
+pub fn i32 main() {
+    box_lambda<i32(i32)> once b = [](i32 x) once -> i32 { return x * 3; };
+    return b(7) + b(8);
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "zero_cap_once_to_read_box_reject",
+            """
+pub fn i32 main() {
+    box_lambda<i32()> b = []() once -> i32 { return 1; };
+    return b();
+}
+""",
+            needle="weaker",
+        )
+
+        fail(
+            "zero_cap_once_returned_from_id_twice",
+            """
+fn<F> F id(take F f) where F: lambda<i32()> once { return f; }
+pub fn i32 main() {
+    auto f = []() once -> i32 { return 1; };
+    auto g = id(take f);
+    return g() + g();
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "named_fn_once_returned_from_id_twice",
+            """
+fn<F> F id(take F f) where F: lambda<i32()> once { return f; }
+fn i32 one() { return 1; }
+pub fn i32 main() {
+    auto g = id(one);
+    return g() + g();
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "named_fn_once_returned_from_id_effects_reject",
+            """
+fn<F> F id(take F f) where F: @effects(none) lambda<i32()> once { return f; }
+fn i32 one() { println("called"); return 5; }
+pub fn i32 main() {
+    auto g = id(one);
+    println("{g()}");
+    return 0;
+}
+""",
+            needles=["@effects(none)", "stdout"],
+        )
+
+        ok(
+            "zero_cap_once_and_generic_return_positive_controls",
+            """
+struct BigOnce { [10]i64 xs; }
+fn<F> F id_once(take F f) where F: @effects(none) lambda<i32()> once { return f; }
+fn i32 five() { return 5; }
+pub fn i32 main() {
+    auto f1 = []() once -> i32 { return 42; };
+    i32 r1 = f1();
+    auto unused = []() once -> i32 { return 99; };
+    auto f2 = [](i32 x) once -> i32 { return x + 1; };
+    i32 r2 = f2(41);
+    auto f3 = []() once -> i32 { return 9; };
+    bool c = false;
+    i32 r3 = 0;
+    if (c) { r3 = f3(); } else { r3 = f3(); }
+    box_lambda<i32(i32)> once b = [](i32 x) once -> i32 { return x * 3; };
+    i32 r4 = b(7);
+    box_lambda<BigOnce(i64)> once bs = [](i64 v) once -> BigOnce {
+        return BigOnce { xs: {v, 2, 3, 4, 5, 6, 7, 8, 9, 10} };
+    };
+    BigOnce big = bs(99);
+    auto g = id_once(five);
+    i32 r5 = g();
+    println("{r1} {r2} {r3} {r4} {big.xs[0]} {big.xs[9]} {r5}");
+    return 0;
+}
+""",
+            expect_stdout="42 42 9 21 99 10 5\n",
+        )
+
+        # ------------------------------------------------------------------
         # Parsing non-interference
         # ------------------------------------------------------------------
         ok(

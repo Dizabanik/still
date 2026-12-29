@@ -257,6 +257,7 @@ int parser_lambda_infer_from_bound(Parser *p, ASTNode *function, Type *actual,
 int parser_lambda_check_capture_mut(Parser *p, ASTNode *target);
 const char *parser_make_lambda_bound_wrapper(Parser *p, ASTNode *lsd, int req_kind,
                                              int has_eff, unsigned eff_mask);
-ASTNode *parser_make_fn_lambda_wrapper(Parser *p, const char *fn_name, int req_kind, int line);
+ASTNode *parser_make_fn_lambda_wrapper(Parser *p, const char *fn_name, int req_kind,
+                                       int has_eff, unsigned eff_mask, int line);
 
 #endif
