@@ -229,6 +229,8 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			tok_prec = 2;
 		if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ || p->cur.type == TOK_DOTDOTPLUS)
 			tok_prec = 3;
+		if (p->cur.type == TOK_PIPE_GT)
+			tok_prec = 2;
 		if (p->cur.type == TOK_PIPE)
 			tok_prec = 4; // bitwise: | < ^ < & < compare (C convention)
 		if (p->cur.type == TOK_CARET)
@@ -336,6 +338,118 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 			rhs = NULL;
 		} else {
 			rhs = parser_binop_rhs(p, tok_prec + 1, parser_unary(p));
+		}
+		if (op == TOK_PIPE_GT) {
+			ASTNode *call = NULL;
+			if (rhs && rhs->type == NODE_CALL) {
+				call = rhs;
+				lhs->next = call->data.call.args;
+				call->data.call.args = lhs;
+			} else {
+				call = arena_alloc(p->arena, sizeof(*call));
+				call->type = NODE_CALL;
+				call->line = operator_line;
+				call->column = operator_column;
+				call->span_length = operator_length;
+				call->data.call.callee = rhs;
+				lhs->next = NULL;
+				call->data.call.args = lhs;
+			}
+			const char *cname = (call->data.call.callee && call->data.call.callee->type == NODE_VAR_REF)
+			                        ? call->data.call.callee->data.var_ref.name : NULL;
+			int is_pipe_comb = cname && (!strcmp(cname, "map") || !strcmp(cname, "keep") ||
+			                             !strcmp(cname, "fold") || !strcmp(cname, "scan") ||
+			                             !strcmp(cname, "zip") || !strcmp(cname, "all") ||
+			                             !strcmp(cname, "any"));
+			if (is_pipe_comb) {
+				for (ASTNode *a = call->data.call.args; a; a = a->next) {
+					if (a->type == NODE_LAMBDA && a->data.lambda.call_fn_name) {
+						for (int pi = 0; pi < p->pending_lambda_count; ++pi) {
+							ASTNode *pd = p->pending_lambda_decls[pi];
+							if (pd && pd->type == NODE_FUNC_DECL && pd->data.func.name &&
+							    !strcmp(pd->data.func.name, a->data.lambda.call_fn_name)) {
+								pd->data.func.is_pipeline_fused = 1;
+							}
+						}
+					}
+				}
+				if (!strcmp(cname, "all") || !strcmp(cname, "any")) {
+					call->data_type = parser_bool_result_type(p);
+				} else if (!strcmp(cname, "keep")) {
+					call->data_type = parser_deduce_node_type(p, lhs);
+				} else if (!strcmp(cname, "fold") && call->data.call.args && call->data.call.args->next) {
+					call->data_type = parser_deduce_node_type(p, call->data.call.args->next);
+				} else if (!strcmp(cname, "map") && call->data.call.args && call->data.call.args->next &&
+				           call->data.call.args->next->type == NODE_LAMBDA) {
+					Type *rt = call->data.call.args->next->data.lambda.ret_type;
+					if (rt) {
+						Type *sl = arena_alloc(p->arena, sizeof(*sl));
+						sl->kind = TYPE_SLICE;
+						sl->inner = rt;
+						call->data_type = sl;
+					}
+				} else if (!strcmp(cname, "scan") && call->data.call.args &&
+				           call->data.call.args->next && call->data.call.args->next->next &&
+				           call->data.call.args->next->next->next) {
+					call->data_type = parser_deduce_node_type(p, call->data.call.args->next->next->next);
+				}
+				if ((!strcmp(cname, "fold") || !strcmp(cname, "scan")) &&
+				    p->cur.type == TOK_IDENTIFIER && !strcmp(p->cur.text, "invariant")) {
+					parser_advance(p);
+					parser_consume(p, TOK_LPAREN, "Expected '(' after pipeline 'invariant'");
+					char *acc_nm = p->cur.text;
+					parser_consume(p, TOK_IDENTIFIER, "Expected accumulator name in pipeline invariant");
+					parser_consume(p, TOK_COMMA, "Expected ',' in pipeline invariant");
+					char *seen_nm = p->cur.text;
+					parser_consume(p, TOK_IDENTIFIER, "Expected ghost prefix 'seen' name in pipeline invariant");
+					parser_consume(p, TOK_RPAREN, "Expected ')' after pipeline invariant binders");
+					parser_consume(p, TOK_FAT_ARROW, "Expected '=>' after pipeline invariant binders");
+					size_t cap = 128, len = 0;
+					char *buf = malloc(cap);
+					int pd = 0, bd = 0, cnt = 0;
+					TokenType prev_ty = TOK_EOF;
+					if (buf) buf[0] = '\0';
+					while (buf && !p->had_error && p->cur.type != TOK_EOF) {
+						if (pd == 0 && bd == 0 &&
+						    (p->cur.type == TOK_SEMICOLON || p->cur.type == TOK_RBRACE ||
+						     p->cur.type == TOK_PIPE_GT || p->cur.type == TOK_COMMA ||
+						     p->cur.type == TOK_RPAREN))
+							break;
+						const char *tx = p->cur.text ? p->cur.text : "";
+						size_t tl = strlen(tx);
+						int sp = (cnt > 0 && prev_ty != TOK_DOT && prev_ty != TOK_LPAREN &&
+						          prev_ty != TOK_LBRACKET && p->cur.type != TOK_DOT &&
+						          p->cur.type != TOK_RPAREN && p->cur.type != TOK_LBRACKET &&
+						          p->cur.type != TOK_RBRACKET && p->cur.type != TOK_COMMA);
+						while (len + (size_t)sp + tl + 1 >= cap) {
+							cap *= 2;
+							char *g = realloc(buf, cap);
+							if (!g) { free(buf); buf = NULL; break; }
+							buf = g;
+						}
+						if (!buf) break;
+						if (sp) buf[len++] = ' ';
+						memcpy(buf + len, tx, tl);
+						len += tl;
+						buf[len] = '\0';
+						if (p->cur.type == TOK_LPAREN) pd++;
+						else if (p->cur.type == TOK_RPAREN && pd > 0) pd--;
+						else if (p->cur.type == TOK_LBRACKET) bd++;
+						else if (p->cur.type == TOK_RBRACKET && bd > 0) bd--;
+						prev_ty = p->cur.type;
+						cnt++;
+						parser_advance(p);
+					}
+					if (buf) {
+						call->data.call.pipe_inv_acc = arena_strdup(p->arena, acc_nm);
+						call->data.call.pipe_inv_seen = arena_strdup(p->arena, seen_nm);
+						call->data.call.pipe_inv_expr = arena_strdup(p->arena, buf);
+						free(buf);
+					}
+				}
+			}
+			lhs = call;
+			continue;
 		}
 		if (op == TOK_DOTDOT || op == TOK_DOTDOTEQ || op == TOK_DOTDOTPLUS) {
 			ASTNode *rnode = arena_alloc(p->arena, sizeof(ASTNode));

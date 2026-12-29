@@ -360,6 +360,8 @@ struct ASTNode {
 			int is_spec_fn;
 			int is_proof_fn;
 			int is_math_fn;
+			int is_pipeline_fused;
+			const char *induction_param;
 			int has_lemma_version;
 			unsigned lemma_ver_major, lemma_ver_minor, lemma_ver_patch;
 			int is_contract_v2;
@@ -509,6 +511,9 @@ struct ASTNode {
             ASTNode *interface_method;
             ASTNode **interface_methods;
             int interface_method_count;
+			const char *pipe_inv_acc;
+			const char *pipe_inv_seen;
+			const char *pipe_inv_expr;
 		} call;
 		struct {
 			ASTNode *body;

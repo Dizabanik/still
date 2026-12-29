@@ -113,6 +113,7 @@ typedef enum {
 	TOK_REQ,	 // <= and >=
 	TOK_AMP,	 // & (address-of / bitwise and)
 	TOK_PIPE,	 // |
+	TOK_PIPE_GT, // |> (pipeline)
 	TOK_CARET,	 // ^
 	TOK_TILDE,	 // ~ (bitwise not)
 	TOK_SHL,	 // <<

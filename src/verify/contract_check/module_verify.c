@@ -176,6 +176,21 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
 
     for (uint32_t fi = 0; fi < cg.nf; ++fi) {
         MirFunc *fn = cg.fns[fi];
+        if (fn->assurance.induction_param) {
+            WkyContractDiag idiag = {0};
+            WkyContractStatus ist = verify_induction_proof(arena, mod, fn, &idiag, err_buf, err_cap);
+            if (ist != WKY_CONTRACT_OK) {
+                record_func_contract_failure(fn, diag_out);
+                if (diag_out) *diag_out = idiag;
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                stats.elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                                   (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+                if (stats_out) *stats_out = stats;
+                return ist;
+            }
+            stats.funcs_checked++;
+            continue;
+        }
         int eff_no_abort = cg.eff_no_abort[fi];
         int eff_total = cg.eff_total[fi];
         int in_rec = (cg.self_loop[fi] || cg.scc_size[cg.scc_id[fi]] > 1);

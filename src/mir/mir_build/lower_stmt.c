@@ -661,6 +661,25 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         break;
     }
     case NODE_RETURN: {
+        if (ctx->has_inline_ret) {
+            if (n->data.ret_stmt.expr) {
+                MirType *rt = ctx->inline_ret_local < ctx->fn->local_count
+                                  ? ctx->fn->locals[ctx->inline_ret_local].type : NULL;
+                uint32_t v = lower_expr_as(ctx, n->data.ret_stmt.expr, rt);
+                if (v != MIR_NO_LOCAL && ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE) {
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                        .has_dst_path = 1, .dst_path = mir_path_local(ctx->inline_ret_local),
+                        .has_src_path = 1, .src_path = mir_path_local(v), .has_dst_overwrite = 1
+                    });
+                }
+            }
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                    .kind = MIR_TERM_BR, .line = line, .target = ctx->inline_ret_bb
+                };
+            break;
+        }
         int is_err_ret = 0;
         if (n->data.ret_stmt.expr && n->data.ret_stmt.expr->type == NODE_CALL &&
             n->data.ret_stmt.expr->data.call.callee &&

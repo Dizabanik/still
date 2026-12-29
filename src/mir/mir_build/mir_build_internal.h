@@ -127,6 +127,9 @@ typedef struct {
     uint32_t loop_scope_depth;
     uint32_t scope_depth;
     int has_loop;
+    int has_inline_ret;
+    uint32_t inline_ret_local;
+    uint32_t inline_ret_bb;
     int in_unsafe;
     int in_unchecked;
     int in_errdefer;
@@ -195,6 +198,8 @@ uint32_t lower_from_end_index(BuildCtx *ctx, const MirPath *base, ASTNode *objec
 uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty);
 void lower_index_assignment(BuildCtx *ctx, ASTNode *target, ASTNode *rhs, uint32_t line);
 uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int want_value);
+int pipeline_try_lower_call(BuildCtx *ctx, ASTNode *n, MirType *expected_ty,
+                            uint32_t line, uint32_t *out_local);
 uint32_t lower_orbit(BuildCtx *ctx, LocalBind *binding, uint32_t line);
 int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path);
 void lower_scoped_stmt(BuildCtx *ctx, ASTNode *stmt);

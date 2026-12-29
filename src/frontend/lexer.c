@@ -248,6 +248,10 @@ static Token lexer_next_inner(Lexer *l) {
 				advance(l);
 				return make_token(l, TOK_OR_EQ, "|=");
 			}
+			if (peek(l) == '>') {
+				advance(l);
+				return make_token(l, TOK_PIPE_GT, "|>");
+			}
 			return make_token(l, TOK_PIPE, "|");
 		}
 		if (c == '^') {

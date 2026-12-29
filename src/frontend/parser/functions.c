@@ -268,6 +268,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	const char *attr_ens_ok = NULL, *attr_ens_err = NULL;
 	const char *attr_inv = NULL, *attr_dec = NULL, *attr_umod = NULL;
 	const char *attr_lsize = NULL, *attr_proof_shard = NULL;
+	const char *attr_induction_param = NULL;
 	int attr_secret = 0, attr_lemma = 0, attr_fuel = 0, attr_contract_v2 = 0;
 	int attr_has_lver = 0;
 	unsigned attr_lver_maj = 0, attr_lver_min = 0, attr_lver_pat = 0;
@@ -401,6 +402,21 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(p->cur.text,"logical_size")) {
 			parser_advance(p);
 			attr_lsize = parser_capture_attr_expr(p);
+			continue;
+		} else if (!strcmp(p->cur.text,"induction")) {
+			parser_advance(p);
+			char *raw = parser_capture_attr_expr(p);
+			while (raw && (*raw == ' ' || *raw == '\t')) raw++;
+			size_t rl = raw ? strlen(raw) : 0;
+			while (rl > 0 && (raw[rl - 1] == ' ' || raw[rl - 1] == '\t')) rl--;
+			if (!raw || rl == 0) {
+				parser_report_error_code(p, STILL_E_TYPE, "@induction requires a parameter name");
+				return;
+			}
+			char *nm = arena_alloc(p->arena, rl + 1);
+			memcpy(nm, raw, rl);
+			nm[rl] = '\0';
+			attr_induction_param = nm;
 			continue;
 		} else if (!strcmp(p->cur.text,"proof_shard")) {
 			parser_advance(p);
@@ -958,6 +974,7 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 	fn_node->data.func.is_spec_fn = is_spec_fn;
 	fn_node->data.func.is_proof_fn = is_proof_fn;
 	fn_node->data.func.is_math_fn = is_math_fn;
+	fn_node->data.func.induction_param = attr_induction_param;
 	fn_node->data.func.has_lemma_version = attr_has_lver;
 	fn_node->data.func.lemma_ver_major = attr_lver_maj;
 	fn_node->data.func.lemma_ver_minor = attr_lver_min;

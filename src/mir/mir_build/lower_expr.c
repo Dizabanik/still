@@ -2036,6 +2036,8 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         ASTNode *callee = n->data.call.callee;
         uint32_t torch_call = MIR_NO_LOCAL;
         if (torch_try_lower_call(ctx, n, expected_ty, line, &torch_call)) return torch_call;
+        uint32_t pipe_call = MIR_NO_LOCAL;
+        if (pipeline_try_lower_call(ctx, n, expected_ty, line, &pipe_call)) return pipe_call;
         /* Check qualified `stdc.*` and `std.*` member-chain calls first! */
         char qual[256] = "";
         const MirFunc *resolved_builtin_fn = NULL;

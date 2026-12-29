@@ -58,6 +58,16 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	en_t->kind = TYPE_ENUM;
 	en_t->name = name;
 
+	/* Forward-register enum name so recursive payloads like `owner<IntList>` resolve as TYPE_ENUM. */
+	int en_slot = -1;
+	if (PARSER_GROW(p, enums, p->enum_count + 1)) {
+		en_slot = p->enum_count++;
+		p->enums[en_slot].name = name;
+		p->enums[en_slot].variants = NULL;
+		p->enums[en_slot].variant_count = 0;
+		p->enums[en_slot].node = NULL;
+	}
+
 	while (!p->had_error && p->cur.type != TOK_RBRACE && p->cur.type != TOK_EOF) {
 		int is_from = 0;
 		int attr_list = 0;
@@ -216,12 +226,10 @@ void parser_enum(Parser *p, ASTNode ***tail) {
 	en->data.enum_decl.variants = variants_head;
 	en->data.enum_decl.variant_count = variant_count;
 
-	if (PARSER_GROW(p, enums, p->enum_count + 1)) {
-		p->enums[p->enum_count].name = name;
-		p->enums[p->enum_count].variants = variants_head;
-		p->enums[p->enum_count].variant_count = variant_count;
-		p->enums[p->enum_count].node = en;
-		p->enum_count++;
+	if (en_slot >= 0) {
+		p->enums[en_slot].variants = variants_head;
+		p->enums[en_slot].variant_count = variant_count;
+		p->enums[en_slot].node = en;
 	}
 
 	**outer_tail = en;

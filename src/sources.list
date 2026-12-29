@@ -52,6 +52,7 @@ src/mir/mir_build/globals_and_funcs.c
 src/mir/mir_build/lower_expr.c
 src/mir/mir_build/lower_stmt.c
 src/mir/mir_build/match_and_index.c
+src/mir/mir_build/pipeline_lower.c
 src/mir/mir_build/scopes_and_locals.c
 src/mir/mir_build/simd_build.c
 src/mir/mir_build/slice_iteration.c
@@ -87,6 +88,7 @@ src/verify/concurrency_check/lockfree_and_waitfree.c
 src/verify/concurrency_check/sharded_verify.c
 src/verify/contract_check/cache_io_and_subst.c
 src/verify/contract_check/coverage_and_loops.c
+src/verify/contract_check/induction_verify.c
 src/verify/contract_check/interproc_infer.c
 src/verify/contract_check/loop_contracts_and_cache.c
 src/verify/contract_check/module_verify.c

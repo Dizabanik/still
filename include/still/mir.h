@@ -316,6 +316,8 @@ typedef struct MirAssurance {
     int is_spec_fn;
     int is_proof_fn;
     int is_math_fn;
+    int is_pipeline_fused;
+    const char *induction_param;
     int has_lemma_version;
     uint32_t lemma_ver_major;
     uint32_t lemma_ver_minor;

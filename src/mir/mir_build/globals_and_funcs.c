@@ -319,6 +319,9 @@ static OverloadEntry *register_function_signature(BuildMod *bm, ASTNode *node) {
     fn->assurance.is_spec_fn = node->data.func.is_spec_fn;
     fn->assurance.is_proof_fn = node->data.func.is_proof_fn;
     fn->assurance.is_math_fn = node->data.func.is_math_fn;
+    fn->assurance.is_pipeline_fused = node->data.func.is_pipeline_fused;
+    fn->assurance.induction_param = node->data.func.induction_param
+        ? arena_strdup(arena, node->data.func.induction_param) : NULL;
     fn->assurance.has_lemma_version = node->data.func.has_lemma_version;
     fn->assurance.lemma_ver_major = node->data.func.lemma_ver_major;
     fn->assurance.lemma_ver_minor = node->data.func.lemma_ver_minor;
@@ -803,6 +806,7 @@ MirModule *mir_build_from_ast(Arena *arena, const char *module_name,
             oe->next = bm.overloads;
             bm.overloads = oe;
         } else if (n->type == NODE_FUNC_DECL && !n->data.func.type_param_count &&
+                   !n->data.func.is_pipeline_fused &&
                    (n->data.func.body || n->data.func.spec_body_expr)) {
             OverloadEntry *oe = register_function_signature(&bm, n);
             if (oe && n->data.func.body) {
