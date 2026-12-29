@@ -463,6 +463,36 @@ uint32_t lower_expr_as(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                 });
                 r = bdst;
             }
+        } else if (expected_ty->kind == MIR_TY_STRUCT && actual && actual->kind == MIR_TY_CALLBACK) {
+            const MirStruct *ls = mir_find_struct(ctx->mod, expected_ty->name);
+            if (ls && ls->is_lambda && ls->field_count == 0) {
+                const MirFunc *cfn = ls->lambda_call_fn ? mir_find_func(ctx->mod, ls->lambda_call_fn) : NULL;
+                int sig_ok = cfn && cfn->param_count == actual->cb_param_count &&
+                             mir_types_equal(cfn->ret_type, actual->cb_ret);
+                for (uint32_t pi = 0; sig_ok && pi < cfn->param_count; ++pi) {
+                    if (!mir_types_equal(cfn->params[pi].type, actual->cb_params[pi].type) ||
+                        cfn->params[pi].mode != actual->cb_params[pi].mode)
+                        sig_ok = 0;
+                }
+                const char *fn_nm = NULL;
+                const MirBlock *bb = &ctx->fn->blocks[ctx->cur_bb];
+                for (uint32_t ii = bb->inst_count; ii > 0; --ii) {
+                    if (bb->insts[ii - 1].dst_local == r && bb->insts[ii - 1].op == MIR_OP_FUNC_ADDR) {
+                        fn_nm = bb->insts[ii - 1].callee_name;
+                        break;
+                    }
+                }
+                if (!sig_ok || (fn_nm && strcmp(fn_nm, cfn->name) != 0)) {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, lline, ctx->fn->name,
+                                           "function does not match lambda bound wrapper");
+                    return MIR_NO_LOCAL;
+                }
+                uint32_t ldst = new_temp(ctx, expected_ty, lline);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CONST_NULL, .line = lline, .dst_local = ldst, .is_static_origin = 1
+                });
+                r = ldst;
+            }
         } else if (expected_ty->kind == MIR_TY_BOX_LAMBDA && actual && actual->kind == MIR_TY_CALLBACK) {
             /* Plain named function value -> zero-alloc box_lambda. */
             const char *fn_nm = NULL;

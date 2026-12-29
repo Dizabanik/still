@@ -94,7 +94,7 @@ def expect_pass(still, td, name, src, extra_args=None, run_bin=False, expect_std
             )
 
 
-def expect_fail(still, td, name, src, extra_args=None, needle=None, env=None):
+def expect_fail(still, td, name, src, extra_args=None, needle=None, needles=None, env=None):
     path = write_src(td, f"{name}.wky", src)
     args = [still] + (extra_args or []) + [path]
     r = run_cmd(args, env=env)
@@ -108,6 +108,11 @@ def expect_fail(still, td, name, src, extra_args=None, needle=None, env=None):
         raise AssertionError(
             f"[{name}] failed as expected, but missing {needle!r}\nOUTPUT:\n{out}"
         )
+    for nd in (needles or ()):
+        if nd.lower() not in out.lower():
+            raise AssertionError(
+                f"[{name}] failed as expected, but missing {nd!r}\nOUTPUT:\n{out}"
+            )
 
 
 def run_tests(still):
@@ -123,10 +128,10 @@ def run_tests(still):
             except AssertionError as e:
                 failures.append(str(e))
 
-        def fail(name, src, extra_args=None, needle=None, env=None):
+        def fail(name, src, extra_args=None, needle=None, needles=None, env=None):
             nonlocal passed
             try:
-                expect_fail(still, td, name, src, extra_args=extra_args, needle=needle, env=env)
+                expect_fail(still, td, name, src, extra_args=extra_args, needle=needle, needles=needles, env=env)
                 passed += 1
             except AssertionError as e:
                 failures.append(str(e))
@@ -879,6 +884,200 @@ pub fn i32 main() {
 }
 """,
             expect_stdout="11 1 22 2\n",
+        )
+
+        # ------------------------------------------------------------------
+        # Named functions & 0-capture lambdas enforcing `once` & `@effects`
+        # ------------------------------------------------------------------
+        fail(
+            "named_fn_reject_once_and_inferred_effects",
+            """
+fn<F> i32 run(take F job)
+    where F: @effects(none) lambda<i32()> once
+{
+    i32 a = job();
+    return a + job();
+}
+fn i32 one() { println("called"); return 1; }
+pub fn i32 main() { println("{run(one)}"); return 0; }
+""",
+            needles=["@effects(none)", "stdout", "moved"],
+        )
+
+        fail(
+            "named_fn_reject_once_only_pure",
+            """
+fn<F> i32 run(take F job) where F: lambda<i32()> once {
+    i32 a = job();
+    return a + job();
+}
+fn i32 one() { return 1; }
+pub fn i32 main() { println("{run(one)}"); return 0; }
+""",
+            needle="moved",
+        )
+
+        fail(
+            "named_fn_reject_inferred_effects_read_and_mut",
+            """
+fn<F> i32 run(F job) where F: @effects(none) lambda<i32()> {
+    return job() + job();
+}
+fn i32 one() { println("called"); return 1; }
+pub fn i32 main() { println("{run(one)}"); return 0; }
+""",
+            needles=["@effects(none)", "stdout"],
+        )
+
+        fail(
+            "named_fn_reject_inferred_effects_unused_param",
+            """
+fn<F> i32 run(take F job) where F: @effects(none) lambda<i32()> once {
+    return 42;
+}
+fn i32 one() { println("called"); return 1; }
+pub fn i32 main() { println("{run(one)}"); return 0; }
+""",
+            needles=["@effects(none)", "stdout"],
+        )
+
+        fail(
+            "named_fn_reject_indirect_inferred_effects",
+            """
+fn void noisy() { println("hi"); }
+fn i32 one() { noisy(); return 1; }
+fn<F> i32 run(take F job) where F: @effects(none) lambda<i32()> once {
+    return job();
+}
+pub fn i32 main() { println("{run(one)}"); return 0; }
+""",
+            needles=["@effects(none)", "stdout"],
+        )
+
+        fail(
+            "named_fn_reject_once_forwarded_twice",
+            """
+fn<G> i32 inner(take G g) where G: lambda<i32()> once {
+    i32 a = g();
+    return a + g();
+}
+fn<F> i32 outer(take F job) where F: @effects(none) lambda<i32()> once {
+    return inner(take job);
+}
+fn i32 one() { return 1; }
+pub fn i32 main() { println("{outer(one)}"); return 0; }
+""",
+            needle="moved",
+        )
+
+        fail(
+            "zero_cap_lambda_reject_once_forwarded_twice",
+            """
+fn<G> i32 inner(take G g) where G: lambda<i32()> once {
+    i32 a = g();
+    return a + g();
+}
+fn<F> i32 outer(take F job) where F: lambda<i32()> once {
+    return inner(take job);
+}
+pub fn i32 main() {
+    auto f = []() -> i32 { return 1; };
+    println("{outer(take f)}");
+    return 0;
+}
+""",
+            needle="moved",
+        )
+
+        fail(
+            "named_fn_reject_once_in_loop_and_branch",
+            """
+fn<F> i32 run(bool c, take F job) where F: lambda<i32()> once {
+    if (c) { i32 _ = job(); }
+    return job();
+}
+fn i32 one() { return 1; }
+pub fn i32 main() { println("{run(true, one)}"); return 0; }
+""",
+            needle="moved",
+        )
+
+        fail(
+            "named_fn_reject_once_labeled_arg",
+            """
+fn<F> i32 run(take F job) where F: lambda<i32()> once {
+    i32 a = job();
+    return a + job();
+}
+fn i32 one() { return 1; }
+pub fn i32 main() { println("{run(job: one)}"); return 0; }
+""",
+            needle="moved",
+        )
+
+        fail(
+            "named_fn_reject_box_effect_via_once_generic",
+            """
+fn<F> i32 run(take F job) where F: lambda<i32()> once {
+    @effects(none) box_lambda<i32()> once b = job;
+    return b();
+}
+fn i32 one() { println("called"); return 1; }
+pub fn i32 main() { println("{run(one)}"); return 0; }
+""",
+            needles=["@effects(none)", "stdout"],
+        )
+
+        fail(
+            "named_fn_reject_second_fn_violating_effects",
+            """
+fn<F> i32 run(take F job) where F: @effects(none) lambda<i32()> once {
+    return job();
+}
+fn i32 good() { return 1; }
+fn i32 bad() { println("x"); return 2; }
+pub fn i32 main() { println("{run(good) + run(bad)}"); return 0; }
+""",
+            needles=["@effects(none)", "stdout"],
+        )
+
+        ok(
+            "named_fn_once_and_effects_positive_controls",
+            """
+fn<F> i32 run_once(take F job) where F: @effects(none) lambda<i32()> once {
+    return job();
+}
+fn<F> i32 run_read(F job) where F: @effects(none) lambda<i32()> {
+    return job() + job();
+}
+fn<F> i32 run_mut(take F job, mut i32 acc) where F: @effects(none) lambda<i32(i32, mut i32)> once {
+    return job(5, mut acc);
+}
+fn<F> void run_void(take F job) where F: @effects(none) lambda<void()> once {
+    job();
+}
+fn<F> i64 run_alloc(take F job) where F: @effects(alloc) lambda<i64()> once {
+    return job();
+}
+fn i32 one() { return 1; }
+fn i32 seven() { return 7; }
+fn i32 bump(i32 x, mut i32 acc) { acc += x; return acc; }
+fn void noop() {}
+fn i64 mk() { vec<i32> v = vec_new(); vec_push(v, 1); return vec_len(v); }
+pub fn i32 main() {
+    i32 a = run_once(one);
+    i32 b = run_once(job: one);
+    i32 c = one();
+    i32 d = run_read(seven);
+    i32 acc = 10;
+    i32 e = run_mut(bump, mut acc);
+    run_void(noop);
+    i64 f = run_alloc(mk);
+    println("{a} {b} {c} {d} {e} {acc} {f}");
+    return 0;
+}
+""",
+            expect_stdout="1 1 1 14 15 15 1\n",
         )
 
         # ------------------------------------------------------------------

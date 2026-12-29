@@ -1094,6 +1094,50 @@ int parser_lambda_satisfies_bound(Parser *p, Type *actual, TypeRequirement *requ
     return 1;
 }
 
+ASTNode *parser_make_fn_lambda_wrapper(Parser *p, const char *fn_name, int req_kind, int line) {
+    ParserSignature *sig = find_fn_sig(p, fn_name);
+    if (!sig) {
+        parser_report_error_code(p, STILL_E_SCOPE,
+            "cannot resolve function '%s' for lambda bound wrapper", fn_name ? fn_name : "?");
+        return NULL;
+    }
+    int lid = ++p->lambda_counter;
+    char sbuf[64], bcbuf[80], bdbuf[80];
+    snprintf(sbuf, sizeof(sbuf), "$$lambda_%d", lid);
+    snprintf(bcbuf, sizeof(bcbuf), "$$lambda_%d__box_call", lid);
+    snprintf(bdbuf, sizeof(bdbuf), "$$lambda_%d__box_drop", lid);
+    char *sname = arena_strdup(p->arena, sbuf);
+    char *bcname = arena_strdup(p->arena, bcbuf);
+    char *bdname = arena_strdup(p->arena, bdbuf);
+
+    ASTNode *sdecl = arena_alloc(p->arena, sizeof(*sdecl));
+    memset(sdecl, 0, sizeof(*sdecl));
+    sdecl->type = NODE_STRUCT_DECL;
+    sdecl->line = line;
+    sdecl->module_name = (sig->declaration && sig->declaration->module_name)
+                             ? sig->declaration->module_name : p->cur_module;
+    sdecl->is_pub = 1;
+    sdecl->data.struct_decl.name = sname;
+    sdecl->data.struct_decl.is_lambda = 1;
+    sdecl->data.struct_decl.lambda_kind = req_kind;
+    sdecl->data.struct_decl.lambda_has_mut_borrow = 0;
+    sdecl->data.struct_decl.is_view = 0;
+    sdecl->data.struct_decl.is_unique = (req_kind > 0);
+    sdecl->data.struct_decl.lambda_call_fn = (char *)fn_name;
+    sdecl->data.struct_decl.lambda_box_call = bcname;
+    sdecl->data.struct_decl.lambda_box_drop = bdname;
+    sdecl->data.struct_decl.lambda_cb_fn = (req_kind == 0) ? (char *)fn_name : NULL;
+    sdecl->data.struct_decl.is_complete = 1;
+
+    if (PARSER_STRUCTS(p)) {
+        p->struct_names[p->struct_name_count] = sname;
+        p->struct_nodes[p->struct_name_count] = sdecl;
+        p->struct_name_count++;
+    }
+    record_pending_lambda_decl(p, sdecl);
+    return sdecl;
+}
+
 const char *parser_make_lambda_bound_wrapper(Parser *p, ASTNode *lsd, int req_kind,
                                              int has_eff, unsigned eff_mask) {
     if (!lsd || !lsd->data.struct_decl.lambda_call_fn) return NULL;

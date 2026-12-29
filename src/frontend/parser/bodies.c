@@ -213,13 +213,36 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
         if (spec_ty && spec_ty->kind == TYPE_CALLBACK && spec_ty->name &&
             arg->data_type && arg->data_type->kind == TYPE_STRUCT && arg->data_type->name &&
             parser_type_parameter_index(p, arg->data_type->name) >= 0) {
-            if (orig_idx < 32) erased_mask |= (1u << orig_idx);
-            if (body->fn_subst_count < 8) {
-                body->fn_substs[body->fn_subst_count].param_name = arg->data.var_decl.name;
-                body->fn_substs[body->fn_subst_count].target_fn_name = spec_ty->name;
-                body->fn_subst_count++;
+            int tp_idx = parser_type_parameter_index(p, arg->data_type->name);
+            int req_kind = -1;
+            int has_eff = 0;
+            for (TypeRequirement *rq = function->data.func.requirements; rq; rq = rq->next) {
+                if (rq->is_lambda_bound && rq->parameter == tp_idx) {
+                    if (rq->lambda_kind > req_kind) req_kind = rq->lambda_kind;
+                    if (rq->lambda_has_effects) has_eff = 1;
+                }
             }
-            continue;
+            if (req_kind == 2 || has_eff) {
+                int wline = arg->line ? arg->line : function->line;
+                ASTNode *fn_lsd = parser_make_fn_lambda_wrapper(p, spec_ty->name, req_kind, wline);
+                if (!fn_lsd) {
+                    end_replay(p, saved);
+                    return NULL;
+                }
+                Type *wst = arena_alloc(p->arena, sizeof(*wst));
+                memset(wst, 0, sizeof(*wst));
+                wst->kind = TYPE_STRUCT;
+                wst->name = fn_lsd->data.struct_decl.name;
+                spec_ty = wst;
+            } else {
+                if (orig_idx < 32) erased_mask |= (1u << orig_idx);
+                if (body->fn_subst_count < 8) {
+                    body->fn_substs[body->fn_subst_count].param_name = arg->data.var_decl.name;
+                    body->fn_substs[body->fn_subst_count].target_fn_name = spec_ty->name;
+                    body->fn_subst_count++;
+                }
+                continue;
+            }
         }
         ASTNode *copy = arena_alloc(p->arena, sizeof(*copy));
         *copy = *arg;
@@ -244,7 +267,7 @@ ASTNode *parser_instantiate_function(Parser *p, ASTNode *function, Type **bindin
                 }
                 if (req_kind >= 0) {
                     int actual_kind = lsd->data.struct_decl.lambda_kind;
-                    if ((req_kind == 2 && actual_kind < 2) || has_eff) {
+                    if ((req_kind == 2 && (actual_kind < 2 || lsd->data.struct_decl.fields == NULL)) || has_eff) {
                         const char *wrap = parser_make_lambda_bound_wrapper(p, lsd, req_kind, has_eff, eff_mask);
                         copy->data.var_decl.access_mode = (req_kind == 2) ? 3 : ((req_kind == 1) ? 2 : 0);
                         if (body->lambda_subst_count < 8 && wrap) {
