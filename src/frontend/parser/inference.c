@@ -196,6 +196,20 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
                     return opt;
                 }
             }
+			if ((!strcmp(name, "sum") || !strcmp(name, "dot") || !strcmp(name, "min") || !strcmp(name, "max")) &&
+			    n->data.call.args) {
+				Type *seq = parser_deduce_node_type(p, n->data.call.args);
+				if (seq && seq->kind == TYPE_REF) seq = seq->inner;
+				if (seq && (seq->kind == TYPE_SLICE || seq->kind == TYPE_ARRAY || seq->kind == TYPE_STRIDE) && seq->inner) {
+					if (!strcmp(name, "min") || !strcmp(name, "max")) return seq->inner;
+					TypeKind ek = seq->inner->kind;
+					if (ek == TYPE_I128 || ek == TYPE_U128) return seq->inner;
+					Type *rt = arena_alloc(p->arena, sizeof(*rt));
+					rt->kind = (ek == TYPE_F16 || ek == TYPE_BF16 || ek == TYPE_F32 || ek == TYPE_F64) ? TYPE_F64 :
+					           (ek == TYPE_U8 || ek == TYPE_U16 || ek == TYPE_U32 || ek == TYPE_U64) ? TYPE_U64 : TYPE_I64;
+					return rt;
+				}
+			}
             int signature=parser_select_signature(p,name,n->data.call.args,callee->data.var_ref.import_module);
             if (signature>=0) {
                 if (p->fn_sigs[signature].declaration &&
@@ -263,6 +277,36 @@ Type *parser_deduce_node_type(Parser *p, ASTNode *n) {
 				}
 			}
 			Type *ot = parser_deduce_node_type(p, callee->data.member_access.object);
+			if (ot && ot->kind == TYPE_REF) ot = ot->inner;
+			if (ot && (ot->kind == TYPE_SLICE || ot->kind == TYPE_ARRAY || ot->kind == TYPE_STRIDE) &&
+			    ot->inner && mem) {
+				if (!strcmp(mem, "min") || !strcmp(mem, "max")) return ot->inner;
+				if (!strcmp(mem, "sum") || !strcmp(mem, "dot")) {
+					TypeKind ek = ot->inner->kind;
+					if (ek == TYPE_I128 || ek == TYPE_U128) return ot->inner;
+					Type *rt = arena_alloc(p->arena, sizeof(*rt));
+					rt->kind = (ek == TYPE_F16 || ek == TYPE_BF16 || ek == TYPE_F32 || ek == TYPE_F64) ? TYPE_F64 :
+					           (ek == TYPE_U8 || ek == TYPE_U16 || ek == TYPE_U32 || ek == TYPE_U64) ? TYPE_U64 : TYPE_I64;
+					return rt;
+				}
+				if (!strcmp(mem, "find") || !strcmp(mem, "try_copy_from")) {
+					Type *it = arena_alloc(p->arena, sizeof(*it)); it->kind = TYPE_I64;
+					Type *opt = arena_alloc(p->arena, sizeof(*opt)); opt->kind = TYPE_OPTION; opt->inner = it;
+					return opt;
+				}
+				if (!strcmp(mem, "count")) { Type *ut = arena_alloc(p->arena, sizeof(*ut)); ut->kind = TYPE_U64; return ut; }
+				if (!strcmp(mem, "ct_eq")) return parser_bool_result_type(p);
+			}
+			if (ot && ot->kind == TYPE_VEC && mem) {
+				if (!strcmp(mem, "drain") || !strcmp(mem, "splice") || !strcmp(mem, "insert") || !strcmp(mem, "extend")) {
+					Type *vt = arena_alloc(p->arena, sizeof(*vt)); vt->kind = TYPE_VOID; return vt;
+				}
+				if (!strcmp(mem, "try_drain") || !strcmp(mem, "try_splice") || !strcmp(mem, "try_insert") || !strcmp(mem, "try_extend")) {
+					Type *it = arena_alloc(p->arena, sizeof(*it)); it->kind = TYPE_I64;
+					Type *opt = arena_alloc(p->arena, sizeof(*opt)); opt->kind = TYPE_OPTION; opt->inner = it;
+					return opt;
+				}
+			}
 			if (ot && ot->kind == TYPE_TENSOR) {
 				if (mem && !strcmp(mem, "item")) {
 					Type *ft = arena_alloc(p->arena, sizeof(Type));

@@ -796,6 +796,7 @@ ASTNode *parser_for_statement(Parser *p) {
 				loop->data.for_stmt.body = body;
 				loop->data.for_stmt.invariant_expr = parser_specialize_contract(p, inv_expr);
 				loop->data.for_stmt.decreases_expr = parser_specialize_contract(p, dec_expr);
+				loop->data.for_stmt.is_inclusive_range = is_inc;
 				return loop;
 			} else {
 				ASTNode *batch = arena_alloc(p->arena, sizeof(ASTNode));

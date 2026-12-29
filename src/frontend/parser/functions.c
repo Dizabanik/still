@@ -165,10 +165,6 @@ static unsigned parse_effects_mask_ex(const char *raw, const char **bad_tok_out,
 	return mask;
 }
 
-static unsigned parse_effects_mask(const char *raw) {
-	return parse_effects_mask_ex(raw, NULL, NULL);
-}
-
 static int parse_progress_attr(const char *raw, int *cls_out, unsigned long long *shards_out) {
 	*cls_out = 0;
 	*shards_out = 0;
@@ -490,8 +486,16 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		} else if (!strcmp(p->cur.text,"effects")) {
 			parser_advance(p);
 			char *raw = parser_capture_attr_expr(p);
+			const char *bad = NULL;
+			size_t bad_len = 0;
+			unsigned m = parse_effects_mask_ex(raw, &bad, &bad_len);
+			if (bad) {
+				parser_report_error_code(p, STILL_E_TYPE,
+					"unknown effect '%.*s' in `@effects(...)`", (int)bad_len, bad);
+				return;
+			}
 			attr_has_effects = 1;
-			attr_effect_mask = parse_effects_mask(raw);
+			attr_effect_mask = m;
 			continue;
 		} else if (!strcmp(p->cur.text,"space")) {
 			parser_advance(p);

@@ -45,6 +45,7 @@ const char *find_unknown_alloc_effect(const MirModule *m, const MirFunc *fn, Tai
 int is_borrow_type(const MirType *type);
 uint32_t mir_func_effect_mask(const MirModule *m, const MirFunc *fn);
 int mir_func_has_global_access(const MirModule *m, const MirFunc *fn);
+int mir_func_has_mutable_global_access(const MirModule *m, const MirFunc *fn);
 int mir_func_has_thread_send(const MirModule *m, const MirFunc *fn);
 int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn);
 int mir_func_has_trapping_alloc_ex(const MirModule *m, const MirFunc *fn, int allow_proved_vec_edit);

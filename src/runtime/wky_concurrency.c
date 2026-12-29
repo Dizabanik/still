@@ -906,13 +906,30 @@ void wky_atomic_wait_bits(const void *addr, uint64_t expected, uint32_t byte_wid
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Watomic-alignment"
 #endif
+#if defined(__has_feature)
+#define WKY_HAS_TSAN __has_feature(thread_sanitizer)
+#else
+#define WKY_HAS_TSAN 0
+#endif
+#if defined(__SANITIZE_THREAD__) || WKY_HAS_TSAN
+#define WKY_TSAN_ACTIVE 1
+#else
+#define WKY_TSAN_ACTIVE 0
+#endif
+
 static unsigned __int128 atomic_load_bits128(const void *addr, memory_order ord) {
-#if defined(__x86_64__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16) && !defined(__clang__)
-    /* GCC lowers 16-byte __atomic_load to libatomic (__atomic_load_16);
-     * lock cmpxchg16b matches LLVM's +cx16 atomic i128 lowering directly. */
+#if defined(__x86_64__) && !WKY_TSAN_ACTIVE
+    /* Both GCC and Clang emit calls to libatomic (__atomic_load_16) for 16-byte
+     * __atomic_load when -mcx16 is omitted; emit lock cmpxchg16b directly so
+     * runtime object files link cleanly without libatomic on x86-64. */
     (void)ord;
-    unsigned __int128 zero = 0;
-    return __sync_val_compare_and_swap((unsigned __int128 *)(uintptr_t)addr, zero, zero);
+    uint64_t lo = 0, hi = 0;
+    __asm__ __volatile__(
+        "lock cmpxchg16b %2"
+        : "+a"(lo), "+d"(hi), "+m"(*(volatile unsigned __int128 *)(uintptr_t)addr)
+        : "b"((uint64_t)0), "c"((uint64_t)0)
+        : "cc", "memory");
+    return ((unsigned __int128)hi << 64) | (unsigned __int128)lo;
 #else
     unsigned __int128 out = 0;
     __atomic_load((const unsigned __int128 *)addr, &out, (int)ord);

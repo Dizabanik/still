@@ -914,6 +914,16 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						expr = call;
 						continue;
 					}
+					if (!name && (!strcmp(method_name, "drain") || !strcmp(method_name, "splice") ||
+					              !strcmp(method_name, "insert") || !strcmp(method_name, "extend"))) {
+						Type *vt = arena_alloc(p->arena, sizeof(*vt));
+						vt->kind = TYPE_VOID;
+						call->data_type = vt;
+						call->data.call.callee = expr;
+						call->data.call.args = head;
+						expr = call;
+						continue;
+					}
 					if (name) {
 						self_obj->next = head;
 						head = self_obj;
@@ -930,6 +940,26 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					if (name) {
 						self_obj->next = head;
 						head = self_obj;
+					} else if (receiver->inner && (!strcmp(method_name, "min") || !strcmp(method_name, "max"))) {
+						call->data_type = receiver->inner;
+					} else if (receiver->inner && (!strcmp(method_name, "sum") || !strcmp(method_name, "dot"))) {
+						TypeKind ek = receiver->inner->kind;
+						if (ek == TYPE_I128 || ek == TYPE_U128) call->data_type = receiver->inner;
+						else {
+							Type *rt = arena_alloc(p->arena, sizeof(*rt));
+							rt->kind = (ek == TYPE_F16 || ek == TYPE_BF16 || ek == TYPE_F32 || ek == TYPE_F64) ? TYPE_F64 :
+							           (ek == TYPE_U8 || ek == TYPE_U16 || ek == TYPE_U32 || ek == TYPE_U64) ? TYPE_U64 : TYPE_I64;
+							call->data_type = rt;
+						}
+					} else if (!strcmp(method_name, "find") || !strcmp(method_name, "try_copy_from")) {
+						Type *it = arena_alloc(p->arena, sizeof(*it)); it->kind = TYPE_I64;
+						Type *ot = arena_alloc(p->arena, sizeof(*ot)); ot->kind = TYPE_OPTION; ot->inner = it;
+						call->data_type = ot;
+					} else if (!strcmp(method_name, "count")) {
+						Type *ut = arena_alloc(p->arena, sizeof(*ut)); ut->kind = TYPE_U64;
+						call->data_type = ut;
+					} else if (!strcmp(method_name, "ct_eq")) {
+						call->data_type = parser_bool_result_type(p);
 					}
 				} else if (receiver && receiver->kind == TYPE_STRIDE) {
 					if (!strcmp(method_name, "iter") && !head) name = "iter_stride";
@@ -937,6 +967,26 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 					if (name) {
 						self_obj->next = head;
 						head = self_obj;
+					} else if (receiver->inner && (!strcmp(method_name, "min") || !strcmp(method_name, "max"))) {
+						call->data_type = receiver->inner;
+					} else if (receiver->inner && (!strcmp(method_name, "sum") || !strcmp(method_name, "dot"))) {
+						TypeKind ek = receiver->inner->kind;
+						if (ek == TYPE_I128 || ek == TYPE_U128) call->data_type = receiver->inner;
+						else {
+							Type *rt = arena_alloc(p->arena, sizeof(*rt));
+							rt->kind = (ek == TYPE_F16 || ek == TYPE_BF16 || ek == TYPE_F32 || ek == TYPE_F64) ? TYPE_F64 :
+							           (ek == TYPE_U8 || ek == TYPE_U16 || ek == TYPE_U32 || ek == TYPE_U64) ? TYPE_U64 : TYPE_I64;
+							call->data_type = rt;
+						}
+					} else if (!strcmp(method_name, "find")) {
+						Type *it = arena_alloc(p->arena, sizeof(*it)); it->kind = TYPE_I64;
+						Type *ot = arena_alloc(p->arena, sizeof(*ot)); ot->kind = TYPE_OPTION; ot->inner = it;
+						call->data_type = ot;
+					} else if (!strcmp(method_name, "count")) {
+						Type *ut = arena_alloc(p->arena, sizeof(*ut)); ut->kind = TYPE_U64;
+						call->data_type = ut;
+					} else if (!strcmp(method_name, "ct_eq")) {
+						call->data_type = parser_bool_result_type(p);
 					}
 				} else if (receiver && receiver->kind == TYPE_ARRAY) {
 					if (!strcmp(method_name, "iter") && !head) name = "iter_slice";
@@ -953,6 +1003,26 @@ static ASTNode *parser_postfix_inner(Parser *p) {
 						sl->data_type = st;
 						sl->next = head;
 						head = sl;
+					} else if (receiver->inner && (!strcmp(method_name, "min") || !strcmp(method_name, "max"))) {
+						call->data_type = receiver->inner;
+					} else if (receiver->inner && (!strcmp(method_name, "sum") || !strcmp(method_name, "dot"))) {
+						TypeKind ek = receiver->inner->kind;
+						if (ek == TYPE_I128 || ek == TYPE_U128) call->data_type = receiver->inner;
+						else {
+							Type *rt = arena_alloc(p->arena, sizeof(*rt));
+							rt->kind = (ek == TYPE_F16 || ek == TYPE_BF16 || ek == TYPE_F32 || ek == TYPE_F64) ? TYPE_F64 :
+							           (ek == TYPE_U8 || ek == TYPE_U16 || ek == TYPE_U32 || ek == TYPE_U64) ? TYPE_U64 : TYPE_I64;
+							call->data_type = rt;
+						}
+					} else if (!strcmp(method_name, "find") || !strcmp(method_name, "try_copy_from")) {
+						Type *it = arena_alloc(p->arena, sizeof(*it)); it->kind = TYPE_I64;
+						Type *ot = arena_alloc(p->arena, sizeof(*ot)); ot->kind = TYPE_OPTION; ot->inner = it;
+						call->data_type = ot;
+					} else if (!strcmp(method_name, "count")) {
+						Type *ut = arena_alloc(p->arena, sizeof(*ut)); ut->kind = TYPE_U64;
+						call->data_type = ut;
+					} else if (!strcmp(method_name, "ct_eq")) {
+						call->data_type = parser_bool_result_type(p);
 					}
 				} else if (receiver && receiver->kind == TYPE_STRUCT && receiver->name) {
 					int expl_n = 0;

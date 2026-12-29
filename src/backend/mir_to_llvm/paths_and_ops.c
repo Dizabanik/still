@@ -748,16 +748,21 @@ LLVMValueRef emit_vec_pop(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_s
     return LLVMBuildLoad2(cg->builder, et, slot, "popped");
 }
 
-void extract_slice_ptr_len(MirCodegen *cg, LLVMValueRef addr, const MirType *sty,
-                                  LLVMValueRef *ptr_out, LLVMValueRef *len_out) {
+void extract_slice_ptr_len_stride(MirCodegen *cg, LLVMValueRef addr, const MirType *sty,
+                                  LLVMValueRef *ptr_out, LLVMValueRef *len_out,
+                                  LLVMValueRef *stride_out) {
     if (sty && sty->kind == MIR_TY_VIEW_REF && sty->inner) {
         addr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "ref_sl");
         sty = sty->inner;
     }
+    if (stride_out) *stride_out = LLVMConstInt(cg->i64_ty, 1, 0);
     if (sty && (sty->kind == MIR_TY_VIEW_SLICE || sty->kind == MIR_TY_STRIDE)) {
         LLVMTypeRef st = sty->kind == MIR_TY_STRIDE ? wky_cg_stride_type(cg) : wky_cg_slice_type(cg);
         *ptr_out = LLVMBuildLoad2(cg->builder, cg->ptr_ty, LLVMBuildStructGEP2(cg->builder, st, addr, 0, "sp"), "sptr");
         *len_out = LLVMBuildLoad2(cg->builder, cg->i64_ty, LLVMBuildStructGEP2(cg->builder, st, addr, 1, "sl"), "slen");
+        if (stride_out && sty->kind == MIR_TY_STRIDE)
+            *stride_out = LLVMBuildLoad2(cg->builder, cg->i64_ty,
+                                         LLVMBuildStructGEP2(cg->builder, st, addr, 2, "ss"), "sstep");
     } else if (sty && sty->kind == MIR_TY_VEC) {
         LLVMTypeRef vt = wky_cg_vec_type(cg);
         *ptr_out = LLVMBuildLoad2(cg->builder, cg->ptr_ty, LLVMBuildStructGEP2(cg->builder, vt, addr, 0, "vp"), "vptr");
@@ -771,10 +776,15 @@ void extract_slice_ptr_len(MirCodegen *cg, LLVMValueRef addr, const MirType *sty
     }
 }
 
+void extract_slice_ptr_len(MirCodegen *cg, LLVMValueRef addr, const MirType *sty,
+                           LLVMValueRef *ptr_out, LLVMValueRef *len_out) {
+    extract_slice_ptr_len_stride(cg, addr, sty, ptr_out, len_out, NULL);
+}
+
 LLVMValueRef emit_reduction_intrinsic(MirCodegen *cg, LLVMValueRef ll_fn,
                                              const char *op, const MirType *elem_ty,
-                                             LLVMValueRef ptr0, LLVMValueRef len0,
-                                             LLVMValueRef ptr1, LLVMValueRef len1,
+                                             LLVMValueRef ptr0, LLVMValueRef len0, LLVMValueRef stride0,
+                                             LLVMValueRef ptr1, LLVMValueRef len1, LLVMValueRef stride1,
                                              const MirType *ret_ty) {
     LLVMTypeRef et = wky_cg_lower_type(cg, elem_ty ? elem_ty : ret_ty);
     LLVMTypeRef rt = wky_cg_lower_type(cg, ret_ty);
@@ -782,11 +792,18 @@ LLVMValueRef emit_reduction_intrinsic(MirCodegen *cg, LLVMValueRef ll_fn,
     int is_sgn = is_signed_mir_type(elem_ty ? elem_ty : ret_ty);
     int is_dot = !strcmp(op, "dot");
     int keep_elem = !strcmp(op, "max") || !strcmp(op, "min");
+    if (!stride0) stride0 = LLVMConstInt(cg->i64_ty, 1, 0);
+    if (!stride1) stride1 = LLVMConstInt(cg->i64_ty, 1, 0);
 
     LLVMValueRef trip = len0;
     if (is_dot) {
         LLVMValueRef lt = LLVMBuildICmp(cg->builder, LLVMIntULT, len0, len1, "dlt");
         trip = LLVMBuildSelect(cg->builder, lt, len0, len1, "trip");
+    }
+    LLVMValueRef has_any = LLVMBuildICmp(cg->builder, LLVMIntUGT, trip, LLVMConstNull(cg->i64_ty), "has_any");
+    if (keep_elem) {
+        emit_trap_if_site_msg(cg, ll_fn, LLVMBuildNot(cg->builder, has_any, "empty_red"),
+                              NULL, "Whisky: trap: min/max of empty slice\n");
     }
     LLVMValueRef acc_slot = build_entry_alloca(cg, ll_fn, rt, NULL, "red_acc");
     LLVMValueRef idx_slot = build_entry_alloca(cg, ll_fn, cg->i64_ty, NULL, "red_i");
@@ -796,12 +813,7 @@ LLVMValueRef emit_reduction_intrinsic(MirCodegen *cg, LLVMValueRef ll_fn,
     LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "red_body");
     LLVMBasicBlockRef exit_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "red_exit");
 
-    LLVMValueRef has_any = LLVMBuildICmp(cg->builder, LLVMIntUGT, trip, LLVMConstNull(cg->i64_ty), "has_any");
     if (keep_elem) {
-        LLVMBasicBlockRef seed_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "red_seed");
-        LLVMBuildStore(cg->builder, LLVMConstNull(rt), acc_slot);
-        LLVMBuildCondBr(cg->builder, has_any, seed_bb, exit_bb);
-        LLVMPositionBuilderAtEnd(cg->builder, seed_bb);
         LLVMValueRef e0 = LLVMBuildLoad2(cg->builder, et, ptr0, "e0");
         LLVMBuildStore(cg->builder, coerce_val(cg, e0, rt, is_sgn), acc_slot);
         LLVMBuildStore(cg->builder, LLVMConstInt(cg->i64_ty, 1, 0), idx_slot);
@@ -817,11 +829,13 @@ LLVMValueRef emit_reduction_intrinsic(MirCodegen *cg, LLVMValueRef ll_fn,
 
     LLVMPositionBuilderAtEnd(cg->builder, body);
     LLVMValueRef acc = LLVMBuildLoad2(cg->builder, rt, acc_slot, "acc");
-    LLVMValueRef ev = LLVMBuildLoad2(cg->builder, et, LLVMBuildGEP2(cg->builder, et, ptr0, &iv, 1, "ep"), "ev");
+    LLVMValueRef off0 = LLVMBuildMul(cg->builder, iv, stride0, "roff0");
+    LLVMValueRef ev = LLVMBuildLoad2(cg->builder, et, LLVMBuildGEP2(cg->builder, et, ptr0, &off0, 1, "ep"), "ev");
     LLVMValueRef ev_w = coerce_val(cg, ev, rt, is_sgn);
     LLVMValueRef next_acc = acc;
     if (is_dot) {
-        LLVMValueRef fv = LLVMBuildLoad2(cg->builder, et, LLVMBuildGEP2(cg->builder, et, ptr1, &iv, 1, "fp"), "fv");
+        LLVMValueRef off1 = LLVMBuildMul(cg->builder, iv, stride1, "roff1");
+        LLVMValueRef fv = LLVMBuildLoad2(cg->builder, et, LLVMBuildGEP2(cg->builder, et, ptr1, &off1, 1, "fp"), "fv");
         LLVMValueRef fv_w = coerce_val(cg, fv, rt, is_sgn);
         if (is_fp) next_acc = LLVMBuildFAdd(cg->builder, acc, LLVMBuildFMul(cg->builder, ev_w, fv_w, "pr"), "da");
         else next_acc = LLVMBuildAdd(cg->builder, acc, LLVMBuildMul(cg->builder, ev_w, fv_w, "pr"), "da");

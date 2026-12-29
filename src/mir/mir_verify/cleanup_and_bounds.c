@@ -474,37 +474,45 @@ int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn) {
 }
 
 /* Transitive check for mutable module-global access (forbidden in @secret). */
-static int has_global_access_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
+static int has_global_access_dfs_ex(const MirModule *m, const MirFunc *fn, int mutable_only, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
-            if (in->op == MIR_OP_GLOBAL_STORE ||
-                (in->has_dst_path && in->dst_path.root_local < fn->local_count &&
-                 fn->locals[in->dst_path.root_local].is_global) ||
-                (in->has_src_path && in->src_path.root_local < fn->local_count &&
-                 fn->locals[in->src_path.root_local].is_global) ||
-                (in->has_src2_path && in->src2_path.root_local < fn->local_count &&
-                 fn->locals[in->src2_path.root_local].is_global))
+            if (in->op == MIR_OP_GLOBAL_STORE) return 1;
+            if (in->has_dst_path && in->dst_path.root_local < fn->local_count &&
+                fn->locals[in->dst_path.root_local].is_global &&
+                (!mutable_only || !fn->locals[in->dst_path.root_local].is_const))
+                return 1;
+            if (in->has_src_path && in->src_path.root_local < fn->local_count &&
+                fn->locals[in->src_path.root_local].is_global &&
+                (!mutable_only || !fn->locals[in->src_path.root_local].is_const))
+                return 1;
+            if (in->has_src2_path && in->src2_path.root_local < fn->local_count &&
+                fn->locals[in->src2_path.root_local].is_global &&
+                (!mutable_only || !fn->locals[in->src2_path.root_local].is_const))
                 return 1;
             for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                 if (in->args[ai].path.root_local < fn->local_count &&
-                    fn->locals[in->args[ai].path.root_local].is_global)
+                    fn->locals[in->args[ai].path.root_local].is_global &&
+                    (!mutable_only || !fn->locals[in->args[ai].path.root_local].is_const))
                     return 1;
             }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
-                if (callee && has_global_access_dfs(m, callee, visited)) return 1;
+                if (callee && has_global_access_dfs_ex(m, callee, mutable_only, visited)) return 1;
             }
         }
         const MirTerm *t = &blk->term;
         if (t->kind == MIR_TERM_COND_BR && t->cond_local < fn->local_count &&
-            fn->locals[t->cond_local].is_global)
+            fn->locals[t->cond_local].is_global &&
+            (!mutable_only || !fn->locals[t->cond_local].is_const))
             return 1;
         if ((t->kind == MIR_TERM_RET || t->kind == MIR_TERM_FAULT_RET) &&
             t->has_ret_path && t->ret_path.root_local < fn->local_count &&
-            fn->locals[t->ret_path.root_local].is_global)
+            fn->locals[t->ret_path.root_local].is_global &&
+            (!mutable_only || !fn->locals[t->ret_path.root_local].is_const))
             return 1;
     }
     return 0;
@@ -516,7 +524,18 @@ int mir_func_has_global_access(const MirModule *m, const MirFunc *fn) {
     visited.count = 0;
     visited.cap = 256;
     visited.heap_owned = 0;
-    int hit = has_global_access_dfs(m, fn, &visited);
+    int hit = has_global_access_dfs_ex(m, fn, 0, &visited);
+    if (visited.heap_owned) free(visited.items);
+    return hit;
+}
+
+int mir_func_has_mutable_global_access(const MirModule *m, const MirFunc *fn) {
+    TaintVisited visited;
+    visited.items = visited.inline_buf;
+    visited.count = 0;
+    visited.cap = 256;
+    visited.heap_owned = 0;
+    int hit = has_global_access_dfs_ex(m, fn, 1, &visited);
     if (visited.heap_owned) free(visited.items);
     return hit;
 }

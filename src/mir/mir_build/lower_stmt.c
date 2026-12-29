@@ -791,6 +791,18 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                 ind_name = cand;
             }
         }
+        uint32_t hi_tmp = MIR_NO_LOCAL;
+        if (n->data.for_stmt.is_inclusive_range && n->data.for_stmt.cond &&
+            n->data.for_stmt.cond->type == NODE_BINARY_OP &&
+            n->data.for_stmt.cond->data.bin_op.right &&
+            n->data.for_stmt.init && !n->data.for_stmt.init->next &&
+            n->data.for_stmt.init->type == NODE_VAR_DECL) {
+            uint32_t it_id = lookup_local(ctx, n->data.for_stmt.init->data.var_decl.name);
+            MirType *ity = (it_id != MIR_NO_LOCAL) ? ctx->fn->locals[it_id].type : NULL;
+            if (it_id != MIR_NO_LOCAL && is_int_type(ity)) {
+                hi_tmp = lower_expr_as(ctx, n->data.for_stmt.cond->data.bin_op.right, ity);
+            }
+        }
         uint32_t hdr = mir_add_block(ctx->mod, ctx->fn, "for_hdr");
         uint32_t body = mir_add_block(ctx->mod, ctx->fn, "for_body");
         uint32_t step = mir_add_block(ctx->mod, ctx->fn, "for_step");
@@ -810,7 +822,19 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         }
         ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
         ctx->cur_bb = hdr;
-        if (n->data.for_stmt.cond) {
+        if (hi_tmp != MIR_NO_LOCAL) {
+            uint32_t it_id = lookup_local(ctx, n->data.for_stmt.init->data.var_decl.name);
+            uint32_t cond = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CMP, .sub_op = MIR_CMP_LE, .line = line, .dst_local = cond,
+                .has_src_path = 1, .src_path = mir_path_local(it_id),
+                .has_src2_path = 1, .src2_path = mir_path_local(hi_tmp)
+            });
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                .kind = MIR_TERM_COND_BR, .line = line,
+                .cond_local = cond, .target = body, .else_target = exit_bb
+            };
+        } else if (n->data.for_stmt.cond) {
             uint32_t cond_raw = lower_expr(ctx, n->data.for_stmt.cond);
             uint32_t cond = ensure_bool(ctx, cond_raw, line);
             ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
@@ -829,9 +853,44 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
             ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = step };
         ctx->cur_bb = step;
-        if (n->data.for_stmt.step) lower_stmt(ctx, n->data.for_stmt.step);
-        if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+        if (hi_tmp != MIR_NO_LOCAL) {
+            /* Guard `it < hi_tmp` before incrementing so inclusive ranges ending
+             * at T::MAX (e.g. u8 hi = 255) terminate cleanly without overflow or wrap. */
+            uint32_t it_id = lookup_local(ctx, n->data.for_stmt.init->data.var_decl.name);
+            MirType *ity = ctx->fn->locals[it_id].type;
+            uint32_t can_inc = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CMP, .sub_op = MIR_CMP_LT, .line = line, .dst_local = can_inc,
+                .has_src_path = 1, .src_path = mir_path_local(it_id),
+                .has_src2_path = 1, .src2_path = mir_path_local(hi_tmp)
+            });
+            uint32_t inc_bb = mir_add_block(ctx->mod, ctx->fn, "for_inc");
+            ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                .kind = MIR_TERM_COND_BR, .line = line,
+                .cond_local = can_inc, .target = inc_bb, .else_target = exit_bb
+            };
+            ctx->cur_bb = inc_bb;
+            uint32_t one = new_temp(ctx, ity, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_CONST_INT, .line = line, .dst_local = one, .int_imm = 1
+            });
+            uint32_t nxt = new_temp(ctx, ity, line);
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_WRAP_BINOP, .sub_op = MIR_BIN_ADD, .line = line, .dst_local = nxt,
+                .has_src_path = 1, .src_path = mir_path_local(it_id),
+                .has_src2_path = 1, .src2_path = mir_path_local(one)
+            });
+            mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                .op = MIR_OP_STORE, .line = line, .dst_local = MIR_NO_LOCAL,
+                .has_dst_path = 1, .dst_path = mir_path_local(it_id),
+                .has_src_path = 1, .src_path = mir_path_local(nxt), .has_dst_overwrite = 1
+            });
             ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+        } else {
+            if (n->data.for_stmt.step) lower_stmt(ctx, n->data.for_stmt.step);
+            if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = hdr };
+        }
         ctx->has_loop = old_loop; ctx->break_bb = old_b; ctx->continue_bb = old_c;
         ctx->loop_scope_depth = old_ld;
         ctx->cur_bb = exit_bb;
@@ -1033,6 +1092,20 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
             if (ctx->fn->blocks[ctx->cur_bb].term.kind == MIR_TERM_NONE)
                 ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){ .kind = MIR_TERM_BR, .line = line, .target = step };
             ctx->cur_bb = step;
+            if (col_ast->data.range.is_inclusive && hi != MIR_NO_LOCAL) {
+                uint32_t can_inc = new_temp(ctx, mir_type_prim(ctx->mod, MIR_TY_BOOL), line);
+                mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                    .op = MIR_OP_CMP, .sub_op = MIR_CMP_LT, .line = line, .dst_local = can_inc,
+                    .has_src_path = 1, .src_path = mir_path_local(it),
+                    .has_src2_path = 1, .src2_path = mir_path_local(hi)
+                });
+                uint32_t inc_bb = mir_add_block(ctx->mod, ctx->fn, "rng_inc");
+                ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
+                    .kind = MIR_TERM_COND_BR, .line = line,
+                    .cond_local = can_inc, .target = inc_bb, .else_target = exit_bb
+                };
+                ctx->cur_bb = inc_bb;
+            }
             uint32_t one = new_temp(ctx, rty, line);
             mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                 .op = MIR_OP_CONST_INT, .line = line, .dst_local = one, .int_imm = 1

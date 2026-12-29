@@ -45,7 +45,8 @@ static uint32_t lower_mixed_sign_cmp(BuildCtx *ctx, MirSubOp cmp, uint32_t lhs,
 }
 
 static int sequence_type(const MirType *type) {
-    return type && (type->kind == MIR_TY_VIEW_SLICE || type->kind == MIR_TY_ARRAY);
+    return type && (type->kind == MIR_TY_VIEW_SLICE || type->kind == MIR_TY_ARRAY ||
+                    type->kind == MIR_TY_STRIDE);
 }
 
 static int comparable_element(const MirType *type) {
@@ -81,7 +82,8 @@ static uint32_t lower_slice_query(BuildCtx *ctx, uint32_t haystack, uint32_t nee
                                   unsigned query, uint32_t line) {
     if (haystack == MIR_NO_LOCAL || needle == MIR_NO_LOCAL) return MIR_NO_LOCAL;
     const MirType *type = ctx->fn->locals[haystack].type, *value = ctx->fn->locals[needle].type;
-    int substring = is_byte_slice_type(type) && is_byte_slice_type(value) &&
+    int substring = type && type->kind != MIR_TY_STRIDE && value && value->kind != MIR_TY_STRIDE &&
+        is_byte_slice_type(type) && is_byte_slice_type(value) &&
         mir_types_equal(type->inner, value->inner);
     if (!sequence_type(type) || !comparable_element(type->inner) ||
         (!substring && !mir_types_equal(type->inner, value))) {
@@ -158,19 +160,24 @@ static uint32_t lower_reduction(BuildCtx *ctx, const char *name, ASTNode *first,
         }
         MirType *type = mir_path_type(ctx, &args[i].path);
         if (type && type->kind == MIR_TY_VIEW_REF) type = type->inner;
-        if (!type || (type->kind != MIR_TY_VIEW_SLICE && type->kind != MIR_TY_ARRAY) ||
+        if (!type || (type->kind != MIR_TY_VIEW_SLICE && type->kind != MIR_TY_ARRAY &&
+                      type->kind != MIR_TY_STRIDE) ||
             (!is_int_type(type->inner) && !is_float_type(type->inner)) ||
             (element && !mir_types_equal(element, type->inner))) {
             mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                   "reduction needs numeric arrays or slices with matching element types");
+                                   "reduction needs numeric arrays, slices or strides with matching element types");
             return MIR_NO_LOCAL;
         }
         element = type->inner;
     }
     MirType *result = element;
     if ((!strcmp(name, "sum") || !strcmp(name, "dot")) &&
-        element->kind != MIR_TY_I128 && element->kind != MIR_TY_U128)
-        result = mir_type_prim(ctx->mod, is_float_type(element) ? MIR_TY_F64 : MIR_TY_I64);
+        element->kind != MIR_TY_I128 && element->kind != MIR_TY_U128) {
+        MirTypeKind rk = is_float_type(element) ? MIR_TY_F64 :
+            (element->kind == MIR_TY_U8 || element->kind == MIR_TY_U16 ||
+             element->kind == MIR_TY_U32 || element->kind == MIR_TY_U64) ? MIR_TY_U64 : MIR_TY_I64;
+        result = mir_type_prim(ctx->mod, rk);
+    }
     uint32_t dst = new_temp(ctx, result, line);
     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
         .op = MIR_OP_INTRINSIC, .line = line, .dst_local = dst,
@@ -448,10 +455,27 @@ static int lower_vec_edit_method(BuildCtx *ctx, const char *name, ASTNode *recei
     }
     ASTNode *lo = needs_range ? arg->data.range.left : kind == MIR_VEC_INSERT ? arg : NULL;
     ASTNode *hi = needs_range ? arg->data.range.right : NULL;
+    ASTNode *step = needs_range ? arg->data.range.step : NULL;
     unsigned flags = needs_range ? (arg->data.range.is_inclusive ? MIR_SLICE_INCLUSIVE : 0) |
-                                   (arg->data.range.has_length ? MIR_SLICE_COUNT : 0) : 0;
+                                   (arg->data.range.has_length ? MIR_SLICE_COUNT : 0) |
+                                   (step ? MIR_SLICE_STEP : 0) : 0;
     if (is_try) flags |= MIR_SLICE_OPTION;
-    MirCallArg *bounds = (lo || hi) ? arena_alloc(ctx->arena, 2 * sizeof(*bounds)) : NULL;
+    if (step) {
+        int64_t step_const = 0;
+        if (!is_try && slice_constant(step, &step_const)) {
+            if (step_const == 0) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "vec edit step cannot be zero");
+                return 1;
+            }
+            if (kind == MIR_VEC_SPLICE && step_const != 1) {
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                       "splice requires a contiguous range (unit step)");
+                return 1;
+            }
+        }
+    }
+    MirCallArg *bounds = (lo || hi || step) ? arena_alloc(ctx->arena, 3 * sizeof(*bounds)) : NULL;
     uint32_t count = 0;
     ASTNode *ends[] = {lo, hi};
     unsigned present[] = {MIR_SLICE_START, MIR_SLICE_END};
@@ -479,6 +503,11 @@ static int lower_vec_edit_method(BuildCtx *ctx, const char *name, ASTNode *recei
         uint32_t local = lower_range_bound(ctx, bound, &flags, uns_bits[i], line);
         if (local == MIR_NO_LOCAL) return 1;
         bounds[count++] = (MirCallArg){.mode = MIR_MODE_COPY, .path = mir_path_local(local)};
+    }
+    if (step) {
+        uint32_t step_local = lower_slice_endpoint(ctx, step, line);
+        if (step_local == MIR_NO_LOCAL) return 1;
+        bounds[count++] = (MirCallArg){.mode = MIR_MODE_COPY, .path = mir_path_local(step_local)};
     }
     uint32_t dst = is_try ? new_temp(ctx, mir_type_option(ctx->mod, mir_type_prim(ctx->mod, MIR_TY_I64)), line)
                           : MIR_NO_LOCAL;
@@ -1353,6 +1382,19 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             if (obj == MIR_NO_LOCAL) return MIR_NO_LOCAL;
             p = mir_path_local(obj);
             if (n->type == NODE_INDEX) {
+                MirType *bt = mir_path_type(ctx, &p);
+                if (!bt ||
+                    (bt->kind != MIR_TY_ARRAY && bt->kind != MIR_TY_VIEW_SLICE &&
+                     bt->kind != MIR_TY_STRIDE && bt->kind != MIR_TY_VEC &&
+                     bt->kind != MIR_TY_SIMD && bt->kind != MIR_TY_SIMD_MASK &&
+                     bt->kind != MIR_TY_RAW_PTR && bt->kind != MIR_TY_VIEW_REF &&
+                     bt->kind != MIR_TY_OWNER && bt->kind != MIR_TY_HEAP)) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "cannot index non-sequence value of type '%s'",
+                             bt ? mir_type_kind_name(bt->kind) : "unknown");
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
+                    return MIR_NO_LOCAL;
+                }
                 ASTNode *index = n->data.index.index;
                 MirSymExpr sym;
                 if (index && index->type == NODE_FROM_END) {
@@ -1861,9 +1903,16 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             if (receiver_type && receiver_type->kind == MIR_TY_VEC &&
                 lower_vec_edit_method(ctx, name, receiver, n->data.call.args, line, &vec_res))
                 return vec_res;
-            if (receiver_type && (receiver_type->kind == MIR_TY_VIEW_SLICE || receiver_type->kind == MIR_TY_ARRAY)) {
+            if (receiver_type && (receiver_type->kind == MIR_TY_VIEW_SLICE ||
+                                  receiver_type->kind == MIR_TY_ARRAY ||
+                                  receiver_type->kind == MIR_TY_STRIDE)) {
                 ASTNode *other = n->data.call.args;
                 if (other && !other->next && !strcmp(name, "try_copy_from")) {
+                    if (receiver_type->kind == MIR_TY_STRIDE) {
+                        mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
+                                               "try_copy_from requires a contiguous slice or array");
+                        return MIR_NO_LOCAL;
+                    }
                     MirPath src;
                     if (!lower_path(ctx, other, &src)) {
                         uint32_t sv = lower_expr(ctx, other);
@@ -1913,16 +1962,28 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                         full = *receiver;
                         full.arg_mode = 2;
                     }
-                    if (sorting && (!comparable_element(receiver_type->inner) || receiver_type->is_secret ||
+                    if (sorting && (receiver_type->kind == MIR_TY_STRIDE ||
+                                    !comparable_element(receiver_type->inner) || receiver_type->is_secret ||
                                     ctx->fn->assurance.is_secret)) {
                         mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name,
-                                               "slice sort needs non-secret comparable scalar elements");
+                                               receiver_type->kind == MIR_TY_STRIDE
+                                                   ? "slice sort requires a contiguous slice or array"
+                                                   : "slice sort needs non-secret comparable scalar elements");
                         return MIR_NO_LOCAL;
                     }
                     uint32_t value = sorting ? MIR_NO_LOCAL : lower_expr_as(ctx, other, receiver_type->inner);
                     if (!sorting && value == MIR_NO_LOCAL) return MIR_NO_LOCAL;
-                    uint32_t dst = lower_slice_value(ctx, &full, 0, 0);
+                    uint32_t dst = receiver_type->kind == MIR_TY_STRIDE && !sorting
+                        ? lower_expr(ctx, receiver)
+                        : lower_slice_value(ctx, &full, 0, 0);
                     if (dst == MIR_NO_LOCAL) return MIR_NO_LOCAL;
+                    if (receiver_type->kind == MIR_TY_STRIDE &&
+                        ctx->fn->locals[dst].type &&
+                        ctx->fn->locals[dst].type->access != MIR_ORIGIN_MUT) {
+                        mir_record_build_error(ctx->mod, MIR_ERR_EXCLUSIVITY, line, ctx->fn->name,
+                                               "fill requires a writable mut stride view");
+                        return MIR_NO_LOCAL;
+                    }
                     mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
                         .op = sorting ? MIR_OP_SLICE_SORT : MIR_OP_SLICE_FILL, .line = line, .dst_local = MIR_NO_LOCAL,
                         .has_src_path = !sorting, .src_path = mir_path_local(value),
@@ -3648,6 +3709,16 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             .args = args, .arg_count = argc
         };
         if (!target_fn) {
+            if (callee && callee->type == NODE_MEMBER_ACCESS && callee->data.member_access.object) {
+                MirType *rt = deduce_ast_type(ctx, callee->data.member_access.object, line);
+                if (rt && rt->kind == MIR_TY_VOID) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "cannot call method '%s' on void value",
+                             callee->data.member_access.member ? callee->data.member_access.member : "?");
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
+                    return MIR_NO_LOCAL;
+                }
+            }
             if (!ctx->in_unsafe && !ctx->fn->is_unsafe) {
                 mir_record_build_error(ctx->mod, MIR_ERR_HYGIENE, line, ctx->fn->name,
                                        "calling a native callback requires an unsafe block");

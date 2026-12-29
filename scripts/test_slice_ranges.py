@@ -1102,6 +1102,97 @@ impl NonTot { @destroy @no_abort fn void drop_nt(self*) { g_nt = g_nt +% 1; } }
 }
 """, "--verify-contracts", "--no-vc-cache", "--check")
         assert owner_no_abort.returncode == 0, owner_no_abort
+
+        # Regressions: literal step in drain/splice/try_splice, non-sequence indexing,
+        # inclusive loops at type maxima, u64 reductions + formatting, empty min/max trap,
+        # and full stride<T> methods/errors.
+        reject("scalar_index", "pub fn i32 bad() { i32 z = 42; return z[100000000]; }",
+               b"cannot index non-sequence value")
+        reject("flat_array_2d_index", "pub fn i32 bad() { [4]i32 a = {1,2,3,4}; return a[1][9]; }",
+               b"cannot index non-sequence value")
+        reject("simd_lane_2d_index", "pub fn i32 bad() { i32x4 v = 1; return v[0][1]; }",
+               b"cannot index non-sequence value")
+        reject("drain_assign_void", """
+import std.vec;
+pub fn i64 bad() {
+    vec<i32> v = vec_new();
+    v.push(1); v.push(2);
+    auto d = v.drain(.. step 2);
+    return d.len();
+}
+""", b"cannot call method 'len' on void value")
+        reject("splice_literal_step", """
+import std.vec;
+pub fn void bad() {
+    vec<i32> v = vec_new();
+    v.push(1); v.push(2); v.push(3);
+    [1]i32 r = {99};
+    v.splice(.. step 2, r);
+}
+""", b"splice requires a contiguous range (unit step)")
+        reject("stride_unknown_method", """
+pub fn void bad() {
+    [4]i32 a = {1, 2, 3, 4};
+    auto st = a[.. step 2];
+    st.bogus();
+}
+""", b"unknown or incorrectly called slice method 'bogus'")
+        run_case("literal_step_max_u64_stride", """
+import std.vec;
+pub fn i32 main() {
+    vec<i32> v = vec_new();
+    v.push(10); v.push(20); v.push(30); v.push(40); v.push(50);
+    v.drain(.. step 2);
+    if (v.len() != 2 || v[0] != 20 || v[1] != 40) { return 1; }
+    [1]i32 rep = {99};
+    if (match v.try_splice(.. step 2, rep) { none => false, some(_) => true }) { return 2; }
+    if (v.len() != 2) { return 3; }
+
+    u8 ulo = 250; u8 uhi = 255; i64 uc = 0;
+    for (i in ulo..=uhi) { uc += 1; if (i == 252) { continue; } }
+    if (uc != 6) { return 4; }
+    i64 ucb = 0;
+    for (u8 i in ulo..=uhi) { ucb += 1; }
+    if (ucb != 6) { return 5; }
+    i8 ilo = 125; i8 ihi = 127; i64 ic = 0;
+    for (i in ilo..=ihi) { ic += 1; }
+    if (ic != 3) { return 6; }
+    u64 umax = 18446744073709551615;
+    u64 rlo = umax - 2; i64 rc = 0;
+    for (i in rlo..=umax) { rc += 1; }
+    if (rc != 3) { return 7; }
+
+    [2]u64 big = {10000000000000000000, 5};
+    if (big.sum() != (u64)10000000000000000005) { return 8; }
+    if (big.max() != (u64)10000000000000000000) { return 9; }
+    if (big.min() != (u64)5) { return 10; }
+    println("{big.sum()} {big.max()} {big.min()}");
+
+    [5]i32 a = {10, 2, 30, 4, 50};
+    auto st = a[.. step 2];
+    if (st.sum() != 90 || st.min() != 10 || st.max() != 50) { return 11; }
+    if (match st.find(30) { none => -1, some(k) => k } != 1) { return 12; }
+    if (st.count(30) != 1 || !(30 in st) || (2 in st)) { return 13; }
+    [3]i32 e = {50, 30, 10};
+    [3]i32 ne = {50, 31, 10};
+    auto rev = a[.. step -2];
+    if (!(rev == e) || (rev != e) || !rev.ct_eq(e) || rev.ct_eq(ne) || !(rev != ne)) { return 14; }
+    if (st.dot(e) != 1900) { return 15; }
+    mut stride<i32> ms = mut a[.. step 2];
+    ms.fill(7);
+    if (a.sum() != 27) { return 16; }
+    return 0;
+}
+""")
+        for op in ("min", "max"):
+            run_case(f"empty_{op}_trap", f"""
+pub fn i32 main() {{
+    [0]i32 e = {{}};
+    []i32 s = e;
+    println("{{s.{op}()}}");
+    return 0;
+}}
+""", b"min/max of empty slice")
         print("PASS slice range syntax, checked borrows, adapters and vec edits")
 
 

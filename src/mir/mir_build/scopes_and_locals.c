@@ -786,6 +786,20 @@ int lower_path(BuildCtx *ctx, ASTNode *n, MirPath *out_path) {
             *out_path = mir_path_deref(ctx->arena, base);
             return 1;
         }
+        if (base_type && base_type->kind == MIR_TY_TENSOR)
+            return 0; /* Handled by torch_try_lower_index. */
+        if (!base_type ||
+            (base_type->kind != MIR_TY_ARRAY && base_type->kind != MIR_TY_VIEW_SLICE &&
+             base_type->kind != MIR_TY_STRIDE && base_type->kind != MIR_TY_VEC &&
+             base_type->kind != MIR_TY_SIMD && base_type->kind != MIR_TY_SIMD_MASK &&
+             base_type->kind != MIR_TY_RAW_PTR && base_type->kind != MIR_TY_VIEW_REF &&
+             base_type->kind != MIR_TY_OWNER && base_type->kind != MIR_TY_HEAP)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "cannot index non-sequence value of type '%s'",
+                     base_type ? mir_type_kind_name(base_type->kind) : "unknown");
+            mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, resolve_src_line(n->line), ctx->fn->name, msg);
+            return 0;
+        }
         *out_path = mir_path_index(ctx->arena, base, sym);
         return 1;
     }

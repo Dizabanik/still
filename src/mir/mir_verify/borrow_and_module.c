@@ -161,7 +161,9 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name, "sort needs a writable scalar slice", NULL);
     } else if (in->op == MIR_OP_SLICE_COMPARE || in->op == MIR_OP_SLICE_QUERY) {
         const MirType *rhs = in->has_src2_path ? mir_resolve_path_type(m, fn, &in->src2_path) : NULL;
-        const MirType *element = contiguous_value(src) ? src->inner : NULL;
+        int lhs_seq = contiguous_value(src) || (src && src->kind == MIR_TY_STRIDE);
+        int rhs_seq = contiguous_value(rhs) || (rhs && rhs->kind == MIR_TY_STRIDE);
+        const MirType *element = lhs_seq ? src->inner : NULL;
         int compare = in->op == MIR_OP_SLICE_COMPARE;
         int substring = rhs && rhs->kind == MIR_TY_VIEW_SLICE && src && src->kind == MIR_TY_VIEW_SLICE &&
             element && (element->kind == MIR_TY_U8 || element->kind == MIR_TY_CHAR) &&
@@ -170,7 +172,7 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
             in->int_imm == MIR_SLICE_COUNT_MATCHES ? dst->kind == MIR_TY_U64 :
             in->int_imm == MIR_SLICE_FIND && dst->kind == MIR_TY_OPTION &&
             dst->inner && dst->inner->kind == MIR_TY_I64);
-        int operand_ok = compare ? contiguous_value(rhs) && mir_types_equal(element, rhs->inner) &&
+        int operand_ok = compare ? rhs_seq && mir_types_equal(element, rhs->inner) &&
             in->sub_op >= MIR_CMP_EQ && in->sub_op <= MIR_CMP_GE &&
             (!in->int_imm || (in->sub_op == MIR_CMP_EQ && element && element->kind != MIR_TY_F32 &&
                               element->kind != MIR_TY_F64)) : substring || mir_types_equal(element, rhs);
@@ -182,7 +184,8 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
     } else if (in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_SLICE_FILL) {
         const MirType *target = in->has_dst_path ? mir_resolve_path_type(m, fn, &in->dst_path) : NULL;
         const MirType *element = target && (target->kind == MIR_TY_ARRAY ||
-            target->kind == MIR_TY_VIEW_SLICE) ? target->inner : NULL;
+            target->kind == MIR_TY_VIEW_SLICE ||
+            (in->op == MIR_OP_SLICE_FILL && target->kind == MIR_TY_STRIDE)) ? target->inner : NULL;
         const MirType *value = src;
         if (in->op == MIR_OP_SLICE_COPY)
             value = src && (src->kind == MIR_TY_ARRAY || src->kind == MIR_TY_VIEW_SLICE ||
@@ -193,7 +196,9 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
             (src->kind == MIR_TY_ARRAY || src->kind == MIR_TY_VEC);
         if (!element || !value || !mir_types_equal(element, value) || has_mut ||
             (!is_copy && !non_copy_ok) ||
-            (in->op == MIR_OP_SLICE_FILL && (target->kind != MIR_TY_VIEW_SLICE || target->access != MIR_ORIGIN_MUT)) ||
+            (in->op == MIR_OP_SLICE_FILL &&
+             ((target->kind != MIR_TY_VIEW_SLICE && target->kind != MIR_TY_STRIDE) ||
+              target->access != MIR_ORIGIN_MUT)) ||
             (in->op == MIR_OP_SLICE_COPY && in->dst_local != MIR_NO_LOCAL &&
              (!dst || dst->kind != MIR_TY_OPTION || !dst->inner || dst->inner->kind != MIR_TY_I64))) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, in->line, fn->name,
@@ -224,7 +229,8 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
         unsigned kind = (unsigned)in->int_imm & MIR_VEC_EDIT_KIND_MASK;
         unsigned flags = (unsigned)in->int_imm >> MIR_VEC_EDIT_RANGE_SHIFT;
         int dyn_range = (flags & MIR_SLICE_DYN_RANGE) != 0;
-        unsigned operands = dyn_range ? 1u : (((flags & MIR_SLICE_START) != 0) + ((flags & MIR_SLICE_END) != 0));
+        unsigned operands = dyn_range ? 1u :
+            (unsigned)(((flags & MIR_SLICE_START) != 0) + ((flags & MIR_SLICE_END) != 0) + ((flags & MIR_SLICE_STEP) != 0));
         const MirType *rng_ty = (dyn_range && in->arg_count == 1) ? mir_resolve_path_type(m, fn, &in->args[0].path) : NULL;
         int dyn_ok = !dyn_range || (rng_ty && rng_ty->kind == MIR_TY_STRUCT && rng_ty->name && !strcmp(rng_ty->name, "$$range"));
         int is_copy = vec && vec->inner && mir_type_is_copy(m, vec->inner);
@@ -461,8 +467,8 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                          "@boundary cannot be marked unsafe under --strict-cert", NULL);
         }
     }
-    /* Transitive @effects check: @boundary cannot call helpers with undeclared effects. */
-    if (fn->assurance.is_boundary) {
+    /* Transitive @effects check: @boundary and explicit @effects(...) cannot call helpers with undeclared effects. */
+    if (fn->assurance.is_boundary || fn->assurance.has_explicit_effects) {
         uint32_t teff = mir_func_effect_mask(m, fn);
         uint32_t eff_cmp = teff;
         if ((fn->assurance.effect_mask & WKY_EFF_SYNC) != 0 && !fn->assurance.is_no_syscall)
@@ -471,10 +477,11 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         if (undecl != 0) {
             char msg[256];
             snprintf(msg, sizeof(msg),
-                     "@boundary declares @effects(0x%x) but transitively performs undeclared effects (0x%x)",
+                     "%s declares @effects(0x%x) but transitively performs undeclared effects (0x%x)",
+                     fn->assurance.is_boundary ? "@boundary" : "function",
                      fn->assurance.effect_mask, teff);
             mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name, msg,
-                         "declare the required effects on @boundary or remove the effectful call");
+                         "declare the required effects or remove the effectful call");
         }
     }
     /* Reject inline asm in verified MIR functions (un-auditable by MIR/SMT/DIT). */
@@ -588,6 +595,12 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
         (mir_func_effect_mask(m, fn) & ~WKY_EFF_ALLOC) != 0) {
         mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
                      "`pure` function may perform an externally visible write or call an effectful function", NULL);
+    }
+    if ((fn->is_pure || (fn->assurance.has_explicit_effects && fn->assurance.is_pure)) &&
+        mir_func_has_mutable_global_access(m, fn)) {
+        mir_diag_add(diags, MIR_ERR_HYGIENE, fn->line, fn->name,
+                     "`pure` function cannot read or mutate mutable module globals (directly or transitively)",
+                     "pass data as parameters or declare the global `const`");
     }
     for (uint32_t i = 0; i < fn->from_dep_count; ++i) {
         if (fn->from_deps[i].param_index >= fn->param_count) {

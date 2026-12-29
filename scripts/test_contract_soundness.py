@@ -1286,6 +1286,89 @@ pub fn u32 pong(u32 n) requires n < 4 decreases n {
     print("  [ok] Priority 1.1 recursive @max_depth (direct, off-by-one, measure offset, mutual, cache v3, overflow)")
 
 
+def test_mut_view_havoc_and_empty_minmax(td: Path):
+    # Direct mut slice borrow, mut sub-slice borrow, struct-field mut slice borrow, and mut pair
+    for name, body in (
+        ("direct_mut_view", """
+fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
+@no_abort pub fn void f() {
+    [4]i32 a = {0, 0, 0, 0};
+    [4]i32 b = {1, 2, 3, 4};
+    h(mut a);
+    b[a[0]] = 5;
+}
+"""),
+        ("subslice_mut_view", """
+fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
+@no_abort pub fn void f() {
+    [4]i32 a = {0, 0, 0, 0};
+    [4]i32 b = {1, 2, 3, 4};
+    h(mut a[0..2]);
+    b[a[0]] = 5;
+}
+"""),
+        ("field_mut_view", """
+struct Box4 { [4]i32 a; }
+fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
+@no_abort pub fn void f() {
+    Box4 bx = Box4{a: {0, 0, 0, 0}};
+    [4]i32 b = {1, 2, 3, 4};
+    h(mut bx.a);
+    b[bx.a[0]] = 5;
+}
+"""),
+        ("mut_slice_indirect_param", """
+fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
+@no_abort pub fn void f() {
+    [4]i32 a = {0, 0, 0, 0};
+    [4]i32 b = {1, 2, 3, 4};
+    mut []i32 w = mut a;
+    h(mut w);
+    b[a[0]] = 5;
+}
+"""),
+        ("mut_pair_havoc", """
+@no_abort pub fn void f() {
+    [4]i32 a = {0, 0, 0, 0};
+    [4]i32 b = {1, 2, 3, 4};
+    auto p = mut a.pair(0, 1);
+    *p.0 = 1000000;
+    b[a[0]] = 5;
+}
+"""),
+    ):
+        r = run_still(td, f"{name}.wky", body, ["--verify-all", "--no-vc-cache"])
+        assert r.returncode != 0, f"{name} falsely verified:\n{r.stdout}\n{r.stderr}"
+
+    # Cached shard version must be bumped (v32) so old v31 shards cannot bypass havoc fix
+    cache_dir = td / "vc_cache"
+    src_cached = """
+fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
+@no_abort pub fn void f() {
+    [4]i32 a = {0, 0, 0, 0};
+    [4]i32 b = {1, 2, 3, 4};
+    h(mut a);
+    b[a[0]] = 5;
+}
+"""
+    r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
+    assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
+    mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
+    assert "#define WKY_MIR_CHECKER_VERSION 32u" in mir_h
+
+    # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
+    for op in ("min", "max"):
+        r_bad = run_still(td, f"empty_{op}_bad.wky",
+                          f"@no_abort pub fn i32 bad([]i32 s) {{ return s.{op}(); }}\n",
+                          ["--verify-all", "--no-vc-cache"])
+        assert r_bad.returncode != 0 and "min/max" in r_bad.stderr, (op, r_bad.stdout, r_bad.stderr)
+        r_ok = run_still(td, f"empty_{op}_ok.wky",
+                         f"@no_abort pub fn i32 ok([]i32 s) requires s.len > 0 {{ return s.{op}(); }}\n",
+                         ["--verify-all", "--no-vc-cache"])
+        assert r_ok.returncode == 0, (op, r_ok.stdout, r_ok.stderr)
+    print("  [ok] mut-view havoc (direct/subslice/field/loan/pair/cache v32) and @no_abort min/max")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1300,6 +1383,7 @@ def main():
         test_phase1_edge_cases(td)
         test_phase2_1_entry_and_validators(td)
         test_recursive_depth_obligations(td)
+        test_mut_view_havoc_and_empty_minmax(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

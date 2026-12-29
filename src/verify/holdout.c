@@ -53,7 +53,7 @@ WkyHoldoutStatus wky_holdout_check_and_record(const char *state_path,
             char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
             if (!t1 || !t2 || !t3) continue;
             *t1 = '\0';
-            snprintf(entries[count].key, sizeof(entries[count].key), "%s", line);
+            snprintf(entries[count].key, sizeof(entries[count].key), "%.255s", line);
             entries[count].window_start = strtoull(t1 + 1, NULL, 10);
             entries[count].attempts = (uint32_t)strtoul(t2 + 1, NULL, 10);
             entries[count].corpus_epoch = (uint32_t)strtoul(t3 + 1, NULL, 10);

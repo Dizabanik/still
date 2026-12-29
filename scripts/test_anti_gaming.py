@@ -1099,6 +1099,32 @@ pub fn next_index(u64 cap, u64 idx) -> u64 {
         r = run_still(["--vir-check", "rec_tail.wky"], tmp, {"rec_tail.wky": rec_tail_src})
         assert r.returncode != 0 and "max_depth" in r.stderr, (r.returncode, r.stdout, r.stderr)
 
+        # @effects(pure) on ordinary (non-@boundary) functions, unknown effect typos, and pure fn mutable global reads
+        r = run_still(["--check-mir", "eff_pure_print.wky"], tmp, {
+            "eff_pure_print.wky": "@effects(pure)\npub fn void f() { println(\"hi\"); }\n"
+        })
+        assert r.returncode != 0 and "undeclared effects" in r.stderr, (r.returncode, r.stderr)
+        r = run_still(["--check-mir", "eff_pure_trans.wky"], tmp, {
+            "eff_pure_trans.wky": "fn void p() { println(\"hi\"); }\n@effects(pure)\npub fn void f() { p(); }\n"
+        })
+        assert r.returncode != 0 and "undeclared effects" in r.stderr, (r.returncode, r.stderr)
+        r = run_still(["--check-mir", "eff_typo.wky"], tmp, {
+            "eff_typo.wky": "@effects(allco)\npub fn void f() { }\n"
+        })
+        assert r.returncode != 0 and "unknown effect 'allco'" in r.stderr, (r.returncode, r.stderr)
+        r = run_still(["--check-mir", "pure_mut_glob.wky"], tmp, {
+            "pure_mut_glob.wky": "i32 g = 1;\npure fn i32 f() { return g; }\n"
+        })
+        assert r.returncode != 0 and "mutable module globals" in r.stderr, (r.returncode, r.stderr)
+        r = run_still(["--check-mir", "pure_trans_glob.wky"], tmp, {
+            "pure_trans_glob.wky": "i32 g = 1;\nfn i32 rg() { return g; }\npure fn i32 f() { return rg(); }\n"
+        })
+        assert r.returncode != 0 and "mutable module globals" in r.stderr, (r.returncode, r.stderr)
+        r = run_still(["--check-mir", "pure_const_glob_ok.wky"], tmp, {
+            "pure_const_glob_ok.wky": "const i32 G = 7;\npure fn i32 f() { return G; }\n"
+        })
+        assert r.returncode == 0, (r.returncode, r.stderr)
+
     print("PASS: anti-gaming (Trojan Horse, over-claim, horizon blindness, strengthening, 20-node cap, zero-indirection, dual-anchor drift, assurance weakening, --strict-cert, relax_outputs, signed i32, --verify-contracts, embed/project, logic: int, transitive @effects, mixed signedness, unmodeled call fail-closed, @noalloc/@space/mut-havoc, Round 2-5 full regression suite)")
 
 

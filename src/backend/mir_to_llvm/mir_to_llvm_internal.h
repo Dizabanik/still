@@ -51,8 +51,8 @@ LLVMValueRef emit_numeric_conversion(MirCodegen *cg, LLVMValueRef fn, LLVMValueR
                                              const MirType *from, const MirType *to, int policy);
 LLVMValueRef emit_reduction_intrinsic(MirCodegen *cg, LLVMValueRef ll_fn,
                                              const char *op, const MirType *elem_ty,
-                                             LLVMValueRef ptr0, LLVMValueRef len0,
-                                             LLVMValueRef ptr1, LLVMValueRef len1,
+                                             LLVMValueRef ptr0, LLVMValueRef len0, LLVMValueRef stride0,
+                                             LLVMValueRef ptr1, LLVMValueRef len1, LLVMValueRef stride1,
                                              const MirType *ret_ty);
 void emit_refinement_check_llvm(MirCodegen *cg, LLVMValueRef ll_fn,
                                        const MirFunc *fn, const char *ref_name,
@@ -82,6 +82,9 @@ LLVMValueRef eval_sym(MirCodegen *cg, const MirSymExpr *e, LLVMValueRef *slots,
                              const MirFunc *fn);
 void extract_slice_ptr_len(MirCodegen *cg, LLVMValueRef addr, const MirType *sty,
                                   LLVMValueRef *ptr_out, LLVMValueRef *len_out);
+void extract_slice_ptr_len_stride(MirCodegen *cg, LLVMValueRef addr, const MirType *sty,
+                                         LLVMValueRef *ptr_out, LLVMValueRef *len_out,
+                                         LLVMValueRef *stride_out);
 LLVMTypeRef function_llvm_type(MirCodegen *cg, const MirFunc *fn);
 LLVMValueRef get_null_cb_trap_fn(MirCodegen *cg);
 LLVMValueRef get_rt_lock_fn(MirCodegen *cg, int is_acq);

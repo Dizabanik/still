@@ -699,9 +699,12 @@ static int binop_is_trap_free(const Env *e, const MirModule *mod, const MirFunc 
             if (!__builtin_mul_overflow(alo, blo, &p0) && !__builtin_mul_overflow(alo, bhi, &p1) &&
                 !__builtin_mul_overflow(ahi, blo, &p2) && !__builtin_mul_overflow(ahi, bhi, &p3)) {
                 i128 lo = p0, hi = p0;
-                if (p1 < lo) lo = p1; if (p1 > hi) hi = p1;
-                if (p2 < lo) lo = p2; if (p2 > hi) hi = p2;
-                if (p3 < lo) lo = p3; if (p3 > hi) hi = p3;
+                if (p1 < lo) lo = p1;
+                if (p1 > hi) hi = p1;
+                if (p2 < lo) lo = p2;
+                if (p2 > hi) hi = p2;
+                if (p3 < lo) lo = p3;
+                if (p3 > hi) hi = p3;
                 if (lo >= tmin && hi <= tmax) {
                     safe = 1;
                     res = rv_make_s(lo, hi);
@@ -903,7 +906,9 @@ static int eval_leaf_call(const MirModule *mod, const MirFunc *caller, const Env
         vals[pl] = rv_clamp_to_type(av, callee->locals[pl].type);
     }
     Env sub = { .local_count = clc, .reachable = 1, .vals = vals, .rel_count = 0, .cmps = NULL };
-    RangeVal no_arr[1] = {0}; uint8_t no_ok[1] = {0}; RangeVal no_f[1][4] = {{0}};
+    RangeVal no_arr[1] = {{0}};
+    uint8_t no_ok[1] = {0};
+    RangeVal no_f[1][4] = {{{0}}};
     for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
         const MirInst *in = &blk->insts[ii];
         uint32_t dst = in->dst_local;

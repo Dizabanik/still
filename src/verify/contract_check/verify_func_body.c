@@ -110,6 +110,36 @@ static void invalidate_slice_src(SymVal *state, uint32_t lc, SymVal *astate,
     }
 }
 
+static void invalidate_mut_origin(SymVal *state, uint32_t lc, SymVal *astate,
+                                  const ScalarArr *sarrs, uint32_t sa_count, uint32_t rl) {
+    if (rl >= lc) {
+        invalidate_slice_src(state, lc, astate, sarrs, sa_count, UINT32_MAX);
+        return;
+    }
+    int matched = 0;
+    for (uint32_t si = 0; si < sa_count; ++si) {
+        if (sarrs[si].local_id == rl) {
+            invalidate_slice_src(state, lc, astate, sarrs, sa_count, si);
+            matched = 1;
+        }
+    }
+    if (state[rl].slice_src_sa != UINT32_MAX) {
+        invalidate_slice_src(state, lc, astate, sarrs, sa_count, state[rl].slice_src_sa);
+        matched = 1;
+    }
+    if (state[rl].checked_view_src_sa != UINT32_MAX) {
+        invalidate_slice_src(state, lc, astate, sarrs, sa_count, state[rl].checked_view_src_sa);
+        matched = 1;
+    }
+    (void)matched;
+    state[rl].slice_arr_sym = NULL;
+    state[rl].slice_base_off = NULL;
+    state[rl].slice_src_sa = UINT32_MAX;
+    state[rl].checked_view_arr_sym = NULL;
+    state[rl].checked_view_base_off = NULL;
+    state[rl].checked_view_src_sa = UINT32_MAX;
+}
+
 static const char *materialize_slice_arr(Arena *arena, FILE *df, uint32_t *sym_seq,
                                          const ScalarArr *sa, const SymVal *astate) {
     if (sa->is_smt_arr)
@@ -3501,7 +3531,13 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
                 /* 4. Havoc all `mut`/`out` arguments into fresh post-call symbols, bind `post_<param>`, and assume @inv! */
                 for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                    const MirType *arg_ty = mir_resolve_path_type(mod, fn, &in->args[ai].path);
+                    int is_mut_view_arg = arg_ty &&
+                        (arg_ty->kind == MIR_TY_VIEW_SLICE || arg_ty->kind == MIR_TY_STRIDE ||
+                         arg_ty->kind == MIR_TY_VIEW_REF) &&
+                        arg_ty->access == MIR_ORIGIN_MUT;
                     int is_mut_arg = (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT) ||
+                                     is_mut_view_arg ||
                                      (callee && ai < callee->param_count &&
                                       (callee->params[ai].mode == MIR_MODE_MUT || callee->params[ai].mode == MIR_MODE_OUT));
                     if (!is_mut_arg || in->args[ai].path.root_local >= lc) continue;
@@ -3564,20 +3600,18 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                           (callee->params[ai].type->kind != MIR_TY_STRUCT &&
                                            !contract_scalar_arr_info(callee->params[ai].type, NULL, NULL))))
                                 substvec_push(&call_sv, fmt_arena(arena, "post_%s", pname), hv, ms);
-                        } else if (fn->locals[rl].type && fn->locals[rl].type->kind == MIR_TY_VIEW_SLICE &&
+                        } else if (fn->locals[rl].type &&
+                                   (fn->locals[rl].type->kind == MIR_TY_VIEW_SLICE ||
+                                    fn->locals[rl].type->kind == MIR_TY_STRIDE) &&
                                    state[rl].valid && state[rl].is_slice_len) {
-                            /* Passing a slice mut can modify its elements, never its length. */
-                            state[rl].slice_arr_sym = NULL;
-                            state[rl].slice_base_off = NULL;
-                            state[rl].slice_src_sa = UINT32_MAX;
+                            /* Passing a slice/stride mut can modify its elements, never its length. */
+                            invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
                         } else {
+                            invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
                             state[rl].valid = 0;
                             state[rl].has_vec_meta = 0;
                             state[rl].vec_len = NULL;
                             state[rl].vec_cap = NULL;
-                            state[rl].slice_arr_sym = NULL;
-                            state[rl].slice_base_off = NULL;
-                            state[rl].slice_src_sa = UINT32_MAX;
                         }
                         for (uint32_t fi = 0; fi < tf_count; ++fi) {
                             if (tfields[fi].local_id != rl) continue;
@@ -4000,17 +4034,17 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 const MirType *dty = in->dst_local < lc ? fn->locals[in->dst_local].type : NULL;
                 const MirType *view_ty = ((flags & MIR_SLICE_OPTION) && dty && dty->kind == MIR_TY_OPTION) ? dty->inner : dty;
                 int is_mut_sub = ((flags & MIR_SLICE_WRITE_TARGET) != 0) ||
-                    (view_ty && view_ty->kind == MIR_TY_VIEW_SLICE && view_ty->access == MIR_ORIGIN_MUT);
+                    (view_ty && (view_ty->kind == MIR_TY_VIEW_SLICE || view_ty->kind == MIR_TY_STRIDE ||
+                                 view_ty->kind == MIR_TY_VIEW_REF) &&
+                     view_ty->access == MIR_ORIGIN_MUT);
                 const char *src_arr = NULL, *src_base = NULL;
                 DxSort src_esort = {0};
                 uint32_t src_sa = UINT32_MAX;
                 if (is_mut_sub) {
-                    if (in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc) {
-                        int s_idx = find_scalar_arr(sarrs, sa_count, in->src_path.root_local);
-                        if (s_idx >= 0) invalidate_slice_src(state, lc, astate, sarrs, sa_count, (uint32_t)s_idx);
-                        else if (state[in->src_path.root_local].slice_src_sa != UINT32_MAX)
-                            invalidate_slice_src(state, lc, astate, sarrs, sa_count, state[in->src_path.root_local].slice_src_sa);
-                    }
+                    if (in->has_src_path && in->src_path.root_local < lc)
+                        invalidate_mut_origin(state, lc, astate, sarrs, sa_count, in->src_path.root_local);
+                    else
+                        invalidate_slice_src(state, lc, astate, sarrs, sa_count, UINT32_MAX);
                 } else if (in->has_src_path && eff_lo && !(flags & MIR_SLICE_STEP) && !(flags & MIR_SLICE_ELEMENT) && !in->is_unchecked) {
                     if (slice_meta_from_src(arena, df, &sym_seq, fn, state, sarrs, sa_count, astate,
                                             &in->src_path, &src_arr, &src_esort, &src_base, &src_sa)) {
@@ -4076,17 +4110,16 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 const MirStruct *pst = tuple_out && pair_ty && pair_ty->kind == MIR_TY_STRUCT
                     ? mir_find_struct(mod, pair_ty->name) : NULL;
                 const MirType *vty = pst && pst->field_count == 2 ? pst->fields[0].type : dty;
-                int is_mut_split = vty && vty->kind == MIR_TY_VIEW_SLICE && vty->access == MIR_ORIGIN_MUT;
+                int is_mut_split = vty && (vty->kind == MIR_TY_VIEW_SLICE || vty->kind == MIR_TY_STRIDE ||
+                                           vty->kind == MIR_TY_VIEW_REF) && vty->access == MIR_ORIGIN_MUT;
                 const char *src_arr = NULL, *src_base = NULL;
                 DxSort src_esort = {0};
                 uint32_t src_sa = UINT32_MAX;
                 if (is_mut_split) {
-                    if (in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc) {
-                        int s_idx = find_scalar_arr(sarrs, sa_count, in->src_path.root_local);
-                        if (s_idx >= 0) invalidate_slice_src(state, lc, astate, sarrs, sa_count, (uint32_t)s_idx);
-                        else if (state[in->src_path.root_local].slice_src_sa != UINT32_MAX)
-                            invalidate_slice_src(state, lc, astate, sarrs, sa_count, state[in->src_path.root_local].slice_src_sa);
-                    }
+                    if (in->has_src_path && in->src_path.root_local < lc)
+                        invalidate_mut_origin(state, lc, astate, sarrs, sa_count, in->src_path.root_local);
+                    else
+                        invalidate_slice_src(state, lc, astate, sarrs, sa_count, UINT32_MAX);
                 } else if (!tuple_out && point && in->has_src_path) {
                     slice_meta_from_src(arena, df, &sym_seq, fn, state, sarrs, sa_count, astate,
                                         &in->src_path, &src_arr, &src_esort, &src_base, &src_sa);
@@ -4247,7 +4280,10 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     hi = (flags & MIR_SLICE_END) && next_arg < in->arg_count
                         ? slice_range_endpoint(arena, state, lc, &in->args[next_arg++].path)
                         : vlen;
-                    if (vlen && lo && hi && added) {
+                    const char *step_s = (flags & MIR_SLICE_STEP) && next_arg < in->arg_count
+                        ? slice_range_endpoint(arena, state, lc, &in->args[next_arg++].path)
+                        : NULL;
+                    if (vlen && lo && hi && added && (!(flags & MIR_SLICE_STEP) || step_s)) {
                         const char *ok_parts = "true";
                         if (flags & MIR_SLICE_START_FROM_END) {
                             ok_parts = fmt_arena(arena, "(and %s (bvule %s %s))", ok_parts, lo, vlen);
@@ -4268,9 +4304,26 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                                  ok_parts, hi, vlen, lo, hi);
                             hi = fmt_arena(arena, "(bvadd %s (_ bv1 64))", hi);
                         }
+                        const char *rem = NULL;
+                        if (step_s) {
+                            if (kind == MIR_VEC_DRAIN) {
+                                const char *one = "(_ bv1 64)";
+                                const char *step_nz = fmt_arena(arena, "(distinct %s %s)", step_s, zero);
+                                const char *step_neg = fmt_arena(arena, "(bvslt %s %s)", step_s, zero);
+                                const char *abs_step = fmt_arena(arena, "(ite %s (bvneg %s) %s)", step_neg, step_s, step_s);
+                                const char *span = fmt_arena(arena, "(bvsub %s %s)", hi, lo);
+                                const char *removed = fmt_arena(arena, "(ite (= %s %s) %s (bvadd %s (bvudiv (bvsub %s %s) %s)))",
+                                                                lo, hi, zero, one, span, one, abs_step);
+                                ok_parts = fmt_arena(arena, "(and %s %s)", ok_parts, step_nz);
+                                rem = fmt_arena(arena, "(bvsub %s %s)", vlen, removed);
+                            } else {
+                                ok_parts = fmt_arena(arena, "(and %s (= %s (_ bv1 64)))", ok_parts, step_s);
+                            }
+                        }
                         bounds = fmt_arena(arena, "(and %s (bvule %s %s) (bvule %s %s))",
                                            ok_parts, lo, hi, hi, vlen);
-                        const char *rem = fmt_arena(arena, "(bvsub %s (bvsub %s %s))", vlen, hi, lo);
+                        if (!rem)
+                            rem = fmt_arena(arena, "(bvsub %s (bvsub %s %s))", vlen, hi, lo);
                         new_len = fmt_arena(arena, "(bvadd %s %s)", rem, added);
                         if (vcap)
                             fits_cap = fmt_arena(arena, "(and %s (bvule %s %s))", bounds, new_len, vcap);
@@ -4483,6 +4536,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                "borrow a named local directly without unresolved aliasing");
                     for (uint32_t li = 0; li < lc; ++li) state[li].valid = 0;
                     for (uint32_t fi = 0; fi < tf_count; ++fi) fstate[fi].valid = 0;
+                    invalidate_slice_src(state, lc, astate, sarrs, sa_count, UINT32_MAX);
                 } else {
                     uint32_t rl = in->src_path.root_local;
                     if (fn->locals[rl].is_global || mir_type_has_inv(mod, fn->locals[rl].type) || mut_loan[rl]) {
@@ -4497,6 +4551,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     state[rl].valid = 0;
                     for (uint32_t fi = 0; fi < tf_count; ++fi)
                         if (tfields[fi].local_id == rl) fstate[fi].valid = 0;
+                    /* A mutable view may write any element: forget array contents & derived snapshots too. */
+                    invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
                 }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
                     state[in->dst_local].valid = 0;
@@ -4513,6 +4569,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                "invoke arr.pair on a concrete local/parameter array");
                     for (uint32_t li = 0; li < lc; ++li) state[li].valid = 0;
                     for (uint32_t fi = 0; fi < tf_count; ++fi) fstate[fi].valid = 0;
+                    invalidate_slice_src(state, lc, astate, sarrs, sa_count, UINT32_MAX);
                 } else {
                     uint32_t rl = in->src_path.root_local;
                     if (fn->locals[rl].is_global || mir_type_has_inv(mod, fn->locals[rl].type) || mut_loan[rl]) {
@@ -4523,6 +4580,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     state[rl].valid = 0;
                     for (uint32_t fi = 0; fi < tf_count; ++fi)
                         if (tfields[fi].local_id == rl) fstate[fi].valid = 0;
+                    invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
                 }
                 if (check_no_abort && in->has_src2_path) {
                     MirPath jp = mir_path_local((uint32_t)in->int_imm);
@@ -4551,6 +4609,31 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
                     state[in->dst_local].valid = 0;
                     mut_loan[in->dst_local] = 1;
+                }
+                break;
+
+            case MIR_OP_INTRINSIC:
+                if (check_no_abort && in->callee_name &&
+                    (!strcmp(in->callee_name, "min") || !strcmp(in->callee_name, "max")) &&
+                    in->arg_count >= 1) {
+                    const char *slen = known_slice_len(arena, fn, state, &in->args[0].path);
+                    const char *non_empty = slen ? fmt_arena(arena, "(bvugt %s (_ bv0 64))", slen) : "false";
+                    PUSH_OB_EX(pc_sym, non_empty, in->line, in->col, "bounds", "non-empty slice for min/max",
+                               "min/max on a possibly empty slice may trap under @no_abort",
+                               "guard with `if (s.len > 0)` or require `s.len > 0`");
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    DxSort ds;
+                    if (contract_val_sort(fn->locals[in->dst_local].type, &ds) &&
+                        (ds.kind == DX_SORT_BV || ds.kind == DX_SORT_BOOL || ds.kind == DX_SORT_FLOAT)) {
+                        char *un = fmt_arena(arena, "_u%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", un);
+                        dx_emit_sort(df, ds);
+                        fputs(")\n", df);
+                        state[in->dst_local] = (SymVal){ .sym = un, .sort = ds, .valid = 1 };
+                    } else {
+                        state[in->dst_local].valid = 0;
+                    }
                 }
                 break;
 

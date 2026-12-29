@@ -721,7 +721,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
             int is_div = !strcmp(head, "bvsdiv");
             int const_pos = (ass[1].is_const && ass[1].cval > 0 && w < 128u &&
                              ass[1].cval < pow2_u128(w - 1u));
-            char sa_buf[48], mbuf[96];
+            char sa_buf[128], mbuf[96];
             const char *sa_l = "", *sa_r = "";
             if (!ctx->signed_mode) {
                 ctx->signed_widths[w] = 1;

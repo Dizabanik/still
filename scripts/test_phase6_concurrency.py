@@ -166,7 +166,7 @@ pub fn u64 seqcst_ok(mut u64 slot, u64 next) {
     )
     expect_fail(
         td, "callback_under_lock", ["--check-concurrency"],
-        "@effects(sync) pub fn u64 f(callback<u64, u64> cb, u64 x) { lock_acquire(1); u64 r = 0; unsafe { r = cb(x); } lock_release(1); return r; }\n",
+        "@effects(sync, ffi) pub fn u64 f(callback<u64, u64> cb, u64 x) { lock_acquire(1); u64 r = 0; unsafe { r = cb(x); } lock_release(1); return r; }\n",
         "invokes indirect callback while holding lock",
     )
 

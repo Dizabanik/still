@@ -1103,10 +1103,16 @@ int inst_may_write_borrowed_range(const MirModule *mod, const MirFunc *fn, const
     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) && in->has_dst_path)
         return path_uses_range_view(mod, fn, in->dst_path, in->dst_path.proj_count);
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
+        const MirFunc *callee = (in->op == MIR_OP_CALL && in->callee_name) ? mir_find_func(mod, in->callee_name) : NULL;
         for (uint32_t i = 0; i < in->arg_count; ++i) {
             const MirCallArg *arg = &in->args[i];
-            if ((arg->mode == MIR_MODE_MUT || arg->mode == MIR_MODE_OUT) &&
-                path_uses_range_view(mod, fn, arg->path, arg->path.proj_count + 1)) return 1;
+            int mut_param = (arg->mode == MIR_MODE_MUT || arg->mode == MIR_MODE_OUT) ||
+                (callee && i < callee->param_count &&
+                 (callee->params[i].mode == MIR_MODE_MUT || callee->params[i].mode == MIR_MODE_OUT));
+            if (mut_param && path_uses_range_view(mod, fn, arg->path, arg->path.proj_count + 1)) return 1;
+            const MirType *aty = mir_resolve_path_type(mod, fn, &arg->path);
+            if (aty && (aty->kind == MIR_TY_VIEW_SLICE || aty->kind == MIR_TY_STRIDE) &&
+                aty->access == MIR_ORIGIN_MUT) return 1;
         }
     }
     return 0;

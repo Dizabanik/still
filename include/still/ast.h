@@ -492,6 +492,7 @@ struct ASTNode {
 			ASTNode *body;
 			const char *invariant_expr;
 			const char *decreases_expr;
+			int is_inclusive_range;
 		} for_stmt;
 		struct {
 			ASTNode *value;      // switched-on expression
