@@ -3435,7 +3435,10 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
             emit_errdefers_lifo(ctx);
             emit_defers_down_to(ctx, 0);
             ctx->fn->blocks[ctx->cur_bb].term = (MirTerm){
-                .kind = MIR_TERM_RET, .line = line,
+                .kind = (ret_ty->kind == MIR_TY_RESULT || ret_ty->kind == MIR_TY_FAULT)
+                            ? MIR_TERM_FAULT_RET
+                            : MIR_TERM_RET,
+                .line = line,
                 .has_ret_path = 1, .ret_path = mir_path_local(eret)
             };
             ctx->cur_bb = ok_bb;

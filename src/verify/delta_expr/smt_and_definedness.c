@@ -1008,6 +1008,41 @@ int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
     qvars[dx_pc] = (DxVar){ .name = "ret", .sort = ret_sort, .mir_type = fn->ret_type };
     qvars[dx_pc + 1u] = (DxVar){ .name = "return", .sort = ret_sort, .mir_type = fn->ret_type };
 
+    DxVar *ok_qvars = qvars;
+    uint32_t ok_qc = dx_pc + 2u;
+    DxVar *err_qvars = qvars;
+    uint32_t err_qc = dx_pc + 2u;
+    if (fn->ret_type && fn->ret_type->kind == MIR_TY_RESULT) {
+        MirType *ok_ty = fn->ret_type->inner;
+        if (ok_ty && ok_ty->kind != MIR_TY_VOID) {
+            DxSort ok_sort = force_math_int
+                                 ? (DxSort){ .kind = DX_SORT_INT }
+                                 : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+            (void)dx_sort_from_mir_type(ok_ty, force_math_int, &ok_sort);
+            ok_qvars = arena_alloc(arena, sizeof(*ok_qvars) * (dx_pc + 2u));
+            if (dx_pc) memcpy(ok_qvars, pvars, sizeof(*ok_qvars) * dx_pc);
+            ok_qvars[dx_pc] = (DxVar){ .name = "ret", .sort = ok_sort, .mir_type = ok_ty };
+            ok_qvars[dx_pc + 1u] = (DxVar){ .name = "return", .sort = ok_sort, .mir_type = ok_ty };
+        } else {
+            ok_qvars = pvars;
+            ok_qc = dx_pc;
+        }
+        MirType *err_ty = fn->ret_type->error;
+        if (err_ty && err_ty->kind != MIR_TY_VOID) {
+            DxSort err_sort = force_math_int
+                                  ? (DxSort){ .kind = DX_SORT_INT }
+                                  : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+            (void)dx_sort_from_mir_type(err_ty, force_math_int, &err_sort);
+            err_qvars = arena_alloc(arena, sizeof(*err_qvars) * (dx_pc + 2u));
+            if (dx_pc) memcpy(err_qvars, pvars, sizeof(*err_qvars) * dx_pc);
+            err_qvars[dx_pc] = (DxVar){ .name = "ret", .sort = err_sort, .mir_type = err_ty };
+            err_qvars[dx_pc + 1u] = (DxVar){ .name = "return", .sort = err_sort, .mir_type = err_ty };
+        } else {
+            err_qvars = pvars;
+            err_qc = dx_pc;
+        }
+    }
+
     DxNode *req_n = NULL, *ens_n = NULL, *ok_n = NULL, *err_n = NULL;
     int esc = 0;
     int v2 = fn->assurance.is_contract_v2;
@@ -1020,11 +1055,11 @@ int dx_compile_func_contracts(Arena *arena, const MirModule *mod, MirFunc *fn,
                                force_math_int, 0, 1, v2, &ens_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_ok_expr && fn->ensures_ok_expr[0] &&
-        !dx_parse_and_check_v2(arena, mod, fn->ensures_ok_expr, qvars, dx_pc + 2u,
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_ok_expr, ok_qvars, ok_qc,
                                force_math_int, 0, 1, v2, &ok_n, NULL, &esc, err_buf, err_cap))
         return 0;
     if (fn->ensures_err_expr && fn->ensures_err_expr[0] &&
-        !dx_parse_and_check_v2(arena, mod, fn->ensures_err_expr, qvars, dx_pc + 2u,
+        !dx_parse_and_check_v2(arena, mod, fn->ensures_err_expr, err_qvars, err_qc,
                                force_math_int, 0, 1, v2, &err_n, NULL, &esc, err_buf, err_cap))
         return 0;
     fn->req_ast = req_n;

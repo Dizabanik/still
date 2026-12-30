@@ -50,6 +50,13 @@ typedef struct {
     DxSort checked_view_elem_sort;
     const char *checked_view_base_off;
     uint32_t checked_view_src_sa;
+    int is_result_val;
+    const char *res_ok_sym;
+    DxSort res_ok_sort;
+    int res_ok_valid;
+    const char *res_err_sym;
+    DxSort res_err_sort;
+    int res_err_valid;
 } SymVal;
 typedef struct {
     const char *pc;
@@ -200,6 +207,7 @@ typedef struct {
     const char *dst_entry_sym;
     const char *lo_sym;
     const char *hi_excl_sym;
+    const char *non_empty_sym; /* optional non-empty guard for reverse fills */
     const char *guard_sym;     /* optional (e.g. non-wrapping hi for <=) */
     int is_copy;
     const char *src_entry_sym;

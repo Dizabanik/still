@@ -2035,6 +2035,379 @@ pub fn i32 main() {
     print("  [ok] wave 7 regressions (const shifts, void initializer diag, @secret asm-gate, -O0/-O2 differential)")
 
 
+def test_wave8_result_outcomes_and_reverse_fill(td: Path):
+    # 1. Outcome-specific @ensures_ok / @ensures_err propagation across try(), else, match, return, and branch joins.
+    base = """
+@no_abort
+@ensures_ok(return == x + 1 && x < 100)
+@ensures_err(return == 7)
+fn result<u32, i32> g(u32 x) {
+    if (x >= 100) { return err(7); }
+    return x + 1;
+}
+"""
+    pos_cases = [
+        ("res_try_ok", base + """
+@no_abort
+@ensures_ok(return == x + 2)
+@ensures_err(return == 7)
+pub fn result<u32, i32> use_try(u32 x) {
+    u32 y = try(g(x));
+    return y + 1;
+}
+"""),
+        ("res_else_prop_ok", base + """
+@no_abort
+@ensures_ok(return == x + 2)
+@ensures_err(return == 7)
+pub fn result<u32, i32> use_else(u32 x) {
+    u32 y = g(x) else (e) { return err(e); };
+    return y + 1;
+}
+"""),
+        ("res_else_recover_ok", base + """
+@no_abort
+@ensures(return == x + 1 || return == 7)
+pub fn u32 use_else_recover(u32 x) {
+    u32 y = g(x) else (e) { return (u32)e; };
+    return y;
+}
+"""),
+        ("res_match_prop_ok", base + """
+@no_abort
+@ensures_ok(return == x + 2)
+@ensures_err(return == 7)
+pub fn result<u32, i32> use_match(u32 x) {
+    match g(x) {
+        ok(y) => { return y + 1; },
+        err(e) => { return err(e); },
+    }
+}
+"""),
+        ("res_match_recover_ok", base + """
+@no_abort
+@ensures(return == x + 1 || return == 7)
+pub fn u32 use_match_recover(u32 x) {
+    match g(x) {
+        ok(y) => { return y; },
+        err(e) => { return (u32)e; },
+    }
+}
+"""),
+        ("res_direct_ret_ok", base + """
+@no_abort
+@ensures_ok(return == x + 1 && x < 100)
+@ensures_err(return == 7)
+pub fn result<u32, i32> pass_through(u32 x) {
+    return g(x);
+}
+"""),
+        ("res_branch_merge_ok", """
+@no_abort
+@ensures_ok(return == 1)
+@ensures_err(return == 7)
+pub fn result<u32, i32> merge_both(bool flag) {
+    result<u32, i32> r = err(7);
+    if (flag) { r = ok((u32)1); }
+    return r;
+}
+"""),
+        ("res_branch_merge_vals_ok", """
+@no_abort
+@ensures_ok(return == a || return == b)
+pub fn result<u32, i32> merge_ok(bool flag, u32 a, u32 b) {
+    result<u32, i32> r = ok(b);
+    if (flag) { r = ok(a); }
+    return r;
+}
+"""),
+        ("res_mixed_types_ok", """
+@no_abort
+@ensures_ok(return < 200)
+@ensures_err(return == -5)
+fn result<u8, i64> hm(u8 x) {
+    if (x >= 200) { return err((i64)(-5)); }
+    return x;
+}
+@no_abort
+@ensures_ok(return < 201)
+@ensures_err(return == -5)
+pub fn result<u8, i64> caller_hm(u8 x) {
+    u8 v = try(hm(x));
+    return v + 1;
+}
+"""),
+        ("res_try_rollback_ok", base + """
+@no_abort @strong_fault_rollback
+@ensures_err(return == 7)
+pub fn result<u32, i32> rb_try_ok(u32 x, mut i32 s) {
+    i32 saved = s;
+    errdefer { s = saved; }
+    s = 99;
+    u32 y = try(g(x));
+    return y + 1;
+}
+"""),
+        ("res_void_ok", """
+@no_abort
+@ensures_ok(post(x) == x + 1)
+@ensures_err(return == 7 && post(x) == x)
+fn result<void, i32> bump_opt(mut u32 x) {
+    if (x >= 100) { return err(7); }
+    x = x + 1;
+    return ok();
+}
+@no_abort
+@ensures_ok(post(x) == x + 1)
+@ensures_err(return == 7 && post(x) == x)
+pub fn result<void, i32> caller_void(mut u32 x) {
+    try(bump_opt(mut x));
+    return ok();
+}
+"""),
+        ("res_err_forall_ok", """
+@no_abort
+@ensures_err(return == 7 && forall(i in 0..buf.len) buf[i] == old(buf[i]))
+pub fn result<u32, i32> keep_buf_on_err(u32 x, mut []u8 buf) {
+    if (x >= 100) { return err(7); }
+    return x + 1;
+}
+"""),
+    ]
+    for name, src in pos_cases:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert rc.returncode == 0, (name, rc.returncode, rc.stdout, rc.stderr)
+
+    neg_cases = [
+        ("res_try_bad_ok", base + """
+@no_abort @ensures_ok(return == x + 99)
+pub fn result<u32, i32> bad(u32 x) { u32 y = try(g(x)); return y + 1; }
+"""),
+        ("res_try_bad_err", base + """
+@no_abort @ensures_err(return == 9)
+pub fn result<u32, i32> bad(u32 x) { u32 y = try(g(x)); return y + 1; }
+"""),
+        ("res_try_unbounded_ovf", """
+@no_abort
+fn result<u32, i32> g_unb(u32 x) { return x; }
+@no_abort
+pub fn result<u32, i32> bad(u32 x) { u32 y = try(g_unb(x)); return y + 1; }
+"""),
+        ("res_match_err_bad", base + """
+@no_abort @ensures_err(return == 7)
+pub fn result<u32, i32> bad(u32 x) {
+    match g(x) {
+        ok(y) => { return y; },
+        err(_) => { return err(0); },
+    }
+}
+"""),
+        ("res_req_violated_no_assume", """
+@no_abort
+@requires(x < 10)
+@ensures_ok(return == 42)
+fn result<u32, i32> req_g(u32 x) { return 42; }
+@no_abort
+@ensures_ok(return == 42)
+pub fn result<u32, i32> bad(u32 x) { return req_g(x); }
+"""),
+        ("res_no_ens_err_bad", """
+@no_abort
+fn result<u32, i32> g_noerr(u32 x) { if (x > 10) { return err(3); } return x; }
+@no_abort @ensures_err(return == 7)
+pub fn result<u32, i32> bad(u32 x) {
+    match g_noerr(x) {
+        ok(y) => { return y; },
+        err(e) => { return err(e); },
+    }
+}
+"""),
+        ("res_branch_merge_bad_err", base + """
+@no_abort @ensures_err(return == 7)
+pub fn result<u32, i32> bad(bool flag, u32 x) {
+    result<u32, i32> r = err(8);
+    if (flag) { r = g(x); }
+    return r;
+}
+"""),
+        ("res_try_rollback_bad", base + """
+@no_abort @strong_fault_rollback
+@ensures_err(return == 7)
+pub fn result<u32, i32> rb_try_bad(u32 x, mut i32 s) {
+    s = 99;
+    u32 y = try(g(x));
+    return y + 1;
+}
+"""),
+        ("res_ret_rollback_bad", base + """
+@no_abort @strong_fault_rollback
+pub fn result<u32, i32> rb_ret_bad(u32 x, mut i32 s) {
+    result<u32, i32> r = g(x);
+    s = 99;
+    return r;
+}
+"""),
+    ]
+    for name, src in neg_cases:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert rc.returncode != 0, f"{name} falsely verified:\n{rc.stdout}\n{rc.stderr}"
+
+    # 2. Reverse-index fill loops and dynamic mutable slice forall contracts.
+    rev_pos = [
+        ("rev16_ok", """
+@no_abort pub fn void clear16(mut [16]u8 buf) ensures forall(i in 0..16) buf[i] == 0 {
+    for (i in 0..16) { buf[15 - i] = 0; }
+}
+"""),
+        ("rev32_ok", """
+@no_abort pub fn void clear32(mut [32]u8 buf) ensures forall(i in 0..32) buf[i] == 0 {
+    for (i in 0..32) { buf[31 - i] = 0; }
+}
+"""),
+        ("rev_dyn_ok", """
+@no_abort pub fn void clear_dyn(mut []u8 buf) ensures forall(i in 0..buf.len) buf[i] == 0 {
+    for (i in 0..buf.len) { buf[buf.len - 1 - i] = 0; }
+}
+"""),
+        ("fwd_dyn_ok", """
+@no_abort pub fn void clear_fwd(mut []u8 buf) ensures forall(i in 0..buf.len) buf[i] == 0 {
+    for (i in 0..buf.len) { buf[i] = 0; }
+}
+"""),
+        ("rev_incl_ok", """
+@no_abort pub fn void clear_incl(mut [16]u8 buf) ensures forall(i in 0..16) buf[i] == 0 {
+    for (i in 0..=15) { buf[15 - i] = 0; }
+}
+"""),
+        ("rev_cpy16_ok", """
+@no_abort pub fn void cpy16([16]u8 src, mut [16]u8 dst) ensures forall(i in 0..16) dst[i] == src[i] {
+    for (i in 0..16) { dst[15 - i] = src[15 - i]; }
+}
+"""),
+        ("rev_cpy32_ok", """
+@no_abort pub fn void cpy32([32]u8 src, mut [32]u8 dst) ensures forall(i in 0..32) dst[i] == src[i] {
+    for (i in 0..32) { dst[31 - i] = src[31 - i]; }
+}
+"""),
+        ("rev_cpy_dyn_ok", """
+@no_abort pub fn void cpy_dyn([]u8 src, mut []u8 dst)
+    requires src.len == dst.len
+    ensures forall(i in 0..dst.len) dst[i] == src[i]
+{
+    for (i in 0..dst.len) { dst[dst.len - 1 - i] = src[dst.len - 1 - i]; }
+}
+"""),
+        ("rev_partial_ok", """
+@no_abort pub fn void partial(mut [16]u8 buf) ensures forall(i in 5..9) buf[i] == 0 {
+    for (i in 2..6) { buf[10 - i] = 0; }
+}
+"""),
+        ("rev_inv_val_ok", """
+@no_abort pub fn void fill_v(mut []u8 buf, u8 v) ensures forall(i in 0..buf.len) buf[i] == v {
+    for (i in 0..buf.len) {
+        u64 n = (u64)buf.len;
+        u64 j = n - 1 - (u64)i;
+        buf[j] = v;
+    }
+}
+"""),
+        ("rev_empty_preserves_ok", """
+@no_abort pub fn void noop(mut [16]u8 buf) ensures forall(i in 0..16) buf[i] == old(buf[i]) {
+    for (i in 5..5) { buf[15 - i] = 1; }
+}
+"""),
+    ]
+    for name, src in rev_pos:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert rc.returncode == 0, (name, rc.returncode, rc.stdout, rc.stderr)
+
+    rev_neg = [
+        ("rev_off_by_one_bad", """
+@no_abort pub fn void bad(mut [16]u8 buf) ensures forall(i in 0..16) buf[i] == 0 {
+    for (i in 0..15) { buf[15 - i] = 0; }
+}
+"""),
+        ("rev_incl_off_by_one_bad", """
+@no_abort pub fn void bad(mut [16]u8 buf) ensures forall(i in 0..16) buf[i] == 0 {
+    for (i in 0..=14) { buf[15 - i] = 0; }
+}
+"""),
+        ("rev_wrong_const_bad", """
+@no_abort pub fn void bad(mut [16]u8 buf) ensures forall(i in 0..16) buf[i] == 0 {
+    for (i in 0..16) { buf[15 - i] = 1; }
+}
+"""),
+        ("rev_wrong_off_bad", """
+@no_abort pub fn void bad(mut [16]u8 buf) ensures buf[15] == 0 {
+    for (i in 0..15) { buf[14 - i] = 0; }
+}
+"""),
+        ("rev_partial_lo_bad", """
+@no_abort pub fn void bad(mut [16]u8 buf) ensures buf[4] == 0 {
+    for (i in 2..6) { buf[10 - i] = 0; }
+}
+"""),
+        ("rev_partial_hi_bad", """
+@no_abort pub fn void bad(mut [16]u8 buf) ensures buf[9] == 0 {
+    for (i in 2..6) { buf[10 - i] = 0; }
+}
+"""),
+        ("rev_dyn_off_by_one_bad", """
+@no_abort pub fn void bad(mut []u8 buf) ensures forall(i in 0..buf.len) buf[i] == 0 {
+    for (i in 1..buf.len) { buf[buf.len - 1 - i] = 0; }
+}
+"""),
+        ("rev_oob_bad", """
+@no_abort pub fn void bad(mut [16]u8 buf) {
+    for (i in 0..17) { buf[15 - i] = 0; }
+}
+"""),
+        ("rev_incl_len_bad", """
+@no_abort pub fn void bad(mut []u8 buf) {
+    for (i in 0..=buf.len) { buf[buf.len - 1 - i] = 0; }
+}
+"""),
+    ]
+    for name, src in rev_neg:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert rc.returncode != 0, f"{name} falsely verified:\n{rc.stdout}\n{rc.stderr}"
+        assert "unknown constant" not in rc.stderr and "select requires" not in rc.stderr, (name, rc.stderr)
+
+    # 3. Compile and execute Wave 8 verified code at -O2 (try/else/match + reverse fill on len 0, 1, 16, 32).
+    rt_src = base + """
+@no_abort @ensures_ok(return == x + 2) @ensures_err(return == 7)
+fn result<u32, i32> use_try(u32 x) { u32 y = try(g(x)); return y + 1; }
+@no_abort @ensures_ok(return == x + 2) @ensures_err(return == 7)
+fn result<u32, i32> use_else(u32 x) { u32 y = g(x) else (e) { return err(e); }; return y + 1; }
+@no_abort pub fn void clear_dyn(mut []u8 buf) ensures forall(i in 0..buf.len) buf[i] == 0 {
+    for (i in 0..buf.len) { buf[buf.len - 1 - i] = 0; }
+}
+pub fn i32 main() {
+    match use_try(10) { ok(v) => { if (v != 12) { return 1; } }, err(_) => { return 2; } }
+    match use_try(100) { ok(_) => { return 3; }, err(e) => { if (e != 7) { return 4; } } }
+    match use_else(20) { ok(v) => { if (v != 22) { return 5; } }, err(_) => { return 6; } }
+    match use_else(150) { ok(_) => { return 7; }, err(e) => { if (e != 7) { return 8; } } }
+    [1]u8 a1 = {9};
+    clear_dyn(mut a1[..]);
+    clear_dyn(mut a1[0..0]);
+    if (a1[0] != 0) { return 9; }
+    [16]u8 a16 = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    clear_dyn(mut a16[..]);
+    for (i in 0..16) { if (a16[i] != 0) { return 10; } }
+    return 0;
+}
+"""
+    rp = td / "w8_rt.wky"
+    ro = td / "w8_rt"
+    rp.write_text(rt_src)
+    rc = subprocess.run([STILL, "--verify-contracts", "--no-vc-cache", "-O2", "-o", str(ro), str(rp)],
+                        capture_output=True, text=True)
+    assert rc.returncode == 0, (rc.stdout, rc.stderr)
+    rr = subprocess.run([str(ro)], capture_output=True, text=True)
+    assert rr.returncode == 0, (rr.returncode, rr.stdout, rr.stderr)
+    print("  [ok] wave 8 regressions (result @ensures_ok/@ensures_err propagation, reverse-index fills, dynamic slice forall)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -2057,6 +2430,7 @@ def main():
         test_wave5_bug_hunt(td)
         test_wave6_bug_hunt(td)
         test_wave7_bug_hunt(td)
+        test_wave8_result_outcomes_and_reverse_fill(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

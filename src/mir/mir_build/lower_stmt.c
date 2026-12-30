@@ -712,12 +712,34 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
                       .line = line, .col = ctx->mod->cur_build_col };
         if (n->data.ret_stmt.expr) {
             MirPath rp;
-            if (!is_err_ret && !ctx->defers && lower_path(ctx, n->data.ret_stmt.expr, &rp) && rp.proj_count > 0 &&
+            if (!is_err_ret && !ctx->defers &&
+                (!ctx->fn->ret_type || ctx->fn->ret_type->kind != MIR_TY_RESULT) &&
+                lower_path(ctx, n->data.ret_stmt.expr, &rp) && rp.proj_count > 0 &&
                 mir_type_contains_owner(ctx->mod, mir_path_type(ctx, &rp))) {
                 t.has_ret_path = 1;
                 t.ret_path = rp;
             } else {
                 uint32_t v = lower_expr_as(ctx, n->data.ret_stmt.expr, ctx->fn->ret_type);
+                if (v != MIR_NO_LOCAL && !is_err_ret &&
+                    ctx->fn->ret_type && ctx->fn->ret_type->kind == MIR_TY_RESULT &&
+                    ctx->fn->locals[v].type && ctx->fn->locals[v].type->kind != MIR_TY_RESULT) {
+                    MirType *ok_ty = ctx->fn->ret_type->inner;
+                    MirType *vt = ctx->fn->locals[v].type;
+                    if (ok_ty && ok_ty->kind != MIR_TY_VOID &&
+                        (mir_types_equal(vt, ok_ty) ||
+                         (is_int_type(vt) && is_int_type(ok_ty)))) {
+                        uint32_t ok_res = new_temp(ctx, ctx->fn->ret_type, line);
+                        MirCallArg *oa = arena_alloc(ctx->arena, sizeof(*oa));
+                        memset(oa, 0, sizeof(*oa));
+                        oa->path = mir_path_local(v);
+                        oa->mode = mir_type_is_copy(ctx->mod, vt) ? MIR_MODE_COPY : MIR_MODE_TAKE;
+                        mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                            .op = MIR_OP_ENUM_CONSTRUCT, .line = line, .dst_local = ok_res,
+                            .int_imm = 1, .variant_index = 1, .args = oa, .arg_count = 1
+                        });
+                        v = ok_res;
+                    }
+                }
                 if (v != MIR_NO_LOCAL) {
                     if (ctx->defers) {
                         /* Copy return value to a fresh temp so defers mutating locals cannot clobber it! */

@@ -453,8 +453,11 @@ void emit_quant_assums_at(Arena *arena, FILE *df,
                                      : pc;
             for (uint32_t ti = 0; ti < exp.count; ++ti) {
                 const char *k = exp.items[ti];
-                const char *in_rng = fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
-                                               qa->lo_sym, k, k, qa->hi_excl_sym);
+                const char *in_rng = (qa->non_empty_sym && qa->non_empty_sym[0])
+                                         ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
+                                                     qa->non_empty_sym, qa->lo_sym, k, k, qa->hi_excl_sym)
+                                         : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
+                                                     qa->lo_sym, k, k, qa->hi_excl_sym);
                 const char *rhs_v = qa->is_copy
                                         ? fmt_arena(arena, "(select %s %s)", qa->src_entry_sym, k)
                                         : qa->val_sym;
