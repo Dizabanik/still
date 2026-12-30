@@ -31,7 +31,7 @@ directory to find Clang. Keep the host linker tools on `PATH` for native
 Whisky builds.
 
 ```sh
-git clone --recurse-submodules https://github.com/Dizabanik/still.git still
+git clone --recurse-submodules https://github.com/Dizabanik/whisky.git still
 cd still
 cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake --parallel
@@ -54,7 +54,7 @@ by the selected Python interpreter's `torch` package. Set
 ## Install a release
 
 Download the archive for your platform and its checksum from
-[GitHub Releases](https://github.com/Dizabanik/still/releases). Use
+[GitHub Releases](https://github.com/Dizabanik/whisky/releases). Use
 `sha256sum --check <file>.sha256` on Linux or
 `shasum -a 256 --check <file>.sha256` on macOS. Unpack the archive and
 add its `bin/` directory to `PATH`. `BUILD.json` records the software

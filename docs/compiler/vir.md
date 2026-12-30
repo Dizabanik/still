@@ -118,4 +118,4 @@ a certificate to the originating Whisky operation. One independently
 checked midpoint proof took 9575 ms for the 64-bit bit-vector encoding
 and 48 ms for the corresponding mathematical integer encoding. The
 prototype used hand-constructed SMT inputs while Why3 ran its full
-frontend and VC generator. [Original experiment and results](https://github.com/Dizabanik/still/blob/6042ac9/docs/compiler-and-toolchain/d1-vir-experiment.md)
+frontend and VC generator. [Original experiment and results](https://github.com/Dizabanik/whisky/blob/6042ac9/docs/compiler-and-toolchain/d1-vir-experiment.md)
