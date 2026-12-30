@@ -3267,7 +3267,9 @@ static void lm_emit_func_contracts(Arena *arena, FILE *out, const MirModule *mod
                 lm_safe_name(arena, fn->params[i].name),
                 lm_type_str(arena, mod, fn->params[i].type));
     }
-    fprintf(out, " (res : %s) : Prop :=\n", lm_wrap_ty(arena, full_ret_ty));
+    int uses_ret = wky_lean_dx_uses_var(ens_n, "ret") || wky_lean_dx_uses_var(ok_n, "ret");
+    int uses_res = is_result || mut_cnt || (inc_base && uses_ret);
+    fprintf(out, " (%sres : %s) : Prop :=\n", uses_res ? "" : "_", lm_wrap_ty(arena, full_ret_ty));
     if (is_result) {
         const char *r0 = lm_tuple_proj_str(arena, "res", 0, rp_cnt);
         for (uint32_t m = 0; m < mut_cnt; ++m)
@@ -3284,7 +3286,7 @@ static void lm_emit_func_contracts(Arena *arena, FILE *out, const MirModule *mod
         else fputs("True", out);
         fputs("\n\n", out);
     } else {
-        if (inc_base)
+        if (inc_base && uses_ret)
             fprintf(out, "  let ret := %s\n", lm_tuple_proj_str(arena, "res", 0, rp_cnt));
         for (uint32_t m = 0; m < mut_cnt; ++m)
             fprintf(out, "  let %s := %s\n", ok_qv[pc + m].name,
@@ -4194,6 +4196,31 @@ static int lm_audit_axiom_lines(const char *outbuf, char *bad_axiom, size_t bad_
     return 1;
 }
 
+const char *wky_lean_termination_goal(Arena *arena, const MirModule *mod, const MirFunc *fn) {
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *out = open_memstream(&buf, &len);
+    if (!out) return NULL;
+    const char *name = lm_safe_name(arena, fn->name);
+    for (uint32_t i = 0; i < fn->param_count; ++i)
+        fprintf(out, "∀ (x%u : %s), ", i, lm_type_str(arena, mod, fn->params[i].type));
+    if (fn->requires_expr) {
+        fprintf(out, "%s_pre", name);
+        for (uint32_t i = 0; i < fn->param_count; ++i) fprintf(out, " x%u", i);
+        fputs(" → ", out);
+    }
+    int fuel = lm_func_needs_fuel(arena, mod, fn);
+    if (fuel) fputs("∃ fuel : Nat, ", out);
+    fprintf(out, "%s%s", name, fuel ? " fuel" : "");
+    for (uint32_t i = 0; i < fn->param_count; ++i) fprintf(out, " x%u", i);
+    fputs(" ≠ .error .diverge", out);
+    int ok = !ferror(out);
+    if (fclose(out) != 0) ok = 0;
+    const char *result = ok ? arena_strdup(arena, buf) : NULL;
+    free(buf);
+    return result;
+}
+
 int wky_verify_lean_model_cached(Arena *arena,
                                  const MirModule *mod,
                                  const char *model_path,
@@ -4204,6 +4231,14 @@ int wky_verify_lean_model_cached(Arena *arena,
                                  char *err_buf, size_t err_cap) {
     (void)arena;
     (void)mod;
+    return wky_verify_lean_goal_cached(model_path, proof_path, NULL, cache_dir,
+                                       use_cache, cache_hit_out, err_buf, err_cap);
+}
+
+int wky_verify_lean_goal_cached(const char *model_path, const char *proof_path,
+                                const WkyLeanGoal *goal, const char *cache_dir,
+                                int use_cache, int *cache_hit_out,
+                                char *err_buf, size_t err_cap) {
     if (cache_hit_out) *cache_hit_out = 0;
     size_t msz = 0, psz = 0;
     char *mbuf = lm_read_file(model_path, &msz);
@@ -4228,9 +4263,16 @@ int wky_verify_lean_model_cached(Arena *arena,
     char mhash[65], phash[65], key_hex[65];
     still_sha256_hex((const unsigned char *)mbuf, msz, mhash);
     still_sha256_hex((const unsigned char *)pbuf, psz, phash);
+    /* Erased proof functions need not change the extracted model. Never
+     * reuse an ordinary model receipt or one for a different obligation. */
+    char thash[65] = "", ghash[65] = "";
+    if (goal) {
+        still_sha256_hex((const unsigned char *)goal->theorem, strlen(goal->theorem), thash);
+        still_sha256_hex((const unsigned char *)goal->prop, strlen(goal->prop), ghash);
+    }
     char key_in[512];
-    int kn = snprintf(key_in, sizeof(key_in), "lmv2|%u|%s|%s|%s",
-                      WKY_MIR_CHECKER_VERSION, mhash, phash, lean_ver);
+    int kn = snprintf(key_in, sizeof(key_in), "lmv3|%u|%s|%s|%s|%s|%s",
+                      WKY_MIR_CHECKER_VERSION, mhash, phash, lean_ver, thash, ghash);
     still_sha256_hex((const unsigned char *)key_in, (size_t)kn, key_hex);
 
     const char *cdir = (cache_dir && cache_dir[0]) ? cache_dir : ".wky_cache/lean_models";
@@ -4245,6 +4287,7 @@ int wky_verify_lean_model_cached(Arena *arena,
             if (ok_receipt) {
                 free(mbuf); free(pbuf);
                 if (cache_hit_out) *cache_hit_out = 1;
+                if (goal && goal->receipt) memcpy(goal->receipt, key_hex, 65);
                 return 1;
             }
         }
@@ -4292,11 +4335,25 @@ int wky_verify_lean_model_cached(Arena *arena,
     }
     fwrite(mbuf, 1, msz, cf);
     fputs("\n\n", cf);
+    if (goal) fprintf(cf, "open Whisky.Model in\ndef Whisky.fallbackGoal : Prop :=\n  %s\n\n", goal->prop);
     fwrite(pbuf, 1, psz, cf);
     fputc('\n', cf);
     lm_append_axiom_prints(cf, stripped);
-    fclose(cf);
+    if (goal) {
+        /* Elaborate the goal before loading any user definitions. Lean
+         * must type-check the actual theorem at that fixed proposition. */
+        fprintf(cf, "\ntheorem Whisky.checkedFallback : _root_.Whisky.fallbackGoal := @_root_.%s\n"
+                    "#print axioms Whisky.checkedFallback\n", goal->theorem);
+    }
+    int written = !ferror(cf);
+    if (fclose(cf) != 0) written = 0;
     free(stripped); free(mbuf); free(pbuf);
+    if (!written) {
+        unlink(comb_path);
+        rmdir(tdir);
+        snprintf(err_buf, err_cap, "lean-model-verify: incomplete combined Lean file");
+        return 0;
+    }
 
     int rc = 0;
     char *largv[] = { "lean", comb_path, NULL };
@@ -4310,6 +4367,7 @@ int wky_verify_lean_model_cached(Arena *arena,
     char bad_ax[128] = "";
     int ax_ok = lm_audit_axiom_lines(outbuf, bad_ax, sizeof(bad_ax));
     if (!WIFEXITED(rc) || WEXITSTATUS(rc) != 0 || !ax_ok ||
+        (goal && !strstr(outbuf, "'Whisky.checkedFallback'")) ||
         strstr(outbuf, "sorryAx") || strstr(outbuf, "ofReduceBool") ||
         strstr(outbuf, "trustCompiler") || strstr(outbuf, "warning:")) {
         if (!ax_ok && WIFEXITED(rc) && WEXITSTATUS(rc) == 0)
@@ -4322,6 +4380,7 @@ int wky_verify_lean_model_cached(Arena *arena,
     }
     free(outbuf);
 
+    if (goal && goal->receipt) memcpy(goal->receipt, key_hex, 65);
     if (use_cache) {
         char tmp_dir[1024];
         snprintf(tmp_dir, sizeof(tmp_dir), "%s", cdir);

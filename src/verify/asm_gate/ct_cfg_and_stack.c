@@ -931,16 +931,31 @@ static AsmFunc *find_asm_func(AsmFunc *funcs, uint32_t count, const char *name) 
     return NULL;
 }
 
+static int asm_direct_mir_call(const MirFunc *caller, const char *symbol) {
+    const char *name = strip_proven_sym(symbol);
+    for (uint32_t b = 0; b < caller->block_count; ++b) {
+        const MirBlock *block = &caller->blocks[b];
+        for (uint32_t i = 0; i < block->inst_count; ++i) {
+            const MirInst *in = &block->insts[i];
+            if (in->op != MIR_OP_CALL || !in->callee_name) continue;
+            if (!strcmp(in->callee_name, name)) return 1;
+            /* Mach-O adds one leading underscore even to __wky_ names. */
+            if (!strncmp(name, "___", 3) && !strcmp(in->callee_name, name + 1)) return 1;
+        }
+    }
+    return 0;
+}
+
 AsmFunc *find_trap_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
-                              unsigned char *vis) {
+                              unsigned char *vis, const MirFunc *sibling_caller) {
     uint32_t idx = (uint32_t)(cur - funcs);
     if (vis[idx]) return NULL;
     vis[idx] = 1;
     if (cur->has_trap) return cur;
     for (uint32_t i = 0; i < cur->callee_count; ++i) {
         AsmFunc *c = find_asm_func(funcs, count, cur->callees[i]);
-        if (!c) continue;
-        AsmFunc *hit = find_trap_dfs(funcs, count, c, vis);
+        if (!c || (sibling_caller && asm_direct_mir_call(sibling_caller, c->name))) continue;
+        AsmFunc *hit = find_trap_dfs(funcs, count, c, vis, NULL);
         if (hit) return hit;
     }
     return NULL;

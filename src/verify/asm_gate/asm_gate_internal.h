@@ -95,7 +95,7 @@ WkyAsmArch detect_arch(const char *text, WkyAsmArch hint);
 const char *extract_branch_target(Arena *arena, const char *ops, int *is_intra_offset);
 int find_insn_by_addr(const AsmFunc *fn, uint64_t addr);
 AsmFunc *find_trap_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
-                              unsigned char *vis);
+                              unsigned char *vis, const MirFunc *sibling_caller);
 int is_arm64_callee_saved_pair(const char *ops);
 int is_arm64_frame_record_pair(const char *ops);
 int is_arm64_var_indexed_mem(const char *mnem, const char *ops);

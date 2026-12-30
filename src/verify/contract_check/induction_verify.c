@@ -1611,141 +1611,186 @@ static int lf_file_exists(const char *p) {
     return p && p[0] && stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static int lf_proof_declares_theorem(const char *proof_path, const char *fn_name, const char *req_kind,
-                                     char *why_buf, size_t why_cap) {
-    FILE *f = fopen(proof_path, "rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return 0; }
-    fseek(f, 0, SEEK_SET);
-    char *buf = malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return 0; }
-    size_t nr = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[nr] = '\0';
-    /* Strip line comments, nested block comments, and string literals. */
-    char *s = malloc(nr + 1);
-    if (!s) { free(buf); return 0; }
-    size_t o = 0, i = 0; int bd = 0;
-    while (i < nr) {
-        if (bd > 0) {
-            if (buf[i] == '/' && i + 1 < nr && buf[i + 1] == '-') { bd++; i += 2; continue; }
-            if (buf[i] == '-' && i + 1 < nr && buf[i + 1] == '/') { bd--; i += 2; continue; }
-            if (buf[i] == '\n') s[o++] = '\n';
-            i++; continue;
+/* Render the induction AST, never user-supplied Lean text. Use Nat for
+ * nonnegative arithmetic and Int whenever subtraction or signed values
+ * occur. In particular, Nat's truncated subtraction is not SMT subtraction. */
+typedef struct {
+    FILE *out;
+    const MirFunc *fn;
+    IndNameVec specs;
+    int use_int;
+    int failed;
+} LfGoal;
+
+static IndExpr *lf_parse(Arena *arena, const char *s) {
+    if (!s) return NULL;
+    IndParser ip = {.p = s, .arena = arena};
+    IndExpr *e = ind_parse_expr(&ip);
+    ind_ws(&ip);
+    return ip.failed || *ip.p ? NULL : e;
+}
+
+static int lf_needs_int(const IndExpr *e) {
+    return e && (e->kind == IND_CALL || (e->op && !strcmp(e->op, "-")) ||
+                 lf_needs_int(e->cond) || lf_needs_int(e->lhs) || lf_needs_int(e->rhs));
+}
+
+static void lf_expr(LfGoal *g, const IndExpr *e) {
+    FILE *out = g->out;
+    if (!e || g->failed) { g->failed = 1; return; }
+    switch (e->kind) {
+    case IND_INT:
+        fprintf(out, "(%s : %s)", e->num_str, g->use_int ? "Int" : "Nat");
+        return;
+    case IND_BOOL:
+        fputs(e->bval ? "True" : "False", out);
+        return;
+    case IND_VAR:
+        for (uint32_t i = 0; i < g->fn->param_count; ++i) {
+            if (strcmp(g->fn->params[i].name, e->name)) continue;
+            int uns = 0;
+            ind_is_int_type(g->fn->params[i].type, &uns);
+            fprintf(out, g->use_int && uns ? "(Int.ofNat x%u)" : "x%u", i);
+            return;
         }
-        if (buf[i] == '-' && i + 1 < nr && buf[i + 1] == '-') { while (i < nr && buf[i] != '\n') i++; continue; }
-        if (buf[i] == '/' && i + 1 < nr && buf[i + 1] == '-') { bd = 1; i += 2; continue; }
-        if (buf[i] == '"') {
-            s[o++] = ' '; i++;
-            while (i < nr && buf[i] != '"') { if (buf[i] == '\\' && i + 1 < nr) i += 2; else i++; }
-            if (i < nr) i++;
-            s[o++] = ' '; continue;
+        g->failed = 1;
+        return;
+    case IND_CALL: {
+        int idx = ind_find_spec_idx(&g->specs, e->name);
+        if (idx < 0) { g->failed = 1; return; }
+        fprintf(out, "(f%d", idx);
+        for (uint32_t i = 0; i < e->arg_cnt; ++i) {
+            fputc(' ', out);
+            lf_expr(g, e->args[i]);
         }
-        s[o++] = buf[i++];
+        fputc(')', out);
+        return;
     }
-    s[o] = '\0';
-    free(buf);
-    char cands[4][256];
-    int nc = 0;
-    int is_term = (req_kind && !strcmp(req_kind, "terminates"));
-    if (is_term) {
-        snprintf(cands[nc++], sizeof(cands[0]), "%s_terminates", fn_name);
-        snprintf(cands[nc++], sizeof(cands[0]), "%s_spec", fn_name);
+    case IND_UNOP:
+        fputs(!strcmp(e->op, "!") ? "(¬ " : "(-", out);
+        lf_expr(g, e->lhs);
+        break;
+    case IND_ITE:
+        fputs("(if ", out);
+        lf_expr(g, e->cond);
+        fputs(" then ", out);
+        lf_expr(g, e->lhs);
+        fputs(" else ", out);
+        lf_expr(g, e->rhs);
+        break;
+    case IND_BINOP: {
+        const char *op = e->op;
+        if (!strcmp(op, "==")) op = "=";
+        else if (!strcmp(op, "!=")) op = "≠";
+        else if (!strcmp(op, "&&")) op = "∧";
+        else if (!strcmp(op, "||")) op = "∨";
+        else if ((!strcmp(op, "/") || !strcmp(op, "%")) &&
+                 (e->rhs->kind != IND_INT || !strcmp(e->rhs->num_str, "0"))) {
+            /* Lean division is total. Never discharge an unchecked divisor. */
+            g->failed = 1;
+            return;
+        }
+        fputc('(', out);
+        lf_expr(g, e->lhs);
+        fprintf(out, " %s ", op);
+        lf_expr(g, e->rhs);
+        break;
+    }
+    default:
+        g->failed = 1;
+        return;
+    }
+    fputc(')', out);
+}
+
+static void lf_args(FILE *out, const MirFunc *fn) {
+    for (uint32_t i = 0; i < fn->param_count; ++i) fprintf(out, " x%u", i);
+}
+
+/* Equations alone admit arbitrary fixed points for divergent definitions.
+ * Require a natural rank decreasing at each evaluated call, including calls
+ * nested inside arguments. The ranks share one order across mutual calls. */
+static void lf_descent(LfGoal *g, const IndExpr *e, uint32_t caller) {
+    if (!e || g->failed) return;
+    FILE *out = g->out;
+    if (e->kind == IND_CALL) {
+        fprintf(out, " ∧ (rank%d", ind_find_spec_idx(&g->specs, e->name));
+        for (uint32_t i = 0; i < e->arg_cnt; ++i) {
+            fputc(' ', out);
+            lf_expr(g, e->args[i]);
+        }
+        fprintf(out, " < rank%u", caller);
+        lf_args(out, g->fn);
+        fputc(')', out);
+        for (uint32_t i = 0; i < e->arg_cnt; ++i) lf_descent(g, e->args[i], caller);
+    } else if (e->kind == IND_ITE) {
+        lf_descent(g, e->cond, caller);
+        fputs(" ∧ (if ", out);
+        lf_expr(g, e->cond);
+        fputs(" then (True", out);
+        lf_descent(g, e->lhs, caller);
+        fputs(") else (True", out);
+        lf_descent(g, e->rhs, caller);
+        fputs("))", out);
     } else {
-        snprintf(cands[nc++], sizeof(cands[0]), "%s", fn_name);
-        snprintf(cands[nc++], sizeof(cands[0]), "%s_spec", fn_name);
-        snprintf(cands[nc++], sizeof(cands[0]), "%s_sound", fn_name);
-        snprintf(cands[nc++], sizeof(cands[0]), "%s_terminates", fn_name);
+        lf_descent(g, e->lhs, caller);
+        lf_descent(g, e->rhs, caller);
     }
-    int found = 0;
-    int rejected_trivial = 0;
-    int rejected_unrel = 0;
-    const char *p = s;
-    while (*p && !found) {
-        while (*p && isspace((unsigned char)*p)) p++;
-        int is_decl = 0;
-        if (!strncmp(p, "theorem", 7) && isspace((unsigned char)p[7])) { p += 7; is_decl = 1; }
-        else if (!strncmp(p, "lemma", 5) && isspace((unsigned char)p[5])) { p += 5; is_decl = 1; }
-        if (is_decl) {
-            while (*p && isspace((unsigned char)*p)) p++;
-            const char *ns = p;
-            while (isalnum((unsigned char)*p) || *p == '_' || *p == '.') p++;
-            size_t len = (size_t)(p - ns);
-            const char *dot = NULL;
-            for (size_t di = len; di > 0; --di) {
-                if (ns[di - 1] == '.') { dot = ns + di - 1; break; }
+}
+
+static const char *lf_induction_goal(Arena *arena, const MirModule *mod, const MirFunc *fn) {
+    IndExpr *goal = lf_parse(arena, fn->ensures_expr);
+    IndExpr *req = lf_parse(arena, fn->requires_expr);
+    if (!goal || (fn->requires_expr && !req)) return NULL;
+    LfGoal g = {.use_int = lf_needs_int(goal) || lf_needs_int(req)};
+    ind_collect_transitive_specs(arena, mod, goal, req, &g.specs);
+    char *buf = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&buf, &size);
+    if (!out) return NULL;
+    g.out = out;
+    for (uint32_t i = 0; i < g.specs.count; ++i) {
+        const MirFunc *sf = mir_find_func(mod, g.specs.names[i]);
+        if (!sf || !sf->assurance.is_spec_fn || sf->requires_expr || !sf->ret_type ||
+            sf->ret_type->kind != MIR_TY_MATH_INT) { g.failed = 1; break; }
+        for (int r = 0; r < 2; ++r) {
+            fprintf(out, "∃ %s%u : ", r ? "rank" : "f", i);
+            for (uint32_t j = 0; j < sf->param_count; ++j) {
+                if (sf->params[j].type->kind != MIR_TY_MATH_INT) g.failed = 1;
+                fputs("Int → ", out);
             }
-            const char *base = dot ? (dot + 1) : ns;
-            size_t blen = (size_t)((ns + len) - base);
-            int name_hit = 0;
-            for (int ci = 0; ci < nc; ++ci) {
-                if (strlen(cands[ci]) == blen && !strncmp(base, cands[ci], blen)) {
-                    name_hit = 1; break;
-                }
-            }
-            if (name_hit) {
-                /* Reject trivial `: True` and (for termination proofs) require the signature
-                 * to reference the extracted function symbol (prevent empty placeholder proofs). */
-                const char *sig_start = p;
-                const char *assign = NULL;
-                const char *top_colon = NULL;
-                int dp = 0, db = 0, dk = 0;
-                for (const char *q = sig_start; *q; ++q) {
-                    if (*q == '(') dp++;
-                    else if (*q == ')' && dp > 0) dp--;
-                    else if (*q == '{') db++;
-                    else if (*q == '}' && db > 0) db--;
-                    else if (*q == '[') dk++;
-                    else if (*q == ']' && dk > 0) dk--;
-                    else if (dp == 0 && db == 0 && dk == 0) {
-                        if (*q == ':' && q[1] == '=') { assign = q; break; }
-                        if (*q == ':' && q[1] != '=' && q != sig_start && q[-1] != ':') top_colon = q;
-                    }
-                }
-                if (assign && top_colon) {
-                    const char *ts = top_colon + 1;
-                    const char *te = assign;
-                    while (ts < te && isspace((unsigned char)*ts)) ts++;
-                    while (te > ts && isspace((unsigned char)te[-1])) te--;
-                    while (te > ts && *ts == '(' && te[-1] == ')') {
-                        ts++; te--;
-                        while (ts < te && isspace((unsigned char)*ts)) ts++;
-                        while (te > ts && isspace((unsigned char)te[-1])) te--;
-                    }
-                    if ((size_t)(te - ts) == 4 && !strncmp(ts, "True", 4)) {
-                        rejected_trivial = 1;
-                    } else if (is_term) {
-                        size_t slen = (size_t)(assign - sig_start);
-                        char *sig_copy = malloc(slen + 1);
-                        if (sig_copy) {
-                            memcpy(sig_copy, sig_start, slen);
-                            sig_copy[slen] = '\0';
-                            if (strstr(sig_copy, fn_name) != NULL) found = 1;
-                            else rejected_unrel = 1;
-                            free(sig_copy);
-                        }
-                    } else {
-                        found = 1;
-                    }
-                } else {
-                    rejected_trivial = 1;
-                }
-            }
+            fputs(r ? "Nat, " : "Int, ", out);
         }
-        while (*p && *p != '\n') p++;
     }
-    free(s);
-    if (!found && why_buf && why_cap) {
-        if (rejected_trivial)
-            snprintf(why_buf, why_cap, "theorem must not be trivial `: True`");
-        else if (rejected_unrel)
-            snprintf(why_buf, why_cap, "termination theorem signature must reference extracted function '%s'", fn_name);
-        else
-            snprintf(why_buf, why_cap, "missing required theorem declaration");
+    for (uint32_t i = 0; i < g.specs.count && !g.failed; ++i) {
+        g.fn = mir_find_func(mod, g.specs.names[i]);
+        IndExpr *body = lf_parse(arena, g.fn->spec_body_expr);
+        fputc('(', out);
+        for (uint32_t j = 0; j < g.fn->param_count; ++j) fprintf(out, "∀ (x%u : Int), ", j);
+        fprintf(out, "f%u", i);
+        lf_args(out, g.fn);
+        fputs(" = ", out);
+        lf_expr(&g, body);
+        lf_descent(&g, body, i);
+        fputs(") ∧ ", out);
     }
-    return found;
+    g.fn = fn;
+    for (uint32_t i = 0; i < fn->param_count; ++i) {
+        int uns = 0;
+        if (!ind_is_int_type(fn->params[i].type, &uns)) g.failed = 1;
+        if (!uns) g.use_int = 1;
+        fprintf(out, "∀ (x%u : %s), ", i, uns ? "Nat" : "Int");
+    }
+    if (req) {
+        lf_expr(&g, req);
+        fputs(" → ", out);
+    }
+    lf_expr(&g, goal);
+    if (ferror(out)) g.failed = 1;
+    if (fclose(out) != 0) g.failed = 1;
+    const char *prop = g.failed ? NULL : arena_strdup(arena, buf);
+    free(buf);
+    return prop;
 }
 
 int mir_func_has_nested_recursion(const MirFunc *fn, const ContractCallGraph *cg, uint32_t fi) {
@@ -1838,13 +1883,24 @@ WkyContractStatus wky_try_lean_nested_rec_fallback(Arena *arena, const MirModule
     char model_path[1152], stub_path[1152];
     snprintf(model_path, sizeof(model_path), "%s/%s_%s.lean", cdir, stem, d16);
     snprintf(stub_path, sizeof(stub_path), "%s/%s_%s.proof.stub.lean", cdir, stem, d16);
-    (void)rename(model_tmp, model_path);
+    if (rename(model_tmp, model_path) != 0) {
+        unlink(model_tmp);
+        snprintf(err_buf, err_cap, "%s: could not install extracted Lean model '%s'", fn->name, model_path);
+        return WKY_CONTRACT_SOLVER_ERROR;
+    }
 
-    const char *thm_name = (!strcmp(req_thm_kind ? req_thm_kind : "", "terminates"))
-        ? arena_strdup(arena, fn->name) : arena_strdup(arena, fn->name);
-    char expected_thm[320];
-    snprintf(expected_thm, sizeof(expected_thm), "%s_%s", thm_name,
-             (!strcmp(req_thm_kind ? req_thm_kind : "", "terminates")) ? "terminates" : "spec");
+    int termination = !strcmp(req_thm_kind, "terminates");
+    const char *expected_thm = fmt_arena(arena, "%s_%s", fn->name, termination ? "terminates" : "spec");
+    const char *prop = termination ? wky_lean_termination_goal(arena, mod, fn)
+                                   : lf_induction_goal(arena, mod, fn);
+    if (!prop || strspn(expected_thm, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+                 != strlen(expected_thm)) {
+        snprintf(err_buf, err_cap, "%s: cannot translate the required Lean fallback proposition", fn->name);
+        record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                             "lean_fallback", expected_thm, NULL, err_buf);
+        return WKY_CONTRACT_VIOLATED;
+    }
+    WkyLeanGoal goal = {.theorem = expected_thm, .prop = prop, .receipt = fn->proof_digest};
 
     FILE *sf = fopen(stub_path, "w");
     if (sf) {
@@ -1852,13 +1908,10 @@ WkyContractStatus wky_try_lean_nested_rec_fallback(Arena *arena, const MirModule
                 "-- Auto-generated Lean 4 fallback proof stub for '%s'\n"
                 "-- Reason: %s\n"
                 "-- Model:  %s (SHA256: %s)\n"
-                "-- Save completed proof (no sorry/admit/axiom) to: %s/%s.proof.lean\n\n"
-                "theorem %s : True := by\n"
-                "  -- Replace `True` and this proof body with the proved %s theorem.\n"
-                "  sorry\n",
-                fn->name, why, model_path, mdigest,
-                dir, stem, expected_thm,
-                (!strcmp(req_thm_kind ? req_thm_kind : "", "terminates")) ? "termination" : "specification");
+                "-- Save completed proof to: %s/%s.proof.lean\n\n"
+                "open Whisky.Model\n\n"
+                "theorem %s :\n  %s := by\n  sorry\n",
+                fn->name, why, model_path, mdigest, dir, stem, expected_thm, prop);
         fclose(sf);
     }
 
@@ -1880,28 +1933,20 @@ WkyContractStatus wky_try_lean_nested_rec_fallback(Arena *arena, const MirModule
         return WKY_CONTRACT_VIOLATED;
     }
 
-    char thm_why[256] = "";
-    if (!lf_proof_declares_theorem(proof_path, fn->name, req_thm_kind, thm_why, sizeof(thm_why))) {
-        snprintf(err_buf, err_cap,
-                 "%s: Lean fallback proof '%s' rejected for theorem '%s': %s (fail-closed)",
-                 fn->name, proof_path, expected_thm, thm_why[0] ? thm_why : "missing required theorem");
-        record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
-                             "lean_fallback", expected_thm, NULL, err_buf);
-        return WKY_CONTRACT_VIOLATED;
-    }
-
     int hit = 0;
-    if (!wky_verify_lean_model_cached(arena, mod, model_path, proof_path, cdir,
-                                      !mod->lean_fallback_no_cache, &hit, merr, sizeof(merr))) {
+    if (!wky_verify_lean_goal_cached(model_path, proof_path, &goal, cdir,
+                                     !mod->lean_fallback_no_cache, &hit, merr, sizeof(merr))) {
+        const char *hint = "";
+        if (strstr(merr, "Unknown identifier `_root_.")) hint = "missing required theorem. ";
+        else if (strstr(merr, "has type\n  True\n")) hint = "trivial theorem. ";
         snprintf(err_buf, err_cap,
-                 "%s: Lean 4 fallback verification FAILED on '%s': %s (model: %s)",
-                 fn->name, proof_path, merr, model_path);
+                 "%s: Lean 4 fallback verification FAILED for %s in '%s': %s%s (expected statement: %s)",
+                 fn->name, expected_thm, proof_path, hint, merr, stub_path);
         record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                              "lean_fallback", expected_thm, NULL, err_buf);
         return strstr(merr, "failed to invoke lean") ? WKY_CONTRACT_SOLVER_ERROR : WKY_CONTRACT_VIOLATED;
     }
 
-    memcpy(fn->proof_digest, mdigest, 65);
     fprintf(stderr, "[lean-fallback: verified '%s' (%s) via %s (%s)]\n",
             fn->name, expected_thm, proof_path, hit ? "cache-hit" : "checked");
     return WKY_CONTRACT_OK;

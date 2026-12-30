@@ -671,10 +671,33 @@ proof fn void mc91_prop(math_int n)
                   ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=auto",
                    "--lean-model-cache", str(lmc)],
                   False, "missing required theorem", "wrong theorem name rejected")
-        # Valid Lean 4 proof passes (cold + warm cache hit)
-        valid_proof = (
+        # A proof about a different, nonrecursive function is insufficient,
+        # even when the theorem name and the lower bound agree.
+        (td / "lf_unrelated.proof.lean").write_text(
             "def mc91_l (n : Int) : Int := if n > 100 then n - 10 else 91\n"
             "theorem mc91_prop_spec (n : Int) : mc91_l n ≥ 91 := by unfold mc91_l; split <;> omega\n"
+        )
+        expect_rc(still, td, "lf_unrelated.wky", mc_src,
+                  ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=auto",
+                   "--lean-model-cache", str(lmc)],
+                  False, "Type mismatch", "unrelated theorem with the correct name rejected")
+
+        # Prove the actual recurrence, strict descent for both recursive calls,
+        # and the Whisky postcondition. Exercise the generated stub verbatim.
+        stub = next(lmc.glob("lf_miss_*.proof.stub.lean")).read_text()
+        assert "∃ rank0" in stub and "f0 (f0" in stub
+        valid_proof = (
+            "def mc91_l (n : Int) : Int := if n > 100 then n - 10 else 91\n"
+            + stub[stub.index("theorem mc91_prop_spec"):].replace("  sorry", """  refine ⟨mc91_l, fun n => (101 - n).toNat, ?_, ?_⟩
+  · intro n
+    simp only [mc91_l]
+    by_cases h : n > 100
+    · simp [h]
+    · simp [h]
+      split <;> (try simp) <;> omega
+  · intro n _
+    unfold mc91_l
+    split <;> omega""")
         )
         (td / "lf_ok.proof.lean").write_text(valid_proof)
         r_cold = expect_rc(still, td, "lf_ok.wky", mc_src,
@@ -696,6 +719,18 @@ proof fn void mc91_prop(math_int n)
                   ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=require",
                    "--lean-model-cache", str(lmc)],
                   True, "checked", "--lean-fallback=require passes with valid proof")
+        flags = ["--verify-all", "--check", "--lean-fallback=require", "--lean-model-cache", str(lmc)]
+        for evidence in ("checked", "cache-hit"):
+            expect_rc(still, td, "lf_req_ok.wky", simple_ind, flags, True, evidence)
+        for extra in ([], ["--no-vc-cache"]):
+            expect_rc(still, td, "lf_req_ok.wky", simple_ind.replace("+ 0", "+ 1"),
+                      flags + extra, False, "Type mismatch", "changed contract rejects stale proof")
+        (td / "lf_req_ok.proof.lean").write_text(
+            "theorem t_spec (n : Nat) (h : n = 0) : n = 0 := h\n")
+        conditional = simple_ind.replace("ensures n + 0 == n", "requires n == 0 ensures n == 0")
+        expect_rc(still, td, "lf_req_ok.wky", conditional, flags, True, "checked")
+        expect_rc(still, td, "lf_req_ok.wky", conditional.replace("requires n == 0", "requires n == 1"),
+                  flags, False, "Type mismatch", "changed precondition rejects stale proof")
         print("  [ok] --lean-fallback=off|auto|require (emit+stub, trivial/sorry/missing rejected, cold+warm cache)")
 
 

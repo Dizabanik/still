@@ -1,5 +1,31 @@
 #include "asm_gate_internal.h"
 
+/* A scalar expression cannot introduce a call to one of its caller's
+ * other MIR callees. Keep the conservative walk for anything that can
+ * call code (including implicit calls, e.g. destructors). */
+static int asm_scalar_leaf(const MirFunc *fn) {
+    /* Wide arithmetic, aggregates and floats can lower to support calls. */
+    for (uint32_t i = 0; i < fn->local_count; ++i) {
+        const MirType *ty = fn->locals[i].type;
+        if (!ty || ty->kind < MIR_TY_BOOL || ty->kind > MIR_TY_U64) return 0;
+    }
+    for (uint32_t b = 0; b < fn->block_count; ++b) {
+        const MirBlock *block = &fn->blocks[b];
+        for (uint32_t i = 0; i < block->inst_count; ++i) {
+            switch (block->insts[i].op) {
+            case MIR_OP_NOP: case MIR_OP_CONST_INT: case MIR_OP_CONST_BOOL:
+            case MIR_OP_COPY: case MIR_OP_LOAD: case MIR_OP_CHECKED_BINOP:
+            case MIR_OP_WRAP_BINOP: case MIR_OP_UNOP: case MIR_OP_CMP:
+            case MIR_OP_CAST:
+                break;
+            default:
+                return 0;
+            }
+        }
+    }
+    return fn->block_count != 0;
+}
+
 WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                                      const char *disasm_text,
                                      WkyAsmArch arch_hint,
@@ -407,7 +433,7 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             /* Propagate trap absence transitively across the full direct call graph. */
             unsigned char *tvis = arena_alloc(arena, fc);
             memset(tvis, 0, fc);
-            AsmFunc *trap_hit = find_trap_dfs(funcs, fc, af, tvis);
+            AsmFunc *trap_hit = find_trap_dfs(funcs, fc, af, tvis, NULL);
             if (trap_hit) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: '%s' transitively reaches '%s' containing trap '%s' post-O3",
@@ -552,7 +578,11 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                         }
                         unsigned char *tvis = arena_alloc(arena, fc);
                         memset(tvis, 0, fc);
-                        AsmFunc *trap_hit = find_trap_dfs(funcs, fc, caf, tvis);
+                        /* Direct traps above and the full stack walk below still
+                         * apply. Exclude only distinct sibling edges at the root,
+                         * never a symbol reached again through another callee. */
+                        AsmFunc *trap_hit = find_trap_dfs(funcs, fc, caf, tvis,
+                                                          asm_scalar_leaf(mf) ? cmf : NULL);
                         if (trap_hit) {
                             snprintf(err_buf, err_cap,
                                      "asm-gate: inlined @no_abort function '%s' caller '%s' transitively reaches '%s' containing trap '%s'",

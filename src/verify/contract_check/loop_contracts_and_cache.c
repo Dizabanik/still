@@ -701,6 +701,8 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
             eff_no_abort, eff_total, in_rec_cycle, mod->bounds_check_mode,
             fn_taint, fn_eff,
             WKY_CPC_SIG_SHA256, WKY_CPC_TREE_SHA256);
+    if (in_rec_cycle)
+        fprintf(f, "lean_termination=%s\n", fn->lean_term_proved ? fn->proof_digest : "none");
 
     /* 1. Function's own normalized MIR body (line/col stripped by mir_print_func). */
     char *fbody = mir_print_func(arena, fn);

@@ -29,6 +29,20 @@ int wky_emit_lean_model(Arena *arena,
                         char out_digest_hex[65],
                         char *err_buf, size_t err_cap);
 
+/* Fallback must check a specific proposition. Standalone model proofs
+ * deliberately leave the choice of theorem to the user. */
+typedef struct {
+    const char *theorem;
+    const char *prop;
+    char *receipt; /* 65-byte output buffer for the checked proof digest */
+} WkyLeanGoal;
+
+const char *wky_lean_termination_goal(Arena *arena, const MirModule *mod, const MirFunc *fn);
+int wky_verify_lean_goal_cached(const char *model_path, const char *proof_path,
+                                const WkyLeanGoal *goal, const char *cache_dir,
+                                int use_cache, int *cache_hit_out,
+                                char *err_buf, size_t err_cap);
+
 /* Verify a user-supplied Lean 4 proof file against an extracted model with
  * SHA-256 incremental proof caching (keyed by checker version, MIR SHA-256,
  * model SHA-256, proof SHA-256, and Lean version). Audits that no sorryAx,

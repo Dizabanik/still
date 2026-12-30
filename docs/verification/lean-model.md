@@ -137,8 +137,9 @@ Ordinarily the built-in checker handles it. With
 `wky check --lean-fallback=require zero.wky`, Still requests a Lean
 theorem named `add_zero_spec`. If there's no proof, the command fails
 and reports the paths of an extracted model and a `.proof.stub.lean`
-file. The stub shows the expected name. Its `True` and `sorry` are
-placeholders, and the checker rejects them.
+file. The stub gives the statement to prove, with `sorry` in place of
+the proof. Lean checks the completed theorem against the statement
+Still derived from the Whisky declaration.
 
 Here is the corresponding theorem in `zero.proof.lean`. The induction
 checker treats the parameter as a nonnegative mathematical integer.
@@ -147,17 +148,23 @@ checker treats the parameter as a nonnegative mathematical integer.
 theorem add_zero_spec (n : Nat) : n + 0 = n := Nat.add_zero n
 ```
 
-Once Lean has checked the theorem, the diagnostic reports `checked`.
-Repeating the command with the same model and proof can give a
-`cache-hit`.
+What if the Whisky declaration changes to `ensures n + 1 == n`?
+The Lean theorem above still holds, but it no longer proves the claim
+in `zero.wky`. Still rejects it. A `cache-hit` requires the same
+statement and theorem name as well as the same model and proof.
 
 For this source, Still looks first for an explicit `--verify-lean-model`
 path, then `zero.proof.lean`, then `zero.lean` beside the source.
 For a nested recursive executable function `f`, it requests
-`f_terminates`. The statement must mention the extracted function.
-A termination proof covers every input allowed by the contract.
-Evaluating one call with a fixed amount of fuel answers a narrower
-question.
+`f_terminates`. For a model that takes fuel, the theorem says that
+for every input allowed by the contract there is enough fuel to
+finish the call. Different inputs can require different amounts.
+
+For a nested recursive integer specification, the stub asks for a
+function satisfying the defining equations and a natural number that
+decreases at each recursive call. In `f(f(n + 11))` both calls must
+decrease relative to the original call. A proof about a proposed
+closed form also has to establish that it satisfies those equations.
 
 ## What does the model represent?
 

@@ -138,6 +138,7 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
             ? ((fn->assurance.max_depth > 0) ? WKY_PROP_TRUSTED : WKY_PROP_NOT_APPLICABLE)
             : WKY_PROP_NOT_REQUESTED;
         fn->depth_bound_proved = 0;
+        fn->lean_term_proved = 0;
         fn->ret_refinement_proved = 0;
         fn->inferred_summary = NULL;
         for (uint32_t bi = 0; bi < fn->block_count; ++bi)

@@ -479,6 +479,28 @@ def main():
             proof_p.write_text("theorem mc91_w_terminates : True := by trivial\n")
             r_triv = run_cmd([wky, "check", str(lfsrc)], cwd=lfdir)
             assert r_triv.returncode != 0 and "trivial" in r_triv.stderr, r_triv.stderr
+            # Mentioning the extracted function is insufficient to prove termination.
+            proof_p.write_text(
+                "open Whisky.Model\n"
+                "theorem mc91_w_terminates : mc91_w 0 0 = mc91_w 0 0 := rfl\n"
+            )
+            unrelated = run_cmd([wky, "check", str(lfsrc)], cwd=lfdir)
+            assert unrelated.returncode != 0 and "Type mismatch" in unrelated.stderr, unrelated.stderr
+            # A precondition alone must not leave an unused result binder in Lean.
+            lfsrc.write_text(
+                "pub fn u64 nested(u64 n) requires n == 0 {\n"
+                "    if (n == 0) { return 0; }\n"
+                "    return nested(nested(n));\n}\n"
+            )
+            proof_p.write_text(
+                "open Whisky.Model\n"
+                "theorem nested_terminates : ∀ (x : BitVec 64), nested_pre x →\n"
+                "    ∃ fuel : Nat, nested fuel x ≠ .error .diverge := by\n"
+                "  intro x h\n  unfold nested_pre at h\n  subst x\n"
+                "  exact ⟨1, by simp [nested]⟩\n"
+            )
+            bounded = run_cmd([wky, "check", str(lfsrc)], cwd=lfdir)
+            assert bounded.returncode == 0 and "nested_terminates" in bounded.stderr, bounded.stderr
             # wky clear removes .wky-cache/lean_models too!
             assert run_cmd([wky, "clear"], cwd=lfdir).returncode == 0
             assert not (lfdir / ".wky-cache").exists()

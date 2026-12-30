@@ -675,6 +675,29 @@ static void test_asm_gate_x86_and_arm64(void) {
         "  20: 0f 0b          ud2\n";
     assert(wky_asm_gate_check_text(&a, x86_trap, WKY_ASM_ARCH_X86_64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_TRAP_FOUND);
 
+    /* entry inlined an arithmetic helper and separately calls mid. Only
+     * the latter reaches leaf's trap. Losing attribution must fail closed. */
+    {
+        MirInst body = {.op = MIR_OP_CHECKED_BINOP};
+        MirBlock block = {.insts = &body, .inst_count = 1};
+        MirFunc helper = {.name = "arithmetic", .blocks = &block, .block_count = 1};
+        helper.assurance.is_no_abort = 1;
+        MirInst calls[] = {{.op = MIR_OP_CALL, .callee_name = helper.name},
+                           {.op = MIR_OP_CALL, .callee_name = "mid"}};
+        MirBlock outer = {.insts = calls, .inst_count = 2};
+        MirFunc entry = {.name = "entry", .blocks = &outer, .block_count = 1, .next = &helper};
+        MirModule mod = {.funcs = &entry};
+        assert(wky_asm_gate_check_text(&a, x86_trap, WKY_ASM_ARCH_X86_64, &mod, 65536, 0,
+                                       &rep, err, sizeof(err)) == WKY_ASM_OK);
+        outer.inst_count = 1;
+        assert(wky_asm_gate_check_text(&a, x86_trap, WKY_ASM_ARCH_X86_64, &mod, 65536, 0,
+                                       &rep, err, sizeof(err)) == WKY_ASM_TRAP_FOUND);
+        outer.inst_count = 2;
+        body = calls[1];
+        assert(wky_asm_gate_check_text(&a, x86_trap, WKY_ASM_ARCH_X86_64, &mod, 65536, 0,
+                                       &rep, err, sizeof(err)) == WKY_ASM_TRAP_FOUND);
+    }
+
     /* x86-64 dynamic alloca, indirect call, recursion, CT violations */
     assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: 48 29 c4 subq %rax, %rsp\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_DYNAMIC_ALLOCA);
     assert(wky_asm_gate_check_text(&a, "0 <f>:\n 0: ff d0 callq *%rax\n", WKY_ASM_ARCH_X86_64, NULL, 65536, 0, &rep, err, sizeof(err)) == WKY_ASM_INDIRECT_CALL);
