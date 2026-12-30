@@ -1,5 +1,59 @@
 #include "asm_gate_internal.h"
 
+/* Dynamic stack-slot table and multi-word bitset (no fixed 64-slot ceiling). */
+typedef struct {
+    uint64_t *keys;
+    uint32_t count;
+    uint32_t cap;
+    Arena *arena;
+} CtSlotTab;
+
+static int ct_slot_find(const CtSlotTab *tab, uint64_t key) {
+    for (uint32_t i = 0; i < tab->count; ++i)
+        if (tab->keys[i] == key) return (int)i;
+    return -1;
+}
+
+static int ct_slot_intern(CtSlotTab *tab, uint64_t key) {
+    int idx = ct_slot_find(tab, key);
+    if (idx >= 0) return idx;
+    if (tab->count == tab->cap) {
+        uint32_t nc = tab->cap ? tab->cap * 2u : 64u;
+        uint64_t *nk = arena_alloc(tab->arena, sizeof(uint64_t) * nc);
+        if (tab->count) memcpy(nk, tab->keys, sizeof(uint64_t) * tab->count);
+        tab->keys = nk;
+        tab->cap = nc;
+    }
+    tab->keys[tab->count] = key;
+    return (int)(tab->count++);
+}
+
+static inline uint32_t ct_bs_words(uint32_t slot_cnt) {
+    return slot_cnt ? ((slot_cnt + 63u) / 64u) : 1u;
+}
+static inline void ct_bs_set(uint64_t *bs, int idx) {
+    if (idx >= 0) bs[(uint32_t)idx / 64u] |= (1ULL << ((uint32_t)idx & 63u));
+}
+static inline void ct_bs_clr(uint64_t *bs, int idx) {
+    if (idx >= 0) bs[(uint32_t)idx / 64u] &= ~(1ULL << ((uint32_t)idx & 63u));
+}
+static inline int ct_bs_get(const uint64_t *bs, int idx) {
+    return idx >= 0 && ((bs[(uint32_t)idx / 64u] >> ((uint32_t)idx & 63u)) & 1ULL) != 0ULL;
+}
+static inline int ct_bs_or_changed(uint64_t *dst, const uint64_t *src, uint32_t words) {
+    int ch = 0;
+    for (uint32_t w = 0; w < words; ++w) {
+        uint64_t nv = dst[w] | src[w];
+        if (nv != dst[w]) { dst[w] = nv; ch = 1; }
+    }
+    return ch;
+}
+static inline uint32_t ct_bs_popcount(const uint64_t *bs, uint32_t words) {
+    uint32_t total = 0;
+    for (uint32_t w = 0; w < words; ++w) total += (uint32_t)__builtin_popcountll(bs[w]);
+    return total;
+}
+
 /* Parse an ARM64 integer register token: 0..30 = x0..x30/w0..w30, -2 = sp/wsp, -3 = xzr/wzr, -1 = other. */
 static int ct_arm64_reg(const char *tok) {
     if (!tok) return -1;
@@ -63,13 +117,7 @@ static int ct_arm64_mem_base_reg(const char *mnem, const char *ops) {
     return ct_arm64_reg(lb + 1);
 }
 
-static int ct_find_slot(const uint64_t *table, uint32_t count, uint64_t key) {
-    for (uint32_t i = 0; i < count; ++i)
-        if (table[i] == key) return (int)i;
-    return -1;
-}
-
-static void ct_arm64_step_taint(const AsmInsn *in, const uint64_t *slot_keys, uint32_t slot_cnt,
+static void ct_arm64_step_taint(const AsmInsn *in, const CtSlotTab *slots,
                                 uint32_t *rt, uint64_t *st) {
     const char *m = in->mnem;
     const char *op[6] = {0};
@@ -80,16 +128,16 @@ static void ct_arm64_step_taint(const AsmInsn *in, const uint64_t *slot_keys, ui
         if (!strncmp(m, "stp", 3) && oc >= 3) {
             int r1 = ct_arm64_reg(op[0]), r2 = ct_arm64_reg(op[1]);
             if (in->is_stack_zero || in->is_stack_write) {
-                int s1 = ct_find_slot(slot_keys, slot_cnt, in->slot_key1);
+                int s1 = ct_slot_find(slots, in->slot_key1);
                 if (s1 >= 0) {
-                    if (!in->is_stack_zero && r1 >= 0 && (*rt & (1u << r1))) *st |= (1ULL << s1);
-                    else *st &= ~(1ULL << s1);
+                    if (!in->is_stack_zero && r1 >= 0 && (*rt & (1u << r1))) ct_bs_set(st, s1);
+                    else ct_bs_clr(st, s1);
                 }
                 if (in->has_slot2) {
-                    int s2 = ct_find_slot(slot_keys, slot_cnt, in->slot_key2);
+                    int s2 = ct_slot_find(slots, in->slot_key2);
                     if (s2 >= 0) {
-                        if (!in->is_stack_zero && r2 >= 0 && (*rt & (1u << r2))) *st |= (1ULL << s2);
-                        else *st &= ~(1ULL << s2);
+                        if (!in->is_stack_zero && r2 >= 0 && (*rt & (1u << r2))) ct_bs_set(st, s2);
+                        else ct_bs_clr(st, s2);
                     }
                 }
             }
@@ -97,14 +145,14 @@ static void ct_arm64_step_taint(const AsmInsn *in, const uint64_t *slot_keys, ui
             int r1 = ct_arm64_reg(op[0]), r2 = ct_arm64_reg(op[1]);
             uint64_t k1 = 0, k2 = 0; int has2 = 0;
             int is_stk = parse_arm64_stack_slots(m, in->ops, &k1, &has2, &k2);
-            int s1 = is_stk ? ct_find_slot(slot_keys, slot_cnt, k1) : -1;
-            int s2 = (is_stk && has2) ? ct_find_slot(slot_keys, slot_cnt, k2) : -1;
+            int s1 = is_stk ? ct_slot_find(slots, k1) : -1;
+            int s2 = (is_stk && has2) ? ct_slot_find(slots, k2) : -1;
             if (r1 >= 0) {
-                if (s1 >= 0 && (*st & (1ULL << s1))) *rt |= (1u << r1);
+                if (s1 >= 0 && ct_bs_get(st, s1)) *rt |= (1u << r1);
                 else *rt &= ~(1u << r1);
             }
             if (r2 >= 0) {
-                if (s2 >= 0 && (*st & (1ULL << s2))) *rt |= (1u << r2);
+                if (s2 >= 0 && ct_bs_get(st, s2)) *rt |= (1u << r2);
                 else *rt &= ~(1u << r2);
             }
         }
@@ -113,10 +161,10 @@ static void ct_arm64_step_taint(const AsmInsn *in, const uint64_t *slot_keys, ui
     if (!strncmp(m, "str", 3) || !strncmp(m, "stur", 4)) {
         if (in->is_stack_zero || in->is_stack_write) {
             int r0 = ct_arm64_reg(op[0]);
-            int s1 = ct_find_slot(slot_keys, slot_cnt, in->slot_key1);
+            int s1 = ct_slot_find(slots, in->slot_key1);
             if (s1 >= 0) {
-                if (!in->is_stack_zero && r0 >= 0 && (*rt & (1u << r0))) *st |= (1ULL << s1);
-                else *st &= ~(1ULL << s1);
+                if (!in->is_stack_zero && r0 >= 0 && (*rt & (1u << r0))) ct_bs_set(st, s1);
+                else ct_bs_clr(st, s1);
             }
         }
         return;
@@ -126,8 +174,8 @@ static void ct_arm64_step_taint(const AsmInsn *in, const uint64_t *slot_keys, ui
         if (rd >= 0) {
             uint64_t k1 = 0, k2 = 0; int has2 = 0;
             if (parse_arm64_stack_slots(m, in->ops, &k1, &has2, &k2)) {
-                int s1 = ct_find_slot(slot_keys, slot_cnt, k1);
-                if (s1 >= 0 && (*st & (1ULL << s1))) *rt |= (1u << rd);
+                int s1 = ct_slot_find(slots, k1);
+                if (s1 >= 0 && ct_bs_get(st, s1)) *rt |= (1u << rd);
                 else *rt &= ~(1u << rd);
             } else {
                 *rt &= ~(1u << rd);
@@ -246,7 +294,7 @@ static int ct_x86_mem_uses_tainted_base(const char *mnem, const char *ops, uint3
     return 0;
 }
 
-static void ct_x86_step_taint(const AsmInsn *in, const uint64_t *slot_keys, uint32_t slot_cnt,
+static void ct_x86_step_taint(const AsmInsn *in, const CtSlotTab *slots,
                               uint32_t *rt, uint64_t *st) {
     const char *m = in->mnem;
     const char *op[6] = {0};
@@ -258,11 +306,11 @@ static void ct_x86_step_taint(const AsmInsn *in, const uint64_t *slot_keys, uint
     const char *src = op[0];
     const char *dst = op[oc - 1];
     if (in->is_stack_zero || in->is_stack_write) {
-        int s1 = ct_find_slot(slot_keys, slot_cnt, in->slot_key1);
+        int s1 = ct_slot_find(slots, in->slot_key1);
         if (s1 >= 0) {
             int rs = ct_x86_reg(src);
-            if (!in->is_stack_zero && rs >= 0 && (*rt & (1u << rs))) *st |= (1ULL << s1);
-            else *st &= ~(1ULL << s1);
+            if (!in->is_stack_zero && rs >= 0 && (*rt & (1u << rs))) ct_bs_set(st, s1);
+            else ct_bs_clr(st, s1);
         }
         return;
     }
@@ -297,8 +345,8 @@ static void ct_x86_step_taint(const AsmInsn *in, const uint64_t *slot_keys, uint
                 memcpy(buf, src, len); buf[len] = '\0';
                 int64_t off = strtoll(buf, NULL, 0);
                 uint64_t sk = base_tag | (uint64_t)(off + (1LL << 31));
-                int s1 = ct_find_slot(slot_keys, slot_cnt, sk);
-                if (s1 >= 0 && (*st & (1ULL << s1))) *rt |= rbit;
+                int s1 = ct_slot_find(slots, sk);
+                if (s1 >= 0 && ct_bs_get(st, s1)) *rt |= rbit;
                 else *rt &= ~rbit;
                 return;
             }
@@ -359,22 +407,16 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
     }
     bb_end[bc - 1] = n;
 
-    /* Map distinct stack slots (up to 64); fail closed on overflow. */
-    uint64_t slot_keys[64];
-    uint32_t slot_cnt = 0;
-    int slot_overflow = 0;
+    /* Map distinct stack slots dynamically with zero fixed slot cap. */
+    CtSlotTab slots = { .arena = arena };
     for (uint32_t i = 0; i < n; ++i) {
         const AsmInsn *in = &af->insns[i];
         if (in->is_stack_write || in->is_stack_zero) {
-            if (slot_index_of(slot_keys, &slot_cnt, in->slot_key1) < 0) slot_overflow = 1;
-            if (in->has_slot2 && slot_index_of(slot_keys, &slot_cnt, in->slot_key2) < 0) slot_overflow = 1;
+            ct_slot_intern(&slots, in->slot_key1);
+            if (in->has_slot2) ct_slot_intern(&slots, in->slot_key2);
         }
     }
-    if (check_scrub && slot_overflow) {
-        snprintf(err_buf, err_cap,
-                 "asm-gate: @secret function '%s' exceeds 64 tracked stack slots (fail-closed)", af->name);
-        return WKY_ASM_CT_VIOLATION;
-    }
+    uint32_t bs_w = ct_bs_words(slots.count);
 
     /* 2. Build successor lists (max 2 successors per basic block). */
     int32_t *succ0 = arena_alloc(arena, sizeof(*succ0) * bc);
@@ -403,7 +445,7 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
     /* 3. Forward dataflow:
      *    - dit_in/out:  0 = OFF, 1 = WAIT_ISB, 2 = ACTIVE (must-join = min)
      *    - clear_in/out: whether `msr DIT, #0` already happened (may-join = max)
-     *    - dirty_slots: may-be-unscrubbed stack slots (union)
+     *    - dirty_slots: may-be-unscrubbed stack slots (dynamic multi-word union)
      *    - dirty_vecs:  may-be-unscrubbed v0..v31 registers (union)
      *    - dirty_gprs:  may-be-unscrubbed caller-saved non-return GPRs x1..x17 (union) */
     int *reach = arena_alloc(arena, sizeof(*reach) * bc);
@@ -411,31 +453,33 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
     int *dit_out = arena_alloc(arena, sizeof(*dit_out) * bc);
     int *clr_in = arena_alloc(arena, sizeof(*clr_in) * bc);
     int *clr_out = arena_alloc(arena, sizeof(*clr_out) * bc);
-    uint64_t *ds_in = arena_alloc(arena, sizeof(*ds_in) * bc);
-    uint64_t *ds_out = arena_alloc(arena, sizeof(*ds_out) * bc);
+    uint64_t *ds_in = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
+    uint64_t *ds_out = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
     uint32_t *dv_in = arena_alloc(arena, sizeof(*dv_in) * bc);
     uint32_t *dv_out = arena_alloc(arena, sizeof(*dv_out) * bc);
     uint32_t *dg_in = arena_alloc(arena, sizeof(*dg_in) * bc);
     uint32_t *dg_out = arena_alloc(arena, sizeof(*dg_out) * bc);
     uint32_t *pt_in = arena_alloc(arena, sizeof(*pt_in) * bc);
     uint32_t *pt_out = arena_alloc(arena, sizeof(*pt_out) * bc);
-    uint64_t *st_in = arena_alloc(arena, sizeof(*st_in) * bc);
-    uint64_t *st_out = arena_alloc(arena, sizeof(*st_out) * bc);
+    uint64_t *st_in = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
+    uint64_t *st_out = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
+    uint64_t *ds = arena_alloc(arena, sizeof(uint64_t) * bs_w);
+    uint64_t *st = arena_alloc(arena, sizeof(uint64_t) * bs_w);
     memset(reach, 0, sizeof(*reach) * bc);
     memset(dit_in, 0, sizeof(*dit_in) * bc);
     memset(dit_out, 0, sizeof(*dit_out) * bc);
     memset(clr_in, 0, sizeof(*clr_in) * bc);
     memset(clr_out, 0, sizeof(*clr_out) * bc);
-    memset(ds_in, 0, sizeof(*ds_in) * bc);
-    memset(ds_out, 0, sizeof(*ds_out) * bc);
+    memset(ds_in, 0, sizeof(uint64_t) * bc * bs_w);
+    memset(ds_out, 0, sizeof(uint64_t) * bc * bs_w);
     memset(dv_in, 0, sizeof(*dv_in) * bc);
     memset(dv_out, 0, sizeof(*dv_out) * bc);
     memset(dg_in, 0, sizeof(*dg_in) * bc);
     memset(dg_out, 0, sizeof(*dg_out) * bc);
     memset(pt_in, 0, sizeof(*pt_in) * bc);
     memset(pt_out, 0, sizeof(*pt_out) * bc);
-    memset(st_in, 0, sizeof(*st_in) * bc);
-    memset(st_out, 0, sizeof(*st_out) * bc);
+    memset(st_in, 0, sizeof(uint64_t) * bc * bs_w);
+    memset(st_out, 0, sizeof(uint64_t) * bc * bs_w);
     reach[0] = 1;
 
     int changed = 1;
@@ -445,60 +489,57 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
             if (!reach[b]) continue;
             int d = dit_in[b];
             int c = clr_in[b];
-            uint64_t ds = ds_in[b];
+            memcpy(ds, ds_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
             uint32_t dv = dv_in[b];
             uint32_t dg = dg_in[b];
             uint32_t pt = pt_in[b];
-            uint64_t st = st_in[b];
+            memcpy(st, st_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
             for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
                 const AsmInsn *in = &af->insns[i];
                 if (in->is_dit_set1) { if (d == 0) d = 1; }
                 else if (in->is_isb) { if (d == 1) d = 2; }
                 else if (in->is_dit_clear) { d = 0; c = 1; }
                 if (in->is_stack_zero) {
-                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                    if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
-                    if (in->has_slot2) {
-                        int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
-                        if (s2 >= 0) ds &= ~(1ULL << (unsigned)s2);
-                    }
+                    ct_bs_clr(ds, ct_slot_find(&slots, in->slot_key1));
+                    if (in->has_slot2) ct_bs_clr(ds, ct_slot_find(&slots, in->slot_key2));
                 } else if (in->is_stack_write) {
-                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                    if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
-                    if (in->has_slot2) {
-                        int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
-                        if (s2 >= 0) ds |= (1ULL << (unsigned)s2);
-                    }
+                    ct_bs_set(ds, ct_slot_find(&slots, in->slot_key1));
+                    if (in->has_slot2) ct_bs_set(ds, ct_slot_find(&slots, in->slot_key2));
                 }
-                ct_arm64_step_taint(in, slot_keys, slot_cnt, &pt, &st);
+                ct_arm64_step_taint(in, &slots, &pt, st);
                 dv &= ~in->vec_zero_mask;
                 dv |= in->vec_def_mask;
                 dg &= ~in->gpr_zero_mask;
                 dg |= in->gpr_def_mask;
             }
-            dit_out[b] = d; clr_out[b] = c; ds_out[b] = ds; dv_out[b] = dv; dg_out[b] = dg;
-            pt_out[b] = pt; st_out[b] = st;
+            dit_out[b] = d; clr_out[b] = c;
+            memcpy(ds_out + (size_t)b * bs_w, ds, sizeof(uint64_t) * bs_w);
+            dv_out[b] = dv; dg_out[b] = dg; pt_out[b] = pt;
+            memcpy(st_out + (size_t)b * bs_w, st, sizeof(uint64_t) * bs_w);
             int32_t succs[2] = { succ0[b], succ1[b] };
             for (int si = 0; si < 2; ++si) {
                 int32_t t = succs[si];
                 if (t < 0) continue;
                 if (!reach[t]) {
                     reach[t] = 1;
-                    dit_in[t] = d; clr_in[t] = c; ds_in[t] = ds; dv_in[t] = dv; dg_in[t] = dg;
-                    pt_in[t] = pt; st_in[t] = st;
+                    dit_in[t] = d; clr_in[t] = c;
+                    memcpy(ds_in + (size_t)t * bs_w, ds, sizeof(uint64_t) * bs_w);
+                    dv_in[t] = dv; dg_in[t] = dg; pt_in[t] = pt;
+                    memcpy(st_in + (size_t)t * bs_w, st, sizeof(uint64_t) * bs_w);
                     changed = 1;
                 } else {
                     int nd = d < dit_in[t] ? d : dit_in[t];
                     int nc = clr_in[t] | c;
-                    uint64_t nds = ds_in[t] | ds;
+                    int dsc = ct_bs_or_changed(ds_in + (size_t)t * bs_w, ds, bs_w);
                     uint32_t ndv = dv_in[t] | dv;
                     uint32_t ndg = dg_in[t] | dg;
                     uint32_t npt = pt_in[t] | pt;
-                    uint64_t nst = st_in[t] | st;
-                    if (nd != dit_in[t] || nc != clr_in[t] || nds != ds_in[t] ||
-                        ndv != dv_in[t] || ndg != dg_in[t] || npt != pt_in[t] || nst != st_in[t]) {
-                        dit_in[t] = nd; clr_in[t] = nc; ds_in[t] = nds; dv_in[t] = ndv; dg_in[t] = ndg;
-                        pt_in[t] = npt; st_in[t] = nst;
+                    int stc = ct_bs_or_changed(st_in + (size_t)t * bs_w, st, bs_w);
+                    if (nd != dit_in[t] || nc != clr_in[t] || dsc ||
+                        ndv != dv_in[t] || ndg != dg_in[t] || npt != pt_in[t] || stc) {
+                        dit_in[t] = nd; clr_in[t] = nc;
+                        dv_in[t] = ndv; dg_in[t] = ndg;
+                        pt_in[t] = npt;
                         changed = 1;
                     }
                 }
@@ -511,11 +552,11 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
         if (!reach[b]) continue;
         int d = dit_in[b];
         int c = clr_in[b];
-        uint64_t ds = ds_in[b];
+        memcpy(ds, ds_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
         uint32_t dv = dv_in[b];
         uint32_t dg = dg_in[b];
         uint32_t pt = pt_in[b];
-        uint64_t st = st_in[b];
+        memcpy(st, st_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
         for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
             const AsmInsn *in = &af->insns[i];
             if (in->is_tail_call) {
@@ -538,7 +579,7 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
-            ct_arm64_step_taint(in, slot_keys, slot_cnt, &pt, &st);
+            ct_arm64_step_taint(in, &slots, &pt, st);
             if (in->is_dit_set1) {
                 if (d == 0) d = 1;
                 continue;
@@ -547,8 +588,9 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                 if (d == 1) d = 2;
                 continue;
             }
+            uint32_t ds_dirty = ct_bs_popcount(ds, bs_w);
             if (in->is_dit_clear) {
-                if (check_dit && (ds != 0 || dv != 0 || (dg & gpr_check_mask) != 0)) {
+                if (check_dit && (ds_dirty != 0 || dv != 0 || (dg & gpr_check_mask) != 0)) {
                     snprintf(err_buf, err_cap,
                              "asm-gate: '%s' clears DIT (`msr DIT, #0`) before scrubbing completes",
                              af->name);
@@ -558,24 +600,17 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                 continue;
             }
             if (in->is_stack_zero) {
-                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
-                if (in->has_slot2) {
-                    int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
-                    if (s2 >= 0) ds &= ~(1ULL << (unsigned)s2);
-                }
+                ct_bs_clr(ds, ct_slot_find(&slots, in->slot_key1));
+                if (in->has_slot2) ct_bs_clr(ds, ct_slot_find(&slots, in->slot_key2));
             } else if (in->is_stack_write) {
-                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
-                if (in->has_slot2) {
-                    int s2 = slot_index_of(slot_keys, &slot_cnt, in->slot_key2);
-                    if (s2 >= 0) ds |= (1ULL << (unsigned)s2);
-                }
+                ct_bs_set(ds, ct_slot_find(&slots, in->slot_key1));
+                if (in->has_slot2) ct_bs_set(ds, ct_slot_find(&slots, in->slot_key2));
             }
             dv &= ~in->vec_zero_mask;
             dv |= in->vec_def_mask;
             dg &= ~in->gpr_zero_mask;
             dg |= in->gpr_def_mask;
+            ds_dirty = ct_bs_popcount(ds, bs_w);
 
             if (in->is_ret) {
                 if (check_dit && !c && d != 2) {
@@ -596,17 +631,17 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                              af->name, dg & gpr_check_mask);
                     return WKY_ASM_CT_VIOLATION;
                 }
-                if (check_scrub && ds != 0) {
+                if (check_scrub && ds_dirty != 0) {
                     snprintf(err_buf, err_cap,
                              "asm-gate: @secret function '%s' has exit path leaving %u stack slot(s) unscrubbed before ret",
-                             af->name, (unsigned)__builtin_popcountll(ds));
+                             af->name, ds_dirty);
                     return WKY_ASM_CT_VIOLATION;
                 }
                 continue;
             }
             if (check_dit) {
                 if (in->is_prologue && d == 0 && !c) continue;
-                if (in->is_epilogue && c && ds == 0 && dv == 0 && (dg & gpr_check_mask) == 0) continue;
+                if (in->is_epilogue && c && ds_dirty == 0 && dv == 0 && (dg & gpr_check_mask) == 0) continue;
                 if (d != 2) {
                     const char *why = c ? "DIT cleared before secret ops/scrubbing finished" :
                                       (d == 1 ? "`msr DIT, #1` missing dominating `isb` barrier" :
@@ -656,20 +691,14 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     }
     bb_end[bc - 1] = n;
 
-    uint64_t slot_keys[64];
-    uint32_t slot_cnt = 0;
-    int slot_overflow = 0;
+    CtSlotTab slots = { .arena = arena };
     for (uint32_t i = 0; i < n; ++i) {
         const AsmInsn *in = &af->insns[i];
         if (in->is_stack_write || in->is_stack_zero) {
-            if (slot_index_of(slot_keys, &slot_cnt, in->slot_key1) < 0) slot_overflow = 1;
+            ct_slot_intern(&slots, in->slot_key1);
         }
     }
-    if (check_scrub && slot_overflow) {
-        snprintf(err_buf, err_cap,
-                 "asm-gate: @secret x86-64 function '%s' exceeds 64 tracked stack slots (fail-closed)", af->name);
-        return WKY_ASM_CT_VIOLATION;
-    }
+    uint32_t bs_w = ct_bs_words(slots.count);
 
     int32_t *succ0 = arena_alloc(arena, sizeof(*succ0) * bc);
     int32_t *succ1 = arena_alloc(arena, sizeof(*succ1) * bc);
@@ -697,8 +726,8 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     int *reach = arena_alloc(arena, sizeof(*reach) * bc);
     int *lf_in = arena_alloc(arena, sizeof(*lf_in) * bc);
     int *lf_out = arena_alloc(arena, sizeof(*lf_out) * bc);
-    uint64_t *ds_in = arena_alloc(arena, sizeof(*ds_in) * bc);
-    uint64_t *ds_out = arena_alloc(arena, sizeof(*ds_out) * bc);
+    uint64_t *ds_in = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
+    uint64_t *ds_out = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
     uint32_t *dv_in = arena_alloc(arena, sizeof(*dv_in) * bc);
     uint32_t *dv_out = arena_alloc(arena, sizeof(*dv_out) * bc);
     uint32_t *da_in = arena_alloc(arena, sizeof(*da_in) * bc);
@@ -709,13 +738,15 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     uint32_t *dg_out = arena_alloc(arena, sizeof(*dg_out) * bc);
     uint32_t *pt_in = arena_alloc(arena, sizeof(*pt_in) * bc);
     uint32_t *pt_out = arena_alloc(arena, sizeof(*pt_out) * bc);
-    uint64_t *st_in = arena_alloc(arena, sizeof(*st_in) * bc);
-    uint64_t *st_out = arena_alloc(arena, sizeof(*st_out) * bc);
+    uint64_t *st_in = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
+    uint64_t *st_out = arena_alloc(arena, sizeof(uint64_t) * bc * bs_w);
+    uint64_t *ds = arena_alloc(arena, sizeof(uint64_t) * bs_w);
+    uint64_t *st = arena_alloc(arena, sizeof(uint64_t) * bs_w);
     memset(reach, 0, sizeof(*reach) * bc);
     memset(lf_in, 0, sizeof(*lf_in) * bc);
     memset(lf_out, 0, sizeof(*lf_out) * bc);
-    memset(ds_in, 0, sizeof(*ds_in) * bc);
-    memset(ds_out, 0, sizeof(*ds_out) * bc);
+    memset(ds_in, 0, sizeof(uint64_t) * bc * bs_w);
+    memset(ds_out, 0, sizeof(uint64_t) * bc * bs_w);
     memset(dv_in, 0, sizeof(*dv_in) * bc);
     memset(dv_out, 0, sizeof(*dv_out) * bc);
     memset(da_in, 0, sizeof(*da_in) * bc);
@@ -726,8 +757,8 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     memset(dg_out, 0, sizeof(*dg_out) * bc);
     memset(pt_in, 0, sizeof(*pt_in) * bc);
     memset(pt_out, 0, sizeof(*pt_out) * bc);
-    memset(st_in, 0, sizeof(*st_in) * bc);
-    memset(st_out, 0, sizeof(*st_out) * bc);
+    memset(st_in, 0, sizeof(uint64_t) * bc * bs_w);
+    memset(st_out, 0, sizeof(uint64_t) * bc * bs_w);
     reach[0] = 1;
 
     int changed = 1;
@@ -736,24 +767,22 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
         for (uint32_t b = 0; b < bc; ++b) {
             if (!reach[b]) continue;
             int lf = lf_in[b];
-            uint64_t ds = ds_in[b];
+            memcpy(ds, ds_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
             uint32_t dv = dv_in[b];
             uint32_t da = da_in[b];
             uint8_t dk = dk_in[b];
             uint32_t dg = dg_in[b];
             uint32_t pt = pt_in[b];
-            uint64_t st = st_in[b];
+            memcpy(st, st_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
             for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
                 const AsmInsn *in = &af->insns[i];
                 if (in->is_lfence) lf = 1;
                 if (in->is_stack_zero) {
-                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                    if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
+                    ct_bs_clr(ds, ct_slot_find(&slots, in->slot_key1));
                 } else if (in->is_stack_write) {
-                    int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                    if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
+                    ct_bs_set(ds, ct_slot_find(&slots, in->slot_key1));
                 }
-                ct_x86_step_taint(in, slot_keys, slot_cnt, &pt, &st);
+                ct_x86_step_taint(in, &slots, &pt, st);
                 dv &= ~in->vec_zero_mask;
                 dv |= in->vec_def_mask;
                 da &= ~in->avx_zero_mask;
@@ -762,31 +791,35 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                 dg &= ~in->gpr_zero_mask;
                 dg |= in->gpr_def_mask;
             }
-            lf_out[b] = lf; ds_out[b] = ds; dv_out[b] = dv; da_out[b] = da; dk_out[b] = dk; dg_out[b] = dg;
-            pt_out[b] = pt; st_out[b] = st;
+            lf_out[b] = lf;
+            memcpy(ds_out + (size_t)b * bs_w, ds, sizeof(uint64_t) * bs_w);
+            dv_out[b] = dv; da_out[b] = da; dk_out[b] = dk; dg_out[b] = dg; pt_out[b] = pt;
+            memcpy(st_out + (size_t)b * bs_w, st, sizeof(uint64_t) * bs_w);
             int32_t succs[2] = { succ0[b], succ1[b] };
             for (int si = 0; si < 2; ++si) {
                 int32_t t = succs[si];
                 if (t < 0) continue;
                 if (!reach[t]) {
                     reach[t] = 1;
-                    lf_in[t] = lf; ds_in[t] = ds; dv_in[t] = dv; da_in[t] = da; dk_in[t] = dk; dg_in[t] = dg;
-                    pt_in[t] = pt; st_in[t] = st;
+                    lf_in[t] = lf;
+                    memcpy(ds_in + (size_t)t * bs_w, ds, sizeof(uint64_t) * bs_w);
+                    dv_in[t] = dv; da_in[t] = da; dk_in[t] = dk; dg_in[t] = dg; pt_in[t] = pt;
+                    memcpy(st_in + (size_t)t * bs_w, st, sizeof(uint64_t) * bs_w);
                     changed = 1;
                 } else {
                     int nlf = lf < lf_in[t] ? lf : lf_in[t];
-                    uint64_t nds = ds_in[t] | ds;
+                    int dsc = ct_bs_or_changed(ds_in + (size_t)t * bs_w, ds, bs_w);
                     uint32_t ndv = dv_in[t] | dv;
                     uint32_t nda = da_in[t] | da;
                     uint8_t ndk = (uint8_t)(dk_in[t] | dk);
                     uint32_t ndg = dg_in[t] | dg;
                     uint32_t npt = pt_in[t] | pt;
-                    uint64_t nst = st_in[t] | st;
-                    if (nlf != lf_in[t] || nds != ds_in[t] || ndv != dv_in[t] ||
+                    int stc = ct_bs_or_changed(st_in + (size_t)t * bs_w, st, bs_w);
+                    if (nlf != lf_in[t] || dsc || ndv != dv_in[t] ||
                         nda != da_in[t] || ndk != dk_in[t] || ndg != dg_in[t] ||
-                        npt != pt_in[t] || nst != st_in[t]) {
-                        lf_in[t] = nlf; ds_in[t] = nds; dv_in[t] = ndv; da_in[t] = nda; dk_in[t] = ndk; dg_in[t] = ndg;
-                        pt_in[t] = npt; st_in[t] = nst;
+                        npt != pt_in[t] || stc) {
+                        lf_in[t] = nlf; dv_in[t] = ndv; da_in[t] = nda; dk_in[t] = ndk; dg_in[t] = ndg;
+                        pt_in[t] = npt;
                         changed = 1;
                     }
                 }
@@ -797,13 +830,13 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
     for (uint32_t b = 0; b < bc; ++b) {
         if (!reach[b]) continue;
         int lf = lf_in[b];
-        uint64_t ds = ds_in[b];
+        memcpy(ds, ds_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
         uint32_t dv = dv_in[b];
         uint32_t da = da_in[b];
         uint8_t dk = dk_in[b];
         uint32_t dg = dg_in[b];
         uint32_t pt = pt_in[b];
-        uint64_t st = st_in[b];
+        memcpy(st, st_in + (size_t)b * bs_w, sizeof(uint64_t) * bs_w);
         for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
             const AsmInsn *in = &af->insns[i];
             if (in->is_tail_call) {
@@ -824,14 +857,12 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
-            ct_x86_step_taint(in, slot_keys, slot_cnt, &pt, &st);
+            ct_x86_step_taint(in, &slots, &pt, st);
             if (in->is_lfence) { lf = 1; continue; }
             if (in->is_stack_zero) {
-                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                if (s1 >= 0) ds &= ~(1ULL << (unsigned)s1);
+                ct_bs_clr(ds, ct_slot_find(&slots, in->slot_key1));
             } else if (in->is_stack_write) {
-                int s1 = slot_index_of(slot_keys, &slot_cnt, in->slot_key1);
-                if (s1 >= 0) ds |= (1ULL << (unsigned)s1);
+                ct_bs_set(ds, ct_slot_find(&slots, in->slot_key1));
             }
             dv &= ~in->vec_zero_mask;
             dv |= in->vec_def_mask;
@@ -842,6 +873,7 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             dg |= in->gpr_def_mask;
 
             if (in->is_ret) {
+                uint32_t ds_dirty = ct_bs_popcount(ds, bs_w);
                 if (check_dit && !lf) {
                     snprintf(err_buf, err_cap,
                              "asm-gate: x86-64 function '%s' returns without dominating DOITM speculation barrier (`lfence`)",
@@ -872,10 +904,10 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                              af->name, dg & gpr_check_mask);
                     return WKY_ASM_CT_VIOLATION;
                 }
-                if (check_scrub && ds != 0) {
+                if (check_scrub && ds_dirty != 0) {
                     snprintf(err_buf, err_cap,
                              "asm-gate: @secret x86-64 function '%s' has exit path leaving %u stack slot(s) unscrubbed before ret",
-                             af->name, (unsigned)__builtin_popcountll(ds));
+                             af->name, ds_dirty);
                     return WKY_ASM_CT_VIOLATION;
                 }
                 continue;

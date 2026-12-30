@@ -71,9 +71,9 @@ void wky_cg_set_branch_weights(MirCodegen *cg, LLVMValueRef br, uint32_t true_w,
 void emit_trap_if_site_msg(MirCodegen *cg, LLVMValueRef fn, LLVMValueRef cond,
                                   LLVMMetadataRef site, const char *msg);
 LLVMValueRef emit_vec_pop(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,
-                                 const MirType *elem_mir_ty);
+                                 const MirType *elem_mir_ty, int proved_nonempty);
 void emit_vec_push(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,
-                          const MirType *elem_mir_ty, LLVMValueRef elem_val);
+                          const MirType *elem_mir_ty, LLVMValueRef elem_val, int proved_no_grow);
 LLVMValueRef emit_vec_reserve(MirCodegen *cg, LLVMValueRef ll_fn,
                                     LLVMValueRef vec_slot, const MirType *elem_type,
                                     LLVMValueRef requested);

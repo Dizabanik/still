@@ -54,7 +54,9 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                 LLVMTypeRef at = wky_cg_lower_type(cg, ty);
                 LLVMValueRef zero = LLVMConstNull(cg->i64_ty);
                 LLVMValueRef idxs[2] = { zero, idx };
-                addr = LLVMBuildGEP2(cg->builder, at, addr, idxs, 2, "aelem");
+                addr = (static_ok || proved_bounds)
+                    ? LLVMBuildInBoundsGEP2(cg->builder, at, addr, idxs, 2, "aelem")
+                    : LLVMBuildGEP2(cg->builder, at, addr, idxs, 2, "aelem");
                 ty = ty->inner;
             } else if (ty && ty->kind == MIR_TY_SIMD) {
                 int static_ok = LLVMIsAConstantInt(idx) && LLVMConstIntGetZExtValue(idx) < ty->array_len;
@@ -65,7 +67,9 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                         NULL, "Whisky: trap: SIMD lane index out of bounds\n");
                 }
                 LLVMTypeRef element = wky_cg_lower_type(cg, ty->inner);
-                addr = LLVMBuildGEP2(cg->builder, element, addr, &idx, 1, "lane");
+                addr = (static_ok || proved_bounds)
+                    ? LLVMBuildInBoundsGEP2(cg->builder, element, addr, &idx, 1, "lane")
+                    : LLVMBuildGEP2(cg->builder, element, addr, &idx, 1, "lane");
                 ty = ty->inner;
             } else if (ty && ty->kind == MIR_TY_VEC) {
                 LLVMTypeRef vt = wky_cg_vec_type(cg);
@@ -82,7 +86,9 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                 }
                 LLVMTypeRef et = wky_cg_lower_type(cg, ty->inner);
                 if (LLVMGetTypeKind(et) == LLVMVoidTypeKind) et = cg->i8_ty;
-                addr = LLVMBuildGEP2(cg->builder, et, data_ptr, &idx, 1, "velem");
+                addr = proved_bounds
+                    ? LLVMBuildInBoundsGEP2(cg->builder, et, data_ptr, &idx, 1, "velem")
+                    : LLVMBuildGEP2(cg->builder, et, data_ptr, &idx, 1, "velem");
                 ty = ty->inner;
             } else if (ty && (ty->kind == MIR_TY_VIEW_SLICE || ty->kind == MIR_TY_STRIDE)) {
                 LLVMTypeRef st = ty->kind == MIR_TY_STRIDE ? wky_cg_stride_type(cg) : wky_cg_slice_type(cg);
@@ -104,7 +110,9 @@ LLVMValueRef resolve_path_addr_ex(MirCodegen *cg, const MirFunc *fn, LLVMValueRe
                         LLVMBuildStructGEP2(cg->builder, st, addr, 2, "step_pointer"), "stride_step");
                     idx = LLVMBuildMul(cg->builder, idx, step, "strided_index");
                 }
-                addr = LLVMBuildGEP2(cg->builder, et, data_ptr, &idx, 1, "selem");
+                addr = proved_bounds
+                    ? LLVMBuildInBoundsGEP2(cg->builder, et, data_ptr, &idx, 1, "selem")
+                    : LLVMBuildGEP2(cg->builder, et, data_ptr, &idx, 1, "selem");
                 ty = ty->inner;
             } else if (ty && (ty->kind == MIR_TY_OWNER || ty->kind == MIR_TY_HEAP || ty->kind == MIR_TY_RAW_PTR)) {
                 LLVMValueRef data_ptr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, addr, "optr");
@@ -386,7 +394,7 @@ static LLVMValueRef get_vec_grow_fn(MirCodegen *cg, uint64_t esize) {
 }
 
 void emit_vec_push(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,
-                          const MirType *elem_mir_ty, LLVMValueRef elem_val) {
+                          const MirType *elem_mir_ty, LLVMValueRef elem_val, int proved_no_grow) {
     LLVMTypeRef vt = wky_cg_vec_type(cg);
     LLVMTypeRef et = wky_cg_lower_type(cg, elem_mir_ty);
     if (LLVMGetTypeKind(et) == LLVMVoidTypeKind) et = cg->i8_ty;
@@ -398,28 +406,30 @@ void emit_vec_push(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,
     LLVMValueRef cap_p  = LLVMBuildStructGEP2(cg->builder, vt, vec_slot, 2, "vcp");
 
     LLVMValueRef len = LLVMBuildLoad2(cg->builder, cg->i64_ty, len_p, "len");
-    LLVMValueRef cap = LLVMBuildLoad2(cg->builder, cg->i64_ty, cap_p, "cap");
-    LLVMValueRef need_grow = LLVMBuildICmp(cg->builder, LLVMIntEQ, len, cap, "need_grow");
+    if (!proved_no_grow) {
+        LLVMValueRef cap = LLVMBuildLoad2(cg->builder, cg->i64_ty, cap_p, "cap");
+        LLVMValueRef need_grow = LLVMBuildICmp(cg->builder, LLVMIntEQ, len, cap, "need_grow");
 
-    LLVMBasicBlockRef grow_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_grow");
-    LLVMBasicBlockRef store_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_store");
-    LLVMValueRef br = LLVMBuildCondBr(cg->builder, need_grow, grow_bb, store_bb);
-    wky_cg_set_branch_weights(cg, br, 1, 10000);
+        LLVMBasicBlockRef grow_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_grow");
+        LLVMBasicBlockRef store_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_store");
+        LLVMValueRef br = LLVMBuildCondBr(cg->builder, need_grow, grow_bb, store_bb);
+        wky_cg_set_branch_weights(cg, br, 1, 10000);
 
-    LLVMPositionBuilderAtEnd(cg->builder, grow_bb);
-    LLVMValueRef old_ptr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, data_p, "old_ptr");
-    LLVMValueRef gfn = get_vec_grow_fn(cg, esize);
-    LLVMValueRef grew = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(gfn), gfn,
-                                       (LLVMValueRef[]){ old_ptr, cap }, 2, "grew");
-    LLVMValueRef new_ptr = LLVMBuildExtractValue(cg->builder, grew, 0, "new_ptr");
-    LLVMValueRef new_cap = LLVMBuildExtractValue(cg->builder, grew, 1, "new_cap");
-    LLVMBuildStore(cg->builder, new_ptr, data_p);
-    LLVMBuildStore(cg->builder, new_cap, cap_p);
-    LLVMBuildBr(cg->builder, store_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, grow_bb);
+        LLVMValueRef old_ptr = LLVMBuildLoad2(cg->builder, cg->ptr_ty, data_p, "old_ptr");
+        LLVMValueRef gfn = get_vec_grow_fn(cg, esize);
+        LLVMValueRef grew = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(gfn), gfn,
+                                           (LLVMValueRef[]){ old_ptr, cap }, 2, "grew");
+        LLVMValueRef new_ptr = LLVMBuildExtractValue(cg->builder, grew, 0, "new_ptr");
+        LLVMValueRef new_cap = LLVMBuildExtractValue(cg->builder, grew, 1, "new_cap");
+        LLVMBuildStore(cg->builder, new_ptr, data_p);
+        LLVMBuildStore(cg->builder, new_cap, cap_p);
+        LLVMBuildBr(cg->builder, store_bb);
 
-    LLVMPositionBuilderAtEnd(cg->builder, store_bb);
+        LLVMPositionBuilderAtEnd(cg->builder, store_bb);
+    }
     LLVMValueRef data = LLVMBuildLoad2(cg->builder, cg->ptr_ty, data_p, "data");
-    LLVMValueRef slot = LLVMBuildGEP2(cg->builder, et, data, &len, 1, "elem_slot");
+    LLVMValueRef slot = LLVMBuildInBoundsGEP2(cg->builder, et, data, &len, 1, "elem_slot");
     LLVMBuildStore(cg->builder, coerce_val(cg, elem_val, et, is_signed_mir_type(elem_mir_ty)), slot);
     LLVMBuildStore(cg->builder, LLVMBuildNUWAdd(cg->builder, len, LLVMConstInt(cg->i64_ty, 1, 0), "nlen"), len_p);
 }
@@ -758,18 +768,21 @@ void zero_if_owning(MirCodegen *cg, LLVMValueRef addr, const MirType *ty) {
 }
 
 LLVMValueRef emit_vec_pop(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValueRef vec_slot,
-                                 const MirType *elem_mir_ty) {
+                                 const MirType *elem_mir_ty, int proved_nonempty) {
     LLVMTypeRef vt = wky_cg_vec_type(cg);
     LLVMTypeRef et = wky_cg_lower_type(cg, elem_mir_ty);
     if (LLVMGetTypeKind(et) == LLVMVoidTypeKind) et = cg->i8_ty;
     LLVMValueRef data_p = LLVMBuildStructGEP2(cg->builder, vt, vec_slot, 0, "vdp");
     LLVMValueRef len_p  = LLVMBuildStructGEP2(cg->builder, vt, vec_slot, 1, "vlp");
     LLVMValueRef len = LLVMBuildLoad2(cg->builder, cg->i64_ty, len_p, "len");
-    emit_trap_if(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntEQ, len, LLVMConstNull(cg->i64_ty), "empty"));
+    if (!proved_nonempty)
+        emit_trap_if(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntEQ, len, LLVMConstNull(cg->i64_ty), "empty"));
     LLVMValueRef nlen = LLVMBuildNUWSub(cg->builder, len, LLVMConstInt(cg->i64_ty, 1, 0), "nlen");
     LLVMBuildStore(cg->builder, nlen, len_p);
     LLVMValueRef data = LLVMBuildLoad2(cg->builder, cg->ptr_ty, data_p, "data");
-    LLVMValueRef slot = LLVMBuildGEP2(cg->builder, et, data, &nlen, 1, "pop_slot");
+    LLVMValueRef slot = proved_nonempty
+        ? LLVMBuildInBoundsGEP2(cg->builder, et, data, &nlen, 1, "pop_slot")
+        : LLVMBuildGEP2(cg->builder, et, data, &nlen, 1, "pop_slot");
     return LLVMBuildLoad2(cg->builder, et, slot, "popped");
 }
 

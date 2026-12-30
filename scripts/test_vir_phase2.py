@@ -493,11 +493,22 @@ pub fn i32 gen_bad(i32 x) { return 0; }
 """
     r_gb = run_still(td, "gen_bad.wky", gen_bad_err, ["--check-genesis"])
     assert r_gb.returncode != 0 and "ensures_err" in r_gb.stderr, (r_gb.stdout, r_gb.stderr)
-    # (e) --emit-lean-challenge fails closed instead of dropping @ensures_ok/@ensures_err
+    # (e) --emit-lean-challenge exports mut/out @ensures_ok/@ensures_err as state-passing tuples (verified with Lean 4).
     lean_out = td / "Challenge_oc.lean"
     r_le = run_still(td, "oc_base.wky", oc_base, ["--emit-lean-challenge", str(lean_out)])
-    assert r_le.returncode != 0 and "@ensures_ok/@ensures_err" in r_le.stderr, (r_le.stdout, r_le.stderr)
-    print("  [ok] @ensures_ok/@ensures_err enforced across contract_check, delta_check, genesis_check, and fail-closed lean_export")
+    assert r_le.returncode == 0, (r_le.stdout, r_le.stderr)
+    ltxt = lean_out.read_text()
+    assert "oc_delta_ok_post" in ltxt and "oc_delta_err_post" in ltxt and "((Except Int32 Int32) × Int32)" in ltxt, ltxt
+    lean_bin = shutil.which("lean", path=ENV["PATH"])
+    if lean_bin:
+        rl = subprocess.run([lean_bin, str(lean_out)], capture_output=True, text=True, env=ENV)
+        assert rl.returncode == 0, (rl.stdout, rl.stderr, ltxt)
+    # Unsupported slice param must still fail closed in lean_export.c.
+    lean_unsup = td / "Challenge_unsup.lean"
+    r_lu = run_still(td, "oc_slice.wky", "@boundary pub fn void sl(mut []u8 s) {}\n",
+                     ["--emit-lean-challenge", str(lean_unsup)])
+    assert r_lu.returncode != 0 and "unsupported" in r_lu.stderr, (r_lu.stdout, r_lu.stderr)
+    print("  [ok] @ensures_ok/@ensures_err enforced across contract_check, delta_check, genesis_check, and Lean 4 tuple export")
 
 
 def test_lean_m0_soundness(td: Path):

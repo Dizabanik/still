@@ -284,7 +284,9 @@ static void lower_slice_sub(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_f
         size = LLVMBuildSelect(cg->builder, nonempty, count, zero, "stride_length");
     }
     LLVMTypeRef elem = wky_cg_lower_type(cg, slice->inner);
-    LLVMValueRef start = LLVMBuildGEP2(cg->builder, elem, pointer, &lo, 1, "subslice_start");
+    LLVMValueRef start = (proved && !optional)
+        ? LLVMBuildInBoundsGEP2(cg->builder, elem, pointer, &lo, 1, "subslice_start")
+        : LLVMBuildGEP2(cg->builder, elem, pointer, &lo, 1, "subslice_start");
     LLVMValueRef view = start;
     if (!(flags & MIR_SLICE_ELEMENT)) {
         view = LLVMConstNull(step ? wky_cg_stride_type(cg) : wky_cg_slice_type(cg));
@@ -447,7 +449,7 @@ static void emit_consume_moved_seq(MirCodegen *cg, LLVMValueRef seq_addr, const 
 }
 
 static void lower_slice_write(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
-                              LLVMValueRef *slots, const MirInst *in) {
+                              LLVMValueRef *slots, const MirInst *in, int proved_tf) {
     const MirType *dst_type = NULL;
     LLVMValueRef dst_addr = resolve_path_addr(cg, fn, slots, &in->dst_path, &dst_type, ll_fn);
     LLVMValueRef dst = NULL, length = NULL, dst_stride = NULL;
@@ -497,7 +499,12 @@ static void lower_slice_write(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll
             LLVMPositionBuilderAtEnd(cg->builder, done_copy);
             return;
         }
-        emit_trap_if_site_msg(cg, ll_fn, unequal, NULL, "Whisky: trap: slice copy requires equal lengths\n");
+        if (proved_tf) {
+            (void)wky_mir_report_site(cg, fn->name, in->line, in->col, "bounds_check",
+                                      "slice copy equal lengths", "discharged by MIR/SMT contract verification");
+        } else {
+            emit_trap_if_site_msg(cg, ll_fn, unequal, NULL, "Whisky: trap: slice copy requires equal lengths\n");
+        }
         if (non_copy)
             emit_drop_range(cg, ll_fn, dst, dst_type->inner, LLVMConstNull(cg->i64_ty), length);
         LLVMValueRef bytes = LLVMBuildMul(cg->builder, length,
@@ -602,7 +609,7 @@ static void lower_slice_write(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll
 }
 
 static void lower_slice_split(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
-                              LLVMValueRef *slots, const MirInst *in) {
+                              LLVMValueRef *slots, const MirInst *in, int proved_tf) {
     const MirType *type = NULL;
     LLVMValueRef address = resolve_path_addr(cg, fn, slots, &in->src_path, &type, ll_fn);
     LLVMValueRef pointer = NULL, length = NULL;
@@ -616,15 +623,22 @@ static void lower_slice_split(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll
             slice_utf8_continuation(cg, pointer, length, point), "invalid_split");
     int optional = (in->int_imm & MIR_SLICE_OPTION) != 0;
     int tuple_out = optional || (in->int_imm & MIR_SLICE_TUPLE) != 0;
-    if (!optional)
-        emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, "Whisky: trap: invalid split_at index\n");
+    if (!optional) {
+        if (proved_tf)
+            (void)wky_mir_report_site(cg, fn->name, in->line, in->col, "bounds_check",
+                                      "split_at index", "discharged by MIR/SMT contract verification");
+        else
+            emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, "Whisky: trap: invalid split_at index\n");
+    }
     const MirType *dst_ty = fn->locals[in->dst_local].type;
     const MirType *pair_ty = optional ? dst_ty->inner : dst_ty;
     const MirType *view_ty = tuple_out ? mir_find_struct(cg->mir, pair_ty->name)->fields[0].type : dst_ty;
     LLVMValueRef safe_point = optional
         ? LLVMBuildSelect(cg->builder, invalid, LLVMConstNull(cg->i64_ty), point, "safe_split_point") : point;
     LLVMTypeRef element = wky_cg_lower_type(cg, view_ty->inner);
-    LLVMValueRef right = LLVMBuildGEP2(cg->builder, element, pointer, &safe_point, 1, "right_start");
+    LLVMValueRef right = proved_tf
+        ? LLVMBuildInBoundsGEP2(cg->builder, element, pointer, &safe_point, 1, "right_start")
+        : LLVMBuildGEP2(cg->builder, element, pointer, &safe_point, 1, "right_start");
     LLVMValueRef rest = LLVMBuildSub(cg->builder, length, safe_point, "right_len");
     LLVMValueRef empty = LLVMConstNull(wky_cg_slice_type(cg));
     LLVMValueRef left_view = LLVMBuildInsertValue(cg->builder,
@@ -906,7 +920,7 @@ static void emit_vec_drain_strided(MirCodegen *cg, LLVMValueRef ll_fn, LLVMValue
 }
 
 static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
-                           LLVMValueRef *slots, const MirInst *in) {
+                           LLVMValueRef *slots, const MirInst *in, int proved_tf) {
     const MirType *vec = NULL;
     LLVMValueRef place = resolve_path_addr(cg, fn, slots, &in->dst_path, &vec, ll_fn);
     LLVMValueRef data = NULL, length = NULL;
@@ -1056,7 +1070,11 @@ static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn
         LLVMPositionBuilderAtEnd(cg->builder, done_bb);
         return;
     }
-    emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, "Whisky: trap: vec edit range out of bounds\n");
+    if (!proved_tf)
+        emit_trap_if_site_msg(cg, ll_fn, invalid, NULL, "Whisky: trap: vec edit range out of bounds\n");
+    else
+        (void)wky_mir_report_site(cg, fn->name, in->line, in->col, "bounds_check",
+                                  "vec edit within bounds and capacity", "discharged by MIR/SMT contract verification");
     if (kind == MIR_VEC_DRAIN && (flags & (MIR_SLICE_DYN_RANGE | MIR_SLICE_STEP))) {
         LLVMBasicBlockRef sd_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_drain_strided");
         LLVMBasicBlockRef ct_bb = LLVMAppendBasicBlockInContext(cg->ctx, ll_fn, "vec_drain_contig");
@@ -1075,13 +1093,14 @@ static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn
         LLVMValueRef f = get_rt_conc_fn(cg, "__wky_vec_replace", cg->i32_ty, params, 6);
         LLVMValueRef args[] = {place, lo, hi, source, count, LLVMConstInt(cg->i64_ty, width, 0)};
         LLVMValueRef status = LLVMBuildCall2(cg->builder, LLVMGlobalGetValueType(f), f, args, 6, "vec_edit");
-        emit_trap_if_site_msg(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntNE, status, LLVMConstNull(cg->i32_ty), "failed"),
-                              NULL, "Whisky: trap: vec edit failed (invalid range or capacity)\n");
+        if (!proved_tf)
+            emit_trap_if_site_msg(cg, ll_fn, LLVMBuildICmp(cg->builder, LLVMIntNE, status, LLVMConstNull(cg->i32_ty), "failed"),
+                                  NULL, "Whisky: trap: vec edit failed (invalid range or capacity)\n");
         LLVMBuildBr(cg->builder, dn_bb);
         LLVMPositionBuilderAtEnd(cg->builder, dn_bb);
         return;
     }
-    if (non_copy) {
+    if (non_copy && !proved_tf) {
         LLVMValueRef bad_span = LLVMBuildOr(cg->builder,
             LLVMBuildICmp(cg->builder, LLVMIntUGT, lo, hi, "nc_lo_gt_hi"),
             LLVMBuildICmp(cg->builder, LLVMIntUGT, hi, length, "nc_hi_gt_len"), "nc_bad_span");
@@ -1105,6 +1124,11 @@ static void lower_vec_edit(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn
             extract_slice_ptr_len(cg, place, vec, &cur_data, &cur_len);
             emit_drop_range(cg, ll_fn, cur_data, vec->inner, lo, hi);
         }
+    } else if (non_copy && (kind == MIR_VEC_DRAIN || kind == MIR_VEC_SPLICE) &&
+               mir_type_has_heap_drop(cg->mir, vec->inner)) {
+        LLVMValueRef cur_data = NULL, cur_len = NULL;
+        extract_slice_ptr_len(cg, place, vec, &cur_data, &cur_len);
+        emit_drop_range(cg, ll_fn, cur_data, vec->inner, lo, hi);
     }
     LLVMTypeRef params[] = {cg->ptr_ty, cg->i64_ty, cg->i64_ty, cg->ptr_ty, cg->i64_ty, cg->i64_ty};
     LLVMValueRef f = get_rt_conc_fn(cg, "__wky_vec_replace", cg->i32_ty, params, 6);
@@ -1568,19 +1592,24 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
             case MIR_OP_SLICE_COPY:
             case MIR_OP_SLICE_FILL:
             case MIR_OP_SLICE_SORT:
-                lower_slice_write(cg, fn, ll_fn, slots, in);
+                lower_slice_write(cg, fn, ll_fn, slots, in, proved_tf);
                 break;
             case MIR_OP_SLICE_SPLIT:
-                lower_slice_split(cg, fn, ll_fn, slots, in);
+                lower_slice_split(cg, fn, ll_fn, slots, in, proved_tf);
                 break;
             case MIR_OP_SLICE_COMPARE:
             case MIR_OP_SLICE_QUERY:
                 lower_slice_search_or_compare(cg, fn, ll_fn, slots, in);
                 break;
             case MIR_OP_VEC_EDIT:
-                lower_vec_edit(cg, fn, ll_fn, slots, in);
+                lower_vec_edit(cg, fn, ll_fn, slots, in, proved_tf);
                 break;
             case MIR_OP_RANGE_GUARD: {
+                if (proved_tf) {
+                    (void)wky_mir_report_site(cg, fn->name, in->line, in->col, "bounds_check",
+                                              "valid iteration range", "discharged by MIR/SMT contract verification");
+                    break;
+                }
                 LLVMValueRef invalid;
                 if (in->int_imm & MIR_SLICE_UTF8) {
                     const MirType *type = NULL;
@@ -2048,7 +2077,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     LLVMValueRef ev = load_path(cg, fn, slots, &in->src_path, ll_fn);
                     zero_if_owning(cg, eslot, esty);
                     const MirType *et = (vty && vty->inner) ? vty->inner : fn->locals[in->src_path.root_local].type;
-                    emit_vec_push(cg, ll_fn, vslot, et, ev);
+                    emit_vec_push(cg, ll_fn, vslot, et, ev, proved_tf);
                 }
                 break;
 
@@ -2058,7 +2087,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     LLVMValueRef vslot = resolve_path_addr(cg, fn, slots, &in->src_path, &vty, ll_fn);
                     const MirType *et = (vty && vty->inner) ? vty->inner :
                         (in->dst_local != MIR_NO_LOCAL ? fn->locals[in->dst_local].type : NULL);
-                    LLVMValueRef val = emit_vec_pop(cg, ll_fn, vslot, et);
+                    LLVMValueRef val = emit_vec_pop(cg, ll_fn, vslot, et, proved_tf);
                     if (in->dst_local != MIR_NO_LOCAL) {
                         LLVMTypeRef dt = wky_cg_lower_type(cg, fn->locals[in->dst_local].type);
                         if (LLVMGetTypeKind(dt) != LLVMVoidTypeKind)

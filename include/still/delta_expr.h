@@ -196,6 +196,16 @@ int dx_skolemize_forall(Arena *arena, const DxNode *n,
                         const char **sk_terms, uint32_t *sk_cnt, uint32_t sk_cap,
                         char *err_buf, size_t err_cap);
 
+int dx_skolemize_forall_dyn(Arena *arena, const DxNode *n,
+                            const char *var_prefix,
+                            const DxSubst *substs, uint32_t subst_count,
+                            FILE *decl_f, uint32_t *seq_p,
+                            const char *guard_smt,
+                            DxQuantOblig **out_obs, uint32_t *out_cnt, uint32_t *out_cap,
+                            DxDefinedOb **def_arr, uint32_t *def_cnt, uint32_t *def_cap,
+                            const char ***sk_terms, uint32_t *sk_cnt, uint32_t *sk_cap,
+                            char *err_buf, size_t err_cap);
+
 /* Instantiate top-level `forall(i in lo..hi) body` assumption(s) over `terms[]`.
  * Emits quantifier-free `(assert (=> ...))` facts directly into `decl_f`. */
 int dx_instantiate_forall_assume(Arena *arena, const DxNode *n,
@@ -253,5 +263,24 @@ uint32_t dx_lit_min_bits(uint64_t v);
 uint32_t dx_clamp_math_w(uint32_t w);
 DxSort dx_math_bv_sort(const DxNode *n);
 DxSort dx_math_cmp_sort(const DxNode *l, const DxNode *r);
+
+/* Pluggable floating-point theory interface (no IEEE-754 proofs enabled by default).
+ * Registering an implementation lets delta_expr, contract_check, and vir route
+ * DX_SORT_FLOAT literals, arithmetic, comparisons, casts, and SMT logic selection
+ * through a single module without refactoring the verifier front-end. */
+typedef struct DxFloatTheoryOps {
+    const char *logic_name; /* e.g. "ALL" or "QF_AUFBVFP" */
+    int (*parse_literal)(Arena *arena, const char *start, const char **end_out, DxNode *node_out);
+    int (*emit_sort)(FILE *f, uint32_t width);
+    int (*emit_literal)(FILE *f, const DxNode *n, uint32_t width);
+    int (*emit_unop)(FILE *f, DxOp op, const DxNode *arg, const char *var_prefix,
+                     const DxSubst *substs, uint32_t subst_count);
+    int (*emit_binop)(FILE *f, DxOp op, const DxNode *lhs, const DxNode *rhs,
+                      const char *var_prefix, const DxSubst *substs, uint32_t subst_count);
+    int (*emit_finite_pred)(FILE *f, const char *sym, uint32_t width);
+} DxFloatTheoryOps;
+
+void dx_register_float_theory(const DxFloatTheoryOps *ops);
+const DxFloatTheoryOps *dx_get_float_theory(void);
 
 #endif

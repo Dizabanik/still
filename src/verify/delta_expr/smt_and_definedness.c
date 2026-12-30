@@ -455,6 +455,13 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
             fputs("(bvnot ", f);
             dx_emit_smt_as(f, n->lhs, s, var_prefix, substs, subst_count);
             fputc(')', f);
+        } else if (s.kind == DX_SORT_FLOAT) {
+            const DxFloatTheoryOps *ft = dx_get_float_theory();
+            if (ft && ft->emit_unop && ft->emit_unop(f, n->op, n->lhs, var_prefix, substs, subst_count))
+                break;
+            fputs("(bvneg ", f);
+            dx_emit_smt_as(f, n->lhs, s, var_prefix, substs, subst_count);
+            fputc(')', f);
         } else if (!in_bv_wrap && !n->is_wrap && s.kind == DX_SORT_BV) {
             fputs("(bvneg ", f);
             dx_emit_smt_math_as(f, n->lhs, s, var_prefix, substs, subst_count);
@@ -489,6 +496,11 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
         int wrap_ctx = in_bv_wrap || n->is_wrap || is_bitwise;
         DxSort ls = effective_sort(n->lhs), rs = effective_sort(n->rhs);
         DxSort cs = effective_sort(n);
+        if (ls.kind == DX_SORT_FLOAT || rs.kind == DX_SORT_FLOAT) {
+            const DxFloatTheoryOps *ft = dx_get_float_theory();
+            if (ft && ft->emit_binop && ft->emit_binop(f, n->op, n->lhs, n->rhs, var_prefix, substs, subst_count))
+                break;
+        }
         if (!wrap_ctx && (ls.kind == DX_SORT_BV || rs.kind == DX_SORT_BV ||
                           (ls.kind == DX_SORT_LIT_INT && rs.kind == DX_SORT_BV))) {
             if (n->op >= DOP_EQ && n->op <= DOP_GE) {
@@ -1104,29 +1116,45 @@ static const char *dx_emit_range_pred(Arena *arena, const DxNode *lo, const DxNo
     return out;
 }
 
-int dx_skolemize_forall(Arena *arena, const DxNode *n,
-                        const char *var_prefix,
-                        const DxSubst *substs, uint32_t subst_count,
-                        FILE *decl_f, uint32_t *seq_p,
-                        const char *guard_smt,
-                        DxQuantOblig *out_obs, uint32_t *out_cnt, uint32_t out_cap,
-                        DxDefinedOb **def_arr, uint32_t *def_cnt, uint32_t *def_cap,
-                        const char **sk_terms, uint32_t *sk_cnt, uint32_t sk_cap,
-                        char *err_buf, size_t err_cap) {
+int dx_skolemize_forall_dyn(Arena *arena, const DxNode *n,
+                            const char *var_prefix,
+                            const DxSubst *substs, uint32_t subst_count,
+                            FILE *decl_f, uint32_t *seq_p,
+                            const char *guard_smt,
+                            DxQuantOblig **out_obs, uint32_t *out_cnt, uint32_t *out_cap,
+                            DxDefinedOb **def_arr, uint32_t *def_cnt, uint32_t *def_cap,
+                            const char ***sk_terms, uint32_t *sk_cnt, uint32_t *sk_cap,
+                            char *err_buf, size_t err_cap) {
     if (!n) return 1;
     const char *eff_g = (guard_smt && guard_smt[0]) ? guard_smt : "true";
     if (!dx_forall_is_well_placed(n)) {
         snprintf(err_buf, err_cap,
-                 "bounded forall(...) must appear at top level or inside '&&' (use Lean for negated/disjunctive quantifiers)");
+                 "bounded forall(...) must appear at top level, inside '&&', or on one side of '||' / implication (use Lean for negated/disjunctive quantifiers)");
         return 0;
     }
     if (n->kind == DX_BINOP && n->op == DOP_AND && (dx_has_forall(n->lhs) || dx_has_forall(n->rhs))) {
-        return dx_skolemize_forall(arena, n->lhs, var_prefix, substs, subst_count,
-                                   decl_f, seq_p, eff_g, out_obs, out_cnt, out_cap,
-                                   def_arr, def_cnt, def_cap, sk_terms, sk_cnt, sk_cap, err_buf, err_cap) &&
-               dx_skolemize_forall(arena, n->rhs, var_prefix, substs, subst_count,
-                                   decl_f, seq_p, eff_g, out_obs, out_cnt, out_cap,
-                                   def_arr, def_cnt, def_cap, sk_terms, sk_cnt, sk_cap, err_buf, err_cap);
+        return dx_skolemize_forall_dyn(arena, n->lhs, var_prefix, substs, subst_count,
+                                       decl_f, seq_p, eff_g, out_obs, out_cnt, out_cap,
+                                       def_arr, def_cnt, def_cap, sk_terms, sk_cnt, sk_cap, err_buf, err_cap) &&
+               dx_skolemize_forall_dyn(arena, n->rhs, var_prefix, substs, subst_count,
+                                       decl_f, seq_p, eff_g, out_obs, out_cnt, out_cap,
+                                       def_arr, def_cnt, def_cap, sk_terms, sk_cnt, sk_cap, err_buf, err_cap);
+    }
+    if (n->kind == DX_BINOP && n->op == DOP_OR && (dx_has_forall(n->lhs) || dx_has_forall(n->rhs))) {
+        const DxNode *pure_side = !dx_has_forall(n->lhs) ? n->lhs : (!dx_has_forall(n->rhs) ? n->rhs : NULL);
+        const DxNode *q_side = !dx_has_forall(n->lhs) ? n->rhs : n->lhs;
+        if (!pure_side) {
+            snprintf(err_buf, err_cap, "disjunction with forall(...) on both sides requires Lean");
+            return 0;
+        }
+        if (def_arr && def_cnt && def_cap)
+            dx_walk_definedness(arena, pure_side, var_prefix, substs, subst_count, eff_g, def_arr, def_cnt, def_cap);
+        char *ps = dx_smt_to_arena(arena, pure_side, var_prefix, substs, subst_count, NULL);
+        const char *neg_p = dx_fmt_arena(arena, "(not %s)", ps);
+        const char *ng = (!strcmp(eff_g, "true")) ? neg_p : dx_fmt_arena(arena, "(and %s %s)", eff_g, neg_p);
+        return dx_skolemize_forall_dyn(arena, q_side, var_prefix, substs, subst_count,
+                                       decl_f, seq_p, ng, out_obs, out_cnt, out_cap,
+                                       def_arr, def_cnt, def_cap, sk_terms, sk_cnt, sk_cap, err_buf, err_cap);
     }
     if (n->kind == DX_FORALL) {
         DxSort is = (n->cond && n->cond->sort.kind == DX_SORT_INT)
@@ -1136,9 +1164,16 @@ int dx_skolemize_forall(Arena *arena, const DxNode *n,
         fprintf(decl_f, "(declare-const %s ", sk);
         dx_emit_sort(decl_f, is);
         fputs(")\n", decl_f);
-        if (sk_terms && sk_cnt && *sk_cnt < sk_cap)
-            sk_terms[(*sk_cnt)++] = sk;
-        /* Collect definedness on range bounds themselves under outer guard. */
+        if (sk_terms && sk_cnt && sk_cap) {
+            if (*sk_cnt == *sk_cap) {
+                uint32_t nc = *sk_cap ? (*sk_cap * 2u) : 32u;
+                const char **nt = realloc(*sk_terms, sizeof(*nt) * nc);
+                if (!nt) abort();
+                *sk_terms = nt;
+                *sk_cap = nc;
+            }
+            (*sk_terms)[(*sk_cnt)++] = sk;
+        }
         if (def_arr && def_cnt && def_cap) {
             dx_walk_definedness(arena, n->cond, var_prefix, substs, subst_count, eff_g, def_arr, def_cnt, def_cap);
             dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, eff_g, def_arr, def_cnt, def_cap);
@@ -1155,24 +1190,63 @@ int dx_skolemize_forall(Arena *arena, const DxNode *n,
         DxSubst *ns = arena_alloc(arena, sizeof(*ns) * (subst_count + 1u));
         ns[0] = (DxSubst){ .name = n->name, .expr = sk_node };
         if (subst_count) memcpy(ns + 1, substs, sizeof(*ns) * subst_count);
-        return dx_skolemize_forall(arena, n->rhs, var_prefix, ns, subst_count + 1u,
-                                   decl_f, seq_p, ng, out_obs, out_cnt, out_cap,
-                                   def_arr, def_cnt, def_cap, sk_terms, sk_cnt, sk_cap, err_buf, err_cap);
+        return dx_skolemize_forall_dyn(arena, n->rhs, var_prefix, ns, subst_count + 1u,
+                                       decl_f, seq_p, ng, out_obs, out_cnt, out_cap,
+                                       def_arr, def_cnt, def_cap, sk_terms, sk_cnt, sk_cap, err_buf, err_cap);
     }
     if (def_arr && def_cnt && def_cap)
         dx_walk_definedness(arena, n, var_prefix, substs, subst_count, eff_g, def_arr, def_cnt, def_cap);
-    if (*out_cnt >= out_cap) {
-        snprintf(err_buf, err_cap, "too many Skolemized forall obligations (cap %u)", out_cap);
-        return 0;
+    if (*out_cnt == *out_cap) {
+        uint32_t nc = *out_cap ? (*out_cap * 2u) : 32u;
+        DxQuantOblig *no = realloc(*out_obs, sizeof(*no) * nc);
+        if (!no) abort();
+        *out_obs = no;
+        *out_cap = nc;
     }
     char *cond_s = dx_smt_to_arena(arena, n, var_prefix, substs, subst_count, NULL);
-    out_obs[(*out_cnt)++] = (DxQuantOblig){
+    (*out_obs)[(*out_cnt)++] = (DxQuantOblig){
         .guard_smt = eff_g,
         .cond_smt = cond_s,
         .sk_vars = NULL,
         .sk_count = 0
     };
     return 1;
+}
+
+int dx_skolemize_forall(Arena *arena, const DxNode *n,
+                        const char *var_prefix,
+                        const DxSubst *substs, uint32_t subst_count,
+                        FILE *decl_f, uint32_t *seq_p,
+                        const char *guard_smt,
+                        DxQuantOblig *out_obs, uint32_t *out_cnt, uint32_t out_cap,
+                        DxDefinedOb **def_arr, uint32_t *def_cnt, uint32_t *def_cap,
+                        const char **sk_terms, uint32_t *sk_cnt, uint32_t sk_cap,
+                        char *err_buf, size_t err_cap) {
+    DxQuantOblig *dyn_o = NULL; uint32_t dyn_oc = 0, dyn_os = 0;
+    const char **dyn_sk = NULL; uint32_t dyn_sc = 0, dyn_ss = 0;
+    int ok = dx_skolemize_forall_dyn(arena, n, var_prefix, substs, subst_count,
+                                     decl_f, seq_p, guard_smt,
+                                     &dyn_o, &dyn_oc, &dyn_os,
+                                     def_arr, def_cnt, def_cap,
+                                     sk_terms ? &dyn_sk : NULL, sk_terms ? &dyn_sc : NULL, sk_terms ? &dyn_ss : NULL,
+                                     err_buf, err_cap);
+    if (ok) {
+        if (dyn_oc > out_cap) {
+            snprintf(err_buf, err_cap, "too many Skolemized forall obligations (cap %u)", out_cap);
+            ok = 0;
+        } else {
+            if (dyn_oc) memcpy(out_obs, dyn_o, sizeof(*out_obs) * dyn_oc);
+            *out_cnt = dyn_oc;
+            if (sk_terms && sk_cnt) {
+                uint32_t copy_s = dyn_sc < sk_cap ? dyn_sc : sk_cap;
+                if (copy_s) memcpy(sk_terms, dyn_sk, sizeof(*sk_terms) * copy_s);
+                *sk_cnt = copy_s;
+            }
+        }
+    }
+    free(dyn_o);
+    free(dyn_sk);
+    return ok;
 }
 
 static int dx_emit_forall_inst_rec(Arena *arena, const DxNode *n,
@@ -1187,6 +1261,16 @@ static int dx_emit_forall_inst_rec(Arena *arena, const DxNode *n,
         return dx_emit_forall_inst_rec(arena, n->lhs, var_prefix, substs, subst_count, pc_sym, eff_g,
                                        terms, term_count, decl_f, err_buf, err_cap) &&
                dx_emit_forall_inst_rec(arena, n->rhs, var_prefix, substs, subst_count, pc_sym, eff_g,
+                                       terms, term_count, decl_f, err_buf, err_cap);
+    }
+    if (n->kind == DX_BINOP && n->op == DOP_OR && (dx_has_forall(n->lhs) || dx_has_forall(n->rhs))) {
+        const DxNode *pure_side = !dx_has_forall(n->lhs) ? n->lhs : (!dx_has_forall(n->rhs) ? n->rhs : NULL);
+        const DxNode *q_side = !dx_has_forall(n->lhs) ? n->rhs : n->lhs;
+        if (!pure_side) return 1;
+        char *ps = dx_smt_to_arena(arena, pure_side, var_prefix, substs, subst_count, NULL);
+        const char *neg_p = dx_fmt_arena(arena, "(not %s)", ps);
+        const char *ng = (!strcmp(eff_g, "true")) ? neg_p : dx_fmt_arena(arena, "(and %s %s)", eff_g, neg_p);
+        return dx_emit_forall_inst_rec(arena, q_side, var_prefix, substs, subst_count, pc_sym, ng,
                                        terms, term_count, decl_f, err_buf, err_cap);
     }
     if (n->kind == DX_FORALL) {
@@ -1505,13 +1589,20 @@ static int dx_emit_exists_goal_rec(Arena *arena, const DxNode *n,
                         ? (DxSort){ .kind = DX_SORT_INT }
                         : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
         /* Seed candidate witnesses with range endpoints plus caller-supplied terms. */
-        const char *cands[40]; uint32_t ccnt = 0;
+        const char *cands[72]; uint32_t ccnt = 0;
         char *lo_s = dx_smt_to_arena(arena, n->cond, var_prefix, substs, subst_count, &is);
         char *hi_s = dx_smt_to_arena(arena, n->lhs, var_prefix, substs, subst_count, &is);
         cands[ccnt++] = lo_s;
-        if (is.kind == DX_SORT_BV)
+        if (is.kind == DX_SORT_BV) {
             cands[ccnt++] = dx_fmt_arena(arena, n->uval ? "%s" : "(bvsub %s (_ bv1 64))", hi_s);
-        for (uint32_t ti = 0; ti < term_count && ccnt < 32u; ++ti) {
+            cands[ccnt++] = dx_fmt_arena(arena, "(bvadd %s (_ bv1 64))", lo_s);
+            cands[ccnt++] = "(_ bv0 64)";
+            cands[ccnt++] = "(_ bv1 64)";
+        } else {
+            cands[ccnt++] = "0";
+            cands[ccnt++] = "1";
+        }
+        for (uint32_t ti = 0; ti < term_count && ccnt < 64u; ++ti) {
             if (!terms[ti] || !terms[ti][0]) continue;
             int dup = 0;
             for (uint32_t k = 0; k < ccnt; ++k) if (!strcmp(cands[k], terms[ti])) { dup = 1; break; }

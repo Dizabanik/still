@@ -50,6 +50,16 @@ static const char *sym_vec_len(const MirFunc *fn, const SymVal *state, const Mir
     return ty && ty->kind == MIR_TY_VEC && value.has_vec_meta ? value.vec_len : NULL;
 }
 
+static int vec_scalar_elem_sort(const MirType *vty, DxSort *es_out) {
+    if (!vty || vty->kind != MIR_TY_VEC || !vty->inner) return 0;
+    DxSort es;
+    if (!contract_val_sort(vty->inner, &es) ||
+        (es.kind != DX_SORT_BV && es.kind != DX_SORT_BOOL && es.kind != DX_SORT_FLOAT))
+        return 0;
+    if (es_out) *es_out = es;
+    return 1;
+}
+
 static const char *sym_vec_cap(const MirFunc *fn, const SymVal *state, const MirPath *path) {
     if (!path || path->proj_count || path->root_local >= fn->local_count) return NULL;
     const MirType *ty = fn->locals[path->root_local].type;
@@ -241,6 +251,11 @@ static void invalidate_slice_src(SymVal *state, uint32_t lc, SymVal *astate,
             state[li].checked_view_arr_sym = NULL;
             state[li].checked_view_base_off = NULL;
             state[li].checked_view_src_sa = UINT32_MAX;
+            state[li].has_mut_frame = 0;
+            state[li].mut_frame_sa = UINT32_MAX;
+            state[li].mut_frame_arr_sym = NULL;
+            state[li].mut_frame_lo = NULL;
+            state[li].mut_frame_len = NULL;
         }
         return;
     }
@@ -264,6 +279,13 @@ static void invalidate_slice_src(SymVal *state, uint32_t lc, SymVal *astate,
             state[li].checked_view_base_off = NULL;
             state[li].checked_view_src_sa = UINT32_MAX;
         }
+        if (state[li].has_mut_frame && state[li].mut_frame_sa == sa_idx) {
+            state[li].has_mut_frame = 0;
+            state[li].mut_frame_sa = UINT32_MAX;
+            state[li].mut_frame_arr_sym = NULL;
+            state[li].mut_frame_lo = NULL;
+            state[li].mut_frame_len = NULL;
+        }
     }
 }
 
@@ -280,12 +302,16 @@ static void invalidate_mut_origin(SymVal *state, uint32_t lc, SymVal *astate,
             matched = 1;
         }
     }
-    if (state[rl].slice_src_sa != UINT32_MAX) {
+    if (state[rl].slice_arr_sym && state[rl].slice_src_sa != UINT32_MAX) {
         invalidate_slice_src(state, lc, astate, sarrs, sa_count, state[rl].slice_src_sa);
         matched = 1;
     }
-    if (state[rl].checked_view_src_sa != UINT32_MAX) {
+    if (state[rl].checked_view_arr_sym && state[rl].checked_view_src_sa != UINT32_MAX) {
         invalidate_slice_src(state, lc, astate, sarrs, sa_count, state[rl].checked_view_src_sa);
+        matched = 1;
+    }
+    if (state[rl].has_mut_frame && state[rl].mut_frame_sa != UINT32_MAX) {
+        invalidate_slice_src(state, lc, astate, sarrs, sa_count, state[rl].mut_frame_sa);
         matched = 1;
     }
     (void)matched;
@@ -293,6 +319,13 @@ static void invalidate_mut_origin(SymVal *state, uint32_t lc, SymVal *astate,
     state[rl].slice_base_off = NULL;
     state[rl].slice_src_sa = UINT32_MAX;
     state[rl].checked_view_arr_sym = NULL;
+    state[rl].has_mut_frame = 0;
+    state[rl].mut_frame_sa = UINT32_MAX;
+    state[rl].mut_frame_arr_sym = NULL;
+    state[rl].mut_frame_lo = NULL;
+    state[rl].mut_frame_len = NULL;
+    state[rl].has_vec_arr = 0;
+    state[rl].vec_arr_sym = NULL;
     state[rl].checked_view_base_off = NULL;
     state[rl].checked_view_src_sa = UINT32_MAX;
 }
@@ -340,6 +373,13 @@ static int slice_meta_from_src(Arena *arena, FILE *df, uint32_t *sym_seq,
         *esort_out = sv.slice_elem_sort;
         *base_off_out = sv.slice_base_off ? sv.slice_base_off : "(_ bv0 64)";
         *src_sa_out = sv.slice_src_sa;
+        return 1;
+    }
+    if (sv.has_vec_arr && sv.vec_arr_sym) {
+        *arr_out = sv.vec_arr_sym;
+        *esort_out = sv.vec_elem_sort;
+        *base_off_out = "(_ bv0 64)";
+        *src_sa_out = UINT32_MAX;
         return 1;
     }
     return 0;
@@ -571,7 +611,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         const MirType *pt = fn->params[i].type;
         uint64_t alen = 0;
         if (slice_param_sort(fn, &fn->params[i], NULL) ||
-            contract_scalar_arr_info(pt, &alen, NULL))
+            contract_scalar_arr_info(pt, &alen, NULL) ||
+            vec_scalar_elem_sort(pt, NULL))
             has_smt_arr = 1;
         else if (pt && pt->kind == MIR_TY_STRUCT && pt->name) {
             const MirStruct *st = mir_find_struct(mod, pt->name);
@@ -585,7 +626,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     for (uint32_t li = 0; li < fn->local_count && !has_smt_arr; ++li) {
         const MirType *lt = fn->locals[li].type;
         uint64_t alen = 0;
-        if (contract_scalar_arr_info(lt, &alen, NULL))
+        if (contract_scalar_arr_info(lt, &alen, NULL) || vec_scalar_elem_sort(lt, NULL))
             has_smt_arr = 1;
         else if (lt && lt->kind == MIR_TY_STRUCT && lt->name) {
             const MirStruct *st = mir_find_struct(mod, lt->name);
@@ -650,6 +691,12 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             if (fn->params[i].type->kind == MIR_TY_VEC) {
                 fprintf(df, "(declare-const v_%s__cap (_ BitVec 64))\n", fn->params[i].name);
                 fprintf(df, "(assert (bvuge v_%s__cap v_%s__len))\n", fn->params[i].name, fn->params[i].name);
+                DxSort ves;
+                if (vec_scalar_elem_sort(fn->params[i].type, &ves)) {
+                    fprintf(df, "(declare-const v_%s ", fn->params[i].name);
+                    emit_smt_arr_sort(df, ves);
+                    fputs(")\n", df);
+                }
             }
             continue;
         }
@@ -1132,7 +1179,18 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
     Obligation *obs = NULL;
     uint32_t ob_cnt = 0, ob_cap = 0;
+    uint32_t qa_last_q = 0, qa_last_i = 0;
+    int qa_emitting = 0;
     #define PUSH_OB_EX(pc_s, cond_s, ln, cl, knd, ex, dsc, hnt) do { \
+        if (!qa_emitting && qassums.count > 0 && idx_terms.count > 0 && \
+            (qassums.count != qa_last_q || idx_terms.count != qa_last_i)) { \
+            qa_emitting = 1; \
+            emit_quant_assums_at(arena, df, qassums.items, qassums.count, \
+                                 idx_terms.items, idx_terms.count, 1, err_buf, err_cap); \
+            qa_last_q = qassums.count; \
+            qa_last_i = idx_terms.count; \
+            qa_emitting = 0; \
+        } \
         fflush(df); \
         if (ob_cnt == ob_cap) { \
             uint32_t nc = ob_cap ? ob_cap * 2 : 32; \
@@ -1152,7 +1210,14 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
         uint32_t bi = topo[ti];
         const MirBlock *blk = &fn->blocks[bi];
         SymVal *state = lc ? arena_alloc(arena, sizeof(*state) * lc) : NULL;
-        if (lc) memset(state, 0, sizeof(*state) * lc);
+        if (lc) {
+            memset(state, 0, sizeof(*state) * lc);
+            for (uint32_t li = 0; li < lc; ++li) {
+                state[li].slice_src_sa = UINT32_MAX;
+                state[li].checked_view_src_sa = UINT32_MAX;
+                state[li].mut_frame_sa = UINT32_MAX;
+            }
+        }
         SymVal *fstate = tf_count ? arena_alloc(arena, sizeof(*fstate) * tf_count) : NULL;
         if (tf_count) memset(fstate, 0, sizeof(*fstate) * tf_count);
         SymVal *astate = sa_elems ? arena_alloc(arena, sizeof(*astate) * sa_elems) : NULL;
@@ -1187,12 +1252,18 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (pk != MIR_TY_VIEW_SLICE && pk != MIR_TY_STRIDE && pk != MIR_TY_VEC) continue;
                 const char *vlen_s = fmt_arena(arena, "v_%s__len", fn->params[pi].name);
                 if (pk == MIR_TY_VEC) {
+                    DxSort ves = {0};
+                    int hva = vec_scalar_elem_sort(fn->params[pi].type, &ves);
                     state[fn->params[pi].local_id] = (SymVal){
                         .sym = vlen_s, .sort = slice_len_sort, .valid = 0,
                         .has_vec_meta = 1,
                         .vec_len = vlen_s,
                         .vec_cap = fmt_arena(arena, "v_%s__cap", fn->params[pi].name),
-                        .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX
+                        .has_vec_arr = hva,
+                        .vec_arr_sym = hva ? fmt_arena(arena, "v_%s", fn->params[pi].name) : NULL,
+                        .vec_elem_sort = ves,
+                        .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX,
+                        .mut_frame_sa = UINT32_MAX
                     };
                 } else {
                     state[fn->params[pi].local_id] = (SymVal){
@@ -1205,7 +1276,9 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (sarrs[si].entry_len_sym) {
                     state[sarrs[si].local_id] = (SymVal){
                         .sym = sarrs[si].entry_len_sym,
-                        .sort = slice_len_sort, .valid = 1, .is_slice_len = 1
+                        .sort = slice_len_sort, .valid = 1, .is_slice_len = 1,
+                        .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX,
+                        .mut_frame_sa = UINT32_MAX
                     };
                 }
                 if (sarrs[si].is_smt_arr) {
@@ -1480,6 +1553,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     state[li].slice_elem_sort = m_sesort;
                     state[li].slice_base_off = m_soff;
                     state[li].slice_src_sa = m_ssa;
+                    state[li].has_mut_frame = 0;
+                    state[li].mut_frame_sa = UINT32_MAX;
                     if (first.is_result_val) {
                         state[li].is_result_val = 1;
                         if (res_ok_init && res_ok_valid) {
@@ -1586,6 +1661,41 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     state[li].has_vec_meta = 1;
                     state[li].vec_len = mvl;
                     state[li].vec_cap = mvc;
+                    int all_va = (first.has_vec_arr && first.vec_arr_sym != NULL);
+                    int va_same = 1;
+                    const char *va0 = first.vec_arr_sym;
+                    DxSort ves0 = first.vec_elem_sort;
+                    for (uint32_t ei = 0; ei < ec && all_va; ++ei) {
+                        SymVal ev = in_edges[bi][ei].exit_state[li];
+                        if (!ev.has_vec_arr || !ev.vec_arr_sym || !dx_sorts_equal(ev.vec_elem_sort, ves0))
+                            all_va = 0;
+                        else if (strcmp(ev.vec_arr_sym, va0) != 0)
+                            va_same = 0;
+                    }
+                    if (all_va) {
+                        const char *mva = va0;
+                        if (!va_same) {
+                            char *nm = fmt_arena(arena, "_vam%u", sym_seq++);
+                            fprintf(df, "(define-fun %s () ", nm);
+                            emit_smt_arr_sort(df, ves0);
+                            fputc(' ', df);
+                            for (uint32_t ei = 0; ei + 1 < ec; ++ei)
+                                fprintf(df, "(ite %s %s ", in_edges[bi][ei].cond, in_edges[bi][ei].exit_state[li].vec_arr_sym);
+                            fputs(in_edges[bi][ec - 1].exit_state[li].vec_arr_sym, df);
+                            for (uint32_t ei = 0; ei + 1 < ec; ++ei) fputc(')', df);
+                            fputs(")\n", df);
+                            mva = nm;
+                        }
+                        state[li].has_vec_arr = 1;
+                        state[li].vec_arr_sym = mva;
+                        state[li].vec_elem_sort = ves0;
+                    } else {
+                        state[li].has_vec_arr = 0;
+                        state[li].vec_arr_sym = NULL;
+                    }
+                } else {
+                    state[li].has_vec_arr = 0;
+                    state[li].vec_arr_sym = NULL;
                 }
                 /* Merge tuple slice-length metadata independently of scalar `valid`. */
                 int all_tup = 1, tl0_same = 1, tl1_same = 1;
@@ -1709,16 +1819,16 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 if (build_loop_substs(arena, lc, lp, state, tfields, tf_count, fstate,
                                       sarrs, sa_count, astate, lp->inv_node, &pre_sv)) {
                     if (dx_has_forall(lp->inv_node)) {
-                        DxQuantOblig qobs[16]; uint32_t qcnt = 0;
+                        DxQuantOblig *qobs = NULL; uint32_t qcnt = 0, qcap = 0;
                         DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0, ldcap = 0;
-                        const char *sks[16]; uint32_t skc = 0;
+                        const char **sks = NULL; uint32_t skc = 0, skcap = 0;
                         char qerr[256] = "";
-                        if (!dx_skolemize_forall(arena, lp->inv_node, "v_", pre_sv.subs, pre_sv.count,
-                                                 df, &sym_seq, "true", qobs, &qcnt, 16,
-                                                 &ldefs, &ldcnt, &ldcap, sks, &skc, 16, qerr, sizeof(qerr))) {
+                        if (!dx_skolemize_forall_dyn(arena, lp->inv_node, "v_", pre_sv.subs, pre_sv.count,
+                                                     df, &sym_seq, "true", &qobs, &qcnt, &qcap,
+                                                     &ldefs, &ldcnt, &ldcap, &sks, &skc, &skcap, qerr, sizeof(qerr))) {
                             PUSH_OB_EX(pc_sym, "false", hdr_ln, blk->term.col, "loop_invariant", lp->inv_expr,
                                        fmt_arena(arena, "invalid forall in loop @invariant(%s): %s", lp->inv_expr, qerr),
-                                       "keep forall(...) at top level or inside '&&'");
+                                       "keep forall(...) at top level, inside '&&', or on one side of '||' / implication");
                         } else {
                             if (qassums.count > 0) {
                                 StrVec all_t = {0};
@@ -1743,6 +1853,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                            "establish the loop invariant before entering the loop");
                             }
                         }
+                        free(qobs); free(sks);
                     } else {
                         if (qassums.count > 0) {
                             StrVec all_t = {0};
@@ -1820,8 +1931,51 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 /* Havoc ONLY mod_locals & their tracked fields (automatic framing for unmodified outer vars!). */
                 for (uint32_t li = 0; li < lc; ++li) {
                     if (!lp->mod_locals[li]) continue;
+                    const MirType *lty = fn->locals[li].type;
+                    if (lty && (lty->kind == MIR_TY_VIEW_SLICE || lty->kind == MIR_TY_STRIDE) &&
+                        state[li].valid && state[li].is_slice_len) {
+                        /* Only preserve length when `li` is a parameter slice never reassigned wholesale inside the loop. */
+                        int whole_rebound = 0;
+                        if (!fn->locals[li].is_param) whole_rebound = 1;
+                        for (uint32_t lbi = 0; lbi < nb && !whole_rebound; ++lbi) {
+                            if (!lp->in_loop[lbi]) continue;
+                            for (uint32_t lii = 0; lii < fn->blocks[lbi].inst_count; ++lii) {
+                                const MirInst *lin = &fn->blocks[lbi].insts[lii];
+                                if (lin->is_ghost || lin->op == MIR_OP_END_LOAN || lin->op == MIR_OP_END_SCOPE) continue;
+                                if (lin->dst_local == li) { whole_rebound = 1; break; }
+                                if ((lin->op == MIR_OP_STORE || lin->op == MIR_OP_REINIT) &&
+                                    lin->has_dst_path && lin->dst_path.root_local == li &&
+                                    lin->dst_path.proj_count == 0) { whole_rebound = 1; break; }
+                            }
+                        }
+                        if (!whole_rebound) {
+                            state[li].slice_arr_sym = NULL;
+                            state[li].slice_base_off = NULL;
+                            state[li].slice_src_sa = UINT32_MAX;
+                            state[li].checked_view_arr_sym = NULL;
+                            state[li].checked_view_base_off = NULL;
+                            state[li].checked_view_src_sa = UINT32_MAX;
+                            state[li].has_mut_frame = 0;
+                            state[li].mut_frame_sa = UINT32_MAX;
+                            continue;
+                        }
+                    }
+                    if (lty && lty->kind == MIR_TY_VEC) {
+                        char *lvl = fmt_arena(arena, "_lvl%u", sym_seq++);
+                        char *lvc = fmt_arena(arena, "_lvc%u", sym_seq++);
+                        fprintf(df, "(declare-const %s (_ BitVec 64))\n", lvl);
+                        fprintf(df, "(declare-const %s (_ BitVec 64))\n", lvc);
+                        fprintf(df, "(assert (and (bvsge %s (_ bv0 64)) (and (bvsge %s (_ bv0 64)) (bvuge %s %s))))\n",
+                                lvl, lvc, lvc, lvl);
+                        state[li] = (SymVal){
+                            .has_vec_meta = 1, .vec_len = lvl, .vec_cap = lvc,
+                            .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX,
+                            .mut_frame_sa = UINT32_MAX
+                        };
+                        continue;
+                    }
                     DxSort ls;
-                    if (contract_val_sort(fn->locals[li].type, &ls) &&
+                    if (contract_val_sort(lty, &ls) &&
                         (ls.kind == DX_SORT_BV || ls.kind == DX_SORT_BOOL || ls.kind == DX_SORT_FLOAT)) {
                         char *lv = fmt_arena(arena, "_lv%u", sym_seq++);
                         fprintf(df, "(declare-const %s ", lv);
@@ -2117,6 +2271,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 }
             }
 
+            uint32_t exact_slice_op_sa = UINT32_MAX;
             switch (in->op) {
             case MIR_OP_END_LOAN:
             case MIR_OP_END_SCOPE:
@@ -2559,6 +2714,30 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     } else if (sa_src < 0 && sa_ix && in->src_path.proj_count == 1 &&
                                in->src_path.projs[0].kind == MIR_PROJ_INDEX &&
                                in->src_path.root_local < lc &&
+                               state[in->src_path.root_local].has_vec_arr &&
+                               state[in->src_path.root_local].vec_arr_sym) {
+                        SymVal vsv = state[in->src_path.root_local];
+                        DxSort ds;
+                        int has_ds = contract_val_sort(fn->locals[in->dst_local].type, &ds);
+                        const char *isym = (sa_ix->kind == MIR_SYM_CONST && sa_ix->value >= 0)
+                            ? fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)sa_ix->value)
+                            : resolve_sym_idx64(arena, lc, state, sa_ix);
+                        if (isym && has_ds) {
+                            char *an = fmt_arena(arena, "_var%u", sym_seq++);
+                            fprintf(df, "(define-fun %s () ", an);
+                            dx_emit_sort(df, vsv.vec_elem_sort);
+                            fprintf(df, " (select %s %s))\n", vsv.vec_arr_sym, isym);
+                            strvec_push_unique(&idx_terms, isym);
+                            SymVal av = { .sym = an, .sort = vsv.vec_elem_sort, .valid = 1 };
+                            const char *c = coerce_sym_bv(arena, av, ds);
+                            state[in->dst_local] = c ? (SymVal){ .sym = c, .sort = ds, .valid = 1 }
+                                                     : (SymVal){ .valid = 0 };
+                        } else {
+                            state[in->dst_local].valid = 0;
+                        }
+                    } else if (sa_src < 0 && sa_ix && in->src_path.proj_count == 1 &&
+                               in->src_path.projs[0].kind == MIR_PROJ_INDEX &&
+                               in->src_path.root_local < lc &&
                                state[in->src_path.root_local].slice_arr_sym &&
                                state[in->src_path.root_local].slice_base_off) {
                         SymVal ssv = state[in->src_path.root_local];
@@ -2870,6 +3049,31 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                     astate[sa->elem_off + k].valid = 0;
                                 }
                             }
+                        }
+                    } else if (in->dst_path.root_local < lc &&
+                               fn->locals[in->dst_path.root_local].type &&
+                               fn->locals[in->dst_path.root_local].type->kind == MIR_TY_VEC) {
+                        uint32_t vlid = in->dst_path.root_local;
+                        SymVal *vsv = &state[vlid];
+                        const MirSymExpr *ix = &in->dst_path.projs[0].index_expr;
+                        const char *vsym = NULL;
+                        if (vsv->has_vec_arr && vsv->vec_arr_sym &&
+                            in->has_src_path && in->src_path.proj_count == 0 &&
+                            in->src_path.root_local < lc && state[in->src_path.root_local].valid)
+                            vsym = coerce_sym_bv(arena, state[in->src_path.root_local], vsv->vec_elem_sort);
+                        const char *isym = vsym ? ((ix->kind == MIR_SYM_CONST && ix->value >= 0)
+                            ? fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)ix->value)
+                            : resolve_sym_idx64(arena, lc, state, ix)) : NULL;
+                        if (vsym && isym && vsv->has_vec_arr && vsv->vec_arr_sym) {
+                            char *aw = fmt_arena(arena, "_vaw%u", sym_seq++);
+                            fprintf(df, "(define-fun %s () ", aw);
+                            emit_smt_arr_sort(df, vsv->vec_elem_sort);
+                            fprintf(df, " (store %s %s %s))\n", vsv->vec_arr_sym, isym, vsym);
+                            vsv->vec_arr_sym = aw;
+                            strvec_push_unique(&idx_terms, isym);
+                        } else {
+                            vsv->has_vec_arr = 0;
+                            vsv->vec_arr_sym = NULL;
                         }
                     } else if (in->dst_path.projs[0].index_expr.kind == MIR_SYM_CONST &&
                                in->dst_path.projs[0].index_expr.value >= 0 &&
@@ -3237,6 +3441,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                    "overflow", "numeric conversion is in range",
                                    "checked numeric conversion may fail under @no_abort",
                                    "guard the conversion or require that its operand fits the destination");
+                        if (fits) cand_proved[flat_i] = 1;
                     }
                 }
                 break;
@@ -3624,6 +3829,17 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             if (len)
                                 substvec_push(&call_sv, fmt_arena(arena, "%s__len", callee->params[ai].name),
                                               len, slice_len_sort);
+                            continue;
+                        }
+                        if (pt->kind == MIR_TY_VEC) {
+                            const char *vlen = sym_vec_len(fn, state, ap);
+                            const char *vcap = sym_vec_cap(fn, state, ap);
+                            if (vlen)
+                                substvec_push(&call_sv, fmt_arena(arena, "%s__len", callee->params[ai].name),
+                                              vlen, slice_len_sort);
+                            if (vcap)
+                                substvec_push(&call_sv, fmt_arena(arena, "%s__cap", callee->params[ai].name),
+                                              vcap, slice_len_sort);
                             continue;
                         }
                         uint64_t pt_alen = 0; DxSort pt_aes = {0};
@@ -4033,6 +4249,10 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     } else if (ap->proj_count == 0) {
                         DxSort ms;
                         if (contract_val_sort(fn->locals[rl].type, &ms) &&
+                            (!fn->locals[rl].type ||
+                             (fn->locals[rl].type->kind != MIR_TY_VIEW_SLICE &&
+                              fn->locals[rl].type->kind != MIR_TY_STRIDE &&
+                              fn->locals[rl].type->kind != MIR_TY_VEC)) &&
                             (ms.kind == DX_SORT_BV || ms.kind == DX_SORT_BOOL || ms.kind == DX_SORT_FLOAT)) {
                             char *hv = fmt_arena(arena, "_hv%u", sym_seq++);
                             fprintf(df, "(declare-const %s ", hv);
@@ -4041,6 +4261,9 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             state[rl] = (SymVal){ .sym = hv, .sort = ms, .valid = 1 };
                             if (pname && (!callee->params[ai].type ||
                                           (callee->params[ai].type->kind != MIR_TY_STRUCT &&
+                                           callee->params[ai].type->kind != MIR_TY_VIEW_SLICE &&
+                                           callee->params[ai].type->kind != MIR_TY_STRIDE &&
+                                           callee->params[ai].type->kind != MIR_TY_VEC &&
                                            !contract_scalar_arr_info(callee->params[ai].type, NULL, NULL))))
                                 substvec_push(&call_sv, fmt_arena(arena, "post_%s", pname), hv, ms);
                         } else if (fn->locals[rl].type &&
@@ -4049,6 +4272,24 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                    state[rl].valid && state[rl].is_slice_len) {
                             /* Passing a slice/stride mut can modify its elements, never its length. */
                             invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
+                        } else if (fn->locals[rl].type && fn->locals[rl].type->kind == MIR_TY_VEC) {
+                            invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
+                            char *vhlen = fmt_arena(arena, "_vhl%u", sym_seq++);
+                            char *vhcap = fmt_arena(arena, "_vhc%u", sym_seq++);
+                            fprintf(df, "(declare-const %s (_ BitVec 64))\n", vhlen);
+                            fprintf(df, "(declare-const %s (_ BitVec 64))\n", vhcap);
+                            fprintf(df, "(assert (and (bvsge %s (_ bv0 64)) (and (bvsge %s (_ bv0 64)) (bvuge %s %s))))\n",
+                                    vhlen, vhcap, vhcap, vhlen);
+                            state[rl].valid = 0;
+                            state[rl].has_vec_meta = 1;
+                            state[rl].vec_len = vhlen;
+                            state[rl].vec_cap = vhcap;
+                            state[rl].has_vec_arr = 0;
+                            state[rl].vec_arr_sym = NULL;
+                            if (pname) {
+                                substvec_push(&call_sv, fmt_arena(arena, "post_%s__len", pname), vhlen, slice_len_sort);
+                                substvec_push(&call_sv, fmt_arena(arena, "post_%s__cap", pname), vhcap, slice_len_sort);
+                            }
                         } else {
                             invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
                             state[rl].valid = 0;
@@ -4212,8 +4453,17 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                               0, 0, 1, cens_is_v2,
                                               &cens, NULL, &esc, err_buf, err_cap) &&
                         dx_refs_all_bound(cens, call_sv.subs, call_sv.count)) {
-                        char *ens_s = dx_to_smt_str(arena, cens, call_sv.subs, call_sv.count);
-                        fprintf(df, "(assert (=> %s %s))\n", pc_sym, ens_s);
+                        if (dx_has_forall(cens)) {
+                            qavec_push(&qassums, (QuantAssum){
+                                .pc_sym = pc_sym,
+                                .node = cens,
+                                .subs = clone_substs_arena(arena, call_sv.subs, call_sv.count),
+                                .sub_cnt = call_sv.count
+                            });
+                        } else {
+                            char *ens_s = dx_to_smt_str(arena, cens, call_sv.subs, call_sv.count);
+                            fprintf(df, "(assert (=> %s %s))\n", pc_sym, ens_s);
+                        }
                     }
                     free(cqv.items);
                 }
@@ -4239,10 +4489,18 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     if (dx_parse_and_check_v2(arena, mod, callee->ensures_ok_expr, cqv.items, cqv.count,
                                               0, 0, 1, callee->assurance.is_contract_v2,
                                               &cok, NULL, &esc, err_buf, err_cap) &&
-                        !dx_has_forall(cok) &&
                         dx_refs_all_bound(cok, call_sv.subs, call_sv.count)) {
-                        char *ok_s = dx_to_smt_str(arena, cok, call_sv.subs, call_sv.count);
-                        fprintf(df, "(assert (=> %s %s))\n", pc_sym, ok_s);
+                        if (dx_has_forall(cok)) {
+                            qavec_push(&qassums, (QuantAssum){
+                                .pc_sym = pc_sym,
+                                .node = cok,
+                                .subs = clone_substs_arena(arena, call_sv.subs, call_sv.count),
+                                .sub_cnt = call_sv.count
+                            });
+                        } else {
+                            char *ok_s = dx_to_smt_str(arena, cok, call_sv.subs, call_sv.count);
+                            fprintf(df, "(assert (=> %s %s))\n", pc_sym, ok_s);
+                        }
                     }
                     free(cqv.items);
                 }
@@ -4315,11 +4573,20 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             if (dx_parse_and_check_v2(arena, mod, cexpr, oqv.items, oqv.count,
                                                       0, 0, 1, callee->assurance.is_contract_v2,
                                                       &cn, NULL, &esc, err_buf, err_cap) &&
-                                !dx_has_forall(cn) &&
                                 dx_refs_all_bound(cn, call_sv.subs, call_sv.count)) {
-                                char *cs = dx_to_smt_str(arena, cn, call_sv.subs, call_sv.count);
-                                fprintf(df, "(assert (=> (and %s (= %s (_ bv%d 64))) %s))\n",
-                                        pc_sym, tag_sym, oi == 0 ? 1 : 0, cs);
+                                const char *op_pc = fmt_arena(arena, "(and %s (= %s (_ bv%d 64)))",
+                                                              pc_sym, tag_sym, oi == 0 ? 1 : 0);
+                                if (dx_has_forall(cn)) {
+                                    qavec_push(&qassums, (QuantAssum){
+                                        .pc_sym = op_pc,
+                                        .node = cn,
+                                        .subs = clone_substs_arena(arena, call_sv.subs, call_sv.count),
+                                        .sub_cnt = call_sv.count
+                                    });
+                                } else {
+                                    char *cs = dx_to_smt_str(arena, cn, call_sv.subs, call_sv.count);
+                                    fprintf(df, "(assert (=> %s %s))\n", op_pc, cs);
+                                }
                             }
                             call_sv.count = saved_sub_cnt;
                             free(oqv.items);
@@ -4334,12 +4601,25 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
             case MIR_OP_VEC_NEW:
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    DxSort ves = {0};
+                    int hva = vec_scalar_elem_sort(fn->locals[in->dst_local].type, &ves);
+                    char *va = NULL;
+                    if (hva) {
+                        va = fmt_arena(arena, "_va%u", sym_seq++);
+                        fprintf(df, "(declare-const %s ", va);
+                        emit_smt_arr_sort(df, ves);
+                        fputs(")\n", df);
+                    }
                     state[in->dst_local] = (SymVal){
                         .has_vec_meta = 1,
                         .vec_len = "(_ bv0 64)",
                         .vec_cap = "(_ bv0 64)",
+                        .has_vec_arr = hva,
+                        .vec_arr_sym = va,
+                        .vec_elem_sort = ves,
                         .slice_src_sa = UINT32_MAX,
-                        .checked_view_src_sa = UINT32_MAX
+                        .checked_view_src_sa = UINT32_MAX,
+                        .mut_frame_sa = UINT32_MAX
                     };
                 }
                 break;
@@ -4347,30 +4627,100 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             case MIR_OP_VEC_CAPACITY:
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
                     const char *cap = in->has_src_path ? sym_vec_cap(fn, state, &in->src_path) : NULL;
+                    if (!cap && in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc) {
+                        uint32_t rl = in->src_path.root_local;
+                        const MirType *rty = fn->locals[rl].type;
+                        if (rty && rty->kind == MIR_TY_VEC) {
+                            char *vc = fmt_arena(arena, "_vcap%u", sym_seq++);
+                            fprintf(df, "(declare-const %s (_ BitVec 64))\n", vc);
+                            fprintf(df, "(assert (bvsge %s (_ bv0 64)))\n", vc);
+                            state[rl].has_vec_meta = 1;
+                            state[rl].vec_cap = vc;
+                            if (state[rl].vec_len)
+                                fprintf(df, "(assert (bvuge %s %s))\n", vc, state[rl].vec_len);
+                            cap = vc;
+                        }
+                    }
                     state[in->dst_local] = (SymVal){
                         .sym = cap, .sort = slice_len_sort, .valid = cap != NULL
                     };
                 }
                 break;
 
-            case MIR_OP_VEC_POP:
+            case MIR_OP_VEC_POP: {
+                uint32_t vlid = (in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc)
+                    ? in->src_path.root_local : MIR_NO_LOCAL;
+                const char *vlen = (vlid != MIR_NO_LOCAL) ? sym_vec_len(fn, state, &in->src_path) : NULL;
+                const char *vcap = (vlid != MIR_NO_LOCAL) ? sym_vec_cap(fn, state, &in->src_path) : NULL;
+                const char *old_arr = (vlid != MIR_NO_LOCAL && state[vlid].has_vec_arr) ? state[vlid].vec_arr_sym : NULL;
+                DxSort ves = (vlid != MIR_NO_LOCAL) ? state[vlid].vec_elem_sort : (DxSort){0};
                 if (check_no_abort) {
-                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "bounds", "vec_pop non-empty",
-                               "vec_pop may trap on empty Vec under @no_abort (non-empty proof not yet modeled)",
-                               "use std_vec_pop returning option<T> or verify outside @no_abort");
+                    const char *ne = vlen ? fmt_arena(arena, "(bvugt %s (_ bv0 64))", vlen) : "false";
+                    PUSH_OB_EX(pc_sym, ne, in->line, in->col, "bounds", "vec_pop non-empty",
+                               "vec_pop may trap on empty Vec under @no_abort",
+                               "prove v.len > 0 via if (vec_len(v) > 0) or @requires, or use std_vec_pop");
+                    if (vlen) cand_proved[flat_i] = 1;
                 }
-                if (in->has_dst_path && in->dst_path.root_local < lc) {
-                    state[in->dst_path.root_local].has_vec_meta = 0;
-                    state[in->dst_path.root_local].vec_len = NULL;
-                    state[in->dst_path.root_local].vec_cap = NULL;
+                const char *nlen = vlen ? fmt_arena(arena, "(bvsub %s (_ bv1 64))", vlen) : NULL;
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                    DxSort ds;
+                    if (old_arr && nlen && contract_val_sort(fn->locals[in->dst_local].type, &ds)) {
+                        char *pv = fmt_arena(arena, "_vp%u", sym_seq++);
+                        fprintf(df, "(define-fun %s () ", pv);
+                        dx_emit_sort(df, ves);
+                        fprintf(df, " (select %s %s))\n", old_arr, nlen);
+                        strvec_push_unique(&idx_terms, nlen);
+                        const char *c = coerce_sym_bv(arena, (SymVal){ .sym = pv, .sort = ves, .valid = 1 }, ds);
+                        state[in->dst_local] = c ? (SymVal){ .sym = c, .sort = ds, .valid = 1,
+                                                             .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX, .mut_frame_sa = UINT32_MAX }
+                                                 : (SymVal){ .valid = 0, .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX, .mut_frame_sa = UINT32_MAX };
+                    } else {
+                        state[in->dst_local].valid = 0;
+                    }
                 }
-                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
-                    state[in->dst_local].valid = 0;
+                if (vlid != MIR_NO_LOCAL) {
+                    if (nlen && vcap) {
+                        state[vlid].has_vec_meta = 1;
+                        state[vlid].vec_len = nlen;
+                        state[vlid].vec_cap = vcap;
+                    } else {
+                        state[vlid].has_vec_meta = 0;
+                        state[vlid].vec_len = NULL;
+                        state[vlid].vec_cap = NULL;
+                        state[vlid].has_vec_arr = 0;
+                        state[vlid].vec_arr_sym = NULL;
+                    }
+                    state[vlid].valid = 0;
+                }
                 break;
+            }
 
             case MIR_OP_SLICE_LEN:
                 if (in->dst_local < lc) {
                     const char *len = in->has_src_path ? known_slice_len(arena, fn, state, &in->src_path) : NULL;
+                    if (!len && in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc) {
+                        uint32_t rl = in->src_path.root_local;
+                        const MirType *rty = fn->locals[rl].type;
+                        if (rty && rty->kind == MIR_TY_VEC) {
+                            char *vl = fmt_arena(arena, "_vlen%u", sym_seq++);
+                            fprintf(df, "(declare-const %s (_ BitVec 64))\n", vl);
+                            fprintf(df, "(assert (bvsge %s (_ bv0 64)))\n", vl);
+                            state[rl].has_vec_meta = 1;
+                            state[rl].vec_len = vl;
+                            if (state[rl].vec_cap)
+                                fprintf(df, "(assert (bvuge %s %s))\n", state[rl].vec_cap, vl);
+                            len = vl;
+                        } else if (rty && (rty->kind == MIR_TY_VIEW_SLICE || rty->kind == MIR_TY_STRIDE)) {
+                            char *sl = fmt_arena(arena, "_slen%u", sym_seq++);
+                            fprintf(df, "(declare-const %s (_ BitVec 64))\n", sl);
+                            fprintf(df, "(assert (bvsge %s (_ bv0 64)))\n", sl);
+                            state[rl].sym = sl;
+                            state[rl].sort = slice_len_sort;
+                            state[rl].valid = 1;
+                            state[rl].is_slice_len = 1;
+                            len = sl;
+                        }
+                    }
                     state[in->dst_local] = (SymVal){ .sym = len, .sort = slice_len_sort, .valid = len != NULL };
                 }
                 break;
@@ -4632,6 +4982,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     PUSH_OB_EX(pc_sym, bounds, in->line, in->col, "bounds", "valid slice range",
                                "subslice operation may trap under @no_abort",
                                "establish valid range endpoints, required length, and UTF-8 boundaries where applicable");
+                    if (exact_bounds && !(flags & MIR_SLICE_DYN_RANGE) && strcmp(bounds, "false") != 0)
+                        cand_proved[flat_i] = 1;
                 }
                 const MirType *dty = in->dst_local < lc ? fn->locals[in->dst_local].type : NULL;
                 const MirType *view_ty = ((flags & MIR_SLICE_OPTION) && dty && dty->kind == MIR_TY_OPTION) ? dty->inner : dty;
@@ -4642,7 +4994,40 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 const char *src_arr = NULL, *src_base = NULL;
                 DxSort src_esort = {0};
                 uint32_t src_sa = UINT32_MAX;
+                int mf_ok = 0;
+                uint32_t mf_sa = UINT32_MAX;
+                const char *mf_arr_sym = NULL, *mf_lo = NULL, *mf_len = NULL;
+                const char *mf_elems[CONTRACT_SCALAR_ARR_MAX];
+                memset(mf_elems, 0, sizeof(mf_elems));
                 if (is_mut_sub) {
+                    if (!(flags & MIR_SLICE_OPTION) && !(flags & MIR_SLICE_STEP) &&
+                        !(flags & MIR_SLICE_ELEMENT) && !(flags & MIR_SLICE_DYN_RANGE) &&
+                        !in->is_unchecked && eff_lo && length &&
+                        in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
+                        uint32_t srl = in->src_path.root_local;
+                        int msi = find_scalar_arr(sarrs, sa_count, srl);
+                        if (msi >= 0 && contract_arr_all_valid(astate, &sarrs[msi])) {
+                            mf_ok = 1;
+                            mf_sa = (uint32_t)msi;
+                            mf_lo = eff_lo;
+                            mf_len = length;
+                            if (sarrs[msi].is_smt_arr) {
+                                mf_arr_sym = astate[sarrs[msi].elem_off].sym;
+                            } else {
+                                for (uint64_t k = 0; k < sarrs[msi].len; ++k)
+                                    mf_elems[k] = astate[sarrs[msi].elem_off + k].sym;
+                            }
+                        } else if (state[srl].has_mut_frame && state[srl].mut_frame_sa < sa_count) {
+                            mf_ok = 1;
+                            mf_sa = state[srl].mut_frame_sa;
+                            mf_lo = strcmp(state[srl].mut_frame_lo, zero) != 0
+                                        ? fmt_arena(arena, "(bvadd %s %s)", state[srl].mut_frame_lo, eff_lo)
+                                        : eff_lo;
+                            mf_len = length;
+                            mf_arr_sym = state[srl].mut_frame_arr_sym;
+                            memcpy(mf_elems, state[srl].mut_frame_elems, sizeof(mf_elems));
+                        }
+                    }
                     if (in->has_src_path && in->src_path.root_local < lc)
                         invalidate_mut_origin(state, lc, astate, sarrs, sa_count, in->src_path.root_local);
                     else
@@ -4677,8 +5062,15 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         .slice_elem_sort = src_esort,
                         .slice_base_off = (flags & MIR_SLICE_OPTION) ? NULL : src_base,
                         .slice_src_sa = (flags & MIR_SLICE_OPTION) ? UINT32_MAX : src_sa,
-                        .checked_view_src_sa = UINT32_MAX
+                        .checked_view_src_sa = UINT32_MAX,
+                        .has_mut_frame = mf_ok,
+                        .mut_frame_sa = mf_sa,
+                        .mut_frame_arr_sym = mf_arr_sym,
+                        .mut_frame_lo = mf_lo,
+                        .mut_frame_len = mf_len
                     };
+                    if (mf_ok)
+                        memcpy(state[in->dst_local].mut_frame_elems, mf_elems, sizeof(mf_elems));
                 }
                 break;
             }
@@ -4704,9 +5096,12 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         bounds = fmt_arena(arena, "(and %s %s)", bounds, sym_utf8_boundary(arena, bytes, point, base));
                     }
                 }
-                if (check_no_abort && !optional)
+                if (check_no_abort && !optional) {
                     PUSH_OB_EX(pc_sym, bounds, in->line, in->col, "bounds", "valid split index",
                                "split_at may trap under @no_abort", "establish a valid split index");
+                    if (exact_bounds && base && offset && strcmp(bounds, "false") != 0)
+                        cand_proved[flat_i] = 1;
+                }
                 const MirType *dty = in->dst_local < lc ? fn->locals[in->dst_local].type : NULL;
                 const MirType *pair_ty = optional && dty && dty->kind == MIR_TY_OPTION ? dty->inner : dty;
                 const MirStruct *pst = tuple_out && pair_ty && pair_ty->kind == MIR_TY_STRUCT
@@ -4778,9 +5173,78 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             case MIR_OP_SLICE_COPY:
             case MIR_OP_SLICE_FILL:
             case MIR_OP_SLICE_SORT:
+                if (in->op == MIR_OP_SLICE_FILL) {
+                    if (in->has_dst_path && in->dst_path.proj_count == 0 && in->dst_path.root_local < lc) {
+                        uint32_t dl = in->dst_path.root_local;
+                        SymVal dsv = state[dl];
+                        if (dsv.has_mut_frame && dsv.mut_frame_sa < sa_count &&
+                            in->has_src_path && in->src_path.proj_count == 0 &&
+                            in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
+                            const ScalarArr *sa = &sarrs[dsv.mut_frame_sa];
+                            const char *vs = coerce_sym_bv(arena, state[in->src_path.root_local], sa->elem_sort);
+                            if (vs) {
+                                const char *f_lo = dsv.mut_frame_lo;
+                                const char *f_hi = fmt_arena(arena, "(bvadd %s %s)", f_lo, dsv.mut_frame_len);
+                                const char *f_ne = fmt_arena(arena, "(bvuge %s %s)", f_hi, f_lo);
+                                if (sa->is_smt_arr && dsv.mut_frame_arr_sym) {
+                                    char *na = fmt_arena(arena, "_sfw%u", sym_seq++);
+                                    fprintf(df, "(declare-const %s ", na);
+                                    emit_smt_arr_sort(df, sa->elem_sort);
+                                    fputs(")\n", df);
+                                    qavec_push(&qassums, (QuantAssum){
+                                        .is_prefix_arr = 1, .pc_sym = pc_sym,
+                                        .dst_exit_sym = na,
+                                        .dst_entry_sym = dsv.mut_frame_arr_sym,
+                                        .lo_sym = f_lo, .hi_excl_sym = f_hi,
+                                        .non_empty_sym = f_ne,
+                                        .val_sym = vs,
+                                        .elem_sort = sa->elem_sort
+                                    });
+                                    astate[sa->elem_off] = (SymVal){
+                                        .sym = na, .sort = sa->elem_sort, .valid = 1, .is_smt_arr = 1
+                                    };
+                                    exact_slice_op_sa = dsv.mut_frame_sa;
+                                } else if (!sa->is_smt_arr) {
+                                    for (uint64_t k = 0; k < sa->len; ++k) {
+                                        if (!dsv.mut_frame_elems[k]) { astate[sa->elem_off + k].valid = 0; continue; }
+                                        char *ne = fmt_arena(arena, "_sfwe%u", sym_seq++);
+                                        fprintf(df, "(define-fun %s () ", ne);
+                                        dx_emit_sort(df, sa->elem_sort);
+                                        fprintf(df, " (ite (and %s (and (bvule %s (_ bv%llu 64)) (bvult (_ bv%llu 64) %s))) %s %s))\n",
+                                                f_ne, f_lo, (unsigned long long)k, (unsigned long long)k,
+                                                f_hi, vs, dsv.mut_frame_elems[k]);
+                                        astate[sa->elem_off + k] = (SymVal){
+                                            .sym = ne, .sort = sa->elem_sort, .valid = 1
+                                        };
+                                    }
+                                    exact_slice_op_sa = dsv.mut_frame_sa;
+                                }
+                            }
+                        }
+                        state[dl].has_mut_frame = 0;
+                    }
+                    break;
+                }
+                if (in->op == MIR_OP_SLICE_SORT) {
+                    if (in->has_dst_path && in->dst_path.root_local < lc) {
+                        state[in->dst_path.root_local].has_mut_frame = 0;
+                        invalidate_mut_origin(state, lc, astate, sarrs, sa_count, in->dst_path.root_local);
+                    }
+                    break;
+                }
                 if (in->op == MIR_OP_SLICE_COPY) {
                     const char *dst = known_slice_len(arena, fn, state, &in->dst_path);
                     const char *src = known_slice_len(arena, fn, state, &in->src_path);
+                    const char *src_arr = NULL, *src_base = NULL;
+                    DxSort src_esort = {0};
+                    uint32_t src_sa = UINT32_MAX;
+                    int has_src_meta = in->has_src_path
+                        ? slice_meta_from_src(arena, df, &sym_seq, fn, state, sarrs, sa_count, astate,
+                                              &in->src_path, &src_arr, &src_esort, &src_base, &src_sa)
+                        : 0;
+                    (void)src_sa;
+                    int fallible_cp = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc);
+                    int unverified_dtor = 0;
                     if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
                         if (dst && src) {
                             state[in->dst_local] = (SymVal){
@@ -4800,12 +5264,67 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                    "slice copy may trap for different lengths under @no_abort",
                                    "establish that the source and destination ranges have equal lengths");
                         const MirType *dty = in->has_dst_path ? mir_resolve_path_type(mod, fn, &in->dst_path) : NULL;
-                        if (dty && dty->inner && mir_type_has_unverified_destructor(mod, fn, dty->inner))
+                        if (dty && dty->inner && mir_type_has_unverified_destructor(mod, fn, dty->inner)) {
+                            unverified_dtor = 1;
                             PUSH_OB_EX(pc_sym, "false", in->line, in->col, "bounds", "destructor safety",
                                        "slice copy overwrites elements with unverified destructors under @no_abort",
                                        "mark the struct @destroy function @no_abort");
+                        }
                         if (dty && dty->inner && mir_type_has_impure_destructor(mod, dty->inner))
                             HAVOC_ALL_GLOBALS(in->line, in->col);
+                        if (!fallible_cp && dst && src && !unverified_dtor)
+                            cand_proved[flat_i] = 1;
+                    }
+                    if (in->has_dst_path && in->dst_path.proj_count == 0 && in->dst_path.root_local < lc) {
+                        uint32_t dl = in->dst_path.root_local;
+                        SymVal dsv = state[dl];
+                        if (has_src_meta && src_arr && dsv.has_mut_frame && dsv.mut_frame_sa < sa_count &&
+                            dst && src && dx_sorts_equal(src_esort, sarrs[dsv.mut_frame_sa].elem_sort)) {
+                            const ScalarArr *sa = &sarrs[dsv.mut_frame_sa];
+                            const char *f_lo = dsv.mut_frame_lo;
+                            const char *f_hi = fmt_arena(arena, "(bvadd %s %s)", f_lo, dsv.mut_frame_len);
+                            const char *f_ne = fmt_arena(arena, "(and (= %s %s) (bvuge %s %s))", dst, src, f_hi, f_lo);
+                            const char *sb = src_base ? src_base : "(_ bv0 64)";
+                            if (sa->is_smt_arr && dsv.mut_frame_arr_sym) {
+                                char *na = fmt_arena(arena, "_scw%u", sym_seq++);
+                                fprintf(df, "(declare-const %s ", na);
+                                emit_smt_arr_sort(df, sa->elem_sort);
+                                fputs(")\n", df);
+                                qavec_push(&qassums, (QuantAssum){
+                                    .is_prefix_arr = 1, .pc_sym = pc_sym,
+                                    .dst_exit_sym = na,
+                                    .dst_entry_sym = dsv.mut_frame_arr_sym,
+                                    .lo_sym = f_lo, .hi_excl_sym = f_hi,
+                                    .non_empty_sym = f_ne,
+                                    .is_copy = 1,
+                                    .src_entry_sym = src_arr,
+                                    .src_base_off = sb,
+                                    .dst_base_off = f_lo,
+                                    .elem_sort = sa->elem_sort
+                                });
+                                astate[sa->elem_off] = (SymVal){
+                                    .sym = na, .sort = sa->elem_sort, .valid = 1, .is_smt_arr = 1
+                                };
+                                exact_slice_op_sa = dsv.mut_frame_sa;
+                            } else if (!sa->is_smt_arr) {
+                                for (uint64_t k = 0; k < sa->len; ++k) {
+                                    if (!dsv.mut_frame_elems[k]) { astate[sa->elem_off + k].valid = 0; continue; }
+                                    const char *sk = fmt_arena(arena, "(bvadd %s (bvsub (_ bv%llu 64) %s))",
+                                                               sb, (unsigned long long)k, f_lo);
+                                    char *ne = fmt_arena(arena, "_scwe%u", sym_seq++);
+                                    fprintf(df, "(define-fun %s () ", ne);
+                                    dx_emit_sort(df, sa->elem_sort);
+                                    fprintf(df, " (ite (and %s (and (bvule %s (_ bv%llu 64)) (bvult (_ bv%llu 64) %s))) (select %s %s) %s))\n",
+                                            f_ne, f_lo, (unsigned long long)k, (unsigned long long)k,
+                                            f_hi, src_arr, sk, dsv.mut_frame_elems[k]);
+                                    astate[sa->elem_off + k] = (SymVal){
+                                        .sym = ne, .sort = sa->elem_sort, .valid = 1
+                                    };
+                                }
+                                exact_slice_op_sa = dsv.mut_frame_sa;
+                            }
+                        }
+                        state[dl].has_mut_frame = 0;
                     }
                     if (in->dst_local != MIR_NO_LOCAL) {
                         const MirType *sty = in->has_src_path ? mir_resolve_path_type(mod, fn, &in->src_path) : NULL;
@@ -4833,6 +5352,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     }
                     PUSH_OB_EX(pc_sym, test, in->line, in->col, "bounds", "valid iteration range",
                                "iteration range guard may trap under @no_abort", NULL);
+                    if (strcmp(test, "false") != 0)
+                        cand_proved[flat_i] = 1;
                 }
                 break;
 
@@ -4977,10 +5498,57 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             state[vlid].has_vec_meta = (next_c != NULL);
                             state[vlid].vec_len = next_l;
                             state[vlid].vec_cap = next_c;
+                            if (state[vlid].has_vec_arr && state[vlid].vec_arr_sym &&
+                                lo && hi && added && !(flags & MIR_SLICE_STEP)) {
+                                const char *ins_v = NULL, *s_arr = NULL, *s_base = NULL;
+                                DxSort s_es = {0}; uint32_t s_sa = UINT32_MAX;
+                                int ve_ok = (kind == MIR_VEC_DRAIN);
+                                if (kind == MIR_VEC_INSERT && in->has_src_path && !in->src_path.proj_count &&
+                                    in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
+                                    ins_v = coerce_sym_bv(arena, state[in->src_path.root_local], state[vlid].vec_elem_sort);
+                                    ve_ok = (ins_v != NULL);
+                                } else if ((kind == MIR_VEC_EXTEND || kind == MIR_VEC_SPLICE) && in->has_src_path) {
+                                    if (slice_meta_from_src(arena, df, &sym_seq, fn, state, sarrs, sa_count, astate,
+                                                            &in->src_path, &s_arr, &s_es, &s_base, &s_sa) &&
+                                        dx_sorts_equal(s_es, state[vlid].vec_elem_sort))
+                                        ve_ok = 1;
+                                }
+                                (void)s_sa;
+                                if (ve_ok) {
+                                    char *na = fmt_arena(arena, "_vae%u", sym_seq++);
+                                    fprintf(df, "(declare-const %s ", na);
+                                    emit_smt_arr_sort(df, state[vlid].vec_elem_sort);
+                                    fputs(")\n", df);
+                                    qavec_push(&qassums, (QuantAssum){
+                                        .is_vec_edit = 1,
+                                        .pc_sym = fmt_arena(arena, "(and %s %s)", pc_sym, ok_sym),
+                                        .dst_exit_sym = na,
+                                        .dst_entry_sym = state[vlid].vec_arr_sym,
+                                        .lo_sym = lo, .hi_excl_sym = hi,
+                                        .ve_added_sym = added, .ve_new_len_sym = new_len,
+                                        .ve_insert_val = ins_v,
+                                        .src_entry_sym = s_arr, .src_base_off = s_base,
+                                        .elem_sort = state[vlid].vec_elem_sort
+                                    });
+                                    char *ma = fmt_arena(arena, "_vam%u", sym_seq++);
+                                    fprintf(df, "(define-fun %s () ", ma);
+                                    emit_smt_arr_sort(df, state[vlid].vec_elem_sort);
+                                    fprintf(df, " (ite %s %s %s))\n", ok_sym, na, state[vlid].vec_arr_sym);
+                                    state[vlid].vec_arr_sym = ma;
+                                } else {
+                                    state[vlid].has_vec_arr = 0;
+                                    state[vlid].vec_arr_sym = NULL;
+                                }
+                            } else {
+                                state[vlid].has_vec_arr = 0;
+                                state[vlid].vec_arr_sym = NULL;
+                            }
                         } else {
                             state[vlid].has_vec_meta = 0;
                             state[vlid].vec_len = NULL;
                             state[vlid].vec_cap = NULL;
+                            state[vlid].has_vec_arr = 0;
+                            state[vlid].vec_arr_sym = NULL;
                         }
                         state[vlid].valid = 0;
                     }
@@ -4997,24 +5565,74 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "rollback", "vec edit",
                                    "cannot verify rollback of vec edit under @strong_fault_rollback", NULL);
                     } else if (check_no_abort) {
-                        if (kind == MIR_VEC_DRAIN)
+                        const MirType *vty = in->has_dst_path ? mir_resolve_path_type(mod, fn, &in->dst_path) : NULL;
+                        int dtor_bad = (kind == MIR_VEC_DRAIN || kind == MIR_VEC_SPLICE) && vty && vty->inner &&
+                                       mir_type_has_unverified_destructor(mod, fn, vty->inner);
+                        if (kind == MIR_VEC_DRAIN) {
                             PUSH_OB_EX(pc_sym, bounds, in->line, in->col, "bounds", "valid drain range",
                                        "vec drain range may trap under @no_abort",
                                        "prove 0 <= lo <= hi <= vec_len(v) or use try_drain");
-                        else
+                            if (!dtor_bad && strcmp(bounds, "false") != 0 && !(flags & MIR_SLICE_DYN_RANGE))
+                                cand_proved[flat_i] = 1;
+                        } else {
                             PUSH_OB_EX(pc_sym, fits_cap, in->line, in->col, "bounds", "vec edit within bounds and capacity",
                                        "vec edit may trap or reallocate under @no_abort",
                                        "prove bounds and new_len <= vec_capacity(v) via vec_try_reserve, or use try_splice/try_insert/try_extend");
+                            if (!dtor_bad && strcmp(fits_cap, "false") != 0 && !(flags & MIR_SLICE_DYN_RANGE))
+                                cand_proved[flat_i] = 1;
+                        }
                     }
                     if (vlid != MIR_NO_LOCAL) {
                         if (vlen && new_len && vcap) {
                             state[vlid].has_vec_meta = 1;
                             state[vlid].vec_len = new_len;
                             state[vlid].vec_cap = vcap;
+                            if (state[vlid].has_vec_arr && state[vlid].vec_arr_sym &&
+                                lo && hi && added && !(flags & MIR_SLICE_STEP)) {
+                                const char *ins_v = NULL, *s_arr = NULL, *s_base = NULL;
+                                DxSort s_es = {0}; uint32_t s_sa = UINT32_MAX;
+                                int ve_ok = (kind == MIR_VEC_DRAIN);
+                                if (kind == MIR_VEC_INSERT && in->has_src_path && !in->src_path.proj_count &&
+                                    in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
+                                    ins_v = coerce_sym_bv(arena, state[in->src_path.root_local], state[vlid].vec_elem_sort);
+                                    ve_ok = (ins_v != NULL);
+                                } else if ((kind == MIR_VEC_EXTEND || kind == MIR_VEC_SPLICE) && in->has_src_path) {
+                                    if (slice_meta_from_src(arena, df, &sym_seq, fn, state, sarrs, sa_count, astate,
+                                                            &in->src_path, &s_arr, &s_es, &s_base, &s_sa) &&
+                                        dx_sorts_equal(s_es, state[vlid].vec_elem_sort))
+                                        ve_ok = 1;
+                                }
+                                (void)s_sa;
+                                if (ve_ok) {
+                                    char *na = fmt_arena(arena, "_vae%u", sym_seq++);
+                                    fprintf(df, "(declare-const %s ", na);
+                                    emit_smt_arr_sort(df, state[vlid].vec_elem_sort);
+                                    fputs(")\n", df);
+                                    qavec_push(&qassums, (QuantAssum){
+                                        .is_vec_edit = 1, .pc_sym = pc_sym,
+                                        .dst_exit_sym = na,
+                                        .dst_entry_sym = state[vlid].vec_arr_sym,
+                                        .lo_sym = lo, .hi_excl_sym = hi,
+                                        .ve_added_sym = added, .ve_new_len_sym = new_len,
+                                        .ve_insert_val = ins_v,
+                                        .src_entry_sym = s_arr, .src_base_off = s_base,
+                                        .elem_sort = state[vlid].vec_elem_sort
+                                    });
+                                    state[vlid].vec_arr_sym = na;
+                                } else {
+                                    state[vlid].has_vec_arr = 0;
+                                    state[vlid].vec_arr_sym = NULL;
+                                }
+                            } else {
+                                state[vlid].has_vec_arr = 0;
+                                state[vlid].vec_arr_sym = NULL;
+                            }
                         } else {
                             state[vlid].has_vec_meta = 0;
                             state[vlid].vec_len = NULL;
                             state[vlid].vec_cap = NULL;
+                            state[vlid].has_vec_arr = 0;
+                            state[vlid].vec_arr_sym = NULL;
                         }
                         state[vlid].valid = 0;
                     }
@@ -5022,19 +5640,66 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 break;
             }
 
-            case MIR_OP_VEC_PUSH:
+            case MIR_OP_VEC_PUSH: {
+                uint32_t vlid = (in->has_dst_path && !in->dst_path.proj_count && in->dst_path.root_local < lc)
+                    ? in->dst_path.root_local : MIR_NO_LOCAL;
+                const char *vlen = (vlid != MIR_NO_LOCAL) ? sym_vec_len(fn, state, &in->dst_path) : NULL;
+                const char *vcap = (vlid != MIR_NO_LOCAL) ? sym_vec_cap(fn, state, &in->dst_path) : NULL;
+                int proved_no_grow = 0;
                 if (check_no_abort && !fn->assurance.is_abort_on_oom) {
-                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "allocation", "vec_push",
+                    const char *room = (vlen && vcap) ? fmt_arena(arena, "(bvult %s %s)", vlen, vcap) : "false";
+                    PUSH_OB_EX(pc_sym, room, in->line, in->col, "allocation", "vec_push",
                                "trapping `vec_push` may abort on capacity overflow or OOM under @no_abort/--verify-all",
-                               "use fallible `vec_try_reserve` or opt out with @abort_on_oom outside --strict-cert");
+                               "prove v.len < v.cap via `vec_try_reserve` or opt out with @abort_on_oom outside --strict-cert");
+                    if (vlen && vcap) {
+                        cand_proved[flat_i] = 1;
+                        proved_no_grow = 1;
+                    }
                 }
-                if (in->has_dst_path && in->dst_path.root_local < lc) {
-                    state[in->dst_path.root_local].valid = 0;
-                    state[in->dst_path.root_local].has_vec_meta = 0;
-                    state[in->dst_path.root_local].vec_len = NULL;
-                    state[in->dst_path.root_local].vec_cap = NULL;
+                if (vlid != MIR_NO_LOCAL && vlen && vcap) {
+                    const char *nlen = fmt_arena(arena, "(bvadd %s (_ bv1 64))", vlen);
+                    const char *ncap = vcap;
+                    if (!proved_no_grow) {
+                        char *gc = fmt_arena(arena, "_vcg%u", sym_seq++);
+                        fprintf(df, "(declare-const %s (_ BitVec 64))\n", gc);
+                        fprintf(df, "(assert (bvuge %s %s))\n", gc, nlen);
+                        ncap = fmt_arena(arena, "(ite (bvult %s %s) %s %s)", vlen, vcap, vcap, gc);
+                    }
+                    const char *narr = NULL;
+                    if (state[vlid].has_vec_arr && state[vlid].vec_arr_sym &&
+                        in->has_src_path && !in->src_path.proj_count &&
+                        in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
+                        const char *vs = coerce_sym_bv(arena, state[in->src_path.root_local], state[vlid].vec_elem_sort);
+                        if (vs) {
+                            char *va = fmt_arena(arena, "_vap%u", sym_seq++);
+                            fprintf(df, "(define-fun %s () ", va);
+                            emit_smt_arr_sort(df, state[vlid].vec_elem_sort);
+                            fprintf(df, " (store %s %s %s))\n", state[vlid].vec_arr_sym, vlen, vs);
+                            narr = va;
+                            strvec_push_unique(&idx_terms, vlen);
+                        }
+                    }
+                    state[vlid].valid = 0;
+                    state[vlid].has_vec_meta = 1;
+                    state[vlid].vec_len = nlen;
+                    state[vlid].vec_cap = ncap;
+                    if (narr) {
+                        state[vlid].vec_arr_sym = narr;
+                    } else {
+                        state[vlid].has_vec_arr = 0;
+                        state[vlid].vec_arr_sym = NULL;
+                    }
+                } else if (in->has_dst_path && in->dst_path.root_local < lc) {
+                    uint32_t dl = in->dst_path.root_local;
+                    state[dl].valid = 0;
+                    state[dl].has_vec_meta = 0;
+                    state[dl].vec_len = NULL;
+                    state[dl].vec_cap = NULL;
+                    state[dl].has_vec_arr = 0;
+                    state[dl].vec_arr_sym = NULL;
                 }
                 break;
+            }
 
             case MIR_OP_ALLOC: {
                 int is_try = in->callee_name &&
@@ -5081,12 +5746,16 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             state[vlid].has_vec_meta = 0;
                             state[vlid].vec_len = NULL;
                             state[vlid].vec_cap = NULL;
+                            state[vlid].has_vec_arr = 0;
+                            state[vlid].vec_arr_sym = NULL;
                         }
                     }
                 } else if (in->has_dst_path && !in->dst_path.proj_count && in->dst_path.root_local < lc) {
                     state[in->dst_path.root_local].has_vec_meta = 0;
                     state[in->dst_path.root_local].vec_len = NULL;
                     state[in->dst_path.root_local].vec_cap = NULL;
+                    state[in->dst_path.root_local].has_vec_arr = 0;
+                    state[in->dst_path.root_local].vec_arr_sym = NULL;
                 }
                 break;
 
@@ -5131,7 +5800,14 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 /* Fall through semantically to mutable loan handling! */
             }
             /* fallthrough */
-            case MIR_OP_LOAN_MUT:
+            case MIR_OP_LOAN_MUT: {
+                const char *mlen = NULL;
+                if (in->has_src_path &&
+                    in->dst_local != MIR_NO_LOCAL && in->dst_local < lc &&
+                    fn->locals[in->dst_local].type &&
+                    fn->locals[in->dst_local].type->kind == MIR_TY_VIEW_SLICE) {
+                    mlen = known_slice_len(arena, fn, state, &in->src_path);
+                }
                 if (!in->has_src_path || in->src_path.root_local >= lc) {
                     PUSH_OB_EX(pc_sym, "false", in->line, in->col, "invariant", "with (mut ...) origin",
                                "mutable borrow has missing or unresolved origin (fail-closed)",
@@ -5157,12 +5833,18 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     invalidate_mut_origin(state, lc, astate, sarrs, sa_count, rl);
                 }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
-                    state[in->dst_local].valid = 0;
+                    state[in->dst_local] = (SymVal){
+                        .sym = mlen, .sort = slice_len_sort,
+                        .valid = mlen != NULL, .is_slice_len = (mlen != NULL),
+                        .slice_src_sa = UINT32_MAX, .checked_view_src_sa = UINT32_MAX,
+                        .mut_frame_sa = UINT32_MAX
+                    };
                     mut_loan[in->dst_local] = 1;
                     for (uint32_t fi = 0; fi < tf_count; ++fi)
                         if (tfields[fi].local_id == in->dst_local) fstate[fi].valid = 0;
                 }
                 break;
+            }
 
             case MIR_OP_MUT_PAIR:
                 if (!in->has_src_path || in->src_path.root_local >= lc) {
@@ -5260,6 +5942,53 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
              * invalidate only derived sub-slice snapshots on that parameter. */
             if ((sa_elems || tf_count || lc) && inst_may_write_borrowed_range(mod, fn, in)) {
                 int exact_mut_param_store = 0;
+                int exact_mut_call = 0;
+                if (in->op == MIR_OP_CALL && in->callee_name) {
+                    const MirFunc *ec = mir_find_func(mod, in->callee_name);
+                    if (ec && !ec->is_extern) {
+                        exact_mut_call = 1;
+                        for (uint32_t ai = 0; ai < in->arg_count && exact_mut_call; ++ai) {
+                            const MirType *aty = mir_resolve_path_type(mod, fn, &in->args[ai].path);
+                            int is_mv = aty &&
+                                (aty->kind == MIR_TY_VIEW_SLICE || aty->kind == MIR_TY_STRIDE ||
+                                 aty->kind == MIR_TY_VIEW_REF) &&
+                                aty->access == MIR_ORIGIN_MUT;
+                            int is_ma = (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT) ||
+                                        is_mv ||
+                                        (ai < ec->param_count &&
+                                         (ec->params[ai].mode == MIR_MODE_MUT || ec->params[ai].mode == MIR_MODE_OUT));
+                            if (!is_ma) continue;
+                            const MirPath *ap = &in->args[ai].path;
+                            uint32_t rl = ap->root_local;
+                            if (ap->proj_count != 0 || rl >= lc || mut_loan[rl] || fn->locals[rl].is_global) {
+                                exact_mut_call = 0;
+                                break;
+                            }
+                            if (state[rl].slice_arr_sym || state[rl].checked_view_arr_sym || state[rl].has_mut_frame) {
+                                exact_mut_call = 0;
+                                break;
+                            }
+                            const MirType *rty = fn->locals[rl].type;
+                            int is_owned_or_mut_param =
+                                (fn->locals[rl].is_param &&
+                                 (fn->locals[rl].param_mode == MIR_MODE_MUT ||
+                                  fn->locals[rl].param_mode == MIR_MODE_OUT ||
+                                  (rty && (rty->kind == MIR_TY_VIEW_SLICE || rty->kind == MIR_TY_STRIDE) &&
+                                   rty->access == MIR_ORIGIN_MUT))) ||
+                                (rty && (rty->kind == MIR_TY_ARRAY || rty->kind == MIR_TY_VEC));
+                            if (!is_owned_or_mut_param) {
+                                exact_mut_call = 0;
+                                break;
+                            }
+                            for (uint32_t aj = 0; aj < ai; ++aj) {
+                                if (in->args[aj].path.root_local == rl) {
+                                    exact_mut_call = 0;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
                     in->has_dst_path && in->dst_path.proj_count == 1 &&
                     in->dst_path.projs[0].kind == MIR_PROJ_INDEX) {
@@ -5282,7 +6011,27 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         }
                     }
                 }
-                if (!exact_mut_param_store) {
+                if (exact_slice_op_sa != UINT32_MAX) {
+                    for (uint32_t li = 0; li < lc; ++li) {
+                        if (state[li].slice_src_sa == exact_slice_op_sa) {
+                            state[li].slice_arr_sym = NULL;
+                            state[li].slice_base_off = NULL;
+                            state[li].slice_src_sa = UINT32_MAX;
+                        }
+                        if (state[li].checked_view_src_sa == exact_slice_op_sa) {
+                            state[li].checked_view_arr_sym = NULL;
+                            state[li].checked_view_base_off = NULL;
+                            state[li].checked_view_src_sa = UINT32_MAX;
+                        }
+                        if (state[li].has_mut_frame && state[li].mut_frame_sa == exact_slice_op_sa) {
+                            state[li].has_mut_frame = 0;
+                            state[li].mut_frame_sa = UINT32_MAX;
+                            state[li].mut_frame_arr_sym = NULL;
+                            state[li].mut_frame_lo = NULL;
+                            state[li].mut_frame_len = NULL;
+                        }
+                    }
+                } else if (!exact_mut_param_store && !exact_mut_call) {
                     invalidate_slice_src(state, lc, astate, sarrs, sa_count, UINT32_MAX);
                     for (uint32_t fi = 0; fi < tf_count; ++fi)
                         if (tfields[fi].has_elem_idx) fstate[fi].valid = 0;
@@ -5503,9 +6252,62 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                     if (mid_pure) body_reaches_step = 1;
                 }
             }
-            if (asc && lp->step_const == 1 && (!iv_sort.is_signed || iv_sort.width <= 64u) &&
-                (lp->cmp_op == MIR_CMP_LT || lp->cmp_op == MIR_CMP_LE) &&
-                body_reaches_step) {
+            uint64_t lp_step_abs = (uint64_t)(asc ? lp->step_const : -lp->step_const);
+            int is_diamond_pfx = 0;
+            uint32_t diam_tbb = 0, diam_ebb = 0;
+            if (!body_reaches_step && lp->body_bb < nb &&
+                fn->blocks[lp->body_bb].term.kind == MIR_TERM_COND_BR) {
+                uint32_t tb = fn->blocks[lp->body_bb].term.target;
+                uint32_t eb = fn->blocks[lp->body_bb].term.else_target;
+                if (tb < nb && eb < nb && lp->in_loop[tb] && lp->in_loop[eb]) {
+                    uint32_t t_dst = (fn->blocks[tb].term.kind == MIR_TERM_BR) ? fn->blocks[tb].term.target : UINT32_MAX;
+                    uint32_t e_dst = (eb == lp->step_bb) ? lp->step_bb
+                                   : (fn->blocks[eb].term.kind == MIR_TERM_BR ? fn->blocks[eb].term.target : UINT32_MAX);
+                    int tb_ok = (t_dst == lp->step_bb);
+                    if (!tb_ok && t_dst < nb && lp->in_loop[t_dst] && t_dst != tb &&
+                        fn->blocks[t_dst].term.kind == MIR_TERM_BR &&
+                        fn->blocks[t_dst].term.target == lp->step_bb) {
+                        int m_empty = 1;
+                        for (uint32_t mi = 0; mi < fn->blocks[t_dst].inst_count; ++mi) {
+                            MirOpcode mo = fn->blocks[t_dst].insts[mi].op;
+                            if (!fn->blocks[t_dst].insts[mi].is_ghost &&
+                                mo != MIR_OP_NOP && mo != MIR_OP_END_LOAN && mo != MIR_OP_END_SCOPE) {
+                                m_empty = 0; break;
+                            }
+                        }
+                        if (m_empty && (e_dst == t_dst || e_dst == lp->step_bb || t_dst == eb)) {
+                            tb_ok = 1;
+                            if (e_dst == t_dst || t_dst == eb) e_dst = lp->step_bb;
+                        }
+                    }
+                    int eb_ok = (e_dst == lp->step_bb);
+                    if (tb_ok && eb_ok && tb != lp->body_bb && eb != lp->body_bb) {
+                        is_diamond_pfx = 1;
+                        diam_tbb = tb;
+                        diam_ebb = eb;
+                    }
+                }
+            }
+            if (lp_step_abs >= 1u && (!iv_sort.is_signed || iv_sort.width <= 64u) &&
+                ((asc && (lp->cmp_op == MIR_CMP_LT || lp->cmp_op == MIR_CMP_LE)) ||
+                 (!asc && (lp->cmp_op == MIR_CMP_GT || lp->cmp_op == MIR_CMP_GE))) &&
+                (body_reaches_step || is_diamond_pfx)) {
+                typedef struct {
+                    int dst_sa, src_sa, is_cp, has_c;
+                    uint64_t cv;
+                    uint32_t inv_l;
+                    int d_rk, s_rk;
+                    uint64_t d_rc, s_rc;
+                    const char *d_off, *s_off;
+                    int is_lin;
+                    const char *lin_slope, *lin_off;
+                    const char *cond_op, *cond_rhs;
+                    int cond_neg;
+                    int branch_id;
+                } LoopPfxWrite;
+                LoopPfxWrite *pws = NULL;
+                uint32_t pw_cnt = 0, pw_cap = 0;
+
                 const MirBlock *bb = &fn->blocks[lp->body_bb];
                 int *alias_l = lc ? arena_alloc(arena, sizeof(int) * lc) : NULL;
                 int *c_kind = lc ? arena_alloc(arena, sizeof(int) * lc) : NULL;
@@ -5513,282 +6315,567 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 int *src_arr_l = lc ? arena_alloc(arena, sizeof(int) * lc) : NULL;
                 int *src_arr_rk = lc ? arena_alloc(arena, sizeof(int) * lc) : NULL;
                 uint64_t *src_arr_rc = lc ? arena_alloc(arena, sizeof(uint64_t) * lc) : NULL;
+                const char **src_arr_off = lc ? arena_alloc(arena, sizeof(const char *) * lc) : NULL;
                 int *rev_kind = lc ? arena_alloc(arena, sizeof(int) * lc) : NULL;
                 uint64_t *rev_const = lc ? arena_alloc(arena, sizeof(uint64_t) * lc) : NULL;
+                const char **off_sym = lc ? arena_alloc(arena, sizeof(const char *) * lc) : NULL;
+                int *lin_ok = lc ? arena_alloc(arena, sizeof(int) * lc) : NULL;
+                const char **lin_slope = lc ? arena_alloc(arena, sizeof(const char *) * lc) : NULL;
+                const char **lin_off = lc ? arena_alloc(arena, sizeof(const char *) * lc) : NULL;
                 int *is_hi_m1 = lc ? arena_alloc(arena, sizeof(int) * lc) : NULL;
                 const char **hi_len_sym = lc ? arena_alloc(arena, sizeof(const char *) * lc) : NULL;
                 for (uint32_t li = 0; li < lc; ++li) {
                     alias_l[li] = (int)li; c_kind[li] = 0; c_val[li] = 0;
-                    src_arr_l[li] = -1; src_arr_rk[li] = 0; src_arr_rc[li] = 0;
-                    rev_kind[li] = 0; rev_const[li] = 0; is_hi_m1[li] = 0; hi_len_sym[li] = NULL;
+                    src_arr_l[li] = -1; src_arr_rk[li] = 0; src_arr_rc[li] = 0; src_arr_off[li] = NULL;
+                    rev_kind[li] = 0; rev_const[li] = 0; off_sym[li] = NULL;
+                    lin_ok[li] = 0; lin_slope[li] = NULL; lin_off[li] = NULL;
+                    is_hi_m1[li] = 0; hi_len_sym[li] = NULL;
+                }
+                if (iv < lc) {
+                    lin_ok[iv] = 1;
+                    lin_slope[iv] = "(_ bv1 64)";
+                    lin_off[iv] = "(_ bv0 64)";
                 }
                 DxSort u64s_pre = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
                 const char *hi_u64_pre = coerce_sym_bv(arena, state[lp->hi_local], u64s_pre);
                 int body_ok = 1;
-                int dst_sa_list[8]; int src_sa_list[8]; int is_cp_list[8];
-                int has_c_list[8]; uint64_t cv_list[8]; uint32_t inv_l_list[8];
-                int d_rk_list[8]; uint64_t d_rc_list[8];
-                uint32_t pw_cnt = 0;
-                for (uint32_t ii = 0; ii < bb->inst_count && body_ok; ++ii) {
-                    const MirInst *in = &bb->insts[ii];
-                    if (in->is_ghost || in->op == MIR_OP_NOP || in->op == MIR_OP_END_LOAN ||
-                        in->op == MIR_OP_END_SCOPE) continue;
-                    if (in->op == MIR_OP_CONST_INT && !in->has_int_imm_hi && in->dst_local < lc) {
-                        c_kind[in->dst_local] = 1; c_val[in->dst_local] = (uint64_t)in->int_imm;
-                        continue;
+                const char *diam_op = NULL, *diam_rhs = NULL;
+                uint32_t scan_bbs[3];
+                int scan_branch[3];
+                const char *scan_op[3] = { NULL, NULL, NULL };
+                const char *scan_rhs[3] = { NULL, NULL, NULL };
+                int scan_neg[3] = { 0, 0, 0 };
+                uint32_t n_scan = 0;
+                scan_bbs[n_scan] = lp->body_bb; scan_branch[n_scan] = 0; n_scan++;
+                if (is_diamond_pfx) {
+                    scan_bbs[n_scan] = diam_tbb; scan_branch[n_scan] = 1; n_scan++;
+                    if (diam_ebb != lp->step_bb) {
+                        scan_bbs[n_scan] = diam_ebb; scan_branch[n_scan] = 2; n_scan++;
                     }
-                    if (in->op == MIR_OP_CONST_BOOL && in->dst_local < lc) {
-                        c_kind[in->dst_local] = 2; c_val[in->dst_local] = in->int_imm ? 1ULL : 0ULL;
-                        continue;
+                }
+                /* Save bb-level state before scanning branches so tbb cannot leak into ebb. */
+                int *sv_alias = NULL, *sv_ck = NULL, *sv_sal = NULL, *sv_srk = NULL, *sv_rk = NULL, *sv_lok = NULL, *sv_hm1 = NULL;
+                uint64_t *sv_cv = NULL, *sv_src = NULL, *sv_rc = NULL;
+                const char **sv_soff = NULL, **sv_off = NULL, **sv_lsl = NULL, **sv_lof = NULL, **sv_hls = NULL;
+                if (is_diamond_pfx && lc) {
+                    sv_alias = arena_alloc(arena, sizeof(int) * lc);
+                    sv_ck = arena_alloc(arena, sizeof(int) * lc);
+                    sv_cv = arena_alloc(arena, sizeof(uint64_t) * lc);
+                    sv_sal = arena_alloc(arena, sizeof(int) * lc);
+                    sv_srk = arena_alloc(arena, sizeof(int) * lc);
+                    sv_src = arena_alloc(arena, sizeof(uint64_t) * lc);
+                    sv_soff = arena_alloc(arena, sizeof(const char *) * lc);
+                    sv_rk = arena_alloc(arena, sizeof(int) * lc);
+                    sv_rc = arena_alloc(arena, sizeof(uint64_t) * lc);
+                    sv_off = arena_alloc(arena, sizeof(const char *) * lc);
+                    sv_lok = arena_alloc(arena, sizeof(int) * lc);
+                    sv_lsl = arena_alloc(arena, sizeof(const char *) * lc);
+                    sv_lof = arena_alloc(arena, sizeof(const char *) * lc);
+                    sv_hm1 = arena_alloc(arena, sizeof(int) * lc);
+                    sv_hls = arena_alloc(arena, sizeof(const char *) * lc);
+                }
+                for (uint32_t sb_i = 0; sb_i < n_scan && body_ok; ++sb_i) {
+                    if (sb_i == 1 && is_diamond_pfx) {
+                        if (!diam_op || !diam_rhs) { body_ok = 0; break; }
+                        if (lc) {
+                            memcpy(sv_alias, alias_l, sizeof(int) * lc);
+                            memcpy(sv_ck, c_kind, sizeof(int) * lc);
+                            memcpy(sv_cv, c_val, sizeof(uint64_t) * lc);
+                            memcpy(sv_sal, src_arr_l, sizeof(int) * lc);
+                            memcpy(sv_srk, src_arr_rk, sizeof(int) * lc);
+                            memcpy(sv_src, src_arr_rc, sizeof(uint64_t) * lc);
+                            memcpy(sv_soff, src_arr_off, sizeof(const char *) * lc);
+                            memcpy(sv_rk, rev_kind, sizeof(int) * lc);
+                            memcpy(sv_rc, rev_const, sizeof(uint64_t) * lc);
+                            memcpy(sv_off, off_sym, sizeof(const char *) * lc);
+                            memcpy(sv_lok, lin_ok, sizeof(int) * lc);
+                            memcpy(sv_lsl, lin_slope, sizeof(const char *) * lc);
+                            memcpy(sv_lof, lin_off, sizeof(const char *) * lc);
+                            memcpy(sv_hm1, is_hi_m1, sizeof(int) * lc);
+                            memcpy(sv_hls, hi_len_sym, sizeof(const char *) * lc);
+                        }
+                        scan_op[1] = diam_op; scan_rhs[1] = diam_rhs; scan_neg[1] = 0;
+                    } else if (sb_i == 2 && is_diamond_pfx) {
+                        if (lc) {
+                            memcpy(alias_l, sv_alias, sizeof(int) * lc);
+                            memcpy(c_kind, sv_ck, sizeof(int) * lc);
+                            memcpy(c_val, sv_cv, sizeof(uint64_t) * lc);
+                            memcpy(src_arr_l, sv_sal, sizeof(int) * lc);
+                            memcpy(src_arr_rk, sv_srk, sizeof(int) * lc);
+                            memcpy(src_arr_rc, sv_src, sizeof(uint64_t) * lc);
+                            memcpy(src_arr_off, sv_soff, sizeof(const char *) * lc);
+                            memcpy(rev_kind, sv_rk, sizeof(int) * lc);
+                            memcpy(rev_const, sv_rc, sizeof(uint64_t) * lc);
+                            memcpy(off_sym, sv_off, sizeof(const char *) * lc);
+                            memcpy(lin_ok, sv_lok, sizeof(int) * lc);
+                            memcpy(lin_slope, sv_lsl, sizeof(const char *) * lc);
+                            memcpy(lin_off, sv_lof, sizeof(const char *) * lc);
+                            memcpy(is_hi_m1, sv_hm1, sizeof(int) * lc);
+                            memcpy(hi_len_sym, sv_hls, sizeof(const char *) * lc);
+                        }
+                        scan_op[2] = diam_op; scan_rhs[2] = diam_rhs; scan_neg[2] = 1;
                     }
-                    if (in->op == MIR_OP_SLICE_LEN && in->dst_local < lc && in->has_src_path) {
-                        const char *klen = known_slice_len(arena, fn, state, &in->src_path);
-                        if (klen) {
-                            hi_len_sym[in->dst_local] = klen;
+                    const MirBlock *cblk = &fn->blocks[scan_bbs[sb_i]];
+                    for (uint32_t ii = 0; ii < cblk->inst_count && body_ok; ++ii) {
+                        const MirInst *in = &cblk->insts[ii];
+                        if (in->is_ghost || in->op == MIR_OP_NOP || in->op == MIR_OP_END_LOAN ||
+                            in->op == MIR_OP_END_SCOPE) continue;
+                        if (in->op == MIR_OP_CONST_INT && !in->has_int_imm_hi && in->dst_local < lc) {
+                            c_kind[in->dst_local] = 1; c_val[in->dst_local] = (uint64_t)in->int_imm;
                             continue;
                         }
-                    }
-                    if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
-                        in->sub_op == MIR_BIN_SUB && in->dst_local < lc &&
-                        in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < lc &&
-                        in->has_src2_path && in->src2_path.proj_count == 0 && in->src2_path.root_local < lc) {
-                        uint32_t l1 = in->src_path.root_local;
-                        uint32_t l2 = in->src2_path.root_local;
-                        int l1_is_hi = ((uint32_t)alias_l[l1] == lp->hi_local) ||
-                                       (hi_len_sym[l1] && ((hi_u64_pre && !strcmp(hi_len_sym[l1], hi_u64_pre)) ||
-                                                           (state[lp->hi_local].valid && state[lp->hi_local].sym &&
-                                                            !strcmp(hi_len_sym[l1], state[lp->hi_local].sym))));
-                        if (lp->cmp_op == MIR_CMP_LT && l1_is_hi && c_kind[l2] == 1 && c_val[l2] == 1ULL) {
-                            is_hi_m1[in->dst_local] = 1;
+                        if (in->op == MIR_OP_CONST_BOOL && in->dst_local < lc) {
+                            c_kind[in->dst_local] = 2; c_val[in->dst_local] = in->int_imm ? 1ULL : 0ULL;
                             continue;
                         }
-                        if ((uint32_t)alias_l[l2] == iv && c_kind[l1] == 1 && c_val[l1] < UINT64_MAX) {
-                            rev_kind[in->dst_local] = 1;
-                            rev_const[in->dst_local] = c_val[l1];
-                            continue;
+                        if (in->op == MIR_OP_SLICE_LEN && in->dst_local < lc && in->has_src_path) {
+                            const char *klen = known_slice_len(arena, fn, state, &in->src_path);
+                            if (klen) { hi_len_sym[in->dst_local] = klen; continue; }
                         }
-                        if (lp->cmp_op == MIR_CMP_LT && (uint32_t)alias_l[l2] == iv && is_hi_m1[l1]) {
-                            rev_kind[in->dst_local] = 2;
-                            rev_const[in->dst_local] = 0;
-                            continue;
+                        if (is_diamond_pfx && sb_i == 0 && in->op == MIR_OP_CMP &&
+                            in->dst_local == bb->term.cond_local &&
+                            in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc &&
+                            in->has_src2_path && !in->src2_path.proj_count && in->src2_path.root_local < lc) {
+                            uint32_t cl1 = in->src_path.root_local, cl2 = in->src2_path.root_local;
+                            int l1_iv = ((uint32_t)alias_l[cl1] == iv);
+                            int l2_iv = ((uint32_t)alias_l[cl2] == iv);
+                            if (l1_iv != l2_iv) {
+                                uint32_t other = l1_iv ? cl2 : cl1;
+                                const char *osym = NULL;
+                                if (c_kind[other] == 1)
+                                    osym = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)c_val[other]);
+                                else if (other < lc && !lp->mod_locals[other] && state[other].valid)
+                                    osym = coerce_sym_bv(arena, state[other], u64s_pre);
+                                if (osym) {
+                                    int is_sgn = iv_sort.is_signed;
+                                    const char *op_s = NULL;
+                                    switch (in->sub_op) {
+                                    case MIR_CMP_EQ: op_s = "="; break;
+                                    case MIR_CMP_NE: op_s = "distinct"; break;
+                                    case MIR_CMP_LT: op_s = l1_iv ? (is_sgn ? "bvslt" : "bvult") : (is_sgn ? "bvsgt" : "bvugt"); break;
+                                    case MIR_CMP_LE: op_s = l1_iv ? (is_sgn ? "bvsle" : "bvule") : (is_sgn ? "bvsge" : "bvuge"); break;
+                                    case MIR_CMP_GT: op_s = l1_iv ? (is_sgn ? "bvsgt" : "bvugt") : (is_sgn ? "bvslt" : "bvult"); break;
+                                    case MIR_CMP_GE: op_s = l1_iv ? (is_sgn ? "bvsge" : "bvuge") : (is_sgn ? "bvsle" : "bvule"); break;
+                                    default: break;
+                                    }
+                                    if (op_s) { diam_op = op_s; diam_rhs = osym; continue; }
+                                }
+                            }
+                            body_ok = 0; break;
                         }
-                    }
-                    if ((in->op == MIR_OP_COPY || in->op == MIR_OP_LOAD || in->op == MIR_OP_MOVE) &&
-                        in->dst_local < lc && in->has_src_path) {
-                        if (in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
-                            uint32_t sl0 = in->src_path.root_local;
-                            uint32_t sr = (uint32_t)alias_l[sl0];
-                            alias_l[in->dst_local] = (int)sr;
-                            c_kind[in->dst_local] = c_kind[sl0];
-                            c_val[in->dst_local] = c_val[sl0];
-                            src_arr_l[in->dst_local] = src_arr_l[sl0];
-                            src_arr_rk[in->dst_local] = src_arr_rk[sl0];
-                            src_arr_rc[in->dst_local] = src_arr_rc[sl0];
-                            rev_kind[in->dst_local] = rev_kind[sl0];
-                            rev_const[in->dst_local] = rev_const[sl0];
-                            is_hi_m1[in->dst_local] = is_hi_m1[sl0];
-                            hi_len_sym[in->dst_local] = hi_len_sym[sl0];
-                            continue;
-                        }
-                        int ssa = -1; const MirSymExpr *six = NULL;
-                        if (in->src_path.proj_count == 1 && in->src_path.projs[0].kind == MIR_PROJ_INDEX) {
-                            ssa = find_scalar_arr(sarrs, sa_count, in->src_path.root_local);
-                            six = &in->src_path.projs[0].index_expr;
-                        } else if (in->src_path.proj_count == 2 &&
-                                   in->src_path.projs[0].kind == MIR_PROJ_FIELD &&
-                                   in->src_path.projs[1].kind == MIR_PROJ_INDEX) {
-                            ssa = find_scalar_arr_field(sarrs, sa_count, in->src_path.root_local,
-                                                        in->src_path.projs[0].field_index);
-                            six = &in->src_path.projs[1].index_expr;
-                        }
-                        if (ssa >= 0 && six && six->kind == MIR_SYM_LOCAL && six->local_id < lc &&
-                            !lp->mod_locals[sarrs[ssa].local_id]) {
-                            uint32_t sx = six->local_id;
-                            if ((uint32_t)alias_l[sx] == iv) {
-                                src_arr_l[in->dst_local] = ssa;
-                                src_arr_rk[in->dst_local] = 0;
-                                src_arr_rc[in->dst_local] = 0;
-                                continue;
-                            } else if (rev_kind[sx] != 0) {
-                                src_arr_l[in->dst_local] = ssa;
-                                src_arr_rk[in->dst_local] = rev_kind[sx];
-                                src_arr_rc[in->dst_local] = rev_const[sx];
-                                continue;
+                        if ((in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_WRAP_BINOP) &&
+                            (in->sub_op == MIR_BIN_ADD || in->sub_op == MIR_BIN_SUB || in->sub_op == MIR_BIN_MUL) &&
+                            in->dst_local < lc &&
+                            in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc &&
+                            in->has_src2_path && !in->src2_path.proj_count && in->src2_path.root_local < lc) {
+                            uint32_t l1 = in->src_path.root_local, l2 = in->src2_path.root_local;
+                            DxSort bds = {0};
+                            int has_bds = bv_int_sort(fn->locals[in->dst_local].type, &bds);
+                            int safe_math = (in->op == MIR_OP_CHECKED_BINOP) || (has_bds && bds.width == 64u);
+                            if (in->sub_op == MIR_BIN_SUB) {
+                                int l1_is_hi = ((uint32_t)alias_l[l1] == lp->hi_local) ||
+                                               (hi_len_sym[l1] && ((hi_u64_pre && !strcmp(hi_len_sym[l1], hi_u64_pre)) ||
+                                                                   (state[lp->hi_local].valid && state[lp->hi_local].sym &&
+                                                                    !strcmp(hi_len_sym[l1], state[lp->hi_local].sym))));
+                                if (asc && lp->cmp_op == MIR_CMP_LT && l1_is_hi && c_kind[l2] == 1 && c_val[l2] == 1ULL) {
+                                    is_hi_m1[in->dst_local] = 1;
+                                    continue;
+                                }
+                                if ((uint32_t)alias_l[l2] == iv && c_kind[l1] == 1 && c_val[l1] < UINT64_MAX) {
+                                    rev_kind[in->dst_local] = 1;
+                                    rev_const[in->dst_local] = c_val[l1];
+                                    if (safe_math) {
+                                        lin_ok[in->dst_local] = 1;
+                                        lin_slope[in->dst_local] = "(bvneg (_ bv1 64))";
+                                        lin_off[in->dst_local] = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)c_val[l1]);
+                                    }
+                                    continue;
+                                }
+                                if (asc && lp->cmp_op == MIR_CMP_LT && (uint32_t)alias_l[l2] == iv && is_hi_m1[l1]) {
+                                    rev_kind[in->dst_local] = 2;
+                                    rev_const[in->dst_local] = 0;
+                                    continue;
+                                }
+                            }
+                            if (safe_math && has_bds && bds.width <= 64u) {
+                                const char *v1s = (c_kind[l1] == 1)
+                                    ? fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)c_val[l1])
+                                    : ((!lp->mod_locals[l1] && state[l1].valid) ? coerce_sym_bv(arena, state[l1], u64s_pre) : NULL);
+                                const char *v2s = (c_kind[l2] == 1)
+                                    ? fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)c_val[l2])
+                                    : ((!lp->mod_locals[l2] && state[l2].valid) ? coerce_sym_bv(arena, state[l2], u64s_pre) : NULL);
+                                if (in->sub_op == MIR_BIN_ADD && (uint32_t)alias_l[l1] == iv && v2s) {
+                                    off_sym[in->dst_local] = v2s;
+                                    lin_ok[in->dst_local] = 1;
+                                    lin_slope[in->dst_local] = "(_ bv1 64)";
+                                    lin_off[in->dst_local] = v2s;
+                                    continue;
+                                }
+                                if (in->sub_op == MIR_BIN_ADD && (uint32_t)alias_l[l2] == iv && v1s) {
+                                    off_sym[in->dst_local] = v1s;
+                                    lin_ok[in->dst_local] = 1;
+                                    lin_slope[in->dst_local] = "(_ bv1 64)";
+                                    lin_off[in->dst_local] = v1s;
+                                    continue;
+                                }
+                                if (lin_ok[l1] && v2s) {
+                                    lin_ok[in->dst_local] = 1;
+                                    if (in->sub_op == MIR_BIN_ADD) {
+                                        lin_slope[in->dst_local] = lin_slope[l1];
+                                        lin_off[in->dst_local] = fmt_arena(arena, "(bvadd %s %s)", lin_off[l1], v2s);
+                                    } else if (in->sub_op == MIR_BIN_SUB) {
+                                        lin_slope[in->dst_local] = lin_slope[l1];
+                                        lin_off[in->dst_local] = fmt_arena(arena, "(bvsub %s %s)", lin_off[l1], v2s);
+                                    } else {
+                                        lin_slope[in->dst_local] = fmt_arena(arena, "(bvmul %s %s)", lin_slope[l1], v2s);
+                                        lin_off[in->dst_local] = fmt_arena(arena, "(bvmul %s %s)", lin_off[l1], v2s);
+                                    }
+                                    continue;
+                                }
+                                if (v1s && lin_ok[l2]) {
+                                    lin_ok[in->dst_local] = 1;
+                                    if (in->sub_op == MIR_BIN_ADD) {
+                                        lin_slope[in->dst_local] = lin_slope[l2];
+                                        lin_off[in->dst_local] = fmt_arena(arena, "(bvadd %s %s)", v1s, lin_off[l2]);
+                                    } else if (in->sub_op == MIR_BIN_SUB) {
+                                        lin_slope[in->dst_local] = fmt_arena(arena, "(bvneg %s)", lin_slope[l2]);
+                                        lin_off[in->dst_local] = fmt_arena(arena, "(bvsub %s %s)", v1s, lin_off[l2]);
+                                    } else {
+                                        lin_slope[in->dst_local] = fmt_arena(arena, "(bvmul %s %s)", v1s, lin_slope[l2]);
+                                        lin_off[in->dst_local] = fmt_arena(arena, "(bvmul %s %s)", v1s, lin_off[l2]);
+                                    }
+                                    continue;
+                                }
                             }
                         }
-                    }
-                    if (in->op == MIR_OP_CAST && in->dst_local < lc &&
-                        in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
-                        DxSort dst_cs, src_cs;
-                        if (bv_int_sort(fn->locals[in->dst_local].type, &dst_cs) &&
-                            bv_int_sort(fn->locals[in->src_path.root_local].type, &src_cs) &&
-                            dst_cs.width >= src_cs.width) {
-                            uint32_t sl0 = in->src_path.root_local;
-                            int c_safe = (!src_cs.is_signed || dst_cs.is_signed ||
-                                          (src_cs.width < 64 && c_val[sl0] < (1ULL << (src_cs.width - 1))) ||
-                                          (src_cs.width == 64 && c_val[sl0] < (1ULL << 63)));
-                            if (c_safe) {
+                        if ((in->op == MIR_OP_COPY || in->op == MIR_OP_LOAD || in->op == MIR_OP_MOVE) &&
+                            in->dst_local < lc && in->has_src_path) {
+                            if (in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
+                                uint32_t sl0 = in->src_path.root_local;
+                                alias_l[in->dst_local] = alias_l[sl0];
                                 c_kind[in->dst_local] = c_kind[sl0];
                                 c_val[in->dst_local] = c_val[sl0];
-                            }
-                            /* Non-negative guards in g_hi/bcond ensure iv/len casts preserve value. */
-                            alias_l[in->dst_local] = alias_l[sl0];
-                            rev_kind[in->dst_local] = rev_kind[sl0];
-                            rev_const[in->dst_local] = rev_const[sl0];
-                            is_hi_m1[in->dst_local] = is_hi_m1[sl0];
-                            hi_len_sym[in->dst_local] = hi_len_sym[sl0];
-                            continue;
-                        }
-                    }
-                    if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
-                        in->has_dst_path && in->has_src_path && in->src_path.proj_count == 0 &&
-                        in->src_path.root_local < lc && pw_cnt < 8u) {
-                        int dsa = -1; const MirSymExpr *dix = NULL;
-                        if (in->dst_path.proj_count == 1 && in->dst_path.projs[0].kind == MIR_PROJ_INDEX) {
-                            dsa = find_scalar_arr(sarrs, sa_count, in->dst_path.root_local);
-                            dix = &in->dst_path.projs[0].index_expr;
-                        } else if (in->dst_path.proj_count == 2 &&
-                                   in->dst_path.projs[0].kind == MIR_PROJ_FIELD &&
-                                   in->dst_path.projs[1].kind == MIR_PROJ_INDEX) {
-                            dsa = find_scalar_arr_field(sarrs, sa_count, in->dst_path.root_local,
-                                                        in->dst_path.projs[0].field_index);
-                            dix = &in->dst_path.projs[1].index_expr;
-                        }
-                        if (dsa >= 0 && dix && dix->kind == MIR_SYM_LOCAL && dix->local_id < lc) {
-                            uint32_t dx = dix->local_id;
-                            int d_rk = ((uint32_t)alias_l[dx] == iv) ? 0 : rev_kind[dx];
-                            uint64_t d_rc = (d_rk == 1) ? rev_const[dx] : 0;
-                            if ((uint32_t)alias_l[dx] != iv && d_rk == 0) { body_ok = 0; break; }
-                            int dup = 0;
-                            for (uint32_t k = 0; k < pw_cnt; ++k) if (dst_sa_list[k] == dsa) dup = 1;
-                            if (dup) { body_ok = 0; break; }
-                            uint32_t sl = in->src_path.root_local;
-                            uint32_t sroot = (uint32_t)alias_l[sl];
-                            if (c_kind[sl] != 0) {
-                                dst_sa_list[pw_cnt] = dsa; is_cp_list[pw_cnt] = 0; src_sa_list[pw_cnt] = -1;
-                                has_c_list[pw_cnt] = c_kind[sl]; cv_list[pw_cnt] = c_val[sl]; inv_l_list[pw_cnt] = 0;
-                                d_rk_list[pw_cnt] = d_rk; d_rc_list[pw_cnt] = d_rc;
-                                pw_cnt++;
-                                continue;
-                            } else if (src_arr_l[sl] >= 0 &&
-                                       src_arr_rk[sl] == d_rk && src_arr_rc[sl] == d_rc &&
-                                       sarrs[src_arr_l[sl]].local_id != sarrs[dsa].local_id &&
-                                       dx_sorts_equal(sarrs[src_arr_l[sl]].elem_sort, sarrs[dsa].elem_sort)) {
-                                dst_sa_list[pw_cnt] = dsa; is_cp_list[pw_cnt] = 1; src_sa_list[pw_cnt] = src_arr_l[sl];
-                                has_c_list[pw_cnt] = 0; cv_list[pw_cnt] = 0; inv_l_list[pw_cnt] = 0;
-                                d_rk_list[pw_cnt] = d_rk; d_rc_list[pw_cnt] = d_rc;
-                                pw_cnt++;
-                                continue;
-                            } else if (sroot < lc && !lp->mod_locals[sroot] && state[sroot].valid) {
-                                dst_sa_list[pw_cnt] = dsa; is_cp_list[pw_cnt] = 0; src_sa_list[pw_cnt] = -1;
-                                has_c_list[pw_cnt] = 0; cv_list[pw_cnt] = 0; inv_l_list[pw_cnt] = sroot;
-                                d_rk_list[pw_cnt] = d_rk; d_rc_list[pw_cnt] = d_rc;
-                                pw_cnt++;
+                                src_arr_l[in->dst_local] = src_arr_l[sl0];
+                                src_arr_rk[in->dst_local] = src_arr_rk[sl0];
+                                src_arr_rc[in->dst_local] = src_arr_rc[sl0];
+                                src_arr_off[in->dst_local] = src_arr_off[sl0];
+                                rev_kind[in->dst_local] = rev_kind[sl0];
+                                rev_const[in->dst_local] = rev_const[sl0];
+                                off_sym[in->dst_local] = off_sym[sl0];
+                                lin_ok[in->dst_local] = lin_ok[sl0];
+                                lin_slope[in->dst_local] = lin_slope[sl0];
+                                lin_off[in->dst_local] = lin_off[sl0];
+                                is_hi_m1[in->dst_local] = is_hi_m1[sl0];
+                                hi_len_sym[in->dst_local] = hi_len_sym[sl0];
                                 continue;
                             }
+                            int ssa = -1; const MirSymExpr *six = NULL;
+                            if (in->src_path.proj_count == 1 && in->src_path.projs[0].kind == MIR_PROJ_INDEX) {
+                                ssa = find_scalar_arr(sarrs, sa_count, in->src_path.root_local);
+                                six = &in->src_path.projs[0].index_expr;
+                            } else if (in->src_path.proj_count == 2 &&
+                                       in->src_path.projs[0].kind == MIR_PROJ_FIELD &&
+                                       in->src_path.projs[1].kind == MIR_PROJ_INDEX) {
+                                ssa = find_scalar_arr_field(sarrs, sa_count, in->src_path.root_local,
+                                                            in->src_path.projs[0].field_index);
+                                six = &in->src_path.projs[1].index_expr;
+                            }
+                            if (ssa >= 0 && six && !lp->mod_locals[sarrs[ssa].local_id]) {
+                                if (six->kind == MIR_SYM_LOCAL && six->local_id < lc) {
+                                    uint32_t sx = six->local_id;
+                                    if ((uint32_t)alias_l[sx] == iv) {
+                                        src_arr_l[in->dst_local] = ssa;
+                                        src_arr_rk[in->dst_local] = 0; src_arr_rc[in->dst_local] = 0; src_arr_off[in->dst_local] = NULL;
+                                        continue;
+                                    } else if (rev_kind[sx] != 0) {
+                                        src_arr_l[in->dst_local] = ssa;
+                                        src_arr_rk[in->dst_local] = rev_kind[sx]; src_arr_rc[in->dst_local] = rev_const[sx]; src_arr_off[in->dst_local] = NULL;
+                                        continue;
+                                    } else if (off_sym[sx] != NULL) {
+                                        src_arr_l[in->dst_local] = ssa;
+                                        src_arr_rk[in->dst_local] = 0; src_arr_rc[in->dst_local] = 0; src_arr_off[in->dst_local] = off_sym[sx];
+                                        continue;
+                                    }
+                                } else if (six->kind == MIR_SYM_AFFINE && six->scale == 1 &&
+                                           six->value >= 0 && six->local_id < lc &&
+                                           (uint32_t)alias_l[six->local_id] == iv) {
+                                    src_arr_l[in->dst_local] = ssa;
+                                    src_arr_rk[in->dst_local] = 0; src_arr_rc[in->dst_local] = 0;
+                                    src_arr_off[in->dst_local] = six->value
+                                        ? fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)(uint64_t)six->value)
+                                        : NULL;
+                                    continue;
+                                } else if (six->kind == MIR_SYM_AFFINE && six->scale == -1 &&
+                                           six->value >= 0 && six->local_id < lc &&
+                                           (uint32_t)alias_l[six->local_id] == iv) {
+                                    src_arr_l[in->dst_local] = ssa;
+                                    src_arr_rk[in->dst_local] = 1; src_arr_rc[in->dst_local] = (uint64_t)six->value;
+                                    src_arr_off[in->dst_local] = NULL;
+                                    continue;
+                                }
+                            }
                         }
+                        if (in->op == MIR_OP_CAST && in->dst_local < lc &&
+                            in->has_src_path && in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
+                            DxSort dst_cs, src_cs;
+                            if (bv_int_sort(fn->locals[in->dst_local].type, &dst_cs) &&
+                                bv_int_sort(fn->locals[in->src_path.root_local].type, &src_cs)) {
+                                uint32_t sl0 = in->src_path.root_local;
+                                if (dst_cs.width >= src_cs.width) {
+                                    int c_safe = (!src_cs.is_signed || dst_cs.is_signed ||
+                                                  (src_cs.width < 64 && c_val[sl0] < (1ULL << (src_cs.width - 1))) ||
+                                                  (src_cs.width == 64 && c_val[sl0] < (1ULL << 63)));
+                                    if (c_safe) { c_kind[in->dst_local] = c_kind[sl0]; c_val[in->dst_local] = c_val[sl0]; }
+                                    alias_l[in->dst_local] = alias_l[sl0];
+                                    rev_kind[in->dst_local] = rev_kind[sl0]; rev_const[in->dst_local] = rev_const[sl0];
+                                    off_sym[in->dst_local] = off_sym[sl0];
+                                    is_hi_m1[in->dst_local] = is_hi_m1[sl0]; hi_len_sym[in->dst_local] = hi_len_sym[sl0];
+                                }
+                                if (lin_ok[sl0]) {
+                                    lin_ok[in->dst_local] = 1;
+                                    lin_slope[in->dst_local] = lin_slope[sl0];
+                                    lin_off[in->dst_local] = lin_off[sl0];
+                                }
+                                continue;
+                            }
+                        }
+                        if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
+                            in->has_dst_path && in->has_src_path && in->src_path.proj_count == 0 &&
+                            in->src_path.root_local < lc) {
+                            int dsa = -1; const MirSymExpr *dix = NULL;
+                            if (in->dst_path.proj_count == 1 && in->dst_path.projs[0].kind == MIR_PROJ_INDEX) {
+                                dsa = find_scalar_arr(sarrs, sa_count, in->dst_path.root_local);
+                                dix = &in->dst_path.projs[0].index_expr;
+                            } else if (in->dst_path.proj_count == 2 &&
+                                       in->dst_path.projs[0].kind == MIR_PROJ_FIELD &&
+                                       in->dst_path.projs[1].kind == MIR_PROJ_INDEX) {
+                                dsa = find_scalar_arr_field(sarrs, sa_count, in->dst_path.root_local,
+                                                            in->dst_path.projs[0].field_index);
+                                dix = &in->dst_path.projs[1].index_expr;
+                            }
+                            if (dsa >= 0 && dix &&
+                                ((dix->kind == MIR_SYM_LOCAL && dix->local_id < lc) ||
+                                 (dix->kind == MIR_SYM_AFFINE && (dix->scale == 1 || dix->scale == -1) &&
+                                  dix->value >= 0 && dix->local_id < lc))) {
+                                int d_is_iv = 0, d_rk = 0;
+                                uint64_t d_rc = 0;
+                                const char *d_off = NULL;
+                                if (dix->kind == MIR_SYM_LOCAL) {
+                                    uint32_t dx = dix->local_id;
+                                    d_is_iv = ((uint32_t)alias_l[dx] == iv);
+                                    d_rk = d_is_iv ? 0 : rev_kind[dx];
+                                    d_rc = (d_rk == 1) ? rev_const[dx] : 0;
+                                    d_off = (d_is_iv || d_rk != 0) ? NULL : off_sym[dx];
+                                } else if (dix->scale == 1 && (uint32_t)alias_l[dix->local_id] == iv) {
+                                    d_is_iv = (dix->value == 0);
+                                    d_off = dix->value
+                                        ? fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)(uint64_t)dix->value)
+                                        : NULL;
+                                } else if (dix->scale == -1 && (uint32_t)alias_l[dix->local_id] == iv) {
+                                    d_rk = 1;
+                                    d_rc = (uint64_t)dix->value;
+                                }
+                                if (!d_is_iv && d_rk == 0 && !d_off) { body_ok = 0; break; }
+                                int dup = 0;
+                                for (uint32_t k = 0; k < pw_cnt; ++k)
+                                    if (pws[k].dst_sa == dsa && pws[k].branch_id == scan_branch[sb_i]) dup = 1;
+                                if (dup) { body_ok = 0; break; }
+                                uint32_t sl = in->src_path.root_local;
+                                uint32_t sroot = (uint32_t)alias_l[sl];
+                                LoopPfxWrite pw = {
+                                    .dst_sa = dsa, .src_sa = -1, .d_rk = d_rk, .d_rc = d_rc, .d_off = d_off,
+                                    .cond_op = scan_op[sb_i], .cond_rhs = scan_rhs[sb_i], .cond_neg = scan_neg[sb_i],
+                                    .branch_id = scan_branch[sb_i]
+                                };
+                                int accepted = 0;
+                                if (c_kind[sl] != 0) {
+                                    pw.has_c = c_kind[sl]; pw.cv = c_val[sl]; accepted = 1;
+                                } else if (src_arr_l[sl] >= 0 &&
+                                           sarrs[src_arr_l[sl]].local_id != sarrs[dsa].local_id &&
+                                           dx_sorts_equal(sarrs[src_arr_l[sl]].elem_sort, sarrs[dsa].elem_sort)) {
+                                    int s_rk = src_arr_rk[sl]; uint64_t s_rc = src_arr_rc[sl];
+                                    const char *s_off = src_arr_off[sl];
+                                    int same_map = (s_rk == d_rk && s_rc == d_rc && !s_off && !d_off);
+                                    int off_map = (s_rk == 0 && d_rk == 0 && (s_off || d_off));
+                                    int rev_map = ((s_rk == 0 && !s_off && (d_rk == 1 || d_rk == 2)) ||
+                                                   (d_rk == 0 && !d_off && (s_rk == 1 || s_rk == 2)));
+                                    if (same_map || off_map || rev_map) {
+                                        pw.is_cp = 1; pw.src_sa = src_arr_l[sl];
+                                        pw.s_rk = s_rk; pw.s_rc = s_rc; pw.s_off = s_off;
+                                        accepted = 1;
+                                    }
+                                } else if (d_is_iv && lin_ok[sl] && sarrs[dsa].elem_sort.kind == DX_SORT_BV) {
+                                    pw.is_lin = 1; pw.lin_slope = lin_slope[sl]; pw.lin_off = lin_off[sl];
+                                    accepted = 1;
+                                } else if (sroot < lc && !lp->mod_locals[sroot] && state[sroot].valid) {
+                                    pw.inv_l = sroot; accepted = 1;
+                                }
+                                if (accepted) {
+                                    if (pw_cnt == pw_cap) {
+                                        uint32_t nc = pw_cap ? pw_cap * 2u : 16u;
+                                        LoopPfxWrite *np = realloc(pws, sizeof(*np) * nc);
+                                        if (!np) abort();
+                                        pws = np; pw_cap = nc;
+                                    }
+                                    pws[pw_cnt++] = pw;
+                                    continue;
+                                }
+                            }
+                        }
+                        body_ok = 0;
                     }
-                    body_ok = 0;
                 }
                 if (body_ok && pw_cnt > 0) {
                     DxSort u64s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
                     const char *lo_u64 = coerce_sym_bv(arena, loop_lo_val, u64s);
                     const char *hi_u64 = coerce_sym_bv(arena, state[lp->hi_local], u64s);
                     if (lo_u64 && hi_u64) {
-                        const char *hi_excl = (lp->cmp_op == MIR_CMP_LT)
-                                                  ? hi_u64
-                                                  : fmt_arena(arena, "(bvadd %s (_ bv1 64))", hi_u64);
-                        const char *g_hi = (lp->cmp_op == MIR_CMP_LT)
-                                               ? "true"
-                                               : fmt_arena(arena, "(bvult %s (_ bv%llu 64))",
-                                                           hi_u64, (unsigned long long)UINT64_MAX);
+                        const char *range_lo = NULL, *range_hi = NULL, *non_empty_base = NULL, *step_anchor = NULL;
+                        const char *g_hi = "true";
+                        if (asc) {
+                            range_lo = lo_u64;
+                            range_hi = (lp->cmp_op == MIR_CMP_LT) ? hi_u64 : fmt_arena(arena, "(bvadd %s (_ bv1 64))", hi_u64);
+                            if (lp->cmp_op == MIR_CMP_LE)
+                                g_hi = fmt_arena(arena, "(bvult %s (_ bv%llu 64))", hi_u64, (unsigned long long)UINT64_MAX);
+                            non_empty_base = fmt_arena(arena, "(bvult %s %s)", range_lo, range_hi);
+                        } else {
+                            /* Countdown: loop_lo_val is start, state[hi_local] is stop (> or >=). */
+                            range_lo = (lp->cmp_op == MIR_CMP_GT) ? fmt_arena(arena, "(bvadd %s (_ bv1 64))", hi_u64) : hi_u64;
+                            range_hi = fmt_arena(arena, "(bvadd %s (_ bv1 64))", lo_u64);
+                            g_hi = fmt_arena(arena, "(bvult %s (_ bv%llu 64))", lo_u64, (unsigned long long)UINT64_MAX);
+                            if (lp->cmp_op == MIR_CMP_GT)
+                                g_hi = fmt_arena(arena, "(and %s (bvult %s (_ bv%llu 64)))", g_hi, hi_u64, (unsigned long long)UINT64_MAX);
+                            non_empty_base = (lp->cmp_op == MIR_CMP_GT)
+                                ? fmt_arena(arena, "(bvugt %s %s)", lo_u64, hi_u64)
+                                : fmt_arena(arena, "(bvuge %s %s)", lo_u64, hi_u64);
+                            if (lp_step_abs > 1u) step_anchor = lo_u64;
+                        }
+                        if (lp_step_abs > 1u) {
+                            int step_wraps = 0;
+                            for (uint32_t si_b = 0; si_b < fn->blocks[lp->step_bb].inst_count; ++si_b) {
+                                if (fn->blocks[lp->step_bb].insts[si_b].op == MIR_OP_WRAP_BINOP)
+                                    step_wraps = 1;
+                            }
+                            if (step_wraps) {
+                                const char *lim_s = fmt_arena(arena, "(_ bv%llu 64)",
+                                                              (unsigned long long)(UINT64_MAX - lp_step_abs));
+                                const char *gs = asc
+                                    ? fmt_arena(arena, "(or (not %s) (bvule (bvsub %s (_ bv1 64)) %s))",
+                                                non_empty_base, range_hi, lim_s)
+                                    : fmt_arena(arena, "(or (not %s) (bvuge %s (_ bv%llu 64)))",
+                                                non_empty_base, range_lo, (unsigned long long)lp_step_abs);
+                                g_hi = !strcmp(g_hi, "true") ? gs : fmt_arena(arena, "(and %s %s)", g_hi, gs);
+                            }
+                        }
                         if (loop_lo_val.sort.is_signed) {
-                            const char *gl = fmt_arena(arena, "(bvsge %s (_ bv0 %u))",
-                                                       loop_lo_val.sym, loop_lo_val.sort.width);
+                            const char *gl = fmt_arena(arena, "(bvsge %s (_ bv0 %u))", loop_lo_val.sym, loop_lo_val.sort.width);
                             g_hi = !strcmp(g_hi, "true") ? gl : fmt_arena(arena, "(and %s %s)", g_hi, gl);
                         }
                         if (state[lp->hi_local].sort.is_signed) {
-                            const char *gh = fmt_arena(arena, "(bvsge %s (_ bv0 %u))",
-                                                       state[lp->hi_local].sym, state[lp->hi_local].sort.width);
+                            const char *gh = fmt_arena(arena, "(bvsge %s (_ bv0 %u))", state[lp->hi_local].sym, state[lp->hi_local].sort.width);
                             g_hi = !strcmp(g_hi, "true") ? gh : fmt_arena(arena, "(and %s %s)", g_hi, gh);
                         }
-                        const char *non_empty_base = fmt_arena(arena, "(bvult %s %s)", lo_u64, hi_excl);
-                        const char *iv_b_u64 = (lp->cmp_op == MIR_CMP_LE)
-                                                   ? coerce_sym_bv(arena, bstate[iv], u64s)
-                                                   : NULL;
-                        const char *b_non_empty_base = iv_b_u64
-                                                           ? fmt_arena(arena, "(bvult %s %s)", lo_u64, iv_b_u64)
-                                                           : NULL;
-                        char *bp_sym = (lp->cmp_op == MIR_CMP_LE && iv_b_u64)
-                                           ? fmt_arena(arena, "_lind%u", sym_seq++)
-                                           : NULL;
+                        const char *iv_b_u64 = (asc && lp->cmp_op == MIR_CMP_LE && !is_diamond_pfx && lp_step_abs == 1u)
+                                                   ? coerce_sym_bv(arena, bstate[iv], u64s) : NULL;
+                        const char *b_non_empty_base = iv_b_u64 ? fmt_arena(arena, "(bvult %s %s)", lo_u64, iv_b_u64) : NULL;
+                        char *bp_sym = (iv_b_u64 != NULL) ? fmt_arena(arena, "_lind%u", sym_seq++) : NULL;
                         if (bp_sym) prefix_bcond = bp_sym;
                         char *ep_sym = fmt_arena(arena, "_lpfx%u", sym_seq++);
                         prefix_econd = ep_sym;
                         for (uint32_t k = 0; k < pw_cnt; ++k) {
-                            const ScalarArr *dsa = &sarrs[dst_sa_list[k]];
+                            const LoopPfxWrite *pw = &pws[k];
+                            const ScalarArr *dsa = &sarrs[pw->dst_sa];
                             if (!contract_arr_all_valid(astate, dsa)) continue;
-                            const char *eff_lo = lo_u64;
-                            const char *eff_hi = hi_excl;
-                            const char *eff_non_empty = NULL;
-                            const char *b_eff_lo = lo_u64;
-                            const char *b_eff_hi = iv_b_u64;
-                            const char *b_eff_ne = NULL;
+                            const char *eff_lo = range_lo, *eff_hi = range_hi, *eff_non_empty = non_empty_base;
+                            const char *b_eff_lo = lo_u64, *b_eff_hi = iv_b_u64, *b_eff_ne = NULL;
                             const char *eff_g = g_hi;
-                            if (d_rk_list[k] == 1) {
-                                uint64_t c1 = d_rc_list[k] + 1ULL;
-                                const char *cs = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)d_rc_list[k]);
+                            const char *src_rev_sum = NULL;
+                            const char *dst_base_off = pw->d_off, *src_base_off = pw->s_off;
+                            if (pw->d_rk == 1) {
+                                uint64_t c1 = pw->d_rc + 1ULL;
+                                const char *cs = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)pw->d_rc);
                                 const char *c1s = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)c1);
-                                eff_lo = fmt_arena(arena, "(bvsub %s %s)", c1s, hi_excl);
-                                eff_hi = fmt_arena(arena, "(bvsub %s %s)", c1s, lo_u64);
-                                eff_non_empty = non_empty_base;
-                                if (iv_b_u64) {
-                                    b_eff_lo = fmt_arena(arena, "(bvsub %s %s)", c1s, iv_b_u64);
-                                    b_eff_hi = eff_hi;
-                                    b_eff_ne = b_non_empty_base;
-                                }
-                                const char *gr = fmt_arena(arena,
-                                                           "(or (not %s) (bvule (bvsub %s (_ bv1 64)) %s))",
-                                                           non_empty_base, hi_excl, cs);
+                                eff_lo = fmt_arena(arena, "(bvsub %s %s)", c1s, range_hi);
+                                eff_hi = fmt_arena(arena, "(bvsub %s %s)", c1s, range_lo);
+                                if (iv_b_u64) { b_eff_lo = fmt_arena(arena, "(bvsub %s %s)", c1s, iv_b_u64); b_eff_hi = eff_hi; b_eff_ne = b_non_empty_base; }
+                                const char *gr = fmt_arena(arena, "(or (not %s) (bvule (bvsub %s (_ bv1 64)) %s))", non_empty_base, range_hi, cs);
                                 eff_g = !strcmp(eff_g, "true") ? gr : fmt_arena(arena, "(and %s %s)", eff_g, gr);
-                            } else if (d_rk_list[k] == 2) {
+                                if (pw->is_cp && pw->s_rk == 0) src_rev_sum = cs;
+                            } else if (pw->d_rk == 2) {
                                 eff_lo = "(_ bv0 64)";
-                                eff_hi = fmt_arena(arena, "(bvsub %s %s)", hi_excl, lo_u64);
-                                eff_non_empty = non_empty_base;
+                                eff_hi = fmt_arena(arena, "(bvsub %s %s)", range_hi, range_lo);
+                                if (pw->is_cp && pw->s_rk == 0) src_rev_sum = fmt_arena(arena, "(bvsub %s (_ bv1 64))", hi_u64);
+                            } else if (pw->d_off) {
+                                eff_lo = fmt_arena(arena, "(bvadd %s %s)", range_lo, pw->d_off);
+                                eff_hi = fmt_arena(arena, "(bvadd %s %s)", range_hi, pw->d_off);
+                                const char *gr = fmt_arena(arena, "(or (not %s) (bvule (bvsub %s (_ bv1 64)) (bvsub (_ bv%llu 64) %s)))",
+                                                           non_empty_base, range_hi, (unsigned long long)UINT64_MAX, pw->d_off);
+                                eff_g = !strcmp(eff_g, "true") ? gr : fmt_arena(arena, "(and %s %s)", eff_g, gr);
+                            } else if (pw->is_cp && pw->s_rk == 1) {
+                                const char *cs = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)pw->s_rc);
+                                const char *gr = fmt_arena(arena, "(or (not %s) (bvule (bvsub %s (_ bv1 64)) %s))", non_empty_base, range_hi, cs);
+                                eff_g = !strcmp(eff_g, "true") ? gr : fmt_arena(arena, "(and %s %s)", eff_g, gr);
+                                src_rev_sum = cs;
+                            } else if (pw->is_cp && pw->s_rk == 2) {
+                                src_rev_sum = fmt_arena(arena, "(bvsub %s (_ bv1 64))", hi_u64);
                             }
-                            const char *val_s = NULL;
-                            const char *src_en = NULL;
-                            if (is_cp_list[k]) {
-                                const ScalarArr *ssa = &sarrs[src_sa_list[k]];
+                            /* When a single branch modifies an array inside a diamond, keep the prior
+                             * branch's symbolic array as entry for the second branch? Wait: each branch
+                             * writes at disjoint indices (cond vs !cond), so entry->exit per index is exact
+                             * ONLY if dst_exit_sym matches the same array symbol when both branches write dst!
+                             * For diamond writes to the same array, emit both guarded facts directly against
+                             * eastate[dsa] -> astate[dsa]. */
+                            const char *val_s = NULL, *src_en = NULL;
+                            if (pw->is_cp) {
+                                const ScalarArr *ssa = &sarrs[pw->src_sa];
                                 if (!contract_arr_all_valid(astate, ssa)) continue;
-                                if (dsa->is_smt_arr && ssa->is_smt_arr) {
-                                    src_en = astate[ssa->elem_off].sym;
-                                } else if (!dsa->is_smt_arr && !ssa->is_smt_arr && dsa->len == ssa->len) {
+                                if (dsa->is_smt_arr) {
+                                    src_en = materialize_slice_arr(arena, df, &sym_seq, ssa, astate);
+                                    if (!src_en) continue;
+                                } else if (!dsa->is_smt_arr && (ssa->is_smt_arr || dsa->len == ssa->len)) {
+                                    const char *sm_src = materialize_slice_arr(arena, df, &sym_seq, ssa, astate);
                                     for (uint64_t ei = 0; ei < dsa->len; ++ei) {
                                         const char *esym = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)ei);
-                                        const char *in_r = eff_non_empty
-                                            ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
-                                                        eff_non_empty, eff_lo, esym, esym, eff_hi)
-                                            : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
-                                                        eff_lo, esym, esym, eff_hi);
-                                        const char *eq = fmt_arena(arena, "(= %s (ite %s %s %s))",
-                                                                   eastate[dsa->elem_off + ei].sym, in_r,
-                                                                   astate[ssa->elem_off + ei].sym,
-                                                                   astate[dsa->elem_off + ei].sym);
+                                        const char *in_r = fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
+                                                                     eff_non_empty, eff_lo, esym, esym, eff_hi);
+                                        if (lp_step_abs > 1u) {
+                                            const char *df_s = step_anchor
+                                                ? fmt_arena(arena, "(bvsub %s %s)", step_anchor, esym)
+                                                : fmt_arena(arena, "(bvsub %s %s)", esym, eff_lo);
+                                            in_r = fmt_arena(arena, "(and %s (= (bvurem %s (_ bv%llu 64)) (_ bv0 64)))",
+                                                             in_r, df_s, (unsigned long long)lp_step_abs);
+                                        }
+                                        if (pw->cond_op && pw->cond_rhs) {
+                                            const char *cp = fmt_arena(arena, "(%s %s %s)", pw->cond_op, esym, pw->cond_rhs);
+                                            if (pw->cond_neg) cp = fmt_arena(arena, "(not %s)", cp);
+                                            in_r = fmt_arena(arena, "(and %s %s)", in_r, cp);
+                                        }
+                                        const char *sk = esym;
+                                        if (src_rev_sum) sk = fmt_arena(arena, "(bvsub %s %s)", src_rev_sum, esym);
+                                        else {
+                                            if (dst_base_off && strcmp(dst_base_off, "(_ bv0 64)") != 0)
+                                                sk = fmt_arena(arena, "(bvsub %s %s)", sk, dst_base_off);
+                                            if (src_base_off && strcmp(src_base_off, "(_ bv0 64)") != 0)
+                                                sk = fmt_arena(arena, "(bvadd %s %s)", src_base_off, sk);
+                                        }
+                                        const char *sv_expr = (!ssa->is_smt_arr && !src_rev_sum && !dst_base_off && !src_base_off)
+                                            ? astate[ssa->elem_off + ei].sym
+                                            : (sm_src ? fmt_arena(arena, "(select %s %s)", sm_src, sk) : NULL);
+                                        if (!sv_expr) continue;
+                                        const char *eq = pw->branch_id > 0
+                                            ? fmt_arena(arena, "(=> %s (= %s %s))", in_r, eastate[dsa->elem_off + ei].sym, sv_expr)
+                                            : fmt_arena(arena, "(= %s (ite %s %s %s))",
+                                                        eastate[dsa->elem_off + ei].sym, in_r, sv_expr, astate[dsa->elem_off + ei].sym);
                                         if (strcmp(eff_g, "true") != 0)
                                             strvec_push_unique(&small_pfx_asserts, fmt_arena(arena, "(assert (=> (and %s %s) %s))\n", ep_sym, eff_g, eq));
                                         else
                                             strvec_push_unique(&small_pfx_asserts, fmt_arena(arena, "(assert (=> %s %s))\n", ep_sym, eq));
-                                        if (bp_sym && b_eff_hi) {
+                                        if (bp_sym && b_eff_hi && pw->branch_id == 0) {
                                             const char *bin_r = b_eff_ne
-                                                ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
-                                                            b_eff_ne, b_eff_lo, esym, esym, b_eff_hi)
-                                                : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
-                                                            b_eff_lo, esym, esym, b_eff_hi);
+                                                ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))", b_eff_ne, b_eff_lo, esym, esym, b_eff_hi)
+                                                : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))", b_eff_lo, esym, esym, b_eff_hi);
                                             const char *beq = fmt_arena(arena, "(= %s (ite %s %s %s))",
-                                                                        bastate[dsa->elem_off + ei].sym, bin_r,
-                                                                        astate[ssa->elem_off + ei].sym,
-                                                                        astate[dsa->elem_off + ei].sym);
+                                                                        bastate[dsa->elem_off + ei].sym, bin_r, sv_expr, astate[dsa->elem_off + ei].sym);
                                             if (strcmp(eff_g, "true") != 0)
                                                 strvec_push_unique(&small_pfx_asserts, fmt_arena(arena, "(assert (=> (and %s %s) %s))\n", bp_sym, eff_g, beq));
                                             else
@@ -5799,15 +6886,15 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                 } else {
                                     continue;
                                 }
-                            } else if (has_c_list[k] == 1 && dsa->elem_sort.kind == DX_SORT_BV) {
+                            } else if (pw->has_c == 1 && dsa->elem_sort.kind == DX_SORT_BV) {
                                 uint64_t m = dsa->elem_sort.width >= 64 ? ~0ULL : ((1ULL << dsa->elem_sort.width) - 1ULL);
-                                val_s = fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)(cv_list[k] & m), dsa->elem_sort.width);
-                            } else if (has_c_list[k] == 2 && dsa->elem_sort.kind == DX_SORT_BOOL) {
-                                val_s = cv_list[k] ? "true" : "false";
-                            } else if (!has_c_list[k]) {
-                                val_s = coerce_sym_bv(arena, state[inv_l_list[k]], dsa->elem_sort);
+                                val_s = fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)(pw->cv & m), dsa->elem_sort.width);
+                            } else if (pw->has_c == 2 && dsa->elem_sort.kind == DX_SORT_BOOL) {
+                                val_s = pw->cv ? "true" : "false";
+                            } else if (!pw->is_lin) {
+                                val_s = coerce_sym_bv(arena, state[pw->inv_l], dsa->elem_sort);
                             }
-                            if (!is_cp_list[k] && !val_s) continue;
+                            if (!pw->is_cp && !pw->is_lin && !val_s) continue;
                             if (dsa->is_smt_arr) {
                                 qavec_push(&qassums, (QuantAssum){
                                     .is_prefix_arr = 1, .pc_sym = ep_sym,
@@ -5816,12 +6903,25 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                     .lo_sym = eff_lo, .hi_excl_sym = eff_hi,
                                     .non_empty_sym = eff_non_empty,
                                     .guard_sym = eff_g,
-                                    .is_copy = is_cp_list[k],
+                                    .is_copy = pw->is_cp,
                                     .src_entry_sym = src_en,
+                                    .src_base_off = src_base_off,
+                                    .dst_base_off = dst_base_off,
+                                    .src_rev_sum = src_rev_sum,
+                                    .step_abs = lp_step_abs > 1u ? lp_step_abs : 0u,
+                                    .step_anchor_sym = step_anchor,
+                                    .idx_cond_op = pw->cond_op,
+                                    .idx_cond_rhs = pw->cond_rhs,
+                                    .idx_cond_neg = pw->cond_neg,
+                                    .is_partial_guard = (pw->branch_id > 0),
+                                    .is_linear_fill = pw->is_lin,
+                                    .lin_slope_sym = pw->lin_slope,
+                                    .lin_offset_sym = pw->lin_off,
+                                    .lin_cast_w = pw->is_lin ? dsa->elem_sort.width : 0u,
                                     .val_sym = val_s,
                                     .elem_sort = dsa->elem_sort
                                 });
-                                if (bp_sym && b_eff_hi) {
+                                if (bp_sym && b_eff_hi && pw->branch_id == 0) {
                                     qavec_push(&qassums, (QuantAssum){
                                         .is_prefix_arr = 1, .pc_sym = bp_sym,
                                         .dst_exit_sym = bastate[dsa->elem_off].sym,
@@ -5829,8 +6929,15 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                         .lo_sym = b_eff_lo, .hi_excl_sym = b_eff_hi,
                                         .non_empty_sym = b_eff_ne,
                                         .guard_sym = eff_g,
-                                        .is_copy = is_cp_list[k],
+                                        .is_copy = pw->is_cp,
                                         .src_entry_sym = src_en,
+                                        .src_base_off = src_base_off,
+                                        .dst_base_off = dst_base_off,
+                                        .src_rev_sum = src_rev_sum,
+                                        .is_linear_fill = pw->is_lin,
+                                        .lin_slope_sym = pw->lin_slope,
+                                        .lin_offset_sym = pw->lin_off,
+                                        .lin_cast_w = pw->is_lin ? dsa->elem_sort.width : 0u,
                                         .val_sym = val_s,
                                         .elem_sort = dsa->elem_sort
                                     });
@@ -5838,27 +6945,46 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             } else {
                                 for (uint64_t ei = 0; ei < dsa->len; ++ei) {
                                     const char *esym = fmt_arena(arena, "(_ bv%llu 64)", (unsigned long long)ei);
-                                    const char *in_r = eff_non_empty
-                                        ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
-                                                    eff_non_empty, eff_lo, esym, esym, eff_hi)
-                                        : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
-                                                    eff_lo, esym, esym, eff_hi);
-                                    const char *eq = fmt_arena(arena, "(= %s (ite %s %s %s))",
-                                                               eastate[dsa->elem_off + ei].sym, in_r,
-                                                               val_s, astate[dsa->elem_off + ei].sym);
+                                    const char *in_r = fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
+                                                                 eff_non_empty, eff_lo, esym, esym, eff_hi);
+                                    if (lp_step_abs > 1u) {
+                                        const char *df_s = step_anchor
+                                            ? fmt_arena(arena, "(bvsub %s %s)", step_anchor, esym)
+                                            : fmt_arena(arena, "(bvsub %s %s)", esym, eff_lo);
+                                        in_r = fmt_arena(arena, "(and %s (= (bvurem %s (_ bv%llu 64)) (_ bv0 64)))",
+                                                         in_r, df_s, (unsigned long long)lp_step_abs);
+                                    }
+                                    if (pw->cond_op && pw->cond_rhs) {
+                                        const char *cp = fmt_arena(arena, "(%s %s %s)", pw->cond_op, esym, pw->cond_rhs);
+                                        if (pw->cond_neg) cp = fmt_arena(arena, "(not %s)", cp);
+                                        in_r = fmt_arena(arena, "(and %s %s)", in_r, cp);
+                                    }
+                                    const char *ev_rhs = val_s;
+                                    if (pw->is_lin) {
+                                        const char *raw_v = fmt_arena(arena, "(bvadd %s (bvmul %s %s))",
+                                                                      pw->lin_off, pw->lin_slope, esym);
+                                        uint32_t cw = dsa->elem_sort.width;
+                                        ev_rhs = (cw > 0 && cw < 64u)
+                                            ? fmt_arena(arena, "((_ extract %u 0) %s)", cw - 1u, raw_v)
+                                            : (cw > 64u ? fmt_arena(arena, "((_ %s %u) %s)",
+                                                                    dsa->elem_sort.is_signed ? "sign_extend" : "zero_extend",
+                                                                    cw - 64u, raw_v)
+                                                        : raw_v);
+                                    }
+                                    const char *eq = pw->branch_id > 0
+                                        ? fmt_arena(arena, "(=> %s (= %s %s))", in_r, eastate[dsa->elem_off + ei].sym, ev_rhs)
+                                        : fmt_arena(arena, "(= %s (ite %s %s %s))",
+                                                    eastate[dsa->elem_off + ei].sym, in_r, ev_rhs, astate[dsa->elem_off + ei].sym);
                                     if (strcmp(eff_g, "true") != 0)
                                         strvec_push_unique(&small_pfx_asserts, fmt_arena(arena, "(assert (=> (and %s %s) %s))\n", ep_sym, eff_g, eq));
                                     else
                                         strvec_push_unique(&small_pfx_asserts, fmt_arena(arena, "(assert (=> %s %s))\n", ep_sym, eq));
-                                    if (bp_sym && b_eff_hi) {
+                                    if (bp_sym && b_eff_hi && pw->branch_id == 0) {
                                         const char *bin_r = b_eff_ne
-                                            ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
-                                                        b_eff_ne, b_eff_lo, esym, esym, b_eff_hi)
-                                            : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
-                                                        b_eff_lo, esym, esym, b_eff_hi);
+                                            ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))", b_eff_ne, b_eff_lo, esym, esym, b_eff_hi)
+                                            : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))", b_eff_lo, esym, esym, b_eff_hi);
                                         const char *beq = fmt_arena(arena, "(= %s (ite %s %s %s))",
-                                                                    bastate[dsa->elem_off + ei].sym, bin_r,
-                                                                    val_s, astate[dsa->elem_off + ei].sym);
+                                                                    bastate[dsa->elem_off + ei].sym, bin_r, ev_rhs, astate[dsa->elem_off + ei].sym);
                                         if (strcmp(eff_g, "true") != 0)
                                             strvec_push_unique(&small_pfx_asserts, fmt_arena(arena, "(assert (=> (and %s %s) %s))\n", bp_sym, eff_g, beq));
                                         else
@@ -5869,11 +6995,29 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         }
                     }
                 }
+                free(pws);
             }
 
+            int lp_step_wraps = 0;
+            for (uint32_t si_b = 0; si_b < fn->blocks[lp->step_bb].inst_count; ++si_b) {
+                if (fn->blocks[lp->step_bb].insts[si_b].op == MIR_OP_WRAP_BINOP)
+                    lp_step_wraps = 1;
+            }
             const char *iv_bound_b = asc
                 ? fmt_arena(arena, "(%s %s %s)", le_op, lo_s, bstate[iv].sym)
                 : fmt_arena(arena, "(%s %s %s)", le_op, bstate[iv].sym, lo_s);
+            if (lp_step_abs > 1u && !iv_sort.is_signed &&
+                (!lp_step_wraps || (lp_step_abs & (lp_step_abs - 1u)) == 0u) &&
+                (iv_sort.width <= 64u || lp_step_abs <= UINT64_MAX)) {
+                const char *st_bv = fmt_arena(arena, "(_ bv%llu %u)",
+                                              (unsigned long long)lp_step_abs, iv_sort.width);
+                const char *z_bv = fmt_arena(arena, "(_ bv0 %u)", iv_sort.width);
+                const char *diff_bv = asc
+                    ? fmt_arena(arena, "(bvsub %s %s)", bstate[iv].sym, lo_s)
+                    : fmt_arena(arena, "(bvsub %s %s)", lo_s, bstate[iv].sym);
+                iv_bound_b = fmt_arena(arena, "(and %s (= (bvurem %s %s) %s))",
+                                       iv_bound_b, diff_bv, st_bv, z_bv);
+            }
             char *bcond = prefix_bcond ? (char *)prefix_bcond : fmt_arena(arena, "_lind%u", sym_seq++);
             if (extra_bcond) {
                 fprintf(df, "(define-fun %s () Bool (and %s (and %s (and (%s %s %s) %s))))\n",
@@ -6103,16 +7247,16 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                "return type mismatch checking @ensures_err",
                                "match the err(...) value type with the function signature");
                 } else if (dx_has_forall(ens_err_node)) {
-                    DxQuantOblig qobs[16]; uint32_t qcnt = 0;
+                    DxQuantOblig *qobs = NULL; uint32_t qcnt = 0, qcap = 0;
                     DxDefinedOb *edefs = NULL; uint32_t edcnt = 0, edcap = 0;
-                    const char *sks[16]; uint32_t skc = 0;
+                    const char **sks = NULL; uint32_t skc = 0, skcap = 0;
                     char qerr[256] = "";
-                    if (!dx_skolemize_forall(arena, ens_err_node, "v_", rsv.subs, rsv.count,
-                                             df, &sym_seq, "true", qobs, &qcnt, 16,
-                                             &edefs, &edcnt, &edcap, sks, &skc, 16, qerr, sizeof(qerr))) {
+                    if (!dx_skolemize_forall_dyn(arena, ens_err_node, "v_", rsv.subs, rsv.count,
+                                                 df, &sym_seq, "true", &qobs, &qcnt, &qcap,
+                                                 &edefs, &edcnt, &edcap, &sks, &skc, &skcap, qerr, sizeof(qerr))) {
                         PUSH_OB_EX(pc_sym, "false", t->line, t->col, "ensures_err", fn->ensures_err_expr,
                                    fmt_arena(arena, "invalid forall in @ensures_err(%s): %s", fn->ensures_err_expr, qerr),
-                                   "place forall(...) at top level or inside '&&'");
+                                   "place forall(...) at top level, inside '&&', or on one side of '||' / implication");
                     } else {
                         if (qassums.count > 0) {
                             StrVec all_t = {0};
@@ -6137,6 +7281,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                        "fix error rollback/value or adjust @requires(...)");
                         }
                     }
+                    free(qobs); free(sks);
                 } else {
                     if (qassums.count > 0) {
                         StrVec all_t = {0};
@@ -6543,16 +7688,16 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         continue;
                     }
                     if (dx_has_forall(p_nodes[pi_e])) {
-                        DxQuantOblig qobs[16]; uint32_t qcnt = 0;
+                        DxQuantOblig *qobs = NULL; uint32_t qcnt = 0, qcap = 0;
                         DxDefinedOb *defs = NULL; uint32_t dcnt = 0, dcap = 0;
-                        const char *sks[16]; uint32_t skc = 0;
+                        const char **sks = NULL; uint32_t skc = 0, skcap = 0;
                         char qerr[256] = "";
-                        if (!dx_skolemize_forall(arena, p_nodes[pi_e], "v_", rsv.subs, rsv.count,
-                                                 df, &sym_seq, "true", qobs, &qcnt, 16,
-                                                 &defs, &dcnt, &dcap, sks, &skc, 16, qerr, sizeof(qerr))) {
+                        if (!dx_skolemize_forall_dyn(arena, p_nodes[pi_e], "v_", rsv.subs, rsv.count,
+                                                     df, &sym_seq, "true", &qobs, &qcnt, &qcap,
+                                                     &defs, &dcnt, &dcap, &sks, &skc, &skcap, qerr, sizeof(qerr))) {
                             PUSH_OB_EX(use_pc, "false", t->line, t->col, p_kinds[pi_e], p_exprs[pi_e],
                                        fmt_arena(arena, "invalid forall in %s(%s): %s", p_labels[pi_e], p_exprs[pi_e], qerr),
-                                       "place forall(...) at top level or inside '&&' (use Lean for negated/disjunctive quantifiers)");
+                                       "place forall(...) at top level, inside '&&', or on one side of '||' / implication (use Lean for negated/disjunctive quantifiers)");
                         } else {
                             if (qassums.count > 0) {
                                 StrVec all_t = {0};
@@ -6593,6 +7738,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                 }
                             }
                         }
+                        free(qobs); free(sks);
                         continue;
                     }
                     if (qassums.count > 0) {

@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// Proof-driven optimization microbenchmarks:
+// compares Whisky (--verify-contracts, trap/grow/bounds elided) against
+// Whisky (--draft, traps retained), C (-O3), and Rust (-O3).
+import std.time;
+
+fn u64 monotonic_ns() {
+    match (instant_now()) {
+        ok(t) => { return t.ns; },
+        err(_) => { return (u64)0; }
+    }
+}
+
+@no_abort @contract_v2
+fn void fill_const_helper(mut []u8 buf, u8 v)
+    ensures forall(i in 0..buf.len) buf[i] == v
+{
+    buf.fill(v);
+}
+
+@no_abort @contract_v2
+fn void reverse_copy_proved([]u8 src, mut []u8 dst)
+    requires src.len == dst.len && dst.len <= 65536
+    ensures forall(i in 0..dst.len) dst[i] == src[(u64)dst.len - 1 - i]
+{
+    u64 n = (u64)dst.len;
+    for (u64 i = 0; i < n; i += 1) {
+        dst[i] = src[n - 1 - i];
+    }
+}
+
+@no_abort @contract_v2
+fn u64 linear_fill_sum_proved(mut []u64 buf)
+    requires buf.len == 8192
+{
+    u64 acc = (u64)0;
+    for (u64 i = 0; i < 8192; i += 1) {
+        buf[i] = i * 3 + 7;
+    }
+    for (u64 i = 0; i < 8192; i += 1) {
+        acc = acc +% buf[i];
+    }
+    return acc;
+}
+
+@no_abort @contract_v2
+fn void diamond_fill_proved(mut []u8 buf)
+    requires buf.len == 8192
+    ensures forall(i in 0..4096) buf[i] == 1 && forall(i in 4096..8192) buf[i] == 2
+{
+    for (u64 i = 0; i < 8192; i += 1) {
+        if (i < 4096) {
+            buf[i] = 1;
+        } else {
+            buf[i] = 2;
+        }
+    }
+}
+
+@no_abort @contract_v2
+fn u64 vec_reserved_push_pop_proved(mut vec<i64> v, i64 seed)
+    requires v.len == 0 && v.cap >= 16 && seed >= 0 && seed < 1000000
+    ensures v.len == 0 && v.cap >= 16
+{
+    i64 acc = (i64)0;
+    vec_push(v, seed);
+    vec_push(v, seed +% 1);
+    vec_push(v, seed +% 2);
+    vec_push(v, seed +% 3);
+    vec_push(v, seed +% 4);
+    vec_push(v, seed +% 5);
+    vec_push(v, seed +% 6);
+    vec_push(v, seed +% 7);
+    acc = acc +% vec_pop(v);
+    acc = acc +% vec_pop(v);
+    acc = acc +% vec_pop(v);
+    acc = acc +% vec_pop(v);
+    acc = acc +% vec_pop(v);
+    acc = acc +% vec_pop(v);
+    acc = acc +% vec_pop(v);
+    acc = acc +% vec_pop(v);
+    return (u64)acc;
+}
+
+@no_abort @contract_v2
+fn u64 helper_fill_read_proved(mut []u8 buf, u8 v)
+    requires buf.len == 8192
+{
+    fill_const_helper(mut buf, v);
+    u64 s = (u64)0;
+    s = s +% (u64)buf[0] +% (u64)buf[1024] +% (u64)buf[4095] +% (u64)buf[8191];
+    return s;
+}
+
+@contract_v2
+fn u64 run_b1([]u8 src, mut []u8 dst) requires src.len == 8192 && dst.len == 8192 {
+    u64 chk = (u64)0;
+    for (u64 r = 0; r < (u64)20000; r += 1)
+        @invariant(r <= 20000 && src.len == 8192 && dst.len == 8192)
+    {
+        reverse_copy_proved(src, mut dst);
+        chk = chk +% (u64)dst[r & (u64)8191];
+    }
+    return chk;
+}
+
+@contract_v2
+fn u64 run_b2(mut []u64 buf) requires buf.len == 8192 {
+    u64 chk = (u64)0;
+    for (u64 r = 0; r < (u64)10000; r += 1)
+        @invariant(r <= 10000 && buf.len == 8192)
+    {
+        chk = chk +% linear_fill_sum_proved(mut buf);
+    }
+    return chk;
+}
+
+@contract_v2
+fn u64 run_b3(mut []u8 dst) requires dst.len == 8192 {
+    u64 chk = (u64)0;
+    for (u64 r = 0; r < (u64)20000; r += 1)
+        @invariant(r <= 20000 && dst.len == 8192)
+    {
+        diamond_fill_proved(mut dst);
+        chk = chk +% (u64)dst[r & (u64)8191];
+    }
+    return chk;
+}
+
+@contract_v2
+fn u64 run_b4(mut vec<i64> pv) requires pv.len == 0 && pv.cap >= 16 {
+    u64 chk = (u64)0;
+    for (u64 r = 0; r < (u64)500000; r += 1)
+        @invariant(r <= 500000 && pv.len == 0 && pv.cap >= 16)
+    {
+        chk = chk +% vec_reserved_push_pop_proved(mut pv, (i64)r);
+    }
+    return chk;
+}
+
+@contract_v2
+fn u64 run_b5(mut []u8 dst) requires dst.len == 8192 {
+    u64 chk = (u64)0;
+    for (u64 r = 0; r < (u64)20000; r += 1)
+        @invariant(r <= 20000 && dst.len == 8192)
+    {
+        chk = chk +% helper_fill_read_proved(mut dst, (u8)(r & (u64)255));
+    }
+    return chk;
+}
+
+fn i32 main() {
+    vec<u8> src_v = vec_new();
+    vec<u8> dst_v = vec_new();
+    vec<u64> u64_v = vec_new();
+    if (!vec_try_reserve(src_v, 8192) || !vec_try_reserve(dst_v, 8192) || !vec_try_reserve(u64_v, 8192)) { return 1; }
+    for (u64 i = 0; i < (u64)8192; i += 1) {
+        vec_push(src_v, (u8)(i & (u64)255));
+        vec_push(dst_v, (u8)0);
+        vec_push(u64_v, (u64)0);
+    }
+    if (src_v.len != (i64)8192 || dst_v.len != (i64)8192 || u64_v.len != (i64)8192) { return 1; }
+
+    u64 t0 = monotonic_ns();
+    u64 chk1 = run_b1(src_v, mut dst_v);
+    u64 t1 = monotonic_ns();
+    println("slice_reverse_copy ns={t1 -% t0} chk={chk1}");
+
+    if (u64_v.len != (i64)8192) { return 2; }
+    t0 = monotonic_ns();
+    u64 chk2 = run_b2(mut u64_v);
+    t1 = monotonic_ns();
+    println("slice_linear_fill_sum ns={t1 -% t0} chk={chk2}");
+
+    if (dst_v.len != (i64)8192) { return 3; }
+    t0 = monotonic_ns();
+    u64 chk3 = run_b3(mut dst_v);
+    t1 = monotonic_ns();
+    println("slice_diamond_fill ns={t1 -% t0} chk={chk3}");
+
+    vec<i64> pv = vec_new();
+    if (!vec_try_reserve(pv, 16)) { return 4; }
+    if (pv.len != (i64)0 || vec_capacity(pv) < (i64)16) { return 4; }
+    t0 = monotonic_ns();
+    u64 chk4 = run_b4(mut pv);
+    t1 = monotonic_ns();
+    println("vec_reserved_push_pop ns={t1 -% t0} chk={chk4}");
+
+    if (dst_v.len != (i64)8192) { return 5; }
+    t0 = monotonic_ns();
+    u64 chk5 = run_b5(mut dst_v);
+    t1 = monotonic_ns();
+    println("forall_helper_fill ns={t1 -% t0} chk={chk5}");
+
+    return 0;
+}

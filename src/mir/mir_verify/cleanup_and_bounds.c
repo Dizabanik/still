@@ -593,7 +593,7 @@ static int has_trapping_alloc_dfs(const MirModule *m, const MirFunc *fn, TaintVi
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_VEC_RESERVE && in->dst_local == MIR_NO_LOCAL) return 1;
-            if (in->op == MIR_OP_VEC_PUSH) return 1;
+            if (in->op == MIR_OP_VEC_PUSH && !allow_proved_vec_edit) return 1;
             if (in->op == MIR_OP_VEC_EDIT && in->dst_local == MIR_NO_LOCAL &&
                 (in->int_imm & MIR_VEC_EDIT_KIND_MASK) != MIR_VEC_DRAIN &&
                 !allow_proved_vec_edit) return 1;

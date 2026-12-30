@@ -435,39 +435,107 @@ void emit_quant_assums_at(Arena *arena, FILE *df,
                           char *err_buf, size_t err_cap) {
     if (!qa_cnt || !term_cnt) return;
     StrVec exp = {0};
-    for (uint32_t i = 0; i < term_cnt && exp.count < 32u; ++i) {
+    for (uint32_t i = 0; i < term_cnt && exp.count < 256u; ++i) {
         if (!terms[i] || !terms[i][0]) continue;
         strvec_push_unique(&exp, terms[i]);
-        if (expand_neighbors && i < 8u && exp.count + 2u <= 32u &&
+        if (expand_neighbors && i < 16u && exp.count + 2u <= 256u &&
             strncmp(terms[i], "(_ bv", 5) != 0) {
             strvec_push_unique(&exp, fmt_arena(arena, "(bvadd %s (_ bv1 64))", terms[i]));
             strvec_push_unique(&exp, fmt_arena(arena, "(bvsub %s (_ bv1 64))", terms[i]));
         }
     }
-    for (uint32_t qi = 0; qi < qa_cnt; ++qi) {
+    for (int qi = (int)qa_cnt - 1; qi >= 0; --qi) {
         const QuantAssum *qa = &qas[qi];
         const char *pc = (qa->pc_sym && qa->pc_sym[0]) ? qa->pc_sym : "true";
-        if (qa->is_prefix_arr) {
+        uint32_t cur_exp = exp.count;
+        if (qa->is_vec_edit) {
+            const char *lo_plus_add = fmt_arena(arena, "(bvadd %s %s)", qa->lo_sym, qa->ve_added_sym);
+            for (uint32_t ti = 0; ti < cur_exp; ++ti) {
+                const char *k = exp.items[ti];
+                const char *in_new = fmt_arena(arena, "(bvult %s %s)", k, qa->ve_new_len_sym);
+                const char *in_pre = fmt_arena(arena, "(bvult %s %s)", k, qa->lo_sym);
+                const char *in_mid = fmt_arena(arena, "(bvult %s %s)", k, lo_plus_add);
+                const char *src_k = (!qa->ve_insert_val && qa->src_entry_sym)
+                    ? fmt_arena(arena, "(bvadd %s (bvsub %s %s))",
+                                qa->src_base_off ? qa->src_base_off : "(_ bv0 64)",
+                                k, qa->lo_sym)
+                    : NULL;
+                const char *mid_v = qa->ve_insert_val
+                    ? qa->ve_insert_val
+                    : (src_k ? fmt_arena(arena, "(select %s %s)", qa->src_entry_sym, src_k)
+                             : fmt_arena(arena, "(select %s %s)", qa->dst_entry_sym, k));
+                const char *suf_k = fmt_arena(arena, "(bvadd %s (bvsub %s %s))", qa->hi_excl_sym, k, lo_plus_add);
+                const char *suf_v = fmt_arena(arena, "(select %s %s)", qa->dst_entry_sym, suf_k);
+                const char *pre_v = fmt_arena(arena, "(select %s %s)", qa->dst_entry_sym, k);
+                const char *rhs_v = fmt_arena(arena, "(ite %s %s (ite %s %s %s))",
+                                              in_pre, pre_v, in_mid, mid_v, suf_v);
+                fprintf(df, "(assert (=> (and %s %s) (= (select %s %s) %s)))\n",
+                        pc, in_new, qa->dst_exit_sym, k, rhs_v);
+                if (exp.count < 256u) strvec_push_unique(&exp, suf_k);
+                if (src_k && exp.count < 256u) strvec_push_unique(&exp, src_k);
+            }
+        } else if (qa->is_prefix_arr) {
             const char *eff_pc = (qa->guard_sym && strcmp(qa->guard_sym, "true") != 0)
                                      ? fmt_arena(arena, "(and %s %s)", pc, qa->guard_sym)
                                      : pc;
-            for (uint32_t ti = 0; ti < exp.count; ++ti) {
+            for (uint32_t ti = 0; ti < cur_exp; ++ti) {
                 const char *k = exp.items[ti];
-                const char *in_rng = (qa->non_empty_sym && qa->non_empty_sym[0])
-                                         ? fmt_arena(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))",
-                                                     qa->non_empty_sym, qa->lo_sym, k, k, qa->hi_excl_sym)
-                                         : fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
-                                                     qa->lo_sym, k, k, qa->hi_excl_sym);
-                const char *rhs_v = qa->is_copy
-                                        ? fmt_arena(arena, "(select %s %s)", qa->src_entry_sym, k)
-                                        : qa->val_sym;
-                fprintf(df, "(assert (=> %s (= (select %s %s) (ite %s %s (select %s %s)))))\n",
-                        eff_pc, qa->dst_exit_sym, k, in_rng, rhs_v, qa->dst_entry_sym, k);
+                const char *in_rng = fmt_arena(arena, "(and (bvule %s %s) (bvult %s %s))",
+                                               qa->lo_sym, k, k, qa->hi_excl_sym);
+                if (qa->step_abs > 1u) {
+                    const char *diff = qa->step_anchor_sym
+                        ? fmt_arena(arena, "(bvsub %s %s)", qa->step_anchor_sym, k)
+                        : fmt_arena(arena, "(bvsub %s %s)", k, qa->lo_sym);
+                    in_rng = fmt_arena(arena, "(and %s (= (bvurem %s (_ bv%llu 64)) (_ bv0 64)))",
+                                       in_rng, diff, (unsigned long long)qa->step_abs);
+                }
+                if (qa->idx_cond_op && qa->idx_cond_rhs) {
+                    const char *cp = fmt_arena(arena, "(%s %s %s)", qa->idx_cond_op, k, qa->idx_cond_rhs);
+                    if (qa->idx_cond_neg) cp = fmt_arena(arena, "(not %s)", cp);
+                    in_rng = fmt_arena(arena, "(and %s %s)", in_rng, cp);
+                }
+                if (qa->non_empty_sym && qa->non_empty_sym[0]) {
+                    in_rng = fmt_arena(arena, "(and %s %s)", qa->non_empty_sym, in_rng);
+                }
+                const char *rhs_v = NULL;
+                if (qa->is_copy) {
+                    const char *sk = k;
+                    if (qa->src_rev_sum && qa->src_rev_sum[0]) {
+                        sk = fmt_arena(arena, "(bvsub %s %s)", qa->src_rev_sum, k);
+                    } else {
+                        if (qa->dst_base_off && strcmp(qa->dst_base_off, "(_ bv0 64)") != 0)
+                            sk = fmt_arena(arena, "(bvsub %s %s)", sk, qa->dst_base_off);
+                        if (qa->src_base_off && strcmp(qa->src_base_off, "(_ bv0 64)") != 0)
+                            sk = fmt_arena(arena, "(bvadd %s %s)", qa->src_base_off, sk);
+                    }
+                    rhs_v = fmt_arena(arena, "(select %s %s)", qa->src_entry_sym, sk);
+                    if (exp.count < 256u) strvec_push_unique(&exp, sk);
+                } else if (qa->is_linear_fill) {
+                    const char *raw_v = fmt_arena(arena, "(bvadd %s (bvmul %s %s))",
+                                                  qa->lin_offset_sym, qa->lin_slope_sym, k);
+                    if (qa->lin_cast_w > 0 && qa->lin_cast_w < 64u)
+                        rhs_v = fmt_arena(arena, "((_ extract %u 0) %s)", qa->lin_cast_w - 1u, raw_v);
+                    else if (qa->lin_cast_w > 64u)
+                        rhs_v = fmt_arena(arena, "((_ %s %u) %s)",
+                                          qa->elem_sort.is_signed ? "sign_extend" : "zero_extend",
+                                          qa->lin_cast_w - 64u, raw_v);
+                    else
+                        rhs_v = raw_v;
+                } else {
+                    rhs_v = qa->val_sym;
+                }
+                if (qa->is_partial_guard) {
+                    fprintf(df, "(assert (=> (and %s %s) (= (select %s %s) %s)))\n",
+                            eff_pc, in_rng, qa->dst_exit_sym, k, rhs_v);
+                } else {
+                    fprintf(df, "(assert (=> %s (= (select %s %s) (ite %s %s (select %s %s)))))\n",
+                            eff_pc, qa->dst_exit_sym, k, in_rng, rhs_v, qa->dst_entry_sym, k);
+                }
             }
         } else if (qa->node) {
             (void)dx_instantiate_forall_assume(arena, qa->node, "v_",
                                                qa->subs, qa->sub_cnt,
-                                               pc, exp.items, exp.count,
+                                               pc, exp.items, cur_exp,
                                                df, err_buf, err_cap);
         }
     }
@@ -568,6 +636,16 @@ int build_loop_substs(Arena *arena, uint32_t lc,
             if (sarrs[sai].entry_len_sym && state[lid].valid && state[lid].is_slice_len)
                 substvec_push(sv_out, fmt_arena(arena, "%s__len", lp->lvars[k].name),
                               state[lid].sym, state[lid].sort);
+            continue;
+        }
+        if (state[lid].has_vec_meta) {
+            DxSort ls = { .kind = DX_SORT_BV, .width = 64, .is_signed = 1 };
+            if (state[lid].vec_len)
+                substvec_push(sv_out, fmt_arena(arena, "%s__len", lp->lvars[k].name),
+                              state[lid].vec_len, ls);
+            if (state[lid].vec_cap)
+                substvec_push(sv_out, fmt_arena(arena, "%s__cap", lp->lvars[k].name),
+                              state[lid].vec_cap, ls);
             continue;
         }
         if (state[lid].valid) {
@@ -906,16 +984,16 @@ void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFunc *fn,
         if (build_loop_substs(arena, lc, blp, state, tfields, tf_count, fstate,
                               sarrs, sa_count, astate, blp->inv_node, &bsv)) {
             if (dx_has_forall(blp->inv_node)) {
-                DxQuantOblig qobs[16]; uint32_t qcnt = 0;
+                DxQuantOblig *qobs = NULL; uint32_t qcnt = 0, qcap = 0;
                 DxDefinedOb *ldefs = NULL; uint32_t ldcnt = 0, ldcap = 0;
-                const char *sks[16]; uint32_t skc = 0;
+                const char **sks = NULL; uint32_t skc = 0, skcap = 0;
                 char qerr[256] = "";
-                if (!dx_skolemize_forall(arena, blp->inv_node, "v_", bsv.subs, bsv.count,
-                                         df, sym_seq_p, "true", qobs, &qcnt, 16,
-                                         &ldefs, &ldcnt, &ldcap, sks, &skc, 16, qerr, sizeof(qerr))) {
+                if (!dx_skolemize_forall_dyn(arena, blp->inv_node, "v_", bsv.subs, bsv.count,
+                                             df, sym_seq_p, "true", &qobs, &qcnt, &qcap,
+                                             &ldefs, &ldcnt, &ldcap, &sks, &skc, &skcap, qerr, sizeof(qerr))) {
                     BE_PUSH_OB("false", "loop_invariant", blp->inv_expr,
                                fmt_arena(arena, "invalid forall in loop @invariant(%s): %s", blp->inv_expr, qerr),
-                               "keep forall(...) at top level or inside '&&'");
+                               "keep forall(...) at top level, inside '&&', or on one side of '||' / implication");
                 } else {
                     if (qa_cnt > 0) {
                         StrVec all_t = {0};
@@ -963,6 +1041,7 @@ void check_loop_backedge(Arena *arena, const MirModule *mod, const MirFunc *fn,
                             };
                     }
                 }
+                free(qobs); free(sks);
             } else {
                 if (qa_cnt > 0) {
                     StrVec all_t = {0};

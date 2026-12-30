@@ -189,6 +189,15 @@ static DxNode *dx_parse_primary(DxParser *dp) {
         if ((*q == '.' && q[1] != '.') || *q == 'e' || *q == 'E' ||
             !strncmp(q, "f16", 3) || !strncmp(q, "bf16", 4) ||
             !strncmp(q, "f32", 3) || !strncmp(q, "f64", 3)) {
+            const DxFloatTheoryOps *ft = dx_get_float_theory();
+            if (ft && ft->parse_literal) {
+                DxNode *fn = dx_new(dp, DX_INT);
+                const char *fend = NULL;
+                if (ft->parse_literal(dp->arena, dp->p, &fend, fn) && fend && fend > dp->p) {
+                    dp->p = fend;
+                    return fn;
+                }
+            }
             dx_fail(dp, "floating-point literals are not supported in verification contracts");
             return NULL;
         }
@@ -1119,6 +1128,11 @@ DxNode *dx_subst_args_pub(Arena *arena, const DxNode *n,
 int unify_int_sorts(DxSort a, DxSort b, int force_math_int, DxSort *out,
                            char *err, size_t err_cap) {
     if (a.kind == DX_SORT_FLOAT || b.kind == DX_SORT_FLOAT) {
+        const DxFloatTheoryOps *ft = dx_get_float_theory();
+        if (ft && ft->emit_binop && a.kind == DX_SORT_FLOAT && b.kind == DX_SORT_FLOAT && a.width == b.width) {
+            *out = a;
+            return 1;
+        }
         snprintf(err, err_cap, "floating-point arithmetic/comparisons are not modeled in BV contract expressions");
         return 0;
     }
@@ -1335,6 +1349,11 @@ int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap) {
             return 1;
         }
         if (n->lhs->sort.kind == DX_SORT_FLOAT) {
+            const DxFloatTheoryOps *ft = dx_get_float_theory();
+            if (ft && ft->emit_unop && n->op == DOP_NEG) {
+                n->sort = n->lhs->sort;
+                return 1;
+            }
             snprintf(err, err_cap, "floating-point unary ops are not modeled in BV contract expressions");
             return 0;
         }
@@ -1601,6 +1620,11 @@ static int dx_forall_pos_ok(const DxNode *n, int allow_forall) {
     }
     if (n->kind == DX_BINOP && n->op == DOP_AND) {
         return dx_forall_pos_ok(n->lhs, allow_forall) && dx_forall_pos_ok(n->rhs, allow_forall);
+    }
+    if (n->kind == DX_BINOP && n->op == DOP_OR && allow_forall) {
+        if (!dx_has_forall(n->lhs) && dx_forall_pos_ok(n->rhs, 1)) return 1;
+        if (!dx_has_forall(n->rhs) && dx_forall_pos_ok(n->lhs, 1)) return 1;
+        return 0;
     }
     return !dx_has_forall(n->cond) && !dx_has_forall(n->lhs) && !dx_has_forall(n->rhs);
 }

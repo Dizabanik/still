@@ -1252,7 +1252,8 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             /* Hygiene: @fallible_alloc/@no_abort/--verify-all reject trapping own/heap/shared/vec_push allocations. */
             if ((fn->assurance.is_fallible_alloc || fn->assurance.is_no_abort || m->verify_all) &&
                 !fn->assurance.is_abort_on_oom) {
-                if (in->op == MIR_OP_VEC_PUSH) {
+                if (in->op == MIR_OP_VEC_PUSH &&
+                    (fn->assurance.is_fallible_alloc || !m->verify_contracts)) {
                     mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                                  "trapping `vec_push` is forbidden under @fallible_alloc/@no_abort/--verify-all",
                                  "pre-reserve with `bool ok = vec_try_reserve(v, n);` or opt out with @abort_on_oom");

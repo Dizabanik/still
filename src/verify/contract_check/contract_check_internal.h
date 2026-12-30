@@ -34,6 +34,9 @@ typedef struct {
     int has_vec_meta;
     const char *vec_len;
     const char *vec_cap;
+    int has_vec_arr;
+    const char *vec_arr_sym;
+    DxSort vec_elem_sort;
     int is_checked_split;
     const char *split_left_len;
     const char *split_right_len;
@@ -57,6 +60,13 @@ typedef struct {
     const char *res_err_sym;
     DxSort res_err_sort;
     int res_err_valid;
+    /* Snapshot captured on mut subslice creation solely for immediately framed slice_fill/slice_copy. */
+    int has_mut_frame;
+    uint32_t mut_frame_sa;
+    const char *mut_frame_arr_sym;
+    const char *mut_frame_lo;
+    const char *mut_frame_len;
+    const char *mut_frame_elems[CONTRACT_SCALAR_ARR_MAX];
 } SymVal;
 typedef struct {
     const char *pc;
@@ -207,10 +217,27 @@ typedef struct {
     const char *dst_entry_sym;
     const char *lo_sym;
     const char *hi_excl_sym;
-    const char *non_empty_sym; /* optional non-empty guard for reverse fills */
+    const char *non_empty_sym; /* optional non-empty guard for reverse/strided fills */
     const char *guard_sym;     /* optional (e.g. non-wrapping hi for <=) */
     int is_copy;
     const char *src_entry_sym;
+    const char *src_base_off;  /* optional offset added to src index for offset copies */
+    const char *dst_base_off;  /* optional offset subtracted from dst index for offset copies */
+    const char *src_rev_sum;   /* optional sum S: src index is (bvsub S k) for array reversal */
+    uint64_t step_abs;         /* optional non-unit constant step (> 1) */
+    const char *step_anchor_sym; /* optional start anchor for countdown step > 1 */
+    const char *idx_cond_op;   /* optional per-index guard op on k (e.g. "bvult", "=") */
+    const char *idx_cond_rhs;  /* optional per-index guard RHS (BV64) */
+    int idx_cond_neg;          /* 1 to negate (idx_cond_op k idx_cond_rhs) */
+    int is_partial_guard;      /* 1: emit (=> (and pc in_rng) (= exit rhs)) without else=entry */
+    int is_linear_fill;        /* 1: dst[k] = lin_offset + lin_slope * (k - lo_sym) */
+    const char *lin_slope_sym;
+    const char *lin_offset_sym;
+    uint32_t lin_cast_w;       /* optional destination BV width */
+    int is_vec_edit;           /* 1: dst_exit = splice(dst_entry, lo..hi, added/src/ins) */
+    const char *ve_added_sym;
+    const char *ve_new_len_sym;
+    const char *ve_insert_val;
     const char *val_sym;
     DxSort elem_sort;
 } QuantAssum;

@@ -2408,6 +2408,220 @@ pub fn i32 main() {
     print("  [ok] wave 8 regressions (result @ensures_ok/@ensures_err propagation, reverse-index fills, dynamic slice forall)")
 
 
+def test_wave9_10_11_verification_gaps(td: Path):
+    """Waves 9, 9b, 10, 11: slice fill/copy framing, vec push/pop/edit element arrays,
+    callee forall, disjunction forall, diamond/countdown/step/reverse/linear/offset loops,
+    >16 Skolemized foralls, Nat & non-first-enum @induction, Lean 4 struct/Vector/mut-tuple export."""
+    pos_cases = [
+        ("w9_fill_copy", """
+@no_abort @contract_v2 pub fn void full_fill(mut []u8 d) ensures forall(i in 0..d.len) d[i] == 7 { d.fill(7); }
+@no_abort @contract_v2 pub fn void partial_fill(mut [16]u8 d) ensures d[0] == old(d[0]) && forall(i in 4..8) d[i] == 9 && d[15] == old(d[15]) { d[4..8].fill(9); }
+@no_abort @contract_v2 pub fn void full_copy([]u8 s, mut []u8 d) requires s.len == d.len ensures forall(i in 0..d.len) d[i] == s[i] { d[..] = s; }
+@no_abort @contract_v2 pub fn void partial_copy([]u8 s, mut [16]u8 d) requires s.len == 4 ensures d[0] == old(d[0]) && forall(i in 4..8) d[i] == s[i - 4] && d[15] == old(d[15]) { d[4..8] = s; }
+"""),
+        ("w9b_vec", """
+@no_abort @contract_v2 pub fn i64 vec_push_pop_proved() ensures return == 42 {
+    vec<i64> v = vec_new();
+    if (!vec_try_reserve(v, 4)) { return 42; }
+    vec_push(v, 42);
+    return vec_pop(v);
+}
+@no_abort @contract_v2 pub fn i32 vec_edit_proved() ensures return == 30 {
+    vec<i32> v = vec_new();
+    if (!vec_try_reserve(v, 4)) { return 30; }
+    vec_push(v, 10);
+    vec_push(v, 20);
+    vec_push(v, 30);
+    v.drain(0..2);
+    v.insert(1, 99);
+    return v[0];
+}
+"""),
+        ("w10_callee_forall_and_res", """
+@no_abort @contract_v2 pub fn void helper_fill(mut []u8 b) ensures forall(i in 0..b.len) b[i] == 7 { b.fill(7); }
+@no_abort @contract_v2 pub fn void caller_uses(mut []u8 b) requires b.len > 4 ensures b[0] == 7 && b[4] == 7 && forall(i in 0..b.len) b[i] == 7 { helper_fill(mut b); }
+@no_abort @contract_v2 @ensures_ok(forall(i in 0..b.len) b[i] == 6)
+pub fn result<i32, i32> res_fill_helper(mut []u8 b) { b.fill(6); return ok(1); }
+@no_abort @contract_v2 pub fn i32 res_fill_caller(mut []u8 b) requires b.len > 3 ensures return == 0 || b[2] == 6 {
+    match res_fill_helper(mut b) {
+        err(_) => { return 0; }
+        ok(_) => { return 1; }
+    }
+}
+@no_abort @contract_v2 pub fn void disj_forall(bool skip, mut []u8 b) ensures skip || forall(i in 0..b.len) b[i] == 5 { if (!skip) { b.fill(5); } }
+"""),
+        ("w10_loops", """
+@no_abort @contract_v2 pub fn void lin_fill(mut []u64 b) requires b.len < 1000 ensures forall(i in 0..b.len) b[i] == 2 * i + 1 {
+    for (u64 i = 0; i < b.len; i += 1) { b[i] = 2 * i + 1; }
+}
+@no_abort @contract_v2 pub fn void rev_copy([]u8 src, mut []u8 dst) requires src.len == dst.len && dst.len > 0 && dst.len < 1000 ensures forall(i in 0..dst.len) dst[i] == src[(u64)dst.len - 1 - i] {
+    u64 n = dst.len;
+    for (u64 i = 0; i < n; i += 1) { dst[i] = src[n - 1 - i]; }
+}
+@no_abort @contract_v2 pub fn void dst_rev_copy([]u8 src, mut []u8 dst) requires src.len == 16 && dst.len == 16 ensures forall(i in 0..16) dst[i] == src[15 - i] {
+    for (u64 i = 0; i < 16; i += 1) { dst[15 - i] = src[i]; }
+}
+@no_abort @contract_v2 pub fn void off_copy([]u8 src, mut []u8 dst) requires src.len == dst.len + 2 && dst.len < 1000 ensures forall(i in 0..dst.len) dst[i] == src[i + 2] {
+    for (u64 i = 0; i < dst.len; i += 1) { dst[i] = src[i + 2]; }
+}
+@no_abort @contract_v2 pub fn void step2_fill(mut []u8 b) requires b.len < 1000 ensures forall(i in 0..b.len) ((i % 2 != 0) || b[i] == 42) {
+    for (u64 i = 0; i < b.len; i += 2) { b[i] = 42; }
+}
+@no_abort @contract_v2 pub fn void countdown_step2(mut []u8 b) requires b.len == 12 ensures b[10] == 3 && b[8] == 3 && b[2] == 3 && b[9] == old(b[9]) {
+    for (u64 i = 10; i > 0; i -= 2) { b[i] = 3; }
+}
+@no_abort @contract_v2 pub fn void diamond_fill(mut []u8 b) requires b.len == 10 ensures forall(i in 0..4) b[i] == 1 && forall(i in 4..10) b[i] == 2 {
+    for (u64 i = 0; i < 10; i += 1) { if (i < 4) { b[i] = 1; } else { b[i] = 2; } }
+}
+@no_abort @contract_v2 pub fn void diamond_single(mut []u8 b) requires b.len == 10 ensures forall(i in 0..4) b[i] == 1 {
+    for (u64 i = 0; i < 10; i += 1) { if (i < 4) { b[i] = 1; } }
+}
+@no_abort @contract_v2 pub fn void twenty_foralls(mut []u8 b) requires b.len == 20
+    ensures forall(i in 0..1) b[i] == 8 && forall(i in 1..2) b[i] == 8 && forall(i in 2..3) b[i] == 8 &&
+            forall(i in 3..4) b[i] == 8 && forall(i in 4..5) b[i] == 8 && forall(i in 5..6) b[i] == 8 &&
+            forall(i in 6..7) b[i] == 8 && forall(i in 7..8) b[i] == 8 && forall(i in 8..9) b[i] == 8 &&
+            forall(i in 9..10) b[i] == 8 && forall(i in 10..11) b[i] == 8 && forall(i in 11..12) b[i] == 8 &&
+            forall(i in 12..13) b[i] == 8 && forall(i in 13..14) b[i] == 8 && forall(i in 14..15) b[i] == 8 &&
+            forall(i in 15..16) b[i] == 8 && forall(i in 16..17) b[i] == 8 && forall(i in 17..18) b[i] == 8 &&
+            forall(i in 18..19) b[i] == 8 && forall(i in 19..20) b[i] == 8
+{ b.fill(8); }
+"""),
+        ("w11_induction", """
+enum IntList { Nil, Cons(i64, owner<IntList>) }
+spec fn math_int sum_to(math_int n) = n == 0 ? 0 : n + sum_to(n - 1);
+spec fn math_int len_second(math_int bias, IntList xs) = match xs { Nil => bias, Cons(h, rest) => 1 + len_second(bias, rest) };
+spec fn math_int sum10(math_int a1, math_int a2, math_int a3, math_int a4, math_int a5, math_int a6, math_int a7, math_int a8, math_int a9, math_int a10) = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10;
+@induction(n) proof fn void gauss_formula(math_int n) requires n >= 0 ensures 2 * sum_to(n) == n * (n + 1) {}
+@induction(n) proof fn void gauss_u64(u64 n) ensures sum_to(n) == n * (n + 1) / 2 {}
+@induction(xs) proof fn void len_second_ge_bias(math_int bias, IntList xs) ensures len_second(bias, xs) >= bias {}
+@induction(n) proof fn void ten_args_proof(u64 n) ensures sum10(n, 1, 2, 3, 4, 5, 6, 7, 8, 9) == n + 45 {}
+@induction(n) proof fn void let_and_128(u64 n) ensures (let b = 340282366920938463463374607431768211455; b > 0 && (n % 2 == 0 || n % 2 == 1)) {}
+"""),
+    ]
+    for name, src in pos_cases:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert rc.returncode == 0, (name, rc.returncode, rc.stdout, rc.stderr)
+
+    neg_cases = [
+        ("w9_neg_partial_fill", "@no_abort @contract_v2 pub fn void bad(mut [16]u8 d) ensures d[3] == 9 { d[4..8].fill(9); }\n"),
+        ("w9_neg_partial_copy", "@no_abort @contract_v2 pub fn void bad([]u8 s, mut [16]u8 d) requires s.len == 4 ensures d[8] == s[0] { d[4..8] = s; }\n"),
+        ("w9b_neg_vec_pop_empty", "@no_abort @contract_v2 pub fn i64 bad() { vec<i64> v = vec_new(); return vec_pop(v); }\n"),
+        ("w9b_neg_vec_push_nocap", "@no_abort @contract_v2 pub fn void bad() { vec<i64> v = vec_new(); vec_push(v, 1); }\n"),
+        ("w10_neg_res_ignore_err", """
+@no_abort @contract_v2 @ensures_ok(forall(i in 0..b.len) b[i] == 6)
+pub fn result<i32, i32> rfh(mut []u8 b) { b.fill(6); return ok(1); }
+@no_abort @contract_v2 pub fn i32 bad(mut []u8 b) requires b.len > 3 ensures b[2] == 6 {
+    match rfh(mut b) { err(_) => { return 0; } ok(_) => { return 1; } }
+}
+"""),
+        ("w10_neg_sub_slice_leak", """
+@no_abort @contract_v2 pub fn void hfill(mut []u8 b) ensures forall(i in 0..b.len) b[i] == 7 { b.fill(7); }
+@no_abort @contract_v2 pub fn void bad(mut [16]u8 a) ensures a[15] == 7 { auto s = mut a[0..8]; hfill(mut s); }
+"""),
+        ("w10_neg_odd_countdown", "@no_abort @contract_v2 pub fn void bad(mut []u8 b) requires b.len == 12 { for (u64 i = 9; i > 0; i -= 2) { b[i] = 3; } }\n"),
+        ("w10_neg_step2_odd_elem", "@no_abort @contract_v2 pub fn void bad(mut []u8 b) requires b.len == 10 ensures b[1] == 42 { for (u64 i = 0; i < 10; i += 2) { b[i] = 42; } }\n"),
+        ("w10_neg_diamond_wrong", "@no_abort @contract_v2 pub fn void bad(mut []u8 b) requires b.len == 10 ensures b[0] == 99 { for (u64 i = 0; i < 10; i += 1) { if (i < 4) { b[i] = 1; } else { b[i] = 2; } } }\n"),
+        ("w10_neg_lin_wrong", "@no_abort @contract_v2 pub fn void bad(mut []u64 b) requires b.len == 10 ensures b[3] == 8 { for (u64 i = 0; i < 10; i += 1) { b[i] = 2 * i + 1; } }\n"),
+        ("w11_neg_bad_gauss", "spec fn math_int sum_to(math_int n) = n == 0 ? 0 : n + sum_to(n - 1);\n@induction(n) proof fn void bad(math_int n) requires n >= 0 ensures sum_to(n) == n * n {}\n"),
+        ("w11_neg_missing_nonneg", "spec fn math_int sum_to(math_int n) = n == 0 ? 0 : n + sum_to(n - 1);\n@induction(n) proof fn void bad(math_int n) ensures 2 * sum_to(n) == n * (n + 1) {}\n"),
+        ("w11_neg_bad_nat_step", "spec fn math_int f(math_int n) = n == 0 ? 0 : 1 + f(n - 2);\n@induction(n) proof fn void bad(u64 n) ensures f(n) >= 0 {}\n"),
+        ("w11_neg_div_zero", "@induction(n) proof fn void bad(u64 n) ensures n / 0 == 0 {}\n"),
+    ]
+    for name, src in neg_cases:
+        rc = run_still(td, f"{name}.wky", src, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert rc.returncode != 0, f"{name} falsely verified:\n{rc.stdout}\n{rc.stderr}"
+        assert "unknown constant" not in rc.stderr and "select requires" not in rc.stderr, (name, rc.stderr)
+
+    # Verify Lean 4 export of struct + fixed array + mut param + spec fn typechecks under Lean 4 if installed.
+    lean_src = """
+struct Pair { i32 a; [4]u8 tag; }
+spec fn i32 add_one(i32 x) = x + 1;
+@boundary @contract_v2
+pub fn i32 bump_pair(mut Pair p, i32 d)
+    requires d >= 0 && d < 100 && p.a >= 0 && p.a < 100
+    ensures return == old(p.a) + d && p.a == old(p.a) + d && p.tag[0] == old(p.tag[0])
+{ p.a = p.a + d; return p.a; }
+"""
+    lp = td / "w11_lean.wky"
+    lo = td / "w11_Challenge.lean"
+    lp.write_text(lean_src)
+    rc = subprocess.run([STILL, "--emit-lean-challenge", str(lo), str(lp)], capture_output=True, text=True)
+    assert rc.returncode == 0, (rc.stdout, rc.stderr)
+    ltxt = lo.read_text()
+    assert "structure Pair where" in ltxt and "Vector (BitVec 8) 4" in ltxt and "(Int32 × Pair)" in ltxt, ltxt
+    import shutil
+    if shutil.which("lean"):
+        lr = subprocess.run(["lean", str(lo)], capture_output=True, text=True)
+        assert lr.returncode == 0, (lr.stdout, lr.stderr, ltxt)
+
+    # Verify LLVM IR trap/grow elision for proved vec push/pop & slice fill/copy.
+    ir_src = """
+@no_abort @contract_v2 pub fn i64 vec_pp_ir() ensures return == 42 {
+    vec<i64> v = vec_new();
+    if (!vec_try_reserve(v, 4)) { return 42; }
+    vec_push(v, 42);
+    return vec_pop(v);
+}
+@no_abort @contract_v2 pub fn void fill_ir(mut [16]u8 d) ensures d[4] == 9 { d[4..8].fill(9); }
+"""
+    ip = td / "w9b_ir.wky"
+    ill = td / "w9b_ir.ll"
+    ip.write_text(ir_src)
+    rc = subprocess.run([STILL, "--verify-contracts", "--no-vc-cache", "-c", "--emit-ir", str(ill), str(ip)],
+                        capture_output=True, text=True)
+    assert rc.returncode == 0, (rc.stdout, rc.stderr)
+    ir_txt = ill.read_text()
+    import re
+    m = re.search(r"define[^\n]*@__wky_proven_vec_pp_ir\b[^\n]*\{.*?\n\}", ir_txt, re.S) or \
+        re.search(r"define[^\n]*@vec_pp_ir\b[^\n]*\{.*?\n\}", ir_txt, re.S)
+    assert m is not None, ir_txt[:2000]
+    fn_pp = m.group(0)
+    assert "__wky_vec_grow" not in fn_pp and "__wky_trap" not in fn_pp and "abort" not in fn_pp, fn_pp
+
+    # Differential -O0 vs -O2 runtime check for Wave 9/9b/10 proved functions.
+    rt_src = """
+@no_abort @contract_v2 pub fn void helper_fill(mut []u8 b) ensures forall(i in 0..b.len) b[i] == 7 { b.fill(7); }
+@no_abort @contract_v2 pub fn void rev_copy([]u8 s, mut []u8 d) requires s.len == d.len && d.len > 0 && d.len < 64 ensures forall(i in 0..d.len) d[i] == s[(u64)d.len - 1 - i] {
+    u64 n = d.len;
+    for (u64 i = 0; i < n; i += 1) { d[i] = s[n - 1 - i]; }
+}
+@no_abort @contract_v2 pub fn void diamond(mut []u8 b) requires b.len == 10 ensures forall(i in 0..4) b[i] == 1 && forall(i in 4..10) b[i] == 2 {
+    for (u64 i = 0; i < 10; i += 1) { if (i < 4) { b[i] = 1; } else { b[i] = 2; } }
+}
+@no_abort @contract_v2 pub fn i32 vec_ops() {
+    vec<i32> v = vec_new();
+    if (!vec_try_reserve(v, 4)) { return 129; }
+    vec_push(v, 10); vec_push(v, 20); vec_push(v, 30);
+    v.drain(0..2);
+    v.insert(1, 99);
+    return v[0] + vec_pop(v);
+}
+pub fn i32 main() {
+    [8]u8 a = {1,2,3,4,5,6,7,8};
+    [8]u8 b = {0,0,0,0,0,0,0,0};
+    rev_copy(a[..], mut b[..]);
+    if (b[0] != 8 || b[7] != 1) { return 1; }
+    helper_fill(mut b[..]);
+    if (b[0] != 7 || b[7] != 7) { return 2; }
+    [10]u8 dm = {0,0,0,0,0,0,0,0,0,0};
+    diamond(mut dm[..]);
+    if (dm[0] != 1 || dm[3] != 1 || dm[4] != 2 || dm[9] != 2) { return 3; }
+    if (vec_ops() != 129) { return 4; }
+    return 0;
+}
+"""
+    rp = td / "w9_11_rt.wky"
+    rp.write_text(rt_src)
+    for opt in ("-O0", "-O2"):
+        ro = td / f"w9_11_{opt[1:]}"
+        rc = subprocess.run([STILL, "--verify-contracts", "--no-vc-cache", opt, "-o", str(ro), str(rp)],
+                            capture_output=True, text=True)
+        assert rc.returncode == 0, (opt, rc.stdout, rc.stderr)
+        rr = subprocess.run([str(ro)], capture_output=True, text=True)
+        assert rr.returncode == 0, (opt, rr.returncode, rr.stdout, rr.stderr)
+    print("  [ok] waves 9/9b/10/11 regressions (fill/copy, vec arrays+elision, callee forall, loops, induction, Lean 4 export)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -2431,6 +2645,7 @@ def main():
         test_wave6_bug_hunt(td)
         test_wave7_bug_hunt(td)
         test_wave8_result_outcomes_and_reverse_fill(td)
+        test_wave9_10_11_verification_gaps(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

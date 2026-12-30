@@ -1,5 +1,163 @@
 #include "concurrency_check_internal.h"
 
+/* Recognize a Vyukov bounded sequence-numbered slot-reservation retry back-edge:
+ *   seq = slot_seq.load(Acquire/SeqCst);   // slot_seq != cas_target
+ *   diff = seq -% pos;                     // (or seq -% (pos +% 1))
+ *   if (diff == 0) { CAS(ticket, ...); }
+ *   else if (diff < 0) { return full/empty; }
+ *   else { pos = ticket.load(); continue; }
+ * Returns 1 and writes `*seq_target_out` iff back-edge `b -> hdr` is strictly that reload path. */
+static int is_vyukov_seq_reload_edge(const MirFunc *fn, const unsigned char *in_loop,
+                                     uint32_t b, uint32_t hdr, uint32_t cas_target,
+                                     const uint32_t *loaded_from, uint32_t *seq_target_out) {
+    uint32_t lc = fn->local_count, bc = fn->block_count;
+    if (b >= bc || cas_target >= lc) return 0;
+    /* Require a ticket reload in `b` before jumping back to `hdr`. */
+    int reloads_ticket = 0;
+    for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
+        const MirInst *in = &fn->blocks[b].insts[ii];
+        if (in->op == MIR_OP_ATOMIC_LOAD && in->has_src_path &&
+            in->src_path.root_local == cas_target)
+            reloads_ticket = 1;
+    }
+    if (!reloads_ticket) return 0;
+    /* Trace predecessors of `b` inside `in_loop` (all must branch from a `diff` check
+     * where `diff = seq - pos` or `seq - (pos + 1)` with `seq` from an Acquire/SeqCst load
+     * on an atomic DISTINCT from `cas_target`). */
+    int saw_pred = 0;
+    for (uint32_t p = 0; p < bc; ++p) {
+        if (!in_loop[p]) continue;
+        const MirTerm *pt = &fn->blocks[p].term;
+        if (pt->kind != MIR_TERM_COND_BR) continue;
+        int is_then = (pt->target == b), is_else = (pt->else_target == b);
+        if (is_then == is_else) continue;
+        saw_pred = 1;
+        /* Locate comparison defining pt->cond_local. */
+        uint32_t cl = pt->cond_local;
+        const MirInst *cmp = NULL;
+        for (uint32_t ii = fn->blocks[p].inst_count; ii > 0; --ii) {
+            if (fn->blocks[p].insts[ii - 1].dst_local == cl) {
+                cmp = &fn->blocks[p].insts[ii - 1];
+                break;
+            }
+        }
+        if (!cmp || cmp->op != MIR_OP_CMP || !cmp->has_src_path || !cmp->has_src2_path) return 0;
+        /* Expect either `(diff >> 63) != 0` / `(diff >> 63) == 0` (else branch = diff >= 0)
+         * or signed `diff < 0` / `diff > 0` / `diff >= 0`. */
+        uint32_t diff_l = MIR_NO_LOCAL;
+        int valid_dir = 0;
+        if (cmp->sub_op == MIR_CMP_GT && is_then) { diff_l = cmp->src_path.root_local; valid_dir = 1; }
+        else if (cmp->sub_op == MIR_CMP_LT && is_else) { diff_l = cmp->src_path.root_local; valid_dir = 1; }
+        else if (cmp->sub_op == MIR_CMP_NE && is_else) {
+            uint32_t lhs_l = cmp->src_path.root_local;
+            for (uint32_t bb2 = 0; bb2 < bc && diff_l == MIR_NO_LOCAL; ++bb2) {
+                if (!in_loop[bb2]) continue;
+                for (uint32_t jj = 0; jj < fn->blocks[bb2].inst_count; ++jj) {
+                    const MirInst *sh = &fn->blocks[bb2].insts[jj];
+                    if (sh->dst_local == lhs_l &&
+                        (sh->op == MIR_OP_WRAP_BINOP || sh->op == MIR_OP_CHECKED_BINOP) &&
+                        sh->sub_op == MIR_BIN_SHR && sh->has_src_path) {
+                        diff_l = sh->src_path.root_local;
+                        valid_dir = 1;
+                    }
+                }
+            }
+        } else if (cmp->sub_op == MIR_CMP_EQ && is_then) {
+            uint32_t lhs_l = cmp->src_path.root_local;
+            for (uint32_t bb2 = 0; bb2 < bc && diff_l == MIR_NO_LOCAL; ++bb2) {
+                if (!in_loop[bb2]) continue;
+                for (uint32_t jj = 0; jj < fn->blocks[bb2].inst_count; ++jj) {
+                    const MirInst *sh = &fn->blocks[bb2].insts[jj];
+                    if (sh->dst_local == lhs_l &&
+                        (sh->op == MIR_OP_WRAP_BINOP || sh->op == MIR_OP_CHECKED_BINOP) &&
+                        sh->sub_op == MIR_BIN_SHR && sh->has_src_path) {
+                        diff_l = sh->src_path.root_local;
+                        valid_dir = 1;
+                    }
+                }
+            }
+        }
+        if (!valid_dir || diff_l >= lc) return 0;
+        /* Verify diff_l = seq - pos (or seq - (pos + 1)), with seq from Acquire/SeqCst load != cas_target. */
+        int found_diff = 0;
+        for (uint32_t bb2 = 0; bb2 < bc && !found_diff; ++bb2) {
+            if (!in_loop[bb2]) continue;
+            for (uint32_t jj = 0; jj < fn->blocks[bb2].inst_count; ++jj) {
+                const MirInst *di = &fn->blocks[bb2].insts[jj];
+                if (di->dst_local != diff_l ||
+                    (di->op != MIR_OP_WRAP_BINOP && di->op != MIR_OP_CHECKED_BINOP) ||
+                    di->sub_op != MIR_BIN_SUB || !di->has_src_path || !di->has_src2_path)
+                    continue;
+                uint32_t sq = di->src_path.root_local;
+                uint32_t pr = di->src2_path.root_local;
+                if (sq >= lc || pr >= lc) continue;
+                uint32_t sq_src = loaded_from[sq];
+                if (sq_src == MIR_NO_LOCAL || sq_src == cas_target) continue;
+                /* Confirm `sq` was loaded with Acquire or SeqCst ordering. */
+                int sq_ordered = 0;
+                for (uint32_t bb3 = 0; bb3 < bc; ++bb3) {
+                    if (!in_loop[bb3]) continue;
+                    for (uint32_t kk = 0; kk < fn->blocks[bb3].inst_count; ++kk) {
+                        const MirInst *li = &fn->blocks[bb3].insts[kk];
+                        if (li->op == MIR_OP_ATOMIC_LOAD && li->dst_local == sq &&
+                            (li->mem_order == WKY_ORD_ACQUIRE || li->mem_order == WKY_ORD_SEQ_CST))
+                            sq_ordered = 1;
+                    }
+                }
+                if (!sq_ordered) continue;
+                /* Confirm `pr` derives from `cas_target` (directly or `pos + 1`). */
+                int pr_ok = (loaded_from[pr] == cas_target);
+                if (!pr_ok) {
+                    for (uint32_t bb3 = 0; bb3 < bc && !pr_ok; ++bb3) {
+                        for (uint32_t kk = 0; kk < fn->blocks[bb3].inst_count; ++kk) {
+                            const MirInst *ad = &fn->blocks[bb3].insts[kk];
+                            if (ad->dst_local == pr &&
+                                (ad->op == MIR_OP_WRAP_BINOP || ad->op == MIR_OP_CHECKED_BINOP) &&
+                                ad->sub_op == MIR_BIN_ADD && ad->has_src_path &&
+                                ad->src_path.root_local < lc &&
+                                loaded_from[ad->src_path.root_local] == cas_target)
+                                pr_ok = 1;
+                        }
+                    }
+                }
+                if (pr_ok) {
+                    found_diff = 1;
+                    if (seq_target_out) *seq_target_out = sq_src;
+                    break;
+                }
+            }
+        }
+        if (!found_diff) return 0;
+    }
+    (void)hdr;
+    return saw_pred;
+}
+
+static int is_vyukov_seq_publish_store(const MirFunc *fn, const MirInst *in,
+                                       uint32_t vyukov_seq_target, uint32_t cas_target,
+                                       const uint32_t *loaded_from) {
+    if (vyukov_seq_target == MIR_NO_LOCAL || !in || in->op != MIR_OP_ATOMIC_STORE) return 0;
+    if (!in->has_dst_path || in->dst_path.root_local != vyukov_seq_target ||
+        vyukov_seq_target == cas_target)
+        return 0;
+    if (in->mem_order != WKY_ORD_RELEASE && in->mem_order != WKY_ORD_SEQ_CST) return 0;
+    if (!in->has_src_path || in->src_path.root_local >= fn->local_count) return 0;
+    uint32_t vl = in->src_path.root_local;
+    /* Must publish `pos + k` (never a constant 0/1 spinlock unlock). */
+    for (uint32_t b = 0; b < fn->block_count; ++b) {
+        for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
+            const MirInst *d = &fn->blocks[b].insts[ii];
+            if (d->dst_local == vl &&
+                (d->op == MIR_OP_WRAP_BINOP || d->op == MIR_OP_CHECKED_BINOP) &&
+                d->sub_op == MIR_BIN_ADD && d->has_src_path &&
+                d->src_path.root_local < fn->local_count &&
+                loaded_from[d->src_path.root_local] == cas_target)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                                             const MirFunc *fn, int prog_kind, int require_lin,
                                             FnLockSummary *summaries, uint32_t sum_n,
@@ -378,6 +536,9 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
     memset(hdr_done, 0, bc);
     unsigned char *in_loop = arena_alloc(arena, bc);
     unsigned char *tmp_loop = arena_alloc(arena, bc);
+    uint32_t vyukov_seq_target = MIR_NO_LOCAL;
+    uint32_t vyukov_cas_target = MIR_NO_LOCAL;
+    uint32_t *vyukov_loaded_from = NULL;
     for (uint32_t e = 0; e < be_cnt; ++e) {
         uint32_t hdr = be_dst[e];
         if (hdr_done[hdr]) continue;
@@ -589,6 +750,13 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                     if (!in_loop[v]) continue;
                     if (v == hdr) {
                         if (!cd) {
+                            uint32_t seq_tgt = MIR_NO_LOCAL;
+                            if (is_vyukov_seq_reload_edge(fn, in_loop, b, hdr, cas_target, loaded_from, &seq_tgt)) {
+                                vyukov_seq_target = seq_tgt;
+                                vyukov_cas_target = cas_target;
+                                vyukov_loaded_from = loaded_from;
+                                continue;
+                            }
                             snprintf(err_buf, err_cap,
                                      "concurrency: @progress(lock_free) '%s' has a loop back-edge skipping the CAS (pre-CAS spin/bit-wait rejected)",
                                      fn->name);
@@ -758,6 +926,10 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                 const MirInst *in = &fn->blocks[b].insts[ii];
                 if (in->op == MIR_OP_ATOMIC_STORE && in->has_dst_path &&
                     in->dst_path.root_local < fn->local_count) {
+                    if (vyukov_loaded_from &&
+                        is_vyukov_seq_publish_store(fn, in, vyukov_seq_target, vyukov_cas_target, vyukov_loaded_from)) {
+                        continue;
+                    }
                     if (mp[in->dst_path.root_local]) {
                         snprintf(err_buf, err_cap,
                                  "concurrency: @progress(lock_free) '%s' (line %u) performs atomic_store on shared mut parameter `%s` (lost-update race / unlocked write rejected)",

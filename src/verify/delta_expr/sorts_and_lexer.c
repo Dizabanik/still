@@ -80,6 +80,11 @@ void dx_emit_sort(FILE *f, DxSort s) {
         fputs("Bool", f);
     } else if (s.kind == DX_SORT_INT) {
         fputs("Int", f);
+    } else if (s.kind == DX_SORT_FLOAT) {
+        const DxFloatTheoryOps *ft = dx_get_float_theory();
+        if (ft && ft->emit_sort && ft->emit_sort(f, s.width ? s.width : 64u))
+            return;
+        fprintf(f, "(_ BitVec %u)", s.width ? s.width : 64u);
     } else {
         fprintf(f, "(_ BitVec %u)", s.width ? s.width : 64u);
     }
@@ -371,8 +376,8 @@ static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
                                    uint32_t bb, DxNode **env,
                                    const unsigned char *visited) {
     if (dp->failed) return NULL;
-    if (dp->nodes > 4096u) {
-        dx_fail(dp, "spec fn expansion exceeded 4096-node limit; simplify or use a proof fn lemma");
+    if (dp->nodes > 65536u) {
+        dx_fail(dp, "spec fn expansion exceeded 65536-node limit; simplify or use a proof fn lemma");
         return NULL;
     }
     if (bb >= callee->block_count) {
@@ -412,14 +417,16 @@ static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
                 c->sort = ds;
                 env[in->dst_local] = c;
             } else {
-                if (in->has_int_imm_hi) {
-                    dx_fail(dp, "spec fn 128-bit constant unsupported in unfolding");
-                    return NULL;
-                }
                 DxNode *c = dx_new(dp, DX_INT);
                 uint64_t v = (uint64_t)in->int_imm;
-                if (ds.kind == DX_SORT_BV && ds.width < 64u) v &= dx_mask_width(ds.width);
-                c->uval = v;
+                if (in->has_int_imm_hi) {
+                    c->uval = v;
+                    c->uval_hi = in->int_imm_hi;
+                    c->has_uval_hi = 1;
+                } else {
+                    if (ds.kind == DX_SORT_BV && ds.width < 64u) v &= dx_mask_width(ds.width);
+                    c->uval = v;
+                }
                 c->sort = ds;
                 env[in->dst_local] = c;
             }
@@ -979,5 +986,15 @@ DxNode *dx_expand_spec_call(DxParser *dp, const MirFunc *callee,
         return guard_ite;
     }
     return res;
+}
+
+static const DxFloatTheoryOps *g_dx_float_theory = NULL;
+
+void dx_register_float_theory(const DxFloatTheoryOps *ops) {
+    g_dx_float_theory = ops;
+}
+
+const DxFloatTheoryOps *dx_get_float_theory(void) {
+    return g_dx_float_theory;
 }
 

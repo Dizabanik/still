@@ -93,7 +93,7 @@ pure fn void bad(mut []i32 s) {
         reject("slice_rollback", """
 @boundary @strong_fault_rollback
 pub fn i32 fail(mut []i32 s) { s.fill(7); return err(1); }
-""", b"does not model rollback", "--verify-contracts", "--no-vc-cache")
+""", b"@strong_fault_rollback violated", "--verify-contracts", "--no-vc-cache")
         for edit in ("for (i in 0..2) { a.fill(9); }",
                      "{ mut []i32 s = mut a[..]; s[0] = 9; }",
                      "{ mut stride<i32> s = mut a[.. step 2]; s[0] = 9; }"):

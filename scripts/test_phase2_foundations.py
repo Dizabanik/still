@@ -215,18 +215,30 @@ pub fn u32 outcome_fn(u32 x) { return 1; }
         assert rs.returncode == 0 and "warning" not in rs.stderr.lower(), (rs.stdout, rs.stderr)
         assert "sorryAx" not in rs.stdout and "ofReduceBool" not in rs.stdout, rs.stdout
 
-    # Unsupported return type (struct) must still fail closed in lean_export.c
-    lean_bad = td / "BadChallenge.lean"
-    lean_bad_src = """
+    # Struct return types now export cleanly with `deriving Inhabited, DecidableEq` and typecheck in Lean 4.
+    lean_st = td / "StructChallenge.lean"
+    lean_st_src = """
 struct S { u32 x; }
 @boundary
 @ensures_ok(ret.x >= 0)
-pub fn S bad_struct_fn() { return S { x: 1 }; }
+pub fn S ok_struct_fn() { return S { x: 1 }; }
 """
-    r_lb = run_still(td, "lean_bad_struct.wky", lean_bad_src, ["--emit-lean-challenge", str(lean_bad)])
+    r_ls = run_still(td, "lean_ok_struct.wky", lean_st_src, ["--emit-lean-challenge", str(lean_st)])
+    assert r_ls.returncode == 0 and "structure S where" in lean_st.read_text(), (r_ls.stdout, r_ls.stderr)
+    if lean_bin:
+        rl = subprocess.run([lean_bin, str(lean_st)], capture_output=True, text=True)
+        assert rl.returncode == 0, (rl.stdout, rl.stderr)
+
+    # Unsupported return type (vec / slice) must still fail closed in lean_export.c.
+    lean_bad = td / "BadChallenge.lean"
+    lean_bad_src = """
+@boundary @effects(alloc)
+pub fn vec<u8> bad_vec_fn() { vec<u8> v = vec_new(); return v; }
+"""
+    r_lb = run_still(td, "lean_bad_vec.wky", lean_bad_src, ["--emit-lean-challenge", str(lean_bad)])
     assert r_lb.returncode != 0 and "unsupported" in r_lb.stderr, (r_lb.stdout, r_lb.stderr)
 
-    print("  [ok] outcome call-site @ensures_ok propagation + faulting non-propagation + Lean 4.37 Except outcome export")
+    print("  [ok] outcome call-site @ensures_ok propagation + faulting non-propagation + Lean 4.37 Except/struct export")
 
 
 def test_math_int_and_phase2_exit_examples(td: Path):
