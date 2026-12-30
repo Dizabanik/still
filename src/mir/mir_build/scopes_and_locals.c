@@ -156,7 +156,12 @@ MirType *lower_type_bm(BuildMod *bm, const Type *t, uint32_t line, const char *f
             break;
         }
         MirStruct *s = t->name ? mir_find_struct(m, t->name) : NULL;
-        res = mir_type_struct(m, t->name ? t->name : "anon", s ? s->is_view : 0);
+        if (!s && t->name && mir_find_enum(m, t->name)) {
+            res = mir_type_prim(m, MIR_TY_ENUM);
+            res->name = arena_strdup(m->arena, t->name);
+        } else {
+            res = mir_type_struct(m, t->name ? t->name : "anon", s ? s->is_view : 0);
+        }
         break;
     }
     case TYPE_ALIAS: {

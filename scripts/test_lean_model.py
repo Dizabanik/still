@@ -394,6 +394,205 @@ end Whisky.Model.Proofs
         ])
         assert r4.returncode == 0 and "(checked)" in r4.stdout, f"{r4.stdout}\n{r4.stderr}"
 
+        # 4. Waves 20-24: nested projections, mutual struct/enum datatypes,
+        #    generic polymorphic enums, dynamic range vec edits, fuel-free
+        #    @decreases recursion/loops (termination_by), defunctionalized
+        #    box_lambda (read, mut, named fn, struct field), and differential
+        #    native-vs-Lean runtime agreement.
+        w24_src = td / "w24_model.wky"
+        w24_body = """
+struct Inner { i32 x; i32 y; }
+struct Outer { [2]Inner items; }
+
+pub fn i32 bump_nested(mut Outer o, u64 i, i32 d) {
+    o.items[i].x = o.items[i].x +% d;
+    return o.items[i].x;
+}
+
+struct MutA { owner<MutB> b; i32 v; }
+enum MutB { Leaf(i32), Node(MutA) }
+
+pub fn i32 get_mutual(take MutB b) {
+    match move(b) {
+        Leaf(x) => { return x; },
+        Node(a) => { return a.v; },
+    }
+}
+
+enum BoxedList<T> { Empty, Cons(T, owner<BoxedList<T>>) }
+
+pub fn i32 head_or_zero(take BoxedList<i32> xs) {
+    match move(xs) {
+        Empty => { return 0; },
+        Cons(h, _t) => { return h; },
+    }
+}
+
+pub fn i64 dyn_drain_demo(i64 lo, i64 hi) {
+    vec<i64> v = {};
+    vec_push(v, 10);
+    vec_push(v, 20);
+    vec_push(v, 30);
+    vec_push(v, 40);
+    auto r = lo..hi;
+    v.drain(r);
+    return vec_len(v);
+}
+
+@total
+@decreases(n)
+pub fn u64 fact_total(u64 n) {
+    if (n == 0) { return 1; }
+    return n *% fact_total(n -% 1);
+}
+
+@total
+@decreases(hi - lo)
+pub fn u64 range_sum(u64 lo, u64 hi) {
+    if (lo >= hi) { return 0; }
+    return lo +% range_sum(lo +% 1, hi);
+}
+
+pub fn u64 loop_dec_sum(u64 n) {
+    u64 i = 0;
+    u64 acc = 0;
+    while (i < n)
+        @decreases(n - i)
+    {
+        acc = acc +% i;
+        i = i +% 1;
+    }
+    return acc;
+}
+
+fn i32 add_one(i32 x) { return x +% 1; }
+
+pub fn i32 apply_box(box_lambda<i32(i32)> f, i32 x) {
+    return f(x);
+}
+
+pub fn i32 use_boxes(i32 k, i32 x) {
+    box_lambda<i32(i32)> f1 = [k](i32 v) -> i32 { return v +% k; };
+    box_lambda<i32(i32)> f2 = add_one;
+    return apply_box(take f1, x) +% apply_box(take f2, x);
+}
+
+pub fn i32 use_mut_box(i32 start) {
+    box_lambda<i32()> mut ctr = [n = start]() mutable -> i32 {
+        n = n +% 1;
+        return n;
+    };
+    i32 a = ctr();
+    i32 b = ctr();
+    return a +% b;
+}
+
+struct FnHolder {
+    box_lambda<i32(i32)> f;
+}
+
+pub fn i32 use_holder(i32 k, i32 x) {
+    FnHolder h = FnHolder { f: [k](i32 v) -> i32 { return v *% k; } };
+    return h.f(x);
+}
+"""
+        w24_src.write_text(w24_body)
+        w24_mdl = td / "W24Model.lean"
+        w24_prf = td / "W24Proof.lean"
+        w24_prf.write_text(
+            """
+namespace Whisky.Model.W24Proofs
+open Whisky.Model
+
+theorem t_fact : fact_total 5 = .ok 120 := by
+  repeat (rw [fact_total]; simp)
+  rfl
+
+theorem t_rsum : range_sum 1 5 = .ok 10 := by
+  repeat (rw [range_sum]; simp)
+  rfl
+
+theorem t_lsum : loop_dec_sum 5 = .ok 10 := by
+  unfold loop_dec_sum
+  repeat (rw [loop_dec_sum_loop_1]; simp)
+
+theorem t_boxes : use_boxes 10 3 = .ok 17 := by rfl
+theorem t_mbox : use_mut_box 10 = .ok 23 := by rfl
+theorem t_holder : use_holder 4 7 = .ok 28 := by rfl
+theorem t_ddrain : dyn_drain_demo 1 3 = .ok 2 := by rfl
+theorem t_ddrain_oob : dyn_drain_demo 3 1 = .ok 4 ∨ dyn_drain_demo 3 1 = .error .outOfBounds := by
+  right; rfl
+theorem t_mutual : get_mutual (.Node (.mk (.Leaf 1) 42)) = .ok 42 := by rfl
+theorem t_generic : head_or_zero (.Cons 9 .Empty) = .ok 9 := by rfl
+theorem t_nested :
+    bump_nested (.mk #v[.mk 1 2, .mk 10 20]) 1 5 = .ok (15, .mk #v[.mk 1 2, .mk 15 20]) := by rfl
+
+end Whisky.Model.W24Proofs
+"""
+        )
+        rw24 = run([
+            still, "--check",
+            "--emit-lean-model", str(w24_mdl),
+            "--verify-lean-model", str(w24_prf),
+            "--lean-model-cache", str(cache_dir),
+            str(w24_src),
+        ])
+        assert rw24.returncode == 0, f"w24 verify-lean-model failed:\n{rw24.stderr}\n{rw24.stdout}"
+        w24_txt = w24_mdl.read_text()
+        assert "inductive BoxedList (T : Type)" in w24_txt, w24_txt
+        assert "inductive MutA" in w24_txt and "inductive MutB" in w24_txt, w24_txt
+        assert "inductive WBoxFn_0" in w24_txt and "def wky_box_call_0" in w24_txt, w24_txt
+        assert "def fact_total (n : BitVec 64)" in w24_txt, w24_txt
+        assert "def range_sum (lo : BitVec 64) (hi : BitVec 64)" in w24_txt, w24_txt
+        assert "def loop_dec_sum_loop_1 (v0 : BitVec 64)" in w24_txt, w24_txt
+        assert "def use_boxes (k : Int32) (x : Int32)" in w24_txt, w24_txt
+        assert "def use_mut_box (start : Int32)" in w24_txt, w24_txt
+
+        # Differential check: native Whisky -O2 output matches Lean 4 theorems.
+        w24_drv = td / "w24_diff.wky"
+        w24_drv.write_text(w24_body + """
+pub fn i32 main() {
+    Outer o = Outer { items: { Inner { x: 1, y: 2 }, Inner { x: 10, y: 20 } } };
+    i32 nst = bump_nested(mut o, 1, 5);
+    owner<MutB> leaf = own(1);
+    leaf[0] = MutB.Leaf(1);
+    MutB mb = MutB.Node(MutA { b: leaf, v: 42 });
+    owner<BoxedList<i32>> emp = own(1);
+    emp[0] = BoxedList<i32>.Empty;
+    BoxedList<i32> bl = BoxedList<i32>.Cons(9, emp);
+    println("fact={fact_total(5)}");
+    println("rsum={range_sum(1, 5)}");
+    println("lsum={loop_dec_sum(5)}");
+    println("boxes={use_boxes(10, 3)}");
+    println("mbox={use_mut_box(10)}");
+    println("holder={use_holder(4, 7)}");
+    println("ddrain={dyn_drain_demo(1, 3)}");
+    println("nested={nst}");
+    println("mutual={get_mutual(take mb)}");
+    println("generic={head_or_zero(take bl)}");
+    return 0;
+}
+""")
+        w24_exe = td / "w24_diff.out"
+        rb = run([still, "-O2", "-o", str(w24_exe), str(w24_drv)])
+        assert rb.returncode == 0, f"w24 native build failed:\n{rb.stderr}\n{rb.stdout}"
+        rr = run([str(w24_exe)])
+        assert rr.returncode == 0, f"w24 native run failed:\n{rr.stderr}\n{rr.stdout}"
+        expected_lines = [
+            "fact=120",
+            "rsum=10",
+            "lsum=10",
+            "boxes=17",
+            "mbox=23",
+            "holder=28",
+            "ddrain=2",
+            "nested=15",
+            "mutual=42",
+            "generic=9",
+        ]
+        got_lines = [ln.strip() for ln in rr.stdout.splitlines() if ln.strip()]
+        assert got_lines == expected_lines, f"differential mismatch:\ngot={got_lines}\nexp={expected_lines}"
+
     print("PASS: test_lean_model.py")
 
 
