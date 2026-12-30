@@ -2,36 +2,27 @@
 
 Whisky is a general-purpose systems programming language with
 **automatic verification by default**. Its compiler, Still, can find
-inputs that make ordinary code fail before you write a single test or
-contract. When you specify what a function should do, Still can
-mathematically prove at compile time that it satisfies its contract
-for every input the contract allows.
-
-The average of two prices always fits between them. So what could go
-wrong with this function?
-
-```wky
-pub fn u64 midpoint(u64 bid, u64 ask) {
-    return (bid + ask) / 2;
-}
-```
-
-Still finds and replays a [counterexample](docs/performance/quotes.md).
-With `bid = 1` and `ask = 18446744073709551615`, the answer fits in
-a `u64`, but the sum overflows before the division.
+an input that breaks ordinary code and replay the failure before
+you've written a single test or contract. Given a contract, Still can
+mathematically prove at compile time that the function satisfies it
+for every input it allows.
 
 An ordinary `wky build` asks Still to prove that functions terminate
 and that checked operations such as arithmetic and indexing cannot
-trap. The proof can even cross function boundaries. Still can infer
-what a private helper requires, prove it at each call and use that
-proof to remove a runtime check.
+trap. Still can infer what a private helper requires, prove it at
+every call and use that proof to remove a runtime check.
+
+Those guarantees can extend across releases. If a new version of a
+library quietly rules out inputs your application depends on, Whisky
+can [catch the change](#contracts-in-a-large-codebase) without access
+to your application's source.
 
 Whisky compiles to native code through LLVM. It was designed with
-low-latency systems and machine learning in mind. In a trading system,
-a single heap allocation deep in a quote handler's call path can be
-a compile-time error. In a neural network, a scalar function written
-in Whisky can supply both a tensor operation and its backward pass
-for [PyTorch](#native-pytorch-support).
+low-latency systems and machine learning in mind. A trading system can
+[prove an exact pricing rule](#the-midpoint-of-two-prices) and forbid
+heap allocation throughout the calculation. A [PyTorch model](#native-pytorch-support)
+can use a custom activation written as a scalar Whisky function.
+Still generates its backward pass.
 
 [Install Whisky](INSTALL.md) · [`wky` commands](docs/tools/wky.md) · [First program](docs/learn/first-program.md) ·
 [Manual](docs/README.md) · [Safety rules](docs/verification/rules.md) ·
@@ -132,6 +123,57 @@ supports strong induction, lexicographic induction over several
 arguments and proofs about mutually recursive definitions. Proof
 functions disappear from the executable.
 
+## The midpoint of two prices
+
+A market data feed quotes a bid of 100 ticks and an ask of 103.
+The midpoint, rounded down to a whole tick, is 101. An average
+always fits between its inputs. What could go wrong?
+
+```wky
+pub fn u64 midpoint(u64 bid, u64 ask) {
+    return (bid + ask) / 2;
+}
+```
+
+With no annotations at all, Still finds and replays a counterexample.
+For `bid = 1` and `ask = 18446744073709551615`, the sum is one more
+than a `u64` can hold. The division comes too late.
+
+What if we halve the spread before adding it to the bid?
+
+```wky
+@no_abort
+pub fn u64 midpoint(u64 bid, u64 ask) {
+    return bid + (ask - bid) / 2;
+}
+```
+
+This time `wky check quote.wky` points to the **subtraction**.
+On a crossed quote such as `bid = 103`, `ask = 100`, the spread is
+negative. We had ordered prices in mind, but the function accepts
+every pair of unsigned integers.
+
+The [quote handler](docs/performance/quotes.md) can decide what to do
+with crossed quotes. Once it has established that `bid <= ask`, we can
+use the original formula as the specification, with enough room for
+the sum.
+
+```wky
+@noalloc, no_abort, no_blocking, no_syscall
+pub fn u64 midpoint(u64 bid, u64 ask)
+    requires bid <= ask
+    ensures (u128)result == ((u128)bid + (u128)ask) / 2
+{
+    return bid + (ask - bid) / 2;
+}
+```
+
+Still proves that the 64-bit implementation agrees with the 128-bit
+calculation for **every ordered pair of prices**, including odd
+spreads and prices at the top of the range. The wider arithmetic
+appears only in the contract. Still also checks that every verified
+caller establishes `bid <= ask` before making the call.
+
 ## Memory and performance
 
 Still checks ownership and borrowing in ordinary builds. A parser can
@@ -159,35 +201,68 @@ The language also supports [SIMD vectors and masks](docs/performance/simd.md),
 
 ## Native PyTorch support
 
-Whisky has language support for tensor shapes, indexed equations and
-differentiable kernels. The optional LibTorch runtime lets a native
-Whisky executable train and run models without a Python interpreter.
+A scalar function in Whisky can become a differentiable PyTorch
+operation. Here `swish` sits between a learned projection and a linear
+layer. Still generates both the tensor operation and its backward
+pass for PyTorch autograd. The whole program trains and runs as a
+native executable through LibTorch, without a Python interpreter.
 
 ```wky
 import torch;
+import torch.nn as nn;
+import torch.nn.functional as F;
+import torch.optim as optim;
 
 @kernel
 fn f32 swish(f32 x) {
     return x * sigmoid(x);
 }
 
-pub fn tensor[B, 2] project(tensor[B, 3] input, tensor[3, 2] weights) {
-    ein scores[b, c] = input[b, f] * weights[f, c];
-    return swish(scores);
+model Classifier {
+    param weights = torch.randn(3, 8);
+    output = nn.Linear(8, 2);
+
+    tensor[B, 2] forward(tensor[B, 3] input) {
+        ein hidden[b, h] = input[b, f] * weights[f, h];
+        return output(swish(hidden));
+    }
+}
+
+pub fn i32 main() {
+    torch.manual_seed(7);
+    auto net = Classifier();
+    auto opt = optim.AdamW(net, lr: 0.05);
+    auto x = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    auto y = torch.tensor([0, 1]);
+
+    for (step in 0..20) {
+        auto loss = opt.step { F.cross_entropy(net(x), y) };
+    }
+    infer (net) {
+        auto classes = net(x).argmax(dim: 1);
+        println("{classes[0].item()} {classes[1].item()}");
+    }
+    return 0;
 }
 ```
 
-Here the batch size can vary, while each sample has three input features
-and two output scores. Still checks dimensions it knows at compile time
-and emits checks for dynamic shapes. The scalar definition of `swish`
-also supplies the tensor operation and its backward pass for PyTorch
-autograd.
+Each row has three features. The `ein` equation sums over `f` to
+produce eight hidden values per row. Still can [follow the shapes
+through the model](docs/ml/reference.md#which-head-did-we-call) even
+when the batch size `B` is unknown. Changing the output layer to
+`nn.Linear(8, 4)` breaks the promise of two scores per row. Still
+catches that before the first training batch.
 
-Still can follow shapes through a [model's layers](docs/ml/reference.md#which-head-did-we-call).
-For example, an object detector might have one head that returns three
-class scores and another that returns four box coordinates. Both accept
-the same input. If a method promises three scores but calls the box
-head, Still can catch the mistake before the first training batch.
+```text
+return tensor shape mismatch at axis 1: expected 2, got 4
+```
+
+With the original layer, `wky run --contracts train.wky` prints
+`0 1`, the predicted classes for the two training rows. Each
+`opt.step` computes the loss, propagates gradients through `swish`
+and updates both the projection weights and the linear layer.
+The `infer` block switches the model to evaluation mode and suspends
+gradient recording for the prediction.
 
 [Models and kernels](docs/ml/reference.md) · [Training and checkpoints](docs/ml/training.md) ·
 [Exchanging data with Python](docs/ml/training.md#bring-in-a-dataset-from-python)
