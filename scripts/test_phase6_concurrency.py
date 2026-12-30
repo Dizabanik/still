@@ -20,7 +20,6 @@ Covers:
      - `freeze(...)` producing immutable `atomic_shared<T>` readable across OS threads
 """
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -478,13 +477,13 @@ int main(void) {
 }
 """)
 
-    cc = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else (shutil.which("clang") or "cc")
+    cc = "/usr/bin/clang" if sys.platform == "darwin" else "clang"
     for opt in ("-O0", "-O3"):
         ll = td / f"p6_{opt[1:]}.ll"
         obj = td / f"p6_{opt[1:]}.o"
         exe = td / f"p6_tsan_{opt[1:]}"
         run([STILL, "--sanitize-thread", opt, "--emit-mir-ir", str(ll), str(wf)], check=True)
-        run([cc, "-fsanitize=thread", "-Wno-override-module", opt, "-c", str(ll), "-o", str(obj)], check=True)
+        run([os.environ.get("WKY_IR_CLANG", "clang"), "-fsanitize=thread", "-Wno-override-module", opt, "-c", str(ll), "-o", str(obj)], check=True)
         run([
             cc, "-std=c11", "-fsanitize=thread", opt, "-g", "-pthread",
             f"-I{ROOT / 'src/runtime'}",

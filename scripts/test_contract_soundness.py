@@ -36,6 +36,9 @@ def build_env():
 
 
 ENV = build_env()
+# Only the explicit cache integrity and replay tests opt out of CI's cold mode.
+CACHE_ENV = ENV.copy()
+CACHE_ENV.pop("WKY_NO_VC_CACHE", None)
 HAS_STRICT_CERT = bool(shutil.which("cvc5", path=ENV["PATH"]) and shutil.which("ethos", path=ENV["PATH"]))
 
 
@@ -1066,7 +1069,7 @@ pub fn i32 main() { return 0; }
     lm_path = td / "legal_mut.wky"
     r_c1 = subprocess.run(
         [str(STILL), "--verify-contracts", f"--vc-cache-dir={cache_v}", "--vc-cache-stats", "--check", str(lm_path)],
-        capture_output=True, text=True, env=ENV,
+        capture_output=True, text=True, env=CACHE_ENV,
     )
     assert r_c1.returncode == 0 and "writes=" in r_c1.stdout, r_c1.stdout
     shards = list(cache_v.glob("*.wvc"))
@@ -1081,7 +1084,7 @@ pub fn i32 main() { return 0; }
     shards[0].write_text(payload_stale + f"mac={mac_stale}\n")
     r_c2 = subprocess.run(
         [str(STILL), "--verify-contracts", f"--vc-cache-dir={cache_v}", "--check", str(lm_path)],
-        capture_output=True, text=True, env=ENV,
+        capture_output=True, text=True, env=CACHE_ENV,
     )
     assert r_c2.returncode != 0 and "integrity FAILED" in r_c2.stderr, (r_c2.returncode, r_c2.stderr)
 
@@ -1235,13 +1238,13 @@ pub fn u32 down(u32 n) requires n < 2 decreases n {
     p_good = td / "rd_ok.wky"
     r_c1 = subprocess.run([str(STILL), "--verify-contracts", f"--vc-cache-dir={cdir}", "--vc-cache-stats",
                            "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_c1.o"), str(p_good)],
-                          capture_output=True, text=True, env=ENV)
+                          capture_output=True, text=True, env=CACHE_ENV)
     assert r_c1.returncode == 0 and "writes=" in r_c1.stdout, (r_c1.stdout, r_c1.stderr)
     shards = list(cdir.glob("*.wvc"))
     assert shards and "depth_proved=1\n" in shards[0].read_text(), shards
     r_c2 = subprocess.run([str(STILL), "--verify-contracts", f"--vc-cache-dir={cdir}", "--vc-cache-stats",
                            "-O0", "--asm-gate", "--emit-mir-obj", str(td / "rd_c2.o"), str(p_good)],
-                          capture_output=True, text=True, env=ENV)
+                          capture_output=True, text=True, env=CACHE_ENV)
     assert r_c2.returncode == 0 and "hits=1" in r_c2.stdout, (r_c2.stdout, r_c2.stderr)
 
     # Mutual recursion negative & positive

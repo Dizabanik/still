@@ -54,7 +54,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ inputs.release-tag || github.ref }}
-      - name: Install LLVM 21 and record the toolchain
+      - name: Verify source pins before building
+        run: python3 scripts/ci/verify_pins.py --strict --require-kama --require-abseil
+      - name: Install LLVM 21 and proof solvers
         run: |
           mkdir -p build-ci
           bash scripts/ci/setup_toolchain.sh | tee build-ci/toolchain.txt

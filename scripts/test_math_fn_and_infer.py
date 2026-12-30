@@ -23,7 +23,10 @@ ROOT = Path(__file__).resolve().parent.parent
 def run_still(still: str, td: Path, name: str, src: str, flags: list[str]) -> subprocess.CompletedProcess:
     p = td / name
     p.write_text(src)
-    return subprocess.run([still, *flags, str(p)], capture_output=True, text=True, timeout=120)
+    env = os.environ.copy()
+    if "--vc-cache-dir" in flags:  # Tests with their own temporary cache exercise reuse.
+        env.pop("WKY_NO_VC_CACHE", None)
+    return subprocess.run([still, *flags, str(p)], capture_output=True, text=True, timeout=120, env=env)
 
 
 def expect_rc(still: str, td: Path, name: str, src: str, flags: list[str], want_ok: bool,

@@ -43,12 +43,12 @@ def compile_and_run(td, name, src, opt="-O0", tsan=False, asan=False):
     f.write_text(src)
     obj = td / f"{name}.o"
     bin_p = td / name
+    cc = "/usr/bin/clang" if sys.platform == "darwin" else "clang"
     if tsan:
-        cc = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else "cc"
         ll = td / f"{name}.ll"
         r = run([STILL, "--sanitize-thread", opt, "--emit-mir-ir", str(ll), str(f)])
         assert r.returncode == 0, f"{name} compile failed ({opt}, tsan=True):\n{r.stdout}\n{r.stderr}"
-        cr = run([cc, "-fsanitize=thread", "-Wno-override-module", opt, "-c", str(ll), "-o", str(obj)])
+        cr = run([os.environ.get("WKY_IR_CLANG", "clang"), "-fsanitize=thread", "-Wno-override-module", opt, "-c", str(ll), "-o", str(obj)])
         assert cr.returncode == 0, f"{name} tsan obj failed:\n{cr.stdout}\n{cr.stderr}"
         conc_srcs = [
             str(REPO / "src" / "runtime" / "wky_concurrency.c"),
@@ -58,7 +58,6 @@ def compile_and_run(td, name, src, opt="-O0", tsan=False, asan=False):
             "-I" + str(REPO / "src" / "runtime"), "-o", str(bin_p)
         ]
     elif asan:
-        cc = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else "cc"
         r = run([STILL, opt, "--emit-mir-obj", str(obj), str(f)])
         assert r.returncode == 0, f"{name} compile failed ({opt}, asan=True):\n{r.stdout}\n{r.stderr}"
         conc_srcs = [
@@ -69,12 +68,11 @@ def compile_and_run(td, name, src, opt="-O0", tsan=False, asan=False):
             "-I" + str(REPO / "src" / "runtime"), "-lpthread", "-o", str(bin_p)
         ]
     else:
-        cc = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else "cc"
         r = run([STILL, opt, "--emit-mir-obj", str(obj), str(f)])
         assert r.returncode == 0, f"{name} compile failed ({opt}):\n{r.stdout}\n{r.stderr}"
         link_cmd = [
             cc, opt, str(obj),
-            str(REPO / "build-cmake" / "libwky_concurrency.a"),
+            str(Path(STILL).resolve().parent / "libwky_concurrency.a"),
             "-lpthread", "-o", str(bin_p),
         ]
     lr = run(link_cmd)

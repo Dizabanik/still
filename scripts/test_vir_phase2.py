@@ -139,7 +139,10 @@ pub fn u64 mul_hard(u64 a, u64 b) {
 }
 """
     r_to = run_still(td, "mul_hard.wky", hard_mul, ["--vir-check"], extra_env={"WKY_CVC5_TLIMIT_MS": "10"})
-    assert r_to.returncode != 0 and "unresolved (timeout)" in r_to.stderr, (r_to.stdout, r_to.stderr)
+    # On a loaded runner the precondition check may time out before the multiplication.
+    assert r_to.returncode != 0 and "[solver_limit]" in r_to.stderr and (
+        "unresolved (timeout)" in r_to.stderr or "cvc5 CPC timed out" in r_to.stderr
+    ), (r_to.stdout, r_to.stderr)
 
     # 3. Phase 2.2-2.4 M1 exit-gate workloads via live `still --vir-check` (cvc5 1.5.0 CPC + Ethos 0.3.0):
     # (a) Counted loop + nested loops + false post-loop after break

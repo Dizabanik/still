@@ -76,8 +76,10 @@ def expect_fail(still, td, name, src, extra_args=None, must_contain=None, must_n
             raise AssertionError(
                 f"[{name}] expected {needle!r} in output:\n{combined}"
             )
+    # The runner's temporary directory can itself contain "0x".
+    diagnostic = combined.replace(os.path.realpath(td), "").replace(str(td), "")
     for banned in (must_not_contain or []):
-        if banned in combined:
+        if banned in diagnostic:
             raise AssertionError(
                 f"[{name}] unexpected {banned!r} in output:\n{combined}"
             )

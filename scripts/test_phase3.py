@@ -655,8 +655,12 @@ end Whisky.Solution
         rq = run([
             STILL, "--qed-leaf", "--qed-challenge", str(ch1), "--qed-candidate", str(good_cand),
             "--qed-pins", str(pins), "--qed-axioms", str(ax_ok), "--qed-tier", "L0",
-        ], check=True)
-        assert "qed-leaf: PASS" in rq.stdout and "pins=1" in rq.stdout, rq.stdout
+        ], env=env, check=True)
+        # The challenge pins the source file plus the CPC tree when available.
+        expected_pins = 2 if "WKY_ETHOS_CPC_SIG" in env else 1
+        assert "qed-leaf: PASS" in rq.stdout and f"pins={expected_pins}," in rq.stdout, rq.stdout
+        if expected_pins == 2:
+            assert "cpc_tree=1ec032a5f706e5a1" in rq.stdout, rq.stdout
 
         # Tampered challenge, mismatched candidate, tampered/missing pin
         ch_bad = td / "ChallengeBad.lean"

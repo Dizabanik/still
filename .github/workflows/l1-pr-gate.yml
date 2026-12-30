@@ -21,33 +21,19 @@ jobs:
       - name: Checkout PR head (read-only perimeter)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          submodules: true
           persist-credentials: false
 
-      - name: Verify cryptographic pins & CODEOWNERS perimeter BEFORE build
-        run: python3 scripts/ci/verify_pins.py
+      - name: Verify source pins and CODEOWNERS before building
+        run: python3 scripts/ci/verify_pins.py --strict --require-kama --require-abseil
 
-      - name: Install LLVM 21, Z3, cvc5 1.5.0, Ethos 0.3.0, Lean 4.37.0, Carcara, con-leche & con-ron
+      - name: Install LLVM 21 and proof solvers
         run: |
-          mkdir -p build-l1 third_party
+          mkdir -p build-l1
           bash scripts/ci/setup_toolchain.sh | tee build-l1/toolchain.txt
-          sudo apt-get update && sudo apt-get install -y z3 unzip curl
-          curl -fsSL https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip -o /tmp/cvc5.zip
-          unzip -q /tmp/cvc5.zip -d third_party/cvc5-bin
-          curl -fsSL https://github.com/cvc5/ethos/releases/download/ethos-0.3.0/ethos-Linux-x86_64.zip -o /tmp/ethos.zip
-          mkdir -p third_party/ethos-bin && unzip -q /tmp/ethos.zip -d third_party/ethos-bin
-          chmod +x third_party/ethos-bin/ethos
-          git submodule update --init --depth 1 timbr third_party/cvc5
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
-          LEAN_PREFIX="$("$HOME/.elan/bin/lean" --print-prefix)"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          echo "$LEAN_PREFIX/bin" >> "$GITHUB_PATH"
-          echo "$(pwd)/third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin" >> "$GITHUB_PATH"
-          echo "$(pwd)/third_party/ethos-bin" >> "$GITHUB_PATH"
-          echo "WKY_ETHOS_CPC_SIG=$(pwd)/third_party/cvc5/proofs/eo/cpc/Cpc.eo" >> "$GITHUB_ENV"
 
-      - name: Re-verify pins with live Cpc.eo tree hash (--strict)
-        run: python3 scripts/ci/verify_pins.py --strict
+      - name: Build external proof checkers
+        run: bash scripts/ci/setup_checkers.sh l1
 
       - name: Build still compiler (0 warnings)
         env:

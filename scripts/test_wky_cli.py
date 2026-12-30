@@ -78,8 +78,11 @@ def main():
             assert r.returncode == 2, (bad, r)
         print("  [ok] incompatible safety flags rejected")
 
+        # Exercise cache creation and cleanup in these temporary projects even in cold CI.
+        cache_env = os.environ.copy()
+        cache_env.pop("WKY_NO_VC_CACHE", None)
         # 4. Real build & run + zero CWD pollution + clean stdout on `wky run`
-        r = run_cmd([wky, "build", str(sample)], cwd=td)
+        r = run_cmd([wky, "build", str(sample)], cwd=td, env=cache_env)
         assert r.returncode == 0, r.stderr + r.stdout
         assert (td / "safe").exists()
         # No stray output.o / output.bc / output.ll in CWD!
@@ -129,7 +132,7 @@ def main():
             "pub fn i32 main() { u64 v = val(); println(\"v={v}\"); return 0; }\n"
         )
         # Run with ZERO args from project root and from nested `src/` subdir!
-        r = run_cmd([wky, "run"], cwd=proj)
+        r = run_cmd([wky, "run"], cwd=proj, env=cache_env)
         assert r.returncode == 0 and r.stdout == "v=10\n", (r.stdout, r.stderr)
         r = run_cmd([wky, "run", "-v"], cwd=proj / "src")
         assert r.returncode == 0 and r.stdout == "v=10\n" and "up-to-date:" in r.stderr, (r.stdout, r.stderr)
@@ -347,7 +350,7 @@ def main():
 
         clproj = td / "clearproj"
         assert run_cmd([wky, "init", str(clproj)], cwd=td).returncode == 0
-        assert run_cmd([wky, "build"], cwd=clproj).returncode == 0
+        assert run_cmd([wky, "build"], cwd=clproj, env=cache_env).returncode == 0
         (clproj / "output.o").write_text("obj")
         (clproj / "output.bc").write_text("bc")
         (clproj / "output.ll").write_text("ll")

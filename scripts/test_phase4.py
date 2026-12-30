@@ -1216,7 +1216,7 @@ int main(void) {
 }
 ''')
         # Apple /usr/bin/clang avoids the macOS Homebrew LLVM 21 ASan hang.
-        cc = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else (shutil.which("clang") or "cc")
+        cc = "/usr/bin/clang" if sys.platform == "darwin" else "clang"
         srcs = [
             str(ROOT / "src/runtime/wky_floor.c"),
             str(ROOT / "src/runtime/wky_concurrency.c"),
@@ -1553,10 +1553,10 @@ int main(void) {
     return 0;
 }
 ''')
-        cc = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else (shutil.which("clang") or "cc")
+        cc = "/usr/bin/clang" if sys.platform == "darwin" else "clang"
         for opt in ("-O0", "-O3"):
             wky_obj = td / f"conc_live_{opt[1:]}.o"
-            run([cc, opt, "-fsanitize=thread", "-Wno-override-module", "-c", str(ll_path), "-o", str(wky_obj)], check=True)
+            run([os.environ.get("WKY_IR_CLANG", "clang"), opt, "-fsanitize=thread", "-Wno-override-module", "-c", str(ll_path), "-o", str(wky_obj)], check=True)
             nm_out = run(["nm", str(wky_obj)], check=True).stdout
             assert "tsan_atomic64_compare_exchange" in nm_out and "tsan_write8" in nm_out, (opt, nm_out)
             exe = td / f"conc_live_{opt[1:]}"

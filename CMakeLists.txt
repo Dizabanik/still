@@ -580,6 +580,10 @@ add_test(NAME branding COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_branding.py $<TARGET_FILE:still>)
 add_test(NAME atomics-and-lockfree COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_atomics_and_lockfree.py $<TARGET_FILE:still>)
+# Parse generated IR with the same LLVM version that emitted it. On macOS
+# we still link with Apple Clang to use the system sanitizer runtimes.
+set_tests_properties(phase4-concurrency phase6-concurrency atomics-and-lockfree
+    PROPERTIES ENVIRONMENT "WKY_IR_CLANG=${LLVM_BINDIR}/clang")
 add_test(NAME bmc-concurrent-queues COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/bmc_concurrent_queues.py)
 add_test(NAME weak-memory-litmus COMMAND ${Python3_EXECUTABLE}
@@ -599,6 +603,9 @@ add_test(NAME unit
 		--still $<TARGET_FILE:still> --strict
 		--json ${CMAKE_BINARY_DIR}/unit-results.json)
 set(STILL_UNIT_TEST_TIMEOUT 600 CACHE STRING "Regression suite timeout in seconds; increase for CPU emulation")
+# Neither the latency measurements nor the hundreds of short-lived native
+# programs in the unit runner should compete with other suites for CPU.
+set_tests_properties(latency-gate unit PROPERTIES RUN_SERIAL TRUE)
 set_tests_properties(unit PROPERTIES TIMEOUT ${STILL_UNIT_TEST_TIMEOUT})
 
 add_test(NAME harness

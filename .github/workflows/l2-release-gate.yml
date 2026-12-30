@@ -22,35 +22,19 @@ jobs:
       - name: Checkout (read-only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          submodules: true
           persist-credentials: false
 
-      - name: Install LLVM 21, cvc5 1.5.0, Ethos 0.3.0, Lean 4.37.0, and build x86-64 con-agua
-        run: |
-          mkdir -p build-l2 third_party
-          bash scripts/ci/setup_toolchain.sh | tee build-l2/toolchain.txt
-          sudo apt-get update && sudo apt-get install -y z3 unzip curl
-          curl -fsSL https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip -o /tmp/cvc5.zip
-          unzip -q /tmp/cvc5.zip -d third_party/cvc5-bin
-          curl -fsSL https://github.com/cvc5/ethos/releases/download/ethos-0.3.0/ethos-Linux-x86_64.zip -o /tmp/ethos.zip
-          mkdir -p third_party/ethos-bin && unzip -q /tmp/ethos.zip -d third_party/ethos-bin
-          chmod +x third_party/ethos-bin/ethos
-          git submodule update --init --depth 1 timbr third_party/cvc5 third_party/con-agua
-          # Use LLVM 21 clang explicitly (GITHUB_PATH updates apply only in subsequent steps; system clang-18 lacks C23 #embed).
-          /usr/lib/llvm-21/bin/clang -std=gnu23 -O2 -pthread -o third_party/con-agua/checker third_party/con-agua/main.c third_party/con-agua/checker.s
-          ln -sf "$(pwd)/third_party/con-agua/checker" third_party/con-agua/con-agua
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
-          LEAN_PREFIX="$("$HOME/.elan/bin/lean" --print-prefix)"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          echo "$LEAN_PREFIX/bin" >> "$GITHUB_PATH"
-          echo "$(pwd)/third_party/cvc5-bin/cvc5-Linux-x86_64-static/bin" >> "$GITHUB_PATH"
-          echo "$(pwd)/third_party/ethos-bin" >> "$GITHUB_PATH"
-          echo "$(pwd)/third_party/con-agua" >> "$GITHUB_PATH"
-          echo "WKY_ETHOS_CPC_SIG=$(pwd)/third_party/cvc5/proofs/eo/cpc/Cpc.eo" >> "$GITHUB_ENV"
-          echo "WKY_CON_AGUA_BIN=$(pwd)/third_party/con-agua/checker" >> "$GITHUB_ENV"
+      - name: Verify source pins and CODEOWNERS before building
+        run: python3 scripts/ci/verify_pins.py --strict --require-kama --require-abseil --require-con-agua
 
-      - name: Verify ALL cryptographic pins (--strict --require-con-agua)
-        run: python3 scripts/ci/verify_pins.py --strict --require-con-agua
+      - name: Install LLVM 21 and proof solvers
+        run: |
+          mkdir -p build-l2
+          bash scripts/ci/setup_toolchain.sh | tee build-l2/toolchain.txt
+
+      - name: Build external proof checkers
+        run: bash scripts/ci/setup_checkers.sh l2
 
       - name: Cold-start build & full DAG verification (--no-vc-cache)
         env:
@@ -67,7 +51,5 @@ jobs:
           WKY_NO_VC_CACHE: "1"
         run: |
           test -x "$WKY_CON_AGUA_BIN" || { echo "FATAL: con-agua binary missing at $WKY_CON_AGUA_BIN" >&2; exit 1; }
-          LEAN_BIN_DIR="$(lean --print-prefix)/bin"
-          export PATH="$LEAN_BIN_DIR:$PATH"
           python3 scripts/test_diagnostics.py build-l2/still | tee build-l2/l2-diagnostics.log
           grep -q "live L2 3-runtime con-agua --compare" build-l2/l2-diagnostics.log
