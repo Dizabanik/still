@@ -605,19 +605,22 @@ static void ensure_parent_dir(const char *dst) {
 void copy_helper_oleans_rec(const char *src_root, const char *rel,
                                    const char *dst_root,
                                    const char *excl1, const char *excl2) {
-    char cur_src[1024];
-    if (rel[0]) snprintf(cur_src, sizeof(cur_src), "%s/%s", src_root, rel);
-    else snprintf(cur_src, sizeof(cur_src), "%s", src_root);
+    char cur_src[PATH_MAX];
+    int cn = rel[0] ? snprintf(cur_src, sizeof(cur_src), "%s/%s", src_root, rel)
+                    : snprintf(cur_src, sizeof(cur_src), "%s", src_root);
+    if (cn < 0 || (size_t)cn >= sizeof(cur_src)) return;
     DIR *d = opendir(cur_src);
     if (!d) return;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
-        char child_rel[1024];
-        if (rel[0]) snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, ent->d_name);
-        else snprintf(child_rel, sizeof(child_rel), "%s", ent->d_name);
-        char child_src[1024];
-        snprintf(child_src, sizeof(child_src), "%s/%s", src_root, child_rel);
+        char child_rel[PATH_MAX];
+        int rn = rel[0] ? snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, ent->d_name)
+                        : snprintf(child_rel, sizeof(child_rel), "%s", ent->d_name);
+        if (rn < 0 || (size_t)rn >= sizeof(child_rel)) continue;
+        char child_src[PATH_MAX];
+        int sn = snprintf(child_src, sizeof(child_src), "%s/%s", src_root, child_rel);
+        if (sn < 0 || (size_t)sn >= sizeof(child_src)) continue;
         struct stat st;
         if (lstat(child_src, &st) != 0) continue;
         if (S_ISLNK(st.st_mode)) {
@@ -628,8 +631,9 @@ void copy_helper_oleans_rec(const char *src_root, const char *rel,
                 if (rel_is_prefix_dir(child_rel, excl1) || rel_is_prefix_dir(child_rel, excl2)) {
                     copy_helper_oleans_rec(src_root, child_rel, dst_root, excl1, excl2);
                 } else {
-                    char child_dst[1024];
-                    snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+                    char child_dst[PATH_MAX];
+                    int dn = snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+                    if (dn < 0 || (size_t)dn >= sizeof(child_dst)) continue;
                     struct stat dst_st;
                     if (lstat(child_dst, &dst_st) != 0) {
                         ensure_parent_dir(child_dst);
@@ -639,8 +643,9 @@ void copy_helper_oleans_rec(const char *src_root, const char *rel,
             } else if (S_ISREG(tst.st_mode) && is_olean_artifact(ent->d_name)) {
                 if (rel_is_excluded(child_rel, excl1) || rel_is_excluded(child_rel, excl2))
                     continue;
-                char child_dst[1024];
-                snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+                char child_dst[PATH_MAX];
+                int dn = snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+                if (dn < 0 || (size_t)dn >= sizeof(child_dst)) continue;
                 struct stat dst_st;
                 if (lstat(child_dst, &dst_st) != 0) {
                     ensure_parent_dir(child_dst);
@@ -652,8 +657,9 @@ void copy_helper_oleans_rec(const char *src_root, const char *rel,
         } else if (S_ISREG(st.st_mode) && is_olean_artifact(ent->d_name)) {
             if (rel_is_excluded(child_rel, excl1) || rel_is_excluded(child_rel, excl2))
                 continue; /* NEVER trust pre-built Challenge/Candidate .olean */
-            char child_dst[1024];
-            snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+            char child_dst[PATH_MAX];
+            int dn = snprintf(child_dst, sizeof(child_dst), "%s/%s", dst_root, child_rel);
+            if (dn < 0 || (size_t)dn >= sizeof(child_dst)) continue;
             struct stat dst_st;
             if (lstat(child_dst, &dst_st) != 0)
                 copy_file_ro(child_src, child_dst);

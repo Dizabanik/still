@@ -403,10 +403,19 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         ASTNode *body = n->data.tasks.body;
         ASTNode *stmts = (body && body->type == NODE_BLOCK) ? body->data.block.stmts : body;
         for (ASTNode *s = stmts; s; s = s->next) {
-            if (n->data.tasks.is_parallel && s->type == NODE_CALL) {
-                ASTNode go_wrap = { .type = NODE_GO, .line = s->line, .column = s->column };
-                go_wrap.data.go_stmt.call = s;
-                lower_stmt(ctx, &go_wrap);
+            if (n->data.tasks.is_parallel) {
+                if (s->type == NODE_CALL) {
+                    ASTNode go_wrap = { .type = NODE_GO, .line = s->line, .column = s->column };
+                    go_wrap.data.go_stmt.call = s;
+                    lower_stmt(ctx, &go_wrap);
+                } else if (s->type == NODE_GO) {
+                    lower_stmt(ctx, s);
+                } else {
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL,
+                                           resolve_src_line(s->line ? s->line : line), ctx->fn->name,
+                                           "statements inside `parallel { ... }` must be direct function calls or `go` calls (move assignments/setup outside or pass `mut` out-parameters)");
+                    break;
+                }
             } else {
                 lower_stmt(ctx, s);
             }

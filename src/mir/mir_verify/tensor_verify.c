@@ -138,24 +138,27 @@ static int check_matmul(const TensorShape *a, const TensorShape *b,
 }
 
 typedef struct {
-    char name[32];
+    char name[64];
     int64_t size;
 } EinAxisBind;
 
 typedef struct {
-    char subs[8][32];
+    char subs[8][64];
     int sub_count;
     int is_merged;
 } EinAxis;
 
-static int parse_ein_side(const char *spec, EinAxis axes[8], int *axis_count) {
+static int parse_ein_side(const char *spec, EinAxis axes[8], int *axis_count, char *err, size_t err_cap) {
     *axis_count = 0;
     if (!spec) return 0;
     const char *p = spec;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == ',') p++;
         if (!*p) break;
-        if (*axis_count >= 8) return 0;
+        if (*axis_count >= 8) {
+            if (err && err_cap) snprintf(err, err_cap, "ein specification exceeds 8 axes");
+            return 0;
+        }
         EinAxis *ax = &axes[*axis_count];
         memset(ax, 0, sizeof(*ax));
         if (*p == '(') {
@@ -167,7 +170,10 @@ static int parse_ein_side(const char *spec, EinAxis axes[8], int *axis_count) {
                 const char *ns = p;
                 while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
                 size_t nl = (size_t)(p - ns);
-                if (nl == 0 || nl >= 32 || ax->sub_count >= 8) return 0;
+                if (nl == 0 || nl >= 64 || ax->sub_count >= 8) {
+                    if (err && err_cap) snprintf(err, err_cap, "ein axis name invalid or exceeds 63 characters");
+                    return 0;
+                }
                 memcpy(ax->subs[ax->sub_count], ns, nl);
                 ax->subs[ax->sub_count][nl] = '\0';
                 ax->sub_count++;
@@ -177,7 +183,10 @@ static int parse_ein_side(const char *spec, EinAxis axes[8], int *axis_count) {
             const char *ns = p;
             while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
             size_t nl = (size_t)(p - ns);
-            if (nl == 0 || nl >= 32) return 0;
+            if (nl == 0 || nl >= 64) {
+                if (err && err_cap) snprintf(err, err_cap, "ein axis name invalid or exceeds 63 characters");
+                return 0;
+            }
             memcpy(ax->subs[0], ns, nl);
             ax->subs[0][nl] = '\0';
             ax->sub_count = 1;
@@ -199,24 +208,35 @@ static int verify_ein_call(const char *eq, const TensorShape *sa, const TensorSh
     if (!eq) return 1;
     const char *eqp = strchr(eq, '=');
     if (!eqp) return 1;
-    char lhs_s[256], r1_s[256], r2_s[256] = "";
+    char lhs_s[512], r1_s[512], r2_s[512] = "";
     size_t ll = (size_t)(eqp - eq);
-    if (ll >= sizeof(lhs_s)) return 1;
+    if (ll >= sizeof(lhs_s)) {
+        snprintf(msg, msg_cap, "ein left-hand side exceeds 511 characters");
+        return 0;
+    }
     memcpy(lhs_s, eq, ll); lhs_s[ll] = '\0';
     const char *rhs = eqp + 1;
     const char *star = is_binary ? strchr(rhs, '*') : NULL;
     if (star) {
         size_t l1 = (size_t)(star - rhs);
-        if (l1 >= sizeof(r1_s)) return 1;
+        if (l1 >= sizeof(r1_s) || strlen(star + 1) >= sizeof(r2_s)) {
+            snprintf(msg, msg_cap, "ein right-hand side exceeds 511 characters");
+            return 0;
+        }
         memcpy(r1_s, rhs, l1); r1_s[l1] = '\0';
-        snprintf(r2_s, sizeof(r2_s), "%s", star + 1);
+        memcpy(r2_s, star + 1, strlen(star + 1) + 1u);
     } else {
-        snprintf(r1_s, sizeof(r1_s), "%s", rhs);
+        if (strlen(rhs) >= sizeof(r1_s)) {
+            snprintf(msg, msg_cap, "ein right-hand side exceeds 511 characters");
+            return 0;
+        }
+        memcpy(r1_s, rhs, strlen(rhs) + 1u);
     }
     EinAxis la[8], ra1[8], ra2[8];
     int lc = 0, rc1 = 0, rc2 = 0;
-    if (!parse_ein_side(lhs_s, la, &lc) || !parse_ein_side(r1_s, ra1, &rc1)) return 1;
-    if (is_binary && !parse_ein_side(r2_s, ra2, &rc2)) return 1;
+    if (!parse_ein_side(lhs_s, la, &lc, msg, msg_cap) ||
+        !parse_ein_side(r1_s, ra1, &rc1, msg, msg_cap)) return 0;
+    if (is_binary && !parse_ein_side(r2_s, ra2, &rc2, msg, msg_cap)) return 0;
 
     if (sa && sa->valid && sa->rank != rc1) {
         snprintf(msg, msg_cap, "ein rank mismatch on first operand: spec has %d axes, tensor has %d",
@@ -236,12 +256,12 @@ static int verify_ein_call(const char *eq, const TensorShape *sa, const TensorSh
             int64_t dim = (sa && sa->valid) ? sa->dims[i] : -1;
             int idx = find_bind(binds, bc, ra1[i].subs[0]);
             if (idx < 0 && bc < 32) {
-                snprintf(binds[bc].name, sizeof(binds[bc].name), "%s", ra1[i].subs[0]);
+                memcpy(binds[bc].name, ra1[i].subs[0], sizeof(binds[bc].name));
                 binds[bc].size = dim;
                 bc++;
             } else if (idx >= 0) {
                 if (binds[idx].size >= 0 && dim >= 0 && binds[idx].size != dim) {
-                    snprintf(msg, msg_cap, "ein axis '%s' size mismatch: %lld vs %lld",
+                    snprintf(msg, msg_cap, "ein axis '%.63s' size mismatch: %lld vs %lld",
                              ra1[i].subs[0], (long long)binds[idx].size, (long long)dim);
                     return 0;
                 }
@@ -250,7 +270,7 @@ static int verify_ein_call(const char *eq, const TensorShape *sa, const TensorSh
         } else {
             for (int k = 0; k < ra1[i].sub_count; ++k) {
                 if (find_bind(binds, bc, ra1[i].subs[k]) < 0 && bc < 32) {
-                    snprintf(binds[bc].name, sizeof(binds[bc].name), "%s", ra1[i].subs[k]);
+                    memcpy(binds[bc].name, ra1[i].subs[k], sizeof(binds[bc].name));
                     binds[bc].size = -1;
                     bc++;
                 }
@@ -263,12 +283,12 @@ static int verify_ein_call(const char *eq, const TensorShape *sa, const TensorSh
                 int64_t dim = (sb && sb->valid) ? sb->dims[i] : -1;
                 int idx = find_bind(binds, bc, ra2[i].subs[0]);
                 if (idx < 0 && bc < 32) {
-                    snprintf(binds[bc].name, sizeof(binds[bc].name), "%s", ra2[i].subs[0]);
+                    memcpy(binds[bc].name, ra2[i].subs[0], sizeof(binds[bc].name));
                     binds[bc].size = dim;
                     bc++;
                 } else if (idx >= 0) {
                     if (binds[idx].size >= 0 && dim >= 0 && binds[idx].size != dim) {
-                        snprintf(msg, msg_cap, "ein axis '%s' size mismatch: %lld vs %lld",
+                        snprintf(msg, msg_cap, "ein axis '%.63s' size mismatch: %lld vs %lld",
                                  ra2[i].subs[0], (long long)binds[idx].size, (long long)dim);
                         return 0;
                     }
@@ -277,7 +297,7 @@ static int verify_ein_call(const char *eq, const TensorShape *sa, const TensorSh
             } else {
                 for (int k = 0; k < ra2[i].sub_count; ++k) {
                     if (find_bind(binds, bc, ra2[i].subs[k]) < 0 && bc < 32) {
-                        snprintf(binds[bc].name, sizeof(binds[bc].name), "%s", ra2[i].subs[k]);
+                        memcpy(binds[bc].name, ra2[i].subs[k], sizeof(binds[bc].name));
                         binds[bc].size = -1;
                         bc++;
                     }

@@ -134,9 +134,9 @@ static void emit(int level, int code, const char *filename,
 	char title[512];
 	vsnprintf(title, sizeof(title), fmt, ap);
 
-	char code_buf[8];
+	char code_buf[16];
 	const char *code_str = NULL;
-	if (code > 0) {
+	if (code > 0 && code < 100000) {
 		snprintf(code_buf, sizeof(code_buf), "%c%04d", level==TIMBR_WARN ? 'W' : 'E', code);
 		code_str = code_buf;
 	}

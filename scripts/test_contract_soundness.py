@@ -1743,6 +1743,88 @@ pub fn i32 main() { return 0; }
     print("  [ok] wave 3 regressions (vec/nested bounds @no_abort, Lean DX_ITE/mixed-width, 128-bit & saturating interp)")
 
 
+def test_wave4_bug_hunt(td: Path):
+    import shutil
+
+    # 1. `parallel { x = f(); }` must be rejected (never silently run sequentially and deadlock!)
+    r_par = run_still(td, "par_assign_bad.wky", """
+fn i32 a() { return 1; }
+fn i32 b() { return 2; }
+pub fn i32 main() {
+    i32 x = 0; i32 y = 0;
+    parallel { x = a(); y = b(); }
+    return x + y;
+}
+""", ["--check"])
+    assert r_par.returncode != 0 and "direct function calls" in r_par.stderr, (r_par.stdout, r_par.stderr)
+
+    # 2. `ein` supports 37-char distinct axis names and fails closed on mismatched dims / >=64-char names
+    a1 = "axis_name_padding_1234567890123_alpha"
+    a2 = "axis_name_padding_1234567890123_bravo"
+    r_ein_ok = run_still(td, "ein_37_ok.wky", f"""
+import torch;
+pub fn i32 main() {{
+    tensor[2, 3] x = torch.zeros(2, 3);
+    tensor[3, 4] y = torch.zeros(3, 4);
+    ein z[{a1}, {a2}] = x[{a1}, k] * y[k, {a2}];
+    return 0;
+}}
+""", ["--check"])
+    assert r_ein_ok.returncode == 0, (r_ein_ok.stdout, r_ein_ok.stderr)
+    r_ein_bad = run_still(td, "ein_37_bad.wky", f"""
+import torch;
+pub fn i32 main() {{
+    tensor[2, 3] x = torch.zeros(2, 3);
+    tensor[3, 4] y = torch.zeros(3, 4);
+    ein z[{a1}, {a2}] = x[{a1}, {a1}] * y[{a1}, {a2}];
+    return 0;
+}}
+""", ["--check"])
+    assert r_ein_bad.returncode != 0 and "size mismatch" in r_ein_bad.stderr, (r_ein_bad.stdout, r_ein_bad.stderr)
+    a_too_long = "axis_" + "x" * 65
+    r_ein_long = run_still(td, "ein_65_bad.wky", f"""
+import torch;
+pub fn i32 main() {{
+    tensor[2, 3] x = torch.zeros(2, 3);
+    tensor[3, 4] y = torch.zeros(3, 4);
+    ein z[{a_too_long}, j] = x[{a_too_long}, k] * y[k, j];
+    return 0;
+}}
+""", ["--check"])
+    assert r_ein_long.returncode != 0 and "exceeds 63" in r_ein_long.stderr, (r_ein_long.stdout, r_ein_long.stderr)
+
+    # 3. Very long (>560 char) function name failing @no_abort must not crash/underflow format_contract_error
+    long_fn = "f_" + "a" * 560
+    r_long = run_still(td, "long_fn_err.wky",
+                       f"@no_abort pub fn i32 {long_fn}(i32 x) {{ return x + 1; }}\n",
+                       ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r_long.returncode == 1 and "overflow" in r_long.stderr, (r_long.returncode, r_long.stderr[:240])
+
+    # 4. Lean 4.37 export: result<T, E> with ensures_ok/ensures_err, bool ops, nested ternary
+    lean_bin = shutil.which("lean")
+    l_more = td / "LeanMore.lean"
+    r_lm = run_still(td, "lean_more.wky", """
+@boundary @requires(a < 10 && b < 10) @ensures_ok(return == a + b) @ensures_err(return == 1 || return == 2)
+pub fn result<u32, i32> res_fn(u32 a, u32 b) { return ok(a + b); }
+@boundary @requires(x == true || x == false) @ensures(return == (!x))
+pub fn bool bool_not(bool x) { return !x; }
+@boundary @ensures(return == (a && b) || return == (a || b))
+pub fn bool bool_ops(bool a, bool b) { return a && b; }
+@boundary @requires(s < 8) @ensures(return == (a << s))
+pub fn u8 u8_shl_u32(u8 a, u32 s) { return a << (u8)s; }
+@boundary @requires(a >= -100 && a <= 100) @ensures(return == (a < 0 ? (a < -50 ? 1 : 2) : 3))
+pub fn i32 nested_ite(i32 a) { return a < 0 ? (a < -50 ? 1 : 2) : 3; }
+@boundary @requires(a >= 0 && a <= 10) @ensures(return == (a == 0 ? 0 : (a < 5 ? 1 : 2)))
+pub fn u64 u64_ite_zero(u64 a) { return a == 0 ? 0 : (a < 5 ? 1 : 2); }
+""", ["--emit-lean-challenge", str(l_more)])
+    assert r_lm.returncode == 0, (r_lm.stdout, r_lm.stderr)
+    if lean_bin:
+        rl = subprocess.run([lean_bin, "-DwarningAsError=true", str(l_more)],
+                            capture_output=True, text=True, timeout=60)
+        assert rl.returncode == 0, (rl.stdout, rl.stderr, l_more.read_text())
+    print("  [ok] wave 4 regressions (parallel non-call ban, ein long-axis validation, long-fn diagnostic, Lean more)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1761,6 +1843,7 @@ def main():
         test_inlined_asmgate_wide_literals_json_and_globals(td)
         test_wave1_and_wave2_bug_hunt(td)
         test_wave3_bug_hunt(td)
+        test_wave4_bug_hunt(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

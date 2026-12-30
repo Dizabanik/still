@@ -729,6 +729,17 @@ static void ce_fmt_int_bits(unsigned __int128 uv, int is_sgn, uint32_t w, char *
     }
 }
 
+static void ce_append_fmt(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    if (!buf || !pos || cap == 0 || *pos >= cap - 1) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= cap - *pos) *pos = cap - 1;
+    else *pos += (size_t)n;
+}
+
 static int format_human_counterexample(const MirModule *mod, const char *func_name,
                                        const char *raw_ce, char *out, size_t cap) {
     if (!raw_ce || !*raw_ce || !cap) return 0;
@@ -798,8 +809,7 @@ static int format_human_counterexample(const MirModule *mod, const char *func_na
         }
         char nice[160];
         ce_format_sym(sym, nice, sizeof(nice));
-        pos += (size_t)snprintf(out + pos, cap - pos, "%s%s = %s",
-                                count ? ", " : "", nice, val);
+        ce_append_fmt(out, cap, &pos, "%s%s = %s", count ? ", " : "", nice, val);
         count++;
     }
     return count > 0;
@@ -875,11 +885,13 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
     WkyInterpStatus st = mir_interp_call_u128(mod, func_name, args, fn->param_count, 50000, &rv, ierr, sizeof(ierr));
     if (st == WKY_INTERP_ERROR || st == WKY_INTERP_STEP_LIMIT) return 0;
     char call_s[512];
-    size_t cp = (size_t)snprintf(call_s, sizeof(call_s), "%s(", func_name);
+    call_s[0] = '\0';
+    size_t cp = 0;
+    ce_append_fmt(call_s, sizeof(call_s), &cp, "%s(", func_name);
     for (uint32_t pi = 0; pi < fn->param_count && cp + 48 < sizeof(call_s); ++pi) {
         const MirType *pt = fn->params[pi].type;
         if (pt->kind == MIR_TY_BOOL) {
-            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%s", pi ? ", " : "", args[pi] ? "true" : "false");
+            ce_append_fmt(call_s, sizeof(call_s), &cp, "%s%s", pi ? ", " : "", args[pi] ? "true" : "false");
         } else {
             int is_sgn = (pt->kind == MIR_TY_I8 || pt->kind == MIR_TY_I16 ||
                           pt->kind == MIR_TY_I32 || pt->kind == MIR_TY_I64 || pt->kind == MIR_TY_I128);
@@ -889,20 +901,20 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
                        : (pt->kind == MIR_TY_I64 || pt->kind == MIR_TY_U64) ? 64u : 128u;
             char abuf[48];
             ce_fmt_int_bits(args[pi], is_sgn, w, abuf, sizeof(abuf));
-            cp += (size_t)snprintf(call_s + cp, sizeof(call_s) - cp, "%s%s", pi ? ", " : "", abuf);
+            ce_append_fmt(call_s, sizeof(call_s), &cp, "%s%s", pi ? ", " : "", abuf);
         }
     }
-    if (cp + 2 < sizeof(call_s)) snprintf(call_s + cp, sizeof(call_s) - cp, ")");
+    ce_append_fmt(call_s, sizeof(call_s), &cp, ")");
     if (st == WKY_INTERP_TRAP_OVERFLOW) {
-        snprintf(out, cap, "replayed counterexample: %s overflows", call_s);
+        snprintf(out, cap, "replayed counterexample: %.460s overflows", call_s);
         return 1;
     }
     if (st == WKY_INTERP_TRAP_DIV0) {
-        snprintf(out, cap, "replayed counterexample: %s divides by zero", call_s);
+        snprintf(out, cap, "replayed counterexample: %.460s divides by zero", call_s);
         return 1;
     }
     if (st == WKY_INTERP_TRAP_SHIFT) {
-        snprintf(out, cap, "replayed counterexample: %s shifts out of range", call_s);
+        snprintf(out, cap, "replayed counterexample: %.460s shifts out of range", call_s);
         return 1;
     }
     if (st == WKY_INTERP_OK) {
@@ -916,7 +928,7 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
                     : (rt->kind == MIR_TY_I64 || rt->kind == MIR_TY_U64) ? 64u : 128u;
         char rbuf[48];
         ce_fmt_int_bits(rv, rsgn, rw, rbuf, sizeof(rbuf));
-        snprintf(out, cap, "replayed counterexample: %s -> %s", call_s, rbuf);
+        snprintf(out, cap, "replayed counterexample: %.420s -> %s", call_s, rbuf);
         return 2;
     }
     return 0;
@@ -927,6 +939,7 @@ void format_contract_error(char *err_buf, size_t err_cap,
                                   uint32_t line, uint32_t col,
                                   const char *desc, const char *ce, const char *hint) {
     if (!err_buf || !err_cap) return;
+    err_buf[0] = '\0';
     const char *file = (mod && mod->source_file) ? mod->source_file
                      : (mod && mod->name ? mod->name : "<wky>");
     uint32_t uline = line;
@@ -936,12 +949,12 @@ void format_contract_error(char *err_buf, size_t err_cap,
     while (*trim_snip == ' ' || *trim_snip == '\t') trim_snip++;
     size_t pos = 0;
     if (uline > 0) {
-        pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
-                                "%s:%u:%u: %s (line %u): %s",
-                                file, uline, ucol, func_name, uline, desc);
+        ce_append_fmt(err_buf, err_cap, &pos,
+                      "%s:%u:%u: %s (line %u): %s",
+                      file, uline, ucol, func_name, uline, desc);
     } else {
-        pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
-                                "%s: %s: %s", file, func_name, desc);
+        ce_append_fmt(err_buf, err_cap, &pos,
+                      "%s: %s: %s", file, func_name, desc);
     }
     if (ce && *ce && pos + 8 < err_cap) {
         char replay[512] = "";
@@ -949,25 +962,25 @@ void format_contract_error(char *err_buf, size_t err_cap,
         char human[512];
         int hok = format_human_counterexample(mod, func_name, ce, human, sizeof(human));
         if (rrc == 1 && hok) {
-            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
-                                    " (%s; abstract solver model: %s)", replay, human);
+            ce_append_fmt(err_buf, err_cap, &pos,
+                          " (%s; abstract solver model: %s)", replay, human);
         } else if (rrc == 1) {
-            pos += (size_t)snprintf(err_buf + pos, err_cap - pos, " (%s)", replay);
+            ce_append_fmt(err_buf, err_cap, &pos, " (%s)", replay);
         } else if (rrc == 2 && hok) {
-            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
-                                    " (%s; abstract solver model: %s)", replay, human);
+            ce_append_fmt(err_buf, err_cap, &pos,
+                          " (%s; abstract solver model: %s)", replay, human);
         } else if (hok) {
-            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
-                                    " (counterexample, abstract solver model: %s)", human);
+            ce_append_fmt(err_buf, err_cap, &pos,
+                          " (counterexample, abstract solver model: %s)", human);
         } else {
-            pos += (size_t)snprintf(err_buf + pos, err_cap - pos,
-                                    " (counterexample, abstract solver model — not replayed: %s)", ce);
+            ce_append_fmt(err_buf, err_cap, &pos,
+                          " (counterexample, abstract solver model — not replayed: %s)", ce);
         }
     }
     if (trim_snip[0] && pos + 16 < err_cap)
-        pos += (size_t)snprintf(err_buf + pos, err_cap - pos, "\n  | %s", trim_snip);
+        ce_append_fmt(err_buf, err_cap, &pos, "\n  | %s", trim_snip);
     if (hint && *hint && pos + 16 < err_cap)
-        (void)snprintf(err_buf + pos, err_cap - pos, "\n  hint: %s", hint);
+        ce_append_fmt(err_buf, err_cap, &pos, "\n  hint: %s", hint);
     free(snippet);
 }
 
