@@ -256,19 +256,19 @@ def int_literal_for_type(value, wky_type):
     return str(value)
 
 
-def emit_byte_read(offset, byte_count, little_endian):
+def emit_byte_read(storage, offset, byte_count, little_endian):
     terms = []
     for i in range(byte_count):
         shift = (i * 8) if little_endian else ((byte_count - 1 - i) * 8)
-        terms.append(f"(((u64)self._storage[{offset + i}]) << {shift})")
+        terms.append(f"(((u64)self.{storage}[{offset + i}]) << {shift})")
     return " | ".join(terms) if terms else "(u64)0"
 
 
-def emit_byte_write_lines(offset, byte_count, little_endian, expr="raw"):
+def emit_byte_write_lines(storage, offset, byte_count, little_endian, expr="raw"):
     lines = []
     for i in range(byte_count):
         shift = (i * 8) if little_endian else ((byte_count - 1 - i) * 8)
-        lines.append(f"        self._storage[{offset + i}] = (u8)(({expr} >> {shift}) & (u64)255);")
+        lines.append(f"        self.{storage}[{offset + i}] = (u8)(({expr} >> {shift}) & (u64)255);")
     return lines
 
 
@@ -316,18 +316,18 @@ def field_bit_width(field_node):
     return None
 
 
-def bitfield_methods(name, wky_type, info, little_endian):
+def bitfield_methods(name, wky_type, info, little_endian, storage, start):
     offset = info["offset"]
     size = info["size"]
     is_signed = info["is_signed"]
     storage_size = info["storage_size"]
-    storage_offset = info["storage_offset"]
+    storage_offset = info["storage_offset"] - start
     if size <= 0 or size > 64 or storage_size not in (8, 16, 32, 64):
         raise ValueError(f"bit-field {name!r} uses unsupported width {size} / storage {storage_size}")
     byte_count = storage_size // 8
     mask = (1 << size) - 1
     mask_expr = f"(u64){UINT64_MAX}" if mask == UINT64_MAX else f"(u64){mask}"
-    read_expr = emit_byte_read(storage_offset, byte_count, little_endian)
+    read_expr = emit_byte_read(storage, storage_offset, byte_count, little_endian)
     getter_lines = [
         f"    pub fn {wky_type} get_{name}(self*) {{",
         f"        u64 raw = {read_expr};",
@@ -355,15 +355,15 @@ def bitfield_methods(name, wky_type, info, little_endian):
         setter_lines.append("        raw = bits;")
     else:
         setter_lines.append(f"        raw = (raw & ~({mask_expr} << {offset})) | (bits << {offset});")
-    setter_lines.extend(emit_byte_write_lines(storage_offset, byte_count, little_endian))
+    setter_lines.extend(emit_byte_write_lines(storage, storage_offset, byte_count, little_endian))
     setter_lines.append("    }")
     return [*getter_lines, *setter_lines]
 
 
-def storage_field_methods(name, wky_type, byte_offset, scalar_sizes, little_endian):
+def storage_field_methods(name, wky_type, byte_offset, scalar_sizes, little_endian, storage):
     if wky_type in SAFE_BYTE_INTEGERS:
         byte_count = scalar_sizes[wky_type]
-        read_expr = emit_byte_read(byte_offset, byte_count, little_endian)
+        read_expr = emit_byte_read(storage, byte_offset, byte_count, little_endian)
         is_signed = wky_type.startswith("i")
         getter = [
             f"    pub fn {wky_type} get_{name}(self*) {{",
@@ -385,15 +385,15 @@ def storage_field_methods(name, wky_type, byte_offset, scalar_sizes, little_endi
             setter.append("        u64 raw = bits;")
         else:
             setter.append("        u64 raw = (u64)value;")
-        setter.extend(emit_byte_write_lines(byte_offset, byte_count, little_endian))
+        setter.extend(emit_byte_write_lines(storage, byte_offset, byte_count, little_endian))
         setter.append("    }")
         return [*getter, *setter]
     return [
         f"    pub unsafe fn {wky_type} get_{name}(self*) {{",
-        f"        return *({wky_type}*)(void*)&self._storage[{byte_offset}];",
+        f"        return *({wky_type}*)(void*)&self.{storage}[{byte_offset}];",
         "    }",
         f"    pub unsafe fn void set_{name}(self*, {wky_type} value) {{",
-        f"        *({wky_type}*)(void*)&self._storage[{byte_offset}] = value;",
+        f"        *({wky_type}*)(void*)&self.{storage}[{byte_offset}] = value;",
         "    }",
     ]
 
@@ -718,6 +718,13 @@ class Header:
                 raise ValueError(f"{name}: empty storage layout")
             if len(layout["offsets"]) != len(field_nodes):
                 raise ValueError(f"{name}: field offset count mismatch from Clang")
+            # A byte array has the right size but the wrong calling convention
+            # for a floating-point field passed in an SSE register on SysV.
+            # Keep those fields typed and use byte arrays for the runs between
+            # them, including the padding Clang reported around bit-fields.
+            fields = []
+            start = 0
+            storage = "_storage"
             bf_index = 0
             methods = []
             used_methods = set()
@@ -740,7 +747,7 @@ class Header:
                     if f"get_{safe_name}" in used_methods or f"set_{safe_name}" in used_methods:
                         raise ValueError(f"{name}: duplicate accessor name for field {safe_name!r}")
                     used_methods.update((f"get_{safe_name}", f"set_{safe_name}"))
-                    methods.extend(bitfield_methods(safe_name, ft, info, self.little_endian))
+                    methods.extend(bitfield_methods(safe_name, ft, info, self.little_endian, storage, start))
                 else:
                     safe_name = symbol_name(fname)
                     ft = self.spelled_type(child)
@@ -748,10 +755,25 @@ class Header:
                     if f"get_{safe_name}" in used_methods or f"set_{safe_name}" in used_methods:
                         raise ValueError(f"{name}: duplicate accessor name for field {safe_name!r}")
                     used_methods.update((f"get_{safe_name}", f"set_{safe_name}"))
-                    methods.extend(storage_field_methods(safe_name, ft, byte_off, SCALAR_BYTE_SIZES, self.little_endian))
+                    if ft in ("f32", "f64"):
+                        if byte_off > start:
+                            fields.append(f"    pub [{byte_off - start}]u8 {storage};")
+                        member = f"_float_{byte_off}"
+                        fields.append(f"    pub {ft} {member};")
+                        methods.extend([
+                            f"    pub unsafe fn {ft} get_{safe_name}(self*) {{ return self.{member}; }}",
+                            f"    pub unsafe fn void set_{safe_name}(self*, {ft} value) {{ self.{member} = value; }}",
+                        ])
+                        start = byte_off + (4 if ft == "f32" else 8)
+                        storage = f"_storage_{start}"
+                    else:
+                        methods.extend(storage_field_methods(safe_name, ft, byte_off - start,
+                                                             SCALAR_BYTE_SIZES, self.little_endian, storage))
+            if size_bytes > start:
+                fields.append(f"    pub [{size_bytes - start}]u8 {storage};")
             parts = [
                 f"{' '.join(attrs)} pub struct {name} {{",
-                f"    pub [{size_bytes}]u8 _storage;",
+                *fields,
                 "}",
             ]
             if methods:

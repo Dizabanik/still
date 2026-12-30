@@ -1,5 +1,15 @@
 #include "asm_gate_internal.h"
 
+/* AT&T syntax puts the destination last. A source like 8(%rsp)
+ * reads a stack slot without changing the stack pointer. */
+static int x86_rsp_destination(const char *ops) {
+    const char *dst = strrchr(ops, ',');
+    if (!dst) return 0;
+    ++dst;
+    while (isspace((unsigned char)*dst)) ++dst;
+    return !strncmp(dst, "%rsp", 4) && (!dst[4] || isspace((unsigned char)dst[4]));
+}
+
 /* A scalar expression cannot introduce a call to one of its caller's
  * other MIR callees. Keep the conservative walk for anything that can
  * call code (including implicit calls, e.g. destructors). */
@@ -280,12 +290,12 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 }
             }
             if (!strcmp(mnem, "push") || !strcmp(mnem, "pushq") || !strcmp(mnem, "endbr64") ||
-                ((!strcmp(mnem, "sub") || !strcmp(mnem, "subq")) && strstr(ops, "%rsp")) ||
+                ((!strcmp(mnem, "sub") || !strcmp(mnem, "subq")) && x86_rsp_destination(ops)) ||
                 ((!strcmp(mnem, "mov") || !strcmp(mnem, "movq")) && !strcmp(ops, "%rsp, %rbp"))) {
                 ai.is_prologue = 1;
             }
             if (!strcmp(mnem, "pop") || !strcmp(mnem, "popq") || !strcmp(mnem, "leave") || !strcmp(mnem, "leaveq") ||
-                ((!strcmp(mnem, "add") || !strcmp(mnem, "addq")) && strstr(ops, "%rsp"))) {
+                ((!strcmp(mnem, "add") || !strcmp(mnem, "addq")) && x86_rsp_destination(ops))) {
                 ai.is_epilogue = 1;
             }
             classify_x86_regs_and_stack(mnem, ops, &ai);
@@ -337,7 +347,7 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                         }
                     }
                 }
-            } else if ((!strcmp(mnem, "sub") || !strcmp(mnem, "subq")) && strstr(ops, "%rsp")) {
+            } else if ((!strcmp(mnem, "sub") || !strcmp(mnem, "subq")) && x86_rsp_destination(ops)) {
                 if (ops[0] == '$') {
                     uint64_t imm = 0;
                     if (parse_imm_val(ops, &imm)) cur->frame_bytes += imm;

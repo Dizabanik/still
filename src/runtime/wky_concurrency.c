@@ -47,8 +47,9 @@ uint64_t wky_arc_strong_count(const WkyAtomicArc *arc) {
 
 void wky_arc_release(WkyAtomicArc *arc) {
     if (!arc) return;
-    if (atomic_fetch_sub_explicit(&arc->refcount, 1u, memory_order_release) == 1u) {
-        atomic_thread_fence(memory_order_acquire);
+    /* Keep the last owner's acquire on the decrement itself. TSan cannot
+     * model the equivalent release decrement followed by an acquire fence. */
+    if (atomic_fetch_sub_explicit(&arc->refcount, 1u, memory_order_acq_rel) == 1u) {
         size_t total = sizeof(WkyAtomicArc) + arc->payload_size;
         if (arc->drop_fn) arc->drop_fn(arc->payload);
         wky_floor_free(arc, total);

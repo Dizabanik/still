@@ -168,6 +168,8 @@ const char *parse_reloc_target(Arena *arena, const char *line) {
     nm[len] = '\0';
     char *add = strpbrk(nm, "+-");
     if (add) *add = '\0';
+    /* LLVM can refer to an ELF section instead of the local callee. */
+    if (!strncmp(nm, ".text.wky.", 10)) nm += 10;
     return *nm ? arena_strdup(arena, norm_sym(nm)) : NULL;
 }
 

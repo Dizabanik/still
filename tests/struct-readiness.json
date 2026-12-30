@@ -331,7 +331,7 @@
     {
       "id": "private-field-through-generic",
       "kind": "reject",
-      "source": "import \"lib.wky\";fn i32 hidden(T x){return x.hidden;}fn main(){println(\"{hidden(create())}\");return 0;}",
+      "source": "import \"lib.wky\";fn<T> i32 hidden(T x){return x.hidden;}fn main(){println(\"{hidden(create())}\");return 0;}",
       "diagnostic": "private",
       "libraries": {
         "lib.wky": "pub struct Secret{i32 hidden;pub i32 shown;}pub fn Secret create(){return Secret{hidden:42,shown:7};}"

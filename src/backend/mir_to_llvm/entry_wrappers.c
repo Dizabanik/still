@@ -1,6 +1,6 @@
 #include "mir_to_llvm_internal.h"
 
-LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMValueRef rv) {
+LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMValueRef rv, int use_sret) {
     const char *triple = LLVMGetTarget(cg->mod);
     int is_void = (LLVMGetTypeKind(rt) == LLVMVoidTypeKind);
     int is_scalar = !is_void && (LLVMGetTypeKind(rt) == LLVMIntegerTypeKind || LLVMGetTypeKind(rt) == LLVMPointerTypeKind);
@@ -41,31 +41,31 @@ LLVMValueRef emit_secret_reg_scrub(MirCodegen *cg, LLVMTypeRef rt, LLVMValueRef 
             LLVMBuildCall2(cg->builder, ft, ia, NULL, 0, "");
         }
     } else if (is_x86_64_triple(triple)) {
+        /* SysV returns the sret destination in RAX. Clobbering it here forces
+         * LLVM to spill the pointer into a new, unscrubbed stack slot at -O0. */
+        const char *asm_s =
+            "xor %rcx, %rcx\nxor %rdx, %rdx\nxor %rsi, %rsi\nxor %rdi, %rdi\n"
+            "xor %r8, %r8\nxor %r9, %r9\nxor %r10, %r10\nxor %r11, %r11\n"
+            "pxor %xmm0, %xmm0\npxor %xmm1, %xmm1\npxor %xmm2, %xmm2\npxor %xmm3, %xmm3";
+        const char *clobbers =
+            "~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},"
+            "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{cc},~{memory}";
         if (is_scalar) {
             int sub64 = (LLVMGetTypeKind(rt) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(rt) < 64);
             LLVMTypeRef ct = sub64 ? cg->i64_ty : rt;
             LLVMValueRef arg = sub64 ? LLVMBuildZExt(cg->builder, rv, ct, "scrub_zext") : rv;
-            const char *asm_s =
-                "xor %rcx, %rcx\nxor %rdx, %rdx\nxor %rsi, %rsi\nxor %rdi, %rdi\n"
-                "xor %r8, %r8\nxor %r9, %r9\nxor %r10, %r10\nxor %r11, %r11\n"
-                "pxor %xmm0, %xmm0\npxor %xmm1, %xmm1\npxor %xmm2, %xmm2\npxor %xmm3, %xmm3";
-            const char *cons =
-                "={rax},0,~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},"
-                "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{cc},~{memory}";
+            char cons[256];
+            snprintf(cons, sizeof(cons), "={rax},0,%s", clobbers);
             LLVMTypeRef ft = LLVMFunctionType(ct, &ct, 1, 0);
             LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s), (char *)cons, strlen(cons), 1, 0, LLVMInlineAsmDialectATT, 0);
             LLVMValueRef r64 = LLVMBuildCall2(cg->builder, ft, ia, &arg, 1, "scrub_rv");
             return sub64 ? LLVMBuildTrunc(cg->builder, r64, rt, "scrub_trunc") : r64;
         } else {
-            const char *asm_s =
-                "xor %rax, %rax\nxor %rcx, %rcx\nxor %rdx, %rdx\nxor %rsi, %rsi\nxor %rdi, %rdi\n"
-                "xor %r8, %r8\nxor %r9, %r9\nxor %r10, %r10\nxor %r11, %r11\n"
-                "pxor %xmm0, %xmm0\npxor %xmm1, %xmm1\npxor %xmm2, %xmm2\npxor %xmm3, %xmm3";
-            const char *cons =
-                "~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},"
-                "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{cc},~{memory}";
+            char code[512], cons[256];
+            snprintf(code, sizeof(code), "%s%s", use_sret ? "" : "xor %rax, %rax\n", asm_s);
+            snprintf(cons, sizeof(cons), "%s%s", use_sret ? "" : "~{rax},", clobbers);
             LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(cg->ctx), NULL, 0, 0);
-            LLVMValueRef ia = LLVMGetInlineAsm(ft, (char *)asm_s, strlen(asm_s), (char *)cons, strlen(cons), 1, 0, LLVMInlineAsmDialectATT, 0);
+            LLVMValueRef ia = LLVMGetInlineAsm(ft, code, strlen(code), (char *)cons, strlen(cons), 1, 0, LLVMInlineAsmDialectATT, 0);
             LLVMBuildCall2(cg->builder, ft, ia, NULL, 0, "");
         }
     }

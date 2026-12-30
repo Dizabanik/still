@@ -3131,8 +3131,7 @@ int lower_func_body(MirCodegen *cg, const MirFunc *fn, LLVMValueRef ll_fn,
                     if (LLVMGetTypeKind(lt) == LLVMVoidTypeKind) continue;
                     emit_secret_zero_slot(cg, slots[si], lt);
                 }
-                if (use_sret) emit_secret_reg_scrub(cg, LLVMVoidTypeInContext(cg->ctx), NULL);
-                else rv = emit_secret_reg_scrub(cg, rt, rv);
+                rv = emit_secret_reg_scrub(cg, rt, rv, use_sret);
             }
             if (use_sret || LLVMGetTypeKind(rt) == LLVMVoidTypeKind) LLVMBuildRetVoid(cg->builder);
             else LLVMBuildRet(cg->builder, rv);

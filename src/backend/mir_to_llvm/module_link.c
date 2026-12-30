@@ -909,6 +909,32 @@ static int wky_llvm_scalarize_i128_vectors(LLVMModuleRef mod) {
     return total_changed;
 }
 
+/* Give ELF linkers a unit of garbage collection per function. A local
+ * call can be relocated against the section instead of the symbol, so
+ * keep the name recoverable by the post-link assembly checks. */
+static int emit_object(LLVMTargetMachineRef tm, LLVMModuleRef mod,
+                       const char *path, char **error) {
+    if (strstr(LLVMGetTarget(mod), "linux")) {
+        for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn)) {
+            const char *section = LLVMGetSection(fn);
+            if (LLVMIsDeclaration(fn) || (section && *section)) continue;
+            size_t len;
+            const char *name = LLVMGetValueName2(fn, &len);
+            if (!len) continue;
+            char *buf = malloc(sizeof(".text.wky.") + len);
+            if (!buf) {
+                *error = LLVMCreateMessage("out of memory assigning ELF function sections");
+                return 1;
+            }
+            memcpy(buf, ".text.wky.", sizeof(".text.wky.") - 1);
+            memcpy(buf + sizeof(".text.wky.") - 1, name, len + 1);
+            LLVMSetSection(fn, buf);
+            free(buf);
+        }
+    }
+    return LLVMTargetMachineEmitToFile(tm, mod, (char *)path, LLVMObjectFile, error);
+}
+
 int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
                               const char *ir_path, const char *obj_path,
                               char *err_buf, size_t err_cap) {
@@ -972,7 +998,7 @@ int wky_mir_optimize_and_emit(LLVMModuleRef mod, int opt_level,
     }
     if (obj_path) {
         char *emit_err = NULL;
-        if (LLVMTargetMachineEmitToFile(tm, mod, (char *)obj_path, LLVMObjectFile, &emit_err)) {
+        if (emit_object(tm, mod, obj_path, &emit_err)) {
             set_err(err_buf, err_cap, emit_err);
             LLVMDisposeMessage(emit_err);
             LLVMDisposeTargetMachine(tm);
@@ -1193,7 +1219,7 @@ int wky_mir_emit_all(const MirModule *m, const WkyEmitOpts *opts,
     }
     if (opts && opts->obj_path) {
         char *eerr = NULL;
-        if (LLVMTargetMachineEmitToFile(tm, mod, (char *)opts->obj_path, LLVMObjectFile, &eerr)) {
+        if (emit_object(tm, mod, opts->obj_path, &eerr)) {
             char msg[512];
             snprintf(msg, sizeof(msg), "error writing object '%s': %s", opts->obj_path, eerr ? eerr : "I/O error");
             set_err(err_buf, err_cap, msg);

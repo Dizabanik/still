@@ -555,7 +555,7 @@ def main():
                 "pub fn u32 set_and_read(mut [17]u32 a, u64 i) requires i < 17 { a[i] = 77; return a[i]; }\n",
                 '#include <stdio.h>\n#include <stdint.h>\n'
                 'extern uint32_t set_and_read(uint32_t*, uint64_t);\n'
-                'int main(){ uint32_t a[17]={0}; printf("%u %u\\n", set_and_read(a, 16), a[16]); return 0; }\n',
+                'int main(){ uint32_t a[17]={0}; uint32_t r=set_and_read(a, 16); printf("%u %u\\n", r, a[16]); return 0; }\n',
                 opt, expect_stdout="77 77\n",
             )
         print("  [ok] live C-caller D2 runtime-guard matrix (-O0 and -O3) + @no_abort trap elision")
