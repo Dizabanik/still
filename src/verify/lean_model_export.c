@@ -90,6 +90,10 @@ static const char *LM_PRELUDE =
     "  if 0 ≤ lo ∧ lo ≤ hi ∧ hi.toNat ≤ xs.length then\n"
     "    .ok ((xs.drop lo.toNat).take (hi.toNat - lo.toNat))\n"
     "  else .error .outOfBounds\n\n"
+    "def wky_lset_sub {α : Type} (xs : List α) (lo hi : Int) (sub : List α) : WResult (List α) :=\n"
+    "  if 0 ≤ lo ∧ lo ≤ hi ∧ hi.toNat ≤ xs.length ∧ sub.length == (hi.toNat - lo.toNat) then\n"
+    "    .ok (xs.take lo.toNat ++ sub ++ xs.drop hi.toNat)\n"
+    "  else .error .outOfBounds\n\n"
     "def wky_lpop {α : Type} [Inhabited α] (xs : List α) : WResult (α × List α) :=\n"
     "  if xs.length == 0 then .error .outOfBounds\n"
     "  else .ok (xs[xs.length - 1]!, xs.take (xs.length - 1))\n\n"
@@ -1339,11 +1343,48 @@ static int lm_func_needs_fuel(Arena *arena, const MirModule *mod, const MirFunc 
 
 typedef struct {
     int active;
+    int is_back;            /* 1 = backed by Aeneas backward continuation closure */
+    const char *back_fn;    /* Lean expr: val_ty → WResult state_ty */
+    MirPath *back_paths;
+    const char ***back_idx_ints;
+    uint32_t back_cnt;
+    int is_sub;             /* 1 = backed by `wky_lsub` sub-slice */
+    const char *sub_lo;
+    const char *sub_hi;
     uint32_t root_local;
     MirProj *projs;
     const char **idx_ints;
     uint32_t proj_count;
 } LmLoan;
+
+static int lm_is_mut_view_ty(const MirType *t) {
+    return t && (t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE) &&
+           t->access == MIR_ORIGIN_MUT;
+}
+
+static int lm_is_wrapped_mut_view_ty(const MirType *t) {
+    if (!t) return 0;
+    if (t->kind == MIR_TY_OPTION && lm_is_mut_view_ty(t->inner)) return 1;
+    if (t->kind == MIR_TY_RESULT && lm_is_mut_view_ty(t->inner) &&
+        !(t->error && lm_is_mut_view_ty(t->error))) return 1;
+    return 0;
+}
+
+static int lm_func_is_mut_ret(const MirFunc *fn) {
+    if (!fn || !lm_is_mut_view_ty(fn->ret_type)) return 0;
+    for (uint32_t i = 0; i < fn->param_count; ++i)
+        if (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT)
+            return 1;
+    return 0;
+}
+
+static int lm_func_is_wrapped_mut_ret(const MirFunc *fn) {
+    if (!fn || !lm_is_wrapped_mut_view_ty(fn->ret_type)) return 0;
+    for (uint32_t i = 0; i < fn->param_count; ++i)
+        if (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT)
+            return 1;
+    return 0;
+}
 
 typedef struct {
     Arena *arena;
@@ -1355,6 +1396,8 @@ typedef struct {
     uint32_t *mut_params;
     uint32_t mut_cnt;
     int include_base_ret;
+    int is_mut_ret;
+    int is_wrapped_mut_ret;
     const char *full_ret_ty;
     int needs_fuel;
     int fuel_free_rec;
@@ -1483,7 +1526,59 @@ static int lm_writeback_local(LmCtx *ctx, uint32_t rl, const char *val,
     env[rl] = val;
     if (!ctx->loans[rl].active) return 1;
     LmLoan ln = ctx->loans[rl];
+    if (ln.is_back && ln.back_fn) {
+        const char *bv = lm_fresh(ctx, "_bk");
+        lm_indent(ctx->out, ind);
+        fprintf(ctx->out, "let %s ← (%s) (%s)\n", bv, ln.back_fn, val);
+        for (uint32_t m = 0; m < ln.back_cnt; ++m) {
+            const char *mv = lm_tuple_proj_str(ctx->arena, bv, m, ln.back_cnt);
+            MirPath *bp = &ln.back_paths[m];
+            uint32_t prl = bp->root_local;
+            if (prl >= ctx->fn->local_count) continue;
+            if (bp->proj_count == 0) {
+                if (!lm_writeback_local(ctx, prl, mv, env, ind, depth + 1)) return 0;
+            } else {
+                const char *nv = lm_update_path_rec(ctx, env[prl], ctx->fn->locals[prl].type,
+                                                    bp->projs, ln.back_idx_ints[m], 0, bp->proj_count, mv, ind);
+                if (!nv || ctx->failed) return 0;
+                if (!lm_writeback_local(ctx, prl, nv, env, ind, depth + 1)) return 0;
+            }
+        }
+        return 1;
+    }
     uint32_t parent = ln.root_local;
+    if (ln.is_sub && ln.sub_lo && ln.sub_hi) {
+        const char *cur_p = (ln.proj_count == 0) ? env[parent] : NULL;
+        const MirType *pty = lm_unwrap_ty(ctx->fn->locals[parent].type);
+        if (ln.proj_count > 0) {
+            MirPath sp = { .root_local = parent, .projs = ln.projs, .proj_count = ln.proj_count };
+            cur_p = lm_load_path(ctx, &sp, env, ind);
+            pty = lm_unwrap_ty(mir_resolve_path_type(ctx->mod, ctx->fn, &sp));
+        }
+        const char *cur_l = cur_p;
+        if (pty && pty->kind == MIR_TY_ARRAY) {
+            char *tmp = arena_alloc(ctx->arena, strlen(cur_p) + 12);
+            sprintf(tmp, "(%s).toList", cur_p);
+            cur_l = tmp;
+        }
+        const char *sb = lm_fresh(ctx, "_sb");
+        lm_indent(ctx->out, ind);
+        fprintf(ctx->out, "let %s ← wky_lset_sub (%s) (%s) (%s) (%s)\n",
+                sb, cur_l, ln.sub_lo, ln.sub_hi, val);
+        const char *wbv = sb;
+        if (pty && pty->kind == MIR_TY_ARRAY) {
+            const char *vc = lm_fresh(ctx, "_vc");
+            lm_indent(ctx->out, ind);
+            fprintf(ctx->out, "let %s ← wky_vcopy (%s) (%s)\n", vc, cur_p, sb);
+            wbv = vc;
+        }
+        if (ln.proj_count == 0)
+            return lm_writeback_local(ctx, parent, wbv, env, ind, depth + 1);
+        const char *nv = lm_update_path_rec(ctx, env[parent], ctx->fn->locals[parent].type,
+                                            ln.projs, ln.idx_ints, 0, ln.proj_count, wbv, ind);
+        if (!nv || ctx->failed) return 0;
+        return lm_writeback_local(ctx, parent, nv, env, ind, depth + 1);
+    }
     if (ln.proj_count == 0)
         return lm_writeback_local(ctx, parent, val, env, ind, depth + 1);
     const char *nv = lm_update_path_rec(ctx, env[parent], ctx->fn->locals[parent].type,
@@ -1511,8 +1606,56 @@ static int lm_store_path(LmCtx *ctx, const MirPath *p, const char *val,
     return lm_writeback_local(ctx, rl, nv, env, ind, 0);
 }
 
+static int lm_emit_back_lambda(LmCtx *ctx, const char *ret_val,
+                               const MirPath *ret_path, const char *const *env,
+                               FILE *dst) {
+    uint32_t lc = ctx->fn->local_count;
+    const char **benv = arena_alloc(ctx->arena, sizeof(*benv) * (lc ? lc : 1));
+    if (lc) memcpy(benv, env, sizeof(*benv) * lc);
+    LmLoan *bloans = lc ? arena_alloc(ctx->arena, sizeof(LmLoan) * lc) : NULL;
+    if (lc) memcpy(bloans, ctx->loans, sizeof(LmLoan) * lc);
+    char *bbuf = NULL; size_t bsz = 0;
+    FILE *bf = open_memstream(&bbuf, &bsz);
+    if (!bf) return 0;
+    LmCtx bctx = *ctx;
+    bctx.out = bf;
+    bctx.loans = bloans;
+    if (ret_path && ret_path->proj_count == 0 && ret_path->root_local < lc)
+        (void)lm_writeback_local(&bctx, ret_path->root_local, "_ret'", benv, 1, 0);
+    ctx->tmp_seq = bctx.tmp_seq;
+    if (bctx.failed) {
+        ctx->failed = 1;
+        fclose(bf); free(bbuf);
+        return 0;
+    }
+    fclose(bf);
+    fprintf(dst, "(%s, fun _ret' => do\n", ret_val ? ret_val : "()");
+    if (bsz > 0) fputs(bbuf, dst);
+    fputs("  .ok ", dst);
+    const char **mparts = arena_alloc(ctx->arena, sizeof(*mparts) * ctx->mut_cnt);
+    for (uint32_t m = 0; m < ctx->mut_cnt; ++m)
+        mparts[m] = benv[ctx->fn->params[ctx->mut_params[m]].local_id];
+    lm_emit_tuple_val(dst, mparts, ctx->mut_cnt);
+    fputc(')', dst);
+    free(bbuf);
+    return 1;
+}
+
 static void lm_emit_ret_tuple_wrapped(LmCtx *ctx, const char *ret_val,
+                                      const MirPath *ret_path,
                                       const char *const *env, int in_sum_join) {
+    if (ctx->is_mut_ret && ctx->mut_cnt > 0) {
+        fputs(in_sum_join ? ".ok (Sum.inl " : ".ok ", ctx->out);
+        if (!lm_emit_back_lambda(ctx, ret_val, ret_path, env, ctx->out)) return;
+        if (in_sum_join) fputc(')', ctx->out);
+        return;
+    }
+    if (ctx->is_wrapped_mut_ret) {
+        fputs(in_sum_join ? ".ok (Sum.inl " : ".ok ", ctx->out);
+        fputs(ret_val ? ret_val : "()", ctx->out);
+        if (in_sum_join) fputc(')', ctx->out);
+        return;
+    }
     uint32_t cnt = (ctx->include_base_ret ? 1u : 0u) + ctx->mut_cnt;
     const char **parts = arena_alloc(ctx->arena, sizeof(*parts) * (cnt ? cnt : 1u));
     uint32_t k = 0;
@@ -1568,6 +1711,44 @@ static void lm_emit_func_call(LmCtx *ctx, const MirInst *in, const char **env, i
         if (c_needs_fuel) fputs(" fuel", ctx->out);
         for (uint32_t i = 0; i < in->arg_count; ++i) fprintf(ctx->out, " (%s)", arg_exprs[i]);
         fputc('\n', ctx->out);
+    }
+    int c_is_mut_ret = lm_func_is_mut_ret(callee);
+    int c_is_wmut_ret = lm_func_is_wrapped_mut_ret(callee);
+    if ((c_is_mut_ret || c_is_wmut_ret) && in->dst_local != MIR_NO_LOCAL && in->dst_local < ctx->fn->local_count) {
+        const char *r1 = resv;
+        char *r2 = NULL;
+        if (c_is_mut_ret) {
+            char *t1 = arena_alloc(ctx->arena, strlen(resv) + 8);
+            sprintf(t1, "%s.1", resv);
+            r1 = t1;
+            r2 = arena_alloc(ctx->arena, strlen(resv) + 8);
+            sprintf(r2, "%s.2", resv);
+        }
+        env[in->dst_local] = r1;
+        MirPath *bps = arena_alloc(ctx->arena, sizeof(*bps) * c_mut_cnt);
+        const char ***bis = arena_alloc(ctx->arena, sizeof(*bis) * c_mut_cnt);
+        for (uint32_t m = 0; m < c_mut_cnt; ++m) {
+            uint32_t ai = c_mut[m];
+            if (ai >= in->arg_count) continue;
+            bps[m] = in->args[ai].path;
+            uint32_t pc = bps[m].proj_count;
+            if (pc) {
+                MirProj *cp = arena_alloc(ctx->arena, sizeof(*cp) * pc);
+                memcpy(cp, bps[m].projs, sizeof(*cp) * pc);
+                bps[m].projs = cp;
+                bis[m] = arena_alloc(ctx->arena, sizeof(*bis[m]) * pc);
+                for (uint32_t k = 0; k < pc; ++k)
+                    bis[m][k] = (cp[k].kind == MIR_PROJ_INDEX)
+                        ? lm_sym_to_int(ctx->arena, ctx->fn, &cp[k].index_expr, env) : NULL;
+            } else {
+                bis[m] = NULL;
+            }
+        }
+        ctx->loans[in->dst_local] = (LmLoan){
+            .active = 1, .is_back = 1, .back_fn = r2,
+            .back_paths = bps, .back_idx_ints = bis, .back_cnt = c_mut_cnt
+        };
+        return;
     }
     if (c_has_ret && in->dst_local != MIR_NO_LOCAL && in->dst_local < ctx->fn->local_count)
         env[in->dst_local] = lm_tuple_proj_str(ctx->arena, resv, 0, rcnt);
@@ -1631,7 +1812,15 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
     case MIR_OP_LOAD:
         if (in->dst_local < lc && in->has_src_path) {
             const char *v = lm_load_path(ctx, &in->src_path, env, ind);
-            if (!ctx->failed) env[in->dst_local] = v;
+            if (!ctx->failed) {
+                env[in->dst_local] = v;
+                if (in->src_path.proj_count == 0 && in->src_path.root_local < lc &&
+                    ctx->loans[in->src_path.root_local].active &&
+                    (lm_is_mut_view_ty(fn->locals[in->dst_local].type) ||
+                     lm_is_wrapped_mut_view_ty(fn->locals[in->dst_local].type))) {
+                    ctx->loans[in->dst_local] = ctx->loans[in->src_path.root_local];
+                }
+            }
         }
         break;
     case MIR_OP_LOAN_READ:
@@ -1661,8 +1850,17 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
     case MIR_OP_STORE:
     case MIR_OP_REINIT:
         if (in->has_dst_path && in->has_src_path) {
-            const char *v = lm_load_path(ctx, &in->src_path, env, ind);
-            if (!ctx->failed) lm_store_path(ctx, &in->dst_path, v, env, ind);
+            if (in->dst_path.proj_count == 0 && in->src_path.proj_count == 0 &&
+                in->dst_path.root_local < lc && in->src_path.root_local < lc &&
+                (lm_is_mut_view_ty(fn->locals[in->dst_path.root_local].type) ||
+                 lm_is_wrapped_mut_view_ty(fn->locals[in->dst_path.root_local].type)) &&
+                ctx->loans[in->src_path.root_local].active) {
+                env[in->dst_path.root_local] = env[in->src_path.root_local];
+                ctx->loans[in->dst_path.root_local] = ctx->loans[in->src_path.root_local];
+            } else {
+                const char *v = lm_load_path(ctx, &in->src_path, env, ind);
+                if (!ctx->failed) lm_store_path(ctx, &in->dst_path, v, env, ind);
+            }
         }
         break;
     case MIR_OP_VEC_NEW:
@@ -2005,12 +2203,29 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
                                  mir_resolve_path_type(ctx->mod, fn, &in->args[0].path))
                 : NULL;
             const char *nv = lm_fresh(ctx, "_sub");
+            const char *hi_eff = hi_e;
+            if (!hi_eff) {
+                char *buf = arena_alloc(ctx->arena, strlen(sl) + 32);
+                sprintf(buf, "(Int.ofNat (%s).length)", sl);
+                hi_eff = buf;
+            }
             lm_indent(ctx->out, ind);
-            if (hi_e)
-                fprintf(ctx->out, "let %s ← wky_lsub (%s) (%s) (%s)\n", nv, sl, lo_e, hi_e);
-            else
-                fprintf(ctx->out, "let %s ← wky_lsub (%s) (%s) (Int.ofNat (%s).length)\n", nv, sl, lo_e, sl);
+            fprintf(ctx->out, "let %s ← wky_lsub (%s) (%s) (%s)\n", nv, sl, lo_e, hi_eff);
             env[in->dst_local] = nv;
+            if (lm_is_mut_view_ty(fn->locals[in->dst_local].type) && in->src_path.root_local < lc) {
+                uint32_t pc = in->src_path.proj_count;
+                MirProj *cp = pc ? arena_alloc(ctx->arena, sizeof(*cp) * pc) : NULL;
+                const char **ci = pc ? arena_alloc(ctx->arena, sizeof(*ci) * pc) : NULL;
+                if (pc) memcpy(cp, in->src_path.projs, sizeof(*cp) * pc);
+                for (uint32_t k = 0; k < pc; ++k)
+                    ci[k] = (cp[k].kind == MIR_PROJ_INDEX)
+                        ? lm_sym_to_int(ctx->arena, fn, &cp[k].index_expr, env) : NULL;
+                ctx->loans[in->dst_local] = (LmLoan){
+                    .active = 1, .is_sub = 1, .sub_lo = lo_e, .sub_hi = hi_eff,
+                    .root_local = in->src_path.root_local,
+                    .projs = cp, .idx_ints = ci, .proj_count = pc
+                };
+            }
         }
         break;
     case MIR_OP_CHECKED_BINOP:
@@ -2149,14 +2364,27 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
             else if (in->arg_count == 1) {
                 const char *a = lm_load_path(ctx, &in->args[0].path, env, ind);
                 lm_indent(ctx->out, ind);
-                fprintf(ctx->out, "let %s := some (%s)\n", nv, a);
+                if (ctx->is_wrapped_mut_ret && ctx->mut_cnt > 0 && lm_is_mut_view_ty(dt->inner)) {
+                    fprintf(ctx->out, "let %s := some ", nv);
+                    if (!lm_emit_back_lambda(ctx, a, &in->args[0].path, env, ctx->out)) return;
+                    fputc('\n', ctx->out);
+                } else {
+                    fprintf(ctx->out, "let %s := some (%s)\n", nv, a);
+                }
                 env[in->dst_local] = nv;
             }
         } else if (dt && dt->kind == MIR_TY_RESULT && in->arg_count == 1) {
             const char *a = lm_load_path(ctx, &in->args[0].path, env, ind);
             lm_indent(ctx->out, ind);
-            fprintf(ctx->out, "let %s := Except.%s (%s)\n", nv,
-                    in->variant_index == 1 ? "ok" : "error", a);
+            if (ctx->is_wrapped_mut_ret && ctx->mut_cnt > 0 &&
+                in->variant_index == 1 && lm_is_mut_view_ty(dt->inner)) {
+                fprintf(ctx->out, "let %s := Except.ok ", nv);
+                if (!lm_emit_back_lambda(ctx, a, &in->args[0].path, env, ctx->out)) return;
+                fputc('\n', ctx->out);
+            } else {
+                fprintf(ctx->out, "let %s := Except.%s (%s)\n", nv,
+                        in->variant_index == 1 ? "ok" : "error", a);
+            }
             env[in->dst_local] = nv;
         } else if (dt && dt->kind == MIR_TY_ENUM) {
             const MirEnum *en = mir_find_enum(ctx->mod, dt->name);
@@ -2224,6 +2452,24 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
             for (uint32_t p = 0; p < ev->payload_count; ++p)
                 fprintf(ctx->out, " %s", p == in->field_index ? "x" : "_");
             fputs(" => .ok x | _ => .error .panic\n", ctx->out);
+        }
+        if ((st && st->kind == MIR_TY_OPTION && lm_is_mut_view_ty(st->inner)) ||
+            (st && st->kind == MIR_TY_RESULT && in->variant_index == 1 && lm_is_mut_view_ty(st->inner))) {
+            uint32_t srl = in->src_path.root_local;
+            if (in->src_path.proj_count == 0 && srl < lc && ctx->loans[srl].active && ctx->loans[srl].is_back) {
+                char *r1 = arena_alloc(ctx->arena, strlen(nv) + 8);
+                sprintf(r1, "%s.1", nv);
+                char *r2 = arena_alloc(ctx->arena, strlen(nv) + 8);
+                sprintf(r2, "%s.2", nv);
+                env[in->dst_local] = r1;
+                ctx->loans[in->dst_local] = (LmLoan){
+                    .active = 1, .is_back = 1, .back_fn = r2,
+                    .back_paths = ctx->loans[srl].back_paths,
+                    .back_idx_ints = ctx->loans[srl].back_idx_ints,
+                    .back_cnt = ctx->loans[srl].back_cnt
+                };
+                break;
+            }
         }
         env[in->dst_local] = nv;
         break;
@@ -2757,7 +3003,7 @@ static void lm_emit_cfg(LmCtx *ctx, uint32_t bi, uint32_t stop_bb, int loop_idx,
     if (tm->kind == MIR_TERM_RET || tm->kind == MIR_TERM_FAULT_RET) {
         const char *rv = tm->has_ret_path ? lm_load_path(ctx, &tm->ret_path, env, ind) : NULL;
         lm_indent(ctx->out, ind);
-        lm_emit_ret_tuple_wrapped(ctx, rv, env, in_sum_join);
+        lm_emit_ret_tuple_wrapped(ctx, rv, tm->has_ret_path ? &tm->ret_path : NULL, env, in_sum_join);
         fputc('\n', ctx->out);
     } else if (tm->kind == MIR_TERM_UNREACHABLE) {
         lm_indent(ctx->out, ind);
@@ -2990,6 +3236,17 @@ static void lm_emit_func_contracts(Arena *arena, FILE *out, const MirModule *mod
     fputs(" r | .error .diverge => True | .error _ => False\n\n", out);
 }
 
+static int lm_type_has_nested_mut_view(const MirType *t, int depth) {
+    if (!t || depth > 16) return 0;
+    if (lm_is_wrapped_mut_view_ty(t) && depth == 0) return 0;
+    if (depth > 0 && lm_is_mut_view_ty(t)) return 1;
+    if (t->kind == MIR_TY_OPTION) return lm_type_has_nested_mut_view(t->inner, depth + 1);
+    if (t->kind == MIR_TY_RESULT)
+        return lm_type_has_nested_mut_view(t->inner, depth + 1) ||
+               lm_type_has_nested_mut_view(t->error, depth + 1);
+    return 0;
+}
+
 static int lm_emit_func(Arena *arena, FILE *out, const MirModule *mod, const MirFunc *fn,
                         const LmBoxTab *bt, int in_mutual, int emit_contracts,
                         char *err_buf, size_t err_cap) {
@@ -2998,6 +3255,12 @@ static int lm_emit_func(Arena *arena, FILE *out, const MirModule *mod, const Mir
     if (fn->assurance.has_unsafe || fn->assurance.has_inline_asm) return 1;
     if (!lm_type_supported(mod, fn->ret_type, 0)) {
         snprintf(err_buf, err_cap, "lean-model: unsupported return type in '%s'", fn->name);
+        return 0;
+    }
+    if (lm_type_has_nested_mut_view(fn->ret_type, 0)) {
+        snprintf(err_buf, err_cap,
+                 "lean-model: wrapped mutable borrow return (option/result of mut view) in '%s' is fail-closed",
+                 fn->name);
         return 0;
     }
     for (uint32_t i = 0; i < fn->param_count; ++i) {
@@ -3013,14 +3276,41 @@ static int lm_emit_func(Arena *arena, FILE *out, const MirModule *mod, const Mir
     for (uint32_t i = 0; i < fn->param_count; ++i)
         if (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT)
             mut_params[mut_cnt++] = i;
+    int is_mut_ret = lm_func_is_mut_ret(fn);
+    int is_wmut_ret = lm_func_is_wrapped_mut_ret(fn);
     int inc_base = ((fn->ret_type && fn->ret_type->kind != MIR_TY_VOID) || mut_cnt == 0);
-    uint32_t rp_cnt = (inc_base ? 1u : 0u) + mut_cnt;
-    const char **rparts = arena_alloc(arena, sizeof(*rparts) * (rp_cnt ? rp_cnt : 1u));
-    uint32_t rpi = 0;
-    if (inc_base) rparts[rpi++] = lm_type_str(arena, mod, fn->ret_type);
-    for (uint32_t m = 0; m < mut_cnt; ++m)
-        rparts[rpi++] = lm_type_str(arena, mod, fn->params[mut_params[m]].type);
-    const char *full_ret_ty = lm_tuple_type(arena, rparts, rp_cnt);
+    const char *full_ret_ty = NULL;
+    if (is_mut_ret || is_wmut_ret) {
+        const MirType *vty = is_wmut_ret ? fn->ret_type->inner : fn->ret_type;
+        const char *val_ty = lm_type_str(arena, mod, vty);
+        const char **mparts = arena_alloc(arena, sizeof(*mparts) * mut_cnt);
+        for (uint32_t m = 0; m < mut_cnt; ++m)
+            mparts[m] = lm_type_str(arena, mod, fn->params[mut_params[m]].type);
+        const char *state_ty = lm_tuple_type(arena, mparts, mut_cnt);
+        char *pair_ty = arena_alloc(arena, strlen(val_ty) * 2 + strlen(state_ty) + 32);
+        sprintf(pair_ty, "(%s × (%s → WResult %s))",
+                lm_wrap_ty(arena, val_ty), lm_wrap_ty(arena, val_ty), lm_wrap_ty(arena, state_ty));
+        if (is_mut_ret) {
+            full_ret_ty = pair_ty;
+        } else if (fn->ret_type->kind == MIR_TY_OPTION) {
+            char *buf = arena_alloc(arena, strlen(pair_ty) + 16);
+            sprintf(buf, "Option %s", pair_ty);
+            full_ret_ty = buf;
+        } else {
+            const char *ety = lm_type_str(arena, mod, fn->ret_type->error);
+            char *buf = arena_alloc(arena, strlen(ety) + strlen(pair_ty) + 16);
+            sprintf(buf, "Except %s %s", lm_wrap_ty(arena, ety), pair_ty);
+            full_ret_ty = buf;
+        }
+    } else {
+        uint32_t rp_cnt = (inc_base ? 1u : 0u) + mut_cnt;
+        const char **rparts = arena_alloc(arena, sizeof(*rparts) * (rp_cnt ? rp_cnt : 1u));
+        uint32_t rpi = 0;
+        if (inc_base) rparts[rpi++] = lm_type_str(arena, mod, fn->ret_type);
+        for (uint32_t m = 0; m < mut_cnt; ++m)
+            rparts[rpi++] = lm_type_str(arena, mod, fn->params[mut_params[m]].type);
+        full_ret_ty = lm_tuple_type(arena, rparts, rp_cnt);
+    }
 
     unsigned char *col = calloc(nb, 1), *is_hdr = calloc(nb, 1);
     lm_dfs_be(fn, 0, col, is_hdr);
@@ -3091,7 +3381,7 @@ static int lm_emit_func(Arena *arena, FILE *out, const MirModule *mod, const Mir
         .arena = arena, .mod = mod, .fn = fn, .out = out,
         .loops = loops, .loop_cnt = lcnt,
         .mut_params = mut_params, .mut_cnt = mut_cnt,
-        .include_base_ret = inc_base, .full_ret_ty = full_ret_ty,
+        .include_base_ret = inc_base, .is_mut_ret = is_mut_ret, .is_wrapped_mut_ret = is_wmut_ret, .full_ret_ty = full_ret_ty,
         .needs_fuel = needs_fuel,
         .fuel_free_rec = fuel_free_rec,
         .dec_measure_expr = dec_mexpr,
@@ -3167,26 +3457,54 @@ static int lm_emit_func(Arena *arena, FILE *out, const MirModule *mod, const Mir
                      "  all_goals (try (simp_wf; omega))\n", ctx.dec_measure_expr);
     }
     fputc('\n', out);
-    if (!ctx.failed && emit_contracts)
+    if (!ctx.failed && emit_contracts && !is_mut_ret && !is_wmut_ret)
         lm_emit_func_contracts(arena, out, mod, fn, needs_fuel, mut_params, mut_cnt, inc_base, full_ret_ty);
     return !ctx.failed;
 }
 
 static void lm_emit_func_contracts_only(Arena *arena, FILE *out, const MirModule *mod,
                                         const MirFunc *fn, int in_mutual) {
+    if (lm_func_is_mut_ret(fn) || lm_func_is_wrapped_mut_ret(fn)) return;
     uint32_t *mut_params = fn->param_count ? arena_alloc(arena, sizeof(*mut_params) * fn->param_count) : NULL;
     uint32_t mut_cnt = 0;
     for (uint32_t i = 0; i < fn->param_count; ++i)
         if (fn->params[i].mode == MIR_MODE_MUT || fn->params[i].mode == MIR_MODE_OUT)
             mut_params[mut_cnt++] = i;
+    int is_mut_ret = lm_func_is_mut_ret(fn);
+    int is_wmut_ret = lm_func_is_wrapped_mut_ret(fn);
     int inc_base = ((fn->ret_type && fn->ret_type->kind != MIR_TY_VOID) || mut_cnt == 0);
-    uint32_t rp_cnt = (inc_base ? 1u : 0u) + mut_cnt;
-    const char **rparts = arena_alloc(arena, sizeof(*rparts) * (rp_cnt ? rp_cnt : 1u));
-    uint32_t rpi = 0;
-    if (inc_base) rparts[rpi++] = lm_type_str(arena, mod, fn->ret_type);
-    for (uint32_t m = 0; m < mut_cnt; ++m)
-        rparts[rpi++] = lm_type_str(arena, mod, fn->params[mut_params[m]].type);
-    const char *full_ret_ty = lm_tuple_type(arena, rparts, rp_cnt);
+    const char *full_ret_ty = NULL;
+    if (is_mut_ret || is_wmut_ret) {
+        const MirType *vty = is_wmut_ret ? fn->ret_type->inner : fn->ret_type;
+        const char *val_ty = lm_type_str(arena, mod, vty);
+        const char **mparts = arena_alloc(arena, sizeof(*mparts) * mut_cnt);
+        for (uint32_t m = 0; m < mut_cnt; ++m)
+            mparts[m] = lm_type_str(arena, mod, fn->params[mut_params[m]].type);
+        const char *state_ty = lm_tuple_type(arena, mparts, mut_cnt);
+        char *pair_ty = arena_alloc(arena, strlen(val_ty) * 2 + strlen(state_ty) + 32);
+        sprintf(pair_ty, "(%s × (%s → WResult %s))",
+                lm_wrap_ty(arena, val_ty), lm_wrap_ty(arena, val_ty), lm_wrap_ty(arena, state_ty));
+        if (is_mut_ret) {
+            full_ret_ty = pair_ty;
+        } else if (fn->ret_type->kind == MIR_TY_OPTION) {
+            char *buf = arena_alloc(arena, strlen(pair_ty) + 16);
+            sprintf(buf, "Option %s", pair_ty);
+            full_ret_ty = buf;
+        } else {
+            const char *ety = lm_type_str(arena, mod, fn->ret_type->error);
+            char *buf = arena_alloc(arena, strlen(ety) + strlen(pair_ty) + 16);
+            sprintf(buf, "Except %s %s", lm_wrap_ty(arena, ety), pair_ty);
+            full_ret_ty = buf;
+        }
+    } else {
+        uint32_t rp_cnt = (inc_base ? 1u : 0u) + mut_cnt;
+        const char **rparts = arena_alloc(arena, sizeof(*rparts) * (rp_cnt ? rp_cnt : 1u));
+        uint32_t rpi = 0;
+        if (inc_base) rparts[rpi++] = lm_type_str(arena, mod, fn->ret_type);
+        for (uint32_t m = 0; m < mut_cnt; ++m)
+            rparts[rpi++] = lm_type_str(arena, mod, fn->params[mut_params[m]].type);
+        full_ret_ty = lm_tuple_type(arena, rparts, rp_cnt);
+    }
     int needs_fuel = in_mutual || lm_func_needs_fuel(arena, mod, fn);
     lm_emit_func_contracts(arena, out, mod, fn, needs_fuel, mut_params, mut_cnt, inc_base, full_ret_ty);
 }

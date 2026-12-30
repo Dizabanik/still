@@ -605,6 +605,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 		if (is_tuple_ret) {
 			ret_type = parser_type(p);
 		}
+	} else if (parser_starts_mut_view_type(p)) {
+		ret_type = parser_type(p);
 	} else if (parser_is_type_token(p->cur.type)) {
 		Token next = lexer_peek(p->lexer);
 		if (p->cur.type == TOK_LBRACKET || next.type == TOK_STAR || next.type == TOK_AMP || next.type == TOK_LANGLE || next.type == TOK_COLON || next.type == TOK_DOT ||
@@ -802,6 +804,8 @@ void parser_function(Parser *p, ASTNode ***tail, char *prefix, int is_pub) {
 			parser_advance(p);
 			ret_type = parser_type(p);
 		} else if (p->cur.type == TOK_LPAREN) {
+			ret_type = parser_type(p);
+		} else if (parser_starts_mut_view_type(p)) {
 			ret_type = parser_type(p);
 		} else if (parser_is_type_token(p->cur.type) && p->cur.type != TOK_LBRACE && p->cur.type != TOK_SEMICOLON) {
 			Token next = lexer_peek(p->lexer);

@@ -1108,12 +1108,27 @@ int inst_writes_local(const MirInst *in, uint32_t lid) {
     return 0;
 }
 
+static int cc_type_has_mut_view(const MirType *t, int depth) {
+    if (!t || depth > 16) return 0;
+    if ((t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE || t->kind == MIR_TY_STRIDE) &&
+        t->access == MIR_ORIGIN_MUT) return 1;
+    if (t->kind == MIR_TY_OPTION) return cc_type_has_mut_view(t->inner, depth + 1);
+    if (t->kind == MIR_TY_RESULT)
+        return cc_type_has_mut_view(t->inner, depth + 1) || cc_type_has_mut_view(t->error, depth + 1);
+    return 0;
+}
+
 static int path_uses_range_view(const MirModule *mod, const MirFunc *fn,
                                  MirPath path, uint32_t prefixes) {
     for (uint32_t i = 0; i < prefixes; ++i) {
         path.proj_count = i;
         const MirType *type = mir_resolve_path_type(mod, fn, &path);
         if (type && (type->kind == MIR_TY_VIEW_SLICE || type->kind == MIR_TY_STRIDE)) return 1;
+        if (type && type->kind == MIR_TY_VIEW_REF && type->access == MIR_ORIGIN_MUT &&
+            !(i == 0 && path.root_local < fn->local_count &&
+              fn->locals[path.root_local].is_param &&
+              fn->locals[path.root_local].param_mode == MIR_MODE_MUT))
+            return 1;
     }
     return 0;
 }
@@ -1125,6 +1140,7 @@ int inst_may_write_borrowed_range(const MirModule *mod, const MirFunc *fn, const
         return path_uses_range_view(mod, fn, in->dst_path, in->dst_path.proj_count);
     if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
         const MirFunc *callee = (in->op == MIR_OP_CALL && in->callee_name) ? mir_find_func(mod, in->callee_name) : NULL;
+        if (callee && cc_type_has_mut_view(callee->ret_type, 0)) return 1;
         for (uint32_t i = 0; i < in->arg_count; ++i) {
             const MirCallArg *arg = &in->args[i];
             int mut_param = (arg->mode == MIR_MODE_MUT || arg->mode == MIR_MODE_OUT) ||
@@ -1132,7 +1148,8 @@ int inst_may_write_borrowed_range(const MirModule *mod, const MirFunc *fn, const
                  (callee->params[i].mode == MIR_MODE_MUT || callee->params[i].mode == MIR_MODE_OUT));
             if (mut_param && path_uses_range_view(mod, fn, arg->path, arg->path.proj_count + 1)) return 1;
             const MirType *aty = mir_resolve_path_type(mod, fn, &arg->path);
-            if (aty && (aty->kind == MIR_TY_VIEW_SLICE || aty->kind == MIR_TY_STRIDE) &&
+            if (aty && (aty->kind == MIR_TY_VIEW_SLICE || aty->kind == MIR_TY_STRIDE ||
+                        aty->kind == MIR_TY_VIEW_REF) &&
                 aty->access == MIR_ORIGIN_MUT) return 1;
         }
     }

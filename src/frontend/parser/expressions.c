@@ -37,28 +37,55 @@ static ASTNode *parser_unary_inner(Parser *p) {
 	if (p->cur.type == TOK_MUT) {
 		parser_advance(p);
 		ASTNode *view = parser_unary(p);
-		if (!view || (view->type != NODE_SLICE_INDEX && view->type != NODE_SLICE_SPLIT)) {
-			parser_report_error_code(p, STILL_E_TYPE, "'mut' expression needs a slice range");
+		if (!view) return NULL;
+		if (view->type == NODE_SLICE_INDEX || view->type == NODE_SLICE_SPLIT) {
+			view->arg_mode = 2;
+			if (view->type == NODE_SLICE_SPLIT && view->data.slice_split.view_type) {
+				Type *mv = arena_alloc(p->arena, sizeof(*mv));
+				*mv = *view->data.slice_split.view_type;
+				mv->origin_access = 2;
+				view->data.slice_split.view_type = mv;
+				Type *pair = parser_get_or_create_tuple_type(p, (Type *[]){mv, mv}, 2);
+				if (view->data.slice_split.is_fallible) {
+					Type *opt = arena_alloc(p->arena, sizeof(*opt));
+					opt->kind = TYPE_OPTION;
+					opt->inner = pair;
+					view->data_type = opt;
+				} else {
+					view->data_type = pair;
+				}
+			} else if (view->data_type) {
+				view->data_type->origin_access = 2;
+			}
 			return view;
 		}
-		view->arg_mode = 2;
-		if (view->type == NODE_SLICE_SPLIT && view->data.slice_split.view_type) {
-			Type *mv = arena_alloc(p->arena, sizeof(*mv));
-			*mv = *view->data.slice_split.view_type;
-			mv->origin_access = 2;
-			view->data.slice_split.view_type = mv;
-			Type *pair = parser_get_or_create_tuple_type(p, (Type *[]){mv, mv}, 2);
-			if (view->data.slice_split.is_fallible) {
-				Type *opt = arena_alloc(p->arena, sizeof(*opt));
-				opt->kind = TYPE_OPTION;
-				opt->inner = pair;
-				view->data_type = opt;
-			} else {
-				view->data_type = pair;
+		if (view->type == NODE_INDEX || view->type == NODE_MEMBER_ACCESS ||
+		    view->type == NODE_VAR_REF || view->type == NODE_DEREF) {
+			Type *vt = view->data_type ? view->data_type : parser_deduce_node_type(p, view);
+			if (view->type == NODE_VAR_REF && vt &&
+			    (vt->kind == TYPE_SLICE || vt->kind == TYPE_STRIDE || vt->kind == TYPE_REF) &&
+			    vt->origin_access == 2) {
+				view->arg_mode = 2;
+				return view;
 			}
-		} else if (view->data_type) {
-			view->data_type->origin_access = 2;
+			ASTNode *amp = arena_alloc(p->arena, sizeof(*amp));
+			amp->type = NODE_AMP;
+			amp->line = view->line;
+			amp->column = view->column;
+			amp->arg_mode = 2;
+			amp->data.deref.expr = view;
+			if (vt) {
+				Type *rt = arena_alloc(p->arena, sizeof(*rt));
+				memset(rt, 0, sizeof(*rt));
+				rt->kind = TYPE_REF;
+				rt->origin_access = 2;
+				rt->inner = vt;
+				amp->data_type = rt;
+			}
+			return amp;
 		}
+		parser_report_error_code(p, STILL_E_TYPE,
+			"'mut' expression needs a slice range or addressable lvalue");
 		return view;
 	}
 	if (p->cur.type == TOK_DOTDOT || p->cur.type == TOK_DOTDOTEQ) {

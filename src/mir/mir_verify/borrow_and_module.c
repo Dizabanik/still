@@ -39,6 +39,22 @@ static int contiguous_value(const MirType *type) {
     return type && (type->kind == MIR_TY_VIEW_SLICE || type->kind == MIR_TY_ARRAY);
 }
 
+static int mir_ret_has_mut_view_bm(const MirModule *m, const MirType *t, int depth) {
+    if (!t || depth > 16) return 0;
+    if (is_borrow_type(t) && t->access == MIR_ORIGIN_MUT) return 1;
+    if (t->kind == MIR_TY_OPTION) return mir_ret_has_mut_view_bm(m, t->inner, depth + 1);
+    if (t->kind == MIR_TY_RESULT)
+        return mir_ret_has_mut_view_bm(m, t->inner, depth + 1) ||
+               mir_ret_has_mut_view_bm(m, t->error, depth + 1);
+    return 0;
+}
+
+static int mir_param_allows_mut_ret(const MirParam *p) {
+    if (!p) return 0;
+    if (p->mode == MIR_MODE_MUT) return 1;
+    return p->type && is_borrow_type(p->type) && p->type->access == MIR_ORIGIN_MUT;
+}
+
 static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
                                      const MirInst *in, MirDiagList *diags) {
     const MirType *dst = in->dst_local < fn->local_count ? fn->locals[in->dst_local].type : NULL;
@@ -92,7 +108,7 @@ static void check_borrow_instruction(const MirModule *m, const MirFunc *fn,
     if (mut_borrow && src &&
         ((is_borrow_type(src) && src->access != MIR_ORIGIN_MUT) ||
          path_crosses_readonly_view(m, fn, &in->src_path) ||
-         ((in->op == MIR_OP_SLICE_SUB || in->op == MIR_OP_SLICE_SPLIT) &&
+         ((in->op == MIR_OP_SLICE_SUB || in->op == MIR_OP_SLICE_SPLIT || in->op == MIR_OP_LOAN_MUT) &&
           fn->locals[in->src_path.root_local].is_param &&
           fn->locals[in->src_path.root_local].param_mode == MIR_MODE_READ) ||
          fn->locals[in->src_path.root_local].is_const))
@@ -920,9 +936,15 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                      "pass data as parameters or declare the global `const`");
     }
     for (uint32_t i = 0; i < fn->from_dep_count; ++i) {
-        if (fn->from_deps[i].param_index >= fn->param_count) {
+        uint32_t pi = fn->from_deps[i].param_index;
+        if (pi >= fn->param_count) {
             mir_diag_add(diags, MIR_ERR_STRUCTURAL, fn->line, fn->name,
                          "`from(...)` references out-of-range parameter index", NULL);
+        } else if (mir_ret_has_mut_view_bm(m, fn->ret_type, 0) &&
+                   !mir_param_allows_mut_ret(&fn->params[pi])) {
+            mir_diag_add(diags, MIR_ERR_ORIGIN_BOUNDARY, fn->line, fn->name,
+                         "mutable returned view `from(...)` requires a `mut` parameter",
+                         "mark the source parameter `mut`");
         }
     }
     for (uint32_t i = 0; i < fn->holds_dep_count; ++i) {

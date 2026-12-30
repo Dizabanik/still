@@ -593,6 +593,155 @@ pub fn i32 main() {
         got_lines = [ln.strip() for ln in rr.stdout.splitlines() if ln.strip()]
         assert got_lines == expected_lines, f"differential mismatch:\ngot={got_lines}\nexp={expected_lines}"
 
+        # 5. Direct `mut ref<T>` / `mut []T` returns, `option`/`result` wrapped
+        #    mutable returns, Aeneas backward functions in Lean 4.37.0, borrow
+        #    exclusivity rejections, @no_abort soundness, and -O2 differential checks.
+        back_src = td / "back_model.wky"
+        back_body = """
+struct Pair { i32 x; i32 y; }
+struct BInner { i32 x; i32 y; }
+struct BOuter { [2]BInner items; }
+
+pub fn mut ref<i32> first_mut(mut Pair p) from(p) { return mut p.x; }
+pub fn mut ref<i32> elem_mut(mut []i32 s, u64 i) from(s) { return mut s[i]; }
+pub fn mut []i32 head_mut(mut []i32 s) from(s) { return mut s[0..2]; }
+pub fn mut []i32 id_mut(mut []i32 s) from(s) { return s; }
+pub fn mut []i32 head_arr_mut(mut [4]i32 a) from(a) { return mut a[0..2]; }
+pub fn mut ref<i32> nested_mut(mut BOuter o, u64 i) from(o) { return mut o.items[i].x; }
+pub fn mut ref<i32> pick_mut(bool left, mut Pair a, mut Pair b) from(a, b) {
+    if (left) { return mut a.x; }
+    return mut b.y;
+}
+pub fn mut ref<i32> second_of_head(mut []i32 s) from(s) {
+    return elem_mut(head_mut(mut s), 1);
+}
+pub fn option<mut ref<i32>> maybe_first_mut(mut []i32 s) from(s) {
+    if (s.len == 0) { return none; }
+    return some(mut s[0]);
+}
+pub fn result<mut ref<i32>, i32> try_elem_mut(mut []i32 s, u64 i) from(s) {
+    if (i >= s.len) { return err(1); }
+    return ok(mut s[i]);
+}
+pub fn i32 caller_update_pair(mut Pair p, i32 v) { auto r = first_mut(mut p); *r = v; return p.x; }
+pub fn i32 caller_update_slice(mut []i32 s, i32 v) { auto h = head_mut(mut s); h[0] = v; return s[0]; }
+pub fn i32 caller_update_arr(mut [4]i32 a, i32 v) { auto h = head_arr_mut(mut a); h[1] = v; return a[1]; }
+pub fn i32 caller_nested(mut BOuter o, u64 i, i32 v) { *nested_mut(mut o, i) = v; return o.items[i].x; }
+pub fn i32 caller_pick(bool left, mut Pair a, mut Pair b, i32 v) { auto r = pick_mut(left, mut a, mut b); *r = v; return a.x +% b.y; }
+pub fn i32 caller_chain(mut []i32 s, i32 v) { *second_of_head(mut s) = v; return s[1]; }
+pub fn i32 caller_maybe(mut []i32 s, i32 v) {
+    match (maybe_first_mut(mut s)) {
+        some(r) => { *r = v; return s[0]; },
+        none => { return -1; },
+    }
+}
+pub fn i32 caller_try(mut []i32 s, u64 i, i32 v) {
+    match (try_elem_mut(mut s, i)) {
+        ok(r) => { *r = v; return s[i]; },
+        err(_) => { return -2; },
+    }
+}
+"""
+        back_src.write_text(back_body)
+        back_mdl = td / "BackModel.lean"
+        back_prf = td / "BackProof.lean"
+        back_prf.write_text(
+            """
+namespace Whisky.Model.BackProofs
+open Whisky.Model
+
+theorem t_first : (do let (v, bk) ← first_mut (.mk 10 20); let p' ← bk 99; .ok (v, p')) = .ok (10, .mk 99 20) := by rfl
+theorem t_elem : (do let (v, bk) ← elem_mut [1, 2, 3] 1; let s' ← bk 42; .ok (v, s')) = .ok (2, [1, 42, 3]) := by rfl
+theorem t_head : (do let (sub, bk) ← head_mut [1, 2, 3, 4]; let s' ← bk [8, 9]; .ok (sub, s')) = .ok ([1, 2], [8, 9, 3, 4]) := by rfl
+theorem t_id : (do let (sub, bk) ← id_mut [1, 2]; let s' ← bk [7, 8]; .ok (sub, s')) = .ok ([1, 2], [7, 8]) := by rfl
+theorem t_arr : caller_update_arr #v[1, 2, 3, 4] 88 = .ok (88, #v[1, 88, 3, 4]) := by rfl
+theorem t_nested : caller_nested (.mk #v[.mk 1 2, .mk 10 20]) 1 77 = .ok (77, .mk #v[.mk 1 2, .mk 77 20]) := by rfl
+theorem t_pick_l : caller_pick true (.mk 1 2) (.mk 3 4) 50 = .ok (54, .mk 50 2, .mk 3 4) := by rfl
+theorem t_pick_r : caller_pick false (.mk 1 2) (.mk 3 4) 50 = .ok (51, .mk 1 2, .mk 3 50) := by rfl
+theorem t_chain : caller_chain [10, 20, 30] 55 = .ok (55, [10, 55, 30]) := by rfl
+theorem t_pair : caller_update_pair (.mk 1 2) 42 = .ok (42, .mk 42 2) := by rfl
+theorem t_slice : caller_update_slice [1, 2, 3] 9 = .ok (9, [9, 2, 3]) := by rfl
+theorem t_maybe_some : caller_maybe [1, 2] 55 = .ok (55, [55, 2]) := by rfl
+theorem t_maybe_none : caller_maybe [] 55 = .ok (-1, []) := by rfl
+theorem t_try_ok : caller_try [1, 2, 3] 2 99 = .ok (99, [1, 2, 99]) := by rfl
+theorem t_try_err : caller_try [1, 2] 5 99 = .ok (-2, [1, 2]) := by rfl
+
+end Whisky.Model.BackProofs
+"""
+        )
+        rback = run([
+            still, "--check",
+            "--emit-lean-model", str(back_mdl),
+            "--verify-lean-model", str(back_prf),
+            "--lean-model-cache", str(cache_dir),
+            str(back_src),
+        ])
+        assert rback.returncode == 0, f"back verify-lean-model failed:\n{rback.stderr}\n{rback.stdout}"
+
+        back_drv = td / "back_diff.wky"
+        back_drv.write_text(back_body + """
+pub fn i32 main() {
+    Pair p = Pair { x: 1, y: 2 };
+    Pair a = Pair { x: 1, y: 2 };
+    Pair b = Pair { x: 3, y: 4 };
+    [4]i32 arr = {1, 2, 3, 4};
+    [3]i32 s1 = {1, 2, 3};
+    [3]i32 s2 = {10, 20, 30};
+    [3]i32 s3 = {1, 2, 3};
+    BOuter o = BOuter { items: { BInner { x: 1, y: 2 }, BInner { x: 10, y: 20 } } };
+    println("pair={caller_update_pair(mut p, 42)}");
+    println("slice={caller_update_slice(mut s1, 9)}");
+    println("arr={caller_update_arr(mut arr, 88)}");
+    println("nested={caller_nested(mut o, 1, 77)}");
+    println("pick={caller_pick(false, mut a, mut b, 50)}");
+    println("chain={caller_chain(mut s2, 55)}");
+    println("maybe={caller_maybe(mut s3, 55)}");
+    println("try_ok={caller_try(mut s3, 2, 99)}");
+    println("try_err={caller_try(mut s3, 5, 99)}");
+    for (i64 li = 0; li < 4; li += 1) {
+        auto lr = first_mut(mut p);
+        *lr = *lr +% 1;
+    }
+    println("loop_mut={p.x}");
+    return 0;
+}
+""")
+        back_exe = td / "back_diff.out"
+        rbb = run([still, "-O2", "-o", str(back_exe), str(back_drv)])
+        assert rbb.returncode == 0, f"back native build failed:\n{rbb.stderr}\n{rbb.stdout}"
+        rbr = run([str(back_exe)])
+        assert rbr.returncode == 0, f"back native run failed:\n{rbr.stderr}\n{rbr.stdout}"
+        exp_back = [
+            "pair=42",
+            "slice=9",
+            "arr=88",
+            "nested=77",
+            "pick=51",
+            "chain=55",
+            "maybe=55",
+            "try_ok=99",
+            "try_err=-2",
+            "loop_mut=46",
+        ]
+        got_back = [ln.strip() for ln in rbr.stdout.splitlines() if ln.strip()]
+        assert got_back == exp_back, f"back differential mismatch:\ngot={got_back}\nexp={exp_back}"
+
+        # Exclusivity / origin / @no_abort negative checks for mut returns.
+        neg_mut = [
+            ("mut_ret_alias", "fn mut []i32 hm(mut []i32 s) from(s) { return mut s[0..1]; }\npub fn i32 main() { [2]i32 a = {1, 2}; auto h = hm(mut a); a[0] = 5; return h[0]; }\n", ["--check"]),
+            ("mut_ret_read_param", "fn mut []i32 hm([]i32 s) from(s) { return mut s[0..1]; }\n", ["--check"]),
+            ("mut_ret_local_esc", "fn mut ref<i32> bad() { i32 x = 5; return mut x; }\n", ["--check"]),
+            ("mut_ret_unlisted", "fn mut []i32 bad(mut []i32 a, mut []i32 b) from(a) { return mut b[0..1]; }\n", ["--check"]),
+            ("mut_ret_vec_push", "fn mut ref<i32> va(mut vec<i32> v, u64 i) from(v) { return mut v[i]; }\npub fn i32 main() { vec<i32> v = {}; vec_push(v, 1); auto r = va(mut v, 0); vec_push(v, 2); return *r; }\n", ["--check"]),
+            ("mut_ret_sound_ref", "struct P { i32 x; i32 y; }\nfn mut ref<i32> fm(mut P p) from(p) { return mut p.x; }\n@no_abort pub fn void bad() { P p = P { x: 0, y: 0 }; [4]i32 b = {1, 2, 3, 4}; auto r = fm(mut p); *r = 1000000; b[p.x] = 5; }\n", ["--verify-contracts", "--no-vc-cache", "--check"]),
+            ("mut_ret_sound_slice", "fn mut []i32 hm(mut []i32 s) from(s) { return mut s[0..1]; }\n@no_abort pub fn void bad() { [4]i32 a = {0, 0, 0, 0}; [4]i32 b = {1, 2, 3, 4}; auto h = hm(mut a); h[0] = 1000000; b[a[0]] = 5; }\n", ["--verify-contracts", "--no-vc-cache", "--check"]),
+        ]
+        for nm, code, fl in neg_mut:
+            np = td / f"{nm}.wky"
+            np.write_text(code)
+            rn = run([still] + fl + [str(np)])
+            assert rn.returncode != 0, f"expected failure for {nm}"
+
     print("PASS: test_lean_model.py")
 
 

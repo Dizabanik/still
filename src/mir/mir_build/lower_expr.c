@@ -3471,7 +3471,20 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         if (cname && !strcmp(cname, "some") &&
             n->data.call.args && !n->data.call.args->next) {
             MirType *inner_hint = (expected_ty && expected_ty->kind == MIR_TY_OPTION) ? expected_ty->inner : NULL;
-            uint32_t v = lower_expr_as(ctx, n->data.call.args, inner_hint);
+            uint32_t v = MIR_NO_LOCAL;
+            if (n->data.call.args->arg_mode == 2 && inner_hint &&
+                inner_hint->kind == MIR_TY_VIEW_REF && inner_hint->access == MIR_ORIGIN_MUT) {
+                MirPath mp;
+                if (lower_path(ctx, n->data.call.args, &mp)) {
+                    MirType *pt = mir_path_type(ctx, &mp);
+                    v = new_temp(ctx, mir_type_view_ref(ctx->mod, MIR_ORIGIN_MUT, pt ? pt : inner_hint->inner), line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = v,
+                        .has_src_path = 1, .src_path = mp, .address_of_storage = 1
+                    });
+                }
+            }
+            if (v == MIR_NO_LOCAL) v = lower_expr_as(ctx, n->data.call.args, inner_hint);
             MirType *vt = (v != MIR_NO_LOCAL && ctx->fn->locals[v].type) ? ctx->fn->locals[v].type : mir_type_prim(ctx->mod, MIR_TY_I64);
             MirType *ot = (expected_ty && expected_ty->kind == MIR_TY_OPTION) ? expected_ty : mir_type_option(ctx->mod, vt);
             uint32_t dst = new_temp(ctx, ot, line);
@@ -3507,7 +3520,20 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
                     void_payload ? "ok with a void success type takes no arguments" : "ok requires a payload");
                 return MIR_NO_LOCAL;
             }
-            uint32_t v = lower_expr_as(ctx, arg, ok_hint);
+            uint32_t v = MIR_NO_LOCAL;
+            if (arg && arg->arg_mode == 2 && ok_hint &&
+                ok_hint->kind == MIR_TY_VIEW_REF && ok_hint->access == MIR_ORIGIN_MUT) {
+                MirPath mp;
+                if (lower_path(ctx, arg, &mp)) {
+                    MirType *pt = mir_path_type(ctx, &mp);
+                    v = new_temp(ctx, mir_type_view_ref(ctx->mod, MIR_ORIGIN_MUT, pt ? pt : ok_hint->inner), line);
+                    mir_emit(ctx->mod, ctx->fn, ctx->cur_bb, (MirInst){
+                        .op = MIR_OP_LOAN_MUT, .line = line, .dst_local = v,
+                        .has_src_path = 1, .src_path = mp, .address_of_storage = 1
+                    });
+                }
+            }
+            if (v == MIR_NO_LOCAL) v = lower_expr_as(ctx, arg, ok_hint);
             if (arg && v == MIR_NO_LOCAL) return MIR_NO_LOCAL;
             if (!rty) {
                 MirType *vt = (v != MIR_NO_LOCAL && ctx->fn->locals[v].type) ? ctx->fn->locals[v].type : mir_type_prim(ctx->mod, MIR_TY_I64);

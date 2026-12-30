@@ -72,6 +72,23 @@ static void check_pure_edit(Arena *arena, const MirFunc *fn, const OrigEnv *env,
                      "`pure` function may perform an externally visible write through a parameter or global", NULL);
 }
 
+static int tb_type_has_mut_view(const MirType *t, int depth) {
+    if (!t || depth > 16) return 0;
+    if ((t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE || t->kind == MIR_TY_STRIDE) &&
+        t->access == MIR_ORIGIN_MUT) return 1;
+    if (t->kind == MIR_TY_OPTION) return tb_type_has_mut_view(t->inner, depth + 1);
+    if (t->kind == MIR_TY_RESULT)
+        return tb_type_has_mut_view(t->inner, depth + 1) || tb_type_has_mut_view(t->error, depth + 1);
+    return 0;
+}
+
+static int tb_param_is_mut(const MirParam *p) {
+    if (!p) return 0;
+    if (p->mode == MIR_MODE_MUT) return 1;
+    return p->type && (p->type->kind == MIR_TY_VIEW_REF || p->type->kind == MIR_TY_VIEW_SLICE ||
+                       p->type->kind == MIR_TY_STRIDE) && p->type->access == MIR_ORIGIN_MUT;
+}
+
 void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                                   const MirBlock *blk, OrigEnv *env,
                                   const unsigned char *block_live_out, uint32_t bytes,
@@ -424,6 +441,13 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     mir_origin_set_init(&env->elem_origin[in->dst_local]);
                 }
                 env->ended_loans[in->dst_local] = 0;
+                if (in->op == MIR_OP_MOVE && in->has_src_path && in->src_path.proj_count == 0 &&
+                    in->src_path.root_local < lc && in->src_path.root_local != in->dst_local) {
+                    uint32_t sl = in->src_path.root_local;
+                    mir_origin_set_init(&env->ref_origin[sl]);
+                    mir_origin_set_init(&env->elem_origin[sl]);
+                    env->ended_loans[sl] = 1;
+                }
             }
             break;
 
@@ -784,6 +808,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     MirOriginSet ret_os;
                     mir_origin_set_init(&ret_os);
                     int ret_is_alloc = !mir_type_is_view(m, callee->ret_type);
+                    int ret_is_mut = tb_type_has_mut_view(callee->ret_type, 0);
                     if (callee->has_explicit_from) {
                         for (uint32_t fi = 0; fi < callee->from_dep_count; ++fi) {
                             uint32_t pi = callee->from_deps[fi].param_index;
@@ -791,7 +816,11 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             const MirCallArg *pa = &in->args[pi];
                             MirOriginSet arg_os;
                             collect_combined_origins(arena, env, pa->path.root_local, &arg_os);
-                            mir_origin_set_union(arena, &ret_os, &arg_os);
+                            for (uint32_t oi = 0; oi < arg_os.count; ++oi) {
+                                MirOrigin ao = arg_os.items[oi];
+                                if (ret_is_mut) ao.access = MIR_ORIGIN_MUT;
+                                mir_origin_set_add(arena, &ret_os, ao);
+                            }
                             const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
                             // An owner can contain borrowed elements and also be
                             // the backing allocation for the returned view.
@@ -800,7 +829,7 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                                  !has_non_alloc_origin(&env->ref_origin[pa->path.root_local]))) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
-                                    .access = MIR_ORIGIN_READ,
+                                    .access = ret_is_mut ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
                                     .is_alloc_origin = ret_is_alloc,
                                     .path = mir_path_clone(arena, &pa->path)
                                 };
@@ -814,13 +843,17 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             const MirCallArg *pa = &in->args[single];
                             MirOriginSet arg_os;
                             collect_combined_origins(arena, env, pa->path.root_local, &arg_os);
-                            mir_origin_set_union(arena, &ret_os, &arg_os);
+                            for (uint32_t oi = 0; oi < arg_os.count; ++oi) {
+                                MirOrigin ao = arg_os.items[oi];
+                                if (ret_is_mut) ao.access = MIR_ORIGIN_MUT;
+                                mir_origin_set_add(arena, &ret_os, ao);
+                            }
                             const MirType *storage = mir_resolve_path_type(m, fn, &pa->path);
                             if (!arg_os.count || (mir_type_contains_owner(m, storage) &&
                                                   !has_non_alloc_origin(&env->ref_origin[pa->path.root_local]))) {
                                 MirOrigin o = {
                                     .root_local = pa->path.root_local,
-                                    .access = MIR_ORIGIN_READ,
+                                    .access = ret_is_mut ? MIR_ORIGIN_MUT : MIR_ORIGIN_READ,
                                     .path = mir_path_clone(arena, &pa->path)
                                 };
                                 mir_origin_set_add(arena, &ret_os, o);
@@ -1114,6 +1147,14 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                     mir_diag_add_span(diags, MIR_ERR_ORIGIN_BOUNDARY, blk->term.line, blk->term.col,
                                       sl, sc, smsg, fn->name, msg,
                                       "add the parameter to the function's `from(...)` contract");
+                } else if (tb_type_has_mut_view(fn->ret_type, 0) &&
+                           !tb_param_is_mut(&fn->params[pi])) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "cannot return mutable view derived from non-`mut` parameter `%s`",
+                             fn->params[pi].name);
+                    mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, blk->term.line, fn->name, msg,
+                                 "declare the source parameter `mut`");
                 }
             }
         }

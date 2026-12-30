@@ -179,6 +179,14 @@ static inline int parser_is_type_token(TokenType t) {
 		   t == TOK_LBRACKET; // [N]T arrays and []T slices
 }
 
+static inline int parser_starts_mut_view_type(Parser *p) {
+	if (p->cur.type != TOK_MUT) return 0;
+	Token nx = lexer_peek(p->lexer);
+	return nx.type == TOK_LBRACKET || nx.type == TOK_STR ||
+	       (nx.type == TOK_IDENTIFIER &&
+	        (!strcmp(nx.text, "ref") || !strcmp(nx.text, "stride")));
+}
+
 static inline int parser_is_ident_like(TokenType t) {
 	return t == TOK_IDENTIFIER || t == TOK_DROP ||
 		   t == TOK_PRESS || t == TOK_FILTER || t == TOK_BREW ||

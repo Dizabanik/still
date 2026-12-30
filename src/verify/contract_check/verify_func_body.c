@@ -6461,7 +6461,22 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 int exact_mut_call = 0;
                 if (in->op == MIR_OP_CALL && in->callee_name) {
                     const MirFunc *ec = mir_find_func(mod, in->callee_name);
-                    if (ec && !ec->is_extern) {
+                    int ret_mut_v = ec && ec->ret_type &&
+                        ((ec->ret_type->kind == MIR_TY_VIEW_REF || ec->ret_type->kind == MIR_TY_VIEW_SLICE ||
+                          ec->ret_type->kind == MIR_TY_STRIDE) && ec->ret_type->access == MIR_ORIGIN_MUT);
+                    if (!ret_mut_v && ec && ec->ret_type && ec->ret_type->kind == MIR_TY_OPTION &&
+                        ec->ret_type->inner && ec->ret_type->inner->access == MIR_ORIGIN_MUT &&
+                        (ec->ret_type->inner->kind == MIR_TY_VIEW_REF ||
+                         ec->ret_type->inner->kind == MIR_TY_VIEW_SLICE ||
+                         ec->ret_type->inner->kind == MIR_TY_STRIDE))
+                        ret_mut_v = 1;
+                    if (!ret_mut_v && ec && ec->ret_type && ec->ret_type->kind == MIR_TY_RESULT &&
+                        ec->ret_type->inner && ec->ret_type->inner->access == MIR_ORIGIN_MUT &&
+                        (ec->ret_type->inner->kind == MIR_TY_VIEW_REF ||
+                         ec->ret_type->inner->kind == MIR_TY_VIEW_SLICE ||
+                         ec->ret_type->inner->kind == MIR_TY_STRIDE))
+                        ret_mut_v = 1;
+                    if (ec && !ec->is_extern && !ret_mut_v) {
                         exact_mut_call = 1;
                         for (uint32_t ai = 0; ai < in->arg_count && exact_mut_call; ++ai) {
                             const MirType *aty = mir_resolve_path_type(mod, fn, &in->args[ai].path);
