@@ -18,20 +18,13 @@ python3 scripts/bench.py --still "$still" --cc "$cc" --quick --verify-only --san
 # These fixed-input comparisons remain separate from independent-oracle gates.
 python3 scripts/bench.py --still "$still" --cc "$cc" --suite historical --verify-only \
   --json "$build_dir/historical-verification.json"
-for workload in reference_walk subobject_walk; do
-  python3 scripts/bench_memory.py --still "$still" --workload "$workload" \
-    --rounds 100000 --size 1024 --verify-only --sanitize-c \
-    --json "$build_dir/$workload-verification.json"
-done
-for workload in owner_tree owned_values; do
-  python3 scripts/bench_owners.py --still "$still" --workload "$workload" \
-    --size 2048 --trials 8 --verify-only \
-    --json "$build_dir/$workload-verification.json"
-done
+# The old descriptor/pin benchmarks depend on the removed wky_memory
+# runtime. Exercise MIR vector growth, ownership and sorting against the
+# independent oracles and sanitized C++ implementations.
+python3 scripts/bench.py --still "$still" --cxx "${cc}++" --suite stdlib --quick --verify-only --sanitize-c \
+  --json "$build_dir/stdlib-verification.json"
 python3 scripts/bench_tools.py --still "$still" --verify-only \
   --json "$build_dir/tooling-verification.json"
-python3 scripts/bench_semantics.py --still "$still" --rounds 2048 --result-rounds 4096 \
-  --verify-only --json "$build_dir/semantics-verification.json"
 python3 scripts/bench_cpp.py --still "$still" --rounds 2048 \
   --verify-only --json "$build_dir/cpp-classes-verification.json"
 python3 scripts/bench_cpp.py --still "$still" --rounds 2048 --class-exchange \

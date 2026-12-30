@@ -13,7 +13,7 @@ import tempfile
 from bench_memory import ROOT, digest, invoke
 from bench_process import run_measured
 
-CORPUS_VERSION=4
+CORPUS_VERSION=5
 SEED=42
 
 def corpus(functions,depth=0,managed=False):
@@ -22,27 +22,22 @@ def corpus(functions,depth=0,managed=False):
         'for (i64 i=0;i<text.len;i+=1) { value=value*10+(i64)text[i]-48; } return value; }\n']
     if managed:
         parts.append('struct Box<T> { T value; }\n'
-                     'struct Row<T> { Box<ref<T>> boxed; }\n'
+                     'struct Row<T> { Box<[2]T> boxed; }\n'
                      'impl Row<T> { fn T first(self*) { return self.boxed.value[0]; } }\n')
     if depth:
-        parts.append('fn T level_0(T x) { return x; }\n')
+        parts.append('fn<T> T level_0(T x) { return x; }\n')
         for i in range(1,depth+1):
-            parts.append(f'fn T level_{i}(T x) {{ return level_{i-1}(x)+1; }}\n')
+            parts.append(f'fn<T> T level_{i}(T x) {{ return level_{i-1}(x)+1; }}\n')
     kinds=['i64','i32','u64','u32'] if depth else ['i64']
     checksum=0
     for i in range(functions):
         kind=kinds[i%len(kinds)]
         if managed:
             parts.append(f'''pub fn i64 kernel_{i}(i64 x) {{
-    owner<owner<i64>> rows=own(1); rows[0]=own(2);
-    ref<i64> view=ref_of(rows[0]);
-    const ref<i64> fixed=view;
-    [2]ref<i64> views={{}}; views[0]=view; views[1]=fixed;
-    Row<i64> row={{boxed:Box<ref<i64>>{{value:view}}}};
-    stable(view) {{
-        view[0]=x+{i}; view[1]=x*{i+1};
-        return row.first()+views[1][1];
-    }}
+    Row<i64> row={{boxed:Box<[2]i64>{{value:{{x+{i},x*{i+1}}}}}}};
+    i64 first=row.first();
+    []i64 view=row.boxed.value[..];
+    return first+view[1];
 }}
 ''')
             # Independent sum of the two stored values, including the input
@@ -65,13 +60,13 @@ struct Value { i64 number; }
 impl Value : Measure { fn i64 read(self*) { return self.number; } }
 struct Box<T> { T value; }
 fn<T> i64 read_static(Box<T> item) where T: Measure { return item.value.read(); }
-fn i64 read_dynamic(dyn<Measure> value) { return value.read(); }
+fn<T> i64 read_value(T value) where T: Measure { return value.read(); }
 fn main() {
     i64 total = 0;
 ''']
     for i in range(functions):
         parts.append(f'    total += read_static(Box<Value>{{value:Value{{number:{SEED+i}}}}});\n')
-        parts.append(f'    total += read_dynamic(box_interface(Measure,Value{{number:{i}}}));\n')
+        parts.append(f'    total += read_value(Value{{number:{i}}});\n')
     parts.append('    println("{total}"); return 0; }\n')
     expected = functions * SEED + functions * (functions - 1)
     return ''.join(parts), f'{expected}\n'.encode()

@@ -11,12 +11,12 @@ impl Mat4 {
 
 unsafe fn i32 main() {
     const i64 ROUNDS = 20000000;
-    [Mat4.SIZE]i64 m;
+    [Mat4.SIZE]i64 m = {};
     for (i64 i = 0; i < Mat4.SIZE; i += 1) {
         m[i] = (i * 7 + 3) & 15;
     }
 
-    [Mat4.DIM]i64 v;
+    [Mat4.DIM]i64 v = {};
     v[0] = 1;
     v[1] = 2;
     v[2] = 3;
@@ -24,7 +24,7 @@ unsafe fn i32 main() {
 
     i64 acc = 0;
     for (i64 r = 0; r < ROUNDS; r += 1) {
-        [Mat4.DIM]i64 out;
+        [Mat4.DIM]i64 out = {};
         for (i64 row = 0; row < Mat4.DIM; row += 1) {
             i64 sum = 0;
             for (i64 col = 0; col < Mat4.DIM; col += 1) {

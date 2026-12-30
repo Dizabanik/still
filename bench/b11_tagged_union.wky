@@ -18,7 +18,7 @@ unsafe fn i32 main() {
     const i64 ROUNDS = 20000000;
     i64 acc = 0;
     for (i64 r = 0; r < ROUNDS; r += 1) {
-        let mode = r & 3;
+        auto mode = r & 3;
         Shape s = Shape.Point;
         if (mode == 0) {
             s = Shape.Circle((r & 127) + 1);
@@ -30,7 +30,7 @@ unsafe fn i32 main() {
             s = Shape.Rect(((r >> 1) & 31) + 2, (r & 31) + 3);
         }
 
-        let val = eval_shape(s, r & 15);
+        auto val = eval_shape(s, r & 15);
         acc = (acc * 33 + val) & 2147483647;
     }
 

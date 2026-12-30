@@ -11,4 +11,5 @@ unsafe fn i32 main() {
         h = fnv1a(h, (u32)r);
     }
     stdc.printf("h=%u\n", h);
+    return 0;
 }

@@ -12,7 +12,7 @@ import tempfile
 
 from bench_process import run_measured
 from bench_memory import digest
-from test_c_struct_layout import IMPORTER, run
+from test_c_struct_layout import run
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,8 +54,9 @@ def main():
         shutil.copyfile(SOURCES / source.name, source)
         (work / "implementation.cpp").write_text('#define WKY_BENCH_IMPLEMENTATION\n#include "cpp_counter.hpp"\n')
         run([args.clang, "-std=c++17", "-O3", "-c", "-I", SOURCES, "implementation.cpp", "-o", "native.o"], work)
-        run([sys.executable, IMPORTER, SOURCES / "cpp_counter.hpp", "--clang", args.clang,
-             "--class", "bench::Counter", "--cpp-bitcode", "binding.bc", "-o", "counter-bindings.wky"], work)
+        shutil.copyfile(SOURCES / "counter-bindings.wky", work / "counter-bindings.wky")
+        run([args.clang, "-std=c++17", "-O3", "-emit-llvm", "-c", SOURCES / "counter_bridge.cpp",
+             "-o", "binding.bc"], work)
         run([args.clang, "-x", "ir", "-O3", "-c", "binding.bc", "-o", "binding.o"], work)
         cxx_flags = ["-DWKY_BENCH_CLASS_EXCHANGE"] if args.class_exchange else []
         run([args.clang, "-std=c++17", "-O3", *cxx_flags, SOURCES / "cpp_counter.cpp", "native.o",
@@ -71,18 +72,6 @@ def main():
             for binary in binaries.values():
                 assert run([binary, str(rounds), str(seed)], work) == expected
 
-        verified_pins = None
-        if args.class_exchange:
-            instrumented = work / "whisky-metrics"
-            run([still, "-O3", "--memory-metrics", source, "--link-c++", "--link-bitcode", "binding.bc",
-                 "--link-object", "native.o", "-o", instrumented], work)
-            verified_pins = []
-            for measured_rounds in (0, 1, 41):
-                pins = 2 * measured_rounds
-                assert run([instrumented, str(measured_rounds), "3", "pins"], work) == (
-                    f"{pins}\n".encode() + oracle(measured_rounds, 3))
-                verified_pins.append({"rounds": measured_rounds, "resource_pins": pins})
-
         report = {"rounds": args.rounds, "seed": args.seed, "class_exchange": args.class_exchange,
                   "platform": platform.platform(),
                   "clang": run([args.clang, "--version"], work).decode().splitlines()[0],
@@ -90,12 +79,13 @@ def main():
                   "sha256": {name: digest(path) for name, path in {
                       "still": still, "cpp_source": SOURCES / "cpp_counter.cpp",
                       "whisky_source": source, "header": SOURCES / "cpp_counter.hpp",
+                      "bridge": SOURCES / "counter_bridge.cpp", "bindings": work / "counter-bindings.wky",
                       "binding_bitcode": work / "binding.bc", "native_object": work / "native.o",
                       **binaries}.items()},
                   "warmups": args.warmups, "cases": {name: [] for name in binaries},
-                  "instrumented_pin_counts": verified_pins,
+                  "live_counters_after_scope": 0,
                   "native_work": "Same separately compiled C++ method and native heap allocation pattern. "
-                                 "Whisky includes resource validation, pinning and adapter calls."}
+                                 "Whisky owns the opaque handle and checks destruction on scope exit."}
         rng = random.Random(253)
         if not args.verify_only:
             for sample in range(-args.warmups, args.samples):

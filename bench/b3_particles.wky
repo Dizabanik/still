@@ -36,4 +36,5 @@ unsafe fn i32 main() {
         acc = acc + parts[i].x;
     }
     stdc.printf("acc=%.6f\n", acc);
+    return 0;
 }

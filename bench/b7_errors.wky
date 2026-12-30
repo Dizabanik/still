@@ -1,9 +1,5 @@
 import stdc;
 
-// Typed errors on a hot validation path (IDEAS 3): each record runs through
-// a filter{} body that presses a ParseErr payload on rejection. The success
-// path pays only the fall-through; the error path is one store + branch.
-
 struct ParseErr {
     i32 code;
     i32 pos;
@@ -11,30 +7,31 @@ struct ParseErr {
 
 const i64 N = 200000000;
 
+fn result<u32, ParseErr> validate(u32 x) {
+    if (x % 7 == 3) {
+        return err(ParseErr{code: 1, pos: (i32)(x % 1000)});
+    }
+    if ((x & 255) == 255) {
+        return err(ParseErr{code: 2, pos: (i32)(x >> 8)});
+    }
+    return ok(x);
+}
+
 unsafe fn i32 main() {
     i64 ok_count = 0;
     i64 acc = 0;
     for (i64 i = 0; i < N; i += 1) {
         u32 x = lossy_u32(i * 2654435761);
-        filter {
-            if ((x % (u32)7) == (u32)3) {
-                ParseErr e;
-                e.code = 1;          // bad checksum
-                e.pos = ((i32)(x % 1000));
-                press err = e;
+        match validate(x) {
+            ok(value) => {
+                acc = (acc + (i64)value) & 2147483647;
+                ok_count += 1;
+            },
+            err(e) => {
+                acc = (acc - (i64)e.code * (i64)e.pos) & 2147483647;
             }
-            if ((x & (u32)0xFF) == (u32)0xFF) {
-                ParseErr e2;
-                e2.code = 2;         // sentinel byte
-                e2.pos = ((i32)(x >> (u32)8));
-                press err = e2;
-            }
-            acc = (acc + ((i64)x)) & 2147483647;
-            ok_count += 1;
-        } dregs (ParseErr err) {
-            acc = (acc - ((i64)err.code) * ((i64)err.pos)) & 2147483647;
         }
     }
-    printf("ok=%d acc=%lld\n", ((i32)ok_count), acc);
+    stdc.printf("ok=%d acc=%lld\n", ((i32)ok_count), acc);
     return 0;
 }

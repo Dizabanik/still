@@ -5,7 +5,7 @@ fn u64 input(i32 arg) {
     str text = std.process.arg_at(arg);
     u64 value = 0;
     for (i64 i = 0; i < text.len; i += 1) {
-        value = value * 10 + (u64)text[i] - 48;
+        value = value * 10 + ((u64)text[i] - 48);
     }
     return value;
 }

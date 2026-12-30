@@ -1,35 +1,35 @@
 import stdc;
 
-struct Box(T) {
+struct Box<T> {
     T value;
 }
 
-impl Box(T) {
-    unsafe fn new(T v) Box(T) {
-        return Box(T) { value: v };
+impl<T> Box<T> {
+    unsafe fn Box<T> new(T v) {
+        return Box<T> { value: v };
     }
 
-    unsafe fn get(self) T {
+    unsafe fn T get(self) {
         return self.value;
     }
 
-    unsafe fn put(self*, T v) void {
+    unsafe fn void put(self*, T v) {
         self.value = v;
     }
 }
 
 unsafe fn i32 main() {
     const i64 ROUNDS = 50000000;
-    let b_i = Box(i64).new(1);
-    let b_w = Box(i32).new(1);
+    auto b_i = Box<i64>.new(1);
+    auto b_w = Box<i32>.new(1);
 
     for (i64 r = 0; r < ROUNDS; r += 1) {
-        let v = b_i.get();
-        let next_i = (v ^ (r * 16777619)) & 2147483647;
+        auto v = b_i.get();
+        auto next_i = (v ^ (r * 16777619)) & 2147483647;
         b_i.put(next_i);
 
-        let vw = b_w.get();
-        let next_w = (i32)(((((i64)vw) * 31 + (r & 255)) ^ (v & 65535)) & 65535);
+        auto vw = b_w.get();
+        auto next_w = (i32)(((((i64)vw) * 31 + (r & 255)) ^ (v & 65535)) & 65535);
         b_w.put(next_w);
     }
 

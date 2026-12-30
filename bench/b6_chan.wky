@@ -1,8 +1,4 @@
-import stdc;
-
-chan<i64> c2 = make_chan(64);
-chan<i64> c3 = make_chan(64);
-chan<i64> c4 = make_chan(64);
+import std.sync;
 
 const i64 N = 2000000;
 
@@ -10,39 +6,38 @@ pure fn i64 step(i64 v) {
     return (v * 3 + 1) & 2147483647;
 }
 
-unsafe fn i32 main() {
-    let t1 = brew {
-        for (i64 i = 0; i < N; i += 1) { c2 <- step(i); }
-        drop(0);
-    };
-    let t2 = brew {
-        i64 sent = 0;
-        while (sent < N) {
-            i64 v = <-c2;
-            c3 <- step(v);
-            sent += 1;
-        }
-        drop(0);
-    };
-    let t3 = brew {
-        i64 fwd = 0;
-        while (fwd < N) {
-            i64 v = <-c3;
-            c4 <- step(v);
-            fwd += 1;
-        }
-        drop(0);
-    };
-    u64 sum = 0;
-    i64 got = 0;
-    while (got < N) {
-        while (c4.count > 0) {
-            i64 v = <-c4;
-            sum += ((u64)v);
-            got += 1;
-        }
-        sip(t1); sip(t2); sip(t3);
+fn i32 produce(take channel<i64> output) {
+    for (i64 i = 0; i < N; i += 1) {
+        match output.send(step(i)) { ok(_) => {}, err(_) => { return 1; } }
     }
-    printf("sum=%llu\n", sum);
+    return 0;
+}
+
+fn i32 forward(take channel<i64> input, take channel<i64> output) {
+    for (i64 i = 0; i < N; i += 1) {
+        i64 v = match input.recv() { ok(x) => x, err(_) => { return 1; } };
+        match output.send(step(v)) { ok(_) => {}, err(_) => { return 1; } }
+    }
+    return 0;
+}
+
+pub fn i32 main() {
+    channel<i64> a = match channel<i64>.new(64) { ok(c) => move(c), err(_) => { return 1; } };
+    channel<i64> b = match channel<i64>.new(64) { ok(c) => move(c), err(_) => { return 1; } };
+    channel<i64> c = match channel<i64>.new(64) { ok(q) => move(q), err(_) => { return 1; } };
+    auto first = a.share();
+    auto second = b.share();
+    auto third = c.share();
+    u64 sum = 0;
+    tasks {
+        go produce(take first);
+        go forward(take a, take second);
+        go forward(take b, take third);
+        for (i64 i = 0; i < N; i += 1) {
+            i64 v = match c.recv() { ok(x) => x, err(_) => { return 1; } };
+            sum += (u64)v;
+        }
+    }
+    println("sum={sum}");
     return 0;
 }

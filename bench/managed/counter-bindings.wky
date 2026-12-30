@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+extern "c" fn void* counter_create(u64 seed);
+extern "c" fn void* counter_create_owned(u64 seed);
+extern "c" fn u64 counter_add(void* counter, u64 amount);
+extern "c" fn u64 counter_add_from(void* counter, void* mask, u64 index);
+extern "c" fn u64 counter_value(void* counter);
+extern "c" fn void counter_destroy(void* counter);
+extern "c" fn u32 counter_live();
+
+pub unique struct Counter { void* handle; }
+
+impl Counter {
+    pub fn Counter create(u64 seed) {
+        unsafe { return Counter{handle: counter_create(seed)}; }
+    }
+    pub fn Counter create_owned(u64 seed) {
+        unsafe { return Counter{handle: counter_create_owned(seed)}; }
+    }
+    pub fn u64 add(self*, u64 amount) {
+        unsafe { return counter_add(self.handle, amount); }
+    }
+    pub fn u64 add_from(self*, Counter mask, u64 index) {
+        unsafe { return counter_add_from(self.handle, mask.handle, index); }
+    }
+    pub fn u64 value(self*) {
+        unsafe { return counter_value(self.handle); }
+    }
+    @destroy fn void finish(self*) {
+        unsafe { counter_destroy(self.handle); }
+    }
+}
+
+pub fn u32 live_counters() {
+    unsafe { return counter_live(); }
+}

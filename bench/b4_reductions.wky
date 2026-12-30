@@ -23,4 +23,5 @@ unsafe fn i32 main() {
         mx += max(xi);
     }
     stdc.printf("t=%lld d=%.1f m=%d\n", total, ((f64)d), mx);
+    return 0;
 }

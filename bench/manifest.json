@@ -484,7 +484,7 @@
         "c": "b6_chan.c",
         "rust": "b6_chan.rs"
       },
-      "contract": "Historical fixed-input workload; differential output verification only; no independent oracle or cross-language ranking. Different scheduling: Whisky coroutines, C ucontext, Rust threads; implementation comparison only. Arithmetic was revised to avoid signed overflow; old outputs and timing claims do not describe this version."
+      "contract": "Historical fixed-input workload; differential output verification only; no independent oracle or cross-language ranking. Different scheduling: Whisky scoped tasks, C ucontext, Rust threads; implementation comparison only. Arithmetic was revised to avoid signed overflow; old outputs and timing claims do not describe this version."
     },
     {
       "name": "b7_errors",
