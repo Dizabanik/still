@@ -156,6 +156,13 @@ int vir_res_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode m
            vir_res_payload_ok(mod, ty->error, mode);
 }
 
+int vir_opt_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode mode) {
+    (void)mod; (void)mode;
+    uint32_t w = 0; int s = 0, b = 0, isf = 0;
+    return ty && ty->kind == MIR_TY_OPTION &&
+           vir_scalar_info_ex(ty->inner, &w, &s, &b, &isf) && !isf;
+}
+
 int vir_static_call_depth(const MirModule *mod, const MirFunc *fn,
                                  const MirFunc **stack, uint32_t depth,
                                  unsigned long long *max_out) {
@@ -804,5 +811,285 @@ const char *const *vir_clone_elems(Arena *arena, const VirVal *v) {
     const char **cp = arena_alloc(arena, sizeof(*cp) * v->array_len);
     for (uint64_t k = 0; k < v->array_len; ++k) cp[k] = v->elems[k];
     return cp;
+}
+
+const char *vir_bv_coerce(Arena *arena, const VirVal *v, uint32_t dst_w, int dst_bool) {
+    if (!v || !v->valid || v->is_float || v->is_array || v->is_slice || v->is_struct || v->is_result || v->is_option)
+        return NULL;
+    if (dst_bool) return v->is_bool ? v->sym : NULL;
+    if (v->is_bool) return NULL;
+    if (v->width == dst_w) return v->sym;
+    if (v->width < dst_w)
+        return vir_fmt(arena, "((_ %s %u) %s)", v->is_signed ? "sign_extend" : "zero_extend",
+                       dst_w - v->width, v->sym);
+    return vir_fmt(arena, "((_ extract %u 0) %s)", dst_w - 1u, v->sym);
+}
+
+const char *vir_slice_endpoint64(Arena *arena, const VirVal *vals, uint32_t lc, const MirPath *p) {
+    if (!p || p->proj_count > 0 || p->root_local >= lc || !vals[p->root_local].valid) return NULL;
+    const VirVal *v = &vals[p->root_local];
+    if (v->is_bool || v->is_float || v->is_array || v->is_slice || v->is_struct || v->is_result || v->is_option)
+        return NULL;
+    if (v->width == 64u) return v->sym;
+    if (v->width < 64u)
+        return vir_fmt(arena, "((_ %s %u) %s)", v->is_signed ? "sign_extend" : "zero_extend",
+                       64u - v->width, v->sym);
+    return vir_fmt(arena, "((_ extract 63 0) %s)", v->sym);
+}
+
+static const char *vir_slice_clamp64(Arena *arena, const char *val, const char *limit, int is_unsigned) {
+    const char *zero = "(_ bv0 64)";
+    if (is_unsigned)
+        return vir_fmt(arena, "(ite (bvugt %s %s) %s %s)", val, limit, limit, val);
+    return vir_fmt(arena, "(ite (bvslt %s %s) %s (ite (bvsgt %s %s) %s %s))",
+                   val, zero, zero, val, limit, limit, val);
+}
+
+int vir_resolve_dyn_range(Arena *arena, const VirVal *vals, uint32_t lc, const MirPath *rng_path,
+                          const char *base, int is_clamp, int is_vec,
+                          const char **lo_out, const char **end_out,
+                          const char **bounds_out, const char **has_step_out,
+                          const char **step_out, const char **removed_out) {
+    if (!rng_path || rng_path->proj_count > 0 || rng_path->root_local >= lc || !base) return 0;
+    const VirVal *rv = &vals[rng_path->root_local];
+    if (!rv->valid || !rv->is_struct || !rv->st || rv->st->field_count < 4) return 0;
+    for (uint32_t fi = 0; fi < 4; ++fi)
+        if (!rv->elems[fi] || !rv->elems[fi][0]) return 0;
+    const char *zero = "(_ bv0 64)";
+    const char *one = "(_ bv1 64)";
+    const char *rs = rv->elems[0], *re = rv->elems[1], *rstep = rv->elems[2], *rf = rv->elems[3];
+    const char *has_s = vir_fmt(arena, "(not (= (bvand %s (_ bv%u 64)) %s))", rf, MIR_SLICE_START, zero);
+    const char *has_e = vir_fmt(arena, "(not (= (bvand %s (_ bv%u 64)) %s))", rf, MIR_SLICE_END, zero);
+    const char *s_rel = vir_fmt(arena, "(and %s (not (= (bvand %s (_ bv%u 64)) %s)))", has_s, rf, MIR_SLICE_START_FROM_END, zero);
+    const char *e_rel = vir_fmt(arena, "(and %s (not (= (bvand %s (_ bv%u 64)) %s)))", has_e, rf, MIR_SLICE_END_FROM_END, zero);
+    const char *is_inc = vir_fmt(arena, "(and %s (not (= (bvand %s (_ bv%u 64)) %s)))", has_e, rf, MIR_SLICE_INCLUSIVE, zero);
+    const char *is_cnt = vir_fmt(arena, "(and %s (not (= (bvand %s (_ bv%u 64)) %s)))", has_e, rf, MIR_SLICE_COUNT, zero);
+    const char *has_step = vir_fmt(arena, "(not (= (bvand %s (_ bv%u 64)) %s))", rf, MIR_SLICE_STEP, zero);
+    const char *non_unit_step = vir_fmt(arena, "(and %s (not (= %s %s)))", has_step, rstep, one);
+    const char *zero_step = vir_fmt(arena, "(and %s (= %s %s))", has_step, rstep, zero);
+    const char *u_lo = vir_fmt(arena, "(and %s (not (= (bvand %s (_ bv%u 64)) %s)))", has_s, rf, MIR_SLICE_UNSIGNED_START, zero);
+    const char *u_hi = vir_fmt(arena, "(and %s (not (= (bvand %s (_ bv%u 64)) %s)))", has_e, rf, MIR_SLICE_UNSIGNED_END, zero);
+    const char *lo0 = vir_fmt(arena, "(ite %s %s %s)", has_s, rs, zero);
+    const char *hi0 = vir_fmt(arena, "(ite %s %s %s)", has_e, re, base);
+    const char *s_ok = vir_fmt(arena, "(=> %s (bvule %s %s))", s_rel, lo0, base);
+    const char *s_off = is_clamp
+        ? vir_fmt(arena, "(ite %s %s %s)", u_lo, vir_slice_clamp64(arena, lo0, base, 1), vir_slice_clamp64(arena, lo0, base, 0))
+        : lo0;
+    const char *lo = vir_fmt(arena, "(ite %s (bvsub %s %s) %s)", s_rel, base, s_off, lo0);
+    const char *u_lo_abs = vir_fmt(arena, "(and %s (not %s))", u_lo, s_rel);
+    const char *e_ok = vir_fmt(arena, "(=> %s (bvule %s %s))", e_rel, hi0, base);
+    const char *hi_abs = is_clamp
+        ? vir_fmt(arena, "(ite %s (ite (and (not %s) (bvslt %s %s)) %s (ite (ite %s (bvugt %s %s) (bvsgt %s %s)) (_ bv18446744073709551615 64) (bvsub %s %s))) %s)",
+                  e_rel, u_hi, hi0, zero, base, u_hi, hi0, base, hi0, base, base, hi0, hi0)
+        : vir_fmt(arena, "(ite %s (bvsub %s %s) %s)", e_rel, base, hi0, hi0);
+    const char *u_hi_abs = vir_fmt(arena, "(and %s (not %s))", u_hi, e_rel);
+    if (is_clamp) {
+        lo = vir_fmt(arena, "(ite %s %s %s)", u_lo_abs, vir_slice_clamp64(arena, lo, base, 1), vir_slice_clamp64(arena, lo, base, 0));
+        const char *avail = vir_fmt(arena, "(bvsub %s %s)", base, lo);
+        const char *hi_cnt = vir_fmt(arena, "(bvadd %s (ite %s %s %s))", lo, u_hi_abs,
+                                     vir_slice_clamp64(arena, hi_abs, avail, 1), vir_slice_clamp64(arena, hi_abs, avail, 0));
+        const char *below = vir_fmt(arena, "(ite %s (bvult %s %s) (bvslt %s %s))", u_hi_abs, hi_abs, base, hi_abs, base);
+        const char *hi_adj = vir_fmt(arena, "(ite (and %s %s) (bvadd %s %s) %s)", is_inc, below, hi_abs, one, hi_abs);
+        const char *hi_rng = vir_fmt(arena, "(ite %s %s %s)", u_hi_abs,
+                                     vir_slice_clamp64(arena, hi_adj, base, 1), vir_slice_clamp64(arena, hi_adj, base, 0));
+        hi_rng = vir_fmt(arena, "(ite (bvult %s %s) %s %s)", hi_rng, lo, lo, hi_rng);
+        *lo_out = lo;
+        *end_out = vir_fmt(arena, "(ite %s %s %s)", is_cnt, hi_cnt, hi_rng);
+        *bounds_out = is_vec == 1 ? vir_fmt(arena, "(not %s)", non_unit_step)
+                    : is_vec == 2 ? vir_fmt(arena, "(not %s)", zero_step) : "true";
+    } else {
+        const char *avail = vir_fmt(arena, "(bvsub %s %s)", base, lo);
+        const char *cnt_ok = vir_fmt(arena, "(bvule %s %s)", hi_abs, avail);
+        const char *inc_ok = vir_fmt(arena, "(and (bvult %s %s) (bvule %s %s))", hi_abs, base, lo, hi_abs);
+        const char *exc_ok = vir_fmt(arena, "(and (bvule %s %s) (bvule %s %s))", hi_abs, base, lo, hi_abs);
+        const char *hi_ok = vir_fmt(arena, "(ite %s %s (ite %s %s %s))", is_cnt, cnt_ok, is_inc, inc_ok, exc_ok);
+        const char *end_v = vir_fmt(arena, "(ite %s (bvadd %s %s) (ite %s (bvadd %s %s) %s))",
+                                    is_cnt, lo, hi_abs, is_inc, hi_abs, one, hi_abs);
+        const char *b = vir_fmt(arena, "(and %s %s (bvule %s %s) %s)", s_ok, e_ok, lo, base, hi_ok);
+        *lo_out = lo;
+        *end_out = end_v;
+        *bounds_out = is_vec == 1 ? vir_fmt(arena, "(and %s (not %s))", b, non_unit_step)
+                    : is_vec == 2 ? vir_fmt(arena, "(and %s (not %s))", b, zero_step) : b;
+    }
+    if (removed_out) {
+        const char *span = vir_fmt(arena, "(bvsub %s %s)", *end_out, *lo_out);
+        const char *mag = vir_fmt(arena, "(ite (bvslt %s %s) (bvneg %s) %s)", rstep, zero, rstep, rstep);
+        const char *safe_mag = vir_fmt(arena, "(ite (= %s %s) %s %s)", mag, zero, one, mag);
+        const char *strided = vir_fmt(arena, "(ite (= %s %s) %s (bvadd %s (bvudiv (bvsub %s %s) %s)))",
+                                      span, zero, zero, one, span, one, safe_mag);
+        *removed_out = vir_fmt(arena, "(ite %s %s %s)", non_unit_step, strided, span);
+    }
+    if (has_step_out) *has_step_out = non_unit_step;
+    if (step_out) *step_out = rstep;
+    return 1;
+}
+
+int vir_resolve_slice_sub_bounds(Arena *arena, const MirInst *in, const VirVal *vals, uint32_t lc,
+                                 const char *base, const char **lo_out, const char **len_out,
+                                 const char **bounds_out, char *err_buf, size_t err_cap) {
+    unsigned flags = (unsigned)in->int_imm;
+    if (flags & (MIR_SLICE_STEP | MIR_SLICE_UTF8 | MIR_SLICE_OPTION)) {
+        snprintf(err_buf, err_cap, "vir: unsupported slice_sub flags 0x%x (fail-closed)", flags);
+        return 0;
+    }
+    const char *zero = "(_ bv0 64)";
+    const char *lo = NULL, *end = NULL, *bounds = NULL;
+    if (flags & MIR_SLICE_DYN_RANGE) {
+        const char *dhstep = NULL;
+        if (!in->has_src2_path ||
+            !vir_resolve_dyn_range(arena, vals, lc, &in->src2_path, base,
+                                   (flags & MIR_SLICE_CLAMP) != 0, 0,
+                                   &lo, &end, &bounds, &dhstep, NULL, NULL)) {
+            snprintf(err_buf, err_cap, "vir: unmodeled dynamic range in slice_sub");
+            return 0;
+        }
+        bounds = vir_fmt(arena, "(and %s (not %s))", bounds, dhstep);
+    } else {
+        int unsigned_lo = (flags & MIR_SLICE_UNSIGNED_START) != 0;
+        int unsigned_hi = (flags & MIR_SLICE_UNSIGNED_END) != 0;
+        lo = (flags & MIR_SLICE_START)
+            ? (in->has_src2_path ? vir_slice_endpoint64(arena, vals, lc, &in->src2_path) : NULL)
+            : zero;
+        const char *hi = (flags & MIR_SLICE_END)
+            ? (in->arg_count >= 1 ? vir_slice_endpoint64(arena, vals, lc, &in->args[0].path) : NULL)
+            : base;
+        if (!lo || !hi) {
+            snprintf(err_buf, err_cap, "vir: unmodeled slice_sub endpoint");
+            return 0;
+        }
+        const char *lo_ok = "true", *hi_ok = "true";
+        int inclusive = (flags & (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) ==
+                        (MIR_SLICE_INCLUSIVE | MIR_SLICE_END);
+        if (flags & MIR_SLICE_START_FROM_END) {
+            lo_ok = vir_fmt(arena, "(bvule %s %s)", lo, base);
+            const char *offset = (flags & MIR_SLICE_CLAMP) ? vir_slice_clamp64(arena, lo, base, unsigned_lo) : lo;
+            lo = vir_fmt(arena, "(bvsub %s %s)", base, offset);
+            unsigned_lo = 0;
+        }
+        if (flags & MIR_SLICE_END_FROM_END) {
+            hi_ok = vir_fmt(arena, "(bvule %s %s)", hi, base);
+            const char *from_end = vir_fmt(arena, "(bvsub %s %s)", base, hi);
+            if (flags & MIR_SLICE_CLAMP) {
+                const char *below = unsigned_hi ? "false" : vir_fmt(arena, "(bvslt %s %s)", hi, zero);
+                hi = vir_fmt(arena, "(ite %s %s (ite (%s %s %s) (_ bv18446744073709551615 64) %s))",
+                             below, base, unsigned_hi ? "bvugt" : "bvsgt", hi, base, from_end);
+            } else {
+                hi = from_end;
+            }
+            unsigned_hi = 0;
+        }
+        if (flags & MIR_SLICE_CLAMP) {
+            lo = vir_slice_clamp64(arena, lo, base, unsigned_lo);
+            if (flags & MIR_SLICE_COUNT) {
+                const char *available = vir_fmt(arena, "(bvsub %s %s)", base, lo);
+                end = vir_fmt(arena, "(bvadd %s %s)", lo, vir_slice_clamp64(arena, hi, available, unsigned_hi));
+            } else {
+                if (inclusive)
+                    hi = vir_fmt(arena, "(ite (%s %s %s) (bvadd %s (_ bv1 64)) %s)",
+                                 unsigned_hi ? "bvult" : "bvslt", hi, base, hi, hi);
+                hi = vir_slice_clamp64(arena, hi, base, unsigned_hi);
+                end = vir_fmt(arena, "(ite (bvult %s %s) %s %s)", hi, lo, lo, hi);
+            }
+            bounds = "true";
+        } else if (flags & MIR_SLICE_COUNT) {
+            bounds = vir_fmt(arena, "(and %s (bvule %s %s) (bvule %s (bvsub %s %s)))",
+                             lo_ok, lo, base, hi, base, lo);
+            end = vir_fmt(arena, "(bvadd %s %s)", lo, hi);
+        } else {
+            bounds = vir_fmt(arena, "(and %s %s (bvule %s %s) (%s %s %s))",
+                             lo_ok, hi_ok, lo, hi, inclusive ? "bvult" : "bvule", hi, base);
+            end = inclusive ? vir_fmt(arena, "(bvadd %s (_ bv1 64))", hi) : hi;
+        }
+    }
+    const char *length = (!strcmp(lo, zero) && !strcmp(end, base))
+        ? base : vir_fmt(arena, "(bvsub %s %s)", end, lo);
+    if (in->cast_type)
+        bounds = vir_fmt(arena, "(and %s (= %s (_ bv%llu 64)))",
+                         bounds, length, (unsigned long long)in->cast_type->array_len);
+    *lo_out = lo;
+    *len_out = length;
+    *bounds_out = bounds;
+    return 1;
+}
+
+int vir_resolve_vec_edit_bounds(Arena *arena, const MirInst *in, const VirVal *vals, uint32_t lc,
+                                const char *vlen, const char *vcap, const char *added,
+                                unsigned kind, unsigned flags,
+                                const char **lo_out, const char **hi_out,
+                                const char **step_out, const char **has_step_out,
+                                const char **new_len_out, const char **bounds_out,
+                                const char **fits_cap_out) {
+    if (!vlen || !vcap || !added) return 0;
+    const char *zero = "(_ bv0 64)";
+    const char *one = "(_ bv1 64)";
+    const char *lo = NULL, *hi = NULL, *step_s = NULL, *has_step = "false", *bounds = NULL, *rem = NULL;
+    if (flags & MIR_SLICE_DYN_RANGE) {
+        const char *drem = NULL;
+        if (in->arg_count != 1 ||
+            !vir_resolve_dyn_range(arena, vals, lc, &in->args[0].path, vlen, 0,
+                                   kind == MIR_VEC_DRAIN ? 2 : 1,
+                                   &lo, &hi, &bounds, &has_step, &step_s, &drem))
+            return 0;
+        rem = (kind == MIR_VEC_DRAIN && drem)
+            ? vir_fmt(arena, "(bvsub %s %s)", vlen, drem)
+            : vir_fmt(arena, "(bvsub %s (bvsub %s %s))", vlen, hi, lo);
+    } else {
+        unsigned next_arg = 0;
+        lo = (flags & MIR_SLICE_START) && next_arg < in->arg_count
+            ? vir_slice_endpoint64(arena, vals, lc, &in->args[next_arg++].path)
+            : (kind == MIR_VEC_EXTEND ? vlen : zero);
+        hi = (flags & MIR_SLICE_END) && next_arg < in->arg_count
+            ? vir_slice_endpoint64(arena, vals, lc, &in->args[next_arg++].path)
+            : vlen;
+        if (flags & MIR_SLICE_STEP) {
+            if (next_arg >= in->arg_count) return 0;
+            step_s = vir_slice_endpoint64(arena, vals, lc, &in->args[next_arg++].path);
+            if (!step_s) return 0;
+            has_step = vir_fmt(arena, "(not (= %s %s))", step_s, one);
+        }
+        if (!lo || !hi) return 0;
+        const char *ok_parts = "true";
+        if (flags & MIR_SLICE_START_FROM_END) {
+            ok_parts = vir_fmt(arena, "(and %s (bvule %s %s))", ok_parts, lo, vlen);
+            lo = vir_fmt(arena, "(bvsub %s %s)", vlen, lo);
+        }
+        if (flags & MIR_SLICE_END_FROM_END) {
+            ok_parts = vir_fmt(arena, "(and %s (bvule %s %s))", ok_parts, hi, vlen);
+            hi = vir_fmt(arena, "(bvsub %s %s)", vlen, hi);
+        }
+        if (kind == MIR_VEC_INSERT) hi = lo;
+        if (flags & MIR_SLICE_COUNT) {
+            ok_parts = vir_fmt(arena, "(and %s (bvule %s %s) (bvule %s (bvsub %s %s)))",
+                               ok_parts, lo, vlen, hi, vlen, lo);
+            hi = vir_fmt(arena, "(bvadd %s %s)", lo, hi);
+        } else if ((flags & (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) == (MIR_SLICE_INCLUSIVE | MIR_SLICE_END)) {
+            ok_parts = vir_fmt(arena, "(and %s (bvult %s %s) (bvule %s %s))",
+                               ok_parts, hi, vlen, lo, hi);
+            hi = vir_fmt(arena, "(bvadd %s %s)", hi, one);
+        }
+        if (step_s) {
+            if (kind == MIR_VEC_DRAIN) {
+                const char *step_nz = vir_fmt(arena, "(distinct %s %s)", step_s, zero);
+                const char *abs_step = vir_fmt(arena, "(ite (bvslt %s %s) (bvneg %s) %s)", step_s, zero, step_s, step_s);
+                const char *span = vir_fmt(arena, "(bvsub %s %s)", hi, lo);
+                const char *removed = vir_fmt(arena, "(ite (= %s %s) %s (bvadd %s (bvudiv (bvsub %s %s) %s)))",
+                                              lo, hi, zero, one, span, one, abs_step);
+                ok_parts = vir_fmt(arena, "(and %s %s)", ok_parts, step_nz);
+                rem = vir_fmt(arena, "(bvsub %s %s)", vlen, removed);
+            } else {
+                ok_parts = vir_fmt(arena, "(and %s (= %s %s))", ok_parts, step_s, one);
+            }
+        }
+        bounds = vir_fmt(arena, "(and %s (bvule %s %s) (bvule %s %s))",
+                         ok_parts, lo, hi, hi, vlen);
+        if (!rem) rem = vir_fmt(arena, "(bvsub %s (bvsub %s %s))", vlen, hi, lo);
+    }
+    const char *new_len = (kind == MIR_VEC_DRAIN) ? rem : vir_fmt(arena, "(bvadd %s %s)", rem, added);
+    const char *fits_cap = vir_fmt(arena, "(and %s (bvule %s %s))", bounds, new_len, vcap);
+    *lo_out = lo; *hi_out = hi;
+    *step_out = step_s; *has_step_out = has_step;
+    *new_len_out = new_len; *bounds_out = bounds;
+    *fits_cap_out = fits_cap;
+    return 1;
 }
 

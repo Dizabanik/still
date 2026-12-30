@@ -1,5 +1,8 @@
 #include "contract_check_internal.h"
+#include "still/lean_export.h"
 #include <ctype.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* ============================================================================
  * @induction(param) verifier for `proof fn` theorems:
@@ -806,15 +809,16 @@ static int check_nat_rec_expr_ex(const IndExpr *e, const char *self_name,
                                  const char *const *scc_names, uint32_t scc_cnt,
                                  const char *match_param, uint32_t match_pidx,
                                  long long base_hi, int shadowed, int *used_strong,
+                                 int *is_nested_out,
                                  char *err, size_t err_cap) {
     if (!e) return 1;
     if (e->kind == IND_LET) {
         if (!check_nat_rec_expr_ex(e->lhs, self_name, scc_names, scc_cnt,
-                                   match_param, match_pidx, base_hi, shadowed, used_strong, err, err_cap))
+                                   match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap))
             return 0;
         int sh = shadowed || (e->name && !strcmp(e->name, match_param));
         return check_nat_rec_expr_ex(e->rhs, self_name, scc_names, scc_cnt,
-                                     match_param, match_pidx, base_hi, sh, used_strong, err, err_cap);
+                                     match_param, match_pidx, base_hi, sh, used_strong, is_nested_out, err, err_cap);
     }
     if (e->kind == IND_CALL) {
         int is_rec = e->name && !strcmp(e->name, self_name);
@@ -823,6 +827,15 @@ static int check_nat_rec_expr_ex(const IndExpr *e, const char *self_name,
                 if (scc_names[i] && !strcmp(e->name, scc_names[i])) { is_rec = 1; break; }
         }
         if (is_rec) {
+            for (uint32_t i = 0; i < e->arg_cnt; ++i) {
+                if (ind_expr_calls_any(e->args[i], scc_names, scc_cnt)) {
+                    if (is_nested_out) *is_nested_out = 1;
+                    snprintf(err, err_cap,
+                             "nested recursion in '%s': recursive call '%s' passes a recursive call as argument %u (use --lean-fallback=auto to route to Lean 4)",
+                             self_name, e->name, i);
+                    return 0;
+                }
+            }
             int ok = !shadowed && e->arg_cnt > match_pidx &&
                      ind_arg_strictly_decreases(e->args[match_pidx], match_param, base_hi, used_strong);
             if (!ok) {
@@ -834,16 +847,16 @@ static int check_nat_rec_expr_ex(const IndExpr *e, const char *self_name,
         }
         for (uint32_t i = 0; i < e->arg_cnt; ++i)
             if (!check_nat_rec_expr_ex(e->args[i], self_name, scc_names, scc_cnt,
-                                       match_param, match_pidx, base_hi, shadowed, used_strong, err, err_cap))
+                                       match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap))
                 return 0;
         return 1;
     }
     return check_nat_rec_expr_ex(e->cond, self_name, scc_names, scc_cnt,
-                                 match_param, match_pidx, base_hi, shadowed, used_strong, err, err_cap) &&
+                                 match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap) &&
            check_nat_rec_expr_ex(e->lhs, self_name, scc_names, scc_cnt,
-                                 match_param, match_pidx, base_hi, shadowed, used_strong, err, err_cap) &&
+                                 match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap) &&
            check_nat_rec_expr_ex(e->rhs, self_name, scc_names, scc_cnt,
-                                 match_param, match_pidx, base_hi, shadowed, used_strong, err, err_cap);
+                                 match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap);
 }
 
 typedef struct {
@@ -1306,11 +1319,33 @@ static int ind_find_spec_idx(const IndNameVec *v, const char *nm) {
     return -1;
 }
 
+static int ind_expr_has_nested_rec(const IndExpr *e, const char *const *scc_names, uint32_t scc_cnt) {
+    if (!e || scc_cnt == 0) return 0;
+    if (e->kind == IND_CALL) {
+        int is_rec = 0;
+        if (e->name) {
+            for (uint32_t i = 0; i < scc_cnt; ++i)
+                if (scc_names[i] && !strcmp(e->name, scc_names[i])) { is_rec = 1; break; }
+        }
+        if (is_rec) {
+            for (uint32_t i = 0; i < e->arg_cnt; ++i)
+                if (ind_expr_calls_any(e->args[i], scc_names, scc_cnt)) return 1;
+        }
+        for (uint32_t i = 0; i < e->arg_cnt; ++i)
+            if (ind_expr_has_nested_rec(e->args[i], scc_names, scc_cnt)) return 1;
+        return 0;
+    }
+    return ind_expr_has_nested_rec(e->cond, scc_names, scc_cnt) ||
+           ind_expr_has_nested_rec(e->lhs, scc_names, scc_cnt) ||
+           ind_expr_has_nested_rec(e->rhs, scc_names, scc_cnt);
+}
+
 static int ind_collect_nat_specs_checked(Arena *arena, const MirModule *mod, MirFunc *fn,
                                          IndExpr *goal, IndExpr *req,
                                          IndNameVec *spec_names, IndSpecDef **defs_out,
-                                         int *used_strong_out,
+                                         int *used_strong_out, int *is_nested_out,
                                          WkyContractDiag *diag_out, char *err_buf, size_t err_cap) {
+    if (is_nested_out) *is_nested_out = 0;
     ind_collect_transitive_specs(arena, mod, goal, req, spec_names);
     uint32_t n = spec_names->count;
     IndSpecDef *defs = n ? arena_alloc(arena, sizeof(*defs) * n) : NULL;
@@ -1352,6 +1387,21 @@ static int ind_collect_nat_specs_checked(Arena *arena, const MirModule *mod, Mir
                 }
             }
         }
+        /* Detect nested recursion (e.g. mc91(mc91(n+11)), ack(m-1, ack(m, n-1))) BEFORE
+         * shape checks so --lean-fallback=auto routes cleanly regardless of branch polarity. */
+        if (in_cycle[i] && sf && sf->spec_body_expr) {
+            IndParser np = { .p = sf->spec_body_expr, .arena = arena };
+            IndExpr *nb = ind_parse_expr(&np);
+            if (nb && !np.failed && ind_expr_has_nested_rec(nb, peers.names, peers.count)) {
+                if (is_nested_out) *is_nested_out = 1;
+                snprintf(err_buf, err_cap,
+                         "nested recursion in '%s' (use --lean-fallback=auto to route to Lean 4)",
+                         sf->name);
+                record_contract_diag(arena, diag_out, mod, fn->name, sf->line, sf->col,
+                                     "termination", sf->name, NULL, err_buf);
+                return 0;
+            }
+        }
         if (!ind_parse_nat_spec_ex(arena, sf, peers.names, peers.count, &defs[i], err_buf, err_cap)) {
             record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                                  "induction", spec_names->names[i], NULL, err_buf);
@@ -1369,7 +1419,7 @@ static int ind_collect_nat_specs_checked(Arena *arena, const MirModule *mod, Mir
             }
             if (!check_nat_rec_expr_ex(defs[i].nat_step, sf->name, peers.names, peers.count,
                                        defs[i].match_param, defs[i].match_pidx,
-                                       defs[i].nat_base_hi, 0, used_strong_out,
+                                       defs[i].nat_base_hi, 0, used_strong_out, is_nested_out,
                                        err_buf, err_cap)) {
                 record_contract_diag(arena, diag_out, mod, fn->name, sf->line, sf->col,
                                      "termination", sf->name, NULL, err_buf);
@@ -1400,9 +1450,21 @@ static WkyContractStatus verify_nat_induction_ex(Arena *arena, const MirModule *
     IndNameVec spec_names = {0};
     IndSpecDef *defs = NULL;
     int use_strong = force_strong;
+    int is_nested = 0;
     if (!ind_collect_nat_specs_checked(arena, mod, fn, goal, req, &spec_names, &defs,
-                                       &use_strong, diag_out, err_buf, err_cap))
+                                       &use_strong, &is_nested, diag_out, err_buf, err_cap)) {
+        if (is_nested && mod->lean_fallback_mode != WKY_LEAN_FALLBACK_OFF) {
+            WkyContractStatus lst = wky_try_lean_nested_rec_fallback(arena, mod, fn, err_buf, "spec",
+                                                                     diag_out, err_buf, err_cap);
+            if (lst == WKY_CONTRACT_OK) {
+                fn->evidence.contracts = WKY_PROP_VERIFIED;
+                fn->evidence.total = WKY_PROP_VERIFIED;
+                fn->evidence.no_abort = WKY_PROP_VERIFIED;
+            }
+            return lst;
+        }
         return WKY_CONTRACT_VIOLATED;
+    }
 
     /* Queries: [optional nonneg check], base (n = 0), step (standard or strong course-of-values). */
     char *case_smts[3] = {0};
@@ -1534,33 +1596,359 @@ static WkyContractStatus verify_nat_induction_ex(Arena *arena, const MirModule *
     return st;
 }
 
+/* ---- Lean 4 fallback for nested recursion & @lean-fallback=require ---- */
+static void lf_mkdir_p(const char *dir) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') { *p = '\0'; (void)mkdir(tmp, 0755); *p = '/'; }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static int lf_file_exists(const char *p) {
+    struct stat st;
+    return p && p[0] && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int lf_proof_declares_theorem(const char *proof_path, const char *fn_name, const char *req_kind,
+                                     char *why_buf, size_t why_cap) {
+    FILE *f = fopen(proof_path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return 0; }
+    fseek(f, 0, SEEK_SET);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return 0; }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[nr] = '\0';
+    /* Strip line comments, nested block comments, and string literals. */
+    char *s = malloc(nr + 1);
+    if (!s) { free(buf); return 0; }
+    size_t o = 0, i = 0; int bd = 0;
+    while (i < nr) {
+        if (bd > 0) {
+            if (buf[i] == '/' && i + 1 < nr && buf[i + 1] == '-') { bd++; i += 2; continue; }
+            if (buf[i] == '-' && i + 1 < nr && buf[i + 1] == '/') { bd--; i += 2; continue; }
+            if (buf[i] == '\n') s[o++] = '\n';
+            i++; continue;
+        }
+        if (buf[i] == '-' && i + 1 < nr && buf[i + 1] == '-') { while (i < nr && buf[i] != '\n') i++; continue; }
+        if (buf[i] == '/' && i + 1 < nr && buf[i + 1] == '-') { bd = 1; i += 2; continue; }
+        if (buf[i] == '"') {
+            s[o++] = ' '; i++;
+            while (i < nr && buf[i] != '"') { if (buf[i] == '\\' && i + 1 < nr) i += 2; else i++; }
+            if (i < nr) i++;
+            s[o++] = ' '; continue;
+        }
+        s[o++] = buf[i++];
+    }
+    s[o] = '\0';
+    free(buf);
+    char cands[4][256];
+    int nc = 0;
+    int is_term = (req_kind && !strcmp(req_kind, "terminates"));
+    if (is_term) {
+        snprintf(cands[nc++], sizeof(cands[0]), "%s_terminates", fn_name);
+        snprintf(cands[nc++], sizeof(cands[0]), "%s_spec", fn_name);
+    } else {
+        snprintf(cands[nc++], sizeof(cands[0]), "%s", fn_name);
+        snprintf(cands[nc++], sizeof(cands[0]), "%s_spec", fn_name);
+        snprintf(cands[nc++], sizeof(cands[0]), "%s_sound", fn_name);
+        snprintf(cands[nc++], sizeof(cands[0]), "%s_terminates", fn_name);
+    }
+    int found = 0;
+    int rejected_trivial = 0;
+    int rejected_unrel = 0;
+    const char *p = s;
+    while (*p && !found) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        int is_decl = 0;
+        if (!strncmp(p, "theorem", 7) && isspace((unsigned char)p[7])) { p += 7; is_decl = 1; }
+        else if (!strncmp(p, "lemma", 5) && isspace((unsigned char)p[5])) { p += 5; is_decl = 1; }
+        if (is_decl) {
+            while (*p && isspace((unsigned char)*p)) p++;
+            const char *ns = p;
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '.') p++;
+            size_t len = (size_t)(p - ns);
+            const char *dot = NULL;
+            for (size_t di = len; di > 0; --di) {
+                if (ns[di - 1] == '.') { dot = ns + di - 1; break; }
+            }
+            const char *base = dot ? (dot + 1) : ns;
+            size_t blen = (size_t)((ns + len) - base);
+            int name_hit = 0;
+            for (int ci = 0; ci < nc; ++ci) {
+                if (strlen(cands[ci]) == blen && !strncmp(base, cands[ci], blen)) {
+                    name_hit = 1; break;
+                }
+            }
+            if (name_hit) {
+                /* Reject trivial `: True` and (for termination proofs) require the signature
+                 * to reference the extracted function symbol (prevent empty placeholder proofs). */
+                const char *sig_start = p;
+                const char *assign = NULL;
+                const char *top_colon = NULL;
+                int dp = 0, db = 0, dk = 0;
+                for (const char *q = sig_start; *q; ++q) {
+                    if (*q == '(') dp++;
+                    else if (*q == ')' && dp > 0) dp--;
+                    else if (*q == '{') db++;
+                    else if (*q == '}' && db > 0) db--;
+                    else if (*q == '[') dk++;
+                    else if (*q == ']' && dk > 0) dk--;
+                    else if (dp == 0 && db == 0 && dk == 0) {
+                        if (*q == ':' && q[1] == '=') { assign = q; break; }
+                        if (*q == ':' && q[1] != '=' && q != sig_start && q[-1] != ':') top_colon = q;
+                    }
+                }
+                if (assign && top_colon) {
+                    const char *ts = top_colon + 1;
+                    const char *te = assign;
+                    while (ts < te && isspace((unsigned char)*ts)) ts++;
+                    while (te > ts && isspace((unsigned char)te[-1])) te--;
+                    while (te > ts && *ts == '(' && te[-1] == ')') {
+                        ts++; te--;
+                        while (ts < te && isspace((unsigned char)*ts)) ts++;
+                        while (te > ts && isspace((unsigned char)te[-1])) te--;
+                    }
+                    if ((size_t)(te - ts) == 4 && !strncmp(ts, "True", 4)) {
+                        rejected_trivial = 1;
+                    } else if (is_term) {
+                        size_t slen = (size_t)(assign - sig_start);
+                        char *sig_copy = malloc(slen + 1);
+                        if (sig_copy) {
+                            memcpy(sig_copy, sig_start, slen);
+                            sig_copy[slen] = '\0';
+                            if (strstr(sig_copy, fn_name) != NULL) found = 1;
+                            else rejected_unrel = 1;
+                            free(sig_copy);
+                        }
+                    } else {
+                        found = 1;
+                    }
+                } else {
+                    rejected_trivial = 1;
+                }
+            }
+        }
+        while (*p && *p != '\n') p++;
+    }
+    free(s);
+    if (!found && why_buf && why_cap) {
+        if (rejected_trivial)
+            snprintf(why_buf, why_cap, "theorem must not be trivial `: True`");
+        else if (rejected_unrel)
+            snprintf(why_buf, why_cap, "termination theorem signature must reference extracted function '%s'", fn_name);
+        else
+            snprintf(why_buf, why_cap, "missing required theorem declaration");
+    }
+    return found;
+}
+
+int mir_func_has_nested_recursion(const MirFunc *fn, const ContractCallGraph *cg, uint32_t fi) {
+    if (!fn || !cg || fi >= cg->nf || fn->is_extern || fn->block_count == 0) return 0;
+    if (!cg->self_loop[fi] && cg->scc_size[cg->scc_id[fi]] <= 1) return 0;
+    uint32_t lc = fn->local_count;
+    if (lc == 0) return 0;
+    uint32_t my_scc = cg->scc_id[fi];
+    unsigned char *tainted = calloc(lc, 1);
+    if (!tainted) return 0;
+    int nested = 0;
+    /* Bounded fixed-point def-use propagation of locals derived from calls in the same SCC. */
+    for (int iter = 0; iter < 8 && !nested; ++iter) {
+        int changed = 0;
+        for (uint32_t bi = 0; bi < fn->block_count && !nested; ++bi) {
+            const MirBlock *blk = &fn->blocks[bi];
+            for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                const MirInst *in = &blk->insts[ii];
+                if (in->op == MIR_OP_CALL && in->callee_name) {
+                    int ci = -1;
+                    for (uint32_t k = 0; k < cg->nf; ++k)
+                        if (cg->fns[k]->name && !strcmp(cg->fns[k]->name, in->callee_name)) { ci = (int)k; break; }
+                    if (ci >= 0 && cg->scc_id[ci] == my_scc) {
+                        for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                            uint32_t rl = in->args[ai].path.root_local;
+                            if (rl < lc && tainted[rl]) { nested = 1; break; }
+                        }
+                        if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && !tainted[in->dst_local]) {
+                            tainted[in->dst_local] = 1; changed = 1;
+                        }
+                        continue;
+                    }
+                }
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && !tainted[in->dst_local]) {
+                    int src_t = 0;
+                    if (in->has_src_path && in->src_path.root_local < lc && tainted[in->src_path.root_local]) src_t = 1;
+                    if (in->has_src2_path && in->src2_path.root_local < lc && tainted[in->src2_path.root_local]) src_t = 1;
+                    for (uint32_t ai = 0; ai < in->arg_count && !src_t; ++ai)
+                        if (in->args[ai].path.root_local < lc && tainted[in->args[ai].path.root_local]) src_t = 1;
+                    if (src_t) { tainted[in->dst_local] = 1; changed = 1; }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    free(tainted);
+    return nested;
+}
+
+WkyContractStatus wky_try_lean_nested_rec_fallback(Arena *arena, const MirModule *mod, MirFunc *fn,
+                                                   const char *reason, const char *req_thm_kind,
+                                                   WkyContractDiag *diag_out,
+                                                   char *err_buf, size_t err_cap) {
+    /* Copy `reason` upfront because callers may pass `err_buf` as `reason`. */
+    const char *why = (reason && reason[0]) ? arena_strdup(arena, reason) : "nested recursion";
+    const char *cdir = (mod->lean_fallback_cache_dir && mod->lean_fallback_cache_dir[0])
+        ? mod->lean_fallback_cache_dir : ".wky-cache/lean_models";
+    lf_mkdir_p(cdir);
+
+    const char *src = mod->source_path ? mod->source_path : (fn->file ? fn->file : "module.wky");
+    const char *sl = strrchr(src, '/');
+    const char *base = sl ? sl + 1 : src;
+    char stem[256];
+    snprintf(stem, sizeof(stem), "%s", base);
+    char *dot = strrchr(stem, '.');
+    if (dot && !strcmp(dot, ".wky")) *dot = '\0';
+
+    char dir[768] = ".";
+    if (sl) {
+        size_t dl = (size_t)(sl - src);
+        if (dl >= sizeof(dir)) dl = sizeof(dir) - 1;
+        memcpy(dir, src, dl);
+        dir[dl] = '\0';
+        if (!dl) strcpy(dir, "/");
+    }
+
+    char model_tmp[1024], mdigest[65] = "", merr[1024] = "";
+    snprintf(model_tmp, sizeof(model_tmp), "%s/%s.tmp.%d.lean", cdir, stem, (int)getpid());
+    if (!wky_emit_lean_model(arena, mod, model_tmp, mdigest, merr, sizeof(merr))) {
+        unlink(model_tmp);
+        snprintf(err_buf, err_cap,
+                 "%s: %s; automatic Lean 4 fallback failed to emit model: %s",
+                 fn->name, why, merr);
+        record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                             "lean_fallback", fn->name, NULL, err_buf);
+        return WKY_CONTRACT_SOLVER_ERROR;
+    }
+
+    char d16[17]; memcpy(d16, mdigest, 16); d16[16] = '\0';
+    char model_path[1152], stub_path[1152];
+    snprintf(model_path, sizeof(model_path), "%s/%s_%s.lean", cdir, stem, d16);
+    snprintf(stub_path, sizeof(stub_path), "%s/%s_%s.proof.stub.lean", cdir, stem, d16);
+    (void)rename(model_tmp, model_path);
+
+    const char *thm_name = (!strcmp(req_thm_kind ? req_thm_kind : "", "terminates"))
+        ? arena_strdup(arena, fn->name) : arena_strdup(arena, fn->name);
+    char expected_thm[320];
+    snprintf(expected_thm, sizeof(expected_thm), "%s_%s", thm_name,
+             (!strcmp(req_thm_kind ? req_thm_kind : "", "terminates")) ? "terminates" : "spec");
+
+    FILE *sf = fopen(stub_path, "w");
+    if (sf) {
+        fprintf(sf,
+                "-- Auto-generated Lean 4 fallback proof stub for '%s'\n"
+                "-- Reason: %s\n"
+                "-- Model:  %s (SHA256: %s)\n"
+                "-- Save completed proof (no sorry/admit/axiom) to: %s/%s.proof.lean\n\n"
+                "theorem %s : True := by\n"
+                "  -- Replace `True` and this proof body with the proved %s theorem.\n"
+                "  sorry\n",
+                fn->name, why, model_path, mdigest,
+                dir, stem, expected_thm,
+                (!strcmp(req_thm_kind ? req_thm_kind : "", "terminates")) ? "termination" : "specification");
+        fclose(sf);
+    }
+
+    char cand1[1024], cand2[1024];
+    snprintf(cand1, sizeof(cand1), "%s/%s.proof.lean", dir, stem);
+    snprintf(cand2, sizeof(cand2), "%s/%s.lean", dir, stem);
+    const char *proof_path = NULL;
+    if (mod->lean_fallback_proof && mod->lean_fallback_proof[0]) proof_path = mod->lean_fallback_proof;
+    else if (lf_file_exists(cand1)) proof_path = cand1;
+    else if (lf_file_exists(cand2)) proof_path = cand2;
+
+    if (!proof_path || !lf_file_exists(proof_path)) {
+        snprintf(err_buf, err_cap,
+                 "%s: routed to Lean 4 (%s). Model emitted: %s. Stub emitted: %s. Provide verified proof '%s' (declaring `theorem %s`) at %s (fail-closed)",
+                 fn->name, why,
+                 model_path, stub_path, expected_thm, expected_thm, cand1);
+        record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                             "lean_fallback", expected_thm, NULL, err_buf);
+        return WKY_CONTRACT_VIOLATED;
+    }
+
+    char thm_why[256] = "";
+    if (!lf_proof_declares_theorem(proof_path, fn->name, req_thm_kind, thm_why, sizeof(thm_why))) {
+        snprintf(err_buf, err_cap,
+                 "%s: Lean fallback proof '%s' rejected for theorem '%s': %s (fail-closed)",
+                 fn->name, proof_path, expected_thm, thm_why[0] ? thm_why : "missing required theorem");
+        record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                             "lean_fallback", expected_thm, NULL, err_buf);
+        return WKY_CONTRACT_VIOLATED;
+    }
+
+    int hit = 0;
+    if (!wky_verify_lean_model_cached(arena, mod, model_path, proof_path, cdir,
+                                      !mod->lean_fallback_no_cache, &hit, merr, sizeof(merr))) {
+        snprintf(err_buf, err_cap,
+                 "%s: Lean 4 fallback verification FAILED on '%s': %s (model: %s)",
+                 fn->name, proof_path, merr, model_path);
+        record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                             "lean_fallback", expected_thm, NULL, err_buf);
+        return strstr(merr, "failed to invoke lean") ? WKY_CONTRACT_SOLVER_ERROR : WKY_CONTRACT_VIOLATED;
+    }
+
+    memcpy(fn->proof_digest, mdigest, 65);
+    fprintf(stderr, "[lean-fallback: verified '%s' (%s) via %s (%s)]\n",
+            fn->name, expected_thm, proof_path, hit ? "cache-hit" : "checked");
+    return WKY_CONTRACT_OK;
+}
+
 static WkyContractStatus verify_lex_nat_induction(Arena *arena, const MirModule *mod, MirFunc *fn,
-                                                  const char *p1, int pidx1, int u1,
-                                                  const char *p2, int pidx2, int u2,
+                                                  const char *const *params, const int *pidxs,
+                                                  const int *is_uns, uint32_t k,
                                                   IndExpr *goal, IndExpr *req,
                                                   int *cpc_pin_verified,
                                                   WkyContractDiag *diag_out,
                                                   char *err_buf, size_t err_cap) {
-    if ((!u1 || !u2) && !req) {
+    (void)pidxs;
+    int any_signed = 0;
+    for (uint32_t i = 0; i < k; ++i)
+        if (!is_uns[i]) any_signed = 1;
+    if (any_signed && !req) {
         snprintf(err_buf, err_cap,
-                 "%s: @induction(%s, %s) on signed/math_int parameters requires `requires` proving nonnegativity",
-                 fn->name, p1, p2);
+                 "%s: @induction(%s) on signed/math_int parameters requires `requires` proving nonnegativity",
+                 fn->name, fn->assurance.induction_param);
         record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
                              "induction", fn->assurance.induction_param, NULL, err_buf);
         return WKY_CONTRACT_VIOLATED;
     }
     IndNameVec spec_names = {0};
     IndSpecDef *defs = NULL;
-    int unused_strong = 0;
+    int unused_strong = 0, is_nested = 0;
     if (!ind_collect_nat_specs_checked(arena, mod, fn, goal, req, &spec_names, &defs,
-                                       &unused_strong, diag_out, err_buf, err_cap))
+                                       &unused_strong, &is_nested, diag_out, err_buf, err_cap)) {
+        if (is_nested && mod->lean_fallback_mode != WKY_LEAN_FALLBACK_OFF) {
+            WkyContractStatus lst = wky_try_lean_nested_rec_fallback(arena, mod, fn, err_buf, "spec",
+                                                                     diag_out, err_buf, err_cap);
+            if (lst == WKY_CONTRACT_OK) {
+                fn->evidence.contracts = WKY_PROP_VERIFIED;
+                fn->evidence.total = WKY_PROP_VERIFIED;
+                fn->evidence.no_abort = WKY_PROP_VERIFIED;
+            }
+            return lst;
+        }
         return WKY_CONTRACT_VIOLATED;
+    }
 
-    char *case_smts[3] = {0};
-    size_t case_lens[3] = {0};
-    const char *case_labels[3] = {0};
+    char *case_smts[2] = {0};
+    size_t case_lens[2] = {0};
+    const char *case_labels[2] = {0};
     uint32_t qi = 0;
-    if (!u1 || !u2) {
+    if (any_signed) {
         char *smt = NULL; size_t sz = 0;
         FILE *f = open_memstream(&smt, &sz);
         if (!f) return WKY_CONTRACT_SOLVER_ERROR;
@@ -1570,9 +1958,13 @@ static WkyContractStatus verify_lex_nat_induction(Arena *arena, const MirModule 
             fprintf(f, "(declare-const v_%s %s)\n", fn->params[pi].name, ind_sort_for_type(arena, NULL, fn->params[pi].type));
         fputs("(assert ", f);
         emit_ind_expr_smt(f, req, NULL, NULL, NULL, 0);
-        fprintf(f, ")\n(assert (not (and (>= v_%s 0) (>= v_%s 0))))\n(check-sat)\n", p1, p2);
+        fputs(")\n(assert (not (and", f);
+        for (uint32_t i = 0; i < k; ++i)
+            fprintf(f, " (>= v_%s 0)", params[i]);
+        fputs(")))\n(check-sat)\n", f);
         fclose(f);
-        case_smts[qi] = smt; case_lens[qi] = sz; case_labels[qi] = "nonnegativity(a >= 0 && b >= 0)";
+        case_smts[qi] = smt; case_lens[qi] = sz;
+        case_labels[qi] = arena_strdup(arena, "nonnegativity(all >= 0)");
         qi++;
     }
     {
@@ -1586,18 +1978,44 @@ static WkyContractStatus verify_lex_nat_induction(Arena *arena, const MirModule 
         ind_emit_spec_decls_and_axioms(arena, f, NULL, defs, spec_names.count);
         for (uint32_t pi = 0; pi < fn->param_count; ++pi)
             fprintf(f, "(declare-const v_%s %s)\n", fn->params[pi].name, ind_sort_for_type(arena, NULL, fn->params[pi].type));
-        fprintf(f, "(assert (and (>= v_%s 0) (>= v_%s 0)))\n", p1, p2);
-        const char *bn[2] = { p1, p2 }, *brj[2] = { "ind_j1", "ind_j2" };
-        fprintf(f, "(assert (forall ((ind_j1 Int) (ind_j2 Int)) (=> (and (<= 0 ind_j1) (<= 0 ind_j2) (or (< ind_j1 v_%s) (and (= ind_j1 v_%s) (< ind_j2 v_%s)))) ",
-                p1, p1, p2);
+        fputs("(assert (and", f);
+        for (uint32_t i = 0; i < k; ++i)
+            fprintf(f, " (>= v_%s 0)", params[i]);
+        fputs("))\n", f);
+
+        const char **brj = arena_alloc(arena, sizeof(*brj) * k);
+        fputs("(assert (forall (", f);
+        for (uint32_t i = 0; i < k; ++i) {
+            char jnm[32];
+            snprintf(jnm, sizeof(jnm), "ind_j%u", i + 1u);
+            brj[i] = arena_strdup(arena, jnm);
+            if (i) fputc(' ', f);
+            fprintf(f, "(%s Int)", brj[i]);
+        }
+        fputs(") (=> (and", f);
+        for (uint32_t i = 0; i < k; ++i)
+            fprintf(f, " (<= 0 %s)", brj[i]);
+        /* Lexicographic strict decrease: OR_{m=0..k-1} ((AND_{j<m} ind_j == v_p) && ind_m < v_p) */
+        fputs(" (or", f);
+        for (uint32_t m = 0; m < k; ++m) {
+            if (m == 0) {
+                fprintf(f, " (< %s v_%s)", brj[0], params[0]);
+            } else {
+                fputs(" (and", f);
+                for (uint32_t j = 0; j < m; ++j)
+                    fprintf(f, " (= %s v_%s)", brj[j], params[j]);
+                fprintf(f, " (< %s v_%s))", brj[m], params[m]);
+            }
+        }
+        fputs(")) ", f);
         if (req) {
             fputs("(=> ", f);
-            emit_ind_expr_smt(f, req, NULL, bn, brj, 2);
+            emit_ind_expr_smt(f, req, NULL, params, brj, k);
             fputc(' ', f);
-            emit_ind_expr_smt(f, goal, NULL, bn, brj, 2);
+            emit_ind_expr_smt(f, goal, NULL, params, brj, k);
             fputc(')', f);
         } else {
-            emit_ind_expr_smt(f, goal, NULL, bn, brj, 2);
+            emit_ind_expr_smt(f, goal, NULL, params, brj, k);
         }
         fputs(")))\n", f);
         if (req) {
@@ -1611,10 +2029,11 @@ static WkyContractStatus verify_lex_nat_induction(Arena *arena, const MirModule 
         emit_ind_expr_smt(f, goal, NULL, NULL, NULL, 0);
         fputs(")))\n(check-sat)\n", f);
         fclose(f);
-        case_smts[qi] = smt; case_lens[qi] = sz; case_labels[qi] = "lexicographic_step((a,b))";
+        char lbl[256];
+        snprintf(lbl, sizeof(lbl), "lexicographic_step((%s))", fn->assurance.induction_param);
+        case_smts[qi] = smt; case_lens[qi] = sz; case_labels[qi] = arena_strdup(arena, lbl);
         qi++;
     }
-    (void)pidx1; (void)pidx2;
     WkyContractStatus st = ind_run_queries(arena, mod, fn, fn->assurance.induction_param,
                                            case_smts, case_lens, case_labels, qi,
                                            cpc_pin_verified, diag_out, err_buf, err_cap);
@@ -1639,6 +2058,17 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
                              "induction", iparam, NULL, err_buf);
         return WKY_CONTRACT_VIOLATED;
     }
+    if (mod->lean_fallback_mode == WKY_LEAN_FALLBACK_REQUIRE) {
+        WkyContractStatus lst = wky_try_lean_nested_rec_fallback(
+            arena, mod, fn, "@induction routed via --lean-fallback=require", "spec",
+            diag_out, err_buf, err_cap);
+        if (lst == WKY_CONTRACT_OK) {
+            fn->evidence.contracts = WKY_PROP_VERIFIED;
+            fn->evidence.total = WKY_PROP_VERIFIED;
+            fn->evidence.no_abort = WKY_PROP_VERIFIED;
+        }
+        return lst;
+    }
     const char *raw_ip = fn->assurance.induction_param;
     int force_strong = 0;
     while (*raw_ip && isspace((unsigned char)*raw_ip)) raw_ip++;
@@ -1648,30 +2078,59 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
         while (*raw_ip && isspace((unsigned char)*raw_ip)) raw_ip++;
     }
     iparam = raw_ip;
-    const char *comma = strchr(raw_ip, ',');
-    if (comma) {
-        size_t l1 = (size_t)(comma - raw_ip);
-        while (l1 > 0 && isspace((unsigned char)raw_ip[l1 - 1])) l1--;
-        const char *r2 = comma + 1;
-        while (*r2 && isspace((unsigned char)*r2)) r2++;
-        size_t l2 = strlen(r2);
-        while (l2 > 0 && isspace((unsigned char)r2[l2 - 1])) l2--;
-        char *p1 = arena_alloc(arena, l1 + 1); memcpy(p1, raw_ip, l1); p1[l1] = '\0';
-        char *p2 = arena_alloc(arena, l2 + 1); memcpy(p2, r2, l2); p2[l2] = '\0';
-        int pidx1 = -1, pidx2 = -1;
-        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
-            if (fn->params[pi].name && !strcmp(fn->params[pi].name, p1)) pidx1 = (int)pi;
-            if (fn->params[pi].name && !strcmp(fn->params[pi].name, p2)) pidx2 = (int)pi;
-        }
-        int u1 = 0, u2 = 0;
-        if (pidx1 < 0 || pidx2 < 0 || pidx1 == pidx2 ||
-            !ind_is_int_type(fn->params[pidx1].type, &u1) ||
-            !ind_is_int_type(fn->params[pidx2].type, &u2)) {
-            snprintf(err_buf, err_cap, "%s: @induction(%s) requires two distinct integer parameters",
-                     fn->name, fn->assurance.induction_param);
-            record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
-                                 "induction", fn->assurance.induction_param, NULL, err_buf);
-            return WKY_CONTRACT_VIOLATED;
+    if (strchr(raw_ip, ',')) {
+        uint32_t k = 0, cap = 4;
+        const char **params = arena_alloc(arena, sizeof(*params) * cap);
+        int *pidxs = arena_alloc(arena, sizeof(*pidxs) * cap);
+        int *is_uns = arena_alloc(arena, sizeof(*is_uns) * cap);
+        const char *cur = raw_ip;
+        for (;;) {
+            while (*cur && isspace((unsigned char)*cur)) cur++;
+            const char *cma = strchr(cur, ',');
+            size_t len = cma ? (size_t)(cma - cur) : strlen(cur);
+            while (len > 0 && isspace((unsigned char)cur[len - 1])) len--;
+            if (len == 0) {
+                snprintf(err_buf, err_cap, "%s: @induction(%s) contains an empty parameter name",
+                         fn->name, fn->assurance.induction_param);
+                record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                     "induction", fn->assurance.induction_param, NULL, err_buf);
+                return WKY_CONTRACT_VIOLATED;
+            }
+            char *nm = arena_alloc(arena, len + 1);
+            memcpy(nm, cur, len); nm[len] = '\0';
+            int pidx = -1, u = 0;
+            for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+                if (fn->params[pi].name && !strcmp(fn->params[pi].name, nm)) { pidx = (int)pi; break; }
+            }
+            if (pidx < 0 || !ind_is_int_type(fn->params[pidx].type, &u)) {
+                snprintf(err_buf, err_cap, "%s: @induction(%s) requires distinct integer parameters (bad: '%s')",
+                         fn->name, fn->assurance.induction_param, nm);
+                record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                     "induction", fn->assurance.induction_param, NULL, err_buf);
+                return WKY_CONTRACT_VIOLATED;
+            }
+            for (uint32_t prev = 0; prev < k; ++prev) {
+                if (pidxs[prev] == pidx) {
+                    snprintf(err_buf, err_cap, "%s: @induction(%s) repeats parameter '%s'",
+                             fn->name, fn->assurance.induction_param, nm);
+                    record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                         "induction", fn->assurance.induction_param, NULL, err_buf);
+                    return WKY_CONTRACT_VIOLATED;
+                }
+            }
+            if (k == cap) {
+                uint32_t ncap = cap * 2u;
+                const char **np = arena_alloc(arena, sizeof(*np) * ncap);
+                int *ni = arena_alloc(arena, sizeof(*ni) * ncap);
+                int *nu = arena_alloc(arena, sizeof(*nu) * ncap);
+                memcpy(np, params, sizeof(*np) * k);
+                memcpy(ni, pidxs, sizeof(*ni) * k);
+                memcpy(nu, is_uns, sizeof(*nu) * k);
+                params = np; pidxs = ni; is_uns = nu; cap = ncap;
+            }
+            params[k] = nm; pidxs[k] = pidx; is_uns[k] = u; k++;
+            if (!cma) break;
+            cur = cma + 1;
         }
         IndParser ep = { .p = fn->ensures_expr, .arena = arena };
         IndExpr *goal = ind_parse_expr(&ep);
@@ -1692,7 +2151,7 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
                 return WKY_CONTRACT_VIOLATED;
             }
         }
-        return verify_lex_nat_induction(arena, mod, fn, p1, pidx1, u1, p2, pidx2, u2,
+        return verify_lex_nat_induction(arena, mod, fn, params, pidxs, is_uns, k,
                                         goal, req, cpc_pin_verified, diag_out, err_buf, err_cap);
     }
 

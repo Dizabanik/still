@@ -68,9 +68,8 @@ pub fn i32 main() {
 ```
 
 Save this version as `quote.wky`. Run `wky check quote.wky`, then
-`wky run -O0 quote.wky`. At higher optimization levels the object
-gate can report that `midpoint` is missing after optimization.
-Using `-O0` keeps it available for inspection in this example.
+`wky run quote.wky`. The object check runs even if the optimizer
+inlines `midpoint` into its caller.
 
 The difference fits because the prices are ordered. Half the difference
 is no larger than the difference, so adding it back to the bid can't

@@ -127,6 +127,8 @@ its length, see [writing every byte](../verification/loops.md#writing-every-byte
 to start at the high end of a range, or use `step 2` to skip every second
 element. The step must be nonzero. A writable stride uses
 `mut stride<T>` and the same exclusive borrowing rules as a slice.
+See [editing one audio channel](../ownership/mutable-views.md#every-other-element)
+for a function returning a stride.
 Use contiguous slices for SIMD and FFI. Integer ranges can also use a
 step, as in `for (i in 0..10 step 2)`.
 

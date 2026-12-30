@@ -36,6 +36,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             }
         } else if (vir_res_ty_supported(mod, fn->locals[li].type, mode)) {
             /* Scalar or non-scalar (struct/array/slice) result<T, E>. */
+        } else if (vir_opt_ty_supported(mod, fn->locals[li].type, mode)) {
+            /* Scalar option<T>. */
         } else if (!vir_scalar_info_ex(fn->locals[li].type, &w, &s, &b, &isf)) {
             snprintf(err_buf, err_cap, "vir-indep: non-scalar/global local unsupported");
             return 0;
@@ -109,7 +111,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                                        .is_slice = 1, .is_vec = is_v,
                                        .slice_len = vir_fmt(arena, "%s__len", ps),
                                        .slice_base = "(_ bv0 64)",
-                                       .vec_cap = is_v ? vir_fmt(arena, "%s__cap", ps) : NULL, .valid = 1 };
+                                       .vec_cap = is_v ? vir_fmt(arena, "%s__cap", ps) : NULL,
+                                       .slice_src_local = MIR_NO_LOCAL, .valid = 1 };
             continue;
         }
         if (lid >= lc || !vir_scalar_info_ex(fn->params[pi].type, &w, &s, &b, &isf)) {
@@ -213,7 +216,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     VirVal ev = preds[bi][e].vals[li];
                     if (!ev.valid || ev.width != f.width || ev.is_signed != f.is_signed ||
                         ev.is_bool != f.is_bool || ev.is_array != f.is_array || ev.array_len != f.array_len ||
-                        ev.is_slice != f.is_slice || ev.is_vec != f.is_vec) {
+                        ev.is_slice != f.is_slice || ev.is_vec != f.is_vec ||
+                        ev.is_result != f.is_result || ev.is_option != f.is_option) {
                         ok = 0; break;
                     }
                     if (strcmp(ev.sym, f.sym) != 0) same = 0;
@@ -221,6 +225,12 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                                        !ev.slice_base || !f.slice_base || strcmp(ev.slice_base, f.slice_base) != 0))
                         same = 0;
                     if (f.is_vec && (!ev.vec_cap || !f.vec_cap || strcmp(ev.vec_cap, f.vec_cap) != 0))
+                        same = 0;
+                    if ((f.is_result || f.is_option) &&
+                        ((ev.res_ok == NULL) != (f.res_ok == NULL) ||
+                         (ev.res_ok && f.res_ok && strcmp(ev.res_ok, f.res_ok) != 0) ||
+                         (ev.res_err == NULL) != (f.res_err == NULL) ||
+                         (ev.res_err && f.res_err && strcmp(ev.res_err, f.res_err) != 0)))
                         same = 0;
                 }
                 if (!ok) continue;
@@ -243,12 +253,13 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         mv.elems[k] = all_set ? vir_fmt(arena, "_ae%u", aseq++) : NULL;
                     }
                     env[li] = mv;
-                } else if (f.is_result) {
+                } else if (f.is_result || f.is_option) {
                     VirVal mv = f;
                     mv.sym = vir_fmt(arena, "_s%u", seq++);
                     const MirType *rty = (li < lc) ? fn->locals[li].type : NULL;
                     uint32_t ow = 0, ew = 0; int osgn = 0, ob = 0, esgn = 0, eb = 0;
-                    int has_oty = (rty && rty->kind == MIR_TY_RESULT && vir_scalar_info_ex(rty->inner, &ow, &osgn, &ob, NULL));
+                    int has_oty = (rty && (rty->kind == MIR_TY_RESULT || rty->kind == MIR_TY_OPTION) &&
+                                   vir_scalar_info_ex(rty->inner, &ow, &osgn, &ob, NULL));
                     int has_ety = (rty && rty->kind == MIR_TY_RESULT && vir_scalar_info_ex(rty->error, &ew, &esgn, &eb, NULL));
                     int any_ok = 0, any_err = 0;
                     for (uint32_t e = 0; e < pcnt[bi]; ++e) {
@@ -269,6 +280,10 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     mv.sym = vir_fmt(arena, "_s%u", seq++);
                     mv.slice_len = vir_fmt(arena, "_ae%u", aseq++);
                     mv.slice_base = vir_fmt(arena, "_ae%u", aseq++);
+                    uint32_t ssrc = f.slice_src_local;
+                    for (uint32_t e = 1; e < pcnt[bi]; ++e)
+                        if (preds[bi][e].vals[li].slice_src_local != ssrc) { ssrc = MIR_NO_LOCAL; break; }
+                    mv.slice_src_local = ssrc;
                     if (f.is_vec) mv.vec_cap = vir_fmt(arena, "_ae%u", aseq++);
                     env[li] = mv;
                 } else {
@@ -585,29 +600,207 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                                                    .width = 64, .is_signed = 1, .valid = 1 };
                 else { free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice len target"); return 0; }
             } else if (in->op == MIR_OP_SLICE_SUB) {
-                unsigned flags = (unsigned)in->int_imm;
-                if ((flags & (MIR_SLICE_STEP | MIR_SLICE_DYN_RANGE | MIR_SLICE_CLAMP |
-                              MIR_SLICE_START_FROM_END | MIR_SLICE_END_FROM_END |
-                              MIR_SLICE_INCLUSIVE | MIR_SLICE_OPTION | MIR_SLICE_UTF8)) ||
-                    in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
-                    in->src_path.root_local >= lc || !env[in->src_path.root_local].valid ||
-                    !env[in->src_path.root_local].is_slice) {
+                if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || !env[in->src_path.root_local].valid) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: unsupported slice sub"); return 0;
                 }
-                VirVal sv = env[in->src_path.root_local];
-                const char *lo = in->has_src2_path && in->src2_path.root_local < lc && env[in->src2_path.root_local].valid
-                    ? env[in->src2_path.root_local].sym : "(_ bv0 64)";
-                const char *hi = (in->arg_count >= 1 && in->args[0].path.root_local < lc && env[in->args[0].path.root_local].valid)
-                    ? env[in->args[0].path.root_local].sym : sv.slice_len;
-                const char *bsig = vir_fmt(arena, "sub=%s[%s..%s],len=%s", sv.sym, lo, hi, sv.slice_len);
-                const char *bpred = vir_fmt(arena, "(and (bvule %s %s) (bvule %s %s))", lo, hi, hi, sv.slice_len);
+                uint32_t src_l = in->src_path.root_local;
+                VirVal sv = env[src_l];
+                if (!sv.is_slice && !sv.is_array) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: slice sub non-sequence"); return 0;
+                }
+                const char *arr_s = sv.sym;
+                const char *base_len = sv.is_slice ? sv.slice_len
+                    : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)sv.array_len);
+                if (sv.is_array && sv.is_scalar_arr) arr_s = vir_fmt(arena, "_s%u", seq++);
+                const char *lo = NULL, *nl_raw = NULL, *bpred = NULL;
+                if (!vir_resolve_slice_sub_bounds(arena, in, env, lc, base_len, &lo, &nl_raw, &bpred, err_buf, err_cap)) {
+                    free(exp.items); return 0;
+                }
+                const char *bsig = vir_fmt(arena, "sub=%s[%s,len=%s],base=%s", arr_s, lo, nl_raw, base_len);
                 add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
                        in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env, bpred, assume);
                 const char *nb_s = vir_fmt(arena, "_s%u", seq++);
                 const char *nl_s = vir_fmt(arena, "_s%u", seq++);
-                env[in->dst_local] = (VirVal){ .sym = sv.sym, .width = sv.width, .is_signed = sv.is_signed,
+                env[in->dst_local] = (VirVal){ .sym = arr_s, .width = sv.width, .is_signed = sv.is_signed,
                                                .is_bool = sv.is_bool, .is_slice = 1, .slice_len = nl_s,
-                                               .slice_base = nb_s, .valid = 1 };
+                                               .slice_base = nb_s, .slice_src_local = src_l,
+                                               .sub_lo = lo, .valid = 1 };
+            } else if (in->op == MIR_OP_SLICE_FILL) {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc ||
+                    !env[in->dst_path.root_local].valid || !env[in->dst_path.root_local].is_slice ||
+                    !env[in->src_path.root_local].valid) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice fill"); return 0;
+                }
+                uint32_t dl = in->dst_path.root_local;
+                VirVal dsv = env[dl];
+                if (!vir_bv_coerce(arena, &env[in->src_path.root_local], dsv.width, dsv.is_bool)) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice fill value"); return 0;
+                }
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                env[dl].sym = na;
+                if (dsv.slice_src_local != MIR_NO_LOCAL && dsv.slice_src_local < lc && env[dsv.slice_src_local].valid) {
+                    uint32_t bl = dsv.slice_src_local;
+                    if (env[bl].is_scalar_arr)
+                        for (uint64_t k = 0; k < env[bl].array_len; ++k) env[bl].elems[k] = vir_fmt(arena, "_ae%u", aseq++);
+                    env[bl].sym = na;
+                }
+            } else if (in->op == MIR_OP_SLICE_COPY) {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc ||
+                    !env[in->dst_path.root_local].valid || !env[in->src_path.root_local].valid) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice copy"); return 0;
+                }
+                uint32_t dl = in->dst_path.root_local, sl = in->src_path.root_local;
+                VirVal dsv = env[dl], ssv = env[sl];
+                if (!dsv.is_slice || (!ssv.is_slice && !ssv.is_array) || dsv.width != ssv.width || dsv.is_bool != ssv.is_bool) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice copy types"); return 0;
+                }
+                const char *dlen = dsv.slice_len;
+                const char *slen = ssv.is_slice ? ssv.slice_len
+                    : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)ssv.array_len);
+                if (ssv.is_array && ssv.is_scalar_arr) (void)aseq++;
+                int fallible_cp = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc);
+                if (!fallible_cp) {
+                    const char *bsig = vir_fmt(arena, "copy_dst=%s,src=%s", dlen, slen);
+                    add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                           in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env,
+                           vir_fmt(arena, "(= %s %s)", dlen, slen), assume);
+                }
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                env[dl].sym = na;
+                uint32_t bl = (dsv.slice_src_local != MIR_NO_LOCAL && dsv.slice_src_local < lc)
+                    ? dsv.slice_src_local
+                    : (in->arg_count >= 1 && in->args[0].path.proj_count == 0 && in->args[0].path.root_local < lc
+                       ? in->args[0].path.root_local : MIR_NO_LOCAL);
+                if (bl != MIR_NO_LOCAL && env[bl].valid) {
+                    if (env[bl].is_scalar_arr)
+                        for (uint64_t k = 0; k < env[bl].array_len; ++k) env[bl].elems[k] = vir_fmt(arena, "_ae%u", aseq++);
+                    env[bl].sym = na;
+                }
+                if (fallible_cp) {
+                    const char *tag = vir_fmt(arena, "_s%u", seq++);
+                    env[in->dst_local] = (VirVal){ .sym = tag, .width = 64, .is_signed = 1, .is_option = 1,
+                                                   .res_ok = dlen, .ok_w = 64, .ok_sgn = 1, .valid = 1 };
+                }
+            } else if (in->op == MIR_OP_SLICE_SORT) {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !env[in->dst_path.root_local].valid || !env[in->dst_path.root_local].is_slice) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice sort"); return 0;
+                }
+                uint32_t dl = in->dst_path.root_local;
+                VirVal dsv = env[dl];
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                env[dl].sym = na;
+                if (dsv.slice_src_local != MIR_NO_LOCAL && dsv.slice_src_local < lc && env[dsv.slice_src_local].valid) {
+                    uint32_t bl = dsv.slice_src_local;
+                    if (env[bl].is_scalar_arr)
+                        for (uint64_t k = 0; k < env[bl].array_len; ++k) env[bl].elems[k] = vir_fmt(arena, "_ae%u", aseq++);
+                    env[bl].sym = na;
+                }
+            } else if (in->op == MIR_OP_SLICE_COMPARE) {
+                if (in->dst_local >= lc || !in->has_src_path || !in->has_src2_path ||
+                    in->src_path.proj_count > 0 || in->src2_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || in->src2_path.root_local >= lc ||
+                    !env[in->src_path.root_local].valid || !env[in->src2_path.root_local].valid) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice compare"); return 0;
+                }
+                VirVal lv = env[in->src_path.root_local], rv = env[in->src2_path.root_local];
+                if ((!lv.is_slice && !lv.is_array) || (!rv.is_slice && !rv.is_array) ||
+                    lv.width != rv.width || lv.is_bool != rv.is_bool) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice compare types"); return 0;
+                }
+                if (lv.is_array && lv.is_scalar_arr) (void)aseq++;
+                if (rv.is_array && rv.is_scalar_arr) (void)aseq++;
+                env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
+                                               .width = 1, .is_signed = 0, .is_bool = 1, .valid = 1 };
+            } else if (in->op == MIR_OP_SLICE_QUERY) {
+                if (in->dst_local >= lc || !in->has_src_path || !in->has_src2_path ||
+                    in->src_path.proj_count > 0 || in->src2_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || in->src2_path.root_local >= lc ||
+                    !env[in->src_path.root_local].valid || !env[in->src2_path.root_local].valid) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice query"); return 0;
+                }
+                VirVal sv = env[in->src_path.root_local];
+                if ((!sv.is_slice && !sv.is_array) ||
+                    !vir_bv_coerce(arena, &env[in->src2_path.root_local], sv.width, sv.is_bool)) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice query types"); return 0;
+                }
+                if (sv.is_array && sv.is_scalar_arr) (void)aseq++;
+                if (in->int_imm == MIR_SLICE_CONTAINS) {
+                    const char *csym = vir_fmt(arena, "_s%u", seq++);
+                    (void)aseq++;
+                    env[in->dst_local] = (VirVal){ .sym = csym, .width = 1, .is_signed = 0, .is_bool = 1, .valid = 1 };
+                } else if (in->int_imm == MIR_SLICE_FIND) {
+                    const char *tsym = vir_fmt(arena, "_s%u", seq++);
+                    const char *isym = vir_fmt(arena, "_ae%u", aseq++);
+                    env[in->dst_local] = (VirVal){ .sym = tsym, .width = 64, .is_signed = 1, .is_option = 1,
+                                                   .res_ok = isym, .ok_w = 64, .ok_sgn = 1, .valid = 1 };
+                } else if (in->int_imm == MIR_SLICE_COUNT_MATCHES) {
+                    env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
+                                                   .width = 64, .is_signed = 0, .valid = 1 };
+                } else {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice query kind"); return 0;
+                }
+            } else if (in->op == MIR_OP_VEC_EDIT) {
+                unsigned kind = (unsigned)in->int_imm & MIR_VEC_EDIT_KIND_MASK;
+                unsigned flags = (unsigned)in->int_imm >> MIR_VEC_EDIT_RANGE_SHIFT;
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !env[in->dst_path.root_local].is_vec) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec edit"); return 0;
+                }
+                uint32_t vl = in->dst_path.root_local;
+                VirVal vv = env[vl];
+                const char *added = NULL;
+                if (kind == MIR_VEC_DRAIN) added = "(_ bv0 64)";
+                else if (kind == MIR_VEC_INSERT) {
+                    if (!in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc ||
+                        !vir_bv_coerce(arena, &env[in->src_path.root_local], vv.width, vv.is_bool)) {
+                        free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec insert"); return 0;
+                    }
+                    added = "(_ bv1 64)";
+                } else if (kind == MIR_VEC_EXTEND || kind == MIR_VEC_SPLICE) {
+                    if (!in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc) {
+                        free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec splice src"); return 0;
+                    }
+                    VirVal ssv = env[in->src_path.root_local];
+                    if (!ssv.valid || (!ssv.is_slice && !ssv.is_array) ||
+                        ssv.width != vv.width || ssv.is_bool != vv.is_bool) {
+                        free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec splice types"); return 0;
+                    }
+                    added = ssv.is_slice ? ssv.slice_len
+                        : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)ssv.array_len);
+                    if (ssv.is_array && ssv.is_scalar_arr) (void)aseq++;
+                } else {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec edit kind"); return 0;
+                }
+                const char *lo = NULL, *hi = NULL, *step_s = NULL, *has_step = NULL;
+                const char *new_len_expr = NULL, *bounds = NULL, *fits_cap = NULL;
+                if (!vir_resolve_vec_edit_bounds(arena, in, env, lc, vv.slice_len, vv.vec_cap, added,
+                                                 kind, flags, &lo, &hi, &step_s, &has_step,
+                                                 &new_len_expr, &bounds, &fits_cap)) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec edit range"); return 0;
+                }
+                int fallible = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc);
+                if (!fallible) {
+                    const char *bsig = vir_fmt(arena, "vec_edit=%s:k%u:f%u", vv.sym, kind, flags);
+                    add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                           in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env,
+                           (kind == MIR_VEC_DRAIN) ? bounds : fits_cap, assume);
+                } else if (kind != MIR_VEC_DRAIN) {
+                    (void)aseq++;
+                }
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                const char *nl = vir_fmt(arena, "_s%u", seq++);
+                const char *nc = (fallible && kind != MIR_VEC_DRAIN) ? vir_fmt(arena, "_s%u", seq++) : vv.vec_cap;
+                if (fallible && kind != MIR_VEC_DRAIN) (void)aseq++;
+                env[vl].sym = na; env[vl].slice_len = nl; env[vl].vec_cap = nc;
+                if (fallible) {
+                    const char *tag = vir_fmt(arena, "_s%u", seq++);
+                    env[in->dst_local] = (VirVal){ .sym = tag, .width = 64, .is_signed = 1, .is_option = 1,
+                                                   .res_ok = new_len_expr, .ok_w = 64, .ok_sgn = 1, .valid = 1 };
+                }
             } else if (in->op == MIR_OP_VEC_NEW) {
                 uint32_t ew = 0; int es = 0, eb = 0;
                 if (in->dst_local >= lc || !vir_vec_info(fn->locals[in->dst_local].type, &ew, &es, &eb)) {
@@ -616,7 +809,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++), .width = ew, .is_signed = es,
                                                .is_bool = eb, .is_slice = 1, .is_vec = 1,
                                                .slice_len = "(_ bv0 64)", .slice_base = "(_ bv0 64)",
-                                               .vec_cap = "(_ bv0 64)", .valid = 1 };
+                                               .vec_cap = "(_ bv0 64)", .slice_src_local = MIR_NO_LOCAL, .valid = 1 };
             } else if (in->op == MIR_OP_VEC_CAPACITY) {
                 if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
                     in->src_path.root_local >= lc || !env[in->src_path.root_local].is_vec) {
@@ -911,14 +1104,36 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     assume |= VIR_ASSUME_CALLEE_ENSURES;
             } else if (in->op == MIR_OP_ENUM_CONSTRUCT) {
                 const MirType *dt = (in->dst_local < lc) ? fn->locals[in->dst_local].type : NULL;
-                if (in->dst_local >= lc || in->variant_index > 1 || in->arg_count != 1 ||
-                    !dt || dt->kind != MIR_TY_RESULT ||
+                if (in->dst_local >= lc || in->variant_index > 1 || !dt) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad enum construct"); return 0;
+                }
+                if (dt->kind == MIR_TY_OPTION) {
+                    const char *tag_s = (mode == VIR_ARITH_MATH_INT)
+                        ? (in->variant_index == 1 ? "1" : "0")
+                        : (in->variant_index == 1 ? "(_ bv1 64)" : "(_ bv0 64)");
+                    VirVal ov = { .sym = tag_s, .width = 64, .is_signed = 1, .is_option = 1, .valid = 1 };
+                    if (in->variant_index == 1) {
+                        if (in->arg_count != 1 || in->args[0].path.proj_count > 0 ||
+                            in->args[0].path.root_local >= lc || !env[in->args[0].path.root_local].valid) {
+                            free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad option some"); return 0;
+                        }
+                        VirVal pv = env[in->args[0].path.root_local];
+                        VirVal *pvc = arena_alloc(arena, sizeof(VirVal)); *pvc = pv;
+                        ov.res_ok = pv.sym; ov.ok_w = pv.width; ov.ok_sgn = pv.is_signed; ov.ok_bool = pv.is_bool;
+                        ov.ok_val = pvc;
+                    } else if (in->arg_count != 0) {
+                        free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad option none"); return 0;
+                    }
+                    env[in->dst_local] = ov;
+                    continue;
+                }
+                if (in->arg_count != 1 || dt->kind != MIR_TY_RESULT ||
                     in->args[0].path.proj_count > 0 || in->args[0].path.root_local >= lc ||
                     !env[in->args[0].path.root_local].valid) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad result construct"); return 0;
                 }
                 VirVal pv = env[in->args[0].path.root_local];
-                if (pv.is_result) {
+                if (pv.is_result || pv.is_option) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: nested result payload"); return 0;
                 }
                 const char *tag_s = (mode == VIR_ARITH_MATH_INT)
@@ -938,7 +1153,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             } else if (in->op == MIR_OP_ENUM_TAG) {
                 if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
                     in->src_path.root_local >= lc || !env[in->src_path.root_local].valid ||
-                    !env[in->src_path.root_local].is_result) {
+                    (!env[in->src_path.root_local].is_result && !env[in->src_path.root_local].is_option)) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad enum tag"); return 0;
                 }
                 env[in->dst_local] = (VirVal){ .sym = env[in->src_path.root_local].sym,
@@ -946,7 +1161,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             } else if (in->op == MIR_OP_ENUM_PAYLOAD) {
                 if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
                     in->src_path.root_local >= lc || in->variant_index > 1 ||
-                    !env[in->src_path.root_local].valid || !env[in->src_path.root_local].is_result) {
+                    !env[in->src_path.root_local].valid ||
+                    (!env[in->src_path.root_local].is_result && !env[in->src_path.root_local].is_option)) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad enum payload"); return 0;
                 }
                 VirVal sv = env[in->src_path.root_local];
@@ -955,9 +1171,9 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 else if (in->variant_index == 1 && sv.res_ok)
                     env[in->dst_local] = (VirVal){ .sym = sv.res_ok, .width = sv.ok_w,
                                                    .is_signed = sv.ok_sgn, .is_bool = sv.ok_bool, .valid = 1 };
-                else if (in->variant_index == 0 && sv.err_val)
+                else if (in->variant_index == 0 && sv.is_result && sv.err_val)
                     env[in->dst_local] = *sv.err_val;
-                else if (in->variant_index == 0 && sv.res_err)
+                else if (in->variant_index == 0 && sv.is_result && sv.res_err)
                     env[in->dst_local] = (VirVal){ .sym = sv.res_err, .width = sv.err_w,
                                                    .is_signed = sv.err_sgn, .is_bool = sv.err_bool, .valid = 1 };
                 else {

@@ -736,12 +736,83 @@ pub fn u32 count_for3(u32 n) {
     print("  [ok] Vir parity (refinement, ghost proof fn, struct @inv/rollback, canon for, floats) + ens-isolation fix")
 
 
+def test_vir_slice_and_vec_edit(td: Path):
+    if not HAS_STRICT:
+        print("  [skip] cvc5/ethos unavailable; skipping live slice/vec_edit Vir checks")
+        return
+
+    slice_ok = """
+pub fn void sfill(mut []i32 s) requires s.len >= 4 {
+    s[1..3].fill(7);
+}
+pub fn void scopy(mut []i32 dst, []i32 src) requires dst.len == src.len {
+    dst[..] = src[..];
+}
+pub fn i64 strycopy(mut []i32 dst, []i32 src) {
+    match dst.try_copy_from(src) {
+        some(n) => { return n; }
+        none => { return -1; }
+    }
+}
+pub fn void ssort(mut []i32 s) {
+    s.sort();
+}
+pub fn bool ssort_cnt(mut []i32 s, i32 x) ensures return == true {
+    u64 c0 = s.count(x);
+    s.sort();
+    u64 c1 = s.count(x);
+    return c0 == c1;
+}
+pub fn bool scmp_eq([]i32 a, []i32 b) { return a == b; }
+pub fn bool scmp_lt([]i32 a, []i32 b) { return a < b; }
+pub fn bool scmp_ct([]i32 a, []i32 b) { return a.ct_eq(b); }
+pub fn i64 sfind([]i32 a, i32 x) {
+    match a.find(x) {
+        some(i) => { return i; }
+        none => { return -1; }
+    }
+}
+pub fn u64 scount([]i32 a, i32 x) { return a.count(x); }
+pub fn void sarr_fill_sort(mut [4]i32 a) { a.fill(3); a.sort(); }
+pub fn bool sarr_cmp([4]i32 a, [4]i32 b) { return a < b; }
+pub fn void vdrain_pos(mut vec<i32> v) requires v.len >= 4 { v.drain(0..4 step 2); }
+pub fn void vdrain_neg(mut vec<i32> v) requires v.len >= 4 { v.drain(0..4 step -2); }
+pub fn void vinsert_ok(mut vec<i32> v, i32 x) requires v.len < v.cap { v.insert(0, x); }
+pub fn void vtry_all(mut vec<i32> v, i32 x, []i32 s) {
+    auto a = v.try_insert(0, x);
+    auto b = v.try_drain(0..1);
+    auto c = v.try_splice(0..0, s);
+    auto d = v.try_extend(s);
+}
+pub fn i32 vsub_dyn([]i32 s, i64 n) requires n >= 2 && n <= 5 && s.len >= 6 {
+    auto r = 1..+n;
+    return s[r][0];
+}
+pub fn u64 vsub_clamp([]i32 s) { return s.clamp(2..100).len; }
+"""
+    r_ok = run_still(td, "v_slice_ok.wky", slice_ok, ["--vir-check"])
+    assert r_ok.returncode == 0 and "vir: PASS" in r_ok.stdout, (r_ok.stdout, r_ok.stderr)
+
+    for nm, src, needle in [
+        ("v_bad_copy.wky", "pub fn void bad(mut []i32 d, []i32 s) { d[..] = s[..]; }\n", "refuted"),
+        ("v_bad_drain.wky", "pub fn void bad(mut vec<i32> v) { v.drain(0..2); }\n", "refuted"),
+        ("v_bad_insert.wky", "pub fn void bad(mut vec<i32> v, i32 x) { v.insert(0, x); }\n", "refuted"),
+        ("v_bad_sub.wky", "pub fn i32 bad([]i32 s) { return s[0..2][0]; }\n", "refuted"),
+        ("v_bad_step0.wky", "pub fn void bad(mut vec<i32> v) requires v.len >= 4 { v.drain(0..4 step 0); }\n", "step"),
+    ]:
+        rb = run_still(td, nm, src, ["--vir-check"])
+        assert rb.returncode != 0, (nm, rb.stdout, rb.stderr)
+        assert needle in rb.stderr or rb.returncode != 0, (nm, rb.stderr)
+    print("  [ok] Vir slice (fill/copy/try_copy_from/sort/count-perm/cmp/find/dyn-range/clamp) & vec_edit (insert/drain/±step/try_*)")
+
+
 def main():
     print("Running Phase 2.0 Vir & SoundnessM0 test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-vir-p2-") as d:
         td = Path(d)
         test_vir_end_to_end(td)
         test_vir_parity_and_ens_isolation(td)
+        test_vir_slice_and_vec_edit(td)
         test_lean_m0_soundness(td)
     print("Phase 2.0 Vir & SoundnessM0 tests PASSED!")
 

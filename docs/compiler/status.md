@@ -24,6 +24,11 @@ right formula, covered every path, and applied the result at the right
 instruction. [Vir](vir.md) has its own obligation checks. The Lean
 models under [WhiskyVir](../../lean/WhiskyVir) formalize selected cases.
 
+To prove a property of a particular function in Lean, extract
+[its functional model](../verification/lean-model.md). Review the
+statement as well as the proof. A successful check doesn't tell you
+whether the theorem covered all inputs or all failure paths.
+
 Still trusts its lowering, LLVM 21, the linker and the runtime. Object
 inspection checks particular properties of the generated code. VCC is
 retired. A [release manifest](../verification/release.md) identifies

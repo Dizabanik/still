@@ -10,9 +10,37 @@ assignment form so the obligations can refer to each version explicitly.
 An independent extractor inventories the expected obligations, including
 the operation, its operands and the path conditions.
 
-`still --vir-check file.wky` runs this checker on supported functions.
+`wky check --vir file.wky` requests the extra check on supported functions.
 It uses cvc5 and Ethos for independent CPC evidence.
 [Tool requirements](../verification/modes.md#choose-a-proof-mode)
+
+## Which access needs a proof?
+
+Save this as `first.wky` and try `wky check --vir first.wky`.
+
+```wky
+@contract_v2
+pub fn u8 first([]u8 s) {
+    if (s.len == 0) { return 0; }
+    return s[0];
+}
+```
+
+Look for `vir: PASS` and the number of certified obligations. To
+reach `s[0]` we must have passed the empty-slice test. Delete that
+test and check again. Now an empty slice reaches the subscript.
+A failure in the ordinary source checks can stop the command before
+Vir runs.
+
+For supported functions Vir can follow global reads and writes,
+slice lengths, subranges, vector operations including reserve,
+push and pop, and both outcomes of a typed result. A successful
+payload can itself be a record or slice. The
+[regression tests](../../scripts/test_contract_soundness.py) include
+a pop from an empty vector and a slice access without a length guard.
+Look for `vir=verified` in the inventory of the function you're
+reviewing. The [Lean model extractor](../verification/lean-model.md)
+has its own set of supported operations.
 
 ## What the Lean models cover
 

@@ -78,6 +78,7 @@ int main(int argc, char **argv) {
 	const char *verify_lean_model = NULL;
 	const char *lean_model_cache = NULL;
 	int use_lean_cache = 1;
+	int lean_fallback_mode = 0; /* 0=off, 1=auto, 2=require */
 	int only_lean_shards = 0;
 	const char *interp_func = NULL;
 	const char *interp_args = NULL;
@@ -260,8 +261,24 @@ int main(int argc, char **argv) {
             verify_lean_model = argv[++i];
         } else if (strcmp(argv[i], "--lean-model-cache") == 0 && i + 1 < argc) {
             lean_model_cache = argv[++i];
+        } else if (strncmp(argv[i], "--lean-model-cache=", 19) == 0) {
+            lean_model_cache = argv[i] + 19;
         } else if (strcmp(argv[i], "--no-lean-cache") == 0) {
             use_lean_cache = 0;
+        } else if (strcmp(argv[i], "--auto-lean") == 0) {
+            lean_fallback_mode = 1;
+        } else if (strncmp(argv[i], "--lean-fallback=", 16) == 0) {
+            const char *m = argv[i] + 16;
+            if (!strcmp(m, "off")) lean_fallback_mode = 0;
+            else if (!strcmp(m, "auto")) lean_fallback_mode = 1;
+            else if (!strcmp(m, "require")) lean_fallback_mode = 2;
+            else { fprintf(stderr, "still: --lean-fallback expects off, auto, or require\n"); return 2; }
+        } else if (strcmp(argv[i], "--lean-fallback") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "off")) lean_fallback_mode = 0;
+            else if (!strcmp(m, "auto")) lean_fallback_mode = 1;
+            else if (!strcmp(m, "require")) lean_fallback_mode = 2;
+            else { fprintf(stderr, "still: --lean-fallback expects off, auto, or require\n"); return 2; }
         } else if (strcmp(argv[i], "--only-lean-shards") == 0) {
             only_lean_shards = 1;
         } else if (strcmp(argv[i], "--interp-func") == 0 && i + 1 < argc) {
@@ -751,6 +768,11 @@ int main(int argc, char **argv) {
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 	mir->verify_all = verify_all;
 	mir->verify_contracts = verify_contracts;
+	mir->lean_fallback_mode = lean_fallback_mode;
+	mir->lean_fallback_cache_dir = lean_model_cache ? lean_model_cache : vc_cache_dir;
+	mir->lean_fallback_proof = verify_lean_model;
+	mir->lean_fallback_no_cache = (!use_lean_cache || !vc_cache_enable || strict_cert || release_mode);
+	mir->source_path = src_path;
 	mir->explain_facts = explain_facts;
 	mir->explain_contracts = explain_contracts;
 	mir->reinstate_checks = reinstate_checks;

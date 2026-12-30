@@ -84,7 +84,10 @@ For an API that should operate under an explicit directory, use
 [`std/fs_cap.wky`](../../lib/std/fs_cap.wky). Open a `read_dir` or
 `write_dir`, then use a relative path with operations such as
 `read_dir_read_bytes` or `write_dir_write_atomic`. Check the result
-and close or transfer the handle when done. A separate native link needs
+and close or transfer the handle when done. An atomic replacement
+uses a temporary file. Concurrent writers can still replace one
+another's results, so coordinate writers if each update must build
+on the previous one. A separate native link needs
 `wky_fs_posix`.
 [File fixtures](../../scripts/test_phase9_io_fs_json.py)
 
@@ -102,10 +105,9 @@ For instance, a configuration reader can look up `port` and ask for a
 while a valid field leaves the JSON document free to drop at the end of
 the call. The program below prints `8080`.
 
-To see the result, use `wky run --draft config.wky`. Even with
-`--contracts`, Still currently can't establish an inferred arithmetic
-precondition when `jw_str` calls `jw_hex_lo` inside `std.json`.
-The draft run tests the output and skips body proofs.
+Save it as `config.wky` and try `wky run --contracts config.wky`.
+Change `8080` to `65536`. The field is still a JSON number.
+Which conversion now fails?
 
 <!-- run: 8080 -->
 ```wky

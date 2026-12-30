@@ -67,6 +67,46 @@ replacement fields and methods `override`. Use `super.forward(x)` to
 call a base method and `load_base(path)` to load base weights into a
 derived model. Check the names and shapes of the layers you're keeping.
 
+## Which head did we call?
+
+A detector has two outputs. Each example gets three class scores
+and four box coordinates. Both heads accept the same features. Can
+we catch a call to the wrong one before we run a training batch?
+
+Save this as `detector.wky` and run `wky check --contracts detector.wky`.
+
+```wky
+import torch;
+import torch.nn as nn;
+
+model Classifier {
+    trunk = [nn.Linear(4, 6), nn.ReLU(), nn.Linear(6, 8)];
+    heads = { cls: nn.Linear(8, 3), box: nn.Linear(8, 4) };
+
+    tensor[B, 3] forward(tensor[B, 4] x) {
+        return heads.cls(trunk(x));
+    }
+}
+```
+
+Follow one row through `trunk`. The first linear layer turns four
+features into six. ReLU preserves six and the last layer produces
+eight. The named entry `heads.cls` in the module dictionary maps
+eight to three. `B` can stay symbolic throughout.
+
+Try `heads.box(trunk(x))`. The call accepts eight features, but
+Still reports a mismatch at axis 1 on return. Now restore `cls` and
+change the second linear layer to `nn.Linear(5, 8)`. This time the
+mismatch is **inside** the sequence, where six features reach a layer
+that expects five.
+
+Still propagates known dimensions through supported submodules,
+including sequential layers, named dictionary entries, embeddings,
+convolutions and user models with a typed `forward`. It can check a
+known output width even when a hidden width is a constructor parameter.
+For dimensions only known at runtime, keep the
+[input shape checks](tensors.md#leave-the-batch-size-open).
+
 ## Differentiating a scalar function
 
 ```wky

@@ -551,6 +551,7 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
     const char *root_dir = proj->root_dir ? proj->root_dir : ".";
     char *build_dir = wky_asprintf("%s/.wky-build", root_dir);
     char *default_cache_dir = wky_asprintf("%s/.wky-cache/shards", root_dir);
+    char *default_lean_cache_dir = wky_asprintf("%s/.wky-cache/lean_models", root_dir);
 
     /* Bundle multiple .wky files via a deterministic staging file in .wky-build/. */
     char *still_input = NULL;
@@ -711,13 +712,26 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
         sv_push_owned(&argv, cf);
     }
 
-    /* VC cache management (strict/release disable cache in still itself). */
+    /* VC cache & Lean fallback cache management (strict/release disable cache in still itself). */
+    const char *eff_lean_fb = o->lean_fallback ? o->lean_fallback
+        : (o->profile == WKY_VERIFY_DRAFT ? "off" : "auto");
+    if (eff_lean_fb && *eff_lean_fb) {
+        char *lf = wky_asprintf("--lean-fallback=%s", eff_lean_fb);
+        sv_push_owned(&argv, lf);
+    }
     if (o->no_cache) {
         sv_push(&argv, "--no-vc-cache");
+        sv_push(&argv, "--no-lean-cache");
     } else if (!is_strict) {
         const char *cdir = o->vc_cache_dir ? o->vc_cache_dir : default_cache_dir;
         char *cf = wky_asprintf("--vc-cache-dir=%s", cdir);
         sv_push_owned(&argv, cf);
+        const char *ldir = o->lean_model_cache ? o->lean_model_cache : default_lean_cache_dir;
+        sv_push(&argv, "--lean-model-cache");
+        sv_push(&argv, ldir);
+    } else if (o->lean_model_cache) {
+        sv_push(&argv, "--lean-model-cache");
+        sv_push(&argv, o->lean_model_cache);
     }
 
     /* Diagnostic & verification reporting flags. */
@@ -802,7 +816,7 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
         wky_print_cmd(stdout, &argv, "");
         sv_free(&argv);
         free(entry_owned); free(manifest_owned); sv_free(&extra_wky);
-        free(build_dir); free(default_cache_dir); free(still_input);
+        free(build_dir); free(default_cache_dir); free(default_lean_cache_dir); free(still_input);
         sv_free(&compiled_objs); free(stem); free(out_owned);
         free(dep_path); free(stamp_path);
         free(auto_policy); free(auto_genesis); free(auto_rel_manifest);
@@ -815,7 +829,7 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
             fprintf(stderr, "wky: cannot create build directory '%s': %s\n", build_dir, strerror(errno));
             sv_free(&argv);
             free(entry_owned); free(manifest_owned); sv_free(&extra_wky);
-            free(build_dir); free(default_cache_dir); free(still_input);
+            free(build_dir); free(default_cache_dir); free(default_lean_cache_dir); free(still_input);
             sv_free(&compiled_objs); free(stem); free(out_owned);
             free(dep_path); free(stamp_path);
             free(auto_policy); free(auto_genesis); free(auto_rel_manifest);
@@ -836,6 +850,15 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
         for (size_t i = 0; i < compiled_objs.count; ++i) sv_push(&extra_check, compiled_objs.items[i]);
         for (size_t i = 0; i < o->bc_inputs.count; ++i) sv_push(&extra_check, o->bc_inputs.items[i]);
         if (eff_genesis) sv_push(&extra_check, eff_genesis);
+        {
+            char *edir = wky_dirname_dup(entry_owned);
+            char *estem = wky_stem_dup(entry_owned);
+            char *pl1 = wky_asprintf("%s/%s.proof.lean", edir, estem);
+            char *pl2 = wky_asprintf("%s/%s.lean", edir, estem);
+            if (wky_file_exists(pl1)) sv_push_owned(&extra_check, pl1); else free(pl1);
+            if (wky_file_exists(pl2)) sv_push_owned(&extra_check, pl2); else free(pl2);
+            free(estem); free(edir);
+        }
         if (wky_is_build_fresh(out_owned, dep_path, stamp_path, still_path, &argv,
                                use_manifest ? manifest_owned : NULL, &extra_check)) {
             skipped = 1;
@@ -873,7 +896,7 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
 
     sv_free(&argv);
     free(entry_owned); free(manifest_owned); sv_free(&extra_wky);
-    free(build_dir); free(default_cache_dir); free(still_input);
+    free(build_dir); free(default_cache_dir); free(default_lean_cache_dir); free(still_input);
     sv_free(&compiled_objs); free(stem); free(out_owned);
     free(dep_path); free(stamp_path);
     free(auto_policy); free(auto_genesis); free(auto_rel_manifest);

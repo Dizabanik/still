@@ -174,6 +174,9 @@ The [certificate guide](../verification/certificates.md) describes the tool depe
 | --- | --- |
 | `--check-alethe <proof>`, `--alethe-problem <smt2>`, `--require-carcara` | Check Alethe, supply the matching problem and optionally require Carcara. |
 | `--check-cpc <proof>`, `--cpc-problem <smt2>`, `--cpc-sig <file>`, `--require-ethos` | Check CPC against a problem and signature. Require Ethos and its signature to be present with the last flag. |
+| `--emit-lean-model <file>` | Extract [pure Lean definitions](../verification/lean-model.md) from supported MIR. |
+| `--verify-lean-model <proof>` | Generate the model and check a Lean proof against it. Can be combined with `--emit-lean-model`. |
+| `--lean-model-cache <dir>` | Select a directory for successful model proof receipts. |
 | `--emit-lean-challenge <file>`, `--only-lean-shards` | Export a Lean challenge, optionally limited to `@proof_shard(lean)` functions. |
 | `--qed-leaf`, `--qed-tier <tier>` | Run the Lean release checks at L0, L1 (default) or L2. |
 | `--qed-challenge <file>`, `--qed-candidate <file>` | Supply the locked challenge and candidate source. |

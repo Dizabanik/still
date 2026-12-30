@@ -57,8 +57,11 @@ pub fn i32 main() {
 ```
 
 Save the program as `feed.wky` and run `wky run --contracts -O0 feed.wky`.
-The socket library calls native code outside the full proof, and
-`-O0` keeps [`midpoint` available for inspection](quotes.md#separate-feed-policy-from-arithmetic).
+The socket library calls native code outside the full proof. With
+optimization, the [object check](measurement.md#which-function-did-the-object-check-inspect)
+can follow the inlined `midpoint` into `main` and report a possible
+trap in the print routine. Here `-O0` keeps the calculation separate.
+
 You should see `7 101`. To check the byte order, change
 the prices to `1, 0, 1, 4`. The bid is now 256 and the ask 260.
 

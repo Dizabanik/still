@@ -498,5 +498,10 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
                                          int *cpc_pin_verified,
                                          WkyContractDiag *diag_out,
                                          char *err_buf, size_t err_cap);
+int mir_func_has_nested_recursion(const MirFunc *fn, const ContractCallGraph *cg, uint32_t fi);
+WkyContractStatus wky_try_lean_nested_rec_fallback(Arena *arena, const MirModule *mod, MirFunc *fn,
+                                                   const char *reason, const char *req_thm_kind,
+                                                   WkyContractDiag *diag_out,
+                                                   char *err_buf, size_t err_cap);
 void interproc_count_all_callers(MirModule *mod, const ContractCallGraph *cg);
 const WkyMirOpCoverage *wky_mir_opcode_coverage(MirOpcode op);

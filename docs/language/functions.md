@@ -19,6 +19,8 @@ pub fn i32 main() {
 `fn difference(i32 left, i32 right) -> i32` declares the same function
 using the arrow form. The examples here use the type-first form.
 A function that returns no value uses `fn void name(...)`.
+Call it as a statement. A `void` call can't initialize an `i32`,
+even if it changes an integer through a mutable argument.
 Every path that returns from a non-void function must supply a value.
 
 The call prints `7`. Even though `right` is written first, it is the

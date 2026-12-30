@@ -18,9 +18,12 @@ smallest command that reaches the failing stage.
 | [MIR analyses](../../src/mir) | Structural checking, ownership, origins, interpretation and drop elaboration |
 | [Source proofs](../../src/verify/contract_check) and [Vir](../../src/verify/vir) | Contracts, loop reasoning, independent obligation extraction and solver evidence |
 | [Helper inference](../../src/verify/contract_check/interproc_infer.c) | Candidate domains, checks at callers and transitive root status |
-| [Structural induction](../../src/verify/contract_check/induction_verify.c) | Constructor cases, smaller arguments and strict proof replay |
+| [Induction](../../src/verify/contract_check/induction_verify.c) | Constructor cases, integer measures, strong and lexicographic induction, and strict proof replay |
+| [Lean model](../../src/verify/lean_model_export.c) | Extracting functional definitions, reconstructing updated borrows and checking proof files |
+| [Lean challenge](../../src/verify/lean_export.c) | Exporting fixed predicates for a separate proof candidate |
+| [Tensor shapes](../../src/mir/mir_verify/tensor_verify.c) | Named axes, layer inputs and outputs, and shape propagation through submodules |
 | [LLVM lowering](../../src/backend/mir_to_llvm) and [C ABI](../../src/backend/mir_c_abi.c) | Native representation, operations, runtime linkage and calling convention |
-| [Other verification](../../src/verify) | Contract comparison, Lean export, object gates and release evidence |
+| [Other verification](../../src/verify) | Contract comparison, object gates and release evidence |
 | [Runtime](../../src/runtime) and [library](../../lib) | Native support and Whisky APIs |
 
 An ownership diagnostic may start in a source signature and become visible
@@ -32,6 +35,18 @@ The CMake and Make builds read [`src/sources.list`](../../src/sources.list).
 Shared compiler declarations live in [`include/still`](../../include/still).
 Stage-private interfaces live next to their implementations.
 [Code conventions](../../CODE_STYLE.md) · [Tests](../../tests/README.md)
+
+## Checking generated source
+
+A nesting diagnostic is about parser depth. Expressions, statements
+and types share a recursion guard at 128. Split a deeply nested
+expression into local bindings, or name an intermediate type before
+using it in a larger one.
+
+A wide declaration is a different case. The contract parser accepts
+`spec fn` calls with more than 16 arguments. The loop checker sizes
+its list of candidate accumulators from the locals in the function.
+Whether it can prove each bound still depends on the loop body.
 
 ## Following one call
 

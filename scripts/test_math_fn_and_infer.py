@@ -598,6 +598,107 @@ pub fn i32 main() {
               ["--no-vc-cache", "--check"], False, "identity", "stage8 par_fold wrong identity rejected")
 
 
+def test_lex_nparam_and_lean_fallback(still: str, td: Path):
+    # 1. 3-param and 4-param lexicographic @induction (unsigned + signed)
+    lex_ok = """
+spec fn math_int sum_to(math_int n) = n == 0 ? 0 : n + sum_to(n - 1);
+@induction(a, b, c)
+proof fn void lex3_comm(u64 a, u64 b, u64 c)
+    ensures a + b + c == c + b + a
+{}
+@induction(a, b, c, d)
+proof fn void lex4_signed(math_int a, math_int b, math_int c, math_int d)
+    requires a >= 0 && b >= 0 && c >= 0 && d >= 0
+    ensures sum_to(a) >= 0 && (a + b) + (c + d) >= 0
+{}
+"""
+    expect_rc(still, td, "lex_nparam_ok.wky", lex_ok,
+              ["--verify-all", "--no-vc-cache", "--check"], True, "", "3/4-param lex @induction ok")
+    expect_rc(still, td, "lex_nparam_bad.wky",
+              "@induction(a, b, c) proof fn void bad(u64 a, u64 b, u64 c) ensures a + b + c > 0 {}\n",
+              ["--verify-all", "--no-vc-cache", "--check"], False, "counterexample", "3-param lex @induction bad rejected")
+    expect_rc(still, td, "lex_nparam_dup.wky",
+              "@induction(a, b, a) proof fn void dup(u64 a, u64 b) ensures a + b >= a {}\n",
+              ["--verify-all", "--no-vc-cache", "--check"], False, "repeats", "3-param lex @induction dup rejected")
+    expect_rc(still, td, "lex_nparam_signed_noreq.wky",
+              "@induction(a, b, c) proof fn void noreq(math_int a, math_int b, math_int c) ensures a + b + c >= 0 {}\n",
+              ["--verify-all", "--no-vc-cache", "--check"], False, "nonnegativity", "3-param signed lex requires nonneg")
+    expect_rc(still, td, "lex_nparam_empty.wky",
+              "@induction(a, , c) proof fn void emp(u64 a, u64 c) ensures a + c >= a {}\n",
+              ["--verify-all", "--no-vc-cache", "--check"], False, "empty", "3-param lex empty param rejected")
+    print("  [ok] arbitrary N-parameter lexicographic @induction (3/4-param + negatives)")
+
+    # 2. Configurable Lean 4 fallback for nested recursion (off | auto | require)
+    mc_src = """
+spec fn math_int mc91(math_int n) = n > 100 ? n - 10 : mc91(mc91(n + 11));
+@induction(n)
+proof fn void mc91_prop(math_int n)
+    requires n >= 0
+    ensures mc91(n) >= 91
+{}
+"""
+    expect_rc(still, td, "lf_off.wky", mc_src,
+              ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=off"],
+              False, "lean-fallback=auto", "nested rec rejected in --lean-fallback=off with hint")
+    if shutil.which("lean"):
+        lmc = td / "lmc"
+        r_miss = expect_rc(still, td, "lf_miss.wky", mc_src,
+                           ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=auto",
+                            "--lean-model-cache", str(lmc)],
+                           False, "routed to Lean 4", "nested rec auto emits model+stub and fails closed")
+        assert lmc.is_dir() and any(lmc.glob("*.lean")) and any(lmc.glob("*.proof.stub.lean"))
+        # Trivial `: True` proof rejected
+        (td / "lf_triv.proof.lean").write_text("theorem mc91_prop_spec : True := by trivial\n")
+        expect_rc(still, td, "lf_triv.wky", mc_src,
+                  ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=auto",
+                   "--lean-model-cache", str(lmc)],
+                  False, "trivial", "trivial True Lean fallback proof rejected")
+        # Banned `sorry` proof rejected
+        (td / "lf_sorry.proof.lean").write_text(
+            "def mc91_l (n : Int) : Int := if n > 100 then n - 10 else 91\n"
+            "theorem mc91_prop_spec (n : Int) : mc91_l n ≥ 91 := by sorry\n"
+        )
+        expect_rc(still, td, "lf_sorry.wky", mc_src,
+                  ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=auto",
+                   "--lean-model-cache", str(lmc)],
+                  False, "sorry", "sorry Lean fallback proof rejected")
+        # Missing required theorem rejected
+        (td / "lf_wrong.proof.lean").write_text(
+            "def mc91_l (n : Int) : Int := if n > 100 then n - 10 else 91\n"
+            "theorem unrelated_thm (n : Int) : mc91_l n ≥ 91 := by unfold mc91_l; split <;> omega\n"
+        )
+        expect_rc(still, td, "lf_wrong.wky", mc_src,
+                  ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=auto",
+                   "--lean-model-cache", str(lmc)],
+                  False, "missing required theorem", "wrong theorem name rejected")
+        # Valid Lean 4 proof passes (cold + warm cache hit)
+        valid_proof = (
+            "def mc91_l (n : Int) : Int := if n > 100 then n - 10 else 91\n"
+            "theorem mc91_prop_spec (n : Int) : mc91_l n ≥ 91 := by unfold mc91_l; split <;> omega\n"
+        )
+        (td / "lf_ok.proof.lean").write_text(valid_proof)
+        r_cold = expect_rc(still, td, "lf_ok.wky", mc_src,
+                           ["--verify-all", "--check", "--lean-fallback=auto",
+                            "--vc-cache-dir", str(td / "vcc"), "--lean-model-cache", str(lmc)],
+                           True, "checked", "nested rec Lean fallback valid proof (cold)")
+        r_warm = expect_rc(still, td, "lf_ok.wky", mc_src,
+                           ["--verify-all", "--check", "--lean-fallback=auto",
+                            "--vc-cache-dir", str(td / "vcc"), "--lean-model-cache", str(lmc)],
+                           True, "cache-hit", "nested rec Lean fallback valid proof (warm cache)")
+        # `--lean-fallback=require` forces Lean even for non-nested @induction
+        simple_ind = "@induction(n) proof fn void t(u64 n) ensures n + 0 == n {}\n"
+        expect_rc(still, td, "lf_req_miss.wky", simple_ind,
+                  ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=require",
+                   "--lean-model-cache", str(lmc)],
+                  False, "routed to Lean 4", "--lean-fallback=require fails closed without proof")
+        (td / "lf_req_ok.proof.lean").write_text("theorem t_spec (n : Nat) : n + 0 = n := Nat.add_zero n\n")
+        expect_rc(still, td, "lf_req_ok.wky", simple_ind,
+                  ["--verify-all", "--no-vc-cache", "--check", "--lean-fallback=require",
+                   "--lean-model-cache", str(lmc)],
+                  True, "checked", "--lean-fallback=require passes with valid proof")
+        print("  [ok] --lean-fallback=off|auto|require (emit+stub, trivial/sorry/missing rejected, cold+warm cache)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("still", nargs="?", default=str(ROOT / "build-cmake" / "still"))
@@ -613,6 +714,7 @@ def main():
         test_stage6_math_fn(still, td)
         test_stage7_induction_and_pipelines(still, td)
         test_stage8_reuse_and_par_fold(still, td)
+        test_lex_nparam_and_lean_fallback(still, td)
     print("All math_fn_and_infer checks passed.")
 
 

@@ -96,6 +96,36 @@ elements. For a claim about every byte after the loop, see
 [prefix invariants](#helping-inference). For a loop that writes
 sixteen pixels at a time, see [grayscale conversion](../performance/vectors.md#processing-whole-blocks).
 
+## Writing from the other end
+
+The previous function was safe to run. How do we tell a caller
+that every element is now zero? Here's a version that starts with
+the last byte.
+
+```wky
+pub fn void clear(mut []u8 buf)
+    ensures forall(i in 0..buf.len) buf[i] == 0
+{
+    u64 n = buf.len;
+    for (u64 i = 0; i < n; i += 1) {
+        buf[n - 1 - i] = 0;
+    }
+}
+```
+
+The first `i` writes clear the **suffix** starting at `n - i`.
+The guard gives `i < n` whenever we evaluate `n - 1 - i`.
+For an empty slice we never subtract. On exit the suffix starts
+at zero, which gives the quantified postcondition.
+
+Still recognizes several such patterns, including signed indices,
+simple linear expressions in the index, and copying in reverse.
+The same promise can be proved with `buf.fill(0);`. A caller can
+then use the postcondition at a particular in-bounds index without
+seeing the loop. For a partial fill or a copy, say which positions
+must keep their old values. An equal-length copy `dst[..] = src;`
+also needs the fact `dst.len == src.len`.
+
 ## Naming a fact
 
 ```wky
@@ -147,8 +177,8 @@ accumulator fits, without a handwritten invariant. Remove the guard
 or change `u16` to `u32` and check again. The same argument appears
 as an explicit invariant in [a pipeline](../sequences/pipelines.md).
 
-For a recursive definition over the constructors of a finite enum,
-see [proofs by induction](induction.md).
+For a proof about all finite values of an enum or all nonnegative
+integers, see [proofs by induction](induction.md).
 
 ## Sequences and quantifiers
 
@@ -170,6 +200,11 @@ A recursive spec can give a measure such as `decreases s.len` and a
 bounded unfolding allowance with `@fuel(4)`. A bounded quantifier
 `forall(i in 0..a.len) a[i] == 0` states a property of all elements.
 For a signed subscript `j`, prove both `0 <= j` and `j < a.len`.
+
+To look for a counterexample to a universal claim, negate it.
+`!(forall(i in 0..a.len) a[i] == 0)` says that some element differs
+from zero. On an empty range the universal claim is true and the
+existential claim is false. Still also handles negated `exists`.
 
 See the [predicate and lemma examples](../../scripts/test_phase2_foundations.py),
 [range obligations](../../scripts/test_quantifiers_and_diag.py) and

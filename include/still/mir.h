@@ -780,6 +780,7 @@ struct MirFunc {
     int is_ignored;
     int is_inline;
     int is_cold;
+    int lean_term_proved;       /* nested/complex recursion termination proved via Lean 4 kernel */
     unsigned fp_permissions;    /* 1=contract, 2=reassoc, 4=finite-only */
     int is_unsafe;
     int is_pure;
@@ -875,6 +876,12 @@ typedef struct MirRefinement {
     struct MirRefinement *next;
 } MirRefinement;
 
+enum {
+    WKY_LEAN_FALLBACK_OFF = 0,
+    WKY_LEAN_FALLBACK_AUTO = 1,
+    WKY_LEAN_FALLBACK_REQUIRE = 2
+};
+
 struct MirModule {
     Arena *arena;
     const char *name;
@@ -889,6 +896,11 @@ struct MirModule {
     uint32_t target_simd_bytes; /* resolved native vector byte width (16, 32, or 64) */
     int verify_all;             /* treat all non-extern functions as @no_abort (+ @total unless @partial) */
     int verify_contracts;       /* contract_check will run on this module */
+    int lean_fallback_mode;     /* 0=off, 1=auto (nested rec -> Lean 4), 2=require (all @induction/rec -> Lean 4) */
+    const char *lean_fallback_cache_dir;
+    const char *lean_fallback_proof;
+    int lean_fallback_no_cache;
+    const char *source_path;    /* primary source path for companion <stem>.proof.lean discovery */
     int explain_facts;          /* emit inferred-fact provenance diagnostics */
     int explain_contracts;      /* emit interprocedural summary & versioned call-site report */
     int reinstate_checks;       /* differential test mode: ignore proof flags & emit every check */

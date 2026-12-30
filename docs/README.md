@@ -30,14 +30,16 @@ or [Still command-line reference](tools/commands.md).
 ## Writing safe programs
 
 * **Who can use this memory?** [Borrow, copy or move](ownership/intro.md) ·
-  [Returning and storing views](ownership/views.md) · [Access modes and cleanup](ownership/reference.md) ·
+  [Returning and storing views](ownership/views.md) ·
+  [Returning a writable view](ownership/mutable-views.md) · [Access modes and cleanup](ownership/reference.md) ·
   [Fixing borrow errors](ownership/pitfalls.md)
 * **What if the input is bad?** [Typed errors](language/errors.md) ·
   [Propagating errors with `try`, `@from` and `else`](language/propagation.md) ·
   [Bounds and fallible slices](sequences/reference.md) · [Unsafe operations](interop/unsafe.md)
 * **What should the compiler prove?** [Your first contract](verification/intro.md) ·
   [Inferred contracts](verification/inference.md) · [Choosing a rule](verification/rules.md) · [Mutable state and rollback](verification/state.md) ·
-  [Loops, recursion and lemmas](verification/loops.md) · [Structural induction](verification/induction.md)
+  [Loops, recursion and lemmas](verification/loops.md) · [Proofs by induction](verification/induction.md) ·
+  [Proving a property in Lean](verification/lean-model.md)
 * **What can this call do?** [Effect bounds](language/effects.md) ·
   [Blocking under a lock](concurrency/checks.md#blocking-under-a-lock)
 * **What did it prove?** [Proof modes](verification/modes.md) ·

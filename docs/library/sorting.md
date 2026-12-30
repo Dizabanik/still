@@ -57,6 +57,33 @@ That's a broken comparator even if a small example happens to look
 sorted. When searching the result with `lower_bound_by`, pass the
 same order you sorted with.
 
+## Did we keep every score?
+
+A function that overwrites every score with zero would leave the
+scores in order. We also want the same number of occurrences of each
+score. Here we ask about an arbitrary byte `x`.
+
+```wky
+pub fn bool reorder(mut []u8 sizes, u8 x)
+    ensures result == true
+    ensures forall(i in 0..sizes.len - 1) sizes[i] <= sizes[i + 1]
+{
+    i64 before = sizes.count(x);
+    sizes.sort();
+    return sizes.count(x) == before;
+}
+```
+
+Run `wky check scores.wky`. The first clause requires the count
+comparison to succeed for every choice of `x`. The second compares
+neighbors. Neither property distinguishes the order of records
+with equal keys in the earlier example.
+
+For supported slice operations, the verifier also knows that a
+zero count rules out a matching element and that a successful
+`find` supplies an index into the slice. Sorting a subrange leaves
+elements outside that range alone.
+
 ## Ordering algorithms
 
 All sorts accept an exclusive `mut []T`, including a fixed array or vector

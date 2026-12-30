@@ -115,6 +115,36 @@ Still tracks `Send` and `Shareable` separately.
 - Sibling tasks in a `parallel` scope require `Shareable` for read-only
   shared parameters and `Send` for transferred values.
 
+## When the flag publishes a value
+
+A producer writes a payload and sets a flag. A consumer reads the
+flag before it looks at the payload. Would two relaxed operations
+be enough? Save this as `publish.wky`.
+
+```wky
+pub fn void publish(mut [4]u64 buf, atomic<u64> ready, u64 value) {
+    buf[0] = value;
+    ready.store(1, memory_order.release);
+}
+
+pub fn u64 read_if_ready(mut [4]u64 buf, atomic<u64> ready) {
+    if (ready.load(memory_order.acquire) != 0) { return buf[0]; }
+    return 0;
+}
+```
+
+Run `wky check --check-concurrency publish.wky`. Now change the store
+to `relaxed`. Still reports a publication race under the ARM64 memory
+model. Restore the release store and change just the load to `relaxed`
+to see the corresponding visibility problem.
+
+The acquire load must observe the release for the earlier write to
+be visible through this handoff. The checker also recognizes a release
+fence before a relaxed publication store. These functions illustrate
+the ordering check in isolation. Both take exclusive access to `buf`,
+so you can't launch them as sibling tasks on the same mutable array.
+Use a [queue](../performance/queue.md) to transfer successive values.
+
 ## `std.atomic` and `std.concurrent`
 
 The [`std.atomic` module](../api/std.atomic.md) adds the following helpers.
@@ -196,11 +226,21 @@ modeled paths for inversions and unreleased locks. The following annotations sel
 - `@linearizable(State)` — checks linearizability against the named specification
   (requiring `@ensures` or `@ensures_ok`)
 
-Under `@progress(wait_free)` and `@progress(lock_free)`, the verifier also
-checks target lock-free atomic widths, rejects weak CAS in `wait_free`,
-rejects non-atomic shared reads and all-relaxed synchronization, and accepts
-`MIR_OP_ATOMIC_RMW` as a progress operation as well as canonical constant-bounded
-loops in `wait_free`.
+A progress claim also constrains atomic widths, memory order and
+retry loops. A wait-free loop can use a runtime bound. For example,
+Still recognizes `for (u64 i = 0; i < n; i += 1)` with an immutable
+`n` and a supported body. The caller can supply a large `n`, but the
+number of iterations doesn't depend on another thread making progress.
+Changing the comparison to `<=` or advancing by two can wrap the
+counter near the maximum. A weak CAS or a CAS retry loop also fails
+the wait-free check. An atomic read-modify-write can count as a
+progress operation.
+
+Check helpers too. Adding a diagnostic print under `@no_syscall`
+fails even when a helper does the printing. So can reading the system
+clock. The checker follows recognized native functions, runtime calls
+and declared `syscall` and `blocking` effects across `unsafe` blocks.
+Move tracing and timing to the caller of a latency-sensitive function.
 
 The [verifier fixtures](../../scripts/test_phase4.py) and
 [atomics and lock-free suite](../../scripts/test_atomics_and_lockfree.py)

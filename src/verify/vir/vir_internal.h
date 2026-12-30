@@ -29,9 +29,13 @@ typedef struct VirVal_s {
     const char *slice_len;
     const char *slice_base;
     const char *vec_cap;
+    uint32_t slice_src_local; /* backing local for subslice views, or MIR_NO_LOCAL */
+    const char *sub_lo;       /* offset relative to backing local at subslice creation */
+    int is_full_sub;          /* 1 iff subslice covers [0, backing.len) */
     int is_struct;
     const MirStruct *st;
     int is_result;
+    int is_option;
     const char *res_ok;
     uint32_t ok_w;
     int ok_sgn;
@@ -158,6 +162,24 @@ int vir_slice_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *eboo
 int vir_vec_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out);
 int vir_res_payload_ok(const MirModule *mod, const MirType *ty, VirArithMode mode);
 int vir_res_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode mode);
+int vir_opt_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode mode);
+const char *vir_slice_endpoint64(Arena *arena, const VirVal *vals, uint32_t lc, const MirPath *p);
+int vir_resolve_dyn_range(Arena *arena, const VirVal *vals, uint32_t lc, const MirPath *rng_path,
+                          const char *base, int is_clamp, int is_vec,
+                          const char **lo_out, const char **end_out,
+                          const char **bounds_out, const char **has_step_out,
+                          const char **step_out, const char **removed_out);
+int vir_resolve_slice_sub_bounds(Arena *arena, const MirInst *in, const VirVal *vals, uint32_t lc,
+                                 const char *base, const char **lo_out, const char **len_out,
+                                 const char **bounds_out, char *err_buf, size_t err_cap);
+int vir_resolve_vec_edit_bounds(Arena *arena, const MirInst *in, const VirVal *vals, uint32_t lc,
+                                const char *vlen, const char *vcap, const char *added,
+                                unsigned kind, unsigned flags,
+                                const char **lo_out, const char **hi_out,
+                                const char **step_out, const char **has_step_out,
+                                const char **new_len_out, const char **bounds_out,
+                                const char **fits_cap_out);
+const char *vir_bv_coerce(Arena *arena, const VirVal *v, uint32_t dst_w, int dst_bool);
 int vir_build_ref_pred(Arena *arena, const MirModule *mod, const char *ref_name,
                               const VirVal *v, VirArithMode mode,
                               const char **pred_out, char *err_buf, size_t err_cap);

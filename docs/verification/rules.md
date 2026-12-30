@@ -20,6 +20,9 @@ worker waited for a lock? Those are separate questions.
 | Rule out a checked trap | [`@no_abort`](../learn/decoder.md#could-we-have-missed-a-bounds-check) | Remove an index guard |
 | Check what a private helper needs | [`wky verify`](inference.md) | Call it again after changing a mutable argument |
 | Check against an executable reference function | [`math fn`](../language/math.md) in `ensures` | Return a different value on just one branch |
+| Lend a writable field | [`mut ref<T>` and `from`](../ownership/mutable-views.md) | Write through the owner before the reference's last use |
+| Specify both outcomes | [`ensures_ok` and `ensures_err`](state.md) | Change the error code on an early return |
+| Check a property of the implementation in Lean | [Extract a functional model](lean-model.md) | Return a different field of the same type |
 | Specify an answer | [`requires` and `ensures`](intro.md) | Return a plausible constant |
 | Preserve a record's valid states | [`@inv`](state.md) | Break a field relationship at exit |
 | Restore state after a fault | [`@strong_fault_rollback`](state.md) | Omit the undo step on one branch |

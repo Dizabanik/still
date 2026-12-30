@@ -128,4 +128,9 @@ stored one row per class instead. For attention, `ein score[b,h,i,j] =
 q[b,h,i,d] * k[b,h,j,d];` sums over head depth. Group axes with `(h,d)`
 when writing the output of a second equation to merge heads.
 
+An axis name can have up to 63 characters. Reusing the same name
+requires matching known dimensions across operands. If a mismatch
+occurs further into a network, follow the shapes through the
+[submodules and output heads](reference.md#which-head-did-we-call).
+
 [Train a classifier](training.md) · [Models, layers and kernels](reference.md)

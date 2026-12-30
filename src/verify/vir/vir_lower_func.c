@@ -57,6 +57,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 (vir_array_info(fn->locals[li].type->inner, &ral, &rw, &rs, &rb) && ral > VIR_SCALAR_ARR_MAX) ||
                 (vir_array_info(fn->locals[li].type->error, &ral, &rw, &rs, &rb) && ral > VIR_SCALAR_ARR_MAX))
                 uses_arrays = 1;
+        } else if (vir_opt_ty_supported(mod, fn->locals[li].type, mode)) {
+            /* Scalar option<T> (used by find, try_copy_from, try_insert/drain/splice/extend). */
         } else if (!vir_scalar_info_ex(fn->locals[li].type, &w, &sgn, &ib, &isf)) {
             snprintf(err_buf, err_cap, "vir: non-scalar local '%s' unsupported in M2 subset",
                      fn->locals[li].name ? fn->locals[li].name : "?");
@@ -118,6 +120,10 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
     vir_compute_func_mir_sha256(arena, fn, mir_sha);
     StrArr decls = {0};
     VirObVec obs = {0};
+    struct { const char *prev_arr, *next_arr, *lo_sym, *hi_sym; int is_full; const char *full_len; } *sp_edges = NULL;
+    uint32_t sp_cnt = 0, sp_cap = 0;
+    struct { const char *arr_sym, *len_sym, *needle_sym, *res_sym, *pc_sym; int is_contains; int is_find; } *sc_snaps = NULL;
+    uint32_t sc_cnt = 0, sc_cap = 0;
     uint32_t seq = 0, aseq = 0;
     uint32_t base_assume = fn->requires_expr ? VIR_ASSUME_REQUIRES : VIR_ASSUME_NONE;
 
@@ -180,7 +186,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             }
             entry_vals[lid] = (VirVal){ .sym = ps, .width = w, .is_signed = sgn, .is_bool = ib,
                                         .is_slice = 1, .is_vec = is_v, .slice_len = lsym,
-                                        .slice_base = "(_ bv0 64)", .vec_cap = csym, .valid = 1 };
+                                        .slice_base = "(_ bv0 64)", .vec_cap = csym,
+                                        .slice_src_local = MIR_NO_LOCAL, .valid = 1 };
             continue;
         }
         if (lid >= lc || !vir_scalar_info_ex(fn->params[pi].type, &w, &sgn, &ib, &isf)) {
@@ -336,7 +343,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     if (!ev.valid || ev.width != first.width ||
                         ev.is_signed != first.is_signed || ev.is_bool != first.is_bool ||
                         ev.is_array != first.is_array || ev.array_len != first.array_len ||
-                        ev.is_slice != first.is_slice || ev.is_vec != first.is_vec) {
+                        ev.is_slice != first.is_slice || ev.is_vec != first.is_vec ||
+                        ev.is_result != first.is_result || ev.is_option != first.is_option) {
                         all_ok = 0; break;
                     }
                     if (strcmp(ev.sym, first.sym) != 0) same = 0;
@@ -344,6 +352,12 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                            !ev.slice_base || !first.slice_base || strcmp(ev.slice_base, first.slice_base) != 0))
                         same = 0;
                     if (first.is_vec && (!ev.vec_cap || !first.vec_cap || strcmp(ev.vec_cap, first.vec_cap) != 0))
+                        same = 0;
+                    if ((first.is_result || first.is_option) &&
+                        ((ev.res_ok == NULL) != (first.res_ok == NULL) ||
+                         (ev.res_ok && first.res_ok && strcmp(ev.res_ok, first.res_ok) != 0) ||
+                         (ev.res_err == NULL) != (first.res_err == NULL) ||
+                         (ev.res_err && first.res_err && strcmp(ev.res_err, first.res_err) != 0)))
                         same = 0;
                 }
                 if (!all_ok) continue;
@@ -381,7 +395,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         mv.elems[k] = en;
                     }
                     vals[li] = mv;
-                } else if (first.is_result) {
+                } else if (first.is_result || first.is_option) {
                     VirVal mv = first;
                     const char *tname = vir_fmt(arena, "_s%u", seq++);
                     char *tb = NULL; size_t tsz = 0;
@@ -398,7 +412,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     mv.sym = tname;
                     const MirType *rty = (li < lc) ? fn->locals[li].type : NULL;
                     uint32_t ow = 0, ew = 0; int osgn = 0, ob = 0, esgn = 0, eb = 0;
-                    int has_oty = (rty && rty->kind == MIR_TY_RESULT && vir_scalar_info_ex(rty->inner, &ow, &osgn, &ob, NULL));
+                    int has_oty = (rty && (rty->kind == MIR_TY_RESULT || rty->kind == MIR_TY_OPTION) &&
+                                   vir_scalar_info_ex(rty->inner, &ow, &osgn, &ob, NULL));
                     int has_ety = (rty && rty->kind == MIR_TY_RESULT && vir_scalar_info_ex(rty->error, &ew, &esgn, &eb, NULL));
                     int any_ok = 0, any_err = 0;
                     for (uint32_t e = 0; e < ec; ++e) {
@@ -468,6 +483,10 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     for (uint32_t e = 0; e + 1 < ec; ++e) fputc(')', mf);
                     fputc(')', mf); fclose(mf); strarr_push(&decls, arena_strdup(arena, buf)); free(buf);
                     mv.sym = mn; mv.slice_len = ml; mv.slice_base = mb;
+                    uint32_t ssrc = first.slice_src_local;
+                    for (uint32_t e = 1; e < ec; ++e)
+                        if (in_edges[bi][e].vals[li].slice_src_local != ssrc) { ssrc = MIR_NO_LOCAL; break; }
+                    mv.slice_src_local = ssrc;
                     if (first.is_vec) {
                         const char *mc = vir_fmt(arena, "_ae%u", aseq++);
                         buf = NULL; sz = 0; mf = open_memstream(&buf, &sz);
@@ -911,31 +930,599 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 break;
 
             case MIR_OP_SLICE_SUB: {
-                unsigned flags = (unsigned)in->int_imm;
-                if ((flags & (MIR_SLICE_STEP | MIR_SLICE_DYN_RANGE | MIR_SLICE_CLAMP |
-                              MIR_SLICE_START_FROM_END | MIR_SLICE_END_FROM_END |
-                              MIR_SLICE_INCLUSIVE | MIR_SLICE_OPTION | MIR_SLICE_UTF8)) ||
-                    in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
-                    in->src_path.root_local >= lc || !vals[in->src_path.root_local].valid ||
-                    !vals[in->src_path.root_local].is_slice)
+                if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || !vals[in->src_path.root_local].valid)
                     goto unsupp;
-                VirVal sv = vals[in->src_path.root_local];
-                const char *lo = in->has_src2_path && in->src2_path.root_local < lc && vals[in->src2_path.root_local].valid
-                    ? vals[in->src2_path.root_local].sym : "(_ bv0 64)";
-                const char *hi = (in->arg_count >= 1 && in->args[0].path.root_local < lc && vals[in->args[0].path.root_local].valid)
-                    ? vals[in->args[0].path.root_local].sym : sv.slice_len;
-                const char *bsig = vir_fmt(arena, "sub=%s[%s..%s],len=%s", sv.sym, lo, hi, sv.slice_len);
-                const char *bpred = vir_fmt(arena, "(and (bvule %s %s) (bvule %s %s))", lo, hi, hi, sv.slice_len);
+                uint32_t src_l = in->src_path.root_local;
+                VirVal sv = vals[src_l];
+                if (!sv.is_slice && !sv.is_array) goto unsupp;
+                const char *arr_s = sv.sym;
+                const char *base_len = sv.is_slice ? sv.slice_len
+                    : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)sv.array_len);
+                const char *base_off = sv.is_slice && sv.slice_base ? sv.slice_base : "(_ bv0 64)";
+                if (sv.is_array && sv.is_scalar_arr) {
+                    const char *base_a = vir_fmt(arena, "_ae%u", aseq++);
+                    arr_s = vir_fmt(arena, "_s%u", seq++);
+                    const char *z = sv.is_bool ? "false" : vir_fmt(arena, "(_ bv0 %u)", sv.width);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", base_a, vir_arr_sort_str(arena, sv.width, sv.is_bool)));
+                    char *ab = NULL; size_t asz = 0;
+                    FILE *af = open_memstream(&ab, &asz);
+                    fprintf(af, "(define-fun %s () %s ", arr_s, vir_arr_sort_str(arena, sv.width, sv.is_bool));
+                    for (uint64_t k = 0; k < sv.array_len; ++k) fputs("(store ", af);
+                    fputs(base_a, af);
+                    for (uint64_t k = 0; k < sv.array_len; ++k)
+                        fprintf(af, " (_ bv%llu 64) %s)", (unsigned long long)k,
+                                sv.elems[k] ? sv.elems[k] : z);
+                    fputc(')', af);
+                    fclose(af);
+                    strarr_push(&decls, arena_strdup(arena, ab));
+                    free(ab);
+                    uses_arrays = 1;
+                }
+                const char *lo = NULL, *nl_raw = NULL, *bpred = NULL;
+                if (!vir_resolve_slice_sub_bounds(arena, in, vals, lc, base_len,
+                                                  &lo, &nl_raw, &bpred, err_buf, err_cap)) {
+                    free(decls.items); free(obs.items); return 0;
+                }
+                const char *bsig = vir_fmt(arena, "sub=%s[%s,len=%s],base=%s", arr_s, lo, nl_raw, base_len);
                 add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
                        in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_vals, vals, bpred, pc_assume);
                 const char *nb_s = vir_fmt(arena, "_s%u", seq++);
                 const char *nl_s = vir_fmt(arena, "_s%u", seq++);
                 strarr_push(&decls, vir_fmt(arena, "(define-fun %s () (_ BitVec 64) (bvadd %s %s))",
-                                            nb_s, sv.slice_base ? sv.slice_base : "(_ bv0 64)", lo));
-                strarr_push(&decls, vir_fmt(arena, "(define-fun %s () (_ BitVec 64) (bvsub %s %s))", nl_s, hi, lo));
-                vals[in->dst_local] = (VirVal){ .sym = sv.sym, .width = sv.width, .is_signed = sv.is_signed,
+                                            nb_s, base_off, lo));
+                strarr_push(&decls, vir_fmt(arena, "(define-fun %s () (_ BitVec 64) %s)", nl_s, nl_raw));
+                int is_full = (!strcmp(base_off, "(_ bv0 64)") && !strcmp(lo, "(_ bv0 64)") && !strcmp(nl_raw, base_len));
+                vals[in->dst_local] = (VirVal){ .sym = arr_s, .width = sv.width, .is_signed = sv.is_signed,
                                                 .is_bool = sv.is_bool, .is_slice = 1, .slice_len = nl_s,
-                                                .slice_base = nb_s, .valid = 1 };
+                                                .slice_base = nb_s, .slice_src_local = src_l,
+                                                .sub_lo = lo, .is_full_sub = is_full, .valid = 1 };
+                break;
+            }
+
+            case MIR_OP_SLICE_FILL: {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc ||
+                    !vals[in->dst_path.root_local].valid || !vals[in->src_path.root_local].valid)
+                    goto unsupp;
+                uint32_t dl = in->dst_path.root_local;
+                VirVal dsv = vals[dl];
+                if (!dsv.is_slice) goto unsupp;
+                const char *vs = vir_bv_coerce(arena, &vals[in->src_path.root_local], dsv.width, dsv.is_bool);
+                if (!vs) goto unsupp;
+                const char *f_lo = dsv.slice_base ? dsv.slice_base : "(_ bv0 64)";
+                const char *f_hi = !strcmp(f_lo, "(_ bv0 64)")
+                    ? dsv.slice_len : vir_fmt(arena, "(bvadd %s %s)", f_lo, dsv.slice_len);
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                const char *asort = vir_arr_sort_str(arena, dsv.width, dsv.is_bool);
+                strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", na, asort));
+                strarr_push(&decls, vir_fmt(arena,
+                    "(assert (=> %s (forall ((_vk (_ BitVec 64))) (= (select %s _vk) "
+                    "(ite (and (bvule %s _vk) (bvult _vk %s)) %s (select %s _vk))))))",
+                    pc, na, f_lo, f_hi, vs, dsv.sym));
+                uses_arrays = 1;
+                vals[dl].sym = na;
+                if (dsv.slice_src_local != MIR_NO_LOCAL && dsv.slice_src_local < lc &&
+                    vals[dsv.slice_src_local].valid) {
+                    uint32_t bl = dsv.slice_src_local;
+                    if (vals[bl].is_scalar_arr) {
+                        for (uint64_t k = 0; k < vals[bl].array_len; ++k) {
+                            const char *en = vir_fmt(arena, "_ae%u", aseq++);
+                            const char *ok_e = vals[bl].elems[k] ? vals[bl].elems[k] : vs;
+                            strarr_push(&decls, vir_fmt(arena,
+                                "(define-fun %s () %s (ite (and (bvule %s (_ bv%llu 64)) (bvult (_ bv%llu 64) %s)) %s %s))",
+                                en, vir_sort_str(arena, mode, vals[bl].width, vals[bl].is_bool),
+                                f_lo, (unsigned long long)k, (unsigned long long)k, f_hi, vs, ok_e));
+                            vals[bl].elems[k] = en;
+                        }
+                    }
+                    vals[bl].sym = na;
+                }
+                break;
+            }
+
+            case MIR_OP_SLICE_COPY: {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc ||
+                    !vals[in->dst_path.root_local].valid || !vals[in->src_path.root_local].valid)
+                    goto unsupp;
+                uint32_t dl = in->dst_path.root_local, sl = in->src_path.root_local;
+                VirVal dsv = vals[dl], ssv = vals[sl];
+                if (!dsv.is_slice || (!ssv.is_slice && !ssv.is_array)) goto unsupp;
+                if (dsv.width != ssv.width || dsv.is_bool != ssv.is_bool) goto unsupp;
+                const char *dlen = dsv.slice_len;
+                const char *slen = ssv.is_slice ? ssv.slice_len
+                    : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)ssv.array_len);
+                const char *sbase = ssv.is_slice && ssv.slice_base ? ssv.slice_base : "(_ bv0 64)";
+                const char *src_arr = ssv.sym;
+                if (ssv.is_array && ssv.is_scalar_arr) {
+                    const char *base_a = vir_fmt(arena, "_ae%u", aseq++);
+                    src_arr = vir_fmt(arena, "_ae%u", aseq++);
+                    const char *z = ssv.is_bool ? "false" : vir_fmt(arena, "(_ bv0 %u)", ssv.width);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", base_a, vir_arr_sort_str(arena, ssv.width, ssv.is_bool)));
+                    char *ab = NULL; size_t asz = 0;
+                    FILE *af = open_memstream(&ab, &asz);
+                    fprintf(af, "(define-fun %s () %s ", src_arr, vir_arr_sort_str(arena, ssv.width, ssv.is_bool));
+                    for (uint64_t k = 0; k < ssv.array_len; ++k) fputs("(store ", af);
+                    fputs(base_a, af);
+                    for (uint64_t k = 0; k < ssv.array_len; ++k)
+                        fprintf(af, " (_ bv%llu 64) %s)", (unsigned long long)k,
+                                ssv.elems[k] ? ssv.elems[k] : z);
+                    fputc(')', af);
+                    fclose(af);
+                    strarr_push(&decls, arena_strdup(arena, ab));
+                    free(ab);
+                }
+                int fallible_cp = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc);
+                const char *eq_len = vir_fmt(arena, "(= %s %s)", dlen, slen);
+                if (!fallible_cp) {
+                    const char *bsig = vir_fmt(arena, "copy_dst=%s,src=%s", dlen, slen);
+                    add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                           in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_vals, vals, eq_len, pc_assume);
+                }
+                const char *f_lo = dsv.slice_base ? dsv.slice_base : "(_ bv0 64)";
+                const char *f_hi = !strcmp(f_lo, "(_ bv0 64)")
+                    ? dlen : vir_fmt(arena, "(bvadd %s %s)", f_lo, dlen);
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                const char *asort = vir_arr_sort_str(arena, dsv.width, dsv.is_bool);
+                const char *cond_cp = fallible_cp
+                    ? vir_fmt(arena, "(and %s (and (bvule %s _vk) (bvult _vk %s)))", eq_len, f_lo, f_hi)
+                    : vir_fmt(arena, "(and (bvule %s _vk) (bvult _vk %s))", f_lo, f_hi);
+                const char *sk = vir_fmt(arena, "(bvadd %s (bvsub _vk %s))", sbase, f_lo);
+                strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", na, asort));
+                strarr_push(&decls, vir_fmt(arena,
+                    "(assert (=> %s (forall ((_vk (_ BitVec 64))) (= (select %s _vk) (ite %s (select %s %s) (select %s _vk))))))",
+                    pc, na, cond_cp, src_arr, sk, dsv.sym));
+                uses_arrays = 1;
+                vals[dl].sym = na;
+                uint32_t bl = (dsv.slice_src_local != MIR_NO_LOCAL && dsv.slice_src_local < lc)
+                    ? dsv.slice_src_local
+                    : (in->arg_count >= 1 && in->args[0].path.proj_count == 0 && in->args[0].path.root_local < lc
+                       ? in->args[0].path.root_local : MIR_NO_LOCAL);
+                if (bl != MIR_NO_LOCAL && vals[bl].valid) {
+                    if (vals[bl].is_scalar_arr) {
+                        for (uint64_t k = 0; k < vals[bl].array_len; ++k) {
+                            const char *en = vir_fmt(arena, "_ae%u", aseq++);
+                            const char *ek_s = vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)k);
+                            const char *old_e = vals[bl].elems[k] ? vals[bl].elems[k]
+                                : vir_fmt(arena, "(select %s %s)", dsv.sym, ek_s);
+                            const char *ck = fallible_cp
+                                ? vir_fmt(arena, "(and %s (and (bvule %s %s) (bvult %s %s)))", eq_len, f_lo, ek_s, ek_s, f_hi)
+                                : vir_fmt(arena, "(and (bvule %s %s) (bvult %s %s))", f_lo, ek_s, ek_s, f_hi);
+                            const char *srk = vir_fmt(arena, "(bvadd %s (bvsub %s %s))", sbase, ek_s, f_lo);
+                            strarr_push(&decls, vir_fmt(arena, "(define-fun %s () %s (ite %s (select %s %s) %s))",
+                                                        en, vir_sort_str(arena, mode, vals[bl].width, vals[bl].is_bool),
+                                                        ck, src_arr, srk, old_e));
+                            vals[bl].elems[k] = en;
+                        }
+                    }
+                    vals[bl].sym = na;
+                }
+                if (fallible_cp) {
+                    const char *tag = vir_fmt(arena, "_s%u", seq++);
+                    strarr_push(&decls, vir_fmt(arena, "(define-fun %s () (_ BitVec 64) (ite %s (_ bv1 64) (_ bv0 64)))",
+                                                tag, eq_len));
+                    vals[in->dst_local] = (VirVal){ .sym = tag, .width = 64, .is_signed = 1, .is_option = 1,
+                                                    .res_ok = dlen, .ok_w = 64, .ok_sgn = 1, .valid = 1 };
+                }
+                break;
+            }
+
+            case MIR_OP_SLICE_SORT: {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !vals[in->dst_path.root_local].valid)
+                    goto unsupp;
+                uint32_t dl = in->dst_path.root_local;
+                VirVal dsv = vals[dl];
+                if (!dsv.is_slice) goto unsupp;
+                const char *f_lo = dsv.slice_base ? dsv.slice_base : "(_ bv0 64)";
+                const char *f_hi = !strcmp(f_lo, "(_ bv0 64)")
+                    ? dsv.slice_len : vir_fmt(arena, "(bvadd %s %s)", f_lo, dsv.slice_len);
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                const char *asort = vir_arr_sort_str(arena, dsv.width, dsv.is_bool);
+                strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", na, asort));
+                strarr_push(&decls, vir_fmt(arena,
+                    "(assert (=> %s (forall ((_vk (_ BitVec 64))) (=> (or (bvult _vk %s) (bvuge _vk %s)) (= (select %s _vk) (select %s _vk))))))",
+                    pc, f_lo, f_hi, na, dsv.sym));
+                if (dsv.is_bool) {
+                    strarr_push(&decls, vir_fmt(arena,
+                        "(assert (=> %s (forall ((_vk (_ BitVec 64))) (=> (and (bvule %s _vk) (bvult (bvadd _vk (_ bv1 64)) %s) (bvult _vk %s)) (=> (select %s _vk) (select %s (bvadd _vk (_ bv1 64))))))))",
+                        pc, f_lo, f_hi, f_hi, na, na));
+                } else {
+                    strarr_push(&decls, vir_fmt(arena,
+                        "(assert (=> %s (forall ((_vk (_ BitVec 64))) (=> (and (bvule %s _vk) (bvult (bvadd _vk (_ bv1 64)) %s) (bvult _vk %s)) (%s (select %s _vk) (select %s (bvadd _vk (_ bv1 64))))))))",
+                        pc, f_lo, f_hi, f_hi, dsv.is_signed ? "bvsle" : "bvule", na, na));
+                }
+                if (sp_cnt == sp_cap) {
+                    sp_cap = sp_cap ? sp_cap * 2u : 8u;
+                    void *np = arena_alloc(arena, sizeof(*sp_edges) * sp_cap);
+                    if (sp_cnt) memcpy(np, sp_edges, sizeof(*sp_edges) * sp_cnt);
+                    sp_edges = np;
+                }
+                sp_edges[sp_cnt].prev_arr = dsv.sym;
+                sp_edges[sp_cnt].next_arr = na;
+                sp_edges[sp_cnt].lo_sym = f_lo;
+                sp_edges[sp_cnt].hi_sym = f_hi;
+                sp_edges[sp_cnt].is_full = dsv.is_full_sub;
+                sp_edges[sp_cnt].full_len = (dsv.is_full_sub && dsv.slice_src_local != MIR_NO_LOCAL &&
+                                             dsv.slice_src_local < lc && vals[dsv.slice_src_local].is_slice)
+                    ? vals[dsv.slice_src_local].slice_len
+                    : (dsv.is_full_sub && dsv.slice_src_local != MIR_NO_LOCAL &&
+                       dsv.slice_src_local < lc && vals[dsv.slice_src_local].is_array
+                       ? vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)vals[dsv.slice_src_local].array_len)
+                       : dsv.slice_len);
+                sp_cnt++;
+                uses_arrays = 1;
+                vals[dl].sym = na;
+                if (dsv.slice_src_local != MIR_NO_LOCAL && dsv.slice_src_local < lc &&
+                    vals[dsv.slice_src_local].valid) {
+                    uint32_t bl = dsv.slice_src_local;
+                    if (vals[bl].is_scalar_arr) {
+                        for (uint64_t k = 0; k < vals[bl].array_len; ++k) {
+                            const char *en = vir_fmt(arena, "_ae%u", aseq++);
+                            strarr_push(&decls, vir_fmt(arena, "(define-fun %s () %s (select %s (_ bv%llu 64)))",
+                                                        en, vir_sort_str(arena, mode, vals[bl].width, vals[bl].is_bool),
+                                                        na, (unsigned long long)k));
+                            vals[bl].elems[k] = en;
+                        }
+                    }
+                    vals[bl].sym = na;
+                }
+                break;
+            }
+
+            case MIR_OP_SLICE_COMPARE: {
+                if (in->dst_local >= lc || !in->has_src_path || !in->has_src2_path ||
+                    in->src_path.proj_count > 0 || in->src2_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || in->src2_path.root_local >= lc)
+                    goto unsupp;
+                VirVal lv = vals[in->src_path.root_local], rv = vals[in->src2_path.root_local];
+                if (!lv.valid || !rv.valid || (!lv.is_slice && !lv.is_array) || (!rv.is_slice && !rv.is_array))
+                    goto unsupp;
+                if (lv.width != rv.width || lv.is_bool != rv.is_bool) goto unsupp;
+                const char *ll = lv.is_slice ? lv.slice_len : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)lv.array_len);
+                const char *rl = rv.is_slice ? rv.slice_len : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)rv.array_len);
+                const char *lb = lv.is_slice && lv.slice_base ? lv.slice_base : "(_ bv0 64)";
+                const char *rb = rv.is_slice && rv.slice_base ? rv.slice_base : "(_ bv0 64)";
+                const char *la = lv.sym, *ra = rv.sym;
+                if (lv.is_array && lv.is_scalar_arr) {
+                    const char *base_a = vir_fmt(arena, "_ae%u", aseq++);
+                    la = vir_fmt(arena, "_ae%u", aseq++);
+                    const char *z = lv.is_bool ? "false" : vir_fmt(arena, "(_ bv0 %u)", lv.width);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", base_a, vir_arr_sort_str(arena, lv.width, lv.is_bool)));
+                    char *ab = NULL; size_t asz = 0; FILE *af = open_memstream(&ab, &asz);
+                    fprintf(af, "(define-fun %s () %s ", la, vir_arr_sort_str(arena, lv.width, lv.is_bool));
+                    for (uint64_t k = 0; k < lv.array_len; ++k) fputs("(store ", af);
+                    fputs(base_a, af);
+                    for (uint64_t k = 0; k < lv.array_len; ++k)
+                        fprintf(af, " (_ bv%llu 64) %s)", (unsigned long long)k, lv.elems[k] ? lv.elems[k] : z);
+                    fputc(')', af); fclose(af); strarr_push(&decls, arena_strdup(arena, ab)); free(ab);
+                }
+                if (rv.is_array && rv.is_scalar_arr) {
+                    const char *base_a = vir_fmt(arena, "_ae%u", aseq++);
+                    ra = vir_fmt(arena, "_ae%u", aseq++);
+                    const char *z = rv.is_bool ? "false" : vir_fmt(arena, "(_ bv0 %u)", rv.width);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", base_a, vir_arr_sort_str(arena, rv.width, rv.is_bool)));
+                    char *ab = NULL; size_t asz = 0; FILE *af = open_memstream(&ab, &asz);
+                    fprintf(af, "(define-fun %s () %s ", ra, vir_arr_sort_str(arena, rv.width, rv.is_bool));
+                    for (uint64_t k = 0; k < rv.array_len; ++k) fputs("(store ", af);
+                    fputs(base_a, af);
+                    for (uint64_t k = 0; k < rv.array_len; ++k)
+                        fprintf(af, " (_ bv%llu 64) %s)", (unsigned long long)k, rv.elems[k] ? rv.elems[k] : z);
+                    fputc(')', af); fclose(af); strarr_push(&decls, arena_strdup(arena, ab)); free(ab);
+                }
+                const char *ak = !strcmp(lb, "(_ bv0 64)") ? "_vk" : vir_fmt(arena, "(bvadd %s _vk)", lb);
+                const char *bk = !strcmp(rb, "(_ bv0 64)") ? "_vk" : vir_fmt(arena, "(bvadd %s _vk)", rb);
+                const char *eq_pred = vir_fmt(arena, "(and (= %s %s) (forall ((_vk (_ BitVec 64))) (=> (bvult _vk %s) (= (select %s %s) (select %s %s)))))",
+                                              ll, rl, ll, la, ak, ra, bk);
+                const char *csym = vir_fmt(arena, "_s%u", seq++);
+                strarr_push(&decls, vir_fmt(arena, "(declare-const %s Bool)", csym));
+                if (in->int_imm != 0 || in->sub_op == MIR_CMP_EQ) {
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s (= %s %s)))", pc, csym, eq_pred));
+                } else if (in->sub_op == MIR_CMP_NE) {
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s (= %s (not %s))))", pc, csym, eq_pred));
+                } else {
+                    int rev = (in->sub_op == MIR_CMP_GT || in->sub_op == MIR_CMP_GE);
+                    int inc = (in->sub_op == MIR_CMP_LE || in->sub_op == MIR_CMP_GE);
+                    const char *x_a = rev ? ra : la, *x_b = rev ? rb : lb, *x_l = rev ? rl : ll;
+                    const char *y_a = rev ? la : ra, *y_b = rev ? lb : rb, *y_l = rev ? ll : rl;
+                    const char *xp = !strcmp(x_b, "(_ bv0 64)") ? "_vp" : vir_fmt(arena, "(bvadd %s _vp)", x_b);
+                    const char *yp = !strcmp(y_b, "(_ bv0 64)") ? "_vp" : vir_fmt(arena, "(bvadd %s _vp)", y_b);
+                    const char *xk = !strcmp(x_b, "(_ bv0 64)") ? "_vk" : vir_fmt(arena, "(bvadd %s _vk)", x_b);
+                    const char *yk = !strcmp(y_b, "(_ bv0 64)") ? "_vk" : vir_fmt(arena, "(bvadd %s _vk)", y_b);
+                    const char *el_lt = lv.is_bool
+                        ? vir_fmt(arena, "(and (not (select %s %s)) (select %s %s))", x_a, xp, y_a, yp)
+                        : vir_fmt(arena, "(%s (select %s %s) (select %s %s))", lv.is_signed ? "bvslt" : "bvult", x_a, xp, y_a, yp);
+                    const char *lt_pred = vir_fmt(arena,
+                        "(exists ((_vp (_ BitVec 64))) (and (bvule _vp %s) (bvule _vp %s) "
+                        "(forall ((_vk (_ BitVec 64))) (=> (bvult _vk _vp) (= (select %s %s) (select %s %s)))) "
+                        "(or (and (= _vp %s) (bvult _vp %s)) (and (bvult _vp %s) (bvult _vp %s) %s))))",
+                        x_l, y_l, x_a, xk, y_a, yk, x_l, y_l, x_l, y_l, el_lt);
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s (= %s %s)))",
+                                                pc, csym, inc ? vir_fmt(arena, "(or %s %s)", lt_pred, eq_pred) : lt_pred));
+                }
+                uses_arrays = 1;
+                vals[in->dst_local] = (VirVal){ .sym = csym, .width = 1, .is_signed = 0, .is_bool = 1, .valid = 1 };
+                break;
+            }
+
+            case MIR_OP_SLICE_QUERY: {
+                if (in->dst_local >= lc || !in->has_src_path || !in->has_src2_path ||
+                    in->src_path.proj_count > 0 || in->src2_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || in->src2_path.root_local >= lc)
+                    goto unsupp;
+                VirVal sv = vals[in->src_path.root_local];
+                if (!sv.valid || (!sv.is_slice && !sv.is_array) || !vals[in->src2_path.root_local].valid)
+                    goto unsupp;
+                const char *needle = vir_bv_coerce(arena, &vals[in->src2_path.root_local], sv.width, sv.is_bool);
+                if (!needle) goto unsupp;
+                const char *slen = sv.is_slice ? sv.slice_len : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)sv.array_len);
+                const char *b0 = sv.is_slice && sv.slice_base ? sv.slice_base : "(_ bv0 64)";
+                const char *arr = sv.sym;
+                if (sv.is_array && sv.is_scalar_arr) {
+                    const char *base_a = vir_fmt(arena, "_ae%u", aseq++);
+                    arr = vir_fmt(arena, "_ae%u", aseq++);
+                    const char *z = sv.is_bool ? "false" : vir_fmt(arena, "(_ bv0 %u)", sv.width);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", base_a, vir_arr_sort_str(arena, sv.width, sv.is_bool)));
+                    char *ab = NULL; size_t asz = 0; FILE *af = open_memstream(&ab, &asz);
+                    fprintf(af, "(define-fun %s () %s ", arr, vir_arr_sort_str(arena, sv.width, sv.is_bool));
+                    for (uint64_t k = 0; k < sv.array_len; ++k) fputs("(store ", af);
+                    fputs(base_a, af);
+                    for (uint64_t k = 0; k < sv.array_len; ++k)
+                        fprintf(af, " (_ bv%llu 64) %s)", (unsigned long long)k, sv.elems[k] ? sv.elems[k] : z);
+                    fputc(')', af); fclose(af); strarr_push(&decls, arena_strdup(arena, ab)); free(ab);
+                }
+                const char *ak = !strcmp(b0, "(_ bv0 64)") ? "_vk" : vir_fmt(arena, "(bvadd %s _vk)", b0);
+                const char *f_hi = !strcmp(b0, "(_ bv0 64)") ? slen : vir_fmt(arena, "(bvadd %s %s)", b0, slen);
+                uses_arrays = 1;
+                if (in->int_imm == MIR_SLICE_CONTAINS) {
+                    const char *csym = vir_fmt(arena, "_s%u", seq++);
+                    const char *wsym = vir_fmt(arena, "_ae%u", aseq++);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s Bool)", csym));
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s (_ BitVec 64))", wsym));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> (and %s %s) (and (bvult %s %s) (= (select %s %s) %s))))",
+                                                pc, csym, wsym, slen, arr,
+                                                !strcmp(b0, "(_ bv0 64)") ? wsym : vir_fmt(arena, "(bvadd %s %s)", b0, wsym),
+                                                needle));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (forall ((_vk (_ BitVec 64))) (=> (and %s (not %s) (bvult _vk %s)) (not (= (select %s %s) %s)))))",
+                                                pc, csym, slen, arr, ak, needle));
+                    const char *cur_a = arr;
+                    for (uint32_t d = 0; d < 16 && cur_a; ++d) {
+                        for (uint32_t si = 0; si < sc_cnt; ++si) {
+                            if (sc_snaps[si].is_contains && !strcmp(sc_snaps[si].arr_sym, cur_a) &&
+                                !strcmp(sc_snaps[si].len_sym, slen) && !strcmp(sc_snaps[si].needle_sym, needle))
+                                strarr_push(&decls, vir_fmt(arena, "(assert (=> (and %s %s) (= %s %s)))",
+                                                            pc, sc_snaps[si].pc_sym, csym, sc_snaps[si].res_sym));
+                        }
+                        const char *prev_a = NULL;
+                        for (uint32_t pi = 0; pi < sp_cnt; ++pi) {
+                            if (!strcmp(sp_edges[pi].next_arr, cur_a) &&
+                                ((!strcmp(sp_edges[pi].lo_sym, b0) && !strcmp(sp_edges[pi].hi_sym, f_hi)) ||
+                                 (sp_edges[pi].is_full && !strcmp(b0, "(_ bv0 64)") && !strcmp(sp_edges[pi].full_len, slen)))) {
+                                prev_a = sp_edges[pi].prev_arr; break;
+                            }
+                        }
+                        cur_a = prev_a;
+                    }
+                    if (sc_cnt == sc_cap) {
+                        sc_cap = sc_cap ? sc_cap * 2u : 8u;
+                        void *np = arena_alloc(arena, sizeof(*sc_snaps) * sc_cap);
+                        if (sc_cnt) memcpy(np, sc_snaps, sizeof(*sc_snaps) * sc_cnt);
+                        sc_snaps = np;
+                    }
+                    sc_snaps[sc_cnt].arr_sym = arr; sc_snaps[sc_cnt].len_sym = slen;
+                    sc_snaps[sc_cnt].needle_sym = needle; sc_snaps[sc_cnt].res_sym = csym;
+                    sc_snaps[sc_cnt].pc_sym = pc; sc_snaps[sc_cnt].is_contains = 1; sc_snaps[sc_cnt].is_find = 0;
+                    sc_cnt++;
+                    vals[in->dst_local] = (VirVal){ .sym = csym, .width = 1, .is_signed = 0, .is_bool = 1, .valid = 1 };
+                } else if (in->int_imm == MIR_SLICE_FIND) {
+                    const char *tsym = vir_fmt(arena, "_s%u", seq++);
+                    const char *isym = vir_fmt(arena, "_ae%u", aseq++);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s (_ BitVec 64))", tsym));
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s (_ BitVec 64))", isym));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s (or (= %s (_ bv0 64)) (= %s (_ bv1 64)))))",
+                                                pc, tsym, tsym));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> (and %s (= %s (_ bv1 64))) (and (bvult %s %s) (= (select %s %s) %s))))",
+                                                pc, tsym, isym, slen, arr,
+                                                !strcmp(b0, "(_ bv0 64)") ? isym : vir_fmt(arena, "(bvadd %s %s)", b0, isym),
+                                                needle));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (forall ((_vk (_ BitVec 64))) (=> (and %s (= %s (_ bv1 64)) (bvult _vk %s)) (not (= (select %s %s) %s)))))",
+                                                pc, tsym, isym, arr, ak, needle));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (forall ((_vk (_ BitVec 64))) (=> (and %s (= %s (_ bv0 64)) (bvult _vk %s)) (not (= (select %s %s) %s)))))",
+                                                pc, tsym, slen, arr, ak, needle));
+                    const char *cur_a = arr;
+                    for (uint32_t d = 0; d < 16 && cur_a; ++d) {
+                        for (uint32_t si = 0; si < sc_cnt; ++si) {
+                            if (sc_snaps[si].is_find && !strcmp(sc_snaps[si].arr_sym, cur_a) &&
+                                !strcmp(sc_snaps[si].len_sym, slen) && !strcmp(sc_snaps[si].needle_sym, needle))
+                                strarr_push(&decls, vir_fmt(arena, "(assert (=> (and %s %s) (= %s %s)))",
+                                                            pc, sc_snaps[si].pc_sym, tsym, sc_snaps[si].res_sym));
+                        }
+                        const char *prev_a = NULL;
+                        for (uint32_t pi = 0; pi < sp_cnt; ++pi) {
+                            if (!strcmp(sp_edges[pi].next_arr, cur_a) &&
+                                ((!strcmp(sp_edges[pi].lo_sym, b0) && !strcmp(sp_edges[pi].hi_sym, f_hi)) ||
+                                 (sp_edges[pi].is_full && !strcmp(b0, "(_ bv0 64)") && !strcmp(sp_edges[pi].full_len, slen)))) {
+                                prev_a = sp_edges[pi].prev_arr; break;
+                            }
+                        }
+                        cur_a = prev_a;
+                    }
+                    if (sc_cnt == sc_cap) {
+                        sc_cap = sc_cap ? sc_cap * 2u : 8u;
+                        void *np = arena_alloc(arena, sizeof(*sc_snaps) * sc_cap);
+                        if (sc_cnt) memcpy(np, sc_snaps, sizeof(*sc_snaps) * sc_cnt);
+                        sc_snaps = np;
+                    }
+                    sc_snaps[sc_cnt].arr_sym = arr; sc_snaps[sc_cnt].len_sym = slen;
+                    sc_snaps[sc_cnt].needle_sym = needle; sc_snaps[sc_cnt].res_sym = tsym;
+                    sc_snaps[sc_cnt].pc_sym = pc; sc_snaps[sc_cnt].is_contains = 0; sc_snaps[sc_cnt].is_find = 1;
+                    sc_cnt++;
+                    vals[in->dst_local] = (VirVal){ .sym = tsym, .width = 64, .is_signed = 1, .is_option = 1,
+                                                    .res_ok = isym, .ok_w = 64, .ok_sgn = 1, .valid = 1 };
+                } else if (in->int_imm == MIR_SLICE_COUNT_MATCHES) {
+                    const char *cnts = vir_fmt(arena, "_s%u", seq++);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s (_ BitVec 64))", cnts));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s (bvule %s %s)))", pc, cnts, slen));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (forall ((_vk (_ BitVec 64))) (=> (and %s (= %s (_ bv0 64)) (bvult _vk %s)) (not (= (select %s %s) %s)))))",
+                                                pc, cnts, slen, arr, ak, needle));
+                    const char *cur_a = arr;
+                    for (uint32_t d = 0; d < 16 && cur_a; ++d) {
+                        for (uint32_t si = 0; si < sc_cnt; ++si) {
+                            if (!sc_snaps[si].is_contains && !sc_snaps[si].is_find &&
+                                !strcmp(sc_snaps[si].arr_sym, cur_a) &&
+                                !strcmp(sc_snaps[si].len_sym, slen) && !strcmp(sc_snaps[si].needle_sym, needle))
+                                strarr_push(&decls, vir_fmt(arena, "(assert (=> (and %s %s) (= %s %s)))",
+                                                            pc, sc_snaps[si].pc_sym, cnts, sc_snaps[si].res_sym));
+                        }
+                        const char *prev_a = NULL;
+                        for (uint32_t pi = 0; pi < sp_cnt; ++pi) {
+                            if (!strcmp(sp_edges[pi].next_arr, cur_a) &&
+                                ((!strcmp(sp_edges[pi].lo_sym, b0) && !strcmp(sp_edges[pi].hi_sym, f_hi)) ||
+                                 (sp_edges[pi].is_full && !strcmp(b0, "(_ bv0 64)") && !strcmp(sp_edges[pi].full_len, slen)))) {
+                                prev_a = sp_edges[pi].prev_arr; break;
+                            }
+                        }
+                        cur_a = prev_a;
+                    }
+                    if (sc_cnt == sc_cap) {
+                        sc_cap = sc_cap ? sc_cap * 2u : 8u;
+                        void *np = arena_alloc(arena, sizeof(*sc_snaps) * sc_cap);
+                        if (sc_cnt) memcpy(np, sc_snaps, sizeof(*sc_snaps) * sc_cnt);
+                        sc_snaps = np;
+                    }
+                    sc_snaps[sc_cnt].arr_sym = arr; sc_snaps[sc_cnt].len_sym = slen;
+                    sc_snaps[sc_cnt].needle_sym = needle; sc_snaps[sc_cnt].res_sym = cnts;
+                    sc_snaps[sc_cnt].pc_sym = pc; sc_snaps[sc_cnt].is_contains = 0; sc_snaps[sc_cnt].is_find = 0;
+                    sc_cnt++;
+                    vals[in->dst_local] = (VirVal){ .sym = cnts, .width = 64, .is_signed = 0, .valid = 1 };
+                } else goto unsupp;
+                break;
+            }
+
+            case MIR_OP_VEC_EDIT: {
+                unsigned kind = (unsigned)in->int_imm & MIR_VEC_EDIT_KIND_MASK;
+                unsigned flags = (unsigned)in->int_imm >> MIR_VEC_EDIT_RANGE_SHIFT;
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !vals[in->dst_path.root_local].is_vec) goto unsupp;
+                uint32_t vl = in->dst_path.root_local;
+                VirVal vv = vals[vl];
+                const char *added = NULL, *ins_v = NULL, *src_arr = NULL, *src_base = "(_ bv0 64)";
+                if (kind == MIR_VEC_DRAIN) {
+                    added = "(_ bv0 64)";
+                } else if (kind == MIR_VEC_INSERT) {
+                    if (!in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc) goto unsupp;
+                    ins_v = vir_bv_coerce(arena, &vals[in->src_path.root_local], vv.width, vv.is_bool);
+                    if (!ins_v) goto unsupp;
+                    added = "(_ bv1 64)";
+                } else if (kind == MIR_VEC_EXTEND || kind == MIR_VEC_SPLICE) {
+                    if (!in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc) goto unsupp;
+                    VirVal ssv = vals[in->src_path.root_local];
+                    if (!ssv.valid || (!ssv.is_slice && !ssv.is_array) ||
+                        ssv.width != vv.width || ssv.is_bool != vv.is_bool) goto unsupp;
+                    added = ssv.is_slice ? ssv.slice_len
+                        : vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)ssv.array_len);
+                    src_base = ssv.is_slice && ssv.slice_base ? ssv.slice_base : "(_ bv0 64)";
+                    src_arr = ssv.sym;
+                    if (ssv.is_array && ssv.is_scalar_arr) {
+                        const char *base_a = vir_fmt(arena, "_ae%u", aseq++);
+                        src_arr = vir_fmt(arena, "_ae%u", aseq++);
+                        const char *z = ssv.is_bool ? "false" : vir_fmt(arena, "(_ bv0 %u)", ssv.width);
+                        strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", base_a, vir_arr_sort_str(arena, ssv.width, ssv.is_bool)));
+                        char *ab = NULL; size_t asz = 0; FILE *af = open_memstream(&ab, &asz);
+                        fprintf(af, "(define-fun %s () %s ", src_arr, vir_arr_sort_str(arena, ssv.width, ssv.is_bool));
+                        for (uint64_t k = 0; k < ssv.array_len; ++k) fputs("(store ", af);
+                        fputs(base_a, af);
+                        for (uint64_t k = 0; k < ssv.array_len; ++k)
+                            fprintf(af, " (_ bv%llu 64) %s)", (unsigned long long)k, ssv.elems[k] ? ssv.elems[k] : z);
+                        fputc(')', af); fclose(af); strarr_push(&decls, arena_strdup(arena, ab)); free(ab);
+                    }
+                } else goto unsupp;
+                const char *lo = NULL, *hi = NULL, *step_s = NULL, *has_step = NULL;
+                const char *new_len_expr = NULL, *bounds = NULL, *fits_cap = NULL;
+                if (!vir_resolve_vec_edit_bounds(arena, in, vals, lc, vv.slice_len, vv.vec_cap, added,
+                                                 kind, flags, &lo, &hi, &step_s, &has_step,
+                                                 &new_len_expr, &bounds, &fits_cap))
+                    goto unsupp;
+                int fallible = (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc);
+                const char *ok_sym = bounds;
+                if (!fallible) {
+                    const char *pred = (kind == MIR_VEC_DRAIN) ? bounds : fits_cap;
+                    const char *bsig = vir_fmt(arena, "vec_edit=%s:k%u:f%u", vv.sym, kind, flags);
+                    add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                           in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_vals, vals, pred, pc_assume);
+                } else if (kind != MIR_VEC_DRAIN) {
+                    const char *ov = vir_fmt(arena, "_ae%u", aseq++);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s Bool)", ov));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s (and %s (bvule %s (_ bv9223372036854775807 64)))))",
+                                                ov, bounds, new_len_expr));
+                    ok_sym = ov;
+                }
+                const char *na = vir_fmt(arena, "_s%u", seq++);
+                const char *nl = vir_fmt(arena, "_s%u", seq++);
+                const char *nc = (fallible && kind != MIR_VEC_DRAIN) ? vir_fmt(arena, "_s%u", seq++) : vv.vec_cap;
+                const char *asort = vir_arr_sort_str(arena, vv.width, vv.is_bool);
+                strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", na, asort));
+                strarr_push(&decls, vir_fmt(arena, "(define-fun %s () (_ BitVec 64) %s)",
+                                            nl, fallible ? vir_fmt(arena, "(ite %s %s %s)", ok_sym, new_len_expr, vv.slice_len) : new_len_expr));
+                if (fallible && kind != MIR_VEC_DRAIN) {
+                    const char *gc = vir_fmt(arena, "_ae%u", aseq++);
+                    strarr_push(&decls, vir_fmt(arena, "(declare-const %s (_ BitVec 64))", gc));
+                    strarr_push(&decls, vir_fmt(arena, "(assert (bvuge %s %s))", gc, new_len_expr));
+                    strarr_push(&decls, vir_fmt(arena, "(define-fun %s () (_ BitVec 64) (ite %s (ite (bvugt %s %s) %s %s) %s))",
+                                                nc, ok_sym, new_len_expr, vv.vec_cap, gc, vv.vec_cap, vv.vec_cap));
+                }
+                const char *eff_pc = fallible ? vir_fmt(arena, "(and %s %s)", pc, ok_sym) : pc;
+                if (kind == MIR_VEC_DRAIN && step_s) {
+                    const char *zero = "(_ bv0 64)", *one = "(_ bv1 64)";
+                    const char *neg = vir_fmt(arena, "(bvslt %s %s)", step_s, zero);
+                    const char *mag = vir_fmt(arena, "(ite %s (bvneg %s) %s)", neg, step_s, step_s);
+                    const char *smag = vir_fmt(arena, "(ite (= %s %s) %s %s)", mag, zero, one, mag);
+                    const char *sm1 = vir_fmt(arena, "(ite (bvugt %s %s) (bvsub %s %s) %s)", smag, one, smag, one, one);
+                    const char *span = vir_fmt(arena, "(bvsub %s %s)", hi, lo);
+                    const char *rem_cnt = vir_fmt(arena, "(ite (= %s %s) %s (bvadd %s (bvudiv (bvsub %s %s) %s)))",
+                                                  lo, hi, zero, one, span, one, smag);
+                    const char *kept_mid = vir_fmt(arena, "(bvsub %s %s)", span, rem_cnt);
+                    const char *koff = vir_fmt(arena, "(bvsub _vk %s)", lo);
+                    const char *pos_idx = vir_fmt(arena, "(bvadd %s (bvadd (bvmul (bvudiv %s %s) %s) (bvadd (bvurem %s %s) %s)))",
+                                                  lo, koff, sm1, smag, koff, sm1, one);
+                    const char *rem0 = vir_fmt(arena, "(bvurem (bvsub (bvsub %s %s) %s) %s)", hi, one, lo, smag);
+                    const char *km = vir_fmt(arena, "(bvsub %s %s)", koff, rem0);
+                    const char *neg_idx = vir_fmt(arena, "(ite (bvult %s %s) (bvadd %s %s) (bvadd (bvadd (bvadd %s %s) %s) (bvadd (bvmul (bvudiv %s %s) %s) (bvurem %s %s))))",
+                                                  koff, rem0, lo, koff, lo, rem0, one, km, sm1, smag, km, sm1);
+                    const char *s_idx = vir_fmt(arena, "(ite %s %s %s)", neg, neg_idx, pos_idx);
+                    const char *mid_hi = vir_fmt(arena, "(bvadd %s %s)", lo, kept_mid);
+                    const char *strided_val = vir_fmt(arena, "(ite (bvult _vk %s) (select %s _vk) (ite (bvult _vk %s) (select %s %s) (select %s (bvadd %s (bvsub _vk %s)))))",
+                                                      lo, vv.sym, mid_hi, vv.sym, s_idx, vv.sym, hi, mid_hi);
+                    const char *contig_val = vir_fmt(arena, "(ite (bvult _vk %s) (select %s _vk) (select %s (bvadd %s (bvsub _vk %s))))",
+                                                     lo, vv.sym, vv.sym, hi, lo);
+                    const char *body_v = strcmp(has_step, "false") == 0 ? contig_val
+                        : vir_fmt(arena, "(ite %s %s %s)", has_step, strided_val, contig_val);
+                    strarr_push(&decls, vir_fmt(arena,
+                        "(assert (forall ((_vk (_ BitVec 64))) (=> (and %s (bvult _vk %s)) (= (select %s _vk) %s))))",
+                        eff_pc, new_len_expr, na, body_v));
+                } else {
+                    const char *lo_plus_add = vir_fmt(arena, "(bvadd %s %s)", lo, added);
+                    const char *mid_v = ins_v ? ins_v
+                        : (src_arr ? vir_fmt(arena, "(select %s (bvadd %s (bvsub _vk %s)))", src_arr, src_base, lo)
+                                   : vir_fmt(arena, "(select %s _vk)", vv.sym));
+                    const char *suf_v = vir_fmt(arena, "(select %s (bvadd %s (bvsub _vk %s)))", vv.sym, hi, lo_plus_add);
+                    strarr_push(&decls, vir_fmt(arena,
+                        "(assert (forall ((_vk (_ BitVec 64))) (=> (and %s (bvult _vk %s)) (= (select %s _vk) "
+                        "(ite (bvult _vk %s) (select %s _vk) (ite (bvult _vk %s) %s %s))))))",
+                        eff_pc, new_len_expr, na, lo, vv.sym, lo_plus_add, mid_v, suf_v));
+                }
+                if (fallible)
+                    strarr_push(&decls, vir_fmt(arena, "(assert (=> (and %s (not %s)) (= %s %s)))", pc, ok_sym, na, vv.sym));
+                uses_arrays = 1;
+                vals[vl].sym = na; vals[vl].slice_len = nl; vals[vl].vec_cap = nc;
+                if (fallible) {
+                    const char *tag = vir_fmt(arena, "_s%u", seq++);
+                    strarr_push(&decls, vir_fmt(arena, "(define-fun %s () (_ BitVec 64) (ite %s (_ bv1 64) (_ bv0 64)))",
+                                                tag, ok_sym));
+                    vals[in->dst_local] = (VirVal){ .sym = tag, .width = 64, .is_signed = 1, .is_option = 1,
+                                                    .res_ok = new_len_expr, .ok_w = 64, .ok_sgn = 1, .valid = 1 };
+                }
                 break;
             }
 
@@ -946,7 +1533,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 strarr_push(&decls, vir_fmt(arena, "(declare-const %s %s)", vs, vir_arr_sort_str(arena, ew, eb)));
                 vals[in->dst_local] = (VirVal){ .sym = vs, .width = ew, .is_signed = es, .is_bool = eb,
                                                 .is_slice = 1, .is_vec = 1, .slice_len = "(_ bv0 64)",
-                                                .slice_base = "(_ bv0 64)", .vec_cap = "(_ bv0 64)", .valid = 1 };
+                                                .slice_base = "(_ bv0 64)", .vec_cap = "(_ bv0 64)",
+                                                .slice_src_local = MIR_NO_LOCAL, .valid = 1 };
                 break;
             }
 
@@ -1271,13 +1859,29 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             }
 
             case MIR_OP_ENUM_CONSTRUCT: {
-                if (in->dst_local >= lc || in->variant_index > 1 || in->arg_count != 1) goto unsupp;
+                if (in->dst_local >= lc || in->variant_index > 1) goto unsupp;
                 const MirType *dt = fn->locals[in->dst_local].type;
-                if (!dt || dt->kind != MIR_TY_RESULT) goto unsupp;
+                if (dt && dt->kind == MIR_TY_OPTION) {
+                    const char *tag_s = (mode == VIR_ARITH_MATH_INT)
+                        ? (in->variant_index == 1 ? "1" : "0")
+                        : (in->variant_index == 1 ? "(_ bv1 64)" : "(_ bv0 64)");
+                    VirVal ov = { .sym = tag_s, .width = 64, .is_signed = 1, .is_option = 1, .valid = 1 };
+                    if (in->variant_index == 1) {
+                        if (in->arg_count != 1 || in->args[0].path.proj_count > 0 ||
+                            in->args[0].path.root_local >= lc || !vals[in->args[0].path.root_local].valid) goto unsupp;
+                        VirVal pv = vals[in->args[0].path.root_local];
+                        VirVal *pvc = arena_alloc(arena, sizeof(VirVal)); *pvc = pv;
+                        ov.res_ok = pv.sym; ov.ok_w = pv.width; ov.ok_sgn = pv.is_signed; ov.ok_bool = pv.is_bool;
+                        ov.ok_val = pvc;
+                    } else if (in->arg_count != 0) goto unsupp;
+                    vals[in->dst_local] = ov;
+                    break;
+                }
+                if (in->arg_count != 1 || !dt || dt->kind != MIR_TY_RESULT) goto unsupp;
                 if (in->args[0].path.proj_count > 0 || in->args[0].path.root_local >= lc ||
                     !vals[in->args[0].path.root_local].valid) goto unsupp;
                 VirVal pv = vals[in->args[0].path.root_local];
-                if (pv.is_result) goto unsupp;
+                if (pv.is_result || pv.is_option) goto unsupp;
                 const char *tag_s = (mode == VIR_ARITH_MATH_INT)
                     ? (in->variant_index == 1 ? "1" : "0")
                     : (in->variant_index == 1 ? "(_ bv1 64)" : "(_ bv0 64)");
@@ -1298,7 +1902,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
                     in->src_path.root_local >= lc) goto unsupp;
                 VirVal sv = vals[in->src_path.root_local];
-                if (!sv.valid || !sv.is_result) goto unsupp;
+                if (!sv.valid || (!sv.is_result && !sv.is_option)) goto unsupp;
                 vals[in->dst_local] = (VirVal){ .sym = sv.sym, .width = 64, .is_signed = 1, .valid = 1 };
                 break;
             }
@@ -1306,15 +1910,15 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
                     in->src_path.root_local >= lc || in->variant_index > 1) goto unsupp;
                 VirVal sv = vals[in->src_path.root_local];
-                if (!sv.valid || !sv.is_result) goto unsupp;
+                if (!sv.valid || (!sv.is_result && !sv.is_option)) goto unsupp;
                 if (in->variant_index == 1 && sv.ok_val)
                     vals[in->dst_local] = *sv.ok_val;
                 else if (in->variant_index == 1 && sv.res_ok)
                     vals[in->dst_local] = (VirVal){ .sym = sv.res_ok, .width = sv.ok_w,
                                                     .is_signed = sv.ok_sgn, .is_bool = sv.ok_bool, .valid = 1 };
-                else if (in->variant_index == 0 && sv.err_val)
+                else if (in->variant_index == 0 && sv.is_result && sv.err_val)
                     vals[in->dst_local] = *sv.err_val;
-                else if (in->variant_index == 0 && sv.res_err)
+                else if (in->variant_index == 0 && sv.is_result && sv.res_err)
                     vals[in->dst_local] = (VirVal){ .sym = sv.res_err, .width = sv.err_w,
                                                     .is_signed = sv.err_sgn, .is_bool = sv.err_bool, .valid = 1 };
                 else goto unsupp;

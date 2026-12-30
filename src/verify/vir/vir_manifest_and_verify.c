@@ -101,11 +101,15 @@ static int vir_has_bv_int_conv(const char *s) {
                  strstr(s, "int2bv") || strstr(s, "bv2nat"));
 }
 
+static int vir_has_quantifier(const char *s) {
+    return s && (strstr(s, "(forall ") || strstr(s, "(exists "));
+}
+
 static const char *vir_select_logic_lim(const VirFunc *vf, uint32_t dlim, const char *extra_pred) {
     uint32_t n = dlim <= vf->decl_count ? dlim : vf->decl_count;
-    if (vir_has_bv_int_conv(extra_pred)) return "ALL";
+    if (vir_has_bv_int_conv(extra_pred) || vir_has_quantifier(extra_pred)) return "ALL";
     for (uint32_t i = 0; i < n; ++i)
-        if (vir_has_bv_int_conv(vf->decls[i])) return "ALL";
+        if (vir_has_bv_int_conv(vf->decls[i]) || vir_has_quantifier(vf->decls[i])) return "ALL";
     if (vf->mode != VIR_ARITH_MATH_INT)
         return vf->uses_arrays ? "QF_ABV" : "QF_BV";
     if (extra_pred && (strstr(extra_pred, "(* ") || strstr(extra_pred, "(div ") || strstr(extra_pred, "(mod ")))

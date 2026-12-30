@@ -448,6 +448,42 @@ def main():
             assert rb.returncode != 0 and needle in rb.stderr, (tag, rb.returncode, rb.stderr)
         print("  [ok] wky malformed manifest rejection")
 
+        # 15. Default --lean-fallback=auto + --lean-model-cache + override + .proof.lean stamp invalidation
+        r = run_cmd([wky, "build", "--dry-run", str(sample)], cwd=td)
+        assert r.returncode == 0, r
+        assert "--lean-fallback=auto" in r.stdout and "--lean-model-cache" in r.stdout, r.stdout
+        r = run_cmd([wky, "build", "--dry-run", "--lean-fallback=off", str(sample)], cwd=td)
+        assert r.returncode == 0 and "--lean-fallback=off" in r.stdout, r.stdout
+        r = run_cmd([wky, "build", "--dry-run", "--lean-fallback", "require", str(sample)], cwd=td)
+        assert r.returncode == 0 and "--lean-fallback=require" in r.stdout, r.stdout
+        r = run_cmd([wky, "build", "--dry-run", "--draft", str(sample)], cwd=td)
+        assert r.returncode == 0 and "--lean-fallback=off" in r.stdout, r.stdout
+        assert run_cmd([wky, "build", "--lean-fallback=bogus", str(sample)], cwd=td).returncode == 2
+        if shutil.which("lean"):
+            lfdir = td / "lf_proj"
+            lfdir.mkdir()
+            lfsrc = lfdir / "nested.wky"
+            lfsrc.write_text(
+                "pub fn i32 mc91_w(i32 n) requires n >= 0 && n <= 1000 ensures return >= 0 && return <= 1000 {\n"
+                "    if (n > 100) { return n - 10; }\n"
+                "    return mc91_w(mc91_w(n + 11));\n"
+                "}\n"
+                "pub fn i32 main() { if (mc91_w(99) == 91) { return 0; } return 1; }\n"
+            )
+            # Without proof file, wky check must fail closed and emit model + stub under .wky-cache/lean_models!
+            r_miss = run_cmd([wky, "check", str(lfsrc)], cwd=lfdir)
+            assert r_miss.returncode != 0 and "routed to Lean 4" in r_miss.stderr, r_miss.stderr
+            assert (lfdir / ".wky-cache" / "lean_models").is_dir()
+            # Trivial `: True` proof must be rejected!
+            proof_p = lfdir / "nested.proof.lean"
+            proof_p.write_text("theorem mc91_w_terminates : True := by trivial\n")
+            r_triv = run_cmd([wky, "check", str(lfsrc)], cwd=lfdir)
+            assert r_triv.returncode != 0 and "trivial" in r_triv.stderr, r_triv.stderr
+            # wky clear removes .wky-cache/lean_models too!
+            assert run_cmd([wky, "clear"], cwd=lfdir).returncode == 0
+            assert not (lfdir / ".wky-cache").exists()
+        print("  [ok] wky --lean-fallback defaults, overrides, fail-closed routing, and lean_models cache clear")
+
     print("All wky CLI tests passed.")
 
 

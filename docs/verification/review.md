@@ -86,6 +86,11 @@ For a generic function, check which concrete instances were examined
 and look for `incomplete_generic_coverage`. Verifying one combination
 of types and constants doesn't cover arbitrary future callers.
 
+A successful command can still report a property as `unresolved`.
+The [reserved vector example](../library/collections.md#do-we-still-need-the-check-before-a-pop)
+shows why the distinction matters when you need a guarantee about
+allocation failure.
+
 ## What did the callees prove?
 
 Run `wky verify increment.wky` again without `--contracts`. This time

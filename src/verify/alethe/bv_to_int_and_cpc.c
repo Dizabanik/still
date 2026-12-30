@@ -1101,14 +1101,21 @@ WkyAletheStatus wky_cvc5_cpc_prove_and_check_raw(const char *smt_source,
     char tlimit_arg[32];
     snprintf(tlimit_arg, sizeof(tlimit_arg), "--tlimit=%u", tlimit_ms);
 
+    int has_quant = (strstr(smt_source, "(forall ") != NULL || strstr(smt_source, "(exists ") != NULL);
     char *out = NULL;
     int rc = -1;
     int timed_out = 0;
-    char *argv[] = {
+    char *argv_qf[] = {
         "cvc5", tlimit_arg, "--produce-proofs", "--dump-proofs",
         "--proof-format-mode=cpc", "--proof-granularity=dsl-rewrite",
         "--proof-print-reference", prob_path, NULL
     };
+    char *argv_q[] = {
+        "cvc5", tlimit_arg, "--full-saturate-quant", "--produce-proofs", "--dump-proofs",
+        "--proof-format-mode=cpc", "--proof-granularity=dsl-rewrite",
+        "--proof-print-reference", prob_path, NULL
+    };
+    char **argv = has_quant ? argv_q : argv_qf;
     unsigned hard_ms = (tlimit_ms <= UINT_MAX - 2000u) ? (tlimit_ms + 2000u) : tlimit_ms;
     int ran = run_cmd_capture_dyn_timeout(argv, hard_ms, &out, &rc, &timed_out);
     if (!ran || !out) {

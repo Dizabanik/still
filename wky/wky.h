@@ -66,6 +66,8 @@ typedef struct {
     const char *manifest_override;
     const char *out_path;
     const char *vc_cache_dir;
+    const char *lean_fallback;     /* auto | off | require (default: auto) */
+    const char *lean_model_cache;
     const char *release_policy;
     const char *release_manifest;
     const char *genesis_file;

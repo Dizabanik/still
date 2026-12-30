@@ -39,6 +39,10 @@ in each arm.
 With just one eligible input Still can often infer the origin.
 Writing it down is still useful in a public interface.
 
+What if we want to let the caller edit the result? A
+[writable view](mutable-views.md) keeps the same connection to its
+source, and also gives the caller exclusive access.
+
 ## What if the function returns nothing?
 
 A lexer might append tokens to a vector we've already allocated.

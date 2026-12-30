@@ -31,6 +31,10 @@ Joining can wait, so the parent needs `blocking` as well as `sync`.
 The print adds `stdout`. [Effect bounds](../language/effects.md) apply
 to the whole function.
 
+Each statement directly inside `parallel` must be a call. Writing
+`left = compute();` there is an error. Give a worker a writable
+output as `fill` does here, or make the assignment inside the worker.
+
 Now let the second worker write to `left` as well.
 
 <!-- reject: concurrency -->

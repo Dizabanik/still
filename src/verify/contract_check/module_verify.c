@@ -244,6 +244,23 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
                               fn->ensures_ok_expr || fn->ensures_err_expr ||
                               fn->assurance.is_no_abort));
         if (!should_verify) continue;
+        if (in_rec && mod->lean_fallback_mode != WKY_LEAN_FALLBACK_OFF &&
+            mir_func_has_nested_recursion(fn, &cg, fi)) {
+            WkyContractDiag ldiag = {0};
+            WkyContractStatus lst = wky_try_lean_nested_rec_fallback(
+                arena, mod, fn, "nested recursion in executable function body",
+                "terminates", &ldiag, err_buf, err_cap);
+            if (lst != WKY_CONTRACT_OK) {
+                record_func_contract_failure(fn, diag_out);
+                if (diag_out) *diag_out = ldiag;
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                stats.elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                                   (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+                if (stats_out) *stats_out = stats;
+                return lst;
+            }
+            fn->lean_term_proved = 1;
+        }
         if (mod->explain_facts && fn->requires_expr && fn->requires_expr[0]) {
             fprintf(stdout, "[fact] %s:%u: %s (source: entry @requires)\n",
                     fn->name, fn->line, fn->requires_expr);

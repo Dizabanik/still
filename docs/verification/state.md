@@ -51,6 +51,48 @@ The `errdefer` restores the old field on that exit. Without the restore,
 the checker can reach an error return with a different value in the
 caller's record.
 
+## What does the caller learn from `try`?
+
+A batch has room for 100 entries. On success `reserve` returns the
+number of occupied slots including the new entry. A caller wants
+the next one-based identifier. Is it safe to add one more?
+
+```wky
+fn result<u32, i32> reserve(u32 used)
+    ensures_ok return == used + 1 && used < 100
+    ensures_err return == 7
+{
+    if (used >= 100) { return err(7); }
+    return ok(used + 1);
+}
+
+pub fn result<u32, i32> next_id(u32 used)
+    ensures_ok return == used + 2
+    ensures_err return == 7
+{
+    u32 count = try(reserve(used));
+    return ok(count + 1);
+}
+```
+
+Save this in `batch.wky` and run `wky check batch.wky`. In each
+clause `return` names the payload of that outcome. If `reserve`
+fails, `try` sends the error straight back, so `next_id` can promise
+the same error code. If we reach the addition, we know both
+`count == used + 1` and `used < 100`.
+
+Remove just `&& used < 100`. The guard inside `reserve` still runs.
+But the caller can no longer rule out `count == 4294967295` using
+the contract. The addition fails verification.
+
+The same facts follow the corresponding arms of `match`, a failure
+handled with [`else (e)`](../language/propagation.md#when-the-call-site-matters)
+and a result returned directly. After two paths join, a success
+fact still needs evidence of success. For a record payload you can
+name `return.hi`, for a slice `return.len` and for a fixed array
+`return[0]`. A clause can also describe the state of a mutable
+argument on just one of the two exits.
+
 ## Make the two outcomes explicit
 
 If you can validate a change before making it, you often don't need

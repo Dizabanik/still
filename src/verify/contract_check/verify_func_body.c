@@ -4159,17 +4159,21 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
                 /* 2. Check well-founded termination on direct & mutual recursion SCCs (supports lexicographic tuples)! */
                 int recursion_ok = 1;
-                if (is_rec_edge &&
+                if (is_rec_edge && !(fn->lean_term_proved && callee && callee->lean_term_proved) &&
                     (check_total || check_no_abort || fn->ensures_expr ||
                      fn->decreases_expr || (callee && callee->decreases_expr))) {
                     if (!fn->decreases_expr || fn_dec_tuple.count == 0 ||
                         !callee || !callee->decreases_expr) {
                         recursion_ok = 0;
+                        const char *rec_hint = (mod->lean_fallback_mode == WKY_LEAN_FALLBACK_OFF &&
+                                                mir_func_has_nested_recursion(fn, cg, (uint32_t)fn_idx))
+                            ? "nested recursion detected; pass `--lean-fallback=auto` to emit a Lean 4 model and verify termination via Lean proof"
+                            : "add `@decreases(...)` with a non-negative integer measure (or tuple) that strictly decreases on every recursive call";
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "termination", "decreases",
                                    fmt_arena(arena,
                                              "recursive call to '%s' requires @decreases(...) termination measure on all functions in the recursion cycle (fail-closed)",
                                              callee ? callee->name : "?"),
-                                   "add `@decreases(...)` with a non-negative integer measure (or tuple) that strictly decreases on every recursive call");
+                                   rec_hint);
                     } else if (!args_ok) {
                         recursion_ok = 0;
                         PUSH_OB_EX(pc_sym, "false", in->line, in->col, "termination", callee->decreases_expr,

@@ -74,6 +74,7 @@ static int still_flag_takes_value(const char *f) {
         "--emit-deps", "--emit-interface", "--emit-mir-ir", "--emit-mir-obj",
         "--simd-target", "--max-stack-bytes", "--asm-gate-obj",
         "--spec-bind", "--emit-c-shells", "--emit-lean-challenge",
+        "--emit-lean-model", "--verify-lean-model", "--lean-model-cache", "--lean-fallback",
         "--interp-func", "--interp-args",
         "--check-alethe", "--alethe-problem",
         "--check-cpc", "--cpc-problem", "--cpc-sig",
@@ -129,7 +130,7 @@ void wky_print_usage(const char *prog, const char *topic) {
             "Usage: %s clear [dir...] [options]\n\n"
             "Removes:\n"
             "  .wky-build/                  staged bundles, depfiles, stamps, run/test binaries\n"
-            "  .wky-cache/                  per-function VC cache shards\n"
+            "  .wky-cache/                  per-function VC cache shards & Lean model cache\n"
             "  output.o, output.bc, output.ll  stray intermediate compiler files\n"
             "  *.wvc shards                 in --vc-cache-dir / WKY_VC_CACHE_DIR (if set)\n\n"
             "Options:\n"
@@ -176,13 +177,16 @@ void wky_print_usage(const char *prog, const char *topic) {
         "  --verify-all            Prove every non-extern fn trap-free & total (unless @partial)\n"
         "  --asm-gate              Verify emitted machine code (stack budget, traps, @secret CT)\n"
         "  --bounds-check=safe     Retain bounds checks unless mathematically proved safe\n"
+        "  --lean-fallback=auto    Auto-emit Lean 4 model & check proof on nested recursion\n"
         "  -O2                     Production optimization with widening/loop optimizations\n"
-        "  VC cache + depfile      Cached in <project>/.wky-cache/shards, artifacts in .wky-build/\n\n"
+        "  VC cache + depfile      Cached in <project>/.wky-cache/{shards,lean_models}, .wky-build/\n\n"
         "Customization & Profile Overrides:\n"
         "  --contracts             Check declared contracts only (--verify-contracts instead of --verify-all)\n"
         "  --draft                 Fast dev mode (skip body proofs & asm-gate, keep all runtime traps)\n"
         "  --strict                Enable --strict-cert (cvc5 CPC -> Ethos replay, disables cache)\n"
         "  --vir                   Also run SSA Vir strict check (--vir-check)\n"
+        "  --lean-fallback=<mode>  Nested recursion routing: auto (default), off, or require\n"
+        "  --lean-model-cache <d>  Override Lean 4 model proof cache directory\n"
         "  -O0 | -O1 | -O2 | -O3   Override optimization level\n"
         "  -g, --debug             Emit debug info (defaults to -O0 unless -O* is given)\n"
         "  --native                Optimize for host CPU (--target-cpu=native)\n"
@@ -383,6 +387,28 @@ int wky_parse_args(int argc, char **argv, WkyOpts *o) {
             o->vc_cache_dir = argv[++i];
         } else if (!strncmp(a, "--vc-cache-dir=", 15)) {
             o->vc_cache_dir = a + 15;
+        } else if (!strcmp(a, "--lean-model-cache")) {
+            REQUIRE_NEXT_ARG(a);
+            o->lean_model_cache = argv[++i];
+        } else if (!strncmp(a, "--lean-model-cache=", 19)) {
+            o->lean_model_cache = a + 19;
+        } else if (!strcmp(a, "--auto-lean")) {
+            o->lean_fallback = "auto";
+        } else if (!strcmp(a, "--lean-fallback")) {
+            REQUIRE_NEXT_ARG(a);
+            o->lean_fallback = argv[++i];
+            if (strcmp(o->lean_fallback, "auto") && strcmp(o->lean_fallback, "off") &&
+                strcmp(o->lean_fallback, "require")) {
+                fprintf(stderr, "wky: --lean-fallback expects auto, off, or require\n");
+                return 0;
+            }
+        } else if (!strncmp(a, "--lean-fallback=", 16)) {
+            o->lean_fallback = a + 16;
+            if (strcmp(o->lean_fallback, "auto") && strcmp(o->lean_fallback, "off") &&
+                strcmp(o->lean_fallback, "require")) {
+                fprintf(stderr, "wky: --lean-fallback expects auto, off, or require\n");
+                return 0;
+            }
         } else if (!strcmp(a, "--no-cache") || !strcmp(a, "--no-vc-cache")) {
             o->no_cache = 1;
         } else if (!strcmp(a, "--force") || !strcmp(a, "-B")) {

@@ -16,7 +16,7 @@ signature and before any `requires` or `ensures` clauses. For help choosing, sta
 | `@boundary` | Protect a public interface. Includes checked safety, default totality and stricter fault, allocation and effect rules. |
 | `@requires(p)`, `@ensures(q)` | Assumption at entry and obligation on return. Prefer the [clauses after the signature](../verification/intro.md). |
 | `@contract_v2` | Use exit meanings of mutable names in attribute postconditions. [Migration](../verification/state.md) |
-| `@ensures_ok(p)`, `@ensures_err(q)` | Restrict a claim to one outcome. |
+| `ensures_ok p`, `ensures_err q` (also `@ensures_ok(p)`, `@ensures_err(q)`) | [Restrict a claim to one outcome](../verification/state.md). |
 | `@strong_fault_rollback` | Restore modeled caller state on fault. |
 | `@inv(p)` | State a record invariant. |
 | `@invariant(p)`, `@decreases(n)` | Loop fact and decreasing measure. Recursive functions can supply a tuple of measures. |
@@ -25,7 +25,8 @@ signature and before any `requires` or `ensures` clauses. For help choosing, sta
 | `@verify_generic` | Ask for a symbolic proof of a [supported template](../generics/values.md). |
 | `@proof_only` | Mark a module containing proof declarations. |
 | `@lemma`, `@lemma_version("1.0.0")` | Identify a lemma and its version. `proof fn` supplies lemma status. |
-| `@induction(a)` | Prove a [lemma by cases](../verification/induction.md) on an enum argument and assume it for direct recursive children. |
+| `@induction(a)` | Prove a [lemma by induction](../verification/induction.md) on an enum or nonnegative integer parameter of a `proof fn`. |
+| `@induction(strong n)`, `@induction(a, b)` | Use [strong or lexicographic induction](../verification/induction.md#when-one-predecessor-isnt-enough) on integers. |
 | `@fuel(n)` | Bound unfolding in specifications. |
 | `@proof_shard(lean)` | Include the function in a [Lean challenge](../verification/certificates.md). |
 | `@deterministic`, `@nondeterministic` | Declare the intended result behavior for specification checks. |

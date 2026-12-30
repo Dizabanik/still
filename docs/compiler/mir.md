@@ -58,7 +58,7 @@ function indirectly. This is where the checker loses the concrete
 target, even if LLVM later recovers it. The [coverage table](../compiler-and-toolchain/coverage-matrix.md)
 describes which state the verifier must forget.
 
-The [MIR checker version](../../include/still/mir.h) is 36. It
+The [MIR checker version](../../include/still/mir.h) is 41. It
 participates in module hashes and proof cache keys. The
 [lambda tests](../../scripts/test_lambdas.py) cover capture lifetimes,
 cleanup, effects and contracts. Run them with

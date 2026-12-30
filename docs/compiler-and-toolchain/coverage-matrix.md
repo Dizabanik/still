@@ -33,13 +33,13 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_FREE` | `verified` | ownership live check (`mir_ownership`) | none |
 | `MIR_OP_DROP` | `verified` | destructor call-graph edges (`@no_abort`/`@total`) | none |
 | `MIR_OP_LOAN_READ` | `verified` | borrow/origin rules (`mir_origins`) | read-only alias |
-| `MIR_OP_LOAN_MUT` | `verified` | exclusive borrow (`mir_origins`); fail-closed on unresolved/nested/global/`@inv` borrow | havocs borrowed local/fields; tracks loan across CFG |
+| `MIR_OP_LOAN_MUT` | `verified` | exclusive borrow from writable storage | tracks loans across control flow and invalidates affected facts on writes, including through [returned views](../ownership/mutable-views.md) |
 | `MIR_OP_END_LOAN` | `verified` | none | loan released |
-| `MIR_OP_SUBVIEW` | `verified` | origin bounds (`mir_origins`) | fresh opaque view |
+| `MIR_OP_SUBVIEW` | `verified` | origin bounds (`mir_origins`) | view of the selected range when tracked |
 | `MIR_OP_ORIGIN_JOIN` | `verified` | origin monotone join (`mir_origins`) | none |
 | `MIR_OP_VEC_NEW` | `verified` | `@noalloc` (`mir_verify`) | empty vec (`len=0`, `cap=0`) |
-| `MIR_OP_VEC_PUSH` | `verified` | `@noalloc`/`@fallible_alloc` | opaque updated vec (metadata cleared) |
-| `MIR_OP_VEC_POP` | `rejected_in_verified` (under `@no_abort`) | non-empty proof required (fail-closed under `@no_abort`) | fresh opaque elem outside `@no_abort` |
+| `MIR_OP_VEC_PUSH` | `verified` | `@noalloc`/`@fallible_alloc` | tracks length and appended value on supported paths with proved capacity |
+| `MIR_OP_VEC_POP` | `verified` | prove nonempty under `@no_abort` | decrements tracked length and can recover a [pushed value](../library/collections.md#do-we-still-need-the-check-before-a-pop) |
 | `MIR_OP_VEC_RESERVE` | `verified` | forbid trapping reserve under `@no_abort`/`@strong_fault_rollback` | `bool` ok; tracks `cap` on `try_reserve` |
 | `MIR_OP_VEC_CAPACITY` | `verified` | none | tracked vec capacity or opaque `i64` |
 | `MIR_OP_LOAD` | `verified` | array index bounds on src path | loaded local/field/element |
@@ -51,21 +51,21 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_CAST` | `verified` | range fits on checked casts (fail closed on float-to-int) | exact BV cast; opaque float cast |
 | `MIR_OP_FUNC_ADDR` | `verified` | reject non-runtime-evaluable `@requires`/param `@inv` targets | points to checked entry wrapper |
 | `MIR_OP_SIZEOF` | `verified` | none | fresh opaque integer |
-| `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | `option` tag and `try_zip` pair lengths, otherwise opaque enum |
-| `MIR_OP_ENUM_TAG` | `verified` | none | presence condition for modeled `option` results, otherwise opaque |
-| `MIR_OP_ENUM_PAYLOAD` | `verified` | none | length, offset view, `i64` outcome, or pair lengths for modeled `option` results |
+| `MIR_OP_ENUM_CONSTRUCT` | `verified` | none | `option` tag and `try_zip` pair lengths, modeled `result` alternatives, otherwise opaque enum |
+| `MIR_OP_ENUM_TAG` | `verified` | none | branch condition for modeled `option` and `result` values |
+| `MIR_OP_ENUM_PAYLOAD` | `verified` | none | supported scalar and aggregate payload facts for the selected arm |
 | `MIR_OP_SLICE_LEN` | `verified` | none | length of a tracked slice, tuple-pair view, vec, or fixed array |
 | `MIR_OP_SLICE_SUB` | `verified` | endpoint bounds (including reusable `range` values; `step == 1` contiguous) under `@no_abort` | symbolic length and `QF_AUFBV` offset view for tracked read-only source |
-| `MIR_OP_SLICE_COPY` | `verified` | equal lengths under `@no_abort` (fallible `try_copy_from` trap-free); requires `@no_abort` custom destructors | modified elements become unknown; impure destructors havoc globals; `option<i64>` tracks outcome |
-| `MIR_OP_SLICE_FILL` | `verified` | none | modified elements become unknown; read-only origins tracked |
+| `MIR_OP_SLICE_COPY` | `verified` | equal lengths under `@no_abort` (fallible `try_copy_from` trap-free); requires `@no_abort` custom destructors | supported copies preserve source values and untouched elements, impure destructors invalidate global facts, `option<i64>` tracks outcome |
+| `MIR_OP_SLICE_FILL` | `verified` | none | filled value in the covered range and unchanged elements outside supported subranges |
 | `MIR_OP_SLICE_SPLIT` | `verified` | split index and UTF-8 boundary under `@no_abort` (`try_split_at` trap-free) | symbolic lengths and `QF_AUFBV` offset views |
 | `MIR_OP_SLICE_COMPARE` | `verified` | none | comparison result is an unknown boolean |
-| `MIR_OP_SLICE_QUERY` | `verified` | none | query result is unknown |
-| `MIR_OP_SLICE_SORT` | `verified` | none | modified elements become unknown |
+| `MIR_OP_SLICE_QUERY` | `verified` | none | supported `find` and `count` establish presence or absence facts |
+| `MIR_OP_SLICE_SORT` | `verified` | none | [sorted range and preserved counts](../library/sorting.md#did-we-keep-every-score) for supported slices |
 | `MIR_OP_RANGE_GUARD` | `verified` | boolean guard under `@no_abort` | no state change |
 | `MIR_OP_VEC_EDIT` | `verified` | fallible `try_*` trap-free; infallible proves bounds and cap (`drain` needs bounds only, incl. strided); requires `@no_abort` custom destructors | updates tracked `len`/`cap` (exact strided drain count), `option<i64>`, read-only element origins; impure destructors havoc globals |
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
-| `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | havoc `mut`/`out` & globals (unless `pure`), assume `@ensures` w/ `post()` & `@inv` |
+| `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | invalidate affected storage, apply postconditions including quantified facts and [outcome-specific clauses](../verification/state.md) |
 | `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |
 | `MIR_OP_BOX_LAMBDA_NEW` | `verified` | rejects allocating `box_lambda` under `@noalloc`/`@no_abort` without `@fallible_alloc` | havocs `mut`-borrowed capture origins |
 | `MIR_OP_BOX_LAMBDA_CALL` | `rejected_in_verified` | type-erased indirect closure call not statically resolved | rejected inside verified functions; havocs `mut`/`out` args and origins |

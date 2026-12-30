@@ -35,6 +35,22 @@ execution frequencies. Both commands for `quote.wky` run the proofs.
 A draft build also changes which proofs run.
 [Proof facts and lowering](../verification/modes.md#follow-facts-into-code-generation)
 
+## Which function did the object check inspect?
+
+When a `@no_abort` helper or lambda has been inlined, Still follows
+the calls back to the surviving callers. A reachable trap there or a
+stack budget violation can fail the check. A `@boundary` or `@secret`
+function still needs its own symbol. On supported targets the secret
+data check follows address calculations, including the base pointer,
+and looks for secret-dependent branches and variable-latency instructions
+such as division.
+
+For an exported function with a precondition, compare the entry
+wrapper with its private `__wky_proven_` body. LLVM attributes such
+as `willreturn`, `memory(none)` and `speculatable` may apply to an
+eligible proved body. Its wrapper may still trap on invalid input.
+Check the attributes of the function that actually gets called.
+
 ## Profile-guided optimization
 
 Static optimization can see that a branch has two successors, but it
@@ -106,6 +122,23 @@ measures cold and warm verification.
 ```sh
 python3 scripts/bench_math_fn_and_infer.py build-cmake/still
 ```
+
+## How much did the proof change?
+
+The [proof optimization benchmarks](../../bench/proof_opt/bench.wky)
+include filling a slice and copying it in reverse. From the checkout,
+with a C compiler and `rustc` available, run
+
+```sh
+python3 bench/proof_opt/run_bench.py build-cmake/still
+```
+
+The runner builds verified and draft Whisky, C and Rust at `-O3`
+for the host CPU. It warms up each binary, reports medians of seven
+runs and compares checksums. A ratio `drf/prv` above one means the
+draft program took longer. Look at the IR before attributing the
+difference to any one eliminated check. If a time rounds to zero,
+inspect what work survived optimization before interpreting the ratio.
 
 ## Compare equivalent workloads
 

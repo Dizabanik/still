@@ -60,7 +60,8 @@ failure.
 
 A `ref<T>` lets you borrow a single value with `read_ref(x)`.
 `read_view(x)` borrows a range. For a read-only parameter you can pass
-a compatible array directly. `mut` loans are exclusive. To divide a
+a compatible array directly. `mut` loans are exclusive. A function can also
+[return the loan](mutable-views.md) to its caller. To divide a
 writable range at a runtime index, use [split_at](../sequences/reference.md#writable-ranges).
 
 ## What gets dropped?

@@ -1,6 +1,8 @@
-# How long is the result of appending two lists?
+# Proofs by induction
 
 [Whisky manual](../README.md) / [Writing safe programs](../README.md#writing-safe-programs)
+
+## How long is the result of appending two lists?
 
 Appending a list of three items to one of two gives five items.
 How can we prove the same law for lists of *any* length? Unfolding
@@ -54,17 +56,81 @@ Replace `list_len(rest)` in the definition by `list_len(a)`. The
 recursive call now uses the original argument. Assuming the theorem
 there would amount to assuming what we're trying to prove.
 
-The checker expects a `proof fn`, an enum parameter named by
-`@induction` and an `ensures` clause. The recursive definitions in
-this proof must match their first enum argument, cover every constructor
-and recurse on direct recursive fields. The induction hypothesis is
-available only for those smaller values. A missing case, unsupported
+For structural induction, name the enum parameter in `@induction`.
+It can appear anywhere in the parameter list. A recursive definition
+must match the corresponding enum argument, cover every constructor
+and recur on direct recursive fields. A missing case, unsupported
 expression or unresolved solver query leaves the theorem unproved.
 
 The induction checker reasons about lengths as mathematical integers.
 A runtime function storing a length in an `i64` still needs its own
 overflow proof. Use [`math fn`](../language/math.md) for executable
 definitions within the supported fragment.
+
+## How many times can we halve a number?
+
+Each division by two discards one binary digit. Let's prove that we
+can reach zero in at most `n` divisions, starting with a nonnegative
+integer `n`. Save this as `bits.wky` and run `wky check bits.wky`.
+
+```wky
+spec fn math_int bits(math_int n) =
+    if (n == 0) { 0 } else { 1 + bits(n / 2) };
+
+@induction(n)
+proof fn void fits(math_int n)
+    requires n >= 0
+    ensures bits(n) <= n
+{}
+```
+
+For zero we need no divisions. Otherwise `n / 2` is smaller than `n`.
+Using the claim for that smaller value gives a bound of `1 + n / 2`,
+which is at most `n`. Still recognizes this form of recursion.
+
+Try dropping `requires n >= 0`. Induction starting at zero wouldn't
+tell us anything about negative numbers. For a signed integer or
+`math_int` the premise must imply nonnegativity. An unsigned parameter
+already has that property.
+
+## When one predecessor isn't enough
+
+How many ways can we climb `n` steps if we take one or two at a time?
+There is one way to finish when we're already at the top. With one
+step left there's also one way. With two or more, we can choose.
+
+```wky
+spec fn math_int ways(math_int n) =
+    if (n <= 1) { 1 } else { ways(n - 1) + ways(n - 2) };
+
+@induction(strong n)
+proof fn void can_finish(math_int n)
+    requires n >= 0
+    ensures ways(n) >= 1
+{}
+```
+
+`@induction(strong n)` makes the claim available for smaller
+nonnegative arguments satisfying its premises. Here we can use it
+for **both** `n - 1` and `n - 2`. Try changing the second call to
+`ways(n - 3)`. At `n = 2` that argument falls outside the domain.
+
+## What if two functions call one another?
+
+The checker can also follow mutually recursive specifications.
+For example, `is_even(n)` can call `is_odd(n - 1)` and vice versa,
+with opposite answers at zero. Proving `is_even(n) != is_odd(n)`
+together gives exactly the relation needed at the preceding step.
+
+## What if one argument can grow?
+
+For two nonnegative integer parameters, `@induction(a, b)` orders
+pairs lexicographically. A smaller `a` allows a fresh `b`. With `a`
+unchanged, `b` must decrease. For instance, `(2, 99)` is smaller
+than `(3, 0)`. The pair `(3, 4)` is smaller than `(3, 5)`.
+Name two distinct parameters in the attribute.
+See the [induction fixtures](../../scripts/test_contract_soundness.py)
+for mutually recursive predicates and a two-argument proof.
 
 ## Checking the evidence
 
@@ -74,7 +140,8 @@ wky check --strict append.wky
 
 In strict mode cvc5 produces CPC evidence for the constructor cases
 and Ethos checks it. Missing [proof tools](modes.md#choose-a-proof-mode)
-or a timeout fail the check. The ordinary runtime function inventory
-can be empty for this file because its declarations are erased.
+or a timeout fail the check. For `append.wky` the runtime inventory
+can be empty because its declarations are erased. Look for an error
+from the induction check itself when testing a false statement.
 
 [Loops, recursion and lemmas](loops.md) · [Checking certificates](certificates.md)

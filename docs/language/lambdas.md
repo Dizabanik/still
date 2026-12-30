@@ -131,7 +131,7 @@ body has to prove that it returns exactly what remains.
 ```wky
 pub fn i32 main() {
     auto remaining = [](u32 limit, u32 used) -> u32
-        @effects(none)
+        @effects(none) @no_abort
         requires used <= limit
         ensures result + used == limit
     { return limit - used; };

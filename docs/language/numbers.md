@@ -43,6 +43,11 @@ pub fn i32 main() {
 }
 ```
 
+These declarations can also appear at module scope. During global
+initialization Still can use the value just assigned to `first` to
+check `first + 3`. A later write to a mutable global changes what
+subsequent code may assume about it.
+
 `auto` asks for inference once. You can assign another value of the
 same type later. Initializers on one line run left to right. `const`
 prevents reassignment and changes to inline fields and elements.
@@ -71,7 +76,9 @@ Use `//` for line comments.
 ## Overflow and conversion
 
 Integer division and remainder check zero divisors and the signed
-minimum divided by minus one. Shift counts must fit the width. Signed
+minimum divided by minus one. A shift count must be nonnegative and
+strictly less than the width of the left operand. Still rejects an
+invalid constant shift at compile time. Signed
 and unsigned comparisons compare numeric values, so a negative integer
 is smaller than an unsigned one.
 

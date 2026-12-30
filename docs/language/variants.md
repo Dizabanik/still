@@ -49,8 +49,9 @@ can catch this without compiling the clients.
 ## Generic enums
 
 A single declaration can describe a choice between two types.
-Give the type arguments when constructing the value and when
-qualifying a pattern.
+Give the type arguments when constructing the value. In a pattern,
+the selector already tells us the arguments, so we can use the base
+enum name.
 
 <!-- run: 42 -->
 ```wky
@@ -59,13 +60,17 @@ enum Either<A, B> { Left(A), Right(B) }
 pub fn i32 main() {
     Either<i64, bool> e = Either<i64, bool>.Left(42);
     i64 n = match e {
-        Either<i64, bool>.Left(x) => x,
-        Either<i64, bool>.Right(flag) => 0,
+        Either.Left(x) => x,
+        Either.Right(flag) => 0,
     };
     println("{n}");
     return 0;
 }
 ```
+
+Here `x` is an `i64` and `flag` is a `bool`. Spelling out the full
+`Either<i64, bool>.Left(x)` also works. A variant of a different enum
+with the same name would be rejected.
 
 An enum can also refer to itself. For a list, each nonempty node
 owns storage for the rest. The type of the tail is `owner<List<T>>`,

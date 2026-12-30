@@ -62,6 +62,15 @@ build also has dedicated suites for the CLI, proofs and lambdas.
 ctest --test-dir build-cmake --output-on-failure -R '^(wky-cli|math-fn-and-infer|lambdas)$'
 ```
 
+To check the [Lean model](../verification/lean-model.md), put `lean`
+on your path and run the following suite. It compares selected model
+evaluations with native programs and checks that invalid loans are
+rejected.
+
+```sh
+ctest --test-dir build-cmake --output-on-failure -R '^lean-model$'
+```
+
 To exercise the compiler's error and effect checks directly, use
 `ctest --test-dir build-cmake -R '^errors-and-effects$' --output-on-failure`
 in a test-enabled build. The [suite](../../scripts/test_errors_and_effects.py)

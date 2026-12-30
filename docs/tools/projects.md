@@ -57,14 +57,18 @@ To create a linked pair in sibling directories, run
 
 ```sh
 wky init --spec rate-spec
-wky init --impl rate
-wky check rate
+wky init --impl rate-impl
+wky check rate-impl
 ```
 
-The implementation directory is `rate`. Its package name is
-`rate-impl`, and its manifest points to `../rate-spec/wky.toml`.
-Use the base name for `--impl` because the scaffold appends `-spec`
-to the directory name when constructing that path.
+The two directories are siblings. Open `rate-impl/wky.toml` and
+look for `spec = "../rate-spec/wky.toml"`. If you prefer a shorter
+directory name, `wky init --impl rate` creates `rate/` with the same
+package name (`rate-impl`) and the same link to the specification.
+
+If `wky check` reports a malformed manifest, start with the line it
+names. A missing closing quote on `entry` stops the build before
+Still reads any Whisky source.
 
 For a separate spec, name its package with a `-spec` suffix. Name the
 implementation with `-impl` and set

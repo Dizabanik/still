@@ -135,6 +135,12 @@ records which properties were proved for each function and which
 external implementations were trusted. [Strict certificate mode](docs/verification/modes.md)
 requires independent checking of applicable solver proofs.
 
+You can also [extract a Lean 4 model](docs/verification/lean-model.md)
+of a Whisky implementation. For example, a function can lend a caller
+a writable field of a price level. In Lean you can prove that writing
+through that reference changes the quantity and preserves the price,
+for every possible input.
+
 This repository includes [Lean 4 soundness proofs](lean/WhiskyVir) for
 selected parts of the [Vir verification model](docs/compiler/vir.md).
 The compiler's lowering, LLVM, the linker and runtime libraries including

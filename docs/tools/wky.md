@@ -142,6 +142,8 @@ outside the build directory remains in place.
 `wky` passes additional compiler options through. For example,
 `wky build --emit-ir replay.ll` requests LLVM IR. To run the compiler
 with exactly your own arguments, use `wky still --help` or follow the
-[Still CLI tutorial and reference](commands.md). Choose a particular
-compiler with `--still path/to/still` or the `WKY_STILL` environment
-variable.
+[Still CLI tutorial and reference](commands.md). Use this form for
+[Lean model extraction](../verification/lean-model.md), for example
+`wky still --check --emit-lean-model Level.lean level.wky`.
+Choose a particular compiler with `--still path/to/still` or the
+`WKY_STILL` environment variable.

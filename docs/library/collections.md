@@ -53,6 +53,32 @@ through `get` and `view`, even if the buffer is accessed through an alias.
 
 [Sorting and comparators](sorting.md) · [Maps and sets](maps.md) · [Bulk edits](../sequences/edits.md)
 
+## Do we still need the check before a pop?
+
+Here we use the built-in `vec_pop`, which requires a live element.
+The library method `v.pop()` above handles an empty vector for us.
+
+```wky
+pub fn i32 last_or(i32 price, i32 fallback)
+    ensures result == price || result == fallback
+{
+    vec<i32> v = vec_new();
+    if (!vec_try_reserve(v, 1)) { return fallback; }
+    vec_push(v, price);
+    return vec_pop(v);
+}
+```
+
+Run `wky verify prices.wky`. If the reservation fails, we return
+immediately. Otherwise the empty vector has room for one element.
+The push establishes both the length and the value we'll pop.
+Remove the push and the pop becomes unsafe.
+
+Read the inventory by property. In this example Still can report
+`contracts=verified` for the returned value while allocation and
+trap freedom remain unresolved. See [reading the inventory](../verification/review.md#read-the-inventory)
+before relying on the result.
+
 ## Containers with an explicit allocator
 
 Choose the source modules in [`lib/collections`](../../lib/collections)
