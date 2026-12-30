@@ -356,6 +356,131 @@ typedef struct {
     const char *len_expr;
 } InferVal;
 
+static int infer_is_neg_pair(const char *a, const char *b, const char **pos_out) {
+    if (!a || !b) return 0;
+    size_t la = strlen(a), lb = strlen(b);
+    if (la == lb + 3u && a[0] == '!' && a[1] == '(' && a[la - 1] == ')' && !strncmp(a + 2, b, lb)) {
+        if (pos_out) *pos_out = b;
+        return 1;
+    }
+    if (lb == la + 3u && b[0] == '!' && b[1] == '(' && b[lb - 1] == ')' && !strncmp(b + 2, a, la)) {
+        if (pos_out) *pos_out = a;
+        return 1;
+    }
+    return 0;
+}
+
+static int infer_split_complement_pc(Arena *arena, const char *a, const char *b,
+                                     const char **prefix_out,
+                                     const char **a_cond_out,
+                                     const char **b_cond_out) {
+    const char *pos = NULL;
+    if (infer_is_neg_pair(a, b, &pos)) {
+        if (prefix_out) *prefix_out = "true";
+        if (a_cond_out) *a_cond_out = a;
+        if (b_cond_out) *b_cond_out = b;
+        return 1;
+    }
+    if (!a || !b) return 0;
+    size_t la = strlen(a), lb = strlen(b);
+    if (la < 9u || lb < 9u || a[0] != '(' || b[0] != '(' || a[la - 1] != ')' || b[lb - 1] != ')')
+        return 0;
+    /* Find the top-level `) && (` split by tracking parenthesis depth. */
+    size_t sa = 0, sb = 0;
+    int depth = 0;
+    for (size_t i = 0; i + 6u <= la; ++i) {
+        if (a[i] == '(') depth++;
+        else if (a[i] == ')') {
+            depth--;
+            if (depth == 0 && !strncmp(a + i, ") && (", 6)) { sa = i; break; }
+        }
+    }
+    depth = 0;
+    for (size_t i = 0; i + 6u <= lb; ++i) {
+        if (b[i] == '(') depth++;
+        else if (b[i] == ')') {
+            depth--;
+            if (depth == 0 && !strncmp(b + i, ") && (", 6)) { sb = i; break; }
+        }
+    }
+    if (!sa || !sb || sa != sb || strncmp(a + 1, b + 1, sa - 1) != 0) return 0;
+    size_t pa = sa - 1;
+    size_t lca = la - 1 - (sa + 6u);
+    size_t lcb = lb - 1 - (sb + 6u);
+    char *bp = arena_alloc(arena, pa + 1u);
+    char *ba = arena_alloc(arena, lca + 1u);
+    char *bb = arena_alloc(arena, lcb + 1u);
+    memcpy(bp, a + 1, pa); bp[pa] = '\0';
+    memcpy(ba, a + sa + 6u, lca); ba[lca] = '\0';
+    memcpy(bb, b + sb + 6u, lcb); bb[lcb] = '\0';
+    if (!infer_is_neg_pair(ba, bb, &pos)) return 0;
+    (void)pos;
+    if (prefix_out) *prefix_out = bp;
+    if (a_cond_out) *a_cond_out = ba;
+    if (b_cond_out) *b_cond_out = bb;
+    return 1;
+}
+
+static void infer_join_edge(Arena *arena, uint32_t lc,
+                            unsigned char *bb_reached, InferVal **bb_env, const char **bb_pc,
+                            uint32_t target, const InferVal *env, const char *pc) {
+    if (!bb_reached[target]) {
+        InferVal *cp = arena_alloc(arena, sizeof(*cp) * lc);
+        memcpy(cp, env, sizeof(*cp) * lc);
+        bb_env[target] = cp;
+        bb_pc[target] = pc;
+        bb_reached[target] = 1;
+        return;
+    }
+    const char *old_pc = bb_pc[target] ? bb_pc[target] : "true";
+    const char *new_pc = pc ? pc : "true";
+    const char *pfx = NULL, *ac = NULL, *bc = NULL;
+    int is_comp = infer_split_complement_pc(arena, old_pc, new_pc, &pfx, &ac, &bc);
+
+    InferVal *je = bb_env[target];
+    for (uint32_t li = 0; li < lc; ++li) {
+        if (je[li].valid && env[li].valid && je[li].expr && env[li].expr &&
+            !strcmp(je[li].expr, env[li].expr)) continue;
+        if (je[li].is_slice_len && env[li].is_slice_len && je[li].len_expr && env[li].len_expr &&
+            !strcmp(je[li].len_expr, env[li].len_expr)) continue;
+        if (is_comp && je[li].valid && env[li].valid && je[li].is_bool && env[li].is_bool &&
+            je[li].expr && env[li].expr &&
+            strlen(je[li].expr) + strlen(env[li].expr) + strlen(ac) + strlen(bc) < 1024u) {
+            if (!strcmp(je[li].expr, "true")) {
+                je[li] = (InferVal){ .expr = ifmt(arena, "(%s) || (%s)", ac, env[li].expr),
+                                     .valid = 1, .is_bool = 1 };
+                continue;
+            }
+            if (!strcmp(env[li].expr, "true")) {
+                je[li] = (InferVal){ .expr = ifmt(arena, "(%s) || (%s)", bc, je[li].expr),
+                                     .valid = 1, .is_bool = 1 };
+                continue;
+            }
+            if (!strcmp(je[li].expr, "false")) {
+                je[li] = (InferVal){ .expr = ifmt(arena, "(%s) && (%s)", bc, env[li].expr),
+                                     .valid = 1, .is_bool = 1 };
+                continue;
+            }
+            if (!strcmp(env[li].expr, "false")) {
+                je[li] = (InferVal){ .expr = ifmt(arena, "(%s) && (%s)", ac, je[li].expr),
+                                     .valid = 1, .is_bool = 1 };
+                continue;
+            }
+        }
+        je[li] = (InferVal){0};
+    }
+    if (is_comp) {
+        bb_pc[target] = pfx;
+    } else if (!strcmp(old_pc, new_pc)) {
+        bb_pc[target] = old_pc;
+    } else if (!is_true_expr(old_pc) && !is_true_expr(new_pc) &&
+               strlen(old_pc) + strlen(new_pc) < 1024u) {
+        bb_pc[target] = ifmt(arena, "(%s) || (%s)", old_pc, new_pc);
+    } else {
+        bb_pc[target] = "true";
+    }
+}
+
 static int expr_only_uses_params(const MirFunc *fn, const char *expr) {
     if (!expr || !expr[0]) return 0;
     size_t len = strlen(expr);
@@ -765,56 +890,17 @@ static void infer_dag_summary(Arena *arena, const MirModule *mod, const MirFunc 
 
         const MirTerm *t = &blk->term;
         if (t->kind == MIR_TERM_BR && t->target < nb) {
-            if (!bb_reached[t->target]) {
-                bb_env[t->target] = env;
-                bb_pc[t->target] = pc;
-                bb_reached[t->target] = 1;
-            } else {
-                /* Join: keep only entries that match identically on both edges. */
-                InferVal *je = bb_env[t->target];
-                for (uint32_t li = 0; li < lc; ++li) {
-                    if (je[li].valid && env[li].valid && je[li].expr && env[li].expr &&
-                        !strcmp(je[li].expr, env[li].expr)) continue;
-                    if (je[li].is_slice_len && env[li].is_slice_len && je[li].len_expr && env[li].len_expr &&
-                        !strcmp(je[li].len_expr, env[li].len_expr)) continue;
-                    je[li] = (InferVal){0};
-                }
-                bb_pc[t->target] = "true";
-            }
+            infer_join_edge(arena, lc, bb_reached, bb_env, bb_pc, t->target, env, pc);
         } else if (t->kind == MIR_TERM_COND_BR) {
             const char *ce = (t->cond_local < lc && env[t->cond_local].valid && env[t->cond_local].is_bool)
                                  ? env[t->cond_local].expr : NULL;
             if (t->target < nb) {
                 const char *tpc = ce ? conjoin_clean(arena, pc, ce) : pc;
-                if (!bb_reached[t->target]) {
-                    bb_env[t->target] = env;
-                    bb_pc[t->target] = tpc;
-                    bb_reached[t->target] = 1;
-                } else {
-                    for (uint32_t li = 0; li < lc; ++li) {
-                        if (!bb_env[t->target][li].valid || !env[li].valid ||
-                            strcmp(bb_env[t->target][li].expr, env[li].expr) != 0)
-                            bb_env[t->target][li] = (InferVal){0};
-                    }
-                    bb_pc[t->target] = "true";
-                }
+                infer_join_edge(arena, lc, bb_reached, bb_env, bb_pc, t->target, env, tpc);
             }
             if (t->else_target < nb) {
                 const char *epc = ce ? conjoin_clean(arena, pc, ifmt(arena, "!(%s)", ce)) : pc;
-                if (!bb_reached[t->else_target]) {
-                    InferVal *eenv = arena_alloc(arena, sizeof(*eenv) * lc);
-                    memcpy(eenv, env, sizeof(*eenv) * lc);
-                    bb_env[t->else_target] = eenv;
-                    bb_pc[t->else_target] = epc;
-                    bb_reached[t->else_target] = 1;
-                } else {
-                    for (uint32_t li = 0; li < lc; ++li) {
-                        if (!bb_env[t->else_target][li].valid || !env[li].valid ||
-                            strcmp(bb_env[t->else_target][li].expr, env[li].expr) != 0)
-                            bb_env[t->else_target][li] = (InferVal){0};
-                    }
-                    bb_pc[t->else_target] = "true";
-                }
+                infer_join_edge(arena, lc, bb_reached, bb_env, bb_pc, t->else_target, env, epc);
             }
         } else if (t->kind == MIR_TERM_RET) {
             if (ret_cnt < 8) {

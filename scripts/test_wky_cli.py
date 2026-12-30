@@ -421,7 +421,32 @@ def main():
             assert r.returncode == 0, (nm, r)
             toml = (ip / "wky.toml").read_text()
             assert f'name = "{exp_pkg}"' in toml and f'spec = "{exp_spec}"' in toml, (nm, toml)
-        print("  [ok] wky init --impl spec path generation")
+        # Trailing slashes on init --impl
+        for nm, exp_pkg, exp_spec in [
+            ("slash-impl/", "slash-impl", "../slash-spec/wky.toml"),
+            ("mslash-impl///", "mslash-impl", "../mslash-spec/wky.toml"),
+            ("nested/foo-impl/", "foo-impl", "../foo-spec/wky.toml"),
+        ]:
+            r = run_cmd([wky, "init", "--impl", nm], cwd=td)
+            assert r.returncode == 0, (nm, r)
+            toml = (td / nm.rstrip("/") / "wky.toml").read_text()
+            assert f'name = "{exp_pkg}"' in toml and f'spec = "{exp_spec}"' in toml, (nm, toml)
+        print("  [ok] wky init --impl spec path generation (including trailing slashes)")
+
+        # Malformed wky.toml rejection with line diagnostics
+        for tag, bad_toml, needle in [
+            ("unterm_str", '[package]\nname = "bad\n', "unterminated string"),
+            ("bad_section", '[package\nname = "ok"\n', "invalid section header"),
+            ("no_eq", '[package]\nname\n', "expected 'key = value'"),
+            ("empty_val", '[package]\nname = \n', "empty key or value"),
+        ]:
+            bd = td / f"bad_toml_{tag}"
+            bd.mkdir()
+            (bd / "wky.toml").write_text(bad_toml)
+            (bd / "main.wky").write_text("pub fn i32 main() { return 0; }\n")
+            rb = run_cmd([wky, "check", "--no-cache"], cwd=bd)
+            assert rb.returncode != 0 and needle in rb.stderr, (tag, rb.returncode, rb.stderr)
+        print("  [ok] wky malformed manifest rejection")
 
     print("All wky CLI tests passed.")
 

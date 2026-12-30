@@ -878,6 +878,7 @@ static int wky_llvm_scalarize_i128_vectors(LLVMModuleRef mod) {
             LLVMValueRef vec = LLVMGetOperand(call, 0);
             LLVMTypeRef vty = LLVMTypeOf(vec);
             unsigned lanes = LLVMGetVectorSize(vty);
+            if (lanes == 0 || lanes > 16) continue;
             const char *op = LLVMGetValueName(LLVMGetCalledValue(call)) + 19;
             LLVMPositionBuilderBefore(b, call);
             LLVMValueRef vals[16];

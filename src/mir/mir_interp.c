@@ -400,6 +400,67 @@ static WkyInterpStatus exec_func(const MirModule *mod, const MirFunc *fn,
                 break;
             }
 
+            case MIR_OP_INTRINSIC: {
+                if (in->dst_local == MIR_NO_LOCAL || !in->callee_name || in->arg_count != 2u ||
+                    (strcmp(in->callee_name, "sat_add") != 0 &&
+                     strcmp(in->callee_name, "sat_sub") != 0 &&
+                     strcmp(in->callee_name, "sat_mul") != 0)) {
+                    snprintf(err_buf, err_cap, "unsupported MIR intrinsic '%s' in interpreter",
+                             in->callee_name ? in->callee_name : "?");
+                    status = WKY_INTERP_ERROR;
+                    goto done;
+                }
+                const MirType *dt = fn->locals[in->dst_local].type;
+                uint32_t w = type_bits(dt);
+                int sgn = type_signed(dt);
+                unsigned __int128 lu = mask_bits(locals[in->args[0].path.root_local], w);
+                unsigned __int128 ru = mask_bits(locals[in->args[1].path.root_local], w);
+                __int128 ls = sext_bits(lu, w);
+                __int128 rs = sext_bits(ru, w);
+                __int128 smin = (w == 128u) ? (__int128)(((unsigned __int128)1) << 127)
+                                            : -((__int128)1 << (w - 1u));
+                __int128 smax = (w == 128u) ? (__int128)((((unsigned __int128)1) << 127) - 1u)
+                                            : (((__int128)1 << (w - 1u)) - 1);
+                unsigned __int128 umax = (w == 128u) ? ~((unsigned __int128)0)
+                                                     : ((((unsigned __int128)1) << w) - 1u);
+                unsigned __int128 out = 0;
+                if (!strcmp(in->callee_name, "sat_add")) {
+                    if (sgn) {
+                        __int128 res_s = 0;
+                        if (__builtin_add_overflow(ls, rs, &res_s) || res_s > smax) out = mask_bits((unsigned __int128)smax, w);
+                        else if (res_s < smin) out = mask_bits((unsigned __int128)smin, w);
+                        else out = mask_bits((unsigned __int128)res_s, w);
+                    } else {
+                        unsigned __int128 res_u = 0;
+                        out = (__builtin_add_overflow(lu, ru, &res_u) || res_u > umax) ? umax : res_u;
+                    }
+                } else if (!strcmp(in->callee_name, "sat_sub")) {
+                    if (sgn) {
+                        __int128 res_s = 0;
+                        if (__builtin_sub_overflow(ls, rs, &res_s) || res_s > smax) out = mask_bits((unsigned __int128)smax, w);
+                        else if (res_s < smin) out = mask_bits((unsigned __int128)smin, w);
+                        else out = mask_bits((unsigned __int128)res_s, w);
+                    } else {
+                        out = (lu < ru) ? 0u : (lu - ru);
+                    }
+                } else {
+                    if (sgn) {
+                        __int128 res_s = 0;
+                        if (__builtin_mul_overflow(ls, rs, &res_s) || res_s > smax || res_s < smin) {
+                            int neg = ((ls < 0) != (rs < 0));
+                            out = mask_bits((unsigned __int128)(neg ? smin : smax), w);
+                        } else {
+                            out = mask_bits((unsigned __int128)res_s, w);
+                        }
+                    } else {
+                        unsigned __int128 res_u = 0;
+                        out = (__builtin_mul_overflow(lu, ru, &res_u) || res_u > umax) ? umax : res_u;
+                    }
+                }
+                locals[in->dst_local] = out;
+                break;
+            }
+
             case MIR_OP_CALL: {
                 const MirFunc *callee = in->callee_name ? mir_find_func(mod, in->callee_name) : NULL;
                 if (!callee) {

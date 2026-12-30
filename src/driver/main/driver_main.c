@@ -1046,23 +1046,36 @@ int main(int argc, char **argv) {
 		printf("lean-challenge: %s\n", digest);
 	}
 	if (interp_func) {
-		uint64_t iargs[16];
+		unsigned __int128 iargs[16];
 		uint32_t iargc = 0;
 		if (interp_args && *interp_args) {
 			char *dup = arena_strdup(&a, interp_args);
 			char *tok = strtok(dup, ",");
 			while (tok && iargc < 16) {
 				while (*tok == ' ' || *tok == '\t') tok++;
-				iargs[iargc++] = (*tok == '-')
-					? (uint64_t)strtoll(tok, NULL, 0)
-					: (uint64_t)strtoull(tok, NULL, 0);
+				int neg = (*tok == '-');
+				if (neg || *tok == '+') tok++;
+				unsigned __int128 v = 0;
+				if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+					for (const char *p = tok + 2; *p; ++p) {
+						unsigned d = (*p >= '0' && *p <= '9') ? (unsigned)(*p - '0')
+						           : (*p >= 'a' && *p <= 'f') ? (unsigned)(*p - 'a' + 10)
+						           : (*p >= 'A' && *p <= 'F') ? (unsigned)(*p - 'A' + 10) : 16u;
+						if (d == 16u) break;
+						v = (v << 4) | d;
+					}
+				} else {
+					for (const char *p = tok; *p >= '0' && *p <= '9'; ++p)
+						v = v * 10u + (unsigned)(*p - '0');
+				}
+				iargs[iargc++] = neg ? ((unsigned __int128)0 - v) : v;
 				tok = strtok(NULL, ",");
 			}
 		}
-		uint64_t rval = 0;
+		unsigned __int128 rval = 0;
 		char ierr[512] = "";
-		WkyInterpStatus ist = mir_interp_call(mir, interp_func, iargs, iargc, 1000000u,
-		                                      &rval, ierr, sizeof(ierr));
+		WkyInterpStatus ist = mir_interp_call_u128(mir, interp_func, iargs, iargc, 1000000u,
+		                                           &rval, ierr, sizeof(ierr));
 		if (ist != WKY_INTERP_OK) {
 			fprintf(stderr, "interp: TRAP %d%s%s\n", (int)ist,
 			        ierr[0] ? ": " : "", ierr);
@@ -1070,7 +1083,17 @@ int main(int argc, char **argv) {
 			arena_free(&a);
 			return 10 + (int)ist;
 		}
-		printf("interp: %llu\n", (unsigned long long)rval);
+		char rbuf[48];
+		if (rval == 0) {
+			rbuf[0] = '0'; rbuf[1] = '\0';
+		} else {
+			char tmp[48]; int rn = 0;
+			unsigned __int128 q = rval;
+			while (q > 0 && rn < 47) { tmp[rn++] = (char)('0' + (unsigned)(q % 10u)); q /= 10u; }
+			for (int ri = 0; ri < rn; ++ri) rbuf[ri] = tmp[rn - 1 - ri];
+			rbuf[rn] = '\0';
+		}
+		printf("interp: %s\n", rbuf);
 	}
 
 	/* Standalone --emit-mir-ir / --emit-mir-obj without a full default build */

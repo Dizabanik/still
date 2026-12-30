@@ -1789,7 +1789,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                                "bind the index to a bounded local or canonical counted loop variable");
                                     all_idx_proved = 0;
                                 }
-                            } else if ((pty->kind == MIR_TY_VIEW_SLICE || pty->kind == MIR_TY_STRIDE) && pj == 0 &&
+                            } else if ((pty->kind == MIR_TY_VIEW_SLICE || pty->kind == MIR_TY_STRIDE ||
+                                        pty->kind == MIR_TY_VEC) && pj == 0 &&
                                        fn->locals[p->root_local].type->kind == pty->kind) {
                                 const char *ix = resolve_sym_idx64(arena, lc, state, &pr->index_expr);
                                 if (ix && idx_terms.count < 24u) strvec_push_unique(&idx_terms, ix);
@@ -1800,15 +1801,32 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                     const char *fits = ix && length
                                         ? fmt_arena(arena, "(and (bvsge %s (_ bv0 64)) (bvult %s %s))",
                                                     ix, ix, length) : "false";
-                                    PUSH_OB_EX(pc_sym, fits, in->line, in->col, "bounds", "idx < slice.len",
-                                               "slice index may be out of bounds under @no_abort",
-                                               "require a nonnegative index below the slice length or guard the access");
+                                    PUSH_OB_EX(pc_sym, fits, in->line, in->col, "bounds",
+                                               pty->kind == MIR_TY_VEC ? "idx < vec.len" : "idx < slice.len",
+                                               pty->kind == MIR_TY_VEC
+                                                   ? "vec index may be out of bounds under @no_abort"
+                                                   : "slice index may be out of bounds under @no_abort",
+                                               pty->kind == MIR_TY_VEC
+                                                   ? "require a nonnegative index below the vec length or guard the access"
+                                                   : "require a nonnegative index below the slice length or guard the access");
                                     if (!ix || !length) all_idx_proved = 0;
                                 } else {
+                                    if (check_no_abort) {
+                                        PUSH_OB_EX(pc_sym, "false", in->line, in->col, "bounds",
+                                                   pty->kind == MIR_TY_VEC ? "idx < vec.len" : "idx < slice.len",
+                                                   pty->kind == MIR_TY_VEC
+                                                       ? "vec length unmodeled; cannot prove bounds under @no_abort"
+                                                       : "slice length unmodeled; cannot prove bounds under @no_abort",
+                                                   "guard the access with an explicit length check or @requires(...)");
+                                    }
                                     all_idx_proved = 0;
                                 }
                             } else {
-                                /* Keep the runtime check for unmodeled indexed storage. */
+                                if (check_no_abort) {
+                                    PUSH_OB_EX(pc_sym, "false", in->line, in->col, "bounds", "idx < len",
+                                               "indexed storage bounds are unmodeled; cannot prove safety under @no_abort",
+                                               "copy into a local slice/vec/array variable and guard the index before accessing");
+                                }
                                 all_idx_proved = 0;
                             }
                             pty = pty->inner;
@@ -2954,6 +2972,22 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             case MIR_OP_GLOBAL_STORE:
                 if (in->has_dst_path && in->dst_path.root_local < lc) {
                     uint32_t gl = in->dst_path.root_local;
+                    if (in->dst_path.proj_count == 0) {
+                        if (in->has_src_path && in->src_path.proj_count == 0 &&
+                            in->src_path.root_local < lc && state[in->src_path.root_local].valid) {
+                            DxSort gs;
+                            SymVal sv = state[in->src_path.root_local];
+                            if (contract_val_sort(fn->locals[gl].type, &gs)) {
+                                const char *cs = coerce_sym_bv(arena, sv, gs);
+                                state[gl] = cs ? (SymVal){ .sym = cs, .sort = gs, .valid = 1 }
+                                               : (SymVal){ .valid = 0 };
+                            } else {
+                                state[gl].valid = 0;
+                            }
+                        } else {
+                            state[gl].valid = 0;
+                        }
+                    }
                     if (in->dst_path.proj_count == 0 && in->has_src_path &&
                         in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
                         for (uint32_t fi = 0; fi < tf_count; ++fi) {
@@ -5007,7 +5041,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             /* Canonical single-block array prefix-write inference (dst[i] = const/inv or dst[i] = src[i]). */
             const char *prefix_econd = NULL;
             StrVec small_pfx_asserts = {0};
-            if (asc && lp->step_const == 1 && !iv_sort.is_signed &&
+            if (asc && lp->step_const == 1 && (!iv_sort.is_signed || iv_sort.width <= 64u) &&
                 (lp->cmp_op == MIR_CMP_LT || lp->cmp_op == MIR_CMP_LE) &&
                 lp->body_bb < nb &&
                 fn->blocks[lp->body_bb].term.kind == MIR_TERM_BR &&
@@ -5119,6 +5153,16 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                                ? "true"
                                                : fmt_arena(arena, "(bvult %s (_ bv%llu 64))",
                                                            hi_u64, (unsigned long long)UINT64_MAX);
+                        if (loop_lo_val.sort.is_signed) {
+                            const char *gl = fmt_arena(arena, "(bvsge %s (_ bv0 %u))",
+                                                       loop_lo_val.sym, loop_lo_val.sort.width);
+                            g_hi = !strcmp(g_hi, "true") ? gl : fmt_arena(arena, "(and %s %s)", g_hi, gl);
+                        }
+                        if (state[lp->hi_local].sort.is_signed) {
+                            const char *gh = fmt_arena(arena, "(bvsge %s (_ bv0 %u))",
+                                                       state[lp->hi_local].sym, state[lp->hi_local].sort.width);
+                            g_hi = !strcmp(g_hi, "true") ? gh : fmt_arena(arena, "(and %s %s)", g_hi, gh);
+                        }
                         char *ep_sym = fmt_arena(arena, "_lpfx%u", sym_seq++);
                         prefix_econd = ep_sym;
                         for (uint32_t k = 0; k < pw_cnt; ++k) {
@@ -5997,7 +6041,6 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             }
         }
     }
-    fclose(df);
 
     if (cand_depth_proved && fn->assurance.max_depth > 0) {
         int in_rec_cc = (cg && fn_idx >= 0 &&
@@ -6078,6 +6121,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
             }
         }
     }
+    fclose(df);
 
     /* Shared spec well-definedness check for @requires (checked BEFORE asserting @requires). */
     if (req_node && pre_req_decls_len > 0) {

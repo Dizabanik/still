@@ -121,8 +121,11 @@ static int parse_wky_toml_basic(const char *manifest_path, WkyProject *out) {
     buf[sz] = '\0';
 
     int in_pkg = 0;
+    int in_ml_str = 0;
+    unsigned lineno = 0;
     char *cur = buf;
     while (*cur) {
+        lineno++;
         char *line = cur;
         char *nl = strchr(cur, '\n');
         if (nl) { *nl = '\0'; cur = nl + 1; }
@@ -130,23 +133,63 @@ static int parse_wky_toml_basic(const char *manifest_path, WkyProject *out) {
 
         int in_q = 0;
         for (char *q = line; *q; ++q) {
+            if (q[0] == '"' && q[1] == '"' && q[2] == '"' && !in_q) {
+                in_ml_str = !in_ml_str;
+                q += 2;
+                continue;
+            }
+            if (in_ml_str) continue;
+            if (*q == '\\' && in_q && q[1] != '\0') { q++; continue; }
             if (*q == '"') in_q = !in_q;
             else if (*q == '#' && !in_q) { *q = '\0'; break; }
         }
+        if (in_q) {
+            fprintf(stderr, "wky: %s:%u: malformed manifest (unterminated string literal)\n",
+                    manifest_path, lineno);
+            free(buf);
+            return 0;
+        }
+        if (in_ml_str) continue;
         line = trim_ws(line);
         if (!*line) continue;
         if (line[0] == '[') {
+            size_t ll = strlen(line);
+            if (ll < 3 || line[ll - 1] != ']') {
+                fprintf(stderr, "wky: %s:%u: malformed manifest (invalid section header '%s')\n",
+                        manifest_path, lineno, line);
+                free(buf);
+                return 0;
+            }
             in_pkg = (strcmp(line, "[package]") == 0);
             continue;
         }
         if (!in_pkg) continue;
         char *eq = strchr(line, '=');
-        if (!eq) continue;
+        if (!eq) {
+            fprintf(stderr, "wky: %s:%u: malformed manifest (expected 'key = value' in [package])\n",
+                    manifest_path, lineno);
+            free(buf);
+            return 0;
+        }
         *eq = '\0';
         char *k = trim_ws(line);
         char *v = trim_ws(eq + 1);
+        if (!*k || !*v) {
+            fprintf(stderr, "wky: %s:%u: malformed manifest (empty key or value in [package])\n",
+                    manifest_path, lineno);
+            free(buf);
+            return 0;
+        }
         size_t vl = strlen(v);
-        if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') continue;
+        if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') {
+            if (v[0] == '"') {
+                fprintf(stderr, "wky: %s:%u: malformed manifest (invalid string value in [package])\n",
+                        manifest_path, lineno);
+                free(buf);
+                return 0;
+            }
+            continue;
+        }
         v[vl - 1] = '\0';
         v++;
         if (!strcmp(k, "name") && !out->pkg_name) out->pkg_name = wky_strdup(v);
@@ -154,6 +197,12 @@ static int parse_wky_toml_basic(const char *manifest_path, WkyProject *out) {
         else if (!strcmp(k, "kind") && !out->pkg_kind) out->pkg_kind = wky_strdup(v);
         else if (!strcmp(k, "entry") && !out->pkg_entry) out->pkg_entry = wky_strdup(v);
         else if (!strcmp(k, "spec") && !out->pkg_spec) out->pkg_spec = wky_strdup(v);
+    }
+    if (in_ml_str) {
+        fprintf(stderr, "wky: %s:%u: malformed manifest (unterminated multiline string)\n",
+                manifest_path, lineno);
+        free(buf);
+        return 0;
     }
     free(buf);
     out->has_manifest = 1;

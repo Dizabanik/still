@@ -71,27 +71,79 @@ static int lean_lit_fits_bv(const DxNode *n, DxSort target) {
     return neg ? (mag <= lim) : (mag < lim);
 }
 
+static void emit_lean_raw_int_as(FILE *f, const DxNode *n, DxSort hint) {
+    unsigned __int128 uv = n->has_uval_hi
+        ? ((((unsigned __int128)n->uval_hi) << 64) | (unsigned __int128)n->uval)
+        : (unsigned __int128)n->uval;
+    char dbuf[48];
+    fmt_u128_dec(uv, dbuf);
+    if (hint.is_signed && hint.width != 128u)
+        fprintf(f, "(%s : Int%u)", dbuf, hint.width);
+    else
+        fprintf(f, "(BitVec.ofNat %u %s)", hint.width, dbuf);
+}
+
 static void emit_lean_val_as(FILE *f, const DxNode *n, DxSort hint) {
     if (n && n->sort.kind == DX_SORT_LIT_INT && hint.kind == DX_SORT_BV &&
         lean_lit_fits_bv(n, hint)) {
         if (n->kind == DX_INT) {
-            unsigned __int128 uv = n->has_uval_hi
-                ? ((((unsigned __int128)n->uval_hi) << 64) | (unsigned __int128)n->uval)
-                : (unsigned __int128)n->uval;
-            char dbuf[48];
-            fmt_u128_dec(uv, dbuf);
-            if (hint.is_signed && hint.width != 128u)
-                fprintf(f, "(%s : Int%u)", dbuf, hint.width);
-            else
-                fprintf(f, "(BitVec.ofNat %u %s)", hint.width, dbuf);
+            emit_lean_raw_int_as(f, n, hint);
             return;
         }
         if (n->kind == DX_UNOP && n->op == DOP_NEG && n->lhs && n->lhs->kind == DX_INT) {
             fputs("(-", f);
-            emit_lean_val_as(f, n->lhs, hint);
+            emit_lean_raw_int_as(f, n->lhs, hint);
             fputc(')', f);
             return;
         }
+    }
+    emit_lean_val(f, n);
+}
+
+static int lean_is_sint_type(DxSort s) {
+    return s.kind == DX_SORT_BV && s.is_signed && s.width != 128u;
+}
+
+static void emit_lean_as_bv(FILE *f, const DxNode *n) {
+    emit_lean_val(f, n);
+    if (n && lean_is_sint_type(n->sort)) fputs(".toBitVec", f);
+}
+
+static void emit_lean_as_int(FILE *f, const DxNode *n) {
+    if (!n) { fputs("(0 : Int)", f); return; }
+    if (n->kind == DX_INT) {
+        unsigned __int128 uv = n->has_uval_hi
+            ? ((((unsigned __int128)n->uval_hi) << 64) | (unsigned __int128)n->uval)
+            : (unsigned __int128)n->uval;
+        char dbuf[48];
+        fmt_u128_dec(uv, dbuf);
+        fprintf(f, "(%s : Int)", dbuf);
+        return;
+    }
+    if (n->kind == DX_UNOP && n->op == DOP_NEG && n->lhs && n->lhs->kind == DX_INT) {
+        unsigned __int128 uv = n->lhs->has_uval_hi
+            ? ((((unsigned __int128)n->lhs->uval_hi) << 64) | (unsigned __int128)n->lhs->uval)
+            : (unsigned __int128)n->lhs->uval;
+        char dbuf[48];
+        fmt_u128_dec(uv, dbuf);
+        fprintf(f, "(-(%s : Int))", dbuf);
+        return;
+    }
+    if (n->sort.kind == DX_SORT_INT) {
+        emit_lean_val(f, n);
+        return;
+    }
+    if (n->sort.kind == DX_SORT_BV) {
+        if (n->sort.is_signed) {
+            fputs("(", f);
+            emit_lean_as_bv(f, n);
+            fputs(").toInt", f);
+        } else {
+            fputs("(Int.ofNat (", f);
+            emit_lean_val(f, n);
+            fputs(").toNat)", f);
+        }
+        return;
     }
     emit_lean_val(f, n);
 }
@@ -133,7 +185,15 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
         break;
     case DX_ITE:
         fputs("(if ", f);
-        emit_lean_val(f, n->cond);
+        if (n->cond &&
+            ((n->cond->kind == DX_BINOP &&
+              ((n->cond->op >= DOP_EQ && n->cond->op <= DOP_GE) ||
+               n->cond->op == DOP_AND || n->cond->op == DOP_OR)) ||
+             (n->cond->kind == DX_UNOP && n->cond->op == DOP_NOT))) {
+            emit_lean_prop(f, n->cond);
+        } else {
+            emit_lean_val(f, n->cond);
+        }
         fputs(" then ", f);
         emit_lean_val(f, n->lhs);
         fputs(" else ", f);
@@ -142,10 +202,15 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
         break;
     case DX_CAST:
         if (n->sort.kind == DX_SORT_BV && n->lhs && n->lhs->sort.kind == DX_SORT_BV) {
-            fprintf(f, "(BitVec.%s %u ",
-                    n->lhs->sort.is_signed ? "signExtend" : "zeroExtend", n->sort.width);
-            emit_lean_val(f, n->lhs);
-            fputc(')', f);
+            if (lean_is_sint_type(n->sort))
+                fprintf(f, "(Int%u.ofBitVec (BitVec.%s %u ",
+                        n->sort.width,
+                        n->lhs->sort.is_signed ? "signExtend" : "zeroExtend", n->sort.width);
+            else
+                fprintf(f, "(BitVec.%s %u ",
+                        n->lhs->sort.is_signed ? "signExtend" : "zeroExtend", n->sort.width);
+            emit_lean_as_bv(f, n->lhs);
+            fputs(lean_is_sint_type(n->sort) ? "))" : ")", f);
         } else {
             emit_lean_val(f, n->lhs);
         }
@@ -296,6 +361,35 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
                            : ((n->rhs && n->rhs->sort.kind == DX_SORT_BV)
                                   ? n->rhs->sort
                                   : (DxSort){ .kind = DX_SORT_UNKNOWN });
+        /* If a literal exceeds the peer BitVec width (e.g. `u8 < 256` or `u128 >= -1`),
+         * or if the two BitVec operands differ in width or signedness (e.g. `i32 == (i64)a + 1`),
+         * compare in mathematical Lean `Int` so Lean 4 typechecks accurately with zero truncation. */
+        int lhs_wide = (n->lhs && n->lhs->sort.kind == DX_SORT_LIT_INT &&
+                        chint.kind == DX_SORT_BV && !lean_lit_fits_bv(n->lhs, chint));
+        int rhs_wide = (n->rhs && n->rhs->sort.kind == DX_SORT_LIT_INT &&
+                        chint.kind == DX_SORT_BV && !lean_lit_fits_bv(n->rhs, chint));
+        int bv_mismatch = (n->lhs && n->rhs &&
+                           n->lhs->sort.kind == DX_SORT_BV && n->rhs->sort.kind == DX_SORT_BV &&
+                           (n->lhs->sort.width != n->rhs->sort.width ||
+                            n->lhs->sort.is_signed != n->rhs->sort.is_signed));
+        if ((lhs_wide || rhs_wide || bv_mismatch) && n->op >= DOP_EQ && n->op <= DOP_GE) {
+            const char *op = "=";
+            switch (n->op) {
+            case DOP_EQ: op = "="; break;
+            case DOP_NE: op = "≠"; break;
+            case DOP_LT: op = "<"; break;
+            case DOP_LE: op = "≤"; break;
+            case DOP_GT: op = ">"; break;
+            case DOP_GE: op = "≥"; break;
+            default: break;
+            }
+            fputc('(', f);
+            emit_lean_as_int(f, n->lhs);
+            fprintf(f, " %s ", op);
+            emit_lean_as_int(f, n->rhs);
+            fputc(')', f);
+            return;
+        }
         if (is_bv_sgn && n->op >= DOP_LT && n->op <= DOP_GE) {
             /* Lean 4 defines BitVec.slt / BitVec.sle (not sgt / sge).
              * BitVec 128 is already a BitVec (no .toBitVec wrapper). */
@@ -352,6 +446,19 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
     fputc('(', f);
     emit_lean_val(f, n);
     fputs(" = true)", f);
+}
+
+static int lean_dx_uses_var(const DxNode *n, const char *name) {
+    if (!n || !name) return 0;
+    if (n->kind == DX_VAR) return n->name && !strcmp(n->name, name);
+    if (n->kind == DX_FORALL || n->kind == DX_EXISTS) {
+        if (lean_dx_uses_var(n->cond, name) || lean_dx_uses_var(n->lhs, name)) return 1;
+        if (n->name && !strcmp(n->name, name)) return 0; /* shadowed */
+        return lean_dx_uses_var(n->rhs, name);
+    }
+    return lean_dx_uses_var(n->cond, name) ||
+           lean_dx_uses_var(n->lhs, name) ||
+           lean_dx_uses_var(n->rhs, name);
 }
 
 static int lean_dx_all_bound(const DxNode *n, const DxVar *vars, uint32_t vc, const char **bad_out) {
@@ -446,7 +553,7 @@ int wky_emit_lean_challenge(Arena *arena,
         return 0;
     }
     fprintf(mf, "namespace Whisky.Challenge\n");
-    fprintf(mf, "/-- CheckerVersionID: %u cpc_tree=%s -/\n\n",
+    fprintf(mf, "/- CheckerVersionID: %u cpc_tree=%s -/\n\n",
             WKY_MIR_CHECKER_VERSION, WKY_CPC_TREE_SHA256);
 
     uint32_t emitted = 0;
@@ -540,16 +647,26 @@ int wky_emit_lean_challenge(Arena *arena,
         /* Emit opaque spec predicate signatures (enforces Challenge/Solution split). */
         fprintf(mf, "def %s_pre", fn->name);
         for (uint32_t i = 0; i < pc; ++i)
-            fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            fprintf(mf, " (%s%s : %s)",
+                    lean_dx_uses_var(req_n, fn->params[i].name) ? "" : "_",
+                    fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
         fputs(" : Prop :=\n  ", mf);
         emit_lean_prop(mf, req_n);
         fputs("\n\n", mf);
 
         if (has_ok || has_err_outcome) {
             fprintf(mf, "def %s_ok_post", fn->name);
-            for (uint32_t i = 0; i < pc; ++i)
-                fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
-            fprintf(mf, " (ret : %s) : Prop :=\n  ", ok_ts);
+            for (uint32_t i = 0; i < pc; ++i) {
+                int used = (fn->ensures_expr && has_ok)
+                               ? (lean_dx_uses_var(ens_n, fn->params[i].name) || lean_dx_uses_var(ok_n, fn->params[i].name))
+                               : lean_dx_uses_var(has_ok ? ok_n : ens_n, fn->params[i].name);
+                fprintf(mf, " (%s%s : %s)", used ? "" : "_",
+                        fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            }
+            int r_used = (fn->ensures_expr && has_ok)
+                             ? (lean_dx_uses_var(ens_n, "ret") || lean_dx_uses_var(ok_n, "ret"))
+                             : lean_dx_uses_var(has_ok ? ok_n : ens_n, "ret");
+            fprintf(mf, " (%sret : %s) : Prop :=\n  ", r_used ? "" : "_", ok_ts);
             if (fn->ensures_expr && has_ok) {
                 fputc('(', mf);
                 emit_lean_prop(mf, ens_n);
@@ -566,8 +683,11 @@ int wky_emit_lean_challenge(Arena *arena,
         if (has_err_outcome) {
             fprintf(mf, "def %s_err_post", fn->name);
             for (uint32_t i = 0; i < pc; ++i)
-                fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
-            fprintf(mf, " (ret : %s) : Prop :=\n  ", err_ts);
+                fprintf(mf, " (%s%s : %s)",
+                        (has_err && lean_dx_uses_var(err_n, fn->params[i].name)) ? "" : "_",
+                        fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            fprintf(mf, " (%sret : %s) : Prop :=\n  ",
+                    (has_err && lean_dx_uses_var(err_n, "ret")) ? "" : "_", err_ts);
             if (has_err) emit_lean_prop(mf, err_n);
             else fputs("True", mf);
             fputs("\n\n", mf);
@@ -584,9 +704,13 @@ int wky_emit_lean_challenge(Arena *arena,
             fputs(" e\n\n", mf);
         } else {
             fprintf(mf, "def %s_post", fn->name);
-            for (uint32_t i = 0; i < pc; ++i)
-                fprintf(mf, " (%s : %s)", fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
-            fprintf(mf, " (ret : %s) : Prop :=\n  ", ok_ts);
+            for (uint32_t i = 0; i < pc; ++i) {
+                int used = has_ok || lean_dx_uses_var(ens_n, fn->params[i].name);
+                fprintf(mf, " (%s%s : %s)", used ? "" : "_",
+                        fn->params[i].name, lean_type_str(fn->params[i].type, tbuf));
+            }
+            int r_used = has_ok || lean_dx_uses_var(ens_n, "ret");
+            fprintf(mf, " (%sret : %s) : Prop :=\n  ", r_used ? "" : "_", ok_ts);
             if (has_ok) {
                 fprintf(mf, "%s_ok_post", fn->name);
                 for (uint32_t i = 0; i < pc; ++i) fprintf(mf, " %s", fn->params[i].name);

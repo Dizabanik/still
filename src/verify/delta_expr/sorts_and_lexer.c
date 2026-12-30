@@ -538,30 +538,67 @@ static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
                 env[in->dst_local] = sv;
             } else if (sv->kind == DX_INT && sv->sort.kind == DX_SORT_BV &&
                        (ds.kind == DX_SORT_BV || ds.kind == DX_SORT_INT)) {
-                int src_neg = (sv->sort.is_signed &&
-                               sv->sort.width > 0 && sv->sort.width <= 64 &&
-                               ((sv->uval >> (sv->sort.width - 1u)) & 1ULL) != 0);
+                unsigned __int128 raw = sv->has_uval_hi
+                    ? ((((unsigned __int128)sv->uval_hi) << 64) | (unsigned __int128)sv->uval)
+                    : (unsigned __int128)sv->uval;
+                int src_neg = (sv->sort.is_signed && sv->sort.width > 0 && sv->sort.width <= 128u &&
+                               ((raw >> (sv->sort.width - 1u)) & 1u) != 0);
                 if (src_neg && ds.kind == DX_SORT_BV && !ds.is_signed) {
                     dx_fail(dp, "spec fn casts negative constant to unsigned type");
                     return NULL;
                 }
-                if (ds.kind == DX_SORT_BV && !src_neg && ds.width < 64u &&
-                    sv->uval > (ds.is_signed ? ((1ULL << (ds.width - 1u)) - 1ULL) : dx_mask_width(ds.width))) {
-                    dx_fail(dp, "spec fn constant cast overflows target type");
-                    return NULL;
+                if (src_neg && ds.kind == DX_SORT_BV && ds.width < sv->sort.width) {
+                    unsigned __int128 smask = (sv->sort.width >= 128u) ? ~((unsigned __int128)0)
+                                              : ((((unsigned __int128)1) << sv->sort.width) - 1u);
+                    unsigned __int128 mag = ((~raw) + 1u) & smask;
+                    unsigned __int128 dlim = ((unsigned __int128)1) << (ds.width - 1u);
+                    if (mag > dlim) {
+                        dx_fail(dp, "spec fn negative constant cast overflows target type");
+                        return NULL;
+                    }
+                }
+                if (ds.kind == DX_SORT_BV && !src_neg && ds.width <= 128u) {
+                    unsigned __int128 maxv = (ds.width >= 128u)
+                        ? (ds.is_signed ? ((((unsigned __int128)1) << 127) - 1u) : ~((unsigned __int128)0))
+                        : (ds.is_signed ? ((((unsigned __int128)1) << (ds.width - 1u)) - 1u)
+                                        : ((((unsigned __int128)1) << ds.width) - 1u));
+                    if (raw > maxv) {
+                        dx_fail(dp, "spec fn constant cast overflows target type");
+                        return NULL;
+                    }
                 }
                 if (src_neg && ds.kind == DX_SORT_INT) {
                     dx_fail(dp, "spec fn negative constant cast to math Int unsupported");
                     return NULL;
                 }
                 DxNode *c = dx_new(dp, DX_INT);
-                c->uval = sv->uval;
+                unsigned __int128 cv = raw;
+                if (src_neg && ds.kind == DX_SORT_BV && ds.width > sv->sort.width) {
+                    unsigned __int128 smask = (sv->sort.width >= 128u) ? ~((unsigned __int128)0)
+                                              : ((((unsigned __int128)1) << sv->sort.width) - 1u);
+                    unsigned __int128 dmask = (ds.width >= 128u) ? ~((unsigned __int128)0)
+                                              : ((((unsigned __int128)1) << ds.width) - 1u);
+                    cv = (raw | ~smask) & dmask;
+                } else if (src_neg && ds.kind == DX_SORT_BV && ds.width < sv->sort.width) {
+                    unsigned __int128 dmask = (ds.width >= 128u) ? ~((unsigned __int128)0)
+                                              : ((((unsigned __int128)1) << ds.width) - 1u);
+                    cv = raw & dmask;
+                }
+                c->uval = (uint64_t)cv;
+                if (ds.kind == DX_SORT_BV && ds.width == 128u && (cv >> 64) != 0) {
+                    c->uval_hi = (uint64_t)(cv >> 64);
+                    c->has_uval_hi = 1;
+                }
                 c->sort = ds;
                 env[in->dst_local] = c;
-            } else if (dx_sorts_equal(sv->sort, ds) ||
-                       (sv->sort.kind == DX_SORT_BV && ds.kind == DX_SORT_BV &&
-                        ds.width >= sv->sort.width && !(sv->sort.is_signed && !ds.is_signed))) {
+            } else if (dx_sorts_equal(sv->sort, ds)) {
                 env[in->dst_local] = sv;
+            } else if (sv->sort.kind == DX_SORT_BV && ds.kind == DX_SORT_BV &&
+                       ds.width >= sv->sort.width && !(sv->sort.is_signed && !ds.is_signed)) {
+                DxNode *cn = dx_new(dp, DX_CAST);
+                cn->lhs = sv;
+                cn->sort = ds;
+                env[in->dst_local] = cn;
             } else {
                 dx_fail(dp, "spec fn contains narrowing/signedness-changing cast unsupported in contract unfolding");
                 return NULL;

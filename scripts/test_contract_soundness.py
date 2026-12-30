@@ -777,7 +777,7 @@ pub fn i32 main() { return 0; }
     dtor_src = """
 unique struct Boom { u32 v; }
 impl Boom {
-    fn void drop(mut self) {
+    @destroy fn void finish(self*) {
         while (true) { }
     }
 }
@@ -789,7 +789,7 @@ pub fn u32 use_boom() {
 pub fn i32 main() { return 0; }
 """
     rd = run_still(td, "dtor_total.wky", dtor_src, ["--check"])
-    assert rd.returncode != 0, f"expected destructor loop to fail @total:\n{rd.stderr}"
+    assert rd.returncode != 0 and "implicit destructor" in rd.stderr, f"expected destructor loop to fail @total:\n{rd.stderr}"
 
     # 8b. Dynamic capacities: > 32 parameters and > 64 callees (no silent cap truncation!)
     pnames = ", ".join(f"u32 p{i}" for i in range(40))
@@ -1354,7 +1354,7 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
     r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
     assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
     mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
-    assert "#define WKY_MIR_CHECKER_VERSION 37u" in mir_h
+    assert "#define WKY_MIR_CHECKER_VERSION 39u" in mir_h
 
     # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
     for op in ("min", "max"):
@@ -1490,6 +1490,259 @@ pub fn i32 main() { println("{first} {second} {third} {neg} {shifted} {gu8b} {gu
     print("  [ok] inlined @no_abort/lambda asm-gate, std.json + wide literals, and global initializer inference")
 
 
+def test_wave1_and_wave2_bug_hunt(td: Path):
+    import shutil
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. std.math passes --verify-contracts (interproc_infer short-circuit join preservation)
+    r_math = subprocess.run(
+        [STILL, "--verify-contracts", "--no-vc-cache", "--check", str(repo_root / "lib/std/math.wky")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert r_math.returncode == 0, (r_math.stdout, r_math.stderr)
+    r_ip_ok = run_still(td, "ip_sc_ok.wky", """
+fn bool safe_div_ok(i64 a, i64 b, u64 lim) {
+    if (a < 0 || b < 0) { return false; }
+    if (a == 0 || b == 0) { return true; }
+    if ((u64)a > lim / (u64)b) { return false; }
+    return true;
+}
+pub fn bool caller(i64 a, i64 b, u64 lim) { return safe_div_ok(a, b, lim); }
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r_ip_ok.returncode == 0, (r_ip_ok.stdout, r_ip_ok.stderr)
+    r_ip_bad = run_still(td, "ip_sc_bad.wky", """
+fn bool bad_div(i64 a, i64 b, i64 c) {
+    if (a < 0 || b < 0) { return false; }
+    return a <= c / b;
+}
+@no_abort pub fn bool caller(i64 a, i64 b, i64 c) { return bad_div(a, b, c); }
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r_ip_bad.returncode != 0, (r_ip_bad.stdout, r_ip_bad.stderr)
+
+    # 2. spec fn negative constant widening cast, param widening, and unsigned/narrow rejection
+    for name, exp_ok, code in [
+        ("spec_neg_i32_i64_ok", True,
+         "spec fn i64 smin() { return (i64)(-2147483648); }\n"
+         "@no_abort pub fn i64 f() ensures smin() == -2147483648 { return -2147483648; }\n"),
+        ("spec_neg_i32_i64_bad", False,
+         "spec fn i64 smin() { return (i64)(-2147483648); }\n"
+         "@no_abort pub fn i64 f() ensures smin() == 2147483648 { return -2147483648; }\n"),
+        ("spec_neg_i32_i128_ok", True,
+         "spec fn i128 s128() { return (i128)((i32)(-2147483648)); }\n"
+         "@no_abort pub fn i128 f() ensures s128() == -2147483648 { return -2147483648; }\n"),
+        ("spec_neg_i32_i128_bad", False,
+         "spec fn i128 s128() { return (i128)((i32)(-2147483648)); }\n"
+         "@no_abort pub fn i128 f() ensures s128() == 2147483648 { return -2147483648; }\n"),
+        ("spec_neg_u64_bad", False,
+         "spec fn u64 bad() { return (u64)(-1); }\n"
+         "@no_abort pub fn u64 f() ensures bad() == 18446744073709551615 { return 0; }\n"),
+        ("spec_widen_param_ok", True,
+         "spec fn i64 sumw(i8 a, i8 b) { return (i64)a + (i64)b; }\n"
+         "@no_abort pub fn i64 f(i8 a, i8 b) ensures return == sumw(a, b) { return (i64)a + (i64)b; }\n"),
+        ("spec_widen_param_bad", False,
+         "spec fn i64 w(i8 x) { return (i64)x; }\n"
+         "@no_abort pub fn i64 f(i8 x) ensures return == w(x) { return (i64)(u8)x; }\n"),
+    ]:
+        rs = run_still(td, f"{name}.wky", code, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert (rs.returncode == 0) == exp_ok, (name, rs.returncode, rs.stdout, rs.stderr)
+
+    # 3. Lean 4.37 export edge cases (empty Challenge.lean, INT*_MIN, wide literals, u128 >= -1, casts)
+    lean_bin = shutil.which("lean")
+    l_empty = td / "Empty.lean"
+    r_le = run_still(td, "empty_b.wky", "pub fn i32 f() { return 1; }\n",
+                     ["--emit-lean-challenge", str(l_empty)])
+    assert r_le.returncode == 0, (r_le.stdout, r_le.stderr)
+    if lean_bin:
+        rl0 = subprocess.run([lean_bin, "-DwarningAsError=true", str(l_empty)],
+                             capture_output=True, text=True, timeout=60)
+        assert rl0.returncode == 0, (rl0.stdout, rl0.stderr, l_empty.read_text())
+
+    l_edge = td / "Edge.lean"
+    r_lg = run_still(td, "edge_b.wky", """
+@boundary @requires(x >= -128 && x <= 127) @ensures(return == x)
+pub fn i8 s8_id(i8 x) { return x; }
+@boundary @requires(x >= -2147483648 && x <= 2147483647) @ensures(return == x)
+pub fn i32 s32_id(i32 x) { return x; }
+@boundary @requires(x >= -9223372036854775808 && x <= 9223372036854775807) @ensures(return == x)
+pub fn i64 s64_id(i64 x) { return x; }
+@boundary @ensures(return == x && x < 256 && x >= -1 && x != 300)
+pub fn u8 u8_wide(u8 x) { return x; }
+@boundary @ensures(return == x && x >= -1 && x < 340282366920938463463374607431768211455)
+pub fn u128 u128_wide(u128 x) { return x; }
+@boundary @requires((i32)x < 10 && (i128)x > -200) @ensures(return == x)
+pub fn i8 s8_cast(i8 x) { return x; }
+@boundary @requires((u64)x < 300) @ensures(return == x)
+pub fn u8 u8_cast(u8 x) { return x; }
+""", ["--emit-lean-challenge", str(l_edge)])
+    assert r_lg.returncode == 0, (r_lg.stdout, r_lg.stderr)
+    if lean_bin:
+        rl1 = subprocess.run([lean_bin, "-DwarningAsError=true", str(l_edge)],
+                             capture_output=True, text=True, timeout=60)
+        assert rl1.returncode == 0, (rl1.stdout, rl1.stderr, l_edge.read_text())
+
+    # 4. Fixed-size array .len in contracts + signed i32 prefix-write fill/copy loops
+    for name, exp_ok, code in [
+        ("arr32_len_ok", True,
+         "@no_abort pub fn void clear(mut [32]u8 buf) ensures forall(i in 0..buf.len) buf[i] == 0 {\n"
+         "    for (i in 0..buf.len) { buf[i] = 0; }\n}\n"),
+        ("arr32_copy_ok", True,
+         "@no_abort pub fn void cpy([32]u8 src, mut [32]u8 dst) ensures forall(i in 0..32) dst[i] == src[i] {\n"
+         "    for (i in 0..32) { dst[i] = src[i]; }\n}\n"),
+        ("arr32_off_by_one_bad", False,
+         "@no_abort pub fn void clear(mut [32]u8 buf) ensures forall(i in 0..32) buf[i] == 0 {\n"
+         "    for (i in 0..31) { buf[i] = 0; }\n}\n"),
+        ("arr32_neg_lo_bad", False,
+         "@no_abort pub fn void bad(mut [32]u8 buf) ensures forall(i in 0..32) buf[i] == 0 {\n"
+         "    for (i32 i = -1; i < 32; i += 1) { if (i >= 0) { buf[i] = 0; } }\n}\n"),
+    ]:
+        ra = run_still(td, f"{name}.wky", code, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert (ra.returncode == 0) == exp_ok, (name, ra.returncode, ra.stdout, ra.stderr)
+
+    # 5. MIR_OP_GLOBAL_STORE runtime chain & overwrite soundness
+    for name, exp_ok, code in [
+        ("g_rt_chain_ok", True,
+         "fn i32 two() { return 2; }\nauto a = two();\nauto b = a + 3;\n@no_abort pub fn i32 main() { return 0; }\n"),
+        ("g_rt_store_const_ok", True,
+         "auto a = 2147483647;\n@no_abort pub fn i32 f() { a = 5; return a + 1; }\n"),
+        ("g_rt_store_ovf_bad", False,
+         "fn i32 big() { return 2147483647; }\nauto a = 1;\n@no_abort pub fn i32 f() { a = big(); return a + 1; }\n"),
+        ("g_rt_clobber_ovf_bad", False,
+         "fn i32 big() { return 2147483647; }\nauto a = 1;\nfn void clobber() { a = big(); }\n"
+         "@no_abort pub fn i32 f() { clobber(); return a + 1; }\n"),
+    ]:
+        rg = run_still(td, f"{name}.wky", code, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert (rg.returncode == 0) == exp_ok, (name, rg.returncode, rg.stdout, rg.stderr)
+
+    # 6. asm-gate CT base-pointer taint ban (ARM64 bfxil + ldrb [x8] / x86-64 base-pointer arithmetic)
+    ct_obj_bad = td / "ct_lut_bad.o"
+    r_ct_bad = run_still(td, "ct_lut_bad.wky", """
+@secret
+pub fn u8 bad_lut(u8 idx) {
+    [16]u8 tbl = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    return tbl[idx & 15];
+}
+pub fn i32 main() { return (i32)bad_lut(3); }
+""", ["--draft", "--asm-gate", "--emit-mir-obj", str(ct_obj_bad), "-O2"])
+    assert r_ct_bad.returncode != 0 and "variable-indexed" in r_ct_bad.stderr, (r_ct_bad.stdout, r_ct_bad.stderr)
+
+    ct_obj_ok = td / "ct_const_ok.o"
+    r_ct_ok = run_still(td, "ct_const_ok.wky", """
+@secret
+pub fn u8 good_const([4]u8 a) {
+    return a[0] ^ a[1] ^ a[2] ^ a[3];
+}
+@secret
+pub fn u64 good_blend(u64 a, u64 b, u64 m) {
+    u64 mask = 0 -% (m & 1);
+    return (a & mask) | (b & (mask ^ 18446744073709551615));
+}
+pub fn i32 main() { return 0; }
+""", ["--asm-gate", "--verify-contracts", "--no-vc-cache", "--emit-mir-obj", str(ct_obj_ok), "-O2"])
+    assert r_ct_ok.returncode == 0, (r_ct_ok.stdout, r_ct_ok.stderr)
+    print("  [ok] wave 1 & 2 regressions (std.math, spec casts, Lean 4.37, array .len/i32 loops, global store, CT base taint)")
+
+
+def test_wave3_bug_hunt(td: Path):
+    import shutil
+
+    # 1. P0 soundness: vec / struct.vec / struct.slice / tuple.slice / nested vec bounds under @no_abort
+    for name, exp_ok, code in [
+        ("w3_vec_read_0_bad", False, "import std.vec;\n@no_abort pub fn i32 f(vec<i32> v) { return v[0]; }\n"),
+        ("w3_vec_mut_0_bad", False, "import std.vec;\n@no_abort pub fn i32 f(mut vec<i32> v) { return v[0]; }\n"),
+        ("w3_vec_write_0_bad", False, "import std.vec;\n@no_abort pub fn void f(mut vec<i32> v) { v[0] = 42; }\n"),
+        ("w3_vec_dyn_bad", False, "import std.vec;\n@no_abort pub fn i32 f(mut vec<i32> v, u64 i) { return v[i]; }\n"),
+        ("w3_vec_req_ok", True, "import std.vec;\n@no_abort pub fn i32 f(vec<i32> v) requires v.len > 0 { return v[0]; }\n"),
+        ("w3_vec_guard_ok", True,
+         "import std.vec;\n@no_abort pub fn i32 f(mut vec<i32> v, i64 i) { if (i >= 0 && i < v.len) { return v[i]; } return 0; }\n"),
+        ("w3_struct_vec_bad", False, "import std.vec;\nstruct H { vec<i32> v; }\n@no_abort pub fn i32 f(H h) { return h.v[0]; }\n"),
+        ("w3_struct_slice_bad", False, "struct H { []i32 s; }\n@no_abort pub fn i32 f(H h) { return h.s[0]; }\n"),
+        ("w3_tuple_slice_bad", False, "@no_abort pub fn i32 f(([]i32, i32) p) { return p.0[0]; }\n"),
+        ("w3_nested_vec_bad", False,
+         "import std.vec;\n@no_abort pub fn i32 f(vec<vec<i32>> v) requires v.len > 0 { return v[0][0]; }\n"),
+        ("w3_vec_pop_0_bad", False,
+         "import std.vec;\n@no_abort pub fn i32 f(mut vec<i32> v) requires v.len > 0 { auto _ = v.pop(); return v[0]; }\n"),
+    ]:
+        r = run_still(td, f"{name}.wky", code, ["--verify-contracts", "--no-vc-cache", "--check"])
+        assert (r.returncode == 0) == exp_ok, (name, r.returncode, r.stdout, r.stderr)
+
+    # 2. Lean 4.37 export: ternary comparison condition (DX_ITE) and mixed-width BitVec comparisons
+    lean_bin = shutil.which("lean")
+    l_ops = td / "LeanOps.lean"
+    r_lo = run_still(td, "lean_ops.wky", """
+@boundary @requires(a < 100 && b < 100) @ensures(return == a + b)
+pub fn u8 u8_add(u8 a, u8 b) { return a + b; }
+@boundary @requires(a >= -50 && a <= 50 && b >= -50 && b <= 50) @ensures(return == a + b && return == (a - (-b)))
+pub fn i8 i8_add_sub(i8 a, i8 b) { return a + b; }
+@boundary @requires(a >= 0 && a <= 10 && b >= 0 && b <= 10) @ensures(return == a * b)
+pub fn i16 i16_mul(i16 a, i16 b) { return a * b; }
+@boundary @requires(b > 0 && a >= 0) @ensures(return == a / b || return == a % b)
+pub fn i32 i32_div_mod(i32 a, i32 b) { return a / b; }
+@boundary @ensures(return == (a & b) || return == (a | b) || return == (a ^ b))
+pub fn u32 u32_bit(u32 a, u32 b) { return a & b; }
+@boundary @ensures(return == (~a))
+pub fn i32 i32_bnot(i32 a) { return ~a; }
+@boundary @ensures(return == (~a))
+pub fn u8 u8_bnot(u8 a) { return ~a; }
+@boundary @requires(s < 8) @ensures(return == (a << s) || return == (a >> s))
+pub fn u8 u8_shift(u8 a, u8 s) { return a << s; }
+@boundary @requires(s >= 0 && s < 32) @ensures(return == (a << s) || return == (a >> s))
+pub fn i32 i32_shift(i32 a, i32 s) { return a >> s; }
+@boundary @requires(a < 10 && b < 10) @ensures(return == (a < b ? a : b))
+pub fn i8 i8_ite(i8 a, i8 b) { return a < b ? a : b; }
+@boundary @requires(a < 10 && b < 10) @ensures(return == (a < b ? a : b))
+pub fn u16 u16_ite(u16 a, u16 b) { return a < b ? a : b; }
+@boundary @requires(b != 0) @ensures(return == a / b || return == a % b)
+pub fn u64 u64_div_mod(u64 a, u64 b) { return a / b; }
+@boundary @requires(s < 128) @ensures(return == (a << s) || return == (a >> s))
+pub fn u128 u128_shift(u128 a, u128 s) { return a >> s; }
+@boundary @ensures(return == (~a))
+pub fn i128 i128_bnot(i128 a) { return ~a; }
+@boundary @requires(a > -100 && a < 100) @ensures(return == (a < 0 ? -a : a))
+pub fn i64 i64_abs(i64 a) { return a < 0 ? -a : a; }
+@boundary @requires(a > 0 && a < 100) @ensures(return == ((u64)a + 1))
+pub fn u32 u32_cast_add(u32 a) { return a + 1; }
+@boundary @requires(a > -10 && a < 10) @ensures(return == ((i64)a + 1))
+pub fn i32 i32_cast_add(i32 a) { return a + 1; }
+""", ["--emit-lean-challenge", str(l_ops)])
+    assert r_lo.returncode == 0, (r_lo.stdout, r_lo.stderr)
+    l_txt = l_ops.read_text()
+    assert "BitVec.slt a.toBitVec" in l_txt and "if (a == (0 : Int64))" not in l_txt, l_txt
+    if lean_bin:
+        rl = subprocess.run([lean_bin, "-DwarningAsError=true", str(l_ops)],
+                            capture_output=True, text=True, timeout=60)
+        assert rl.returncode == 0, (rl.stdout, rl.stderr, l_txt)
+
+    # 3. mir_interp saturating intrinsics (sat_add/sat_sub/sat_mul) and full 128-bit CLI args/output
+    interp_src = """
+pub fn u8 sat_u8(u8 a, u8 b) { return (a +| b) -| 10; }
+pub fn i8 sat_i8(i8 a, i8 b) { return a -| b; }
+pub fn u8 sat_mul_u8(u8 a, u8 b) { return a *| b; }
+pub fn i8 sat_mul_i8(i8 a, i8 b) { return a *| b; }
+pub fn u128 u128_add(u128 a, u128 b) { return a + b; }
+pub fn i128 s128_sub(i128 a, i128 b) { return a - b; }
+pub fn i128 s128_sat_add(i128 a, i128 b) { return a +| b; }
+pub fn u128 u128_sat_sub(u128 a, u128 b) { return a -| b; }
+pub fn i32 main() { return 0; }
+"""
+    ip_file = td / "w3_interp.wky"
+    ip_file.write_text(interp_src)
+    for fn, args_csv, exp in [
+        ("sat_u8", "200,100", "245"),
+        ("sat_i8", "-100,100", "128"),
+        ("sat_mul_u8", "20,20", "255"),
+        ("sat_mul_i8", "-20,20", "128"),
+        ("u128_add", "18446744073709551615,5", "18446744073709551620"),
+        ("u128_add", "100000000000000000000000,23", "100000000000000000000023"),
+        ("s128_sub", "10,25", str((1 << 128) - 15)),
+        ("s128_sat_add", "170141183460469231731687303715884105727,5", "170141183460469231731687303715884105727"),
+        ("u128_sat_sub", "5,10", "0"),
+    ]:
+        ri = subprocess.run([STILL, "--interp-func", fn, "--interp-args", args_csv, str(ip_file)],
+                            capture_output=True, text=True, timeout=15)
+        assert ri.returncode == 0 and ri.stdout.strip() == f"interp: {exp}", (fn, args_csv, ri.returncode, ri.stdout, ri.stderr)
+    print("  [ok] wave 3 regressions (vec/nested bounds @no_abort, Lean DX_ITE/mixed-width, 128-bit & saturating interp)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1506,6 +1759,8 @@ def main():
         test_recursive_depth_obligations(td)
         test_mut_view_havoc_and_empty_minmax(td)
         test_inlined_asmgate_wide_literals_json_and_globals(td)
+        test_wave1_and_wave2_bug_hunt(td)
+        test_wave3_bug_hunt(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

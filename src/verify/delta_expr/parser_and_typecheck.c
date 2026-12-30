@@ -696,6 +696,15 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 n = sq;
                 continue;
             }
+            if (!strcmp(fn, "len") && n->mir_type && n->mir_type->kind == MIR_TY_ARRAY &&
+                n->mir_type->array_len > 0) {
+                DxNode *ln = dx_new(dp, DX_INT);
+                ln->uval = n->mir_type->array_len;
+                ln->sort = dp->force_math_int ? (DxSort){ .kind = DX_SORT_INT }
+                                              : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+                n = ln;
+                continue;
+            }
             if (!strcmp(fn, "len") &&
                 (n->kind == DX_SEQ_EMPTY || n->kind == DX_SEQ_CONTENTS || n->kind == DX_SEQ_SLICE ||
                  n->kind == DX_SEQ_CONCAT || n->kind == DX_SEQ_PUSH || n->sort.kind == DX_SORT_SEQ)) {

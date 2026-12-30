@@ -79,13 +79,18 @@ static int write_text_file(const char *path, const char *content, int force) {
 }
 
 static int cmd_init(const WkyOpts *o) {
-    const char *dir = o->init_name ? o->init_name : ".";
+    char *dir_owned = wky_strdup(o->init_name ? o->init_name : ".");
+    size_t dlen = strlen(dir_owned);
+    while (dlen > 1 && dir_owned[dlen - 1] == '/') dir_owned[--dlen] = '\0';
+    const char *dir = dir_owned;
     char *name_owned = NULL;
     if (o->init_name) {
-        name_owned = wky_strdup(wky_basename_ptr(o->init_name));
+        const char *base = wky_basename_ptr(dir);
+        name_owned = wky_strdup((base && *base) ? base : "app");
         if (!wky_mkdir_p(dir)) {
             fprintf(stderr, "wky init: cannot create directory '%s': %s\n", dir, strerror(errno));
             free(name_owned);
+            free(dir_owned);
             return 2;
         }
     } else {
@@ -111,7 +116,7 @@ static int cmd_init(const WkyOpts *o) {
             spec_base = malloc(nl - 5 + 1);
             if (!spec_base) {
                 fprintf(stderr, "wky: out of memory\n");
-                free(pkg_name); free(name_owned);
+                free(pkg_name); free(name_owned); free(dir_owned);
                 return 2;
             }
             memcpy(spec_base, name_owned, nl - 5);
@@ -124,7 +129,7 @@ static int cmd_init(const WkyOpts *o) {
     char *src_dir = wky_asprintf("%s/src", dir);
     if (!wky_mkdir_p(src_dir)) {
         fprintf(stderr, "wky init: cannot create '%s': %s\n", src_dir, strerror(errno));
-        free(src_dir); free(spec_base); free(pkg_name); free(name_owned);
+        free(src_dir); free(spec_base); free(pkg_name); free(name_owned); free(dir_owned);
         return 2;
     }
 
@@ -181,7 +186,7 @@ static int cmd_init(const WkyOpts *o) {
 
     free(toml_body); free(src_body);
     free(toml_path); free(entry_path); free(gitignore_path);
-    free(src_dir); free(spec_base); free(pkg_name); free(name_owned);
+    free(src_dir); free(spec_base); free(pkg_name); free(name_owned); free(dir_owned);
     return ok ? 0 : 1;
 }
 
