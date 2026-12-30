@@ -36,7 +36,12 @@ OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 -include $(DEPS)
 
-all: $(TARGET)
+all: $(TARGET) $(BUILD_DIR)/wky
+
+WKY_CLI_SRCS := wky/main.c wky/cli.c wky/project.c wky/exec.c
+$(BUILD_DIR)/wky: $(WKY_CLI_SRCS) wky/wky.h VERSION
+	@mkdir -p $(@D)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DWKY_VERSION=\"$(VERSION)\" -Iwky $(WKY_CLI_SRCS) -o $@
 
 $(BUILD_DIR)/wky_runtime_bc.h: src/runtime/wky_runtime.c scripts/embed_runtime.py
 	@mkdir -p $(@D)

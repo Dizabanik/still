@@ -109,6 +109,19 @@ target_compile_options(still PRIVATE ${STILL_CFLAGS} ${LLVM_CFLAGS}
 target_link_libraries(still PRIVATE ${LLVM_LIBS} m)
 set_target_properties(still PROPERTIES BUILD_RPATH "${LLVM_LIBDIR}" INSTALL_RPATH "${LLVM_LIBDIR}")
 install(TARGETS still RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+add_executable(wky
+	wky/main.c
+	wky/cli.c
+	wky/project.c
+	wky/exec.c)
+target_include_directories(wky PRIVATE wky)
+target_compile_definitions(wky PRIVATE WKY_VERSION="${STILL_VERSION}")
+target_compile_options(wky PRIVATE -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L
+	$<$<CONFIG:Release>:-O2>)
+set_target_properties(wky PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+add_dependencies(wky still)
+install(TARGETS wky RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 add_library(wky_runtime STATIC src/runtime/wky_runtime.c)
 target_include_directories(wky_runtime PRIVATE src/runtime)
 set_target_properties(wky_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -689,3 +702,8 @@ add_test(NAME math-fn-and-infer
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_math_fn_and_infer.py
         $<TARGET_FILE:still>)
 set_tests_properties(math-fn-and-infer PROPERTIES DEPENDS still)
+
+add_test(NAME wky-cli
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_wky_cli.py
+        $<TARGET_FILE:wky> $<TARGET_FILE:still>)
+set_tests_properties(wky-cli PROPERTIES DEPENDS "wky;still")

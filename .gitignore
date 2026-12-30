@@ -59,6 +59,7 @@ venv/
 /tmp/
 .cache/
 .wky-cache/
+.wky-build/
 .claude/
 .codex/
 .DS_Store
