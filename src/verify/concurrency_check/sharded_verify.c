@@ -741,6 +741,13 @@ WkyConcStatus wky_concurrency_verify_module(Arena *arena,
             if (report_out) *report_out = rep;
             return st;
         }
+        st = check_happens_before(arena, mod, fn, &rep, err_buf, err_cap);
+        if (st != WKY_CONC_OK) {
+            fn->evidence.concurrency = WKY_PROP_FAILED;
+            enrich_conc_error(mod, fn, &rep, err_buf, err_cap);
+            if (report_out) *report_out = rep;
+            return st;
+        }
         if (func_has_concurrency_surface(fn))
             fn->evidence.concurrency = WKY_PROP_VERIFIED;
     }

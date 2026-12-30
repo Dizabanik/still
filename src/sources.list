@@ -101,6 +101,7 @@ src/verify/delta_expr/sorts_and_lexer.c
 src/verify/genesis_check.c
 src/verify/holdout.c
 src/verify/lean_export.c
+src/verify/lean_model_export.c
 src/verify/mesi_meter.c
 src/verify/qed_leaf/qed_leaf_run.c
 src/verify/qed_leaf/source_prefilter.c

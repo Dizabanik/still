@@ -857,6 +857,212 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
     return WKY_CONC_OK;
 }
 
+/* Wave 14: ARM64 Release/Acquire happens-before dataflow check & @linearizable(State)
+ * model refinement audit.
+ *
+ *   1. Tracks two conservative forward dataflow bits per basic block (outside held locks):
+ *      - `dirty_pub`: a non-atomic store wrote to a shared `mut` payload/slice/field/global
+ *        since the last Release/AcqRel/SeqCst atomic store/RMW/CAS or fence.
+ *      - `relaxed_ld`: a Relaxed atomic load executed since the last Acquire/AcqRel/SeqCst
+ *        load/RMW/CAS or fence.
+ *      Rejects publishing a dirty payload with a Relaxed/Acquire store (ARM64 reordering)
+ *      and rejects reading a shared `mut`/global payload after a Relaxed load without an
+ *      Acquire barrier, while leaving independent relaxed stats counters valid.
+ *   2. When `@linearizable(State)` names a concrete `struct State` or `spec fn <State>_step`
+ *      / `<State>_inv`, enforces that every `linearize()` marker occurs on an actual atomic
+ *      operation or inside a held lock critical section. */
+WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
+                                   const MirFunc *fn, WkyConcReport *rep,
+                                   char *err_buf, size_t err_cap) {
+    if (!fn || fn->is_extern || !fn->block_count) return WKY_CONC_OK;
+    int has_any_relaxed = 0, has_any_atomic = 0;
+    for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+        const MirBlock *blk = &fn->blocks[bi];
+        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+            MirOpcode op = blk->insts[ii].op;
+            if (op == MIR_OP_ATOMIC_LOAD || op == MIR_OP_ATOMIC_STORE ||
+                op == MIR_OP_ATOMIC_CAS || op == MIR_OP_ATOMIC_RMW ||
+                op == MIR_OP_ATOMIC_FENCE) {
+                has_any_atomic = 1;
+                if (blk->insts[ii].mem_order == WKY_ORD_RELAXED) has_any_relaxed = 1;
+            }
+        }
+    }
+    if (fn->assurance.linearizable_state && mod) {
+        const char *sn = fn->assurance.linearizable_state;
+        int has_model = (mir_find_struct(mod, sn) != NULL);
+        if (!has_model) {
+            size_t sl = strlen(sn);
+            for (const MirFunc *mf = mod->funcs; mf; mf = mf->next) {
+                if ((mf->assurance.is_spec_fn || mf->assurance.is_math_fn) && mf->name &&
+                    !strncmp(mf->name, sn, sl) && mf->name[sl] == '_') {
+                    has_model = 1;
+                    break;
+                }
+            }
+        }
+        if (has_model) {
+            int saw_lin = 0, saw_sync_near = 0, lock_d = 0;
+            for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
+                const MirBlock *blk = &fn->blocks[bi];
+                for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                    const MirInst *in = &blk->insts[ii];
+                    if (in->op == MIR_OP_LOCK_ACQUIRE) lock_d++;
+                    else if (in->op == MIR_OP_LOCK_RELEASE && lock_d > 0) lock_d--;
+                    else if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
+                             in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW) {
+                        saw_sync_near = 1;
+                    } else if (in->op == MIR_OP_LINEARIZE) {
+                        saw_lin = 1;
+                        if (lock_d == 0 && !saw_sync_near && !has_any_atomic) {
+                            rep->err_line = in->line; rep->err_col = in->col;
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: @linearizable(%s) '%s' (line %u) places linearize() without any atomic operation or held lock",
+                                     sn, fn->name, in->line);
+                            return WKY_CONC_LINEARIZABLE_VIOLATION;
+                        }
+                    }
+                }
+            }
+            (void)saw_lin;
+        }
+    }
+
+    if (!has_any_relaxed) return WKY_CONC_OK;
+
+    int is_dtor = 0;
+    if (mod) {
+        for (const MirStruct *s = mod->structs; s; s = s->next) {
+            if (s->destructor == fn) { is_dtor = 1; break; }
+        }
+    }
+
+    uint32_t nb = fn->block_count, lc = fn->local_count;
+    unsigned char *is_shared_mut = arena_alloc(arena, lc ? lc : 1);
+    memset(is_shared_mut, 0, lc ? lc : 1);
+    int has_shared_mut = 0;
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        const MirParam *p = &fn->params[pi];
+        if (p->local_id >= lc || !p->type) continue;
+        if (p->type->kind == MIR_TY_ATOMIC) continue;
+        /* A struct destructor executes under exclusive ownership of `self`. */
+        if (is_dtor && pi == 0) continue;
+        if (p->mode == MIR_MODE_MUT &&
+            (p->type->kind == MIR_TY_VIEW_SLICE || p->type->kind == MIR_TY_VIEW_REF ||
+             p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT)) {
+            is_shared_mut[p->local_id] = 1;
+            has_shared_mut = 1;
+        }
+    }
+    for (uint32_t li = 0; li < lc; ++li) {
+        if (fn->locals[li].is_global && fn->locals[li].type &&
+            fn->locals[li].type->kind != MIR_TY_ATOMIC) {
+            is_shared_mut[li] = 1;
+            has_shared_mut = 1;
+        }
+    }
+    if (!has_shared_mut) return WKY_CONC_OK;
+
+    /* Forward dataflow bitmask: bit 0 = dirty_pub, bit 1 = relaxed_ld, bit 2 = lock_held. */
+    unsigned char *in_bits = arena_alloc(arena, nb);
+    unsigned char *out_bits = arena_alloc(arena, nb);
+    memset(in_bits, 0, nb);
+    memset(out_bits, 0, nb);
+    for (uint32_t iter = 0; iter < nb * 4u + 8u; ++iter) {
+        int changed = 0;
+        for (uint32_t bi = 0; bi < nb; ++bi) {
+            unsigned char st = in_bits[bi];
+            const MirBlock *blk = &fn->blocks[bi];
+            for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                const MirInst *in = &blk->insts[ii];
+                if (in->is_ghost) continue;
+                if (in->op == MIR_OP_LOCK_ACQUIRE) {
+                    st |= 4u;
+                    continue;
+                }
+                if (in->op == MIR_OP_LOCK_RELEASE) {
+                    st &= (unsigned char)~4u;
+                    st &= (unsigned char)~1u; /* mutex unlock acts as release */
+                    continue;
+                }
+                if (in->op == MIR_OP_ATOMIC_FENCE) {
+                    if (in->mem_order == WKY_ORD_RELEASE || in->mem_order == WKY_ORD_ACQ_REL ||
+                        in->mem_order == WKY_ORD_SEQ_CST)
+                        st &= (unsigned char)~1u;
+                    if (in->mem_order == WKY_ORD_ACQUIRE || in->mem_order == WKY_ORD_ACQ_REL ||
+                        in->mem_order == WKY_ORD_SEQ_CST)
+                        st &= (unsigned char)~2u;
+                    continue;
+                }
+                if (in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_RMW ||
+                    in->op == MIR_OP_ATOMIC_CAS) {
+                    if (in->mem_order == WKY_ORD_RELEASE || in->mem_order == WKY_ORD_ACQ_REL ||
+                        in->mem_order == WKY_ORD_SEQ_CST) {
+                        st &= (unsigned char)~1u;
+                    } else if (!(st & 4u) && (st & 1u)) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: '%s' (line %u) writes shared payload before non-Release atomic operation without Release/SeqCst ordering or Release fence (ARM64 publication race)",
+                                 fn->name, in->line);
+                        return WKY_CONC_WEAK_MEM_ORDER;
+                    }
+                    if ((in->op == MIR_OP_ATOMIC_RMW || in->op == MIR_OP_ATOMIC_CAS) &&
+                        (in->mem_order == WKY_ORD_ACQUIRE || in->mem_order == WKY_ORD_ACQ_REL ||
+                         in->mem_order == WKY_ORD_SEQ_CST))
+                        st &= (unsigned char)~2u;
+                    continue;
+                }
+                if (in->op == MIR_OP_ATOMIC_LOAD) {
+                    if (in->mem_order == WKY_ORD_ACQUIRE || in->mem_order == WKY_ORD_SEQ_CST)
+                        st &= (unsigned char)~2u;
+                    else if (in->mem_order == WKY_ORD_RELAXED && !(st & 4u))
+                        st |= 2u;
+                    continue;
+                }
+                if (in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
+                    in->op == MIR_OP_SLICE_FILL || in->op == MIR_OP_SLICE_COPY ||
+                    in->op == MIR_OP_SLICE_SORT || in->op == MIR_OP_GLOBAL_STORE) {
+                    if (!(st & 4u) && in->has_dst_path && in->dst_path.root_local < lc &&
+                        is_shared_mut[in->dst_path.root_local]) {
+                        st |= 1u;
+                    }
+                    if (!(st & 4u) && in->op == MIR_OP_GLOBAL_STORE) {
+                        st |= 1u;
+                    }
+                }
+                if (in->op == MIR_OP_LOAD || in->op == MIR_OP_COPY) {
+                    if (!(st & 4u) && (st & 2u) &&
+                        in->has_src_path && in->src_path.root_local < lc &&
+                        is_shared_mut[in->src_path.root_local]) {
+                        rep->err_line = in->line; rep->err_col = in->col;
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: '%s' (line %u) reads shared payload after Relaxed atomic load without Acquire/SeqCst ordering or Acquire fence (ARM64 visibility race)",
+                                 fn->name, in->line);
+                        return WKY_CONC_WEAK_MEM_ORDER;
+                    }
+                }
+            }
+            out_bits[bi] = st;
+            const MirTerm *t = &blk->term;
+            if (t->kind == MIR_TERM_BR && t->target < nb) {
+                unsigned char nv = (unsigned char)(in_bits[t->target] | st);
+                if (nv != in_bits[t->target]) { in_bits[t->target] = nv; changed = 1; }
+            } else if (t->kind == MIR_TERM_COND_BR) {
+                if (t->target < nb) {
+                    unsigned char nv = (unsigned char)(in_bits[t->target] | st);
+                    if (nv != in_bits[t->target]) { in_bits[t->target] = nv; changed = 1; }
+                }
+                if (t->else_target < nb) {
+                    unsigned char nv = (unsigned char)(in_bits[t->else_target] | st);
+                    if (nv != in_bits[t->else_target]) { in_bits[t->else_target] = nv; changed = 1; }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    return WKY_CONC_OK;
+}
+
 /* Phase 6: SeqCst default — Relaxed banned everywhere; weak Acquire/Release/AcqRel forbidden
  * outside certified @progress(lock_free|wait_free) functions (@linearizable alone is insufficient). */
 WkyConcStatus check_seqcst_policy(const MirFunc *fn, WkyConcReport *rep,

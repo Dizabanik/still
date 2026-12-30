@@ -331,12 +331,13 @@ static int lower_module_into_cg(MirCodegen *cg, char *err_buf, size_t err_cap) {
         int keep_ext = (fn->is_extern || !strcmp(fn->name, "main") || fn->is_c_abi ||
                         (!(cg->opts && cg->opts->internalize_exe) && fn->is_pub));
         LLVMSetLinkage(ll_fn, keep_ext ? LLVMExternalLinkage : LLVMInternalLinkage);
-        attach_param_attrs(cg, ll_fn, fn);
-        if (mir_func_needs_checked_entry(cg->arena, cg->mir, fn)) {
+        int needs_wrap = mir_func_needs_checked_entry(cg->arena, cg->mir, fn);
+        attach_param_attrs(cg, ll_fn, fn, !needs_wrap);
+        if (needs_wrap) {
             char *pname = make_proven_func_name(cg->arena, fn->name);
             LLVMValueRef p_fn = LLVMAddFunction(cg->mod, pname, ft);
             LLVMSetLinkage(p_fn, LLVMPrivateLinkage);
-            attach_param_attrs(cg, p_fn, fn);
+            attach_param_attrs(cg, p_fn, fn, 1);
         }
     }
     synthesize_std_helpers(cg);

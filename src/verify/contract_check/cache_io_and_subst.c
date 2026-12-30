@@ -474,6 +474,47 @@ void emit_quant_assums_at(Arena *arena, FILE *df,
                 if (exp.count < 256u) strvec_push_unique(&exp, suf_k);
                 if (src_k && exp.count < 256u) strvec_push_unique(&exp, src_k);
             }
+        } else if (qa->is_sorted_arr) {
+            for (uint32_t ti = 0; ti < cur_exp; ++ti) {
+                const char *k = exp.items[ti];
+                if (qa->dst_entry_sym) {
+                    const char *out_rng = fmt_arena(arena, "(or (bvult %s %s) (bvuge %s %s))",
+                                                    k, qa->lo_sym, k, qa->hi_excl_sym);
+                    fprintf(df, "(assert (=> (and %s %s) (= (select %s %s) (select %s %s))))\n",
+                            pc, out_rng, qa->dst_exit_sym, k, qa->dst_entry_sym, k);
+                }
+                const char *k1 = fmt_arena(arena, "(bvadd %s (_ bv1 64))", k);
+                const char *in_pair = fmt_arena(arena, "(and (bvule %s %s) (and (bvult %s %s) (bvult %s %s)))",
+                                                qa->lo_sym, k, k, qa->hi_excl_sym, k1, qa->hi_excl_sym);
+                if (qa->elem_sort.kind == DX_SORT_BV) {
+                    const char *le_op = qa->elem_sort.is_signed ? "bvsle" : "bvule";
+                    fprintf(df, "(assert (=> (and %s %s) (%s (select %s %s) (select %s %s))))\n",
+                            pc, in_pair, le_op, qa->dst_exit_sym, k, qa->dst_exit_sym, k1);
+                } else if (qa->elem_sort.kind == DX_SORT_BOOL) {
+                    fprintf(df, "(assert (=> (and %s %s) (=> (select %s %s) (select %s %s))))\n",
+                            pc, in_pair, qa->dst_exit_sym, k, qa->dst_exit_sym, k1);
+                }
+            }
+        } else if (qa->is_eq_arr) {
+            for (uint32_t ti = 0; ti < cur_exp; ++ti) {
+                const char *k = exp.items[ti];
+                const char *in_rng = fmt_arena(arena, "(bvult %s %s)", k, qa->hi_excl_sym);
+                const char *ak = (qa->src_base_off && strcmp(qa->src_base_off, "(_ bv0 64)") != 0)
+                    ? fmt_arena(arena, "(bvadd %s %s)", qa->src_base_off, k) : k;
+                const char *bk = (qa->dst_base_off && strcmp(qa->dst_base_off, "(_ bv0 64)") != 0)
+                    ? fmt_arena(arena, "(bvadd %s %s)", qa->dst_base_off, k) : k;
+                fprintf(df, "(assert (=> (and %s %s) (= (select %s %s) (select %s %s))))\n",
+                        pc, in_rng, qa->src_entry_sym, ak, qa->dst_entry_sym, bk);
+            }
+        } else if (qa->is_ne_needle) {
+            for (uint32_t ti = 0; ti < cur_exp; ++ti) {
+                const char *k = exp.items[ti];
+                const char *in_rng = fmt_arena(arena, "(bvult %s %s)", k, qa->hi_excl_sym);
+                const char *ak = (qa->src_base_off && strcmp(qa->src_base_off, "(_ bv0 64)") != 0)
+                    ? fmt_arena(arena, "(bvadd %s %s)", qa->src_base_off, k) : k;
+                fprintf(df, "(assert (=> (and %s %s) (not (= (select %s %s) %s))))\n",
+                        pc, in_rng, qa->src_entry_sym, ak, qa->val_sym);
+            }
         } else if (qa->is_prefix_arr) {
             const char *eff_pc = (qa->guard_sym && strcmp(qa->guard_sym, "true") != 0)
                                      ? fmt_arena(arena, "(and %s %s)", pc, qa->guard_sym)

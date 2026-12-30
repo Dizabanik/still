@@ -32,7 +32,7 @@
 
 /* Cross-unit internal linkage declarations. */
 void apply_fast_math(const MirFunc *fn, LLVMValueRef inst);
-void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn);
+void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn, int is_proven_body);
 LLVMValueRef build_entry_alloca(MirCodegen *cg, LLVMValueRef fn,
                                        LLVMTypeRef ty, const MirType *mty, const char *name);
 void capture_process_arguments(MirCodegen *cg, LLVMValueRef entry);

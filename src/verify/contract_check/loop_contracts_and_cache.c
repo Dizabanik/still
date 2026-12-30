@@ -78,6 +78,19 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
             hi_slice_cast = in->dst_local;
             continue;
         }
+        if (in->op == MIR_OP_CAST && in->has_src_path && in->src_path.proj_count == 0 &&
+            in->dst_local < lc) {
+            int src_is_hdr_const = 0;
+            for (uint32_t k = 0; k < ii; ++k) {
+                if (hb->insts[k].op == MIR_OP_CONST_INT &&
+                    hb->insts[k].dst_local == in->src_path.root_local) {
+                    src_is_hdr_const = 1;
+                    break;
+                }
+            }
+            if (src_is_hdr_const) continue;
+            return 0;
+        }
         if (in->op == MIR_OP_CMP && in->sub_op == MIR_CMP_GE &&
             hi_slice_src != MIR_NO_LOCAL && in->has_src_path && in->src_path.proj_count == 0 &&
             in->src_path.root_local == hi_slice_src && in->has_src2_path &&

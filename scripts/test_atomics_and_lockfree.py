@@ -1060,12 +1060,92 @@ pub fn i32 main() {
     compile_and_run(td, "move_drops_asan", src, opt="-O2", asan=True)
 
 
+def test_wave13_14_hb_and_dyn_waitfree(td):
+    cases = [
+        ("wf_dyn_ok", """
+@progress(wait_free)
+pub fn u64 sum_dyn(atomic<u64> c, u64 n) {
+    linearize();
+    u64 acc = 0;
+    for (u64 i = 0; i < n; i += 1) { acc = acc +% c.fetch_add(1); }
+    return acc;
+}
+""", True, None),
+        ("wf_dyn_bad_step", """
+@progress(wait_free)
+pub fn u64 sum_dyn(atomic<u64> c, u64 n) {
+    linearize();
+    u64 acc = 0;
+    for (u64 i = 0; i < n; i += 2) { acc = acc +% c.fetch_add(1); }
+    return acc;
+}
+""", False, "unbounded"),
+        ("wf_dyn_bad_le", """
+@progress(wait_free)
+pub fn u64 sum_dyn(atomic<u64> c, u64 n) {
+    linearize();
+    u64 acc = 0;
+    for (u64 i = 0; i <= n; i += 1) { acc = acc +% c.fetch_add(1); }
+    return acc;
+}
+""", False, "unbounded"),
+        ("hb_pub_bad", """
+pub fn void pub_bad(mut [4]u64 buf, atomic<u64> flag, u64 v) {
+    buf[0] = v;
+    flag.store(1, memory_order.relaxed);
+}
+""", False, "ARM64 publication race"),
+        ("hb_pub_rel_ok", """
+pub fn void pub_rel(mut [4]u64 buf, atomic<u64> flag, u64 v) {
+    buf[0] = v;
+    flag.store(1, memory_order.release);
+}
+""", True, None),
+        ("hb_pub_fence_ok", """
+pub fn void pub_fence(mut [4]u64 buf, atomic<u64> flag, u64 v) {
+    buf[0] = v;
+    atomic_fence(memory_order.release);
+    flag.store(1, memory_order.relaxed);
+}
+""", True, None),
+        ("hb_acq_bad", """
+pub fn u64 acq_bad(mut [4]u64 buf, atomic<u64> flag) {
+    u64 f = flag.load(memory_order.relaxed);
+    if (f != 0) { return buf[0]; }
+    return 0;
+}
+""", False, "ARM64 visibility race"),
+        ("hb_acq_ok", """
+pub fn u64 acq_ok(mut [4]u64 buf, atomic<u64> flag) {
+    u64 f = flag.load(memory_order.acquire);
+    if (f != 0) { return buf[0]; }
+    return 0;
+}
+""", True, None),
+        ("hb_stats_ok", """
+pub fn u64 bump_stats(atomic<u64> hits) {
+    return hits.fetch_add(1, memory_order.relaxed);
+}
+""", True, None),
+    ]
+    for nm, src, exp_ok, msg in cases:
+        p = td / f"{nm}.wky"
+        p.write_text(src)
+        r = subprocess.run([STILL, "--check", "--check-concurrency", str(p)],
+                           capture_output=True, text=True)
+        assert (r.returncode == 0) == exp_ok, (nm, exp_ok, r.returncode, r.stdout, r.stderr)
+        if msg:
+            assert msg in r.stderr, (nm, msg, r.stderr)
+    print("  [ok] ARM64 release/acquire happens-before & dynamic-bound wait-free loops")
+
+
 def main():
     print("Running Whisky Atomics & Lock-Free Concurrency suite...")
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
         test_static_negatives(td)
         test_verifier_upgrades(td)
+        test_wave13_14_hb_and_dyn_waitfree(td)
         test_runtime_all_ops_and_wait_notify(td)
         test_concurrent_structures_and_move_drops(td)
         test_unique_move_drop_counts(td)

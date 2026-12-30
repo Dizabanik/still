@@ -23,6 +23,26 @@
 #define CONTRACT_SCALAR_ARR_MAX 16u
 
 typedef struct {
+    const char *field_name;
+    const char *sym;
+    DxSort sort;
+} ResFieldSnap;
+
+typedef struct {
+    const ResFieldSnap *fields;
+    uint32_t field_count;
+    const char *arr_sym;
+    const char *arr_base;
+    const char *slice_len;
+    DxSort elem_sort;
+    int is_slice;
+    int is_arr;
+    int is_smt_arr;
+    uint64_t arr_len;
+    const char *elems[CONTRACT_SCALAR_ARR_MAX];
+} ResNonScalarSnap;
+
+typedef struct {
     const char *sym;
     DxSort sort;
     int valid;
@@ -57,9 +77,11 @@ typedef struct {
     const char *res_ok_sym;
     DxSort res_ok_sort;
     int res_ok_valid;
+    const ResNonScalarSnap *res_ok_ns;
     const char *res_err_sym;
     DxSort res_err_sort;
     int res_err_valid;
+    const ResNonScalarSnap *res_err_ns;
     /* Snapshot captured on mut subslice creation solely for immediately framed slice_fill/slice_copy. */
     int has_mut_frame;
     uint32_t mut_frame_sa;
@@ -238,6 +260,9 @@ typedef struct {
     const char *ve_added_sym;
     const char *ve_new_len_sym;
     const char *ve_insert_val;
+    int is_sorted_arr;         /* 1: dst_exit sorted on [lo_sym, hi_excl_sym) */
+    int is_eq_arr;             /* 1: src[src_base + k] == dst[dst_base + k] for k in [0, len) */
+    int is_ne_needle;          /* 1: src[src_base + k] != val_sym for k in [0, len) */
     const char *val_sym;
     DxSort elem_sort;
 } QuantAssum;

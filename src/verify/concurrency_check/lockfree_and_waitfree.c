@@ -391,20 +391,50 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                         uint32_t iv = cmp->src_path.root_local;
                         uint32_t bl = cmp->src2_path.root_local;
                         int bound_const = 0;
+                        int bound_param = 0;
                         int step_ok = 0;
+                        int step_is_one = 1;
                         int init_const = 0;
-                        /* Resolve bound to a constant (unwrapping cast). */
-                        for (uint32_t bi2 = 0; bi2 < bc && !bound_const; ++bi2) {
+                        int init_nonneg = 0;
+                        /* Resolve bound to a constant or an immutable parameter / slice-len local (unwrapping cast). */
+                        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+                            if (fn->params[pi].local_id == bl &&
+                                (fn->params[pi].mode == MIR_MODE_COPY || fn->params[pi].mode == MIR_MODE_READ))
+                                bound_param = 1;
+                        }
+                        for (uint32_t bi2 = 0; bi2 < bc && !bound_const && !bound_param; ++bi2) {
                             for (uint32_t j2 = 0; j2 < fn->blocks[bi2].inst_count; ++j2) {
                                 const MirInst *k = &fn->blocks[bi2].insts[j2];
                                 if (k->dst_local == bl && k->op == MIR_OP_CONST_INT) bound_const = 1;
+                                if (k->dst_local == bl && k->op == MIR_OP_SLICE_LEN) bound_param = 1;
                                 if (k->dst_local == bl && k->op == MIR_OP_CAST && k->has_src_path) {
                                     uint32_t sl = k->src_path.root_local;
+                                    for (uint32_t pi = 0; pi < fn->param_count; ++pi)
+                                        if (fn->params[pi].local_id == sl &&
+                                            (fn->params[pi].mode == MIR_MODE_COPY || fn->params[pi].mode == MIR_MODE_READ))
+                                            bound_param = 1;
                                     for (uint32_t j3 = 0; j3 < j2; ++j3) {
                                         if (fn->blocks[bi2].insts[j3].dst_local == sl &&
                                             fn->blocks[bi2].insts[j3].op == MIR_OP_CONST_INT)
                                             bound_const = 1;
+                                        if (fn->blocks[bi2].insts[j3].dst_local == sl &&
+                                            fn->blocks[bi2].insts[j3].op == MIR_OP_SLICE_LEN)
+                                            bound_param = 1;
                                     }
+                                }
+                            }
+                        }
+                        /* Ensure dynamic bound local is never written inside the loop body. */
+                        int bound_written_in_loop = 0;
+                        if (bound_param && !bound_const) {
+                            for (uint32_t b2 = 0; b2 < bc; ++b2) {
+                                if (!in_lp[b2]) continue;
+                                for (uint32_t j2 = 0; j2 < fn->blocks[b2].inst_count; ++j2) {
+                                    const MirInst *k = &fn->blocks[b2].insts[j2];
+                                    if (k->op == MIR_OP_STORE && k->has_dst_path && k->dst_path.root_local == bl)
+                                        bound_written_in_loop = 1;
+                                    if (k->dst_local == bl && k->op != MIR_OP_SLICE_LEN)
+                                        bound_written_in_loop = 1;
                                 }
                             }
                         }
@@ -415,15 +445,20 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                             if (!in_lp[b2]) {
                                 for (uint32_t j2 = 0; j2 < bk->inst_count; ++j2) {
                                     const MirInst *k = &bk->insts[j2];
-                                    if (k->dst_local == iv && k->op == MIR_OP_CONST_INT) init_const = 1;
+                                    if (k->dst_local == iv && k->op == MIR_OP_CONST_INT) {
+                                        init_const = 1;
+                                        if (k->int_imm >= 0) init_nonneg = 1;
+                                    }
                                     if ((k->dst_local == iv && (k->op == MIR_OP_COPY || k->op == MIR_OP_STORE)) ||
                                         (k->op == MIR_OP_STORE && k->has_dst_path && k->dst_path.root_local == iv)) {
                                         if (k->has_src_path) {
                                             uint32_t sl = k->src_path.root_local;
                                             for (uint32_t j3 = 0; j3 < j2; ++j3) {
                                                 if (bk->insts[j3].dst_local == sl &&
-                                                    bk->insts[j3].op == MIR_OP_CONST_INT)
+                                                    bk->insts[j3].op == MIR_OP_CONST_INT) {
                                                     init_const = 1;
+                                                    if (bk->insts[j3].int_imm >= 0) init_nonneg = 1;
+                                                }
                                             }
                                         }
                                     }
@@ -446,8 +481,10 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                                                     for (uint32_t j4 = 0; j4 < j3; ++j4) {
                                                         if (bk->insts[j4].dst_local == inc_l &&
                                                             bk->insts[j4].op == MIR_OP_CONST_INT &&
-                                                            bk->insts[j4].int_imm > 0)
+                                                            bk->insts[j4].int_imm > 0) {
                                                             this_ok = 1;
+                                                            if (bk->insts[j4].int_imm != 1) step_is_one = 0;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -459,6 +496,11 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                             }
                         }
                         if (bound_const && init_const && step_ok && !iv_bad_write) counted_ok = 1;
+                        /* Dynamic immutable parameter/slice-len bound: sound wait-free iff strict `<`,
+                         * unit step `+1` (no wraparound even at type MAX), non-negative start, and invariant bound. */
+                        if (bound_param && !bound_written_in_loop && cmp->sub_op == MIR_CMP_LT &&
+                            init_const && init_nonneg && step_ok && step_is_one && !iv_bad_write)
+                            counted_ok = 1;
                     }
                 }
             }

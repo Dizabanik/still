@@ -1495,6 +1495,49 @@ static void dx_lower_seq_eq(Arena *arena, DxNode *n, int force_math_int) {
     }
 }
 
+static DxNode *dx_negate_quant(Arena *arena, DxNode *n) {
+    if (!n) return n;
+    if (n->kind == DX_UNOP && n->op == DOP_NOT && n->lhs) return n->lhs;
+    if (n->kind == DX_FORALL) {
+        n->kind = DX_EXISTS;
+        n->rhs = dx_negate_quant(arena, n->rhs);
+        return n;
+    }
+    if (n->kind == DX_EXISTS) {
+        n->kind = DX_FORALL;
+        n->rhs = dx_negate_quant(arena, n->rhs);
+        return n;
+    }
+    if (n->kind == DX_BINOP && (n->op == DOP_AND || n->op == DOP_OR)) {
+        n->op = (n->op == DOP_AND) ? DOP_OR : DOP_AND;
+        n->lhs = dx_negate_quant(arena, n->lhs);
+        n->rhs = dx_negate_quant(arena, n->rhs);
+        return n;
+    }
+    DxNode *neg = arena_alloc(arena, sizeof(*neg));
+    memset(neg, 0, sizeof(*neg));
+    neg->kind = DX_UNOP;
+    neg->op = DOP_NOT;
+    neg->lhs = n;
+    neg->sort = (DxSort){ .kind = DX_SORT_BOOL };
+    return neg;
+}
+
+static DxNode *dx_push_quant_neg(Arena *arena, DxNode *n) {
+    if (!n) return n;
+    if (n->kind == DX_UNOP && n->op == DOP_NOT && n->lhs &&
+        (dx_has_forall(n->lhs) || dx_has_exists(n->lhs))) {
+        return dx_push_quant_neg(arena, dx_negate_quant(arena, n->lhs));
+    }
+    if (n->kind == DX_BINOP && (n->op == DOP_AND || n->op == DOP_OR)) {
+        n->lhs = dx_push_quant_neg(arena, n->lhs);
+        n->rhs = dx_push_quant_neg(arena, n->rhs);
+    } else if (n->kind == DX_FORALL || n->kind == DX_EXISTS) {
+        n->rhs = dx_push_quant_neg(arena, n->rhs);
+    }
+    return n;
+}
+
 int dx_parse_and_check_v2(Arena *arena, const MirModule *mod, const char *expr,
                           const DxVar *vars, uint32_t var_count,
                           int force_math_int, int enforce_cap, int require_bool,
@@ -1518,6 +1561,8 @@ int dx_parse_and_check_v2(Arena *arena, const MirModule *mod, const char *expr,
     }
     if (!dx_typecheck(n, force_math_int, err_buf, err_cap)) return 0;
     dx_lower_seq_eq(arena, n, force_math_int);
+    if (dx_has_forall(n) || dx_has_exists(n))
+        n = dx_push_quant_neg(arena, n);
     if (require_bool && n->sort.kind != DX_SORT_BOOL) {
         snprintf(err_buf, err_cap, "contract/delta expression must be boolean");
         return 0;

@@ -26,6 +26,15 @@ typedef struct {
     int is_scalar_arr;
     int is_struct;
     const MirStruct *st;
+    int is_result;
+    const char *res_ok;
+    uint32_t ok_w;
+    int ok_sgn;
+    int ok_bool;
+    const char *res_err;
+    uint32_t err_w;
+    int err_sgn;
+    int err_bool;
     uint64_t array_len;
     const char *elems[VIR_SCALAR_ARR_MAX];
     int valid;
@@ -78,6 +87,15 @@ int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
                            VirArithMode mode,
                            DxVar **vars_out, uint32_t *vc_out,
                            DxSubst **subs_out, uint32_t *sc_out);
+int build_env_subst_res(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                        int include_all_locals,
+                        const char *ret_sym, int has_ret,
+                        const MirType *ret_ty_override,
+                        const char *const *post_syms,
+                        const VirVal *post_vals,
+                        VirArithMode mode,
+                        DxVar **vars_out, uint32_t *vc_out,
+                        DxSubst **subs_out, uint32_t *sc_out);
 int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
                               int include_all_locals,
                               const char *ret_sym, int has_ret,

@@ -58,6 +58,9 @@ WkyConcStatus check_lock_and_wait_free(Arena *arena, const MirModule *mod,
                                               char *err_buf, size_t err_cap);
 WkyConcStatus check_seqcst_policy(const MirFunc *fn, WkyConcReport *rep,
                                   char *err_buf, size_t err_cap);
+WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
+                                   const MirFunc *fn, WkyConcReport *rep,
+                                   char *err_buf, size_t err_cap);
 void collect_loop_blocks(const MirFunc *fn, uint32_t hdr, uint32_t src, unsigned char *in_loop);
 WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                                               FnLockSummary *arr, uint32_t n,

@@ -707,3 +707,8 @@ add_test(NAME wky-cli
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_wky_cli.py
         $<TARGET_FILE:wky> $<TARGET_FILE:still>)
 set_tests_properties(wky-cli PROPERTIES DEPENDS "wky;still")
+
+add_test(NAME lean-model
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_lean_model.py
+        $<TARGET_FILE:still>)
+set_tests_properties(lean-model PROPERTIES DEPENDS still)

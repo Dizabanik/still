@@ -32,6 +32,10 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                          fn->locals[li].name ? fn->locals[li].name : "?");
                 return 0;
             }
+        } else if (fn->locals[li].type && fn->locals[li].type->kind == MIR_TY_RESULT &&
+                   vir_scalar_info_ex(fn->locals[li].type->inner, &w, &sgn, &ib, &isf) && !isf &&
+                   vir_scalar_info_ex(fn->locals[li].type->error, &w, &sgn, &ib, &isf) && !isf) {
+            /* Scalar result<T, E> tracked as tag + ok/err payload symbols. */
         } else if (!vir_scalar_info_ex(fn->locals[li].type, &w, &sgn, &ib, &isf)) {
             snprintf(err_buf, err_cap, "vir: non-scalar local '%s' unsupported in M2 subset",
                      fn->locals[li].name ? fn->locals[li].name : "?");
@@ -300,6 +304,69 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         free(mb);
                         mv.elems[k] = en;
                     }
+                    vals[li] = mv;
+                } else if (first.is_result) {
+                    VirVal mv = first;
+                    const char *tname = vir_fmt(arena, "_s%u", seq++);
+                    char *tb = NULL; size_t tsz = 0;
+                    FILE *tf = open_memstream(&tb, &tsz);
+                    fprintf(tf, "(define-fun %s () %s ", tname, vir_sort_str(arena, mode, 64, 0));
+                    for (uint32_t e = 0; e + 1 < ec; ++e)
+                        fprintf(tf, "(ite %s %s ", in_edges[bi][e].pc, in_edges[bi][e].vals[li].sym);
+                    fputs(in_edges[bi][ec - 1].vals[li].sym, tf);
+                    for (uint32_t e = 0; e + 1 < ec; ++e) fputc(')', tf);
+                    fputc(')', tf);
+                    fclose(tf);
+                    strarr_push(&decls, arena_strdup(arena, tb));
+                    free(tb);
+                    mv.sym = tname;
+                    const MirType *rty = (li < lc) ? fn->locals[li].type : NULL;
+                    uint32_t ow = 0, ew = 0; int osgn = 0, ob = 0, esgn = 0, eb = 0;
+                    int has_oty = (rty && rty->kind == MIR_TY_RESULT && vir_scalar_info_ex(rty->inner, &ow, &osgn, &ob, NULL));
+                    int has_ety = (rty && rty->kind == MIR_TY_RESULT && vir_scalar_info_ex(rty->error, &ew, &esgn, &eb, NULL));
+                    int any_ok = 0, any_err = 0;
+                    for (uint32_t e = 0; e < ec; ++e) {
+                        if (in_edges[bi][e].vals[li].res_ok) any_ok = 1;
+                        if (in_edges[bi][e].vals[li].res_err) any_err = 1;
+                    }
+                    if (any_ok && has_oty) {
+                        const char *def_ok = ob ? "false" : (mode == VIR_ARITH_MATH_INT ? "0" : vir_fmt(arena, "(_ bv0 %u)", ow));
+                        const char *on = vir_fmt(arena, "_ae%u", aseq++);
+                        char *obuf = NULL; size_t osz = 0;
+                        FILE *of = open_memstream(&obuf, &osz);
+                        fprintf(of, "(define-fun %s () %s ", on, vir_sort_str(arena, mode, ow, ob));
+                        for (uint32_t e = 0; e + 1 < ec; ++e) {
+                            const char *ak = in_edges[bi][e].vals[li].res_ok;
+                            fprintf(of, "(ite %s %s ", in_edges[bi][e].pc, ak ? ak : def_ok);
+                        }
+                        const char *lk = in_edges[bi][ec - 1].vals[li].res_ok;
+                        fputs(lk ? lk : def_ok, of);
+                        for (uint32_t e = 0; e + 1 < ec; ++e) fputc(')', of);
+                        fputc(')', of);
+                        fclose(of);
+                        strarr_push(&decls, arena_strdup(arena, obuf));
+                        free(obuf);
+                        mv.res_ok = on; mv.ok_w = ow; mv.ok_sgn = osgn; mv.ok_bool = ob;
+                    } else mv.res_ok = NULL;
+                    if (any_err && has_ety) {
+                        const char *def_er = eb ? "false" : (mode == VIR_ARITH_MATH_INT ? "0" : vir_fmt(arena, "(_ bv0 %u)", ew));
+                        const char *en = vir_fmt(arena, "_ae%u", aseq++);
+                        char *ebuf = NULL; size_t esz = 0;
+                        FILE *ef = open_memstream(&ebuf, &esz);
+                        fprintf(ef, "(define-fun %s () %s ", en, vir_sort_str(arena, mode, ew, eb));
+                        for (uint32_t e = 0; e + 1 < ec; ++e) {
+                            const char *ak = in_edges[bi][e].vals[li].res_err;
+                            fprintf(ef, "(ite %s %s ", in_edges[bi][e].pc, ak ? ak : def_er);
+                        }
+                        const char *lk = in_edges[bi][ec - 1].vals[li].res_err;
+                        fputs(lk ? lk : def_er, ef);
+                        for (uint32_t e = 0; e + 1 < ec; ++e) fputc(')', ef);
+                        fputc(')', ef);
+                        fclose(ef);
+                        strarr_push(&decls, arena_strdup(arena, ebuf));
+                        free(ebuf);
+                        mv.res_err = en; mv.err_w = ew; mv.err_sgn = esgn; mv.err_bool = eb;
+                    } else mv.res_err = NULL;
                     vals[li] = mv;
                 } else {
                     const char *mn = vir_fmt(arena, "_s%u", seq++);
@@ -907,6 +974,49 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 break;
             }
 
+            case MIR_OP_ENUM_CONSTRUCT: {
+                if (in->dst_local >= lc || in->variant_index > 1 || in->arg_count != 1) goto unsupp;
+                const MirType *dt = fn->locals[in->dst_local].type;
+                if (!dt || dt->kind != MIR_TY_RESULT) goto unsupp;
+                if (in->args[0].path.proj_count > 0 || in->args[0].path.root_local >= lc ||
+                    !vals[in->args[0].path.root_local].valid) goto unsupp;
+                VirVal pv = vals[in->args[0].path.root_local];
+                if (pv.is_array || pv.is_struct || pv.is_result) goto unsupp;
+                const char *tag_s = (mode == VIR_ARITH_MATH_INT)
+                    ? (in->variant_index == 1 ? "1" : "0")
+                    : (in->variant_index == 1 ? "(_ bv1 64)" : "(_ bv0 64)");
+                VirVal rv = { .sym = tag_s, .width = 64, .is_signed = 1, .is_result = 1, .valid = 1 };
+                if (in->variant_index == 1) {
+                    rv.res_ok = pv.sym; rv.ok_w = pv.width; rv.ok_sgn = pv.is_signed; rv.ok_bool = pv.is_bool;
+                } else {
+                    rv.res_err = pv.sym; rv.err_w = pv.width; rv.err_sgn = pv.is_signed; rv.err_bool = pv.is_bool;
+                }
+                vals[in->dst_local] = rv;
+                break;
+            }
+            case MIR_OP_ENUM_TAG: {
+                if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc) goto unsupp;
+                VirVal sv = vals[in->src_path.root_local];
+                if (!sv.valid || !sv.is_result) goto unsupp;
+                vals[in->dst_local] = (VirVal){ .sym = sv.sym, .width = 64, .is_signed = 1, .valid = 1 };
+                break;
+            }
+            case MIR_OP_ENUM_PAYLOAD: {
+                if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || in->variant_index > 1) goto unsupp;
+                VirVal sv = vals[in->src_path.root_local];
+                if (!sv.valid || !sv.is_result) goto unsupp;
+                if (in->variant_index == 1 && sv.res_ok)
+                    vals[in->dst_local] = (VirVal){ .sym = sv.res_ok, .width = sv.ok_w,
+                                                    .is_signed = sv.ok_sgn, .is_bool = sv.ok_bool, .valid = 1 };
+                else if (in->variant_index == 0 && sv.res_err)
+                    vals[in->dst_local] = (VirVal){ .sym = sv.res_err, .width = sv.err_w,
+                                                    .is_signed = sv.err_sgn, .is_bool = sv.err_bool, .valid = 1 };
+                else goto unsupp;
+                break;
+            }
+
             case MIR_OP_CALL: {
                 const MirFunc *callee = in->callee_name ? mir_find_func(mod, in->callee_name) : NULL;
                 if (!callee || callee->is_extern || in->arg_count != callee->param_count) goto unsupp;
@@ -1254,7 +1364,44 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             }
             if (fn->ensures_ok_expr && fn->ensures_ok_expr[0]) {
                 int valid_ret = (has_ret && vals[t->ret_path.root_local].valid);
-                const char *rsym = valid_ret ? vals[t->ret_path.root_local].sym : NULL;
+                int is_res_r = (valid_ret && vals[t->ret_path.root_local].is_result);
+                if (is_res_r && !vals[t->ret_path.root_local].res_ok) {
+                    /* Guaranteed err(...) return; skip @ensures_ok. */
+                } else {
+                    const char *rsym = is_res_r ? vals[t->ret_path.root_local].res_ok
+                                                : (valid_ret ? vals[t->ret_path.root_local].sym : NULL);
+                    const char *use_pc = is_res_r
+                        ? vir_fmt(arena, "(and %s (= %s %s))", pc, vals[t->ret_path.root_local].sym,
+                                  mode == VIR_ARITH_MATH_INT ? "1" : "(_ bv1 64)")
+                        : pc;
+                    const char **post_syms = fn->param_count ? arena_alloc(arena, sizeof(const char *) * fn->param_count) : NULL;
+                    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+                        post_syms[pi] = NULL;
+                        if ((fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT) &&
+                            fn->params[pi].local_id < lc && vals[fn->params[pi].local_id].valid)
+                            post_syms[pi] = vals[fn->params[pi].local_id].sym;
+                    }
+                    DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
+                    build_env_subst_ex(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, vals, mode, &ev, &evc, &es, &esc);
+                    DxNode *ens_ok = NULL; int esc_err = 0;
+                    if (!dx_parse_and_check(arena, mod, fn->ensures_ok_expr, ev, evc,
+                                            mode == VIR_ARITH_MATH_INT, 0, 1, &ens_ok, NULL, &esc_err, err_buf, err_cap)) {
+                        free(decls.items); free(obs.items); return 0;
+                    }
+                    const char *opsig = valid_ret ? vir_fmt(arena, "ok_ret=%s", rsym) : "ok_ret=void";
+                    add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 1u, MIR_OP_NOP, MIR_BIN_ADD,
+                           is_res_r ? vals[t->ret_path.root_local].ok_w : (valid_ret ? vals[t->ret_path.root_local].width : 0),
+                           is_res_r ? vals[t->ret_path.root_local].ok_sgn : (valid_ret ? vals[t->ret_path.root_local].is_signed : 0),
+                           t->line, t->col, VIR_OB_ENSURES, opsig, use_pc, entry_vals, vals,
+                           vir_dx_to_str(arena, ens_ok, es, esc), pc_assume);
+                }
+            }
+            if (has_ret && vals[t->ret_path.root_local].is_result &&
+                vals[t->ret_path.root_local].res_err &&
+                fn->ensures_err_expr && fn->ensures_err_expr[0]) {
+                VirVal rv = vals[t->ret_path.root_local];
+                const char *use_pc = vir_fmt(arena, "(and %s (= %s %s))", pc, rv.sym,
+                                             mode == VIR_ARITH_MATH_INT ? "0" : "(_ bv0 64)");
                 const char **post_syms = fn->param_count ? arena_alloc(arena, sizeof(const char *) * fn->param_count) : NULL;
                 for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
                     post_syms[pi] = NULL;
@@ -1263,18 +1410,18 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         post_syms[pi] = vals[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst_ex(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, vals, mode, &ev, &evc, &es, &esc);
-                DxNode *ens_ok = NULL; int esc_err = 0;
-                if (!dx_parse_and_check(arena, mod, fn->ensures_ok_expr, ev, evc,
-                                        mode == VIR_ARITH_MATH_INT, 0, 1, &ens_ok, NULL, &esc_err, err_buf, err_cap)) {
+                build_env_subst_res(arena, fn, entry_vals, 0, rv.res_err, 1,
+                                    (fn->ret_type && fn->ret_type->kind == MIR_TY_RESULT) ? fn->ret_type->error : NULL,
+                                    post_syms, vals, mode, &ev, &evc, &es, &esc);
+                DxNode *ens_err = NULL; int esc_err = 0;
+                if (!dx_parse_and_check(arena, mod, fn->ensures_err_expr, ev, evc,
+                                        mode == VIR_ARITH_MATH_INT, 0, 1, &ens_err, NULL, &esc_err, err_buf, err_cap)) {
                     free(decls.items); free(obs.items); return 0;
                 }
-                const char *opsig = valid_ret ? vir_fmt(arena, "ok_ret=%s", rsym) : "ok_ret=void";
-                add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 1u, MIR_OP_NOP, MIR_BIN_ADD,
-                       valid_ret ? vals[t->ret_path.root_local].width : 0,
-                       valid_ret ? vals[t->ret_path.root_local].is_signed : 0,
-                       t->line, t->col, VIR_OB_ENSURES, opsig, pc, entry_vals, vals,
-                       vir_dx_to_str(arena, ens_ok, es, esc), pc_assume);
+                add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 2u, MIR_OP_NOP, MIR_BIN_ADD,
+                       rv.err_w, rv.err_sgn, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                       vir_fmt(arena, "err_ret=%s", rv.res_err), use_pc, entry_vals, vals,
+                       vir_dx_to_str(arena, ens_err, es, esc), pc_assume);
             }
         } else if (t->kind == MIR_TERM_FAULT_RET) {
             for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
@@ -1332,7 +1479,10 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             if (fn->ensures_err_expr && fn->ensures_err_expr[0]) {
                 int has_ret = (t->has_ret_path && t->ret_path.proj_count == 0 && t->ret_path.root_local < lc);
                 int valid_ret = (has_ret && vals[t->ret_path.root_local].valid);
-                const char *rsym = valid_ret ? vals[t->ret_path.root_local].sym : NULL;
+                int is_res_r = (valid_ret && vals[t->ret_path.root_local].is_result);
+                const char *rsym = is_res_r ? vals[t->ret_path.root_local].res_err
+                                            : (valid_ret ? vals[t->ret_path.root_local].sym : NULL);
+                if (is_res_r && !rsym) valid_ret = 0;
                 const char **post_syms = fn->param_count ? arena_alloc(arena, sizeof(const char *) * fn->param_count) : NULL;
                 for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
                     post_syms[pi] = NULL;
@@ -1341,7 +1491,9 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         post_syms[pi] = vals[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst_ex(arena, fn, entry_vals, 0, rsym, valid_ret, post_syms, vals, mode, &ev, &evc, &es, &esc);
+                build_env_subst_res(arena, fn, entry_vals, 0, rsym, valid_ret,
+                                    (fn->ret_type && fn->ret_type->kind == MIR_TY_RESULT) ? fn->ret_type->error : NULL,
+                                    post_syms, vals, mode, &ev, &evc, &es, &esc);
                 DxNode *ens_err = NULL; int esc_err = 0;
                 if (!dx_parse_and_check(arena, mod, fn->ensures_err_expr, ev, evc,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_err, NULL, &esc_err, err_buf, err_cap)) {
@@ -1349,8 +1501,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 }
                 const char *opsig = valid_ret ? vir_fmt(arena, "err_ret=%s", rsym) : "err_ret=void";
                 add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + fn->param_count, MIR_OP_NOP, MIR_BIN_ADD,
-                       valid_ret ? vals[t->ret_path.root_local].width : 0,
-                       valid_ret ? vals[t->ret_path.root_local].is_signed : 0,
+                       is_res_r ? vals[t->ret_path.root_local].err_w : (valid_ret ? vals[t->ret_path.root_local].width : 0),
+                       is_res_r ? vals[t->ret_path.root_local].err_sgn : (valid_ret ? vals[t->ret_path.root_local].is_signed : 0),
                        t->line, t->col, VIR_OB_FAULT_ENSURES, opsig, pc, entry_vals, vals,
                        vir_dx_to_str(arena, ens_err, es, esc), pc_assume);
             }

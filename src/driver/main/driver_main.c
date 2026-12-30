@@ -74,6 +74,10 @@ int main(int argc, char **argv) {
 	const char *spec_bind_path = NULL;
 	const char *emit_c_shells = NULL;
 	const char *emit_lean_challenge = NULL;
+	const char *emit_lean_model = NULL;
+	const char *verify_lean_model = NULL;
+	const char *lean_model_cache = NULL;
+	int use_lean_cache = 1;
 	int only_lean_shards = 0;
 	const char *interp_func = NULL;
 	const char *interp_args = NULL;
@@ -250,6 +254,14 @@ int main(int argc, char **argv) {
             emit_c_shells = argv[++i];
         } else if (strcmp(argv[i], "--emit-lean-challenge") == 0 && i + 1 < argc) {
             emit_lean_challenge = argv[++i];
+        } else if (strcmp(argv[i], "--emit-lean-model") == 0 && i + 1 < argc) {
+            emit_lean_model = argv[++i];
+        } else if (strcmp(argv[i], "--verify-lean-model") == 0 && i + 1 < argc) {
+            verify_lean_model = argv[++i];
+        } else if (strcmp(argv[i], "--lean-model-cache") == 0 && i + 1 < argc) {
+            lean_model_cache = argv[++i];
+        } else if (strcmp(argv[i], "--no-lean-cache") == 0) {
+            use_lean_cache = 0;
         } else if (strcmp(argv[i], "--only-lean-shards") == 0) {
             only_lean_shards = 1;
         } else if (strcmp(argv[i], "--interp-func") == 0 && i + 1 < argc) {
@@ -1044,6 +1056,38 @@ int main(int argc, char **argv) {
 			return 1;
 		}
 		printf("lean-challenge: %s\n", digest);
+	}
+	if (emit_lean_model || verify_lean_model) {
+		char mdigest[65] = "", merr[1024] = "";
+		char tmp_model[128] = "";
+		const char *mpath = emit_lean_model;
+		if (!mpath) {
+			snprintf(tmp_model, sizeof(tmp_model), "/tmp/wky-lm-%d.lean", (int)getpid());
+			mpath = tmp_model;
+		}
+		if (!wky_emit_lean_model(&a, mir, mpath, mdigest, merr, sizeof(merr))) {
+			fprintf(stderr, "still: emit-lean-model FAILED: %s\n", merr);
+			if (tmp_model[0]) unlink(tmp_model);
+			free(expanded);
+			arena_free(&a);
+			return 1;
+		}
+		if (emit_lean_model) printf("lean-model: %s\n", mdigest);
+		if (verify_lean_model) {
+			int hit = 0;
+			if (!wky_verify_lean_model_cached(&a, mir, mpath, verify_lean_model,
+			                                  lean_model_cache ? lean_model_cache : vc_cache_dir,
+			                                  use_lean_cache && vc_cache_enable,
+			                                  &hit, merr, sizeof(merr))) {
+				fprintf(stderr, "still: verify-lean-model FAILED: %s\n", merr);
+				if (tmp_model[0]) unlink(tmp_model);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
+			printf("lean-model-verified: %s (%s)\n", mdigest, hit ? "cache-hit" : "checked");
+		}
+		if (tmp_model[0]) unlink(tmp_model);
 	}
 	if (interp_func) {
 		unsigned __int128 iargs[16];

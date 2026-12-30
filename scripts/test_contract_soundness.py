@@ -1354,7 +1354,7 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
     r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
     assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
     mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
-    assert "#define WKY_MIR_CHECKER_VERSION 39u" in mir_h
+    assert "#define WKY_MIR_CHECKER_VERSION 40u" in mir_h
 
     # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
     for op in ("min", "max"):
@@ -2622,6 +2622,215 @@ pub fn i32 main() {
     print("  [ok] waves 9/9b/10/11 regressions (fill/copy, vec arrays+elision, callee forall, loops, induction, Lean 4 export)")
 
 
+def test_wave12_15_verification_gaps(td):
+    # 1. Negated forall / exists duality
+    r = run_still(td, "w13_neg_fa_ok.wky", """
+@no_abort @contract_v2
+pub fn u8 f([4]u8 a)
+    requires !(forall(i in 0..4) a[i] == 0)
+    ensures exists(i in 0..4) a[i] != 0
+{ return a[0]; }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    r = run_still(td, "w13_neg_fa_bad.wky", """
+@no_abort @contract_v2
+pub fn u8 f([4]u8 a)
+    ensures !(forall(i in 0..4) a[i] == 0)
+{ return a[0]; }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    r = run_still(td, "w13_neg_ex_ok.wky", """
+@no_abort @contract_v2
+pub fn void clear(mut [8]u8 a)
+    ensures !(exists(i in 0..8) a[i] != 0)
+{ for (i in 0..8) { a[i] = 0; } }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+    # 2. (u64)CONST cast in canonical for header
+    r = run_still(td, "w13_for_cast.wky", """
+@no_abort @contract_v2
+pub fn void clear(mut []u8 a)
+    requires a.len == 16
+    ensures forall(i in 0..16) a[i] == 0
+{ for (u64 i = 0; i < (u64)16; i += 1) { a[i] = 0; } }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+    # 3. slice.sort() sortedness + outer framing + small array + negative
+    r = run_still(td, "w13_sort_ok.wky", """
+@no_abort @contract_v2
+pub fn void sort_whole(mut []i32 s)
+    ensures forall(i in 0..s.len - 1) s[i] <= s[i + 1]
+{ s.sort(); }
+@no_abort @contract_v2
+pub fn void sort_mid(mut [8]i32 a)
+    ensures a[0] == old(a[0]) && a[7] == old(a[7])
+{ a[2..6].sort(); }
+@no_abort @contract_v2
+pub fn void sort_4(mut [4]i32 a)
+    ensures a[0] <= a[1] && a[1] <= a[2] && a[2] <= a[3]
+{ a.sort(); }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    r = run_still(td, "w13_sort_bad.wky", """
+@no_abort @contract_v2
+pub fn void sort_desc(mut []i32 s)
+    ensures forall(i in 0..s.len - 1) s[i] >= s[i + 1]
+{ s.sort(); }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # 4. slice find/count postconditions
+    r = run_still(td, "w13_query_ok.wky", """
+@no_abort @contract_v2
+pub fn u8 find_val([]u8 s, u8 x)
+    ensures return == x || forall(i in 0..s.len) s[i] != x
+{ match (s.find(x)) { some(idx) => { return s[idx]; }, none => { return x; } } }
+@no_abort @contract_v2
+pub fn u8 cnt_zero([]u8 s, u8 x)
+    ensures return == 0 || forall(i in 0..s.len) s[i] != x
+{ if (s.count(x) == 0) { return 1; } return 0; }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+    # 5. Non-scalar result<T, E> payloads (struct, slice, fixed array)
+    r = run_still(td, "w13_res_ns_ok.wky", """
+struct Pair { i32 lo; i32 hi; }
+@no_abort @contract_v2
+pub fn result<Pair, i32> make_pair(i32 x)
+    requires x >= 0 && x < 100
+    ensures_ok return.lo == x && return.hi == x + 1
+    ensures_err return == 1
+{ if (x == 0) { return err(1); } Pair p = { lo: x, hi: x + 1 }; return ok(p); }
+@no_abort @contract_v2
+pub fn i32 call_pair(i32 x)
+    requires x > 0 && x < 100
+    ensures return == x + 1
+{ match (make_pair(x)) { ok(p) => { return p.hi; }, err(_) => { return x + 1; } } }
+@no_abort @contract_v2
+pub fn result<[]u8, i32> take_prefix([]u8 s, u64 n)
+    ensures_ok return.len == n
+    ensures_err return == 1
+{ if (n > s.len) { return err(1); } return ok(s[0..n]); }
+@no_abort @contract_v2
+pub fn u64 use_prefix([]u8 s, u64 n)
+    ensures return == n || return == 0
+{ match (take_prefix(s, n)) { ok(p) => { return p.len; }, err(_) => { return 0; } } }
+@no_abort @contract_v2
+pub fn result<[4]u8, i32> make_quad(u8 v)
+    ensures_ok return[0] == v && return[3] == v
+    ensures_err return == 1
+{ if (v == 0) { return err(1); } [4]u8 a = {v, v, v, v}; return ok(a); }
+@no_abort @contract_v2
+pub fn u8 use_quad(u8 v)
+    ensures return == v
+{ match (make_quad(v)) { ok(q) => { return q[3]; }, err(_) => { return v; } } }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    r = run_still(td, "w13_res_ns_bad.wky", """
+struct Pair { i32 lo; i32 hi; }
+@no_abort @contract_v2
+pub fn result<Pair, i32> bad_pair(i32 x)
+    requires x >= 0 && x < 100
+    ensures_ok return.lo == x && return.hi == x + 2
+{ Pair p = { lo: x, hi: x + 1 }; return ok(p); }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # 6. Proof-driven LLVM IR attributes (sound: only on proven inner body, not trapping wrapper)
+    ll0 = td / "w15_attrs_o0.ll"
+    ll2 = td / "w15_attrs_o2.ll"
+    p = td / "w15_attrs.wky"
+    p.write_text("""
+@effects(none) @no_abort @total @contract_v2
+pub fn u32 pure_add(u32 a, u32 b)
+    requires a < 100 && b < 100
+    ensures return == a + b
+{ return a + b; }
+
+@effects(none) @no_abort @total @contract_v2
+pub fn u32 pure_caller(u32 a, u32 b)
+    requires a < 50 && b < 50
+    ensures return == a + b
+{ return pure_add(a, b); }
+
+pub fn i32 main(i32 argc, char** argv) {
+    u32 x = (u32)(argc & 31);
+    return (i32)pure_caller(x, x + 1);
+}
+""")
+    r0 = subprocess.run([STILL, "--no-vc-cache", "--verify-contracts", "-O0", "--emit-ir", str(ll0), str(p)],
+                        capture_output=True, text=True)
+    assert r0.returncode == 0, (r0.stdout, r0.stderr)
+    irt0 = ll0.read_text()
+    assert "define private i32 @__wky_proven_pure_add(" in irt0, irt0
+    assert "speculatable willreturn memory(none)" in irt0, irt0
+    def _attrs_for(ir_text, sym):
+        import re
+        m = re.search(rf"^define [^\n]*@{re.escape(sym)}\([^\n]*#(\d+)", ir_text, re.M)
+        assert m, (sym, ir_text)
+        am = re.search(rf"^attributes #{m.group(1)} = \{{([^}}]*)\}}", ir_text, re.M)
+        assert am, (sym, m.group(1), ir_text)
+        return am.group(1)
+    inner_attrs = _attrs_for(irt0, "__wky_proven_pure_add")
+    outer_attrs = _attrs_for(irt0, "pure_add")
+    assert "willreturn" in inner_attrs and "speculatable" in inner_attrs and "memory(none)" in inner_attrs, inner_attrs
+    assert "willreturn" not in outer_attrs and "speculatable" not in outer_attrs and "memory(none)" not in outer_attrs, outer_attrs
+    r = subprocess.run([STILL, "--no-vc-cache", "--verify-contracts", "-O2", "--emit-ir", str(ll2), str(p)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    irt = ll2.read_text()
+    assert "range(i32 0, 199)" in irt and "range(i32 0, 99)" in irt, irt
+    outer_attrs2 = _attrs_for(irt, "pure_add")
+    assert "willreturn" not in outer_attrs2 and "memory(none)" not in outer_attrs2, outer_attrs2
+
+    # 7. VIR lockstep scalar result<T, E> certification (when cvc5/ethos are installed)
+    root = Path(__file__).resolve().parent.parent
+    cvc5_bin = root / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin"
+    ethos_bin = root / "third_party" / "ethos-bin"
+    if (cvc5_bin / "cvc5").exists() and (ethos_bin / "ethos").exists():
+        import os
+        env = os.environ.copy()
+        env["PATH"] = f"{cvc5_bin}:{ethos_bin}:" + env.get("PATH", "")
+        rv_src = td / "w15_vir_res.wky"
+        rv_src.write_text("""
+@contract_v2
+pub fn result<i32, u8> check_div(i32 a, i32 b)
+    requires a >= 0 && a <= 100 && b >= 0 && b <= 100
+    ensures_ok return >= 0 && return <= 100
+    ensures_err return == 7
+{
+    if (b == 0) { return err((u8)7); }
+    return ok(a / b);
+}
+@contract_v2
+pub fn i32 unwrap_half(i32 x)
+    requires x >= 0 && x <= 100
+    ensures return >= 0 && return <= 50
+{
+    result<i32, i32> r = (x > 50) ? err(1) : ok(x);
+    match (r) { ok(v) => { return v; }, err(_) => { return 0; } }
+}
+""")
+        rv = subprocess.run([STILL, "--no-vc-cache", "--check", "--vir-check", str(rv_src)],
+                            capture_output=True, text=True, env=env)
+        assert rv.returncode == 0, (rv.stdout, rv.stderr)
+        rv_bad = td / "w15_vir_res_bad.wky"
+        rv_bad.write_text("""
+@contract_v2
+pub fn result<i32, i32> bad_err(i32 x)
+    requires x >= 0 && x <= 100
+    ensures_ok return == x
+    ensures_err return == 1
+{ if (x == 0) { return err(2); } return ok(x); }
+""")
+        rvb = subprocess.run([STILL, "--no-vc-cache", "--check", "--vir-check", str(rv_bad)],
+                             capture_output=True, text=True, env=env)
+        assert rvb.returncode != 0, (rvb.stdout, rvb.stderr)
+    print("  [ok] waves 12-15 verification gaps (neg quant, sort/find/count, non-scalar result, VIR result, LLVM attrs)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -2646,6 +2855,7 @@ def main():
         test_wave7_bug_hunt(td)
         test_wave8_result_outcomes_and_reverse_fill(td)
         test_wave9_10_11_verification_gaps(td)
+        test_wave12_15_verification_gaps(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

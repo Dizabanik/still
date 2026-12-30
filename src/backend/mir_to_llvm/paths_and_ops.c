@@ -948,7 +948,7 @@ LLVMTypeRef function_llvm_type(MirCodegen *cg, const MirFunc *fn) {
     return ft;
 }
 
-void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
+void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn, int is_proven_body) {
     unsigned nw = LLVMGetEnumAttributeKindForName("nounwind", 8);
     LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(cg->ctx, nw, 0));
     if (!fn->is_extern && !fn->assurance.is_secret && !fn->is_c_abi &&
@@ -1033,6 +1033,85 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
                      (p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT))) &&
                    !mir_type_contains_atomic(cg->mir, p->type)) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, readonly_k, 0));
+        }
+    }
+    if (is_proven_body && !fn->is_extern && !fn->assurance.is_secret && !fn->is_c_abi &&
+        !fn->assurance.is_draft && !cg->mir->draft_mode &&
+        cg->mir->contracts_verified &&
+        !fn->assurance.has_unsafe && !fn->assurance.has_inline_asm &&
+        !fn->assurance.has_unverified_ffi && fn->block_count > 0) {
+        if (fn->evidence.total == WKY_PROP_VERIFIED &&
+            fn->evidence.no_abort == WKY_PROP_VERIFIED) {
+            unsigned wr_k = LLVMGetEnumAttributeKindForName("willreturn", 10);
+            if (wr_k)
+                LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                        LLVMCreateEnumAttribute(cg->ctx, wr_k, 0));
+        }
+        int has_mut_or_global = 0;
+        int has_ptr_read = 0;
+        int has_impure_op = 0;
+        for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+            const MirParam *p = &fn->params[pi];
+            if (p->mode == MIR_MODE_MUT || p->mode == MIR_MODE_OUT || p->mode == MIR_MODE_TAKE)
+                has_mut_or_global = 1;
+            if (mir_type_contains_atomic(cg->mir, p->type))
+                has_mut_or_global = 1;
+            if (wky_cg_pass_by_ptr(cg, p->type, p->mode) || is_ptr_like_param(p->type, p->mode) ||
+                (p->type && (p->type->kind == MIR_TY_VIEW_SLICE || p->type->kind == MIR_TY_STRIDE ||
+                             p->type->kind == MIR_TY_VIEW_REF || p->type->kind == MIR_TY_VEC ||
+                             p->type->kind == MIR_TY_RAW_PTR)))
+                has_ptr_read = 1;
+        }
+        for (uint32_t li = 0; li < fn->local_count; ++li)
+            if (fn->locals[li].is_global) has_mut_or_global = 1;
+        for (uint32_t bi = 0; bi < fn->block_count && !has_impure_op; ++bi) {
+            const MirBlock *mb = &fn->blocks[bi];
+            for (uint32_t ii = 0; ii < mb->inst_count; ++ii) {
+                MirOpcode op = mb->insts[ii].op;
+                if (op == MIR_OP_ALLOC || op == MIR_OP_FREE || op == MIR_OP_GLOBAL_STORE ||
+                    op == MIR_OP_CALL_INDIRECT || op == MIR_OP_BOX_LAMBDA_CALL ||
+                    op == MIR_OP_SEND || op == MIR_OP_LOCK_ACQUIRE || op == MIR_OP_LOCK_RELEASE ||
+                    op == MIR_OP_ATOMIC_LOAD || op == MIR_OP_ATOMIC_STORE ||
+                    op == MIR_OP_ATOMIC_CAS || op == MIR_OP_ATOMIC_RMW ||
+                    op == MIR_OP_ATOMIC_FENCE || op == MIR_OP_ATOMIC_WAIT ||
+                    op == MIR_OP_ATOMIC_NOTIFY || op == MIR_OP_TASK_SCOPE_BEGIN ||
+                    op == MIR_OP_TASK_SPAWN || op == MIR_OP_TASK_SCOPE_JOIN ||
+                    op == MIR_OP_VEC_NEW || op == MIR_OP_VEC_PUSH || op == MIR_OP_VEC_RESERVE ||
+                    op == MIR_OP_VEC_EDIT || op == MIR_OP_INTRINSIC) {
+                    has_impure_op = 1;
+                    break;
+                }
+                if (op == MIR_OP_CALL) {
+                    const MirFunc *ce = mb->insts[ii].callee_name
+                        ? mir_find_func(cg->mir, mb->insts[ii].callee_name) : NULL;
+                    if (!ce || ce->is_extern || !ce->assurance.is_pure ||
+                        !ce->assurance.has_explicit_effects ||
+                        ce->assurance.effect_mask != 0u) {
+                        has_impure_op = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (fn->assurance.is_pure && fn->assurance.has_explicit_effects &&
+            fn->assurance.effect_mask == 0u &&
+            fn->evidence.no_abort == WKY_PROP_VERIFIED &&
+            !has_mut_or_global && !has_impure_op && !use_sret) {
+            unsigned mem_k = LLVMGetEnumAttributeKindForName("memory", 6);
+            if (mem_k) {
+                /* LLVM 21 MemoryEffects encoding: None = 0, ArgMem:Read = (1 << 2) = 4.
+                 * Check no pointer-like read params before emitting memory(none). */
+                uint64_t me_bits = has_ptr_read ? 4u : 0u;
+                LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                        LLVMCreateEnumAttribute(cg->ctx, mem_k, me_bits));
+            }
+            if (!has_ptr_read && fn->evidence.total == WKY_PROP_VERIFIED &&
+                fn->evidence.no_abort == WKY_PROP_VERIFIED) {
+                unsigned spec_k = LLVMGetEnumAttributeKindForName("speculatable", 12);
+                if (spec_k)
+                    LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,
+                                            LLVMCreateEnumAttribute(cg->ctx, spec_k, 0));
+            }
         }
     }
     int skip_lambda_inline_o0 = (cg->opts && cg->opts->opt_level == 0 &&

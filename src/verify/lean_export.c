@@ -626,6 +626,13 @@ static int lean_dx_all_bound(const DxNode *n, const DxVar *vars, uint32_t vc, co
     return 0;
 }
 
+void wky_lean_emit_dx_prop(FILE *f, const DxNode *n) { emit_lean_prop(f, n); }
+int wky_lean_dx_uses_var(const DxNode *n, const char *name) { return lean_dx_uses_var(n, name); }
+int wky_lean_dx_all_bound(const DxNode *n, const DxVar *vars, uint32_t vc,
+                          const char **bad_out) {
+    return lean_dx_all_bound(n, vars, vc, bad_out);
+}
+
 static DxSort lean_sort_for_mir(const MirType *t) {
     DxSort s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
     if (t && dx_sort_from_mir_type(t, 0, &s)) return s;

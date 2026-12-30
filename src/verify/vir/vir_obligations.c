@@ -1,13 +1,14 @@
 #include "vir_internal.h"
 
-int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
-                              int include_all_locals,
-                              const char *ret_sym, int has_ret,
-                              const char *const *post_syms,
-                              const VirVal *post_vals,
-                              VirArithMode mode,
-                              DxVar **vars_out, uint32_t *vc_out,
-                              DxSubst **subs_out, uint32_t *sc_out) {
+int build_env_subst_res(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                        int include_all_locals,
+                        const char *ret_sym, int has_ret,
+                        const MirType *ret_ty_override,
+                        const char *const *post_syms,
+                        const VirVal *post_vals,
+                        VirArithMode mode,
+                        DxVar **vars_out, uint32_t *vc_out,
+                        DxSubst **subs_out, uint32_t *sc_out) {
     uint32_t lc = fn->local_count;
     uint32_t cap = fn->param_count * (2u + VIR_SCALAR_ARR_MAX * 2u) +
                    (include_all_locals ? lc * (1u + VIR_SCALAR_ARR_MAX) : 0u) +
@@ -102,14 +103,16 @@ int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
             }
         }
     }
-    if (has_ret && fn->ret_type && fn->ret_type->kind != MIR_TY_VOID) {
+    const MirType *eff_ret = ret_ty_override ? ret_ty_override : fn->ret_type;
+    if (eff_ret && eff_ret->kind == MIR_TY_RESULT) eff_ret = eff_ret->inner;
+    if (has_ret && eff_ret && eff_ret->kind != MIR_TY_VOID) {
         DxSort rs;
-        if (dx_sort_from_mir_type(fn->ret_type, force_int, &rs)) {
+        if (dx_sort_from_mir_type(eff_ret, force_int, &rs)) {
             int p_has_ret = 0;
             for (uint32_t pi2 = 0; pi2 < fn->param_count; ++pi2)
                 if (fn->params[pi2].name && !strcmp(fn->params[pi2].name, "ret")) p_has_ret = 1;
-            if (!p_has_ret) vars[vc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = fn->ret_type };
-            vars[vc++] = (DxVar){ .name = "return", .sort = rs, .mir_type = fn->ret_type };
+            if (!p_has_ret) vars[vc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = eff_ret };
+            vars[vc++] = (DxVar){ .name = "return", .sort = rs, .mir_type = eff_ret };
             DxNode *nd = arena_alloc(arena, sizeof(*nd));
             memset(nd, 0, sizeof(*nd));
             nd->kind = DX_VAR; nd->is_raw_smt = 1; nd->name = ret_sym; nd->sort = rs;
@@ -120,6 +123,18 @@ int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
     *vars_out = vars; *vc_out = vc;
     *subs_out = subs; *sc_out = sc;
     return 1;
+}
+
+int build_env_subst_ex(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                       int include_all_locals,
+                       const char *ret_sym, int has_ret,
+                       const char *const *post_syms,
+                       const VirVal *post_vals,
+                       VirArithMode mode,
+                       DxVar **vars_out, uint32_t *vc_out,
+                       DxSubst **subs_out, uint32_t *sc_out) {
+    return build_env_subst_res(arena, fn, vals, include_all_locals, ret_sym, has_ret,
+                               NULL, post_syms, post_vals, mode, vars_out, vc_out, subs_out, sc_out);
 }
 
 int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,

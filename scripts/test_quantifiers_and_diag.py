@@ -270,12 +270,21 @@ pub fn u32 prec_bad([4]u8 buf, u64 n)
 }
 """)
 
-    # Negative: negated forall rejected cleanly with Lean fallback hint
-    expect_fail(td, "q_negated", """
+    # Negated forall lowered via De Morgan duality to exists(...):
+    # witnessed case succeeds; unwitnessed case fails cleanly with Lean fallback hint.
+    neg_q_ok_src = """
 pub fn void neg_q(mut [16]u8 buf)
     ensures !forall(i in 0..16) buf[i] == 0
 {
     buf[0] = 1;
+}
+"""
+    expect_ok(td, "q_negated_ok", neg_q_ok_src, no_warn=True)
+    expect_fail(td, "q_negated_bad", """
+pub fn void neg_q_bad(mut [16]u8 buf)
+    ensures !forall(i in 0..16) buf[i] == 0
+{
+    buf[0] = 0;
 }
 """, needle="Lean")
 
@@ -284,6 +293,7 @@ pub fn void neg_q(mut [16]u8 buf)
         print("  [A-strict] Checking forall with cvc5 CPC + Ethos...")
         expect_ok(td, "q_clear_strict", clear_src, strict=True, no_warn=True)
         expect_ok(td, "q_copy_strict", copy_src, strict=True, no_warn=True)
+        expect_ok(td, "q_negated_strict", neg_q_ok_src, strict=True, no_warn=True)
         expect_ok(td, "q_clear_inv_strict", """
 pub fn void clear_inv_s(mut [4096]u8 buf)
     ensures forall(i in 0..4096) buf[i] == 0
