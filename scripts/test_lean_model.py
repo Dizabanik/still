@@ -742,6 +742,101 @@ pub fn i32 main() {
             rn = run([still] + fl + [str(np)])
             assert rn.returncode != 0, f"expected failure for {nm}"
 
+        # 6. Strided views (`stride<T>`, `mut stride<T>`, positive & negative steps,
+        #    empty/zero-step bounds, fill/copy_from, dynamic range step override,
+        #    and Aeneas backward functions) verified against native -O2 stdout.
+        st_src = td / "stride_model.wky"
+        st_body = """
+pub fn mut stride<i32> evens_mut(mut []i32 s) from(s) { return mut s[0..6 step 2]; }
+pub fn mut stride<i32> rev_evens_mut(mut []i32 s) from(s) { return mut s[0..6 step -2]; }
+pub fn mut stride<i32> arr_evens_mut(mut [6]i32 a) from(a) { return mut a[0..6 step -2]; }
+pub fn option<mut stride<i32>> maybe_evens_mut(mut []i32 s) from(s) {
+    if (s.len < 6) { return none; }
+    return some(mut s[0..6 step 2]);
+}
+pub fn i32 sum_stride(stride<i32> st) {
+    i32 acc = 0;
+    for (u64 i = 0; i < (u64)st.len; i += 1) { acc = acc +% st[i]; }
+    return acc;
+}
+pub fn i32 caller_stride_update(mut []i32 s, i32 v) { auto ev = evens_mut(mut s); ev[1] = v; return s[2]; }
+pub fn i32 caller_rev_stride_update(mut []i32 s, i32 v) { auto rev = rev_evens_mut(mut s); rev[0] = v; return s[5]; }
+pub fn i32 caller_arr_stride_update(mut [6]i32 a, i32 v) { auto rev = arr_evens_mut(mut a); rev[2] = v; return a[1]; }
+pub fn i32 caller_stride_fill(mut []i32 s, i32 v) { auto ev = evens_mut(mut s); ev.fill(v); return s[0] +% s[2] +% s[4]; }
+pub fn i32 caller_stride_copy(mut []i32 s, []i32 src) { auto ev = evens_mut(mut s); ev[0] = src[0]; ev[1] = src[1]; ev[2] = src[2]; return s[0] +% s[2] +% s[4]; }
+pub fn i32 caller_stride_len([]i32 s) { auto ev = s[0..6 step 2]; return (i32)ev.len +% sum_stride(ev); }
+pub fn i32 caller_dyn_stride([]i32 s, i64 lo, i64 hi, i64 k) { auto r = lo..hi step -3; auto st = s[r step k]; return sum_stride(st); }
+pub fn i32 caller_step_zero([]i32 s, i64 k) { auto st = s[0..6 step k]; return (i32)st.len; }
+"""
+        st_src.write_text(st_body)
+        st_mdl = td / "StrideModel.lean"
+        st_prf = td / "StrideProof.lean"
+        st_prf.write_text(
+            """
+namespace Whisky.Model.StrideProofs
+open Whisky.Model
+
+theorem t_evens_back :
+    (do let (ev, bk) ← evens_mut [1, 2, 3, 4, 5, 6]; let s' ← bk [10, 30, 50]; .ok (ev, s')) =
+    .ok ([1, 3, 5], [10, 2, 30, 4, 50, 6]) := by rfl
+
+theorem t_rev_back :
+    (do let (ev, bk) ← rev_evens_mut [1, 2, 3, 4, 5, 6]; let s' ← bk [60, 40, 20]; .ok (ev, s')) =
+    .ok ([6, 4, 2], [1, 20, 3, 40, 5, 60]) := by rfl
+
+theorem t_update : caller_stride_update [1, 2, 3, 4, 5, 6] 33 = .ok (33, [1, 2, 33, 4, 5, 6]) := by rfl
+theorem t_rev_update : caller_rev_stride_update [1, 2, 3, 4, 5, 6] 99 = .ok (99, [1, 2, 3, 4, 5, 99]) := by rfl
+theorem t_arr_update : caller_arr_stride_update #v[1, 2, 3, 4, 5, 6] 88 = .ok (88, #v[1, 88, 3, 4, 5, 6]) := by rfl
+theorem t_fill : caller_stride_fill [1, 2, 3, 4, 5, 6] 7 = .ok (21, [7, 2, 7, 4, 7, 6]) := by rfl
+theorem t_copy : caller_stride_copy [1, 2, 3, 4, 5, 6] [10, 20, 30] = .ok (60, [10, 2, 20, 4, 30, 6]) := by rfl
+theorem t_len_sum : caller_stride_len 10 [1, 2, 3, 4, 5, 6] = .ok 12 := by rfl
+theorem t_dyn_stride : caller_dyn_stride 10 [1, 2, 3, 4, 5, 6] 1 6 2 = .ok 12 := by rfl
+theorem t_dyn_empty : caller_dyn_stride 10 [1, 2, 3, 4, 5, 6] 2 2 (-2) = .ok 0 := by rfl
+theorem t_step_zero : caller_step_zero [1, 2, 3, 4, 5, 6] 0 = .error .outOfBounds := by rfl
+theorem t_maybe_none : maybe_evens_mut [1, 2] = .ok none := by rfl
+
+end Whisky.Model.StrideProofs
+"""
+        )
+        rst = run([
+            still, "--check",
+            "--emit-lean-model", str(st_mdl),
+            "--verify-lean-model", str(st_prf),
+            "--lean-model-cache", str(cache_dir),
+            str(st_src),
+        ])
+        assert rst.returncode == 0, f"stride verify-lean-model failed:\n{rst.stderr}\n{rst.stdout}"
+
+        st_drv = td / "stride_diff.wky"
+        st_drv.write_text(st_body + """
+pub fn i32 main() {
+    [6]i32 a = {1, 2, 3, 4, 5, 6};
+    [6]i32 b = {1, 2, 3, 4, 5, 6};
+    [6]i32 c = {1, 2, 3, 4, 5, 6};
+    [6]i32 d = {1, 2, 3, 4, 5, 6};
+    [6]i32 e = {1, 2, 3, 4, 5, 6};
+    [6]i32 f = {1, 2, 3, 4, 5, 6};
+    [3]i32 src = {10, 20, 30};
+    println("upd={caller_stride_update(mut a, 33)}");
+    println("rev={caller_rev_stride_update(mut b, 99)}");
+    println("arr={caller_arr_stride_update(mut c, 88)}");
+    println("fill={caller_stride_fill(mut d, 7)}");
+    println("copy={caller_stride_copy(mut e, src)}");
+    println("lensum={caller_stride_len(f)}");
+    println("dyn={caller_dyn_stride(f, 1, 6, 2)}");
+    println("empty={caller_dyn_stride(f, 2, 2, -2)}");
+    return 0;
+}
+""")
+        st_exe = td / "stride_diff.out"
+        rsb = run([still, "-O2", "-o", str(st_exe), str(st_drv)])
+        assert rsb.returncode == 0, f"stride native build failed:\n{rsb.stderr}\n{rsb.stdout}"
+        rsr = run([str(st_exe)])
+        assert rsr.returncode == 0, f"stride native run failed:\n{rsr.stderr}\n{rsr.stdout}"
+        exp_st = ["upd=33", "rev=99", "arr=88", "fill=21", "copy=60", "lensum=12", "dyn=12", "empty=0"]
+        got_st = [ln.strip() for ln in rsr.stdout.splitlines() if ln.strip()]
+        assert got_st == exp_st, f"stride differential mismatch:\ngot={got_st}\nexp={exp_st}"
+
     print("PASS: test_lean_model.py")
 
 

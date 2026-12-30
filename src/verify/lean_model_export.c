@@ -94,6 +94,24 @@ static const char *LM_PRELUDE =
     "  if 0 ≤ lo ∧ lo ≤ hi ∧ hi.toNat ≤ xs.length ∧ sub.length == (hi.toNat - lo.toNat) then\n"
     "    .ok (xs.take lo.toNat ++ sub ++ xs.drop hi.toNat)\n"
     "  else .error .outOfBounds\n\n"
+    "def wky_stride_len (lo hi step : Int) : Nat :=\n"
+    "  if lo < hi then (hi.toNat - lo.toNat - 1) / step.natAbs + 1 else 0\n\n"
+    "def wky_lstride_get_go {α : Type} [Inhabited α] (xs : List α) (idx step : Int) : Nat → List α\n"
+    "  | 0 => []\n"
+    "  | n + 1 => xs[idx.toNat]! :: wky_lstride_get_go xs (idx + step) step n\n\n"
+    "def wky_lstride_get {α : Type} [Inhabited α] (xs : List α) (lo hi step : Int) : WResult (List α) :=\n"
+    "  if 0 ≤ lo ∧ lo ≤ hi ∧ hi.toNat ≤ xs.length ∧ step ≠ 0 then\n"
+    "    let start := if step < 0 ∧ lo < hi then hi - 1 else lo\n"
+    "    .ok (wky_lstride_get_go xs start step (wky_stride_len lo hi step))\n"
+    "  else .error .outOfBounds\n\n"
+    "def wky_lstride_set_go {α : Type} (xs : List α) (idx step : Int) : List α → List α\n"
+    "  | [] => xs\n"
+    "  | v :: vs => wky_lstride_set_go (xs.set idx.toNat v) (idx + step) step vs\n\n"
+    "def wky_lstride_set {α : Type} (xs : List α) (lo hi step : Int) (sub : List α) : WResult (List α) :=\n"
+    "  if 0 ≤ lo ∧ lo ≤ hi ∧ hi.toNat ≤ xs.length ∧ step ≠ 0 ∧ sub.length == wky_stride_len lo hi step then\n"
+    "    let start := if step < 0 ∧ lo < hi then hi - 1 else lo\n"
+    "    .ok (wky_lstride_set_go xs start step sub)\n"
+    "  else .error .outOfBounds\n\n"
     "def wky_lpop {α : Type} [Inhabited α] (xs : List α) : WResult (α × List α) :=\n"
     "  if xs.length == 0 then .error .outOfBounds\n"
     "  else .ok (xs[xs.length - 1]!, xs.take (xs.length - 1))\n\n"
@@ -414,6 +432,7 @@ static const char *lm_type_str(Arena *arena, const MirModule *mod, const MirType
         return arena_strdup(arena, buf);
     }
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
     case MIR_TY_VEC: {
         const char *es = lm_type_str(arena, mod, t->inner);
         char buf[256];
@@ -477,6 +496,7 @@ static int lm_type_supported(const MirModule *mod, const MirType *t, int depth) 
         return 1;
     case MIR_TY_ARRAY:
     case MIR_TY_VIEW_SLICE:
+    case MIR_TY_STRIDE:
     case MIR_TY_VEC:
     case MIR_TY_OPTION:
         return t->inner && lm_type_supported(mod, t->inner, depth + 1);
@@ -749,7 +769,7 @@ static void lm_collect_type_deps(Arena *arena, const MirModule *mod, const LmBox
     if (!t || depth > 32) return;
     t = lm_unwrap_ty(t);
     if (t->kind == MIR_TY_ARRAY || t->kind == MIR_TY_VIEW_SLICE ||
-        t->kind == MIR_TY_VEC || t->kind == MIR_TY_OPTION) {
+        t->kind == MIR_TY_STRIDE || t->kind == MIR_TY_VEC || t->kind == MIR_TY_OPTION) {
         lm_collect_type_deps(arena, mod, bt, vec, t->inner, deps, dcnt, dcap, depth + 1);
         return;
     }
@@ -1348,9 +1368,10 @@ typedef struct {
     MirPath *back_paths;
     const char ***back_idx_ints;
     uint32_t back_cnt;
-    int is_sub;             /* 1 = backed by `wky_lsub` sub-slice */
+    int is_sub;             /* 1 = backed by `wky_lsub` / `wky_lstride_get` */
     const char *sub_lo;
     const char *sub_hi;
+    const char *sub_step;   /* non-NULL for `stride<T>` */
     uint32_t root_local;
     MirProj *projs;
     const char **idx_ints;
@@ -1358,7 +1379,8 @@ typedef struct {
 } LmLoan;
 
 static int lm_is_mut_view_ty(const MirType *t) {
-    return t && (t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE) &&
+    return t && (t->kind == MIR_TY_VIEW_REF || t->kind == MIR_TY_VIEW_SLICE ||
+                 t->kind == MIR_TY_STRIDE) &&
            t->access == MIR_ORIGIN_MUT;
 }
 
@@ -1450,7 +1472,8 @@ static const char *lm_load_path(LmCtx *ctx, const MirPath *p, const char *const 
             cur = next;
             cty = lm_unwrap_ty(st->fields[pr->field_index].type);
         } else if (pr->kind == MIR_PROJ_INDEX && cty &&
-                   (cty->kind == MIR_TY_ARRAY || cty->kind == MIR_TY_VIEW_SLICE || cty->kind == MIR_TY_VEC)) {
+                   (cty->kind == MIR_TY_ARRAY || cty->kind == MIR_TY_VIEW_SLICE ||
+                    cty->kind == MIR_TY_STRIDE || cty->kind == MIR_TY_VEC)) {
             const char *idx_i = lm_sym_to_int(ctx->arena, ctx->fn, &pr->index_expr, env);
             const char *tv = lm_fresh(ctx, "_el");
             lm_indent(ctx->out, ind);
@@ -1498,7 +1521,8 @@ static const char *lm_update_path_rec(LmCtx *ctx, const char *cur, const MirType
         return nv;
     }
     if (pr->kind == MIR_PROJ_INDEX && cty &&
-        (cty->kind == MIR_TY_ARRAY || cty->kind == MIR_TY_VIEW_SLICE || cty->kind == MIR_TY_VEC)) {
+        (cty->kind == MIR_TY_ARRAY || cty->kind == MIR_TY_VIEW_SLICE ||
+         cty->kind == MIR_TY_STRIDE || cty->kind == MIR_TY_VEC)) {
         const char *idx_i = idx_ints[k];
         const char *sub_cur = val;
         if (k + 1 < n) {
@@ -1563,8 +1587,12 @@ static int lm_writeback_local(LmCtx *ctx, uint32_t rl, const char *val,
         }
         const char *sb = lm_fresh(ctx, "_sb");
         lm_indent(ctx->out, ind);
-        fprintf(ctx->out, "let %s ← wky_lset_sub (%s) (%s) (%s) (%s)\n",
-                sb, cur_l, ln.sub_lo, ln.sub_hi, val);
+        if (ln.sub_step)
+            fprintf(ctx->out, "let %s ← wky_lstride_set (%s) (%s) (%s) (%s) (%s)\n",
+                    sb, cur_l, ln.sub_lo, ln.sub_hi, ln.sub_step, val);
+        else
+            fprintf(ctx->out, "let %s ← wky_lset_sub (%s) (%s) (%s) (%s)\n",
+                    sb, cur_l, ln.sub_lo, ln.sub_hi, val);
         const char *wbv = sb;
         if (pty && pty->kind == MIR_TY_ARRAY) {
             const char *vc = lm_fresh(ctx, "_vc");
@@ -2106,7 +2134,8 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
     case MIR_OP_SLICE_SORT:
         if (in->has_dst_path) {
             const MirType *dt = lm_unwrap_ty(mir_resolve_path_type(ctx->mod, fn, &in->dst_path));
-            if (!dt || (dt->kind != MIR_TY_ARRAY && dt->kind != MIR_TY_VIEW_SLICE && dt->kind != MIR_TY_VEC)) {
+            if (!dt || (dt->kind != MIR_TY_ARRAY && dt->kind != MIR_TY_VIEW_SLICE &&
+                        dt->kind != MIR_TY_STRIDE && dt->kind != MIR_TY_VEC)) {
                 snprintf(ctx->err, ctx->err_cap, "lean-model: unsupported sort target in '%s'", fn->name);
                 ctx->failed = 1;
                 break;
@@ -2189,28 +2218,79 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
         break;
     case MIR_OP_SLICE_SUB:
         if (in->dst_local < lc && in->has_src_path) {
+            unsigned flags = (unsigned)in->int_imm;
             const MirType *st = lm_unwrap_ty(mir_resolve_path_type(ctx->mod, fn, &in->src_path));
             const char *sv = lm_load_path(ctx, &in->src_path, env, ind);
             const char *sl = (st && st->kind == MIR_TY_ARRAY)
                 ? arena_alloc(ctx->arena, strlen(sv) + 12) : sv;
             if (st && st->kind == MIR_TY_ARRAY) sprintf((char *)sl, "(%s).toList", sv);
-            const char *lo_e = in->has_src2_path
-                ? lm_to_int_expr(ctx->arena, lm_load_path(ctx, &in->src2_path, env, ind),
-                                 mir_resolve_path_type(ctx->mod, fn, &in->src2_path))
-                : "(0 : Int)";
-            const char *hi_e = (in->arg_count >= 1)
-                ? lm_to_int_expr(ctx->arena, lm_load_path(ctx, &in->args[0].path, env, ind),
-                                 mir_resolve_path_type(ctx->mod, fn, &in->args[0].path))
-                : NULL;
-            const char *nv = lm_fresh(ctx, "_sub");
-            const char *hi_eff = hi_e;
-            if (!hi_eff) {
-                char *buf = arena_alloc(ctx->arena, strlen(sl) + 32);
-                sprintf(buf, "(Int.ofNat (%s).length)", sl);
-                hi_eff = buf;
+            const char *lo_e = "(0 : Int)", *hi_eff = NULL, *step_e = NULL;
+            if (flags & MIR_SLICE_DYN_RANGE) {
+                const char *rv = lm_load_path(ctx, &in->src2_path, env, ind);
+                const char *dv = lm_fresh(ctx, "_dr");
+                lm_indent(ctx->out, ind);
+                if (flags & MIR_SLICE_STEP)
+                    fprintf(ctx->out, "let %s ← wky_resolve_dyn_range ((%s)._start) ((%s)._end) (0 : Int64) (((%s)._flags) &&& ~~~(BitVec.ofNat 64 2048)) (%s).length\n",
+                            dv, rv, rv, rv, sl);
+                else
+                    fprintf(ctx->out, "let %s ← wky_resolve_dyn_range ((%s)._start) ((%s)._end) ((%s)._step) ((%s)._flags) (%s).length\n",
+                            dv, rv, rv, rv, rv, sl);
+                if (!(flags & MIR_SLICE_STEP)) {
+                    lm_indent(ctx->out, ind);
+                    fprintf(ctx->out, "let _ ← if (%s.2.2 == 1) then .ok () else .error .outOfBounds\n", dv);
+                }
+                char *lb = arena_alloc(ctx->arena, strlen(dv) + 8), *hb = arena_alloc(ctx->arena, strlen(dv) + 8);
+                sprintf(lb, "%s.1", dv); sprintf(hb, "%s.2.1", dv);
+                lo_e = lb; hi_eff = hb;
+                if ((flags & MIR_SLICE_STEP) && in->arg_count >= 1) {
+                    step_e = lm_to_int_expr(ctx->arena,
+                                            lm_load_path(ctx, &in->args[in->arg_count - 1].path, env, ind),
+                                            mir_resolve_path_type(ctx->mod, fn, &in->args[in->arg_count - 1].path));
+                }
+            } else {
+                const char *raw_lo = (flags & MIR_SLICE_START) && in->has_src2_path
+                    ? lm_to_int_expr(ctx->arena, lm_load_path(ctx, &in->src2_path, env, ind),
+                                     mir_resolve_path_type(ctx->mod, fn, &in->src2_path))
+                    : "(0 : Int)";
+                int has_end = (flags & MIR_SLICE_END) != 0 && in->arg_count >= 1;
+                const char *raw_hi = has_end
+                    ? lm_to_int_expr(ctx->arena, lm_load_path(ctx, &in->args[0].path, env, ind),
+                                     mir_resolve_path_type(ctx->mod, fn, &in->args[0].path))
+                    : NULL;
+                int special_rng = (flags & (MIR_SLICE_START_FROM_END | MIR_SLICE_END_FROM_END |
+                                            MIR_SLICE_INCLUSIVE | MIR_SLICE_COUNT)) != 0;
+                if (special_rng) {
+                    unsigned rflags = flags & (MIR_SLICE_START | MIR_SLICE_END | MIR_SLICE_INCLUSIVE |
+                                               MIR_SLICE_START_FROM_END | MIR_SLICE_END_FROM_END | MIR_SLICE_COUNT);
+                    const char *dv = lm_fresh(ctx, "_dr");
+                    lm_indent(ctx->out, ind);
+                    fprintf(ctx->out, "let %s ← wky_resolve_dyn_range (Int64.ofInt (%s)) (Int64.ofInt (%s)) (0 : Int64) (BitVec.ofNat 64 %u) (%s).length\n",
+                            dv, raw_lo, raw_hi ? raw_hi : "(0 : Int)", rflags, sl);
+                    char *lb = arena_alloc(ctx->arena, strlen(dv) + 8), *hb = arena_alloc(ctx->arena, strlen(dv) + 8);
+                    sprintf(lb, "%s.1", dv); sprintf(hb, "%s.2.1", dv);
+                    lo_e = lb; hi_eff = hb;
+                } else {
+                    lo_e = raw_lo;
+                    if (raw_hi) {
+                        hi_eff = raw_hi;
+                    } else {
+                        char *buf = arena_alloc(ctx->arena, strlen(sl) + 32);
+                        sprintf(buf, "(Int.ofNat (%s).length)", sl);
+                        hi_eff = buf;
+                    }
+                }
+                if ((flags & MIR_SLICE_STEP) && in->arg_count >= 1) {
+                    step_e = lm_to_int_expr(ctx->arena,
+                                            lm_load_path(ctx, &in->args[in->arg_count - 1].path, env, ind),
+                                            mir_resolve_path_type(ctx->mod, fn, &in->args[in->arg_count - 1].path));
+                }
             }
+            const char *nv = lm_fresh(ctx, "_sub");
             lm_indent(ctx->out, ind);
-            fprintf(ctx->out, "let %s ← wky_lsub (%s) (%s) (%s)\n", nv, sl, lo_e, hi_eff);
+            if (step_e)
+                fprintf(ctx->out, "let %s ← wky_lstride_get (%s) (%s) (%s) (%s)\n", nv, sl, lo_e, hi_eff, step_e);
+            else
+                fprintf(ctx->out, "let %s ← wky_lsub (%s) (%s) (%s)\n", nv, sl, lo_e, hi_eff);
             env[in->dst_local] = nv;
             if (lm_is_mut_view_ty(fn->locals[in->dst_local].type) && in->src_path.root_local < lc) {
                 uint32_t pc = in->src_path.proj_count;
@@ -2222,6 +2302,7 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
                         ? lm_sym_to_int(ctx->arena, fn, &cp[k].index_expr, env) : NULL;
                 ctx->loans[in->dst_local] = (LmLoan){
                     .active = 1, .is_sub = 1, .sub_lo = lo_e, .sub_hi = hi_eff,
+                    .sub_step = step_e,
                     .root_local = in->src_path.root_local,
                     .projs = cp, .idx_ints = ci, .proj_count = pc
                 };
@@ -3522,7 +3603,7 @@ static void lm_scan_type_for_boxes(Arena *arena, const MirModule *mod, LmBoxTab 
         return;
     }
     if (t->kind == MIR_TY_ARRAY || t->kind == MIR_TY_VIEW_SLICE ||
-        t->kind == MIR_TY_VEC || t->kind == MIR_TY_OPTION) {
+        t->kind == MIR_TY_STRIDE || t->kind == MIR_TY_VEC || t->kind == MIR_TY_OPTION) {
         lm_scan_type_for_boxes(arena, mod, bt, t->inner, depth + 1);
     } else if (t->kind == MIR_TY_RESULT) {
         lm_scan_type_for_boxes(arena, mod, bt, t->inner, depth + 1);
