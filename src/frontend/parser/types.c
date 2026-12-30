@@ -92,7 +92,20 @@ void parser_consume_type_end(Parser *p) {
 	parser_consume(p, TOK_RANGLE, "Expected '>' after generic element type");
 }
 
+static Type *parser_type_inner(Parser *p);
+
 Type *parser_type(Parser *p) {
+	if (p->recursion_depth >= 128) {
+		parser_report_error_code(p, STILL_E_ARITY, "type nesting depth limit (128) exceeded");
+		return arena_alloc(p->arena, sizeof(Type));
+	}
+	p->recursion_depth++;
+	Type *t = parser_type_inner(p);
+	p->recursion_depth--;
+	return t;
+}
+
+static Type *parser_type_inner(Parser *p) {
     const char *import_module = parser_import_reference(p, &p->cur, p->lexer, 1);
 	Type *t = arena_alloc(p->arena, sizeof(Type));
 	/* Silent-read default: reject explicit `read` type qualifier; keep `mut`

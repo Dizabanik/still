@@ -415,8 +415,13 @@ static void find_reassigned_tensors(const MirFunc *fn, unsigned char *reassigned
     }
 }
 
+typedef struct SubmodDictEntry {
+    const char *key;
+    struct SubmodSpec *spec;
+} SubmodDictEntry;
+
 typedef struct SubmodSpec {
-    int kind; /* 0=none, 1=linear, 2=embedding, 3=preserve, 4=conv, 5=user_fwd, 6=seq */
+    int kind; /* 0=none, 1=linear, 2=embedding, 3=preserve, 4=conv, 5=user_fwd, 6=seq, 7=dict */
     int64_t in_dim;
     int64_t out_dim;
     int spatial_rank;
@@ -427,6 +432,8 @@ typedef struct SubmodSpec {
     const MirFunc *user_fwd;
     struct SubmodSpec *seq_steps;
     size_t seq_len;
+    SubmodDictEntry *dict_entries;
+    size_t dict_len;
 } SubmodSpec;
 
 typedef struct ModelSubmodEntry {
@@ -452,6 +459,9 @@ typedef struct {
     SubmodSpec **owned_seqs;
     size_t owned_seq_count;
     size_t owned_seq_cap;
+    SubmodDictEntry **owned_dicts;
+    size_t owned_dict_count;
+    size_t owned_dict_cap;
 } SubmodRegistry;
 
 static void submod_registry_free(SubmodRegistry *reg) {
@@ -459,6 +469,9 @@ static void submod_registry_free(SubmodRegistry *reg) {
     for (size_t i = 0; i < reg->owned_seq_count; ++i)
         free(reg->owned_seqs[i]);
     free(reg->owned_seqs);
+    for (size_t i = 0; i < reg->owned_dict_count; ++i)
+        free(reg->owned_dicts[i]);
+    free(reg->owned_dicts);
     free(reg->items);
     free(reg->bases);
     memset(reg, 0, sizeof(*reg));
@@ -478,6 +491,26 @@ static SubmodSpec *submod_alloc_seq(SubmodRegistry *reg, const SubmodSpec *steps
     memcpy(copy, steps, len * sizeof(*copy));
     reg->owned_seqs[reg->owned_seq_count++] = copy;
     return copy;
+}
+
+static SubmodDictEntry *submod_alloc_dict(SubmodRegistry *reg, const char *const *keys,
+                                          const SubmodSpec *specs, size_t len) {
+    if (!len) return NULL;
+    SubmodSpec *copies = submod_alloc_seq(reg, specs, len);
+    if (!copies) return NULL;
+    if (reg->owned_dict_count == reg->owned_dict_cap) {
+        size_t ncap = reg->owned_dict_cap ? reg->owned_dict_cap * 2 : 16;
+        SubmodDictEntry **np = realloc(reg->owned_dicts, ncap * sizeof(*np));
+        if (!np) return NULL;
+        reg->owned_dicts = np;
+        reg->owned_dict_cap = ncap;
+    }
+    SubmodDictEntry *entries = calloc(len, sizeof(*entries));
+    if (!entries) return NULL;
+    for (size_t i = 0; i < len; ++i)
+        entries[i] = (SubmodDictEntry){ .key = keys[i], .spec = &copies[i] };
+    reg->owned_dicts[reg->owned_dict_count++] = entries;
+    return entries;
 }
 
 static ModelSubmodEntry *submod_find(SubmodRegistry *reg, const char *model_name, const char *field_name) {
@@ -738,9 +771,15 @@ static void build_submod_registry(const MirModule *m, SubmodRegistry *reg) {
         SubmodSpec (*seq_buf)[16] = calloc(lc, sizeof(*seq_buf));
         size_t *seq_cnt = calloc(lc, sizeof(*seq_cnt));
         unsigned char *seq_bad = calloc(lc, 1);
-        if (!has_i || !val_i || !strs || !locals || !seq_buf || !seq_cnt || !seq_bad) {
+        const char *(*dict_keys)[16] = calloc(lc, sizeof(*dict_keys));
+        SubmodSpec (*dict_vals)[16] = calloc(lc, sizeof(*dict_vals));
+        size_t *dict_cnt = calloc(lc, sizeof(*dict_cnt));
+        unsigned char *dict_bad = calloc(lc, 1);
+        if (!has_i || !val_i || !strs || !locals || !seq_buf || !seq_cnt || !seq_bad ||
+            !dict_keys || !dict_vals || !dict_cnt || !dict_bad) {
             free(has_i); free(val_i); free(strs); free(locals);
             free(seq_buf); free(seq_cnt); free(seq_bad);
+            free(dict_keys); free(dict_vals); free(dict_cnt); free(dict_bad);
             return;
         }
         /* Pre-seed non-overridden fields from direct base model(s) (if already scanned or simple chain). */
@@ -813,9 +852,17 @@ static void build_submod_registry(const MirModule *m, SubmodRegistry *reg) {
                         uint32_t il = in->args[1].path.root_local;
                         uint32_t sl = in->args[2].path.root_local;
                         if (bi == 0 && ml < lc && il < lc && sl < lc && has_i[il] &&
-                            val_i[il] == (int64_t)seq_cnt[ml] && seq_cnt[ml] < 16 &&
-                            locals[sl].kind != 0 && !seq_bad[ml]) {
-                            seq_buf[ml][seq_cnt[ml]++] = locals[sl];
+                            val_i[il] == (int64_t)seq_cnt[ml] && seq_cnt[ml] < 16 && !seq_bad[ml]) {
+                            SubmodSpec sp = locals[sl];
+                            if (sp.kind == 0 && seq_cnt[sl] > 0 && !seq_bad[sl]) {
+                                SubmodSpec *steps = submod_alloc_seq(reg, seq_buf[sl], seq_cnt[sl]);
+                                if (steps) sp = (SubmodSpec){ .kind = 6, .seq_steps = steps, .seq_len = seq_cnt[sl] };
+                            } else if (sp.kind == 0 && dict_cnt[sl] > 0 && !dict_bad[sl]) {
+                                SubmodDictEntry *entries = submod_alloc_dict(reg, dict_keys[sl], dict_vals[sl], dict_cnt[sl]);
+                                if (entries) sp = (SubmodSpec){ .kind = 7, .dict_entries = entries, .dict_len = dict_cnt[sl] };
+                            }
+                            if (sp.kind != 0) seq_buf[ml][seq_cnt[ml]++] = sp;
+                            else seq_bad[ml] = 1;
                         } else if (ml < lc) {
                             seq_bad[ml] = 1;
                         }
@@ -824,19 +871,38 @@ static void build_submod_registry(const MirModule *m, SubmodRegistry *reg) {
                         uint32_t nl = in->args[1].path.root_local;
                         uint32_t sl = in->args[2].path.root_local;
                         const char *fld = (nl < lc) ? strs[nl] : NULL;
-                        if (fld && ml == self_local && sl < lc) {
+                        if (fld && sl < lc) {
                             SubmodSpec sp = locals[sl];
                             if (sp.kind == 0 && seq_cnt[sl] > 0 && !seq_bad[sl]) {
                                 SubmodSpec *steps = submod_alloc_seq(reg, seq_buf[sl], seq_cnt[sl]);
                                 if (steps) sp = (SubmodSpec){ .kind = 6, .seq_steps = steps, .seq_len = seq_cnt[sl] };
+                            } else if (sp.kind == 0 && dict_cnt[sl] > 0 && !dict_bad[sl]) {
+                                SubmodDictEntry *entries = submod_alloc_dict(reg, dict_keys[sl], dict_vals[sl], dict_cnt[sl]);
+                                if (entries) sp = (SubmodSpec){ .kind = 7, .dict_entries = entries, .dict_len = dict_cnt[sl] };
                             }
-                            if (sp.kind != 0) {
-                                ModelSubmodEntry *e = submod_upsert(reg, fn->ret_type->name, fld);
-                                if (e && !e->may_be_overridden) {
-                                    if (e->spec.kind != 0) e->ambiguous = 1;
-                                    else e->spec = sp;
+                            if (ml == self_local) {
+                                if (sp.kind != 0) {
+                                    ModelSubmodEntry *e = submod_upsert(reg, fn->ret_type->name, fld);
+                                    if (e && !e->may_be_overridden) {
+                                        if (e->spec.kind != 0) e->ambiguous = 1;
+                                        else e->spec = sp;
+                                    }
                                 }
+                            } else if (bi == 0 && ml < lc && !dict_bad[ml] && sp.kind != 0 && dict_cnt[ml] < 16) {
+                                int dup = 0;
+                                for (size_t di = 0; di < dict_cnt[ml]; ++di)
+                                    if (!strcmp(dict_keys[ml][di], fld)) { dup = 1; break; }
+                                if (dup) dict_bad[ml] = 1;
+                                else {
+                                    dict_keys[ml][dict_cnt[ml]] = fld;
+                                    dict_vals[ml][dict_cnt[ml]] = sp;
+                                    dict_cnt[ml]++;
+                                }
+                            } else if (ml < lc && ml != self_local) {
+                                dict_bad[ml] = 1;
                             }
+                        } else if (ml < lc && ml != self_local) {
+                            dict_bad[ml] = 1;
                         }
                     } else if (in->dst_local < lc) {
                         const MirFunc *ce = mir_find_func(m, cn);
@@ -856,6 +922,7 @@ static void build_submod_registry(const MirModule *m, SubmodRegistry *reg) {
         }
         free(has_i); free(val_i); free(strs); free(locals);
         free(seq_buf); free(seq_cnt); free(seq_bad);
+        free(dict_keys); free(dict_vals); free(dict_cnt); free(dict_bad);
     }
 }
 
@@ -968,7 +1035,17 @@ static int verify_func_tensors(const MirModule *m, const MirFunc *fn,
                     uint32_t nl = in->args[1].path.root_local;
                     const MirType *mt = (ml < fn->local_count) ? fn->locals[ml].type : NULL;
                     const char *fld = (nl < fn->local_count) ? str_consts[nl] : NULL;
-                    if (mt && mt->kind == MIR_TY_NN_MODULE && mt->name && fld) {
+                    if (ml < fn->local_count && submods[ml].kind == 7 && fld) {
+                        for (size_t di = 0; di < submods[ml].dict_len; ++di) {
+                            if (submods[ml].dict_entries[di].key &&
+                                !strcmp(submods[ml].dict_entries[di].key, fld) &&
+                                submods[ml].dict_entries[di].spec) {
+                                submods[in->dst_local] = *submods[ml].dict_entries[di].spec;
+                                submod_names[in->dst_local] = fld;
+                                break;
+                            }
+                        }
+                    } else if (mt && mt->kind == MIR_TY_NN_MODULE && mt->name && fld) {
                         const char *cur_m = mt->name;
                         for (int depth = 0; cur_m && depth < 32; ++depth) {
                             ModelSubmodEntry *e = submod_find(reg, cur_m, fld);

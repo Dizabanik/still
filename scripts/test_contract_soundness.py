@@ -1878,6 +1878,84 @@ pub fn i32 main() {
     print("  [ok] wave 5 regressions (generic enum match qual, slice-pat NULL-deref fix, parser recursion depth guard)")
 
 
+def test_wave6_bug_hunt(td: Path):
+    import shutil
+    # 1. Unknown method calls report "has no method", while real struct callback fields keep unsafe check.
+    r_vm = run_still(td, "vec_clear_diag.wky",
+                     "pub fn i32 f(mut vec<i32> v) { v.clear(); return (i32)v.len; }\n",
+                     ["--check"])
+    assert r_vm.returncode == 1 and "has no method 'clear'" in r_vm.stderr, (r_vm.returncode, r_vm.stderr)
+    r_cb_bad = run_still(td, "struct_cb_bad.wky",
+                         "struct S { callback<i32, i32> cb; }\npub fn i32 f(S s) { return s.cb(1); }\n",
+                         ["--check"])
+    assert r_cb_bad.returncode == 1 and "native callback requires an unsafe block" in r_cb_bad.stderr, (r_cb_bad.returncode, r_cb_bad.stderr)
+    r_cb_ok = run_still(td, "struct_cb_ok.wky",
+                        "struct S { callback<i32, i32> cb; }\npub fn i32 f(S s) { unsafe { return s.cb(1); } }\n",
+                        ["--check"])
+    assert r_cb_ok.returncode == 0, (r_cb_ok.returncode, r_cb_ok.stderr)
+
+    # 2. Deeply nested types hit the recursion limit cleanly without stack overflow or timeout.
+    for name, src in [
+        ("deep_vec_5k", "pub fn void f(" + "vec<" * 5000 + "i32" + ">" * 5000 + " x) {}\n"),
+        ("deep_arr_5k", "pub fn void f(" + "[1]" * 5000 + "i32 x) {}\n"),
+        ("deep_opt_5k", "pub fn void f(" + "option<" * 5000 + "i32" + ">" * 5000 + " x) {}\n"),
+        ("deep_tuple_2k", "pub fn void f(" + "(" * 2000 + "i32, i32" + ")" * 2000 + " x) {}\n"),
+    ]:
+        rd = run_still(td, f"{name}.wky", src, ["--check"])
+        assert rd.returncode == 1 and "type nesting depth limit" in rd.stderr, (name, rd.returncode, rd.stderr[:240])
+
+    # 3. @no_syscall rejects std.time.instant_now() (wky_sys_monotonic_ns).
+    r_tm = run_still(td, "no_sys_time.wky",
+                     "import std.time;\n@no_syscall pub fn u64 f() { match (instant_now()) { ok(t) => { return t.ns; }, err(_) => { return 0; } } }\n",
+                     ["--check-concurrency", "--check"])
+    assert r_tm.returncode == 1 and "@no_syscall" in (r_tm.stdout + r_tm.stderr), (r_tm.returncode, r_tm.stdout, r_tm.stderr)
+
+    # 4. C-ABI entry guards catch wrapping u128/i128/u64 additions in @requires.
+    cc_bin = shutil.which("cc")
+    if cc_bin:
+        for label, wsrc, csrc in [
+            ("c_req_u128",
+             "@c_abi @no_abort\npub fn u128 add10_c(u128 a, u128 b) requires a + b <= 10 ensures return <= 10 { return a + b; }\n",
+             "unsigned __int128 add10_c(unsigned __int128 a, unsigned __int128 b);\nint main(void){ return (int)add10_c(~(unsigned __int128)0, 1); }\n"),
+            ("c_req_i128",
+             "@c_abi @no_abort\npub fn i128 add10_i(i128 a, i128 b) requires a + b <= 10 && a + b >= -10 ensures return <= 10 && return >= -10 { return a + b; }\n",
+             "__int128 add10_i(__int128 a, __int128 b);\nint main(void){ __int128 m = (__int128)((~(unsigned __int128)0) >> 1); return (int)add10_i(m, 1); }\n"),
+            ("c_req_u64",
+             "@c_abi @no_abort\npub fn u64 add10_64(u64 a, u64 b) requires a + b <= 10 ensures return <= 10 { return a + b; }\n",
+             "#include <stdint.h>\nuint64_t add10_64(uint64_t a, uint64_t b);\nint main(void){ return (int)add10_64(UINT64_MAX, 1); }\n"),
+        ]:
+            op = td / f"{label}.o"
+            cp = td / f"{label}.c"
+            ep = td / f"{label}_bin"
+            cp.write_text(csrc)
+            rw = run_still(td, f"{label}.wky", wsrc, ["-c", "--verify-contracts", "--no-vc-cache", "-O2", "--emit-obj", str(op)])
+            assert rw.returncode == 0, (label, rw.stdout, rw.stderr)
+            rc = subprocess.run([cc_bin, "-O2", str(cp), str(op), "-o", str(ep)], capture_output=True, text=True)
+            assert rc.returncode == 0, (label, rc.stderr)
+            rr = subprocess.run([str(ep)], capture_output=True, text=True)
+            assert rr.returncode != 0 and "precondition violated" in rr.stderr, (label, rr.returncode, rr.stdout, rr.stderr)
+
+    # 5. Lean 4.37 export: math fn calling math fn, forall, result<u128, u64>.
+    lean_bin = shutil.which("lean")
+    l_w6 = td / "Wave6.lean"
+    r_l6 = run_still(td, "wave6_lean.wky", """
+math fn u64 dbl(u64 x) = x + x;
+math fn u64 quad(u64 x) = dbl(dbl(x));
+@boundary @requires(x < 1000) @ensures(return == quad(x))
+pub fn u64 q(u64 x) { return x * 4; }
+@boundary @requires(a >= 0 && a <= 100) @ensures(forall(i in 0..8) return >= i)
+pub fn i32 hall(i32 a) { return 8; }
+@boundary @requires(a < 1000 && b < 1000) @ensures_ok(return == a + b) @ensures_err(return == 7)
+pub fn result<u128, u64> r128(u128 a, u128 b) { return ok(a + b); }
+""", ["--emit-lean-challenge", str(l_w6)])
+    assert r_l6.returncode == 0, (r_l6.stdout, r_l6.stderr)
+    if lean_bin:
+        rl = subprocess.run([lean_bin, "-DwarningAsError=true", str(l_w6)],
+                            capture_output=True, text=True, timeout=60)
+        assert rl.returncode == 0, (rl.stdout, rl.stderr, l_w6.read_text())
+    print("  [ok] wave 6 regressions (method diag vs callback, parser type depth, @no_syscall time, C-ABI 128-bit guards, Lean math/forall/r128)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1898,6 +1976,7 @@ def main():
         test_wave3_bug_hunt(td)
         test_wave4_bug_hunt(td)
         test_wave5_bug_hunt(td)
+        test_wave6_bug_hunt(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

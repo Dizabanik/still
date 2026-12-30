@@ -3986,10 +3986,42 @@ uint32_t lower_expr_as_impl(BuildCtx *ctx, ASTNode *n, MirType *expected_ty) {
         } else if (!target_fn) {
             if (callee && callee->type == NODE_MEMBER_ACCESS && callee->data.member_access.object) {
                 MirType *rt = deduce_ast_type(ctx, callee->data.member_access.object, line);
+                const char *mname = callee->data.member_access.member ? callee->data.member_access.member : "?";
                 if (rt && rt->kind == MIR_TY_VOID) {
                     char msg[160];
-                    snprintf(msg, sizeof(msg), "cannot call method '%s' on void value",
-                             callee->data.member_access.member ? callee->data.member_access.member : "?");
+                    snprintf(msg, sizeof(msg), "cannot call method '%s' on void value", mname);
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
+                    return MIR_NO_LOCAL;
+                }
+                int is_cb_field = 0;
+                const MirType *st_ty = rt;
+                while (st_ty && (st_ty->kind == MIR_TY_VIEW_REF || st_ty->kind == MIR_TY_OWNER ||
+                                 st_ty->kind == MIR_TY_HEAP || st_ty->kind == MIR_TY_SHARED ||
+                                 st_ty->kind == MIR_TY_ATOMIC_SHARED))
+                    st_ty = st_ty->inner;
+                if (st_ty && st_ty->kind == MIR_TY_STRUCT && st_ty->name) {
+                    const MirStruct *ms = mir_find_struct(ctx->mod, st_ty->name);
+                    if (ms) {
+                        for (uint32_t fi = 0; fi < ms->field_count; ++fi) {
+                            if (ms->fields[fi].name && !strcmp(ms->fields[fi].name, mname) &&
+                                ms->fields[fi].type && ms->fields[fi].type->kind == MIR_TY_CALLBACK) {
+                                is_cb_field = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!is_cb_field && !ctx->in_unsafe && rt) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "type '%s' has no method '%s'",
+                             (rt->name && rt->name[0]) ? rt->name : mir_type_kind_name(rt->kind),
+                             mname);
+                    mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
+                    return MIR_NO_LOCAL;
+                }
+                if (!is_cb_field && !rt) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "undefined method or callable '%s'", mname);
                     mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
                     return MIR_NO_LOCAL;
                 }

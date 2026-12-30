@@ -1221,6 +1221,27 @@ model B() { fc = nn.Linear(4, 8); tensor[B, 8] forward(tensor[B, 4] x) { return 
 model D() : B() { override fc = nn.Linear(4, 2); }
 pub fn i32 main() { return 0; }
 """),
+        ("submod_dict_bad_ret", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model M { heads = { cls: nn.Linear(4, 3), box: nn.Linear(4, 4) }; tensor[B, 10] forward(tensor[B, 4] x) { return heads.cls(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_dict_bad_in", False, "Linear submodule", """
+import torch; import torch.nn as nn;
+model M { heads = { cls: nn.Linear(4, 3), box: nn.Linear(4, 4) }; tensor[B, 3] forward(tensor[B, 6] x) { return heads.cls(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_dict_ok", True, "", """
+import torch; import torch.nn as nn;
+model M { heads = { cls: nn.Linear(4, 3), box: nn.Linear(4, 4) }; tensor[B, 3] forward(tensor[B, 4] x) { return heads.cls(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_inh_bad_ret", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model B() { fc = nn.Linear(4, 8); tensor[B, 8] forward(tensor[B, 4] x) { return fc(x); } }
+model D() : B() { override tensor[B, 10] forward(tensor[B, 4] x) { return fc(x); } }
+pub fn i32 main() { return 0; }
+"""),
     ]
     for name, exp_ok, needle, src in cases:
         p = os.path.join(tmp, f"{name}.wky")
