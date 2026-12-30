@@ -71,8 +71,14 @@ jobs:
           ref: ${{ needs.validate.outputs.tag }}
           submodules: recursive
           persist-credentials: false
-      - name: Include the pinned timbr sources and license notices
-        run: python3 scripts/package_release.py --output dist --source
+      - name: Package and check the pinned build dependencies
+        run: |
+          python3 scripts/package_release.py --output dist --source
+          mkdir source
+          tar -xzf dist/*-source.tar.gz --strip-components=1 -C source
+          test -f source/timbr/timbr.c
+          test -f source/third_party/kama/kama.h
+          test -f source/third_party/abseil-cpp/absl/container/btree_map.h
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-source

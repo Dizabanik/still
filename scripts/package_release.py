@@ -15,6 +15,8 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# Required at CMake configure time, including in an unpacked tree without Git.
+BUILD_SUBMODULES = ('timbr', 'third_party/kama', 'third_party/abseil-cpp')
 
 
 def run(command, cwd=ROOT):
@@ -38,12 +40,17 @@ def version():
 def source_identity():
     if git('status', '--porcelain', '--untracked-files=no'):
         raise ValueError('release packaging requires a clean tracked working tree')
-    if git('status', '--porcelain', '--untracked-files=no', cwd=ROOT / 'timbr'):
-        raise ValueError('timbr has uncommitted changes')
-    pinned = git('ls-tree', 'HEAD', 'timbr').split()[2]
-    if git('rev-parse', 'HEAD', cwd=ROOT / 'timbr') != pinned:
-        raise ValueError('timbr must match the revision pinned in the parent repository')
-    return {'commit': git('rev-parse', 'HEAD'), 'timbr_commit': pinned,
+    revisions = {}
+    for path in BUILD_SUBMODULES:
+        repo = ROOT / path
+        pinned = git('ls-tree', 'HEAD', path).split()[2]
+        if git('rev-parse', 'HEAD', cwd=repo) != pinned:
+            raise ValueError(f'{path} must match the revision pinned in the parent repository')
+        if git('status', '--porcelain', '--untracked-files=no', cwd=repo):
+            raise ValueError(f'{path} has uncommitted changes')
+        revisions[path] = pinned
+    return {'commit': git('rev-parse', 'HEAD'), 'timbr_commit': revisions['timbr'],
+            'build_submodules': revisions,
             'source_date_epoch': int(git('show', '-s', '--format=%ct', 'HEAD'))}
 
 
@@ -74,11 +81,14 @@ def package_source(output_dir, ver, identity):
     prefix = f'still-{ver}-source'
     path = output_dir / f'{prefix}.tar.gz'
     with archive(path, identity['source_date_epoch']) as output:
-        for repo, base in [(ROOT, prefix + '/'), (ROOT / 'timbr', prefix + '/timbr/')]:
-            data = run(['git', 'archive', '--format=tar', f'--prefix={base}', 'HEAD'], repo)
+        revisions = {'': identity['commit'], **identity['build_submodules']}
+        for directory, revision in revisions.items():
+            repo = ROOT / directory
+            base = f'{prefix}/{directory}/' if directory else prefix + '/'
+            data = run(['git', 'archive', '--format=tar', f'--prefix={base}', revision], repo)
             with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as source:
                 for info in source:
-                    if repo == ROOT and info.name.rstrip('/') == prefix + '/timbr':
+                    if repo == ROOT and info.name.rstrip('/').removeprefix(prefix + '/') in BUILD_SUBMODULES:
                         continue
                     payload = source.extractfile(info) if info.isfile() else None
                     output.addfile(normalize(info, identity['source_date_epoch']), payload)
