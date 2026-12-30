@@ -1956,6 +1956,85 @@ pub fn result<u128, u64> r128(u128 a, u128 b) { return ok(a + b); }
     print("  [ok] wave 6 regressions (method diag vs callback, parser type depth, @no_syscall time, C-ABI 128-bit guards, Lean math/forall/r128)")
 
 
+def test_wave7_bug_hunt(td: Path):
+    # 1. Invalid constant shifts fail at compile time, while u128 constant shift still works.
+    for name, src in [
+        ("c_shl_64", "const i64 X = 1 << 64;\npub fn i64 main() { return X; }\n"),
+        ("c_shr_64", "const i64 X = 1 >> 64;\npub fn i64 main() { return X; }\n"),
+        ("c_shl_neg", "const i64 X = 1 << -1;\npub fn i64 main() { return X; }\n"),
+    ]:
+        rs = run_still(td, f"{name}.wky", src, ["--check"])
+        assert rs.returncode == 1 and "not a valid constant" in rs.stderr, (name, rs.returncode, rs.stderr)
+    p128 = td / "c_u128_shl_100.wky"
+    o128 = td / "c_u128_shl_100"
+    p128.write_text("const u128 X = (u128)1 << 100;\npub fn i32 main() { return (X >> 100) == 1 ? 0 : 1; }\n")
+    r128 = subprocess.run([STILL, "-O2", "-o", str(o128), str(p128)], capture_output=True, text=True)
+    assert r128.returncode == 0, (r128.stdout, r128.stderr)
+    rr128 = subprocess.run([str(o128)], capture_output=True, text=True)
+    assert rr128.returncode == 0, (rr128.returncode, rr128.stdout, rr128.stderr)
+
+    # 2. Explicit non-void bindings initialized from void expressions (e.g., v.drain(...) or void fn)
+    #    report a clear error instead of "uninitialized", while `auto _ = noop();` remains permitted.
+    for name, src in [
+        ("drain_void_init", "pub fn i32 main() { vec<i32> v = {0,1,2,3}; vec<i32> d = v.drain(1..3); return (i32)v.len; }\n"),
+        ("fn_void_init", "fn void noop() {}\npub fn i32 main() { i32 x = noop(); return 0; }\n"),
+    ]:
+        rv = run_still(td, f"{name}.wky", src, ["--check"])
+        assert rv.returncode == 1 and "produces no value (void)" in rv.stderr, (name, rv.returncode, rv.stderr)
+    rv_auto = run_still(td, "fn_void_auto.wky", "fn void noop() {}\npub fn i32 main() { auto _d = noop(); return 0; }\n", ["--check"])
+    assert rv_auto.returncode == 0, (rv_auto.returncode, rv_auto.stderr)
+
+    # 3. @secret rejects secret branch and variable-latency division under --asm-gate.
+    for name, src, needle in [
+        ("sec_br", "@secret pub fn i32 f(secret<i32> k) { if (k > 0) { return 1; } return 0; }\npub fn i32 main() { return f(1); }\n", "conditional branch"),
+        ("sec_div", "@secret pub fn u64 f(secret<u64> a, secret<u64> b) { if (b == 0) { return 0; } return a / b; }\npub fn i32 main() { return (i32)f(10, 2); }\n", "variable-latency"),
+    ]:
+        op = td / f"{name}.o"
+        ra = run_still(td, f"{name}.wky", src, ["-O2", "-c", "--asm-gate", "--emit-obj", str(op)])
+        assert ra.returncode == 1 and needle in ra.stderr, (name, ra.returncode, ra.stderr)
+
+    # 4. Differential -O0 vs -O2 on defer LIFO/errdefer, >64B struct return, i128/u128 div/rem, named-arg eval order.
+    diff_src = """
+struct Big { [16]u64 data; }
+fn Big make_big(u64 seed) {
+    Big b = Big{data: {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
+    for (u64 i = 0; i < 16; i += 1) { b.data[i] = seed + i * 3; }
+    return b;
+}
+fn i32 defer_mut(mut i32 x) {
+    defer { x = x * 10 + 1; }
+    defer { x = x * 10 + 2; }
+    x = 3;
+    return x;
+}
+fn i32 bump(mut i32 c, i32 v) { c = c * 10 + v; return v; }
+fn i32 sub3(i32 a, i32 b, i32 c) { return a * 100 + b * 10 + c; }
+pub fn i32 main() {
+    i32 a = 0;
+    i32 r = defer_mut(mut a);
+    Big b = make_big(10);
+    u64 s = 0;
+    for (u64 i = 0; i < 16; i += 1) { s += b.data[i]; }
+    i32 log = 0;
+    i32 na = sub3(c: bump(mut log, 3), a: bump(mut log, 1), b: bump(mut log, 2));
+    i128 ia = -170141183460469231731687303715884105727;
+    i128 ib = 1234567890123456789;
+    if (r != 3 || a != 321 || s != 520 || na != 123 || log != 312) { return 1; }
+    if ((ia / ib) * ib + (ia % ib) != ia) { return 2; }
+    return 0;
+}
+"""
+    dp = td / "w7_diff.wky"
+    dp.write_text(diff_src)
+    for opt in ("-O0", "-O2"):
+        do = td / f"w7_diff_{opt}"
+        rc = subprocess.run([STILL, opt, "-o", str(do), str(dp)], capture_output=True, text=True)
+        assert rc.returncode == 0, (opt, rc.stdout, rc.stderr)
+        rr = subprocess.run([str(do)], capture_output=True, text=True)
+        assert rr.returncode == 0, (opt, rr.returncode, rr.stdout, rr.stderr)
+    print("  [ok] wave 7 regressions (const shifts, void initializer diag, @secret asm-gate, -O0/-O2 differential)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1977,6 +2056,7 @@ def main():
         test_wave4_bug_hunt(td)
         test_wave5_bug_hunt(td)
         test_wave6_bug_hunt(td)
+        test_wave7_bug_hunt(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

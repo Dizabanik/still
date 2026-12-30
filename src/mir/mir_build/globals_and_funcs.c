@@ -84,8 +84,14 @@ static int eval_const_global(BuildMod *bm, const ASTNode *expr, int *kind_out,
             case TOK_CARET:   *i_out = li ^ ri; return 1;
             case TOK_ANDAND:  *i_out = li && ri; return 1;
             case TOK_OROR:    *i_out = li || ri; return 1;
-            case TOK_SHL:     if (ri < 0 || ri >= 64) return 0; *i_out = (int64_t)((uint64_t)li << (uint64_t)ri); return 1;
-            case TOK_SHR:     if (ri < 0 || ri >= 64) return 0; *i_out = li >> ri; return 1;
+            case TOK_SHL:
+                if (ri < 0 || ri >= 64) break;
+                *i_out = (int64_t)((uint64_t)li << (uint64_t)ri);
+                return 1;
+            case TOK_SHR:
+                if (ri < 0 || ri >= 64) break;
+                *i_out = li >> ri;
+                return 1;
             default: return 0;
             }
             mir_record_build_error(bm->mod, MIR_ERR_STRUCTURAL, resolve_src_line(expr->line), "<global>",

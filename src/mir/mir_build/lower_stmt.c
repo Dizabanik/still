@@ -513,7 +513,15 @@ void lower_stmt_impl(BuildCtx *ctx, ASTNode *n) {
         MirType *decl_ty = n->data_type ? lower_type(ctx, n->data_type, line) : NULL;
         uint32_t val = MIR_NO_LOCAL;
         if (n->data.var_decl.init) {
+            int had_err = ctx->mod->has_build_error;
             val = lower_expr_as(ctx, n->data.var_decl.init, decl_ty);
+            if (val == MIR_NO_LOCAL && !had_err && !ctx->mod->has_build_error &&
+                n->data_type && decl_ty && decl_ty->kind != MIR_TY_VOID) {
+                char msg[192];
+                snprintf(msg, sizeof(msg), "initializer for '%s' produces no value (void)",
+                         n->data.var_decl.name ? n->data.var_decl.name : "?");
+                mir_record_build_error(ctx->mod, MIR_ERR_STRUCTURAL, line, ctx->fn->name, msg);
+            }
             if (!decl_ty && val != MIR_NO_LOCAL && val < ctx->fn->local_count && ctx->fn->locals[val].type)
                 decl_ty = ctx->fn->locals[val].type;
             if (decl_ty && decl_ty->kind == MIR_TY_TENSOR && !decl_ty->has_tensor_shape &&

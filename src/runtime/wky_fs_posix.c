@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,7 @@ static int validate_cstr_no_nul(const uint8_t *s, uint64_t len) {
     return WKY_FS_OK;
 }
 
-static uint64_t g_tmp_seq = 0;
+static _Atomic uint64_t g_tmp_seq = 0;
 
 /* Walk relative path components strictly within dir_fd using O_NOFOLLOW at every hop.
  * Rejects leading '/', empty segments (except trailing '/' when allow_empty_leaf),
@@ -325,7 +326,7 @@ int32_t wky_fs_write_atomic_at(int32_t dir_fd, const uint8_t *rel, uint64_t rel_
     for (int attempt = 0; attempt < 32; ++attempt) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t seq = ++g_tmp_seq;
+        uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1u, memory_order_relaxed) + 1u;
         unsigned long long nonce = ((unsigned long long)ts.tv_nsec ^ (seq * 0x9e3779b97f4a7c15ULL));
         snprintf(tmp_name, sizeof(tmp_name), ".wky_tmp_%ld_%llx_%d",
                  (long)getpid(), nonce, attempt);
@@ -646,9 +647,12 @@ int32_t wky_fs_copy_at(int32_t dir_fd, const uint8_t *from_rel, uint64_t from_le
         total += (uint64_t)nr;
     }
     int c1 = close(sfd);
+    int e1 = (c1 != 0) ? errno : 0;
     int c2 = close(dfd);
+    int e2 = (c2 != 0) ? errno : 0;
     if (rc != WKY_FS_OK) return rc;
-    if (c1 != 0 || c2 != 0) return map_errno(errno);
+    if (c1 != 0) return map_errno(e1);
+    if (c2 != 0) return map_errno(e2);
     *out_copied = total;
     return WKY_FS_OK;
 }
