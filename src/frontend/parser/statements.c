@@ -79,10 +79,16 @@ ASTNode *parser_grind(Parser *p) {
 }
 
 ASTNode *parser_statement(Parser *p) {
+	if (p->recursion_depth >= 128) {
+		parser_report_error_code(p, STILL_E_ARITY, "statement nesting depth limit (128) exceeded");
+		return NULL;
+	}
+	p->recursion_depth++;
 	int saved_declarations=p->decl_count;
 	int stmt_line = p->cur.line;
 	int column=(int)p->cur.posA, length=(int)p->cur.len;
 	ASTNode *result = parser_statement_inner(p, stmt_line);
+	p->recursion_depth--;
 	// Stamp every statement with its starting line -- debug locations and
 	// runtime diagnostics read this.
 	if (result && result->line == 0)

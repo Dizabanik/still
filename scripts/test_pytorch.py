@@ -1131,6 +1131,109 @@ fn i32 main() {
     print("  [PASS] scoped hooks (before/after/grad/full-bwd/tensor/wildcard [*]/early-return cleanup + grad_cam)")
 
 
+def test_submodule_shape_propagation(still, tmp):
+    cases = [
+        ("submod_linear_bad_ret", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model M { fc = nn.Linear(4, 8); tensor[B, 10] forward(tensor[B, 4] x) { return fc(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_linear_bad_in", False, "Linear submodule", """
+import torch; import torch.nn as nn;
+model M { fc = nn.Linear(4, 8); tensor[B, 8] forward(tensor[B, 6] x) { return fc(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_linear_ok", True, "", """
+import torch; import torch.nn as nn;
+model M { fc = nn.Linear(4, 8); tensor[B, 8] forward(tensor[B, 4] x) { return fc(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_seq_bad_ret", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model M { s = [nn.Linear(4, 6), nn.ReLU(), nn.Linear(6, 8)]; tensor[B, 10] forward(tensor[B, 4] x) { return s(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_seq_bad_mid", False, "Linear submodule", """
+import torch; import torch.nn as nn;
+model M { s = [nn.Linear(4, 5), nn.ReLU(), nn.Linear(6, 8)]; tensor[B, 8] forward(tensor[B, 4] x) { return s(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_seq_ok", True, "", """
+import torch; import torch.nn as nn;
+model M { s = [nn.Linear(4, 6), nn.ReLU(), nn.Linear(6, 8)]; tensor[B, 8] forward(tensor[B, 4] x) { return s(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_conv2d_bad", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model M { c = nn.Conv2d(3, 16, 3, stride: 1, padding: 0); tensor[B, 16, 32, 32] forward(tensor[B, 3, 32, 32] x) { return c(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_conv2d_ok", True, "", """
+import torch; import torch.nn as nn;
+model M { c = nn.Conv2d(3, 16, 3, stride: 1, padding: 0); tensor[B, 16, 30, 30] forward(tensor[B, 3, 32, 32] x) { return c(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_conv1d_bad", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model M() { c = nn.Conv1d(3, 8, 3, stride: 1, padding: 1); tensor[B, 8, 10] forward(tensor[B, 3, 12] x) { return c(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_conv1d_ok", True, "", """
+import torch; import torch.nn as nn;
+model M() { c = nn.Conv1d(3, 8, 3, stride: 1, padding: 1); tensor[B, 8, 12] forward(tensor[B, 3, 12] x) { return c(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_emb_bad", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model M() { emb = nn.Embedding(100, 16); tensor[B, T, 32] forward(tensor[B, T] x) { return emb(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_emb_ok", True, "", """
+import torch; import torch.nn as nn;
+model M() { emb = nn.Embedding(100, 16); tensor[B, T, 16] forward(tensor[B, T] x) { return emb(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_user_bad", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model Sub() { fc = nn.Linear(4, 8); tensor[B, 8] forward(tensor[B, 4] x) { return fc(x); } }
+model M() { sub = Sub(); tensor[B, 10] forward(tensor[B, 4] x) { return sub(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_user_ok", True, "", """
+import torch; import torch.nn as nn;
+model Sub() { fc = nn.Linear(4, 8); tensor[B, 8] forward(tensor[B, 4] x) { return fc(x); } }
+model M() { sub = Sub(); tensor[B, 8] forward(tensor[B, 4] x) { return sub(x); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_dyn_hidden_bad_ret", False, "return tensor shape mismatch", """
+import torch; import torch.nn as nn;
+model M(u64 hidden = 16) { fc1 = nn.Linear(4, hidden); fc2 = nn.Linear(hidden, 8); tensor[B, 10] forward(tensor[B, 4] x) { return fc2(fc1(x)); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_dyn_hidden_ok", True, "", """
+import torch; import torch.nn as nn;
+model M(u64 hidden = 16) { fc1 = nn.Linear(4, hidden); fc2 = nn.Linear(hidden, 8); tensor[B, 8] forward(tensor[B, 4] x) { return fc2(fc1(x)); } }
+pub fn i32 main() { return 0; }
+"""),
+        ("submod_override_no_false_pos", True, "", """
+import torch; import torch.nn as nn;
+model B() { fc = nn.Linear(4, 8); tensor[B, 8] forward(tensor[B, 4] x) { return fc(x); } }
+model D() : B() { override fc = nn.Linear(4, 2); }
+pub fn i32 main() { return 0; }
+"""),
+    ]
+    for name, exp_ok, needle, src in cases:
+        p = os.path.join(tmp, f"{name}.wky")
+        with open(p, "w") as f:
+            f.write(src)
+        r = subprocess.run([still, "--check", p], capture_output=True, text=True)
+        out = r.stdout + r.stderr
+        assert (r.returncode == 0) == exp_ok, (name, r.returncode, out)
+        if needle:
+            assert needle in out, (name, needle, out)
+    print(f"  [PASS] submodule shape propagation ({len(cases)} Linear/Sequential/Conv/Embedding/User/override cases)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--still", required=True)
@@ -1143,6 +1246,7 @@ def main():
         test_ein_attention_and_ops(args.still, tmp)
         test_kernel_autodiff(args.still, tmp)
         test_shape_verifier_rejections(args.still, tmp)
+        test_submodule_shape_propagation(args.still, tmp)
         test_parameter_shapes(args.still, tmp)
         test_torch_runtime_diagnostics(args.still, tmp)
         test_release_torch(args.still, tmp)

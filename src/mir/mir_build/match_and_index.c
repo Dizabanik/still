@@ -150,6 +150,14 @@ static uint32_t lower_slice_match(BuildCtx *ctx, ASTNode *n, uint32_t target, Mi
     return result;
 }
 
+static int enum_name_matches_arm(const char *mir_name, const char *arm_name) {
+    if (!mir_name || !arm_name) return 0;
+    if (!strcmp(mir_name, arm_name)) return 1;
+    size_t len = strlen(arm_name);
+    return !strncmp(mir_name, arm_name, len) &&
+           mir_name[len] == '$' && mir_name[len + 1] == '$';
+}
+
 /* Real `match` lowering for BOTH statements and expressions (MirEnum, Option, Result). */
 uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int want_value) {
     uint32_t line = resolve_src_line(n->line);
@@ -242,7 +250,7 @@ uint32_t lower_match_common(BuildCtx *ctx, ASTNode *n, MirType *expected_ty, int
             }
             covered_opt[idx] = 1;
         } else {
-            if (a->data.match_arm.enum_name && strcmp(a->data.match_arm.enum_name, en->name)) {
+            if (a->data.match_arm.enum_name && !enum_name_matches_arm(en->name, a->data.match_arm.enum_name)) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "variant '%s.%s' does not belong to enum '%s'",
                          a->data.match_arm.enum_name, vn ? vn : "?", en->name);

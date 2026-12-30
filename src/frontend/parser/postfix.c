@@ -47,7 +47,7 @@ ASTNode *parser_postfix(Parser *p) {
 
 static ASTNode *parser_postfix_inner(Parser *p) {
 	ASTNode *expr = parser_primary(p);
-	while (1) {
+	while (expr) {
 		// TypeName { ... } in expression position: a struct literal. The
 		// identifier must name a declared struct, so `if (x) { ... }`-style
 		// blocks after bare identifiers never reach here.

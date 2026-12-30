@@ -81,6 +81,12 @@ ASTNode *parser_match(Parser *p) {
 				parser_consume(p, TOK_IDENTIFIER, "Expected variant name after '.'");
 			} else if (p->cur.type == TOK_DOT) {
 				ename = vname;
+				if (target_type && target_type->kind == TYPE_ENUM && target_type->name) {
+					size_t elen = strlen(ename);
+					if (!strncmp(target_type->name, ename, elen) &&
+					    target_type->name[elen] == '$' && target_type->name[elen + 1] == '$')
+						ename = target_type->name;
+				}
 				parser_advance(p); // eat '.'
 				vname = p->cur.text;
 				parser_consume(p, TOK_IDENTIFIER, "Expected variant name after '.'");

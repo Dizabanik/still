@@ -271,6 +271,71 @@ pub fn void f(atomic<u64> a) {
 }
 """, "@no_syscall")
 
+    expect_fail(td, "vf_no_syscall_println", ["--check-concurrency"], """
+@no_syscall
+pub fn void f() {
+    println("hi");
+}
+""", "@no_syscall")
+
+    expect_fail(td, "vf_no_syscall_print_view", ["--check-concurrency"], """
+@no_syscall
+pub fn void f([]u8 msg) {
+    println("{msg}");
+}
+""", "@no_syscall")
+
+    expect_fail(td, "vf_no_syscall_helper_print", ["--check-concurrency"], """
+fn void say() { println("hi"); }
+@no_syscall
+pub fn void f() { say(); }
+""", "@no_syscall")
+
+    for cname, src in [
+        ("vf_no_syscall_unsafe_fopen",
+         'extern "c" fn u8* fopen(u8* p, u8* m);\n@no_syscall\npub fn u8* f(u8* p, u8* m) { unsafe { return fopen(p, m); } }\n'),
+        ("vf_no_syscall_unsafe_clock_gt",
+         'extern "c" fn i32 clock_gettime(i32 id, u8* tp);\n@no_syscall\npub fn i32 f(u8* tp) { unsafe { return clock_gettime(0, tp); } }\n'),
+        ("vf_no_syscall_unsafe_socket",
+         'extern "c" fn i32 socket(i32 a, i32 b, i32 c);\n@no_syscall\npub fn i32 f() { unsafe { return socket(2, 1, 0); } }\n'),
+        ("vf_no_syscall_unsafe_fprintf",
+         'extern "c" fn i32 fprintf(u8* s, u8* fmt);\n@no_syscall\npub fn i32 f(u8* s, u8* fmt) { unsafe { return fprintf(s, fmt); } }\n'),
+        ("vf_no_syscall_unsafe_flush",
+         'extern "c" fn void __wky_flush();\n@no_syscall\npub fn void f() { unsafe { __wky_flush(); } }\n'),
+        ("vf_no_syscall_unsafe_eff",
+         '@effects(syscall)\nextern "c" fn i32 custom_sys();\n@no_syscall\npub fn i32 f() { unsafe { return custom_sys(); } }\n'),
+        ("vf_no_syscall_rt_lock",
+         'extern "c" fn void wky_rt_lock_acquire(u64 lvl);\n@no_syscall\npub fn void f() { unsafe { wky_rt_lock_acquire(1); } }\n'),
+    ]:
+        expect_fail(td, cname, ["--check-concurrency"], src, "@no_syscall")
+
+    for cname, src in [
+        ("vf_no_blocking_unsafe_eff",
+         '@effects(blocking)\nextern "c" fn i32 custom_blk();\n@no_blocking\npub fn i32 f() { unsafe { return custom_blk(); } }\n'),
+        ("vf_no_blocking_rt_lock",
+         'extern "c" fn void wky_rt_lock_acquire(u64 lvl);\n@no_blocking\npub fn void f() { unsafe { wky_rt_lock_acquire(1); } }\n'),
+    ]:
+        expect_fail(td, cname, ["--check-concurrency"], src, "@no_blocking")
+
+    expect_fail(td, "vf_lf_print_view", ["--check-concurrency"], """
+@progress(lock_free)
+pub fn u64 f(atomic<u64> a, []u8 msg) {
+    while (true) {
+        u64 old = a.load();
+        if (a.compare_exchange_strong(mut old, old + 1)) {
+            linearize();
+            print("{msg}");
+            return old;
+        }
+    }
+}
+""", "forbids OS syscalls")
+
+    expect_pass(td, "vf_no_syscall_pure_ok", ["--check-concurrency"], """
+@no_syscall @no_blocking
+pub fn u64 f(u64 x, u64 y) { return x +% y; }
+""")
+
     expect_fail(td, "vf_lin_spec_missing_ensures", ["--check-concurrency"], """
 spec fn u64 model_inc(u64 x) = x + 1;
 @effects(sync) @linearizable(model_inc)

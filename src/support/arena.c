@@ -24,12 +24,21 @@ void arena_init(Arena *a, size_t size) {
 
 void *arena_alloc(Arena *a, size_t size) {
 	size_t alignment = _Alignof(max_align_t);
-	size_t padding = (alignment - (a->offset % alignment)) % alignment;
+#if defined(__SIZEOF_INT128__)
+	if (_Alignof(unsigned __int128) > alignment)
+		alignment = _Alignof(unsigned __int128);
+#endif
 	if (size > SIZE_MAX - alignment) { fputs("still: allocation size overflow\n", stderr); exit(1); }
+	uintptr_t cur = (uintptr_t)a->buffer + a->offset;
+	size_t rem = (size_t)(cur % alignment);
+	size_t padding = rem ? alignment - rem : 0;
 	if (padding > a->size - a->offset || size > a->size - a->offset - padding) {
 		size_t capacity = a->size <= SIZE_MAX / 2 ? a->size * 2 : a->size;
 		if (capacity < size + alignment) capacity = size + alignment;
-		arena_block(a, capacity); padding = 0;
+		arena_block(a, capacity);
+		cur = (uintptr_t)a->buffer;
+		rem = (size_t)(cur % alignment);
+		padding = rem ? alignment - rem : 0;
 	}
 	a->offset += padding;
 	void *ptr = &a->buffer[a->offset];

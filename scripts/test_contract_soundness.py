@@ -1825,6 +1825,59 @@ pub fn u64 u64_ite_zero(u64 a) { return a == 0 ? 0 : (a < 5 ? 1 : 2); }
     print("  [ok] wave 4 regressions (parallel non-call ban, ein long-axis validation, long-fn diagnostic, Lean more)")
 
 
+def test_wave5_bug_hunt(td: Path):
+    # 1. Generic enum base-qualified match (`Boxed.Full(x)` / `Boxed.Empty`) works and binds concrete payload type,
+    #    while mismatched enum qualifiers (`Other.Full(x)`) are rejected.
+    en_ok = td / "en_qual_ok.wky"
+    en_ok.write_text("""
+enum Boxed<T> { Full(T), Empty }
+pub fn i32 main() {
+    vec<i32> v = {1, 2, 3};
+    Boxed<vec<i32>> b = Boxed<vec<i32>>.Full(take v);
+    i32 r = match move(b) {
+        Boxed.Full(x) => (i32)x.len,
+        Boxed.Empty => 0,
+    };
+    return r - 3;
+}
+""")
+    en_bin = td / "en_qual_ok"
+    r_en = subprocess.run([STILL, "-O0", "-o", str(en_bin), str(en_ok)], capture_output=True, text=True)
+    assert r_en.returncode == 0, (r_en.stdout, r_en.stderr)
+    r_en_run = subprocess.run([str(en_bin)], capture_output=True, text=True)
+    assert r_en_run.returncode == 0, (r_en_run.returncode, r_en_run.stdout, r_en_run.stderr)
+
+    r_en_bad = run_still(td, "en_qual_bad.wky", """
+enum Boxed<T> { Full(T), Empty }
+enum Other { Full(i32), Empty }
+pub fn i32 main() {
+    Boxed<i32> b = Boxed<i32>.Full(1);
+    return match b {
+        Other.Full(x) => x,
+        Other.Empty => 0,
+    };
+}
+""", ["--check"])
+    assert r_en_bad.returncode == 1 and "does not belong to enum" in r_en_bad.stderr, (r_en_bad.returncode, r_en_bad.stderr)
+
+    # 2. Invalid slice pattern must fail cleanly (rc == 1), never NULL-deref crash in postfix.c.
+    r_sl = run_still(td, "bad_slice_pat.wky",
+                     "pub fn i32 main() { auto x = [1, 2, 3]; return match x { [_, ] => 0, _ => 1 }; }\n",
+                     ["--check"])
+    assert r_sl.returncode == 1 and "slice pattern requires" in r_sl.stderr, (r_sl.returncode, r_sl.stderr)
+
+    # 3. Deeply nested expressions and statements must hit the recursion limit cleanly, never stack overflow.
+    for name, src in [
+        ("deep_parens", "pub fn i32 main() { return " + "(" * 300 + "1" + ")" * 300 + "; }\n"),
+        ("deep_unary", "pub fn i32 main() { return " + "-" * 300 + "1; }\n"),
+        ("deep_block", "pub fn i32 main() { " + "{ " * 300 + "i32 x = 1;" + " }" * 300 + " return 0; }\n"),
+        ("deep_if", "pub fn i32 main() { " + "if (true) { " * 300 + "return 0;" + " }" * 300 + " return 0; }\n"),
+    ]:
+        rd = run_still(td, f"{name}.wky", src, ["--check"])
+        assert rd.returncode == 1 and "nesting depth limit" in rd.stderr, (name, rd.returncode, rd.stderr[:240])
+    print("  [ok] wave 5 regressions (generic enum match qual, slice-pat NULL-deref fix, parser recursion depth guard)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -1844,6 +1897,7 @@ def main():
         test_wave1_and_wave2_bug_hunt(td)
         test_wave3_bug_hunt(td)
         test_wave4_bug_hunt(td)
+        test_wave5_bug_hunt(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

@@ -45,11 +45,88 @@ static int is_direct_blocking_extern(const MirFunc *ce, const char *name) {
         return 0;
     if (!strcmp(name, "wky_chan_recv") || !strcmp(name, "wky_chan_send") ||
         !strncmp(name, "wky_atomic_wait", 15) ||
+        !strcmp(name, "wky_rt_lock_acquire") ||
+        !strcmp(name, "wky_rt_lock_acquire_checked") ||
         !strcmp(name, "sleep") || !strcmp(name, "usleep") || !strcmp(name, "nanosleep") ||
-        !strcmp(name, "pthread_cond_wait") || !strcmp(name, "pthread_join"))
+        !strcmp(name, "pthread_cond_wait") || !strcmp(name, "pthread_join") ||
+        !strcmp(name, "pthread_mutex_lock") ||
+        !strcmp(name, "poll") || !strcmp(name, "ppoll") ||
+        !strcmp(name, "select") || !strcmp(name, "epoll_wait") ||
+        !strcmp(name, "kevent") || !strcmp(name, "waitpid"))
         return 1;
     if (ce && ce->is_extern && ce->assurance.has_explicit_effects &&
         (ce->assurance.effect_mask & WKY_EFF_BLOCKING) != 0)
+        return 1;
+    return 0;
+}
+
+static int is_print_or_flush_intrinsic(const char *name) {
+    if (!name) return 0;
+    return !strncmp(name, "__wky_print_", 12) ||
+           !strcmp(name, "__wky_flush") ||
+           !strcmp(name, "__wky_std_eputs");
+}
+
+static int is_direct_syscall_extern(const MirFunc *ce, const char *name) {
+    if (!name) return 0;
+    if (is_print_or_flush_intrinsic(name)) return 1;
+    if (!strncmp(name, "wky_fs_", 7) ||
+        !strncmp(name, "wky_net_", 8) ||
+        !strncmp(name, "wky_proc_", 9) ||
+        !strncmp(name, "wky_clock_", 10) ||
+        !strncmp(name, "wky_sys_", 8) ||
+        !strncmp(name, "wky_mutex_", 10) ||
+        !strncmp(name, "wky_chan_", 9) ||
+        !strncmp(name, "wky_shard_", 10) ||
+        !strncmp(name, "wky_task_", 9) ||
+        !strncmp(name, "wky_atomic_wait", 15) ||
+        !strncmp(name, "wky_atomic_notify", 17) ||
+        !strncmp(name, "wky_rt_lock_", 12) ||
+        !strncmp(name, "wky_rt_task_", 12) ||
+        !strncmp(name, "pthread_", 8))
+        return 1;
+    if (!strcmp(name, "printf") || !strcmp(name, "vprintf") ||
+        !strcmp(name, "fprintf") || !strcmp(name, "vfprintf") ||
+        !strcmp(name, "puts") || !strcmp(name, "fputs") ||
+        !strcmp(name, "putchar") || !strcmp(name, "fputc") ||
+        !strcmp(name, "fflush") || !strcmp(name, "scanf") ||
+        !strcmp(name, "fscanf") || !strcmp(name, "fopen") ||
+        !strcmp(name, "fclose") || !strcmp(name, "fread") ||
+        !strcmp(name, "fwrite") || !strcmp(name, "fseek") ||
+        !strcmp(name, "ftell") || !strcmp(name, "open") ||
+        !strcmp(name, "openat") || !strcmp(name, "read") ||
+        !strcmp(name, "pread") || !strcmp(name, "write") ||
+        !strcmp(name, "pwrite") || !strcmp(name, "lseek") ||
+        !strcmp(name, "close") || !strcmp(name, "fsync") ||
+        !strcmp(name, "fdatasync") || !strcmp(name, "stat") ||
+        !strcmp(name, "fstat") || !strcmp(name, "lstat") ||
+        !strcmp(name, "remove") || !strcmp(name, "unlink") ||
+        !strcmp(name, "rename") || !strcmp(name, "mkdir") ||
+        !strcmp(name, "rmdir") || !strcmp(name, "sleep") ||
+        !strcmp(name, "usleep") || !strcmp(name, "nanosleep") ||
+        !strcmp(name, "syscall") || !strcmp(name, "mmap") ||
+        !strcmp(name, "munmap") || !strcmp(name, "mprotect") ||
+        !strcmp(name, "brk") || !strcmp(name, "sbrk") ||
+        !strcmp(name, "clock_gettime") || !strcmp(name, "gettimeofday") ||
+        !strcmp(name, "socket") || !strcmp(name, "bind") ||
+        !strcmp(name, "listen") || !strcmp(name, "accept") ||
+        !strcmp(name, "connect") || !strcmp(name, "send") ||
+        !strcmp(name, "sendto") || !strcmp(name, "sendmsg") ||
+        !strcmp(name, "recv") || !strcmp(name, "recvfrom") ||
+        !strcmp(name, "recvmsg") || !strcmp(name, "poll") ||
+        !strcmp(name, "ppoll") || !strcmp(name, "select") ||
+        !strcmp(name, "epoll_wait") || !strcmp(name, "kevent") ||
+        !strcmp(name, "fork") || !strcmp(name, "execve") ||
+        !strcmp(name, "waitpid") || !strcmp(name, "kill") ||
+        !strcmp(name, "exit") || !strcmp(name, "_exit") ||
+        !strcmp(name, "abort") || !strcmp(name, "pipe") ||
+        !strcmp(name, "dup") || !strcmp(name, "dup2") ||
+        !strcmp(name, "fcntl") || !strcmp(name, "ioctl") ||
+        !strcmp(name, "getpid") || !strcmp(name, "gettid") ||
+        !strcmp(name, "sched_yield"))
+        return 1;
+    if (ce && ce->is_extern && ce->assurance.has_explicit_effects &&
+        (ce->assurance.effect_mask & (WKY_EFF_SYSCALL | WKY_EFF_IO | WKY_EFF_CLOCK)) != 0)
         return 1;
     return 0;
 }
@@ -111,33 +188,17 @@ WkyConcStatus compute_lock_summary_dfs(const MirModule *mod,
                 cur->has_alloc = 1;
             }
             if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) cur->has_indirect_call = 1;
+            if (in->op == MIR_OP_INTRINSIC && is_print_or_flush_intrinsic(in->callee_name)) {
+                cur->has_syscall = 1;
+            }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *ce = mir_find_func(mod, in->callee_name);
+                if (!strcmp(in->callee_name, "wky_rt_lock_acquire") ||
+                    !strcmp(in->callee_name, "wky_rt_lock_acquire_checked"))
+                    cur->has_any_lock = 1;
                 if (is_direct_blocking_extern(ce, in->callee_name))
                     cur->has_blocking = 1;
-                if (ce && ce->is_extern &&
-                    (!strncmp(in->callee_name, "wky_fs_", 7) ||
-                     !strncmp(in->callee_name, "wky_net_", 8) ||
-                     !strncmp(in->callee_name, "wky_proc_", 9) ||
-                     !strncmp(in->callee_name, "wky_clock_", 10) ||
-                     !strncmp(in->callee_name, "wky_mutex_", 10) ||
-                     !strncmp(in->callee_name, "wky_chan_", 9) ||
-                     !strncmp(in->callee_name, "wky_shard_", 10) ||
-                     !strncmp(in->callee_name, "wky_atomic_wait", 15) ||
-                     !strncmp(in->callee_name, "wky_atomic_notify", 17) ||
-                     !strncmp(in->callee_name, "pthread_", 8) ||
-                     !strcmp(in->callee_name, "printf") ||
-                     !strcmp(in->callee_name, "puts") ||
-                     !strcmp(in->callee_name, "open") ||
-                     !strcmp(in->callee_name, "read") ||
-                     !strcmp(in->callee_name, "write") ||
-                     !strcmp(in->callee_name, "close") ||
-                     !strcmp(in->callee_name, "sleep") ||
-                     !strcmp(in->callee_name, "usleep") ||
-                     !strcmp(in->callee_name, "nanosleep") ||
-                     !strcmp(in->callee_name, "syscall") ||
-                     !strcmp(in->callee_name, "mmap") ||
-                     !strcmp(in->callee_name, "munmap")))
+                if (is_direct_syscall_extern(ce, in->callee_name))
                     cur->has_syscall = 1;
             }
         }
@@ -208,7 +269,7 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
 
     /* Standalone composable annotations: @no_blocking and @no_syscall. */
     if (fn->assurance.is_no_blocking && my_sum &&
-        (my_sum->has_any_lock || my_sum->has_wait_op || my_sum->has_indirect_call)) {
+        (my_sum->has_any_lock || my_sum->has_wait_op || my_sum->has_blocking || my_sum->has_indirect_call)) {
         snprintf(err_buf, err_cap,
                  "concurrency: @no_blocking function '%s' performs blocking op (lock/channel/task/atomic_wait/indirect call)",
                  fn->name);

@@ -19,6 +19,9 @@ int main(int argc, char **argv) {
         (void)arena_alloc(&arena,i+1); // Deliberately leave an unaligned cursor.
         blocks[i]=arena_alloc(&arena,bytes);
         assert((uintptr_t)blocks[i]%_Alignof(max_align_t)==0);
+#if defined(__SIZEOF_INT128__)
+        assert((uintptr_t)blocks[i]%_Alignof(unsigned __int128)==0);
+#endif
         for (size_t j=0; j<bytes; ++j) assert(blocks[i][j]==0);
         memset(blocks[i],(int)i+1,bytes);
     }

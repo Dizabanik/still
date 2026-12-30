@@ -5,9 +5,15 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs);
 
 // 2. Implement parse_unary
 ASTNode *parser_unary(Parser *p) {
+	if (p->recursion_depth >= 128) {
+		parser_report_error_code(p, STILL_E_ARITY, "expression nesting depth limit (128) exceeded");
+		return NULL;
+	}
+	p->recursion_depth++;
 	Token start=p->cur;
 	ASTNode *node;
 	node=parser_unary_inner(p);
+	p->recursion_depth--;
 	if (node && (start.type==TOK_STAR || start.type==TOK_AMP || start.type==TOK_MINUS ||
 		start.type==TOK_BANG || start.type==TOK_TILDE || start.type==TOK_DOTDOT ||
 		start.type==TOK_DOTDOTEQ || start.type==TOK_RECV)) {
@@ -22,7 +28,9 @@ static ASTNode *parser_unary_inner(Parser *p) {
 		bound->type = NODE_FROM_END;
 		bound->line = p->cur.line;
 		parser_advance(p);
-		bound->data.deref.expr = parser_binop_rhs(p, 4, parser_unary(p));
+		ASTNode *inner = parser_unary(p);
+		if (!inner) return NULL;
+		bound->data.deref.expr = parser_binop_rhs(p, 4, inner);
 		bound->data_type = bound->data.deref.expr ? bound->data.deref.expr->data_type : NULL;
 		return bound;
 	}
@@ -77,6 +85,7 @@ static ASTNode *parser_unary_inner(Parser *p) {
 		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
 		n->type = NODE_RECV;
 		n->data.recv.chan = parser_unary(p);
+		if (!n->data.recv.chan) return NULL;
 		Type *ct = n->data.recv.chan->data_type;
 		n->data_type = (ct && ct->inner) ? ct->inner : NULL;
 		return n;
@@ -86,6 +95,7 @@ static ASTNode *parser_unary_inner(Parser *p) {
 		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
 		n->type = NODE_DEREF;
 		n->data.deref.expr = parser_unary(p); // Recurse for **ptr
+		if (!n->data.deref.expr) return NULL;
 
 		// Type Inference: If expr is T*, this node is T
 		if (n->data.deref.expr->data_type &&
@@ -100,6 +110,7 @@ static ASTNode *parser_unary_inner(Parser *p) {
 		ASTNode *n = arena_alloc(p->arena, sizeof(ASTNode));
 		n->type = NODE_AMP;
 		n->data.deref.expr = parser_unary(p); // Recurse for &&var
+		if (!n->data.deref.expr) return NULL;
 
 		Type *inner = n->data.deref.expr->data_type;
 		if (inner) {
@@ -119,6 +130,7 @@ static ASTNode *parser_unary_inner(Parser *p) {
 		int operator_line = p->cur.line;
 		parser_advance(p);
 		ASTNode *operand = parser_unary(p);
+		if (!operand) return NULL;
 		if (op == TOK_MINUS && operand->type == NODE_LITERAL && operand->data_type &&
 			(operand->data_type->kind == TYPE_F16 || operand->data_type->kind == TYPE_BF16 ||
 			 operand->data_type->kind == TYPE_F32 || operand->data_type->kind == TYPE_F64)) {
@@ -550,5 +562,6 @@ static ASTNode *parser_binop_rhs(Parser *p, int expr_prec, ASTNode *lhs) {
 
 ASTNode *parser_expr(Parser *p) {
 	ASTNode *lhs = parser_unary(p); // Changed from parse_postfix(p)
+	if (!lhs) return NULL;
 	return parser_binop_rhs(p, 0, lhs);
 }
