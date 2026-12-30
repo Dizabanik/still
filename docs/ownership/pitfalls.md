@@ -2,6 +2,10 @@
 
 [Whisky manual](../README.md) / [Writing safe programs](../README.md#writing-safe-programs)
 
+Use `wky check --contracts example.wky` to see the ownership
+diagnostics here. With the default checks, Still can stop earlier
+because `own` may trap if allocation fails.
+
 ## “But that branch might never run”
 
 <!-- reject: owner may have been moved -->

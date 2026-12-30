@@ -14,8 +14,7 @@ pub fn i32 main() {
 ```
 
 ```console
-$ still read.wky -o read-message
-$ ./read-message
+$ wky run read.wky
 65
 ```
 
@@ -37,8 +36,9 @@ It would be odd to require every message to be three bytes long.
 Let's give our function a slice, written `[]u8`. Replace the whole file
 with this version.
 
-<!-- run: 65 -->
+<!-- reject: slice index may be out of bounds -->
 ```wky
+@no_abort
 fn u8 first_byte([]u8 message) {
     return message[1];
 }
@@ -50,13 +50,18 @@ pub fn i32 main() {
 }
 ```
 
-`still --check read.wky` accepts this. What will happen if the only byte
-we receive is `0`?
+`@no_abort` says that the function must never trap. This is one
+of the checks `wky` already requests, so you can also try leaving
+the annotation off.
+
+Run `wky check read.wky`. Still points to `message[1]`. It has to
+show that the slice contains at least two bytes. We passed three,
+but the function's parameter type permits even an empty slice.
+Still can't infer that bound for this helper.
 
 Try changing the declaration inside `main` to `[1]u8 message = {0};`.
-The call still makes sense as far as the types are concerned. When the
-program runs, the bounds check stops it at `message[1]`. That's a poor
-way to treat a perfectly good empty message.
+Now we have a perfectly good empty message. What should the function
+return when there's no first byte?
 
 ## Give the caller a choice
 
@@ -76,6 +81,8 @@ pub fn i32 main() {
     return 0;
 }
 ```
+
+Run `wky run read.wky` again. It prints `empty`.
 
 Here `none()` constructs a value. In the `match`, `none` is a pattern.
 The other pattern gives the byte a name that's only in scope where we

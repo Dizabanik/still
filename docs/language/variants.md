@@ -46,6 +46,56 @@ to have `try` construct it on failure. Adding a variant can break
 exhaustive matches in client code. An [anchor comparison](../verification/compatibility.md#public-enums)
 can catch this without compiling the clients.
 
+## Generic enums
+
+A single declaration can describe a choice between two types.
+Give the type arguments when constructing the value and when
+qualifying a pattern.
+
+<!-- run: 42 -->
+```wky
+enum Either<A, B> { Left(A), Right(B) }
+
+pub fn i32 main() {
+    Either<i64, bool> e = Either<i64, bool>.Left(42);
+    i64 n = match e {
+        Either<i64, bool>.Left(x) => x,
+        Either<i64, bool>.Right(flag) => 0,
+    };
+    println("{n}");
+    return 0;
+}
+```
+
+An enum can also refer to itself. For a list, each nonempty node
+owns storage for the rest. The type of the tail is `owner<List<T>>`,
+so the node itself has a fixed size.
+
+Run this example with `wky run --contracts list.wky`. The call
+to `own` can fail to allocate.
+
+<!-- run: 10 -->
+```wky
+enum List<T> { Nil, Cons(T, owner<List<T>>) }
+
+pub fn i32 main() {
+    owner<List<i64>> tail = own(1);
+    tail[0] = List<i64>.Nil;
+    List<i64> a = List<i64>.Cons(10, take tail);
+    i64 n = match move(a) {
+        List<i64>.Nil => 0,
+        List<i64>.Cons(x, rest) => x,
+    };
+    println("{n}");
+    return 0;
+}
+```
+
+The match consumes the list. The `Cons` arm takes responsibility
+for the tail even though it only returns the head. See [structural
+induction](../verification/induction.md) for a proof about all
+finite lists.
+
 ## Owning variants
 
 An enum can carry an owned buffer as comfortably as an integer, but the

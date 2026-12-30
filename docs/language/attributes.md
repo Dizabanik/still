@@ -25,6 +25,7 @@ signature and before any `requires` or `ensures` clauses. For help choosing, sta
 | `@verify_generic` | Ask for a symbolic proof of a [supported template](../generics/values.md). |
 | `@proof_only` | Mark a module containing proof declarations. |
 | `@lemma`, `@lemma_version("1.0.0")` | Identify a lemma and its version. `proof fn` supplies lemma status. |
+| `@induction(a)` | Prove a [lemma by cases](../verification/induction.md) on an enum argument and assume it for direct recursive children. |
 | `@fuel(n)` | Bound unfolding in specifications. |
 | `@proof_shard(lean)` | Include the function in a [Lean challenge](../verification/certificates.md). |
 | `@deterministic`, `@nondeterministic` | Declare the intended result behavior for specification checks. |

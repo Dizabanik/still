@@ -14,7 +14,7 @@ in every situation covered by the old one? Compare the two files with
 `--anchor-base` to find out.
 
 ```sh
-still --verify-contracts --check increment.wky
+wky check increment.wky
 still --anchor-base increment-base.wky increment.wky
 ```
 

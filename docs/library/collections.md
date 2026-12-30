@@ -109,10 +109,10 @@ pub fn i32 main() {
 ```
 
 The program prints `42`. The module uses the Kama and allocator
-archives. For a source file at `lookup.wky`, the link looks like this.
+archives. With a matching installation, `wky` links them for you.
 
 ```sh
-still lookup.wky -L build-cmake -l wky_kama -l wky_col_alloc -o lookup
+wky build --contracts lookup.wky -o lookup
 ./lookup
 ```
 

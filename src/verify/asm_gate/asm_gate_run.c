@@ -440,16 +440,167 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
         }
     }
 
-    /* Fail-closed if MIR declares @boundary/@no_abort/@secret symbols that vanished from object. */
-    if (mir && checked == 0) {
-        for (const MirFunc *mf = mir->funcs; mf; mf = mf->next) {
-            if (!mf->is_extern &&
-                (mf->assurance.is_boundary || mf->assurance.is_no_abort || mf->assurance.is_secret)) {
+    /* Verify every required MIR function: @secret/@boundary must remain present directly,
+     * while an inlined @no_abort function (including lambdas) is verified through all
+     * surviving callers in the reverse call graph (fail-closed if any caller traps or overflows). */
+    if (mir) {
+        uint32_t mir_fc = 0;
+        for (const MirFunc *mf = mir->funcs; mf; mf = mf->next) mir_fc++;
+        const MirFunc **all_mf = mir_fc ? arena_alloc(arena, sizeof(*all_mf) * mir_fc) : NULL;
+        {
+            uint32_t idx = 0;
+            for (const MirFunc *mf = mir->funcs; mf; mf = mf->next) all_mf[idx++] = mf;
+        }
+        unsigned char *rev_vis = mir_fc ? arena_alloc(arena, mir_fc) : NULL;
+        const MirFunc **queue = mir_fc ? arena_alloc(arena, sizeof(*queue) * mir_fc) : NULL;
+        unsigned char *caller_seen = arena_alloc(arena, fc);
+
+        for (uint32_t mi = 0; mi < mir_fc; ++mi) {
+            const MirFunc *mf = all_mf[mi];
+            if (mf->is_extern || mf->assurance.is_spec_fn || mf->assurance.is_proof_fn) continue;
+            if (!(mf->assurance.is_boundary || mf->assurance.is_no_abort || mf->assurance.is_secret)) continue;
+
+            int found_direct = 0;
+            for (uint32_t i = 0; i < fc; ++i) {
+                if (!strcmp(strip_proven_sym(funcs[i].name), mf->name)) {
+                    found_direct = 1;
+                    break;
+                }
+            }
+            if (found_direct) continue;
+
+            if (mf->assurance.is_boundary || mf->assurance.is_secret) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: required function '%s' not found in post-O3 object (fail-closed)",
                          mf->name);
                 return asm_enrich_fail(mir, mf, NULL, report_out, WKY_ASM_TOOL_ERROR,
-                                       "ensure the boundary function is `pub` and not eliminated by dead-code removal",
+                                       "ensure the boundary/secret function is `pub` and not eliminated by dead-code removal",
+                                       err_buf, err_cap);
+            }
+
+            /* Reverse-call-graph BFS stopping at surviving object symbols. */
+            memset(rev_vis, 0, mir_fc);
+            memset(caller_seen, 0, fc);
+            uint32_t qh = 0, qt = 0;
+            rev_vis[mi] = 1;
+            queue[qt++] = mf;
+            int addr_taken = 0;
+            uint32_t surviving_callers = 0;
+            uint64_t mf_limit = mf->assurance.max_stack_bytes ? mf->assurance.max_stack_bytes : default_max_stack;
+            if (!mf_limit) mf_limit = 65536u;
+
+            while (qh < qt) {
+                const MirFunc *target = queue[qh++];
+                for (uint32_t ci = 0; ci < mir_fc; ++ci) {
+                    const MirFunc *cmf = all_mf[ci];
+                    if (cmf->is_extern || cmf->assurance.is_spec_fn || cmf->assurance.is_proof_fn) continue;
+                    int calls_target = 0;
+                    for (uint32_t bi = 0; bi < cmf->block_count && !calls_target; ++bi) {
+                        const MirBlock *blk = &cmf->blocks[bi];
+                        for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                            const MirInst *in = &blk->insts[ii];
+                            if (in->op == MIR_OP_CALL && in->callee_name &&
+                                !strcmp(in->callee_name, target->name)) {
+                                calls_target = 1;
+                                break;
+                            }
+                            if (in->op == MIR_OP_FUNC_ADDR && in->callee_name &&
+                                !strcmp(in->callee_name, target->name)) {
+                                calls_target = 1;
+                                if (target == mf) addr_taken = 1;
+                                break;
+                            }
+                            if (in->op == MIR_OP_BOX_LAMBDA_NEW && in->aux_name &&
+                                !strcmp(in->aux_name, target->name)) {
+                                calls_target = 1;
+                                if (target == mf) addr_taken = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (!calls_target) continue;
+
+                    int cmf_survives = 0;
+                    for (uint32_t ai = 0; ai < fc; ++ai) {
+                        if (strcmp(strip_proven_sym(funcs[ai].name), cmf->name) != 0) continue;
+                        cmf_survives = 1;
+                        if (caller_seen[ai]) continue;
+                        caller_seen[ai] = 1;
+                        surviving_callers++;
+
+                        AsmFunc *caf = &funcs[ai];
+                        const char *cbase = strip_proven_sym(caf->name);
+                        int c_is_proven = (cbase != caf->name);
+                        int c_has_inv_param = 0;
+                        for (uint32_t pi = 0; pi < cmf->param_count; ++pi) {
+                            if (cmf->params[pi].mode != MIR_MODE_OUT &&
+                                mir_type_has_inv(mir, cmf->params[pi].type)) {
+                                c_has_inv_param = 1;
+                                break;
+                            }
+                        }
+                        int c_allows_precond = (!c_is_proven && !mir->forbid_entry_traps &&
+                                                ((cmf->requires_expr && cmf->requires_expr[0]) || c_has_inv_param));
+                        if (caf->has_trap || (caf->has_precond_trap && !c_allows_precond)) {
+                            snprintf(err_buf, err_cap,
+                                     "asm-gate: inlined @no_abort function '%s' could not be verified because caller '%s' contains reachable trap '%s'",
+                                     mf->name, caf->name,
+                                     caf->has_trap ? (caf->trap_detail ? caf->trap_detail : "trap") : "__wky_precond_trap");
+                            return asm_enrich_fail(mir, mf, caf, report_out, WKY_ASM_TRAP_FOUND,
+                                                   "remove traps in caller or compile with -O0 / mark helper @cold to inspect it standalone",
+                                                   err_buf, err_cap);
+                        }
+                        unsigned char *tvis = arena_alloc(arena, fc);
+                        memset(tvis, 0, fc);
+                        AsmFunc *trap_hit = find_trap_dfs(funcs, fc, caf, tvis);
+                        if (trap_hit) {
+                            snprintf(err_buf, err_cap,
+                                     "asm-gate: inlined @no_abort function '%s' caller '%s' transitively reaches '%s' containing trap '%s'",
+                                     mf->name, caf->name, trap_hit->name,
+                                     trap_hit->trap_detail ? trap_hit->trap_detail : "trap");
+                            return asm_enrich_fail(mir, mf, caf, report_out, WKY_ASM_TRAP_FOUND,
+                                                   "eliminate traps in caller's callees or compile with -O0 / mark helper @cold to inspect it standalone",
+                                                   err_buf, err_cap);
+                        }
+                        uint64_t total_stack = 0;
+                        uint32_t stack_cap = fc ? fc + 1u : 1u;
+                        const AsmFunc **dfs_stk = arena_alloc(arena, sizeof(*dfs_stk) * stack_cap);
+                        int hc = 0;
+                        WkyAsmStatus ss = calc_stack_dfs(funcs, fc, caf, mir, vis, memo, dfs_stk, 0, stack_cap, &hc, &total_stack, err_buf, err_cap);
+                        if (ss != WKY_ASM_OK)
+                            return asm_enrich_fail(mir, mf, caf, report_out, ss,
+                                                   "avoid dynamic alloca, indirect calls, or unbounded recursion in callers of @no_abort functions",
+                                                   err_buf, err_cap);
+                        if (total_stack > max_stack_seen) {
+                            max_stack_seen = total_stack;
+                            worst_fn = caf->name;
+                        }
+                        if (total_stack > mf_limit) {
+                            snprintf(err_buf, err_cap,
+                                     "asm-gate: inlined @no_abort function '%s' caller '%s' worst-case stack %llu bytes exceeds budget %llu bytes",
+                                     mf->name, caf->name,
+                                     (unsigned long long)total_stack,
+                                     (unsigned long long)mf_limit);
+                            return asm_enrich_fail(mir, mf, caf, report_out, WKY_ASM_STACK_EXCEEDED,
+                                                   "reduce stack usage or raise @max_stack(N), or compile with -O0 to inspect standalone",
+                                                   err_buf, err_cap);
+                        }
+                    }
+                    if (!cmf_survives && !rev_vis[ci]) {
+                        rev_vis[ci] = 1;
+                        queue[qt++] = cmf;
+                    }
+                }
+            }
+
+            if (surviving_callers > 0) {
+                checked++;
+            } else if (mf->is_pub || mf->is_c_abi || addr_taken) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: required function '%s' not found in post-O3 object (fail-closed)",
+                         mf->name);
+                return asm_enrich_fail(mir, mf, NULL, report_out, WKY_ASM_TOOL_ERROR,
+                                       "ensure the function is reachable or retained in the emitted object file",
                                        err_buf, err_cap);
             }
         }

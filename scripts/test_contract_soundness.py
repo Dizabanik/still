@@ -1354,7 +1354,7 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
     r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
     assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
     mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
-    assert "#define WKY_MIR_CHECKER_VERSION 36u" in mir_h
+    assert "#define WKY_MIR_CHECKER_VERSION 37u" in mir_h
 
     # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
     for op in ("min", "max"):
@@ -1367,6 +1367,127 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
                          ["--verify-all", "--no-vc-cache"])
         assert r_ok.returncode == 0, (op, r_ok.stdout, r_ok.stderr)
     print("  [ok] mut-view havoc (direct/subslice/field/loan/pair/cache v32) and @no_abort min/max")
+
+
+def test_inlined_asmgate_wide_literals_json_and_globals(td: Path):
+    # 1. Quote example with private/pub @no_abort midpoint passes asm-gate at -O0 and -O2
+    #    (while caller containing a trap at -O2 still fails closed).
+    for prefix in ("", "pub "):
+        quote_src = f"""@noalloc, no_abort, no_blocking, no_syscall
+{prefix}fn u64 midpoint(u64 bid, u64 ask)
+    requires bid <= ask
+    ensures result >= bid && result <= ask
+{{
+    return bid + (ask - bid) / 2;
+}}
+fn option<u64> on_quote(u64 bid, u64 ask) {{
+    if (bid > ask) {{ return none(); }}
+    return some(midpoint(bid, ask));
+}}
+pub fn i32 main() {{
+    match on_quote(100, 103) {{
+        some(price) => {{ println("{{price}}"); }},
+        none => {{ return 1; }},
+    }}
+    match on_quote(103, 100) {{
+        some(_) => {{ return 1; }},
+        none => {{ println("crossed"); }},
+    }}
+    return 0;
+}}
+"""
+        for opt in ("-O0", "-O2"):
+            r = run_still(td, f"quote_{len(prefix)}_{opt}.wky", quote_src,
+                          ["--verify-all", "--asm-gate", "--no-vc-cache", opt,
+                           "--emit-deps", str(td / f"q_{len(prefix)}_{opt}.d"),
+                           "-o", str(td / f"q_{len(prefix)}_{opt}")])
+            assert r.returncode == 0, (prefix, opt, r.stdout, r.stderr)
+
+    q_trap = """@no_abort
+fn u64 midpoint(u64 bid, u64 ask) requires bid <= ask { return bid + (ask - bid) / 2; }
+pub fn i32 main() {
+    if (std.process.arg_count() > 99) { std.process.exit(1); }
+    println("{midpoint(100, 103)}");
+    return 0;
+}
+"""
+    r_qt = run_still(td, "q_trap.wky", q_trap,
+                     ["--verify-contracts", "--asm-gate", "--no-vc-cache", "-O2",
+                      "--emit-deps", str(td / "qt.d"), "-o", str(td / "qt")])
+    assert r_qt.returncode != 0 and "asm-gate:" in r_qt.stderr and "midpoint" in r_qt.stderr, (r_qt.stdout, r_qt.stderr)
+
+    # 2. Annotated @no_abort lambdas (non-capturing and capturing) pass asm-gate at -O0 and -O2
+    lam_src = """pub fn i32 main() {
+    i32 k = 10;
+    auto inc = [](i32 x) -> i32 @no_abort requires x < 100 ensures return == x + 1 { return x + 1; };
+    auto add_k = [k](i32 x) -> i32 @no_abort requires x > -100 && x < 100 && k > -100 && k < 100 ensures return == x + k {
+        return x + k;
+    };
+    println("{inc(41)} {add_k(32)}");
+    return 0;
+}
+"""
+    for opt in ("-O0", "-O2"):
+        r_l = run_still(td, f"lam_{opt}.wky", lam_src,
+                        ["--verify-all", "--asm-gate", "--no-vc-cache", opt,
+                         "--emit-deps", str(td / f"l_{opt}.d"), "-o", str(td / f"l_{opt}")])
+        assert r_l.returncode == 0, (opt, r_l.stdout, r_l.stderr)
+    lam_exit = """pub fn i32 main() {
+    auto inc = [](i32 x) -> i32 @no_abort requires x < 100 ensures return == x + 1 { return x + 1; };
+    if (std.process.arg_count() > 99) { std.process.exit(1); }
+    println("{inc(41)}");
+    return 0;
+}
+"""
+    r_le = run_still(td, "lam_exit.wky", lam_exit,
+                     ["--verify-contracts", "--asm-gate", "--no-vc-cache", "-O0",
+                      "--emit-deps", str(td / "le.d"), "-o", str(td / "le")])
+    assert r_le.returncode == 0, (r_le.stdout, r_le.stderr)
+
+    # 3. std.json (jw_str -> jw_hex_lo) verifies under --verify-contracts, and narrow-BV wide literals never truncate
+    r_js = run_still(td, "js_ok.wky", "import std.json;\npub fn i32 main() { return 0; }\n",
+                     ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r_js.returncode == 0, (r_js.stdout, r_js.stderr)
+    r_lb = run_still(td, "lit_bad.wky",
+                     "@no_abort pub fn u8 bad(u8 x) requires x < 300 ensures result < 44 { return x; }\n",
+                     ["--verify-all", "--no-vc-cache", "--check"])
+    assert r_lb.returncode != 0, (r_lb.stdout, r_lb.stderr)
+    r_lo = run_still(td, "lit_ok.wky",
+                     "@no_abort pub fn u8 ok(u8 x) requires -2147483648 <= x && x <= 2147483647 ensures result < 300 && result >= -1 { return x; }\n",
+                     ["--verify-all", "--no-vc-cache", "--check"])
+    assert r_lo.returncode == 0, (r_lo.stdout, r_lo.stderr)
+    r_i8 = run_still(td, "lit_i8.wky",
+                     "@no_abort pub fn i8 ok(i8 x) requires x == -128 ensures x >= -128 && x < 128 && x > -200 { return x; }\n",
+                     ["--verify-all", "--no-vc-cache", "--check"])
+    assert r_i8.returncode == 0, (r_i8.stdout, r_i8.stderr)
+    r_ib = run_still(td, "lit_ite_bad.wky",
+                     "@no_abort pub fn u8 bad(u8 x) ensures (x < 10 ? 2147483647 : 300) < 256 { return x; }\n",
+                     ["--verify-all", "--no-vc-cache", "--check"])
+    assert r_ib.returncode != 0, (r_ib.stdout, r_ib.stderr)
+
+    # 4. Global initializer inference in __wky_globals_init (positive, chained, overflow rejected, mutable fn rejected)
+    g_ok = """auto first = 2, second = first + 3;
+auto third = second * 4;
+auto neg = -2, shifted = neg + 3;
+u8 gu8 = 250, gu8b = gu8 + 5;
+u128 gu128 = 10, gu128b = gu128 + 20;
+i128 gi128 = -10, gi128b = gi128 + 20;
+bool gb = true, gb2 = !gb;
+pub fn i32 main() { println("{first} {second} {third} {neg} {shifted} {gu8b} {gu128b} {gi128b} {gb2}"); return 0; }
+"""
+    gcache = td / "glob_cache"
+    for _ in range(2):
+        r_g = run_still(td, "glob_ok.wky", g_ok, ["--verify-all", f"--vc-cache-dir={gcache}", "--check"])
+        assert r_g.returncode == 0, (r_g.stdout, r_g.stderr)
+    r_gb = run_still(td, "glob_ovf.wky",
+                     "auto big = 2147483647, boom = big + 1;\npub fn i32 main() { return boom; }\n",
+                     ["--verify-all", f"--vc-cache-dir={gcache}", "--check"])
+    assert r_gb.returncode != 0, (r_gb.stdout, r_gb.stderr)
+    r_gm = run_still(td, "glob_mut.wky",
+                     "auto g = 2;\npub fn i32 f() { return g + 3; }\npub fn i32 main() { g = 2147483647; return f(); }\n",
+                     ["--verify-all", "--no-vc-cache", "--check"])
+    assert r_gm.returncode != 0, (r_gm.stdout, r_gm.stderr)
+    print("  [ok] inlined @no_abort/lambda asm-gate, std.json + wide literals, and global initializer inference")
 
 
 def main():
@@ -1384,6 +1505,7 @@ def main():
         test_phase2_1_entry_and_validators(td)
         test_recursive_depth_obligations(td)
         test_mut_view_havoc_and_empty_minmax(td)
+        test_inlined_asmgate_wide_literals_json_and_globals(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

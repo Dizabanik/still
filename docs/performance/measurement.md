@@ -2,13 +2,14 @@
 
 [Whisky manual](../README.md) / [Low-latency systems and HFT](../README.md#low-latency-systems-and-hft)
 
-In the [quote example](quotes.md) we know the subtraction fits.
+Save the [complete quote example](quotes.md#separate-feed-policy-from-arithmetic)
+as `quote.wky`. We know the subtraction fits.
 To see how Still used that fact, keep the target and optimization level
 fixed and compare these outputs for the same source.
 
 ```sh
-still --verify-contracts --emit-mir-ir proved.ll quote.wky
-still --draft --emit-mir-ir draft.ll quote.wky
+wky build --emit-mir-ir proved.ll quote.wky
+wky build --reinstate-checks --emit-mir-ir guarded.ll quote.wky
 ```
 
 A checked entry wrapper and a private body can coexist. Find the
@@ -23,14 +24,15 @@ the `-O3` program and the report associated with that build.
 
 ```sh
 mkdir -p build
-still -O3 --emit-ir build/program.ll \
+wky build -O3 --emit-ir build/program.ll \
   --optimization-report=build/opt.json program.wky -o build/program
 ```
 
 The report counts static IR operations before and after the passes and can
 attribute tagged operations to source sites. Profile a running program for
-execution frequencies. For proof-driven check removal, compare verified
-and draft IR for the same function and review the public entry guard.
+execution frequencies. Both commands for `quote.wky` run the proofs.
+`--reinstate-checks` lets you isolate their effect on check removal.
+A draft build also changes which proofs run.
 [Proof facts and lowering](../verification/modes.md#follow-facts-into-code-generation)
 
 ## Profile-guided optimization
@@ -41,11 +43,11 @@ Profile-guided optimization supplies that information from an
 instrumented run. Use the same LLVM 21 toolchain to collect and merge it.
 
 ```sh
-still --pgo-gen --emit-obj build/instrumented.o \
+wky build --pgo-gen --emit-obj build/instrumented.o \
   program.wky -o build/instrumented
 LLVM_PROFILE_FILE=build/run.profraw ./build/instrumented
 llvm-profdata merge -output=build/run.profdata build/run.profraw
-still -O3 --pgo-use=build/run.profdata --emit-obj build/program.o \
+wky build -O3 --pgo-use=build/run.profdata --emit-obj build/program.o \
   program.wky -o build/program
 ```
 
@@ -82,6 +84,28 @@ skips loops with existing loop metadata, calls left in the switch
 arms or more than 64 instructions in the matched blocks. This is a
 hint to LLVM. Inspect the optimized code to see whether the dispatch
 survived.
+
+## Where did the scalar loop go?
+
+In a [sum of squares](../sequences/pipelines.md), look for several
+independent accumulators. Still recognizes some `u8` and `u16`
+square and dot-product loops with wider accumulation. It can process
+a group of elements together and finish the tail one element at a
+time. For some small vector loops it can increase the unroll factor
+from two to four.
+
+Contiguous slice fills can lower to `memset` for byte values or zero,
+and to repeated vector stores plus a scalar tail for supported wider
+elements. A strided view still needs to respect the gaps. Compare
+lengths just below and above the vector width as well as exact multiples.
+
+The [inference and math benchmark](../../scripts/bench_math_fn_and_infer.py)
+compares verified builds with checks reinstated, C++ and Rust. It also
+measures cold and warm verification.
+
+```sh
+python3 scripts/bench_math_fn_and_infer.py build-cmake/still
+```
 
 ## Compare equivalent workloads
 

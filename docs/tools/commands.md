@@ -2,6 +2,28 @@
 
 [Whisky manual](../README.md) / [Building and shipping a program](../README.md#building-and-shipping-a-program)
 
+For day-to-day use start with [`wky`](wky.md). Here we'll run
+the compiler directly to see which choices the wrapper makes for us.
+
+## Compile one file by hand
+
+From a checkout, try both commands on the same program.
+
+```sh
+wky build --dry-run examples/hello.wky -o hello
+still --verify-all --bounds-check=safe -O2 --asm-gate examples/hello.wky -o hello
+./hello
+```
+
+The first line prints the command `wky` would use. The second keeps
+the same proof, bounds, optimization and object checks. It leaves out
+the wrapper's dependency and cache paths. The executable prints `42`.
+
+Try `still --check examples/hello.wky`, then add `--verify-all`.
+The latter requests proofs even for unannotated bodies. You can also
+write `wky still --check examples/hello.wky`. Everything after `still`
+goes directly to the compiler.
+
 ```text
 still [options] source.wky
 still [options] project-directory
@@ -104,6 +126,8 @@ to find out which properties were checked for each function.
 | --- | --- |
 | `--verify-all` | Request trap freedom and termination across non-extern functions, respecting `@partial` for termination. |
 | `--verify-inventory`, `--explain-facts` | Report proof coverage or show inferred facts and their origins. |
+| `--explain-contracts` | Show [inferred helper conditions](../verification/inference.md), writes, callers and retained guards. |
+| `--reinstate-checks` | Keep proof-based checks for comparison with the optimized program. Verification still runs. |
 | `--draft` | Keep runtime checks and disable proof-based trap removal. |
 | `--strict-cert` | Apply strict policy and require independent checking of applicable proofs. |
 | `--today YYYY-MM-DD` | Fix the date for checking experiment expiry. |

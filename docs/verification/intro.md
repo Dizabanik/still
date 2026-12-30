@@ -3,7 +3,9 @@
 [Whisky manual](../README.md) / [Writing safe programs](../README.md#writing-safe-programs)
 
 We want to add one to a counter. Could this function ever abort?
-The `@no_abort` annotation asks Still to check.
+`wky check` asks that question about every ordinary function.
+Writing `@no_abort` makes it an explicit promise in the source,
+even when a caller chooses [`--contracts`](modes.md).
 
 <!-- reject: overflow -->
 ```wky
@@ -16,12 +18,14 @@ pub fn i32 inc(i32 x) {
 Save that in `increment.wky`. With Z3 on your path, try
 
 ```sh
-still --verify-contracts --check increment.wky
+wky check increment.wky
 ```
 
 We've asked for a function that can never abort, and Still can find an
-input that makes it abort. There's no `i32` after `2147483647`. Without
-`@no_abort` the ordinary checked addition could trap at run time.
+input that makes it abort. There's no `i32` after `2147483647`. Remove
+`@no_abort` and `wky check` still finds the overflow. With the
+annotation removed, `wky check --contracts increment.wky` accepts
+the function. The checked addition could then trap at runtime.
 
 We could return an error at the limit. We could stay at the limit.
 We could decide that callers of this particular helper will always

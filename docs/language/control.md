@@ -24,20 +24,22 @@ the first true one. Both `if (condition) { ... } else { ... }` and
 `condition ? yes : no` run only the selected branch. You can omit an
 `else` on a statement.
 
+When you want a value, write `i32 high = if (a > b) { a } else { b };`.
+Each branch ends with an expression. The semicolon goes after the
+whole assignment. See [using `if` in a specification](math.md).
+
 ## Iteration
 
 Here the endpoints are part of the algorithm. We want the middle two
 entries and can write their half-open range directly.
 
-<!-- run: 50 -->
+<!-- run: 20\n30 -->
 ```wky
 pub fn i32 main() {
     [4]i32 values = {10, 20, 30, 40};
-    i32 total = 0;
     for (i in 1..3) {
-        total += values[i];
+        println("{values[i]}");
     }
-    println("{total}");
     return 0;
 }
 ```

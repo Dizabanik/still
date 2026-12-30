@@ -20,7 +20,7 @@ impl Counter {
     }
 
     fn void advance(self*) {
-        self.count += self.step;
+        self.count = sat_add(self.count, self.step);
     }
 
     fn i32 value(self) {
@@ -37,9 +37,10 @@ pub fn i32 main() {
 ```
 
 `Counter counter = {};` uses both defaults. A positional initializer
-follows field order. A spread such as `Counter { ..counter, step: 5 }` starts
-with another record and overrides specific fields. Duplicate fields,
-excess initializers and incompatible spread types are errors.
+follows field order. The [spread](math.md#updating-a-value)
+`Counter { ...counter, step: 5 }` copies the count and replaces the
+step. Duplicate fields, excess initializers and incompatible spread
+types are errors.
 
 ## Receivers
 
@@ -51,8 +52,9 @@ excess initializers and incompatible spread types are errors.
 | None | Call on the type, as in `Counter.start(2)`. |
 
 `advance` modifies the original counter through its `self*` receiver.
-It can use the address during the call, and Still checks it for conflicts
-with other arguments. The address cannot escape a safe method. In an unsafe method,
+Here `sat_add` keeps the count at the nearest `i32` limit if the
+next step would overflow. The method can use the address during
+the call, and Still checks it for conflicts with other arguments. The address cannot escape a safe method. In an unsafe method,
 `self*` has raw pointer semantics. Use `@borrow self*` or
 `@borrow Counter* other` when an unsafe declaration needs a checked
 call-scoped pointer borrow. Across imports, mark the type and the members
@@ -76,13 +78,13 @@ responsibility to the recipient. `@construct` marks an associated
 function that returns the enclosing type. Call it explicitly.
 
 ```wky
-i32 closed;
+i32 last_closed;
 
 struct Ticket { i32 id; }
 
 impl Ticket {
     @construct fn Ticket open(i32 id) { return Ticket { id: id }; }
-    @destroy fn void finish(self*) { closed += self.id; }
+    @destroy fn void finish(self*) { last_closed = self.id; }
 }
 ```
 

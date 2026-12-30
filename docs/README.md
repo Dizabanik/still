@@ -3,14 +3,29 @@
 A message arrives in a buffer. Its first byte says how many more to read.
 What if the sender stops halfway through? And when can we reuse the buffer?
 
-[Install Still](learn/install.md), the Whisky compiler, then [write your first program](learn/first-program.md).
+[Install Whisky](learn/install.md), then [write your first program](learn/first-program.md).
 We'll start with three bytes and end up with [a decoder](learn/decoder.md)
-that returns part of the input without copying it. Along the way we'll
-see one bug Still catches by default and one we can ask it to find.
+that returns part of the input without copying it. We'll see why
+a bounds proof can succeed even when a message is incomplete.
 
-If you're here to look something up, try the [safety rules](verification/rules.md),
+## Running the examples
+
+Save a complete example in `example.wky`. Use `wky run example.wky`
+if it has a `main`, or `wky check example.wky` for a function on its
+own. `wky verify example.wky` explains what Still, the compiler,
+could prove. To start a project see [Working with `wky`](tools/wky.md).
+
+By default `wky` asks for trap freedom and termination across the
+program. Some examples concentrate on one language feature, use
+infallible allocation or call libraries outside that proof coverage.
+For those, `wky run --contracts example.wky` or
+`wky check --contracts example.wky` selects [declared contracts](verification/modes.md).
+This keeps the ownership and runtime checks. It gives a narrower
+guarantee. Deliberately broken examples explain which check should fail.
+
+If you're looking something up, try the [safety rules](verification/rules.md),
 [attributes](language/attributes.md), [library declarations](api/README.md)
-or [command-line options](tools/commands.md).
+or [Still command-line reference](tools/commands.md).
 
 ## Writing safe programs
 
@@ -21,8 +36,8 @@ or [command-line options](tools/commands.md).
   [Propagating errors with `try`, `@from` and `else`](language/propagation.md) ·
   [Bounds and fallible slices](sequences/reference.md) · [Unsafe operations](interop/unsafe.md)
 * **What should the compiler prove?** [Your first contract](verification/intro.md) ·
-  [Choosing a rule](verification/rules.md) · [Mutable state and rollback](verification/state.md) ·
-  [Loops, recursion and lemmas](verification/loops.md)
+  [Inferred contracts](verification/inference.md) · [Choosing a rule](verification/rules.md) · [Mutable state and rollback](verification/state.md) ·
+  [Loops, recursion and lemmas](verification/loops.md) · [Structural induction](verification/induction.md)
 * **What can this call do?** [Effect bounds](language/effects.md) ·
   [Blocking under a lock](concurrency/checks.md#blocking-under-a-lock)
 * **What did it prove?** [Proof modes](verification/modes.md) ·
@@ -31,13 +46,14 @@ or [command-line options](tools/commands.md).
 ## The language
 
 * [Names, numbers and conversions](language/numbers.md) · [Functions and operators](language/functions.md) ·
+  [Executable specifications with `math fn`](language/math.md) ·
   [Lambdas and captures](language/lambdas.md) · [Effects and purity](language/effects.md) ·
   [Control flow](language/control.md) · [Formatted output](language/printing.md)
 * [Tuples and destructuring](language/tuples.md) · [Structs and methods](language/records.md) ·
   [Enums, tagged unions and patterns](language/variants.md)
 * [Arrays and slices](sequences/intro.md) · [Range syntax](sequences/reference.md) ·
   [Editing a sequence](sequences/edits.md) · [Iterators](sequences/iterators.md) ·
-  [Iterator reference](sequences/iterator-reference.md)
+  [Pipelines and folds](sequences/pipelines.md) · [Iterator reference](sequences/iterator-reference.md)
 * [Generics and interfaces](generics/intro.md) · [Compile-time values](generics/values.md) ·
   [Function arguments and effect polymorphism](generics/functions.md) ·
   [Storing functions with `box_lambda`](generics/boxes.md)
@@ -75,7 +91,7 @@ and [Torch operations](ml/operations.md).
 
 ## Building and shipping a program
 
-* [Modules and projects](tools/projects.md) · [Testing](tools/testing.md) ·
+* [The `wky` command](tools/wky.md) · [Modules and projects](tools/projects.md) · [Testing](tools/testing.md) ·
   [Diagnostics](tools/diagnostics.md) · [Still command line](tools/commands.md)
 * [Compatibility with existing callers](verification/compatibility.md) ·
   [Checking certificates and Lean proofs](verification/certificates.md) · [Release policy](verification/release.md)

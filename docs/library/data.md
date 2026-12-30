@@ -13,6 +13,8 @@ This time we'll let `format` allocate the answer.
 owns valid UTF-8 and can grow as you append to it. `as_str()` borrows the
 bytes without copying. A `byte_buf` owns bytes in any encoding.
 
+Run this with `wky run --contracts format.wky`.
+
 <!-- run: items=42 -->
 ```wky
 import std.text;
@@ -99,6 +101,11 @@ For instance, a configuration reader can look up `port` and ask for a
 `u16`. A missing field and a wrong value both go through the error path,
 while a valid field leaves the JSON document free to drop at the end of
 the call. The program below prints `8080`.
+
+To see the result, use `wky run --draft config.wky`. Even with
+`--contracts`, Still currently can't establish an inferred arithmetic
+precondition when `jw_str` calls `jw_hex_lo` inside `std.json`.
+The draft run tests the output and skips body proofs.
 
 <!-- run: 8080 -->
 ```wky

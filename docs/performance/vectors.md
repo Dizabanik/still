@@ -61,6 +61,9 @@ pub fn void grayscale([]u8 rgb, mut []u8 gray)
 }
 ```
 
+Try `wky check --contracts grayscale.wky`. The default check
+currently can't establish the bounds of the `unzip3` load.
+
 `i` counts pixels, so the input offset is `3*i`. Still recognizes the
 [counted loop](../verification/loops.md#writing-every-byte-of-a-slice)
 during contract checking. This example declares input requirements.

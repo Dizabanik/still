@@ -45,6 +45,10 @@ A lexer might append tokens to a vector we've already allocated.
 Each token contains a slice of the source file. Where would we put
 `from` in a function returning `void`?
 
+Use `wky check --contracts tokens.wky` for these two examples.
+This lets us examine the borrow separately from the possibility
+that `vec_push` runs out of memory.
+
 ```wky
 view struct Token {
     []u8 spelling;

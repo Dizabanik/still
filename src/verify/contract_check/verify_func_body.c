@@ -1064,6 +1064,50 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                fn->params[pi].local_id, fn->params[pi].type, 0, 0,
                                tfields, tf_count, fstate, 1, fn->line, fn->col, "param entry");
             }
+            /* Seed known global initializers: all scalar globals in __wky_globals_init (which
+             * runs once before user code), plus immutable const globals in every function. */
+            int is_globals_init = (fn->name && !strcmp(fn->name, "__wky_globals_init"));
+            for (uint32_t li = 0; li < lc; ++li) {
+                if (!fn->locals[li].is_global || !fn->locals[li].name || state[li].valid) continue;
+                const MirGlobal *g = NULL;
+                for (const MirGlobal *gg = mod->globals; gg; gg = gg->next) {
+                    if (gg->name && !strcmp(gg->name, fn->locals[li].name)) { g = gg; break; }
+                }
+                if (!g) continue;
+                if (!is_globals_init && !(g->is_const && g->init_kind != 0)) continue;
+                DxSort gs;
+                if (!contract_val_sort(fn->locals[li].type, &gs)) continue;
+                if (gs.kind == DX_SORT_BOOL &&
+                    (g->init_kind == 1 || (is_globals_init && g->init_kind == 0))) {
+                    int bval = (g->init_kind == 1) ? (g->init_int != 0) : 0;
+                    state[li] = (SymVal){ .sym = bval ? "true" : "false", .sort = gs, .valid = 1 };
+                } else if (gs.kind == DX_SORT_BV &&
+                           (g->init_kind == 1 || (is_globals_init && g->init_kind == 0))) {
+                    uint32_t w = gs.width ? gs.width : 64u;
+                    const char *csym = NULL;
+                    if (g->init_kind == 0) {
+                        csym = fmt_arena(arena, "(_ bv0 %u)", w);
+                    } else if (w == 128u && g->has_init_int_hi) {
+                        unsigned __int128 uv = (((unsigned __int128)g->init_int_hi) << 64) |
+                                               (unsigned __int128)(uint64_t)g->init_int;
+                        char buf[48]; char *p = buf + sizeof(buf) - 1; *p = '\0';
+                        if (uv == 0) *--p = '0';
+                        else while (uv > 0) { *--p = (char)('0' + (uv % 10u)); uv /= 10u; }
+                        csym = fmt_arena(arena, "(_ bv%s 128)", p);
+                    } else {
+                        uint64_t uval = (uint64_t)g->init_int;
+                        if (w < 64u) uval &= ((1ULL << w) - 1ULL);
+                        else if (w == 128u && gs.is_signed && g->init_int < 0) {
+                            unsigned __int128 uv = (unsigned __int128)(__int128)g->init_int;
+                            char buf[48]; char *p = buf + sizeof(buf) - 1; *p = '\0';
+                            while (uv > 0) { *--p = (char)('0' + (uv % 10u)); uv /= 10u; }
+                            csym = fmt_arena(arena, "(_ bv%s 128)", p);
+                        }
+                        if (!csym) csym = fmt_arena(arena, "(_ bv%llu %u)", (unsigned long long)uval, w);
+                    }
+                    state[li] = (SymVal){ .sym = csym, .sort = gs, .valid = 1 };
+                }
+            }
             for (uint32_t li = 0; li < lc; ++li) {
                 if (fn->locals[li].is_global && mir_type_has_inv(mod, fn->locals[li].type)) {
                     emit_local_inv(arena, mod, fn, df, &obs, &ob_cnt, &ob_cap, "true",

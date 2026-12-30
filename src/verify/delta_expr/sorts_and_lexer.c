@@ -221,8 +221,9 @@ static int dx_eval_const(const DxNode *n, int *is_bool_out, uint64_t *val_out) {
             return 1;
         }
         if (lb || rb) return 0;
+        if (n->lhs->sort.kind == DX_SORT_LIT_INT || n->rhs->sort.kind == DX_SORT_LIT_INT)
+            return 0;
         DxSort cs = n->lhs->sort;
-        if (cs.kind == DX_SORT_LIT_INT) cs = n->rhs->sort;
         if (cs.kind == DX_SORT_INT) return 0;
         uint32_t w = (cs.kind == DX_SORT_BV && cs.width) ? cs.width : 64u;
         if (w > 64u) return 0;

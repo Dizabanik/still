@@ -89,7 +89,7 @@ const char *extract_branch_target(Arena *arena, const char *ops, int *is_intra_o
     const char *end = ops + strlen(ops);
     while (end > ops && isspace((unsigned char)end[-1])) end--;
     const char *start = end;
-    while (start > ops && (isalnum((unsigned char)start[-1]) || start[-1] == '_' || start[-1] == '.'))
+    while (start > ops && (isalnum((unsigned char)start[-1]) || start[-1] == '_' || start[-1] == '.' || start[-1] == '$'))
         start--;
     if (end > start && !isdigit((unsigned char)*start)) {
         size_t len = (size_t)(end - start);

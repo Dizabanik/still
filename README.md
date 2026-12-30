@@ -12,7 +12,7 @@ functions it calls can allocate memory. Still can also compare two
 versions of a library's interface and detect changes that invalidate
 assumptions made by existing callers.
 
-[Install Still](INSTALL.md) · [First program](docs/learn/first-program.md) ·
+[Install Whisky](INSTALL.md) · [`wky` commands](docs/tools/wky.md) · [First program](docs/learn/first-program.md) ·
 [Manual](docs/README.md) · [Safety rules](docs/verification/rules.md) ·
 [Library reference](docs/api/README.md)
 
@@ -114,6 +114,13 @@ autograd.
 
 ## Verification and its scope
 
+`wky check` asks Still to prove trap freedom and termination across
+ordinary functions, including functions without handwritten contracts.
+Still can [infer what a private helper needs](docs/verification/inference.md)
+and check the condition at its callers. An executable [`math fn`](docs/language/math.md)
+can also appear in a contract, so a reference calculation can specify
+what an optimized implementation must return.
+
 Still translates a function's contracts into proof obligations over
 [MIR](docs/compiler/mir.md), the compiler's intermediate representation.
 For each obligation it asks Z3 whether a violation is possible under
@@ -136,15 +143,19 @@ LibTorch remain [trusted](docs/compiler/status.md).
 ## Build from source
 
 Follow the [platform setup](INSTALL.md) for LLVM and Clang 21, CMake,
-Ninja and Python. From a checkout with submodules initialized, run
+Ninja, Python and Z3. From a checkout with submodules initialized, run
 
 ```sh
 cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake --parallel
 export PATH="$PWD/build-cmake:$PATH"
-still examples/hello.wky -o hello
-./hello
+wky version
+wky run examples/hello.wky
 ```
+
+Use `wky init replay` to start a project, then `cd replay` and
+`wky run`. The [Still command line](docs/tools/commands.md) is available
+for direct compiler use.
 
 CMake looks for LibTorch by default. The [installation notes](INSTALL.md)
 cover optional dependencies and release builds.

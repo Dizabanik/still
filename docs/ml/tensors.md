@@ -6,13 +6,19 @@ Each sample has three measurements. We'll turn them into four scores
 by multiplying a batch by a matrix of ones. What should the first
 score be?
 
+Use `wky run --contracts scores.wky` for a complete program in this
+chapter. Still checks the shapes it knows. The library uses native
+operations that the full trap-freedom proof cannot discharge. Review
+[the runtime assumptions](../verification/release.md#which-dependencies-do-we-trust)
+before relying on a particular operation.
+
 ## Enable LibTorch
 
 Configure the source build with `-DSTILL_WITH_TORCH=ON`. CMake looks for
 a Torch installation, including the CMake prefix reported by `import torch`
 in the configured Python interpreter. You can also supply LibTorch through
 `CMAKE_PREFIX_PATH`. Look for the CMake message confirming the runtime was
-enabled. `still --torch-ldflags` prints link options for code that links
+enabled. `wky still --torch-ldflags` prints link options for code that links
 Whisky tensor objects separately. Keep the matching LibTorch shared
 libraries available at runtime.
 

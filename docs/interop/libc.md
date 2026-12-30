@@ -6,6 +6,9 @@ Who frees an allocation returned by C? Find that out before choosing
 a Whisky type to hold it. In this example we make the allocation with
 `malloc` ourselves, which gives us a convenient place to register `free`.
 
+Try `wky run --contracts pair.wky`. We're responsible for checking
+the size of the allocation and the two pointer accesses.
+
 <!-- run: 42 -->
 ```wky
 import stdc;

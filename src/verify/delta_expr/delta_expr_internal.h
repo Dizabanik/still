@@ -66,6 +66,8 @@ void dx_skip_ws(DxParser *dp);
 int dx_sort_from_mir_type(const MirType *ty, int force_math_int, DxSort *out);
 int dx_typecheck(DxNode *n, int force_math_int, char *err, size_t err_cap);
 DxSort effective_sort(const DxNode *n);
+uint32_t dx_lit_min_bits_node(const DxNode *n);
+int dx_lit_fits_sort(const DxNode *n, DxSort target);
 const DxNode *find_subst(const char *name, const DxSubst *substs, uint32_t count);
 const DxVar *find_var(const DxParser *dp, const char *name);
 const MirType *resolve_field_type(const MirModule *mod, const MirType *base,

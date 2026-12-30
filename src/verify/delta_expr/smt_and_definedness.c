@@ -6,9 +6,35 @@ uint32_t dx_lit_min_bits(uint64_t v) {
     return w;
 }
 
-static uint32_t dx_lit_min_bits_node(const DxNode *n) {
+uint32_t dx_lit_min_bits_node(const DxNode *n) {
     if (!n->has_uval_hi) return dx_lit_min_bits(n->uval);
     return 64u + dx_lit_min_bits(n->uval_hi);
+}
+
+int dx_lit_fits_sort(const DxNode *n, DxSort target) {
+    if (!n) return 0;
+    if (target.kind == DX_SORT_INT || target.kind == DX_SORT_LIT_INT) return 1;
+    if (target.kind != DX_SORT_BV || target.width == 0) return 0;
+    if (n->kind == DX_INT) {
+        uint32_t mb = dx_lit_min_bits_node(n);
+        return target.is_signed ? (mb < target.width) : (mb <= target.width);
+    }
+    if (n->kind == DX_UNOP && n->op == DOP_NEG && n->lhs && n->lhs->kind == DX_INT) {
+        const DxNode *mag = n->lhs;
+        if (!target.is_signed) return (mag->uval == 0 && !mag->has_uval_hi);
+        uint32_t mb = dx_lit_min_bits_node(mag);
+        if (mb < target.width) return 1;
+        /* Exact minimum signed value -(2^(width-1)), e.g. -128 (i8), -2147483648 (i32). */
+        if (mb == target.width) {
+            if (target.width <= 64u)
+                return (!mag->has_uval_hi && mag->uval == (1ULL << (target.width - 1u)));
+            if (target.width <= 128u)
+                return (mag->has_uval_hi && mag->uval == 0ULL &&
+                        mag->uval_hi == (1ULL << (target.width - 65u)));
+        }
+        return 0;
+    }
+    return 0;
 }
 
 static void dx_fprint_node_u128(FILE *f, const DxNode *n) {
@@ -130,6 +156,20 @@ static void dx_emit_smt_math_as(FILE *f, const DxNode *n, DxSort target,
                                 uint32_t subst_count) {
     if (!n) { fputs("false", f); return; }
     if (n->kind == DX_INT && target.kind == DX_SORT_BV) {
+        if (n->sort.kind == DX_SORT_BV && n->sort.is_signed &&
+            n->sort.width > 0 && n->sort.width < target.width) {
+            int is_neg = 0;
+            if (n->sort.width <= 64u)
+                is_neg = (!n->has_uval_hi && ((n->uval >> (n->sort.width - 1u)) & 1ULL) != 0ULL);
+            else if (n->sort.width <= 128u)
+                is_neg = (n->has_uval_hi && ((n->uval_hi >> (n->sort.width - 65u)) & 1ULL) != 0ULL);
+            if (is_neg) {
+                fprintf(f, "((_ sign_extend %u) (_ bv", target.width - n->sort.width);
+                dx_fprint_node_u128(f, n);
+                fprintf(f, " %u))", n->sort.width);
+                return;
+            }
+        }
         fputs("(_ bv", f);
         dx_fprint_node_u128(f, n);
         fprintf(f, " %u)", target.width);

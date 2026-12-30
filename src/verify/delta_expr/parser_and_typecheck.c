@@ -1153,20 +1153,33 @@ int unify_int_sorts(DxSort a, DxSort b, int force_math_int, DxSort *out,
 void resolve_lit_sort(DxNode *n, DxSort target) {
     if (!n) return;
     if (n->kind == DX_INT && n->sort.kind == DX_SORT_LIT_INT) {
-        n->sort = target;
+        if (dx_lit_fits_sort(n, target)) n->sort = target;
     } else if (n->kind == DX_ITE && n->sort.kind == DX_SORT_LIT_INT) {
-        n->sort = target;
         resolve_lit_sort(n->lhs, target);
         resolve_lit_sort(n->rhs, target);
-    } else if (n->kind == DX_UNOP && (n->op == DOP_NEG || n->op == DOP_BNOT) &&
+        if (n->lhs && n->rhs &&
+            n->lhs->sort.kind != DX_SORT_LIT_INT &&
+            n->rhs->sort.kind != DX_SORT_LIT_INT)
+            n->sort = target;
+    } else if (n->kind == DX_UNOP && n->op == DOP_NEG &&
                n->sort.kind == DX_SORT_LIT_INT) {
-        n->sort = target;
+        if (dx_lit_fits_sort(n, target) && n->lhs && dx_lit_fits_sort(n->lhs, target)) {
+            n->sort = target;
+            if (n->lhs->sort.kind == DX_SORT_LIT_INT)
+                n->lhs->sort = target;
+        }
+    } else if (n->kind == DX_UNOP && n->op == DOP_BNOT &&
+               n->sort.kind == DX_SORT_LIT_INT) {
         resolve_lit_sort(n->lhs, target);
+        if (n->lhs && n->lhs->sort.kind != DX_SORT_LIT_INT) n->sort = target;
     } else if (n->kind == DX_BINOP && n->sort.kind == DX_SORT_LIT_INT &&
                !(n->op == DOP_OR || n->op == DOP_AND || (n->op >= DOP_EQ && n->op <= DOP_GE))) {
-        n->sort = target;
         resolve_lit_sort(n->lhs, target);
         resolve_lit_sort(n->rhs, target);
+        if (n->lhs && n->rhs &&
+            n->lhs->sort.kind != DX_SORT_LIT_INT &&
+            n->rhs->sort.kind != DX_SORT_LIT_INT)
+            n->sort = target;
     }
 }
 

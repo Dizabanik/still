@@ -9,12 +9,16 @@ smallest command that reaches the failing stage.
 
 | Stage | What to find |
 | --- | --- |
+| [`wky`](../../wky) | Project discovery, profiles, incremental builds and invocation of Still |
 | [Driver](../../src/driver/main) | Command dispatch, output selection, native linking and driver policy |
 | [Source loading](../../src/driver/imports.c) | Relative imports, deduplication and embedded source modules |
 | [Lexer](../../src/frontend/lexer.c) and [parser](../../src/frontend/parser) | Tokens, declarations, deferred body parsing, postfix syntax and inference |
 | [MIR builder](../../src/mir/mir_build) | Concrete function bodies, projected storage, typed control flow and tensor operations |
+| [Pipeline lowering](../../src/mir/mir_build/pipeline_lower.c) | Fused sequence traversals, accumulator invariants and vector reuse |
 | [MIR analyses](../../src/mir) | Structural checking, ownership, origins, interpretation and drop elaboration |
 | [Source proofs](../../src/verify/contract_check) and [Vir](../../src/verify/vir) | Contracts, loop reasoning, independent obligation extraction and solver evidence |
+| [Helper inference](../../src/verify/contract_check/interproc_infer.c) | Candidate domains, checks at callers and transitive root status |
+| [Structural induction](../../src/verify/contract_check/induction_verify.c) | Constructor cases, smaller arguments and strict proof replay |
 | [LLVM lowering](../../src/backend/mir_to_llvm) and [C ABI](../../src/backend/mir_c_abi.c) | Native representation, operations, runtime linkage and calling convention |
 | [Other verification](../../src/verify) | Contract comparison, Lean export, object gates and release evidence |
 | [Runtime](../../src/runtime) and [library](../../lib) | Native support and Whisky APIs |

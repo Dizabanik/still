@@ -18,7 +18,7 @@ plausible price that's off by half the range.
 ## Ask Still to find the bad input
 
 Here's another way to do the arithmetic. Save it as `quote.wky` and
-run `still --verify-contracts --check quote.wky` with Z3 available.
+run `wky check quote.wky` with Z3 available.
 
 <!-- reject: underflow -->
 ```wky
@@ -66,6 +66,11 @@ pub fn i32 main() {
     return 0;
 }
 ```
+
+Save this version as `quote.wky`. Run `wky check quote.wky`, then
+`wky run -O0 quote.wky`. At higher optimization levels the object
+gate can report that `midpoint` is missing after optimization.
+Using `-O0` keeps it available for inspection in this example.
 
 The difference fits because the prices are ordered. Half the difference
 is no larger than the difference, so adding it back to the bid can't

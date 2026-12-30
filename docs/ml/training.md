@@ -7,7 +7,7 @@ data we can put the entire training set in the program. This makes a
 useful test of a training loop. It tells us nothing about generalization.
 
 Save the following as `train.wky`. Run it in a scratch directory with
-`still train.wky -o train` and `./train`. It writes `tiny.safetensors`.
+`wky run --contracts train.wky`. It writes `tiny.safetensors`.
 
 <!-- run: 1\nfalse\ntrue -->
 ```wky

@@ -56,7 +56,8 @@ caller's.
 ## Could we have missed a bounds check?
 
 Borrow checking caught the write. It wouldn't catch a mistake like
-requiring one byte when we need two. Let's ask Still to check that too.
+requiring one byte when we need two. The default `wky` checks include the bounds proof. We'll write
+`@no_abort` to keep that promise even under `--contracts`.
 
 For this experiment we'll use zero as a fallback whenever we can't
 read the first byte of a payload. That loses the distinction between
@@ -64,7 +65,7 @@ a missing byte and an actual zero. We'll keep the decoder above for
 callers that need to tell them apart.
 
 Save this smaller function as `first.wky`. With Z3 installed, run
-`still --verify-contracts --check first.wky`.
+`wky check first.wky`.
 
 <!-- reject: slice index may be out of bounds -->
 ```wky

@@ -24,12 +24,14 @@ With the C definition `int triple(int value) { return value * 3; }` in
 `triple.c` and the Whisky caller in `app.wky`, the two sources link together as follows.
 
 ```sh
-clang -c triple.c -o triple.o
-still --link-object triple.o --emit-obj app.o app.wky -o app
-./app
+wky run --contracts app.wky triple.c
 ```
 
-The program prints `42`. Use `-L <dir> -l <name>` for a native library. `i128` and `u128` map to
+The program prints `42`. `wky` compiles the C source into
+`.wky-build/` and passes the object to Still. We use `--contracts`
+because the compiler has no proof for the external function. If you
+already have `triple.o`, pass `--link-object triple.o` in place of
+`triple.c`. Use `-L <dir> -l <name>` for a native library. `i128` and `u128` map to
 `__int128` and `unsigned __int128` (16-byte size and 16-byte alignment on
 AAPCS64 and SysV AMD64) in direct C signatures, `@c_layout` structs, and
 generated headers. Supported signatures with
@@ -49,16 +51,17 @@ calling convention. A generated header keeps its declaration in sync
 with the compiled object.
 
 ```wky
-@c_abi pub fn i32 whisky_add(i32 left, i32 right) {
-    return left + right;
+@c_abi pub fn i64 whisky_add(i32 left, i32 right) {
+    return (i64)left + (i64)right;
 }
 ```
 
 ```sh
-still -c --emit-obj arithmetic.o --emit-c-header arithmetic.h arithmetic.wky
+wky build -c arithmetic.wky -o arithmetic.o --emit-c-header arithmetic.h
 clang caller.c arithmetic.o -lm -pthread -o caller
 ```
 
+The sum of two `i32` values always fits in the widened `i64` result.
 Include `arithmetic.h` in the caller and call `whisky_add(20, 22)`.
 The generated C header works with C++ and declares C linkage.
 To distribute a library instead of an object, use

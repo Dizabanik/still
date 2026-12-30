@@ -9,6 +9,10 @@ them on each order.
 The tests take the same argument and return the same result. Only
 one needs to remember a limit. What type should the elements have?
 
+Try `wky run --contracts rules.wky`. The vector can trap when it
+needs more memory. We'll [look at the allocations](#which-part-allocates)
+after we've seen how to store the tests.
+
 <!-- run: false true -->
 ```wky
 fn box_lambda<bool(i32)> at_most(i32 limit) {

@@ -3,25 +3,34 @@
 [Whisky manual](../README.md) / [Building and shipping a program](../README.md#building-and-shipping-a-program)
 
 Put this in `counts.wky`. The test deliberately uses the largest byte.
-Changing the wrapping addition to ordinary addition makes the program
-trap before it can print.
 
 ```wky
-test "byte rollover" {
+@test fn void rollover() {
     u8 n = 255;
-    println("{n +% 1}");
+    u8 next = n +% (u8)1;
+    println("{next}");
 }
 ```
 
 ```sh
-still --test counts.wky -o counts-tests
-./counts-tests
+wky test counts.wky
 ```
 
-The first command **builds** the test runner. The second runs it.
-Expect a zero in the output. `@test` marks a test function and `@ignore`
-skips one. Printing alone won't fail a test on an unexpected answer.
+The command builds and runs the test. Expect a zero in the output.
+Change `+%` to `+`. The default proof fails before the test runs.
+The cast keeps both operands at byte width.
+
+With no file argument, `wky test` first looks for `@test` in the
+manifest entry. If it finds none, it looks for files with `@test`
+directly in `tests/` and runs each separately. Use `@ignore` to
+skip a test. For a file using `test "name" { ... }`, pass its path
+explicitly. Discovery looks for the literal `@test` near the start
+of each file.
+
+Printing alone won't fail a test on an unexpected answer.
 For automated output comparisons see the [fixture format](../../tests/README.md).
+To build a runner for later use, `still --test counts.wky -o counts-tests`
+leaves execution to you.
 
 ## Test the failure path
 
@@ -44,6 +53,14 @@ manual page is reachable and tests the examples. Supply
 LibTorch. Plain Whisky blocks go through `--check`. HTML comments
 before a block select `run: expected output`, `reject: diagnostic substring`
 or `fragment`. In an output expectation write `\n` between lines.
+
+The manual tests invoke Still directly. To exercise the `wky` defaults,
+try an example with `wky run` or `wky check` as well. A test-enabled
+build also has dedicated suites for the CLI, proofs and lambdas.
+
+```sh
+ctest --test-dir build-cmake --output-on-failure -R '^(wky-cli|math-fn-and-infer|lambdas)$'
+```
 
 To exercise the compiler's error and effect checks directly, use
 `ctest --test-dir build-cmake -R '^errors-and-effects$' --output-on-failure`

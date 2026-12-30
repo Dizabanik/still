@@ -68,7 +68,9 @@ of the loop's effects on its function argument is **effect polymorphism**.
 <!-- run: 42 -->
 ```wky
 fn i64 widen(i32 n) { return (i64)n; }
-fn void bump(mut i64 n) { n += 1; }
+fn void bump(mut i64 n) {
+    if (n < 9223372036854775807) { n += 1; }
+}
 
 fn<T, R, F> R map_one(T value, F f) where F: Fn(T) -> R {
     return f(value);
@@ -100,6 +102,8 @@ must supply `mut` too.
 | `Fn(take T)` | Consumes a value passed with `take` |
 
 For example, `finish` forwards the caller's ownership to `dispose`.
+Use `wky check --contracts finish.wky` to check this transfer.
+`own(1)` can trap on allocation failure.
 
 ```wky
 fn void dispose(take owner<i32> item) {}
@@ -142,7 +146,7 @@ fn<T, F> void visit([]T items, F consume)
 fn i64 count_bids([]i32 prices, i32 limit) {
     i64 count = 0;
     visit(prices, [limit, mut count](i32 price) {
-        if (price <= limit) { count += 1; }
+        if (price <= limit) { count = sat_add(count, 1); }
     });
     return count;
 }
@@ -181,7 +185,7 @@ fn<T, R, F> R map_one(T value, F f) where F: lambda<R(T)> {
 fn i64 widen(i32 n) { return (i64)n; }
 
 pub fn i32 main() {
-    i64 offset = 1;
+    i32 offset = 1;
     auto adjusted = map_one(41, [offset](i32 n) { return (i64)n + offset; });
     auto plain = map_one(41, widen);
     println("{adjusted} {plain}");
@@ -208,8 +212,8 @@ fn<F> i32 run(take F job) where F: lambda<i32()> once {
 }
 
 pub fn i32 main() {
-    i32 n = 41;
-    println("{run([n]() { return n + 1; })}");
+    u8 n = 41;
+    println("{run([n]() { return (i32)n + 1; })}");
     return 0;
 }
 ```
@@ -242,25 +246,23 @@ no annotation. Removing the print makes the call legal. A read-only
 lambda can still perform I/O. Its call mode only describes access to
 the closure.
 
-## Current limitations with named functions
+## Passing a named function
 
-Still checks both of the preceding examples as described when you
-pass a lambda. Two checks can be missed when you pass a named function
-directly.
+The same bounds apply when the argument is a named function. If
+`run` calls `job()` twice, even passing a named function or a lambda
+with an empty capture list can't make the second call legal. Passing
+the job on to another consuming helper also uses it up.
 
-* In `run`, Still can accept a second call to `job()` despite the
-  `once` bound. If the function is called `one`, passing
-  `[]() { return one(); }` makes the check apply.
-* In `test`, a named function with inferred effects can print despite
-  the `@effects(none)` bound on `F`. Declaring `@effects(stdout)` on
-  that function makes Still reject it. If the entire helper must be
-  free of effects, put `@effects(none)` on `test` itself too. That
-  check follows the call into the named function.
+For `test`, try moving the printing predicate into a named function.
+Still follows the named function's calls to infer its effects. Leaving
+off its effect annotation can't hide the print.
 
 ## A callback chosen at runtime
 
 A native API can supply a function pointer. Here we want to accept
 only pointers with an empty [effect budget](../language/effects.md).
+Try `wky run --contracts callback.wky`. An effect bound alone
+doesn't prove that doubling an arbitrary `i32` is safe.
 
 <!-- run: 42 -->
 ```wky

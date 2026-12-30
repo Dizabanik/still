@@ -409,6 +409,20 @@ def main():
         )
         print("  [ok] wky clear (build, cache, stray outputs, subdir, no-manifest, custom shard dir)")
 
+        # 14. `wky init --impl` strips trailing `-impl` when generating sibling spec path
+        for nm, exp_pkg, exp_spec in (
+            ("rate-impl", "rate-impl", "../rate-spec/wky.toml"),
+            ("rate", "rate-impl", "../rate-spec/wky.toml"),
+            ("foo-impl-impl", "foo-impl-impl", "../foo-impl-spec/wky.toml"),
+            ("-impl", "-impl-impl", "../-impl-spec/wky.toml"),
+        ):
+            ip = td / f"impl_{nm}" / nm
+            r = run_cmd([wky, "init", "--impl", str(ip)], cwd=td)
+            assert r.returncode == 0, (nm, r)
+            toml = (ip / "wky.toml").read_text()
+            assert f'name = "{exp_pkg}"' in toml and f'spec = "{exp_spec}"' in toml, (nm, toml)
+        print("  [ok] wky init --impl spec path generation")
+
     print("All wky CLI tests passed.")
 
 

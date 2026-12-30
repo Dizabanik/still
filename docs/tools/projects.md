@@ -23,7 +23,7 @@ pub fn i32 main() {
 ```
 
 In `lib/counter.wky`, define `pub fn i32 counter_value() { return 42; }`.
-Run `still main.wky -o counter`. The program returns status `42`.
+Run `wky build main.wky -o counter`, then `./counter`. The program returns status `42`.
 Mark only the declarations that other files need as `pub`. Use a
 distinct name or overload signature when imports would otherwise collide.
 Dotted built-in modules such as `std.vec` are loaded by name.
@@ -44,12 +44,27 @@ kind = "bin"
 entry = "main.wky"
 ```
 
-Use `still . -o counter` from the directory or
-`still --manifest wky.toml -o counter`. The four package fields are
-required. `entry` points inside the manifest directory. The
-`kind` is one of `bin`, `lib`, `spec` and `impl`. Use the usual
-driver flags to choose native library output. `--validate-package`
-validates the manifest and prints a digest.
+Run `wky build` from the project or a subdirectory. You can also
+select the project with `wky build .` or `wky build --manifest wky.toml`.
+The four package fields are required. `entry` points inside the manifest directory. The
+`kind` is one of `bin`, `lib`, `spec` and `impl`. For a new project,
+`wky init counter` creates a binary package. `wky init --lib prices`
+creates a library with `src/lib.wky`. Run `wky build` in that
+directory to make `libprices.a`. A `spec` build checks the specification.
+`wky still --validate-package wky.toml` validates the manifest and prints a digest.
+
+To create a linked pair in sibling directories, run
+
+```sh
+wky init --spec rate-spec
+wky init --impl rate
+wky check rate
+```
+
+The implementation directory is `rate`. Its package name is
+`rate-impl`, and its manifest points to `../rate-spec/wky.toml`.
+Use the base name for `--impl` because the scaffold appends `-spec`
+to the directory name when constructing that path.
 
 For a separate spec, name its package with a `-spec` suffix. Name the
 implementation with `-impl` and set
@@ -67,7 +82,7 @@ from colliding.
 
 ```sh
 mkdir -p build
-still -c main.wky --emit-obj build/main.o \
+wky build -c main.wky -o build/main.o \
   --emit-deps build/main.d --emit-interface build/main.json
 ```
 

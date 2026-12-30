@@ -65,10 +65,11 @@ assignment you can combine an update with arithmetic (`+=`, `-=`,
 
 A constant may be easier to read as a calculation. Here `AREA` uses the
 same function an ordinary caller could use. The `comptime` call asks Still
-to evaluate it during compilation.
+to evaluate it during compilation. The precondition gives the range
+of side lengths we accept. Every square in that range fits in `i64`.
 
 ```wky
-pure fn i64 square(i64 value) {
+pure fn i64 square(i64 value) requires 0 <= value && value <= 100 {
     return value * value;
 }
 
@@ -81,6 +82,9 @@ mutable global reads and calls with incompatible effects violate purity.
 A pure function can still depend on the contents of its arguments
 and use private heap storage. [Effects and purity](effects.md) explains
 why `@effects(none)` also forbids that allocation.
+
+To share one definition between executable code and a contract,
+use a [`math fn`](math.md).
 
 A [lambda](lambdas.md) can remember local values between calls.
 To pass a function to a generic helper, use [`Fn` for a named function
@@ -100,7 +104,7 @@ comma-separated list such as `@inline, noalloc, requires(x > 0), nocapture`.
 
 | Attribute | Use |
 | --- | --- |
-| `@test`, `@ignore` | Select or skip functions in the `still --test` runner. |
+| `@test`, `@ignore` | Select or skip functions in the `wky test` runner. |
 | `@unsafe` | Declare an unsafe function. |
 | `@effects(...)` | Limit the effects inferred from the body and its callees. See [effect names](effects.md#effect-names). |
 | `@noalloc`, `@nocapture` | Check allocation effects or whether pointer arguments escape. Unknown calls can prevent verification. |
@@ -139,14 +143,15 @@ method declarations, and cannot be combined with `@inline`.
 
 If two offsets can be added, `left + right` can call a method on `Offset`.
 Ordinary operator precedence still applies to an expression containing
-that call.
+that call. Here we choose saturating addition, so an offset that would
+exceed the largest `i32` stops at that value.
 
 ```wky
 struct Offset { i32 x; }
 
 impl Offset {
     fn Offset self_add(self, Offset other) {
-        return Offset { x: self.x + other.x };
+        return Offset { x: sat_add(self.x, other.x) };
     }
 }
 ```

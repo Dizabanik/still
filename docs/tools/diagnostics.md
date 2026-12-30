@@ -5,12 +5,12 @@
 If a later use of a buffer makes an earlier assignment illegal, the
 compiler will usually point to the assignment. Look for the related
 location that introduced the borrow, then find its last use. Try the
-[two versions of this program](../ownership/intro.md) with `still --check`.
+[two versions of this program](../ownership/intro.md) with `wky check`.
 
 A diagnostic points to the source that triggered it, which may be an
 imported file. In text output it can show a span, related locations and
 a suggestion. A code such as `E0002` names the category.
-`still --explain E0002` describes it independently of the source file.
+`wky explain E0002` describes it independently of the source file.
 Use `--color=never` when capturing text for logs.
 
 | Code | Where to investigate |
@@ -56,7 +56,7 @@ the proof structure. [Worked counterexample](../verification/intro.md#check-a-fu
 ## Integrate diagnostics with tools
 
 ```sh
-still --check --diagnostic-format=json program.wky
+wky check --diag-json program.wky
 still --diagnostic-format=json --explain E0002
 ```
 

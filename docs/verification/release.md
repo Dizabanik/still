@@ -19,10 +19,24 @@ allow_trusted_extern = false
 forbid_incomplete_generics = true
 ```
 
-```sh
-still --release --release-policy policy.toml --emit-mir-obj arithmetic.o \
-  --emit-release-manifest arithmetic.json arithmetic.wky
+In the same directory, save this function in `arithmetic.wky`.
+
+```wky
+pub fn u64 safe_inc(u64 x) ensures result >= x {
+    if (x == 18446744073709551615) { return x; }
+    return x + 1;
+}
 ```
+
+```sh
+wky release -c arithmetic.wky -o arithmetic.o
+```
+
+Look for `arithmetic.o.release.json` beside the object. From a
+manifest project, `wky release` uses the package entry. Use
+`--release-policy path` and `--emit-release-manifest path` to
+choose the files explicitly. `wky release --dry-run` shows the
+command for the current project.
 
 `--release` enables `--verify-all`, contract verification, strict
 certificates, concurrency and object checks. It disables proof cache
@@ -44,7 +58,7 @@ annotation may have allowed implicitly. [Effect names](../language/effects.md#ef
 
 ## Which dependencies do we trust?
 
-Read `arithmetic.json` alongside the policy. Look for its artifact
+Read `arithmetic.o.release.json` alongside the policy. Look for its artifact
 digest and the functions the build had to trust. For examples of
 policies that reject a build see the [release fixtures](../../scripts/test_phase5_release.py).
 

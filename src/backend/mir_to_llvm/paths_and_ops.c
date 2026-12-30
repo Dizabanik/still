@@ -1022,7 +1022,10 @@ void attach_param_attrs(MirCodegen *cg, LLVMValueRef ll_fn, const MirFunc *fn) {
             LLVMAddAttributeAtIndex(ll_fn, idx, LLVMCreateEnumAttribute(cg->ctx, readonly_k, 0));
         }
     }
-    if (!fn->is_extern && fn->is_inline && !fn->assurance.is_secret && !fn->is_cold) {
+    int skip_lambda_inline_o0 = (cg->opts && cg->opts->opt_level == 0 &&
+                                 fn->name && !strncmp(fn->name, "$$lambda_", 9));
+    if (!fn->is_extern && fn->is_inline && !skip_lambda_inline_o0 &&
+        !fn->assurance.is_secret && !fn->is_cold) {
         unsigned ai = LLVMGetEnumAttributeKindForName("alwaysinline", 12);
         if (ai)
             LLVMAddAttributeAtIndex(ll_fn, LLVMAttributeFunctionIndex,

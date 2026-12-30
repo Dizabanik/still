@@ -133,7 +133,7 @@ itself is irrelevant.
 
 An `option` has no error payload to name. Use `else` without `(e)`.
 
-<!-- run: 42 -->
+<!-- run: 20\n22 -->
 ```wky
 fn option<i32> sample(i32 n) {
     if (n < 0) { return none(); }
@@ -142,12 +142,10 @@ fn option<i32> sample(i32 n) {
 
 pub fn i32 main() {
     [3]i32 readings = {20, -1, 22};
-    i32 sum = 0;
     for (n in readings) {
         auto value = sample(n) else { continue; };
-        sum += value;
+        println("{value}");
     }
-    println("{sum}");
     return 0;
 }
 ```

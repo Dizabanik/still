@@ -31,11 +31,16 @@ that](../verification/intro.md).
 
 ## Declaring a name
 
+<!-- run: 5 -->
 ```wky
-u8 flags = 0b1100_0000;
-auto name = "Whisky";
-auto first = 2, second = first + 3;
-const i64 LIMIT = 64;
+pub fn i32 main() {
+    u8 flags = 0b1100_0000;
+    auto name = "Whisky";
+    auto first = 2, second = first + 3;
+    const i64 LIMIT = 64;
+    println("{second}");
+    return 0;
+}
 ```
 
 `auto` asks for inference once. You can assign another value of the

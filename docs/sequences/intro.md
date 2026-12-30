@@ -9,6 +9,7 @@ and modify the array it came from.
 <!-- run: 99 2 -->
 ```wky
 fn void set_first(mut []i32 values, i32 replacement) {
+    if (values.len == 0) { return; }
     values[0] = replacement;
 }
 
@@ -25,9 +26,9 @@ The program prints `99 2`. Try passing `mut values[1..3]` to
 `set_first`. Now the first element of the **slice** is the second
 element of the array. `values[0]` is still 10.
 
-The problem with `set_first` is that a slice can be empty. We could
-require `values.len > 0`, or return an error. For a fixed-width field
-we can often do better and tell the rest of the program exactly how
+An empty slice has no first element. Here `set_first` leaves it alone.
+If an empty input indicates a mistake, we could return an error instead.
+For a fixed-width field we can tell the rest of the program exactly how
 much storage is available.
 
 ## Borrowing a fixed prefix

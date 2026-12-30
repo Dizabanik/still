@@ -6,6 +6,10 @@ We can compute [a midpoint](quotes.md) without ever having to wait for
 another thread. Does that mean we can deliver every update without
 waiting? Try pushing three values into a queue with two slots.
 
+Use `wky run --contracts queue.wky` for these experiments. Still
+currently needs a loop invariant for the ring's cleanup code to
+pass the default check.
+
 <!-- run: full 103\noldest 101 -->
 ```wky
 import std.concurrent;

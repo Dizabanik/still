@@ -60,7 +60,7 @@ Sometimes we want a counter that belongs to the function. Put
 pub fn i32 main() {
     i32 n = 7;
     auto next = [n]() mutable {
-        n += 1;
+        if (n < 2147483647) { n += 1; }
         return n;
     };
     i32 first = next();
@@ -71,8 +71,8 @@ pub fn i32 main() {
 ```
 
 The second call starts where the first left off. The outer `n` is
-still 7. We could dispense with the outer variable altogether by
-writing `[n = 7]() mutable`.
+still 7. The guard stops the counter at the largest `i32`. We could
+dispense with the outer variable altogether by writing `[n = 7]() mutable`.
 
 Now suppose the caller wants the total. We can borrow it with
 `[mut total]`. There's a problem with the placement of the print here.
@@ -81,7 +81,7 @@ Now suppose the caller wants the total. We can borrow it with
 ```wky
 pub fn i32 main() {
     i64 total = 0;
-    auto add = [mut total](i32 n) { total += (i64)n; };
+    auto add = [mut total](i32 n) { total = sat_add(total, (i64)n); };
     add(5);
     println("{total}");
     add(7);
@@ -98,7 +98,9 @@ would also let the body change its own stored values.
 ## Giving a captured value away
 
 Moving a packet *into* a lambda still lets us inspect it many times.
-What if we want to hand it back to the caller?
+What if we want to hand it back to the caller? To try this example,
+use `wky run --contracts packet.wky`. Constructing the vector can
+trap if allocation fails.
 
 <!-- run: 3 -->
 ```wky
@@ -129,7 +131,7 @@ body has to prove that it returns exactly what remains.
 ```wky
 pub fn i32 main() {
     auto remaining = [](u32 limit, u32 used) -> u32
-        @effects(none) @no_abort
+        @effects(none)
         requires used <= limit
         ensures result + used == limit
     { return limit - used; };

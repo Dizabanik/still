@@ -5,6 +5,10 @@
 After calling `next()`, which value will `prev()` give you? If you
 picture the cursor sitting on an element, it's easy to be off by one.
 
+Use `wky run --contracts cursor.wky` here. The default check reaches
+`collect_vec` in `std.iter`, which can trap on allocation failure,
+even though we only move the cursor.
+
 <!-- run: 10\n10 -->
 ```wky
 import std.iter;
@@ -63,8 +67,9 @@ elements and visit those in reverse. For `0..12` that gives `10, 8,
 6, 4, 2`. Reversing *before* stepping would give a different answer.
 The sum wraps deliberately. Use ordinary addition if overflow is a bug.
 
-For a custom predicate, call a [lambda](../language/lambdas.md)
-inside the loop. To reuse the same loop with several predicates,
+For a custom predicate on an array, slice or vector, use
+[`keep` in a pipeline](pipelines.md) or call a
+[lambda](../language/lambdas.md) inside the loop. To reuse the same loop with several predicates,
 [pass the function as an argument](../generics/functions.md#passing-a-lambda).
 
 A custom cursor can participate with a method

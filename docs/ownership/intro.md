@@ -69,6 +69,10 @@ different thread.
 
 ## Giving the buffer away
 
+Run this one with `wky run --contracts pair.wky`. We want to see who
+frees the buffer. With the default checks, `own` itself is a problem
+because it can trap if the allocation fails.
+
 <!-- run: 42 -->
 ```wky
 fn i32 sum(take owner<i32> pair) {

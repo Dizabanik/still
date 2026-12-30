@@ -10,15 +10,15 @@ limit was crossed. We'll give that error a type of its own.
 ```wky
 enum InputError { Negative, TooLarge }
 
-fn result<i64, InputError> checked_input(i64 value) {
+fn result<i32, InputError> checked_input(i32 value) {
     if (value < 0) { return err(InputError.Negative); }
     if (value > 100) { return err(InputError.TooLarge); }
     return ok(value);
 }
 
-fn result<i64, InputError> doubled(i64 input) {
+fn result<i64, InputError> doubled(i32 input) {
     auto value = try(checked_input(input));
-    return ok(value * 2);
+    return ok((i64)value * 2);
 }
 
 pub fn i32 main() {
@@ -34,6 +34,9 @@ There are three different decisions here. `checked_input` decides what
 counts as invalid. `doubled` has nothing useful to say about an error,
 so `try` sends it back to its own caller. `main` decides what the user
 sees. Try changing `21` to `-1`. No multiplication takes place.
+
+Why cast before multiplying? Twice any `i32` fits in an `i64`.
+The arithmetic is safe even if we later raise the limit in `checked_input`.
 
 ## Choosing the result type
 

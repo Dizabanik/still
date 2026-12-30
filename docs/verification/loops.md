@@ -2,7 +2,7 @@
 
 [Whisky manual](../README.md) / [Writing safe programs](../README.md#writing-safe-programs)
 
-Try checking this with `still --verify-contracts --explain-facts --check count.wky`.
+Try checking this with `wky verify --explain-facts count.wky`.
 
 ```wky
 @total
@@ -123,6 +123,32 @@ the proof. Here it's redundant. Delete it and the result is still easy
 to prove. Larger developments can share lemmas through `@proof_only`
 modules and `@lemma_version("1.0.0")`. Runtime code can't call erased
 proof functions to obtain a value.
+
+## Summing a bounded slice
+
+How much can a single sample add to a running sum? Save this as
+`samples.wky` and try `wky verify --explain-facts samples.wky`.
+
+```wky
+pub fn u64 sum_squares([]u16 xs) {
+    if (xs.len > 1000000) { return 0; }
+    u64 sum = 0;
+    for (x in xs) {
+        u64 y = (u64)x;
+        sum += y * y;
+    }
+    return sum;
+}
+```
+
+One square is at most 65,535². The guard gives Still a bound on
+the number of additions. Together those bounds let it prove the
+accumulator fits, without a handwritten invariant. Remove the guard
+or change `u16` to `u32` and check again. The same argument appears
+as an explicit invariant in [a pipeline](../sequences/pipelines.md).
+
+For a recursive definition over the constructors of a finite enum,
+see [proofs by induction](induction.md).
 
 ## Sequences and quantifiers
 

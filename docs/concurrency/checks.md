@@ -147,7 +147,7 @@ A function may have permission to block and still be called at the
 wrong time. Suppose the thread that produces a reply needs the lock
 that the waiting thread holds. Neither can finish.
 
-Save this as `wait.wky` and run `still --check-concurrency --check wait.wky`.
+Save this as `wait.wky` and run `wky check --check-concurrency wait.wky`.
 The numbered lock operations make the acquisition order explicit in
 this verifier example.
 

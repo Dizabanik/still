@@ -1,4 +1,8 @@
-# Install Still
+# Install Whisky
+
+Install both `wky`, the default command for Whisky projects, and
+`still`, the compiler it calls. Put Z3 on `PATH` for the proofs
+requested by `wky`. Run `wky version` to check both executables.
 
 Still links against LLVM 21 and uses its Clang toolchain to build Whisky
 programs. A release binary needs a compatible LLVM shared library and a
@@ -13,12 +17,12 @@ Apple C compiler for the host build and LLVM 21 tools for Whisky output.
 
 ```sh
 xcode-select --install
-brew install llvm@21 cmake ninja
+brew install llvm@21 cmake ninja z3
 export PATH="$(brew --prefix llvm@21)/bin:$PATH"
 export CC=/usr/bin/clang
 ```
 
-On Ubuntu 24.04, use the LLVM 21 packages for Noble. The project CI configures
+On Ubuntu 24.04, install `z3` and use the LLVM 21 packages for Noble. The project CI configures
 the signed LLVM package source and installs the compiler, headers, tools,
 sanitizer runtime, and linker. [CI toolchain setup](scripts/ci/setup_toolchain.sh)
 
@@ -31,9 +35,10 @@ git clone --recurse-submodules https://github.com/Dizabanik/still.git still
 cd still
 cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake --parallel
-./build-cmake/still --version
+./build-cmake/wky version
 cmake --install build-cmake --prefix "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
+wky run examples/hello.wky
 ```
 
 In an existing checkout, run `git submodule update --init --recursive` if
@@ -54,6 +59,9 @@ Download the archive for your platform and its checksum from
 `shasum -a 256 --check <file>.sha256` on macOS. Unpack the archive and
 add its `bin/` directory to `PATH`. `BUILD.json` records the software
 and source revisions used for the build.
+
+Check `wky version`. If an older archive only contains `still`, use
+the source build above to get the matching pair.
 
 If the binary cannot load its LLVM 21 shared library, build Still against
 your local LLVM installation. Linking Whisky programs also needs the host

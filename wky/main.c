@@ -104,10 +104,27 @@ static int cmd_init(const WkyOpts *o) {
     else
         pkg_name = wky_strdup(name_owned);
 
+    char *spec_base = NULL;
+    if (!strcmp(kind, "impl")) {
+        size_t nl = strlen(name_owned);
+        if (nl > 5 && !strcmp(name_owned + nl - 5, "-impl")) {
+            spec_base = malloc(nl - 5 + 1);
+            if (!spec_base) {
+                fprintf(stderr, "wky: out of memory\n");
+                free(pkg_name); free(name_owned);
+                return 2;
+            }
+            memcpy(spec_base, name_owned, nl - 5);
+            spec_base[nl - 5] = '\0';
+        } else {
+            spec_base = wky_strdup(name_owned);
+        }
+    }
+
     char *src_dir = wky_asprintf("%s/src", dir);
     if (!wky_mkdir_p(src_dir)) {
         fprintf(stderr, "wky init: cannot create '%s': %s\n", src_dir, strerror(errno));
-        free(src_dir); free(pkg_name); free(name_owned);
+        free(src_dir); free(spec_base); free(pkg_name); free(name_owned);
         return 2;
     }
 
@@ -124,7 +141,7 @@ static int cmd_init(const WkyOpts *o) {
             "kind = \"%s\"\n"
             "entry = \"%s\"\n"
             "spec = \"../%s-spec/wky.toml\"\n",
-            pkg_name, kind, entry_rel, name_owned)
+            pkg_name, kind, entry_rel, spec_base)
         : wky_asprintf(
             "[package]\n"
             "name = \"%s\"\n"
@@ -164,7 +181,7 @@ static int cmd_init(const WkyOpts *o) {
 
     free(toml_body); free(src_body);
     free(toml_path); free(entry_path); free(gitignore_path);
-    free(src_dir); free(pkg_name); free(name_owned);
+    free(src_dir); free(spec_base); free(pkg_name); free(name_owned);
     return ok ? 0 : 1;
 }
 

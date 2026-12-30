@@ -36,6 +36,9 @@ and byte strings. `Center()` uses the default. `Center(width: 8)` picks
 a different size. `infer (net)` switches the named model to evaluation
 for a scope. Check `training` before updating persistent statistics.
 
+Use `wky check --contracts model.wky` for declarations and
+`wky run --contracts model.wky` for a [LibTorch program](tensors.md).
+
 ## Combining layers
 
 ```wky

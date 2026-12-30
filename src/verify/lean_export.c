@@ -44,6 +44,58 @@ static void fmt_u128_dec(unsigned __int128 v, char buf[48]) {
     buf[n] = '\0';
 }
 
+static void emit_lean_val(FILE *f, const DxNode *n);
+
+static int lean_lit_fits_bv(const DxNode *n, DxSort target) {
+    if (!n || target.kind != DX_SORT_BV || target.width == 0) return 0;
+    unsigned __int128 mag = 0;
+    int neg = 0;
+    if (n->kind == DX_INT) {
+        mag = n->has_uval_hi
+                  ? ((((unsigned __int128)n->uval_hi) << 64) | (unsigned __int128)n->uval)
+                  : (unsigned __int128)n->uval;
+    } else if (n->kind == DX_UNOP && n->op == DOP_NEG && n->lhs && n->lhs->kind == DX_INT) {
+        neg = 1;
+        mag = n->lhs->has_uval_hi
+                  ? ((((unsigned __int128)n->lhs->uval_hi) << 64) | (unsigned __int128)n->lhs->uval)
+                  : (unsigned __int128)n->lhs->uval;
+    } else {
+        return 0;
+    }
+    if (!target.is_signed) {
+        if (neg && mag != 0) return 0;
+        if (target.width >= 128u) return 1;
+        return mag < (((unsigned __int128)1) << target.width);
+    }
+    unsigned __int128 lim = (((unsigned __int128)1) << (target.width - 1u));
+    return neg ? (mag <= lim) : (mag < lim);
+}
+
+static void emit_lean_val_as(FILE *f, const DxNode *n, DxSort hint) {
+    if (n && n->sort.kind == DX_SORT_LIT_INT && hint.kind == DX_SORT_BV &&
+        lean_lit_fits_bv(n, hint)) {
+        if (n->kind == DX_INT) {
+            unsigned __int128 uv = n->has_uval_hi
+                ? ((((unsigned __int128)n->uval_hi) << 64) | (unsigned __int128)n->uval)
+                : (unsigned __int128)n->uval;
+            char dbuf[48];
+            fmt_u128_dec(uv, dbuf);
+            if (hint.is_signed && hint.width != 128u)
+                fprintf(f, "(%s : Int%u)", dbuf, hint.width);
+            else
+                fprintf(f, "(BitVec.ofNat %u %s)", hint.width, dbuf);
+            return;
+        }
+        if (n->kind == DX_UNOP && n->op == DOP_NEG && n->lhs && n->lhs->kind == DX_INT) {
+            fputs("(-", f);
+            emit_lean_val_as(f, n->lhs, hint);
+            fputc(')', f);
+            return;
+        }
+    }
+    emit_lean_val(f, n);
+}
+
 static void emit_lean_val(FILE *f, const DxNode *n) {
     if (!n) { fputs("0", f); return; }
     switch (n->kind) {
@@ -56,7 +108,7 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
             : (unsigned __int128)n->uval;
         char dbuf[48];
         fmt_u128_dec(uv, dbuf);
-        uint32_t w = n->sort.width ? n->sort.width : 64u;
+        uint32_t w = n->sort.width ? n->sort.width : (n->has_uval_hi ? 128u : 64u);
         if (n->sort.kind == DX_SORT_INT) {
             fputs(dbuf, f);
         } else if (n->sort.is_signed && w != 128u) {
@@ -237,18 +289,24 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
             fputc('(', f); emit_lean_prop(f, n->lhs); fputs(" ∨ ", f); emit_lean_prop(f, n->rhs); fputc(')', f);
             return;
         }
-        int is_bv_sgn = (n->lhs && n->lhs->sort.kind == DX_SORT_BV && n->lhs->sort.is_signed);
+        int is_bv_sgn = ((n->lhs && n->lhs->sort.kind == DX_SORT_BV && n->lhs->sort.is_signed) ||
+                         (n->rhs && n->rhs->sort.kind == DX_SORT_BV && n->rhs->sort.is_signed));
+        DxSort chint = (n->lhs && n->lhs->sort.kind == DX_SORT_BV)
+                           ? n->lhs->sort
+                           : ((n->rhs && n->rhs->sort.kind == DX_SORT_BV)
+                                  ? n->rhs->sort
+                                  : (DxSort){ .kind = DX_SORT_UNKNOWN });
         if (is_bv_sgn && n->op >= DOP_LT && n->op <= DOP_GE) {
             /* Lean 4 defines BitVec.slt / BitVec.sle (not sgt / sge).
              * BitVec 128 is already a BitVec (no .toBitVec wrapper). */
             int swap = (n->op == DOP_GT || n->op == DOP_GE);
             const char *fn = (n->op == DOP_LT || n->op == DOP_GT) ? "BitVec.slt" : "BitVec.sle";
-            const char *suf = (n->lhs->sort.width == 128u) ? "" : ".toBitVec";
+            const char *suf = (chint.width == 128u) ? "" : ".toBitVec";
             fprintf(f, "(%s ", fn);
-            emit_lean_val(f, swap ? n->rhs : n->lhs);
+            emit_lean_val_as(f, swap ? n->rhs : n->lhs, chint);
             fputs(suf, f);
             fputc(' ', f);
-            emit_lean_val(f, swap ? n->lhs : n->rhs);
+            emit_lean_val_as(f, swap ? n->lhs : n->rhs, chint);
             fputs(suf, f);
             fputs(" = true)", f);
             return;
@@ -266,9 +324,9 @@ static void emit_lean_prop(FILE *f, const DxNode *n) {
             return;
         }
         fputc('(', f);
-        emit_lean_val(f, n->lhs);
+        emit_lean_val_as(f, n->lhs, chint);
         fprintf(f, " %s ", op);
-        emit_lean_val(f, n->rhs);
+        emit_lean_val_as(f, n->rhs, chint);
         fputc(')', f);
         return;
     }

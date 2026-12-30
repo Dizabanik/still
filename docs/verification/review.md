@@ -64,10 +64,11 @@ Whisky call graph, check how the wrapper enforces its preconditions.
 Use the [guarded version of increment](intro.md#check-a-function-contract).
 
 ```sh
-still --verify-contracts --verify-inventory --diag-json --check increment.wky
+wky verify --contracts --diag-json increment.wky
 ```
 
-Both functions have `status` equal to `verified`. Look at `reason` and
+Find the `verify_inventory` record. We selected `--contracts` to
+see which promises the source itself requests. Both functions have `status` equal to `verified`. Look at `reason` and
 the individual entries in `evidence` to see why they differ.
 
 | Function | `no_abort` | `total` | `contracts` |
@@ -84,6 +85,28 @@ entry is an assumption about a foreign implementation.
 For a generic function, check which concrete instances were examined
 and look for `incomplete_generic_coverage`. Verifying one combination
 of types and constants doesn't cover arbitrary future callers.
+
+## What did the callees prove?
+
+Run `wky verify increment.wky` again without `--contracts`. This time
+Still also checks termination for `increment_or_keep`. Look for
+`root=` in the text output, or `root_status` in the JSON inventory
+and release manifest.
+
+| Status | How to read it |
+| --- | --- |
+| `proved` | The function has trap-freedom evidence and the traversal of its direct callees found no outstanding failures, gaps or assumptions. |
+| `proved_under_assumptions` | The conclusion relies on a trusted dependency or assumption, such as a contracted external function. |
+| `incomplete` | Evidence is missing or unresolved, or a conditional helper still needs guards. |
+| `refuted` | A checked property failed in this function or a reachable direct callee. Inspect the diagnostic. |
+
+A pure arithmetic helper might have `root=proved` while its caller
+prints the answer and relies on a trusted runtime function. Still
+follows direct calls through cycles, visiting an already seen body
+only once. The result summarizes that traversal. Check the individual
+properties too, especially termination, indirect calls and generic
+coverage. See [inferred contracts](inference.md) for a caller-by-caller
+explanation.
 
 ## Match the evidence to the claim
 

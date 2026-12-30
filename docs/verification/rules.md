@@ -18,6 +18,8 @@ worker waited for a lock? Those are separate questions.
 | Give up a resource in a call | [`once`](../language/lambdas.md#giving-a-captured-value-away) | Call the function twice |
 | Limit a supplied function | [`F: @effects(none) lambda<bool(i32)>`](../generics/functions.md#limiting-the-supplied-function) | Pass a lambda that prints |
 | Rule out a checked trap | [`@no_abort`](../learn/decoder.md#could-we-have-missed-a-bounds-check) | Remove an index guard |
+| Check what a private helper needs | [`wky verify`](inference.md) | Call it again after changing a mutable argument |
+| Check against an executable reference function | [`math fn`](../language/math.md) in `ensures` | Return a different value on just one branch |
 | Specify an answer | [`requires` and `ensures`](intro.md) | Return a plausible constant |
 | Preserve a record's valid states | [`@inv`](state.md) | Break a field relationship at exit |
 | Restore state after a fault | [`@strong_fault_rollback`](state.md) | Omit the undo step on one branch |
