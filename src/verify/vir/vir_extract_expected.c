@@ -12,20 +12,30 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
         uint32_t w = 0; int s = 0, b = 0, isf = 0; uint64_t al = 0;
         const MirStruct *st = NULL;
         if (fn->locals[li].is_global) {
-            snprintf(err_buf, err_cap, "vir-indep: global unsupported"); return 0;
+            if (vir_array_info(fn->locals[li].type, &al, &w, &s, &b)) {
+                if (mode == VIR_ARITH_MATH_INT) {
+                    snprintf(err_buf, err_cap, "vir-indep: array global requires BV"); return 0;
+                }
+            } else if (!vir_scalar_info_ex(fn->locals[li].type, &w, &s, &b, &isf) || isf) {
+                snprintf(err_buf, err_cap, "vir-indep: non-scalar global unsupported"); return 0;
+            }
+            continue;
         }
         if (vir_array_info(fn->locals[li].type, &al, &w, &s, &b)) {
             if (mode == VIR_ARITH_MATH_INT) {
                 snprintf(err_buf, err_cap, "vir-indep: array requires BV/ABV"); return 0;
             }
+        } else if (vir_slice_info(fn->locals[li].type, &w, &s, &b) ||
+                   vir_vec_info(fn->locals[li].type, &w, &s, &b)) {
+            if (mode == VIR_ARITH_MATH_INT) {
+                snprintf(err_buf, err_cap, "vir-indep: slice/vec requires BV/ABV"); return 0;
+            }
         } else if (vir_struct_info(mod, fn->locals[li].type, &st)) {
             if (mode == VIR_ARITH_MATH_INT) {
                 snprintf(err_buf, err_cap, "vir-indep: struct requires BV"); return 0;
             }
-        } else if (fn->locals[li].type && fn->locals[li].type->kind == MIR_TY_RESULT &&
-                   vir_scalar_info_ex(fn->locals[li].type->inner, &w, &s, &b, &isf) && !isf &&
-                   vir_scalar_info_ex(fn->locals[li].type->error, &w, &s, &b, &isf) && !isf) {
-            /* Scalar result<T, E> tracked as tag + ok/err payload symbols. */
+        } else if (vir_res_ty_supported(mod, fn->locals[li].type, mode)) {
+            /* Scalar or non-scalar (struct/array/slice) result<T, E>. */
         } else if (!vir_scalar_info_ex(fn->locals[li].type, &w, &s, &b, &isf)) {
             snprintf(err_buf, err_cap, "vir-indep: non-scalar/global local unsupported");
             return 0;
@@ -92,12 +102,38 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 base_assume |= VIR_ASSUME_STRUCT_INV;
             continue;
         }
+        if (lid < lc && (vir_slice_info(fn->params[pi].type, &w, &s, &b) ||
+                         vir_vec_info(fn->params[pi].type, &w, &s, &b))) {
+            int is_v = (fn->params[pi].type->kind == MIR_TY_VEC);
+            entry_env[lid] = (VirVal){ .sym = ps, .width = w, .is_signed = s, .is_bool = b,
+                                       .is_slice = 1, .is_vec = is_v,
+                                       .slice_len = vir_fmt(arena, "%s__len", ps),
+                                       .slice_base = "(_ bv0 64)",
+                                       .vec_cap = is_v ? vir_fmt(arena, "%s__cap", ps) : NULL, .valid = 1 };
+            continue;
+        }
         if (lid >= lc || !vir_scalar_info_ex(fn->params[pi].type, &w, &s, &b, &isf)) {
             snprintf(err_buf, err_cap, "vir-indep: unsupported param"); return 0;
         }
         entry_env[lid] = (VirVal){ .sym = ps, .width = w, .is_signed = s, .is_bool = b, .is_float = isf, .valid = 1 };
         if (fn->params[pi].mode != MIR_MODE_OUT && fn->params[pi].refinement_name)
             base_assume |= VIR_ASSUME_REFINEMENT;
+    }
+    for (uint32_t li = 0; li < lc; ++li) {
+        if (!fn->locals[li].is_global || entry_env[li].valid) continue;
+        uint32_t w = 0; int s = 0, b = 0, isf = 0; uint64_t al = 0;
+        const char *gs = vir_fmt(arena, "g_%u", li);
+        if (vir_array_info(fn->locals[li].type, &al, &w, &s, &b)) {
+            VirVal av = { .sym = gs, .width = w, .is_signed = s, .is_bool = b,
+                          .is_array = 1, .is_scalar_arr = (al <= VIR_SCALAR_ARR_MAX),
+                          .array_len = al, .valid = 1 };
+            if (av.is_scalar_arr)
+                for (uint64_t k = 0; k < al; ++k)
+                    av.elems[k] = vir_fmt(arena, "%s__el%llu", gs, (unsigned long long)k);
+            entry_env[li] = av;
+        } else if (vir_scalar_info_ex(fn->locals[li].type, &w, &s, &b, &isf)) {
+            entry_env[li] = (VirVal){ .sym = gs, .width = w, .is_signed = s, .is_bool = b, .valid = 1 };
+        }
     }
     const char *fn_entry_dec = NULL;
     if (fn->decreases_expr && fn->decreases_expr[0]) {
@@ -176,10 +212,16 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 for (uint32_t e = 0; e < pcnt[bi]; ++e) {
                     VirVal ev = preds[bi][e].vals[li];
                     if (!ev.valid || ev.width != f.width || ev.is_signed != f.is_signed ||
-                        ev.is_bool != f.is_bool || ev.is_array != f.is_array || ev.array_len != f.array_len) {
+                        ev.is_bool != f.is_bool || ev.is_array != f.is_array || ev.array_len != f.array_len ||
+                        ev.is_slice != f.is_slice || ev.is_vec != f.is_vec) {
                         ok = 0; break;
                     }
                     if (strcmp(ev.sym, f.sym) != 0) same = 0;
+                    if (f.is_slice && (!ev.slice_len || !f.slice_len || strcmp(ev.slice_len, f.slice_len) != 0 ||
+                                       !ev.slice_base || !f.slice_base || strcmp(ev.slice_base, f.slice_base) != 0))
+                        same = 0;
+                    if (f.is_vec && (!ev.vec_cap || !f.vec_cap || strcmp(ev.vec_cap, f.vec_cap) != 0))
+                        same = 0;
                 }
                 if (!ok) continue;
                 if (same) {
@@ -221,6 +263,13 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         mv.res_err = vir_fmt(arena, "_ae%u", aseq++);
                         mv.err_w = ew; mv.err_sgn = esgn; mv.err_bool = eb;
                     } else mv.res_err = NULL;
+                    env[li] = mv;
+                } else if (f.is_slice) {
+                    VirVal mv = f;
+                    mv.sym = vir_fmt(arena, "_s%u", seq++);
+                    mv.slice_len = vir_fmt(arena, "_ae%u", aseq++);
+                    mv.slice_base = vir_fmt(arena, "_ae%u", aseq++);
+                    if (f.is_vec) mv.vec_cap = vir_fmt(arena, "_ae%u", aseq++);
                     env[li] = mv;
                 } else {
                     env[li] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
@@ -376,9 +425,19 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             if (idx_ld) {
                 uint32_t al = in->src_path.root_local;
                 const char *idx64 = NULL;
-                if (in->dst_local >= lc || al >= lc || !env[al].valid || !env[al].is_array ||
+                if (in->dst_local >= lc || al >= lc || !env[al].valid || (!env[al].is_array && !env[al].is_slice) ||
                     !vir_proj_idx64(arena, &in->src_path.projs[0].index_expr, lc, env, &idx64)) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad array load"); return 0;
+                }
+                if (env[al].is_slice) {
+                    const char *bsig = vir_fmt(arena, "slice=%s[%s],idx=%s", env[al].sym, env[al].slice_len, idx64);
+                    add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                           in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env,
+                           vir_fmt(arena, "(bvult %s %s)", idx64, env[al].slice_len), assume);
+                    env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
+                                                   .width = env[al].width, .is_signed = env[al].is_signed,
+                                                   .is_bool = env[al].is_bool, .valid = 1 };
+                    continue;
                 }
                 const char *bsig = vir_fmt(arena, "arr=%s[%llu],idx=%s",
                                            env[al].sym, (unsigned long long)env[al].array_len, idx64);
@@ -401,10 +460,18 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             if (idx_st) {
                 uint32_t al = in->dst_path.root_local;
                 const char *idx64 = NULL;
-                if (al >= lc || !env[al].valid || !env[al].is_array ||
+                if (al >= lc || !env[al].valid || (!env[al].is_array && !env[al].is_slice) ||
                     !in->has_src_path || in->src_path.root_local >= lc || !env[in->src_path.root_local].valid ||
                     !vir_proj_idx64(arena, &in->dst_path.projs[0].index_expr, lc, env, &idx64)) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad array store"); return 0;
+                }
+                if (env[al].is_slice) {
+                    const char *bsig = vir_fmt(arena, "slice=%s[%s],idx=%s", env[al].sym, env[al].slice_len, idx64);
+                    add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                           in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env,
+                           vir_fmt(arena, "(bvult %s %s)", idx64, env[al].slice_len), assume);
+                    env[al].sym = vir_fmt(arena, "_s%u", seq++);
+                    continue;
                 }
                 const char *bsig = vir_fmt(arena, "arr=%s[%llu],idx=%s",
                                            env[al].sym, (unsigned long long)env[al].array_len, idx64);
@@ -432,6 +499,28 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                 }
                 env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_fl%u", seq++),
                                                .width = w, .is_signed = s, .is_float = 1, .valid = 1 };
+            } else if (in->op == MIR_OP_CONST_NULL) {
+                const MirStruct *nst = NULL;
+                if (in->dst_local >= lc) { free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad null"); return 0; }
+                if (vir_struct_info(mod, fn->locals[in->dst_local].type, &nst)) {
+                    VirVal sv = { .sym = vir_fmt(arena, "_s%u", seq++), .is_struct = 1, .st = nst, .valid = 1 };
+                    for (uint32_t fi = 0; fi < nst->field_count; ++fi) {
+                        uint32_t fw = 0; int fib = 0;
+                        vir_scalar_info_ex(nst->fields[fi].type, &fw, NULL, &fib, NULL);
+                        sv.elems[fi] = fib ? "false"
+                            : (mode == VIR_ARITH_MATH_INT ? "0" : vir_fmt(arena, "(_ bv0 %u)", fw));
+                    }
+                    env[in->dst_local] = sv;
+                } else {
+                    uint32_t w = 0; int sgn = 0, ib = 0;
+                    if (!vir_scalar_info_ex(fn->locals[in->dst_local].type, &w, &sgn, &ib, NULL)) {
+                        free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad null type"); return 0;
+                    }
+                    env[in->dst_local] = (VirVal){
+                        .sym = ib ? "false" : (mode == VIR_ARITH_MATH_INT ? "0" : vir_fmt(arena, "(_ bv0 %u)", w)),
+                        .width = w, .is_signed = sgn, .is_bool = ib, .valid = 1
+                    };
+                }
             } else if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL) {
                 if (in->dst_local >= lc) { free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad dst"); return 0; }
                 uint32_t w = 0; int s = 0, b = 0;
@@ -467,7 +556,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                            in->line, in->col, VIR_OB_REFINEMENT, fn->locals[in->dst_local].refinement_name,
                            pc, entry_env, env, rpred, assume);
                 }
-            } else if (in->op == MIR_OP_STORE) {
+            } else if (in->op == MIR_OP_STORE || in->op == MIR_OP_GLOBAL_STORE) {
                 if (!in->has_dst_path || in->dst_path.root_local >= lc || !in->has_src_path || in->src_path.root_local >= lc || !env[in->src_path.root_local].valid) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad store"); return 0;
                 }
@@ -483,6 +572,97 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                            in->line, in->col, VIR_OB_REFINEMENT, fn->locals[in->dst_path.root_local].refinement_name,
                            pc, entry_env, env, rpred, assume);
                 }
+            } else if (in->op == MIR_OP_SLICE_LEN) {
+                if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || !env[in->src_path.root_local].valid) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice len"); return 0;
+                }
+                VirVal sv = env[in->src_path.root_local];
+                if (sv.is_slice && sv.slice_len)
+                    env[in->dst_local] = (VirVal){ .sym = sv.slice_len, .width = 64, .is_signed = 1, .valid = 1 };
+                else if (sv.is_array)
+                    env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "(_ bv%llu 64)", (unsigned long long)sv.array_len),
+                                                   .width = 64, .is_signed = 1, .valid = 1 };
+                else { free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad slice len target"); return 0; }
+            } else if (in->op == MIR_OP_SLICE_SUB) {
+                unsigned flags = (unsigned)in->int_imm;
+                if ((flags & (MIR_SLICE_STEP | MIR_SLICE_DYN_RANGE | MIR_SLICE_CLAMP |
+                              MIR_SLICE_START_FROM_END | MIR_SLICE_END_FROM_END |
+                              MIR_SLICE_INCLUSIVE | MIR_SLICE_OPTION | MIR_SLICE_UTF8)) ||
+                    in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || !env[in->src_path.root_local].valid ||
+                    !env[in->src_path.root_local].is_slice) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: unsupported slice sub"); return 0;
+                }
+                VirVal sv = env[in->src_path.root_local];
+                const char *lo = in->has_src2_path && in->src2_path.root_local < lc && env[in->src2_path.root_local].valid
+                    ? env[in->src2_path.root_local].sym : "(_ bv0 64)";
+                const char *hi = (in->arg_count >= 1 && in->args[0].path.root_local < lc && env[in->args[0].path.root_local].valid)
+                    ? env[in->args[0].path.root_local].sym : sv.slice_len;
+                const char *bsig = vir_fmt(arena, "sub=%s[%s..%s],len=%s", sv.sym, lo, hi, sv.slice_len);
+                const char *bpred = vir_fmt(arena, "(and (bvule %s %s) (bvule %s %s))", lo, hi, hi, sv.slice_len);
+                add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                       in->line, in->col, VIR_OB_BOUNDS, bsig, pc, entry_env, env, bpred, assume);
+                const char *nb_s = vir_fmt(arena, "_s%u", seq++);
+                const char *nl_s = vir_fmt(arena, "_s%u", seq++);
+                env[in->dst_local] = (VirVal){ .sym = sv.sym, .width = sv.width, .is_signed = sv.is_signed,
+                                               .is_bool = sv.is_bool, .is_slice = 1, .slice_len = nl_s,
+                                               .slice_base = nb_s, .valid = 1 };
+            } else if (in->op == MIR_OP_VEC_NEW) {
+                uint32_t ew = 0; int es = 0, eb = 0;
+                if (in->dst_local >= lc || !vir_vec_info(fn->locals[in->dst_local].type, &ew, &es, &eb)) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec new"); return 0;
+                }
+                env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++), .width = ew, .is_signed = es,
+                                               .is_bool = eb, .is_slice = 1, .is_vec = 1,
+                                               .slice_len = "(_ bv0 64)", .slice_base = "(_ bv0 64)",
+                                               .vec_cap = "(_ bv0 64)", .valid = 1 };
+            } else if (in->op == MIR_OP_VEC_CAPACITY) {
+                if (in->dst_local >= lc || !in->has_src_path || in->src_path.proj_count > 0 ||
+                    in->src_path.root_local >= lc || !env[in->src_path.root_local].is_vec) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec cap"); return 0;
+                }
+                env[in->dst_local] = (VirVal){ .sym = env[in->src_path.root_local].vec_cap,
+                                               .width = 64, .is_signed = 1, .valid = 1 };
+            } else if (in->op == MIR_OP_VEC_RESERVE) {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !env[in->dst_path.root_local].is_vec || !in->has_src_path || in->src_path.root_local >= lc ||
+                    !env[in->src_path.root_local].valid) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec reserve"); return 0;
+                }
+                env[in->dst_path.root_local].vec_cap = vir_fmt(arena, "_s%u", seq++);
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    env[in->dst_local] = (VirVal){ .sym = "true", .width = 1, .is_bool = 1, .valid = 1 };
+            } else if (in->op == MIR_OP_VEC_PUSH) {
+                if (!in->has_dst_path || in->dst_path.proj_count > 0 || in->dst_path.root_local >= lc ||
+                    !env[in->dst_path.root_local].is_vec || !in->has_src_path || in->src_path.root_local >= lc ||
+                    !env[in->src_path.root_local].valid) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec push"); return 0;
+                }
+                uint32_t vl = in->dst_path.root_local;
+                const char *olen = env[vl].slice_len;
+                add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_ADD, 64, 0,
+                       in->line, in->col, VIR_OB_OVERFLOW, vir_fmt(arena, "vec_push=%s", olen), pc,
+                       entry_env, env, vir_fmt(arena, "(bvult %s (_ bv18446744073709551615 64))", olen), assume);
+                env[vl].sym = vir_fmt(arena, "_s%u", seq++);
+                env[vl].slice_len = vir_fmt(arena, "_s%u", seq++);
+                env[vl].vec_cap = vir_fmt(arena, "_s%u", seq++);
+            } else if (in->op == MIR_OP_VEC_POP) {
+                if (!in->has_src_path || in->src_path.proj_count > 0 || in->src_path.root_local >= lc ||
+                    !env[in->src_path.root_local].is_vec) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad vec pop"); return 0;
+                }
+                uint32_t vl = in->src_path.root_local;
+                const char *olen = env[vl].slice_len;
+                add_ob(arena, &exp, fn, mir_sha, bi, ii, in->op, MIR_BIN_SUB, 64, 0,
+                       in->line, in->col, VIR_OB_BOUNDS, vir_fmt(arena, "vec_pop=%s", olen), pc,
+                       entry_env, env, vir_fmt(arena, "(bvugt %s (_ bv0 64))", olen), assume);
+                const char *nl = vir_fmt(arena, "_s%u", seq++);
+                const char *ev = vir_fmt(arena, "_s%u", seq++);
+                env[vl].slice_len = nl;
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    env[in->dst_local] = (VirVal){ .sym = ev, .width = env[vl].width,
+                                                   .is_signed = env[vl].is_signed, .is_bool = env[vl].is_bool, .valid = 1 };
             } else if (in->op == MIR_OP_UNOP) {
                 if (in->dst_local >= lc || !in->has_src_path || in->src_path.root_local >= lc || !env[in->src_path.root_local].valid) {
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad unop"); return 0;
@@ -506,6 +686,18 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad binop"); return 0;
                 }
                 VirVal lv = env[in->src_path.root_local], rv = env[in->src2_path.root_local];
+                if (lv.is_bool && rv.is_bool) {
+                    if (in->op != MIR_OP_WRAP_BINOP ||
+                        (in->sub_op != MIR_BIN_AND && in->sub_op != MIR_BIN_OR && in->sub_op != MIR_BIN_XOR)) {
+                        free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad bool binop"); return 0;
+                    }
+                    env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
+                                                   .width = 1, .is_signed = 0, .is_bool = 1, .valid = 1 };
+                    continue;
+                }
+                if (lv.is_bool || rv.is_bool) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: mismatched bool binop"); return 0;
+                }
                 if (lv.is_float || rv.is_float) {
                     if (mode == VIR_ARITH_MATH_INT) { free(exp.items); snprintf(err_buf, err_cap, "vir-indep: float in math_int"); return 0; }
                     env[in->dst_local] = (VirVal){ .sym = vir_fmt(arena, "_s%u", seq++),
@@ -726,17 +918,21 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad result construct"); return 0;
                 }
                 VirVal pv = env[in->args[0].path.root_local];
-                if (pv.is_array || pv.is_struct || pv.is_result) {
-                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: non-scalar result payload"); return 0;
+                if (pv.is_result) {
+                    free(exp.items); snprintf(err_buf, err_cap, "vir-indep: nested result payload"); return 0;
                 }
                 const char *tag_s = (mode == VIR_ARITH_MATH_INT)
                     ? (in->variant_index == 1 ? "1" : "0")
                     : (in->variant_index == 1 ? "(_ bv1 64)" : "(_ bv0 64)");
                 VirVal rv = { .sym = tag_s, .width = 64, .is_signed = 1, .is_result = 1, .valid = 1 };
+                VirVal *pvc = arena_alloc(arena, sizeof(VirVal));
+                *pvc = pv;
                 if (in->variant_index == 1) {
                     rv.res_ok = pv.sym; rv.ok_w = pv.width; rv.ok_sgn = pv.is_signed; rv.ok_bool = pv.is_bool;
+                    rv.ok_val = pvc;
                 } else {
                     rv.res_err = pv.sym; rv.err_w = pv.width; rv.err_sgn = pv.is_signed; rv.err_bool = pv.is_bool;
+                    rv.err_val = pvc;
                 }
                 env[in->dst_local] = rv;
             } else if (in->op == MIR_OP_ENUM_TAG) {
@@ -754,9 +950,13 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     free(exp.items); snprintf(err_buf, err_cap, "vir-indep: bad enum payload"); return 0;
                 }
                 VirVal sv = env[in->src_path.root_local];
-                if (in->variant_index == 1 && sv.res_ok)
+                if (in->variant_index == 1 && sv.ok_val)
+                    env[in->dst_local] = *sv.ok_val;
+                else if (in->variant_index == 1 && sv.res_ok)
                     env[in->dst_local] = (VirVal){ .sym = sv.res_ok, .width = sv.ok_w,
                                                    .is_signed = sv.ok_sgn, .is_bool = sv.ok_bool, .valid = 1 };
+                else if (in->variant_index == 0 && sv.err_val)
+                    env[in->dst_local] = *sv.err_val;
                 else if (in->variant_index == 0 && sv.res_err)
                     env[in->dst_local] = (VirVal){ .sym = sv.res_err, .width = sv.err_w,
                                                    .is_signed = sv.err_sgn, .is_bool = sv.err_bool, .valid = 1 };
@@ -821,7 +1021,9 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         post_syms[pi] = env[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst_ex(arena, fn, entry_env, 0, rsym, vr, post_syms, env, mode, &ev, &evc, &es, &esc);
+                build_env_subst_res_val(arena, fn, entry_env, 0, rsym, vr,
+                                        vr ? &env[t->ret_path.root_local] : NULL, NULL,
+                                        post_syms, env, mode, &ev, &evc, &es, &esc);
                 DxNode *ens = (fn->contracts_ast_mode == (mode == VIR_ARITH_MATH_INT) && fn->ens_ast)
                                   ? fn->ens_ast : NULL;
                 int esc_err = 0;
@@ -866,7 +1068,10 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                             post_syms[pi] = env[fn->params[pi].local_id].sym;
                     }
                     DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                    build_env_subst_ex(arena, fn, entry_env, 0, rsym, vr, post_syms, env, mode, &ev, &evc, &es, &esc);
+                    const VirVal *rval_p = is_res_r ? env[t->ret_path.root_local].ok_val
+                                                    : (vr ? &env[t->ret_path.root_local] : NULL);
+                    build_env_subst_res_val(arena, fn, entry_env, 0, rsym, vr, rval_p, NULL,
+                                            post_syms, env, mode, &ev, &evc, &es, &esc);
                     DxNode *ens_ok = NULL; int esc_err = 0;
                     if (!dx_parse_and_check(arena, mod, fn->ensures_ok_expr, ev, evc,
                                             mode == VIR_ARITH_MATH_INT, 0, 1, &ens_ok, NULL, &esc_err, err_buf, err_cap)) {
@@ -893,9 +1098,9 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         post_syms[pi] = env[fn->params[pi].local_id].sym;
                 }
                 DxVar *ev = NULL; DxSubst *es = NULL; uint32_t evc = 0, esc = 0;
-                build_env_subst_res(arena, fn, entry_env, 0, rv.res_err, 1,
-                                    (fn->ret_type && fn->ret_type->kind == MIR_TY_RESULT) ? fn->ret_type->error : NULL,
-                                    post_syms, env, mode, &ev, &evc, &es, &esc);
+                build_env_subst_res_val(arena, fn, entry_env, 0, rv.res_err, 1, rv.err_val,
+                                        (fn->ret_type && fn->ret_type->kind == MIR_TY_RESULT) ? fn->ret_type->error : NULL,
+                                        post_syms, env, mode, &ev, &evc, &es, &esc);
                 DxNode *ens_err = NULL; int esc_err = 0;
                 if (!dx_parse_and_check(arena, mod, fn->ensures_err_expr, ev, evc,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_err, NULL, &esc_err, err_buf, err_cap)) {

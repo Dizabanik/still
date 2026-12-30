@@ -384,13 +384,16 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 if (sf && (sf->assurance.is_spec_fn || sf->assurance.is_math_fn)) {
                     dp->p++; /* '(' */
                     dx_skip_ws(dp);
-                    DxNode *sargs[16] = {0};
-                    uint32_t sargc = 0;
+                    uint32_t sarg_cap = 16u, sargc = 0;
+                    DxNode **sargs = arena_alloc(dp->arena, sizeof(*sargs) * sarg_cap);
+                    memset(sargs, 0, sizeof(*sargs) * sarg_cap);
                     if (*dp->p != ')') {
                         while (1) {
-                            if (sargc >= 16u) {
-                                dx_fail(dp, "spec fn call exceeds maximum 16 arguments");
-                                return NULL;
+                            if (sargc == sarg_cap) {
+                                uint32_t ncap = sarg_cap * 2u;
+                                DxNode **ns = arena_alloc(dp->arena, sizeof(*ns) * ncap);
+                                memcpy(ns, sargs, sizeof(*ns) * sargc);
+                                sargs = ns; sarg_cap = ncap;
                             }
                             DxNode *a = dx_parse_or(dp);
                             if (!a || dp->failed) return NULL;

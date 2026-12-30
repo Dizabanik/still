@@ -672,11 +672,11 @@ static DxNode *dx_lower_spec_block(DxParser *dp, const MirFunc *callee,
                 dx_fail(dp, "spec/math fn can only call other pure spec/math fn functions");
                 return NULL;
             }
-            if (in->arg_count != sub->param_count || in->arg_count > 16u) {
+            if (in->arg_count != sub->param_count) {
                 dx_fail(dp, "spec fn call argument count mismatch");
                 return NULL;
             }
-            DxNode *cargs[16] = {0};
+            DxNode **cargs = in->arg_count ? arena_alloc(dp->arena, sizeof(*cargs) * in->arg_count) : NULL;
             for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                 cargs[ai] = dx_build_spec_path_proj(dp, callee, env, &in->args[ai].path);
                 if (!cargs[ai]) return NULL;

@@ -908,8 +908,9 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
     if (!lo_s || !hi_s) return NULL;
     if (lp->step_const == 0 || lp->step_const == INT64_MIN) return NULL;
 
-    InferredCanonAcc inf_accs[16];
-    uint32_t acc_cnt = infer_canon_loop_accs(arena, fn, lp, entry_state, inf_accs, 16);
+    uint32_t acc_cap = lc ? lc : 1u;
+    InferredCanonAcc *inf_accs = arena_alloc(arena, sizeof(*inf_accs) * acc_cap);
+    uint32_t acc_cnt = infer_canon_loop_accs(arena, fn, lp, entry_state, inf_accs, acc_cap);
     uint32_t max_bw = iv_sort.width ? iv_sort.width : 64u;
     for (uint32_t k = 0; k < acc_cnt; ++k) {
         uint32_t aw = inf_accs[k].acc_sort.width ? inf_accs[k].acc_sort.width : 64u;

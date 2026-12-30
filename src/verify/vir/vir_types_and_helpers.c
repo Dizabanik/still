@@ -128,6 +128,34 @@ int vir_array_info(const MirType *ty, uint64_t *len_out, uint32_t *ew_out, int *
     return 1;
 }
 
+int vir_slice_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out) {
+    if (!ty || ty->kind != MIR_TY_VIEW_SLICE || !ty->inner) return 0;
+    return vir_scalar_info(ty->inner, ew_out, esgn_out, ebool_out);
+}
+
+int vir_vec_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out) {
+    if (!ty || ty->kind != MIR_TY_VEC || !ty->inner) return 0;
+    return vir_scalar_info(ty->inner, ew_out, esgn_out, ebool_out);
+}
+
+int vir_res_payload_ok(const MirModule *mod, const MirType *ty, VirArithMode mode) {
+    uint32_t w = 0; int s = 0, b = 0, isf = 0; uint64_t al = 0;
+    const MirStruct *st = NULL;
+    if (!ty) return 0;
+    if (vir_scalar_info_ex(ty, &w, &s, &b, &isf) && !isf) return 1;
+    if (mode == VIR_ARITH_MATH_INT) return 0;
+    if (vir_struct_info(mod, ty, &st)) return 1;
+    if (vir_array_info(ty, &al, &w, &s, &b)) return 1;
+    if (vir_slice_info(ty, &w, &s, &b)) return 1;
+    return 0;
+}
+
+int vir_res_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode mode) {
+    return ty && ty->kind == MIR_TY_RESULT &&
+           vir_res_payload_ok(mod, ty->inner, mode) &&
+           vir_res_payload_ok(mod, ty->error, mode);
+}
+
 int vir_static_call_depth(const MirModule *mod, const MirFunc *fn,
                                  const MirFunc **stack, uint32_t depth,
                                  unsigned long long *max_out) {

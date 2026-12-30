@@ -819,12 +819,15 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
                                      const char *ce, char *out, size_t cap) {
     if (!mod || !func_name || !ce || !*ce || !out || !cap) return 0;
     const MirFunc *fn = mir_find_func(mod, func_name);
-    if (!fn || fn->is_extern || !fn->block_count || fn->param_count > 16) return 0;
-    unsigned __int128 args[16] = {0};
+    if (!fn || fn->is_extern || !fn->block_count) return 0;
+    unsigned __int128 *args = calloc(fn->param_count ? fn->param_count : 1u, sizeof(*args));
+    if (!args) return 0;
+    int rc = 0;
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
         const MirType *pt = fn->params[pi].type;
-        if (!pt || fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT)
-            return 0;
+        if (!pt || fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT) {
+            free(args); return 0;
+        }
         switch (pt->kind) {
         case MIR_TY_BOOL: case MIR_TY_CHAR:
         case MIR_TY_I8: case MIR_TY_U8:
@@ -834,9 +837,9 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
         case MIR_TY_I128: case MIR_TY_U128:
             break;
         default:
-            return 0;
+            free(args); return 0;
         }
-        if (!fn->params[pi].name) return 0;
+        if (!fn->params[pi].name) { free(args); return 0; }
         char needle[192];
         snprintf(needle, sizeof(needle), "(define-fun v_%s ", fn->params[pi].name);
         const char *hit = strstr(ce, needle);
@@ -883,7 +886,7 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
     unsigned __int128 rv = 0;
     char ierr[256] = "";
     WkyInterpStatus st = mir_interp_call_u128(mod, func_name, args, fn->param_count, 50000, &rv, ierr, sizeof(ierr));
-    if (st == WKY_INTERP_ERROR || st == WKY_INTERP_STEP_LIMIT) return 0;
+    if (st == WKY_INTERP_ERROR || st == WKY_INTERP_STEP_LIMIT) { free(args); return 0; }
     char call_s[512];
     call_s[0] = '\0';
     size_t cp = 0;
@@ -907,17 +910,14 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
     ce_append_fmt(call_s, sizeof(call_s), &cp, ")");
     if (st == WKY_INTERP_TRAP_OVERFLOW) {
         snprintf(out, cap, "replayed counterexample: %.460s overflows", call_s);
-        return 1;
-    }
-    if (st == WKY_INTERP_TRAP_DIV0) {
+        rc = 1;
+    } else if (st == WKY_INTERP_TRAP_DIV0) {
         snprintf(out, cap, "replayed counterexample: %.460s divides by zero", call_s);
-        return 1;
-    }
-    if (st == WKY_INTERP_TRAP_SHIFT) {
+        rc = 1;
+    } else if (st == WKY_INTERP_TRAP_SHIFT) {
         snprintf(out, cap, "replayed counterexample: %.460s shifts out of range", call_s);
-        return 1;
-    }
-    if (st == WKY_INTERP_OK) {
+        rc = 1;
+    } else if (st == WKY_INTERP_OK) {
         const MirType *rt = fn->ret_type;
         int rsgn = rt && (rt->kind == MIR_TY_I8 || rt->kind == MIR_TY_I16 ||
                           rt->kind == MIR_TY_I32 || rt->kind == MIR_TY_I64 || rt->kind == MIR_TY_I128);
@@ -929,9 +929,10 @@ static int try_replay_counterexample(const MirModule *mod, const char *func_name
         char rbuf[48];
         ce_fmt_int_bits(rv, rsgn, rw, rbuf, sizeof(rbuf));
         snprintf(out, cap, "replayed counterexample: %.420s -> %s", call_s, rbuf);
-        return 2;
+        rc = 2;
     }
-    return 0;
+    free(args);
+    return rc;
 }
 
 void format_contract_error(char *err_buf, size_t err_cap,

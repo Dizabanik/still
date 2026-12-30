@@ -16,7 +16,7 @@
 
 #define VIR_SCALAR_ARR_MAX 16u
 
-typedef struct {
+typedef struct VirVal_s {
     const char *sym;
     uint32_t width;
     int is_signed;
@@ -24,6 +24,11 @@ typedef struct {
     int is_float;
     int is_array;
     int is_scalar_arr;
+    int is_slice;
+    int is_vec;
+    const char *slice_len;
+    const char *slice_base;
+    const char *vec_cap;
     int is_struct;
     const MirStruct *st;
     int is_result;
@@ -31,10 +36,12 @@ typedef struct {
     uint32_t ok_w;
     int ok_sgn;
     int ok_bool;
+    const struct VirVal_s *ok_val;
     const char *res_err;
     uint32_t err_w;
     int err_sgn;
     int err_bool;
+    const struct VirVal_s *err_val;
     uint64_t array_len;
     const char *elems[VIR_SCALAR_ARR_MAX];
     int valid;
@@ -87,6 +94,16 @@ int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
                            VirArithMode mode,
                            DxVar **vars_out, uint32_t *vc_out,
                            DxSubst **subs_out, uint32_t *sc_out);
+int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                            int include_all_locals,
+                            const char *ret_sym, int has_ret,
+                            const VirVal *ret_val,
+                            const MirType *ret_ty_override,
+                            const char *const *post_syms,
+                            const VirVal *post_vals,
+                            VirArithMode mode,
+                            DxVar **vars_out, uint32_t *vc_out,
+                            DxSubst **subs_out, uint32_t *sc_out);
 int build_env_subst_res(Arena *arena, const MirFunc *fn, const VirVal *vals,
                         int include_all_locals,
                         const char *ret_sym, int has_ret,
@@ -137,6 +154,10 @@ int topo_with_loops(const MirFunc *fn, const VirLoop *loops, uint32_t lcnt,
                            char *err_buf, size_t err_cap);
 const char *vir_arr_sort_str(Arena *arena, uint32_t ew, int ebool);
 int vir_array_info(const MirType *ty, uint64_t *len_out, uint32_t *ew_out, int *esgn_out, int *ebool_out);
+int vir_slice_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out);
+int vir_vec_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out);
+int vir_res_payload_ok(const MirModule *mod, const MirType *ty, VirArithMode mode);
+int vir_res_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode mode);
 int vir_build_ref_pred(Arena *arena, const MirModule *mod, const char *ref_name,
                               const VirVal *v, VirArithMode mode,
                               const char **pred_out, char *err_buf, size_t err_cap);

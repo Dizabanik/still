@@ -514,21 +514,21 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                                 return WKY_CONC_LINEARIZABLE_VIOLATION;
                             }
                         }
-                        if (ta_cnt < max_ta) {
-                            ta_buf[ta_cnt++] = (TaskArgAccess){
-                                .path = in->args[ai].path,
-                                .is_write = is_w,
-                                .scope_lvl = sc_depth,
-                                .line = in->line,
-                                .spawn_bb = bi,
-                                .spawn_ii = ii
-                            };
-                        } else {
-                            snprintf(err_buf, err_cap,
-                                     "concurrency: '%s' exceeds 128 tracked task arguments (fail-closed)",
-                                     fn->name);
-                            return WKY_CONC_LINEARIZABLE_VIOLATION;
+                        if (ta_cnt == max_ta) {
+                            uint32_t ncap = max_ta * 2u;
+                            TaskArgAccess *nbuf = arena_alloc(arena, sizeof(*nbuf) * ncap);
+                            memcpy(nbuf, ta_buf, sizeof(*nbuf) * ta_cnt);
+                            ta_buf = nbuf;
+                            max_ta = ncap;
                         }
+                        ta_buf[ta_cnt++] = (TaskArgAccess){
+                            .path = in->args[ai].path,
+                            .is_write = is_w,
+                            .scope_lvl = sc_depth,
+                            .line = in->line,
+                            .spawn_bb = bi,
+                            .spawn_ii = ii
+                        };
                     }
                 } else if (sc_depth > 0 && ta_cnt > 0 &&
                            in->op != MIR_OP_NOP && in->op != MIR_OP_END_LOAN &&

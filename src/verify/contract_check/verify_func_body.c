@@ -964,9 +964,9 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                 for (uint32_t i = 0; i < fc; ++i) dxvarvec_push(&fvars_v, tmp[i]);
                 break;
             }
-            if (fcap >= 65536u) {
+            if (fcap > (UINT32_MAX / 2u)) {
                 free(tmp); free(pvars_v.items); fclose(df); free(decls);
-                snprintf(err_buf, err_cap, "%s: contract references exceed field collection limit (fail-closed)", fn->name);
+                snprintf(err_buf, err_cap, "%s: contract field collection overflow (fail-closed)", fn->name);
                 return WKY_CONTRACT_SOLVER_ERROR;
             }
             fcap *= 2;
@@ -1236,6 +1236,23 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
     }
 
     QuantAssumVec qassums = {0};
+    typedef struct {
+        const char *arr_sym;
+        const char *len_sym;
+        const char *needle_sym;
+        const char *cnt_sym;
+        const char *pc_sym;
+    } SortCountSnap;
+    typedef struct {
+        const char *prev_arr;
+        const char *next_arr;
+        const char *lo_sym;
+        const char *hi_sym;
+    } SortPermEdge;
+    SortCountSnap *sc_snaps = NULL;
+    uint32_t sc_cnt = 0, sc_cap = 0;
+    SortPermEdge *sp_edges = NULL;
+    uint32_t sp_cnt = 0, sp_cap = 0;
     StrVec idx_terms = {0};
     strvec_push_unique(&idx_terms, "(_ bv0 64)");
     strvec_push_unique(&idx_terms, "(_ bv1 64)");
@@ -5169,7 +5186,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             end = inclusive ? fmt_arena(arena, "(bvadd %s (_ bv1 64))", hi) : hi;
                         }
                         eff_lo = lo;
-                        length = fmt_arena(arena, "(bvsub %s %s)", end, lo);
+                        length = (!strcmp(lo, zero) && !strcmp(end, base))
+                            ? base : fmt_arena(arena, "(bvsub %s %s)", end, lo);
                         if (in->cast_type)
                             bounds = fmt_arena(arena, "(and %s (= %s (_ bv%llu 64)))",
                                                bounds, length, (unsigned long long)in->cast_type->array_len);
@@ -5404,7 +5422,8 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             const char *vs = coerce_sym_bv(arena, state[in->src_path.root_local], sa->elem_sort);
                             if (vs) {
                                 const char *f_lo = dsv.mut_frame_lo;
-                                const char *f_hi = fmt_arena(arena, "(bvadd %s %s)", f_lo, dsv.mut_frame_len);
+                                const char *f_hi = !strcmp(f_lo, "(_ bv0 64)")
+                                    ? dsv.mut_frame_len : fmt_arena(arena, "(bvadd %s %s)", f_lo, dsv.mut_frame_len);
                                 const char *f_ne = fmt_arena(arena, "(bvuge %s %s)", f_hi, f_lo);
                                 if (sa->is_smt_arr && dsv.mut_frame_arr_sym) {
                                     char *na = fmt_arena(arena, "_sfw%u", sym_seq++);
@@ -5454,12 +5473,23 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                             const ScalarArr *sa = &sarrs[dsv.mut_frame_sa];
                             if (sa->elem_sort.kind == DX_SORT_BV || sa->elem_sort.kind == DX_SORT_BOOL) {
                                 const char *f_lo = dsv.mut_frame_lo;
-                                const char *f_hi = fmt_arena(arena, "(bvadd %s %s)", f_lo, dsv.mut_frame_len);
+                                const char *f_hi = !strcmp(f_lo, "(_ bv0 64)")
+                                    ? dsv.mut_frame_len : fmt_arena(arena, "(bvadd %s %s)", f_lo, dsv.mut_frame_len);
                                 if (sa->is_smt_arr && dsv.mut_frame_arr_sym) {
                                     char *na = fmt_arena(arena, "_ssr%u", sym_seq++);
                                     fprintf(df, "(declare-const %s ", na);
                                     emit_smt_arr_sort(df, sa->elem_sort);
                                     fputs(")\n", df);
+                                    if (sp_cnt == sp_cap) {
+                                        sp_cap = sp_cap ? sp_cap * 2u : 8u;
+                                        SortPermEdge *ne = arena_alloc(arena, sizeof(*ne) * sp_cap);
+                                        if (sp_cnt) memcpy(ne, sp_edges, sizeof(*ne) * sp_cnt);
+                                        sp_edges = ne;
+                                    }
+                                    sp_edges[sp_cnt++] = (SortPermEdge){
+                                        .prev_arr = dsv.mut_frame_arr_sym, .next_arr = na,
+                                        .lo_sym = f_lo, .hi_sym = f_hi
+                                    };
                                     qavec_push(&qassums, (QuantAssum){
                                         .is_sorted_arr = 1, .pc_sym = pc_sym,
                                         .dst_exit_sym = na,
@@ -5516,6 +5546,18 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                     fprintf(df, "(declare-const %s ", na);
                                     emit_smt_arr_sort(df, sa->elem_sort);
                                     fputs(")\n", df);
+                                    if (astate[sa->elem_off].valid && astate[sa->elem_off].sym) {
+                                        if (sp_cnt == sp_cap) {
+                                            sp_cap = sp_cap ? sp_cap * 2u : 8u;
+                                            SortPermEdge *ne = arena_alloc(arena, sizeof(*ne) * sp_cap);
+                                            if (sp_cnt) memcpy(ne, sp_edges, sizeof(*ne) * sp_cnt);
+                                            sp_edges = ne;
+                                        }
+                                        sp_edges[sp_cnt++] = (SortPermEdge){
+                                            .prev_arr = astate[sa->elem_off].sym, .next_arr = na,
+                                            .lo_sym = "(_ bv0 64)", .hi_sym = slen
+                                        };
+                                    }
                                     qavec_push(&qassums, (QuantAssum){
                                         .is_sorted_arr = 1, .pc_sym = pc_sym,
                                         .dst_exit_sym = na,
@@ -5775,6 +5817,41 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                 char *cnts = fmt_arena(arena, "_scnt%u", sym_seq++);
                                 fprintf(df, "(declare-const %s (_ BitVec 64))\n", cnts);
                                 fprintf(df, "(assert (=> %s (bvule %s %s)))\n", pc_sym, cnts, slen);
+                                /* Permutation invariance: sorting preserves count(needle) across whole-slice sort chains. */
+                                const char *cur_a = arr;
+                                for (uint32_t depth = 0; depth < 16 && cur_a; ++depth) {
+                                    for (uint32_t si = 0; si < sc_cnt; ++si) {
+                                        if (sc_snaps[si].arr_sym && !strcmp(sc_snaps[si].arr_sym, cur_a) &&
+                                            sc_snaps[si].len_sym && !strcmp(sc_snaps[si].len_sym, slen) &&
+                                            sc_snaps[si].needle_sym && !strcmp(sc_snaps[si].needle_sym, needle)) {
+                                            fprintf(df, "(assert (=> (and %s %s) (= %s %s)))\n",
+                                                    pc_sym, sc_snaps[si].pc_sym, cnts, sc_snaps[si].cnt_sym);
+                                        }
+                                    }
+                                    const char *prev_a = NULL;
+                                    for (uint32_t pi = 0; pi < sp_cnt; ++pi) {
+                                        const SortPermEdge *pe = &sp_edges[pi];
+                                        if (pe->next_arr && !strcmp(pe->next_arr, cur_a) &&
+                                            pe->prev_arr && pe->lo_sym && pe->hi_sym &&
+                                            !strcmp(pe->lo_sym, b0) &&
+                                            (!strcmp(pe->hi_sym, slen) ||
+                                             !strcmp(pe->hi_sym, fmt_arena(arena, "(bvadd %s %s)", b0, slen)))) {
+                                            prev_a = pe->prev_arr;
+                                            break;
+                                        }
+                                    }
+                                    cur_a = prev_a;
+                                }
+                                if (sc_cnt == sc_cap) {
+                                    sc_cap = sc_cap ? sc_cap * 2u : 8u;
+                                    SortCountSnap *nsn = arena_alloc(arena, sizeof(*nsn) * sc_cap);
+                                    if (sc_cnt) memcpy(nsn, sc_snaps, sizeof(*nsn) * sc_cnt);
+                                    sc_snaps = nsn;
+                                }
+                                sc_snaps[sc_cnt++] = (SortCountSnap){
+                                    .arr_sym = arr, .len_sym = slen, .needle_sym = needle,
+                                    .cnt_sym = cnts, .pc_sym = pc_sym
+                                };
                                 qavec_push(&qassums, (QuantAssum){
                                     .is_ne_needle = 1,
                                     .pc_sym = fmt_arena(arena, "(and %s (= %s (_ bv0 64)))", pc_sym, cnts),
@@ -6179,11 +6256,22 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         }
                     }
                 } else if (in->has_dst_path && !in->dst_path.proj_count && in->dst_path.root_local < lc) {
-                    state[in->dst_path.root_local].has_vec_meta = 0;
-                    state[in->dst_path.root_local].vec_len = NULL;
-                    state[in->dst_path.root_local].vec_cap = NULL;
-                    state[in->dst_path.root_local].has_vec_arr = 0;
-                    state[in->dst_path.root_local].vec_arr_sym = NULL;
+                    uint32_t vlid = in->dst_path.root_local;
+                    const char *vlen = sym_vec_len(fn, state, &in->dst_path);
+                    const char *vcap = sym_vec_cap(fn, state, &in->dst_path);
+                    const char *req = in->has_src_path ? slice_range_endpoint(arena, state, lc, &in->src_path) : NULL;
+                    if (vlen && vcap && req) {
+                        state[vlid].has_vec_meta = 1;
+                        state[vlid].vec_len = vlen;
+                        state[vlid].vec_cap = fmt_arena(arena, "(ite (bvugt %s %s) %s %s)",
+                                                        req, vcap, req, vcap);
+                    } else {
+                        state[vlid].has_vec_meta = 0;
+                        state[vlid].vec_len = NULL;
+                        state[vlid].vec_cap = NULL;
+                        state[vlid].has_vec_arr = 0;
+                        state[vlid].vec_arr_sym = NULL;
+                    }
                 }
                 break;
 
@@ -6634,8 +6722,9 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
 
             /* Generalized multi-accumulator inference: arbitrary step/delta, `<`/`<=`/`>`/`>=`,
              * countdown loops, mixed widths, multi-block `if`/`else` & early-exit DAG bounds. */
-            InferredCanonAcc inf_accs[16];
-            uint32_t inf_acc_cnt = infer_canon_loop_accs(arena, fn, lp, state, inf_accs, 16);
+            uint32_t inf_acc_cap = lc ? lc : 1u;
+            InferredCanonAcc *inf_accs = arena_alloc(arena, sizeof(*inf_accs) * inf_acc_cap);
+            uint32_t inf_acc_cnt = infer_canon_loop_accs(arena, fn, lp, state, inf_accs, inf_acc_cap);
             const char *extra_bcond = NULL, *extra_econd = NULL;
             emit_canon_loop_acc_formulas(arena, fn, lp, lo_s, hi_s, iv_sort,
                                          state, bstate, estate, inf_accs, inf_acc_cnt,

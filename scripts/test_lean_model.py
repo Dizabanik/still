@@ -143,6 +143,46 @@ pub fn i64 vec_edit_demo(i64 x) {
     return vec_pop(v);
 }
 
+pub fn bool is_even(u64 n) {
+    if (n == 0) { return true; }
+    return is_odd(n -% 1);
+}
+
+pub fn bool is_odd(u64 n) {
+    if (n == 0) { return false; }
+    return is_even(n -% 1);
+}
+
+pub fn u64 split_sum([]u8 s, u64 k) {
+    auto (a, b) = s.split_at(k);
+    return a.len +% b.len;
+}
+
+pub fn i64 vec_cap_demo() {
+    vec<i64> v = {};
+    vec_reserve(v, 16);
+    vec_push(v, 7);
+    return vec_capacity(v);
+}
+
+pub fn i64 drain_step_demo() {
+    vec<i64> v = {};
+    vec_push(v, 10);
+    vec_push(v, 20);
+    vec_push(v, 30);
+    vec_push(v, 40);
+    v.drain(0..4 step 2);
+    return vec_len(v);
+}
+
+pub fn u64 atomic_step(mut atomic<u64> c, u64 d) {
+    u64 old = c.fetch_add(d);
+    u64 exp = old +% d;
+    bool ok = c.compare_exchange_strong(mut exp, exp +% 1, memory_order.seq_cst, memory_order.seq_cst);
+    if (ok) { return c.load(); }
+    return old;
+}
+
 @contract_v2
 pub fn u32 add_bounded(u32 a, u32 b)
     requires a < 1000 && b < 1000
@@ -167,8 +207,10 @@ pub fn u32 add_bounded(u32 a, u32 b)
         assert "add_bounded_model_spec" in mtext, mtext
         assert "def bump" in mtext and "def sum_n_loop_" in mtext, mtext
         assert "wky_lsort" in mtext and "wky_linsert_at" in mtext and "wky_ldrain" in mtext, mtext
+        assert "mutual" in mtext and "wky_lsort_perm" in mtext and "wky_lsplit" in mtext, mtext
+        assert "wky_ldrain_step" in mtext and "wky_vec_grow_cap" in mtext, mtext
 
-        # 2. Fail-closed checks: float constant, extern call, vec_capacity.
+        # 2. Fail-closed checks: float constant and extern/unsafe call.
         flt_src = td / "flt.wky"
         flt_src.write_text("pub fn f32 f() { return 1.5; }\n")
         rf = run([still, "--check", "--emit-lean-model", str(td / "f.lean"), str(flt_src)])
@@ -177,11 +219,6 @@ pub fn u32 add_bounded(u32 a, u32 b)
         flt_body.write_text("pub fn i32 fb() { f32 x = 1.5; return (i32)x; }\n")
         rfb = run([still, "--check", "--emit-lean-model", str(td / "fb.lean"), str(flt_body)])
         assert rfb.returncode != 0 and "deferred" in rfb.stderr, rfb.stderr
-
-        cap_src = td / "cap.wky"
-        cap_src.write_text("pub fn i64 c() { vec<i64> v = {}; return vec_capacity(v); }\n")
-        rc = run([still, "--check", "--emit-lean-model", str(td / "c.lean"), str(cap_src)])
-        assert rc.returncode != 0 and "vec_capacity" in rc.stderr, rc.stderr
 
         ext_src = td / "ext.wky"
         ext_src.write_text('extern "c" fn i32 ext_fn(i32 x);\nfn i32 wrap_unsafe(i32 x) { unsafe { return ext_fn(x); } }\npub fn i32 call_ext(i32 x) { return wrap_unsafe(x); }\n')
@@ -240,6 +277,29 @@ theorem vec_push_pop_check :
 
 theorem vec_edit_demo_check :
     vec_edit_demo 10 = .ok 12 := by
+  rfl
+
+theorem even_4_check : is_even 10 4 = .ok true := by
+  rfl
+
+theorem odd_3_check : is_odd 10 3 = .ok true := by
+  rfl
+
+theorem sort_is_perm_check {α : Type} (le : α → α → Bool) (xs : List α) :
+    List.Perm (wky_lsort le xs) xs :=
+  wky_lsort_perm le xs
+
+theorem split_sum_check :
+    split_sum [BitVec.ofNat 8 1, BitVec.ofNat 8 2, BitVec.ofNat 8 3] 1 = .ok 3 := by
+  rfl
+
+theorem vec_cap_demo_check : vec_cap_demo = .ok 16 := by
+  rfl
+
+theorem drain_step_demo_check : drain_step_demo = .ok 2 := by
+  rfl
+
+theorem atomic_step_check : atomic_step 10 5 = .ok (16, 16) := by
   rfl
 
 theorem slice_find_check :

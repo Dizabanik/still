@@ -1354,7 +1354,7 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
     r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
     assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
     mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
-    assert "#define WKY_MIR_CHECKER_VERSION 40u" in mir_h
+    assert "#define WKY_MIR_CHECKER_VERSION 41u" in mir_h
 
     # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
     for op in ("min", "max"):
@@ -2831,6 +2831,111 @@ pub fn result<i32, i32> bad_err(i32 x)
     print("  [ok] waves 12-15 verification gaps (neg quant, sort/find/count, non-scalar result, VIR result, LLVM attrs)")
 
 
+def test_wave16_19_verification_expansion(td):
+    # 1. slice.sort() count preservation (permutation invariance)
+    r = run_still(td, "w19_sort_cnt_ok.wky", """
+@no_abort @contract_v2
+pub fn bool sort_keeps_count(mut []u8 s, u8 x)
+    ensures return == true
+{
+    i64 before = s.count(x);
+    s.sort();
+    i64 after = s.count(x);
+    return before == after;
+}
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+    # 2. spec fn with >16 arguments (fixed 16-arg cap removed)
+    r2 = run_still(td, "w19_spec20.wky", """
+spec fn i64 sum20(i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                  i64 a5, i64 a6, i64 a7, i64 a8, i64 a9,
+                  i64 b0, i64 b1, i64 b2, i64 b3, i64 b4,
+                  i64 b5, i64 b6, i64 b7, i64 b8, i64 b9) =
+    a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 +
+    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9;
+@no_abort @contract_v2
+pub fn i64 twenty()
+    ensures return == sum20(1,1,1,1,1, 1,1,1,1,1, 1,1,1,1,1, 1,1,1,1,1)
+{ return 20; }
+""", ["--verify-contracts", "--no-vc-cache"])
+    assert r2.returncode == 0, (r2.stdout, r2.stderr)
+
+    # 3. @induction strong / course-of-values / mutual / lexicographic + negative
+    ind_cases = [
+        ("w18_fib", """
+spec fn math_int fib(math_int n) = if (n <= 1) { 1 } else { fib(n - 1) + fib(n - 2) };
+@induction(strong n)
+proof fn void fib_pos(math_int n)
+    requires n >= 0
+    ensures fib(n) >= 1
+{}
+""", True),
+        ("w18_halving", """
+spec fn math_int bitlen(math_int n) = if (n == 0) { 0 } else { 1 + bitlen(n / 2) };
+@induction(n)
+proof fn void bitlen_le_n(math_int n)
+    requires n >= 0
+    ensures bitlen(n) <= n
+{}
+""", True),
+        ("w18_mutual", """
+spec fn bool is_even(math_int n) = if (n == 0) { true } else { is_odd(n - 1) };
+spec fn bool is_odd(math_int n) = if (n == 0) { false } else { is_even(n - 1) };
+@induction(n)
+proof fn void parity_excl(math_int n)
+    requires n >= 0
+    ensures is_even(n) != is_odd(n)
+{}
+""", True),
+        ("w18_lex", """
+spec fn math_int add_nat(math_int a, math_int b) = if (a == 0) { b } else { 1 + add_nat(a - 1, b) };
+@induction(a, b)
+proof fn void add_nat_eq(math_int a, math_int b)
+    requires a >= 0 && b >= 0
+    ensures add_nat(a, b) == a + b
+{}
+""", True),
+        ("w18_bad_step", """
+spec fn math_int bad_fib(math_int n) = if (n <= 1) { 1 } else { bad_fib(n - 3) };
+@induction(strong n)
+proof fn void bad_fib_pos(math_int n)
+    requires n >= 0
+    ensures bad_fib(n) >= 1
+{}
+""", False),
+    ]
+    for nm, src, exp_ok in ind_cases:
+        ri = run_still(td, f"{nm}.wky", src, ["--verify-contracts", "--no-vc-cache"])
+        assert (ri.returncode == 0) == exp_ok, (nm, exp_ok, ri.returncode, ri.stderr)
+
+    # 4. VIR expansion: globals, slices, subslices, vec (+ reserve), non-scalar result payloads
+    root = Path(__file__).resolve().parent.parent
+    cvc5_bin = root / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin"
+    ethos_bin = root / "third_party" / "ethos-bin"
+    if (cvc5_bin / "cvc5").exists() and (ethos_bin / "ethos").exists():
+        import os
+        env = os.environ.copy()
+        env["PATH"] = f"{cvc5_bin}:{ethos_bin}:" + env.get("PATH", "")
+        vir_cases = [
+            ("w17_g_ok", "i32 g = 5;\n@contract_v2\npub fn i32 f(i32 x) requires x >= 0 && x <= 100 ensures return == x + 1 { g = x; return g + 1; }\n", True),
+            ("w17_s_ok", "@contract_v2\npub fn u8 f([]u8 s) { if (s.len == 0) { return 0; } return s[0]; }\n", True),
+            ("w17_s_oob", "@contract_v2\npub fn u8 f([]u8 s) { return s[0]; }\n", False),
+            ("w17_sub_ok", "@contract_v2\npub fn u64 f([]u8 s) requires s.len >= 4 ensures return == 2 { []u8 p = s[1..3]; return p.len; }\n", True),
+            ("w17_v_ok", "@contract_v2\npub fn i64 f(i64 x) requires x >= 0 && x <= 100 ensures return == x { vec<i64> v = {}; vec_reserve(v, 4); vec_push(v, x); return vec_pop(v); }\n", True),
+            ("w17_v_oob", "@contract_v2\npub fn i64 f() { vec<i64> v = {}; return vec_pop(v); }\n", False),
+            ("w17_rs_ok", "struct Pair { i32 lo; i32 hi; }\n@contract_v2\npub fn result<Pair, i32> f(i32 x) requires x >= 0 && x <= 100 ensures_ok return.lo == x && return.hi == x + 1 ensures_err return == 9 { if (x == 0) { return err(9); } Pair p = { lo: x, hi: x + 1 }; return ok(p); }\n", True),
+            ("w17_rsl_ok", "@contract_v2\npub fn result<[]u8, i32> f([]u8 s, u64 n) ensures_ok return.len == n ensures_err return == 1 { if (n > s.len) { return err(1); } return ok(s[0..n]); }\n", True),
+        ]
+        for nm, src, exp_ok in vir_cases:
+            vp = td / f"{nm}.wky"
+            vp.write_text(src)
+            rv = subprocess.run([STILL, "--no-vc-cache", "--check", "--vir-check", str(vp)],
+                                capture_output=True, text=True, env=env)
+            assert (rv.returncode == 0) == exp_ok, (nm, exp_ok, rv.returncode, rv.stderr)
+    print("  [ok] waves 16-19 verification expansion (sort count, >16-arg spec fn, strong/halving/mutual/lex @induction, VIR globals/slices/vec/non-scalar result)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -2856,6 +2961,7 @@ def main():
         test_wave8_result_outcomes_and_reverse_fill(td)
         test_wave9_10_11_verification_gaps(td)
         test_wave12_15_verification_gaps(td)
+        test_wave16_19_verification_expansion(td)
     print("All contract soundness & completeness tests PASSED!")
 
 
