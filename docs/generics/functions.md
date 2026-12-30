@@ -102,8 +102,8 @@ must supply `mut` too.
 | `Fn(take T)` | Consumes a value passed with `take` |
 
 For example, `finish` forwards the caller's ownership to `dispose`.
-Use `wky check --contracts finish.wky` to check this transfer.
-`own(1)` can trap on allocation failure.
+Here `wky check --contracts finish.wky` checks the transfer
+even though `own(1)` can trap on allocation failure.
 
 ```wky
 fn void dispose(take owner<i32> item) {}
@@ -261,7 +261,7 @@ off its effect annotation can't hide the print.
 
 A native API can supply a function pointer. Here we want to accept
 only pointers with an empty [effect budget](../language/effects.md).
-Try `wky run --contracts callback.wky`. An effect bound alone
+Here `wky run --contracts callback.wky` prints `42`. An effect bound alone
 doesn't prove that doubling an arbitrary `i32` is safe.
 
 <!-- run: 42 -->

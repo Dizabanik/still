@@ -9,7 +9,8 @@ entry traps. Decide how to handle invalid public inputs before turning it on.
 
 ## A small release policy
 
-Save the following as `policy.toml` for a module with no allowed effects.
+Suppose our library must be pure and use at most 512 bytes of stack.
+Here is the release policy in `policy.toml`.
 
 ```toml
 owner = "library-team"
@@ -19,7 +20,8 @@ allow_trusted_extern = false
 forbid_incomplete_generics = true
 ```
 
-In the same directory, save this function in `arithmetic.wky`.
+The neighboring `arithmetic.wky` exports one function. It accepts
+every `u64`, including the largest.
 
 ```wky
 pub fn u64 safe_inc(u64 x) ensures result >= x {
@@ -32,7 +34,7 @@ pub fn u64 safe_inc(u64 x) ensures result >= x {
 wky release -c arithmetic.wky -o arithmetic.o
 ```
 
-Look for `arithmetic.o.release.json` beside the object. From a
+The build writes `arithmetic.o.release.json` beside the object. From a
 manifest project, `wky release` uses the package entry. Use
 `--release-policy path` and `--emit-release-manifest path` to
 choose the files explicitly. `wky release --dry-run` shows the

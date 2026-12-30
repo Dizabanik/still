@@ -5,10 +5,6 @@
 After calling `next()`, which value will `prev()` give you? If you
 picture the cursor sitting on an element, it's easy to be off by one.
 
-Use `wky run --contracts cursor.wky` here. The default check reaches
-`collect_vec` in `std.iter`, which can trap on allocation failure,
-even though we only move the cursor.
-
 <!-- run: 10\n10 -->
 ```wky
 import std.iter;
@@ -28,8 +24,8 @@ pub fn i32 main() {
 }
 ```
 
-We get 10 twice. The second call takes us right back across the
-element we just read.
+In `wky run --contracts cursor.wky` we get 10 twice. The second
+call takes us right back across the element we just read.
 
 ## Cursor semantics
 

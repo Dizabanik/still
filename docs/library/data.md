@@ -13,7 +13,8 @@ This time we'll let `format` allocate the answer.
 owns valid UTF-8 and can grow as you append to it. `as_str()` borrows the
 bytes without copying. A `byte_buf` owns bytes in any encoding.
 
-Run this with `wky run --contracts format.wky`.
+Which part of the output of `wky run --contracts format.wky`
+comes from the original text?
 
 <!-- run: items=42 -->
 ```wky
@@ -103,10 +104,9 @@ you control, use `json_write_into(doc, node_id, mut destination)`.
 For instance, a configuration reader can look up `port` and ask for a
 `u16`. A missing field and a wrong value both go through the error path,
 while a valid field leaves the JSON document free to drop at the end of
-the call. The program below prints `8080`.
+the call. Running `wky run --contracts config.wky` prints `8080`.
 
-Save it as `config.wky` and try `wky run --contracts config.wky`.
-Change `8080` to `65536`. The field is still a JSON number.
+What happens if the port is `65536`? The field is still a JSON number.
 Which conversion now fails?
 
 <!-- run: 8080 -->

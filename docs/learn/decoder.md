@@ -64,8 +64,7 @@ read the first byte of a payload. That loses the distinction between
 a missing byte and an actual zero. We'll keep the decoder above for
 callers that need to tell them apart.
 
-Save this smaller function as `first.wky`. With Z3 installed, run
-`wky check first.wky`.
+Will a one-byte header with a nonzero length get past this guard?
 
 <!-- reject: slice index may be out of bounds -->
 ```wky
@@ -76,7 +75,8 @@ pub fn u8 first_byte_or_zero([]u8 message) {
 }
 ```
 
-Still finds a way to reach `message[1]` when `message.len` is one.
+Yes. `wky check first.wky` finds a path to `message[1]` when
+`message.len` is one.
 A header promising a nonempty payload is enough to get past our guard.
 It doesn't mean any of the payload has arrived.
 

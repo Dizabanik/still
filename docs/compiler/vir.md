@@ -16,7 +16,7 @@ It uses cvc5 and Ethos for independent CPC evidence.
 
 ## Which access needs a proof?
 
-Save this as `first.wky` and try `wky check --vir first.wky`.
+What must be true by the time the function reads `s[0]`?
 
 ```wky
 @contract_v2
@@ -26,7 +26,8 @@ pub fn u8 first([]u8 s) {
 }
 ```
 
-Look for `vir: PASS` and the number of certified obligations. To
+The output of `wky check --vir first.wky` includes `vir: PASS`
+and the number of certified obligations. To
 reach `s[0]` we must have passed the empty-slice test. Delete that
 test and check again. Now an empty slice reaches the subscript.
 A failure in the ordinary source checks can stop the command before
@@ -41,6 +42,45 @@ a pop from an empty vector and a slice access without a length guard.
 Look for `vir=verified` in the inventory of the function you're
 reviewing. The [Lean model extractor](../verification/lean-model.md)
 has its own set of supported operations.
+
+## Does the destination have room?
+
+A copy needs two ranges of the same length. Removing every other
+element from a vector needs a valid range even if we only visit two
+positions. Here are both operations in `ranges.wky`.
+
+```wky
+pub fn void copy(mut []i32 dst, []i32 src)
+    requires dst.len == src.len
+{
+    dst[..] = src[..];
+}
+
+pub fn void discard_alternate(mut vec<i32> v)
+    requires v.len >= 4
+{
+    v.drain(0..4 step 2);
+}
+```
+
+With `wky check --vir ranges.wky`, Vir certifies both functions.
+Without the first precondition, the source could be longer than the
+destination. Without the second, even a vector of length one could
+reach the drain. A negative step traverses the interval backwards.
+A zero step is invalid.
+
+| Operation | What matters to the proof |
+| --- | --- |
+| Subranges, reusable ranges and `clamp` | The selected bounds and the length available for the next access. |
+| `fill`, copy and `try_copy_from` | Which elements change and whether lengths agree. A fallible copy can report a mismatch. |
+| `sort`, `count` and `find` | A [sort preserves counts](../library/sorting.md#did-we-keep-every-score). A search can miss. |
+| Slice comparisons | Equality, ordering and `ct_eq` are supported. A value comparison alone gives no machine timing guarantee. |
+| Vector edits | Insertion needs a valid index and spare capacity. A drain needs valid bounds. The `try_insert`, `try_drain`, `try_splice` and `try_extend` forms expose failure. |
+
+The [Vir tests](../../scripts/test_vir_phase2.py) include rejected
+copies, inserts and drains. For obligations with quantifiers, Vir
+selects a solver logic that permits them and requests full quantifier
+saturation from cvc5. The resulting evidence still goes through Ethos.
 
 ## What the Lean models cover
 

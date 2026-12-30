@@ -75,7 +75,7 @@ pub fn result<u32, i32> next_id(u32 used)
 }
 ```
 
-Save this in `batch.wky` and run `wky check batch.wky`. In each
+The proof from `wky check batch.wky` follows both exits. In each
 clause `return` names the payload of that outcome. If `reserve`
 fails, `try` sends the error straight back, so `next_id` can promise
 the same error code. If we reach the addition, we know both

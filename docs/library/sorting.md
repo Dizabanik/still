@@ -74,8 +74,8 @@ pub fn bool reorder(mut []u8 sizes, u8 x)
 }
 ```
 
-Run `wky check scores.wky`. The first clause requires the count
-comparison to succeed for every choice of `x`. The second compares
+With `wky check scores.wky`, the first clause requires the
+count comparison to succeed for every choice of `x`. The second compares
 neighbors. Neither property distinguishes the order of records
 with equal keys in the earlier example.
 

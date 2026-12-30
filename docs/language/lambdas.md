@@ -98,9 +98,9 @@ would also let the body change its own stored values.
 ## Giving a captured value away
 
 Moving a packet *into* a lambda still lets us inspect it many times.
-What if we want to hand it back to the caller? To try this example,
-use `wky run --contracts packet.wky`. Constructing the vector can
-trap if allocation fails.
+What if we want to hand it back to the caller? In the output of
+`wky run --contracts packet.wky`, the length is still three.
+What happened to the original vector?
 
 <!-- run: 3 -->
 ```wky

@@ -69,15 +69,13 @@ pub fn i32 last_or(i32 price, i32 fallback)
 }
 ```
 
-Run `wky verify prices.wky`. If the reservation fails, we return
-immediately. Otherwise the empty vector has room for one element.
-The push establishes both the length and the value we'll pop.
-Remove the push and the pop becomes unsafe.
+If the reservation fails, we return immediately. Otherwise the empty
+vector has room for one element. The push establishes both the length
+and the value we'll pop.
 
-Read the inventory by property. In this example Still can report
-`contracts=verified` for the returned value while allocation and
-trap freedom remain unresolved. See [reading the inventory](../verification/review.md#read-the-inventory)
-before relying on the result.
+What happens without the push? `wky verify prices.wky` now points to
+`vec_pop`. Reserving storage left the length at zero, so there is no
+last element to return.
 
 ## Containers with an explicit allocator
 

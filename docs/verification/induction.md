@@ -9,7 +9,8 @@ How can we prove the same law for lists of *any* length? Unfolding
 a recursive definition a fixed number of times will always leave
 longer lists to consider.
 
-Save this as `append.wky` and run `wky check append.wky`.
+The proof checked by `wky check append.wky` has two cases,
+regardless of how many elements the lists contain.
 
 ```wky
 enum List<T> { Nil, Cons(T, owner<List<T>>) }
@@ -71,7 +72,7 @@ definitions within the supported fragment.
 
 Each division by two discards one binary digit. Let's prove that we
 can reach zero in at most `n` divisions, starting with a nonnegative
-integer `n`. Save this as `bits.wky` and run `wky check bits.wky`.
+integer `n`.
 
 ```wky
 spec fn math_int bits(math_int n) =
@@ -88,9 +89,10 @@ For zero we need no divisions. Otherwise `n / 2` is smaller than `n`.
 Using the claim for that smaller value gives a bound of `1 + n / 2`,
 which is at most `n`. Still recognizes this form of recursion.
 
-Try dropping `requires n >= 0`. Induction starting at zero wouldn't
-tell us anything about negative numbers. For a signed integer or
-`math_int` the premise must imply nonnegativity. An unsigned parameter
+Without `requires n >= 0`, `wky check bits.wky` rejects the proof.
+Induction starting at zero tells us nothing about negative numbers.
+For a signed integer or `math_int` the premise must imply
+nonnegativity. An unsigned parameter
 already has that property.
 
 ## When one predecessor isn't enough
@@ -124,15 +126,61 @@ together gives exactly the relation needed at the preceding step.
 
 ## What if one argument can grow?
 
-For two nonnegative integer parameters, `@induction(a, b)` orders
-pairs lexicographically. A smaller `a` allows a fresh `b`. With `a`
-unchanged, `b` must decrease. For instance, `(2, 99)` is smaller
-than `(3, 0)`. The pair `(3, 4)` is smaller than `(3, 5)`.
-Name two distinct parameters in the attribute.
-See the [induction fixtures](../../scripts/test_contract_soundness.py)
-for mutually recursive predicates and a two-argument proof.
+Imagine a scanner with three counters. Finishing a row resets the
+number of cells left. Finishing a page resets both rows and cells.
+How can the scanner make progress when two counters just went up?
+
+`@induction(pages, rows, cells)` compares the counters from left to
+right. The **first difference** decides which triple is smaller.
+
+| Before | After | Why the new triple is smaller |
+| --- | --- | --- |
+| `(2, 4, 3)` | `(2, 4, 2)` | One cell finished. |
+| `(2, 4, 0)` | `(2, 3, 80)` | One row finished. The cell count can reset. |
+| `(2, 0, 0)` | `(1, 60, 80)` | One page finished. Both other counts can reset. |
+
+This is **lexicographic induction**. The list can have two, three or
+more distinct integer parameters. Each must be nonnegative. For
+`math_int` or a signed type, the premises must establish that bound.
+
+For example, consider three queues with lengths `a`, `b` and `c`.
+Suppose it costs `n` steps to remove an item from a queue of length
+`n`. Here we prove that the total cost of emptying all three queues
+is nonnegative.
+
+```wky
+spec fn math_int total(math_int n) =
+    if (n == 0) { 0 } else { n + total(n - 1) };
+
+@induction(a, b, c)
+proof fn void nonnegative_cost(math_int a, math_int b, math_int c)
+    requires a >= 0 && b >= 0 && c >= 0
+    ensures total(a) + total(b) + total(c) >= 0
+{}
+```
+
+For a nonempty first queue we can use the claim for `(a - 1, b, c)`.
+Unfolding `total(a)` adds `a` to that cost. If the first queue is
+empty, we can reduce the second instead, and so on. With three
+empty queues the cost is zero.
+
+If the list reads `@induction(a, b, b)`, `wky check sizes.wky`
+points out the repeated parameter.
+
+## When does Lean enter the proof?
+
+Suppose a recursive specification contains `f(f(n + 11))`. The next
+argument depends on the answer to another recursive call. The usual
+check for a smaller argument can't handle this pattern.
+
+By default, `wky check` routes supported cases of nested recursion
+to Lean. An ordinary induction proof such as `append_length` uses the
+built-in checker. The [Lean fallback example](lean-model.md#when-still-asks-for-a-proof)
+shows which files Still looks for and how it names the theorem.
 
 ## Checking the evidence
+
+For the original list theorem, the strict check is
 
 ```sh
 wky check --strict append.wky

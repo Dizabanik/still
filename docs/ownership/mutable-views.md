@@ -6,7 +6,7 @@ A price level has a price and a quantity. We want to hand a caller
 the quantity to edit. If we return a `u32`, the caller gets a copy.
 How do we let the caller change the original?
 
-Save this as `update.wky` and run `wky run update.wky`.
+Here the caller in `update.wky` changes a bid for seven lots to four.
 
 <!-- run: 101 4 -->
 ```wky
@@ -25,6 +25,8 @@ pub fn i32 main() {
 }
 ```
 
+In the output of `wky run update.wky`, the price is still `101`
+and the quantity is now `4`.
 `mut ref<u32>` gives us one writable slot. The `from(level)` clause
 tells us which argument keeps the slot alive. In the body, `mut level.size`
 borrows the field. At the call, `mut bid` gives the function permission
@@ -32,9 +34,9 @@ to make that loan. The assignment through `*slot` changes `bid.size`.
 
 ## When can we use the original again?
 
-Insert `bid.size = 9;` immediately **before** `*slot = 4;`.
-Run `wky check update.wky`. There would be two ways to write the same
-field while `slot` is live. Move the assignment immediately **after**
+If `bid.size = 9;` comes immediately **before** `*slot = 4;`,
+`wky check update.wky` rejects it. There would be two ways to
+write the same field while `slot` is live. Move the assignment immediately **after**
 `*slot = 4;` instead. It now prints `101 9`. The loan ends at the
 last use of the reference.
 

@@ -10,10 +10,17 @@ a bounds proof can succeed even when a message is incomplete.
 
 ## Running the examples
 
-Save a complete example in `example.wky`. Use `wky run example.wky`
-if it has a `main`, or `wky check example.wky` for a function on its
-own. `wky verify example.wky` explains what Still, the compiler,
-could prove. To start a project see [Working with `wky`](tools/wky.md).
+The examples use names such as `read.wky` for the Whisky code
+shown on the page. The filename in a command can be any name
+you've given that example.
+
+| What would you like to see? | Command |
+| --- | --- |
+| The output of a program with `main` | `wky run read.wky` |
+| Whether a function checks on its own | `wky check read.wky` |
+| Which properties Still proved | `wky verify read.wky` |
+
+For projects with several files, see [Working with `wky`](tools/wky.md).
 
 By default `wky` asks for trap freedom and termination across the
 program. Some examples concentrate on one language feature, use

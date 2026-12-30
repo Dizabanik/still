@@ -2,9 +2,9 @@
 
 [Whisky manual](../README.md) / [Building and shipping a program](../README.md#building-and-shipping-a-program)
 
-Make a directory containing `main.wky` and `lib/counter.wky`. We'll
-build it three ways, first from the entry file, then from a manifest,
-then as an object for a separate link.
+Suppose `main.wky` calls a function in `lib/counter.wky`. Where
+does Still look for the file? And which of the two names belongs
+on the command line?
 
 ## Import a Whisky file
 
@@ -22,8 +22,11 @@ pub fn i32 main() {
 }
 ```
 
-In `lib/counter.wky`, define `pub fn i32 counter_value() { return 42; }`.
-Run `wky build main.wky -o counter`, then `./counter`. The program returns status `42`.
+The entire contents of `lib/counter.wky` can be one line,
+`pub fn i32 counter_value() { return 42; }`. The command
+`wky build main.wky -o counter` follows the import. Running
+`./counter` returns status `42` without printing anything.
+
 Mark only the declarations that other files need as `pub`. Use a
 distinct name or overload signature when imports would otherwise collide.
 Dotted built-in modules such as `std.vec` are loaded by name.
@@ -44,16 +47,17 @@ kind = "bin"
 entry = "main.wky"
 ```
 
-Run `wky build` from the project or a subdirectory. You can also
-select the project with `wky build .` or `wky build --manifest wky.toml`.
+From a subdirectory, `wky build` finds the enclosing project.
+At the root, `wky build .` and `wky build --manifest wky.toml`
+select the same package.
 The four package fields are required. `entry` points inside the manifest directory. The
 `kind` is one of `bin`, `lib`, `spec` and `impl`. For a new project,
 `wky init counter` creates a binary package. `wky init --lib prices`
-creates a library with `src/lib.wky`. Run `wky build` in that
-directory to make `libprices.a`. A `spec` build checks the specification.
+creates a library with `src/lib.wky`. There `wky build` produces
+`libprices.a`. A `spec` build checks the specification.
 `wky still --validate-package wky.toml` validates the manifest and prints a digest.
 
-To create a linked pair in sibling directories, run
+A specification and its implementation can live in sibling directories.
 
 ```sh
 wky init --spec rate-spec
@@ -61,8 +65,8 @@ wky init --impl rate-impl
 wky check rate-impl
 ```
 
-The two directories are siblings. Open `rate-impl/wky.toml` and
-look for `spec = "../rate-spec/wky.toml"`. If you prefer a shorter
+The link between them is the line `spec = "../rate-spec/wky.toml"`
+in `rate-impl/wky.toml`. If you prefer a shorter
 directory name, `wky init --impl rate` creates `rate/` with the same
 package name (`rate-impl`) and the same link to the specification.
 

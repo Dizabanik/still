@@ -6,7 +6,7 @@ An order has seven lots left. Filling five leaves two. A request
 for eight should leave the order alone. We check the quantity in
 `fill` and do the subtraction in a private helper.
 
-Save this as `fill.wky` and try `wky verify fill.wky`.
+How much can Still infer about `debit` from just one subtraction?
 
 <!-- run: true 2 -->
 ```wky
@@ -34,7 +34,7 @@ come from?
 
 ## Read the inferred contract
 
-Look for `debit` in the output. The important lines are
+The report from `wky verify fill.wky` includes these lines for `debit`.
 
 ```text
 contract: debit                    status=proved callers=1/1 guards=elided
@@ -50,12 +50,13 @@ has already returned. That leaves exactly the inputs the helper needs.
 
 `callers=1/1` counts the call sites discharged. The check for
 underflow can go. The branch that refuses an order is part of the
-program's behavior and stays. Run `wky run fill.wky` to see `true 2`.
+program's behavior and stays. Running `wky run fill.wky` prints `true 2`.
 
 ## Why does the second call fail?
 
 Put a second `debit(mut remaining, qty);` immediately after the first.
-Neither argument has changed its name. Run `wky verify fill.wky` again.
+Neither argument has changed its name. Why does `wky verify fill.wky`
+now reject the call?
 
 | Point in `fill` | Lots left | What we need |
 | --- | ---: | --- |

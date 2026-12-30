@@ -15,14 +15,14 @@ structure a program, start with who supplies the storage.
 
 ## Running a library example
 
-Save the example as `sample.wky`. Try `wky run sample.wky` or,
-for a collection of functions without a `main`, `wky check sample.wky`.
-The default check includes imported code. For instance, a vector may
-grow by calling an allocator that traps on failure.
+A program with `main` can print its result with `wky run sample.wky`.
+For a function on its own, `wky check sample.wky` includes the
+imported code in the proof. A vector, for example, can grow by
+calling an allocator that traps on failure.
 
-To try the library's API in that case, use `wky run --contracts sample.wky`
-or `wky check --contracts sample.wky`. This still checks declared
-contracts. For a program that must handle allocation failure, see
+With `wky run --contracts sample.wky` or `wky check --contracts sample.wky`,
+the compiler checks the declared contracts and their callers.
+For a program that must handle allocation failure, see
 [fallible allocation](allocators.md) and [proof modes](../verification/modes.md).
 
 ## Source imports and native libraries

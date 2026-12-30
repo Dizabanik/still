@@ -9,3 +9,8 @@ reproduced in third_party/timbr.LICENSE.
 
 LLVM and Clang are external toolchain dependencies and are not bundled
 in Whisky release archives. Their upstream licenses continue to apply.
+
+Aeneas (https://github.com/AeneasVerif/aeneas) inspired parts of Whisky's
+proof system, particularly the translation of programs into pure Lean 4
+functions and the use of backward functions to model updates through
+mutable borrows. Aeneas is licensed under the Apache License, Version 2.0.

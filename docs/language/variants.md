@@ -76,8 +76,8 @@ An enum can also refer to itself. For a list, each nonempty node
 owns storage for the rest. The type of the tail is `owner<List<T>>`,
 so the node itself has a fixed size.
 
-Run this example with `wky run --contracts list.wky`. The call
-to `own` can fail to allocate.
+The example below prints the head of the list. Running it with
+`wky run --contracts list.wky` allows the allocation in `own`.
 
 <!-- run: 10 -->
 ```wky

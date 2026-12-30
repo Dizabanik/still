@@ -2,7 +2,7 @@
 
 Install both `wky`, the default command for Whisky projects, and
 `still`, the compiler it calls. Put Z3 on `PATH` for the proofs
-requested by `wky`. Run `wky version` to check both executables.
+requested by `wky`. `wky version` identifies both executables.
 
 Still links against LLVM 21 and uses its Clang toolchain to build Whisky
 programs. A release binary needs a compatible LLVM shared library and a
@@ -41,8 +41,8 @@ export PATH="$HOME/.local/bin:$PATH"
 wky run examples/hello.wky
 ```
 
-In an existing checkout, run `git submodule update --init --recursive` if
-the vendored dependencies are missing. Set `-DBUILD_TESTING=OFF` for a
+In an existing checkout, `git submodule update --init --recursive`
+restores missing vendored dependencies. Set `-DBUILD_TESTING=OFF` for a
 compiler-only build. Local builds specialize the compiler and embedded
 runtimes for the host CPU by default. Set `-DSTILL_NATIVE_CPU=OFF` when
 building a distributable compiler.
@@ -60,8 +60,9 @@ Download the archive for your platform and its checksum from
 add its `bin/` directory to `PATH`. `BUILD.json` records the software
 and source revisions used for the build.
 
-Check `wky version`. If an older archive only contains `still`, use
-the source build above to get the matching pair.
+The output of `wky version` identifies the installed pair. For an
+older archive containing only `still`, the source build above
+provides both executables.
 
 If the binary cannot load its LLVM 21 shared library, build Still against
 your local LLVM installation. Linking Whisky programs also needs the host

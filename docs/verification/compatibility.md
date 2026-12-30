@@ -4,14 +4,14 @@
 
 ## Compare public specifications
 
-Save [the two functions with the guard](intro.md#check-a-function-contract)
-as `increment-base.wky`. Copy the file to `increment.wky`. In the copy,
-tighten the precondition of `inc` to `x < 2147483646` and change the
-caller's guard to `x >= 2147483646`.
+The original `increment-base.wky` contains [the guarded
+increment](intro.md#check-a-function-contract). In the proposed
+`increment.wky`, the precondition of `inc` changes to `x < 2147483646`
+and the caller's guard changes to `x >= 2147483646`.
 
 The body proof still succeeds. Can a caller use the new specification
-in every situation covered by the old one? Compare the two files with
-`--anchor-base` to find out.
+in every situation covered by the old one? The two commands answer
+different questions.
 
 ```sh
 wky check increment.wky
@@ -69,10 +69,11 @@ pub fn result<u8, ReadError> first([]u8 bytes) {
 }
 ```
 
-Save the original as `base.wky`. In `next.wky` add a third variant,
-`BadChecksum`. Run `still --anchor-base base.wky next.wky`. The
-existing exhaustive matches would miss a case, even if `first` never
-returns the new error.
+Suppose `next.wky` adds a third variant, `BadChecksum`, to the
+definition in `base.wky`. The comparison
+`still --anchor-base base.wky next.wky` rejects the change.
+Existing exhaustive matches would miss a case, even if `first`
+never returns the new error.
 
 The comparison starts from the old API. It checks public enums and
 enums exposed through parameters or results of public or `@boundary`

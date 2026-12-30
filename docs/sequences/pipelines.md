@@ -24,8 +24,8 @@ pub fn i32 main() {
 }
 ```
 
-Save this as `samples.wky` and run `wky run samples.wky`. Still
-combines the map and the fold into a single loop. After reading 3,
+The output of `wky run samples.wky` is `30`. Still combines
+the map and the fold into a single loop. After reading 3,
 the running total is 14. The next iteration adds 16. The loop never
 needs an array of squares.
 
@@ -118,8 +118,8 @@ output slot stays unchanged. Likewise, `seen.len` in a `fold` or
 ## Reusing a vector
 
 If the input already belongs to us, we can transform its elements
-in place and hand the storage to the result. Run this allocation
-example with `wky run --contracts reuse.wky`.
+in place and hand the storage to the result. The two values printed
+by `wky run --contracts reuse.wky` occupy the original buffer.
 
 <!-- run: 10 20 -->
 ```wky

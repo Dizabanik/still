@@ -15,14 +15,8 @@ pub fn i32 inc(i32 x) {
 }
 ```
 
-Save that in `increment.wky`. With Z3 on your path, try
-
-```sh
-wky check increment.wky
-```
-
-We've asked for a function that can never abort, and Still can find an
-input that makes it abort. There's no `i32` after `2147483647`. Remove
+With Z3 on the path, `wky check increment.wky` finds an input that
+breaks the promise. There's no `i32` after `2147483647`. Remove
 `@no_abort` and `wky check` still finds the overflow. With the
 annotation removed, `wky check --contracts increment.wky` accepts
 the function. The checked addition could then trap at runtime.
@@ -73,7 +67,7 @@ precondition held. Adding the same precondition to `increment_or_keep`
 would also make the proof go through. It would leave us without any
 function a caller could use for an arbitrary `i32`.
 
-Put the guard back and **keep this file**. We'll change the contract in
+The guarded version is the starting point for
 [what happens to existing callers?](compatibility.md).
 
 ## How much have we proved?

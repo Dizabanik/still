@@ -7,7 +7,8 @@ the compiler directly to see which choices the wrapper makes for us.
 
 ## Compile one file by hand
 
-From a checkout, try both commands on the same program.
+How much work does `wky build` ask the compiler to do for the
+[hello program](../../examples/hello.wky)?
 
 ```sh
 wky build --dry-run examples/hello.wky -o hello
@@ -19,8 +20,9 @@ The first line prints the command `wky` would use. The second keeps
 the same proof, bounds, optimization and object checks. It leaves out
 the wrapper's dependency and cache paths. The executable prints `42`.
 
-Try `still --check examples/hello.wky`, then add `--verify-all`.
-The latter requests proofs even for unannotated bodies. You can also
+A plain `still --check examples/hello.wky` checks a smaller set
+of obligations. Adding `--verify-all` requests proofs even for
+unannotated bodies. You can also
 write `wky still --check examples/hello.wky`. Everything after `still`
 goes directly to the compiler.
 
@@ -30,7 +32,7 @@ still [options] project-directory
 still [options] --manifest path/to/wky.toml
 ```
 
-Use `still --help` for the usage summary in your build.
+`still --help` lists the options available in your build.
 
 [Build outputs](#build-outputs-and-linking) · [Source tools](#source-tools) ·
 [Optimization](#code-generation-and-instrumentation) · [Proofs](#contracts-and-compatibility) ·
@@ -174,9 +176,11 @@ The [certificate guide](../verification/certificates.md) describes the tool depe
 | --- | --- |
 | `--check-alethe <proof>`, `--alethe-problem <smt2>`, `--require-carcara` | Check Alethe, supply the matching problem and optionally require Carcara. |
 | `--check-cpc <proof>`, `--cpc-problem <smt2>`, `--cpc-sig <file>`, `--require-ethos` | Check CPC against a problem and signature. Require Ethos and its signature to be present with the last flag. |
+| `--lean-fallback=off`, `auto` or `require` | Select [Lean fallback](wky.md#will-i-need-lean) for recursion and induction. Direct Still defaults to `off`. `--auto-lean` selects `auto`. |
+| `--no-lean-cache` | Disable reuse and writing of Lean proof receipts. |
 | `--emit-lean-model <file>` | Extract [pure Lean definitions](../verification/lean-model.md) from supported MIR. |
 | `--verify-lean-model <proof>` | Generate the model and check a Lean proof against it. Can be combined with `--emit-lean-model`. |
-| `--lean-model-cache <dir>` | Select a directory for successful model proof receipts. |
+| `--lean-model-cache <dir>` | Select a directory for Lean proof receipts, fallback models and stubs. |
 | `--emit-lean-challenge <file>`, `--only-lean-shards` | Export a Lean challenge, optionally limited to `@proof_shard(lean)` functions. |
 | `--qed-leaf`, `--qed-tier <tier>` | Run the Lean release checks at L0, L1 (default) or L2. |
 | `--qed-challenge <file>`, `--qed-candidate <file>` | Supply the locked challenge and candidate source. |

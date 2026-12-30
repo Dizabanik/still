@@ -119,7 +119,7 @@ Still tracks `Send` and `Shareable` separately.
 
 A producer writes a payload and sets a flag. A consumer reads the
 flag before it looks at the payload. Would two relaxed operations
-be enough? Save this as `publish.wky`.
+be enough?
 
 ```wky
 pub fn void publish(mut [4]u64 buf, atomic<u64> ready, u64 value) {
@@ -133,9 +133,9 @@ pub fn u64 read_if_ready(mut [4]u64 buf, atomic<u64> ready) {
 }
 ```
 
-Run `wky check --check-concurrency publish.wky`. Now change the store
-to `relaxed`. Still reports a publication race under the ARM64 memory
-model. Restore the release store and change just the load to `relaxed`
+The release store passes `wky check --check-concurrency publish.wky`.
+Changing it to `relaxed` exposes a publication race under the ARM64
+memory model. Restore the release store and change just the load to `relaxed`
 to see the corresponding visibility problem.
 
 The acquire load must observe the release for the earlier write to
@@ -177,7 +177,6 @@ A function may have permission to block and still be called at the
 wrong time. Suppose the thread that produces a reply needs the lock
 that the waiting thread holds. Neither can finish.
 
-Save this as `wait.wky` and run `wky check --check-concurrency wait.wky`.
 The numbered lock operations make the acquisition order explicit in
 this verifier example.
 
@@ -198,7 +197,8 @@ pub fn void publish() {
 }
 ```
 
-The error points at `flush()` and traces the wait to `wait_for_reply`.
+The diagnostic from `wky check --check-concurrency wait.wky`
+points at `flush()` and traces the wait to `wait_for_reply`.
 Moving the call below `lock_release(1)` removes the conflict. If the
 call needs shared data, take a snapshot under the lock first.
 
@@ -260,8 +260,8 @@ checking follows the verifier's modeled patterns.
 
 ## Model contention
 
-Run `still --meter-mesi function source.wky` for a deterministic
-contention model. Choose a workload with `--mesi-cores`,
+`still --meter-mesi function source.wky` models contention for a
+fixed workload. Choose a workload with `--mesi-cores`,
 `--mesi-ops` and `--mesi-seed`. Set thresholds with
 `--mesi-min-scaling`, `--mesi-max-skew` or
 `--mesi-no-false-sharing`. Use the model to compare layouts under the

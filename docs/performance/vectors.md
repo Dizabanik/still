@@ -61,8 +61,9 @@ pub fn void grayscale([]u8 rgb, mut []u8 gray)
 }
 ```
 
-Try `wky check --contracts grayscale.wky`. The default check
-currently can't establish the bounds of the `unzip3` load.
+The two requirements in `grayscale.wky` have different jobs.
+One relates the input length to the output length. The other
+ensures the loop never needs a partial vector.
 
 `i` counts pixels, so the input offset is `3*i`. Still recognizes the
 [counted loop](../verification/loops.md#writing-every-byte-of-a-slice)

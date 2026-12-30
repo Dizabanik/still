@@ -4,7 +4,8 @@
 
 When a move is rejected inside a generic method, which method did we
 actually call? By the time Still builds its middle representation (MIR),
-the call has concrete argument types. Try this on the [first example](../../examples/hello.wky).
+the call has concrete argument types. Here is the dump command
+for the [first example](../../examples/hello.wky).
 
 ```sh
 still --check-mir --emit-mir examples/hello.wky
@@ -61,7 +62,7 @@ describes which state the verifier must forget.
 The [MIR checker version](../../include/still/mir.h) is 41. It
 participates in module hashes and proof cache keys. The
 [lambda tests](../../scripts/test_lambdas.py) cover capture lifetimes,
-cleanup, effects and contracts. Run them with
+cleanup, effects and contracts. The suite takes the compiler path as its argument, as in
 `python3 scripts/test_lambdas.py build-cmake/still`. The
 [errors and effects tests](../../scripts/test_errors_and_effects.py)
 also exercise named function arguments and conversions.

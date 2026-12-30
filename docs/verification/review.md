@@ -21,8 +21,8 @@ replacement or a move before the output's last use. If the call comes
 from a bounded generic, inspect the concrete method and its receiver,
 associated types and effects.
 
-Run `still --check-mir --emit-mir source.wky` to find the concrete calls
-and storage projections. In a compiler change, pair a passing example
+The dump from `still --check-mir --emit-mir source.wky` shows
+the concrete calls and storage projections. In a compiler change, pair a passing example
 with a nearby case that must be rejected.
 [Struct audit](../compiler/structs.md) · [Test harness](../../tests/README.md)
 
@@ -86,15 +86,14 @@ For a generic function, check which concrete instances were examined
 and look for `incomplete_generic_coverage`. Verifying one combination
 of types and constants doesn't cover arbitrary future callers.
 
-A successful command can still report a property as `unresolved`.
-The [reserved vector example](../library/collections.md#do-we-still-need-the-check-before-a-pop)
-shows why the distinction matters when you need a guarantee about
-allocation failure.
+For a [vector with reserved storage](../library/collections.md#do-we-still-need-the-check-before-a-pop),
+the value returned on success and the handling of allocation failure
+are separate questions. Check the evidence for each.
 
 ## What did the callees prove?
 
-Run `wky verify increment.wky` again without `--contracts`. This time
-Still also checks termination for `increment_or_keep`. Look for
+With the default profile, `wky verify increment.wky` also checks
+termination for `increment_or_keep`. Look for
 `root=` in the text output, or `root_status` in the JSON inventory
 and release manifest.
 

@@ -149,7 +149,7 @@ LibTorch remain [trusted](docs/compiler/status.md).
 ## Build from source
 
 Follow the [platform setup](INSTALL.md) for LLVM and Clang 21, CMake,
-Ninja, Python and Z3. From a checkout with submodules initialized, run
+Ninja, Python and Z3. With submodules initialized, a source build looks like this.
 
 ```sh
 cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -159,9 +159,10 @@ wky version
 wky run examples/hello.wky
 ```
 
-Use `wky init replay` to start a project, then `cd replay` and
-`wky run`. The [Still command line](docs/tools/commands.md) is available
-for direct compiler use.
+A project created with `wky init replay` has its own entry point, so
+`wky run` needs no filename inside `replay/`. The
+[Still command line](docs/tools/commands.md) is available for direct
+compiler use.
 
 CMake looks for LibTorch by default. The [installation notes](INSTALL.md)
 cover optional dependencies and release builds.

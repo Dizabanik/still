@@ -44,7 +44,7 @@ Supported challenge types differ from those of the model extractor.
 For example, the latter can model a vector update while a boundary
 returning `vec<u8>` is outside the challenge exporter's supported types.
 
-Run `still --emit-lean-challenge Challenge.lean spec.wky` to generate
+`still --emit-lean-challenge Challenge.lean spec.wky` generates
 digest-locked predicates for supported boundaries and functions marked
 `@proof_shard(lean)`. Use `--only-lean-shards` to select just marked
 functions. The proof author supplies a Lean candidate with the matching

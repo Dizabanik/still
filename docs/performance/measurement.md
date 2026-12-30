@@ -2,8 +2,8 @@
 
 [Whisky manual](../README.md) / [Low-latency systems and HFT](../README.md#low-latency-systems-and-hft)
 
-Save the [complete quote example](quotes.md#separate-feed-policy-from-arithmetic)
-as `quote.wky`. We know the subtraction fits.
+In [the quote handler](quotes.md#separate-feed-policy-from-arithmetic),
+we know the subtraction fits.
 To see how Still used that fact, keep the target and optimization level
 fixed and compare these outputs for the same source.
 
@@ -77,8 +77,8 @@ cycle to LLVM. Now choose the function with `(acc ^ i) & 3`, where
 last function returned.
 
 The [lambda benchmark](../../scripts/bench_lambdas.py) runs both
-cases. From the repository root, with `clang++` or `g++` and `rustc`
-on your path, run
+cases. The benchmark uses `clang++` or `g++` and `rustc`. The final
+argument selects seven timed runs.
 
 ```sh
 python3 scripts/bench_lambdas.py build-cmake/still 7
@@ -126,8 +126,8 @@ python3 scripts/bench_math_fn_and_infer.py build-cmake/still
 ## How much did the proof change?
 
 The [proof optimization benchmarks](../../bench/proof_opt/bench.wky)
-include filling a slice and copying it in reverse. From the checkout,
-with a C compiler and `rustc` available, run
+include filling a slice and copying it in reverse. The comparison
+uses a C compiler and `rustc` alongside Still.
 
 ```sh
 python3 bench/proof_opt/run_bench.py build-cmake/still

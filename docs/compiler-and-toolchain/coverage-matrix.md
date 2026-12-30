@@ -66,7 +66,7 @@ inventory against the [MIR opcodes](../../include/still/mir.h) and the
 | `MIR_OP_VEC_EDIT` | `verified` | fallible `try_*` trap-free; infallible proves bounds and cap (`drain` needs bounds only, incl. strided); requires `@no_abort` custom destructors | updates tracked `len`/`cap` (exact strided drain count), `option<i64>`, read-only element origins; impure destructors havoc globals |
 | `MIR_OP_INTRINSIC` | `verified` | none (saturating/math intrinsics) | fresh opaque result |
 | `MIR_OP_CALL` | `verified` | callee `@requires`, arg & global `@inv`, SCC `@decreases`, extern/`@partial` bans | invalidate affected storage, apply postconditions including quantified facts and [outcome-specific clauses](../verification/state.md) |
-| `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | callback contract type not yet designed | rejected inside verified functions |
+| `MIR_OP_CALL_INDIRECT` | `rejected_in_verified` | indirect target has no modeled contract | rejected inside verified functions |
 | `MIR_OP_BOX_LAMBDA_NEW` | `verified` | rejects allocating `box_lambda` under `@noalloc`/`@no_abort` without `@fallible_alloc` | havocs `mut`-borrowed capture origins |
 | `MIR_OP_BOX_LAMBDA_CALL` | `rejected_in_verified` | type-erased indirect closure call not statically resolved | rejected inside verified functions; havocs `mut`/`out` args and origins |
 | `MIR_OP_SEND` | `verified` | `@secret`/origin==empty (`mir_verify`/`mir_origins`) | none |

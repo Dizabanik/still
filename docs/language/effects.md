@@ -76,8 +76,10 @@ A join can block even when both workers do nothing. See
 
 ## Can a pure function allocate?
 
-Try `wky run --contracts answer.wky`, then `wky check answer.wky`.
-The first accepts the allocation. The second asks whether it can trap.
+Yes. The call to `own` is legal in a pure function. Here
+`wky run --contracts answer.wky` prints `42`.
+Why does `wky check answer.wky` reject the same program?
+Allocation can fail, and `own` traps on failure.
 
 <!-- run: 42 -->
 ```wky
@@ -95,7 +97,7 @@ pub fn i32 main() {
 }
 ```
 
-Yes. An ordinary `pure fn` can allocate private scratch storage and
+An ordinary `pure fn` can allocate private scratch storage and
 read constants. Change `const i32 BASE` to `i32 BASE` and the read
 becomes a `global` effect, even if this program never changes `BASE`.
 
@@ -158,8 +160,9 @@ pub fn i32 score(i32 x) {
 }
 ```
 
-Try `wky check --contracts score.wky`. The declaration suffices
-for the effect check. Linking needs the native definition. The effect annotation doesn't establish memory safety,
+The declaration gives `wky check --contracts score.wky` enough
+information to check the effects. Linking needs the native definition.
+The effect annotation doesn't establish memory safety,
 trap freedom or a particular answer. [Native boundaries](../interop/c.md)
 describe the other obligations.
 

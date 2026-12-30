@@ -4,7 +4,7 @@
 
 A function takes two buffers and hands one back to the caller.
 Can the caller overwrite the second buffer while using the result?
-Try checking this definition.
+Here the function always returns the first buffer.
 
 <!-- reject: MIR error [6] -->
 ```wky
@@ -49,9 +49,9 @@ A lexer might append tokens to a vector we've already allocated.
 Each token contains a slice of the source file. Where would we put
 `from` in a function returning `void`?
 
-Use `wky check --contracts tokens.wky` for these two examples.
-This lets us examine the borrow separately from the possibility
-that `vec_push` runs out of memory.
+In these examples `wky check --contracts tokens.wky` checks the
+borrow separately from the possibility that `vec_push` runs out of
+memory.
 
 ```wky
 view struct Token {

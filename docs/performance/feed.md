@@ -56,14 +56,15 @@ pub fn i32 main() {
 }
 ```
 
-Save the program as `feed.wky` and run `wky run --contracts -O0 feed.wky`.
-The socket library calls native code outside the full proof. With
-optimization, the [object check](measurement.md#which-function-did-the-object-check-inspect)
-can follow the inlined `midpoint` into `main` and report a possible
-trap in the print routine. Here `-O0` keeps the calculation separate.
+The expected output of `wky run --contracts feed.wky` is `7 101`.
+The first number is the sequence number. The second is the midpoint
+in ticks.
+The socket operations cross a native boundary, while `midpoint`
+has its own arithmetic contract.
 
-You should see `7 101`. To check the byte order, change
-the prices to `1, 0, 1, 4`. The bid is now 256 and the ask 260.
+How do we know we read the high byte first? With price bytes
+`1, 0, 1, 4` the bid is 256 and the ask is 260. Reading the low
+byte first would give 1 and 1025 instead.
 
 ## Why bother checking the length?
 

@@ -2,8 +2,10 @@
 
 [Whisky manual](../README.md) / [Libraries and native code](../README.md#libraries-and-native-code)
 
-Build this as `args` and run `./args "two words" ""`. The empty
-argument occupies a position of its own. So does the program name.
+How many arguments does `wky run --contracts args.wky -- "two words" ""`
+pass to the program? The output has three lines. The program name
+occupies position zero, the two words share position one and the
+empty argument has position two all to itself.
 
 The process argument list is available without an import. Here an
 exclusive range from zero to `arg_count()` gives precisely the valid

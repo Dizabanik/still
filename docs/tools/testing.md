@@ -2,7 +2,8 @@
 
 [Whisky manual](../README.md) / [Building and shipping a program](../README.md#building-and-shipping-a-program)
 
-Put this in `counts.wky`. The test deliberately uses the largest byte.
+What happens after 255? The test in `counts.wky` deliberately starts
+at the largest byte.
 
 ```wky
 @test fn void rollover() {
@@ -16,7 +17,7 @@ Put this in `counts.wky`. The test deliberately uses the largest byte.
 wky test counts.wky
 ```
 
-The command builds and runs the test. Expect a zero in the output.
+The zero in the output tells us the counter wrapped.
 Change `+%` to `+`. The default proof fails before the test runs.
 The cast keeps both operands at byte width.
 
@@ -46,26 +47,25 @@ missing import would otherwise make a test for a dangling view pass.
 
 ## Checking this manual
 
-Run `python3 scripts/test_docs.py` from the checkout with Still and Z3
-installed. It follows local links from the contents, checks that every
-manual page is reachable and tests the examples. Supply
+With Still and Z3 installed, `python3 scripts/test_docs.py` checks
+the manual from the repository root. It follows local links, checks
+that every page is reachable and tests the examples. Supply
 `--still path/to/still` for another build and `--torch` to include
 LibTorch. Plain Whisky blocks go through `--check`. HTML comments
 before a block select `run: expected output`, `reject: diagnostic substring`
 or `fragment`. In an output expectation write `\n` between lines.
 
-The manual tests invoke Still directly. To exercise the `wky` defaults,
-try an example with `wky run` or `wky check` as well. A test-enabled
+The manual tests invoke Still directly. An example can pass these
+tests and still fail the broader checks in `wky run` or `wky check`. A test-enabled
 build also has dedicated suites for the CLI, proofs and lambdas.
 
 ```sh
 ctest --test-dir build-cmake --output-on-failure -R '^(wky-cli|math-fn-and-infer|lambdas)$'
 ```
 
-To check the [Lean model](../verification/lean-model.md), put `lean`
-on your path and run the following suite. It compares selected model
-evaluations with native programs and checks that invalid loans are
-rejected.
+With `lean` on the path, the [Lean model](../verification/lean-model.md)
+suite compares selected evaluations with native programs and checks
+that invalid loans are rejected.
 
 ```sh
 ctest --test-dir build-cmake --output-on-failure -R '^lean-model$'
@@ -76,5 +76,6 @@ To exercise the compiler's error and effect checks directly, use
 in a test-enabled build. The [suite](../../scripts/test_errors_and_effects.py)
 also checks destructor counts and compatibility diagnostics.
 
-Run `python3 scripts/docs_api.py --check` to check signatures and
-`python3 scripts/docs_api.py` to refresh the [declaration index](../api/README.md).
+`python3 scripts/docs_api.py --check` compares published signatures
+with the library. Without `--check` it refreshes the
+[declaration index](../api/README.md).

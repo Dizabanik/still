@@ -2,11 +2,11 @@
 
 [Whisky manual](../README.md) / [Writing safe programs](../README.md#writing-safe-programs)
 
-Start with `wky check increment.wky` on the
-[guarded increment](intro.md#check-a-function-contract). Remove the
-guard and run `wky verify increment.wky`. The argument still has
-the right type. The proof fails because the caller can now pass a
-value outside the callee's domain.
+The [guarded increment](intro.md#check-a-function-contract) passes
+`wky check increment.wky`. What changes if we remove the guard?
+The argument still has the right type. The report from
+`wky verify increment.wky` shows that a caller can now pass a value
+outside the callee's domain.
 
 ## Choose a proof mode
 
@@ -27,7 +27,8 @@ operations, unknown answers and timeouts leave a proof unresolved.
 | `wky release` | Build under the [release policy](release.md), with strict evidence and additional checks. |
 
 `wky build`, `run` and `test` also request verification by default.
-Use `wky check --dry-run file.wky` to see the selected options.
+`wky check --dry-run file.wky` shows the selected options, including
+the default [Lean fallback for nested recursion](lean-model.md#when-still-asks-for-a-proof).
 For individual compiler stages see the [Still tutorial](../tools/commands.md).
 Plain `still --check` has a narrower proof scope than `wky check`.
 
@@ -48,8 +49,10 @@ wky verify --no-cache increment.wky
 WKY_DUMP_VC_SMT=increment.smt2 wky check increment.wky
 ```
 
-The default cache holds per-function entries in `.wky-cache/shards/`.
-Use `--vc-cache-dir=<path>` to isolate them. Strict certificate checks
+The project keeps per-function entries in `.wky-cache/shards/`
+and Lean proof receipts in `.wky-cache/lean_models/`.
+`--vc-cache-dir=<path>` and `--lean-model-cache <path>` select
+the respective directories. Strict certificate checks
 disable cache reuse and writes. The SMT dump also skips reuse and keeps
 the latest emitted query at the selected path. Use a small fixture to
 inspect a specific obligation.
@@ -60,8 +63,8 @@ MIR records proved trap and call-precondition facts at individual sites.
 Lowering may remove the corresponding check in a private proved body.
 Exported, address-taken and unproved callers use an entry path that checks
 runtime-evaluable preconditions and applicable invariants. Non-evaluable
-entry predicates can keep runtime checks in place. To compare two verified builds, save
-the [order example](inference.md) as `fill.wky` and try
+entry predicates can keep runtime checks in place. For the [order example](inference.md),
+we can compare two verified builds of `fill.wky`.
 
 ```sh
 wky run fill.wky

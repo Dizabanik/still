@@ -6,8 +6,8 @@ In [the price level example](../ownership/mutable-views.md), the caller
 can edit exactly one `u32`. There are two of them in a `Level`. What
 would happen if `quantity` returned a reference to the wrong field?
 
-Save this in `level.wky`. We'll ask Lean to prove a property of the
-implementation for **every** price, old quantity and replacement.
+We want a guarantee for **every** price, old quantity and replacement.
+Here is the complete implementation in `level.wky`.
 
 ```wky
 struct Level { u32 price; u32 size; }
@@ -25,17 +25,19 @@ pub fn u32 replace_size(mut Level level, u32 value) {
 
 ## Read the extracted program
 
+Adding `--emit-lean-model` to the usual safety check gives us a
+second way to read the function.
+
 ```sh
-wky check level.wky
-wky still --check --emit-lean-model Level.lean level.wky
+wky check --emit-lean-model Level.lean level.wky
 ```
 
-The first command runs the usual safety checks. The second translates
-the supported [MIR](../compiler/mir.md) into pure Lean definitions.
-Use `wky still` here so the compiler receives the Lean file arguments
-directly. You can read the generated file without installing Lean.
+`Level.lean` contains pure Lean definitions translated from the
+supported [MIR](../compiler/mir.md). Reading the generated file
+doesn't require a Lean installation.
 
-Near the end of `Level.lean`, find `replace_size` in `Whisky.Model`. Its result has type
+Near the end of `Level.lean`, the definition of `replace_size` in
+`Whisky.Model` has result type
 `WResult ((BitVec 32) × Level)`. On success we get both the price it
 returned and the level it left behind. A `u32` becomes a `BitVec 32`,
 so its width is part of the model.
@@ -54,9 +56,8 @@ level. No pointer arithmetic appears in the theorem.
 
 ## State the property
 
-Put the following in a separate file named `Proof.lean`. Still appends
-it to a fresh extraction when it checks the proof, so there's no
-`import Level`.
+The theorem belongs in `Proof.lean`. Still appends it to a fresh
+extraction when checking the proof, so there's no `import Level`.
 
 ```lean
 open Whisky.Model
@@ -66,32 +67,35 @@ theorem replace_preserves_price (price size value : BitVec 32) :
       .ok (price, .mk price value) := by rfl
 ```
 
-With `lean` on your path (tested with Lean 4.37.0), run
+With `lean` on the path, `--verify-lean-model` checks the theorem
+against the current Whisky definitions. These examples use Lean 4.37.0.
 
 ```sh
-wky still --check --verify-lean-model Proof.lean --lean-model-cache .proofs level.wky
+wky check --verify-lean-model Proof.lean level.wky
 ```
 
-The first run ends in `(checked)`. Here `rfl` works because evaluating
-the definitions gives exactly the pair on the right. Try changing
+The first `lean-model-verified` line ends in `(checked)`. Here `rfl`
+works because evaluating the definitions gives exactly the pair
+on the right. Try changing
 `return mut level.size;` to `return mut level.price;` in the Whisky
 file. The borrow still has the right type. The theorem now fails.
-Restore the field and try the command again.
+Restoring `level.size` brings us back to the original model.
 
 The cache key includes the model, proof text, MIR checker version and
-Lean version. A matching receipt gives `(cache-hit)`. Use a fresh cache
-directory to repeat the Lean check. The verifier rejects warnings,
+Lean version. A matching receipt gives `(cache-hit)`. Adding
+`--no-cache` repeats the check. The verifier rejects warnings,
 proof holes, new axioms and shortcuts including `native_decide` and
 `bv_decide`. It checks reported axiom dependencies against
 `propext`, `Classical.choice` and `Quot.sound`.
 
 ## What happens to the other channel?
 
-Copy just the `left` function from [the stereo example](../ownership/mutable-views.md#every-other-element)
-into `channel.wky`. A three-element list comes back from a borrow
-of six samples. How does the model put them back in the right places?
+The `left` function from [the stereo example](../ownership/mutable-views.md#every-other-element)
+borrows six samples and returns a view of three. How does the model
+put them back in the right places?
 
-Save this in `AudioProof.lean`.
+Here `channel.wky` contains only `left`. The theorem in `AudioProof.lean`
+examines both the three samples we read and all six after the write.
 
 ```lean
 open Whisky.Model
@@ -105,7 +109,7 @@ theorem silence_left :
 ```
 
 ```sh
-wky still --check --verify-lean-model AudioProof.lean channel.wky
+wky check --verify-lean-model AudioProof.lean channel.wky
 ```
 
 `samples` contains the values we read. Applying `put` to three zeros
@@ -113,6 +117,47 @@ replaces positions 0, 2 and 4 and preserves the other three samples.
 The resulting `Vector` still has length six. A replacement of the
 wrong length gives an error. This theorem checks one concrete input.
 The price theorem above quantified over all the fields.
+
+## When Still asks for a proof
+
+So far we've chosen what to prove about a function. Still can also
+ask for a Lean proof while checking [induction](induction.md) or
+nested recursion. This is called the **Lean fallback**.
+
+Consider this lemma in `zero.wky`.
+
+```wky
+@induction(n)
+proof fn void add_zero(u64 n)
+    ensures n + 0 == n
+{}
+```
+
+Ordinarily the built-in checker handles it. With
+`wky check --lean-fallback=require zero.wky`, Still requests a Lean
+theorem named `add_zero_spec`. If there's no proof, the command fails
+and reports the paths of an extracted model and a `.proof.stub.lean`
+file. The stub shows the expected name. Its `True` and `sorry` are
+placeholders, and the checker rejects them.
+
+Here is the corresponding theorem in `zero.proof.lean`. The induction
+checker treats the parameter as a nonnegative mathematical integer.
+
+```lean
+theorem add_zero_spec (n : Nat) : n + 0 = n := Nat.add_zero n
+```
+
+Once Lean has checked the theorem, the diagnostic reports `checked`.
+Repeating the command with the same model and proof can give a
+`cache-hit`.
+
+For this source, Still looks first for an explicit `--verify-lean-model`
+path, then `zero.proof.lean`, then `zero.lean` beside the source.
+For a nested recursive executable function `f`, it requests
+`f_terminates`. The statement must mention the extracted function.
+A termination proof covers every input allowed by the contract.
+Evaluating one call with a fixed amount of fuel answers a narrower
+question.
 
 ## What does the model represent?
 
@@ -132,7 +177,7 @@ Exhausting ten units of fuel doesn't establish that the Whisky
 program loops forever. Try increasing the bound or supplying a
 [decreasing measure](loops.md#helping-inference).
 
-Keep the example in its own file. Unsupported operations such as
+The extractor works on the whole module. Operations such as
 floating-point computations or unsafe foreign calls can prevent
 extraction. The [model tests](../../scripts/test_lean_model.py)
 compare selected evaluations with native executions. The proof covers

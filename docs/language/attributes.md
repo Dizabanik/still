@@ -26,7 +26,7 @@ signature and before any `requires` or `ensures` clauses. For help choosing, sta
 | `@proof_only` | Mark a module containing proof declarations. |
 | `@lemma`, `@lemma_version("1.0.0")` | Identify a lemma and its version. `proof fn` supplies lemma status. |
 | `@induction(a)` | Prove a [lemma by induction](../verification/induction.md) on an enum or nonnegative integer parameter of a `proof fn`. |
-| `@induction(strong n)`, `@induction(a, b)` | Use [strong or lexicographic induction](../verification/induction.md#when-one-predecessor-isnt-enough) on integers. |
+| `@induction(strong n)`, `@induction(a, b, ...)` | Use [strong or lexicographic induction](../verification/induction.md#when-one-predecessor-isnt-enough) on integers. |
 | `@fuel(n)` | Bound unfolding in specifications. |
 | `@proof_shard(lean)` | Include the function in a [Lean challenge](../verification/certificates.md). |
 | `@deterministic`, `@nondeterministic` | Declare the intended result behavior for specification checks. |

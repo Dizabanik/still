@@ -2,9 +2,8 @@
 
 [Whisky manual](../README.md) / [Building and shipping a program](../README.md#building-and-shipping-a-program)
 
-You can run a single file with `wky run read.wky`. When you have
-several files, it's convenient to give the program a name and a
-permanent entry point. Try this in an empty working directory.
+For a single file, `wky run read.wky` is enough. How does `wky run`
+know which file to use when we leave the name out?
 
 ```sh
 wky init replay
@@ -12,15 +11,15 @@ cd replay
 wky run
 ```
 
-The last command prints `Hello from replay! (21 * 2 = 42)`. Open
-`src/main.wky`. The generated function doubles a number. Its
-precondition limits the input and its postcondition says what the
-answer must be.
+The new project prints `Hello from replay! (21 * 2 = 42)`.
+Its manifest points to `src/main.wky`. There a public function
+doubles a number. The precondition bounds the input and the
+postcondition specifies the answer.
 
-Remove just the `requires` clause and run `wky check`. The call with
-21 still fits. Why does the check fail? The function is public.
-Someone else could pass the largest `u64`. Restore the clause and
-run `wky verify` to see what the compiler proved.
+Without the `requires` clause, `wky check` reports a possible overflow.
+How can that be? Doubling 21 still works, but another caller could pass
+the largest `u64`. With the clause in place, `wky verify` shows which
+properties Still proved.
 
 ## Which command do I need?
 
@@ -36,8 +35,9 @@ run `wky verify` to see what the compiler proved.
 | Make a release | `wky release` | Apply [release policy](../verification/release.md) and emit a manifest alongside the artifact. |
 | Understand a diagnostic | `wky explain E0009` | Explain the error code. See [diagnostics](diagnostics.md). |
 
-Run `wky help` for options, `wky help release` for a command, and
-`wky version` to see both the wrapper and the compiler it found.
+`wky help` lists the options. Each command has its own help page,
+such as `wky help release`. The output of `wky version` identifies
+both the wrapper and the compiler it found.
 `wky run` leaves standard output for the program. Use `-v` to see
 the build commands and cache decisions on standard error.
 
@@ -46,7 +46,7 @@ the build commands and cache decisions on standard error.
 From `replay/src`, `wky check` still finds the enclosing `wky.toml`.
 It uses the manifest's `entry`. You can also give a directory,
 `--manifest path/to/wky.toml` or an explicit source file. For a
-directory without a manifest, try `main.wky` or `src/main.wky`.
+directory without a manifest, `wky` looks for `main.wky` or `src/main.wky`.
 Library checks can also use `lib.wky` or `src/lib.wky`.
 
 ```sh
@@ -69,7 +69,7 @@ wky check --dry-run
 wky build --dry-run
 ```
 
-Compare the two commands. Both ask Still to verify **all** non-extern
+Both commands ask Still to verify **all** non-extern
 functions, even ones without written contracts. This includes proving
 that checked operations cannot trap and, except for `@partial`,
 that functions terminate. `--bounds-check=safe` keeps bounds checks
@@ -83,7 +83,7 @@ the source proof settings alone.
 
 | Option | When to use it |
 | --- | --- |
-| `--contracts` | Check declared contracts and applicable obligations, including calls with preconditions. Useful when a dependency can't yet pass whole-program verification. |
+| `--contracts` | Check declared contracts and applicable obligations, including calls with preconditions. Useful for checking a library interface in isolation. |
 | `--draft` | Try an edit without body proofs or the object gate. Ownership and runtime checks still apply. |
 | `--strict` | Request full verification with independent certificate checks. Disables proof-cache reuse. |
 | `--vir` | Request the separate [Vir check](../compiler/vir.md) on supported code. |
@@ -97,6 +97,25 @@ pass `wky check`. Use [the inventory](../verification/review.md#read-the-invento
 to see the difference. Release builds reject `--contracts`, `--draft`,
 `--no-asm-gate` and `--bounds-check=never`.
 
+## Will I need Lean?
+
+Most programs need only the ordinary proof tools. The default
+`--lean-fallback=auto` asks for a Lean proof when Still detects
+supported cases of nested recursion. A missing proof stops the check.
+The diagnostic names the expected theorem and the generated stub.
+
+| Setting | Effect |
+| --- | --- |
+| `--lean-fallback=auto` or `--auto-lean` | Route detected nested recursion to Lean. Ordinary induction stays with the built-in checker. |
+| `--lean-fallback=off` | Leave the proof to the built-in checker. This is the default in draft mode and for direct `still` invocations. |
+| `--lean-fallback=require` | Also route ordinary `@induction` lemmas to Lean. |
+
+The [fallback example](../verification/lean-model.md#when-still-asks-for-a-proof)
+shows how the theorem name relates to the Whisky declaration.
+For a theorem of your own, the command
+`wky check --verify-lean-model Proof.lean level.wky` checks it
+against the extracted program.
+
 ## Build options and incremental runs
 
 Use `-g` or `--debug` for debug information. That selects `-O0` unless
@@ -105,15 +124,22 @@ you also choose `-O0` through `-O3`. `--native` targets the current CPU.
 `--shared` for a shared library or `--static-library` for an archive.
 
 A second `wky run -v` can report `up-to-date` and run the previous
-binary. There are two ways to save work.
+binary. The project keeps several kinds of files between builds.
 
 * `.wky-build/` holds intermediate files, dependency lists, build
   stamps and the programs used by `run` and `test`. Changing an
   imported source invalidates the build. `--force` or `-B` forces a
   rebuild while still allowing reuse of proof results.
-* `.wky-cache/shards/` holds proof results. `--no-cache` disables
-  both proof caching and the incremental build shortcut. Use
-  `--vc-cache-dir path` to choose a proof cache.
+* `.wky-cache/shards/` holds per-function proof results.
+  `--vc-cache-dir path` changes this location.
+* `.wky-cache/lean_models/` holds Lean proof receipts and generated
+  fallback files. `--lean-model-cache path` selects another directory.
+  Completed proofs belong beside the source, outside the cache.
+
+For an entry named `orders.wky`, changes to a neighboring
+`orders.proof.lean` or `orders.lean` also invalidate the incremental
+build. `--no-cache` bypasses both proof caches and the build shortcut.
+Strict and release checks disable fallback receipt reuse.
 
 Outside draft mode, `wky` looks for a matching `.wgen` file beside
 the entry. For releases it also looks for `policy.toml` or
@@ -122,7 +148,7 @@ Use `--dry-run` to inspect the resolved arguments without compiling.
 
 ## What does cleanup remove?
 
-Start with `wky clear --dry-run` to see the paths before deleting anything.
+`wky clear --dry-run` lists the paths without deleting anything.
 
 | Command | Removes |
 | --- | --- |
@@ -140,10 +166,10 @@ outside the build directory remains in place.
 ## Calling Still directly
 
 `wky` passes additional compiler options through. For example,
-`wky build --emit-ir replay.ll` requests LLVM IR. To run the compiler
-with exactly your own arguments, use `wky still --help` or follow the
-[Still CLI tutorial and reference](commands.md). Use this form for
-[Lean model extraction](../verification/lean-model.md), for example
-`wky still --check --emit-lean-model Level.lean level.wky`.
+`wky build --emit-ir replay.ll` requests LLVM IR. The `wky still`
+subcommand passes its arguments straight to the compiler, as in
+`wky still --help`. See the
+[Still CLI tutorial and reference](commands.md). The regular
+`wky check` command also accepts [Lean model options](../verification/lean-model.md).
 Choose a particular compiler with `--still path/to/still` or the
 `WKY_STILL` environment variable.

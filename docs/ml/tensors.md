@@ -6,8 +6,8 @@ Each sample has three measurements. We'll turn them into four scores
 by multiplying a batch by a matrix of ones. What should the first
 score be?
 
-Use `wky run --contracts scores.wky` for a complete program in this
-chapter. Still checks the shapes it knows. The library uses native
+With `wky run --contracts scores.wky`, Still checks the shapes
+it knows before the first tensor operation executes. The library uses native
 operations that the full trap-freedom proof cannot discharge. Review
 [the runtime assumptions](../verification/release.md#which-dependencies-do-we-trust)
 before relying on a particular operation.

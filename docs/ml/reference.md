@@ -36,8 +36,9 @@ and byte strings. `Center()` uses the default. `Center(width: 8)` picks
 a different size. `infer (net)` switches the named model to evaluation
 for a scope. Check `training` before updating persistent statistics.
 
-Use `wky check --contracts model.wky` for declarations and
-`wky run --contracts model.wky` for a [LibTorch program](tensors.md).
+`wky check --contracts model.wky` checks the declarations alone.
+With a `main`, `wky run --contracts model.wky` also executes the
+[LibTorch program](tensors.md).
 
 ## Combining layers
 
@@ -73,7 +74,7 @@ A detector has two outputs. Each example gets three class scores
 and four box coordinates. Both heads accept the same features. Can
 we catch a call to the wrong one before we run a training batch?
 
-Save this as `detector.wky` and run `wky check --contracts detector.wky`.
+The two heads in `detector.wky` share a sequence of layers.
 
 ```wky
 import torch;
@@ -95,7 +96,8 @@ eight. The named entry `heads.cls` in the module dictionary maps
 eight to three. `B` can stay symbolic throughout.
 
 Try `heads.box(trunk(x))`. The call accepts eight features, but
-Still reports a mismatch at axis 1 on return. Now restore `cls` and
+`wky check --contracts detector.wky` reports a mismatch at axis 1
+on return. Now restore `cls` and
 change the second linear layer to `nn.Linear(5, 8)`. This time the
 mismatch is **inside** the sequence, where six features reach a layer
 that expects five.

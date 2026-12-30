@@ -17,8 +17,7 @@ plausible price that's off by half the range.
 
 ## Ask Still to find the bad input
 
-Here's another way to do the arithmetic. Save it as `quote.wky` and
-run `wky check quote.wky` with Z3 available.
+What if we halve the spread before adding it to the bid?
 
 <!-- reject: underflow -->
 ```wky
@@ -28,7 +27,7 @@ pub fn u64 midpoint(u64 bid, u64 ask) {
 }
 ```
 
-Still objects to **subtraction**. A crossed
+`wky check quote.wky` objects to **subtraction**. A crossed
 quote such as `103, 100` makes the difference negative. We meant to
 use this formula only for ordered prices, but we've promised that it
 works for every pair of unsigned integers.
@@ -67,8 +66,9 @@ pub fn i32 main() {
 }
 ```
 
-Save this version as `quote.wky`. Run `wky check quote.wky`, then
-`wky run quote.wky`. The object check runs even if the optimizer
+The guarded call passes `wky check quote.wky`. Running
+`wky run quote.wky` prints `101` for the first quote and
+`crossed` for the second. The object check runs even if the optimizer
 inlines `midpoint` into its caller.
 
 The difference fits because the prices are ordered. Half the difference

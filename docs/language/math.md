@@ -36,11 +36,14 @@ pub fn i32 main() {
 }
 ```
 
-Save the file as `orders.wky`. Run `wky run orders.wky`. Seven lots
-trade and none remain. Now change the final `return filled;` to
-`return 0;` and run `wky check orders.wky`. The arithmetic still fits,
-but the result disagrees with `allowed`. Restore the return and remove
-`left = 0;` to break the second promise instead.
+Running `wky run orders.wky` prints `7 0`. Seven lots trade and
+none remain. What if the matching engine updates the balance but
+reports that nothing traded?
+
+With `return 0;` in place of the final `return filled;`,
+`wky check orders.wky` rejects the first postcondition. The arithmetic
+still fits, but the result disagrees with `allowed`. Keeping the
+original return and removing `left = 0;` breaks the second promise.
 
 The contract reads `old(left)` because we want the quantity available
 **before** the trade. A bare `left` in the postcondition names the

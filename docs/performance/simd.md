@@ -17,8 +17,8 @@ for an `f32x4` load or store. The compiler checks a known range length at
 build time and checks a dynamic range at runtime. In `prices[i..]` the
 vector type supplies the length from the starting offset.
 
-Use `wky run --contracts lanes.wky`. The runtime function that
-prints an `f64` doesn't have a proof of trap freedom.
+Running `wky run --contracts lanes.wky` gives `20`. Which four
+values contribute to the sum?
 
 <!-- run: 20 -->
 ```wky
@@ -68,9 +68,7 @@ fn u64 count_spaces([]u8 text) {
 }
 ```
 
-Use `wky check --contracts spaces.wky` to check this function.
-The default check needs more information to prove this vector loop
-terminates. The loop handles a short tail and an empty slice without
+The loop handles a short tail and an empty slice without
 a separate scalar loop. Other mask queries include `.any()`, `.all()`, `.first()` and
 `.bits()`.
 

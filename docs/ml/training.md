@@ -6,8 +6,9 @@ We'll teach a two-output layer to classify four rows. With so little
 data we can put the entire training set in the program. This makes a
 useful test of a training loop. It tells us nothing about generalization.
 
-Save the following as `train.wky`. Run it in a scratch directory with
-`wky run --contracts train.wky`. It writes `tiny.safetensors`.
+Running `wky run --contracts train.wky` writes `tiny.safetensors`
+in the working directory. A scratch directory keeps this checkpoint
+separate from any trained models you want to keep.
 
 <!-- run: 1\nfalse\ntrue -->
 ```wky

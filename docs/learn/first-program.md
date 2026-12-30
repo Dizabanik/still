@@ -2,7 +2,8 @@
 
 [Whisky manual](../README.md) / Getting started
 
-Save this in `read.wky`. We'll turn it into a small decoder.
+A message arrives as three bytes. Which one contains the first
+character? We'll start with this little program in `read.wky`.
 
 <!-- run: 65 -->
 ```wky
@@ -33,8 +34,8 @@ came from `println`, which evaluates the expression between braces.
 ## Pass the message to a function
 
 It would be odd to require every message to be three bytes long.
-Let's give our function a slice, written `[]u8`. Replace the whole file
-with this version.
+A slice, written `[]u8`, lets the same function accept messages of
+different lengths.
 
 <!-- reject: slice index may be out of bounds -->
 ```wky
@@ -54,7 +55,7 @@ pub fn i32 main() {
 of the checks `wky` already requests, so you can also try leaving
 the annotation off.
 
-Run `wky check read.wky`. Still points to `message[1]`. It has to
+Here `wky check read.wky` points to `message[1]`. Still has to
 show that the slice contains at least two bytes. We passed three,
 but the function's parameter type permits even an empty slice.
 Still can't infer that bound for this helper.
@@ -82,7 +83,7 @@ pub fn i32 main() {
 }
 ```
 
-Run `wky run read.wky` again. It prints `empty`.
+This time `wky run read.wky` prints `empty`.
 
 Here `none()` constructs a value. In the `match`, `none` is a pattern.
 The other pattern gives the byte a name that's only in scope where we

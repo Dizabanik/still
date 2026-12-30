@@ -5,8 +5,8 @@
 The same number appears twice in the first line. `05d` asks for
 decimal digits with leading zeros. `X` asks for hexadecimal.
 
-Run this with `wky run --contracts print.wky`. The runtime's
-floating-point formatter lacks a proof of trap freedom.
+Running `wky run --contracts print.wky` also shows how `.3f` rounds
+the ratio to three decimal places.
 
 <!-- run: id=00042, hex=2A, ratio=3.142\n{id} is 42 -->
 ```wky

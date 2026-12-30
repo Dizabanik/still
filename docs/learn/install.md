@@ -9,30 +9,31 @@ versions and the path to the compiler.
 ## Which tools do I need?
 
 [Install the tools](../../INSTALL.md), including LLVM 21, a native
-linker and Z3 for proofs. If you're working in a checkout, put the
-build directory on your path for this shell. From the repository root, run
+linker and Z3 for proofs. In a source checkout, the following commands
+select the local build for the current shell and show its version.
 
 ```sh
 export PATH="$PWD/build-cmake:$PATH"
 wky version
 ```
 
-Try the [example that ships with the compiler](../../examples/hello.wky).
+The [example that ships with the compiler](../../examples/hello.wky) prints one number.
 
 ```console
 $ wky run examples/hello.wky
 42
 ```
 
-`wky run` checks the program, builds it and runs it. To keep a named
-executable, use `wky build examples/hello.wky -o hello` and run `./hello`.
+`wky run` checks, builds and executes the program. With
+`wky build examples/hello.wky -o hello`, the executable stays
+in the current directory as `./hello`.
 
-If the build fails, try `wky check examples/hello.wky`. That runs
-the source checks without linking. If it succeeds, use `wky build -v
-examples/hello.wky` to inspect the compiler invocation and look for
-an object check or linker diagnostic. A missing LLVM shared library
-at startup is a different problem. Build against the LLVM 21 installation
-you'll use to run Still.
+If `wky check examples/hello.wky` succeeds but the build fails,
+the source checks have passed. The verbose output of
+`wky build -v examples/hello.wky` shows the compiler invocation
+and any object or linker diagnostics. A missing LLVM shared library
+at startup usually means the local LLVM installation differs from
+the one used to build Still.
 
 You can start without Lean or certificate checkers. For [tensors](../ml/tensors.md)
 you'll need a build with LibTorch. `wky still --torch-ldflags` lets you

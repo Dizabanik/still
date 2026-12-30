@@ -2,7 +2,9 @@
 
 [Whisky manual](../README.md) / [Writing safe programs](../README.md#writing-safe-programs)
 
-Try checking this with `wky verify --explain-facts count.wky`.
+What stops the last addition from overflowing when `n` is 255?
+The facts reported by `wky verify --explain-facts count.wky`
+explain why the answer holds for every byte.
 
 ```wky
 @total
@@ -156,8 +158,9 @@ proof functions to obtain a value.
 
 ## Summing a bounded slice
 
-How much can a single sample add to a running sum? Save this as
-`samples.wky` and try `wky verify --explain-facts samples.wky`.
+How much can a single sample add to a running sum? In the output
+of `wky verify --explain-facts samples.wky`, the bound depends on
+both the sample type and the number of additions.
 
 ```wky
 pub fn u64 sum_squares([]u16 xs) {
