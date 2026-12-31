@@ -449,7 +449,10 @@ pub fn u32 nested_mul(u32 n, u32 m) {
     assert r_nm_bv.returncode == 0 and "vir: PASS" in r_nm_bv.stdout, (r_nm_bv.stdout, r_nm_bv.stderr)
     r_nm_sc = run_still(td, "nested_mul.wky", nested_mul, ["--verify-contracts", "--strict-cert", "--no-vc-cache"])
     assert r_nm_sc.returncode == 0, (r_nm_sc.stdout, r_nm_sc.stderr)
-    env_nob2i = dict(ENV, WKY_NO_BV_TO_INT="1")
+    # This pair deliberately turns off the integer accelerator. Give the
+    # raw bit-vector proof time to print its full CPC certificate on CI.
+    env_nob2i = dict(ENV, WKY_NO_BV_TO_INT="1", WKY_CPC_JOBS="2")
+    env_nob2i.setdefault("WKY_CVC5_TLIMIT_MS", "60000")
     r_nm_raw = subprocess.run([str(STILL), "--vir-check", str(td / "nested_mul.wky")],
                               capture_output=True, text=True, env=env_nob2i)
     assert r_nm_raw.returncode == 0 and "vir: PASS" in r_nm_raw.stdout, (r_nm_raw.stdout, r_nm_raw.stderr)

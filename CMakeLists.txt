@@ -625,6 +625,10 @@ add_test(NAME stdlib-collections COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_stdlib_collections.py $<TARGET_FILE:still>)
 add_test(NAME errors-and-effects COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_errors_and_effects.py $<TARGET_FILE:still>)
+# Mixed integer/bit-vector casts and quantified search invariants can exceed
+# the interactive Z3 budget on shared runners. Keep the 60s process guard.
+set_tests_properties(errors-and-effects language-proposals pre-phase6-fixes
+    PROPERTIES ENVIRONMENT "WKY_Z3_TIMEOUT_SECONDS=40")
 add_test(NAME lambdas COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/scripts/test_lambdas.py $<TARGET_FILE:still>)
 endif()

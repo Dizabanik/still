@@ -555,13 +555,15 @@ pub fn i32 main() {{
     r = subprocess.run([str(STILL), "--check-concurrency", "--sanitize-thread", "-O2",
                         "--emit-mir-obj", str(of), str(wf)], capture_output=True, text=True, env=ENV)
     assert r.returncode == 0, f"xtask_arena compile failed:\n{r.stderr}"
-    cc_bin = "/usr/bin/clang" if pathlib.Path("/usr/bin/clang").is_file() else "cc"
+    cc_bin = "/usr/bin/clang" if sys.platform == "darwin" else "clang"
+    # TSan uses the atomic builtin instead of the x86 cmpxchg16b assembly.
+    atomic_libs = ["-latomic"] if sys.platform.startswith("linux") else []
     cc = subprocess.run([cc_bin, "-fsanitize=thread", "-O2", "-pthread",
                          f"-I{ROOT / 'src/runtime'}",
                          str(of),
                          str(ROOT / "src/runtime/wky_concurrency.c"),
                          str(ROOT / "src/runtime/wky_floor.c"),
-                         "-o", str(exe)],
+                         *atomic_libs, "-o", str(exe)],
                         capture_output=True, text=True)
     assert cc.returncode == 0, f"xtask_arena link failed:\n{cc.stderr}"
     run = subprocess.run([str(exe)], capture_output=True, text=True)

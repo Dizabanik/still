@@ -665,7 +665,17 @@ WkyZ3Status wky_z3_check_smt(const char *smt_source,
     posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&fa, pipefd[0]);
     posix_spawn_file_actions_addclose(&fa, pipefd[1]);
-    char *argv[] = { "z3", "-T:10", "-smt2", smt_path, NULL };
+    /* A wall-clock budget per query. Never pass Z3 a zero (unlimited) timeout. */
+    unsigned seconds = 10;
+    const char *limit = getenv("WKY_Z3_TIMEOUT_SECONDS");
+    if (limit && isdigit((unsigned char)*limit)) {
+        char *end;
+        unsigned long parsed = strtoul(limit, &end, 10);
+        if (!*end && parsed >= 1 && parsed <= 120) seconds = (unsigned)parsed;
+    }
+    char timeout[16];
+    snprintf(timeout, sizeof(timeout), "-T:%u", seconds);
+    char *argv[] = { "z3", timeout, "-smt2", smt_path, NULL };
     pid_t pid;
     int sr = posix_spawnp(&pid, "z3", &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
